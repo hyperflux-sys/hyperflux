@@ -1,0 +1,3 @@
+[submodule "hyperlight"]
+	path = deps/hyperlight
+	url = https://github.com/hyperlight-dev/hyperlight.git
