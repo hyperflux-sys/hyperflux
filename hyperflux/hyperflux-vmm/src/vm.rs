@@ -1,0 +1,206 @@
+use kvm_ioctls::VmFd;
+
+use crate::kvm::{KvmContext, map_memory_region};
+use crate::memory::{MemoryRegion, setup_identity_page_tables};
+use crate::vcpu::{VCpu, VcpuRunResult};
+use crate::{Error, Result};
+use hyperflux_common::{PML4_ADDR, GUEST_CODE_START, STACK_TOP, PAGE_SIZE};
+
+pub struct VmConfig {
+    pub num_vcpus: usize,
+    pub memory_size: u64,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            num_vcpus: 1,
+            memory_size: 0x100000,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum VmExit {
+    Halt { vcpu_id: usize },
+    IoOut { vcpu_id: usize, port: u16, data: Vec<u8> },
+    Shutdown { vcpu_id: usize },
+    Error { vcpu_id: usize, message: String },
+}
+
+pub struct Vm {
+    _kvm_ctx: KvmContext,
+    _vm_fd: VmFd,
+    vcpus: Vec<VCpu>,
+    memory: MemoryRegion,
+    config: VmConfig,
+}
+
+impl Vm {
+    pub fn new(config: VmConfig) -> Result<Self> {
+        if config.num_vcpus == 0 {
+            return Err(Error::InvalidConfig("num_vcpus must be at least 1".into()));
+        }
+
+        let kvm_ctx = KvmContext::new()?;
+        
+        if config.num_vcpus > kvm_ctx.max_vcpus() {
+            return Err(Error::InvalidConfig(format!(
+                "requested {} vCPUs but max is {}",
+                config.num_vcpus,
+                kvm_ctx.max_vcpus()
+            )));
+        }
+
+        let vm_fd = kvm_ctx.create_vm()?;
+        
+        let mut memory = MemoryRegion::new(0, config.memory_size, 0)?;
+        setup_identity_page_tables(&mut memory, config.memory_size)?;
+        
+        map_memory_region(
+            &vm_fd,
+            memory.slot(),
+            memory.guest_phys_addr,
+            memory.memory_size,
+            memory.host_addr as u64,
+        )?;
+
+        let mut vcpus = Vec::with_capacity(config.num_vcpus);
+        for i in 0..config.num_vcpus {
+            let vcpu = VCpu::new(&vm_fd, i)?;
+            vcpus.push(vcpu);
+        }
+
+        Ok(Self {
+            _kvm_ctx: kvm_ctx,
+            _vm_fd: vm_fd,
+            vcpus,
+            memory,
+            config,
+        })
+    }
+
+    pub fn load_code(&mut self, code: &[u8]) -> Result<()> {
+        let offset = GUEST_CODE_START;
+        self.memory.write_at(offset, code)
+    }
+
+    pub fn setup_vcpus(&self, entry_point: u64) -> Result<()> {
+        for (i, vcpu) in self.vcpus.iter().enumerate() {
+            let stack_offset = (i as u64) * PAGE_SIZE as u64;
+            let vcpu_stack_top = STACK_TOP - stack_offset;
+            vcpu.setup_long_mode(PML4_ADDR, entry_point, vcpu_stack_top)?;
+        }
+        Ok(())
+    }
+
+    pub fn run_vcpu(&mut self, vcpu_id: usize) -> Result<VmExit> {
+        if vcpu_id >= self.vcpus.len() {
+            return Err(Error::InvalidConfig(format!(
+                "vCPU {} does not exist (max: {})",
+                vcpu_id,
+                self.vcpus.len() - 1
+            )));
+        }
+
+        match self.vcpus[vcpu_id].run()? {
+            VcpuRunResult::Halt => Ok(VmExit::Halt { vcpu_id }),
+            VcpuRunResult::IoOut { port, data } => Ok(VmExit::IoOut { vcpu_id, port, data }),
+            VcpuRunResult::Shutdown => Ok(VmExit::Shutdown { vcpu_id }),
+            result => Ok(VmExit::Error {
+                vcpu_id,
+                message: format!("{:?}", result),
+            }),
+        }
+    }
+
+    pub fn num_vcpus(&self) -> usize {
+        self.config.num_vcpus
+    }
+
+    pub fn vcpu(&self, id: usize) -> Option<&VCpu> {
+        self.vcpus.get(id)
+    }
+
+    pub fn memory(&self) -> &MemoryRegion {
+        &self.memory
+    }
+
+    pub fn memory_mut(&mut self) -> &mut MemoryRegion {
+        &mut self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guest_code_hlt_loop() -> Vec<u8> {
+        vec![
+            0xf4,
+            0xeb, 0xfd,
+        ]
+    }
+
+    #[test]
+    fn test_create_vm_single_vcpu() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x100000,
+        };
+        let result = Vm::new(config);
+        assert!(result.is_ok(), "Failed to create VM: {:?}", result.err());
+        let vm = result.unwrap();
+        assert_eq!(vm.num_vcpus(), 1);
+    }
+
+    #[test]
+    fn test_create_vm_multiple_vcpus() {
+        let config = VmConfig {
+            num_vcpus: 2,
+            memory_size: 0x100000,
+        };
+        let result = Vm::new(config);
+        assert!(result.is_ok(), "Failed to create VM: {:?}", result.err());
+        let vm = result.unwrap();
+        assert_eq!(vm.num_vcpus(), 2);
+    }
+
+    #[test]
+    fn test_run_halt_guest() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x100000,
+        };
+        
+        let mut vm = Vm::new(config).expect("Failed to create VM");
+        vm.load_code(&guest_code_hlt_loop()).expect("Failed to load code");
+        vm.setup_vcpus(GUEST_CODE_START).expect("Failed to setup vCPUs");
+
+        let exit = vm.run_vcpu(0).expect("Failed to run vCPU");
+        match exit {
+            VmExit::Halt { vcpu_id } => assert_eq!(vcpu_id, 0),
+            other => panic!("Expected Halt, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_run_multi_vcpu_halt() {
+        let config = VmConfig {
+            num_vcpus: 2,
+            memory_size: 0x100000,
+        };
+        
+        let mut vm = Vm::new(config).expect("Failed to create VM");
+        vm.load_code(&guest_code_hlt_loop()).expect("Failed to load code");
+        vm.setup_vcpus(GUEST_CODE_START).expect("Failed to setup vCPUs");
+
+        for vcpu_id in 0..2 {
+            let exit = vm.run_vcpu(vcpu_id).expect("Failed to run vCPU");
+            match exit {
+                VmExit::Halt { vcpu_id: id } => assert_eq!(id, vcpu_id),
+                other => panic!("Expected Halt for vCPU {}, got {:?}", vcpu_id, other),
+            }
+        }
+    }
+}

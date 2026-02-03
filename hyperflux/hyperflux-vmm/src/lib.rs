@@ -1,0 +1,40 @@
+pub mod kvm;
+pub mod memory;
+pub mod regs;
+pub mod vcpu;
+pub mod vm;
+
+pub use vm::{Vm, VmConfig, VmExit};
+pub use vcpu::VCpu;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("KVM error: {0}")]
+    Kvm(#[from] kvm_ioctls::Error),
+
+    #[error("Failed to create VM: {0}")]
+    CreateVm(String),
+
+    #[error("Failed to create vCPU: {0}")]
+    CreateVcpu(String),
+
+    #[error("Failed to map memory: {0}")]
+    MapMemory(String),
+
+    #[error("Failed to set registers: {0}")]
+    SetRegisters(String),
+
+    #[error("Failed to run vCPU: {0}")]
+    RunVcpu(String),
+
+    #[error("Memory allocation failed: {0}")]
+    MemoryAllocation(String),
+
+    #[error("Invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

@@ -1,0 +1,16 @@
+[package]
+name = "hyperflux-vmm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Multi-vCPU KVM-based VMM implementation"
+
+[dependencies]
+hyperflux-common = { path = "../hyperflux-common" }
+kvm-ioctls.workspace = true
+kvm-bindings.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
