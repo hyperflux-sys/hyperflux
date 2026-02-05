@@ -4,7 +4,7 @@ use crate::kvm::{KvmContext, map_memory_region};
 use crate::memory::{MemoryRegion, setup_identity_page_tables};
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
-use hyperflux_common::{PML4_ADDR, GUEST_CODE_START, STACK_TOP, PAGE_SIZE};
+use hyperflux_common::{GUEST_CODE_START, PAGE_SIZE, PML4_ADDR, STACK_TOP};
 
 pub struct VmConfig {
     pub num_vcpus: usize,
@@ -22,10 +22,21 @@ impl Default for VmConfig {
 
 #[derive(Debug)]
 pub enum VmExit {
-    Halt { vcpu_id: usize },
-    IoOut { vcpu_id: usize, port: u16, data: Vec<u8> },
-    Shutdown { vcpu_id: usize },
-    Error { vcpu_id: usize, message: String },
+    Halt {
+        vcpu_id: usize,
+    },
+    IoOut {
+        vcpu_id: usize,
+        port: u16,
+        data: Vec<u8>,
+    },
+    Shutdown {
+        vcpu_id: usize,
+    },
+    Error {
+        vcpu_id: usize,
+        message: String,
+    },
 }
 
 pub struct Vm {
@@ -43,7 +54,7 @@ impl Vm {
         }
 
         let kvm_ctx = KvmContext::new()?;
-        
+
         if config.num_vcpus > kvm_ctx.max_vcpus() {
             return Err(Error::InvalidConfig(format!(
                 "requested {} vCPUs but max is {}",
@@ -53,10 +64,10 @@ impl Vm {
         }
 
         let vm_fd = kvm_ctx.create_vm()?;
-        
+
         let mut memory = MemoryRegion::new(0, config.memory_size, 0)?;
         setup_identity_page_tables(&mut memory, config.memory_size)?;
-        
+
         map_memory_region(
             &vm_fd,
             memory.slot(),
@@ -105,7 +116,11 @@ impl Vm {
 
         match self.vcpus[vcpu_id].run()? {
             VcpuRunResult::Halt => Ok(VmExit::Halt { vcpu_id }),
-            VcpuRunResult::IoOut { port, data } => Ok(VmExit::IoOut { vcpu_id, port, data }),
+            VcpuRunResult::IoOut { port, data } => Ok(VmExit::IoOut {
+                vcpu_id,
+                port,
+                data,
+            }),
             VcpuRunResult::Shutdown => Ok(VmExit::Shutdown { vcpu_id }),
             result => Ok(VmExit::Error {
                 vcpu_id,
@@ -136,10 +151,7 @@ mod tests {
     use super::*;
 
     fn guest_code_hlt_loop() -> Vec<u8> {
-        vec![
-            0xf4,
-            0xeb, 0xfd,
-        ]
+        vec![0xf4, 0xeb, 0xfd]
     }
 
     #[test]
@@ -172,10 +184,12 @@ mod tests {
             num_vcpus: 1,
             memory_size: 0x100000,
         };
-        
+
         let mut vm = Vm::new(config).expect("Failed to create VM");
-        vm.load_code(&guest_code_hlt_loop()).expect("Failed to load code");
-        vm.setup_vcpus(GUEST_CODE_START).expect("Failed to setup vCPUs");
+        vm.load_code(&guest_code_hlt_loop())
+            .expect("Failed to load code");
+        vm.setup_vcpus(GUEST_CODE_START)
+            .expect("Failed to setup vCPUs");
 
         let exit = vm.run_vcpu(0).expect("Failed to run vCPU");
         match exit {
@@ -190,10 +204,12 @@ mod tests {
             num_vcpus: 2,
             memory_size: 0x100000,
         };
-        
+
         let mut vm = Vm::new(config).expect("Failed to create VM");
-        vm.load_code(&guest_code_hlt_loop()).expect("Failed to load code");
-        vm.setup_vcpus(GUEST_CODE_START).expect("Failed to setup vCPUs");
+        vm.load_code(&guest_code_hlt_loop())
+            .expect("Failed to load code");
+        vm.setup_vcpus(GUEST_CODE_START)
+            .expect("Failed to setup vCPUs");
 
         for vcpu_id in 0..2 {
             let exit = vm.run_vcpu(vcpu_id).expect("Failed to run vCPU");
@@ -202,5 +218,46 @@ mod tests {
                 other => panic!("Expected Halt for vCPU {}, got {:?}", vcpu_id, other),
             }
         }
+    }
+
+    #[test]
+    fn test_guest_io_output() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x100000,
+        };
+
+        let mut vm = Vm::new(config).expect("Failed to create VM");
+
+        // Assembly code to output "OK" to port 0x3F8:
+        // mov edx, 0x3f8  -> BA F8 03 00 00
+        // mov al, 'O'     -> B0 4F
+        // out dx, al      -> EE
+        // mov al, 'K'     -> B0 4B
+        // out dx, al      -> EE
+        // hlt             -> F4
+        let code = vec![
+            0xba, 0xf8, 0x03, 0x00, 0x00, 0xb0, 0x4f, 0xee, 0xb0, 0x4b, 0xee, 0xf4,
+        ];
+
+        vm.load_code(&code).expect("Failed to load code");
+        vm.setup_vcpus(GUEST_CODE_START)
+            .expect("Failed to setup vCPUs");
+
+        let mut output = String::new();
+
+        loop {
+            match vm.run_vcpu(0).expect("Failed to run vCPU") {
+                VmExit::IoOut { port, data, .. } => {
+                    if port == 0x3f8 {
+                        output.push(data[0] as char);
+                    }
+                }
+                VmExit::Halt { .. } => break,
+                _ => continue,
+            }
+        }
+
+        assert_eq!(output, "OK");
     }
 }

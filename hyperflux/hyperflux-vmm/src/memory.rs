@@ -1,5 +1,5 @@
-use hyperflux_common::{PAGE_SIZE, PAGE_TABLE_ENTRIES, PML4_ADDR, PDPT_ADDR, PD_ADDR, PT_ADDR};
 use hyperflux_common::{PAGE_PRESENT, PAGE_RW};
+use hyperflux_common::{PAGE_SIZE, PAGE_TABLE_ENTRIES, PD_ADDR, PDPT_ADDR, PML4_ADDR, PT_ADDR};
 
 use crate::{Error, Result};
 
@@ -40,7 +40,11 @@ impl MemoryRegion {
         }
         // SAFETY: We verified the write is within bounds.
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.host_addr.add(offset as usize), data.len());
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.host_addr.add(offset as usize),
+                data.len(),
+            );
         }
         Ok(())
     }
