@@ -12,5 +12,7 @@ kvm-ioctls.workspace = true
 kvm-bindings.workspace = true
 libc.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

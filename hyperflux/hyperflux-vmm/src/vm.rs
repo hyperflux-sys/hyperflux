@@ -1,10 +1,13 @@
 use kvm_ioctls::VmFd;
 
+use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
 use crate::memory::{MemoryRegion, setup_identity_page_tables};
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
-use hyperflux_common::{GUEST_CODE_START, PAGE_SIZE, PML4_ADDR, STACK_TOP};
+use hyperflux_common::{
+    CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START, PAGE_SIZE, PML4_ADDR, STACK_TOP,
+};
 
 pub struct VmConfig {
     pub num_vcpus: usize,
@@ -30,6 +33,15 @@ pub enum VmExit {
         port: u16,
         data: Vec<u8>,
     },
+    MmioRead {
+        vcpu_id: usize,
+        addr: u64,
+    },
+    MmioWrite {
+        vcpu_id: usize,
+        addr: u64,
+        data: Vec<u8>,
+    },
     Shutdown {
         vcpu_id: usize,
     },
@@ -45,6 +57,7 @@ pub struct Vm {
     vcpus: Vec<VCpu>,
     memory: MemoryRegion,
     config: VmConfig,
+    control: ControlPlane,
 }
 
 impl Vm {
@@ -82,12 +95,15 @@ impl Vm {
             vcpus.push(vcpu);
         }
 
+        let control = ControlPlane::new(config.num_vcpus, memory.host_addr);
+
         Ok(Self {
             _kvm_ctx: kvm_ctx,
             _vm_fd: vm_fd,
             vcpus,
             memory,
             config,
+            control,
         })
     }
 
@@ -116,11 +132,35 @@ impl Vm {
 
         match self.vcpus[vcpu_id].run()? {
             VcpuRunResult::Halt => Ok(VmExit::Halt { vcpu_id }),
-            VcpuRunResult::IoOut { port, data } => Ok(VmExit::IoOut {
-                vcpu_id,
-                port,
-                data,
-            }),
+            VcpuRunResult::IoOut { port, data } => {
+                if port == CONTROL_PORT && data.len() >= 2 {
+                    let value = u16::from_le_bytes([data[0], data[1]]);
+                    let guest_vcpu_id = (value >> 8) as usize;
+                    let status = (value & 0xFF) as u8;
+                    self.control.handle_io_status(guest_vcpu_id, status);
+                }
+                Ok(VmExit::IoOut {
+                    vcpu_id,
+                    port,
+                    data,
+                })
+            }
+            VcpuRunResult::MmioRead { addr } => {
+                if addr >= CONTROL_PLANE_BASE {
+                    let _data = self.control.handle_mmio_read(addr);
+                }
+                Ok(VmExit::MmioRead { vcpu_id, addr })
+            }
+            VcpuRunResult::MmioWrite { addr, data } => {
+                if addr >= CONTROL_PLANE_BASE {
+                    self.control.handle_mmio_write(addr, &data);
+                }
+                Ok(VmExit::MmioWrite {
+                    vcpu_id,
+                    addr,
+                    data,
+                })
+            }
             VcpuRunResult::Shutdown => Ok(VmExit::Shutdown { vcpu_id }),
             result => Ok(VmExit::Error {
                 vcpu_id,
@@ -143,6 +183,26 @@ impl Vm {
 
     pub fn memory_mut(&mut self) -> &mut MemoryRegion {
         &mut self.memory
+    }
+
+    pub fn request_park(&mut self, vcpu_id: usize) {
+        self.control.request_park(vcpu_id);
+    }
+
+    pub fn check_parked(&self, vcpu_id: usize) -> bool {
+        self.control.check_parked(vcpu_id)
+    }
+
+    pub fn check_yielded(&self, vcpu_id: usize) -> bool {
+        self.control.check_yielded(vcpu_id)
+    }
+
+    pub fn activate(&mut self, vcpu_id: usize) {
+        self.control.activate(vcpu_id);
+    }
+
+    pub fn vcpu_state(&self, vcpu_id: usize) -> VcpuState {
+        self.control.state(vcpu_id)
     }
 }
 

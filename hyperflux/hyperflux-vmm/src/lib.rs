@@ -1,9 +1,11 @@
+pub mod control;
 pub mod kvm;
 pub mod memory;
 pub mod regs;
 pub mod vcpu;
 pub mod vm;
 
+pub use control::{ControlPlane, VcpuState};
 pub use vm::{Vm, VmConfig, VmExit};
 pub use vcpu::VCpu;
 

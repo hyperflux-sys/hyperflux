@@ -1,0 +1,20 @@
+[package]
+name = "hyperflux-fluxos"
+version = "0.1.0"
+edition = "2024"
+description = "FluxOS - Lightweight guest LibOS for HyperFlux"
+
+[[bin]]
+name = "hyperflux-fluxos"
+path = "src/main.rs"
+
+[dependencies]
+hyperflux-common = { path = "../hyperflux-common", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"

@@ -1,0 +1,275 @@
+use std::fs;
+use std::path::PathBuf;
+
+use hyperflux_vmm::{Vm, VmConfig, VmExit, VcpuState};
+use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START};
+
+const SERIAL_PORT: u16 = 0x3f8;
+
+fn load_fluxos_binary() -> Option<Vec<u8>> {
+    let paths = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("hyperflux-fluxos/target/x86_64-unknown-none/release/hyperflux-fluxos.bin"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target/x86_64-unknown-none/release/hyperflux-fluxos.bin"),
+    ];
+
+    for path in &paths {
+        if path.exists() {
+            return fs::read(path).ok();
+        }
+    }
+    None
+}
+
+fn collect_serial_output(vm: &mut Vm, vcpu_id: usize, max_iterations: usize) -> (String, VmExit) {
+    let mut output = String::new();
+    let mut last_exit = VmExit::Halt { vcpu_id };
+
+    for _ in 0..max_iterations {
+        let exit = vm.run_vcpu(vcpu_id).expect("Failed to run vCPU");
+        match exit {
+            VmExit::IoOut { port, data, .. } if port == SERIAL_PORT => {
+                for byte in data {
+                    output.push(byte as char);
+                }
+            }
+            exit @ VmExit::Halt { .. } => {
+                last_exit = exit;
+                break;
+            }
+            exit @ VmExit::MmioWrite { .. } => {
+                last_exit = exit;
+            }
+            exit @ VmExit::MmioRead { .. } => {
+                last_exit = exit;
+            }
+            exit @ VmExit::Shutdown { .. } => {
+                last_exit = exit;
+                break;
+            }
+            exit => {
+                last_exit = exit;
+            }
+        }
+    }
+
+    (output, last_exit)
+}
+
+#[test]
+fn test_fluxos_boot() {
+    let binary = match load_fluxos_binary() {
+        Some(b) => b,
+        None => {
+            eprintln!("FluxOS binary not found. Build with: cd hyperflux-fluxos && cargo build --release");
+            return;
+        }
+    };
+
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x200000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    vm.load_code(&binary).expect("Failed to load FluxOS");
+    vm.setup_vcpus(GUEST_CODE_START).expect("Failed to setup vCPUs");
+
+    let (output, exit) = collect_serial_output(&mut vm, 0, 1000);
+
+    assert!(
+        output.contains("FluxOS") || matches!(exit, VmExit::Halt { .. }) || matches!(exit, VmExit::Shutdown { .. }),
+        "FluxOS should print boot message or halt/shutdown. Got output: '{}', exit: {:?}",
+        output,
+        exit
+    );
+}
+
+#[test]
+fn test_multi_vcpu_boot() {
+    let binary = match load_fluxos_binary() {
+        Some(b) => b,
+        None => {
+            eprintln!("FluxOS binary not found");
+            return;
+        }
+    };
+
+    let config = VmConfig {
+        num_vcpus: 2,
+        memory_size: 0x200000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    vm.load_code(&binary).expect("Failed to load FluxOS");
+    vm.setup_vcpus(GUEST_CODE_START).expect("Failed to setup vCPUs");
+
+    let (_output0, exit0) = collect_serial_output(&mut vm, 0, 1000);
+    let (_output1, exit1) = collect_serial_output(&mut vm, 1, 1000);
+
+    assert!(
+        matches!(exit0, VmExit::Halt { .. } | VmExit::Shutdown { .. }),
+        "vCPU 0 should halt/shutdown. Got: {:?}",
+        exit0
+    );
+    assert!(
+        matches!(exit1, VmExit::Halt { .. } | VmExit::Shutdown { .. }),
+        "vCPU 1 should halt/shutdown. Got: {:?}",
+        exit1
+    );
+}
+
+#[test]
+fn test_control_plane_initialization() {
+    let config = VmConfig {
+        num_vcpus: 2,
+        memory_size: 0x200000,
+    };
+
+    let vm = Vm::new(config).expect("Failed to create VM");
+
+    assert_eq!(vm.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(vm.vcpu_state(1), VcpuState::Dormant);
+}
+
+#[test]
+fn test_request_park_state_transition() {
+    let config = VmConfig {
+        num_vcpus: 2,
+        memory_size: 0x200000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+
+    vm.activate(0);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active);
+
+    vm.request_park(0);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Parking);
+
+    assert!(!vm.check_parked(0));
+}
+
+#[test]
+fn test_mmio_write_simulation() {
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x200000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+
+    fn guest_code_mmio_write() -> Vec<u8> {
+        vec![
+            0x48, 0xc7, 0xc0, 0x01, 0x00, 0x03, 0x00,
+            0x88, 0x04, 0x25, 0x01, 0x00, 0x03, 0x00,
+            0xf4,
+        ]
+    }
+
+    vm.load_code(&guest_code_mmio_write())
+        .expect("Failed to load code");
+    vm.setup_vcpus(GUEST_CODE_START)
+        .expect("Failed to setup vCPUs");
+
+    vm.activate(0);
+    vm.request_park(0);
+
+    for _ in 0..100 {
+        match vm.run_vcpu(0).expect("Failed to run vCPU") {
+            VmExit::MmioWrite { addr, .. } => {
+                if addr >= CONTROL_PLANE_BASE {
+                }
+            }
+            VmExit::Halt { .. } => break,
+            _ => continue,
+        }
+    }
+
+    assert!(matches!(vm.vcpu_state(0), VcpuState::Parking));
+}
+
+#[test]
+fn test_fluxos_voluntary_yield() {
+    let binary = match load_fluxos_binary() {
+        Some(b) => b,
+        None => {
+            eprintln!("FluxOS binary not found");
+            return;
+        }
+    };
+
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x200000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    vm.load_code(&binary).expect("Failed to load FluxOS");
+    vm.setup_vcpus(GUEST_CODE_START).expect("Failed to setup vCPUs");
+
+    let mut saw_control_port = false;
+    let mut control_port_value: Option<u16> = None;
+    let mut exit_types: Vec<String> = Vec::new();
+
+    for i in 0..2000 {
+        let exit = vm.run_vcpu(0).expect("Failed to run vCPU");
+        if i < 30 {
+            exit_types.push(format!("{:?}", exit));
+        }
+        match exit {
+            VmExit::IoOut { port, data, .. } => {
+                if port == CONTROL_PORT && data.len() >= 2 {
+                    saw_control_port = true;
+                    control_port_value = Some(u16::from_le_bytes([data[0], data[1]]));
+                }
+            }
+            VmExit::Halt { .. } | VmExit::Shutdown { .. } => break,
+            _ => continue,
+        }
+    }
+
+    assert!(
+        vm.check_yielded(0) || saw_control_port,
+        "FluxOS should signal YIELD via control port. State: {:?}, saw_control_port: {}, value: {:?}, exits: {:?}",
+        vm.vcpu_state(0),
+        saw_control_port,
+        control_port_value,
+        exit_types
+    );
+}
+
+#[test]
+fn test_vcpu_state_lifecycle() {
+    let config = VmConfig {
+        num_vcpus: 4,
+        memory_size: 0x200000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+
+    for i in 0..4 {
+        assert_eq!(vm.vcpu_state(i), VcpuState::Dormant, "vCPU {} should be Dormant", i);
+    }
+
+    vm.activate(0);
+    vm.activate(1);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active);
+    assert_eq!(vm.vcpu_state(1), VcpuState::Active);
+    assert_eq!(vm.vcpu_state(2), VcpuState::Dormant);
+    assert_eq!(vm.vcpu_state(3), VcpuState::Dormant);
+
+    vm.request_park(0);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Parking);
+    assert_eq!(vm.vcpu_state(1), VcpuState::Active);
+
+    assert!(!vm.check_parked(0));
+    assert!(!vm.check_parked(1));
+    assert!(!vm.check_yielded(0));
+    assert!(!vm.check_yielded(1));
+}

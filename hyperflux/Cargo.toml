@@ -6,6 +6,7 @@ members = [
 ]
 exclude = [
     "hyperflux-guest",
+    "hyperflux-fluxos",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ kvm-ioctls = "0.19"
 kvm-bindings = "0.10"
 libc = "0.2"
 thiserror = "2"
+tracing = "0.1.44"
 
 [profile.dev]
 panic = "abort"
