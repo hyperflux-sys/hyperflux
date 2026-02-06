@@ -7,6 +7,7 @@
 # configure your local ignore list.
 
 target/
+.venv/
 
 ## File system
 .DS_Store
@@ -23,7 +24,6 @@ Session.vim
 .project
 .vim/
 .helix/
-.zed/
 .favorites.json
 .settings/
 .vs/

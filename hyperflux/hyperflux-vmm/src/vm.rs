@@ -1,4 +1,5 @@
 use kvm_ioctls::VmFd;
+use tracing::debug;
 
 use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
@@ -145,6 +146,10 @@ impl Vm {
                     let value = u16::from_le_bytes([data[0], data[1]]);
                     let guest_vcpu_id = (value >> 8) as usize;
                     let status = (value & 0xFF) as u8;
+                    debug!(
+                        "Received from CTRL_PORT: guest_vcpu_id={}, status={}",
+                        guest_vcpu_id, status
+                    );
                     self.control.handle_io_status(guest_vcpu_id, status);
                 }
                 Ok(VmExit::IoOut {
@@ -156,12 +161,20 @@ impl Vm {
             VcpuRunResult::MmioRead { addr } => {
                 if addr >= CONTROL_PLANE_BASE {
                     let _data = self.control.handle_mmio_read(addr);
+                    debug!(
+                        "handle_mmio_read: guest_vcpu_id={}, data={:?}",
+                        vcpu_id, _data
+                    );
                 }
                 Ok(VmExit::MmioRead { vcpu_id, addr })
             }
             VcpuRunResult::MmioWrite { addr, data } => {
                 if addr >= CONTROL_PLANE_BASE {
                     self.control.handle_mmio_write(addr, &data);
+                    debug!(
+                        "handle_mmio_write: guest_vcpu_id={}, data={:?}",
+                        vcpu_id, &data
+                    );
                 }
                 Ok(VmExit::MmioWrite {
                     vcpu_id,
