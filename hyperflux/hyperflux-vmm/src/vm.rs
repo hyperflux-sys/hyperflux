@@ -6,7 +6,7 @@ use crate::memory::{MemoryRegion, setup_identity_page_tables};
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START, PAGE_SIZE, PML4_ADDR, STACK_TOP,
+    CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START, PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE,
 };
 
 pub struct VmConfig {
@@ -114,8 +114,16 @@ impl Vm {
 
     pub fn setup_vcpus(&self, entry_point: u64) -> Result<()> {
         for (i, vcpu) in self.vcpus.iter().enumerate() {
-            let stack_offset = (i as u64) * PAGE_SIZE as u64;
+            let stack_offset = (i as u64) * VCPU_STACK_SIZE;
             let vcpu_stack_top = STACK_TOP - stack_offset;
+            // tracing::debug!(
+            //     vcpu_id = i,
+            //     stack_top = %format!("{:#x}", STACK_TOP),
+            //     stack_offset = %format!("{:#x}", stack_offset),
+            //     vcpu_stack_top = %format!("{:#x}", vcpu_stack_top),
+            //     vcpu_stack_size = %format!("{:#x}", VCPU_STACK_SIZE),
+            //     "Setting up vCPU"
+            // );
             vcpu.setup_long_mode(PML4_ADDR, entry_point, vcpu_stack_top)?;
         }
         Ok(())
