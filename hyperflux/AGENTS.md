@@ -18,12 +18,15 @@ hyperflux/
 ## Key Abstractions
 
 ### Vm (hyperflux-vmm)
+
 Multi-vCPU virtual machine with shared memory. Created with `Vm::new(VmConfig)` where config specifies vCPU count and memory size.
 
 ### VCpu (hyperflux-vmm)
+
 Individual virtual CPU. Each vCPU can be run independently via `vcpu.run()` which returns `VcpuRunResult` indicating halt, I/O, or other exit reasons.
 
 ### MemoryRegion (hyperflux-vmm)
+
 Page-aligned guest memory with identity-mapped page tables for x86_64 long mode.
 
 ## Building
@@ -48,4 +51,4 @@ cargo test -p hyperflux-vmm
 
 ## References
 
-- Reference implementation: `deps/hyperlight/`
+- Reference implementation: `deps/hyperlight/` (for VMM design and some guest OS implementation) and `deps/juncton` (for LibOS implementation)
