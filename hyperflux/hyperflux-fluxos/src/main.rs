@@ -2,17 +2,10 @@
 #![no_main]
 
 use core::arch::asm;
+use core::panic::PanicInfo;
 
-#[macro_use]
-mod serial;
-mod context;
-mod panic;
-mod sched;
-mod sync;
-mod thread;
-
-use sched::{get_scheduler, init_scheduler};
-use serial::serial_write_byte;
+use hyperflux_fluxos::sched::{get_scheduler, init_scheduler};
+use hyperflux_fluxos::serial_println;
 
 unsafe extern "C" {
     static __bss_start: u8;
@@ -31,7 +24,7 @@ unsafe fn clear_bss() {
     }
 }
 
-fn get_vcpu_id() -> usize {
+fn get_vcpu_id_from_rsp() -> usize {
     let rsp: u64;
     unsafe { asm!("mov {}, rsp", out(reg) rsp) };
 
@@ -45,21 +38,13 @@ fn get_vcpu_id() -> usize {
     }
 }
 
-fn print_str(s: &str) {
-    for b in s.bytes() {
-        core::hint::black_box(serial_write_byte)(b);
-    }
-}
-
 fn fluxos_main(vcpu_id: usize) -> ! {
-    print_str("FluxOS vCPU ");
-    core::hint::black_box(serial_write_byte)(b'0' + vcpu_id as u8);
-    print_str(" started\n");
+    serial_println!("FluxOS vCPU {} started", vcpu_id);
 
     init_scheduler(vcpu_id);
     let sched = get_scheduler(vcpu_id);
 
-    print_str("FluxOS entering scheduler\n");
+    serial_println!("FluxOS entering scheduler");
 
     loop {
         sched.schedule();
@@ -70,6 +55,14 @@ fn fluxos_main(vcpu_id: usize) -> ! {
 pub extern "C" fn _start() -> ! {
     unsafe { clear_bss() };
 
-    let vcpu_id = get_vcpu_id();
+    let vcpu_id = get_vcpu_id_from_rsp();
     fluxos_main(vcpu_id)
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    serial_println!("PANIC: {}", info);
+    loop {
+        unsafe { asm!("hlt") }
+    }
 }

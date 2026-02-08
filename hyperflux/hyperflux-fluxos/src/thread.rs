@@ -1,5 +1,14 @@
-pub const MAX_THREADS: usize = 8;
-pub const THREAD_STACK_SIZE: usize = 4096;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub const MAX_THREADS_PER_VCPU: usize = 8;
+pub const MAX_THREADS: usize = MAX_THREADS_PER_VCPU;
+pub const THREAD_STACK_SIZE: usize = 8192;
+pub const MAX_SUPPORTED_VCPUS: usize = 4;
+
+const _: () = assert!(MAX_SUPPORTED_VCPUS <= hyperflux_common::MAX_VCPUS);
+
+pub static COMPLETED_FLAGS: [AtomicBool; MAX_THREADS_PER_VCPU * MAX_SUPPORTED_VCPUS] =
+    [const { AtomicBool::new(false) }; MAX_THREADS_PER_VCPU * MAX_SUPPORTED_VCPUS];
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +56,24 @@ pub enum ThreadState {
     Parked = 4,
 }
 
+pub struct JoinHandle {
+    thread_id: usize,
+    vcpu_id: usize,
+}
+
+impl JoinHandle {
+    pub fn new(thread_id: usize, vcpu_id: usize) -> Self {
+        Self { thread_id, vcpu_id }
+    }
+
+    pub fn join(self) {
+        let flag_idx = self.vcpu_id * MAX_THREADS_PER_VCPU + self.thread_id;
+        while !COMPLETED_FLAGS[flag_idx].load(Ordering::Acquire) {
+            crate::sched::yield_now();
+        }
+    }
+}
+
 pub struct Thread {
     pub id: usize,
     pub context: ThreadContext,
@@ -87,5 +114,19 @@ impl ThreadStack {
     }
 }
 
-pub static mut THREAD_POOL: [Thread; MAX_THREADS] = [const { Thread::empty() }; MAX_THREADS];
-pub static mut THREAD_STACKS: [ThreadStack; MAX_THREADS] = [const { ThreadStack::new() }; MAX_THREADS];
+pub struct VcpuLocalState {
+    pub thread_pool: [Thread; MAX_THREADS_PER_VCPU],
+    pub thread_stacks: [ThreadStack; MAX_THREADS_PER_VCPU],
+}
+
+impl VcpuLocalState {
+    pub const fn new() -> Self {
+        Self {
+            thread_pool: [const { Thread::empty() }; MAX_THREADS_PER_VCPU],
+            thread_stacks: [const { ThreadStack::new() }; MAX_THREADS_PER_VCPU],
+        }
+    }
+}
+
+pub static mut VCPU_STATES: [VcpuLocalState; MAX_SUPPORTED_VCPUS] =
+    [const { VcpuLocalState::new() }; MAX_SUPPORTED_VCPUS];

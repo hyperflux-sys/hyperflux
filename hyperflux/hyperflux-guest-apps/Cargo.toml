@@ -1,0 +1,29 @@
+[package]
+name = "hyperflux-guest-apps"
+version = "0.1.0"
+edition = "2024"
+description = "Example guest applications for HyperFlux FluxOS"
+
+[lib]
+name = "hyperflux_guest_apps"
+path = "src/lib.rs"
+
+[[example]]
+name = "print_exit"
+path = "examples/print_exit.rs"
+
+[[example]]
+name = "counter"
+path = "examples/counter.rs"
+
+[dependencies]
+hyperflux-fluxos = { path = "../hyperflux-fluxos" }
+hyperflux-common = { path = "../hyperflux-common", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"

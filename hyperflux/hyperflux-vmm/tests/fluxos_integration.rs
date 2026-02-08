@@ -30,6 +30,51 @@ fn load_fluxos_binary() -> Option<Vec<u8>> {
     None
 }
 
+fn load_guest_app_binary(name: &str) -> Option<Vec<u8>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(format!(
+            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}.bin",
+            name
+        ));
+
+    if path.exists() {
+        fs::read(&path).ok()
+    } else {
+        None
+    }
+}
+
+fn run_guest_app(binary: &[u8], max_iterations: usize) -> String {
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x800000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    vm.load_code(binary).expect("Failed to load guest app");
+    vm.setup_vcpus(GUEST_CODE_START)
+        .expect("Failed to setup vCPUs");
+
+    let mut output = String::new();
+
+    for _ in 0..max_iterations {
+        let exit = vm.run_vcpu(0).expect("Failed to run vCPU");
+        match exit {
+            VmExit::IoOut { port, data, .. } if port == SERIAL_PORT => {
+                for byte in data {
+                    output.push(byte as char);
+                }
+            }
+            VmExit::Halt { .. } | VmExit::Shutdown { .. } => break,
+            _ => {}
+        }
+    }
+
+    output
+}
+
 fn collect_serial_output(vm: &mut Vm, vcpu_id: usize, max_iterations: usize) -> (String, VmExit) {
     let mut output = String::new();
     let mut last_exit = VmExit::Halt { vcpu_id };
@@ -79,7 +124,7 @@ fn test_fluxos_boot() {
 
     let config = VmConfig {
         num_vcpus: 1,
-        memory_size: 0x200000,
+        memory_size: 0x800000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -111,7 +156,7 @@ fn test_multi_vcpu_boot() {
 
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x200000,
+        memory_size: 0x800000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -138,7 +183,7 @@ fn test_multi_vcpu_boot() {
 fn test_control_plane_initialization() {
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x200000,
+        memory_size: 0x800000,
     };
 
     let vm = Vm::new(config).expect("Failed to create VM");
@@ -151,7 +196,7 @@ fn test_control_plane_initialization() {
 fn test_request_park_state_transition() {
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x200000,
+        memory_size: 0x800000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -169,7 +214,7 @@ fn test_request_park_state_transition() {
 fn test_mmio_write_simulation() {
     let config = VmConfig {
         num_vcpus: 1,
-        memory_size: 0x200000,
+        memory_size: 0x800000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -214,7 +259,7 @@ fn test_fluxos_voluntary_yield() {
 
     let config = VmConfig {
         num_vcpus: 1,
-        memory_size: 0x200000,
+        memory_size: 0x800000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -285,7 +330,7 @@ fn test_vcpu_id_identification() {
     let num_vcpus = 4;
     let config = VmConfig {
         num_vcpus,
-        memory_size: 0x400000, // 4MB to accommodate more stacks
+        memory_size: 0x800000, // 8MB to accommodate more stacks
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -322,7 +367,7 @@ fn test_vcpu_id_identification() {
 fn test_vcpu_state_lifecycle() {
     let config = VmConfig {
         num_vcpus: 4,
-        memory_size: 0x200000,
+        memory_size: 0x800000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -351,4 +396,53 @@ fn test_vcpu_state_lifecycle() {
     assert!(!vm.check_parked(1));
     assert!(!vm.check_yielded(0));
     assert!(!vm.check_yielded(1));
+}
+
+#[test]
+fn test_guest_app_print_exit() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("print_exit") {
+        Some(b) => b,
+        None => {
+            info!("print_exit binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_guest_app(&binary, 50_000);
+    info!(output = %output.replace('\n', "\\n"), "print_exit output");
+
+    assert!(
+        output.contains("Hello from spawned thread!"),
+        "Should see spawned thread output. Got: '{}'",
+        output
+    );
+    assert!(
+        output.contains("thread joined, exiting"),
+        "Should see join completion. Got: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_guest_app_counter() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("counter") {
+        Some(b) => b,
+        None => {
+            info!("counter binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_guest_app(&binary, 500_000);
+    info!(output = %output.replace('\n', "\\n"), "counter output");
+
+    assert!(
+        output.contains("Final counter value: 40"),
+        "4 threads × 10 increments should produce 40. Got: '{}'",
+        output
+    );
 }

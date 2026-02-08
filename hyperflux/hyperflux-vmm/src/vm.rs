@@ -19,7 +19,7 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             num_vcpus: 1,
-            memory_size: 0x100000,
+            memory_size: 0x800000,
         }
     }
 }
@@ -239,7 +239,7 @@ mod tests {
     fn test_create_vm_single_vcpu() {
         let config = VmConfig {
             num_vcpus: 1,
-            memory_size: 0x100000,
+            memory_size: 0x800000,
         };
         let result = Vm::new(config);
         assert!(result.is_ok(), "Failed to create VM: {:?}", result.err());
@@ -251,7 +251,7 @@ mod tests {
     fn test_create_vm_multiple_vcpus() {
         let config = VmConfig {
             num_vcpus: 2,
-            memory_size: 0x100000,
+            memory_size: 0x800000,
         };
         let result = Vm::new(config);
         assert!(result.is_ok(), "Failed to create VM: {:?}", result.err());
@@ -263,7 +263,7 @@ mod tests {
     fn test_run_halt_guest() {
         let config = VmConfig {
             num_vcpus: 1,
-            memory_size: 0x100000,
+            memory_size: 0x800000,
         };
 
         let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -283,7 +283,7 @@ mod tests {
     fn test_run_multi_vcpu_halt() {
         let config = VmConfig {
             num_vcpus: 2,
-            memory_size: 0x100000,
+            memory_size: 0x800000,
         };
 
         let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -305,7 +305,7 @@ mod tests {
     fn test_guest_io_output() {
         let config = VmConfig {
             num_vcpus: 1,
-            memory_size: 0x100000,
+            memory_size: 0x800000,
         };
 
         let mut vm = Vm::new(config).expect("Failed to create VM");

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "FluxOS - Lightweight guest LibOS for HyperFlux"
 
+[lib]
+name = "hyperflux_fluxos"
+path = "src/lib.rs"
+
 [[bin]]
 name = "hyperflux-fluxos"
 path = "src/main.rs"
