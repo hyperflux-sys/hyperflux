@@ -7,12 +7,7 @@ description = "FluxOS - Lightweight guest LibOS for HyperFlux"
 [lib]
 name = "hyperflux_fluxos"
 path = "src/lib.rs"
-
-[[bin]]
-name = "hyperflux-fluxos"
-path = "src/main.rs"
 test = false
-harness = false
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

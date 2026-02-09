@@ -4,7 +4,7 @@ use std::process::Command;
 
 const FLUXOS_DIR: &str = "hyperflux-fluxos";
 const GUEST_APPS_DIR: &str = "hyperflux-guest-apps";
-const GUEST_APPS_EXAMPLES: &[&str] = &["print_exit", "counter"];
+const GUEST_APPS_EXAMPLES: &[&str] = &["print_exit", "counter", "simple_boot", "simple_halt"];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

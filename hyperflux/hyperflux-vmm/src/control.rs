@@ -164,7 +164,7 @@ unsafe impl Sync for ControlPlane {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
 
     struct AlignedMemory {
         ptr: *mut u8,

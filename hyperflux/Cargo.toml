@@ -5,7 +5,6 @@ members = [
     "hyperflux-vmm",
 ]
 exclude = [
-    "hyperflux-guest",
     "hyperflux-fluxos",
     "hyperflux-guest-apps",
 ]

@@ -10,26 +10,6 @@ use common::init_tracing;
 
 const SERIAL_PORT: u16 = 0x3f8;
 
-fn load_fluxos_binary() -> Option<Vec<u8>> {
-    let paths = [
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("hyperflux-fluxos/target/x86_64-unknown-none/release/hyperflux-fluxos"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("target/x86_64-unknown-none/release/hyperflux-fluxos"),
-    ];
-
-    for path in &paths {
-        if path.exists() {
-            return fs::read(path).ok();
-        }
-    }
-    None
-}
-
 fn load_guest_app_binary(name: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -111,8 +91,32 @@ fn collect_serial_output(vm: &mut Vm, vcpu_id: usize, max_iterations: usize) -> 
 }
 
 #[test]
+fn test_fluxos_boot_halt() {
+    let binary = match load_guest_app_binary("simple_halt") {
+        Some(b) => b,
+        None => {
+            eprintln!(
+                "FluxOS binary not found. Build with: cd hyperflux-fluxos && cargo build --release"
+            );
+            return;
+        }
+    };
+
+    // Run the simple_halt guest app and collect output
+    // simple_halt just executes HLT in a loop, so it won't print anything
+    let output = run_guest_app(&binary, 1000);
+
+    // simple_halt should halt without any serial output
+    assert!(
+        output.is_empty(),
+        "simple_halt should not produce any serial output. Got: '{}'",
+        output
+    );
+}
+
+#[test]
 fn test_fluxos_boot() {
-    let binary = match load_fluxos_binary() {
+    let binary = match load_guest_app_binary("simple_boot") {
         Some(b) => b,
         None => {
             eprintln!(
@@ -146,7 +150,7 @@ fn test_fluxos_boot() {
 
 #[test]
 fn test_multi_vcpu_boot() {
-    let binary = match load_fluxos_binary() {
+    let binary = match load_guest_app_binary("simple_boot") {
         Some(b) => b,
         None => {
             eprintln!("FluxOS binary not found");
@@ -249,7 +253,7 @@ fn test_mmio_write_simulation() {
 fn test_fluxos_voluntary_yield() {
     init_tracing();
 
-    let binary = match load_fluxos_binary() {
+    let binary = match load_guest_app_binary("simple_boot") {
         Some(b) => b,
         None => {
             info!("FluxOS binary not found, skipping test");
@@ -319,7 +323,7 @@ fn test_fluxos_voluntary_yield() {
 fn test_vcpu_id_identification() {
     init_tracing();
 
-    let binary = match load_fluxos_binary() {
+    let binary = match load_guest_app_binary("simple_boot") {
         Some(b) => b,
         None => {
             info!("FluxOS binary not found, skipping test");

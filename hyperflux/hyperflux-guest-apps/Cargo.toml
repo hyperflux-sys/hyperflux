@@ -16,6 +16,14 @@ path = "examples/print_exit.rs"
 name = "counter"
 path = "examples/counter.rs"
 
+[[example]]
+name = "simple_halt"
+path = "examples/simple_halt.rs"
+
+[[example]]
+name = "simple_boot"
+path = "examples/simple_boot.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

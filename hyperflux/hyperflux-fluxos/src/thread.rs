@@ -1,8 +1,10 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
+// TODO: figure out how to properly increase this limit without causing any issues.
 pub const MAX_THREADS_PER_VCPU: usize = 8;
 pub const MAX_THREADS: usize = MAX_THREADS_PER_VCPU;
 pub const THREAD_STACK_SIZE: usize = 8192;
+// TODO: increase the max number to 256 so that it at least matches the number of supported MAX_VCPUS at VM creation time.
 pub const MAX_SUPPORTED_VCPUS: usize = 4;
 
 const _: () = assert!(MAX_SUPPORTED_VCPUS <= hyperflux_common::MAX_VCPUS);
