@@ -1,5 +1,6 @@
 pub mod control;
 pub mod kvm;
+pub mod loader;
 pub mod memory;
 pub mod regs;
 pub mod vcpu;
@@ -34,6 +35,9 @@ pub enum Error {
 
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("ELF load error: {0}")]
+    LoadElf(#[from] crate::loader::LoadError),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

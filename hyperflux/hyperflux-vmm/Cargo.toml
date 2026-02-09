@@ -8,6 +8,7 @@ description = "Multi-vCPU KVM-based VMM implementation"
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }
+goblin = "0.10"
 kvm-ioctls.workspace = true
 kvm-bindings.workspace = true
 libc.workspace = true
