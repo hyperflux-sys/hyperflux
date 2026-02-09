@@ -37,25 +37,6 @@ fn cargo_build(dir: &PathBuf, args: &[&str], label: &str) -> bool {
     true
 }
 
-fn elf_to_bin(elf_path: &PathBuf, bin_path: &PathBuf, label: &str) {
-    if elf_path.exists() {
-        let status = Command::new("objcopy")
-            .args(["-O", "binary"])
-            .arg(elf_path)
-            .arg(bin_path)
-            .status()
-            .expect("Failed to run objcopy");
-
-        if !status.success() {
-            panic!("Failed to create binary with objcopy for {}", label);
-        }
-
-        println!("cargo:warning={} binary created at {}", label, bin_path.display());
-    } else {
-        println!("cargo:warning={} ELF not found at {}", label, elf_path.display());
-    }
-}
-
 fn build_fluxos(fluxos_dir: &PathBuf) {
     if !fluxos_dir.exists() {
         println!(
@@ -84,10 +65,6 @@ fn build_fluxos(fluxos_dir: &PathBuf) {
 
     println!("cargo:warning=Building hyperflux-fluxos...");
     cargo_build(fluxos_dir, &["build", "--release"], "hyperflux-fluxos");
-
-    let elf_path = fluxos_dir.join("target/x86_64-unknown-none/release/hyperflux-fluxos");
-    let bin_path = fluxos_dir.join("target/x86_64-unknown-none/release/hyperflux-fluxos.bin");
-    elf_to_bin(&elf_path, &bin_path, "FluxOS");
 }
 
 fn build_guest_apps(guest_apps_dir: &PathBuf) {
@@ -129,14 +106,6 @@ fn build_guest_apps(guest_apps_dir: &PathBuf) {
             &["build", "--release", "--example", example],
             &format!("guest-apps/{}", example),
         );
-
-        let elf_path = guest_apps_dir
-            .join("target/x86_64-unknown-none/release/examples")
-            .join(example);
-        let bin_path = guest_apps_dir
-            .join("target/x86_64-unknown-none/release/examples")
-            .join(format!("{}.bin", example));
-        elf_to_bin(&elf_path, &bin_path, &format!("guest-apps/{}", example));
     }
 }
 

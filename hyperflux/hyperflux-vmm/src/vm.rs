@@ -3,6 +3,7 @@ use tracing::debug;
 
 use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
+use crate::loader::{ElfLoader, LoadedElf};
 use crate::memory::{MemoryRegion, setup_identity_page_tables};
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
@@ -111,6 +112,14 @@ impl Vm {
     pub fn load_code(&mut self, code: &[u8]) -> Result<()> {
         let offset = GUEST_CODE_START;
         self.memory.write_at(offset, code)
+    }
+
+    pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf> {
+        Ok(ElfLoader::load(
+            elf_bytes,
+            self.memory.as_mut_slice(),
+            GUEST_CODE_START as usize,
+        )?)
     }
 
     pub fn setup_vcpus(&self, entry_point: u64) -> Result<()> {

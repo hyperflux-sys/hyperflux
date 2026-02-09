@@ -11,8 +11,8 @@ Provides the host-side VMM that creates and manages multi-vCPU virtual machines 
 ### Vm (vm.rs)
 Main VM struct managing vCPUs and memory.
 - `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 8MB / `0x800000`)
-- `load_code(&[u8])` - Load guest binary at `GUEST_CODE_START`
-- `setup_vcpus(entry_point)` - Initialize all vCPUs for long mode
+- `load_elf(&Path)` - Load guest ELF binary and set entry point
+- `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader
 - `run_vcpu(id)` - Execute single vCPU until exit, returns `VmExit`
 - `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`)
 - `activate(id)` / `request_park(id)` - State transitions
@@ -35,6 +35,12 @@ Guest physical memory management.
 - Page-aligned allocation
 - Identity-mapped 4-level page tables
 - Single memory slot covering all guest memory
+
+### Loader (loader.rs)
+ELF binary loader using the `goblin` crate.
+- Parses ELF headers and program headers
+- Loads loadable segments into guest memory
+- Extracts entry point address for vCPU initialization
 
 ### VmExit
 Exit reasons from `run_vcpu()`:
@@ -59,14 +65,12 @@ The VMM's `build.rs` automatically builds both FluxOS and guest-apps before comp
 
 1. **Builds FluxOS** (`hyperflux-fluxos/`)
    - `cargo build --release` targeting `x86_64-unknown-none`
-   - Converts ELF to flat binary via `objcopy -O binary`
-   - Output: `hyperflux-fluxos/target/x86_64-unknown-none/release/hyperflux-fluxos.bin`
+   - Output: `hyperflux-fluxos/target/x86_64-unknown-none/release/hyperflux-fluxos`
 
 2. **Builds guest-apps examples** (`hyperflux-guest-apps/`)
    - Builds each example listed in `GUEST_APPS_EXAMPLES`: `print_exit`, `counter`
    - `cargo build --release --example <name>` targeting `x86_64-unknown-none`
-   - Converts each ELF to flat binary via `objcopy`
-   - Output: `hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/<name>.bin`
+   - Output: `hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/<name>`
 
 3. **Tracks source changes** via `cargo:rerun-if-changed` for all `.rs` files, `Cargo.toml`, and `link.ld` in both crates
 
@@ -107,9 +111,9 @@ Tests for VM creation, vCPU setup, memory allocation, KVM context, and control p
 
 ### Test Helpers
 
-- `load_fluxos_binary()` - Loads FluxOS `.bin` from build output
-- `load_guest_app_binary(name)` - Loads guest-app example `.bin` by name
-- `run_guest_app(binary, max_iterations)` - Runs a single-vCPU VM, collects serial output until halt
+- `load_fluxos_elf()` - Loads FluxOS ELF from build output
+- `load_guest_app_elf(name)` - Loads guest-app example ELF by name
+- `run_guest_app(path, max_iterations)` - Runs a single-vCPU VM, collects serial output until halt
 - `collect_serial_output(vm, vcpu_id, max_iterations)` - Collects serial output from a specific vCPU
 
 ## Future Work

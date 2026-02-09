@@ -29,7 +29,7 @@ Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 
 ## Memory Layout
 
-- Code loaded at 0x10000 (GUEST_CODE_START)
+- ELF segments loaded starting at 0x10000 (GUEST_CODE_START)
 - Control plane at 0x30000 (CONTROL_PLANE_BASE)
 - Per-vCPU boot stacks at STACK_TOP (0x100000) - (vcpu_id * VCPU_STACK_SIZE)
 - Thread stacks: 8KB each, allocated from static `VCPU_STATES` in BSS

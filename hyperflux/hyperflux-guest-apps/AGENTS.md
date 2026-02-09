@@ -4,7 +4,7 @@ Example guest applications running on FluxOS LibOS.
 
 ## Purpose
 
-Contains standalone `no_std` guest binaries that link against the FluxOS library crate (`hyperflux-fluxos`) to demonstrate and test LibOS functionality. Each example is compiled as a flat binary loaded into a VM by the VMM.
+Contains standalone `no_std` guest binaries that link against the FluxOS library crate (`hyperflux-fluxos`) to demonstrate and test LibOS functionality. Each example is compiled as an ELF binary loaded into a VM by the VMM's ELF loader.
 
 ## Structure
 
@@ -96,7 +96,7 @@ cargo build --release --example counter --target x86_64-unknown-none
 cd ../hyperflux-vmm && cargo build
 ```
 
-The VMM's `build.rs` automatically builds all registered examples and converts them to flat binaries via `objcopy`.
+The VMM's `build.rs` automatically builds all registered examples as ELF binaries.
 
 ## FluxOS API Used
 

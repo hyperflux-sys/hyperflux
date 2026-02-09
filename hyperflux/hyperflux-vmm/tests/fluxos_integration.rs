@@ -15,11 +15,11 @@ fn load_fluxos_binary() -> Option<Vec<u8>> {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("hyperflux-fluxos/target/x86_64-unknown-none/release/hyperflux-fluxos.bin"),
+            .join("hyperflux-fluxos/target/x86_64-unknown-none/release/hyperflux-fluxos"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("target/x86_64-unknown-none/release/hyperflux-fluxos.bin"),
+            .join("target/x86_64-unknown-none/release/hyperflux-fluxos"),
     ];
 
     for path in &paths {
@@ -35,7 +35,7 @@ fn load_guest_app_binary(name: &str) -> Option<Vec<u8>> {
         .parent()
         .unwrap()
         .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}.bin",
+            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}",
             name
         ));
 
@@ -53,8 +53,8 @@ fn run_guest_app(binary: &[u8], max_iterations: usize) -> String {
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
-    vm.load_code(binary).expect("Failed to load guest app");
-    vm.setup_vcpus(GUEST_CODE_START)
+    let loaded = vm.load_elf(binary).expect("Failed to load guest app");
+    vm.setup_vcpus(loaded.entry_point)
         .expect("Failed to setup vCPUs");
 
     let mut output = String::new();
@@ -128,8 +128,8 @@ fn test_fluxos_boot() {
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
-    vm.load_code(&binary).expect("Failed to load FluxOS");
-    vm.setup_vcpus(GUEST_CODE_START)
+    let loaded = vm.load_elf(&binary).expect("Failed to load FluxOS");
+    vm.setup_vcpus(loaded.entry_point)
         .expect("Failed to setup vCPUs");
 
     let (output, exit) = collect_serial_output(&mut vm, 0, 1000);
@@ -160,8 +160,8 @@ fn test_multi_vcpu_boot() {
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
-    vm.load_code(&binary).expect("Failed to load FluxOS");
-    vm.setup_vcpus(GUEST_CODE_START)
+    let loaded = vm.load_elf(&binary).expect("Failed to load FluxOS");
+    vm.setup_vcpus(loaded.entry_point)
         .expect("Failed to setup vCPUs");
 
     let (_output0, exit0) = collect_serial_output(&mut vm, 0, 1000);
@@ -263,8 +263,8 @@ fn test_fluxos_voluntary_yield() {
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
-    vm.load_code(&binary).expect("Failed to load FluxOS");
-    vm.setup_vcpus(GUEST_CODE_START)
+    let loaded = vm.load_elf(&binary).expect("Failed to load FluxOS");
+    vm.setup_vcpus(loaded.entry_point)
         .expect("Failed to setup vCPUs");
     info!("VM setup complete, starting vCPU loop");
 
@@ -334,8 +334,8 @@ fn test_vcpu_id_identification() {
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
-    vm.load_code(&binary).expect("Failed to load FluxOS");
-    vm.setup_vcpus(GUEST_CODE_START)
+    let loaded = vm.load_elf(&binary).expect("Failed to load FluxOS");
+    vm.setup_vcpus(loaded.entry_point)
         .expect("Failed to setup vCPUs");
 
     info!(num_vcpus, "Testing vCPU ID identification");
