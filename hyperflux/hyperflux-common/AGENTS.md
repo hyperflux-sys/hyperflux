@@ -13,9 +13,12 @@ Provides common definitions for memory layout, page table structures, and consta
 - `PML4_ADDR`: 0x1000 - Page Map Level 4 table location
 - `PDPT_ADDR`: 0x2000 - Page Directory Pointer Table location
 - `PD_ADDR`: 0x3000 - Page Directory location
-- `PT_ADDR`: 0x4000 - Page Table location
+- `PT_ADDR`: 0x4000 - Page Table location (N pages, grows with memory_size)
 - `GUEST_CODE_START`: 0x10000 - Where guest code is loaded
-- `STACK_TOP`: 0x20000 - Top of guest stack
+- `STACK_TOP`: 0x100000 - Top of vCPU 0's boot stack (1MB)
+- `STACK_GUARD_PAGES`: 1 - Guard pages between page tables and stack region
+- `MemoryLayout`: Validates that page tables, guard gap, and vCPU stacks fit without overlap
+- `MemoryLayoutError`: Actionable error types for invalid configurations (zero vCPUs, too many vCPUs, stack/PT overlap, insufficient memory)
 
 ### Page Table Entries (vmem.rs)
 - `PAGE_PRESENT`: Bit 0 - Page is present

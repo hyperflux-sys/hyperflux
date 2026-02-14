@@ -8,7 +8,8 @@ use crate::memory::{MemoryRegion, setup_identity_page_tables};
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START, PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE,
+    CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START, MemoryLayout, PML4_ADDR, STACK_TOP,
+    VCPU_STACK_SIZE,
 };
 
 pub struct VmConfig {
@@ -64,15 +65,27 @@ pub struct Vm {
 
 impl Vm {
     pub fn new(config: VmConfig) -> Result<Self> {
-        if config.num_vcpus == 0 {
-            return Err(Error::InvalidConfig("num_vcpus must be at least 1".into()));
-        }
+        let layout = MemoryLayout::validate(
+            config.num_vcpus,
+            config.memory_size,
+            VCPU_STACK_SIZE,
+        )?;
+
+        debug!(
+            num_vcpus = config.num_vcpus,
+            memory_size = %format!("{:#x}", config.memory_size),
+            pt_end = %format!("{:#x}", layout.pt_end),
+            stack_floor = %format!("{:#x}", layout.stack_floor),
+            guard_gap = %format!("{:#x}", layout.guard_gap),
+            max_vcpus = MemoryLayout::max_vcpus_for_memory(config.memory_size, VCPU_STACK_SIZE),
+            "Memory layout validated"
+        );
 
         let kvm_ctx = KvmContext::new()?;
 
         if config.num_vcpus > kvm_ctx.max_vcpus() {
             return Err(Error::InvalidConfig(format!(
-                "requested {} vCPUs but max is {}",
+                "requested {} vCPUs but KVM max is {}",
                 config.num_vcpus,
                 kvm_ctx.max_vcpus()
             )));
@@ -123,17 +136,24 @@ impl Vm {
     }
 
     pub fn setup_vcpus(&self, entry_point: u64) -> Result<()> {
+        let layout = MemoryLayout::validate(
+            self.config.num_vcpus,
+            self.config.memory_size,
+            VCPU_STACK_SIZE,
+        )?;
+
         for (i, vcpu) in self.vcpus.iter().enumerate() {
             let stack_offset = (i as u64) * VCPU_STACK_SIZE;
             let vcpu_stack_top = STACK_TOP - stack_offset;
-            // tracing::debug!(
-            //     vcpu_id = i,
-            //     stack_top = %format!("{:#x}", STACK_TOP),
-            //     stack_offset = %format!("{:#x}", stack_offset),
-            //     vcpu_stack_top = %format!("{:#x}", vcpu_stack_top),
-            //     vcpu_stack_size = %format!("{:#x}", VCPU_STACK_SIZE),
-            //     "Setting up vCPU"
-            // );
+            let vcpu_stack_bottom = vcpu_stack_top - VCPU_STACK_SIZE;
+
+            if vcpu_stack_bottom < layout.pt_end {
+                return Err(Error::InvalidConfig(format!(
+                    "vCPU {} stack bottom {:#x} overlaps page tables ending at {:#x}",
+                    i, vcpu_stack_bottom, layout.pt_end
+                )));
+            }
+
             vcpu.setup_long_mode(PML4_ADDR, entry_point, vcpu_stack_top)?;
         }
         Ok(())
@@ -269,6 +289,71 @@ mod tests {
     }
 
     #[test]
+    fn test_create_vm_zero_vcpus_rejected() {
+        let config = VmConfig {
+            num_vcpus: 0,
+            memory_size: 0x800000,
+        };
+        let result = Vm::new(config);
+        assert!(result.is_err());
+        let msg = result.err().unwrap().to_string();
+        assert!(msg.contains("num_vcpus must be at least 1"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_create_vm_too_many_vcpus_rejected() {
+        let config = VmConfig {
+            num_vcpus: 64,
+            memory_size: 0x800000,
+        };
+        let result = Vm::new(config);
+        assert!(result.is_err());
+        let msg = result.err().unwrap().to_string();
+        assert!(
+            msg.contains("stack") || msg.contains("page table"),
+            "error should mention stack/page table overlap: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_create_vm_memory_too_small_rejected() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x80000, // 512KB, below STACK_TOP
+        };
+        let result = Vm::new(config);
+        assert!(result.is_err());
+        let msg = result.err().unwrap().to_string();
+        assert!(
+            msg.contains("STACK_TOP") || msg.contains("0x100000"),
+            "error should mention STACK_TOP: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_create_vm_max_vcpus_for_8mb() {
+        let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_STACK_SIZE);
+        let config = VmConfig {
+            num_vcpus: max,
+            memory_size: 0x800000,
+        };
+        assert!(
+            Vm::new(config).is_ok(),
+            "should succeed with max vCPUs ({max})"
+        );
+
+        let config = VmConfig {
+            num_vcpus: max + 1,
+            memory_size: 0x800000,
+        };
+        assert!(
+            Vm::new(config).is_err(),
+            "should fail with max+1 vCPUs ({})",
+            max + 1
+        );
+    }
+
+    #[test]
     fn test_run_halt_guest() {
         let config = VmConfig {
             num_vcpus: 1,
@@ -319,13 +404,6 @@ mod tests {
 
         let mut vm = Vm::new(config).expect("Failed to create VM");
 
-        // Assembly code to output "OK" to port 0x3F8:
-        // mov edx, 0x3f8  -> BA F8 03 00 00
-        // mov al, 'O'     -> B0 4F
-        // out dx, al      -> EE
-        // mov al, 'K'     -> B0 4B
-        // out dx, al      -> EE
-        // hlt             -> F4
         let code = vec![
             0xba, 0xf8, 0x03, 0x00, 0x00, 0xb0, 0x4f, 0xee, 0xb0, 0x4b, 0xee, 0xf4,
         ];

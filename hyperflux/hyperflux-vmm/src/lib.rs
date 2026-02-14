@@ -36,6 +36,9 @@ pub enum Error {
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("Memory layout validation failed: {0}")]
+    MemoryLayout(#[from] hyperflux_common::MemoryLayoutError),
+
     #[error("ELF load error: {0}")]
     LoadElf(#[from] crate::loader::LoadError),
 

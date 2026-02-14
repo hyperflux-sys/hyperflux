@@ -10,9 +10,9 @@ Provides the host-side VMM that creates and manages multi-vCPU virtual machines 
 
 ### Vm (vm.rs)
 Main VM struct managing vCPUs and memory.
-- `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 8MB / `0x800000`)
+- `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 8MB / `0x800000`). Validates memory layout via `MemoryLayout::validate()` to prevent stack/page-table overlap.
 - `load_elf(&Path)` - Load guest ELF binary and set entry point
-- `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader
+- `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader. Re-validates per-vCPU stack bounds.
 - `run_vcpu(id)` - Execute single vCPU until exit, returns `VmExit`
 - `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`)
 - `activate(id)` / `request_park(id)` - State transitions
@@ -86,15 +86,15 @@ The VMM's `build.rs` automatically builds both FluxOS and guest-apps before comp
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-Runs 19 tests total: 9 unit tests + 10 integration tests.
+Runs 25 tests total: 14 unit tests + 11 integration tests.
 
 **Note**: `--test-threads=1` is required because KVM-based tests cannot run concurrently on the same machine.
 
-### Unit Tests (9 tests in src/)
+### Unit Tests (14 tests in src/)
 
-Tests for VM creation, vCPU setup, memory allocation, KVM context, and control plane operations.
+Tests for VM creation, vCPU setup, memory allocation, memory layout validation, KVM context, and control plane operations.
 
-### Integration Tests (10 tests in tests/)
+### Integration Tests (11 tests in tests/)
 
 | Test | Description |
 |------|-------------|
