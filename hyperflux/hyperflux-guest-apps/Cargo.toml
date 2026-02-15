@@ -24,6 +24,22 @@ path = "examples/simple_halt.rs"
 name = "simple_boot"
 path = "examples/simple_boot.rs"
 
+[[example]]
+name = "many_threads"
+path = "examples/many_threads.rs"
+
+[[example]]
+name = "stack_guard"
+path = "examples/stack_guard.rs"
+
+[[example]]
+name = "work_stealing"
+path = "examples/work_stealing.rs"
+
+[[example]]
+name = "percpu_test"
+path = "examples/percpu_test.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

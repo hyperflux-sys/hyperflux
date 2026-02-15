@@ -44,3 +44,19 @@ pub unsafe extern "C" fn context_switch_initial(_to: *const ThreadContext) {
         "jmp [rdi + 56]",
     )
 }
+
+#[unsafe(naked)]
+pub unsafe extern "C" fn context_switch_nosave(_to: *const ThreadContext) {
+    core::arch::naked_asm!(
+        // Restore context from 'to' (rdi for first arg)
+        "mov rsp, [rdi + 0]",
+        "mov rbx, [rdi + 8]",
+        "mov rbp, [rdi + 16]",
+        "mov r12, [rdi + 24]",
+        "mov r13, [rdi + 32]",
+        "mov r14, [rdi + 40]",
+        "mov r15, [rdi + 48]",
+        // Jump to saved rip
+        "jmp [rdi + 56]",
+    )
+}

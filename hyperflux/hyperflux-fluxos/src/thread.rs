@@ -1,16 +1,11 @@
+use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-// TODO: figure out how to properly increase this limit without causing any issues.
-pub const MAX_THREADS_PER_VCPU: usize = 8;
-pub const MAX_THREADS: usize = MAX_THREADS_PER_VCPU;
-pub const THREAD_STACK_SIZE: usize = 8192;
-// TODO: increase the max number to 256 so that it at least matches the number of supported MAX_VCPUS at VM creation time.
+pub const THREAD_STACK_SIZE: usize = 64 * 1024;
 pub const MAX_SUPPORTED_VCPUS: usize = 4;
 
 const _: () = assert!(MAX_SUPPORTED_VCPUS <= hyperflux_common::MAX_VCPUS);
-
-pub static COMPLETED_FLAGS: [AtomicBool; MAX_THREADS_PER_VCPU * MAX_SUPPORTED_VCPUS] =
-    [const { AtomicBool::new(false) }; MAX_THREADS_PER_VCPU * MAX_SUPPORTED_VCPUS];
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -54,23 +49,19 @@ pub enum ThreadState {
     Dead = 0,
     Ready = 1,
     Running = 2,
-    Blocked = 3,
-    Parked = 4,
 }
 
 pub struct JoinHandle {
-    thread_id: usize,
-    vcpu_id: usize,
+    done_flag: *const AtomicBool,
 }
 
 impl JoinHandle {
-    pub fn new(thread_id: usize, vcpu_id: usize) -> Self {
-        Self { thread_id, vcpu_id }
+    pub fn new(done_flag: *const AtomicBool) -> Self {
+        Self { done_flag }
     }
 
     pub fn join(self) {
-        let flag_idx = self.vcpu_id * MAX_THREADS_PER_VCPU + self.thread_id;
-        while !COMPLETED_FLAGS[flag_idx].load(Ordering::Acquire) {
+        while unsafe { !(*self.done_flag).load(Ordering::Acquire) } {
             crate::sched::yield_now();
         }
     }
@@ -82,53 +73,64 @@ pub struct Thread {
     pub state: ThreadState,
     pub stack_base: *mut u8,
     pub stack_size: usize,
-}
-
-impl Thread {
-    pub const fn empty() -> Self {
-        Self {
-            id: 0,
-            context: ThreadContext::new(),
-            state: ThreadState::Dead,
-            stack_base: core::ptr::null_mut(),
-            stack_size: 0,
-        }
-    }
+    pub done: AtomicBool,
+    pub next: *mut Thread,
 }
 
 unsafe impl Send for Thread {}
 unsafe impl Sync for Thread {}
 
-#[repr(C, align(16))]
-pub struct ThreadStack {
-    pub data: [u8; THREAD_STACK_SIZE],
+pub struct SpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
 }
 
-impl ThreadStack {
-    pub const fn new() -> Self {
+unsafe impl<T: Send> Send for SpinLock<T> {}
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    pub const fn new(value: T) -> Self {
         Self {
-            data: [0u8; THREAD_STACK_SIZE],
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(value),
         }
     }
 
-    pub fn top(&self) -> *mut u8 {
-        unsafe { (self.data.as_ptr() as *mut u8).add(THREAD_STACK_SIZE) }
-    }
-}
-
-pub struct VcpuLocalState {
-    pub thread_pool: [Thread; MAX_THREADS_PER_VCPU],
-    pub thread_stacks: [ThreadStack; MAX_THREADS_PER_VCPU],
-}
-
-impl VcpuLocalState {
-    pub const fn new() -> Self {
-        Self {
-            thread_pool: [const { Thread::empty() }; MAX_THREADS_PER_VCPU],
-            thread_stacks: [const { ThreadStack::new() }; MAX_THREADS_PER_VCPU],
+    pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
         }
+
+        SpinLockGuard { lock: self }
     }
 }
 
-pub static mut VCPU_STATES: [VcpuLocalState; MAX_SUPPORTED_VCPUS] =
-    [const { VcpuLocalState::new() }; MAX_SUPPORTED_VCPUS];
+pub struct SpinLockGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> Deref for SpinLockGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for SpinLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for SpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}

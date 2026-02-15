@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::collections::BTreeSet;
 
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START};
 use hyperflux_vmm::{VcpuState, Vm, VmConfig, VmExit};
@@ -88,6 +89,101 @@ fn collect_serial_output(vm: &mut Vm, vcpu_id: usize, max_iterations: usize) -> 
     }
 
     (output, last_exit)
+}
+
+fn run_multi_vcpu_guest_app_until(
+    binary: &[u8],
+    num_vcpus: usize,
+    max_iterations: usize,
+    completion_marker: &str,
+) -> String {
+    let config = VmConfig {
+        num_vcpus,
+        memory_size: 0x800000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    let loaded = vm.load_elf(binary).expect("Failed to load guest app");
+    vm.setup_vcpus(loaded.entry_point)
+        .expect("Failed to setup vCPUs");
+
+    let mut output = String::new();
+    let mut active = vec![true; num_vcpus];
+
+    for _ in 0..max_iterations {
+        for vcpu_id in 0..num_vcpus {
+            if !active[vcpu_id] {
+                continue;
+            }
+
+            let exit = vm.run_vcpu(vcpu_id).expect("Failed to run vCPU");
+            match exit {
+                VmExit::IoOut { port, data, .. } if port == SERIAL_PORT => {
+                    for byte in data {
+                        output.push(byte as char);
+                    }
+                }
+                VmExit::Halt { .. } => {}
+                exit @ (VmExit::Shutdown { .. } | VmExit::Error { .. }) => {
+                    output.push_str(&format!("[vcpu {} terminal: {:?}]\n", vcpu_id, exit));
+                    active[vcpu_id] = false;
+                }
+                _ => {}
+            }
+        }
+
+        if output.contains(completion_marker) {
+            return output;
+        }
+
+        if active.iter().all(|is_active| !is_active) {
+            return output;
+        }
+    }
+
+    output
+}
+
+fn run_multi_vcpu_guest_app(binary: &[u8], num_vcpus: usize, max_iterations: usize) -> String {
+    run_multi_vcpu_guest_app_until(binary, num_vcpus, max_iterations, "work_stealing complete")
+}
+
+fn parse_work_stealing_vcpu_ids(output: &str) -> BTreeSet<usize> {
+    let mut ids = BTreeSet::new();
+
+    for line in output.lines() {
+        if !line.contains("work_stealing worker") {
+            continue;
+        }
+
+        if let Some(pos) = line.find("on vCPU ") {
+            let raw = &line[(pos + 8)..];
+            if let Ok(vcpu_id) = raw.trim().parse::<usize>() {
+                ids.insert(vcpu_id);
+            }
+        }
+    }
+
+    ids
+}
+
+fn parse_percpu_test_vcpu_ids(output: &str) -> BTreeSet<usize> {
+    let mut ids = BTreeSet::new();
+
+    for line in output.lines() {
+        if !line.contains("percpu_test") {
+            continue;
+        }
+
+        if let Some(pos) = line.find("on vCPU ") {
+            let raw = &line[(pos + 8)..];
+            if let Ok(vcpu_id) = raw.trim().parse::<usize>() {
+                ids.insert(vcpu_id);
+            }
+        }
+    }
+
+    ids
 }
 
 #[test]
@@ -448,5 +544,146 @@ fn test_guest_app_counter() {
         output.contains("Final counter value: 40"),
         "4 threads × 10 increments should produce 40. Got: '{}'",
         output
+    );
+}
+
+#[test]
+fn test_guest_app_many_threads() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("many_threads") {
+        Some(b) => b,
+        None => {
+            info!("many_threads binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_guest_app(&binary, 2_000_000);
+    info!(output = %output.replace('\n', "\\n"), "many_threads output");
+
+    assert!(
+        output.contains("many_threads final counter: 320"),
+        "40 threads × 8 increments should produce 320. Got: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_work_stealing() {
+    let binary = match load_guest_app_binary("work_stealing") {
+        Some(b) => b,
+        None => {
+            info!("work_stealing binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_multi_vcpu_guest_app(&binary, 4, 2_000_000);
+    info!(output = %output.replace('\n', "\\n"), "work_stealing output");
+
+    assert!(
+        output.contains("work_stealing complete"),
+        "work_stealing app did not complete. Output: '{}'",
+        output
+    );
+
+    let vcpu_ids = parse_work_stealing_vcpu_ids(&output);
+    assert!(
+        vcpu_ids.len() >= 2,
+        "Expected work stealing across at least 2 vCPUs, saw {:?}. Output: '{}'",
+        vcpu_ids,
+        output
+    );
+}
+
+#[test]
+fn test_stack_guard_page() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("stack_guard") {
+        Some(b) => b,
+        None => {
+            info!("stack_guard binary not found, skipping test");
+            return;
+        }
+    };
+
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x800000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    let loaded = vm.load_elf(&binary).expect("Failed to load stack_guard");
+    vm.setup_vcpus(loaded.entry_point)
+        .expect("Failed to setup vCPUs");
+
+    let mut output = String::new();
+    let mut terminal_exit = None;
+
+    for _ in 0..500_000 {
+        let exit = vm.run_vcpu(0).expect("Failed to run vCPU");
+        match exit {
+            VmExit::IoOut { port, data, .. } if port == SERIAL_PORT => {
+                for byte in data {
+                    output.push(byte as char);
+                }
+            }
+            VmExit::Shutdown { .. } | VmExit::Error { .. } | VmExit::Halt { .. } => {
+                terminal_exit = Some(exit);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let exit = terminal_exit.expect("stack_guard did not reach terminal exit");
+    assert!(
+        !matches!(exit, VmExit::Halt { .. }),
+        "stack overflow should not halt cleanly. output: '{}'",
+        output
+    );
+    assert!(
+        matches!(exit, VmExit::Shutdown { .. } | VmExit::Error { .. }),
+        "expected abnormal VM exit after stack overflow, got {:?}. output: '{}'",
+        exit,
+        output
+    );
+}
+
+#[test]
+fn test_percpu_identification() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("percpu_test") {
+        Some(b) => b,
+        None => {
+            info!("percpu_test binary not found, skipping test");
+            return;
+        }
+    };
+
+    let config = VmConfig {
+        num_vcpus: 4,
+        memory_size: 0x800000,
+    };
+
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    let loaded = vm.load_elf(&binary).expect("Failed to load percpu_test");
+    vm.setup_vcpus(loaded.entry_point)
+        .expect("Failed to setup vCPUs");
+
+    let mut ids = BTreeSet::new();
+    for vcpu_id in 0..4 {
+        let (output, _exit) = collect_serial_output(&mut vm, vcpu_id, 200_000);
+        info!(vcpu_id, output = %output.replace('\n', "\\n"), "percpu_test vCPU output");
+        ids.extend(parse_percpu_test_vcpu_ids(&output));
+    }
+
+    assert!(
+        ids.len() >= 2,
+        "Expected at least 2 distinct vCPU IDs in percpu_test output, saw {:?}",
+        ids,
     );
 }

@@ -11,6 +11,7 @@ pub const CR0_PG: u64 = 1 << 31;
 pub const CR4_PAE: u64 = 1 << 5;
 pub const CR4_OSFXSR: u64 = 1 << 9;
 pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
+pub const CR4_FSGSBASE: u64 = 1 << 16;
 
 pub const EFER_SCE: u64 = 1;
 pub const EFER_LME: u64 = 1 << 8;
@@ -20,7 +21,7 @@ pub const EFER_NX: u64 = 1 << 11;
 pub fn setup_long_mode_sregs(sregs: &mut kvm_sregs, pml4_addr: u64) {
     sregs.cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_AM | CR0_PG;
     sregs.cr3 = pml4_addr;
-    sregs.cr4 = CR4_PAE | CR4_OSFXSR | CR4_OSXMMEXCPT;
+    sregs.cr4 = CR4_PAE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE;
     sregs.efer = EFER_LME | EFER_LMA | EFER_SCE | EFER_NX;
 
     sregs.cs.base = 0;
