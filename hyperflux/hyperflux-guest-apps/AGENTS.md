@@ -21,26 +21,129 @@ hyperflux-guest-apps/
 
 ## Examples
 
-### print_exit
+### print_exit (using `entry!` macro)
 
-Minimal threading demonstration:
-1. Initializes scheduler on boot vCPU
+Minimal threading demonstration using the ergonomic `entry!` macro:
+1. Uses `hyperflux_fluxos::entry!(main)` for automatic boot setup
 2. Spawns one thread that prints "Hello from spawned thread!"
 3. Joins the thread via `JoinHandle::join()`
 4. Prints "thread joined, exiting" and halts
 
-### counter
+### counter (using `entry!` macro)
 
 Cooperative multithreading stress test:
-1. Initializes scheduler on boot vCPU
+1. Uses `hyperflux_fluxos::entry!(main)` for automatic boot setup
 2. Spawns 4 threads, each incrementing a shared `AtomicU32` 10 times
 3. Each thread calls `yield_now()` between increments to exercise context switching
 4. Joins all 4 threads
 5. Prints final counter value (expected: 40) and halts
 
-## Writing a New Example
+### closure_spawn (using `entry!` macro)
 
-Each example must follow this pattern:
+Demonstrates closure-based thread spawning:
+1. Uses `hyperflux_fluxos::entry!(main)` for automatic boot setup
+2. Spawns a closure that captures a local variable
+3. Joins the thread and verifies output
+
+### simple_halt, simple_boot (raw `_start`)
+
+Low-level VMM infrastructure tests that use raw `_start` functions (not the `entry!` macro). These test the VMM's ability to boot guests without FluxOS scheduler initialization.
+
+### percpu_test, work_stealing (raw `_start`)
+
+Multi-vCPU tests that require specific boot coordination. These use raw `_start` with manual BSS clearing and barriers because they test low-level vCPU behavior that the `entry!` macro abstracts away.
+
+## Writing a New Example (Modern API)
+
+New examples should use the `entry!` macro for automatic boot setup:
+
+```rust
+#![no_std]
+#![no_main]
+
+use hyperflux_fluxos::{serial_println, spawn};
+use hyperflux_fluxos::sched::get_vcpu_id;
+
+// Automatic boot setup: BSS clearing, scheduler init, panic handler
+hyperflux_fluxos::entry!(main);
+
+fn main() {
+    serial_println!("Hello from vCPU {}!", get_vcpu_id());
+    
+    let handle = spawn(worker).expect("spawn failed");
+    handle.join();
+    
+    serial_println!("Done!");
+}
+
+fn worker() {
+    serial_println!("Hello from worker!");
+}
+```
+
+### Multi-vCPU Applications
+
+For applications using multiple vCPUs:
+
+```rust
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+use alloc::vec::Vec;
+use hyperflux_fluxos::{serial_println, spawn, yield_now};
+use hyperflux_fluxos::sched::get_vcpu_id;
+
+hyperflux_fluxos::entry!(main, vcpus = 4);
+
+fn main() {
+    // Runs on vCPU 0; other vCPUs auto-enter scheduler
+    serial_println!("Main on vCPU {}", get_vcpu_id());
+    
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+        handles.push(spawn(worker).expect("spawn failed"));
+    }
+    
+    for handle in handles {
+        handle.join();
+    }
+}
+
+fn worker() {
+    yield_now();
+    serial_println!("Worker on vCPU {}", get_vcpu_id());
+}
+```
+
+### Closure-Based Spawning
+
+For closures that capture environment:
+
+```rust
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+use alloc::boxed::Box;
+use hyperflux_fluxos::{serial_println, spawn_closure};
+
+hyperflux_fluxos::entry!(main);
+
+fn main() {
+    let value = 42u32;
+    let handle = spawn_closure(Box::new(move || {
+        serial_println!("Captured value: {}", value);
+    })).expect("spawn failed");
+    handle.join();
+}
+```
+
+**Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`.
+
+## Legacy Pattern (Raw `_start`)
+
+For low-level tests or special cases requiring manual boot control:
 
 ```rust
 #![no_std]
@@ -49,17 +152,14 @@ Each example must follow this pattern:
 use core::arch::asm;
 use core::panic::PanicInfo;
 use hyperflux_fluxos::sched::{init_scheduler, spawn};
-use hyperflux_fluxos::{serial_println, yield_now};
+use hyperflux_fluxos::serial_println;
 
-// BSS clearing (required for static variables)
 unsafe extern "C" {
     static __bss_start: u8;
     static __bss_end: u8;
 }
 
 unsafe fn clear_bss() { /* zero BSS region */ }
-
-// Compute vCPU ID from RSP position relative to STACK_TOP
 fn get_vcpu_id_from_rsp() -> usize { /* ... */ }
 
 #[unsafe(no_mangle)]
@@ -67,9 +167,7 @@ pub extern "C" fn _start() -> ! {
     unsafe { clear_bss() };
     let vcpu_id = get_vcpu_id_from_rsp();
     init_scheduler(vcpu_id);
-
-    // ... application logic using spawn(), yield_now(), JoinHandle ...
-
+    // ... application logic ...
     loop { unsafe { asm!("hlt") } }
 }
 
@@ -102,10 +200,13 @@ The VMM's `build.rs` automatically builds all registered examples as ELF binarie
 
 | API | Module | Description |
 |-----|--------|-------------|
-| `init_scheduler(vcpu_id)` | `hyperflux_fluxos::sched` | Initialize per-vCPU local scheduler (must call before spawn) |
-| `spawn(fn())` | `hyperflux_fluxos::sched` | Spawn a new thread, returns `Result<JoinHandle, ()>` |
+| `entry!(main)` / `entry!(main, vcpus = N)` | `hyperflux_fluxos` | Declarative entry point macro - handles BSS clearing, scheduler init, panic handler |
+| `init_scheduler(vcpu_id)` | `hyperflux_fluxos::sched` | Initialize per-vCPU local scheduler (called automatically by `entry!`) |
+| `spawn(fn())` | `hyperflux_fluxos::sched` | Spawn a new thread from function pointer, returns `Result<JoinHandle, ()>` |
+| `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::sched` | Spawn a new thread from closure, returns `Result<JoinHandle, ()>` |
 | `yield_now()` | `hyperflux_fluxos` | Cooperatively yield to next runnable thread |
-| `JoinHandle::join()` | `hyperflux_fluxos::sched` | Block until spawned thread completes |
+| `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until spawned thread completes |
+| `get_vcpu_id()` | `hyperflux_fluxos::sched` | Get current vCPU ID |
 | `serial_println!()` | `hyperflux_fluxos` | Print to serial port (0x3f8) for VMM-side capture |
 
 ## Linker Script (link.ld)
@@ -117,7 +218,7 @@ The VMM's `build.rs` automatically builds all registered examples as ELF binarie
 
 ## Future Work
 
-- Multi-vCPU examples (when work-stealing is implemented)
+- More multi-vCPU examples with work-stealing
 - Preemption demonstration examples
 - Mutex/synchronization primitive examples
-- pthread-compatible interface examples (when FluxOS pthread bridge is ready)
+- pthread-compatible interface examples

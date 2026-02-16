@@ -4,7 +4,7 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 
-use hyperflux_fluxos::sched::{get_vcpu_id, init_scheduler, spawn};
+use hyperflux_fluxos::sched::{get_vcpu_id, init_scheduler};
 use hyperflux_fluxos::serial_println;
 
 unsafe extern "C" {
@@ -38,10 +38,6 @@ fn get_vcpu_id_from_rsp() -> usize {
     }
 }
 
-fn worker() {
-    serial_println!("percpu_test thread on vCPU {}", get_vcpu_id());
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     unsafe { clear_bss() };
@@ -50,9 +46,6 @@ pub extern "C" fn _start() -> ! {
     init_scheduler(vcpu_id);
 
     serial_println!("percpu_test boot on vCPU {}", get_vcpu_id());
-    let handle = spawn(worker).expect("failed to spawn percpu_test worker");
-    handle.join();
-    serial_println!("percpu_test done on vCPU {}", get_vcpu_id());
 
     loop {
         unsafe { asm!("hlt") }

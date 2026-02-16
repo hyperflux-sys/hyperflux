@@ -6,7 +6,8 @@ FluxOS - Lightweight guest LibOS for HyperFlux.
 
 A minimal library OS that runs inside HyperFlux VMs, providing:
 - Cooperative multithreading with per-vCPU local schedulers
-- `spawn()`, `yield_now()`, `JoinHandle::join()` APIs
+- `spawn()`, `spawn_closure()`, `yield_now()`, `JoinHandle::join()` APIs
+- Ergonomic `entry!` macro for guest application boot
 - Safe parking protocol for vCPU management
 - Voluntary yield for idle core reclamation
 - MMIO-based control plane communication with VMM
@@ -40,7 +41,69 @@ Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 - `sync`: Spinlock primitive
 - `thread`: Thread, ThreadContext, ThreadStack, VcpuLocalState, JoinHandle, COMPLETED_FLAGS
 - `context`: Context switch assembly (`context_switch` and `context_switch_initial`)
-- `sched`: Per-vCPU Scheduler, `spawn()`, `yield_now()`, `get_vcpu_id()`
+- `sched`: Per-vCPU Scheduler, `spawn()`, `spawn_closure()`, `yield_now()`, `get_vcpu_id()`
+
+## Guest Application Entry Point (entry! macro)
+
+The `entry!` macro provides ergonomic, Linux-like application entry points:
+
+```rust
+#![no_std]
+#![no_main]
+
+use hyperflux_fluxos::{serial_println, spawn};
+
+// Single-vCPU application
+hyperflux_fluxos::entry!(main);
+
+fn main() {
+    serial_println!("Hello from main!");
+    let handle = spawn(worker).expect("spawn failed");
+    handle.join();
+}
+
+fn worker() {
+    serial_println!("Hello from worker!");
+}
+```
+
+### Multi-vCPU Applications
+
+For applications that use multiple vCPUs with work-stealing:
+
+```rust
+hyperflux_fluxos::entry!(main, vcpus = 4);
+
+fn main() {
+    // Runs only on vCPU 0
+    // Other vCPUs automatically enter scheduler loop
+    serial_println!("Main on vCPU 0");
+}
+```
+
+**Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start` function - the macro generates these.
+
+## Thread Spawning
+
+Two APIs for spawning threads:
+
+### `spawn(fn())` - Zero-allocation function pointer spawn
+```rust
+fn worker() { /* ... */ }
+let handle = spawn(worker).expect("spawn failed");
+handle.join();
+```
+
+### `spawn_closure(Box<dyn FnOnce()>)` - Closure-based spawn
+```rust
+let value = 42u32;
+let handle = spawn_closure(Box::new(move || {
+    serial_println!("Captured: {}", value);
+})).expect("spawn failed");
+handle.join();
+```
+
+**Note**: `spawn_closure` uses double-boxing (`Box<Box<dyn FnOnce()>>`) to create a thin pointer that fits in the r12 register. The bump allocator never frees memory, so closures are leaked (acceptable for expected workloads).
 
 ## Threading Model
 
@@ -77,6 +140,6 @@ FluxOS writes status:
 
 ## Future Work
 
-- Work-stealing across vCPU local schedulers
 - Preemptive scheduling via timer interrupts
-- pthread-compatible API bridge for application transparency
+- pthread-compatible API bridge for application transparency (partially addressed by `entry!` macro)
+- Work-stealing optimizations and load balancing policies

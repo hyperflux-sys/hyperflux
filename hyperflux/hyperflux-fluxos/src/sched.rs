@@ -546,6 +546,75 @@ pub fn get_vcpu_id() -> usize {
     this_vcpu_id()
 }
 
+/// Spawn a closure-based thread.
+/// 
+/// IMPORTANT: Uses double-boxing (`Box<Box<dyn FnOnce()>>`) because `Box<dyn FnOnce()>` 
+/// is a fat pointer (16 bytes) that won't fit in a single u64 register. The double-box 
+/// produces a thin pointer (8 bytes) that can be stored in r12.
+pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, ()> {
+    let vcpu_id = this_vcpu_id();
+    if vcpu_id >= MAX_SUPPORTED_VCPUS {
+        return Err(());
+    }
+
+    let sched = &mut get_percpu().scheduler;
+    let thread = sched.get_or_create_thread()?;
+
+    unsafe {
+        let stack_top = (*thread).stack_base.add((*thread).stack_size);
+        let trampoline_addr = thread_trampoline as usize as u64;
+        
+        // Double-box to get a thin pointer: Box<Box<dyn FnOnce()>>
+        let double_boxed = Box::new(f);
+        let closure_ptr = Box::into_raw(double_boxed) as u64;
+
+        let rsp = (stack_top as u64) - 16;
+        let ret_addr_ptr = rsp as *mut u64;
+        ptr::write(ret_addr_ptr, trampoline_addr);
+
+        (*thread).context = ThreadContext {
+            rsp,
+            rbx: 0,
+            rbp: 0,
+            r12: closure_ptr,
+            r13: vcpu_id as u64,
+            r14: 0,
+            r15: 0,
+            rip: closure_entry_wrapper as usize as u64,
+        };
+        (*thread).state = ThreadState::Ready;
+        (*thread).done.store(false, Ordering::Release);
+        (*thread).next = ptr::null_mut();
+    }
+
+    sched.enqueue(thread);
+    let done_flag = unsafe { &(*thread).done as *const AtomicBool };
+    Ok(JoinHandle::new(done_flag))
+}
+
+extern "C" fn closure_entry_wrapper() {
+    unsafe {
+        // Read the double-boxed closure pointer from r12
+        let closure_ptr: u64;
+        asm!("mov {}, r12", out(reg) closure_ptr);
+
+        // Reconstruct the Box<Box<dyn FnOnce()>> from the raw pointer
+        let double_boxed: Box<Box<dyn FnOnce()>> = Box::from_raw(closure_ptr as *mut Box<dyn FnOnce()>);
+        
+        // Call the inner closure
+        (*double_boxed)();
+
+        // Drop happens automatically when double_boxed goes out of scope
+        // (though with bump allocator, this is a no-op)
+
+        mark_current_thread_dead();
+    }
+
+    loop {
+        unsafe { asm!("hlt") }
+    }
+}
+
 unsafe fn mark_current_thread_dead() {
     let sched = &mut get_percpu().scheduler;
 

@@ -40,6 +40,10 @@ path = "examples/work_stealing.rs"
 name = "percpu_test"
 path = "examples/percpu_test.rs"
 
+[[example]]
+name = "closure_spawn"
+path = "examples/closure_spawn.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

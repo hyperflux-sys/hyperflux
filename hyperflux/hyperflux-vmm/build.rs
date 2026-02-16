@@ -13,6 +13,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "stack_guard",
     "work_stealing",
     "percpu_test",
+    "closure_spawn",
 ];
 
 fn main() {

@@ -40,17 +40,29 @@ Page-aligned guest memory with identity-mapped page tables for x86_64 long mode.
 ### FluxOS LibOS (hyperflux-fluxos)
 
 Library crate providing cooperative multithreading for guest applications:
-- Per-vCPU local schedulers (no work-stealing yet)
-- `spawn(entry) -> Result<JoinHandle, ()>` to create threads
+- **Ergonomic `entry!` macro**: Automatic BSS clearing, scheduler init, panic handler
+- `spawn(entry) -> Result<JoinHandle, ()>` for function pointer threads
+- `spawn_closure(Box<dyn FnOnce()>)` for closure-based threads with environment capture
 - `yield_now()` for cooperative scheduling
 - `JoinHandle::join()` for thread completion
+- Per-vCPU local schedulers with work-stealing support
 - Context switching via callee-saved register save/restore
 
 ### Guest Applications (hyperflux-guest-apps)
 
-Example binaries that link against FluxOS LibOS:
-- `print_exit`: Spawns one thread, joins it, exits
-- `counter`: 4 threads incrementing an AtomicU32 to 40
+Example binaries demonstrating FluxOS APIs:
+
+**Using `entry!` macro (modern API):**
+- `print_exit`: Spawns one thread, joins it, exits (19 lines)
+- `counter`: 4 threads incrementing an AtomicU32 to 40 (40 lines)
+- `many_threads`: 40 threads in batches of 8 (49 lines)
+- `stack_guard`: Stack overflow protection test (31 lines)
+- `closure_spawn`: Closure-based thread spawning with value capture
+
+**Using raw `_start` (for low-level tests):**
+- `simple_halt`, `simple_boot`: VMM infrastructure tests
+- `percpu_test`: Multi-vCPU identification test
+- `work_stealing`: Cross-vCPU work stealing demonstration
 
 ## Building
 
@@ -65,21 +77,21 @@ cargo build --release
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-This runs 25 tests total:
+This runs 30 tests total:
 - 14 unit tests (control plane, VM creation, memory layout validation, guest I/O)
-- 11 integration tests (FluxOS boot, multi-vCPU, control plane, threading via guest-apps)
+- 16 integration tests (FluxOS boot, multi-vCPU, control plane, threading, closure spawn)
 
 The VMM build.rs automatically builds FluxOS and guest-apps examples.
 
 ## Future Work
 
-- **Work-stealing**: Cross-vCPU task migration for load balancing
 - **Preemptive scheduling**: Timer-based preemption within FluxOS
 - **vCPU hotplug**: Add/remove vCPUs at runtime
 - **Core migration**: Move vCPU execution between host cores
-- **pthread bridge**: Map FluxOS threading API to pthread interface for app compatibility
+- **pthread bridge**: Map FluxOS threading API to pthread interface for app compatibility (partially addressed by `entry!` macro)
 - **Latency measurement**: Instrument vCPU creation/destruction timing
 - **Scaling policies**: Automatic vCPU scaling based on load
+- **Work-stealing optimizations**: Improved load balancing across vCPUs
 
 ## References
 

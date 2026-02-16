@@ -687,3 +687,28 @@ fn test_percpu_identification() {
         ids,
     );
 }
+
+#[test]
+fn test_guest_app_closure_spawn() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("closure_spawn") {
+        Some(b) => b,
+        None => {
+            info!("closure_spawn binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_guest_app(&binary, 50_000);
+    info!(output = %output.replace('\n', "\\n"), "closure_spawn output");
+
+    assert!(
+        output.contains("closure_spawn: captured value = 42"),
+        "Expected closure to capture and print value 42"
+    );
+    assert!(
+        output.contains("closure_spawn: joined, done"),
+        "Expected closure_spawn completion message"
+    );
+}
