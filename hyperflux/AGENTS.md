@@ -58,9 +58,12 @@ Example binaries demonstrating FluxOS APIs:
 - `many_threads`: 40 threads in batches of 8 (49 lines)
 - `stack_guard`: Stack overflow protection test (31 lines)
 - `closure_spawn`: Closure-based thread spawning with value capture
+- `simple_boot`: FluxOS boot test (single vCPU)
 
 **Using raw `_start` (for low-level tests):**
-- `simple_halt`, `simple_boot`: VMM infrastructure tests
+- `simple_halt`: VMM infrastructure test
+
+**Using `entry!(main, vcpus = N)` (multi-vCPU apps):**
 - `percpu_test`: Multi-vCPU identification test
 - `work_stealing`: Cross-vCPU work stealing demonstration
 
@@ -77,8 +80,8 @@ cargo build --release
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-This runs 30 tests total:
-- 14 unit tests (control plane, VM creation, memory layout validation, guest I/O)
+This runs 31 tests total:
+- 15 unit tests (control plane, VM creation, memory layout validation, guest I/O)
 - 16 integration tests (FluxOS boot, multi-vCPU, control plane, threading, closure spawn)
 
 The VMM build.rs automatically builds FluxOS and guest-apps examples.

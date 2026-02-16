@@ -35,6 +35,16 @@ impl ControlPlane {
         }
     }
 
+    /// Create an empty placeholder ControlPlane for the take/replace pattern.
+    /// The returned instance must not be used for actual control plane operations.
+    pub fn empty() -> Self {
+        Self {
+            vcpu_states: Vec::new(),
+            control_region: std::ptr::null_mut(),
+            num_vcpus: 0,
+        }
+    }
+
     fn get_block(&self, vcpu_id: usize) -> &VcpuControlBlock {
         assert!(vcpu_id < self.num_vcpus);
         unsafe {

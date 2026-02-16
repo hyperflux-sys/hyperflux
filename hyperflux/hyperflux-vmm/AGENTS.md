@@ -13,7 +13,8 @@ Main VM struct managing vCPUs and memory.
 - `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 8MB / `0x800000`). Validates memory layout via `MemoryLayout::validate()` to prevent stack/page-table overlap.
 - `load_elf(&Path)` - Load guest ELF binary and set entry point
 - `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader. Re-validates per-vCPU stack bounds.
-- `run_vcpu(id)` - Execute single vCPU until exit, returns `VmExit`
+- **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason.
+- `run_vcpu(id)` - Execute single vCPU until exit (pub(crate), for internal/unit testing only)
 - `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`)
 - `activate(id)` / `request_park(id)` - State transitions
 - `check_parked(id)` / `check_yielded(id)` - Poll vCPU control plane flags
@@ -48,6 +49,17 @@ Exit reasons from `run_vcpu()`:
 - `Shutdown` - Triple fault or shutdown
 - `IoOut` - Port I/O write (serial output at `0x3f8`, control port at `CONTROL_PORT`)
 - `MmioWrite` / `MmioRead` - Memory-mapped I/O (control plane at `CONTROL_PLANE_BASE`)
+
+### VmOutput
+Result from `Vm::run()` containing VM execution output:
+- `serial_output: String` - All serial output captured from guest (UART 0x3f8)
+- `shutdown_reason: ShutdownReason` - Why the VM stopped
+
+### ShutdownReason
+Enum indicating why the VM stopped:
+- `Halted` - Guest executed HLT instruction
+- `Shutdown` - Guest triggered shutdown (triple fault or explicit shutdown)
+- `Error(String)` - VM execution error with description
 
 ## x86_64 Long Mode Setup
 
@@ -86,15 +98,15 @@ The VMM's `build.rs` automatically builds both FluxOS and guest-apps before comp
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-Runs 25 tests total: 14 unit tests + 11 integration tests.
+Runs 31 tests total: 15 unit tests + 16 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
 
 **Note**: `--test-threads=1` is required because KVM-based tests cannot run concurrently on the same machine.
 
-### Unit Tests (14 tests in src/)
+### Unit Tests (15 tests in src/)
 
 Tests for VM creation, vCPU setup, memory allocation, memory layout validation, KVM context, and control plane operations.
 
-### Integration Tests (11 tests in tests/)
+### Integration Tests (16 tests in tests/)
 
 | Test | Description |
 |------|-------------|
@@ -113,8 +125,6 @@ Tests for VM creation, vCPU setup, memory allocation, memory layout validation, 
 
 - `load_fluxos_elf()` - Loads FluxOS ELF from build output
 - `load_guest_app_elf(name)` - Loads guest-app example ELF by name
-- `run_guest_app(path, max_iterations)` - Runs a single-vCPU VM, collects serial output until halt
-- `collect_serial_output(vm, vcpu_id, max_iterations)` - Collects serial output from a specific vCPU
 
 ## Future Work
 

@@ -7,7 +7,7 @@ pub mod vcpu;
 pub mod vm;
 
 pub use control::{ControlPlane, VcpuState};
-pub use vm::{Vm, VmConfig, VmExit};
+pub use vm::{Vm, VmConfig, VmExit, VmOutput, ShutdownReason};
 pub use vcpu::VCpu;
 
 #[derive(Debug, thiserror::Error)]

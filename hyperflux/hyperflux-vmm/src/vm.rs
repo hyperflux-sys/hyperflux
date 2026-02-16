@@ -1,6 +1,9 @@
 use kvm_ioctls::VmFd;
 use tracing::debug;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+
 use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
 use crate::loader::{ElfLoader, LoadedElf};
@@ -52,6 +55,27 @@ pub enum VmExit {
         vcpu_id: usize,
         message: String,
     },
+}
+
+const SERIAL_PORT: u16 = 0x3f8;
+
+/// Reason why the VM stopped running.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShutdownReason {
+    /// BSP (vCPU 0) executed HLT — normal guest exit.
+    Halted,
+    /// Guest triggered a shutdown (e.g., triple fault).
+    Shutdown,
+    /// A vCPU encountered an error during execution.
+    Error(String),
+}
+
+/// Output collected from running a VM with all vCPUs in parallel.
+pub struct VmOutput {
+    /// Serial output collected from all vCPUs, interleaved in arrival order.
+    pub serial_output: String,
+    /// Why the VM stopped.
+    pub shutdown_reason: ShutdownReason,
 }
 
 pub struct Vm {
@@ -159,7 +183,7 @@ impl Vm {
         Ok(())
     }
 
-    pub fn run_vcpu(&mut self, vcpu_id: usize) -> Result<VmExit> {
+    pub(crate) fn run_vcpu(&mut self, vcpu_id: usize) -> Result<VmExit> {
         if vcpu_id >= self.vcpus.len() {
             return Err(Error::InvalidConfig(format!(
                 "vCPU {} does not exist (max: {})",
@@ -217,6 +241,117 @@ impl Vm {
                 message: format!("{:?}", result),
             }),
         }
+    }
+
+    pub fn run(&mut self) -> Result<VmOutput> {
+        let mut vcpus = std::mem::take(&mut self.vcpus);
+        let control = Mutex::new(std::mem::replace(&mut self.control, ControlPlane::empty()));
+        let shutdown = AtomicBool::new(false);
+        let shutdown_reason: Mutex<Option<ShutdownReason>> = Mutex::new(None);
+        let (tx, rx) = mpsc::channel::<u8>();
+
+        std::thread::scope(|s| {
+            for vcpu in &mut vcpus {
+                let tx = tx.clone();
+                let control = &control;
+                let shutdown = &shutdown;
+                let shutdown_reason = &shutdown_reason;
+                s.spawn(move || {
+                    let vcpu_id = vcpu.id();
+                    loop {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match vcpu.run() {
+                            Ok(VcpuRunResult::Halt) => {
+                                if vcpu_id == 0 {
+                                    let mut reason = shutdown_reason.lock().unwrap();
+                                    if reason.is_none() {
+                                        *reason = Some(ShutdownReason::Halted);
+                                    }
+                                    shutdown.store(true, Ordering::Release);
+                                    break;
+                                } else if shutdown.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                // Non-BSP vCPU HLT = idle yield, re-enter KVM
+                            }
+                            Ok(VcpuRunResult::IoOut { port, data }) => {
+                                if port == SERIAL_PORT {
+                                    for &b in &data {
+                                        let _ = tx.send(b);
+                                    }
+                                } else if port == CONTROL_PORT && data.len() >= 2 {
+                                    let value = u16::from_le_bytes([data[0], data[1]]);
+                                    let guest_vcpu_id = (value >> 8) as usize;
+                                    let status = (value & 0xFF) as u8;
+                                    debug!(
+                                        "Received from CTRL_PORT: guest_vcpu_id={}, status={}",
+                                        guest_vcpu_id, status
+                                    );
+                                    control
+                                        .lock()
+                                        .unwrap()
+                                        .handle_io_status(guest_vcpu_id, status);
+                                }
+                            }
+                            Ok(VcpuRunResult::MmioWrite { addr, data }) => {
+                                if addr >= CONTROL_PLANE_BASE {
+                                    control.lock().unwrap().handle_mmio_write(addr, &data);
+                                }
+                            }
+                            Ok(VcpuRunResult::MmioRead { addr }) => {
+                                if addr >= CONTROL_PLANE_BASE {
+                                    let _ = control.lock().unwrap().handle_mmio_read(addr);
+                                }
+                            }
+                            Ok(VcpuRunResult::Shutdown) => {
+                                let mut reason = shutdown_reason.lock().unwrap();
+                                if reason.is_none() {
+                                    *reason = Some(ShutdownReason::Shutdown);
+                                }
+                                shutdown.store(true, Ordering::Release);
+                                break;
+                            }
+                            Ok(
+                                VcpuRunResult::Interrupted
+                                | VcpuRunResult::Retry
+                                | VcpuRunResult::IoIn { .. }
+                                | VcpuRunResult::Unknown(_),
+                            ) => {}
+                            Err(e) => {
+                                debug!("vCPU {} error: {}", vcpu_id, e);
+                                let mut reason = shutdown_reason.lock().unwrap();
+                                if reason.is_none() {
+                                    *reason = Some(ShutdownReason::Error(e.to_string()));
+                                }
+                                shutdown.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            drop(tx);
+        });
+
+        let mut serial_output = String::new();
+        for byte in rx.try_iter() {
+            serial_output.push(byte as char);
+        }
+
+        let shutdown_reason = shutdown_reason
+            .into_inner()
+            .unwrap()
+            .unwrap_or(ShutdownReason::Halted);
+
+        self.vcpus = vcpus;
+        self.control = control.into_inner().unwrap();
+
+        Ok(VmOutput {
+            serial_output,
+            shutdown_reason,
+        })
     }
 
     pub fn num_vcpus(&self) -> usize {
@@ -393,6 +528,21 @@ mod tests {
                 other => panic!("Expected Halt for vCPU {}, got {:?}", vcpu_id, other),
             }
         }
+    }
+
+    #[test]
+    fn test_run_parallel_halt() {
+        let config = VmConfig {
+            num_vcpus: 2,
+            memory_size: 0x800000,
+        };
+        let mut vm = Vm::new(config).expect("Failed to create VM");
+        vm.load_code(&guest_code_hlt_loop())
+            .expect("Failed to load code");
+        vm.setup_vcpus(GUEST_CODE_START)
+            .expect("Failed to setup vCPUs");
+        let output = vm.run().expect("Failed to run VM");
+        assert_eq!(output.shutdown_reason, ShutdownReason::Halted);
     }
 
     #[test]

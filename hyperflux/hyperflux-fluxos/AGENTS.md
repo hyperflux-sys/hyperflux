@@ -14,9 +14,8 @@ A minimal library OS that runs inside HyperFlux VMs, providing:
 
 ## Dual Role
 
-FluxOS serves as both a **library crate** and a **standalone binary**:
+FluxOS serves as both a **library crate**:
 - **Library** (`lib.rs`): Exports threading/scheduling APIs for guest applications in `hyperflux-guest-apps`
-- **Binary** (`main.rs`): Standalone guest that boots, initializes scheduler, and enters the scheduling loop
 
 ## Building
 

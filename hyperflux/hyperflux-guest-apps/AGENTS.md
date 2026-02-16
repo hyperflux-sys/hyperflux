@@ -45,13 +45,17 @@ Demonstrates closure-based thread spawning:
 2. Spawns a closure that captures a local variable
 3. Joins the thread and verifies output
 
-### simple_halt, simple_boot (raw `_start`)
+### simple_boot (using `entry!` macro)
 
-Low-level VMM infrastructure tests that use raw `_start` functions (not the `entry!` macro). These test the VMM's ability to boot guests without FluxOS scheduler initialization.
+Minimal boot test using `entry!(main)` for automatic boot setup.
 
-### percpu_test, work_stealing (raw `_start`)
+### percpu_test, work_stealing (using `entry!` macro)
 
-Multi-vCPU tests that require specific boot coordination. These use raw `_start` with manual BSS clearing and barriers because they test low-level vCPU behavior that the `entry!` macro abstracts away.
+Multi-vCPU tests using `entry!(main, vcpus = N)` for automatic boot setup with multiple vCPUs. The macro handles BSS clearing, per-vCPU scheduler initialization, and coordination across cores.
+
+### simple_halt (raw `_start`)
+
+Low-level VMM infrastructure test using raw `_start` (not the `entry!` macro). Tests the VMM's ability to boot guests without FluxOS scheduler initialization.
 
 ## Writing a New Example (Modern API)
 
