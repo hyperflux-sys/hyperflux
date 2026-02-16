@@ -16,7 +16,14 @@ hyperflux-guest-apps/
 ├── src/lib.rs              # Minimal lib (placeholder for shared utilities)
 └── examples/
     ├── print_exit.rs       # Spawn + join single thread
-    └── counter.rs          # 4 threads, AtomicU32 increment to 40
+    ├── counter.rs          # 4 threads, AtomicU32 increment to 40
+    ├── simple_boot.rs      # FluxOS boot test (single vCPU)
+    ├── simple_halt.rs      # VMM infrastructure test (raw _start)
+    ├── many_threads.rs     # 40 threads in batches of 8
+    ├── stack_guard.rs      # Stack overflow protection test
+    ├── closure_spawn.rs    # Closure-based thread spawning
+    ├── percpu_test.rs      # Multi-vCPU identification test
+    └── work_stealing.rs    # Cross-vCPU work stealing demonstration
 ```
 
 ## Examples
@@ -37,6 +44,19 @@ Cooperative multithreading stress test:
 3. Each thread calls `yield_now()` between increments to exercise context switching
 4. Joins all 4 threads
 5. Prints final counter value (expected: 40) and halts
+
+### many_threads (using `entry!` macro)
+
+Scalability test for cooperative multithreading:
+1. Spawns 40 threads in batches of 8
+2. Each thread increments a shared counter 8 times, calling `yield_now()`
+3. Joins all 40 threads and verifies completion
+
+### stack_guard (using `entry!` macro)
+
+Safety test for stack overflow protection:
+1. Spawns a thread that performs deep recursion
+2. Verifies that the stack guard (unmapped page) correctly triggers a fault
 
 ### closure_spawn (using `entry!` macro)
 

@@ -11,19 +11,31 @@ Provides the host-side VMM that creates and manages multi-vCPU virtual machines 
 ### Vm (vm.rs)
 Main VM struct managing vCPUs and memory.
 - `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 8MB / `0x800000`). Validates memory layout via `MemoryLayout::validate()` to prevent stack/page-table overlap.
-- `load_elf(&Path)` - Load guest ELF binary and set entry point
+- `load_elf(&[u8]) -> Result<LoadedElf>` - Load guest ELF binary and set entry point
+- `load_code(&[u8]) -> Result<()>` - Write raw bytes to `GUEST_CODE_START`
 - `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader. Re-validates per-vCPU stack bounds.
 - **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason.
 - `run_vcpu(id)` - Execute single vCPU until exit (pub(crate), for internal/unit testing only)
-- `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`)
+- `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`, `Yielded`)
 - `activate(id)` / `request_park(id)` - State transitions
 - `check_parked(id)` / `check_yielded(id)` - Poll vCPU control plane flags
+
+### ControlPlane (control.rs)
+Busy-poll shared-memory control plane for vCPU coordination.
+- `check_status(id) -> ControlStatus` - Read raw `ControlStatus` from shared memory
+- `vcpu_state(id) -> VcpuState` - Map status to high-level `VcpuState`
+- `request_park(id)` / `request_activate(id)` - Set command flags for guest
 
 ### VCpu (vcpu.rs)
 Individual vCPU wrapper.
 - `setup_long_mode(pml4, rip, rsp)` - Configure x86_64 long mode
 - `run()` - Execute until VM exit
 - Each vCPU gets separate stack (offset by `VCPU_STACK_SIZE * vcpu_id` from `STACK_TOP`)
+
+### Regs (regs.rs)
+Low-level x86_64 register configuration.
+- `setup_long_mode_sregs()` - Initialize CR0, CR3, CR4, EFER, and segment registers
+- Constants: `CR0_PE`, `CR0_MP`, `CR0_ET`, `CR0_NE`, `CR0_WP`, `CR0_AM`, `CR0_PG`, `CR4_PAE`, `CR4_OSFXSR`, `CR4_OSXMMEXCPT`, `CR4_FSGSBASE`, `EFER_SCE`, `EFER_LME`, `EFER_LMA`, `EFER_NX`
 
 ### KvmContext (kvm.rs)
 KVM initialization and VM creation.
@@ -65,7 +77,7 @@ Enum indicating why the VM stopped:
 
 Register configuration follows hyperlight patterns:
 - CR0: PE | MP | ET | NE | WP | AM | PG (protected mode + paging)
-- CR4: PAE | OSFXSR | OSXMMEXCPT
+- CR4: PAE | OSFXSR | OSXMMEXCPT | FSGSBASE
 - EFER: LME | LMA | SCE | NX (64-bit mode enabled)
 - CR3: Points to PML4 at 0x1000
 
@@ -80,7 +92,7 @@ The VMM's `build.rs` automatically builds both FluxOS and guest-apps before comp
    - Output: `hyperflux-fluxos/target/x86_64-unknown-none/release/hyperflux-fluxos`
 
 2. **Builds guest-apps examples** (`hyperflux-guest-apps/`)
-   - Builds each example listed in `GUEST_APPS_EXAMPLES`: `print_exit`, `counter`
+   - Builds each example listed in `GUEST_APPS_EXAMPLES`: `print_exit`, `counter`, `simple_boot`, `simple_halt`, `many_threads`, `stack_guard`, `work_stealing`, `percpu_test`, `closure_spawn`
    - `cargo build --release --example <name>` targeting `x86_64-unknown-none`
    - Output: `hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/<name>`
 
@@ -110,6 +122,7 @@ Tests for VM creation, vCPU setup, memory allocation, memory layout validation, 
 
 | Test | Description |
 |------|-------------|
+| `test_fluxos_boot_halt` | FluxOS boots and halts without serial output |
 | `test_fluxos_boot` | FluxOS boots on 1 vCPU, prints boot message or halts |
 | `test_multi_vcpu_boot` | FluxOS boots on 2 vCPUs, both halt cleanly |
 | `test_control_plane_initialization` | Control plane initializes vCPUs as Dormant |
@@ -120,6 +133,11 @@ Tests for VM creation, vCPU setup, memory allocation, memory layout validation, 
 | `test_vcpu_state_lifecycle` | Full state lifecycle across 4 vCPUs |
 | `test_guest_app_print_exit` | Guest app spawns thread, joins, exits |
 | `test_guest_app_counter` | 4 threads increment AtomicU32 to 40 |
+| `test_guest_app_many_threads` | 40 threads increment counter to 320 |
+| `test_work_stealing` | Cross-vCPU work stealing demonstration |
+| `test_stack_guard_page` | Abnormal VM exit after stack overflow |
+| `test_percpu_identification` | Verify per-vCPU identification across 4 cores |
+| `test_guest_app_closure_spawn` | Closure-based thread spawning with capture |
 
 ### Test Helpers
 

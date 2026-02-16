@@ -13,15 +13,13 @@ hyperflux/
 ├── hyperflux-common/        # Shared types (page tables, layout constants)
 ├── hyperflux-vmm/           # VMM implementation (KVM integration, vCPU management)
 ├── hyperflux-fluxos/        # FluxOS LibOS (guest kernel, threading, scheduling)
-├── hyperflux-guest-apps/    # Example guest applications using FluxOS APIs
-└── hyperflux-guest/         # Minimal test guest (legacy halt loop)
+└── hyperflux-guest-apps/    # Example guest applications using FluxOS APIs
 ```
 
 ### Workspace Layout
 
 - `hyperflux-common` and `hyperflux-vmm` are workspace members
 - `hyperflux-fluxos` and `hyperflux-guest-apps` are excluded (target `x86_64-unknown-none`)
-- `hyperflux-guest` is excluded (legacy, superseded by guest-apps)
 
 ## Key Abstractions
 
