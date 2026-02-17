@@ -2,7 +2,7 @@ use kvm_ioctls::VmFd;
 use tracing::debug;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{Mutex, mpsc};
 
 use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
@@ -89,11 +89,7 @@ pub struct Vm {
 
 impl Vm {
     pub fn new(config: VmConfig) -> Result<Self> {
-        let layout = MemoryLayout::validate(
-            config.num_vcpus,
-            config.memory_size,
-            VCPU_STACK_SIZE,
-        )?;
+        let layout = MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_STACK_SIZE)?;
 
         debug!(
             num_vcpus = config.num_vcpus,
@@ -183,6 +179,7 @@ impl Vm {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn run_vcpu(&mut self, vcpu_id: usize) -> Result<VmExit> {
         if vcpu_id >= self.vcpus.len() {
             return Err(Error::InvalidConfig(format!(
