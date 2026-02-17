@@ -165,7 +165,7 @@ impl Scheduler {
             rbx: 0,
             rbp: 0,
             r12: 0,
-            r13: self.vcpu_id as u64,
+            r13: 0,
             r14: 0,
             r15: 0,
             rip: scheduler_entry_wrapper as usize as u64,
@@ -393,10 +393,6 @@ impl Scheduler {
             }
 
             if let Some(stolen) = self.steal_one() {
-                let current_vcpu = this_vcpu_id();
-                unsafe {
-                    (*stolen).context.r13 = current_vcpu as u64;
-                }
                 self.enqueue(stolen);
                 continue;
             }
@@ -511,7 +507,7 @@ pub fn spawn(entry: fn()) -> Result<JoinHandle, ()> {
             rbx: 0,
             rbp: 0,
             r12: entry_addr,
-            r13: vcpu_id as u64,
+            r13: 0,
             r14: 0,
             r15: 0,
             rip: thread_entry_wrapper as usize as u64,
@@ -577,7 +573,7 @@ pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, ()> {
             rbx: 0,
             rbp: 0,
             r12: closure_ptr,
-            r13: vcpu_id as u64,
+            r13: 0,
             r14: 0,
             r15: 0,
             rip: closure_entry_wrapper as usize as u64,
