@@ -28,13 +28,14 @@ cargo build --release
 
 Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 
-## Memory Layout
+## Memory Layout (32MB total)
 
 - ELF segments loaded starting at 0x10000 (GUEST_CODE_START)
 - Control plane at 0x30000 (CONTROL_PLANE_BASE)
 - Per-vCPU boot stacks at STACK_TOP (0x100000) - (vcpu_id * VCPU_STACK_SIZE)
-- Runtime Heap: 0x100000 to 0x800000 (managed by `BumpAllocator`)
-- Thread stacks: 64KB each, dynamically allocated from the heap
+- Stack pool: 0x100000–0x400000 (3MB, managed by `StackAllocator`)
+- Heap pool: 0x400000–0x2000000 (28MB, managed by `FluxHeapAllocator` via page_alloc → slab)
+- Thread stacks: 64KB each, dynamically allocated from the stack pool
 
 ## Modules
 
@@ -44,8 +45,22 @@ Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 - `context`: Context switch assembly (`context_switch`, `context_switch_initial`, `context_switch_nosave`)
 - `sched`: Per-vCPU Scheduler, `spawn()`, `spawn_closure()`, `yield_now()`, `get_vcpu_id()`
 - `percpu`: Per-vCPU data structures (`PerVcpu`) and GS register management
-- `allocator`: Microsecond-scale bump allocator for threads and closures
+- `allocator`: `StackAllocator` for thread stack allocation from the stack pool (0x100000–0x400000)
+- `page_alloc`: Bitmap-based page allocator for the heap pool (0x400000–0x2000000)
+- `slab`: Slab allocator with 15 size classes (16B–256KB), per-class spin locks
+- `heap`: `FluxHeapAllocator` — `#[global_allocator]` implementing `GlobalAlloc` with per-vCPU magazine caching; enables `Box`, `Vec`, closures via the `alloc` crate
 - `panic`: Default panic handler for guest isolation
+
+### Heap Allocator Architecture (3-layer design)
+
+```
+FluxHeapAllocator (#[global_allocator])
+  └─ per-vCPU magazine cache (fast path, lock-free)
+       └─ SlabAllocator (15 size classes, per-class locks)
+            └─ PageAllocator (bitmap, heap pool pages)
+```
+
+**Feature flags**: `alloc-slab` (default) selects the slab-based allocator; `alloc-buddy` selects an alternative buddy allocator.
 
 ## Guest Application Entry Point (entry! macro)
 
@@ -107,13 +122,13 @@ let handle = spawn_closure(Box::new(move || {
 handle.join();
 ```
 
-**Note**: `spawn_closure` uses double-boxing (`Box<Box<dyn FnOnce()>>`) to create a thin pointer that fits in the r12 register. The bump allocator never frees memory, so closures are leaked (acceptable for expected workloads).
+**Note**: `spawn_closure` uses double-boxing (`Box<Box<dyn FnOnce()>>`) to create a thin pointer that fits in the r12 register. Closures are heap-allocated via `FluxHeapAllocator`.
 
 ## Threading Model
 
 - Up to `MAX_SUPPORTED_VCPUS` (4) vCPUs
 - Thread state: `Dead` → `Ready` → `Running` → `Dead`
-- Dynamic thread allocation via bump allocator (64KB stacks)
+- Dynamic thread allocation via `StackAllocator` (64KB stacks from stack pool)
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state
 - Work-stealing enabled: vCPUs can steal threads from other vCPUs' run queues when idle
 - Cooperative scheduling only: threads must call `yield_now()` to switch

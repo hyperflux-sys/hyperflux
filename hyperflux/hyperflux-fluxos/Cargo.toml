@@ -19,3 +19,8 @@ lto = true
 
 [profile.dev]
 panic = "abort"
+
+[features]
+default = ["alloc-slab"]
+alloc-slab = []
+alloc-buddy = []

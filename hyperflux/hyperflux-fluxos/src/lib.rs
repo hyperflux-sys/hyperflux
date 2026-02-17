@@ -6,6 +6,9 @@ pub mod allocator;
 #[macro_use]
 pub mod serial;
 pub mod context;
+pub mod heap;
+pub mod page_alloc;
+pub mod slab;
 pub mod percpu;
 pub mod sched;
 pub mod sync;

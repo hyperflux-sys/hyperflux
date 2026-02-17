@@ -25,7 +25,7 @@ hyperflux/
 
 ### Vm (hyperflux-vmm)
 
-Multi-vCPU virtual machine with shared memory. Created with `Vm::new(VmConfig)` where config specifies vCPU count and memory size (default 8MB).
+Multi-vCPU virtual machine with shared memory. Created with `Vm::new(VmConfig)` where config specifies vCPU count and memory size (default 32MB).
 
 ### VCpu (hyperflux-vmm)
 
@@ -45,6 +45,7 @@ Library crate providing cooperative multithreading for guest applications:
 - `JoinHandle::join()` for thread completion
 - Per-vCPU local schedulers with work-stealing support
 - Context switching via callee-saved register save/restore
+- **3-layer heap allocator**: `FluxHeapAllocator` (`#[global_allocator]`) → slab → page_alloc, with per-vCPU magazine caching
 
 ### Guest Applications (hyperflux-guest-apps)
 

@@ -1,14 +1,11 @@
-use core::alloc::{GlobalAlloc, Layout};
+use core::alloc::Layout;
 use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use hyperflux_common::{PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK};
+use hyperflux_common::{PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK, STACK_POOL_END, STACK_POOL_START};
 
-pub const HEAP_START: usize = 0x100000;
-pub const HEAP_END: usize = 0x800000;
-
-pub struct BumpAllocator {
+pub struct StackAllocator {
     next: AtomicUsize,
 }
 
@@ -54,24 +51,27 @@ pub unsafe fn set_page_not_present(vaddr: usize) -> Result<(), ()> {
     Ok(())
 }
 
-impl BumpAllocator {
+impl StackAllocator {
     pub const fn new() -> Self {
         Self {
-            next: AtomicUsize::new(HEAP_START),
+            next: AtomicUsize::new(STACK_POOL_START),
         }
     }
 
-    fn alloc_raw(&self, layout: Layout) -> Option<*mut u8> {
+    pub fn alloc_stack(&self, layout: Layout) -> *mut u8 {
         let size = layout.size();
         let align = layout.align();
 
         loop {
             let current = self.next.load(Ordering::Acquire);
             let aligned = (current + align - 1) & !(align - 1);
-            let next = aligned.checked_add(size)?;
+            let next = match aligned.checked_add(size) {
+                Some(n) => n,
+                None => return core::ptr::null_mut(),
+            };
 
-            if next > HEAP_END {
-                return None;
+            if next > STACK_POOL_END {
+                return core::ptr::null_mut();
             }
 
             if self
@@ -79,19 +79,10 @@ impl BumpAllocator {
                 .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return Some(aligned as *mut u8);
+                return aligned as *mut u8;
             }
         }
     }
 }
 
-unsafe impl GlobalAlloc for BumpAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.alloc_raw(layout).unwrap_or(core::ptr::null_mut())
-    }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
-}
-
-#[global_allocator]
-pub static ALLOCATOR: BumpAllocator = BumpAllocator::new();
+pub static STACK_ALLOCATOR: StackAllocator = StackAllocator::new();

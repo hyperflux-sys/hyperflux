@@ -1,4 +1,4 @@
-use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::alloc::Layout;
 use alloc::boxed::Box;
 use core::arch::asm;
 use core::ptr;
@@ -8,6 +8,7 @@ use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus, PAGE_SIZE,
 };
 
+use crate::allocator::STACK_ALLOCATOR;
 use crate::percpu::{PerVcpu, get_percpu, init_percpu, this_vcpu_id};
 use crate::thread::{
     JoinHandle, MAX_SUPPORTED_VCPUS, SpinLock, THREAD_STACK_SIZE, Thread, ThreadContext,
@@ -146,10 +147,11 @@ impl Scheduler {
 
     fn init_runtime_stack(&mut self) -> Result<(), ()> {
         let layout = Self::runtime_stack_layout()?;
-        let stack_base = unsafe { alloc_zeroed(layout) };
+        let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
         if stack_base.is_null() {
             return Err(());
         }
+        unsafe { core::ptr::write_bytes(stack_base, 0, RUNTIME_STACK_SIZE); }
 
         let stack_top = unsafe { stack_base.add(RUNTIME_STACK_SIZE) };
         let trampoline_rsp = (stack_top as u64) - 16;
@@ -206,10 +208,11 @@ impl Scheduler {
 
         let stack_layout =
             Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
-        let stack_base = unsafe { alloc_zeroed(stack_layout) };
+        let stack_base = STACK_ALLOCATOR.alloc_stack(stack_layout);
         if stack_base.is_null() {
             return Err(());
         }
+        unsafe { core::ptr::write_bytes(stack_base, 0, THREAD_STACK_SIZE); }
 
         unsafe {
             crate::allocator::set_page_not_present(stack_base as usize)?;

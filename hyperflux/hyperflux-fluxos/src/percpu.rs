@@ -1,9 +1,11 @@
-use alloc::boxed::Box;
 use core::arch::asm;
+use core::mem::size_of;
 use core::ptr;
 
-use hyperflux_common::VcpuControlBlock;
+use hyperflux_common::{PAGE_SIZE, VcpuControlBlock};
 
+use crate::heap::MagazineCache;
+use crate::page_alloc::PAGE_ALLOCATOR;
 use crate::sched::Scheduler;
 use crate::thread::Thread;
 
@@ -17,6 +19,7 @@ pub struct PerVcpu {
     pub thread_count: usize,
     pub control_block: *mut VcpuControlBlock,
     pub preempt_count: u32,
+    pub mag_caches: [MagazineCache; crate::slab::NUM_SIZE_CLASSES],
 }
 
 impl PerVcpu {
@@ -30,6 +33,7 @@ impl PerVcpu {
             thread_count: 0,
             control_block: ptr::null_mut(),
             preempt_count: 0,
+            mag_caches: [const { MagazineCache::new() }; crate::slab::NUM_SIZE_CLASSES],
         }
     }
 }
@@ -63,12 +67,16 @@ pub fn this_vcpu_id() -> usize {
 }
 
 pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut PerVcpu {
-    let mut percpu = Box::new(PerVcpu::new(vcpu_id));
-    let ptr = &mut *percpu as *mut PerVcpu;
-    percpu.self_ptr = ptr;
-    percpu.control_block = control_block;
+    let pages_needed = size_of::<PerVcpu>().div_ceil(PAGE_SIZE);
+    let raw = PAGE_ALLOCATOR.alloc_pages(pages_needed) as *mut PerVcpu;
+    assert!(!raw.is_null(), "failed to allocate percpu storage");
 
-    let raw = Box::into_raw(percpu);
-    unsafe { set_percpu(raw) };
+    unsafe {
+        ptr::write(raw, PerVcpu::new(vcpu_id));
+        (*raw).self_ptr = raw;
+        (*raw).control_block = control_block;
+        set_percpu(raw);
+    }
+
     raw
 }

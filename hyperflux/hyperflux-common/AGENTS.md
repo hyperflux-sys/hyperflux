@@ -19,6 +19,11 @@ Provides common definitions for memory layout, page table structures, and consta
 - `GUEST_CODE_START`: 0x10000 - Where guest code is loaded
 - `STACK_TOP`: 0x100000 - Top of vCPU 0's boot stack (1MB)
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
+- `STACK_POOL_START`: 0x100000 - Start of stack pool region
+- `STACK_POOL_END`: 0x400000 - End of stack pool region (3MB pool)
+- `HEAP_POOL_START`: 0x400000 - Start of heap pool region
+- `HEAP_POOL_END`: 0x2000000 - End of heap pool region (28MB pool)
+- `DEFAULT_VM_MEMORY_SIZE`: 0x2000000 - Default VM memory size (32MB)
 - `STACK_GUARD_PAGES`: 1 - Guard pages between page tables and stack region
 - `MAX_GPA`: `0x0000_000f_ffff_ffff` - Maximum guest physical address
 - `MAX_VCPUS`: 256 - Maximum supported vCPUs

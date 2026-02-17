@@ -26,7 +26,7 @@ fn load_guest_app_binary(name: &str) -> Option<Vec<u8>> {
 }
 
 fn run_app(binary: &[u8], num_vcpus: usize) -> VmOutput {
-    let config = VmConfig { num_vcpus, memory_size: 0x800000 };
+    let config = VmConfig { num_vcpus, memory_size: 0x2000000 };
     let mut vm = Vm::new(config).expect("Failed to create VM");
     let loaded = vm.load_elf(binary).expect("Failed to load ELF");
     vm.setup_vcpus(loaded.entry_point).expect("Failed to setup vCPUs");
@@ -34,7 +34,7 @@ fn run_app(binary: &[u8], num_vcpus: usize) -> VmOutput {
 }
 
 fn run_app_with_vm(binary: &[u8], num_vcpus: usize) -> (VmOutput, Vm) {
-    let config = VmConfig { num_vcpus, memory_size: 0x800000 };
+    let config = VmConfig { num_vcpus, memory_size: 0x2000000 };
     let mut vm = Vm::new(config).expect("Failed to create VM");
     let loaded = vm.load_elf(binary).expect("Failed to load ELF");
     vm.setup_vcpus(loaded.entry_point).expect("Failed to setup vCPUs");
@@ -146,7 +146,7 @@ fn test_multi_vcpu_boot() {
 fn test_control_plane_initialization() {
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x800000,
+        memory_size: 0x2000000,
     };
 
     let vm = Vm::new(config).expect("Failed to create VM");
@@ -159,7 +159,7 @@ fn test_control_plane_initialization() {
 fn test_request_park_state_transition() {
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x800000,
+        memory_size: 0x2000000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -177,7 +177,7 @@ fn test_request_park_state_transition() {
 fn test_mmio_write_simulation() {
     let config = VmConfig {
         num_vcpus: 1,
-        memory_size: 0x800000,
+        memory_size: 0x2000000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -261,7 +261,7 @@ fn test_vcpu_id_identification() {
 fn test_vcpu_state_lifecycle() {
     let config = VmConfig {
         num_vcpus: 4,
-        memory_size: 0x800000,
+        memory_size: 0x2000000,
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");

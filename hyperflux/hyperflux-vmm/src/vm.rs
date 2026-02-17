@@ -24,7 +24,7 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             num_vcpus: 1,
-            memory_size: 0x800000,
+            memory_size: 0x2000000,
         }
     }
 }

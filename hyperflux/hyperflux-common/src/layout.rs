@@ -16,6 +16,24 @@ pub const STACK_BASE: u64 = STACK_TOP - STACK_SIZE;
 pub const MAX_GPA: u64 = 0x0000_000f_ffff_ffff;
 pub const MAX_VCPUS: usize = 256;
 
+/// Stack pool start address (same as STACK_TOP, start of 3MB stack pool for thread stacks)
+pub const STACK_POOL_START: usize = 0x100000;   // == STACK_TOP as usize
+/// Stack pool end address (exclusive), 3MB total
+pub const STACK_POOL_END: usize = 0x400000;     // 3MB stack pool
+/// Heap pool start address (where slab allocator manages memory)
+pub const HEAP_POOL_START: usize = 0x400000;
+/// Heap pool end address (exclusive), 28MB total
+pub const HEAP_POOL_END: usize = 0x2000000;     // 28MB heap pool (up to 32MB total)
+/// Default VM memory size for FluxOS guests (32MB)
+pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2000000;
+
+// Compile-time validation of memory layout invariants
+const _: () = assert!(STACK_POOL_START == STACK_TOP as usize);
+const _: () = assert!(STACK_POOL_END == HEAP_POOL_START);
+const _: () = assert!(HEAP_POOL_END == DEFAULT_VM_MEMORY_SIZE as usize);
+const _: () = assert!(STACK_POOL_END > STACK_POOL_START);
+const _: () = assert!(HEAP_POOL_END > HEAP_POOL_START);
+
 /// Number of 4KB guard pages between the lowest vCPU stack and the page table region.
 /// Provides a safety buffer to catch stack overflows before they corrupt page tables.
 pub const STACK_GUARD_PAGES: u64 = 1;

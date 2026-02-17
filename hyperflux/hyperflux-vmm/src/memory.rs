@@ -101,13 +101,21 @@ pub fn setup_identity_page_tables(memory: &mut MemoryRegion, max_phys_addr: u64)
     let pd_entry = PT_ADDR | PAGE_PRESENT | PAGE_RW;
     mem[pd_offset..pd_offset + 8].copy_from_slice(&pd_entry.to_le_bytes());
 
-    for i in 0..PAGE_TABLE_ENTRIES.min(pages_needed) {
-        let phys_addr = (i as u64) * PAGE_SIZE as u64;
-        let pt_entry = phys_addr | PAGE_PRESENT | PAGE_RW;
-        let pt_entry_offset = pt_base_offset + (i * 8);
-        if pt_entry_offset + 8 <= mem.len() {
-            mem[pt_entry_offset..pt_entry_offset + 8].copy_from_slice(&pt_entry.to_le_bytes());
+    for page_idx in 0..pages_needed {
+        let pd_idx = page_idx / PAGE_TABLE_ENTRIES;
+        if pd_idx >= pts_needed {
+            break;
         }
+
+        let pt_idx = page_idx % PAGE_TABLE_ENTRIES;
+        let pt_offset = pt_base_offset + (pd_idx * PAGE_SIZE) + (pt_idx * 8);
+        if pt_offset + 8 > mem.len() {
+            break;
+        }
+
+        let phys_addr = (page_idx as u64) * PAGE_SIZE as u64;
+        let pt_entry = phys_addr | PAGE_PRESENT | PAGE_RW;
+        mem[pt_offset..pt_offset + 8].copy_from_slice(&pt_entry.to_le_bytes());
     }
 
     Ok(())
