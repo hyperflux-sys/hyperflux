@@ -44,6 +44,46 @@ path = "examples/percpu_test.rs"
 name = "closure_spawn"
 path = "examples/closure_spawn.rs"
 
+[[example]]
+name = "heap_size_class_boundaries"
+path = "examples/heap_size_class_boundaries.rs"
+
+[[example]]
+name = "heap_allocation_reuse_stability"
+path = "examples/heap_allocation_reuse_stability.rs"
+
+[[example]]
+name = "heap_alignment_requirements"
+path = "examples/heap_alignment_requirements.rs"
+
+[[example]]
+name = "heap_small_allocation_oom_signal"
+path = "examples/heap_small_allocation_oom_signal.rs"
+
+[[example]]
+name = "heap_large_page_allocation_oom_signal"
+path = "examples/heap_large_page_allocation_oom_signal.rs"
+
+[[example]]
+name = "heap_multivcpu_allocation_stress"
+path = "examples/heap_multivcpu_allocation_stress.rs"
+
+[[example]]
+name = "heap_cross_vcpu_mixed_pressure"
+path = "examples/heap_cross_vcpu_mixed_pressure.rs"
+
+[[example]]
+name = "heap_fragmentation_resilience"
+path = "examples/heap_fragmentation_resilience.rs"
+
+[[example]]
+name = "heap_bootstrap_allocator_path"
+path = "examples/heap_bootstrap_allocator_path.rs"
+
+[[example]]
+name = "heap_dealloc_edge_defenses"
+path = "examples/heap_dealloc_edge_defenses.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

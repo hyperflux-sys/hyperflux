@@ -1,0 +1,52 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use core::arch::asm;
+use core::panic::PanicInfo;
+use hyperflux_fluxos::sched::init_scheduler;
+use hyperflux_fluxos::serial_println;
+
+// Validates allocation before scheduler/per-vCPU initialization (bootstrap path).
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    serial_println!("heap_bootstrap_allocator_path: panic {}", info);
+    loop {
+        unsafe { asm!("hlt") }
+    }
+}
+
+fn get_vcpu_id_from_rsp() -> usize {
+    let rsp: u64;
+    unsafe { asm!("mov {}, rsp", out(reg) rsp) };
+
+    let stack_top = hyperflux_common::STACK_TOP;
+    let vcpu_stack_size = hyperflux_common::VCPU_STACK_SIZE;
+
+    if rsp >= stack_top {
+        0
+    } else {
+        ((stack_top - rsp) / vcpu_stack_size) as usize
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    let boxed = Box::new(0xDEAD_BEEFu64);
+    if *boxed != 0xDEAD_BEEFu64 {
+        serial_println!("heap_bootstrap_allocator_path: failed");
+    } else {
+        serial_println!("heap_bootstrap_allocator_path: pre_scheduler_alloc_ok");
+    }
+    drop(boxed);
+
+    let vcpu_id = get_vcpu_id_from_rsp();
+    init_scheduler(vcpu_id);
+    serial_println!("heap_bootstrap_allocator_path: ok");
+
+    loop {
+        unsafe { asm!("hlt") }
+    }
+}
