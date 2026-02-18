@@ -15,6 +15,17 @@ hyperflux-guest-apps/
 ├── link.ld                 # Linker script: code at 0x10000, BSS symbols
 ├── src/lib.rs              # Minimal lib (placeholder for shared utilities)
 └── examples/
+    ├── heap/               # Heap-related examples
+    │   ├── heap_vec.rs     # Vector allocation/deallocation
+    │   ├── heap_box.rs     # Box allocation
+    │   ├── heap_arc.rs     # Arc (Atomic Reference Counting)
+    │   ├── heap_btree.rs   # BTreeMap allocation
+    │   ├── heap_string.rs  # String manipulation
+    │   ├── heap_hash.rs    # HashMap allocation
+    │   ├── heap_stress.rs  # Multi-threaded heap stress test
+    │   ├── heap_mag.rs     # Magazine cache validation
+    │   ├── heap_slab.rs    # Slab allocator validation
+    │   └── heap_page.rs    # Page allocator validation
     ├── print_exit.rs       # Spawn + join single thread
     ├── counter.rs          # 4 threads, AtomicU32 increment to 40
     ├── simple_boot.rs      # FluxOS boot test (single vCPU)
@@ -109,61 +120,13 @@ fn worker() {
 
 For applications using multiple vCPUs:
 
-```rust
-#![no_std]
-#![no_main]
-
-extern crate alloc;
-use alloc::vec::Vec;
-use hyperflux_fluxos::{serial_println, spawn, yield_now};
-use hyperflux_fluxos::sched::get_vcpu_id;
-
-hyperflux_fluxos::entry!(main, vcpus = 4);
-
-fn main() {
-    // Runs on vCPU 0; other vCPUs auto-enter scheduler
-    serial_println!("Main on vCPU {}", get_vcpu_id());
-    
-    let mut handles = Vec::with_capacity(8);
-    for _ in 0..8 {
-        handles.push(spawn(worker).expect("spawn failed"));
-    }
-    
-    for handle in handles {
-        handle.join();
-    }
-}
-
-fn worker() {
-    yield_now();
-    serial_println!("Worker on vCPU {}", get_vcpu_id());
-}
-```
-
-### Closure-Based Spawning
-
-For closures that capture environment:
-
-```rust
-#![no_std]
-#![no_main]
-
-extern crate alloc;
-use alloc::boxed::Box;
-use hyperflux_fluxos::{serial_println, spawn_closure};
-
-hyperflux_fluxos::entry!(main);
-
-fn main() {
-    let value = 42u32;
-    let handle = spawn_closure(Box::new(move || {
-        serial_println!("Captured value: {}", value);
-    })).expect("spawn failed");
-    handle.join();
-}
-```
+...
 
 **Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`.
+
+### Heap-Related Examples
+
+Examples in the `examples/heap/` directory demonstrate the FluxOS 3-layer heap allocator, including magazine caches, slab allocators, and page-level management. These examples cover `Vec`, `Box`, `Arc`, `String`, and various collections.
 
 ## Legacy Pattern (Raw `_start`)
 
@@ -205,7 +168,7 @@ fn panic(info: &PanicInfo) -> ! {
 **After creating the example:**
 1. Add `[[example]]` entry in `Cargo.toml`
 2. Add the example name to `GUEST_APPS_EXAMPLES` in `hyperflux-vmm/build.rs`
-3. Add a corresponding integration test in `hyperflux-vmm/tests/fluxos_integration.rs`
+3. Add a corresponding integration test in `hyperflux-vmm/tests/fluxos_guest_apps.rs` (or `tests/fluxos_heap.rs` if applicable)
 
 ## Building
 

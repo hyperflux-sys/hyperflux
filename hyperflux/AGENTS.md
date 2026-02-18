@@ -79,9 +79,9 @@ cargo build --release
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-This runs 31 tests total:
+This runs 42 tests total:
 - 15 unit tests (control plane, VM creation, memory layout validation, guest I/O)
-- 16 integration tests (FluxOS boot, multi-vCPU, control plane, threading, closure spawn)
+- 27 integration tests (FluxOS boot, multi-vCPU, control plane, threading, closure spawn, heap)
 
 The VMM build.rs automatically builds FluxOS and guest-apps examples.
 

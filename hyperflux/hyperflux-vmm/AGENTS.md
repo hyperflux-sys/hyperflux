@@ -102,7 +102,7 @@ The VMM's `build.rs` automatically builds both FluxOS and guest-apps before comp
 
 1. Create `hyperflux-guest-apps/examples/<name>.rs`
 2. Add `"<name>"` to `GUEST_APPS_EXAMPLES` in `build.rs`
-3. Add a corresponding integration test in `fluxos_integration.rs`
+3. Add a corresponding integration test in `tests/fluxos_guest_apps.rs` (or `tests/fluxos_heap.rs` if applicable)
 
 ## Tests
 
@@ -110,7 +110,7 @@ The VMM's `build.rs` automatically builds both FluxOS and guest-apps before comp
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-Runs 31 tests total: 15 unit tests + 16 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
+Runs 42 tests total: 15 unit tests + 27 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
 
 **Note**: `--test-threads=1` is required because KVM-based tests cannot run concurrently on the same machine.
 
@@ -118,19 +118,31 @@ Runs 31 tests total: 15 unit tests + 16 integration tests. All integration tests
 
 Tests for VM creation, vCPU setup, memory allocation, memory layout validation, KVM context, and control plane operations.
 
-### Integration Tests (16 tests in tests/)
+### Integration Tests (27 tests in tests/)
+
+#### Boot Tests (fluxos_boot.rs - 3 tests)
 
 | Test | Description |
 |------|-------------|
 | `test_fluxos_boot_halt` | FluxOS boots and halts without serial output |
 | `test_fluxos_boot` | FluxOS boots on 1 vCPU, prints boot message or halts |
 | `test_multi_vcpu_boot` | FluxOS boots on 2 vCPUs, both halt cleanly |
+
+#### Control Plane Tests (fluxos_control_plane.rs - 6 tests)
+
+| Test | Description |
+|------|-------------|
 | `test_control_plane_initialization` | Control plane initializes vCPUs as Dormant |
 | `test_request_park_state_transition` | Activate → RequestPark state transitions |
 | `test_mmio_write_simulation` | MMIO write to control plane address |
 | `test_fluxos_voluntary_yield` | FluxOS signals YIELD via control port I/O |
 | `test_vcpu_id_identification` | 4 vCPUs each correctly identify their ID |
 | `test_vcpu_state_lifecycle` | Full state lifecycle across 4 vCPUs |
+
+#### Guest App Tests (fluxos_guest_apps.rs - 7 tests)
+
+| Test | Description |
+|------|-------------|
 | `test_guest_app_print_exit` | Guest app spawns thread, joins, exits |
 | `test_guest_app_counter` | 4 threads increment AtomicU32 to 40 |
 | `test_guest_app_many_threads` | 40 threads increment counter to 320 |
@@ -139,10 +151,15 @@ Tests for VM creation, vCPU setup, memory allocation, memory layout validation, 
 | `test_percpu_identification` | Verify per-vCPU identification across 4 cores |
 | `test_guest_app_closure_spawn` | Closure-based thread spawning with capture |
 
+#### Heap Tests (fluxos_heap.rs - 11 tests)
+
+Tests for the FluxOS 3-layer heap allocator, including magazine caches, slab allocators, and page-level management.
+
 ### Test Helpers
 
+Integration test helpers are located in `tests/common/mod.rs`:
 - `load_fluxos_elf()` - Loads FluxOS ELF from build output
-- `load_guest_app_elf(name)` - Loads guest-app example ELF by name
+- `load_guest_app_elf(name)` - Loads guest-app example ELF by name (handles subdirectories like `heap/`)
 
 ## Future Work
 
