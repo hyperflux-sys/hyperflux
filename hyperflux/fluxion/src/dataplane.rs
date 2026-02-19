@@ -317,7 +317,10 @@ impl Dataplane {
     ///
     /// Uses kFlux (fast path) if available, otherwise falls back to
     /// sched_setaffinity (slower but kernel-module-free).
-    fn actuate(&self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
+    ///
+    /// After successful actuation, records the allocation for hysteresis
+    /// tracking and updates the ControlPlane state.
+    fn actuate(&mut self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
         debug!(
             donor_vm = decision.donor_vm,
             recipient_vm = decision.recipient_vm,
@@ -325,19 +328,43 @@ impl Dataplane {
             "Actuating reallocation"
         );
 
-        if let Some(kflux) = &self.kflux {
-            self.actuate_via_kflux(kflux, decision);
+        if self.kflux.is_some() {
+            self.actuate_via_kflux(decision);
         } else {
             self.actuate_via_affinity(decision);
+        }
+
+        // Record allocation for hysteresis tracking.
+        // Without this, the min_hold_time protection never activates.
+        self.orchestrator.record_allocation(
+            decision.recipient_vm,
+            decision.recipient_vcpu,
+            decision.core_id,
+        );
+
+        // Update ControlPlane state so the orchestrator sees correct state.
+        // Without this, the ControlPlane still thinks the donor vCPU is Active
+        // and the recipient is Dormant after kFlux/affinity actuation.
+        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
+            donor
+                .control
+                .lock()
+                .unwrap()
+                .request_park(decision.donor_vcpu);
+        }
+        if let Some(recipient) = self.vms.iter().find(|vm| vm.id == decision.recipient_vm) {
+            recipient
+                .control
+                .lock()
+                .unwrap()
+                .activate_on_core(decision.recipient_vcpu, decision.core_id);
         }
     }
 
     /// Fast path: actuate via kFlux shared memory.
-    fn actuate_via_kflux(
-        &self,
-        kflux: &KfluxHandle,
-        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
-    ) {
+    fn actuate_via_kflux(&self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
+        let kflux = self.kflux.as_ref().unwrap();
+
         // Deactivate the donor vCPU from its core
         if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
             if let Some(&tid) = donor.vcpu_tids.get(decision.donor_vcpu) {
@@ -370,6 +397,33 @@ impl Dataplane {
             core_id = decision.core_id,
             "sched_setaffinity actuation (fallback)"
         );
+
+        // Unpin the donor vCPU first (reset to all online CPUs)
+        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
+            if let Some(&tid) = donor.vcpu_tids.get(decision.donor_vcpu) {
+                if tid > 0 {
+                    unsafe {
+                        let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+                        // Set ALL online CPUs to unpin the donor
+                        for core in &self.vm_cores {
+                            libc::CPU_SET(*core, &mut cpuset);
+                        }
+                        let ret = libc::sched_setaffinity(
+                            tid as libc::pid_t,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &cpuset,
+                        );
+                        if ret != 0 {
+                            warn!(
+                                tid,
+                                error = %std::io::Error::last_os_error(),
+                                "sched_setaffinity (unpin donor) failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // Pin the recipient vCPU's thread to the target core
         if let Some(recipient) = self.vms.iter().find(|vm| vm.id == decision.recipient_vm) {

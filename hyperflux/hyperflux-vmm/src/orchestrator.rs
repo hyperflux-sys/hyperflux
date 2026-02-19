@@ -268,8 +268,15 @@ impl Orchestrator {
                 }
             };
 
-            let core_id = match donor.vcpus[donor_vcpu].core_id {
-                Some(c) => c,
+            // Safely find the vCPU by ID (vcpu_id may not equal Vec index)
+            let core_id = match donor.vcpus.iter().find(|v| v.vcpu_id == donor_vcpu) {
+                Some(v) => match v.core_id {
+                    Some(c) => c,
+                    None => {
+                        donor_idx += 1;
+                        continue;
+                    }
+                },
                 None => {
                     donor_idx += 1;
                     continue;
@@ -313,15 +320,23 @@ impl Orchestrator {
     }
 
     /// Record a core allocation for hysteresis tracking.
+    ///
+    /// Also prunes expired entries to prevent unbounded growth.
     pub fn record_allocation(&mut self, vm_id: usize, vcpu_id: usize, core_id: usize) {
-        // Remove any previous allocation for this core
-        self.core_allocations.retain(|a| a.core_id != core_id);
+        let now = Instant::now();
+
+        // Remove previous allocation for this core AND prune expired entries.
+        // Entries older than 10x min_hold_time are stale and can be removed.
+        let prune_threshold = self.config.min_hold_time * 10;
+        self.core_allocations.retain(|a| {
+            a.core_id != core_id && now.duration_since(a.assigned_at) < prune_threshold
+        });
 
         self.core_allocations.push(CoreAllocation {
             vm_id,
             vcpu_id,
             core_id,
-            assigned_at: Instant::now(),
+            assigned_at: now,
         });
     }
 

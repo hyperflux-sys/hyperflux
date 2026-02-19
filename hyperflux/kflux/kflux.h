@@ -6,7 +6,8 @@
  * generation-counter signaling for microsecond-scale core actuation.
  */
 
-#pragma once
+#ifndef _UAPI_KFLUX_H
+#define _UAPI_KFLUX_H
 
 #include <linux/ioctl.h>
 #include <linux/types.h>
@@ -93,3 +94,5 @@ struct kflux_intr_req {
 
 /* Get calling thread's TID (as seen by the kernel) */
 #define KFLUX_IOC_GETTID _IO(KFLUX_MAGIC, 5)
+
+#endif /* _UAPI_KFLUX_H */

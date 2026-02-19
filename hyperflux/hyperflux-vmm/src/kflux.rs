@@ -10,11 +10,10 @@
 //! - Results are read back from shared memory (no syscall needed for status)
 //! - IOCTLs are used only for initial setup and parking
 
-use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::{Error, Result};
 
@@ -57,16 +56,21 @@ const KFLUX_IOC_GETTID: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 
 
 /// Shared memory entry for a single core slot.
 /// Must match struct kflux_shm_core in kflux.h exactly.
+///
+/// All fields use atomic types to make the `Sync` impl sound without
+/// relying on external single-writer invariants. The atomic operations
+/// use `Relaxed` ordering for the command fields (ordering is provided
+/// by the generation counter's `Release`/`Acquire` pair).
 #[repr(C, align(64))]
 pub struct KfluxShmCore {
-    // Written by userspace (Fluxion) — use UnsafeCell for interior mutability
+    // Written by userspace (Fluxion), read by kernel
     pub generation: AtomicU32,
-    pub vcpu_tid: UnsafeCell<i32>,
-    pub target_core: UnsafeCell<u32>,
-    pub action: UnsafeCell<u32>,
-    pub mwait_hint: UnsafeCell<u32>,
+    pub vcpu_tid: AtomicI32,
+    pub target_core: AtomicU32,
+    pub action: AtomicU32,
+    pub mwait_hint: AtomicU32,
 
-    // Written by kernel (kFlux)
+    // Written by kernel (kFlux), read by userspace
     pub last_gen: AtomicU32,
     pub busy: AtomicU32,
     pub status: AtomicU32,
@@ -91,7 +95,8 @@ pub struct KfluxHandle {
 }
 
 // SAFETY: The shared memory region is designed for concurrent access
-// with generation-counter synchronization.
+// with generation-counter synchronization. All mutable fields in
+// KfluxShmCore use atomic types, making concurrent access well-defined.
 unsafe impl Send for KfluxHandle {}
 unsafe impl Sync for KfluxHandle {}
 
@@ -173,17 +178,14 @@ impl KfluxHandle {
 
         let shm = self.core_shm(core_id);
 
-        // Write command fields through UnsafeCell (we're the sole writer for this slot)
-        // SAFETY: Single-writer guarantee — only one orchestrator thread writes per core slot
-        unsafe {
-            shm.vcpu_tid.get().write(vcpu_tid);
-            shm.target_core.get().write(core_id as u32);
-            shm.action.get().write(KFLUX_ACT_ACTIVATE);
-        }
+        // Write command fields using atomic stores with Relaxed ordering.
+        // Ordering is established by the generation counter's Release below.
+        shm.vcpu_tid.store(vcpu_tid, Ordering::Relaxed);
+        shm.target_core.store(core_id as u32, Ordering::Relaxed);
+        shm.action.store(KFLUX_ACT_ACTIVATE, Ordering::Relaxed);
 
-        // Bump generation counter with release semantics
-        let old_gen = shm.generation.load(Ordering::Relaxed);
-        shm.generation.store(old_gen + 1, Ordering::Release);
+        // Bump generation counter with release semantics (atomic fetch_add)
+        shm.generation.fetch_add(1, Ordering::Release);
 
         Ok(())
     }
@@ -202,15 +204,11 @@ impl KfluxHandle {
 
         let shm = self.core_shm(core_id);
 
-        // SAFETY: Single-writer guarantee — only one orchestrator thread writes per core slot
-        unsafe {
-            shm.vcpu_tid.get().write(vcpu_tid);
-            shm.target_core.get().write(core_id as u32);
-            shm.action.get().write(KFLUX_ACT_DEACTIVATE);
-        }
+        shm.vcpu_tid.store(vcpu_tid, Ordering::Relaxed);
+        shm.target_core.store(core_id as u32, Ordering::Relaxed);
+        shm.action.store(KFLUX_ACT_DEACTIVATE, Ordering::Relaxed);
 
-        let old_gen = shm.generation.load(Ordering::Relaxed);
-        shm.generation.store(old_gen + 1, Ordering::Release);
+        shm.generation.fetch_add(1, Ordering::Release);
 
         Ok(())
     }
@@ -309,9 +307,7 @@ impl KfluxHandle {
     pub fn set_idle_hint(&self, core_id: usize, hint: u32) {
         assert!(core_id < KFLUX_MAX_CORES, "core_id out of range");
         let shm = self.core_shm(core_id);
-        unsafe {
-            shm.mwait_hint.get().write(hint);
-        }
+        shm.mwait_hint.store(hint, Ordering::Relaxed);
     }
 }
 
