@@ -1,14 +1,30 @@
+use std::time::{Duration, Instant};
+
 use hyperflux_common::{
-    ControlCommand, ControlStatus, VcpuControlBlock, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE,
+    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, ControlCommand, ControlStatus, VcpuControlBlock,
 };
+
+/// Default timeout for waiting for a ParkAck from the guest.
+pub const DEFAULT_PARK_ACK_TIMEOUT: Duration = Duration::from_micros(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VcpuState {
+    /// vCPU is not active, no core assigned.
     Dormant,
-    Active,
-    Parking,
+    /// vCPU is active and pinned to the given physical core.
+    Active(usize),
+    /// vCPU has been asked to park but hasn't acknowledged yet.
+    Parking(usize),
+    /// vCPU has acknowledged park request and is safely stopped.
     Parked,
+    /// vCPU has voluntarily yielded its core.
     Yielded,
+}
+
+impl Default for VcpuState {
+    fn default() -> Self {
+        VcpuState::Dormant
+    }
 }
 
 pub struct ControlPlane {
@@ -60,15 +76,79 @@ impl ControlPlane {
     }
 
     pub fn request_park(&mut self, vcpu_id: usize) {
-        self.vcpu_states[vcpu_id] = VcpuState::Parking;
+        let core_id = match self.vcpu_states[vcpu_id] {
+            VcpuState::Active(c) => c,
+            _ => 0, // fallback for non-active states
+        };
+        self.vcpu_states[vcpu_id] = VcpuState::Parking(core_id);
         let block = self.get_block_mut(vcpu_id);
         block.command = ControlCommand::ParkRequest as u8;
     }
 
+    /// Activate a vCPU without core tracking (legacy API).
     pub fn activate(&mut self, vcpu_id: usize) {
-        self.vcpu_states[vcpu_id] = VcpuState::Active;
+        self.vcpu_states[vcpu_id] = VcpuState::Active(0);
         let block = self.get_block_mut(vcpu_id);
         block.command = ControlCommand::Activate as u8;
+    }
+
+    /// Activate a vCPU and record which physical core it is assigned to.
+    pub fn activate_on_core(&mut self, vcpu_id: usize, core_id: usize) {
+        self.vcpu_states[vcpu_id] = VcpuState::Active(core_id);
+        let block = self.get_block_mut(vcpu_id);
+        block.command = ControlCommand::Activate as u8;
+    }
+
+    /// Deactivate a vCPU (transition to Dormant). Only valid from Parked or Yielded.
+    pub fn deactivate(&mut self, vcpu_id: usize) -> bool {
+        match self.vcpu_states[vcpu_id] {
+            VcpuState::Parked | VcpuState::Yielded => {
+                self.vcpu_states[vcpu_id] = VcpuState::Dormant;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Get the physical core assigned to a vCPU, if active.
+    pub fn core_assignment(&self, vcpu_id: usize) -> Option<usize> {
+        match self.vcpu_states[vcpu_id] {
+            VcpuState::Active(core_id) => Some(core_id),
+            VcpuState::Parking(core_id) => Some(core_id),
+            _ => None,
+        }
+    }
+
+    /// Get the number of vCPUs managed by this control plane.
+    pub fn num_vcpus(&self) -> usize {
+        self.num_vcpus
+    }
+
+    /// Get the current state of a vCPU.
+    pub fn vcpu_state(&self, vcpu_id: usize) -> VcpuState {
+        self.vcpu_states[vcpu_id]
+    }
+
+    /// Wait for a vCPU to acknowledge a park request, with bounded timeout.
+    ///
+    /// Returns `true` if park was acknowledged within timeout, `false` if timed out.
+    /// This polls the control block status byte in a tight loop.
+    pub fn bounded_wait_park_ack(&mut self, vcpu_id: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            let status = self.check_status(vcpu_id);
+            if status == ControlStatus::ParkAck || status == ControlStatus::Parked {
+                self.vcpu_states[vcpu_id] = VcpuState::Parked;
+                return true;
+            }
+
+            if Instant::now() >= deadline {
+                return false;
+            }
+
+            std::thread::yield_now();
+        }
     }
 
     pub fn check_status(&self, vcpu_id: usize) -> ControlStatus {
@@ -93,6 +173,11 @@ impl ControlPlane {
             return;
         }
 
+        let prev_core = match self.vcpu_states[vcpu_id] {
+            VcpuState::Active(c) | VcpuState::Parking(c) => c,
+            _ => 0,
+        };
+
         let status = ControlStatus::from(status_byte);
         match status {
             ControlStatus::ParkAck => {
@@ -102,7 +187,7 @@ impl ControlPlane {
                 self.vcpu_states[vcpu_id] = VcpuState::Yielded;
             }
             ControlStatus::Running => {
-                self.vcpu_states[vcpu_id] = VcpuState::Active;
+                self.vcpu_states[vcpu_id] = VcpuState::Active(prev_core);
             }
             ControlStatus::Parked => {
                 self.vcpu_states[vcpu_id] = VcpuState::Parked;
@@ -127,6 +212,11 @@ impl ControlPlane {
 
         if field_offset == 1 && !data.is_empty() {
             let status = ControlStatus::from(data[0]);
+            let prev_core = match self.vcpu_states[vcpu_id] {
+                VcpuState::Active(c) | VcpuState::Parking(c) => c,
+                _ => 0,
+            };
+
             match status {
                 ControlStatus::ParkAck => {
                     self.vcpu_states[vcpu_id] = VcpuState::Parked;
@@ -135,7 +225,7 @@ impl ControlPlane {
                     self.vcpu_states[vcpu_id] = VcpuState::Yielded;
                 }
                 ControlStatus::Running => {
-                    self.vcpu_states[vcpu_id] = VcpuState::Active;
+                    self.vcpu_states[vcpu_id] = VcpuState::Active(prev_core);
                 }
                 ControlStatus::Parked => {
                     self.vcpu_states[vcpu_id] = VcpuState::Parked;
@@ -174,7 +264,7 @@ unsafe impl Sync for ControlPlane {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
 
     struct AlignedMemory {
         ptr: *mut u8,
@@ -214,10 +304,10 @@ mod tests {
         let mut cp = ControlPlane::new(2, memory.as_mut_ptr());
 
         cp.activate(0);
-        assert_eq!(cp.state(0), VcpuState::Active);
+        assert_eq!(cp.state(0), VcpuState::Active(0));
 
         cp.request_park(0);
-        assert_eq!(cp.state(0), VcpuState::Parking);
+        assert_eq!(cp.state(0), VcpuState::Parking(0));
     }
 
     #[test]

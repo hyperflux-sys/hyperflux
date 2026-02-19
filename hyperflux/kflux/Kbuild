@@ -1,0 +1,2 @@
+obj-m := kflux.o
+kflux-objs := kflux_main.o

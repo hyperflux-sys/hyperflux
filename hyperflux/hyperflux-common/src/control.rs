@@ -74,7 +74,12 @@ impl From<u8> for ControlStatus {
 /// - Offset 0: command (u8) - Host writes, Guest reads
 /// - Offset 1: status (u8) - Guest writes, Host reads
 /// - Offset 2: vcpu_id (u8)
-/// - Offset 3-63: reserved for future use
+/// - Offset 3: _pad0 (u8) - alignment padding
+/// - Offset 4: runqueue_depth (u32) - Guest writes: number of runnable uThreads
+/// - Offset 8: queue_delay_ns (u64) - Guest writes: latest queueing delay
+/// - Offset 16: yield_count (u64) - Guest writes: cumulative voluntary yields
+/// - Offset 24: steal_count (u64) - Guest writes: cumulative work steals
+/// - Offset 32: reserved (32 bytes)
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct VcpuControlBlock {
@@ -84,8 +89,25 @@ pub struct VcpuControlBlock {
     pub status: u8,
     /// vCPU identifier
     pub vcpu_id: u8,
+    /// Padding for alignment
+    pub _pad0: u8,
+
+    // --- Metrics fields (guest writes, host reads) ---
+    /// Number of runnable uThreads in this vCPU's run queue.
+    /// High values indicate demand for more cores.
+    pub runqueue_depth: u32,
+    /// Latest average uThread queueing delay in nanoseconds.
+    /// Primary signal for core granting decisions.
+    pub queue_delay_ns: u64,
+    /// Cumulative count of voluntary yields (vCPU had no work).
+    /// High rates indicate surplus cores.
+    pub yield_count: u64,
+    /// Cumulative count of work steals from other vCPUs.
+    /// High rates indicate load imbalance.
+    pub steal_count: u64,
+
     /// Reserved for future extensions
-    pub reserved: [u8; 61],
+    pub reserved: [u8; 32],
 }
 
 impl VcpuControlBlock {
@@ -95,7 +117,12 @@ impl VcpuControlBlock {
             command: ControlCommand::None as u8,
             status: ControlStatus::Idle as u8,
             vcpu_id,
-            reserved: [0u8; 61],
+            _pad0: 0,
+            runqueue_depth: 0,
+            queue_delay_ns: 0,
+            yield_count: 0,
+            steal_count: 0,
+            reserved: [0u8; 32],
         }
     }
 

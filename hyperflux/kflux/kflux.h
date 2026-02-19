@@ -1,0 +1,95 @@
+/*
+ * kflux.h - UAPI for the kFlux kernel module
+ *
+ * kFlux provides accelerated core scheduling for HyperFlux VMs,
+ * inspired by Caladan's ksched module. It uses shared memory with
+ * generation-counter signaling for microsecond-scale core actuation.
+ */
+
+#pragma once
+
+#include <linux/types.h>
+#include <linux/ioctl.h>
+
+/*
+ * Character device identity.
+ * Using major 281 to avoid conflict with Caladan's ksched (280).
+ */
+#define KFLUX_MAJOR		281
+#define KFLUX_MINOR		0
+
+/* API version — bump when the shared memory layout changes */
+#define KFLUX_API_VERSION	1
+
+/* Maximum number of cores kFlux can manage */
+#define KFLUX_MAX_CORES		256
+
+/*
+ * Actions that userspace writes into kflux_shm_core.action
+ */
+#define KFLUX_ACT_IDLE		0  /* No action pending */
+#define KFLUX_ACT_ACTIVATE	1  /* Pin tid to target_core and wake */
+#define KFLUX_ACT_DEACTIVATE	2  /* Unpin tid and mark core free */
+
+/*
+ * Status codes written by the kernel into kflux_shm_core.status
+ */
+#define KFLUX_STATUS_OK		0
+#define KFLUX_STATUS_BUSY	1  /* Core is currently processing a command */
+#define KFLUX_STATUS_ERR_TID	2  /* TID not found */
+#define KFLUX_STATUS_ERR_CORE	3  /* Invalid core ID */
+#define KFLUX_STATUS_ERR_PERM	4  /* Permission denied */
+
+/*
+ * Per-core shared memory structure.
+ * Userspace writes commands; kernel reads and executes them.
+ * Generation counter provides lockless signaling.
+ *
+ * Layout mirrors Caladan's ksched_shm_cpu but adapted for VM context.
+ */
+struct kflux_shm_core {
+	/* Written by Fluxion (userspace VMM), read by kFlux (kernel) */
+	unsigned int		gen;		/* Generation counter (epoch) */
+	__s32			vcpu_tid;	/* TID of the vCPU thread */
+	unsigned int		target_core;	/* Physical core to pin to */
+	unsigned int		action;		/* KFLUX_ACT_* */
+
+	/* Written by kFlux (kernel), read by Fluxion (userspace) */
+	unsigned int		last_gen;	/* Last processed generation */
+	unsigned int		busy;		/* Core is busy processing */
+	unsigned int		status;		/* Result: KFLUX_STATUS_* */
+	unsigned int		_pad0;
+
+	/* Reserved for future extensions (cache-line padding) */
+	unsigned long		rsv[4];
+} __attribute__((aligned(64)));
+
+/*
+ * Interrupt request structure for batched IPIs.
+ * Matches Caladan's ksched_intr_req.
+ */
+struct kflux_intr_req {
+	__u64			len;		/* Length of bitmask in bytes */
+	const void __user	*mask;		/* Bitmask of cores to interrupt */
+};
+
+/*
+ * IOCTL commands
+ */
+#define KFLUX_MAGIC		0xF1
+#define KFLUX_IOC_MAXNR		5
+
+/* Attach calling thread as a managed vCPU thread */
+#define KFLUX_IOC_START		_IO(KFLUX_MAGIC, 1)
+
+/* Park calling thread (block until woken by kFlux) */
+#define KFLUX_IOC_PARK		_IO(KFLUX_MAGIC, 2)
+
+/* Send batched interrupts to cores */
+#define KFLUX_IOC_INTR		_IOW(KFLUX_MAGIC, 3, struct kflux_intr_req)
+
+/* Get API version */
+#define KFLUX_IOC_GET_API_VER	_IO(KFLUX_MAGIC, 4)
+
+/* Get calling thread's TID (as seen by the kernel) */
+#define KFLUX_IOC_GETTID	_IO(KFLUX_MAGIC, 5)

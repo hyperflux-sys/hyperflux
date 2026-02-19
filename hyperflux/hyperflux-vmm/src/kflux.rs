@@ -1,0 +1,338 @@
+//! kFlux userspace bindings
+//!
+//! Provides a safe Rust interface to the kFlux kernel module's shared memory
+//! and IOCTL interface. This allows the Fluxion VMM to communicate with kFlux
+//! for microsecond-scale core scheduling without syscall overhead.
+//!
+//! The design mirrors Caladan's ksched userspace integration:
+//! - Shared memory is mmap'd from /dev/kflux
+//! - Commands are written to shared memory with generation counter bumps
+//! - Results are read back from shared memory (no syscall needed for status)
+//! - IOCTLs are used only for initial setup and parking
+
+use std::cell::UnsafeCell;
+use std::fs::{File, OpenOptions};
+use std::os::unix::io::AsRawFd;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::{Error, Result};
+
+/// Path to the kFlux character device
+const KFLUX_DEVICE: &str = "/dev/kflux";
+
+/// IOCTL magic number (must match kflux.h)
+const KFLUX_MAGIC: u32 = 0xF1;
+
+/// Maximum cores supported (must match KFLUX_MAX_CORES in kflux.h)
+const KFLUX_MAX_CORES: usize = 256;
+
+/// Size of each shared memory entry (must match sizeof(struct kflux_shm_core))
+const KFLUX_SHM_CORE_SIZE: usize = 64;
+
+// Action constants (must match kflux.h)
+#[allow(dead_code)]
+const KFLUX_ACT_IDLE: u32 = 0;
+const KFLUX_ACT_ACTIVATE: u32 = 1;
+const KFLUX_ACT_DEACTIVATE: u32 = 2;
+
+// Status constants (must match kflux.h)
+/// Operation completed successfully
+pub const KFLUX_STATUS_OK: u32 = 0;
+/// Core is currently processing a command
+pub const KFLUX_STATUS_BUSY: u32 = 1;
+/// Thread ID not found
+pub const KFLUX_STATUS_ERR_TID: u32 = 2;
+/// Invalid core ID
+pub const KFLUX_STATUS_ERR_CORE: u32 = 3;
+/// Permission denied
+pub const KFLUX_STATUS_ERR_PERM: u32 = 4;
+
+// IOCTL command numbers (using _IO encoding: type << 8 | nr)
+const KFLUX_IOC_START: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 1;
+const KFLUX_IOC_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 2;
+const KFLUX_IOC_GET_API_VER: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 4;
+#[allow(dead_code)]
+const KFLUX_IOC_GETTID: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 5;
+
+/// Shared memory entry for a single core slot.
+/// Must match struct kflux_shm_core in kflux.h exactly.
+#[repr(C, align(64))]
+pub struct KfluxShmCore {
+    // Written by userspace (Fluxion) — use UnsafeCell for interior mutability
+    pub generation: AtomicU32,
+    pub vcpu_tid: UnsafeCell<i32>,
+    pub target_core: UnsafeCell<u32>,
+    pub action: UnsafeCell<u32>,
+
+    // Written by kernel (kFlux)
+    pub last_gen: AtomicU32,
+    pub busy: AtomicU32,
+    pub status: AtomicU32,
+    pub _pad0: u32,
+
+    // Reserved
+    pub _rsv: [u64; 4],
+}
+
+/// Handle to the kFlux kernel module.
+///
+/// Provides a safe interface for:
+/// - Writing activation/deactivation commands via shared memory
+/// - Polling for command completion
+/// - Parking vCPU threads
+pub struct KfluxHandle {
+    /// File descriptor to /dev/kflux
+    dev_file: File,
+    /// Pointer to mmap'd shared memory
+    shm_ptr: *mut KfluxShmCore,
+    /// Size of the mmap'd region
+    shm_size: usize,
+}
+
+// SAFETY: The shared memory region is designed for concurrent access
+// with generation-counter synchronization.
+unsafe impl Send for KfluxHandle {}
+unsafe impl Sync for KfluxHandle {}
+
+impl KfluxHandle {
+    /// Open the kFlux device and mmap shared memory.
+    ///
+    /// Returns an error if the kernel module is not loaded.
+    pub fn open() -> Result<Self> {
+        let dev_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(KFLUX_DEVICE)
+            .map_err(|e| {
+                Error::InvalidConfig(format!(
+                    "Failed to open {}: {}. Is the kflux module loaded?",
+                    KFLUX_DEVICE, e
+                ))
+            })?;
+
+        let shm_size = KFLUX_MAX_CORES * KFLUX_SHM_CORE_SIZE;
+
+        let shm_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                shm_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                dev_file.as_raw_fd(),
+                0,
+            )
+        };
+
+        if shm_ptr == libc::MAP_FAILED {
+            return Err(Error::InvalidConfig(format!(
+                "Failed to mmap kflux shared memory: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        Ok(Self {
+            dev_file,
+            shm_ptr: shm_ptr as *mut KfluxShmCore,
+            shm_size,
+        })
+    }
+
+    /// Get a reference to a core's shared memory slot.
+    fn core_shm(&self, core_id: usize) -> &KfluxShmCore {
+        assert!(core_id < KFLUX_MAX_CORES, "core_id out of range");
+        unsafe { &*self.shm_ptr.add(core_id) }
+    }
+
+    /// Activate a vCPU thread on a specific core.
+    ///
+    /// Writes the command to shared memory and bumps the generation
+    /// counter. The kernel module processes it on the next poll or
+    /// KFLUX_IOC_START ioctl.
+    ///
+    /// This is the **fast path** — no syscall is needed for the command itself.
+    pub fn activate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+        if core_id >= KFLUX_MAX_CORES {
+            return Err(Error::InvalidConfig(format!(
+                "core_id {} exceeds maximum {}",
+                core_id,
+                KFLUX_MAX_CORES - 1
+            )));
+        }
+
+        let shm = self.core_shm(core_id);
+
+        // Write command fields through UnsafeCell (we're the sole writer for this slot)
+        // SAFETY: Single-writer guarantee — only one orchestrator thread writes per core slot
+        unsafe {
+            shm.vcpu_tid.get().write(vcpu_tid);
+            shm.target_core.get().write(core_id as u32);
+            shm.action.get().write(KFLUX_ACT_ACTIVATE);
+        }
+
+        // Bump generation counter with release semantics
+        let old_gen = shm.generation.load(Ordering::Relaxed);
+        shm.generation.store(old_gen + 1, Ordering::Release);
+
+        Ok(())
+    }
+
+    /// Deactivate a vCPU thread (unpin from its core).
+    ///
+    /// Like activate, writes to shared memory without syscalls.
+    pub fn deactivate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+        if core_id >= KFLUX_MAX_CORES {
+            return Err(Error::InvalidConfig(format!(
+                "core_id {} exceeds maximum {}",
+                core_id,
+                KFLUX_MAX_CORES - 1
+            )));
+        }
+
+        let shm = self.core_shm(core_id);
+
+        // SAFETY: Single-writer guarantee — only one orchestrator thread writes per core slot
+        unsafe {
+            shm.vcpu_tid.get().write(vcpu_tid);
+            shm.target_core.get().write(core_id as u32);
+            shm.action.get().write(KFLUX_ACT_DEACTIVATE);
+        }
+
+        let old_gen = shm.generation.load(Ordering::Relaxed);
+        shm.generation.store(old_gen + 1, Ordering::Release);
+
+        Ok(())
+    }
+
+    /// Trigger the kernel to process pending shared-memory commands.
+    ///
+    /// This is the synchronous path: write commands to shm, then call
+    /// this to ensure the kernel processes them immediately.
+    pub fn flush(&self) -> Result<()> {
+        let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_START) };
+        if ret < 0 {
+            return Err(Error::InvalidConfig(format!(
+                "KFLUX_IOC_START failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check if a command on a core has been processed by the kernel.
+    ///
+    /// Compares the kernel's last_gen with the userspace gen.
+    /// Returns true if the kernel has caught up (command processed).
+    pub fn is_complete(&self, core_id: usize) -> bool {
+        let shm = self.core_shm(core_id);
+        let cur_gen = shm.generation.load(Ordering::Relaxed);
+        let last_gen = shm.last_gen.load(Ordering::Acquire);
+        cur_gen == last_gen
+    }
+
+    /// Get the status of the last operation on a core.
+    pub fn status(&self, core_id: usize) -> u32 {
+        let shm = self.core_shm(core_id);
+        shm.status.load(Ordering::Acquire)
+    }
+
+    /// Wait for a command to complete on a core, with spin-polling.
+    ///
+    /// This is the tightest possible wait loop — just checking shared
+    /// memory with no syscalls, similar to Caladan's busy-wait pattern.
+    pub fn spin_wait_complete(&self, core_id: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+
+        loop {
+            if self.is_complete(core_id) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Park the calling thread via kFlux.
+    ///
+    /// The thread will sleep in the kernel until woken by a
+    /// kflux_do_activate() call. More efficient than futex/condvar.
+    pub fn park(&self) -> Result<()> {
+        let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_PARK) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(()); // Woken by signal, expected
+            }
+            return Err(Error::InvalidConfig(format!(
+                "KFLUX_IOC_PARK failed: {}",
+                err
+            )));
+        }
+        Ok(())
+    }
+
+    /// Get the API version of the loaded kFlux module.
+    pub fn api_version(&self) -> Result<i32> {
+        let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_GET_API_VER) };
+        if ret < 0 {
+            return Err(Error::InvalidConfig(format!(
+                "KFLUX_IOC_GET_API_VER failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(ret as i32)
+    }
+
+    /// Check if the kFlux kernel module is available.
+    pub fn is_available() -> bool {
+        std::path::Path::new(KFLUX_DEVICE).exists()
+    }
+}
+
+impl Drop for KfluxHandle {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.shm_ptr as *mut libc::c_void, self.shm_size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shm_core_size_matches() {
+        assert_eq!(
+            std::mem::size_of::<KfluxShmCore>(),
+            KFLUX_SHM_CORE_SIZE,
+            "KfluxShmCore size must match KFLUX_SHM_CORE_SIZE"
+        );
+    }
+
+    #[test]
+    fn test_shm_core_alignment() {
+        assert_eq!(
+            std::mem::align_of::<KfluxShmCore>(),
+            64,
+            "KfluxShmCore must be cache-line aligned"
+        );
+    }
+
+    #[test]
+    fn test_is_available_returns_bool() {
+        // This test verifies the availability check works
+        // (may return true or false depending on whether module is loaded)
+        let _available = KfluxHandle::is_available();
+    }
+
+    #[test]
+    fn test_ioctl_constants() {
+        // Verify IOCTL constants are computed correctly
+        assert_eq!(KFLUX_IOC_START, (0xF1 << 8) | 1);
+        assert_eq!(KFLUX_IOC_PARK, (0xF1 << 8) | 2);
+        assert_eq!(KFLUX_IOC_GET_API_VER, (0xF1 << 8) | 4);
+    }
+}

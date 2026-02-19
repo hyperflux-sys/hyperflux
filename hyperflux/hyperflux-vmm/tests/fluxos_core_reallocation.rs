@@ -1,0 +1,308 @@
+//! Integration tests for the core reallocation orchestrator and metrics pipeline.
+//!
+//! These tests verify the end-to-end flow of the orchestrator policy engine,
+//! including metric-driven decisions, hysteresis, and constraint enforcement.
+
+use hyperflux_vmm::control::VcpuState;
+use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics};
+
+// ─── Helper constructors ────────────────────────────────────────────
+
+fn active(id: usize, core: usize, delay_ns: u64, depth: u32) -> VcpuMetrics {
+    VcpuMetrics {
+        vcpu_id: id,
+        state: VcpuState::Active(core),
+        core_id: Some(core),
+        runqueue_depth: depth,
+        queue_delay_ns: delay_ns,
+        yield_count: 0,
+        steal_count: 0,
+    }
+}
+
+fn dormant(id: usize) -> VcpuMetrics {
+    VcpuMetrics {
+        vcpu_id: id,
+        state: VcpuState::Dormant,
+        core_id: None,
+        ..Default::default()
+    }
+}
+
+fn yielded(id: usize) -> VcpuMetrics {
+    VcpuMetrics {
+        vcpu_id: id,
+        state: VcpuState::Yielded,
+        core_id: None,
+        ..Default::default()
+    }
+}
+
+// ─── Single-VM Vertical Scaling ─────────────────────────────────────
+
+#[test]
+fn test_single_vm_needs_cores_triggers_no_action_alone() {
+    // A single VM with high delay but no donor → no reallocation possible
+    let orch = Orchestrator::with_defaults();
+    let vm = VmMetrics::from_vcpus(0, vec![active(0, 0, 50_000, 10), dormant(1)]);
+    let decisions = orch.plan_reallocations(&[vm]);
+    assert!(
+        decisions.is_empty(),
+        "Single needy VM with no donor should produce no decisions"
+    );
+}
+
+#[test]
+fn test_two_vms_one_overloaded_one_idle() {
+    let orch = Orchestrator::with_defaults();
+
+    // VM0: idle (low delay, 2 cores, surplus)
+    let vm0 = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0), active(1, 1, 100, 0)]);
+
+    // VM1: overloaded (high delay, 1 core, 1 dormant available)
+    let vm1 = VmMetrics::from_vcpus(1, vec![active(0, 2, 30_000, 8), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[vm0, vm1]);
+    assert_eq!(decisions.len(), 1);
+
+    let d = &decisions[0];
+    assert_eq!(d.donor_vm, 0);
+    assert_eq!(d.recipient_vm, 1);
+    assert_eq!(d.recipient_vcpu, 1); // The dormant vCPU
+}
+
+#[test]
+fn test_three_vms_priority_order() {
+    // Tests that the neediest VM gets served first
+    let orch = Orchestrator::with_defaults();
+
+    let donor = VmMetrics::from_vcpus(
+        0,
+        vec![
+            active(0, 0, 50, 0),
+            active(1, 1, 50, 0),
+            active(2, 2, 50, 0),
+        ],
+    );
+
+    // VM1: moderately needy (20μs delay)
+    let needer_moderate = VmMetrics::from_vcpus(1, vec![active(0, 3, 20_000, 5), dormant(1)]);
+
+    // VM2: very needy (80μs delay)
+    let needer_severe = VmMetrics::from_vcpus(2, vec![active(0, 4, 80_000, 15), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[donor, needer_moderate, needer_severe]);
+
+    // The most severe needer (VM2) should be served first
+    assert!(!decisions.is_empty());
+    assert_eq!(
+        decisions[0].recipient_vm, 2,
+        "Most severe needer should be served first"
+    );
+}
+
+#[test]
+fn test_donor_picks_least_loaded_vcpu() {
+    let orch = Orchestrator::with_defaults();
+
+    let donor = VmMetrics::from_vcpus(
+        0,
+        vec![
+            active(0, 0, 200, 5),  // depth 5
+            active(1, 1, 200, 1),  // depth 1 → should donate this one
+            active(2, 2, 200, 10), // depth 10
+        ],
+    );
+
+    let needer = VmMetrics::from_vcpus(1, vec![active(0, 3, 50_000, 10), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[donor, needer]);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        decisions[0].donor_vcpu, 1,
+        "Should donate the least-loaded vCPU"
+    );
+    assert_eq!(
+        decisions[0].core_id, 1,
+        "Core should match the donated vCPU's core"
+    );
+}
+
+// ─── Constraint Enforcement ─────────────────────────────────────────
+
+#[test]
+fn test_min_cores_constraint_prevents_donation() {
+    let config = OrchestratorConfig {
+        min_cores_per_vm: 2,
+        ..Default::default()
+    };
+    let orch = Orchestrator::new(config);
+
+    // Donor has exactly min_cores (2), cannot donate
+    let donor = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0), active(1, 1, 100, 0)]);
+
+    let needer = VmMetrics::from_vcpus(1, vec![active(0, 2, 50_000, 10), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[donor, needer]);
+    assert!(
+        decisions.is_empty(),
+        "Should not donate below min_cores_per_vm"
+    );
+}
+
+#[test]
+fn test_max_cores_constraint_prevents_granting() {
+    let config = OrchestratorConfig {
+        max_cores_per_vm: 1,
+        ..Default::default()
+    };
+    let orch = Orchestrator::new(config);
+
+    let donor = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0), active(1, 1, 100, 0)]);
+
+    // Needer already at max (1 active), has dormant available
+    let needer = VmMetrics::from_vcpus(1, vec![active(0, 2, 50_000, 10), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[donor, needer]);
+    assert!(decisions.is_empty(), "Should not exceed max_cores_per_vm");
+}
+
+#[test]
+fn test_no_dormant_vcpu_available_blocks_grant() {
+    let orch = Orchestrator::with_defaults();
+
+    let donor = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0), active(1, 1, 100, 0)]);
+
+    // Needer has high delay but ALL vCPUs are active (no dormant to activate)
+    let needer = VmMetrics::from_vcpus(1, vec![active(0, 2, 50_000, 10), active(1, 3, 50_000, 10)]);
+
+    let decisions = orch.plan_reallocations(&[donor, needer]);
+    assert!(decisions.is_empty(), "Cannot grant without a dormant vCPU");
+}
+
+// ─── Hysteresis / Anti-Thrashing ────────────────────────────────────
+
+#[test]
+fn test_hysteresis_blocks_recent_allocation() {
+    let mut orch = Orchestrator::with_defaults();
+
+    // Record that core 0 was just allocated
+    orch.record_allocation(0, 0, 0);
+
+    let donor = VmMetrics::from_vcpus(
+        0,
+        vec![
+            active(0, 0, 100, 0), // Core 0: recently allocated
+            active(1, 1, 100, 0), // Core 1: available
+        ],
+    );
+
+    let needer = VmMetrics::from_vcpus(1, vec![active(0, 2, 50_000, 10), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[donor, needer]);
+    // Should skip core 0 due to hysteresis
+    for d in &decisions {
+        assert_ne!(
+            d.core_id, 0,
+            "Recently allocated core should be protected by hysteresis"
+        );
+    }
+}
+
+#[test]
+fn test_balanced_system_produces_no_decisions() {
+    let orch = Orchestrator::with_defaults();
+
+    let vm0 = VmMetrics::from_vcpus(0, vec![active(0, 0, 5_000, 2)]);
+
+    let vm1 = VmMetrics::from_vcpus(1, vec![active(0, 1, 5_000, 2)]);
+
+    let vm2 = VmMetrics::from_vcpus(2, vec![active(0, 2, 5_000, 2)]);
+
+    let decisions = orch.plan_reallocations(&[vm0, vm1, vm2]);
+    assert!(
+        decisions.is_empty(),
+        "Balanced system should produce no reallocation decisions"
+    );
+}
+
+// ─── Metrics Aggregation ────────────────────────────────────────────
+
+#[test]
+fn test_vm_metrics_only_counts_active_for_delay() {
+    // Dormant/yielded vCPUs should NOT be counted in avg delay
+    let vcpus = vec![active(0, 0, 10_000, 3), dormant(1), yielded(2)];
+
+    let metrics = VmMetrics::from_vcpus(0, vcpus);
+    assert_eq!(metrics.active_core_count, 1);
+    assert_eq!(metrics.avg_queue_delay_ns, 10_000); // Only active vCPU's delay
+}
+
+#[test]
+fn test_vm_metrics_zero_active_has_zero_delay() {
+    let vcpus = vec![dormant(0), dormant(1)];
+    let metrics = VmMetrics::from_vcpus(0, vcpus);
+    assert_eq!(metrics.active_core_count, 0);
+    assert_eq!(metrics.avg_queue_delay_ns, 0);
+}
+
+#[test]
+fn test_vm_metrics_needs_both_delay_and_depth() {
+    // High delay but zero depth → should NOT request cores
+    let vcpus = vec![active(0, 0, 50_000, 0)];
+    let metrics = VmMetrics::from_vcpus(0, vcpus);
+    assert!(
+        !metrics.needs_cores(10_000),
+        "Should not request cores with empty runqueue even with high delay"
+    );
+}
+
+// ─── VcpuControlBlock Metrics Layout ────────────────────────────────
+
+#[test]
+fn test_control_block_metrics_layout() {
+    use hyperflux_common::VcpuControlBlock;
+
+    let block = VcpuControlBlock::new(0);
+    assert_eq!(block.runqueue_depth, 0);
+    assert_eq!(block.queue_delay_ns, 0);
+    assert_eq!(block.yield_count, 0);
+    assert_eq!(block.steal_count, 0);
+
+    // Still 64 bytes, cache-line aligned
+    assert_eq!(core::mem::size_of::<VcpuControlBlock>(), 64);
+    assert_eq!(core::mem::align_of::<VcpuControlBlock>(), 64);
+}
+
+// ─── Orchestrator State Management ──────────────────────────────────
+
+#[test]
+fn test_record_allocation_tracks_core_history() {
+    let mut orch = Orchestrator::with_defaults();
+
+    orch.record_allocation(0, 0, 5);
+    orch.record_allocation(1, 1, 7);
+    assert_eq!(orch.allocation_count(), 2);
+
+    // Re-assigning core 5 replaces the old record
+    orch.record_allocation(2, 0, 5);
+    assert_eq!(orch.allocation_count(), 2);
+}
+
+#[test]
+fn test_orchestrator_config_is_configurable() {
+    let config = OrchestratorConfig {
+        poll_interval_us: 50,
+        queue_delay_grant_threshold_ns: 5_000,
+        queue_delay_reclaim_threshold_ns: 500,
+        min_hold_time: std::time::Duration::from_micros(200),
+        min_cores_per_vm: 2,
+        max_cores_per_vm: 8,
+    };
+
+    let orch = Orchestrator::new(config);
+    assert_eq!(orch.config().poll_interval_us, 50);
+    assert_eq!(orch.config().queue_delay_grant_threshold_ns, 5_000);
+    assert_eq!(orch.config().min_cores_per_vm, 2);
+    assert_eq!(orch.config().max_cores_per_vm, 8);
+}

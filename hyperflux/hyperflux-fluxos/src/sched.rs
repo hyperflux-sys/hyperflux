@@ -5,14 +5,14 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use hyperflux_common::{
-    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus, PAGE_SIZE,
+    ControlCommand, ControlStatus, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, PAGE_SIZE,
 };
 
 use crate::allocator::STACK_ALLOCATOR;
-use crate::percpu::{PerVcpu, get_percpu, init_percpu, this_vcpu_id};
+use crate::percpu::{get_percpu, init_percpu, this_vcpu_id, PerVcpu};
 use crate::thread::{
-    JoinHandle, MAX_SUPPORTED_VCPUS, SpinLock, THREAD_STACK_SIZE, Thread, ThreadContext,
-    ThreadState,
+    JoinHandle, SpinLock, Thread, ThreadContext, ThreadState, MAX_SUPPORTED_VCPUS,
+    THREAD_STACK_SIZE,
 };
 
 const RUN_QUEUE_CAPACITY: usize = 32;
@@ -112,6 +112,20 @@ impl RunQueue {
     fn is_empty(&self) -> bool {
         self.rq_len == 0 && self.rq_overflow_head.is_null()
     }
+
+    /// Return approximate number of runnable threads in the queue.
+    /// Counts both the ring buffer and overflow list entries.
+    fn len(&self) -> u32 {
+        let mut count = self.rq_len as u32;
+        let mut p = self.rq_overflow_head;
+        while !p.is_null() {
+            count += 1;
+            unsafe {
+                p = (*p).next;
+            }
+        }
+        count
+    }
 }
 
 pub struct Scheduler {
@@ -124,6 +138,9 @@ pub struct Scheduler {
     boot_context: ThreadContext,
     boot_pending: bool,
     park_requested: bool,
+    // --- Metrics counters (published to VcpuControlBlock) ---
+    yield_count: u64,
+    steal_count: u64,
 }
 
 impl Scheduler {
@@ -138,6 +155,8 @@ impl Scheduler {
             boot_context: ThreadContext::new(),
             boot_pending: false,
             park_requested: false,
+            yield_count: 0,
+            steal_count: 0,
         }
     }
 
@@ -151,7 +170,9 @@ impl Scheduler {
         if stack_base.is_null() {
             return Err(());
         }
-        unsafe { core::ptr::write_bytes(stack_base, 0, RUNTIME_STACK_SIZE); }
+        unsafe {
+            core::ptr::write_bytes(stack_base, 0, RUNTIME_STACK_SIZE);
+        }
 
         let stack_top = unsafe { stack_base.add(RUNTIME_STACK_SIZE) };
         let trampoline_rsp = (stack_top as u64) - 16;
@@ -177,10 +198,13 @@ impl Scheduler {
 
     pub fn enqueue(&mut self, thread: *mut Thread) {
         self.run_queue.lock().enqueue(thread);
+        self.publish_metrics();
     }
 
     pub fn dequeue(&mut self) -> Option<*mut Thread> {
-        self.run_queue.lock().dequeue()
+        let result = self.run_queue.lock().dequeue();
+        self.publish_metrics();
+        result
     }
 
     fn push_free_thread(&mut self, thread: *mut Thread) {
@@ -206,13 +230,14 @@ impl Scheduler {
             return Ok(thread);
         }
 
-        let stack_layout =
-            Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
+        let stack_layout = Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
         let stack_base = STACK_ALLOCATOR.alloc_stack(stack_layout);
         if stack_base.is_null() {
             return Err(());
         }
-        unsafe { core::ptr::write_bytes(stack_base, 0, THREAD_STACK_SIZE); }
+        unsafe {
+            core::ptr::write_bytes(stack_base, 0, THREAD_STACK_SIZE);
+        }
 
         unsafe {
             crate::allocator::set_page_not_present(stack_base as usize)?;
@@ -263,11 +288,25 @@ impl Scheduler {
         }
     }
 
+    /// Publish scheduler metrics to the shared VcpuControlBlock.
+    /// These are read by the host VMM (Fluxion) for core reallocation decisions.
+    fn publish_metrics(&self) {
+        let block = self.control_block_ptr();
+        let depth = self.run_queue.lock().len();
+        unsafe {
+            ptr::write_volatile(&mut (*block).runqueue_depth, depth);
+            ptr::write_volatile(&mut (*block).yield_count, self.yield_count);
+            ptr::write_volatile(&mut (*block).steal_count, self.steal_count);
+        }
+    }
+
     pub fn check_idle(&self) -> bool {
         self.run_queue.lock().is_empty() && self.current.is_null() && !self.boot_pending
     }
 
     pub fn voluntary_yield(&mut self) {
+        self.yield_count += 1;
+        self.publish_metrics();
         self.write_status(ControlStatus::Yield);
         unsafe { asm!("hlt") };
 
@@ -396,6 +435,7 @@ impl Scheduler {
             }
 
             if let Some(stolen) = self.steal_one() {
+                self.steal_count += 1;
                 self.enqueue(stolen);
                 continue;
             }
@@ -546,9 +586,9 @@ pub fn get_vcpu_id() -> usize {
 }
 
 /// Spawn a closure-based thread.
-/// 
-/// IMPORTANT: Uses double-boxing (`Box<Box<dyn FnOnce()>>`) because `Box<dyn FnOnce()>` 
-/// is a fat pointer (16 bytes) that won't fit in a single u64 register. The double-box 
+///
+/// IMPORTANT: Uses double-boxing (`Box<Box<dyn FnOnce()>>`) because `Box<dyn FnOnce()>`
+/// is a fat pointer (16 bytes) that won't fit in a single u64 register. The double-box
 /// produces a thin pointer (8 bytes) that can be stored in r12.
 pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, ()> {
     let vcpu_id = this_vcpu_id();
@@ -562,7 +602,7 @@ pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, ()> {
     unsafe {
         let stack_top = (*thread).stack_base.add((*thread).stack_size);
         let trampoline_addr = thread_trampoline as usize as u64;
-        
+
         // Double-box to get a thin pointer: Box<Box<dyn FnOnce()>>
         let double_boxed = Box::new(f);
         let closure_ptr = Box::into_raw(double_boxed) as u64;
@@ -598,8 +638,9 @@ extern "C" fn closure_entry_wrapper() {
         asm!("mov {}, r12", out(reg) closure_ptr);
 
         // Reconstruct the Box<Box<dyn FnOnce()>> from the raw pointer
-        let double_boxed: Box<Box<dyn FnOnce()>> = Box::from_raw(closure_ptr as *mut Box<dyn FnOnce()>);
-        
+        let double_boxed: Box<Box<dyn FnOnce()>> =
+            Box::from_raw(closure_ptr as *mut Box<dyn FnOnce()>);
+
         // Call the inner closure
         (*double_boxed)();
 

@@ -3,6 +3,7 @@ use tracing::debug;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
@@ -385,6 +386,28 @@ impl Vm {
 
     pub fn vcpu_state(&self, vcpu_id: usize) -> VcpuState {
         self.control.state(vcpu_id)
+    }
+
+    /// Activate a vCPU and track its assignment to a specific physical core.
+    pub fn activate_on_core(&mut self, vcpu_id: usize, core_id: usize) {
+        self.control.activate_on_core(vcpu_id, core_id);
+    }
+
+    /// Deactivate a vCPU (transition from Parked/Yielded to Dormant).
+    /// Returns true if successful, false if vCPU was not in a deactivatable state.
+    pub fn deactivate(&mut self, vcpu_id: usize) -> bool {
+        self.control.deactivate(vcpu_id)
+    }
+
+    /// Get the physical core assigned to a vCPU, if active or parking.
+    pub fn core_assignment(&self, vcpu_id: usize) -> Option<usize> {
+        self.control.core_assignment(vcpu_id)
+    }
+
+    /// Wait for a vCPU to acknowledge park request with bounded timeout.
+    /// Returns true if acknowledged, false if timed out.
+    pub fn bounded_wait_park_ack(&mut self, vcpu_id: usize, timeout: Duration) -> bool {
+        self.control.bounded_wait_park_ack(vcpu_id, timeout)
     }
 }
 

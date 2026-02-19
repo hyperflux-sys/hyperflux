@@ -1,14 +1,18 @@
 pub mod control;
+pub mod kflux;
 pub mod kvm;
 pub mod loader;
 pub mod memory;
+pub mod orchestrator;
 pub mod regs;
 pub mod vcpu;
 pub mod vm;
 
-pub use control::{ControlPlane, VcpuState};
-pub use vm::{Vm, VmConfig, VmExit, VmOutput, ShutdownReason};
+pub use control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, VcpuState};
+pub use kflux::{KfluxHandle, KfluxShmCore};
+pub use orchestrator::{Orchestrator, OrchestratorConfig};
 pub use vcpu::VCpu;
+pub use vm::{ShutdownReason, Vm, VmConfig, VmExit, VmOutput};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

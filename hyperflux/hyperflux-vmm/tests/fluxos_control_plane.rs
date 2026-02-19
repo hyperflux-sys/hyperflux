@@ -28,10 +28,10 @@ fn test_request_park_state_transition() {
     let mut vm = Vm::new(config).expect("Failed to create VM");
 
     vm.activate(0);
-    assert_eq!(vm.vcpu_state(0), VcpuState::Active);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active(0));
 
     vm.request_park(0);
-    assert_eq!(vm.vcpu_state(0), VcpuState::Parking);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Parking(0));
 
     assert!(!vm.check_parked(0));
 }
@@ -62,7 +62,7 @@ fn test_mmio_write_simulation() {
 
     vm.run().expect("Failed to run VM");
 
-    assert!(matches!(vm.vcpu_state(0), VcpuState::Parking));
+    assert!(matches!(vm.vcpu_state(0), VcpuState::Parking(_)));
 }
 
 #[test]
@@ -87,7 +87,8 @@ fn test_fluxos_voluntary_yield() {
     );
 
     assert!(
-        output.serial_output.contains("FluxOS") && matches!(output.shutdown_reason, ShutdownReason::Halted),
+        output.serial_output.contains("FluxOS")
+            && matches!(output.shutdown_reason, ShutdownReason::Halted),
         "FluxOS should boot and halt cleanly. State: {:?}, output: '{}', reason: {:?}",
         vm.vcpu_state(0),
         output.serial_output,
@@ -137,14 +138,14 @@ fn test_vcpu_state_lifecycle() {
 
     vm.activate(0);
     vm.activate(1);
-    assert_eq!(vm.vcpu_state(0), VcpuState::Active);
-    assert_eq!(vm.vcpu_state(1), VcpuState::Active);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active(0));
+    assert_eq!(vm.vcpu_state(1), VcpuState::Active(0));
     assert_eq!(vm.vcpu_state(2), VcpuState::Dormant);
     assert_eq!(vm.vcpu_state(3), VcpuState::Dormant);
 
     vm.request_park(0);
-    assert_eq!(vm.vcpu_state(0), VcpuState::Parking);
-    assert_eq!(vm.vcpu_state(1), VcpuState::Active);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Parking(0));
+    assert_eq!(vm.vcpu_state(1), VcpuState::Active(0));
 
     assert!(!vm.check_parked(0));
     assert!(!vm.check_parked(1));
