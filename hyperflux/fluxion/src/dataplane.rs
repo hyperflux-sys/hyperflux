@@ -182,6 +182,16 @@ impl Dataplane {
             ));
         }
 
+        // Warn if the VM has more vCPUs than available cores
+        if vm.config.num_vcpus > self.vm_cores.len() {
+            warn!(
+                vm_id,
+                vcpus = vm.config.num_vcpus,
+                available_cores = self.vm_cores.len(),
+                "VM has more vCPUs than available VM cores — scheduling may not be optimal"
+            );
+        }
+
         let path = std::path::Path::new(elf_path);
         if !path.exists() {
             return ApiResponse::error(format!("ELF file not found: {}", path.display()));

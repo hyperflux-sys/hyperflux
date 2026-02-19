@@ -45,6 +45,13 @@ pub struct VmInfo {
 }
 
 /// A VM managed by the Fluxion dataplane.
+///
+/// # Safety invariant (field ordering)
+///
+/// `control` holds a `ControlPlane` whose internal `control_region` pointer
+/// points into `vm.memory`. Rust drops fields in declaration order, so `vm`
+/// (and its `MemoryRegion`) must be declared **before** `control` to ensure
+/// it outlives it. **Do not reorder these fields.**
 pub struct ManagedVm {
     pub id: VmId,
     pub vm: Vm,
@@ -105,7 +112,12 @@ impl ManagedVm {
         // Setup vCPUs with the entry point
         self.vm.setup_vcpus(loaded.entry_point)?;
 
-        // Extract control plane for shared access
+        // Extract control plane for shared access.
+        //
+        // SAFETY: The ControlPlane's `control_region` pointer points into
+        // `self.vm.memory`. This is safe because `self.vm` (and its
+        // MemoryRegion) lives for the lifetime of this ManagedVm, and
+        // field drop order ensures `vm` outlives `control` (see struct doc).
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
         *self.control.lock().unwrap() = vm_control;
 

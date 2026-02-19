@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -119,9 +120,11 @@ fn main() {
             if let Some(data) = value.get("data") {
                 // For create command, print just the vm_id for scripting
                 if let Command::Create { .. } = &cli.command {
-                    if let Some(vm_id) = data.get("vm_id") {
-                        println!("{vm_id}");
-                        return;
+                    if success {
+                        if let Some(vm_id) = data.get("vm_id") {
+                            println!("{vm_id}");
+                            return;
+                        }
                     }
                 }
 
@@ -161,6 +164,9 @@ fn canonicalize_elf_path(path: &Path) -> String {
 /// Connect to the Fluxion daemon and send a JSON command.
 ///
 /// Returns the response as a string.
+/// Connection timeout for the Fluxion daemon.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
     let mut stream = match UnixStream::connect(socket_path) {
         Ok(s) => s,
@@ -173,6 +179,10 @@ fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
             process::exit(1);
         }
     };
+
+    // Set timeouts so hf-ctl doesn't hang if the daemon is unresponsive
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 
     let cmd_str = serde_json::to_string(cmd).expect("Failed to serialize command");
 

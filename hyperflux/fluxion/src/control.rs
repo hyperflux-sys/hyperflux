@@ -118,6 +118,36 @@ impl ControlServer {
     /// connection, like Caladan's control_add_client). This keeps the
     /// implementation simple and avoids needing async I/O.
     pub fn run(&self) -> std::io::Result<()> {
+        // Check for an already-running Fluxion instance via pidfile
+        let pidfile_path = self.socket_path.with_extension("pid");
+        if let Ok(old_pid_str) = std::fs::read_to_string(&pidfile_path) {
+            if let Ok(old_pid) = old_pid_str.trim().parse::<i32>() {
+                // Check if the process is still alive (signal 0 = existence test)
+                let alive = unsafe { libc::kill(old_pid, 0) } == 0;
+                if alive {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!(
+                            "Another Fluxion instance is running (PID {old_pid}). \
+                             Remove {} to force start.",
+                            pidfile_path.display()
+                        ),
+                    ));
+                }
+                // Stale pidfile — remove it
+                info!(old_pid, "Removing stale pidfile from crashed instance");
+            }
+        }
+
+        // Write our PID
+        let pid = std::process::id();
+        std::fs::write(&pidfile_path, pid.to_string()).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("Failed to write pidfile {}: {e}", pidfile_path.display()),
+            )
+        })?;
+
         // Clean up stale socket file if it exists
         if self.socket_path.exists() {
             std::fs::remove_file(&self.socket_path)?;
@@ -208,8 +238,10 @@ impl ControlServer {
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        // Clean up socket file
+        // Clean up socket file and pidfile
         let _ = std::fs::remove_file(&self.socket_path);
+        let pidfile_path = self.socket_path.with_extension("pid");
+        let _ = std::fs::remove_file(&pidfile_path);
     }
 }
 
