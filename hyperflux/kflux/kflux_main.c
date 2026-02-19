@@ -11,12 +11,16 @@
  * Key differences from Caladan's ksched:
  * - Operates on vCPU threads (which call KVM_RUN) instead of bare-metal tasks
  * - Uses action-based commands (ACTIVATE/DEACTIVATE) rather than just tid+gen
- * - Does not hijack cpuidle
+ * - Hijacks cpuidle to run an idle handler on each core for sub-µs wake latency
  */
 
 #include <asm/io.h>
+#include <asm/mwait.h>
+#include <linux/capability.h>
 #include <linux/cdev.h>
+#include <linux/cpuidle.h>
 #include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/init.h>
@@ -45,14 +49,22 @@ struct kflux_percpu {
   bool managed;          /* Whether this core is managed by kFlux */
 };
 
-/* Global state */
-static struct kflux_percpu kflux_cpus[KFLUX_MAX_CORES];
+/* Per-CPU state tracking, matching Caladan's DEFINE_PER_CPU(struct
+ * ksched_percpu, kp). Each core's data lives on its own cache line — no false
+ * sharing, no lock needed. The cpuidle handler uses this_cpu_ptr() for
+ * zero-copy local access. */
+DEFINE_PER_CPU(struct kflux_percpu, kp);
 static struct kflux_shm_core *kflux_shm; /* Shared memory pages */
 static unsigned long kflux_shm_order;    /* Page order for shm allocation */
 static struct cdev kflux_cdev;
 static struct class *kflux_class;
 static dev_t kflux_devno;
 static bool kflux_initialized;
+static bool has_mwait;
+
+/* cpuidle hijack state — backup so we can restore on module unload */
+static struct cpuidle_state backup_idle_state;
+static int backup_state_count;
 
 /*
  * kflux_lookup_task - Find a task by its TID
@@ -122,9 +134,10 @@ static int kflux_do_activate(struct kflux_shm_core *shm) {
   free_cpumask_var(mask);
 
   /* Update tracking */
-  if (core < KFLUX_MAX_CORES) {
-    kflux_cpus[core].current_tid = tid;
-    kflux_cpus[core].managed = true;
+  if (core < nr_cpu_ids) {
+    struct kflux_percpu *p = per_cpu_ptr(&kp, core);
+    p->current_tid = tid;
+    p->managed = true;
   }
 
   shm->status = KFLUX_STATUS_OK;
@@ -164,10 +177,11 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm) {
   /* Clear tracking for any core that had this TID */
   {
     unsigned int i;
-    for (i = 0; i < min_t(unsigned int, nr_cpu_ids, KFLUX_MAX_CORES); i++) {
-      if (kflux_cpus[i].current_tid == tid) {
-        kflux_cpus[i].current_tid = 0;
-        kflux_cpus[i].managed = false;
+    for (i = 0; i < nr_cpu_ids; i++) {
+      struct kflux_percpu *p = per_cpu_ptr(&kp, i);
+      if (p->current_tid == tid) {
+        p->current_tid = 0;
+        p->managed = false;
       }
     }
   }
@@ -177,15 +191,32 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm) {
 }
 
 /*
+ * kflux_dispatch_cmd - Dispatch a single command from a shm slot
+ *
+ * Shared between the ioctl polling path and the cpuidle handler.
+ * Reads the action field and calls the appropriate handler.
+ */
+static void kflux_dispatch_cmd(struct kflux_shm_core *shm) {
+  switch (READ_ONCE(shm->action)) {
+  case KFLUX_ACT_ACTIVATE:
+    kflux_do_activate(shm);
+    break;
+  case KFLUX_ACT_DEACTIVATE:
+    kflux_do_deactivate(shm);
+    break;
+  case KFLUX_ACT_IDLE:
+  default:
+    shm->status = KFLUX_STATUS_OK;
+    break;
+  }
+}
+
+/*
  * kflux_poll_shm - Process pending commands in shared memory
  *
- * Scans all core slots for generation counter changes, similar to
- * Caladan's ksched polling loop. Each slot has a generation counter
- * that userspace increments when it writes a new command.
- *
- * This function can be called from:
- * 1. An ioctl handler (on-demand processing)
- * 2. A future polling thread (for lowest latency)
+ * Scans all core slots for generation counter changes.
+ * This is the ioctl-driven fallback path — used for cores that are
+ * not idle. The cpuidle handler handles idle cores directly.
  */
 static void kflux_poll_shm(void) {
   unsigned int i;
@@ -196,34 +227,177 @@ static void kflux_poll_shm(void) {
 
   for (i = 0; i < max_cores; i++) {
     struct kflux_shm_core *shm = &kflux_shm[i];
+    struct kflux_percpu *p = per_cpu_ptr(&kp, i);
     unsigned int gen;
 
     /* Read generation with acquire semantics */
     gen = smp_load_acquire(&shm->gen);
-    if (gen == kflux_cpus[i].last_gen)
+    if (gen == p->last_gen)
       continue;
 
     /* Mark as busy while processing */
     WRITE_ONCE(shm->busy, 1);
 
-    switch (shm->action) {
-    case KFLUX_ACT_ACTIVATE:
-      kflux_do_activate(shm);
-      break;
-    case KFLUX_ACT_DEACTIVATE:
-      kflux_do_deactivate(shm);
-      break;
-    case KFLUX_ACT_IDLE:
-    default:
-      shm->status = KFLUX_STATUS_OK;
-      break;
-    }
+    kflux_dispatch_cmd(shm);
 
     /* Update last_gen and clear busy with release semantics */
-    kflux_cpus[i].last_gen = gen;
+    p->last_gen = gen;
     smp_store_release(&shm->last_gen, gen);
     WRITE_ONCE(shm->busy, 0);
   }
+}
+
+/*
+ * kflux_mwait_on_addr - Power-efficient wait for a memory address to change
+ *
+ * Uses MONITOR/MWAIT instructions to sleep the core until the watched
+ * address changes value, identical to Caladan's ksched_mwait_on_addr.
+ * Falls back to udelay polling if MWAIT is unavailable.
+ */
+static unsigned int kflux_mwait_on_addr(const unsigned int *addr,
+                                        unsigned int hint, unsigned int val) {
+  unsigned int cur;
+  size_t i;
+
+  lockdep_assert_irqs_disabled();
+
+  if (!has_mwait) {
+    for (i = 0; i < 10; i++) {
+      cur = READ_ONCE(*addr);
+      if (cur != val)
+        return cur;
+      udelay(1);
+    }
+    return cur;
+  }
+
+  /* first see if the condition is met without waiting */
+  cur = smp_load_acquire(addr);
+  if (cur != val)
+    return cur;
+
+  /* then arm the monitor address and recheck to avoid a race */
+  __monitor(addr, 0, 0);
+  cur = smp_load_acquire(addr);
+  if (cur != val)
+    return cur;
+
+  /* finally, execute mwait, and recheck after waking up */
+  __mwait(hint, MWAIT_ECX_INTERRUPT_BREAK);
+  return smp_load_acquire(addr);
+}
+
+/*
+ * kflux_idle - cpuidle handler for managed cores
+ *
+ * Replaces the system's default idle handler (via cpuidle hijack).
+ * Runs ON each idle core, using this_cpu_ptr() for per-CPU state access.
+ *
+ * When a core goes idle, this handler:
+ * 1. Marks the core as not-busy in shared memory
+ * 2. Uses MWAIT to efficiently wait for the gen counter to change
+ * 3. When the gen changes, dispatches the command locally on this core
+ *
+ * This gives sub-µs command latency vs the ioctl path which requires
+ * a cross-core roundtrip. Directly follows Caladan's ksched_idle pattern.
+ */
+static int __cpuidle kflux_idle(struct cpuidle_device *dev,
+                                struct cpuidle_driver *drv, int index) {
+  struct kflux_percpu *p;
+  struct kflux_shm_core *s;
+  unsigned int gen, hint;
+  int cpu;
+
+  lockdep_assert_irqs_disabled();
+
+  cpu = get_cpu();
+  p = this_cpu_ptr(&kp);
+
+  /* Guard: if cpu >= KFLUX_MAX_CORES, just do a normal idle */
+  if (unlikely(cpu >= KFLUX_MAX_CORES)) {
+    put_cpu();
+    return index;
+  }
+
+  s = &kflux_shm[cpu];
+
+  /* Mark the core as idle if a new request isn't already waiting */
+  if (smp_load_acquire(&s->gen) == p->last_gen)
+    WRITE_ONCE(s->busy, 0);
+
+  /* Use MWAIT to efficiently wait for the next scheduling command */
+  hint = READ_ONCE(s->mwait_hint);
+  gen = kflux_mwait_on_addr(&s->gen, hint, p->last_gen);
+
+  if (gen != p->last_gen) {
+    WRITE_ONCE(s->busy, 1);
+    p->last_gen = gen;
+
+    kflux_dispatch_cmd(s);
+
+    smp_store_release(&s->last_gen, gen);
+    WRITE_ONCE(s->busy, 0);
+
+    /*
+     * wake_up_process() inside kflux_do_activate may have re-enabled
+     * interrupts. Re-disable them as cpuidle expects irqs off on return.
+     * Same workaround as Caladan's ksched_idle.
+     */
+    if (!irqs_disabled())
+      raw_local_irq_disable();
+  }
+
+  put_cpu();
+  return index;
+}
+
+/*
+ * kflux_cpuidle_hijack - Replace the system idle handler with kflux_idle
+ *
+ * Follows Caladan's approach: replaces cpuidle_driver.states[0].enter
+ * with our handler and forces state_count=1 so only our state is used.
+ * Backs up the original state for restoration on module unload.
+ */
+static int __init kflux_cpuidle_hijack(void) {
+  struct cpuidle_driver *drv;
+
+  drv = cpuidle_get_driver();
+  if (!drv) {
+    pr_warn("kflux: no cpuidle driver found, skipping hijack\n");
+    return -ENOENT;
+  }
+  if (drv->state_count <= 0) {
+    pr_warn("kflux: cpuidle driver has no states, skipping hijack\n");
+    return -EINVAL;
+  }
+
+  cpuidle_pause_and_lock();
+  backup_idle_state = drv->states[0];
+  backup_state_count = drv->state_count;
+  drv->states[0].enter = kflux_idle;
+  drv->states[0].flags = CPUIDLE_FLAG_NONE;
+  drv->state_count = 1;
+  try_module_get(drv->owner);
+  cpuidle_resume_and_unlock();
+
+  pr_info("kflux: cpuidle hijack installed\n");
+  return 0;
+}
+
+static void __exit kflux_cpuidle_unhijack(void) {
+  struct cpuidle_driver *drv;
+
+  drv = cpuidle_get_driver();
+  if (!drv)
+    return;
+
+  cpuidle_pause_and_lock();
+  drv->states[0] = backup_idle_state;
+  drv->state_count = backup_state_count;
+  module_put(drv->owner);
+  cpuidle_resume_and_unlock();
+
+  pr_info("kflux: cpuidle unhijacked\n");
 }
 
 /*
@@ -233,6 +407,17 @@ static void kflux_poll_shm(void) {
  * by a bitmask. Useful for triggering VMExits on multiple vCPUs
  * simultaneously (e.g., for broadcast preemption).
  */
+/*
+ * kflux_ipi_handler - IPI handler invoked on target cores
+ *
+ * Intentionally empty: the IPI itself is the signal. When a vCPU thread
+ * is in KVM_RUN, the interrupt causes a VMExit. Following Caladan's
+ * ksched_ipi pattern.
+ */
+static void kflux_ipi_handler(void *unused) {
+  /* IPI delivery is sufficient — no action needed on the target core */
+}
+
 static int kflux_send_ipi_batch(struct kflux_intr_req __user *ureq) {
   struct kflux_intr_req req;
   struct cpumask *mask;
@@ -256,8 +441,8 @@ static int kflux_send_ipi_batch(struct kflux_intr_req __user *ureq) {
   /* Only target online CPUs */
   cpumask_and(mask, mask, cpu_online_mask);
 
-  /* Send reschedule IPI to each target core */
-  smp_call_function_many(mask, NULL, NULL, 0);
+  /* Send IPI to each target core (non-blocking, like Caladan's ksched_ipi) */
+  smp_call_function_many(mask, kflux_ipi_handler, NULL, 0);
 
 out:
   kfree(mask);
@@ -273,6 +458,10 @@ out:
 static int kflux_mmap(struct file *file, struct vm_area_struct *vma) {
   unsigned long pfn;
   unsigned long size;
+
+  /* Only privileged users can access the shared region (matches Caladan) */
+  if (!capable(CAP_SYS_ADMIN))
+    return -EACCES;
 
   if (!kflux_shm)
     return -ENOMEM;
@@ -333,7 +522,11 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
   }
 }
 
-static int kflux_open(struct inode *inode, struct file *file) { return 0; }
+static int kflux_open(struct inode *inode, struct file *file) {
+  if (!capable(CAP_SYS_ADMIN))
+    return -EPERM;
+  return 0;
+}
 
 static int kflux_release(struct inode *inode, struct file *file) { return 0; }
 
@@ -376,6 +569,10 @@ static int kflux_init_shm(void) {
 static int __init kflux_init(void) {
   int ret;
 
+  has_mwait = cpu_has(&boot_cpu_data, X86_FEATURE_MWAIT);
+  if (!has_mwait)
+    pr_warn("kflux: MWAIT not available, using udelay fallback\n");
+
   /* Register character device */
   kflux_devno = MKDEV(KFLUX_MAJOR, KFLUX_MINOR);
   ret = register_chrdev_region(kflux_devno, 1, "kflux");
@@ -411,12 +608,20 @@ static int __init kflux_init(void) {
   if (ret < 0)
     goto err_shm;
 
-  /* Initialize per-CPU state */
-  memset(kflux_cpus, 0, sizeof(kflux_cpus));
+  /* Per-CPU state is zero-initialized by DEFINE_PER_CPU */
+
+  /* Hijack cpuidle — best-effort, ioctl fallback still works without it */
+  ret = kflux_cpuidle_hijack();
+  if (ret) {
+    pr_warn("kflux: cpuidle hijack failed (%d), ioctl-only mode\n", ret);
+    /* Non-fatal: continue without cpuidle hijack */
+  }
 
   kflux_initialized = true;
-  pr_info("kflux: initialized (version %d, max_cores=%d, online=%d)\n",
-          KFLUX_API_VERSION, KFLUX_MAX_CORES, num_online_cpus());
+  pr_info(
+      "kflux: initialized (version %d, max_cores=%d, online=%d, mwait=%s)\n",
+      KFLUX_API_VERSION, KFLUX_MAX_CORES, num_online_cpus(),
+      has_mwait ? "yes" : "no");
   return 0;
 
 err_shm:
@@ -432,6 +637,9 @@ err_cdev:
 
 static void __exit kflux_exit(void) {
   kflux_initialized = false;
+
+  /* Restore the original cpuidle handler before freeing shm */
+  kflux_cpuidle_unhijack();
 
   if (kflux_shm) {
     free_pages((unsigned long)kflux_shm, kflux_shm_order);

@@ -1,0 +1,304 @@
+//! Managed VM wrapper.
+//!
+//! Wraps a `Vm` instance with the additional state the dataplane needs for
+//! orchestration: vCPU thread IDs, priority, and lifecycle tracking.
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use hyperflux_vmm::control::ControlPlane;
+use hyperflux_vmm::vcpu::VcpuRunResult;
+use hyperflux_vmm::vm::{Vm, VmConfig};
+use tracing::{debug, error, info};
+
+use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT};
+
+/// Serial port for output.
+const SERIAL_PORT: u16 = 0x3F8;
+
+/// Unique identifier for a managed VM.
+pub type VmId = usize;
+
+/// Status of a managed VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmStatus {
+    /// VM is created but not yet booted.
+    Created,
+    /// VM is running (vCPU threads active).
+    Running,
+    /// VM has stopped.
+    Stopped,
+}
+
+/// Runtime info about a managed VM, serializable for API responses.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VmInfo {
+    pub id: VmId,
+    pub status: VmStatus,
+    pub num_vcpus: usize,
+    pub memory_mb: usize,
+    pub elf_path: Option<String>,
+}
+
+/// A VM managed by the Fluxion dataplane.
+pub struct ManagedVm {
+    pub id: VmId,
+    pub vm: Vm,
+    pub control: Arc<Mutex<ControlPlane>>,
+    pub config: VmConfig,
+    pub status: VmStatus,
+    pub elf_path: Option<String>,
+    /// TIDs of vCPU host threads (populated after boot).
+    pub vcpu_tids: Vec<i32>,
+    /// Priority for orchestrator policy decisions (higher = more important).
+    pub priority: u32,
+    /// Shared shutdown flag for vCPU threads.
+    shutdown: Arc<AtomicBool>,
+    /// Handles to vCPU threads (populated after boot).
+    vcpu_handles: Vec<JoinHandle<()>>,
+    /// Serial output collected from the VM.
+    pub serial_output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl ManagedVm {
+    /// Create a new managed VM (not yet booted).
+    pub fn new(id: VmId, config: VmConfig) -> hyperflux_vmm::Result<Self> {
+        let vm = Vm::new(config.clone())?;
+        let control = Arc::new(Mutex::new(ControlPlane::empty()));
+
+        Ok(Self {
+            id,
+            vm,
+            control,
+            config,
+            status: VmStatus::Created,
+            elf_path: None,
+            vcpu_tids: Vec::new(),
+            priority: 0,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            vcpu_handles: Vec::new(),
+            serial_output: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    /// Load an ELF binary and boot the VM.
+    ///
+    /// This spawns vCPU threads and records their TIDs. The threads run
+    /// independently; the dataplane polls their metrics via shared memory.
+    pub fn boot(&mut self, elf_path: &Path) -> hyperflux_vmm::Result<()> {
+        // Read the ELF file
+        let elf_bytes = fs::read(elf_path).map_err(|e| {
+            hyperflux_vmm::Error::InvalidConfig(format!(
+                "Failed to read ELF at {}: {e}",
+                elf_path.display()
+            ))
+        })?;
+
+        // Load ELF into VM memory
+        let loaded = self.vm.load_elf(&elf_bytes)?;
+        self.elf_path = Some(elf_path.to_string_lossy().into_owned());
+
+        // Setup vCPUs with the entry point
+        self.vm.setup_vcpus(loaded.entry_point)?;
+
+        // Extract control plane for shared access
+        let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
+        *self.control.lock().unwrap() = vm_control;
+
+        // Spawn vCPU threads
+        self.spawn_vcpu_threads()?;
+
+        self.status = VmStatus::Running;
+        info!(vm_id = self.id, "VM booted successfully");
+
+        Ok(())
+    }
+
+    /// Spawn a thread per vCPU, mirroring the existing `Vm::run()` pattern
+    /// but without blocking — threads run detached and report via shared state.
+    fn spawn_vcpu_threads(&mut self) -> hyperflux_vmm::Result<()> {
+        let mut vcpus = std::mem::take(&mut self.vm.vcpus);
+        let num_vcpus = vcpus.len();
+
+        // Shared state across all vCPU threads
+        let shutdown = self.shutdown.clone();
+        let control = self.control.clone();
+        let serial_output = self.serial_output.clone();
+
+        // Collect TIDs via a channel
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+
+        for vcpu in vcpus.drain(..) {
+            let shutdown = shutdown.clone();
+            let control = control.clone();
+            let serial_output = serial_output.clone();
+            let tid_tx = tid_tx.clone();
+
+            let handle = std::thread::Builder::new()
+                .name(format!("vcpu-{}-{}", self.id, vcpu.id()))
+                .spawn(move || {
+                    // Record this thread's TID
+                    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                    let _ = tid_tx.send((vcpu.id(), tid));
+
+                    Self::vcpu_thread_main(vcpu, shutdown, control, serial_output);
+                })
+                .map_err(|e| {
+                    hyperflux_vmm::Error::InvalidConfig(format!("Failed to spawn vCPU thread: {e}"))
+                })?;
+
+            self.vcpu_handles.push(handle);
+        }
+
+        // Collect all TIDs
+        drop(tid_tx);
+        self.vcpu_tids = vec![0i32; num_vcpus];
+        for (vcpu_id, tid) in tid_rx {
+            if vcpu_id < self.vcpu_tids.len() {
+                self.vcpu_tids[vcpu_id] = tid;
+            }
+        }
+
+        debug!(
+            vm_id = self.id,
+            tids = ?self.vcpu_tids,
+            "vCPU threads spawned"
+        );
+
+        Ok(())
+    }
+
+    /// Main loop for a single vCPU thread.
+    ///
+    /// This is essentially `Vm::run()`'s inner loop extracted into a function
+    /// that can run independently within the Fluxion process.
+    fn vcpu_thread_main(
+        mut vcpu: hyperflux_vmm::vcpu::VCpu,
+        shutdown: Arc<AtomicBool>,
+        control: Arc<Mutex<ControlPlane>>,
+        serial_output: Arc<Mutex<Vec<u8>>>,
+    ) {
+        let vcpu_id = vcpu.id();
+        loop {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
+            match vcpu.run() {
+                Ok(VcpuRunResult::Halt) => {
+                    if vcpu_id == 0 {
+                        // BSP halt = VM shutdown
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                    // Non-BSP HLT = idle yield, re-enter KVM
+                }
+                Ok(VcpuRunResult::IoOut { port, data }) => {
+                    if port == SERIAL_PORT {
+                        let mut output = serial_output.lock().unwrap();
+                        output.extend_from_slice(&data);
+                    } else if port == CONTROL_PORT && data.len() >= 2 {
+                        let value = u16::from_le_bytes([data[0], data[1]]);
+                        let guest_vcpu_id = (value >> 8) as usize;
+                        let status = (value & 0xFF) as u8;
+                        debug!(vcpu_id, guest_vcpu_id, status, "Control port IO");
+                        control
+                            .lock()
+                            .unwrap()
+                            .handle_io_status(guest_vcpu_id, status);
+                    }
+                }
+                Ok(VcpuRunResult::MmioWrite { addr, data }) => {
+                    if addr >= CONTROL_PLANE_BASE {
+                        control.lock().unwrap().handle_mmio_write(addr, &data);
+                    }
+                }
+                Ok(VcpuRunResult::MmioRead { addr }) => {
+                    if addr >= CONTROL_PLANE_BASE {
+                        let _ = control.lock().unwrap().handle_mmio_read(addr);
+                    }
+                }
+                Ok(VcpuRunResult::Shutdown) => {
+                    shutdown.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(
+                    VcpuRunResult::Interrupted
+                    | VcpuRunResult::Retry
+                    | VcpuRunResult::IoIn { .. }
+                    | VcpuRunResult::Unknown(_),
+                ) => {}
+                Err(e) => {
+                    error!(vcpu_id, error = %e, "vCPU error");
+                    shutdown.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Check if the VM is still running.
+    pub fn is_running(&self) -> bool {
+        self.status == VmStatus::Running && !self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Request shutdown of all vCPU threads.
+    pub fn request_shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Wait for all vCPU threads to exit and clean up.
+    pub fn wait_shutdown(&mut self) {
+        self.request_shutdown();
+
+        // Send SIGUSR1 to each vCPU thread to force a VMExit from KVM_RUN.
+        // Without this, threads blocked in KVM_RUN won't see the shutdown
+        // flag until the next naturally occurring VMExit (which may never
+        // happen if the guest is in a HLT loop on a non-BSP vCPU).
+        //
+        // SIGUSR1 triggers EINTR on the KVM_RUN ioctl, which our vCPU
+        // loop handles as VcpuRunResult::Interrupted and re-checks shutdown.
+        for &tid in &self.vcpu_tids {
+            if tid > 0 {
+                unsafe {
+                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+                }
+            }
+        }
+
+        for handle in self.vcpu_handles.drain(..) {
+            let _ = handle.join();
+        }
+        self.status = VmStatus::Stopped;
+        info!(vm_id = self.id, "VM stopped");
+    }
+
+    /// Get a snapshot of VM info for API responses.
+    pub fn info(&self) -> VmInfo {
+        VmInfo {
+            id: self.id,
+            status: if self.is_running() {
+                VmStatus::Running
+            } else if self.status == VmStatus::Created {
+                VmStatus::Created
+            } else {
+                VmStatus::Stopped
+            },
+            num_vcpus: self.config.num_vcpus,
+            memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
+            elf_path: self.elf_path.clone(),
+        }
+    }
+}
+
+impl Drop for ManagedVm {
+    fn drop(&mut self) {
+        if self.status == VmStatus::Running {
+            self.wait_shutdown();
+        }
+    }
+}

@@ -64,15 +64,15 @@ pub struct KfluxShmCore {
     pub vcpu_tid: UnsafeCell<i32>,
     pub target_core: UnsafeCell<u32>,
     pub action: UnsafeCell<u32>,
+    pub mwait_hint: UnsafeCell<u32>,
 
     // Written by kernel (kFlux)
     pub last_gen: AtomicU32,
     pub busy: AtomicU32,
     pub status: AtomicU32,
-    pub _pad0: u32,
 
     // Reserved
-    pub _rsv: [u64; 4],
+    pub _rsv: [u64; 3],
 }
 
 /// Handle to the kFlux kernel module.
@@ -98,8 +98,19 @@ unsafe impl Sync for KfluxHandle {}
 impl KfluxHandle {
     /// Open the kFlux device and mmap shared memory.
     ///
+    /// Also installs a no-op SIGUSR1 handler, since kFlux uses SIGUSR1
+    /// to trigger VMExits during deactivation. Without this, the default
+    /// signal action would terminate vCPU threads.
+    ///
     /// Returns an error if the kernel module is not loaded.
     pub fn open() -> Result<Self> {
+        // Install a no-op SIGUSR1 handler before any kFlux operations.
+        // kFlux's deactivation path sends SIGUSR1 to vCPU threads to force
+        // VMExit from KVM_RUN. The VMM must handle this transparently.
+        unsafe {
+            libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+        }
+
         let dev_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -288,6 +299,19 @@ impl KfluxHandle {
     /// Check if the kFlux kernel module is available.
     pub fn is_available() -> bool {
         std::path::Path::new(KFLUX_DEVICE).exists()
+    }
+
+    /// Set the MWAIT idle hint for a core.
+    ///
+    /// Controls the power state the core enters when idle in the
+    /// cpuidle handler. Higher hints allow deeper sleep states.
+    /// Mirrors Caladan's ksched_idle_hint().
+    pub fn set_idle_hint(&self, core_id: usize, hint: u32) {
+        assert!(core_id < KFLUX_MAX_CORES, "core_id out of range");
+        let shm = self.core_shm(core_id);
+        unsafe {
+            shm.mwait_hint.get().write(hint);
+        }
     }
 }
 

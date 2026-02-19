@@ -1,0 +1,166 @@
+//! Fluxion: The HyperFlux IoKernel
+//!
+//! A long-running daemon that manages VMs and performs microsecond-scale
+//! core reallocation. Modeled after Caladan's iokernel.
+//!
+//! Architecture:
+//! - **Dataplane thread** (dedicated core): busy-polls VM metrics and
+//!   actuates core reallocation via kFlux shm or sched_setaffinity.
+//! - **Control thread** (separate core): Unix socket server for VM
+//!   lifecycle management via `hf-ctl`.
+//!
+//! Usage: fluxion [OPTIONS]
+//!
+//! The dataplane and control cores are auto-detected from CPU topology
+//! (first available core for control, its HT sibling for dataplane),
+//! following Caladan's sched_init() pattern.
+
+mod control;
+mod dataplane;
+mod managed_vm;
+mod topology;
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+
+use clap::Parser;
+use tracing::info;
+
+use control::ControlServer;
+use dataplane::{Dataplane, DataplaneConfig};
+use hyperflux_vmm::orchestrator::OrchestratorConfig;
+use topology::{Topology, parse_cpu_list, pin_thread_to_core};
+
+/// Fluxion: HyperFlux IoKernel — manages VMs with microsecond-scale core reallocation
+#[derive(Parser, Debug)]
+#[command(name = "fluxion", version, about)]
+struct Cli {
+    /// Core to pin the control thread to.
+    /// Default: first available core (auto-detected from topology).
+    #[arg(long)]
+    control_core: Option<usize>,
+
+    /// Core to pin the dataplane thread to.
+    /// Default: HT sibling of control core (auto-detected from topology).
+    #[arg(long)]
+    dataplane_core: Option<usize>,
+
+    /// Comma-separated list or range of cores available for VMs.
+    /// Example: "0-7" or "2,4,6,8". Default: all cores except control/dataplane.
+    #[arg(long)]
+    allowed_cores: Option<String>,
+
+    /// Path to the Unix socket for the control plane.
+    #[arg(long, default_value = control::DEFAULT_SOCKET_PATH)]
+    socket: PathBuf,
+}
+
+fn main() {
+    // Initialize tracing
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("fluxion=info".parse().unwrap()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    info!("Fluxion starting...");
+
+    // Install a no-op SIGUSR1 handler. This is needed because:
+    // 1. kFlux uses SIGUSR1 to trigger VMExits during deactivation
+    // 2. wait_shutdown() sends SIGUSR1 to wake vCPU threads from KVM_RUN
+    // Without this, the default SIGUSR1 action would terminate the process.
+    // (KfluxHandle::open() also installs this, but we need it even when
+    // kFlux is unavailable.)
+    unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    }
+
+    // 1. Scan CPU topology
+    let topo = Topology::scan().expect("Failed to scan CPU topology");
+    info!(num_cpus = topo.cpus.len(), "CPU topology scanned");
+
+    // 2. Parse allowed cores (if specified)
+    let allowed_cores: Option<Vec<usize>> = cli.allowed_cores.as_ref().map(|s| parse_cpu_list(s));
+
+    // 3. Determine control and dataplane cores
+    let (ctrl_core, dp_core) = match (cli.control_core, cli.dataplane_core) {
+        (Some(c), Some(d)) => (c, d),
+        (Some(c), None) => {
+            let dp = topo
+                .ht_sibling(c)
+                .or_else(|| {
+                    // Pick next available core
+                    topo.cpus.keys().find(|&&k| k != c).copied()
+                })
+                .unwrap_or(c);
+            (c, dp)
+        }
+        (None, Some(d)) => {
+            let c = topo
+                .ht_sibling(d)
+                .or_else(|| topo.cpus.keys().find(|&&k| k != d).copied())
+                .unwrap_or(d);
+            (c, d)
+        }
+        (None, None) => topo
+            .auto_select_cores(allowed_cores.as_deref())
+            .expect("No cores available for Fluxion"),
+    };
+
+    info!(ctrl_core, dp_core, "Core assignment");
+
+    // 4. Compute VM-available cores (everything except ctrl + dp)
+    let vm_cores = topo.vm_cores(ctrl_core, dp_core, allowed_cores.as_deref());
+    info!(vm_cores = ?vm_cores, "Cores available for VMs");
+
+    // 5. Create the command channel (control → dataplane)
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+
+    // 6. Spawn the control thread
+    let socket_path = cli.socket.clone();
+    let _control_handle = thread::Builder::new()
+        .name("fluxion-ctrl".to_string())
+        .spawn(move || {
+            // Pin to control core
+            if let Err(e) = pin_thread_to_core(ctrl_core) {
+                tracing::warn!(
+                    core = ctrl_core,
+                    error = %e,
+                    "Failed to pin control thread (non-fatal)"
+                );
+            } else {
+                info!(core = ctrl_core, "Control thread pinned");
+            }
+
+            let server = ControlServer::new(socket_path, cmd_tx);
+            if let Err(e) = server.run() {
+                tracing::error!(error = %e, "Control server failed");
+            }
+        })
+        .expect("Failed to spawn control thread");
+
+    // 7. Pin current thread to dataplane core
+    if let Err(e) = pin_thread_to_core(dp_core) {
+        tracing::warn!(
+            core = dp_core,
+            error = %e,
+            "Failed to pin dataplane thread (non-fatal)"
+        );
+    } else {
+        info!(core = dp_core, "Dataplane thread pinned");
+    }
+
+    // 8. Enter the dataplane loop (never returns)
+    let config = DataplaneConfig {
+        orchestrator_config: OrchestratorConfig::default(),
+        vm_cores,
+    };
+
+    let mut dataplane = Dataplane::new(config, cmd_rx, dp_core, ctrl_core);
+    info!("Entering dataplane loop");
+    dataplane.run();
+}

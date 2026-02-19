@@ -16,6 +16,7 @@ use hyperflux_common::{
     VCPU_STACK_SIZE,
 };
 
+#[derive(Clone)]
 pub struct VmConfig {
     pub num_vcpus: usize,
     pub memory_size: u64,
@@ -82,10 +83,10 @@ pub struct VmOutput {
 pub struct Vm {
     _kvm_ctx: KvmContext,
     _vm_fd: VmFd,
-    vcpus: Vec<VCpu>,
+    pub vcpus: Vec<VCpu>,
     memory: MemoryRegion,
     config: VmConfig,
-    control: ControlPlane,
+    pub control: ControlPlane,
 }
 
 impl Vm {

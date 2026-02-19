@@ -1,3 +1,4 @@
+use std::ptr;
 use std::time::{Duration, Instant};
 
 use hyperflux_common::{
@@ -7,7 +8,7 @@ use hyperflux_common::{
 /// Default timeout for waiting for a ParkAck from the guest.
 pub const DEFAULT_PARK_ACK_TIMEOUT: Duration = Duration::from_micros(500);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum VcpuState {
     /// vCPU is not active, no core assigned.
     Dormant,
@@ -116,6 +117,27 @@ impl ControlPlane {
             VcpuState::Active(core_id) => Some(core_id),
             VcpuState::Parking(core_id) => Some(core_id),
             _ => None,
+        }
+    }
+
+    /// Read metrics from a vCPU's control block using volatile reads.
+    ///
+    /// Following Caladan's iokernel pattern: the guest runtime writes metrics
+    /// to the shared VcpuControlBlock, and the host orchestrator reads them
+    /// via volatile reads on the mmap'd memory region.
+    ///
+    /// Returns (runqueue_depth, queue_delay_ns, yield_count, steal_count).
+    pub fn read_metrics(&self, vcpu_id: usize) -> (u32, u64, u64, u64) {
+        assert!(vcpu_id < self.num_vcpus);
+        let block = unsafe {
+            &*(self.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *const VcpuControlBlock)
+        };
+        unsafe {
+            let depth = ptr::read_volatile(&block.runqueue_depth);
+            let delay = ptr::read_volatile(&block.queue_delay_ns);
+            let yields = ptr::read_volatile(&block.yield_count);
+            let steals = ptr::read_volatile(&block.steal_count);
+            (depth, delay, yields, steals)
         }
     }
 

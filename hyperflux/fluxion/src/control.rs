@@ -1,0 +1,340 @@
+//! Control plane for Fluxion.
+//!
+//! Provides a Unix socket server for VM lifecycle management.
+//! Mirrors Caladan's `control.c:control_loop()` pattern combined with
+//! Firecracker's REST-over-Unix-socket approach.
+//!
+//! The control thread runs an accept loop, deserializes JSON commands,
+//! and sends them to the dataplane thread via an MPSC channel.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+use serde::{Deserialize, Serialize};
+use tracing::{debug, error, info, warn};
+
+/// Default socket path for the Fluxion control plane.
+pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
+
+// ---------------------------------------------------------------------------
+// Wire protocol: JSON commands and responses
+// ---------------------------------------------------------------------------
+
+/// A command received from hf-ctl over the Unix socket.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ApiCommand {
+    /// Create a new VM with the given configuration.
+    Create { vcpus: usize, memory_mb: usize },
+    /// Load an ELF binary and boot a VM.
+    Boot { vm_id: usize, elf_path: String },
+    /// Destroy a running VM.
+    Destroy { vm_id: usize },
+    /// List all managed VMs.
+    List,
+    /// Get metrics for a specific VM (or all if vm_id is None).
+    Metrics { vm_id: Option<usize> },
+    /// Get Fluxion daemon status.
+    Info,
+    /// Request safe parking of a vCPU.
+    Park { vm_id: usize, vcpu_id: usize },
+}
+
+/// Response sent back to hf-ctl.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiResponse {
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+impl ApiResponse {
+    pub fn ok(message: impl Into<String>) -> Self {
+        Self {
+            success: true,
+            message: Some(message.into()),
+            data: None,
+        }
+    }
+
+    pub fn ok_with_data(message: impl Into<String>, data: serde_json::Value) -> Self {
+        Self {
+            success: true,
+            message: Some(message.into()),
+            data: Some(data),
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            message: Some(message.into()),
+            data: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal commands sent from control thread to dataplane
+// ---------------------------------------------------------------------------
+
+/// Internal command sent from the control thread to the dataplane thread.
+///
+/// Each command carries a oneshot sender for the response, so the control
+/// thread can block until the dataplane processes the command and respond
+/// to the client.
+pub struct InternalCommand {
+    pub api_cmd: ApiCommand,
+    pub response_tx: mpsc::Sender<ApiResponse>,
+}
+
+// ---------------------------------------------------------------------------
+// Control server
+// ---------------------------------------------------------------------------
+
+/// The control server listens on a Unix socket and dispatches commands
+/// to the dataplane thread.
+pub struct ControlServer {
+    socket_path: PathBuf,
+    cmd_tx: mpsc::Sender<InternalCommand>,
+}
+
+impl ControlServer {
+    /// Create a new control server.
+    pub fn new(socket_path: PathBuf, cmd_tx: mpsc::Sender<InternalCommand>) -> Self {
+        Self {
+            socket_path,
+            cmd_tx,
+        }
+    }
+
+    /// Run the control server loop. This blocks forever.
+    ///
+    /// Each client connection is handled sequentially (one command per
+    /// connection, like Caladan's control_add_client). This keeps the
+    /// implementation simple and avoids needing async I/O.
+    pub fn run(&self) -> std::io::Result<()> {
+        // Clean up stale socket file if it exists
+        if self.socket_path.exists() {
+            std::fs::remove_file(&self.socket_path)?;
+        }
+
+        // Ensure parent directory exists
+        if let Some(parent) = self.socket_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+
+        let listener = UnixListener::bind(&self.socket_path)?;
+        info!(
+            socket_path = %self.socket_path.display(),
+            "Fluxion control server started"
+        );
+
+        // Set socket permissions to 0666 so non-root clients can connect
+        set_socket_permissions(&self.socket_path);
+
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => {
+                    if let Err(e) = self.handle_connection(stream) {
+                        warn!(error = %e, "Error handling client connection");
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "Error accepting connection");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Handle a single client connection.
+    ///
+    /// Protocol: client sends one JSON line, server responds with one JSON line.
+    fn handle_connection(&self, stream: std::os::unix::net::UnixStream) -> std::io::Result<()> {
+        let reader = BufReader::new(&stream);
+        let mut writer = &stream;
+
+        for line in reader.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            debug!(cmd = %line, "Received command");
+
+            let response = match serde_json::from_str::<ApiCommand>(line) {
+                Ok(cmd) => self.dispatch_command(cmd),
+                Err(e) => ApiResponse::error(format!("Invalid JSON: {e}")),
+            };
+
+            let response_json = serde_json::to_string(&response).unwrap_or_else(|e| {
+                format!("{{\"success\":false,\"message\":\"Serialization error: {e}\"}}")
+            });
+
+            writeln!(writer, "{response_json}")?;
+            writer.flush()?;
+        }
+
+        Ok(())
+    }
+
+    /// Send a command to the dataplane and wait for a response.
+    fn dispatch_command(&self, cmd: ApiCommand) -> ApiResponse {
+        let (response_tx, response_rx) = mpsc::channel();
+
+        let internal = InternalCommand {
+            api_cmd: cmd,
+            response_tx,
+        };
+
+        if self.cmd_tx.send(internal).is_err() {
+            return ApiResponse::error("Dataplane thread is not running");
+        }
+
+        // Wait for the dataplane to process the command and respond
+        match response_rx.recv() {
+            Ok(response) => response,
+            Err(_) => ApiResponse::error("Dataplane dropped response channel"),
+        }
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        // Clean up socket file
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Set socket permissions to allow non-root access.
+fn set_socket_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)) {
+        warn!(error = %e, "Failed to set socket permissions");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_create_command() {
+        let json = r#"{"cmd":"create","vcpus":4,"memory_mb":64}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Create { vcpus, memory_mb } => {
+                assert_eq!(vcpus, 4);
+                assert_eq!(memory_mb, 64);
+            }
+            _ => panic!("Expected Create command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_boot_command() {
+        let json = r#"{"cmd":"boot","vm_id":0,"elf_path":"/abs/path/to/app"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Boot { vm_id, elf_path } => {
+                assert_eq!(vm_id, 0);
+                assert_eq!(elf_path, "/abs/path/to/app");
+            }
+            _ => panic!("Expected Boot command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_list_command() {
+        let json = r#"{"cmd":"list"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        assert!(matches!(cmd, ApiCommand::List));
+    }
+
+    #[test]
+    fn test_parse_destroy_command() {
+        let json = r#"{"cmd":"destroy","vm_id":2}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Destroy { vm_id } => assert_eq!(vm_id, 2),
+            _ => panic!("Expected Destroy command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_info_command() {
+        let json = r#"{"cmd":"info"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        assert!(matches!(cmd, ApiCommand::Info));
+    }
+
+    #[test]
+    fn test_parse_metrics_command_with_vm_id() {
+        let json = r#"{"cmd":"metrics","vm_id":1}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Metrics { vm_id } => assert_eq!(vm_id, Some(1)),
+            _ => panic!("Expected Metrics command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_metrics_command_without_vm_id() {
+        let json = r#"{"cmd":"metrics"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Metrics { vm_id } => assert_eq!(vm_id, None),
+            _ => panic!("Expected Metrics command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_park_command() {
+        let json = r#"{"cmd":"park","vm_id":0,"vcpu_id":2}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Park { vm_id, vcpu_id } => {
+                assert_eq!(vm_id, 0);
+                assert_eq!(vcpu_id, 2);
+            }
+            _ => panic!("Expected Park command"),
+        }
+    }
+
+    #[test]
+    fn test_api_response_ok() {
+        let resp = ApiResponse::ok("done");
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"success\":true"));
+        assert!(json.contains("\"message\":\"done\""));
+        assert!(!json.contains("\"data\""));
+    }
+
+    #[test]
+    fn test_api_response_error() {
+        let resp = ApiResponse::error("bad input");
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"success\":false"));
+    }
+
+    #[test]
+    fn test_api_response_with_data() {
+        let data = serde_json::json!({"vm_id": 42});
+        let resp = ApiResponse::ok_with_data("created", data);
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"vm_id\":42"));
+    }
+
+    #[test]
+    fn test_invalid_json_handling() {
+        let result = serde_json::from_str::<ApiCommand>("not json");
+        assert!(result.is_err());
+    }
+}

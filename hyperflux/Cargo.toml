@@ -1,13 +1,7 @@
 [workspace]
 resolver = "2"
-members = [
-    "hyperflux-common",
-    "hyperflux-vmm",
-]
-exclude = [
-    "hyperflux-fluxos",
-    "hyperflux-guest-apps",
-]
+members = ["hyperflux-common", "hyperflux-vmm", "fluxion", "hf-ctl"]
+exclude = ["hyperflux-fluxos", "hyperflux-guest-apps"]
 
 [workspace.package]
 version = "0.1.0"

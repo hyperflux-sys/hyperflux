@@ -54,7 +54,7 @@ impl Default for OrchestratorConfig {
 }
 
 /// Snapshot of a single vCPU's metrics, read from shared memory.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct VcpuMetrics {
     pub vcpu_id: usize,
     pub state: VcpuState,
@@ -66,7 +66,7 @@ pub struct VcpuMetrics {
 }
 
 /// Snapshot of an entire VM's metrics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct VmMetrics {
     pub vm_id: usize,
     pub vcpus: Vec<VcpuMetrics>,
@@ -185,8 +185,10 @@ impl Orchestrator {
 
     /// Read metrics from a VM's control plane.
     ///
-    /// In the full system, this reads from mmap'd shared memory.
-    /// For now, we read from the ControlPlane's VcpuState tracking.
+    /// Following Caladan's iokernel pattern: reads metrics directly from the
+    /// mmap'd shared VcpuControlBlock memory. The guest runtime publishes
+    /// runqueue_depth, queue_delay_ns, yield_count, and steal_count via
+    /// volatile writes; we read them back via volatile reads.
     pub fn read_vm_metrics(&self, vm_id: usize, control: &ControlPlane) -> VmMetrics {
         let num_vcpus = control.num_vcpus();
         let mut vcpus = Vec::with_capacity(num_vcpus);
@@ -194,17 +196,17 @@ impl Orchestrator {
         for i in 0..num_vcpus {
             let state = control.vcpu_state(i);
             let core_id = control.core_assignment(i);
+            let (runqueue_depth, queue_delay_ns, yield_count, steal_count) =
+                control.read_metrics(i);
 
             vcpus.push(VcpuMetrics {
                 vcpu_id: i,
                 state,
                 core_id,
-                // Metrics will be populated from shared memory in the full system;
-                // for now, infer from state
-                runqueue_depth: 0,
-                queue_delay_ns: 0,
-                yield_count: 0,
-                steal_count: 0,
+                runqueue_depth,
+                queue_delay_ns,
+                yield_count,
+                steal_count,
             });
         }
 

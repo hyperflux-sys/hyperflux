@@ -1,0 +1,24 @@
+[package]
+name = "fluxion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Fluxion: HyperFlux IoKernel — manages VMs and performs microsecond-scale core reallocation"
+
+[[bin]]
+name = "fluxion"
+path = "src/main.rs"
+
+[dependencies]
+hyperflux-vmm = { path = "../hyperflux-vmm" }
+hyperflux-common = { path = "../hyperflux-common" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
