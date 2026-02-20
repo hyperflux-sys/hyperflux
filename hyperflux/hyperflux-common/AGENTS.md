@@ -4,11 +4,13 @@ Shared types and constants used by both VMM and guest.
 
 ## Purpose
 
-Provides common definitions for memory layout, page table structures, and constants that must be consistent across the VMM host and guest binaries.
+Provides common definitions for memory layout, page table structures, control plane protocol, and networking protocol that must be consistent across the VMM host and guest binaries.
 
-## Key Constants
+## Modules
 
 ### Memory Layout (layout.rs)
+
+**Constants:**
 - `PAGE_SIZE`: 4096 bytes
 - `PAGE_SHIFT`: 12
 - `PML4_ADDR`: 0x1000 - Page Map Level 4 table location
@@ -27,38 +29,75 @@ Provides common definitions for memory layout, page table structures, and consta
 - `STACK_GUARD_PAGES`: 1 - Guard pages between page tables and stack region
 - `MAX_GPA`: `0x0000_000f_ffff_ffff` - Maximum guest physical address
 - `MAX_VCPUS`: 256 - Maximum supported vCPUs
+
+**Structs:**
 - `MemoryLayout`: Computes and validates memory layout (page tables, stacks, guard gap) for a VM configuration with methods (`validate`, `max_vcpus_for_memory`, `minimum_memory_for_vcpus`)
 - `MemoryLayoutError`: Actionable error types: `ZeroVcpus`, `TooManyVcpus`, `InsufficientMemory`, `StackPageTableOverlap`, `StackControlPlaneOverlap`, `MemoryBelowStackTop`
 
 ### Page Table Entries (vmem.rs)
+
 - `PAGE_PRESENT`: Bit 0 - Page is present
 - `PAGE_RW`: Bit 1 - Page is writable
 - `PAGE_USER`: Bit 2 - User-mode accessible
 - `PAGE_NX`: Bit 63 - No-execute
 - `PTE_ADDR_MASK`: `0x000F_FFFF_FFFF_F000` - Mask for physical address in PTE
 - `PAGE_TABLE_ENTRIES`: 512 - Number of entries per page table
-- `PageTableEntry`: Struct for x86_64 page table entries with methods for address and flag manipulation (`new`, `with_addr`, `with_present`, `with_writable`, `with_user`, `with_nx`, `is_present`, `addr`, `raw`)
+- `PageTableEntry`: Struct for x86_64 page table entries with address/flag manipulation methods
 
-### Control Plane (control.rs)
+### Control Plane Protocol (control.rs)
+
+**Constants:**
 - `CONTROL_PLANE_BASE`: 0x30000 - Base address for vCPU control blocks
 - `CONTROL_BLOCK_SIZE`: 64 bytes (cache-line aligned)
 - `VCPU_STACK_SIZE`: 0x4000 - Stack size per vCPU (16KB)
-- `CONTROL_PORT`: 0x510 - I/O port for guest -> host signaling
-- `ControlCommand`: Enum for host -> guest commands (`None`, `ParkRequest`, `Activate`)
-- `ControlStatus`: Enum for guest -> host status (`Idle`, `Running`, `ParkAck`, `Yield`, `Parked`)
-- `VcpuControlBlock`: Struct for MMIO-based communication (command, status, vcpu_id)
-- `control_block_addr(vcpu_id)`: Calculates address of a vCPU's control block
+- `CONTROL_PORT`: 0x510 - I/O port for guest → host signaling
 
-## Usage
+**Enums:**
+- `ControlCommand`: Host → guest commands (`None`, `ParkRequest`, `Activate`)
+- `ControlStatus`: Guest → host status (`Idle`, `Running`, `ParkAck`, `Yield`, `Parked`)
 
-```rust
-use hyperflux_common::{PAGE_SIZE, PML4_ADDR, GUEST_CODE_START, ControlCommand, ControlStatus, VcpuControlBlock};
-```
+**`VcpuControlBlock`** (64 bytes, cache-line aligned):
+
+| Offset | Field            | Direction     | Description                           |
+| ------ | ---------------- | ------------- | ------------------------------------- |
+| 0      | `command`        | Host → Guest  | `ControlCommand` enum as u8           |
+| 1      | `status`         | Guest → Host  | `ControlStatus` enum as u8            |
+| 2      | `vcpu_id`        | Both          | vCPU identifier                       |
+| 3      | `_pad0`          | -             | Alignment padding                     |
+| 4      | `runqueue_depth` | Guest → Host  | Number of runnable uThreads           |
+| 8      | `queue_delay_ns` | Guest → Host  | Latest average uThread queueing delay |
+| 16     | `yield_count`    | Guest → Host  | Cumulative voluntary yields           |
+| 24     | `steal_count`    | Guest → Host  | Cumulative work steals                |
+| 32     | `reserved`       | -             | 32 bytes reserved for future          |
+
+**Functions:**
+- `control_block_addr(vcpu_id)` - Calculates address of a vCPU's control block
+
+### Networking Protocol (net.rs)
+
+Shared data structures for zero-copy network I/O over shared memory ring buffers between FluxOS (guest) and VMM (host).
+
+**Memory layout** (within guest physical memory):
+- `NET_REGION_BASE`: Start of networking region
+- `NET_TX_RING_OFFSET`: 0x0000 - TX ring header offset
+- `NET_RX_RING_OFFSET`: 0x8000 - RX ring header offset
+
+**Constants:**
+- `NET_RING_SLOTS`: 16 (power of 2)
+- `NET_MTU`: 1500 bytes (Ethernet MTU)
+- `NET_CTRL_PORT`: I/O port for control commands
+- `NET_TX_DOORBELL_PORT`: I/O port for TX doorbell
+- `NET_RX_DOORBELL_PORT`: I/O port for RX doorbell
+
+**Structs:**
+- `NetRingHeader` (64-byte aligned): Ring buffer header with `head`, `tail`, `size`, `flags`. Producer/consumer protocol: TX guest→VMM, RX VMM→guest.
+- `NetPacketDesc`: Packet descriptor with `conn_id`, `len`, `flags`, and inline `data[NET_MTU]`.
+- `NetControlBlock` (64-byte aligned): Control command block for connect/listen/accept/close operations.
+
+**Packet flags:** `PKT_FLAG_FIN`, `PKT_FLAG_RST`, `PKT_FLAG_CONNECT_OK`, `PKT_FLAG_CONNECT_ERR`, `PKT_FLAG_ACCEPT_OK`
+
+**Ring flag:** `RING_FLAG_NEEDS_NOTIFY` - set by producer when doorbell is needed.
 
 ## no_std Support
 
-This crate supports `no_std` environments via the `std` feature flag (enabled by default). Disable for guest builds:
-
-```toml
-hyperflux-common = { path = "../hyperflux-common", default-features = false }
-```
+Supports `no_std` via the `std` feature flag (enabled by default). Disable for guest builds: `default-features = false`.

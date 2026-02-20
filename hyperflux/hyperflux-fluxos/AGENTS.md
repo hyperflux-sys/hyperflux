@@ -11,11 +11,12 @@ A minimal library OS that runs inside HyperFlux VMs, providing:
 - Safe parking protocol for vCPU management
 - Voluntary yield for idle core reclamation
 - MMIO-based control plane communication with VMM
+- Guest-side networking: `TcpStream` and `TcpListener` via shared-memory ring buffers
 
 ## Dual Role
 
 FluxOS serves as both a **library crate** and a **minimal guest kernel**:
-- **Library** (`lib.rs`): Exports threading/scheduling APIs for guest applications in `hyperflux-guest-apps`
+- **Library** (`lib.rs`): Exports threading/scheduling/networking APIs for guest applications in `hyperflux-guest-apps`
 - **Kernel**: Manages vCPU state, hardware exceptions, and the control plane interface with Fluxion
 
 ## Building
@@ -28,20 +29,18 @@ cargo build --release
 
 Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 
-## Memory Layout (32MB total)
+## Memory Layout
 
-- ELF segments loaded starting at 0x10000 (GUEST_CODE_START)
-- Control plane at 0x30000 (CONTROL_PLANE_BASE)
-- Per-vCPU boot stacks at STACK_TOP (0x100000) - (vcpu_id * VCPU_STACK_SIZE)
-- Stack pool: 0x100000–0x400000 (3MB, managed by `StackAllocator`)
-- Heap pool: 0x400000–0x2000000 (28MB, managed by `FluxHeapAllocator` via page_alloc → slab)
-- Thread stacks: 64KB each, dynamically allocated from the stack pool
+Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exact addresses):
+- ELF at `GUEST_CODE_START` (0x10000), control plane at `CONTROL_PLANE_BASE` (0x30000)
+- Stack pool: 0x100000–0x400000 (3MB), heap pool: 0x400000–0x2000000 (28MB)
+- Thread stacks: 64KB each from stack pool; networking at `NET_REGION_BASE`
 
 ## Modules
 
 - `serial`: Debug output via port 0x3F8
-- `sync`: Spinlock primitives
-- `thread`: `Thread`, `ThreadContext`, `ThreadState`, `JoinHandle`, `SpinLock`, `SpinLockGuard`
+- `sync`: Spinlock primitives (`RawSpinLock`, `SpinLock<T>`)
+- `thread`: `Thread`, `ThreadContext`, `ThreadState`, `JoinHandle`
 - `context`: Context switch assembly (`context_switch`, `context_switch_initial`, `context_switch_nosave`)
 - `sched`: Per-vCPU Scheduler, `spawn()`, `spawn_closure()`, `yield_now()`, `get_vcpu_id()`
 - `percpu`: Per-vCPU data structures (`PerVcpu`) and GS register management
@@ -49,6 +48,7 @@ Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 - `page_alloc`: Bitmap-based page allocator for the heap pool (0x400000–0x2000000)
 - `slab`: Slab allocator with 15 size classes (16B–256KB), per-class spin locks
 - `heap`: `FluxHeapAllocator` — `#[global_allocator]` implementing `GlobalAlloc` with per-vCPU magazine caching; enables `Box`, `Vec`, closures via the `alloc` crate
+- `net`: Guest-side networking — `TcpStream` (connect, send, recv, close) and `TcpListener` (bind, accept, close) via shared-memory ring buffers
 - `panic`: Default panic handler for guest isolation
 
 ### Heap Allocator Architecture (3-layer design)
@@ -62,67 +62,53 @@ FluxHeapAllocator (#[global_allocator])
 
 **Feature flags**: `alloc-slab` (default) selects the slab-based allocator; `alloc-buddy` selects an alternative buddy allocator.
 
-## Guest Application Entry Point (entry! macro)
+### Networking Architecture (net.rs)
 
-The `entry!` macro provides ergonomic, Linux-like application entry points:
-
-```rust
-#![no_std]
-#![no_main]
-
-use hyperflux_fluxos::{serial_println, spawn};
-
-// Single-vCPU application
-hyperflux_fluxos::entry!(main);
-
-fn main() {
-    serial_println!("Hello from main!");
-    let handle = spawn(worker).expect("spawn failed");
-    handle.join();
-}
-
-fn worker() {
-    serial_println!("Hello from worker!");
-}
+```
+Guest (FluxOS net.rs)                 Host (VMM NetBackend)
+┌──────────────────────┐             ┌──────────────────────┐
+│ TcpStream.send()     │──TX ring──> │ poll_tx() → host TCP │
+│ TcpStream.recv()     │<─RX ring── │ poll_rx() ← host TCP │
+│ TcpStream.connect()  │──ctrl cmd─> │ handle_control()     │
+│ TcpListener.bind()   │──ctrl cmd─> │   (Connect/Listen/   │
+│ TcpListener.accept() │<─ctrl rsp── │    Accept/Close)     │
+└──────────────────────┘             └──────────────────────┘
 ```
 
-### Multi-vCPU Applications
+**Data path (hot path — no VMExit unless ring was empty):**
+1. Guest writes packet data to TX ring slot
+2. Guest advances TX ring `head` (volatile write)
+3. If `NEEDS_NOTIFY` flag set, guest writes to doorbell port (triggers VMExit)
+4. VMM reads TX ring, sends via host TCP
 
-For applications that use multiple vCPUs with work-stealing:
+**Control path (cold — always VMExits):**
+- `issue_ctrl_command()`: writes to `NetControlBlock`, triggers `NET_CTRL_PORT` VMExit, busy-waits for response
+- Protected by `CTRL_LOCK` spinlock (one control command at a time)
 
-```rust
-hyperflux_fluxos::entry!(main, vcpus = 4);
+**NetError enum**: `RingFull`, `ConnectionClosed`, `ConnectionRefused`, `InvalidAddress`, `BindFailed`, `ControlFailed`
 
-fn main() {
-    // Runs only on vCPU 0
-    // Other vCPUs automatically enter scheduler loop
-    serial_println!("Main on vCPU 0");
-}
-```
+## Guest Application Entry Point
 
-**Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start` function - the macro generates these.
+The `entry!` macro provides ergonomic application entry points with automatic BSS clearing, scheduler init, and panic handler. See `hyperflux-guest-apps/AGENTS.md` for usage examples.
+
+- `entry!(main)` — single-vCPU application
+- `entry!(main, vcpus = N)` — multi-vCPU application (other vCPUs auto-enter scheduler loop)
+
+**Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`.
 
 ## Thread Spawning
 
-Two APIs for spawning threads:
+- `spawn(fn()) -> Result<JoinHandle, ()>` — zero-allocation function pointer spawn
+- `spawn_closure(Box<dyn FnOnce()>) -> Result<JoinHandle, ()>` — closure-based spawn (double-boxing for thin pointer in r12)
+- `JoinHandle::join()` — block until thread completes
 
-### `spawn(fn())` - Zero-allocation function pointer spawn
-```rust
-fn worker() { /* ... */ }
-let handle = spawn(worker).expect("spawn failed");
-handle.join();
-```
+## Networking
 
-### `spawn_closure(Box<dyn FnOnce()>)` - Closure-based spawn
-```rust
-let value = 42u32;
-let handle = spawn_closure(Box::new(move || {
-    serial_println!("Captured: {}", value);
-})).expect("spawn failed");
-handle.join();
-```
+Guest-side TCP via shared-memory ring buffers:
+- `TcpStream`: `connect(ip, port)`, `send(&[u8])`, `recv(&mut [u8])`, `close()`
+- `TcpListener`: `bind(port, backlog)`, `accept()`, `close()`
 
-**Note**: `spawn_closure` uses double-boxing (`Box<Box<dyn FnOnce()>>`) to create a thin pointer that fits in the r12 register. Closures are heap-allocated via `FluxHeapAllocator`.
+See `hyperflux-common/AGENTS.md` for ring buffer protocol details.
 
 ## Threading Model
 
@@ -135,12 +121,9 @@ handle.join();
 
 ## vCPU ID Detection
 
-FluxOS uses a high-performance detection mechanism:
-- **Per-vCPU Data**: Each vCPU has a `PerVcpu` structure stored in the `GS` segment base.
-- **`this_vcpu_id()`**: After scheduler initialization, this function reads the vCPU ID from the `PerVcpu` struct via the `rdgsbase` instruction.
-- **Early Boot**: Before GS base is set up, the vCPU ID is detected by analyzing the initial stack pointer (`RSP`), as boot stacks are placed at predictable offsets from `STACK_TOP`.
-- **`get_vcpu_id()`**: Legacy alias or internal helper for ID detection.
-- **Setup**: The `entry!` macro handles the initial GS base setup and `PerVcpu` allocation.
+- Post-init: reads from `PerVcpu` struct via `rdgsbase` instruction (`this_vcpu_id()`)
+- Early boot: detected from initial RSP offset before GS base setup
+- `entry!` macro handles GS base setup automatically
 
 ## Context Switching
 
@@ -161,8 +144,3 @@ FluxOS writes status:
 - RUNNING: Actively scheduling
 - PARK_ACK: Safe to deschedule
 - YIELD: No work, idle
-
-## Future Work
-
-- Preemptive scheduling via timer interrupts
-- pthread-compatible API bridge for application transparency (partially addressed by `entry!` macro)

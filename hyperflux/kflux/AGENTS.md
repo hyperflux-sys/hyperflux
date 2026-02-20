@@ -1,0 +1,109 @@
+# kflux
+
+kFlux kernel module for microsecond-scale VM core scheduling.
+
+## Purpose
+
+A Linux kernel module inspired by Caladan's `ksched` that provides accelerated core scheduling for HyperFlux VMs. Uses shared memory with generation-counter signaling for microsecond-scale core actuation, avoiding syscall overhead in the hot path.
+
+## Architecture
+
+```
+Userspace (Fluxion)                    Kernel (kFlux)
+┌──────────────────┐                  ┌────────────────────────┐
+│ KfluxHandle      │                  │ kflux_main.c            │
+│                  │                  │                          │
+│  activate():     │──shm write──>    │  cpuidle handler polls   │
+│   gen++, action  │                  │  shm gen counter         │
+│                  │                  │                          │
+│  flush():        │──IOC_START──>    │  kflux_poll_shm()        │
+│                  │                  │  process all pending     │
+│                  │                  │                          │
+│  park():         │──IOC_PARK───>    │  block thread until      │
+│                  │                  │  woken by activate       │
+└──────────────────┘                  └────────────────────────┘
+         mmap'd shared memory: kflux_shm_core[256]
+```
+
+## Files
+
+### kflux.h (UAPI header)
+
+Defines the user-kernel ABI:
+
+- **Character device**: major 281, minor 0
+- **API version**: 1
+
+**Shared memory structure** (`struct kflux_shm_core`, 64-byte aligned):
+
+| Field        | Direction     | Description                           |
+| ------------ | ------------- | ------------------------------------- |
+| `gen`        | User → Kernel | Generation counter (epoch)            |
+| `vcpu_tid`   | User → Kernel | TID of vCPU thread to manage          |
+| `target_core`| User → Kernel | Physical core to pin to               |
+| `action`     | User → Kernel | `IDLE`(0), `ACTIVATE`(1), `DEACTIVATE`(2) |
+| `mwait_hint` | User → Kernel | MWAIT hint for idle power state       |
+| `last_gen`   | Kernel → User | Last processed generation             |
+| `busy`       | Kernel → User | Core is busy processing               |
+| `status`     | Kernel → User | Result: `OK`(0), `BUSY`(1), `ERR_TID`(2), `ERR_CORE`(3), `ERR_PERM`(4) |
+
+**IOCTL commands:**
+
+| IOCTL              | Code | Description                                |
+| ------------------ | ---- | ------------------------------------------ |
+| `KFLUX_IOC_START`  | 1    | Process pending shared-memory commands     |
+| `KFLUX_IOC_PARK`   | 2    | Park calling thread (block until woken)    |
+| `KFLUX_IOC_INTR`   | 3    | Send batched IPIs to cores (bitmask)       |
+| `KFLUX_IOC_GET_API_VER` | 4 | Get API version                          |
+| `KFLUX_IOC_GETTID` | 5    | Get calling thread's TID                   |
+
+### kflux_main.c (module implementation)
+
+Core functions:
+
+- **`kflux_do_activate()`**: Pins a task to a core using direct kernel APIs (`set_cpus_allowed_ptr`, `wake_up_process`). Replaces the userspace `sched_setaffinity` syscall.
+- **`kflux_do_deactivate()`**: Unpins a task, resets affinity to all online CPUs. Sends SIGUSR1 to trigger VMExit.
+- **`kflux_idle()`**: cpuidle handler that replaces the system idle handler. Runs ON each idle core using `this_cpu_ptr()` for per-CPU state. Busy-polls shared memory generation counter → processes commands without cross-core IPC.
+- **`kflux_mwait_on_addr()`**: Power-efficient wait using MONITOR/MWAIT instructions (falls back to `udelay` polling).
+- **`kflux_poll_shm()`**: IOCTL-driven fallback path for non-idle cores.
+- **`kflux_cpuidle_hijack()`**: Replaces `cpuidle_driver.states[0].enter` with `kflux_idle`, forces `state_count=1`.
+- **`kflux_send_ipi_batch()`**: Sends IPIs to cores specified by bitmask (like Caladan's `KSCHED_IOC_INTR`).
+- **`kflux_mmap()`**: Maps shared memory to userspace (cacheable mapping, not uncached — ordering via generation counter).
+
+**Per-CPU state** (`struct kflux_percpu`):
+- `running_task`: currently pinned task on this core
+- `last_gen`: last processed generation for this core
+
+## Building
+
+```bash
+cd hyperflux/kflux
+make
+# Output: kflux.ko
+```
+
+## Loading/Unloading
+
+```bash
+# Load
+sudo insmod kflux.ko
+
+# Verify
+lsmod | grep kflux
+ls -la /dev/kflux
+
+# Unload
+sudo rmmod kflux
+```
+
+## Rust Userspace Bindings
+
+See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `activate()`, `deactivate()`, `flush()`, `spin_wait_complete()`, `park()`.
+
+## Safety Rules for AI Agents
+
+- **`kflux_shm_core` in `kflux.h` must exactly match `KfluxShmCore` in `kflux.rs`** — any field reordering or size change breaks the mmap interface
+- **Per-CPU state** is only safely accessed via `this_cpu_ptr()` from the local cpuidle handler — never access another core's per-CPU state directly
+- **Generation counter ordering**: `smp_store_release` / `smp_load_acquire` — do NOT use plain reads/writes for the gen counter
+- **SIGUSR1**: Fluxion must install a no-op handler before spawning vCPU threads, otherwise SIGUSR1 from deactivation kills the process
+- **cpuidle hijack**: backup original state in `kflux_cpuidle_hijack()`, restore in `kflux_cpuidle_unhijack()` — failure to restore causes system instability on module unload

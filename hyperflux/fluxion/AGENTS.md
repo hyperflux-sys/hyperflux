@@ -1,0 +1,94 @@
+# fluxion
+
+Fluxion: The HyperFlux IoKernel — manages VMs and performs microsecond-scale core reallocation.
+
+## Purpose
+
+A long-running daemon modeled after Caladan's iokernel that manages VMs with microsecond-scale core reallocation. Runs two threads:
+
+- **Dataplane thread** (dedicated core): busy-polls VM metrics from shared memory and actuates core reallocation decisions via kFlux shm or `sched_setaffinity`.
+- **Control thread** (separate core): Unix socket server for VM lifecycle management via `hf-ctl`.
+
+For the architecture diagram, see the root [AGENTS.md](../../AGENTS.md).
+
+## Modules
+
+### main.rs
+
+Daemon entry point:
+- CLI parsing via `clap` (control core, dataplane core, allowed cores, socket path)
+- CPU topology scanning (sysfs)
+- SIGUSR1 no-op handler installation (required for kFlux deactivation signals)
+- Control thread spawning + pinning
+- Dataplane thread pinning + loop entry
+
+### control.rs
+
+Unix socket control server:
+- `ControlServer`: Listens on a Unix socket (default: `/var/run/fluxion.sock`)
+- Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
+- `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`
+- `InternalCommand`: wraps `ApiCommand` + oneshot response channel for async dispatch to dataplane
+- Thread-safe via `mpsc` channel (control → dataplane)
+
+### dataplane.rs
+
+Caladan-style dataplane polling loop:
+- `Dataplane`: Main struct holding managed VMs, orchestrator, kFlux handle, config
+- `run()`: Infinite busy-poll loop mirroring Caladan's `dataplane_loop()`:
+  1. Process control commands (non-blocking `try_recv`)
+  2. Collect metrics from all running VMs via shared memory
+  3. Run orchestrator policy (`plan_reallocations`)
+  4. Actuate decisions (kFlux fast path or `sched_setaffinity` fallback)
+  5. Clean up stopped VMs
+- Dual-path actuation:
+  - `actuate_via_kflux()`: writes to shared memory, flushes, spins for completion
+  - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
+- VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`
+
+### managed_vm.rs
+
+VM lifecycle wrapper for the dataplane:
+- `ManagedVm`: Wraps `Vm` + `ControlPlane` + vCPU thread management
+- `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
+- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux
+- `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with I/O handling, net backend, and control plane
+- `wait_shutdown()`: Sends SIGUSR1 to vCPU threads to break `KVM_RUN`, then joins
+- **Safety invariant**: `vm` field must be declared before `control` (drop ordering)
+- `VmInfo`: Serializable snapshot for API responses
+- `VmStatus`: `Created` → `Running` → `Stopped`
+
+### topology.rs
+
+CPU topology scanner (sysfs):
+- `Topology::scan()`: reads `/sys/devices/system/cpu/cpu*/topology/` for core_id, package_id, NUMA node
+- `ht_sibling()`: finds hyperthreading sibling
+- `auto_select_cores()`: picks control + dataplane cores (first available + HT sibling, following Caladan's `sched_init()`)
+- `vm_cores()`: computes available cores for VMs (all except control + dataplane)
+- `parse_cpu_list()`: parses "0-3,5,7-9" format
+- `pin_thread_to_core()`: wraps `sched_setaffinity`
+
+## Dependencies
+
+- `hyperflux-vmm`: VM creation, orchestrator, kFlux bindings, control plane
+- `hyperflux-common`: shared types and constants
+- `clap`: CLI argument parsing
+- `serde` + `serde_json`: JSON serialization for the Unix socket protocol
+- `tracing` + `tracing-subscriber`: structured logging
+
+## Running
+
+```bash
+sudo ./target/release/fluxion                           # Auto-detect cores
+sudo ./target/release/fluxion --control-core 0 --dataplane-core 1  # Explicit
+sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
+```
+
+**Note**: Root needed for kFlux access. Without kFlux, Fluxion falls back to `sched_setaffinity`.
+
+## Key Design Decisions
+
+1. **Single-threaded dataplane**: all VM management happens on the dataplane thread to avoid locking. Control commands dispatched via channel.
+2. **Caladan-inspired**: mirrors Caladan's iokernel with separate control + dataplane threads on dedicated cores.
+3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
+4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.

@@ -15,17 +15,7 @@ hyperflux-guest-apps/
 ├── link.ld                 # Linker script: code at 0x10000, BSS symbols
 ├── src/lib.rs              # Minimal lib (placeholder for shared utilities)
 └── examples/
-    ├── heap/               # Heap-related examples
-    │   ├── heap_vec.rs     # Vector allocation/deallocation
-    │   ├── heap_box.rs     # Box allocation
-    │   ├── heap_arc.rs     # Arc (Atomic Reference Counting)
-    │   ├── heap_btree.rs   # BTreeMap allocation
-    │   ├── heap_string.rs  # String manipulation
-    │   ├── heap_hash.rs    # HashMap allocation
-    │   ├── heap_stress.rs  # Multi-threaded heap stress test
-    │   ├── heap_mag.rs     # Magazine cache validation
-    │   ├── heap_slab.rs    # Slab allocator validation
-    │   └── heap_page.rs    # Page allocator validation
+    ├── heap/               # Heap allocator tests (10 examples)
     ├── print_exit.rs       # Spawn + join single thread
     ├── counter.rs          # 4 threads, AtomicU32 increment to 40
     ├── simple_boot.rs      # FluxOS boot test (single vCPU)
@@ -39,75 +29,32 @@ hyperflux-guest-apps/
 
 ## Examples
 
-### print_exit (using `entry!` macro)
+| Example | Entry Style | Description |
+|---------|-------------|-------------|
+| `print_exit` | `entry!(main)` | Spawn one thread, join, exit |
+| `counter` | `entry!(main)` | 4 threads increment AtomicU32 to 40 |
+| `many_threads` | `entry!(main)` | 40 threads in batches of 8, counter to 320 |
+| `stack_guard` | `entry!(main)` | Deep recursion to trigger guard page fault |
+| `closure_spawn` | `entry!(main)` | Closure-based spawn with value capture |
+| `simple_boot` | `entry!(main)` | Minimal FluxOS boot test |
+| `simple_halt` | raw `_start` | VMM infrastructure test (no FluxOS scheduler) |
+| `percpu_test` | `entry!(main, vcpus=4)` | Multi-vCPU identification |
+| `work_stealing` | `entry!(main, vcpus=4)` | Cross-vCPU work stealing |
+| `heap/*` (10) | `entry!(main)` | Slab allocator validation: size classes, reuse, alignment, OOM, multi-vCPU stress, fragmentation, bootstrap, dealloc |
 
-Minimal threading demonstration using the ergonomic `entry!` macro:
-1. Uses `hyperflux_fluxos::entry!(main)` for automatic boot setup
-2. Spawns one thread that prints "Hello from spawned thread!"
-3. Joins the thread via `JoinHandle::join()`
-4. Prints "thread joined, exiting" and halts
-
-### counter (using `entry!` macro)
-
-Cooperative multithreading stress test:
-1. Uses `hyperflux_fluxos::entry!(main)` for automatic boot setup
-2. Spawns 4 threads, each incrementing a shared `AtomicU32` 10 times
-3. Each thread calls `yield_now()` between increments to exercise context switching
-4. Joins all 4 threads
-5. Prints final counter value (expected: 40) and halts
-
-### many_threads (using `entry!` macro)
-
-Scalability test for cooperative multithreading:
-1. Spawns 40 threads in batches of 8
-2. Each thread increments a shared counter 8 times, calling `yield_now()`
-3. Joins all 40 threads and verifies completion
-
-### stack_guard (using `entry!` macro)
-
-Safety test for stack overflow protection:
-1. Spawns a thread that performs deep recursion
-2. Verifies that the stack guard (unmapped page) correctly triggers a fault
-
-### closure_spawn (using `entry!` macro)
-
-Demonstrates closure-based thread spawning:
-1. Uses `hyperflux_fluxos::entry!(main)` for automatic boot setup
-2. Spawns a closure that captures a local variable
-3. Joins the thread and verifies output
-
-### simple_boot (using `entry!` macro)
-
-Minimal boot test using `entry!(main)` for automatic boot setup.
-
-### percpu_test, work_stealing (using `entry!` macro)
-
-Multi-vCPU tests using `entry!(main, vcpus = N)` for automatic boot setup with multiple vCPUs. The macro handles BSS clearing, per-vCPU scheduler initialization, and coordination across cores.
-
-### simple_halt (raw `_start`)
-
-Low-level VMM infrastructure test using raw `_start` (not the `entry!` macro). Tests the VMM's ability to boot guests without FluxOS scheduler initialization.
-
-## Writing a New Example (Modern API)
-
-New examples should use the `entry!` macro for automatic boot setup:
+## Writing a New Example
 
 ```rust
 #![no_std]
 #![no_main]
 
 use hyperflux_fluxos::{serial_println, spawn};
-use hyperflux_fluxos::sched::get_vcpu_id;
 
-// Automatic boot setup: BSS clearing, scheduler init, panic handler
-hyperflux_fluxos::entry!(main);
+hyperflux_fluxos::entry!(main);  // or entry!(main, vcpus = N)
 
 fn main() {
-    serial_println!("Hello from vCPU {}!", get_vcpu_id());
-    
     let handle = spawn(worker).expect("spawn failed");
     handle.join();
-    
     serial_println!("Done!");
 }
 
@@ -116,85 +63,26 @@ fn worker() {
 }
 ```
 
-### Multi-vCPU Applications
-
-For applications using multiple vCPUs:
-
-...
-
-**Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`.
-
-### Heap-Related Examples
-
-Examples in the `examples/heap/` directory demonstrate the FluxOS 3-layer heap allocator, including magazine caches, slab allocators, and page-level management. These examples cover `Vec`, `Box`, `Arc`, `String`, and various collections.
-
-## Legacy Pattern (Raw `_start`)
-
-For low-level tests or special cases requiring manual boot control:
-
-```rust
-#![no_std]
-#![no_main]
-
-use core::arch::asm;
-use core::panic::PanicInfo;
-use hyperflux_fluxos::sched::{init_scheduler, spawn};
-use hyperflux_fluxos::serial_println;
-
-unsafe extern "C" {
-    static __bss_start: u8;
-    static __bss_end: u8;
-}
-
-unsafe fn clear_bss() { /* zero BSS region */ }
-fn get_vcpu_id_from_rsp() -> usize { /* ... */ }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
-    unsafe { clear_bss() };
-    let vcpu_id = get_vcpu_id_from_rsp();
-    init_scheduler(vcpu_id);
-    // ... application logic ...
-    loop { unsafe { asm!("hlt") } }
-}
-
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    serial_println!("PANIC: {}", info);
-    loop { unsafe { asm!("hlt") } }
-}
-```
+**Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`. For low-level tests needing manual boot control, use the raw `_start` pattern (see `simple_halt.rs` for reference).
 
 **After creating the example:**
 1. Add `[[example]]` entry in `Cargo.toml`
 2. Add the example name to `GUEST_APPS_EXAMPLES` in `hyperflux-vmm/build.rs`
 3. Add a corresponding integration test in `hyperflux-vmm/tests/fluxos_guest_apps.rs` (or `tests/fluxos_heap.rs` if applicable)
 
-## Building
-
-```bash
-# Build individual example
-cargo build --release --example print_exit --target x86_64-unknown-none
-cargo build --release --example counter --target x86_64-unknown-none
-
-# Automatic build (triggered by VMM build.rs)
-cd ../hyperflux-vmm && cargo build
-```
-
-The VMM's `build.rs` automatically builds all registered examples as ELF binaries.
-
 ## FluxOS API Used
 
 | API | Module | Description |
 |-----|--------|-------------|
-| `entry!(main)` / `entry!(main, vcpus = N)` | `hyperflux_fluxos` | Declarative entry point macro - handles BSS clearing, scheduler init, panic handler |
-| `init_scheduler(vcpu_id)` | `hyperflux_fluxos::sched` | Initialize per-vCPU local scheduler (called automatically by `entry!`) |
-| `spawn(fn())` | `hyperflux_fluxos::sched` | Spawn a new thread from function pointer, returns `Result<JoinHandle, ()>` |
-| `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::sched` | Spawn a new thread from closure, returns `Result<JoinHandle, ()>` |
-| `yield_now()` | `hyperflux_fluxos` | Cooperatively yield to next runnable thread |
-| `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until spawned thread completes |
+| `entry!(main)` / `entry!(main, vcpus = N)` | `hyperflux_fluxos` | Declarative entry point macro |
+| `spawn(fn())` | `hyperflux_fluxos::sched` | Spawn thread from function pointer |
+| `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::sched` | Spawn thread from closure |
+| `yield_now()` | `hyperflux_fluxos` | Cooperative yield |
+| `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until thread completes |
 | `get_vcpu_id()` | `hyperflux_fluxos::sched` | Get current vCPU ID |
-| `serial_println!()` | `hyperflux_fluxos` | Print to serial port (0x3f8) for VMM-side capture |
+| `serial_println!()` | `hyperflux_fluxos` | Print to serial port (0x3f8) |
+| `TcpStream::connect()` | `hyperflux_fluxos::net` | TCP connect via VMM |
+| `TcpListener::bind()` | `hyperflux_fluxos::net` | TCP listen via VMM |
 
 ## Linker Script (link.ld)
 
@@ -202,10 +90,3 @@ The VMM's `build.rs` automatically builds all registered examples as ELF binarie
 - Sections: `.text` (entry `_start` first), `.rodata`, `.data`, `.bss`
 - Exports `__bss_start` / `__bss_end` symbols for BSS clearing
 - Discards `.eh_frame`, `.note*`, `.comment*`
-
-## Future Work
-
-- More multi-vCPU examples with work-stealing
-- Preemption demonstration examples
-- Mutex/synchronization primitive examples
-- pthread-compatible interface examples
