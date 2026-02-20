@@ -7,10 +7,11 @@ pub mod allocator;
 pub mod serial;
 pub mod context;
 pub mod heap;
+pub mod net;
 pub mod page_alloc;
-pub mod slab;
 pub mod percpu;
 pub mod sched;
+pub mod slab;
 pub mod sync;
 pub mod thread;
 

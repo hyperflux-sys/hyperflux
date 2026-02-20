@@ -17,20 +17,24 @@ pub const MAX_GPA: u64 = 0x0000_000f_ffff_ffff;
 pub const MAX_VCPUS: usize = 256;
 
 /// Stack pool start address (same as STACK_TOP, start of 3MB stack pool for thread stacks)
-pub const STACK_POOL_START: usize = 0x100000;   // == STACK_TOP as usize
+pub const STACK_POOL_START: usize = 0x100000; // == STACK_TOP as usize
 /// Stack pool end address (exclusive), 3MB total
-pub const STACK_POOL_END: usize = 0x400000;     // 3MB stack pool
+pub const STACK_POOL_END: usize = 0x400000; // 3MB stack pool
 /// Heap pool start address (where slab allocator manages memory)
 pub const HEAP_POOL_START: usize = 0x400000;
-/// Heap pool end address (exclusive), 28MB total
-pub const HEAP_POOL_END: usize = 0x2000000;     // 28MB heap pool (up to 32MB total)
+/// Heap pool end address (exclusive). The last 64KB of VM memory is reserved
+/// for the network I/O ring buffer region (NET_REGION_BASE..NET_REGION_BASE+NET_REGION_SIZE).
+pub const HEAP_POOL_END: usize = 0x1FF0000; // ~27.9MB heap pool
 /// Default VM memory size for FluxOS guests (32MB)
 pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2000000;
 
 // Compile-time validation of memory layout invariants
 const _: () = assert!(STACK_POOL_START == STACK_TOP as usize);
 const _: () = assert!(STACK_POOL_END == HEAP_POOL_START);
-const _: () = assert!(HEAP_POOL_END == DEFAULT_VM_MEMORY_SIZE as usize);
+// Heap pool + net region = total VM memory
+const _: () = assert!(
+    HEAP_POOL_END + crate::net::NET_REGION_SIZE as usize == DEFAULT_VM_MEMORY_SIZE as usize
+);
 const _: () = assert!(STACK_POOL_END > STACK_POOL_START);
 const _: () = assert!(HEAP_POOL_END > HEAP_POOL_START);
 
@@ -84,10 +88,7 @@ pub enum MemoryLayoutError {
     /// No vCPUs requested.
     ZeroVcpus,
     /// Requested more vCPUs than MAX_VCPUS.
-    TooManyVcpus {
-        requested: usize,
-        max: usize,
-    },
+    TooManyVcpus { requested: usize, max: usize },
     /// Memory too small to hold page tables + guard + stacks.
     InsufficientMemory {
         memory_size: u64,
@@ -107,10 +108,7 @@ pub enum MemoryLayoutError {
         num_vcpus: usize,
     },
     /// Memory too small to cover STACK_TOP.
-    MemoryBelowStackTop {
-        memory_size: u64,
-        stack_top: u64,
-    },
+    MemoryBelowStackTop { memory_size: u64, stack_top: u64 },
 }
 
 impl core::fmt::Display for MemoryLayoutError {
@@ -191,8 +189,7 @@ impl MemoryLayout {
             });
         }
 
-        let pages_needed =
-            (memory_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
+        let pages_needed = (memory_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
         let pt_pages =
             (pages_needed + PT_ENTRIES_PER_TABLE as u64 - 1) / PT_ENTRIES_PER_TABLE as u64;
         let pt_end = PT_ADDR + pt_pages * PAGE_SIZE as u64;
@@ -237,8 +234,7 @@ impl MemoryLayout {
             return 0;
         }
 
-        let pages_needed =
-            (memory_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
+        let pages_needed = (memory_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
         let pt_pages =
             (pages_needed + PT_ENTRIES_PER_TABLE as u64 - 1) / PT_ENTRIES_PER_TABLE as u64;
         let pt_end = PT_ADDR + pt_pages * PAGE_SIZE as u64;
@@ -337,7 +333,10 @@ mod tests {
         let result = MemoryLayout::validate(257, 0x800000, VCPU_STACK_SIZE);
         assert!(matches!(
             result.unwrap_err(),
-            MemoryLayoutError::TooManyVcpus { requested: 257, max: 256 }
+            MemoryLayoutError::TooManyVcpus {
+                requested: 257,
+                max: 256
+            }
         ));
     }
 
@@ -370,7 +369,13 @@ mod tests {
         let err = MemoryLayout::validate(64, 0x800000, VCPU_STACK_SIZE).unwrap_err();
         let msg = err.to_string();
         // Should contain both addresses and vCPU count
-        assert!(msg.contains("64"), "message should mention vCPU count: {msg}");
-        assert!(msg.contains("0x"), "message should contain hex addresses: {msg}");
+        assert!(
+            msg.contains("64"),
+            "message should mention vCPU count: {msg}"
+        );
+        assert!(
+            msg.contains("0x"),
+            "message should contain hex addresses: {msg}"
+        );
     }
 }
