@@ -5,8 +5,8 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use hyperflux_vmm::control::ControlPlane;
@@ -55,7 +55,8 @@ pub struct VmInfo {
 pub struct ManagedVm {
     pub id: VmId,
     pub vm: Vm,
-    pub control: Arc<Mutex<ControlPlane>>,
+    /// Lock-free control plane. All methods take `&self` — no Mutex needed.
+    pub control: Arc<ControlPlane>,
     pub config: VmConfig,
     pub status: VmStatus,
     pub elf_path: Option<String>,
@@ -68,14 +69,14 @@ pub struct ManagedVm {
     /// Handles to vCPU threads (populated after boot).
     vcpu_handles: Vec<JoinHandle<()>>,
     /// Serial output collected from the VM.
-    pub serial_output: Arc<Mutex<Vec<u8>>>,
+    pub serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl ManagedVm {
     /// Create a new managed VM (not yet booted).
     pub fn new(id: VmId, config: VmConfig) -> hyperflux_vmm::Result<Self> {
         let vm = Vm::new(config.clone())?;
-        let control = Arc::new(Mutex::new(ControlPlane::empty()));
+        let control = Arc::new(ControlPlane::empty());
 
         Ok(Self {
             id,
@@ -88,7 +89,7 @@ impl ManagedVm {
             priority: 0,
             shutdown: Arc::new(AtomicBool::new(false)),
             vcpu_handles: Vec::new(),
-            serial_output: Arc::new(Mutex::new(Vec::new())),
+            serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
@@ -119,7 +120,7 @@ impl ManagedVm {
         // MemoryRegion) lives for the lifetime of this ManagedVm, and
         // field drop order ensures `vm` outlives `control` (see struct doc).
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
-        *self.control.lock().unwrap() = vm_control;
+        self.control = Arc::new(vm_control);
 
         // Spawn vCPU threads
         self.spawn_vcpu_threads()?;
@@ -188,11 +189,14 @@ impl ManagedVm {
     ///
     /// This is essentially `Vm::run()`'s inner loop extracted into a function
     /// that can run independently within the Fluxion process.
+    ///
+    /// The `control` parameter is `Arc<ControlPlane>` — all methods are `&self`,
+    /// so no Mutex is needed for vCPU threads to report status changes.
     fn vcpu_thread_main(
         mut vcpu: hyperflux_vmm::vcpu::VCpu,
         shutdown: Arc<AtomicBool>,
-        control: Arc<Mutex<ControlPlane>>,
-        serial_output: Arc<Mutex<Vec<u8>>>,
+        control: Arc<ControlPlane>,
+        serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
     ) {
         let vcpu_id = vcpu.id();
         loop {
@@ -218,20 +222,19 @@ impl ManagedVm {
                         let guest_vcpu_id = (value >> 8) as usize;
                         let status = (value & 0xFF) as u8;
                         debug!(vcpu_id, guest_vcpu_id, status, "Control port IO");
-                        control
-                            .lock()
-                            .unwrap()
-                            .handle_io_status(guest_vcpu_id, status);
+                        // Lock-free: handle_io_status takes &self
+                        control.handle_io_status(guest_vcpu_id, status);
                     }
                 }
                 Ok(VcpuRunResult::MmioWrite { addr, data }) => {
                     if addr >= CONTROL_PLANE_BASE {
-                        control.lock().unwrap().handle_mmio_write(addr, &data);
+                        // Lock-free: handle_mmio_write takes &self
+                        control.handle_mmio_write(addr, &data);
                     }
                 }
                 Ok(VcpuRunResult::MmioRead { addr }) => {
                     if addr >= CONTROL_PLANE_BASE {
-                        let _ = control.lock().unwrap().handle_mmio_read(addr);
+                        let _ = control.handle_mmio_read(addr);
                     }
                 }
                 Ok(VcpuRunResult::Shutdown) => {

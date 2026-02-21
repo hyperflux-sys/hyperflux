@@ -40,6 +40,12 @@ pub enum ApiCommand {
     Info,
     /// Request safe parking of a vCPU.
     Park { vm_id: usize, vcpu_id: usize },
+    /// Wake a dormant vCPU on a specific core.
+    Wake {
+        vm_id: usize,
+        vcpu_id: usize,
+        core_id: usize,
+    },
 }
 
 /// Response sent back to hf-ctl.
@@ -337,6 +343,24 @@ mod tests {
                 assert_eq!(vcpu_id, 2);
             }
             _ => panic!("Expected Park command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_wake_command() {
+        let json = r#"{"cmd":"wake","vm_id":1,"vcpu_id":0,"core_id":3}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Wake {
+                vm_id,
+                vcpu_id,
+                core_id,
+            } => {
+                assert_eq!(vm_id, 1);
+                assert_eq!(vcpu_id, 0);
+                assert_eq!(core_id, 3);
+            }
+            _ => panic!("Expected Wake command"),
         }
     }
 

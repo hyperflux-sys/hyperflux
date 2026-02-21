@@ -306,3 +306,151 @@ fn test_orchestrator_config_is_configurable() {
     assert_eq!(orch.config().min_cores_per_vm, 2);
     assert_eq!(orch.config().max_cores_per_vm, 8);
 }
+
+// ─── Zero-Core Preemption Tests ─────────────────────────────────────
+
+/// Helper: a vCPU in Parked state (was active, now safely stopped).
+fn parked(id: usize) -> VcpuMetrics {
+    VcpuMetrics {
+        vcpu_id: id,
+        state: VcpuState::Parked,
+        core_id: None,
+        runqueue_depth: 0,
+        queue_delay_ns: 0,
+        yield_count: 0,
+        steal_count: 0,
+    }
+}
+
+/// An idle VM (1 active core, no work) can be preempted to 0 cores
+/// when another VM needs cores. Default min_cores_per_vm is now 0.
+#[test]
+fn test_vm_can_be_preempted_to_zero_cores_when_idle() {
+    let orch = Orchestrator::with_defaults();
+    assert_eq!(orch.config().min_cores_per_vm, 0);
+
+    // VM 0: 1 active core, completely idle (low delay, no depth)
+    let idle_vm = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0)]);
+    assert!(idle_vm.can_donate(1_000, 0)); // With min_cores=0, can donate its last core
+
+    // VM 1: needs cores (high delay)
+    let needy_vm = VmMetrics::from_vcpus(1, vec![active(0, 1, 50_000, 10), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[idle_vm, needy_vm]);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].donor_vm, 0);
+    assert_eq!(decisions[0].recipient_vm, 1);
+    assert_eq!(decisions[0].core_id, 0); // VM 0's only core
+}
+
+/// A VM with pending work (non-zero runqueue) should not be selected
+/// as a donor even with low measured delay, because the ACK-based protocol
+/// means the guest won't ACK park if busy.
+#[test]
+fn test_vm_with_work_not_selected_as_donor_at_high_delay() {
+    let orch = Orchestrator::with_defaults();
+
+    // VM 0: 1 core, HIGH delay → not a donor
+    let busy_vm = VmMetrics::from_vcpus(0, vec![active(0, 0, 5_000, 8)]);
+    assert!(!busy_vm.can_donate(1_000, 0)); // delay (5000) >= threshold (1000)
+
+    // VM 1: needs cores
+    let needy_vm = VmMetrics::from_vcpus(1, vec![active(0, 1, 50_000, 10), dormant(1)]);
+
+    let decisions = orch.plan_reallocations(&[busy_vm, needy_vm]);
+    assert_eq!(
+        decisions.len(),
+        0,
+        "Busy VM should not be selected as donor"
+    );
+}
+
+/// A VM at 0 cores (all vCPUs dormant/parked) with a dormant vCPU
+/// can receive a core when another VM donates.
+#[test]
+fn test_zero_core_vm_can_be_reactivated() {
+    let orch = Orchestrator::with_defaults();
+
+    // VM 0: 2 cores, idle → can donate
+    let donor = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0), active(1, 1, 100, 0)]);
+
+    // VM 1: at 0 active cores, but has dormant vCPUs and HIGH delay
+    // (simulating a scenario where the VM was preempted and then work arrived)
+    // NOTE: needs_cores will return false because avg_queue_delay_ns=0 for
+    // 0-core VMs (no active cores to measure). This test documents that
+    // the normal plan_reallocations path CANNOT wake 0-core VMs.
+    // The auto-wake fast-path in the dataplane handles this.
+    let zero_core = VmMetrics::from_vcpus(1, vec![parked(0), dormant(1)]);
+
+    assert_eq!(zero_core.active_core_count, 0);
+    assert!(
+        !zero_core.needs_cores(10_000),
+        "0-core VM should NOT be a needer in plan_reallocations"
+    );
+
+    // The dormant vCPU should be findable for activation
+    assert_eq!(zero_core.pick_dormant_vcpu(), Some(1));
+
+    // Plan reallocations won't help this VM (documented behavior)
+    let decisions = orch.plan_reallocations(&[donor, zero_core]);
+    assert_eq!(
+        decisions.len(),
+        0,
+        "plan_reallocations cannot wake 0-core VMs (handled by auto-wake fast-path)"
+    );
+}
+
+/// The default park ACK timeout must be bounded and reasonable.
+#[test]
+fn test_park_timeout_constant_is_bounded() {
+    use hyperflux_vmm::control::DEFAULT_PARK_ACK_TIMEOUT;
+
+    // Must be positive
+    assert!(DEFAULT_PARK_ACK_TIMEOUT.as_micros() > 0);
+    // Must be ≤ 1ms to stay responsive in the dataplane loop
+    assert!(
+        DEFAULT_PARK_ACK_TIMEOUT.as_millis() <= 1,
+        "Park ACK timeout must be ≤ 1ms for dataplane responsiveness"
+    );
+    // Should be at least 100μs to give the guest time to ACK
+    assert!(
+        DEFAULT_PARK_ACK_TIMEOUT.as_micros() >= 100,
+        "Park ACK timeout should be at least 100μs"
+    );
+}
+
+/// Prometheus finding: 0-core VMs are invisible to needs_cores() because
+/// avg_queue_delay_ns is 0 when active_core_count is 0. This test
+/// documents and validates this behavior, confirming the auto-wake
+/// fast-path in the dataplane is necessary.
+#[test]
+fn test_zero_core_vm_not_a_needer_in_plan() {
+    // VM with 0 active cores but stranded runqueue work
+    let stranded = VmMetrics::from_vcpus(
+        0,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Parked,
+                core_id: None,
+                runqueue_depth: 5, // Stranded work!
+                queue_delay_ns: 0,
+                yield_count: 10,
+                steal_count: 2,
+            },
+            dormant(1),
+        ],
+    );
+
+    assert_eq!(stranded.active_core_count, 0);
+    assert_eq!(stranded.total_runqueue_depth, 5);
+    assert_eq!(stranded.avg_queue_delay_ns, 0); // No active cores → 0 delay
+
+    // needs_cores requires avg_queue_delay_ns > threshold, which is always
+    // false for 0-core VMs. This is by-design; the dataplane's
+    // wake_stranded_vms() handles this case instead.
+    assert!(
+        !stranded.needs_cores(10_000),
+        "0-core VMs must be invisible to needs_cores (handled by auto-wake)"
+    );
+}

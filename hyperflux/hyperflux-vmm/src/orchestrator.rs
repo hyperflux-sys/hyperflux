@@ -47,7 +47,10 @@ impl Default for OrchestratorConfig {
             queue_delay_grant_threshold_ns: 10_000,  // 10μs
             queue_delay_reclaim_threshold_ns: 1_000, // 1μs
             min_hold_time: Duration::from_micros(100),
-            min_cores_per_vm: 1,
+            min_cores_per_vm: 0, // Protocol-based safety, no floor needed.
+            // Actuation uses bounded_wait_park_ack + cancel_park
+            // to ensure safe preemption (S3).
+            // Host-side auto-wake detects stranded 0-core VMs (Caladan pattern).
             max_cores_per_vm: 16,
         }
     }
@@ -118,6 +121,12 @@ impl VmMetrics {
     }
 
     /// Can this VM donate cores?
+    ///
+    /// SAFETY: With `min_cores == 0`, a VM with 1 active core and low queue
+    /// delay will be selected as a donor. If work has just been enqueued but
+    /// the delay hasn't been measured yet, the VM may be incorrectly selected.
+    /// The ACK-based protocol mitigates this: the guest won't ACK park if it
+    /// has pending work, causing the host to timeout and skip the decision.
     pub fn can_donate(&self, threshold_ns: u64, min_cores: usize) -> bool {
         self.active_core_count > min_cores && self.avg_queue_delay_ns < threshold_ns
     }
@@ -390,7 +399,7 @@ mod tests {
         assert_eq!(config.poll_interval_us, 10);
         assert_eq!(config.queue_delay_grant_threshold_ns, 10_000);
         assert_eq!(config.queue_delay_reclaim_threshold_ns, 1_000);
-        assert_eq!(config.min_cores_per_vm, 1);
+        assert_eq!(config.min_cores_per_vm, 0); // Protocol-based safety
         assert_eq!(config.max_cores_per_vm, 16);
     }
 

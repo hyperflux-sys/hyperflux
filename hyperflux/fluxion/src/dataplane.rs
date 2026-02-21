@@ -8,6 +8,9 @@
 
 use std::sync::mpsc;
 
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, VmMetrics};
 use tracing::{debug, error, info, warn};
@@ -106,6 +109,13 @@ impl Dataplane {
 
             // 4. Run orchestrator policy (if we have running VMs)
             if !metrics.is_empty() {
+                // Priority 1: Wake stranded 0-core VMs (fast-path).
+                // Mirrors Caladan's sched_detect_io_for_idle_runtime().
+                // Must run BEFORE plan_reallocations so newly woken VMs
+                // aren't immediately donated away.
+                self.wake_stranded_vms(&metrics);
+
+                // Priority 2: Normal reallocation policy
                 let decisions = self.orchestrator.plan_reallocations(&metrics);
 
                 // 5. Actuate decisions
@@ -141,6 +151,11 @@ impl Dataplane {
             ApiCommand::Metrics { vm_id } => self.cmd_metrics(vm_id),
             ApiCommand::Info => self.cmd_info(),
             ApiCommand::Park { vm_id, vcpu_id } => self.cmd_park(vm_id, vcpu_id),
+            ApiCommand::Wake {
+                vm_id,
+                vcpu_id,
+                core_id,
+            } => self.cmd_wake(vm_id, vcpu_id, core_id),
         }
     }
 
@@ -239,8 +254,7 @@ impl Dataplane {
         let mut all_metrics = Vec::new();
         for vm in target_vms {
             if vm.status == VmStatus::Running {
-                let control = vm.control.lock().unwrap();
-                let metrics = self.orchestrator.read_vm_metrics(vm.id, &control);
+                let metrics = self.orchestrator.read_vm_metrics(vm.id, &vm.control);
                 all_metrics.push(metrics);
             }
         }
@@ -287,7 +301,7 @@ impl Dataplane {
         // IMPORTANT: We must use the shared ControlPlane (vm.control), not
         // vm.vm.control — the latter was replaced with an empty placeholder
         // during boot when we extracted it for shared access.
-        vm.control.lock().unwrap().request_park(vcpu_id);
+        vm.control.request_park(vcpu_id);
         ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}"))
     }
 
@@ -296,8 +310,7 @@ impl Dataplane {
         let mut metrics = Vec::new();
         for vm in &self.vms {
             if vm.is_running() {
-                let control = vm.control.lock().unwrap();
-                metrics.push(self.orchestrator.read_vm_metrics(vm.id, &control));
+                metrics.push(self.orchestrator.read_vm_metrics(vm.id, &vm.control));
             }
         }
         metrics
@@ -315,11 +328,11 @@ impl Dataplane {
 
     /// Actuate a reallocation decision.
     ///
-    /// Uses kFlux (fast path) if available, otherwise falls back to
-    /// sched_setaffinity (slower but kernel-module-free).
+    /// Protocol: park → ACK → deactivate → activate (S3: ACK-before-deactivate).
     ///
-    /// After successful actuation, records the allocation for hysteresis
-    /// tracking and updates the ControlPlane state.
+    /// Fully lock-free — all ControlPlane methods use per-vCPU AtomicU64.
+    ///
+    /// On timeout, cancels the park request and skips this decision.
     fn actuate(&mut self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
         debug!(
             donor_vm = decision.donor_vm,
@@ -328,6 +341,50 @@ impl Dataplane {
             "Actuating reallocation"
         );
 
+        // Step 1: Write the park command to shared memory (lock-free)
+        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
+            donor.control.request_park(decision.donor_vcpu);
+        } else {
+            return;
+        }
+
+        // Step 2: Spin-wait on shared-memory status (lock-free volatile reads).
+        // Timeout bound: 500µs to stay responsive in the dataplane loop.
+        let deadline = Instant::now() + Duration::from_micros(500);
+        let park_acked = if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm)
+        {
+            loop {
+                if donor.control.poll_park_status(decision.donor_vcpu) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            }
+        } else {
+            false
+        };
+
+        if !park_acked {
+            // Guest didn't ACK — cancel park state and skip this decision.
+            if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
+                donor.control.cancel_park(decision.donor_vcpu);
+            }
+            warn!(
+                donor_vm = decision.donor_vm,
+                donor_vcpu = decision.donor_vcpu,
+                "Park ACK timeout, skipping reallocation"
+            );
+            return;
+        }
+
+        // Step 3: Guest ACK'd — confirm Parked state (lock-free atomic store)
+        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
+            donor.control.confirm_park(decision.donor_vcpu);
+        }
+
+        // Step 4: Safe to deactivate via kFlux or affinity
         if self.kflux.is_some() {
             self.actuate_via_kflux(decision);
         } else {
@@ -335,30 +392,124 @@ impl Dataplane {
         }
 
         // Record allocation for hysteresis tracking.
-        // Without this, the min_hold_time protection never activates.
         self.orchestrator.record_allocation(
             decision.recipient_vm,
             decision.recipient_vcpu,
             decision.core_id,
         );
 
-        // Update ControlPlane state so the orchestrator sees correct state.
-        // Without this, the ControlPlane still thinks the donor vCPU is Active
-        // and the recipient is Dormant after kFlux/affinity actuation.
-        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
-            donor
-                .control
-                .lock()
-                .unwrap()
-                .request_park(decision.donor_vcpu);
-        }
+        // Activate the recipient vCPU on the freed core (lock-free)
         if let Some(recipient) = self.vms.iter().find(|vm| vm.id == decision.recipient_vm) {
             recipient
                 .control
-                .lock()
-                .unwrap()
                 .activate_on_core(decision.recipient_vcpu, decision.core_id);
         }
+    }
+
+    /// Detect 0-core VMs with stranded work and auto-wake a dormant vCPU.
+    ///
+    /// Mirrors Caladan's `sched_detect_io_for_idle_runtime()`: the host
+    /// detects when a parked kthread/VM has pending runqueue work and
+    /// re-wakes it. This is necessary because `needs_cores()` returns
+    /// false for 0-core VMs (avg_queue_delay_ns == 0 when no active cores).
+    fn wake_stranded_vms(&mut self, metrics: &[VmMetrics]) {
+        for vm_metrics in metrics {
+            // Only care about VMs at 0 active cores with pending work
+            if vm_metrics.active_core_count > 0 || vm_metrics.total_runqueue_depth == 0 {
+                continue;
+            }
+
+            // Find a dormant vCPU to activate
+            let dormant_vcpu = match vm_metrics.pick_dormant_vcpu() {
+                Some(v) => v,
+                None => continue,
+            };
+
+            // Find a free core from the VM core pool
+            let core = match self.find_free_core() {
+                Some(c) => c,
+                None => continue, // No free core — orchestrator will preempt next cycle
+            };
+
+            // Directly activate without going through plan_reallocations
+            if let Some(vm) = self.vms.iter().find(|vm| vm.id == vm_metrics.vm_id) {
+                vm.control.activate_on_core(dormant_vcpu, core);
+
+                // Record for hysteresis so plan_reallocations doesn't immediately
+                // preempt the newly woken core on this same cycle.
+                self.orchestrator
+                    .record_allocation(vm_metrics.vm_id, dormant_vcpu, core);
+
+                info!(
+                    vm_id = vm_metrics.vm_id,
+                    vcpu = dormant_vcpu,
+                    core,
+                    "Auto-woke stranded 0-core VM"
+                );
+            }
+        }
+    }
+
+    /// Find an unassigned core from the VM core pool.
+    ///
+    /// A core is "free" if no VM currently has an Active or Parking vCPU
+    /// assigned to it.
+    fn find_free_core(&self) -> Option<usize> {
+        let assigned: HashSet<usize> = self
+            .vms
+            .iter()
+            .filter(|vm| vm.is_running())
+            .flat_map(|vm| {
+                (0..vm.control.num_vcpus())
+                    .filter_map(|i| vm.control.core_assignment(i))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        self.vm_cores
+            .iter()
+            .find(|c| !assigned.contains(c))
+            .copied()
+    }
+
+    /// Handle Wake command: activate a dormant vCPU on a specific core.
+    fn cmd_wake(&mut self, vm_id: VmId, vcpu_id: usize, core_id: usize) -> ApiResponse {
+        let vm = match self.vms.iter().find(|vm| vm.id == vm_id) {
+            Some(vm) => vm,
+            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        };
+
+        if !vm.is_running() {
+            return ApiResponse::error(format!("VM {vm_id} is not running"));
+        }
+
+        if vcpu_id >= vm.config.num_vcpus {
+            return ApiResponse::error(format!(
+                "vCPU {vcpu_id} does not exist (VM has {} vCPUs)",
+                vm.config.num_vcpus
+            ));
+        }
+
+        if !self.vm_cores.contains(&core_id) {
+            return ApiResponse::error(format!("Core {core_id} is not in the VM core pool"));
+        }
+
+        // Validate the vCPU is actually dormant or parked before waking
+        {
+            let state = vm.control.vcpu_state(vcpu_id);
+            if !matches!(
+                state,
+                hyperflux_vmm::control::VcpuState::Dormant
+                    | hyperflux_vmm::control::VcpuState::Parked
+            ) {
+                return ApiResponse::error(format!(
+                    "vCPU {vcpu_id} is {state:?}, must be Dormant or Parked to wake"
+                ));
+            }
+        }
+
+        vm.control.activate_on_core(vcpu_id, core_id);
+        ApiResponse::ok(format!("Woke VM {vm_id} vCPU {vcpu_id} on core {core_id}"))
     }
 
     /// Fast path: actuate via kFlux shared memory.

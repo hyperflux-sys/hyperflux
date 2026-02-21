@@ -56,27 +56,31 @@ impl PageAllocator {
         for word_idx in 0..BITMAP_WORDS {
             loop {
                 let word = self.bitmap[word_idx].load(Ordering::Acquire);
-                if word != !0u64 {
-                    let free_bit = (!word).trailing_zeros() as usize;
-                    if free_bit < 64 {
-                        let new_word = word | (1u64 << free_bit);
-                        if self.bitmap[word_idx]
-                            .compare_exchange(word, new_word, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            let page_idx = word_idx * 64 + free_bit;
-                            if page_idx < TOTAL_PAGES {
-                                return (HEAP_POOL_START + page_idx * PAGE_SIZE) as *mut u8;
-                            }
-
-                            self.bitmap[word_idx]
-                                .fetch_and(!(1u64 << free_bit), Ordering::Release);
-                        }
-
-                        continue;
-                    }
+                if word == !0u64 {
+                    break; // All bits set — skip to next word
                 }
-                break;
+
+                let free_bit = (!word).trailing_zeros() as usize;
+                if free_bit >= 64 {
+                    break; // No free bit found — skip to next word
+                }
+
+                let page_idx = word_idx * 64 + free_bit;
+                if page_idx >= TOTAL_PAGES {
+                    // This bit (and all higher bits in this word) map to pages
+                    // beyond the heap pool. No point retrying this word.
+                    break;
+                }
+
+                let new_word = word | (1u64 << free_bit);
+                if self.bitmap[word_idx]
+                    .compare_exchange(word, new_word, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return (HEAP_POOL_START + page_idx * PAGE_SIZE) as *mut u8;
+                }
+
+                // CAS failed (contention) — retry this word
             }
         }
 

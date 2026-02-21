@@ -75,6 +75,18 @@ enum Command {
         #[arg(long)]
         vcpu: usize,
     },
+    /// Wake a dormant vCPU on a specific core.
+    Wake {
+        /// VM ID.
+        #[arg(long)]
+        vm: usize,
+        /// vCPU ID to wake.
+        #[arg(long)]
+        vcpu: usize,
+        /// Physical core ID to assign.
+        #[arg(long)]
+        core: usize,
+    },
 }
 
 fn main() {
@@ -99,6 +111,9 @@ fn main() {
         Command::Info => json!({"cmd": "info"}),
         Command::Park { vm, vcpu } => {
             json!({"cmd": "park", "vm_id": vm, "vcpu_id": vcpu})
+        }
+        Command::Wake { vm, vcpu, core } => {
+            json!({"cmd": "wake", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
         }
     };
 
@@ -278,5 +293,14 @@ mod tests {
     fn test_park_command_json() {
         let cmd = json!({"cmd": "park", "vm_id": 0, "vcpu_id": 2});
         assert_eq!(cmd["vcpu_id"], 2);
+    }
+
+    #[test]
+    fn test_wake_command_json() {
+        let cmd = json!({"cmd": "wake", "vm_id": 1, "vcpu_id": 0, "core_id": 3});
+        assert_eq!(cmd["cmd"], "wake");
+        assert_eq!(cmd["vm_id"], 1);
+        assert_eq!(cmd["vcpu_id"], 0);
+        assert_eq!(cmd["core_id"], 3);
     }
 }
