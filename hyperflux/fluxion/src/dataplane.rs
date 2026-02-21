@@ -341,36 +341,44 @@ impl Dataplane {
             "Actuating reallocation"
         );
 
+        // Look up donor and recipient once to avoid redundant Vec scans on the hot path.
+        let donor_idx = match self.vms.iter().position(|vm| vm.id == decision.donor_vm) {
+            Some(i) => i,
+            None => return,
+        };
+        let recipient_idx = match self
+            .vms
+            .iter()
+            .position(|vm| vm.id == decision.recipient_vm)
+        {
+            Some(i) => i,
+            None => return,
+        };
+
         // Step 1: Write the park command to shared memory (lock-free)
-        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
-            donor.control.request_park(decision.donor_vcpu);
-        } else {
-            return;
-        }
+        self.vms[donor_idx]
+            .control
+            .request_park(decision.donor_vcpu);
 
         // Step 2: Spin-wait on shared-memory status (lock-free volatile reads).
         // Timeout bound: 500µs to stay responsive in the dataplane loop.
         let deadline = Instant::now() + Duration::from_micros(500);
-        let park_acked = if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm)
-        {
-            loop {
-                if donor.control.poll_park_status(decision.donor_vcpu) {
-                    break true;
-                }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                std::thread::yield_now();
+        let park_acked = loop {
+            if self.vms[donor_idx]
+                .control
+                .poll_park_status(decision.donor_vcpu)
+            {
+                break true;
             }
-        } else {
-            false
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::yield_now();
         };
 
         if !park_acked {
             // Guest didn't ACK — cancel park state and skip this decision.
-            if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
-                donor.control.cancel_park(decision.donor_vcpu);
-            }
+            self.vms[donor_idx].control.cancel_park(decision.donor_vcpu);
             warn!(
                 donor_vm = decision.donor_vm,
                 donor_vcpu = decision.donor_vcpu,
@@ -380,9 +388,9 @@ impl Dataplane {
         }
 
         // Step 3: Guest ACK'd — confirm Parked state (lock-free atomic store)
-        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
-            donor.control.confirm_park(decision.donor_vcpu);
-        }
+        self.vms[donor_idx]
+            .control
+            .confirm_park(decision.donor_vcpu);
 
         // Step 4: Safe to deactivate via kFlux or affinity
         if self.kflux.is_some() {
@@ -399,11 +407,9 @@ impl Dataplane {
         );
 
         // Activate the recipient vCPU on the freed core (lock-free)
-        if let Some(recipient) = self.vms.iter().find(|vm| vm.id == decision.recipient_vm) {
-            recipient
-                .control
-                .activate_on_core(decision.recipient_vcpu, decision.core_id);
-        }
+        self.vms[recipient_idx]
+            .control
+            .activate_on_core(decision.recipient_vcpu, decision.core_id);
     }
 
     /// Detect 0-core VMs with stranded work and auto-wake a dormant vCPU.
@@ -555,6 +561,7 @@ impl Dataplane {
                 if tid > 0 {
                     unsafe {
                         let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_ZERO(&mut cpuset);
                         // Set ALL online CPUs to unpin the donor
                         for core in &self.vm_cores {
                             libc::CPU_SET(*core, &mut cpuset);

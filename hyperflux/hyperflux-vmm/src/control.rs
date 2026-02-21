@@ -307,8 +307,10 @@ impl ControlPlane {
         disc == STATE_YIELDED
     }
 
+    /// Alias for `vcpu_state()` — prefer `vcpu_state()` in new code.
+    #[inline]
     pub fn state(&self, vcpu_id: usize) -> VcpuState {
-        VcpuState::from_packed(self.vcpu_states[vcpu_id].load(Ordering::Acquire))
+        self.vcpu_state(vcpu_id)
     }
 
     /// Handle a status update from a vCPU thread (IO port path).
@@ -430,7 +432,7 @@ mod tests {
     #[test]
     fn test_control_state_transitions() {
         let mut memory = AlignedMemory::new(0x100000);
-        let mut cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let cp = ControlPlane::new(2, memory.as_mut_ptr());
 
         cp.activate(0);
         assert_eq!(cp.state(0), VcpuState::Active(0));
@@ -442,7 +444,7 @@ mod tests {
     #[test]
     fn test_handle_mmio_write_park_ack() {
         let mut memory = AlignedMemory::new(0x100000);
-        let mut cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let cp = ControlPlane::new(2, memory.as_mut_ptr());
 
         cp.activate(0);
         cp.request_park(0);
@@ -455,7 +457,7 @@ mod tests {
     #[test]
     fn test_handle_mmio_write_yield() {
         let mut memory = AlignedMemory::new(0x100000);
-        let mut cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let cp = ControlPlane::new(2, memory.as_mut_ptr());
 
         cp.activate(0);
         cp.handle_mmio_write(CONTROL_PLANE_BASE + 1, &[ControlStatus::Yield as u8]);

@@ -135,7 +135,8 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
   }
 
   /* Release previous task on this core (like Caladan's ksched_next_tid) */
-  kflux_cleanup_core(p);
+  if (p)
+    kflux_cleanup_core(p);
 
   if (unlikely(tid == 0))
     return 0;
@@ -165,7 +166,8 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
    * This prevents use-after-free if the task exits while we hold it.
    */
   get_task_struct(t);
-  p->running_task = t;
+  if (p)
+    p->running_task = t;
 
   /* Wake the task if it's sleeping (e.g., parked on KFLUX_IOC_PARK) */
   wake_up_process(t);
@@ -212,7 +214,7 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
   rcu_read_unlock();
 
   /* Clean up the local task reference if it matches */
-  if (p->running_task && task_pid_nr(p->running_task) == tid) {
+  if (p && p->running_task && task_pid_nr(p->running_task) == tid) {
     kflux_cleanup_core(p);
   }
 
