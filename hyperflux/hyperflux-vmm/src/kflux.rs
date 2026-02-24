@@ -66,7 +66,6 @@ pub struct KfluxShmCore {
     // Written by userspace (Fluxion), read by kernel
     pub generation: AtomicU32,
     pub vcpu_tid: AtomicI32,
-    pub target_core: AtomicU32,
     pub action: AtomicU32,
     pub mwait_hint: AtomicU32,
 
@@ -75,8 +74,8 @@ pub struct KfluxShmCore {
     pub busy: AtomicU32,
     pub status: AtomicU32,
 
-    // Reserved
-    pub _rsv: [u64; 3],
+    // Reserved (4 bytes implicit padding + 4 × u64 = 36 bytes → 64 total)
+    pub _rsv: [u64; 4],
 }
 
 /// Handle to the kFlux kernel module.
@@ -181,7 +180,6 @@ impl KfluxHandle {
         // Write command fields using atomic stores with Relaxed ordering.
         // Ordering is established by the generation counter's Release below.
         shm.vcpu_tid.store(vcpu_tid, Ordering::Relaxed);
-        shm.target_core.store(core_id as u32, Ordering::Relaxed);
         shm.action.store(KFLUX_ACT_ACTIVATE, Ordering::Relaxed);
 
         // Bump generation counter with release semantics (atomic fetch_add)
@@ -205,7 +203,6 @@ impl KfluxHandle {
         let shm = self.core_shm(core_id);
 
         shm.vcpu_tid.store(vcpu_tid, Ordering::Relaxed);
-        shm.target_core.store(core_id as u32, Ordering::Relaxed);
         shm.action.store(KFLUX_ACT_DEACTIVATE, Ordering::Relaxed);
 
         shm.generation.fetch_add(1, Ordering::Release);
@@ -266,20 +263,24 @@ impl KfluxHandle {
     /// Park the calling thread via kFlux.
     ///
     /// The thread will sleep in the kernel until woken by a
-    /// kflux_do_activate() call. More efficient than futex/condvar.
-    pub fn park(&self) -> Result<()> {
+    /// kflux_do_activate() call. Before sleeping, kflux_park()
+    /// self-dispatches any pending command for this core (Caladan pattern).
+    ///
+    /// Returns the CPU id (>= 0) on successful wakeup via kFlux,
+    /// or an error if woken by a spurious signal.
+    pub fn park(&self) -> Result<i32> {
         let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_PARK) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
-                return Ok(()); // Woken by signal, expected
+                return Err(Error::InvalidConfig("park: spurious wakeup".to_string()));
             }
             return Err(Error::InvalidConfig(format!(
                 "KFLUX_IOC_PARK failed: {}",
                 err
             )));
         }
-        Ok(())
+        Ok(ret as i32)
     }
 
     /// Get the API version of the loaded kFlux module.

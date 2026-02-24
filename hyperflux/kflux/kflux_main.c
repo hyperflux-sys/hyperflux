@@ -71,6 +71,9 @@ static dev_t kflux_devno;
 static bool kflux_initialized;
 static bool has_mwait;
 
+/* Forward declaration — used by kflux_poll_shm before definition */
+static void kflux_ipi_handler(void *unused);
+
 /* cpuidle hijack state — backup so we can restore on module unload */
 static struct cpuidle_state backup_idle_state;
 static int backup_state_count;
@@ -119,28 +122,26 @@ static void kflux_cleanup_core(struct kflux_percpu *p) {
  * The ioctl path also calls this but per-CPU state is only updated
  * from the local cpuidle handler.
  */
-static int kflux_do_activate(struct kflux_shm_core *shm,
-                             struct kflux_percpu *p) {
+static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
+                             unsigned int core) {
   struct task_struct *t;
   pid_t tid = shm->vcpu_tid;
-  unsigned int core = shm->target_core;
   int ret;
 
-  if (core >= nr_cpu_ids || !cpu_online(core)) {
+  if (unlikely(core >= nr_cpu_ids || !cpu_online(core))) {
     shm->status = KFLUX_STATUS_ERR_CORE;
     return -EINVAL;
   }
 
   /* Release previous task on this core (like Caladan's ksched_next_tid) */
-  if (p)
-    kflux_cleanup_core(p);
+  kflux_cleanup_core(p);
 
   if (unlikely(tid == 0))
     return 0;
 
   rcu_read_lock();
   t = kflux_lookup_task(tid);
-  if (!t) {
+  if (unlikely(!t)) {
     rcu_read_unlock();
     shm->status = KFLUX_STATUS_ERR_TID;
     return -ESRCH;
@@ -152,21 +153,15 @@ static int kflux_do_activate(struct kflux_shm_core *shm,
    * This is how Caladan does it (ksched_main.c:147).
    */
   ret = set_cpus_allowed_ptr(t, cpumask_of(core));
-  if (ret) {
+  if (unlikely(ret)) {
     rcu_read_unlock();
     shm->status = KFLUX_STATUS_ERR_PERM;
     return ret;
   }
 
-  /*
-   * Take a reference to the task (like Caladan's ksched_next_tid:154).
-   * Only when we have per-CPU state to track it — remote dispatch (p == NULL)
-   * must NOT take a reference since nobody would call put_task_struct().
-   */
-  if (p) {
-    get_task_struct(t);
-    p->running_task = t;
-  }
+  /* Take a reference (like Caladan's ksched_next_tid:154) */
+  get_task_struct(t);
+  p->running_task = t;
 
   /* Wake the task if it's sleeping (e.g., parked on KFLUX_IOC_PARK) */
   wake_up_process(t);
@@ -224,14 +219,14 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
 /*
  * kflux_dispatch_cmd - Dispatch a single command from a shm slot
  *
- * Shared between the ioctl polling path and the cpuidle handler.
+ * Always called on the LOCAL core with a valid per-CPU pointer.
  * Reads the action field and calls the appropriate handler.
  */
 static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
-                               struct kflux_percpu *p) {
+                               struct kflux_percpu *p, unsigned int core) {
   switch (READ_ONCE(shm->action)) {
   case KFLUX_ACT_ACTIVATE:
-    kflux_do_activate(shm, p);
+    kflux_do_activate(shm, p, core);
     break;
   case KFLUX_ACT_DEACTIVATE:
     kflux_do_deactivate(shm, p);
@@ -250,17 +245,23 @@ static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
  * This is the ioctl-driven fallback path — used for cores that are
  * not idle. The cpuidle handler handles idle cores directly.
  *
- * NOTE: Per-CPU state is accessed for the local CPU only. For remote
- * cores, we dispatch commands without updating per-CPU state (the
- * remote core's cpuidle handler will handle its own per-CPU state).
+ * LOCAL core: claim gen via cmpxchg + dispatch with this_cpu_ptr.
+ * REMOTE cores: do NOT cmpxchg or dispatch — just note the change
+ * and send a batched IPI. The remote core's cpuidle handler or
+ * kflux_park handler will self-dispatch when it wakes.
  */
 static void kflux_poll_shm(void) {
   unsigned int i;
   unsigned int max_cores = min_t(unsigned int, nr_cpu_ids, KFLUX_MAX_CORES);
   int local_cpu;
+  cpumask_var_t ipi_mask;
 
   if (!kflux_shm)
     return;
+
+  if (!alloc_cpumask_var(&ipi_mask, GFP_KERNEL))
+    return;
+  cpumask_clear(ipi_mask);
 
   local_cpu =
       get_cpu(); /* disables preemption — smp_processor_id() is unsafe here */
@@ -269,43 +270,47 @@ static void kflux_poll_shm(void) {
     struct kflux_shm_core *shm = &kflux_shm[i];
     unsigned int gen, old_gen;
 
-    /* Read generation with acquire semantics */
     gen = smp_load_acquire(&shm->gen);
     old_gen = READ_ONCE(shm->last_gen);
     if (gen == old_gen)
       continue;
 
-    /*
-     * Atomically claim this command via CAS on last_gen.
-     * This prevents double dispatch if the cpuidle handler on the
-     * target core is also processing the same gen change.
-     * cmpxchg provides a full memory barrier on x86, which is
-     * stronger than the smp_store_release it replaces.
-     */
-    if (cmpxchg(&shm->last_gen, old_gen, gen) != old_gen)
-      continue;
+    if ((int)i == local_cpu) {
+      /*
+       * Local core: claim gen via cmpxchg + dispatch locally.
+       * The cmpxchg prevents double dispatch if the cpuidle handler
+       * on this core is also processing the same gen change.
+       */
+      if (cmpxchg(&shm->last_gen, old_gen, gen) != old_gen)
+        continue;
 
-    /* Mark as busy while processing */
-    WRITE_ONCE(shm->busy, 1);
+      WRITE_ONCE(shm->busy, 1);
 
-    /*
-     * Only pass per-CPU state for the LOCAL core.
-     * For remote cores, pass NULL — the activate/deactivate
-     * functions handle this gracefully (no per-CPU state update
-     * for remote cores, following Caladan's local-only pattern).
-     */
-    if (i == local_cpu) {
-      struct kflux_percpu *p = this_cpu_ptr(&kp);
-      kflux_dispatch_cmd(shm, p);
-      p->last_gen = gen;
+      {
+        struct kflux_percpu *p = this_cpu_ptr(&kp);
+        kflux_dispatch_cmd(shm, p, i);
+        p->last_gen = gen;
+      }
+
+      WRITE_ONCE(shm->busy, 0);
     } else {
-      kflux_dispatch_cmd(shm, NULL);
+      /*
+       * Remote core: do NOT claim last_gen — let the remote core
+       * claim it when it self-dispatches via kflux_idle or kflux_park.
+       * Just mark this core for an IPI nudge to exit MWAIT.
+       */
+      if (cpu_online(i))
+        cpumask_set_cpu(i, ipi_mask);
     }
-
-    WRITE_ONCE(shm->busy, 0);
   }
 
   put_cpu();
+
+  /* Send batched IPI to all remote cores with pending commands */
+  if (!cpumask_empty(ipi_mask))
+    smp_call_function_many(ipi_mask, kflux_ipi_handler, NULL, 0);
+
+  free_cpumask_var(ipi_mask);
 }
 
 /*
@@ -418,7 +423,7 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
       WRITE_ONCE(s->busy, 1);
       p->last_gen = gen;
 
-      kflux_dispatch_cmd(s, p);
+      kflux_dispatch_cmd(s, p, cpu);
 
       /* Set busy based on whether we have a running task (Caladan pattern) */
       WRITE_ONCE(s->busy, p->running_task != NULL);
@@ -560,6 +565,94 @@ static int kflux_mmap(struct file *file, struct vm_area_struct *vma) {
 }
 
 /*
+ * kflux_park - Self-dispatch next task before sleeping
+ *
+ * Port of Caladan's ksched_park (ksched_main.c:282-340). When a vCPU
+ * thread calls KFLUX_IOC_PARK, it first checks its own core's shm slot
+ * for a pending command and dispatches it locally — ensuring p->running_task
+ * is always updated by the local CPU.
+ *
+ * Returns CPU id (>= 0) on successful wakeup, negative errno on error.
+ */
+static long kflux_park(void) {
+  struct kflux_percpu *p;
+  struct kflux_shm_core *s;
+  unsigned int gen;
+  int cpu;
+
+  cpu = get_cpu();
+  p = this_cpu_ptr(&kp);
+
+  if (unlikely(cpu >= KFLUX_MAX_CORES)) {
+    put_cpu();
+    return -EINVAL;
+  }
+
+  s = &kflux_shm[cpu];
+
+  if (unlikely(signal_pending(current))) {
+    put_cpu();
+    return -EINTR;
+  }
+
+  /* If we weren't the tracked task, skip dispatch and go to sleep */
+  if (unlikely(current != p->running_task))
+    goto park;
+
+  /* Check if a new command is pending for this core */
+  gen = smp_load_acquire(&s->gen);
+  if (gen == p->last_gen) {
+    /* No new command — release our task ref and go idle */
+    WRITE_ONCE(s->busy, 0);
+    kflux_cleanup_core(p);
+    goto park;
+  }
+
+  /*
+   * New command pending. Check if it's re-activating the same thread
+   * (fast path — no context switch needed).
+   */
+  if (READ_ONCE(s->action) == KFLUX_ACT_ACTIVATE &&
+      READ_ONCE(s->vcpu_tid) == task_pid_nr(current)) {
+    WRITE_ONCE(s->busy, 1);
+    s->status = KFLUX_STATUS_OK;
+    p->last_gen = gen;
+    smp_store_release(&s->last_gen, gen);
+    put_cpu();
+    return cpu;
+  }
+
+  /* Different command or different tid — dispatch locally */
+  p->last_gen = gen;
+  kflux_dispatch_cmd(s, p, cpu);
+  WRITE_ONCE(s->busy, p->running_task != NULL);
+  smp_store_release(&s->last_gen, gen);
+
+park:
+  put_cpu();
+
+  /* Sleep until woken by kflux_do_activate */
+  __set_current_state(TASK_INTERRUPTIBLE);
+  schedule();
+  __set_current_state(TASK_RUNNING);
+
+  /*
+   * Post-wakeup recheck (Caladan finish_wake pattern, ksched_main.c:261).
+   * If p->running_task != current, we were woken by a spurious signal
+   * rather than kflux — the iokernel didn't grant us a core.
+   */
+  cpu = get_cpu();
+  p = this_cpu_ptr(&kp);
+  if (unlikely(p->running_task != current)) {
+    put_cpu();
+    return -EINTR;
+  }
+  put_cpu();
+
+  return cpu;
+}
+
+/*
  * kflux_ioctl - Handle ioctl commands from userspace
  */
 static long kflux_ioctl(struct file *file, unsigned int cmd,
@@ -576,15 +669,10 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
 
   case KFLUX_IOC_PARK:
     /*
-     * Park the calling thread. The thread will sleep until
-     * woken by a kflux_do_activate() call from another thread.
-     *
-     * This replaces the need for futex/condvar sleeping,
-     * which has higher overhead.
+     * Self-dispatch next task and park (Caladan ksched_park pattern).
+     * Returns CPU id (>= 0) on successful wakeup, -EINTR on signal.
      */
-    set_current_state(TASK_INTERRUPTIBLE);
-    schedule();
-    return signal_pending(current) ? -EINTR : 0;
+    return kflux_park();
 
   case KFLUX_IOC_INTR:
     return kflux_send_ipi_batch((struct kflux_intr_req __user *)arg);

@@ -20,7 +20,7 @@
 #define KFLUX_MINOR 0
 
 /* API version — bump when the shared memory layout changes */
-#define KFLUX_API_VERSION 1
+#define KFLUX_API_VERSION 2
 
 /* Maximum number of cores kFlux can manage */
 #define KFLUX_MAX_CORES 256
@@ -29,7 +29,7 @@
  * Actions that userspace writes into kflux_shm_core.action
  */
 #define KFLUX_ACT_IDLE 0       /* No action pending */
-#define KFLUX_ACT_ACTIVATE 1   /* Pin tid to target_core and wake */
+#define KFLUX_ACT_ACTIVATE 1   /* Pin tid to this core (slot index) and wake */
 #define KFLUX_ACT_DEACTIVATE 2 /* Unpin tid and mark core free */
 
 /*
@@ -50,11 +50,10 @@
  */
 struct kflux_shm_core {
   /* Written by Fluxion (userspace VMM), read by kFlux (kernel) */
-  unsigned int gen;         /* Generation counter (epoch) */
-  __s32 vcpu_tid;           /* TID of the vCPU thread */
-  unsigned int target_core; /* Physical core to pin to */
-  unsigned int action;      /* KFLUX_ACT_* */
-  unsigned int mwait_hint;  /* MWAIT hint for idle power state */
+  unsigned int gen;        /* Generation counter (epoch) */
+  __s32 vcpu_tid;          /* TID of the vCPU thread */
+  unsigned int action;     /* KFLUX_ACT_* */
+  unsigned int mwait_hint; /* MWAIT hint for idle power state */
 
   /* Written by kFlux (kernel), read by Fluxion (userspace) */
   unsigned int last_gen; /* Last processed generation */
@@ -62,7 +61,7 @@ struct kflux_shm_core {
   unsigned int status;   /* Result: KFLUX_STATUS_* */
 
   /* Reserved for future extensions (cache-line padding) */
-  unsigned long rsv[3];
+  unsigned long rsv[4];
 } __attribute__((aligned(64)));
 
 /*
