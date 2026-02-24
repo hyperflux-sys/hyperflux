@@ -119,9 +119,8 @@ static void kflux_cleanup_core(struct kflux_percpu *p) {
  * The ioctl path also calls this but per-CPU state is only updated
  * from the local cpuidle handler.
  */
-static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
-                             int cpu) {
-  // TODO: cpu arg is not used for now...
+static int kflux_do_activate(struct kflux_shm_core *shm,
+                             struct kflux_percpu *p) {
   struct task_struct *t;
   pid_t tid = shm->vcpu_tid;
   unsigned int core = shm->target_core;
@@ -161,11 +160,13 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
 
   /*
    * Take a reference to the task (like Caladan's ksched_next_tid:154).
-   * This prevents use-after-free if the task exits while we hold it.
+   * Only when we have per-CPU state to track it — remote dispatch (p == NULL)
+   * must NOT take a reference since nobody would call put_task_struct().
    */
-  get_task_struct(t);
-  if (p)
+  if (p) {
+    get_task_struct(t);
     p->running_task = t;
+  }
 
   /* Wake the task if it's sleeping (e.g., parked on KFLUX_IOC_PARK) */
   wake_up_process(t);
@@ -227,10 +228,10 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
  * Reads the action field and calls the appropriate handler.
  */
 static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
-                               struct kflux_percpu *p, int cpu) {
+                               struct kflux_percpu *p) {
   switch (READ_ONCE(shm->action)) {
   case KFLUX_ACT_ACTIVATE:
-    kflux_do_activate(shm, p, cpu);
+    kflux_do_activate(shm, p);
     break;
   case KFLUX_ACT_DEACTIVATE:
     kflux_do_deactivate(shm, p);
@@ -256,18 +257,32 @@ static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
 static void kflux_poll_shm(void) {
   unsigned int i;
   unsigned int max_cores = min_t(unsigned int, nr_cpu_ids, KFLUX_MAX_CORES);
-  int local_cpu = smp_processor_id();
+  int local_cpu;
 
   if (!kflux_shm)
     return;
 
+  local_cpu =
+      get_cpu(); /* disables preemption — smp_processor_id() is unsafe here */
+
   for (i = 0; i < max_cores; i++) {
     struct kflux_shm_core *shm = &kflux_shm[i];
-    unsigned int gen;
+    unsigned int gen, old_gen;
 
     /* Read generation with acquire semantics */
     gen = smp_load_acquire(&shm->gen);
-    if (gen == READ_ONCE(shm->last_gen))
+    old_gen = READ_ONCE(shm->last_gen);
+    if (gen == old_gen)
+      continue;
+
+    /*
+     * Atomically claim this command via CAS on last_gen.
+     * This prevents double dispatch if the cpuidle handler on the
+     * target core is also processing the same gen change.
+     * cmpxchg provides a full memory barrier on x86, which is
+     * stronger than the smp_store_release it replaces.
+     */
+    if (cmpxchg(&shm->last_gen, old_gen, gen) != old_gen)
       continue;
 
     /* Mark as busy while processing */
@@ -281,16 +296,16 @@ static void kflux_poll_shm(void) {
      */
     if (i == local_cpu) {
       struct kflux_percpu *p = this_cpu_ptr(&kp);
-      kflux_dispatch_cmd(shm, p, i);
+      kflux_dispatch_cmd(shm, p);
       p->last_gen = gen;
     } else {
-      kflux_dispatch_cmd(shm, NULL, i);
+      kflux_dispatch_cmd(shm, NULL);
     }
 
-    /* Update last_gen and clear busy with release semantics */
-    smp_store_release(&shm->last_gen, gen);
     WRITE_ONCE(shm->busy, 0);
   }
+
+  put_cpu();
 }
 
 /*
@@ -392,22 +407,30 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
   gen = kflux_mwait_on_addr(&s->gen, hint, p->last_gen);
 
   if (gen != p->last_gen) {
-    WRITE_ONCE(s->busy, 1);
-    p->last_gen = gen;
-
-    kflux_dispatch_cmd(s, p, cpu);
-
-    /* Set busy based on whether we have a running task (Caladan pattern) */
-    WRITE_ONCE(s->busy, p->running_task != NULL);
-    smp_store_release(&s->last_gen, gen);
-
     /*
-     * wake_up_process() inside kflux_do_activate may have re-enabled
-     * interrupts. Re-disable them as cpuidle expects irqs off on return.
-     * Same workaround as Caladan's ksched_idle.
+     * Atomically claim this command — prevents race with ioctl poll path.
+     * If the ioctl path already CAS'd last_gen, we skip dispatch but still
+     * update p->last_gen to avoid re-processing on the next idle entry.
      */
-    if (!irqs_disabled())
-      raw_local_irq_disable();
+    if (cmpxchg(&s->last_gen, p->last_gen, gen) != p->last_gen) {
+      p->last_gen = gen;
+    } else {
+      WRITE_ONCE(s->busy, 1);
+      p->last_gen = gen;
+
+      kflux_dispatch_cmd(s, p);
+
+      /* Set busy based on whether we have a running task (Caladan pattern) */
+      WRITE_ONCE(s->busy, p->running_task != NULL);
+
+      /*
+       * wake_up_process() inside kflux_do_activate may have re-enabled
+       * interrupts. Re-disable them as cpuidle expects irqs off on return.
+       * Same workaround as Caladan's ksched_idle.
+       */
+      if (!irqs_disabled())
+        raw_local_irq_disable();
+    }
   }
 
   put_cpu();
