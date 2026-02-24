@@ -318,6 +318,34 @@ impl Scheduler {
     }
 
     pub fn enter_parking(&mut self) {
+        // Invariant: only ACK park if there is no runnable work on this vCPU
+        // and no work can be stolen from other vCPUs. If work exists, decline
+        // and let the host timeout and cancel the reallocation.
+        let rq_empty = self.run_queue.lock().is_empty();
+        if !rq_empty {
+            // Work is queued — not safe to park. Host will timeout and cancel.
+            self.park_requested = false;
+            return;
+        }
+
+        // Check work-stealing: if another vCPU has overflow work we could take,
+        // declining to park ensures that work has a chance to run.
+        if let Some(stolen) = self.steal_one() {
+            // Re-enqueue the stolen thread so it isn't lost, then decline to park.
+            self.run_queue.lock().enqueue(stolen);
+            self.steal_count += 1;
+            self.publish_metrics();
+            self.park_requested = false;
+            return;
+        }
+
+        // Double-check: runqueue is empty and nothing to steal — safe to ACK.
+        if !self.run_queue.lock().is_empty() {
+            // New work arrived between the first check and now — decline.
+            self.park_requested = false;
+            return;
+        }
+
         self.write_status(ControlStatus::ParkAck);
 
         loop {

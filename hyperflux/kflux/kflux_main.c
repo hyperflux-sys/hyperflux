@@ -63,9 +63,6 @@ struct kflux_percpu {
   struct task_struct *running_task; /* Task currently assigned (refcounted) */
 };
 
-/* Per-CPU state, matching Caladan's DEFINE_PER_CPU(struct ksched_percpu, kp).
- * Each core's data lives on its own cache line — accessed only via
- * this_cpu_ptr() from the local cpuidle handler or ioctl. */
 DEFINE_PER_CPU(struct kflux_percpu, kp);
 static struct kflux_shm_core *kflux_shm; /* Shared memory pages */
 static struct cdev kflux_cdev;
@@ -124,6 +121,7 @@ static void kflux_cleanup_core(struct kflux_percpu *p) {
  */
 static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
                              int cpu) {
+  // TODO: cpu arg is not used for now...
   struct task_struct *t;
   pid_t tid = shm->vcpu_tid;
   unsigned int core = shm->target_core;

@@ -75,15 +75,15 @@ enum Command {
         #[arg(long)]
         vcpu: usize,
     },
-    /// Wake a dormant vCPU on a specific core.
+    /// Force-activate a dormant vCPU on a specific core (wake a 0-core VM).
     Wake {
         /// VM ID.
         #[arg(long)]
         vm: usize,
-        /// vCPU ID to wake.
+        /// vCPU ID to activate.
         #[arg(long)]
         vcpu: usize,
-        /// Physical core ID to assign.
+        /// Physical core to pin the vCPU to.
         #[arg(long)]
         core: usize,
     },

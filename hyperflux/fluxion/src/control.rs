@@ -40,7 +40,8 @@ pub enum ApiCommand {
     Info,
     /// Request safe parking of a vCPU.
     Park { vm_id: usize, vcpu_id: usize },
-    /// Wake a dormant vCPU on a specific core.
+    /// Force-activate a dormant vCPU on a specific physical core.
+    /// Used to wake a VM that has reached 0 active cores and cannot self-activate.
     Wake {
         vm_id: usize,
         vcpu_id: usize,

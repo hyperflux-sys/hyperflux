@@ -11,9 +11,9 @@ use std::ptr;
 use tracing::debug;
 
 use hyperflux_common::{
-    NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_REGION_BASE, NET_RX_RING_OFFSET,
-    NET_TX_RING_OFFSET, NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError as GuestNetError,
-    NetPacketDesc, NetRingHeader, PKT_FLAG_FIN,
+    NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_REGION_BASE, NET_REGION_SIZE,
+    NET_RX_RING_OFFSET, NET_TX_RING_OFFSET, NetControlBlock, NetCtrlCmd, NetCtrlStatus,
+    NetError as GuestNetError, NetPacketDesc, NetRingHeader, PKT_FLAG_FIN,
 };
 
 /// VMM-side network backend.
@@ -34,6 +34,8 @@ pub struct NetBackend {
     /// Pending accept: listener conn_id for which accept returned WouldBlock.
     /// VMM retries on each poll_rx iteration until a connection arrives.
     pending_accept: Option<u32>,
+    /// Whether networking is enabled (net region fits in guest memory).
+    enabled: bool,
 }
 
 // Safety: NetBackend is used within a single VMM thread processing vCPU exits.
@@ -47,6 +49,7 @@ impl NetBackend {
     /// - `guest_mem_base`: Host virtual address of the start of guest physical memory.
     /// - `guest_mem_size`: Size of guest physical memory.
     pub fn new(guest_mem_base: *mut u8, guest_mem_size: u64) -> Self {
+        let enabled = guest_mem_size >= NET_REGION_BASE + NET_REGION_SIZE;
         Self {
             connections: HashMap::new(),
             listeners: HashMap::new(),
@@ -54,6 +57,7 @@ impl NetBackend {
             guest_mem_base,
             guest_mem_size,
             pending_accept: None,
+            enabled,
         }
     }
 
@@ -121,6 +125,9 @@ impl NetBackend {
     /// Called on each vCPU iteration and on doorbell VMExits.
     /// Reads directly from guest physical memory (zero-copy).
     pub fn poll_tx(&mut self) {
+        if !self.enabled {
+            return;
+        }
         let ring = self.tx_ring();
         loop {
             // Use volatile reads — guest may update head concurrently.
@@ -171,6 +178,9 @@ impl NetBackend {
 
             // Advance tail (consume the slot) — volatile write so guest sees it.
             let size = unsafe { ptr::read_volatile(&(*ring).size) };
+            if size == 0 {
+                break; // Ring not initialized
+            }
             let next_tail = (tail + 1) & (size - 1);
             unsafe {
                 ptr::write_volatile(&mut (*ring).tail, next_tail);
@@ -182,6 +192,9 @@ impl NetBackend {
     ///
     /// Writes directly into guest physical memory (zero-copy).
     pub fn poll_rx(&mut self) {
+        if !self.enabled {
+            return;
+        }
         // Pre-compute ring and slot pointers before borrowing self.connections.
         let ring = self.rx_ring();
         let guest_mem_base = self.guest_mem_base;
@@ -195,6 +208,12 @@ impl NetBackend {
             let head = unsafe { ptr::read_volatile(&(*ring).head) };
             let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
             let size = unsafe { ptr::read_volatile(&(*ring).size) };
+
+            // Ring not yet initialized by guest
+            if size == 0 {
+                break;
+            }
+
             let next_head = (head + 1) & (size - 1);
 
             if next_head == tail {
@@ -502,6 +521,9 @@ impl NetBackend {
 
     /// Handle an I/O port write from the guest.
     pub fn handle_io_out(&mut self, port: u16, _data: &[u8]) {
+        if !self.enabled {
+            return;
+        }
         match port {
             NET_DOORBELL_PORT => {
                 // Guest is signaling that TX ring has data
@@ -696,5 +718,779 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = accepted.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], msg);
+    }
+
+    // ── RX data path tests ──────────────────────────────────
+
+    #[test]
+    fn test_rx_ring_receive_data() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect via control block
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+        let conn_id = block.result_conn_id;
+
+        let (mut accepted, _) = listener.accept().unwrap();
+
+        // Write data from host side
+        let msg = b"Hello from host";
+        accepted.write_all(msg).unwrap();
+        accepted.flush().unwrap();
+
+        // Small delay to ensure data arrives on the non-blocking socket
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Poll RX — should enqueue data into RX ring
+        backend.poll_rx();
+
+        // Verify RX ring header
+        let rx_ring = unsafe {
+            &*(ptr.add((NET_REGION_BASE + NET_RX_RING_OFFSET) as usize) as *const NetRingHeader)
+        };
+        assert_eq!(rx_ring.head, 1, "RX ring head should advance to 1");
+
+        // Verify slot contents
+        let slot_offset =
+            (NET_REGION_BASE + NET_RX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        let slot = unsafe { &*(ptr.add(slot_offset) as *const NetPacketDesc) };
+        assert_eq!(slot.conn_id, conn_id);
+        assert_eq!(slot.len as usize, msg.len());
+        assert_eq!(slot.flags, 0);
+        assert_eq!(&slot.data[..msg.len()], msg);
+    }
+
+    #[test]
+    fn test_rx_ring_multiple_packets() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id = block.result_conn_id;
+
+        let (mut accepted, _) = listener.accept().unwrap();
+
+        // Write first chunk
+        let msg1 = b"chunk-one";
+        accepted.write_all(msg1).unwrap();
+        accepted.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        backend.poll_rx();
+
+        // Write second chunk
+        let msg2 = b"chunk-two";
+        accepted.write_all(msg2).unwrap();
+        accepted.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        backend.poll_rx();
+
+        // Verify head advanced to 2
+        let rx_ring = unsafe {
+            &*(ptr.add((NET_REGION_BASE + NET_RX_RING_OFFSET) as usize) as *const NetRingHeader)
+        };
+        assert_eq!(
+            rx_ring.head, 2,
+            "RX ring head should be 2 after two packets"
+        );
+
+        // Verify slot 0
+        let slot0_offset =
+            (NET_REGION_BASE + NET_RX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        let slot0 = unsafe { &*(ptr.add(slot0_offset) as *const NetPacketDesc) };
+        assert_eq!(slot0.conn_id, conn_id);
+        assert_eq!(&slot0.data[..msg1.len()], msg1);
+
+        // Verify slot 1
+        let slot1_offset = slot0_offset + core::mem::size_of::<NetPacketDesc>();
+        let slot1 = unsafe { &*(ptr.add(slot1_offset) as *const NetPacketDesc) };
+        assert_eq!(slot1.conn_id, conn_id);
+        assert_eq!(&slot1.data[..msg2.len()], msg2);
+    }
+
+    // ── FIN handling tests ──────────────────────────────────
+
+    #[test]
+    fn test_tx_fin_closes_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id = block.result_conn_id;
+        assert_eq!(backend.active_connections(), 1);
+
+        let (_accepted, _) = listener.accept().unwrap();
+
+        // Write FIN to TX ring
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_RING_OFFSET) as usize) as *mut NetRingHeader)
+        };
+        let slot_offset =
+            (NET_REGION_BASE + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        let slot = unsafe { &mut *(ptr.add(slot_offset) as *mut NetPacketDesc) };
+        slot.conn_id = conn_id;
+        slot.len = 0;
+        slot.flags = PKT_FLAG_FIN;
+        tx_ring.head = 1;
+
+        backend.poll_tx();
+
+        assert_eq!(
+            backend.active_connections(),
+            0,
+            "FIN should remove connection"
+        );
+    }
+
+    #[test]
+    fn test_rx_fin_on_eof() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id = block.result_conn_id;
+
+        let (accepted, _) = listener.accept().unwrap();
+        // Drop the accepted stream to trigger EOF
+        drop(accepted);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        backend.poll_rx();
+
+        // Verify RX ring has a FIN packet
+        let rx_ring = unsafe {
+            &*(ptr.add((NET_REGION_BASE + NET_RX_RING_OFFSET) as usize) as *const NetRingHeader)
+        };
+        assert_eq!(rx_ring.head, 1, "RX ring head should advance for FIN");
+
+        let slot_offset =
+            (NET_REGION_BASE + NET_RX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        let slot = unsafe { &*(ptr.add(slot_offset) as *const NetPacketDesc) };
+        assert_eq!(slot.conn_id, conn_id);
+        assert_eq!(slot.len, 0, "FIN packet should have len=0");
+        assert_ne!(slot.flags & PKT_FLAG_FIN, 0, "FIN flag should be set");
+    }
+
+    // ── Control command tests ───────────────────────────────
+
+    #[test]
+    fn test_control_bind_listen_accept() {
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+
+        // Bind on a random port
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Bind as u8;
+        block.local_port = 0; // OS assigns port
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+        let bind_id = block.result_conn_id;
+        assert!(bind_id > 0);
+
+        // Listen
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Listen as u8;
+        block.conn_id = bind_id;
+        block.backlog = 5;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+
+        // Connect a client from host side to trigger accept
+        // We need the actual port — retrieve it from the listener
+        // Since the backend stores listeners by conn_id, we need to use accept.
+        // First, connect a real TCP client.
+        // We bound port 0, so we need to figure out the port from the listener...
+        // Unfortunately there's no public API to get the port.
+        // Instead, let's bind a specific port.
+        // Restart with a known port.
+        let mut mem2 = AlignedMem::new();
+        let ptr2 = mem2.as_mut_ptr();
+        init_rings(ptr2);
+        let mut backend2 = NetBackend::new(ptr2, mem2.len() as u64);
+        let block2 = unsafe { &mut *(ptr2.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+
+        // Find a free port first
+        let tmp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tmp_listener.local_addr().unwrap().port();
+        drop(tmp_listener);
+
+        // Bind
+        *block2 = NetControlBlock::new();
+        block2.cmd = NetCtrlCmd::Bind as u8;
+        block2.local_port = port;
+        block2.status = NetCtrlStatus::Pending as u8;
+        backend2.handle_control();
+        assert_eq!(
+            NetCtrlStatus::from(block2.status),
+            NetCtrlStatus::Complete,
+            "Bind should succeed"
+        );
+        let bind_id2 = block2.result_conn_id;
+
+        // Listen
+        *block2 = NetControlBlock::new();
+        block2.cmd = NetCtrlCmd::Listen as u8;
+        block2.conn_id = bind_id2;
+        block2.status = NetCtrlStatus::Pending as u8;
+        backend2.handle_control();
+        assert_eq!(
+            NetCtrlStatus::from(block2.status),
+            NetCtrlStatus::Complete,
+            "Listen should succeed"
+        );
+
+        // Connect a client from host side
+        let _client = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+
+        // Accept
+        *block2 = NetControlBlock::new();
+        block2.cmd = NetCtrlCmd::Accept as u8;
+        block2.conn_id = bind_id2;
+        block2.status = NetCtrlStatus::Pending as u8;
+        backend2.handle_control();
+        assert_eq!(
+            NetCtrlStatus::from(block2.status),
+            NetCtrlStatus::Complete,
+            "Accept should succeed"
+        );
+        assert!(
+            block2.result_conn_id > 0,
+            "Accepted conn should have valid ID"
+        );
+        assert_eq!(backend2.active_connections(), 1);
+    }
+
+    #[test]
+    fn test_control_listen_bad_conn_id() {
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Listen as u8;
+        block.conn_id = 999;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Error);
+        assert_eq!(
+            GuestNetError::from(block.error_code),
+            GuestNetError::BadConnId
+        );
+    }
+
+    #[test]
+    fn test_control_accept_bad_conn_id() {
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Accept as u8;
+        block.conn_id = 999;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Error);
+        assert_eq!(
+            GuestNetError::from(block.error_code),
+            GuestNetError::BadConnId
+        );
+    }
+
+    #[test]
+    fn test_control_shutdown() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id = block.result_conn_id;
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+
+        // Shutdown (Both)
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Shutdown as u8;
+        block.conn_id = conn_id;
+        block.shutdown_how = 2; // Both
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+    }
+
+    #[test]
+    fn test_control_shutdown_bad_conn_id() {
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Shutdown as u8;
+        block.conn_id = 999;
+        block.shutdown_how = 2;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Error);
+        assert_eq!(
+            GuestNetError::from(block.error_code),
+            GuestNetError::BadConnId
+        );
+    }
+
+    #[test]
+    fn test_control_close_listener() {
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+
+        // Bind
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Bind as u8;
+        block.local_port = 0;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+        let bind_id = block.result_conn_id;
+
+        // Close listener
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Close as u8;
+        block.conn_id = bind_id;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        assert_eq!(
+            NetCtrlStatus::from(block.status),
+            NetCtrlStatus::Complete,
+            "Closing listener should succeed"
+        );
+    }
+
+    // ── Edge case & error path tests ────────────────────────
+
+    #[test]
+    fn test_tx_len_clamped_to_mtu() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id = block.result_conn_id;
+
+        let (mut accepted, _) = listener.accept().unwrap();
+
+        // Write packet with len > NET_MTU (malicious)
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_RING_OFFSET) as usize) as *mut NetRingHeader)
+        };
+        let slot_offset =
+            (NET_REGION_BASE + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        let slot = unsafe { &mut *(ptr.add(slot_offset) as *mut NetPacketDesc) };
+
+        // Fill data buffer with a known pattern
+        slot.data.fill(0xAB);
+        slot.conn_id = conn_id;
+        slot.len = (NET_MTU + 500) as u16; // bogus len
+        slot.flags = 0;
+        tx_ring.head = 1;
+
+        backend.poll_tx();
+
+        // Read from host — should receive exactly NET_MTU bytes, not the bogus length
+        accepted
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut buf = vec![0u8; NET_MTU + 1000];
+        let n = accepted.read(&mut buf).unwrap();
+        assert_eq!(n, NET_MTU, "Should clamp to NET_MTU");
+    }
+
+    #[test]
+    fn test_tx_ring_full() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id = block.result_conn_id;
+
+        let (mut accepted, _) = listener.accept().unwrap();
+
+        // Fill ring with NET_RING_SLOTS - 1 entries (max before full)
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_RING_OFFSET) as usize) as *mut NetRingHeader)
+        };
+        let slots_base =
+            (NET_REGION_BASE + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+
+        let num_packets = (NET_RING_SLOTS - 1) as u32;
+        for i in 0..num_packets {
+            let slot = unsafe {
+                &mut *(ptr.add(slots_base + (i as usize) * core::mem::size_of::<NetPacketDesc>())
+                    as *mut NetPacketDesc)
+            };
+            let tag = format!("pkt-{i:02}");
+            slot.conn_id = conn_id;
+            slot.len = tag.len() as u16;
+            slot.flags = 0;
+            slot.data[..tag.len()].copy_from_slice(tag.as_bytes());
+        }
+        tx_ring.head = num_packets;
+
+        backend.poll_tx();
+
+        // Verify all packets arrived on host
+        accepted
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut total_buf = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match accepted.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => total_buf.extend_from_slice(&buf[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(e) => panic!("read error: {e}"),
+            }
+        }
+        // Verify at least some data arrived (exact verification depends on TCP buffering)
+        assert!(
+            !total_buf.is_empty(),
+            "Should have received data from full ring"
+        );
+        assert!(
+            total_buf.len() >= num_packets as usize * 6,
+            "Expected at least {} bytes, got {}",
+            num_packets * 6,
+            total_buf.len()
+        );
+    }
+
+    #[test]
+    fn test_tx_multi_connection() {
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+
+        // Connect #1
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port1;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id1 = block.result_conn_id;
+
+        // Connect #2
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port2;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id2 = block.result_conn_id;
+        assert_eq!(backend.active_connections(), 2);
+
+        let (mut accepted1, _) = listener1.accept().unwrap();
+        let (mut accepted2, _) = listener2.accept().unwrap();
+
+        // Write two TX packets with different conn_ids
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_RING_OFFSET) as usize) as *mut NetRingHeader)
+        };
+        let slots_base =
+            (NET_REGION_BASE + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+
+        let msg1 = b"for-conn-1";
+        let slot0 = unsafe { &mut *(ptr.add(slots_base) as *mut NetPacketDesc) };
+        slot0.conn_id = conn_id1;
+        slot0.len = msg1.len() as u16;
+        slot0.flags = 0;
+        slot0.data[..msg1.len()].copy_from_slice(msg1);
+
+        let msg2 = b"for-conn-2";
+        let slot1 = unsafe {
+            &mut *(ptr.add(slots_base + core::mem::size_of::<NetPacketDesc>())
+                as *mut NetPacketDesc)
+        };
+        slot1.conn_id = conn_id2;
+        slot1.len = msg2.len() as u16;
+        slot1.flags = 0;
+        slot1.data[..msg2.len()].copy_from_slice(msg2);
+
+        tx_ring.head = 2;
+        backend.poll_tx();
+
+        // Verify each socket received its own data
+        let mut buf1 = [0u8; 64];
+        let n1 = accepted1.read(&mut buf1).unwrap();
+        assert_eq!(&buf1[..n1], msg1);
+
+        let mut buf2 = [0u8; 64];
+        let n2 = accepted2.read(&mut buf2).unwrap();
+        assert_eq!(&buf2[..n2], msg2);
+    }
+
+    #[test]
+    fn test_tx_send_error_drops_connection() {
+        use std::os::unix::io::AsRawFd;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+        let conn_id = block.result_conn_id;
+        assert_eq!(backend.active_connections(), 1);
+
+        let (accepted, _) = listener.accept().unwrap();
+
+        // Set SO_LINGER(0) to force RST on close instead of FIN
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        unsafe {
+            libc::setsockopt(
+                accepted.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                &linger as *const _ as *const libc::c_void,
+                core::mem::size_of::<libc::linger>() as libc::socklen_t,
+            );
+        }
+        drop(accepted);
+        drop(listener);
+        // Wait for the RST to propagate
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        // Send multiple rounds of large writes to trigger the error
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_RING_OFFSET) as usize) as *mut NetRingHeader)
+        };
+        let slot_offset =
+            (NET_REGION_BASE + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+
+        for attempt in 0..10 {
+            if backend.active_connections() == 0 {
+                break;
+            }
+
+            let slot = unsafe { &mut *(ptr.add(slot_offset) as *mut NetPacketDesc) };
+            slot.conn_id = conn_id;
+            slot.len = NET_MTU as u16;
+            slot.flags = 0;
+            slot.data.fill(0xDD);
+            tx_ring.head = tx_ring.tail.wrapping_add(1) & (tx_ring.size - 1);
+
+            backend.poll_tx();
+
+            if attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
+        assert_eq!(
+            backend.active_connections(),
+            0,
+            "Send error should eventually drop connection"
+        );
+    }
+
+    #[test]
+    fn test_rx_ring_full_stops_enqueue() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Connect
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+
+        let (mut accepted, _) = listener.accept().unwrap();
+
+        // Simulate RX ring full: set head such that next_head == tail
+        // With size=16 and tail=0, head=15 means next_head=(15+1)&15=0==tail → full
+        let rx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_RX_RING_OFFSET) as usize) as *mut NetRingHeader)
+        };
+        rx_ring.head = (NET_RING_SLOTS - 1) as u32;
+
+        // Send data from host
+        accepted.write_all(b"should not be enqueued").unwrap();
+        accepted.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        backend.poll_rx();
+
+        // Head should not have changed (ring full)
+        let rx_ring = unsafe {
+            &*(ptr.add((NET_REGION_BASE + NET_RX_RING_OFFSET) as usize) as *const NetRingHeader)
+        };
+        assert_eq!(
+            rx_ring.head,
+            (NET_RING_SLOTS - 1) as u32,
+            "Head should not advance when ring is full"
+        );
+    }
+
+    #[test]
+    fn test_poll_tx_unknown_conn_id() {
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        // Write packet with unknown conn_id (no active connections)
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_RING_OFFSET) as usize) as *mut NetRingHeader)
+        };
+        let slot_offset =
+            (NET_REGION_BASE + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        let slot = unsafe { &mut *(ptr.add(slot_offset) as *mut NetPacketDesc) };
+        slot.conn_id = 999;
+        slot.len = 10;
+        slot.flags = 0;
+        slot.data[..10].fill(0xCC);
+        tx_ring.head = 1;
+
+        // Should not panic — packet is silently dropped
+        backend.poll_tx();
+
+        // Tail should have advanced (slot consumed)
+        let tx_ring = unsafe {
+            &*(ptr.add((NET_REGION_BASE + NET_TX_RING_OFFSET) as usize) as *const NetRingHeader)
+        };
+        assert_eq!(
+            tx_ring.tail, 1,
+            "Tail should advance even for unknown conn_id"
+        );
     }
 }

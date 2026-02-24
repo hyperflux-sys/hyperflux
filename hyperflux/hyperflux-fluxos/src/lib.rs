@@ -74,6 +74,7 @@ macro_rules! entry {
             let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
 
             $crate::sched::init_scheduler(vcpu_id);
+            $crate::net::init_net();
 
             $main_fn();
 
@@ -152,6 +153,7 @@ macro_rules! entry {
             }
 
             if vcpu_id == 0 {
+                $crate::net::init_net();
                 $main_fn();
 
                 loop {

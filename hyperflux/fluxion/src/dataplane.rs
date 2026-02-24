@@ -305,6 +305,8 @@ impl Dataplane {
         ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}"))
     }
 
+
+
     /// Collect metrics from all running VMs.
     fn collect_metrics(&self) -> Vec<VmMetrics> {
         let mut metrics = Vec::new();

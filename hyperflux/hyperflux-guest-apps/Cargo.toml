@@ -84,6 +84,10 @@ path = "examples/heap/heap_bootstrap_allocator_path.rs"
 name = "heap_dealloc_edge_defenses"
 path = "examples/heap/heap_dealloc_edge_defenses.rs"
 
+[[example]]
+name = "net_echo"
+path = "examples/net_echo.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

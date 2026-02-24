@@ -9,6 +9,7 @@ use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
 use crate::loader::{ElfLoader, LoadedElf};
 use crate::memory::{MemoryRegion, setup_identity_page_tables};
+use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
@@ -87,6 +88,7 @@ pub struct Vm {
     memory: MemoryRegion,
     config: VmConfig,
     pub control: ControlPlane,
+    net: NetBackend,
 }
 
 impl Vm {
@@ -133,6 +135,7 @@ impl Vm {
         }
 
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr);
+        let net = NetBackend::new(memory.host_addr, config.memory_size);
 
         Ok(Self {
             _kvm_ctx: kvm_ctx,
@@ -141,6 +144,7 @@ impl Vm {
             memory,
             config,
             control,
+            net,
         })
     }
 
@@ -245,6 +249,10 @@ impl Vm {
     pub fn run(&mut self) -> Result<VmOutput> {
         let mut vcpus = std::mem::take(&mut self.vcpus);
         let control = Mutex::new(std::mem::replace(&mut self.control, ControlPlane::empty()));
+        let net = Mutex::new(std::mem::replace(
+            &mut self.net,
+            NetBackend::new(std::ptr::null_mut(), 0),
+        ));
         let shutdown = AtomicBool::new(false);
         let shutdown_reason: Mutex<Option<ShutdownReason>> = Mutex::new(None);
         let (tx, rx) = mpsc::channel::<u8>();
@@ -253,6 +261,7 @@ impl Vm {
             for vcpu in &mut vcpus {
                 let tx = tx.clone();
                 let control = &control;
+                let net = &net;
                 let shutdown = &shutdown;
                 let shutdown_reason = &shutdown_reason;
                 s.spawn(move || {
@@ -292,6 +301,8 @@ impl Vm {
                                         .lock()
                                         .unwrap()
                                         .handle_io_status(guest_vcpu_id, status);
+                                } else if NetBackend::handles_port(port) {
+                                    net.lock().unwrap().handle_io_out(port, &data);
                                 }
                             }
                             Ok(VcpuRunResult::MmioWrite { addr, data }) => {
@@ -328,6 +339,10 @@ impl Vm {
                                 break;
                             }
                         }
+
+                        // Poll for inbound network data after each vCPU iteration.
+                        // This is lightweight (returns immediately if no connections).
+                        net.lock().unwrap().poll_rx();
                     }
                 });
             }
@@ -346,6 +361,7 @@ impl Vm {
 
         self.vcpus = vcpus;
         self.control = control.into_inner().unwrap();
+        self.net = net.into_inner().unwrap();
 
         Ok(VmOutput {
             serial_output,

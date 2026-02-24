@@ -454,3 +454,28 @@ fn test_zero_core_vm_not_a_needer_in_plan() {
         "0-core VMs must be invisible to needs_cores (handled by auto-wake)"
     );
 }
+
+/// Documents the 0-core metrics limitation: a VM with all vCPUs dormant
+/// has avg_queue_delay_ns=0 so needs_cores() returns false.
+///
+/// This is the expected behavior — 0-core VMs require an explicit wake
+/// trigger (hf-ctl wake, orchestrator re-activation, external event)
+/// to get a core back. They cannot self-signal via metrics.
+#[test]
+fn test_zero_core_vm_metrics_document_limitation() {
+    let vcpus = vec![dormant(0), dormant(1)];
+    let metrics = VmMetrics::from_vcpus(0, vcpus);
+
+    assert_eq!(
+        metrics.active_core_count, 0,
+        "0-core VM has no active cores"
+    );
+    assert_eq!(
+        metrics.avg_queue_delay_ns, 0,
+        "0-core VM avg delay is 0 (no active vCPUs to report delay)"
+    );
+    assert!(
+        !metrics.needs_cores(10_000),
+        "0-core VM cannot self-signal need — explicit wake mechanism required"
+    );
+}
