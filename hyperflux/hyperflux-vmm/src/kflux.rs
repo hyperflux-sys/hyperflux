@@ -48,7 +48,6 @@ pub const KFLUX_STATUS_ERR_CORE: u32 = 3;
 pub const KFLUX_STATUS_ERR_PERM: u32 = 4;
 
 // IOCTL command numbers (using _IO encoding: type << 8 | nr)
-const KFLUX_IOC_START: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 1;
 const KFLUX_IOC_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 2;
 const KFLUX_IOC_GET_API_VER: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 4;
 #[allow(dead_code)]
@@ -162,8 +161,8 @@ impl KfluxHandle {
     /// Activate a vCPU thread on a specific core.
     ///
     /// Writes the command to shared memory and bumps the generation
-    /// counter. The kernel module processes it on the next poll or
-    /// KFLUX_IOC_START ioctl.
+    /// counter. The kernel's cpuidle handler on the target core detects
+    /// the gen change via MWAIT and dispatches immediately — no ioctl needed.
     ///
     /// This is the **fast path** — no syscall is needed for the command itself.
     pub fn activate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
@@ -207,21 +206,6 @@ impl KfluxHandle {
 
         shm.generation.fetch_add(1, Ordering::Release);
 
-        Ok(())
-    }
-
-    /// Trigger the kernel to process pending shared-memory commands.
-    ///
-    /// This is the synchronous path: write commands to shm, then call
-    /// this to ensure the kernel processes them immediately.
-    pub fn flush(&self) -> Result<()> {
-        let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_START) };
-        if ret < 0 {
-            return Err(Error::InvalidConfig(format!(
-                "KFLUX_IOC_START failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
         Ok(())
     }
 
@@ -352,7 +336,6 @@ mod tests {
     #[test]
     fn test_ioctl_constants() {
         // Verify IOCTL constants are computed correctly
-        assert_eq!(KFLUX_IOC_START, (0xF1 << 8) | 1);
         assert_eq!(KFLUX_IOC_PARK, (0xF1 << 8) | 2);
         assert_eq!(KFLUX_IOC_GET_API_VER, (0xF1 << 8) | 4);
     }

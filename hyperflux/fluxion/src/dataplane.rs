@@ -305,8 +305,6 @@ impl Dataplane {
         ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}"))
     }
 
-
-
     /// Collect metrics from all running VMs.
     fn collect_metrics(&self) -> Vec<VmMetrics> {
         let mut metrics = Vec::new();
@@ -521,30 +519,22 @@ impl Dataplane {
     }
 
     /// Fast path: actuate via kFlux shared memory.
+    ///
+    /// Writes ACTIVATE to the target core's shm slot. The kernel's cpuidle
+    /// handler detects the gen change via MWAIT and dispatches immediately.
+    /// Matches Caladan's `ksched_run(core, new_tid)` pattern.
     fn actuate_via_kflux(&self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
         let kflux = self.kflux.as_ref().unwrap();
 
-        // Deactivate the donor vCPU from its core
-        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
-            if let Some(&tid) = donor.vcpu_tids.get(decision.donor_vcpu) {
-                if let Err(e) = kflux.deactivate(tid, decision.core_id) {
-                    warn!(core = decision.core_id, error = %e, "kFlux deactivate failed");
-                }
-            }
-        }
-
-        // Activate the recipient vCPU on the freed core
+        // Activate the recipient vCPU on the target core.
+        // The kernel's kflux_do_activate calls kflux_cleanup_core to release
+        // the old task reference — no separate deactivate command needed.
         if let Some(recipient) = self.vms.iter().find(|vm| vm.id == decision.recipient_vm) {
             if let Some(&tid) = recipient.vcpu_tids.get(decision.recipient_vcpu) {
                 if let Err(e) = kflux.activate(tid, decision.core_id) {
                     warn!(core = decision.core_id, error = %e, "kFlux activate failed");
                 }
             }
-        }
-
-        // Flush pending commands to kernel
-        if let Err(e) = kflux.flush() {
-            error!(error = %e, "kFlux flush failed");
         }
     }
 
