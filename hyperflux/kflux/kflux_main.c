@@ -41,6 +41,7 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/vmalloc.h>
 
 #include "kflux.h"
@@ -49,6 +50,32 @@ MODULE_LICENSE("GPL");
 MODULE_AUTHOR("HyperFlux");
 MODULE_DESCRIPTION("kFlux: Microsecond-scale VM core scheduler");
 MODULE_VERSION("0.1");
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+#define PF__HOLE__40000000 0x40000000
+#endif
+
+/*
+ * PF_KFLUX_PARKED — per-task ownership marker (Caladan PF_KSCHED_PARKED).
+ *
+ * Set on task->flags before schedule() in kflux_park().
+ * Cleared atomically in kflux_do_activate() under pi_lock.
+ * Prevents activating tasks that aren't actually kflux-parked
+ * (e.g., sleeping in a regular syscall, signal-woken, or double-dispatch).
+ */
+#define PF_KFLUX_PARKED PF__HOLE__40000000
+
+static void mark_task_parked(struct task_struct *tsk) {
+  tsk->flags |= PF_KFLUX_PARKED;
+}
+
+static bool try_mark_task_unparked(struct task_struct *tsk) {
+  if ((tsk->flags & PF_KFLUX_PARKED) > 0) {
+    tsk->flags &= ~PF_KFLUX_PARKED;
+    return true;
+  }
+  return false;
+}
 
 /*
  * Per-CPU state tracking.
@@ -145,12 +172,33 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
   }
 
   /*
+   * Guard: only activate tasks that are actually kflux-parked.
+   * Prevents double-dispatch and hijacking non-kflux tasks.
+   * (Caladan ksched_main.c:133-145)
+   */
+  {
+    unsigned long flags;
+    bool already_running;
+
+    raw_spin_lock_irqsave(&t->pi_lock, flags);
+    already_running = t->on_cpu || t->__state == TASK_WAKING ||
+                      task_is_running(t) || !try_mark_task_unparked(t);
+    raw_spin_unlock_irqrestore(&t->pi_lock, flags);
+    if (unlikely(already_running)) {
+      rcu_read_unlock();
+      shm->status = KFLUX_STATUS_OK;
+      return 0;
+    }
+  }
+
+  /*
    * Pin to the target core using cpumask_of() — a pre-allocated
    * static per-CPU mask. No dynamic allocation, safe with IRQs disabled.
    * This is how Caladan does it (ksched_main.c:147).
    */
   ret = set_cpus_allowed_ptr(t, cpumask_of(core));
   if (unlikely(ret)) {
+    mark_task_parked(t);
     rcu_read_unlock();
     shm->status = KFLUX_STATUS_ERR_PERM;
     return ret;
@@ -551,6 +599,7 @@ static long kflux_park(void) {
 park:
   /* Sleep until woken by kflux_do_activate */
   __set_current_state(TASK_INTERRUPTIBLE);
+  mark_task_parked(current);
   put_cpu();
 
   schedule();
