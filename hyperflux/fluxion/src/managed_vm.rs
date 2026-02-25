@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use hyperflux_vmm::control::ControlPlane;
+use hyperflux_vmm::kflux::KfluxHandle;
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vm::{Vm, VmConfig};
 use tracing::{debug, error, info};
@@ -70,6 +71,8 @@ pub struct ManagedVm {
     vcpu_handles: Vec<JoinHandle<()>>,
     /// Serial output collected from the VM.
     pub serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// kFlux handle for vCPU parking (None if kernel module not loaded).
+    kflux: Option<Arc<KfluxHandle>>,
 }
 
 impl ManagedVm {
@@ -90,6 +93,7 @@ impl ManagedVm {
             shutdown: Arc::new(AtomicBool::new(false)),
             vcpu_handles: Vec::new(),
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
+            kflux: None,
         })
     }
 
@@ -97,7 +101,11 @@ impl ManagedVm {
     ///
     /// This spawns vCPU threads and records their TIDs. The threads run
     /// independently; the dataplane polls their metrics via shared memory.
-    pub fn boot(&mut self, elf_path: &Path) -> hyperflux_vmm::Result<()> {
+    pub fn boot(
+        &mut self,
+        elf_path: &Path,
+        kflux: Option<Arc<KfluxHandle>>,
+    ) -> hyperflux_vmm::Result<()> {
         // Read the ELF file
         let elf_bytes = fs::read(elf_path).map_err(|e| {
             hyperflux_vmm::Error::InvalidConfig(format!(
@@ -121,6 +129,7 @@ impl ManagedVm {
         // field drop order ensures `vm` outlives `control` (see struct doc).
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
         self.control = Arc::new(vm_control);
+        self.kflux = kflux;
 
         // Spawn vCPU threads
         self.spawn_vcpu_threads()?;
@@ -141,6 +150,7 @@ impl ManagedVm {
         let shutdown = self.shutdown.clone();
         let control = self.control.clone();
         let serial_output = self.serial_output.clone();
+        let kflux = self.kflux.clone();
 
         // Collect TIDs via a channel
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
@@ -149,6 +159,7 @@ impl ManagedVm {
             let shutdown = shutdown.clone();
             let control = control.clone();
             let serial_output = serial_output.clone();
+            let kflux = kflux.clone();
             let tid_tx = tid_tx.clone();
 
             let handle = std::thread::Builder::new()
@@ -158,7 +169,7 @@ impl ManagedVm {
                     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
                     let _ = tid_tx.send((vcpu.id(), tid));
 
-                    Self::vcpu_thread_main(vcpu, shutdown, control, serial_output);
+                    Self::vcpu_thread_main(vcpu, shutdown, control, serial_output, kflux);
                 })
                 .map_err(|e| {
                     hyperflux_vmm::Error::InvalidConfig(format!("Failed to spawn vCPU thread: {e}"))
@@ -197,6 +208,7 @@ impl ManagedVm {
         shutdown: Arc<AtomicBool>,
         control: Arc<ControlPlane>,
         serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
+        kflux: Option<Arc<KfluxHandle>>,
     ) {
         let vcpu_id = vcpu.id();
         loop {
@@ -211,7 +223,24 @@ impl ManagedVm {
                         shutdown.store(true, Ordering::Release);
                         break;
                     }
-                    // Non-BSP HLT = idle yield, re-enter KVM
+                    // Non-BSP HLT: check if guest has yielded or parked.
+                    // FluxOS writes status (IO VMExit) then HLTs (Halt VMExit)
+                    // in separate operations — catch the second VMExit here.
+                    if let Some(ref kflux) = kflux {
+                        if control.check_yielded(vcpu_id) || control.check_parked(vcpu_id) {
+                            // Caladan-style park retry loop (kthread.c:70-86)
+                            loop {
+                                match kflux.park() {
+                                    Ok(_) => break,
+                                    Err(_) => {
+                                        if shutdown.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(VcpuRunResult::IoOut { port, data }) => {
                     if port == SERIAL_PORT {
@@ -224,6 +253,26 @@ impl ManagedVm {
                         debug!(vcpu_id, guest_vcpu_id, status, "Control port IO");
                         // Lock-free: handle_io_status takes &self
                         control.handle_io_status(guest_vcpu_id, status);
+
+                        // Park bridge: if this vCPU just signaled Yield/ParkAck,
+                        // block in kflux until the dataplane reactivates us.
+                        if guest_vcpu_id == vcpu_id {
+                            if let Some(ref kflux) = kflux {
+                                if control.check_yielded(vcpu_id) || control.check_parked(vcpu_id) {
+                                    // Caladan-style park retry loop (kthread.c:70-86)
+                                    loop {
+                                        match kflux.park() {
+                                            Ok(_) => break,
+                                            Err(_) => {
+                                                if shutdown.load(Ordering::Acquire) {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(VcpuRunResult::MmioWrite { addr, data }) => {

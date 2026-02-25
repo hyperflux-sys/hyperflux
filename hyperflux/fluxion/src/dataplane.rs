@@ -6,6 +6,7 @@
 //! Architecture mirrors Caladan's `iokernel/main.c:dataplane_loop()` +
 //! `iokernel/sched.c:sched_poll()`.
 
+use std::sync::Arc;
 use std::sync::mpsc;
 
 use std::collections::HashSet;
@@ -31,7 +32,7 @@ pub struct Dataplane {
     /// The orchestrator engine (policy, metrics, decisions).
     orchestrator: Orchestrator,
     /// kFlux handle (None if kernel module not loaded).
-    kflux: Option<KfluxHandle>,
+    kflux: Option<Arc<KfluxHandle>>,
     /// Managed VMs, indexed by VM ID.
     vms: Vec<ManagedVm>,
     /// Next VM ID to assign.
@@ -58,7 +59,7 @@ impl Dataplane {
         let kflux = match KfluxHandle::open() {
             Ok(handle) => {
                 info!("kFlux kernel module loaded — using kernel-accelerated actuation");
-                Some(handle)
+                Some(Arc::new(handle))
             }
             Err(e) => {
                 info!(
@@ -212,7 +213,7 @@ impl Dataplane {
             return ApiResponse::error(format!("ELF file not found: {}", path.display()));
         }
 
-        match vm.boot(path) {
+        match vm.boot(path, self.kflux.clone()) {
             Ok(()) => ApiResponse::ok(format!("VM {vm_id} booted")),
             Err(e) => {
                 error!(vm_id, error = %e, "Failed to boot VM");
@@ -392,13 +393,6 @@ impl Dataplane {
             .control
             .confirm_park(decision.donor_vcpu);
 
-        // Step 4: Safe to deactivate via kFlux or affinity
-        if self.kflux.is_some() {
-            self.actuate_via_kflux(decision);
-        } else {
-            self.actuate_via_affinity(decision);
-        }
-
         // Record allocation for hysteresis tracking.
         self.orchestrator.record_allocation(
             decision.recipient_vm,
@@ -406,10 +400,20 @@ impl Dataplane {
             decision.core_id,
         );
 
-        // Activate the recipient vCPU on the freed core (lock-free)
+        // Set ControlPlane state to Active BEFORE waking the KVM thread.
+        // The vCPU thread checks check_yielded()/check_parked() after waking
+        // from kflux.park() — if state is still Yielded/Parked it would re-park.
+        // This ordering ensures the thread sees Active state on wakeup.
         self.vms[recipient_idx]
             .control
             .activate_on_core(decision.recipient_vcpu, decision.core_id);
+
+        // Step 4: Safe to actuate via kFlux or affinity (wakes the KVM thread)
+        if self.kflux.is_some() {
+            self.actuate_via_kflux(decision);
+        } else {
+            self.actuate_via_affinity(decision);
+        }
     }
 
     /// Detect 0-core VMs with stranded work and auto-wake a dormant vCPU.

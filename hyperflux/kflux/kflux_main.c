@@ -498,6 +498,11 @@ static long kflux_park(void) {
   cpu = get_cpu();
   p = this_cpu_ptr(&kp);
 
+#ifdef DEBUG
+  pr_info("kflux (park): cpu %d, tid %d, running_task %p\n", cpu, current->pid,
+          p->running_task);
+#endif
+
   if (unlikely(cpu >= KFLUX_MAX_CORES)) {
     put_cpu();
     return -EINVAL;
