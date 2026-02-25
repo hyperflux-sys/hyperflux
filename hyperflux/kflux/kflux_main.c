@@ -238,9 +238,14 @@ static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
 /*
  * kflux_mwait_on_addr - Power-efficient wait for a memory address to change
  *
- * Uses MONITOR/MWAIT instructions to sleep the core until the watched
- * address changes value, identical to Caladan's ksched_mwait_on_addr.
- * Falls back to udelay polling if MWAIT is unavailable.
+ * Uses MONITOR and MWAIT instructions to put the processor into a low-power
+ * state until the memory location @addr is modified. If the hardware does
+ * not support MWAIT, it falls back to a short busy-loop.
+ *
+ * Must be called with interrupts disabled to prevent race conditions
+ * between the monitor setup and the actual wait.
+ *
+ * Returns the value read from @addr once it no longer matches @val.
  */
 static unsigned int kflux_mwait_on_addr(const unsigned int *addr,
                                         unsigned int hint, unsigned int val) {
@@ -458,23 +463,19 @@ out:
  * kflux_mmap - Map shared memory region to userspace
  *
  * This allows Fluxion (userspace VMM) to directly write commands
- * and read results without any syscall overhead, just like Caladan.
- *
- * Uses remap_vmalloc_range() with cached memory, matching Caladan's
- * ksched_mmap() pattern. Prior version used pgprot_noncached() which
- * caused 10-100x slower access — unnecessary since the generation
- * counter protocol already provides correct memory ordering via
- * smp_load_acquire/smp_store_release.
+ * and read results without any syscall overhead.
  */
 static int kflux_mmap(struct file *file, struct vm_area_struct *vma) {
-  /* Only privileged users can access the shared region (matches Caladan) */
-  if (!capable(CAP_SYS_ADMIN))
+  if (!capable(CAP_SYS_ADMIN)) {
+    pr_err("kflux (mmap): not enough permission.\n");
     return -EACCES;
+  }
 
-  if (!kflux_shm)
+  if (!kflux_shm) {
+    pr_err("kflux (mmap): shared memory not initialized.\n");
     return -ENOMEM;
+  }
 
-  /* Use cached mapping via remap_vmalloc_range (Caladan pattern) */
   return remap_vmalloc_range(vma, (void *)kflux_shm, vma->vm_pgoff);
 }
 
