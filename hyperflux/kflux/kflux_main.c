@@ -549,10 +549,10 @@ static long kflux_park(void) {
   smp_store_release(&s->last_gen, gen);
 
 park:
-  put_cpu();
-
   /* Sleep until woken by kflux_do_activate */
   __set_current_state(TASK_INTERRUPTIBLE);
+  put_cpu();
+
   schedule();
   __set_current_state(TASK_RUNNING);
 
