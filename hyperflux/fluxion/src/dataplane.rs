@@ -356,42 +356,105 @@ impl Dataplane {
             None => return,
         };
 
-        // Step 1: Write the park command to shared memory (lock-free)
-        self.vms[donor_idx]
-            .control
-            .request_park(decision.donor_vcpu);
+        if self.kflux.is_some() {
+            // ── kFlux path: direct handoff (Caladan ksched_park pattern) ──
+            //
+            // Pre-stage the ACTIVATE command in kflux_shm BEFORE requesting
+            // the donor to park. When the donor enters kflux_park(), it finds
+            // gen != last_gen → dispatches ACTIVATE → pins + wakes recipient
+            // → then sleeps. One schedule() call, no cpuidle roundtrip.
 
-        // Step 2: Spin-wait on shared-memory status (lock-free volatile reads).
-        // Timeout bound: 500µs to stay responsive in the dataplane loop.
-        let deadline = Instant::now() + Duration::from_micros(500);
-        let park_acked = loop {
-            if self.vms[donor_idx]
+            // 1. Set recipient ControlPlane to Active before kflux wakes it.
+            //    The vCPU thread checks check_yielded()/check_parked() on wakeup.
+            self.vms[recipient_idx]
                 .control
-                .poll_park_status(decision.donor_vcpu)
-            {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::yield_now();
-        };
+                .activate_on_core(decision.recipient_vcpu, decision.core_id);
 
-        if !park_acked {
-            // Guest didn't ACK — cancel park state and skip this decision.
-            self.vms[donor_idx].control.cancel_park(decision.donor_vcpu);
-            warn!(
-                donor_vm = decision.donor_vm,
-                donor_vcpu = decision.donor_vcpu,
-                "Park ACK timeout, skipping reallocation"
-            );
-            return;
+            // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
+            //    No side effect until dispatched by kflux_park() or kflux_idle().
+            self.actuate_via_kflux(decision);
+
+            // 3. Request the donor to park. Guest will ACK → park bridge fires
+            //    → kflux_park() → self-dispatches the pre-staged ACTIVATE.
+            self.vms[donor_idx]
+                .control
+                .request_park(decision.donor_vcpu);
+
+            // 4. Spin-wait for guest ACK (timeout: 500µs).
+            let deadline = Instant::now() + Duration::from_micros(500);
+            let park_acked = loop {
+                if self.vms[donor_idx]
+                    .control
+                    .poll_park_status(decision.donor_vcpu)
+                {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+
+            if !park_acked {
+                self.vms[donor_idx].control.cancel_park(decision.donor_vcpu);
+                warn!(
+                    donor_vm = decision.donor_vm,
+                    donor_vcpu = decision.donor_vcpu,
+                    "Park ACK timeout, skipping reallocation"
+                );
+                // Pre-staged ACTIVATE remains in kflux_shm — harmless.
+                // kflux_idle will eventually dispatch it, or the next
+                // kflux_park call on this core will pick it up.
+                return;
+            }
+
+            // 5. Confirm park + record allocation (bookkeeping).
+            self.vms[donor_idx]
+                .control
+                .confirm_park(decision.donor_vcpu);
+        } else {
+            // ── Affinity fallback: no shm to pre-stage ──
+            //
+            // Original ordering: request park → wait ACK → activate.
+
+            self.vms[donor_idx]
+                .control
+                .request_park(decision.donor_vcpu);
+
+            let deadline = Instant::now() + Duration::from_micros(500);
+            let park_acked = loop {
+                if self.vms[donor_idx]
+                    .control
+                    .poll_park_status(decision.donor_vcpu)
+                {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+
+            if !park_acked {
+                self.vms[donor_idx].control.cancel_park(decision.donor_vcpu);
+                warn!(
+                    donor_vm = decision.donor_vm,
+                    donor_vcpu = decision.donor_vcpu,
+                    "Park ACK timeout, skipping reallocation"
+                );
+                return;
+            }
+
+            self.vms[donor_idx]
+                .control
+                .confirm_park(decision.donor_vcpu);
+
+            self.vms[recipient_idx]
+                .control
+                .activate_on_core(decision.recipient_vcpu, decision.core_id);
+
+            self.actuate_via_affinity(decision);
         }
-
-        // Step 3: Guest ACK'd — confirm Parked state (lock-free atomic store)
-        self.vms[donor_idx]
-            .control
-            .confirm_park(decision.donor_vcpu);
 
         // Record allocation for hysteresis tracking.
         self.orchestrator.record_allocation(
@@ -399,21 +462,6 @@ impl Dataplane {
             decision.recipient_vcpu,
             decision.core_id,
         );
-
-        // Set ControlPlane state to Active BEFORE waking the KVM thread.
-        // The vCPU thread checks check_yielded()/check_parked() after waking
-        // from kflux.park() — if state is still Yielded/Parked it would re-park.
-        // This ordering ensures the thread sees Active state on wakeup.
-        self.vms[recipient_idx]
-            .control
-            .activate_on_core(decision.recipient_vcpu, decision.core_id);
-
-        // Step 4: Safe to actuate via kFlux or affinity (wakes the KVM thread)
-        if self.kflux.is_some() {
-            self.actuate_via_kflux(decision);
-        } else {
-            self.actuate_via_affinity(decision);
-        }
     }
 
     /// Detect 0-core VMs with stranded work and auto-wake a dormant vCPU.
