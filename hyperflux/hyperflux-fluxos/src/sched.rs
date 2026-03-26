@@ -295,6 +295,9 @@ impl Scheduler {
         let depth = self.run_queue.lock().len();
         unsafe {
             ptr::write_volatile(&mut (*block).runqueue_depth, depth);
+            // Queue delay is owned by the guest, but live publication is not
+            // wired yet. Keep the field explicitly zeroed until then.
+            ptr::write_volatile(&mut (*block).queue_delay_ns, 0);
             ptr::write_volatile(&mut (*block).yield_count, self.yield_count);
             ptr::write_volatile(&mut (*block).steal_count, self.steal_count);
         }

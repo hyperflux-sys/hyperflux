@@ -227,7 +227,7 @@ impl ManagedVm {
                     // FluxOS writes status (IO VMExit) then HLTs (Halt VMExit)
                     // in separate operations — catch the second VMExit here.
                     if let Some(ref kflux) = kflux {
-                        if control.check_yielded(vcpu_id) || control.check_parked(vcpu_id) {
+                        if control.should_wait_for_wake(vcpu_id) {
                             // Caladan-style park retry loop (kthread.c:70-86)
                             loop {
                                 match kflux.park() {
@@ -258,7 +258,7 @@ impl ManagedVm {
                         // block in kflux until the dataplane reactivates us.
                         if guest_vcpu_id == vcpu_id {
                             if let Some(ref kflux) = kflux {
-                                if control.check_yielded(vcpu_id) || control.check_parked(vcpu_id) {
+                                if control.should_wait_for_wake(vcpu_id) {
                                     // Caladan-style park retry loop (kthread.c:70-86)
                                     loop {
                                         match kflux.park() {

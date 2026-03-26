@@ -261,13 +261,15 @@ fn test_vm_metrics_needs_both_delay_and_depth() {
 
 #[test]
 fn test_control_block_metrics_layout() {
-    use hyperflux_common::VcpuControlBlock;
+    use hyperflux_common::{CONTROL_PLANE_ABI_VERSION, VcpuControlBlock, VcpuControlMetrics};
 
     let block = VcpuControlBlock::new(0);
     assert_eq!(block.runqueue_depth, 0);
     assert_eq!(block.queue_delay_ns, 0);
     assert_eq!(block.yield_count, 0);
     assert_eq!(block.steal_count, 0);
+    assert_eq!(block.abi_version, CONTROL_PLANE_ABI_VERSION);
+    assert_eq!(block.metrics(), VcpuControlMetrics::default());
 
     // Still 64 bytes, cache-line aligned
     assert_eq!(core::mem::size_of::<VcpuControlBlock>(), 64);

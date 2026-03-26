@@ -29,11 +29,14 @@ Busy-poll shared-memory control plane for vCPU coordination.
 - `ControlPlane::new(num_vcpus, memory_base)` - Creates control plane over mmap'd guest memory
 - `ControlPlane::empty()` - Placeholder for take/replace pattern (not for actual use)
 - `request_park(id)` / `activate(id)` / `activate_on_core(id, core_id)` / `deactivate(id)` - State transitions
-- `read_metrics(id)` - Read (runqueue_depth, queue_delay_ns, yield_count, steal_count) via volatile reads from shared `VcpuControlBlock`
+- `read_metrics_snapshot(id)` - Read a named `VcpuControlMetrics` snapshot via volatile reads from shared `VcpuControlBlock`
+- `read_metrics(id)` - Compatibility helper returning `(runqueue_depth, queue_delay_ns, yield_count, steal_count)`
 - `bounded_wait_park_ack(id, timeout)` - Tight-loop poll for ParkAck with configurable timeout
 - `handle_io_status(vcpu_id, status_byte)` - Process guest I/O port writes (CONTROL_PORT)
 - `handle_mmio_write(addr, data)` / `handle_mmio_read(addr)` - Process guest MMIO to CONTROL_PLANE_BASE
 - `core_assignment(id)` / `num_vcpus()` / `vcpu_state(id)` - Query state
+
+**ABI note:** `ControlPlane::get_block()` asserts `CONTROL_PLANE_ABI_VERSION` so host reads fail closed on control-block ABI mismatches.
 
 ### Orchestrator (orchestrator.rs)
 Multi-VM core reallocation policy engine (Caladan-style).

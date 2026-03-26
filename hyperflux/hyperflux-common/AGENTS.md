@@ -49,6 +49,7 @@ Provides common definitions for memory layout, page table structures, control pl
 **Constants:**
 - `CONTROL_PLANE_BASE`: 0x30000 - Base address for vCPU control blocks
 - `CONTROL_BLOCK_SIZE`: 64 bytes (cache-line aligned)
+- `CONTROL_PLANE_ABI_VERSION`: 1 - Shared ABI version for the control-block layout
 - `VCPU_STACK_SIZE`: 0x4000 - Stack size per vCPU (16KB)
 - `CONTROL_PORT`: 0x510 - I/O port for guest → host signaling
 
@@ -68,10 +69,19 @@ Provides common definitions for memory layout, page table structures, control pl
 | 8      | `queue_delay_ns` | Guest → Host  | Latest average uThread queueing delay |
 | 16     | `yield_count`    | Guest → Host  | Cumulative voluntary yields           |
 | 24     | `steal_count`    | Guest → Host  | Cumulative work steals                |
-| 32     | `reserved`       | -             | 32 bytes reserved for future          |
+| 32     | `abi_version`    | Init-only     | Shared layout version for host/guest  |
+| 36     | `extension_bytes`| Version-gated | 28-byte extension budget              |
 
 **Functions:**
 - `control_block_addr(vcpu_id)` - Calculates address of a vCPU's control block
+- `metrics()` - Returns a named `VcpuControlMetrics` snapshot
+
+**Ownership contract:**
+- `command` is host-owned and guest-readable
+- `status`, `runqueue_depth`, `queue_delay_ns`, `yield_count`, and `steal_count` are guest-owned and host-readable
+- `vcpu_id` and `abi_version` are init-only metadata written during control-plane setup
+- `queue_delay_ns` is explicitly defined in nanoseconds but remains zero until live publication is wired
+- `extension_bytes` is a version-gated budget, not scratch space
 
 ### Networking Protocol (net.rs)
 

@@ -97,6 +97,42 @@ fn test_fluxos_voluntary_yield() {
 }
 
 #[test]
+fn test_fluxos_scheduler_keeps_queue_delay_zero_until_m1_t8() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("counter") {
+        Some(b) => b,
+        None => {
+            info!("counter binary not found, skipping test");
+            return;
+        }
+    };
+
+    let (output, vm) = run_app_with_vm(&binary, 2);
+    info!(
+        serial_output = %output.serial_output.replace('\n', "\\n"),
+        shutdown_reason = ?output.shutdown_reason,
+        "queue_delay placeholder test complete"
+    );
+
+    assert!(
+        matches!(output.shutdown_reason, ShutdownReason::Halted),
+        "counter should halt cleanly. Output: '{}', reason: {:?}",
+        output.serial_output,
+        output.shutdown_reason
+    );
+
+    for vcpu_id in 0..2 {
+        assert_eq!(
+            vm.control.read_metrics_snapshot(vcpu_id).queue_delay_ns,
+            0,
+            "queue_delay_ns should remain the zero placeholder for vCPU {}",
+            vcpu_id
+        );
+    }
+}
+
+#[test]
 fn test_vcpu_id_identification() {
     init_tracing();
 

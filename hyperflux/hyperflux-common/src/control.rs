@@ -1,10 +1,11 @@
 //! Control plane structures for FluxOS-VMM communication.
 //!
-//! Memory layout: CONTROL_PLANE_BASE contains per-vCPU control blocks,
+//! Memory layout: `CONTROL_PLANE_BASE` contains per-vCPU control blocks,
 //! each 64 bytes, used for MMIO-based bidirectional communication.
 //!
-//! I/O port signaling: Guest writes to CONTROL_PORT to notify VMM of status changes.
-//! Format: (vcpu_id << 8) | status
+//! I/O port signaling: guest writes to `CONTROL_PORT` to notify the VMM of
+//! status changes.
+//! Format: `(vcpu_id << 8) | status`
 
 /// Base address for control plane memory region (above page tables, below guest code)
 pub const CONTROL_PLANE_BASE: u64 = 0x30000;
@@ -12,11 +13,33 @@ pub const CONTROL_PLANE_BASE: u64 = 0x30000;
 /// Size of each per-vCPU control block in bytes (cache-line aligned)
 pub const CONTROL_BLOCK_SIZE: usize = 64;
 
+/// Shared ABI version for the control-plane block layout.
+///
+/// Bump this when field ownership, units, or reserved-byte semantics change.
+pub const CONTROL_PLANE_ABI_VERSION: u32 = 1;
+
 /// Stack size per vCPU (16KB)
 pub const VCPU_STACK_SIZE: u64 = 0x4000;
 
 /// I/O port for control plane signaling (guest -> host)
 pub const CONTROL_PORT: u16 = 0x510;
+
+/// Guest-published metrics snapshot for a vCPU's control block.
+///
+/// The fields are guest-owned and host-readable:
+/// - `runqueue_depth`: runnable uThread count
+/// - `queue_delay_ns`: queueing delay in nanoseconds; currently defined as zero
+///   until live publication lands
+/// - `yield_count`: cumulative voluntary yields
+/// - `steal_count`: cumulative work steals
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VcpuControlMetrics {
+    pub runqueue_depth: u32,
+    pub queue_delay_ns: u64,
+    pub yield_count: u64,
+    pub steal_count: u64,
+}
 
 /// Commands from host (VMM) to guest (FluxOS)
 #[repr(u8)]
@@ -71,25 +94,26 @@ impl From<u8> for ControlStatus {
 /// Per-vCPU control block for MMIO communication.
 ///
 /// Layout (64 bytes total, cache-line aligned):
-/// - Offset 0: command (u8) - Host writes, Guest reads
-/// - Offset 1: status (u8) - Guest writes, Host reads
-/// - Offset 2: vcpu_id (u8)
-/// - Offset 3: _pad0 (u8) - alignment padding
-/// - Offset 4: runqueue_depth (u32) - Guest writes: number of runnable uThreads
-/// - Offset 8: queue_delay_ns (u64) - Guest writes: latest queueing delay
-/// - Offset 16: yield_count (u64) - Guest writes: cumulative voluntary yields
-/// - Offset 24: steal_count (u64) - Guest writes: cumulative work steals
-/// - Offset 32: reserved (32 bytes)
+/// - Offset 0: `command` (u8) - host-owned, guest-readable
+/// - Offset 1: `status` (u8) - guest-owned, host-readable
+/// - Offset 2: `vcpu_id` (u8) - immutable identity byte
+/// - Offset 3: `_pad0` (u8) - alignment padding
+/// - Offset 4: `runqueue_depth` (u32) - guest-owned, count of runnable uThreads
+/// - Offset 8: `queue_delay_ns` (u64) - guest-owned, nanoseconds
+/// - Offset 16: `yield_count` (u64) - guest-owned, cumulative voluntary yields
+/// - Offset 24: `steal_count` (u64) - guest-owned, cumulative work steals
+/// - Offset 32: `abi_version` (u32) - shared ABI version, set once at init
+/// - Offset 36: `extension_bytes` (28 bytes) - reserved extension budget
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct VcpuControlBlock {
-    /// Command from host to guest
+    /// Command from host to guest.
     pub command: u8,
-    /// Status from guest to host
+    /// Status from guest to host.
     pub status: u8,
-    /// vCPU identifier
+    /// vCPU identifier.
     pub vcpu_id: u8,
-    /// Padding for alignment
+    /// Padding for alignment.
     pub _pad0: u8,
 
     // --- Metrics fields (guest writes, host reads) ---
@@ -98,6 +122,7 @@ pub struct VcpuControlBlock {
     pub runqueue_depth: u32,
     /// Latest average uThread queueing delay in nanoseconds.
     /// Primary signal for core granting decisions.
+    /// Defined but not yet live-published; remains zero for now.
     pub queue_delay_ns: u64,
     /// Cumulative count of voluntary yields (vCPU had no work).
     /// High rates indicate surplus cores.
@@ -106,8 +131,10 @@ pub struct VcpuControlBlock {
     /// High rates indicate load imbalance.
     pub steal_count: u64,
 
-    /// Reserved for future extensions
-    pub reserved: [u8; 32],
+    /// Shared ABI version for this block.
+    pub abi_version: u32,
+    /// Reserved extension budget for future control-plane fields.
+    pub extension_bytes: [u8; 28],
 }
 
 impl VcpuControlBlock {
@@ -122,7 +149,8 @@ impl VcpuControlBlock {
             queue_delay_ns: 0,
             yield_count: 0,
             steal_count: 0,
-            reserved: [0u8; 32],
+            abi_version: CONTROL_PLANE_ABI_VERSION,
+            extension_bytes: [0u8; 28],
         }
     }
 
@@ -134,6 +162,16 @@ impl VcpuControlBlock {
     /// Get the status as enum
     pub fn status(&self) -> ControlStatus {
         ControlStatus::from(self.status)
+    }
+
+    /// Return the guest-published metrics snapshot for this block.
+    pub fn metrics(&self) -> VcpuControlMetrics {
+        VcpuControlMetrics {
+            runqueue_depth: self.runqueue_depth,
+            queue_delay_ns: self.queue_delay_ns,
+            yield_count: self.yield_count,
+            steal_count: self.steal_count,
+        }
     }
 }
 
@@ -185,5 +223,35 @@ mod tests {
         assert_eq!(control_block_addr(0), CONTROL_PLANE_BASE);
         assert_eq!(control_block_addr(1), CONTROL_PLANE_BASE + 64);
         assert_eq!(control_block_addr(2), CONTROL_PLANE_BASE + 128);
+    }
+
+    #[test]
+    fn test_control_block_layout_and_version() {
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, command), 0);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, status), 1);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, vcpu_id), 2);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, runqueue_depth), 4);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, queue_delay_ns), 8);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, yield_count), 16);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, steal_count), 24);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, abi_version), 32);
+        assert_eq!(core::mem::offset_of!(VcpuControlBlock, extension_bytes), 36);
+
+        let block = VcpuControlBlock::new(7);
+        assert_eq!(block.vcpu_id, 7);
+        assert_eq!(block.abi_version, CONTROL_PLANE_ABI_VERSION);
+        assert_eq!(block.extension_bytes, [0u8; 28]);
+    }
+
+    #[test]
+    fn test_metrics_snapshot_is_named_and_zeroed() {
+        let block = VcpuControlBlock::new(0);
+        let metrics = block.metrics();
+
+        assert_eq!(metrics, VcpuControlMetrics::default());
+        assert_eq!(metrics.runqueue_depth, 0);
+        assert_eq!(metrics.queue_delay_ns, 0);
+        assert_eq!(metrics.yield_count, 0);
+        assert_eq!(metrics.steal_count, 0);
     }
 }

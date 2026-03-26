@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use hyperflux_common::ControlStatus;
 use hyperflux_vmm::{DEFAULT_PARK_ACK_TIMEOUT, VCpu, VcpuState, Vm, VmConfig};
 
 // ============================================================
@@ -310,7 +311,7 @@ fn test_multi_vcpu_independent_lifecycle() {
 }
 
 #[test]
-fn test_reactivation_on_different_core() {
+fn test_wake_on_core_rejects_active_vcpu() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
@@ -321,10 +322,12 @@ fn test_reactivation_on_different_core() {
     vm.activate_on_core(0, 0);
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(0));
 
-    // Re-activate on core 3 (simulating core migration)
-    vm.activate_on_core(0, 3);
-    assert_eq!(vm.vcpu_state(0), VcpuState::Active(3));
-    assert_eq!(vm.core_assignment(0), Some(3));
+    assert!(
+        vm.wake_on_core(0, 3).is_err(),
+        "Active vCPU must not be woken onto a new core without a park/yield edge"
+    );
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active(0));
+    assert_eq!(vm.core_assignment(0), Some(0));
 }
 
 // ============================================================
@@ -349,8 +352,9 @@ fn test_bounded_wait_park_ack_timeout_zero() {
         "Should timeout when no guest is running to send ParkAck"
     );
 
-    // State should still be Parking
-    assert_eq!(vm.vcpu_state(0), VcpuState::Parking(1));
+    // Timeout should roll the donor back to Active on the same core.
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active(1));
+    assert_eq!(vm.core_assignment(0), Some(1));
 }
 
 #[test]
@@ -381,6 +385,8 @@ fn test_bounded_wait_park_ack_short_timeout() {
         "Timeout should not take too long, but elapsed: {:?}",
         elapsed
     );
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active(0));
+    assert_eq!(vm.core_assignment(0), Some(0));
 }
 
 #[test]
@@ -503,9 +509,12 @@ fn test_activate_after_yield_path() {
     vm.activate_on_core(0, 1);
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(1));
 
-    // We can't directly set Yielded state from VM API without guest,
-    // but we can verify that activating from Dormant works as the
-    // expected lifecycle
+    vm.control.handle_io_status(0, ControlStatus::Yield as u8);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Yielded);
+
+    vm.control.wake_on_core(0, 4).expect("wake yielded vcpu");
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active(4));
+    assert_eq!(vm.core_assignment(0), Some(4));
 }
 
 #[test]
@@ -516,8 +525,25 @@ fn test_request_park_on_dormant_vcpu() {
     };
     let mut vm = Vm::new(config).expect("create VM");
 
-    // Parking a dormant vCPU should still transition to Parking
-    // (even though it's unusual — the control plane should handle edge cases)
     vm.request_park(0);
-    assert!(matches!(vm.vcpu_state(0), VcpuState::Parking(_)));
+    assert_eq!(vm.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(vm.core_assignment(0), None);
+}
+
+#[test]
+fn test_wake_on_core_from_parked_tracks_new_core() {
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x2000000,
+    };
+    let mut vm = Vm::new(config).expect("create VM");
+
+    vm.activate_on_core(0, 2);
+    vm.request_park(0);
+    vm.control.handle_io_status(0, ControlStatus::ParkAck as u8);
+    assert_eq!(vm.vcpu_state(0), VcpuState::Parked);
+
+    vm.control.wake_on_core(0, 6).expect("wake parked vcpu");
+    assert_eq!(vm.vcpu_state(0), VcpuState::Active(6));
+    assert_eq!(vm.core_assignment(0), Some(6));
 }

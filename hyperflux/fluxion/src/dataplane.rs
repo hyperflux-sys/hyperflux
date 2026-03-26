@@ -10,14 +10,25 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
-
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, VmMetrics};
 use tracing::{debug, error, info, warn};
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 use crate::managed_vm::{ManagedVm, VmId, VmStatus};
+
+#[cfg(test)]
+type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
+#[cfg(test)]
+type CoreAffinityHook = Arc<dyn Fn(i32, usize) -> bool + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct DataplaneTestHooks {
+    park_wait_result: Option<bool>,
+    pool_affinity: Option<PoolAffinityHook>,
+    core_affinity: Option<CoreAffinityHook>,
+}
 
 /// Configuration for the dataplane.
 pub struct DataplaneConfig {
@@ -45,6 +56,8 @@ pub struct Dataplane {
     dp_core: usize,
     /// Control core ID (for info reporting).
     ctrl_core: usize,
+    #[cfg(test)]
+    test_hooks: DataplaneTestHooks,
 }
 
 impl Dataplane {
@@ -79,6 +92,8 @@ impl Dataplane {
             cmd_rx,
             dp_core,
             ctrl_core,
+            #[cfg(test)]
+            test_hooks: DataplaneTestHooks::default(),
         }
     }
 
@@ -302,8 +317,13 @@ impl Dataplane {
         // IMPORTANT: We must use the shared ControlPlane (vm.control), not
         // vm.vm.control — the latter was replaced with an empty placeholder
         // during boot when we extracted it for shared access.
-        vm.control.request_park(vcpu_id);
-        ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}"))
+        match vm.control.try_request_park(vcpu_id) {
+            Ok(()) => ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}")),
+            Err(e) => ApiResponse::error(format!(
+                "Cannot park VM {vm_id} vCPU {vcpu_id} from {:?}: {e:?}",
+                vm.control.vcpu_state(vcpu_id)
+            )),
+        }
     }
 
     /// Collect metrics from all running VMs.
@@ -366,77 +386,78 @@ impl Dataplane {
 
             // 1. Set recipient ControlPlane to Active before kflux wakes it.
             //    The vCPU thread checks check_yielded()/check_parked() on wakeup.
-            self.vms[recipient_idx]
-                .control
-                .activate_on_core(decision.recipient_vcpu, decision.core_id);
+            let staged_previous = match self.stage_wake(
+                recipient_idx,
+                decision.recipient_vcpu,
+                decision.core_id,
+            ) {
+                Some(previous) => previous,
+                None => return,
+            };
 
             // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
             //    No side effect until dispatched by kflux_park() or kflux_idle().
-            self.actuate_via_kflux(decision);
+            if !self.actuate_staged_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+                self.rollback_staged_wake(
+                    recipient_idx,
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    staged_previous,
+                );
+                return;
+            }
 
             // 3. Request the donor to park. Guest will ACK → park bridge fires
             //    → kflux_park() → self-dispatches the pre-staged ACTIVATE.
-            self.vms[donor_idx]
+            if self.vms[donor_idx]
                 .control
-                .request_park(decision.donor_vcpu);
+                .try_request_park(decision.donor_vcpu)
+                .is_err()
+            {
+                self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+                self.rollback_staged_wake(
+                    recipient_idx,
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    staged_previous,
+                );
+                return;
+            }
 
             // 4. Spin-wait for guest ACK (timeout: 500µs).
-            let deadline = Instant::now() + Duration::from_micros(500);
-            let park_acked = loop {
-                if self.vms[donor_idx]
-                    .control
-                    .poll_park_status(decision.donor_vcpu)
-                {
-                    break true;
-                }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                std::thread::yield_now();
-            };
+            let park_acked = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
 
             if !park_acked {
-                self.vms[donor_idx].control.cancel_park(decision.donor_vcpu);
                 warn!(
                     donor_vm = decision.donor_vm,
                     donor_vcpu = decision.donor_vcpu,
                     "Park ACK timeout, skipping reallocation"
                 );
-                // Pre-staged ACTIVATE remains in kflux_shm — harmless.
-                // kflux_idle will eventually dispatch it, or the next
-                // kflux_park call on this core will pick it up.
+                self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+                self.rollback_staged_wake(
+                    recipient_idx,
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    staged_previous,
+                );
                 return;
             }
-
-            // 5. Confirm park + record allocation (bookkeeping).
-            self.vms[donor_idx]
-                .control
-                .confirm_park(decision.donor_vcpu);
         } else {
             // ── Affinity fallback: no shm to pre-stage ──
             //
             // Original ordering: request park → wait ACK → activate.
 
-            self.vms[donor_idx]
+            if self.vms[donor_idx]
                 .control
-                .request_park(decision.donor_vcpu);
+                .try_request_park(decision.donor_vcpu)
+                .is_err()
+            {
+                return;
+            }
 
-            let deadline = Instant::now() + Duration::from_micros(500);
-            let park_acked = loop {
-                if self.vms[donor_idx]
-                    .control
-                    .poll_park_status(decision.donor_vcpu)
-                {
-                    break true;
-                }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                std::thread::yield_now();
-            };
+            let park_acked = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
 
             if !park_acked {
-                self.vms[donor_idx].control.cancel_park(decision.donor_vcpu);
                 warn!(
                     donor_vm = decision.donor_vm,
                     donor_vcpu = decision.donor_vcpu,
@@ -445,15 +466,33 @@ impl Dataplane {
                 return;
             }
 
-            self.vms[donor_idx]
-                .control
-                .confirm_park(decision.donor_vcpu);
+            if !self.unpin_vcpu_from_vm_pool(donor_idx, decision.donor_vcpu) {
+                let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
+                return;
+            }
 
-            self.vms[recipient_idx]
-                .control
-                .activate_on_core(decision.recipient_vcpu, decision.core_id);
+            let staged_previous = match self.stage_wake(
+                recipient_idx,
+                decision.recipient_vcpu,
+                decision.core_id,
+            ) {
+                Some(previous) => previous,
+                None => {
+                    let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
+                    return;
+                }
+            };
 
-            self.actuate_via_affinity(decision);
+            if !self.actuate_staged_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+                self.rollback_staged_wake(
+                    recipient_idx,
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    staged_previous,
+                );
+                let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
+                return;
+            }
         }
 
         // Record allocation for hysteresis tracking.
@@ -490,20 +529,20 @@ impl Dataplane {
             };
 
             // Directly activate without going through plan_reallocations
-            if let Some(vm) = self.vms.iter().find(|vm| vm.id == vm_metrics.vm_id) {
-                vm.control.activate_on_core(dormant_vcpu, core);
+            if let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_metrics.vm_id) {
+                if self.wake_vcpu(vm_idx, dormant_vcpu, core) {
+                    // Record for hysteresis so plan_reallocations doesn't immediately
+                    // preempt the newly woken core on this same cycle.
+                    self.orchestrator
+                        .record_allocation(vm_metrics.vm_id, dormant_vcpu, core);
 
-                // Record for hysteresis so plan_reallocations doesn't immediately
-                // preempt the newly woken core on this same cycle.
-                self.orchestrator
-                    .record_allocation(vm_metrics.vm_id, dormant_vcpu, core);
-
-                info!(
-                    vm_id = vm_metrics.vm_id,
-                    vcpu = dormant_vcpu,
-                    core,
-                    "Auto-woke stranded 0-core VM"
-                );
+                    info!(
+                        vm_id = vm_metrics.vm_id,
+                        vcpu = dormant_vcpu,
+                        core,
+                        "Auto-woke stranded 0-core VM"
+                    );
+                }
             }
         }
     }
@@ -552,105 +591,178 @@ impl Dataplane {
             return ApiResponse::error(format!("Core {core_id} is not in the VM core pool"));
         }
 
-        // Validate the vCPU is actually dormant or parked before waking
-        {
+        let vm_idx = match self.vms.iter().position(|managed_vm| managed_vm.id == vm_id) {
+            Some(idx) => idx,
+            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        };
+
+        if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+            ApiResponse::ok(format!("Woke VM {vm_id} vCPU {vcpu_id} on core {core_id}"))
+        } else {
             let state = vm.control.vcpu_state(vcpu_id);
-            if !matches!(
-                state,
-                hyperflux_vmm::control::VcpuState::Dormant
-                    | hyperflux_vmm::control::VcpuState::Parked
-            ) {
-                return ApiResponse::error(format!(
-                    "vCPU {vcpu_id} is {state:?}, must be Dormant or Parked to wake"
-                ));
-            }
+            ApiResponse::error(format!(
+                "Cannot wake VM {vm_id} vCPU {vcpu_id} from state {state:?} on core {core_id}"
+            ))
         }
-
-        vm.control.activate_on_core(vcpu_id, core_id);
-        ApiResponse::ok(format!("Woke VM {vm_id} vCPU {vcpu_id} on core {core_id}"))
     }
 
-    /// Fast path: actuate via kFlux shared memory.
-    ///
-    /// Writes ACTIVATE to the target core's shm slot. The kernel's cpuidle
-    /// handler detects the gen change via MWAIT and dispatches immediately.
-    /// Matches Caladan's `ksched_run(core, new_tid)` pattern.
-    fn actuate_via_kflux(&self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
-        let kflux = self.kflux.as_ref().unwrap();
-
-        // Activate the recipient vCPU on the target core.
-        // The kernel's kflux_do_activate calls kflux_cleanup_core to release
-        // the old task reference — no separate deactivate command needed.
-        if let Some(recipient) = self.vms.iter().find(|vm| vm.id == decision.recipient_vm) {
-            if let Some(&tid) = recipient.vcpu_tids.get(decision.recipient_vcpu) {
-                if let Err(e) = kflux.activate(tid, decision.core_id) {
-                    warn!(core = decision.core_id, error = %e, "kFlux activate failed");
-                }
+    fn stage_wake(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> Option<hyperflux_vmm::control::VcpuState> {
+        match self.vms[vm_idx].control.wake_on_core(vcpu_id, core_id) {
+            Ok(previous) => Some(previous),
+            Err(e) => {
+                warn!(vm_id = self.vms[vm_idx].id, vcpu_id, core_id, error = ?e, "wake transition rejected");
+                None
             }
         }
     }
 
-    /// Fallback: actuate via sched_setaffinity.
-    fn actuate_via_affinity(&self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
-        debug!(
-            donor_vm = decision.donor_vm,
-            recipient_vm = decision.recipient_vm,
-            core_id = decision.core_id,
-            "sched_setaffinity actuation (fallback)"
-        );
+    fn rollback_staged_wake(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        previous: hyperflux_vmm::control::VcpuState,
+    ) {
+        let _ = self.vms[vm_idx]
+            .control
+            .rollback_wake(vcpu_id, previous, core_id);
+    }
 
-        // Unpin the donor vCPU first (reset to all online CPUs)
-        if let Some(donor) = self.vms.iter().find(|vm| vm.id == decision.donor_vm) {
-            if let Some(&tid) = donor.vcpu_tids.get(decision.donor_vcpu) {
-                if tid > 0 {
-                    unsafe {
-                        let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
-                        libc::CPU_ZERO(&mut cpuset);
-                        // Set ALL online CPUs to unpin the donor
-                        for core in &self.vm_cores {
-                            libc::CPU_SET(*core, &mut cpuset);
-                        }
-                        let ret = libc::sched_setaffinity(
-                            tid as libc::pid_t,
-                            std::mem::size_of::<libc::cpu_set_t>(),
-                            &cpuset,
-                        );
-                        if ret != 0 {
-                            warn!(
-                                tid,
-                                error = %std::io::Error::last_os_error(),
-                                "sched_setaffinity (unpin donor) failed"
-                            );
-                        }
-                    }
+    fn wait_for_park_ack(&self, vm_idx: usize, vcpu_id: usize) -> bool {
+        #[cfg(test)]
+        if let Some(result) = self.test_hooks.park_wait_result {
+            if result {
+                let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
+            } else {
+                let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+            }
+            return result;
+        }
+
+        self.vms[vm_idx]
+            .control
+            .bounded_wait_park_ack(vcpu_id, hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT)
+    }
+
+    fn restore_kflux_core_owner(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return;
+        };
+        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+            return;
+        };
+        let _ = kflux.activate(tid, core_id);
+    }
+
+    fn wake_vcpu(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
+            Some(previous) => previous,
+            None => return false,
+        };
+
+        if self.actuate_staged_wake(vm_idx, vcpu_id, core_id) {
+            true
+        } else {
+            self.rollback_staged_wake(vm_idx, vcpu_id, core_id, previous);
+            false
+        }
+    }
+
+    fn actuate_staged_wake(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        if let Some(kflux) = self.kflux.as_ref() {
+            if let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) {
+                if let Err(e) = kflux.activate(tid, core_id) {
+                    warn!(vm_id = self.vms[vm_idx].id, vcpu_id, core_id, error = %e, "kFlux activate failed");
+                    return false;
                 }
+                return true;
+            }
+            return false;
+        }
+
+        self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id)
+    }
+
+    fn unpin_vcpu_from_vm_pool(&self, vm_idx: usize, vcpu_id: usize) -> bool {
+        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+            return false;
+        };
+
+        self.set_tid_affinity_to_pool(tid, &self.vm_cores)
+    }
+
+    fn pin_vcpu_to_core(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+            return false;
+        };
+
+        self.set_tid_affinity_to_core(tid, core_id)
+    }
+
+    fn set_tid_affinity_to_pool(&self, tid: i32, cores: &[usize]) -> bool {
+        if tid <= 0 {
+            return false;
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hooks.pool_affinity {
+            return hook(tid, cores);
+        }
+
+        unsafe {
+            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut cpuset);
+            for core in cores {
+                libc::CPU_SET(*core, &mut cpuset);
+            }
+            let ret = libc::sched_setaffinity(
+                tid as libc::pid_t,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &cpuset,
+            );
+            if ret != 0 {
+                warn!(tid, error = %std::io::Error::last_os_error(), "sched_setaffinity (vm pool) failed");
+                return false;
             }
         }
 
-        // Pin the recipient vCPU's thread to the target core
-        if let Some(recipient) = self.vms.iter().find(|vm| vm.id == decision.recipient_vm) {
-            if let Some(&tid) = recipient.vcpu_tids.get(decision.recipient_vcpu) {
-                if tid > 0 {
-                    unsafe {
-                        let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
-                        libc::CPU_ZERO(&mut cpuset);
-                        libc::CPU_SET(decision.core_id, &mut cpuset);
-                        let ret = libc::sched_setaffinity(
-                            tid as libc::pid_t,
-                            std::mem::size_of::<libc::cpu_set_t>(),
-                            &cpuset,
-                        );
-                        if ret != 0 {
-                            warn!(
-                                tid,
-                                core = decision.core_id,
-                                error = %std::io::Error::last_os_error(),
-                                "sched_setaffinity failed"
-                            );
-                        }
-                    }
-                }
+        true
+    }
+
+    fn set_tid_affinity_to_core(&self, tid: i32, core_id: usize) -> bool {
+        if tid <= 0 {
+            return false;
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hooks.core_affinity {
+            return hook(tid, core_id);
+        }
+
+        unsafe {
+            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut cpuset);
+            libc::CPU_SET(core_id, &mut cpuset);
+            let ret = libc::sched_setaffinity(
+                tid as libc::pid_t,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &cpuset,
+            );
+            if ret != 0 {
+                warn!(
+                    tid,
+                    core = core_id,
+                    error = %std::io::Error::last_os_error(),
+                    "sched_setaffinity failed"
+                );
+                return false;
             }
         }
+
+        true
     }
 }
+
+#[cfg(test)]
+#[path = "dataplane_tests.rs"]
+mod tests;

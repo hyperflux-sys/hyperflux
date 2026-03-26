@@ -3,8 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hyperflux_common::{
-    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, ControlCommand, ControlStatus, VcpuControlBlock,
+    CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, ControlCommand,
+    ControlStatus, VcpuControlBlock, VcpuControlMetrics,
 };
+use tracing::warn;
 
 /// Default timeout for waiting for a ParkAck from the guest.
 pub const DEFAULT_PARK_ACK_TIMEOUT: Duration = Duration::from_micros(500);
@@ -45,6 +47,21 @@ pub enum VcpuState {
     Parked,
     /// vCPU has voluntarily yielded its core.
     Yielded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleOp {
+    RequestPark,
+    CancelPark,
+    ConfirmPark,
+    WakeOnCore(usize),
+    Deactivate,
+    GuestStatus(ControlStatus),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionError {
+    IllegalTransition { from: VcpuState, op: LifecycleOp },
 }
 
 impl Default for VcpuState {
@@ -140,9 +157,15 @@ impl ControlPlane {
 
     fn get_block(&self, vcpu_id: usize) -> &VcpuControlBlock {
         assert!(vcpu_id < self.num_vcpus);
-        unsafe {
+        let block = unsafe {
             &*(self.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *const VcpuControlBlock)
-        }
+        };
+        assert_eq!(
+            block.abi_version,
+            CONTROL_PLANE_ABI_VERSION,
+            "control-plane ABI version mismatch for vCPU {vcpu_id}"
+        );
+        block
     }
 
     /// Write a command byte to a vCPU's control block in shared memory.
@@ -158,35 +181,68 @@ impl ControlPlane {
         }
     }
 
+    fn write_status(&self, vcpu_id: usize, status: ControlStatus) {
+        assert!(vcpu_id < self.num_vcpus);
+        unsafe {
+            let block_ptr =
+                self.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
+            ptr::write_volatile(&raw mut (*block_ptr).status, status as u8);
+        }
+    }
+
+    fn set_state(&self, vcpu_id: usize, state: VcpuState) {
+        self.vcpu_states[vcpu_id].store(state.to_packed(), Ordering::Release);
+    }
+
+    fn compare_exchange_state(&self, vcpu_id: usize, current: VcpuState, next: VcpuState) -> bool {
+        self.vcpu_states[vcpu_id]
+            .compare_exchange(
+                current.to_packed(),
+                next.to_packed(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn illegal_transition(from: VcpuState, op: LifecycleOp) -> TransitionError {
+        TransitionError::IllegalTransition { from, op }
+    }
+
     // --- Per-vCPU atomic state operations ---
 
     /// Request a vCPU to park. Transitions Active → Parking.
     pub fn request_park(&self, vcpu_id: usize) {
-        let current = self.vcpu_states[vcpu_id].load(Ordering::Acquire);
-        let (disc, core_id) = unpack_state(current);
-        let core = if disc == STATE_ACTIVE || disc == STATE_PARKING {
-            core_id
-        } else {
-            0
-        };
-        self.vcpu_states[vcpu_id].store(pack_state(STATE_PARKING, core), Ordering::Release);
-        self.write_command(vcpu_id, ControlCommand::ParkRequest);
+        if let Err(error) = self.try_request_park(vcpu_id) {
+            warn!(vcpu_id, ?error, "park request rejected");
+        }
+    }
+
+    pub fn try_request_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
+        match self.vcpu_state(vcpu_id) {
+            VcpuState::Active(core_id) => {
+                self.set_state(vcpu_id, VcpuState::Parking(core_id));
+                self.write_status(vcpu_id, ControlStatus::Idle);
+                self.write_command(vcpu_id, ControlCommand::ParkRequest);
+                Ok(())
+            }
+            state => Err(Self::illegal_transition(state, LifecycleOp::RequestPark)),
+        }
     }
 
     /// Cancel a pending park request, restoring the vCPU to Active state.
     ///
     /// Used when bounded_wait_park_ack times out because the guest didn't ACK.
     /// Clears the command byte so the guest stops seeing ParkRequest.
-    pub fn cancel_park(&self, vcpu_id: usize) {
-        let current = self.vcpu_states[vcpu_id].load(Ordering::Acquire);
-        let (disc, core_id) = unpack_state(current);
-        match disc {
-            STATE_PARKING | STATE_ACTIVE => {
-                self.vcpu_states[vcpu_id]
-                    .store(pack_state(STATE_ACTIVE, core_id), Ordering::Release);
+    pub fn cancel_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
+        match self.vcpu_state(vcpu_id) {
+            VcpuState::Parking(core_id) | VcpuState::Active(core_id) => {
+                self.set_state(vcpu_id, VcpuState::Active(core_id));
+                self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
             }
-            _ => {} // nothing to cancel
+            state => Err(Self::illegal_transition(state, LifecycleOp::CancelPark)),
         }
     }
 
@@ -199,31 +255,73 @@ impl ControlPlane {
     }
 
     /// Finalize a park transition after poll_park_status returned true.
-    pub fn confirm_park(&self, vcpu_id: usize) {
-        self.vcpu_states[vcpu_id].store(pack_state(STATE_PARKED, 0), Ordering::Release);
+    pub fn confirm_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
+        match self.vcpu_state(vcpu_id) {
+            VcpuState::Parking(_) | VcpuState::Parked => {
+                self.set_state(vcpu_id, VcpuState::Parked);
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
+            }
+            state => Err(Self::illegal_transition(state, LifecycleOp::ConfirmPark)),
+        }
     }
 
     /// Activate a vCPU without core tracking (legacy API).
     pub fn activate(&self, vcpu_id: usize) {
-        self.vcpu_states[vcpu_id].store(pack_state(STATE_ACTIVE, 0), Ordering::Release);
-        self.write_command(vcpu_id, ControlCommand::Activate);
+        if let Err(error) = self.wake_on_core(vcpu_id, 0) {
+            warn!(vcpu_id, ?error, "legacy activate rejected");
+        }
     }
 
     /// Activate a vCPU and record which physical core it is assigned to.
     pub fn activate_on_core(&self, vcpu_id: usize, core_id: usize) {
-        self.vcpu_states[vcpu_id].store(pack_state(STATE_ACTIVE, core_id), Ordering::Release);
-        self.write_command(vcpu_id, ControlCommand::Activate);
+        if let Err(error) = self.wake_on_core(vcpu_id, core_id) {
+            warn!(vcpu_id, core_id, ?error, "legacy activate_on_core rejected");
+        }
+    }
+
+    pub fn wake_on_core(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> std::result::Result<VcpuState, TransitionError> {
+        let previous = self.vcpu_state(vcpu_id);
+        match previous {
+            VcpuState::Dormant | VcpuState::Parked | VcpuState::Yielded => {
+                self.set_state(vcpu_id, VcpuState::Active(core_id));
+                self.write_status(vcpu_id, ControlStatus::Idle);
+                self.write_command(vcpu_id, ControlCommand::Activate);
+                Ok(previous)
+            }
+            state => Err(Self::illegal_transition(state, LifecycleOp::WakeOnCore(core_id))),
+        }
+    }
+
+    pub fn rollback_wake(&self, vcpu_id: usize, previous: VcpuState, core_id: usize) -> bool {
+        let rolled_back = self.compare_exchange_state(
+            vcpu_id,
+            VcpuState::Active(core_id),
+            previous,
+        );
+        if rolled_back {
+            self.write_command(vcpu_id, ControlCommand::None);
+        }
+        rolled_back
     }
 
     /// Deactivate a vCPU (transition to Dormant). Only valid from Parked or Yielded.
     pub fn deactivate(&self, vcpu_id: usize) -> bool {
-        let current = self.vcpu_states[vcpu_id].load(Ordering::Acquire);
-        let (disc, _) = unpack_state(current);
-        if disc == STATE_PARKED || disc == STATE_YIELDED {
-            self.vcpu_states[vcpu_id].store(pack_state(STATE_DORMANT, 0), Ordering::Release);
-            true
-        } else {
-            false
+        self.try_deactivate(vcpu_id).is_ok()
+    }
+
+    pub fn try_deactivate(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
+        match self.vcpu_state(vcpu_id) {
+            VcpuState::Parked | VcpuState::Yielded => {
+                self.set_state(vcpu_id, VcpuState::Dormant);
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
+            }
+            state => Err(Self::illegal_transition(state, LifecycleOp::Deactivate)),
         }
     }
 
@@ -244,19 +342,29 @@ impl ControlPlane {
     /// to the shared VcpuControlBlock, and the host orchestrator reads them
     /// via volatile reads on the mmap'd memory region.
     ///
+    /// Returns the guest-published metrics snapshot for a vCPU.
+    pub fn read_metrics_snapshot(&self, vcpu_id: usize) -> VcpuControlMetrics {
+        assert!(vcpu_id < self.num_vcpus);
+        let block = self.get_block(vcpu_id);
+        unsafe {
+            VcpuControlMetrics {
+                runqueue_depth: ptr::read_volatile(&block.runqueue_depth),
+                queue_delay_ns: ptr::read_volatile(&block.queue_delay_ns),
+                yield_count: ptr::read_volatile(&block.yield_count),
+                steal_count: ptr::read_volatile(&block.steal_count),
+            }
+        }
+    }
+
     /// Returns (runqueue_depth, queue_delay_ns, yield_count, steal_count).
     pub fn read_metrics(&self, vcpu_id: usize) -> (u32, u64, u64, u64) {
-        assert!(vcpu_id < self.num_vcpus);
-        let block = unsafe {
-            &*(self.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *const VcpuControlBlock)
-        };
-        unsafe {
-            let depth = ptr::read_volatile(&block.runqueue_depth);
-            let delay = ptr::read_volatile(&block.queue_delay_ns);
-            let yields = ptr::read_volatile(&block.yield_count);
-            let steals = ptr::read_volatile(&block.steal_count);
-            (depth, delay, yields, steals)
-        }
+        let metrics = self.read_metrics_snapshot(vcpu_id);
+        (
+            metrics.runqueue_depth,
+            metrics.queue_delay_ns,
+            metrics.yield_count,
+            metrics.steal_count,
+        )
     }
 
     /// Get the number of vCPUs managed by this control plane.
@@ -278,11 +386,12 @@ impl ControlPlane {
 
         loop {
             if self.poll_park_status(vcpu_id) {
-                self.confirm_park(vcpu_id);
+                let _ = self.confirm_park(vcpu_id);
                 return true;
             }
 
             if Instant::now() >= deadline {
+                let _ = self.cancel_park(vcpu_id);
                 return false;
             }
 
@@ -307,6 +416,10 @@ impl ControlPlane {
         disc == STATE_YIELDED
     }
 
+    pub fn should_wait_for_wake(&self, vcpu_id: usize) -> bool {
+        matches!(self.vcpu_state(vcpu_id), VcpuState::Parked | VcpuState::Yielded)
+    }
+
     /// Alias for `vcpu_state()` — prefer `vcpu_state()` in new code.
     #[inline]
     pub fn state(&self, vcpu_id: usize) -> VcpuState {
@@ -322,22 +435,41 @@ impl ControlPlane {
             return;
         }
 
-        let current = self.vcpu_states[vcpu_id].load(Ordering::Acquire);
-        let (disc, core_id) = unpack_state(current);
-        let prev_core = if disc == STATE_ACTIVE || disc == STATE_PARKING {
-            core_id
-        } else {
-            0
-        };
-
         let status = ControlStatus::from(status_byte);
-        let new_packed = match status {
-            ControlStatus::ParkAck | ControlStatus::Parked => pack_state(STATE_PARKED, 0),
-            ControlStatus::Yield => pack_state(STATE_YIELDED, 0),
-            ControlStatus::Running => pack_state(STATE_ACTIVE, prev_core),
-            ControlStatus::Idle => return,
-        };
-        self.vcpu_states[vcpu_id].store(new_packed, Ordering::Release);
+        if let Err(error) = self.handle_guest_status(vcpu_id, status) {
+            warn!(vcpu_id, ?status, ?error, "guest status rejected");
+        }
+    }
+
+    pub fn handle_guest_status(
+        &self,
+        vcpu_id: usize,
+        status: ControlStatus,
+    ) -> std::result::Result<(), TransitionError> {
+        let current = self.vcpu_state(vcpu_id);
+        match (current, status) {
+            (_, ControlStatus::Idle) => Ok(()),
+            (VcpuState::Active(core_id), ControlStatus::Running) => {
+                self.set_state(vcpu_id, VcpuState::Active(core_id));
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
+            }
+            (VcpuState::Parking(_), ControlStatus::ParkAck | ControlStatus::Parked)
+            | (VcpuState::Parked, ControlStatus::Parked) => {
+                self.set_state(vcpu_id, VcpuState::Parked);
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
+            }
+            (VcpuState::Active(_), ControlStatus::Yield) => {
+                self.set_state(vcpu_id, VcpuState::Yielded);
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
+            }
+            (state, guest_status) => Err(Self::illegal_transition(
+                state,
+                LifecycleOp::GuestStatus(guest_status),
+            )),
+        }
     }
 
     /// Handle an MMIO write from a vCPU thread.
@@ -397,6 +529,25 @@ mod tests {
     use super::*;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
 
+    fn write_guest_status(cp: &ControlPlane, vcpu_id: usize, status: ControlStatus) {
+        unsafe {
+            let block_ptr =
+                cp.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*block_ptr).status), status as u8);
+        }
+    }
+
+    fn write_abi_version(cp: &ControlPlane, vcpu_id: usize, abi_version: u32) {
+        unsafe {
+            let block_ptr =
+                cp.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
+            std::ptr::write_volatile(
+                std::ptr::addr_of_mut!((*block_ptr).abi_version),
+                abi_version,
+            );
+        }
+    }
+
     struct AlignedMemory {
         ptr: *mut u8,
         layout: Layout,
@@ -427,6 +578,28 @@ mod tests {
 
         assert_eq!(cp.state(0), VcpuState::Dormant);
         assert_eq!(cp.state(1), VcpuState::Dormant);
+    }
+
+    #[test]
+    fn test_read_metrics_snapshot_is_named_and_zeroed() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        let metrics = cp.read_metrics_snapshot(0);
+
+        assert_eq!(metrics, VcpuControlMetrics::default());
+        assert_eq!(cp.read_metrics(0), (0, 0, 0, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "control-plane ABI version mismatch")]
+    fn test_read_metrics_snapshot_rejects_abi_version_mismatch() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        write_abi_version(&cp, 0, 0);
+
+        let _ = cp.read_metrics_snapshot(0);
     }
 
     #[test]
@@ -463,5 +636,97 @@ mod tests {
         cp.handle_mmio_write(CONTROL_PLANE_BASE + 1, &[ControlStatus::Yield as u8]);
 
         assert!(cp.check_yielded(0));
+    }
+
+    #[test]
+    fn test_request_park_rejects_dormant_vcpu() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        assert!(cp.try_request_park(0).is_err());
+        assert_eq!(cp.state(0), VcpuState::Dormant);
+    }
+
+    #[test]
+    fn test_cancel_park_restores_active_core_and_clears_command() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 7);
+        cp.try_request_park(0).expect("park request");
+        cp.cancel_park(0).expect("cancel park");
+
+        assert_eq!(cp.state(0), VcpuState::Active(7));
+        assert_eq!(cp.core_assignment(0), Some(7));
+        assert_eq!(cp.handle_mmio_read(CONTROL_PLANE_BASE), vec![ControlCommand::None as u8]);
+    }
+
+    #[test]
+    fn test_bounded_wait_timeout_rolls_back_to_active() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 3);
+        cp.try_request_park(0).expect("park request");
+
+        assert!(!cp.bounded_wait_park_ack(0, Duration::from_millis(0)));
+        assert_eq!(cp.state(0), VcpuState::Active(3));
+        assert_eq!(cp.handle_mmio_read(CONTROL_PLANE_BASE), vec![ControlCommand::None as u8]);
+    }
+
+    #[test]
+    fn test_illegal_guest_status_is_rejected() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        assert!(cp.handle_guest_status(0, ControlStatus::ParkAck).is_err());
+        assert_eq!(cp.state(0), VcpuState::Dormant);
+    }
+
+    #[test]
+    fn test_wake_on_core_from_yielded_is_allowed() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+        cp.wake_on_core(0, 5).expect("wake yielded vcpu");
+
+        assert_eq!(cp.state(0), VcpuState::Active(5));
+        assert_eq!(cp.core_assignment(0), Some(5));
+    }
+
+    #[test]
+    fn test_new_park_request_ignores_stale_park_ack_status() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 2);
+        write_guest_status(&cp, 0, ControlStatus::ParkAck);
+
+        cp.try_request_park(0).expect("park request");
+
+        assert_eq!(cp.check_status(0), ControlStatus::Idle);
+        assert!(!cp.poll_park_status(0));
+        assert_eq!(cp.state(0), VcpuState::Parking(2));
+    }
+
+    #[test]
+    fn test_running_while_parking_is_rejected_and_request_remains_armed() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 4);
+        cp.try_request_park(0).expect("park request");
+
+        let err = cp.handle_guest_status(0, ControlStatus::Running);
+
+        assert!(err.is_err());
+        assert_eq!(cp.state(0), VcpuState::Parking(4));
+        assert_eq!(
+            cp.handle_mmio_read(CONTROL_PLANE_BASE),
+            vec![ControlCommand::ParkRequest as u8]
+        );
     }
 }
