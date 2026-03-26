@@ -1,9 +1,249 @@
-use hyperflux_common::GUEST_CODE_START;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, GUEST_CODE_START};
+use hyperflux_vmm::control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, TransitionError};
+use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::{ShutdownReason, VcpuState, Vm, VmConfig};
 use tracing::info;
 
 mod common;
 use common::{init_tracing, load_guest_app_binary, run_app, run_app_with_vm};
+
+static SIGUSR1_INIT: Once = Once::new();
+
+fn install_sigusr1_handler() {
+    SIGUSR1_INIT.call_once(|| unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    });
+}
+
+struct InteractiveVm {
+    _vm: Vm,
+    control: Arc<ControlPlane>,
+    serial_output: Arc<Mutex<Vec<u8>>>,
+    shutdown: Arc<AtomicBool>,
+    tids: Vec<i32>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl InteractiveVm {
+    fn build_vm(binary: &[u8], num_vcpus: usize) -> Vm {
+        let config = VmConfig {
+            num_vcpus,
+            memory_size: 0x2000000,
+        };
+        let mut vm = Vm::new(config).expect("Failed to create VM");
+        let loaded = vm.load_elf(binary).expect("Failed to load ELF");
+        vm.setup_vcpus(loaded.entry_point)
+            .expect("Failed to setup vCPUs");
+        vm
+    }
+
+    fn spawn_vcpu_threads(
+        vcpus: Vec<hyperflux_vmm::VCpu>,
+        control: Arc<ControlPlane>,
+        serial_output: Arc<Mutex<Vec<u8>>>,
+        shutdown: Arc<AtomicBool>,
+    ) -> (Vec<i32>, Vec<JoinHandle<()>>) {
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let mut handles = Vec::with_capacity(vcpus.len());
+
+        for mut vcpu in vcpus {
+            let control = control.clone();
+            let serial_output = serial_output.clone();
+            let shutdown = shutdown.clone();
+            let tid_tx = tid_tx.clone();
+
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("interactive-vcpu-{}", vcpu.id()))
+                    .spawn(move || {
+                        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                        let _ = tid_tx.send((vcpu.id(), tid));
+
+                        loop {
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+
+                            match vcpu.run() {
+                                Ok(VcpuRunResult::Halt) => {
+                                    if shutdown.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                }
+                                Ok(VcpuRunResult::IoOut { port, data }) => {
+                                    if port == 0x3f8 {
+                                        serial_output.lock().unwrap().extend_from_slice(&data);
+                                    } else if port == CONTROL_PORT && data.len() >= 2 {
+                                        let value = u16::from_le_bytes([data[0], data[1]]);
+                                        let guest_vcpu_id = (value >> 8) as usize;
+                                        let status = (value & 0xFF) as u8;
+                                        control.handle_io_status(guest_vcpu_id, status);
+                                    }
+                                }
+                                Ok(VcpuRunResult::MmioWrite { addr, data }) => {
+                                    if addr >= CONTROL_PLANE_BASE {
+                                        control.handle_mmio_write(addr, &data);
+                                    }
+                                }
+                                Ok(VcpuRunResult::MmioRead { addr }) => {
+                                    if addr >= CONTROL_PLANE_BASE {
+                                        let _ = control.handle_mmio_read(addr);
+                                    }
+                                }
+                                Ok(VcpuRunResult::Shutdown) => {
+                                    shutdown.store(true, Ordering::Release);
+                                    break;
+                                }
+                                Ok(
+                                    VcpuRunResult::Interrupted
+                                    | VcpuRunResult::Retry
+                                    | VcpuRunResult::IoIn { .. }
+                                    | VcpuRunResult::Unknown(_),
+                                ) => {}
+                                Err(error) => panic!("vCPU {} failed: {error}", vcpu.id()),
+                            }
+                        }
+                    })
+                    .expect("Failed to spawn interactive vCPU thread"),
+            );
+        }
+
+        let mut tids = vec![0; handles.len()];
+        for _ in 0..handles.len() {
+            let (vcpu_id, tid) = tid_rx.recv().expect("interactive vCPU thread registered");
+            if vcpu_id < tids.len() {
+                tids[vcpu_id] = tid;
+            }
+        }
+
+        (tids, handles)
+    }
+
+    fn boot_with_active_vcpus(
+        binary: &[u8],
+        num_vcpus: usize,
+        active_vcpus: &[(usize, usize)],
+    ) -> Self {
+        install_sigusr1_handler();
+
+        let mut vm = Self::build_vm(binary, num_vcpus);
+        let vcpus = std::mem::take(&mut vm.vcpus);
+        let control = Arc::new(std::mem::replace(&mut vm.control, ControlPlane::empty()));
+        for &(vcpu_id, core_id) in active_vcpus {
+            control.activate_on_core(vcpu_id, core_id);
+        }
+        let serial_output = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tids, handles) = Self::spawn_vcpu_threads(
+            vcpus,
+            control.clone(),
+            serial_output.clone(),
+            shutdown.clone(),
+        );
+
+        Self {
+            _vm: vm,
+            control,
+            serial_output,
+            shutdown,
+            tids,
+            handles,
+        }
+    }
+
+    fn boot_active(binary: &[u8], num_vcpus: usize, core_id: usize) -> Self {
+        Self::boot_with_active_vcpus(binary, num_vcpus, &[(0, core_id)])
+    }
+
+    fn serial_text(&self) -> String {
+        String::from_utf8_lossy(&self.serial_output.lock().unwrap()).into_owned()
+    }
+
+    fn wait_until<F>(&self, timeout: Duration, mut predicate: F) -> bool
+    where
+        F: FnMut(&Self) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate(self) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        predicate(self)
+    }
+
+    fn request_park_with_wake_retry(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+        attempts: usize,
+    ) -> Result<(), TransitionError> {
+        let mut last_error = None;
+
+        for _ in 0..attempts {
+            match self.control.try_request_park(vcpu_id) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error,
+                        TransitionError::IllegalTransition {
+                            from: VcpuState::Yielded,
+                            ..
+                        }
+                    ) =>
+                {
+                    self.control
+                        .wake_on_core(vcpu_id, core_id)
+                        .expect("reactivate yielded vCPU before park retry");
+                    last_error = Some(error);
+                    std::thread::yield_now();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(last_error.expect("park retry loop should capture a yielded-state error"))
+    }
+
+    fn finish(mut self) -> String {
+        self.shutdown.store(true, Ordering::Release);
+        for &tid in &self.tids {
+            if tid > 0 {
+                unsafe {
+                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+                }
+            }
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+        self.serial_text()
+    }
+}
+
+impl Drop for InteractiveVm {
+    fn drop(&mut self) {
+        if !self.handles.is_empty() {
+            self.shutdown.store(true, Ordering::Release);
+            for &tid in &self.tids {
+                if tid > 0 {
+                    unsafe {
+                        libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+                    }
+                }
+            }
+            for handle in self.handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
 
 #[test]
 fn test_control_plane_initialization() {
@@ -232,6 +472,13 @@ fn test_fluxos_publishes_guest_local_park_timing() {
         vm.check_parked(0),
         "guest should acknowledge the park request"
     );
+    assert!(
+        matches!(
+            vm.control.check_status(0),
+            ControlStatus::ParkAck | ControlStatus::Parked
+        ),
+        "guest should publish a wait-for-wake status after acknowledging park"
+    );
 
     let timing = vm.control.read_timing_snapshot(0);
     assert!(
@@ -241,6 +488,175 @@ fn test_fluxos_publishes_guest_local_park_timing() {
     assert!(
         timing.event_seq > 0,
         "park timing publication should advance the timing freshness sequence"
+    );
+}
+
+#[test]
+fn test_fluxos_parked_vcpu_resumes_running_after_wake() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("park_timing_probe") {
+        Some(b) => b,
+        None => {
+            info!("park_timing_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let vm = InteractiveVm::boot_active(&binary, 1, 0);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("park_timing_probe: ready")
+        }),
+        "park_timing_probe did not boot under an active host lifecycle. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    vm.control.try_request_park(0).expect("request park");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, DEFAULT_PARK_ACK_TIMEOUT),
+        "park_timing_probe should acknowledge park once its run queue drains"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Parked,
+        "park acknowledgement should move the host-side state to Parked"
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.check_status(0) == ControlStatus::Parked
+        }),
+        "interactive wake test did not reach the guest-local Parked steady state. Status: {:?}, serial: '{}'",
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+
+    vm.control.wake_on_core(0, 0).expect("wake parked vCPU");
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.vcpu_state(0) == VcpuState::Active(0)
+                && fixture.control.check_status(0) == ControlStatus::Running
+        }),
+        "parked vCPU did not resume running after wake. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("park_timing_probe: ready"),
+        "park timing probe should have produced its startup output. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_fluxos_parking_timeout_cancel_preserves_progress() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("parking_recovery_probe") {
+        Some(b) => b,
+        None => {
+            info!("parking_recovery_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let vm = InteractiveVm::boot_active(&binary, 1, 0);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .contains("parking_recovery_probe: starting")
+        }),
+        "parking_recovery_probe did not boot. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    vm.control.try_request_park(0).expect("request park");
+    assert!(
+        !vm.control
+            .bounded_wait_park_ack(0, DEFAULT_PARK_ACK_TIMEOUT),
+        "park should time out when runnable work is queued locally"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Active(0),
+        "timeout cancel should restore the active core assignment"
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("parking_recovery_probe: recovered")
+        }),
+        "parking recovery probe did not complete after timeout cancel. Serial: '{}'",
+        vm.serial_text()
+    );
+    let output = vm.finish();
+    assert!(
+        output.contains("parking_recovery_probe: recovered"),
+        "parking recovery probe should halt cleanly. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_fluxos_parking_timeout_cancel_preserves_progress_under_cross_vcpu_steal_pressure() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("parking_steal_pressure_probe") {
+        Some(b) => b,
+        None => {
+            info!("parking_steal_pressure_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .contains("parking_steal_pressure_probe: armed")
+        }),
+        "parking_steal_pressure_probe did not boot. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    vm.request_park_with_wake_retry(1, 1, 32)
+        .expect("request park on helper vCPU");
+    assert!(
+        !vm.control
+            .bounded_wait_park_ack(1, DEFAULT_PARK_ACK_TIMEOUT),
+        "park should time out when another active vCPU exposes stealable overflow work"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(1),
+        VcpuState::Active(1),
+        "timeout cancel should restore the parked helper vCPU to its active core assignment"
+    );
+    assert!(
+        vm.control.read_metrics_snapshot(1).steal_count > 0,
+        "helper vCPU should have recorded at least one steal while declining park under overflow pressure"
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("parking_steal_pressure_probe: recovered")
+        }),
+        "cross-vCPU steal-pressure probe did not complete after timeout cancel. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("parking_steal_pressure_probe: recovered"),
+        "cross-vCPU steal-pressure probe should halt cleanly. Output: '{}'",
+        output
     );
 }
 

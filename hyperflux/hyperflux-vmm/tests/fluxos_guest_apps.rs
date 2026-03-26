@@ -124,6 +124,33 @@ fn test_work_stealing() {
 }
 
 #[test]
+fn test_parking_recovery_probe_smoke() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("parking_recovery_probe") {
+        Some(b) => b,
+        None => {
+            info!("parking_recovery_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_app(&binary, 1);
+    info!(
+        output = %output.serial_output.replace('\n', "\\n"),
+        "parking_recovery_probe output"
+    );
+
+    assert!(
+        output
+            .serial_output
+            .contains("parking_recovery_probe: recovered"),
+        "parking_recovery_probe should complete as a standalone guest-app smoke test. Got: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
 fn test_stack_guard_page() {
     init_tracing();
 

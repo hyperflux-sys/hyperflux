@@ -97,6 +97,14 @@ name = "park_timing_probe"
 path = "examples/park_timing_probe.rs"
 
 [[example]]
+name = "parking_recovery_probe"
+path = "examples/parking_recovery_probe.rs"
+
+[[example]]
+name = "parking_steal_pressure_probe"
+path = "examples/parking_steal_pressure_probe.rs"
+
+[[example]]
 name = "queue_drain_probe"
 path = "examples/queue_drain_probe.rs"
 

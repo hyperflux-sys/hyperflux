@@ -480,8 +480,19 @@ impl Scheduler {
         if let Some(cmd) = self.poll_control_plane()
             && cmd == ControlCommand::Activate
         {
-            self.write_status(ControlStatus::Running);
+            self.resume_after_activate();
         }
+    }
+
+    fn clear_pending_park_request(&mut self) {
+        self.park_requested = false;
+        self.park_request_observed_tsc = 0;
+        self.refresh_metrics();
+    }
+
+    fn resume_after_activate(&mut self) {
+        self.clear_pending_park_request();
+        self.write_status(ControlStatus::Running);
     }
 
     pub fn enter_parking(&mut self) {
@@ -491,7 +502,7 @@ impl Scheduler {
         let rq_empty = self.run_queue.lock().is_empty();
         if !rq_empty {
             // Work is queued — not safe to park. Host will timeout and cancel.
-            self.park_requested = false;
+            self.clear_pending_park_request();
             return;
         }
 
@@ -501,14 +512,14 @@ impl Scheduler {
             // Re-enqueue the stolen thread so it isn't lost, then decline to park.
             self.steal_count += 1;
             self.enqueue_stolen(stolen);
-            self.park_requested = false;
+            self.clear_pending_park_request();
             return;
         }
 
         // Double-check: runqueue is empty and nothing to steal — safe to ACK.
         if !self.run_queue.lock().is_empty() {
             // New work arrived between the first check and now — decline.
-            self.park_requested = false;
+            self.clear_pending_park_request();
             return;
         }
 
@@ -519,8 +530,10 @@ impl Scheduler {
             );
             self.event_seq = self.event_seq.wrapping_add(1);
         }
+        self.park_request_observed_tsc = 0;
         self.refresh_metrics();
         self.write_status(ControlStatus::ParkAck);
+        self.write_status(ControlStatus::Parked);
 
         loop {
             unsafe { asm!("hlt") };
@@ -528,8 +541,7 @@ impl Scheduler {
             if let Some(cmd) = self.poll_control_plane()
                 && cmd == ControlCommand::Activate
             {
-                self.park_requested = false;
-                self.write_status(ControlStatus::Running);
+                self.resume_after_activate();
                 return;
             }
         }
@@ -543,9 +555,7 @@ impl Scheduler {
                     self.park_request_observed_tsc = read_tsc();
                 }
                 ControlCommand::Activate => {
-                    self.park_requested = false;
-                    self.park_request_observed_tsc = 0;
-                    self.write_status(ControlStatus::Running);
+                    self.resume_after_activate();
                 }
                 ControlCommand::None => {}
             }

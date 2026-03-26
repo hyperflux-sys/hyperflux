@@ -12,6 +12,8 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "net_echo",
     "control_metrics_probe",
     "park_timing_probe",
+    "parking_recovery_probe",
+    "parking_steal_pressure_probe",
     "queue_drain_probe",
     "many_threads",
     "stack_guard",
