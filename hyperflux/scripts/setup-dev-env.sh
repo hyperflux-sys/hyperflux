@@ -240,8 +240,8 @@ printf '%-24s %s\n' "kvm access" "${kvm_access_state}"
 
 printf '\n'
 log "Recommended next steps:"
-printf '  1. %s\n' "./hyperflux/scripts/setup-dev-env.sh --install"
-printf '  2. %s\n' "cd hyperflux && cargo test -p hyperflux-vmm -- --test-threads=1"
-printf '  3. %s\n' "cd hyperflux/kflux && make"
+printf '  1. %s\n' "just bootstrap-install"
+printf '  2. %s\n' "just vmm-test"
+printf '  3. %s\n' "just kflux-build"
 
 verify_build
