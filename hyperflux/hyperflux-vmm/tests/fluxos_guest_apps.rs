@@ -4,7 +4,10 @@ use hyperflux_vmm::ShutdownReason;
 use tracing::info;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app, parse_work_stealing_vcpu_ids, parse_percpu_test_vcpu_ids};
+use common::{
+    init_tracing, load_guest_app_binary, parse_percpu_test_vcpu_ids, parse_work_stealing_vcpu_ids,
+    run_app,
+};
 
 #[test]
 fn test_guest_app_print_exit() {
@@ -71,7 +74,9 @@ fn test_guest_app_many_threads() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "many_threads output");
 
     assert!(
-        output.serial_output.contains("many_threads final counter: 320"),
+        output
+            .serial_output
+            .contains("many_threads final counter: 320"),
         "40 threads x 8 increments should produce 320. Got: '{}'",
         output.serial_output
     );
@@ -206,7 +211,9 @@ fn test_guest_app_closure_spawn() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "closure_spawn output");
 
     assert!(
-        output.serial_output.contains("closure_spawn: captured value = 42"),
+        output
+            .serial_output
+            .contains("closure_spawn: captured value = 42"),
         "Expected closure to capture and print value 42. Got: '{}'",
         output.serial_output
     );

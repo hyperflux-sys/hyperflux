@@ -9,9 +9,9 @@
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use std::collections::HashSet;
 use hyperflux_vmm::KfluxHandle;
-use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, VmMetrics};
+use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, VmMetrics, VmPriorityClass};
+use std::collections::HashSet;
 use tracing::{debug, error, info, warn};
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
@@ -160,7 +160,11 @@ impl Dataplane {
     /// Handle a single API command.
     fn handle_command(&mut self, cmd: ApiCommand) -> ApiResponse {
         match cmd {
-            ApiCommand::Create { vcpus, memory_mb } => self.cmd_create(vcpus, memory_mb),
+            ApiCommand::Create {
+                vcpus,
+                memory_mb,
+                priority,
+            } => self.cmd_create(vcpus, memory_mb, priority),
             ApiCommand::Boot { vm_id, elf_path } => self.cmd_boot(vm_id, &elf_path),
             ApiCommand::Destroy { vm_id } => self.cmd_destroy(vm_id),
             ApiCommand::List => self.cmd_list(),
@@ -175,7 +179,12 @@ impl Dataplane {
         }
     }
 
-    fn cmd_create(&mut self, vcpus: usize, memory_mb: usize) -> ApiResponse {
+    fn cmd_create(
+        &mut self,
+        vcpus: usize,
+        memory_mb: usize,
+        priority: VmPriorityClass,
+    ) -> ApiResponse {
         let config = hyperflux_vmm::vm::VmConfig {
             num_vcpus: vcpus,
             memory_size: (memory_mb as u64) * 1024 * 1024,
@@ -183,11 +192,11 @@ impl Dataplane {
 
         let vm_id = self.next_vm_id;
 
-        match ManagedVm::new(vm_id, config) {
+        match ManagedVm::new_with_priority(vm_id, config, priority) {
             Ok(vm) => {
                 self.vms.push(vm);
                 self.next_vm_id += 1;
-                info!(vm_id, vcpus, memory_mb, "VM created");
+                info!(vm_id, vcpus, memory_mb, priority = ?priority, "VM created");
                 ApiResponse::ok_with_data(
                     format!("VM {vm_id} created"),
                     serde_json::json!({ "vm_id": vm_id }),
@@ -270,7 +279,9 @@ impl Dataplane {
         let mut all_metrics = Vec::new();
         for vm in target_vms {
             if vm.status == VmStatus::Running {
-                let metrics = self.orchestrator.read_vm_metrics(vm.id, &vm.control);
+                let metrics = self
+                    .orchestrator
+                    .read_vm_metrics(vm.id, vm.priority, &vm.control);
                 all_metrics.push(metrics);
             }
         }
@@ -331,7 +342,10 @@ impl Dataplane {
         let mut metrics = Vec::new();
         for vm in &self.vms {
             if vm.is_running() {
-                metrics.push(self.orchestrator.read_vm_metrics(vm.id, &vm.control));
+                metrics.push(
+                    self.orchestrator
+                        .read_vm_metrics(vm.id, vm.priority, &vm.control),
+                );
             }
         }
         metrics
@@ -386,14 +400,11 @@ impl Dataplane {
 
             // 1. Set recipient ControlPlane to Active before kflux wakes it.
             //    The vCPU thread checks check_yielded()/check_parked() on wakeup.
-            let staged_previous = match self.stage_wake(
-                recipient_idx,
-                decision.recipient_vcpu,
-                decision.core_id,
-            ) {
-                Some(previous) => previous,
-                None => return,
-            };
+            let staged_previous =
+                match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+                    Some(previous) => previous,
+                    None => return,
+                };
 
             // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
             //    No side effect until dispatched by kflux_park() or kflux_idle().
@@ -471,17 +482,14 @@ impl Dataplane {
                 return;
             }
 
-            let staged_previous = match self.stage_wake(
-                recipient_idx,
-                decision.recipient_vcpu,
-                decision.core_id,
-            ) {
-                Some(previous) => previous,
-                None => {
-                    let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
-                    return;
-                }
-            };
+            let staged_previous =
+                match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+                    Some(previous) => previous,
+                    None => {
+                        let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
+                        return;
+                    }
+                };
 
             if !self.actuate_staged_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
                 self.rollback_staged_wake(
@@ -507,15 +515,25 @@ impl Dataplane {
     ///
     /// Mirrors Caladan's `sched_detect_io_for_idle_runtime()`: the host
     /// detects when a parked kthread/VM has pending runqueue work and
-    /// re-wakes it. This is necessary because `needs_cores()` returns
-    /// false for 0-core VMs (avg_queue_delay_ns == 0 when no active cores).
+    /// re-wakes it. This handles the free-core fast path; if no free core
+    /// exists, normal reallocation now sees explicit inactive pressure from
+    /// zero-core VMs through `inactive_queue_delay_ns`.
     fn wake_stranded_vms(&mut self, metrics: &[VmMetrics]) {
-        for vm_metrics in metrics {
-            // Only care about VMs at 0 active cores with pending work
-            if vm_metrics.active_core_count > 0 || vm_metrics.total_runqueue_depth == 0 {
-                continue;
-            }
+        let mut stranded_vms: Vec<&VmMetrics> = metrics
+            .iter()
+            .filter(|vm_metrics| vm_metrics.has_stranded_work())
+            .collect();
+        stranded_vms.sort_by(|a, b| {
+            b.priority
+                .grant_rank()
+                .cmp(&a.priority.grant_rank())
+                .then_with(|| {
+                    b.max_inactive_queue_delay_ns
+                        .cmp(&a.max_inactive_queue_delay_ns)
+                })
+        });
 
+        for vm_metrics in stranded_vms {
             // Find a dormant vCPU to activate
             let dormant_vcpu = match vm_metrics.pick_dormant_vcpu() {
                 Some(v) => v,
@@ -525,7 +543,7 @@ impl Dataplane {
             // Find a free core from the VM core pool
             let core = match self.find_free_core() {
                 Some(c) => c,
-                None => continue, // No free core — orchestrator will preempt next cycle
+                None => continue,
             };
 
             // Directly activate without going through plan_reallocations
@@ -591,7 +609,11 @@ impl Dataplane {
             return ApiResponse::error(format!("Core {core_id} is not in the VM core pool"));
         }
 
-        let vm_idx = match self.vms.iter().position(|managed_vm| managed_vm.id == vm_id) {
+        let vm_idx = match self
+            .vms
+            .iter()
+            .position(|managed_vm| managed_vm.id == vm_id)
+        {
             Some(idx) => idx,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
@@ -606,7 +628,12 @@ impl Dataplane {
         }
     }
 
-    fn stage_wake(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> Option<hyperflux_vmm::control::VcpuState> {
+    fn stage_wake(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> Option<hyperflux_vmm::control::VcpuState> {
         match self.vms[vm_idx].control.wake_on_core(vcpu_id, core_id) {
             Ok(previous) => Some(previous),
             Err(e) => {

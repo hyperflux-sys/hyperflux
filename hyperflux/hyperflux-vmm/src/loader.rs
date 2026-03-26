@@ -97,7 +97,11 @@ pub fn load(bytes: &[u8], memory: &mut [u8], base: usize) -> Result<LoadedElf, L
 
     let mut max_end_va = base_va;
 
-    for phdr in elf.program_headers.iter().filter(|phdr| phdr.p_type == PT_LOAD) {
+    for phdr in elf
+        .program_headers
+        .iter()
+        .filter(|phdr| phdr.p_type == PT_LOAD)
+    {
         if phdr.p_filesz > phdr.p_memsz {
             return Err(LoadError::InvalidSegmentSize {
                 filesz: phdr.p_filesz,
@@ -105,13 +109,13 @@ pub fn load(bytes: &[u8], memory: &mut [u8], base: usize) -> Result<LoadedElf, L
             });
         }
 
-        let segment_offset_u64 = phdr
-            .p_vaddr
-            .checked_sub(base_va)
-            .ok_or(LoadError::InvalidSegmentAddress {
-                segment_va: phdr.p_vaddr,
-                base_va,
-            })?;
+        let segment_offset_u64 =
+            phdr.p_vaddr
+                .checked_sub(base_va)
+                .ok_or(LoadError::InvalidSegmentAddress {
+                    segment_va: phdr.p_vaddr,
+                    base_va,
+                })?;
         let segment_offset = to_usize(segment_offset_u64, "segment virtual address offset")?;
 
         let source_start = to_usize(phdr.p_offset, "PT_LOAD p_offset")?;
@@ -144,12 +148,12 @@ pub fn load(bytes: &[u8], memory: &mut [u8], base: usize) -> Result<LoadedElf, L
         memory[target_start..target_file_end].copy_from_slice(&bytes[source_start..source_end]);
         memory[target_file_end..target_mem_end].fill(0);
 
-        let segment_end_va = phdr
-            .p_vaddr
-            .checked_add(phdr.p_memsz)
-            .ok_or(LoadError::AddressOverflow {
-                field: "PT_LOAD virtual end",
-            })?;
+        let segment_end_va =
+            phdr.p_vaddr
+                .checked_add(phdr.p_memsz)
+                .ok_or(LoadError::AddressOverflow {
+                    field: "PT_LOAD virtual end",
+                })?;
         max_end_va = max_end_va.max(segment_end_va);
     }
 
@@ -157,13 +161,13 @@ pub fn load(bytes: &[u8], memory: &mut [u8], base: usize) -> Result<LoadedElf, L
         apply_relocation(&reloc, memory, base)?;
     }
 
-    let entry_offset_u64 =
-        elf.entry
-            .checked_sub(base_va)
-            .ok_or(LoadError::InvalidEntryPoint {
-                entry: elf.entry,
-                base_va,
-            })?;
+    let entry_offset_u64 = elf
+        .entry
+        .checked_sub(base_va)
+        .ok_or(LoadError::InvalidEntryPoint {
+            entry: elf.entry,
+            base_va,
+        })?;
     let entry_offset = to_usize(entry_offset_u64, "entry point offset")?;
     let entry_point = checked_add(base, entry_offset, "entry point")?;
 
@@ -196,12 +200,9 @@ fn apply_relocation(reloc: &Reloc, memory: &mut [u8], base: usize) -> Result<(),
 
     match reloc.r_type {
         R_X86_64_RELATIVE => {
-            let addend =
-                reloc
-                    .r_addend
-                    .ok_or(LoadError::MissingRelocationAddend {
-                        offset: reloc.r_offset,
-                    })?;
+            let addend = reloc.r_addend.ok_or(LoadError::MissingRelocationAddend {
+                offset: reloc.r_offset,
+            })?;
             let value = add_base_addend(base, addend)?;
             memory[write_start..write_end].copy_from_slice(&value.to_le_bytes());
             Ok(())

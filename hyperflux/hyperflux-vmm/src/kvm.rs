@@ -1,5 +1,5 @@
-use kvm_ioctls::{Kvm, VmFd};
 use kvm_bindings::kvm_userspace_memory_region;
+use kvm_ioctls::{Kvm, VmFd};
 
 use crate::{Error, Result};
 
@@ -10,7 +10,7 @@ pub struct KvmContext {
 impl KvmContext {
     pub fn new() -> Result<Self> {
         let kvm = Kvm::new()?;
-        
+
         let api_version = kvm.get_api_version();
         if api_version != 12 {
             return Err(Error::CreateVm(format!(
@@ -39,7 +39,13 @@ impl KvmContext {
     }
 }
 
-pub fn map_memory_region(vm_fd: &VmFd, slot: u32, guest_phys_addr: u64, memory_size: u64, host_addr: u64) -> Result<()> {
+pub fn map_memory_region(
+    vm_fd: &VmFd,
+    slot: u32,
+    guest_phys_addr: u64,
+    memory_size: u64,
+    host_addr: u64,
+) -> Result<()> {
     let region = kvm_userspace_memory_region {
         slot,
         guest_phys_addr,
@@ -53,6 +59,6 @@ pub fn map_memory_region(vm_fd: &VmFd, slot: u32, guest_phys_addr: u64, memory_s
     unsafe {
         vm_fd.set_user_memory_region(region)?;
     }
-    
+
     Ok(())
 }

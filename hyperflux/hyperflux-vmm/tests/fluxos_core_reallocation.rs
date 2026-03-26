@@ -4,7 +4,9 @@
 //! including metric-driven decisions, hysteresis, and constraint enforcement.
 
 use hyperflux_vmm::control::VcpuState;
-use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics};
+use hyperflux_vmm::orchestrator::{
+    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass,
+};
 
 // ─── Helper constructors ────────────────────────────────────────────
 
@@ -15,6 +17,7 @@ fn active(id: usize, core: usize, delay_ns: u64, depth: u32) -> VcpuMetrics {
         core_id: Some(core),
         runqueue_depth: depth,
         queue_delay_ns: delay_ns,
+        inactive_queue_delay_ns: delay_ns,
         yield_count: 0,
         steal_count: 0,
     }
@@ -36,6 +39,10 @@ fn yielded(id: usize) -> VcpuMetrics {
         core_id: None,
         ..Default::default()
     }
+}
+
+fn vm_with_priority(vm_id: usize, priority: VmPriorityClass, vcpus: Vec<VcpuMetrics>) -> VmMetrics {
+    VmMetrics::from_vcpus_with_priority(vm_id, priority, vcpus)
 }
 
 // ─── Single-VM Vertical Scaling ─────────────────────────────────────
@@ -72,7 +79,7 @@ fn test_two_vms_one_overloaded_one_idle() {
 }
 
 #[test]
-fn test_three_vms_priority_order() {
+fn test_three_vms_pressure_order() {
     // Tests that the neediest VM gets served first
     let orch = Orchestrator::with_defaults();
 
@@ -99,6 +106,81 @@ fn test_three_vms_priority_order() {
         decisions[0].recipient_vm, 2,
         "Most severe needer should be served first"
     );
+}
+
+#[test]
+fn test_latency_critical_needer_preempts_best_effort_needer() {
+    let orch = Orchestrator::with_defaults();
+
+    let donor = vm_with_priority(
+        0,
+        VmPriorityClass::BestEffort,
+        vec![active(0, 0, 50, 0), active(1, 1, 50, 0)],
+    );
+
+    let best_effort_needer = vm_with_priority(
+        1,
+        VmPriorityClass::BestEffort,
+        vec![active(0, 2, 80_000, 12), dormant(1)],
+    );
+
+    let latency_critical_needer = vm_with_priority(
+        2,
+        VmPriorityClass::LatencyCritical,
+        vec![active(0, 3, 20_000, 4), dormant(1)],
+    );
+
+    let decisions = orch.plan_reallocations(&[donor, best_effort_needer, latency_critical_needer]);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        decisions[0].recipient_vm, 2,
+        "LC VM should be served before a BE VM when both need cores"
+    );
+}
+
+#[test]
+fn test_best_effort_vm_cannot_preempt_latency_critical_donor() {
+    let orch = Orchestrator::with_defaults();
+
+    let latency_critical_donor = vm_with_priority(
+        0,
+        VmPriorityClass::LatencyCritical,
+        vec![active(0, 0, 100, 0), active(1, 1, 100, 0)],
+    );
+
+    let best_effort_needer = vm_with_priority(
+        1,
+        VmPriorityClass::BestEffort,
+        vec![active(0, 2, 50_000, 10), dormant(1)],
+    );
+
+    let decisions = orch.plan_reallocations(&[latency_critical_donor, best_effort_needer]);
+    assert!(
+        decisions.is_empty(),
+        "BE VM must not reclaim a core from an LC donor"
+    );
+}
+
+#[test]
+fn test_latency_critical_vm_can_preempt_best_effort_donor() {
+    let orch = Orchestrator::with_defaults();
+
+    let best_effort_donor = vm_with_priority(
+        0,
+        VmPriorityClass::BestEffort,
+        vec![active(0, 0, 100, 0), active(1, 1, 100, 0)],
+    );
+
+    let latency_critical_needer = vm_with_priority(
+        1,
+        VmPriorityClass::LatencyCritical,
+        vec![active(0, 2, 50_000, 10), dormant(1)],
+    );
+
+    let decisions = orch.plan_reallocations(&[best_effort_donor, latency_critical_needer]);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].donor_vm, 0);
+    assert_eq!(decisions[0].recipient_vm, 1);
 }
 
 #[test]
@@ -311,19 +393,6 @@ fn test_orchestrator_config_is_configurable() {
 
 // ─── Zero-Core Preemption Tests ─────────────────────────────────────
 
-/// Helper: a vCPU in Parked state (was active, now safely stopped).
-fn parked(id: usize) -> VcpuMetrics {
-    VcpuMetrics {
-        vcpu_id: id,
-        state: VcpuState::Parked,
-        core_id: None,
-        runqueue_depth: 0,
-        queue_delay_ns: 0,
-        yield_count: 0,
-        steal_count: 0,
-    }
-}
-
 /// An idle VM (1 active core, no work) can be preempted to 0 cores
 /// when another VM needs cores. Default min_cores_per_vm is now 0.
 #[test]
@@ -376,30 +445,41 @@ fn test_zero_core_vm_can_be_reactivated() {
     // VM 0: 2 cores, idle → can donate
     let donor = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0), active(1, 1, 100, 0)]);
 
-    // VM 1: at 0 active cores, but has dormant vCPUs and HIGH delay
-    // (simulating a scenario where the VM was preempted and then work arrived)
-    // NOTE: needs_cores will return false because avg_queue_delay_ns=0 for
-    // 0-core VMs (no active cores to measure). This test documents that
-    // the normal plan_reallocations path CANNOT wake 0-core VMs.
-    // The auto-wake fast-path in the dataplane handles this.
-    let zero_core = VmMetrics::from_vcpus(1, vec![parked(0), dormant(1)]);
+    // VM 1: at 0 active cores, but retains a sticky stranded-work delay signal.
+    let zero_core = VmMetrics::from_vcpus(
+        1,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Parked,
+                core_id: None,
+                runqueue_depth: 5,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 60_000,
+                yield_count: 10,
+                steal_count: 2,
+            },
+            dormant(1),
+        ],
+    );
 
     assert_eq!(zero_core.active_core_count, 0);
     assert!(
-        !zero_core.needs_cores(10_000),
-        "0-core VM should NOT be a needer in plan_reallocations"
+        zero_core.needs_cores(10_000),
+        "0-core VM with stranded-work pressure should become a needer"
     );
 
     // The dormant vCPU should be findable for activation
     assert_eq!(zero_core.pick_dormant_vcpu(), Some(1));
 
-    // Plan reallocations won't help this VM (documented behavior)
+    // Plan reallocations should now be able to rescue this VM.
     let decisions = orch.plan_reallocations(&[donor, zero_core]);
     assert_eq!(
         decisions.len(),
-        0,
-        "plan_reallocations cannot wake 0-core VMs (handled by auto-wake fast-path)"
+        1,
+        "plan_reallocations should be able to rescue a pressured 0-core VM"
     );
+    assert_eq!(decisions[0].recipient_vm, 1);
 }
 
 /// The default park ACK timeout must be bounded and reasonable.
@@ -421,12 +501,10 @@ fn test_park_timeout_constant_is_bounded() {
     );
 }
 
-/// Prometheus finding: 0-core VMs are invisible to needs_cores() because
-/// avg_queue_delay_ns is 0 when active_core_count is 0. This test
-/// documents and validates this behavior, confirming the auto-wake
-/// fast-path in the dataplane is necessary.
+/// 0-core VMs with stranded work should surface through an explicit
+/// stranded-work signal rather than the active queue-delay average.
 #[test]
-fn test_zero_core_vm_not_a_needer_in_plan() {
+fn test_zero_core_vm_stranded_signal_makes_it_a_needer() {
     // VM with 0 active cores but stranded runqueue work
     let stranded = VmMetrics::from_vcpus(
         0,
@@ -437,6 +515,7 @@ fn test_zero_core_vm_not_a_needer_in_plan() {
                 core_id: None,
                 runqueue_depth: 5, // Stranded work!
                 queue_delay_ns: 0,
+                inactive_queue_delay_ns: 42_000,
                 yield_count: 10,
                 steal_count: 2,
             },
@@ -448,23 +527,20 @@ fn test_zero_core_vm_not_a_needer_in_plan() {
     assert_eq!(stranded.total_runqueue_depth, 5);
     assert_eq!(stranded.avg_queue_delay_ns, 0); // No active cores → 0 delay
 
-    // needs_cores requires avg_queue_delay_ns > threshold, which is always
-    // false for 0-core VMs. This is by-design; the dataplane's
-    // wake_stranded_vms() handles this case instead.
     assert!(
-        !stranded.needs_cores(10_000),
-        "0-core VMs must be invisible to needs_cores (handled by auto-wake)"
+        stranded.needs_cores(10_000),
+        "0-core VMs with stranded-work pressure should be visible to needs_cores"
+    );
+    assert!(
+        stranded.has_stranded_work(),
+        "0-core VM with queued work should be surfaced through an explicit stranded-work path"
     );
 }
 
-/// Documents the 0-core metrics limitation: a VM with all vCPUs dormant
-/// has avg_queue_delay_ns=0 so needs_cores() returns false.
-///
-/// This is the expected behavior — 0-core VMs require an explicit wake
-/// trigger (hf-ctl wake, orchestrator re-activation, external event)
-/// to get a core back. They cannot self-signal via metrics.
+/// A 0-core VM with no queued work and no sticky delay hint must remain
+/// non-needy.
 #[test]
-fn test_zero_core_vm_metrics_document_limitation() {
+fn test_zero_core_vm_without_stranded_signal_stays_non_needy() {
     let vcpus = vec![dormant(0), dormant(1)];
     let metrics = VmMetrics::from_vcpus(0, vcpus);
 
@@ -479,5 +555,9 @@ fn test_zero_core_vm_metrics_document_limitation() {
     assert!(
         !metrics.needs_cores(10_000),
         "0-core VM cannot self-signal need — explicit wake mechanism required"
+    );
+    assert!(
+        !metrics.has_stranded_work(),
+        "0-core VM without queued work should not be marked as stranded"
     );
 }

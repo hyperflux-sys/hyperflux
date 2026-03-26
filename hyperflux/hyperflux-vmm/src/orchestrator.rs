@@ -10,9 +10,67 @@
 //! - Makes queue-delay-driven allocation decisions
 //! - Actuates via kFlux shared memory (no syscalls in the hot path)
 
+use std::fmt;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use crate::control::{ControlPlane, VcpuState};
+
+/// Static priority classes for host-side scheduling decisions.
+///
+/// This mirrors Caladan's latency-critical vs best-effort distinction and
+/// stays entirely on the host side; it does not change the guest ABI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmPriorityClass {
+    #[serde(alias = "lc")]
+    LatencyCritical,
+    #[default]
+    #[serde(alias = "be")]
+    BestEffort,
+}
+
+impl VmPriorityClass {
+    pub fn grant_rank(self) -> u8 {
+        match self {
+            Self::LatencyCritical => 1,
+            Self::BestEffort => 0,
+        }
+    }
+
+    fn donor_rank(self) -> u8 {
+        match self {
+            Self::BestEffort => 0,
+            Self::LatencyCritical => 1,
+        }
+    }
+
+    fn can_preempt(self, donor: Self) -> bool {
+        !matches!((self, donor), (Self::BestEffort, Self::LatencyCritical))
+    }
+}
+
+impl fmt::Display for VmPriorityClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = match self {
+            Self::LatencyCritical => "latency_critical",
+            Self::BestEffort => "best_effort",
+        };
+        f.write_str(value)
+    }
+}
+
+impl FromStr for VmPriorityClass {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "latency_critical" | "lc" => Ok(Self::LatencyCritical),
+            "best_effort" | "be" => Ok(Self::BestEffort),
+            _ => Err(format!("invalid VM priority class '{value}'")),
+        }
+    }
+}
 
 /// Policy configuration for the orchestrator.
 #[derive(Debug, Clone)]
@@ -64,6 +122,7 @@ pub struct VcpuMetrics {
     pub core_id: Option<usize>,
     pub runqueue_depth: u32,
     pub queue_delay_ns: u64,
+    pub inactive_queue_delay_ns: u64,
     pub yield_count: u64,
     pub steal_count: u64,
 }
@@ -72,9 +131,11 @@ pub struct VcpuMetrics {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VmMetrics {
     pub vm_id: usize,
+    pub priority: VmPriorityClass,
     pub vcpus: Vec<VcpuMetrics>,
     pub active_core_count: usize,
     pub avg_queue_delay_ns: u64,
+    pub max_inactive_queue_delay_ns: u64,
     pub total_runqueue_depth: u32,
     pub total_yield_count: u64,
     pub total_steal_count: u64,
@@ -83,6 +144,15 @@ pub struct VmMetrics {
 impl VmMetrics {
     /// Compute aggregate metrics from per-vCPU data.
     pub fn from_vcpus(vm_id: usize, vcpus: Vec<VcpuMetrics>) -> Self {
+        Self::from_vcpus_with_priority(vm_id, VmPriorityClass::BestEffort, vcpus)
+    }
+
+    /// Compute aggregate metrics from per-vCPU data with an explicit priority class.
+    pub fn from_vcpus_with_priority(
+        vm_id: usize,
+        priority: VmPriorityClass,
+        vcpus: Vec<VcpuMetrics>,
+    ) -> Self {
         let active_core_count = vcpus
             .iter()
             .filter(|v| matches!(v.state, VcpuState::Active(_)))
@@ -91,6 +161,11 @@ impl VmMetrics {
         let total_runqueue_depth: u32 = vcpus.iter().map(|v| v.runqueue_depth).sum();
         let total_yield_count: u64 = vcpus.iter().map(|v| v.yield_count).sum();
         let total_steal_count: u64 = vcpus.iter().map(|v| v.steal_count).sum();
+        let max_inactive_queue_delay_ns = vcpus
+            .iter()
+            .map(|v| v.inactive_queue_delay_ns)
+            .max()
+            .unwrap_or(0);
 
         let active_delays: Vec<u64> = vcpus
             .iter()
@@ -106,9 +181,11 @@ impl VmMetrics {
 
         Self {
             vm_id,
+            priority,
             vcpus,
             active_core_count,
             avg_queue_delay_ns,
+            max_inactive_queue_delay_ns,
             total_runqueue_depth,
             total_yield_count,
             total_steal_count,
@@ -117,7 +194,29 @@ impl VmMetrics {
 
     /// Does this VM need more cores?
     pub fn needs_cores(&self, threshold_ns: u64) -> bool {
-        self.avg_queue_delay_ns > threshold_ns && self.total_runqueue_depth > 0
+        if self.total_runqueue_depth == 0 {
+            return false;
+        }
+
+        if self.active_core_count == 0 {
+            self.max_inactive_queue_delay_ns > threshold_ns
+        } else {
+            self.avg_queue_delay_ns > threshold_ns
+        }
+    }
+
+    pub fn has_stranded_work(&self) -> bool {
+        self.active_core_count == 0
+            && self.total_runqueue_depth > 0
+            && self.max_inactive_queue_delay_ns > 0
+    }
+
+    pub fn grant_pressure_ns(&self) -> u64 {
+        if self.active_core_count == 0 {
+            self.max_inactive_queue_delay_ns
+        } else {
+            self.avg_queue_delay_ns
+        }
     }
 
     /// Can this VM donate cores?
@@ -147,6 +246,10 @@ impl VmMetrics {
             .find(|v| v.state == VcpuState::Dormant)
             .map(|v| v.vcpu_id)
     }
+
+    pub fn can_receive_preempted_core_from(&self, donor: &Self) -> bool {
+        self.priority.can_preempt(donor.priority)
+    }
 }
 
 /// A reallocation decision produced by the policy engine.
@@ -161,7 +264,8 @@ pub struct ReallocationDecision {
 
 /// A record of a core allocation, for hysteresis tracking.
 #[derive(Debug, Clone)]
-struct CoreAllocation {
+#[allow(dead_code)]
+pub(crate) struct CoreAllocation {
     vm_id: usize,
     vcpu_id: usize,
     core_id: usize,
@@ -198,7 +302,12 @@ impl Orchestrator {
     /// mmap'd shared VcpuControlBlock memory. The guest runtime publishes
     /// runqueue_depth, queue_delay_ns, yield_count, and steal_count via
     /// volatile writes; we read them back via volatile reads.
-    pub fn read_vm_metrics(&self, vm_id: usize, control: &ControlPlane) -> VmMetrics {
+    pub fn read_vm_metrics(
+        &self,
+        vm_id: usize,
+        priority: VmPriorityClass,
+        control: &ControlPlane,
+    ) -> VmMetrics {
         let num_vcpus = control.num_vcpus();
         let mut vcpus = Vec::with_capacity(num_vcpus);
 
@@ -207,6 +316,7 @@ impl Orchestrator {
             let core_id = control.core_assignment(i);
             let (runqueue_depth, queue_delay_ns, yield_count, steal_count) =
                 control.read_metrics(i);
+            let timing = control.read_timing_snapshot(i);
 
             vcpus.push(VcpuMetrics {
                 vcpu_id: i,
@@ -214,12 +324,13 @@ impl Orchestrator {
                 core_id,
                 runqueue_depth,
                 queue_delay_ns,
+                inactive_queue_delay_ns: timing.inactive_queue_delay_ns,
                 yield_count,
                 steal_count,
             });
         }
 
-        VmMetrics::from_vcpus(vm_id, vcpus)
+        VmMetrics::from_vcpus_with_priority(vm_id, priority, vcpus)
     }
 
     /// Run one iteration of the reallocation policy.
@@ -247,8 +358,18 @@ impl Orchestrator {
             .collect();
 
         // Sort: neediest VMs first, least-loaded donors first
-        needers.sort_by(|a, b| b.avg_queue_delay_ns.cmp(&a.avg_queue_delay_ns));
-        donors.sort_by(|a, b| a.avg_queue_delay_ns.cmp(&b.avg_queue_delay_ns));
+        needers.sort_by(|a, b| {
+            b.priority
+                .grant_rank()
+                .cmp(&a.priority.grant_rank())
+                .then_with(|| b.grant_pressure_ns().cmp(&a.grant_pressure_ns()))
+        });
+        donors.sort_by(|a, b| {
+            a.priority
+                .donor_rank()
+                .cmp(&b.priority.donor_rank())
+                .then_with(|| a.avg_queue_delay_ns.cmp(&b.avg_queue_delay_ns))
+        });
 
         // Match donors to needers
         let mut donor_idx = 0;
@@ -265,6 +386,12 @@ impl Orchestrator {
                 if donor_idx >= donors.len() {
                     break;
                 }
+                continue;
+            }
+
+            // Best-effort VMs must not preempt latency-critical donors.
+            if !needer.can_receive_preempted_core_from(donor) {
+                donor_idx += 1;
                 continue;
             }
 
@@ -355,6 +482,7 @@ impl Orchestrator {
     }
 
     /// Get the current core allocation records (for internal/unit tests).
+    #[cfg(test)]
     pub(crate) fn allocations(&self) -> &[CoreAllocation] {
         &self.core_allocations
     }
@@ -376,6 +504,7 @@ mod tests {
             core_id: Some(core),
             runqueue_depth: depth,
             queue_delay_ns: queue_delay,
+            inactive_queue_delay_ns: queue_delay,
             yield_count: 0,
             steal_count: 0,
         }
@@ -388,6 +517,7 @@ mod tests {
             core_id: None,
             runqueue_depth: 0,
             queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
             yield_count: 0,
             steal_count: 0,
         }

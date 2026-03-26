@@ -16,7 +16,7 @@ pub const CONTROL_BLOCK_SIZE: usize = 64;
 /// Shared ABI version for the control-plane block layout.
 ///
 /// Bump this when field ownership, units, or reserved-byte semantics change.
-pub const CONTROL_PLANE_ABI_VERSION: u32 = 1;
+pub const CONTROL_PLANE_ABI_VERSION: u32 = 2;
 
 /// Stack size per vCPU (16KB)
 pub const VCPU_STACK_SIZE: u64 = 0x4000;
@@ -28,8 +28,7 @@ pub const CONTROL_PORT: u16 = 0x510;
 ///
 /// The fields are guest-owned and host-readable:
 /// - `runqueue_depth`: runnable uThread count
-/// - `queue_delay_ns`: queueing delay in nanoseconds; currently defined as zero
-///   until live publication lands
+/// - `queue_delay_ns`: active runnable queueing delay in nanoseconds
 /// - `yield_count`: cumulative voluntary yields
 /// - `steal_count`: cumulative work steals
 #[repr(C)]
@@ -39,6 +38,69 @@ pub struct VcpuControlMetrics {
     pub queue_delay_ns: u64,
     pub yield_count: u64,
     pub steal_count: u64,
+}
+
+/// Version-gated extension payload for control-plane timing metadata.
+///
+/// These bytes are stored in `VcpuControlBlock::extension_bytes` and are kept in
+/// a raw `[u8; 28]` because the extension starts at offset 36B, which is not
+/// naturally aligned for direct `u64` field access.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VcpuControlTiming {
+    /// Host-provided TSC frequency calibration used by FluxOS to publish
+    /// nanosecond-scale metrics without guest-side CPUID probing.
+    pub host_tsc_khz: u64,
+    /// Sticky guest hint for runnable delay that remains readable after a vCPU
+    /// transitions out of the Active state.
+    pub inactive_queue_delay_ns: u64,
+    /// Guest-published scheduler-observed ParkRequest->ParkAck latency.
+    pub last_park_latency_ns: u64,
+    /// Monotonic counter incremented on every semantic timing update, including
+    /// setting a new non-zero sample and clearing a stale one back to zero.
+    ///
+    /// On the raw wire image, the low bit is reserved as an in-progress marker
+    /// for stable snapshot publication. `event_seq` is the decoded semantic
+    /// counter seen by readers and tests.
+    pub event_seq: u32,
+}
+
+impl VcpuControlTiming {
+    pub const BYTE_LEN: usize = 28;
+
+    #[inline]
+    pub const fn encode_event_seq(event_seq: u32, in_progress: bool) -> u32 {
+        (event_seq << 1) | in_progress as u32
+    }
+
+    #[inline]
+    pub const fn decode_event_seq(raw_event_seq: u32) -> u32 {
+        raw_event_seq >> 1
+    }
+
+    #[inline]
+    pub const fn raw_event_seq_in_progress(raw_event_seq: u32) -> bool {
+        (raw_event_seq & 1) != 0
+    }
+
+    pub fn from_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
+        Self {
+            host_tsc_khz: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            inactive_queue_delay_ns: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            last_park_latency_ns: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            event_seq: Self::decode_event_seq(u32::from_le_bytes(
+                bytes[24..28].try_into().unwrap(),
+            )),
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::BYTE_LEN] {
+        let mut bytes = [0u8; Self::BYTE_LEN];
+        bytes[0..8].copy_from_slice(&self.host_tsc_khz.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.inactive_queue_delay_ns.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.last_park_latency_ns.to_le_bytes());
+        bytes[24..28].copy_from_slice(&Self::encode_event_seq(self.event_seq, false).to_le_bytes());
+        bytes
+    }
 }
 
 /// Commands from host (VMM) to guest (FluxOS)
@@ -121,8 +183,7 @@ pub struct VcpuControlBlock {
     /// High values indicate demand for more cores.
     pub runqueue_depth: u32,
     /// Latest average uThread queueing delay in nanoseconds.
-    /// Primary signal for core granting decisions.
-    /// Defined but not yet live-published; remains zero for now.
+    /// Primary signal for active-core granting decisions.
     pub queue_delay_ns: u64,
     /// Cumulative count of voluntary yields (vCPU had no work).
     /// High rates indicate surplus cores.
@@ -172,6 +233,16 @@ impl VcpuControlBlock {
             yield_count: self.yield_count,
             steal_count: self.steal_count,
         }
+    }
+
+    /// Return the version-gated timing extension for this block.
+    pub fn timing(&self) -> VcpuControlTiming {
+        VcpuControlTiming::from_bytes(self.extension_bytes)
+    }
+
+    /// Replace the version-gated timing extension for this block.
+    pub fn set_timing(&mut self, timing: VcpuControlTiming) {
+        self.extension_bytes = timing.to_bytes();
     }
 }
 
@@ -253,5 +324,27 @@ mod tests {
         assert_eq!(metrics.queue_delay_ns, 0);
         assert_eq!(metrics.yield_count, 0);
         assert_eq!(metrics.steal_count, 0);
+    }
+
+    #[test]
+    fn test_timing_extension_roundtrips_through_bytes() {
+        let timing = VcpuControlTiming {
+            host_tsc_khz: 3_200_000,
+            inactive_queue_delay_ns: 2_400,
+            last_park_latency_ns: 1_750,
+            event_seq: 7,
+        };
+
+        let bytes = timing.to_bytes();
+
+        assert_eq!(bytes.len(), VcpuControlTiming::BYTE_LEN);
+        assert_eq!(VcpuControlTiming::from_bytes(bytes), timing);
+    }
+
+    #[test]
+    fn test_control_block_timing_extension_defaults_to_zeroed() {
+        let block = VcpuControlBlock::new(1);
+
+        assert_eq!(block.timing(), VcpuControlTiming::default());
     }
 }

@@ -1,7 +1,7 @@
 //! Managed VM wrapper.
 //!
 //! Wraps a `Vm` instance with the additional state the dataplane needs for
-//! orchestration: vCPU thread IDs, priority, and lifecycle tracking.
+//! orchestration: vCPU thread IDs, priority class, and lifecycle tracking.
 
 use std::fs;
 use std::path::Path;
@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::KfluxHandle;
+use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vm::{Vm, VmConfig};
 use tracing::{debug, error, info};
@@ -40,6 +41,7 @@ pub enum VmStatus {
 pub struct VmInfo {
     pub id: VmId,
     pub status: VmStatus,
+    pub priority: VmPriorityClass,
     pub num_vcpus: usize,
     pub memory_mb: usize,
     pub elf_path: Option<String>,
@@ -63,8 +65,8 @@ pub struct ManagedVm {
     pub elf_path: Option<String>,
     /// TIDs of vCPU host threads (populated after boot).
     pub vcpu_tids: Vec<i32>,
-    /// Priority for orchestrator policy decisions (higher = more important).
-    pub priority: u32,
+    /// Static host-side priority class for orchestrator decisions.
+    pub priority: VmPriorityClass,
     /// Shared shutdown flag for vCPU threads.
     shutdown: Arc<AtomicBool>,
     /// Handles to vCPU threads (populated after boot).
@@ -78,6 +80,15 @@ pub struct ManagedVm {
 impl ManagedVm {
     /// Create a new managed VM (not yet booted).
     pub fn new(id: VmId, config: VmConfig) -> hyperflux_vmm::Result<Self> {
+        Self::new_with_priority(id, config, VmPriorityClass::BestEffort)
+    }
+
+    /// Create a new managed VM (not yet booted) with an explicit priority class.
+    pub fn new_with_priority(
+        id: VmId,
+        config: VmConfig,
+        priority: VmPriorityClass,
+    ) -> hyperflux_vmm::Result<Self> {
         let vm = Vm::new(config.clone())?;
         let control = Arc::new(ControlPlane::empty());
 
@@ -89,7 +100,7 @@ impl ManagedVm {
             status: VmStatus::Created,
             elf_path: None,
             vcpu_tids: Vec::new(),
-            priority: 0,
+            priority,
             shutdown: Arc::new(AtomicBool::new(false)),
             vcpu_handles: Vec::new(),
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -352,6 +363,7 @@ impl ManagedVm {
             } else {
                 VmStatus::Stopped
             },
+            priority: self.priority,
             num_vcpus: self.config.num_vcpus,
             memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
             elf_path: self.elf_path.clone(),

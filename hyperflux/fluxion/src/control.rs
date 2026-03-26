@@ -12,6 +12,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use hyperflux_vmm::orchestrator::VmPriorityClass;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
@@ -27,7 +28,12 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ApiCommand {
     /// Create a new VM with the given configuration.
-    Create { vcpus: usize, memory_mb: usize },
+    Create {
+        vcpus: usize,
+        memory_mb: usize,
+        #[serde(default)]
+        priority: VmPriorityClass,
+    },
     /// Load an ELF binary and boot a VM.
     Boot { vm_id: usize, elf_path: String },
     /// Destroy a running VM.
@@ -269,9 +275,32 @@ mod tests {
         let json = r#"{"cmd":"create","vcpus":4,"memory_mb":64}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Create { vcpus, memory_mb } => {
+            ApiCommand::Create {
+                vcpus,
+                memory_mb,
+                priority,
+            } => {
                 assert_eq!(vcpus, 4);
                 assert_eq!(memory_mb, 64);
+                assert_eq!(priority, VmPriorityClass::BestEffort);
+            }
+            _ => panic!("Expected Create command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_create_command_with_explicit_priority() {
+        let json = r#"{"cmd":"create","vcpus":4,"memory_mb":64,"priority":"latency_critical"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Create {
+                vcpus,
+                memory_mb,
+                priority,
+            } => {
+                assert_eq!(vcpus, 4);
+                assert_eq!(memory_mb, 64);
+                assert_eq!(priority, VmPriorityClass::LatencyCritical);
             }
             _ => panic!("Expected Create command"),
         }

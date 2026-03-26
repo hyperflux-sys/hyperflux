@@ -23,7 +23,9 @@ fn test_heap_size_class_boundaries() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_size_class_boundaries output");
 
     assert!(
-        output.serial_output.contains("heap_size_class_boundaries: ok"),
+        output
+            .serial_output
+            .contains("heap_size_class_boundaries: ok"),
         "Expected size class boundary success marker. Got: '{}'",
         output.serial_output
     );
@@ -51,7 +53,9 @@ fn test_heap_allocation_reuse_stability() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_allocation_reuse_stability output");
 
     assert!(
-        output.serial_output.contains("heap_allocation_reuse_stability: ok"),
+        output
+            .serial_output
+            .contains("heap_allocation_reuse_stability: ok"),
         "Expected allocation reuse success marker. Got: '{}'",
         output.serial_output
     );
@@ -79,7 +83,9 @@ fn test_heap_alignment_requirements() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_alignment_requirements output");
 
     assert!(
-        output.serial_output.contains("heap_alignment_requirements: ok"),
+        output
+            .serial_output
+            .contains("heap_alignment_requirements: ok"),
         "Expected alignment success marker. Got: '{}'",
         output.serial_output
     );
@@ -107,7 +113,9 @@ fn test_heap_small_allocation_oom_signal() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_small_allocation_oom_signal output");
 
     assert!(
-        output.serial_output.contains("heap_small_allocation_oom_signal: oom_at="),
+        output
+            .serial_output
+            .contains("heap_small_allocation_oom_signal: oom_at="),
         "Expected OOM marker for small allocations. Got: '{}'",
         output.serial_output
     );
@@ -135,7 +143,9 @@ fn test_heap_large_page_allocation_oom_signal() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_large_page_allocation_oom_signal output");
 
     assert!(
-        output.serial_output.contains("heap_large_page_allocation_oom_signal: oom_at="),
+        output
+            .serial_output
+            .contains("heap_large_page_allocation_oom_signal: oom_at="),
         "Expected OOM marker for large allocations. Got: '{}'",
         output.serial_output
     );
@@ -163,7 +173,9 @@ fn test_heap_multivcpu_allocation_stress() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_multivcpu_allocation_stress output");
 
     assert!(
-        output.serial_output.contains("heap_multivcpu_allocation_stress: ok"),
+        output
+            .serial_output
+            .contains("heap_multivcpu_allocation_stress: ok"),
         "Expected multivcpu stress success marker. Got: '{}'",
         output.serial_output
     );
@@ -191,7 +203,9 @@ fn test_heap_cross_vcpu_mixed_pressure() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_cross_vcpu_mixed_pressure output");
 
     assert!(
-        output.serial_output.contains("heap_cross_vcpu_mixed_pressure: ok"),
+        output
+            .serial_output
+            .contains("heap_cross_vcpu_mixed_pressure: ok"),
         "Expected cross-vCPU pressure success marker. Got: '{}'",
         output.serial_output
     );
@@ -219,7 +233,9 @@ fn test_heap_fragmentation_resilience() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_fragmentation_resilience output");
 
     assert!(
-        output.serial_output.contains("heap_fragmentation_resilience: ok"),
+        output
+            .serial_output
+            .contains("heap_fragmentation_resilience: ok"),
         "Expected fragmentation success marker. Got: '{}'",
         output.serial_output
     );
@@ -247,8 +263,12 @@ fn test_heap_bootstrap_allocator_path() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_bootstrap_allocator_path output");
 
     assert!(
-        output.serial_output.contains("heap_bootstrap_allocator_path: pre_scheduler_alloc_ok")
-            && output.serial_output.contains("heap_bootstrap_allocator_path: ok"),
+        output
+            .serial_output
+            .contains("heap_bootstrap_allocator_path: pre_scheduler_alloc_ok")
+            && output
+                .serial_output
+                .contains("heap_bootstrap_allocator_path: ok"),
         "Expected bootstrap allocator success markers. Got: '{}'",
         output.serial_output
     );
@@ -276,7 +296,9 @@ fn test_heap_dealloc_edge_defenses() {
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_dealloc_edge_defenses output");
 
     assert!(
-        output.serial_output.contains("heap_dealloc_edge_defenses: ok"),
+        output
+            .serial_output
+            .contains("heap_dealloc_edge_defenses: ok"),
         "Expected dealloc edge defense success marker. Got: '{}'",
         output.serial_output
     );
@@ -290,7 +312,10 @@ fn test_heap_dealloc_edge_defenses() {
 
 #[test]
 fn test_fluxos_alloc_buddy_build_smoke() {
-    let workspace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let workspace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
     let fluxos_dir = workspace_dir.join("hyperflux-fluxos");
 
     let status = Command::new("cargo")

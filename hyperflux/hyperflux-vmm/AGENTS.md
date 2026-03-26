@@ -41,7 +41,7 @@ Busy-poll shared-memory control plane for vCPU coordination.
 ### Orchestrator (orchestrator.rs)
 Multi-VM core reallocation policy engine (Caladan-style).
 - `Orchestrator::new(OrchestratorConfig)` - Create with configurable thresholds
-- `read_vm_metrics(vm_id, control)` - Read metrics from a VM's control plane into `VmMetrics`
+- `read_vm_metrics(vm_id, priority, control)` - Read metrics from a VM's control plane into `VmMetrics`, tagging it with the host-side priority class
 - `plan_reallocations(vm_metrics)` - Run one policy iteration: identify donors/needers, produce `ReallocationDecision`s
 - `record_allocation(vm_id, vcpu_id, core_id)` - Track for hysteresis (with TTL expiry)
 
@@ -53,8 +53,9 @@ Multi-VM core reallocation policy engine (Caladan-style).
 - `hysteresis_window` (default: 100ms) - anti-thrashing cooldown
 
 **Data types**:
-- `VcpuMetrics`: per-vCPU snapshot (state, core, delay, depth, yields, steals)
-- `VmMetrics`: aggregate VM metrics with `needs_cores()`, `can_donate()`, `pick_donor_vcpu()`, `pick_dormant_vcpu()`
+- `VmPriorityClass`: static host-side `latency_critical` / `best_effort` class used to rank needers and restrict BE-from-LC preemption
+- `VcpuMetrics`: per-vCPU snapshot (state, core, active delay, inactive delay, depth, yields, steals)
+- `VmMetrics`: aggregate VM metrics with `needs_cores()`, `has_stranded_work()`, `can_donate()`, `pick_donor_vcpu()`, `pick_dormant_vcpu()`
 - `ReallocationDecision`: source VM+vCPU → target VM+vCPU + core
 - `CoreAllocation`: hysteresis tracking record with timestamp
 

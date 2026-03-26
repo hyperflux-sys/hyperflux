@@ -88,6 +88,18 @@ path = "examples/heap/heap_dealloc_edge_defenses.rs"
 name = "net_echo"
 path = "examples/net_echo.rs"
 
+[[example]]
+name = "control_metrics_probe"
+path = "examples/control_metrics_probe.rs"
+
+[[example]]
+name = "park_timing_probe"
+path = "examples/park_timing_probe.rs"
+
+[[example]]
+name = "queue_drain_probe"
+path = "examples/queue_drain_probe.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

@@ -71,6 +71,7 @@ pub struct Thread {
     pub id: usize,
     pub context: ThreadContext,
     pub state: ThreadState,
+    pub runnable_tsc: u64,
     pub stack_base: *mut u8,
     pub stack_size: usize,
     pub done: AtomicBool,

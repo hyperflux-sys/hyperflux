@@ -2,10 +2,11 @@ use alloc::alloc::Layout;
 use alloc::boxed::Box;
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, compiler_fence};
 
 use hyperflux_common::{
-    ControlCommand, ControlStatus, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, PAGE_SIZE,
+    ControlCommand, ControlStatus, VcpuControlTiming, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE,
+    CONTROL_PORT, PAGE_SIZE,
 };
 
 use crate::allocator::STACK_ALLOCATOR;
@@ -24,6 +25,8 @@ struct RunQueue {
     rq_len: usize,
     rq_overflow_head: *mut Thread,
     rq_overflow_tail: *mut Thread,
+    total_len: u32,
+    runnable_tsc_sum: u128,
 }
 
 impl RunQueue {
@@ -34,24 +37,38 @@ impl RunQueue {
             rq_len: 0,
             rq_overflow_head: ptr::null_mut(),
             rq_overflow_tail: ptr::null_mut(),
+            total_len: 0,
+            runnable_tsc_sum: 0,
         }
     }
 
-    fn enqueue(&mut self, thread: *mut Thread) {
+    fn enqueue_ready(&mut self, thread: *mut Thread, now_tsc: u64) {
+        unsafe {
+            (*thread).runnable_tsc = now_tsc;
+        }
+        self.enqueue_preserving_timestamp(thread);
+    }
+
+    fn enqueue_preserving_timestamp(&mut self, thread: *mut Thread) {
         unsafe {
             (*thread).next = ptr::null_mut();
         }
+        self.runnable_tsc_sum = self
+            .runnable_tsc_sum
+            .saturating_add(unsafe { (*thread).runnable_tsc as u128 });
 
         if self.rq_len < RUN_QUEUE_CAPACITY {
             let idx = (self.rq_head + self.rq_len) % RUN_QUEUE_CAPACITY;
             self.rq[idx] = thread;
             self.rq_len += 1;
+            self.total_len += 1;
             return;
         }
 
         if self.rq_overflow_tail.is_null() {
             self.rq_overflow_head = thread;
             self.rq_overflow_tail = thread;
+            self.total_len += 1;
             return;
         }
 
@@ -59,6 +76,7 @@ impl RunQueue {
             (*self.rq_overflow_tail).next = thread;
         }
         self.rq_overflow_tail = thread;
+        self.total_len += 1;
     }
 
     fn refill_from_overflow(&mut self) {
@@ -87,9 +105,13 @@ impl RunQueue {
         }
 
         let thread = self.rq[self.rq_head];
+        self.runnable_tsc_sum = self
+            .runnable_tsc_sum
+            .saturating_sub(unsafe { (*thread).runnable_tsc as u128 });
         self.rq[self.rq_head] = ptr::null_mut();
         self.rq_head = (self.rq_head + 1) % RUN_QUEUE_CAPACITY;
         self.rq_len -= 1;
+        self.total_len -= 1;
         Some(thread)
     }
 
@@ -106,26 +128,101 @@ impl RunQueue {
             }
             (*thread).next = ptr::null_mut();
         }
+        self.runnable_tsc_sum = self
+            .runnable_tsc_sum
+            .saturating_sub(unsafe { (*thread).runnable_tsc as u128 });
+        self.total_len -= 1;
         Some(thread)
     }
 
     fn is_empty(&self) -> bool {
-        self.rq_len == 0 && self.rq_overflow_head.is_null()
+        self.total_len == 0
     }
 
-    /// Return approximate number of runnable threads in the queue.
-    /// Counts both the ring buffer and overflow list entries.
     fn len(&self) -> u32 {
-        let mut count = self.rq_len as u32;
-        let mut p = self.rq_overflow_head;
-        while !p.is_null() {
-            count += 1;
-            unsafe {
-                p = (*p).next;
-            }
-        }
-        count
+        self.total_len
     }
+
+    fn avg_queue_delay_tsc(&self, now_tsc: u64) -> u64 {
+        if self.total_len == 0 {
+            return 0;
+        }
+
+        let now_total = (now_tsc as u128).saturating_mul(self.total_len as u128);
+        let wait_cycles = now_total.saturating_sub(self.runnable_tsc_sum) / self.total_len as u128;
+        wait_cycles.min(u64::MAX as u128) as u64
+    }
+}
+
+#[inline]
+fn read_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
+    ((hi as u64) << 32) | lo as u64
+}
+
+#[inline]
+fn cycles_to_ns(cycles: u64, tsc_khz: u64) -> u64 {
+    if tsc_khz == 0 {
+        return 0;
+    }
+
+    ((cycles as u128)
+        .saturating_mul(1_000_000)
+        .saturating_div(tsc_khz as u128))
+    .min(u64::MAX as u128) as u64
+}
+
+#[inline]
+fn write_timing_word(block: *mut hyperflux_common::VcpuControlBlock, word_idx: usize, value: u32) {
+    let base = unsafe { ptr::addr_of_mut!((*block).extension_bytes).cast::<u8>() };
+    unsafe {
+        ptr::write_volatile(base.add(word_idx * 4).cast::<u32>(), value);
+    }
+}
+
+fn write_timing_snapshot(block: *mut hyperflux_common::VcpuControlBlock, timing: VcpuControlTiming) {
+    let host_tsc_khz = timing.host_tsc_khz.to_le_bytes();
+    let inactive_queue_delay_ns = timing.inactive_queue_delay_ns.to_le_bytes();
+    let last_park_latency_ns = timing.last_park_latency_ns.to_le_bytes();
+
+    write_timing_word(
+        block,
+        6,
+        VcpuControlTiming::encode_event_seq(timing.event_seq, true),
+    );
+    compiler_fence(Ordering::Release);
+
+    write_timing_word(block, 0, u32::from_le_bytes(host_tsc_khz[0..4].try_into().unwrap()));
+    write_timing_word(block, 1, u32::from_le_bytes(host_tsc_khz[4..8].try_into().unwrap()));
+    write_timing_word(
+        block,
+        2,
+        u32::from_le_bytes(inactive_queue_delay_ns[0..4].try_into().unwrap()),
+    );
+    write_timing_word(
+        block,
+        3,
+        u32::from_le_bytes(inactive_queue_delay_ns[4..8].try_into().unwrap()),
+    );
+    write_timing_word(
+        block,
+        4,
+        u32::from_le_bytes(last_park_latency_ns[0..4].try_into().unwrap()),
+    );
+    write_timing_word(
+        block,
+        5,
+        u32::from_le_bytes(last_park_latency_ns[4..8].try_into().unwrap()),
+    );
+
+    compiler_fence(Ordering::Release);
+    write_timing_word(
+        block,
+        6,
+        VcpuControlTiming::encode_event_seq(timing.event_seq, false),
+    );
 }
 
 pub struct Scheduler {
@@ -139,8 +236,14 @@ pub struct Scheduler {
     boot_pending: bool,
     park_requested: bool,
     // --- Metrics counters (published to VcpuControlBlock) ---
+    queue_delay_ns: u64,
+    inactive_queue_delay_ns: u64,
+    last_park_latency_ns: u64,
     yield_count: u64,
     steal_count: u64,
+    event_seq: u32,
+    park_request_observed_tsc: u64,
+    tsc_khz: u64,
 }
 
 impl Scheduler {
@@ -155,8 +258,14 @@ impl Scheduler {
             boot_context: ThreadContext::new(),
             boot_pending: false,
             park_requested: false,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            last_park_latency_ns: 0,
             yield_count: 0,
             steal_count: 0,
+            event_seq: 0,
+            park_request_observed_tsc: 0,
+            tsc_khz: 0,
         }
     }
 
@@ -196,14 +305,41 @@ impl Scheduler {
         Ok(())
     }
 
+    fn init_tsc_khz(&mut self) {
+        let block = self.control_block_ptr();
+        let bytes = unsafe { ptr::read_volatile(&(*block).extension_bytes) };
+        self.tsc_khz = VcpuControlTiming::from_bytes(bytes).host_tsc_khz;
+    }
+
     pub fn enqueue(&mut self, thread: *mut Thread) {
-        self.run_queue.lock().enqueue(thread);
-        self.publish_metrics();
+        let (depth, queue_delay_ns) = {
+            let now_tsc = read_tsc();
+            let mut run_queue = self.run_queue.lock();
+            run_queue.enqueue_ready(thread, now_tsc);
+            self.metric_snapshot(&run_queue, now_tsc)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
+    }
+
+    fn enqueue_stolen(&mut self, thread: *mut Thread) {
+        let (depth, queue_delay_ns) = {
+            let now_tsc = read_tsc();
+            let mut run_queue = self.run_queue.lock();
+            run_queue.enqueue_preserving_timestamp(thread);
+            self.metric_snapshot(&run_queue, now_tsc)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
     }
 
     pub fn dequeue(&mut self) -> Option<*mut Thread> {
-        let result = self.run_queue.lock().dequeue();
-        self.publish_metrics();
+        let (result, depth, queue_delay_ns) = {
+            let now_tsc = read_tsc();
+            let mut run_queue = self.run_queue.lock();
+            let result = run_queue.dequeue();
+            let (depth, queue_delay_ns) = self.metric_snapshot(&run_queue, now_tsc);
+            (result, depth, queue_delay_ns)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
         result
     }
 
@@ -247,6 +383,7 @@ impl Scheduler {
             id: self.next_thread_id,
             context: ThreadContext::new(),
             state: ThreadState::Dead,
+            runnable_tsc: 0,
             stack_base,
             stack_size: THREAD_STACK_SIZE,
             done: AtomicBool::new(false),
@@ -288,19 +425,46 @@ impl Scheduler {
         }
     }
 
+    fn metric_snapshot(&self, run_queue: &RunQueue, now_tsc: u64) -> (u32, u64) {
+        let depth = run_queue.len();
+        let queue_delay_ns = cycles_to_ns(run_queue.avg_queue_delay_tsc(now_tsc), self.tsc_khz);
+        (depth, queue_delay_ns)
+    }
+
+    fn refresh_metrics(&mut self) {
+        let (depth, queue_delay_ns) = {
+            let now_tsc = read_tsc();
+            let run_queue = self.run_queue.lock();
+            self.metric_snapshot(&run_queue, now_tsc)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
+    }
+
     /// Publish scheduler metrics to the shared VcpuControlBlock.
     /// These are read by the host VMM (Fluxion) for core reallocation decisions.
-    fn publish_metrics(&self) {
+    fn publish_metrics(&mut self, depth: u32, queue_delay_ns: u64) {
         let block = self.control_block_ptr();
-        let depth = self.run_queue.lock().len();
+        self.queue_delay_ns = if depth == 0 { 0 } else { queue_delay_ns };
+
+        let next_inactive_queue_delay_ns = if depth == 0 { 0 } else { self.queue_delay_ns };
+        if self.inactive_queue_delay_ns != next_inactive_queue_delay_ns {
+            self.inactive_queue_delay_ns = next_inactive_queue_delay_ns;
+            self.event_seq = self.event_seq.wrapping_add(1);
+        }
+
+        let timing = VcpuControlTiming {
+            host_tsc_khz: self.tsc_khz,
+            inactive_queue_delay_ns: self.inactive_queue_delay_ns,
+            last_park_latency_ns: self.last_park_latency_ns,
+            event_seq: self.event_seq,
+        };
         unsafe {
             ptr::write_volatile(&mut (*block).runqueue_depth, depth);
-            // Queue delay is owned by the guest, but live publication is not
-            // wired yet. Keep the field explicitly zeroed until then.
-            ptr::write_volatile(&mut (*block).queue_delay_ns, 0);
+            ptr::write_volatile(&mut (*block).queue_delay_ns, self.queue_delay_ns);
             ptr::write_volatile(&mut (*block).yield_count, self.yield_count);
             ptr::write_volatile(&mut (*block).steal_count, self.steal_count);
         }
+        write_timing_snapshot(block, timing);
     }
 
     pub fn check_idle(&self) -> bool {
@@ -309,7 +473,7 @@ impl Scheduler {
 
     pub fn voluntary_yield(&mut self) {
         self.yield_count += 1;
-        self.publish_metrics();
+        self.refresh_metrics();
         self.write_status(ControlStatus::Yield);
         unsafe { asm!("hlt") };
 
@@ -335,9 +499,8 @@ impl Scheduler {
         // declining to park ensures that work has a chance to run.
         if let Some(stolen) = self.steal_one() {
             // Re-enqueue the stolen thread so it isn't lost, then decline to park.
-            self.run_queue.lock().enqueue(stolen);
             self.steal_count += 1;
-            self.publish_metrics();
+            self.enqueue_stolen(stolen);
             self.park_requested = false;
             return;
         }
@@ -349,6 +512,14 @@ impl Scheduler {
             return;
         }
 
+        if self.park_request_observed_tsc != 0 {
+            self.last_park_latency_ns = cycles_to_ns(
+                read_tsc().saturating_sub(self.park_request_observed_tsc),
+                self.tsc_khz,
+            );
+            self.event_seq = self.event_seq.wrapping_add(1);
+        }
+        self.refresh_metrics();
         self.write_status(ControlStatus::ParkAck);
 
         loop {
@@ -369,9 +540,11 @@ impl Scheduler {
             match cmd {
                 ControlCommand::ParkRequest => {
                     self.park_requested = true;
+                    self.park_request_observed_tsc = read_tsc();
                 }
                 ControlCommand::Activate => {
                     self.park_requested = false;
+                    self.park_request_observed_tsc = 0;
                     self.write_status(ControlStatus::Running);
                 }
                 ControlCommand::None => {}
@@ -467,7 +640,7 @@ impl Scheduler {
 
             if let Some(stolen) = self.steal_one() {
                 self.steal_count += 1;
-                self.enqueue(stolen);
+                self.enqueue_stolen(stolen);
                 continue;
             }
 
@@ -540,6 +713,7 @@ pub fn init_scheduler(vcpu_id: usize) {
         .scheduler
         .init_runtime_stack()
         .expect("failed to allocate scheduler runtime stack");
+    percpu.scheduler.init_tsc_khz();
 }
 
 pub fn get_scheduler(vcpu_id: usize) -> &'static mut Scheduler {

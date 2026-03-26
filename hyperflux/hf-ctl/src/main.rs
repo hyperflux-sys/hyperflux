@@ -18,6 +18,26 @@ use serde_json::json;
 /// Default socket path matching Fluxion's default.
 const DEFAULT_SOCKET: &str = "/var/run/fluxion.sock";
 
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PriorityArg {
+    #[value(alias = "lc", alias = "latency_critical")]
+    LatencyCritical,
+    #[default]
+    #[value(alias = "be", alias = "best_effort")]
+    BestEffort,
+}
+
+impl std::fmt::Display for PriorityArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = match self {
+            Self::LatencyCritical => "latency-critical",
+            Self::BestEffort => "best-effort",
+        };
+        f.write_str(value)
+    }
+}
+
 /// hf-ctl: Manage VMs through the Fluxion daemon
 #[derive(Parser)]
 #[command(name = "hf-ctl", version, about)]
@@ -40,6 +60,9 @@ enum Command {
         /// Memory in MB.
         #[arg(long)]
         memory: usize,
+        /// Scheduling priority class for this VM.
+        #[arg(long, default_value_t = PriorityArg::BestEffort)]
+        priority: PriorityArg,
     },
     /// Load an ELF binary and boot a VM.
     Boot {
@@ -93,8 +116,12 @@ fn main() {
     let cli = Cli::parse();
 
     let cmd_json = match &cli.command {
-        Command::Create { vcpus, memory } => {
-            json!({"cmd": "create", "vcpus": vcpus, "memory_mb": memory})
+        Command::Create {
+            vcpus,
+            memory,
+            priority,
+        } => {
+            json!({"cmd": "create", "vcpus": vcpus, "memory_mb": memory, "priority": priority})
         }
         Command::Boot { vm, elf } => {
             // Resolve relative path to absolute path client-side
@@ -244,10 +271,49 @@ mod tests {
 
     #[test]
     fn test_create_command_json() {
-        let cmd = json!({"cmd": "create", "vcpus": 4, "memory_mb": 64});
+        let cmd = json!({
+            "cmd": "create",
+            "vcpus": 4,
+            "memory_mb": 64,
+            "priority": PriorityArg::BestEffort
+        });
         assert_eq!(cmd["cmd"], "create");
         assert_eq!(cmd["vcpus"], 4);
         assert_eq!(cmd["memory_mb"], 64);
+        assert_eq!(cmd["priority"], "best_effort");
+    }
+
+    #[test]
+    fn test_create_command_supports_explicit_latency_critical_priority() {
+        let cmd = json!({
+            "cmd": "create",
+            "vcpus": 4,
+            "memory_mb": 64,
+            "priority": PriorityArg::LatencyCritical
+        });
+        assert_eq!(cmd["priority"], "latency_critical");
+    }
+
+    #[test]
+    fn test_cli_accepts_wire_priority_spelling() {
+        let cli = Cli::try_parse_from([
+            "hf-ctl",
+            "create",
+            "--vcpus",
+            "4",
+            "--memory",
+            "64",
+            "--priority",
+            "latency_critical",
+        ])
+        .expect("parse create command");
+
+        match cli.command {
+            Command::Create { priority, .. } => {
+                assert!(matches!(priority, PriorityArg::LatencyCritical));
+            }
+            _ => panic!("expected create command"),
+        }
     }
 
     #[test]

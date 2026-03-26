@@ -1,5 +1,5 @@
 use hyperflux_common::GUEST_CODE_START;
-use hyperflux_vmm::{ShutdownReason, VcpuState, Vm, VmConfig, VmOutput};
+use hyperflux_vmm::{ShutdownReason, VcpuState, Vm, VmConfig};
 use tracing::info;
 
 mod common;
@@ -97,39 +97,151 @@ fn test_fluxos_voluntary_yield() {
 }
 
 #[test]
-fn test_fluxos_scheduler_keeps_queue_delay_zero_until_m1_t8() {
+fn test_fluxos_publishes_live_queue_delay_under_runnable_pressure() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("counter") {
+    let binary = match load_guest_app_binary("control_metrics_probe") {
         Some(b) => b,
         None => {
-            info!("counter binary not found, skipping test");
+            info!("control_metrics_probe binary not found, skipping test");
             return;
         }
     };
 
-    let (output, vm) = run_app_with_vm(&binary, 2);
+    let (output, vm) = run_app_with_vm(&binary, 1);
     info!(
         serial_output = %output.serial_output.replace('\n', "\\n"),
         shutdown_reason = ?output.shutdown_reason,
-        "queue_delay placeholder test complete"
+        "queue_delay live publication probe complete"
+    );
+
+    assert!(
+        matches!(
+            output.shutdown_reason,
+            ShutdownReason::Shutdown | ShutdownReason::Error(_)
+        ),
+        "control_metrics_probe should terminate after observing live pressure. Output: '{}', reason: {:?}",
+        output.serial_output,
+        output.shutdown_reason
+    );
+    assert!(
+        output
+            .serial_output
+            .contains("control_metrics_probe: queue_delay_ns="),
+        "probe should report a non-zero queue delay. Output: '{}'",
+        output.serial_output
+    );
+
+    let metrics = vm.control.read_metrics_snapshot(0);
+    let timing = vm.control.read_timing_snapshot(0);
+    assert!(metrics.queue_delay_ns > 0, "queue_delay_ns should be live");
+    assert!(
+        metrics.runqueue_depth > 0,
+        "probe should halt while runnable work is still queued"
+    );
+    assert!(
+        timing.inactive_queue_delay_ns > 0,
+        "inactive_queue_delay_ns should preserve the last live queue signal"
+    );
+    assert!(
+        timing.event_seq > 0,
+        "queue-delay publication should advance the timing freshness sequence"
+    );
+}
+
+#[test]
+fn test_fluxos_queue_delay_resets_to_zero_after_scheduler_drain() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("queue_drain_probe") {
+        Some(b) => b,
+        None => {
+            info!("queue_drain_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let (output, vm) = run_app_with_vm(&binary, 1);
+    info!(
+        serial_output = %output.serial_output.replace('\n', "\\n"),
+        shutdown_reason = ?output.shutdown_reason,
+        "queue_delay drain reset test complete"
     );
 
     assert!(
         matches!(output.shutdown_reason, ShutdownReason::Halted),
-        "counter should halt cleanly. Output: '{}', reason: {:?}",
+        "queue_drain_probe should halt cleanly. Output: '{}', reason: {:?}",
         output.serial_output,
         output.shutdown_reason
     );
 
-    for vcpu_id in 0..2 {
+    for vcpu_id in 0..1 {
+        let timing = vm.control.read_timing_snapshot(vcpu_id);
         assert_eq!(
             vm.control.read_metrics_snapshot(vcpu_id).queue_delay_ns,
             0,
-            "queue_delay_ns should remain the zero placeholder for vCPU {}",
+            "queue_delay_ns should reset to zero once the run queue drains for vCPU {}",
+            vcpu_id
+        );
+        assert_eq!(
+            timing.inactive_queue_delay_ns, 0,
+            "inactive_queue_delay_ns should clear once runnable pressure drains for vCPU {}",
             vcpu_id
         );
     }
+}
+
+#[test]
+fn test_fluxos_publishes_guest_local_park_timing() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("park_timing_probe") {
+        Some(b) => b,
+        None => {
+            info!("park_timing_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x2000000,
+    };
+    let mut vm = Vm::new(config).expect("Failed to create VM");
+    let loaded = vm.load_elf(&binary).expect("Failed to load ELF");
+    vm.setup_vcpus(loaded.entry_point)
+        .expect("Failed to setup vCPUs");
+    vm.activate_on_core(0, 0);
+    vm.request_park(0);
+
+    let output = vm.run().expect("Failed to run VM");
+    info!(
+        serial_output = %output.serial_output.replace('\n', "\\n"),
+        shutdown_reason = ?output.shutdown_reason,
+        state = ?vm.vcpu_state(0),
+        "park timing publication probe complete"
+    );
+
+    assert!(
+        matches!(output.shutdown_reason, ShutdownReason::Halted),
+        "park_timing_probe should stop once the parked guest reaches HLT. Output: '{}', reason: {:?}",
+        output.serial_output,
+        output.shutdown_reason
+    );
+    assert!(
+        vm.check_parked(0),
+        "guest should acknowledge the park request"
+    );
+
+    let timing = vm.control.read_timing_snapshot(0);
+    assert!(
+        timing.last_park_latency_ns > 0,
+        "guest-local park timing should be published after ParkAck"
+    );
+    assert!(
+        timing.event_seq > 0,
+        "park timing publication should advance the timing freshness sequence"
+    );
 }
 
 #[test]
