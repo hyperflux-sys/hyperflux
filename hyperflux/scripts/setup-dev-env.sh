@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TARGET_TRIPLE="x86_64-unknown-none"
+MODE="check"
+VERIFY_BUILD=false
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${WORKSPACE_DIR}/.." && pwd)"
+
+log() {
+  printf '[hyperflux-setup] %s\n' "$*"
+}
+
+warn() {
+  printf '[hyperflux-setup][warn] %s\n' "$*" >&2
+}
+
+die() {
+  printf '[hyperflux-setup][error] %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: setup-dev-env.sh [--check] [--install] [--verify-build] [--help]
+
+Checks or installs the baseline dependencies required to build HyperFlux on a
+fresh machine. The main goal is to make the "new server" bring-up path
+repeatable, especially the Rust guest target used by FluxOS and guest apps.
+
+Options:
+  --check         Only inspect the current machine (default)
+  --install       Install missing baseline packages on Debian/Ubuntu systems
+                  when possible, then add the Rust target
+  --verify-build  After checks/install, run:
+                    cargo test -p hyperflux-vmm --no-run -- --test-threads=1
+  --help          Show this message
+
+Examples:
+  ./hyperflux/scripts/setup-dev-env.sh --check
+  ./hyperflux/scripts/setup-dev-env.sh --install
+  ./hyperflux/scripts/setup-dev-env.sh --install --verify-build
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)
+      MODE="check"
+      ;;
+    --install)
+      MODE="install"
+      ;;
+    --verify-build)
+      VERIFY_BUILD=true
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      die "Unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+if [[ -f /etc/os-release ]]; then
+  # shellcheck disable=SC1091
+  source /etc/os-release
+else
+  ID="unknown"
+  PRETTY_NAME="unknown"
+fi
+
+SUDO=()
+if [[ "${EUID}" -ne 0 ]]; then
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO=(sudo)
+  elif [[ "${MODE}" == "install" ]]; then
+    die "Install mode requires root or sudo"
+  fi
+fi
+
+install_apt_baseline() {
+  local headers_pkg="linux-headers-$(uname -r)"
+  local packages=(
+    build-essential
+    clang
+    pkg-config
+    make
+    curl
+    ca-certificates
+    git
+    "${headers_pkg}"
+  )
+
+  log "Installing baseline Ubuntu/Debian packages: ${packages[*]}"
+  "${SUDO[@]}" apt-get update
+  "${SUDO[@]}" apt-get install -y "${packages[@]}"
+}
+
+ensure_rustup() {
+  if command -v rustup >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [[ "${MODE}" != "install" ]]; then
+    warn "rustup is missing"
+    return 1
+  fi
+
+  log "Installing rustup"
+  curl https://sh.rustup.rs -sSf | sh -s -- -y
+  # shellcheck disable=SC1090
+  source "${HOME}/.cargo/env"
+}
+
+ensure_rust_target() {
+  if ! command -v rustup >/dev/null 2>&1; then
+    warn "Cannot check ${TARGET_TRIPLE} without rustup"
+    return 1
+  fi
+
+  if rustup target list --installed | grep -qx "${TARGET_TRIPLE}"; then
+    return 0
+  fi
+
+  if [[ "${MODE}" != "install" ]]; then
+    warn "Rust target ${TARGET_TRIPLE} is missing"
+    return 1
+  fi
+
+  log "Adding Rust target ${TARGET_TRIPLE}"
+  rustup target add "${TARGET_TRIPLE}"
+}
+
+check_cmd() {
+  local cmd="$1"
+  if command -v "${cmd}" >/dev/null 2>&1; then
+    printf 'ok'
+  else
+    printf 'missing'
+  fi
+}
+
+check_kernel_headers() {
+  [[ -d "/lib/modules/$(uname -r)/build" ]]
+}
+
+check_kvm() {
+  [[ -e /dev/kvm ]]
+}
+
+check_kvm_access() {
+  [[ -r /dev/kvm && -w /dev/kvm ]]
+}
+
+maybe_install_baseline() {
+  if [[ "${MODE}" != "install" ]]; then
+    return 0
+  fi
+
+  case "${ID:-unknown}" in
+    ubuntu|debian)
+      install_apt_baseline
+      ;;
+    *)
+      warn "Automatic package installation is only implemented for Debian/Ubuntu; continuing with manual checks"
+      ;;
+  esac
+}
+
+verify_build() {
+  if [[ "${VERIFY_BUILD}" != true ]]; then
+    return 0
+  fi
+
+  log "Verifying guest-enabled build from ${WORKSPACE_DIR}"
+  (
+    cd "${WORKSPACE_DIR}"
+    cargo test -p hyperflux-vmm --no-run -- --test-threads=1
+  )
+}
+
+log "Repo root: ${REPO_ROOT}"
+log "Workspace: ${WORKSPACE_DIR}"
+log "OS: ${PRETTY_NAME:-unknown}"
+log "Mode: ${MODE}"
+
+maybe_install_baseline
+ensure_rustup || true
+
+if [[ -f "${HOME}/.cargo/env" ]]; then
+  # shellcheck disable=SC1090
+  source "${HOME}/.cargo/env"
+fi
+
+ensure_rust_target || true
+
+kernel_headers_state="missing"
+if check_kernel_headers; then
+  kernel_headers_state="ok"
+else
+  warn "Kernel headers for $(uname -r) are missing; kFlux builds will fail until they are installed"
+fi
+
+kvm_state="missing"
+kvm_access_state="n/a"
+if check_kvm; then
+  kvm_state="ok"
+  if check_kvm_access; then
+    kvm_access_state="ok"
+  else
+    kvm_access_state="limited"
+    warn "/dev/kvm exists but the current user cannot read/write it"
+  fi
+else
+  warn "/dev/kvm is not present; KVM-backed execution will not work on this host"
+fi
+
+target_state="missing"
+if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -qx "${TARGET_TRIPLE}"; then
+  target_state="ok"
+fi
+
+printf '\n'
+printf '%-24s %s\n' "cargo" "$(check_cmd cargo)"
+printf '%-24s %s\n' "rustup" "$(check_cmd rustup)"
+printf '%-24s %s\n' "make" "$(check_cmd make)"
+printf '%-24s %s\n' "gcc" "$(check_cmd gcc)"
+printf '%-24s %s\n' "clang" "$(check_cmd clang)"
+printf '%-24s %s\n' "pkg-config" "$(check_cmd pkg-config)"
+printf '%-24s %s\n' "${TARGET_TRIPLE}" "${target_state}"
+printf '%-24s %s\n' "kernel headers" "${kernel_headers_state}"
+printf '%-24s %s\n' "/dev/kvm" "${kvm_state}"
+printf '%-24s %s\n' "kvm access" "${kvm_access_state}"
+
+printf '\n'
+log "Recommended next steps:"
+printf '  1. %s\n' "./hyperflux/scripts/setup-dev-env.sh --install"
+printf '  2. %s\n' "cd hyperflux && cargo test -p hyperflux-vmm -- --test-threads=1"
+printf '  3. %s\n' "cd hyperflux/kflux && make"
+
+verify_build

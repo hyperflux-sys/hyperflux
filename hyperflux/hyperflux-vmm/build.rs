@@ -9,6 +9,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "counter",
     "simple_boot",
     "simple_halt",
+    "net_echo",
     "many_threads",
     "stack_guard",
     "work_stealing",
