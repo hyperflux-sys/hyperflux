@@ -135,6 +135,10 @@ impl RunQueue {
         Some(thread)
     }
 
+    fn steal_drainable_one(&mut self) -> Option<*mut Thread> {
+        self.dequeue()
+    }
+
     fn is_empty(&self) -> bool {
         self.total_len == 0
     }
@@ -235,6 +239,7 @@ pub struct Scheduler {
     boot_context: ThreadContext,
     boot_pending: bool,
     park_requested: bool,
+    parked_draining: AtomicBool,
     // --- Metrics counters (published to VcpuControlBlock) ---
     queue_delay_ns: u64,
     inactive_queue_delay_ns: u64,
@@ -258,6 +263,7 @@ impl Scheduler {
             boot_context: ThreadContext::new(),
             boot_pending: false,
             park_requested: false,
+            parked_draining: AtomicBool::new(false),
             queue_delay_ns: 0,
             inactive_queue_delay_ns: 0,
             last_park_latency_ns: 0,
@@ -395,7 +401,8 @@ impl Scheduler {
     }
 
     fn control_block_ptr(&self) -> *mut hyperflux_common::VcpuControlBlock {
-        get_percpu().control_block
+        (CONTROL_PLANE_BASE + (self.vcpu_id as u64 * CONTROL_BLOCK_SIZE as u64))
+            as *mut hyperflux_common::VcpuControlBlock
     }
 
     fn poll_control_plane(&mut self) -> Option<ControlCommand> {
@@ -487,7 +494,13 @@ impl Scheduler {
     fn clear_pending_park_request(&mut self) {
         self.park_requested = false;
         self.park_request_observed_tsc = 0;
-        self.refresh_metrics();
+        let (depth, queue_delay_ns) = {
+            let now_tsc = read_tsc();
+            let run_queue = self.run_queue.lock();
+            self.parked_draining.store(false, Ordering::Release);
+            self.metric_snapshot(&run_queue, now_tsc)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
     }
 
     fn resume_after_activate(&mut self) {
@@ -496,33 +509,6 @@ impl Scheduler {
     }
 
     pub fn enter_parking(&mut self) {
-        // Invariant: only ACK park if there is no runnable work on this vCPU
-        // and no work can be stolen from other vCPUs. If work exists, decline
-        // and let the host timeout and cancel the reallocation.
-        let rq_empty = self.run_queue.lock().is_empty();
-        if !rq_empty {
-            // Work is queued — not safe to park. Host will timeout and cancel.
-            self.clear_pending_park_request();
-            return;
-        }
-
-        // Check work-stealing: if another vCPU has overflow work we could take,
-        // declining to park ensures that work has a chance to run.
-        if let Some(stolen) = self.steal_one() {
-            // Re-enqueue the stolen thread so it isn't lost, then decline to park.
-            self.steal_count += 1;
-            self.enqueue_stolen(stolen);
-            self.clear_pending_park_request();
-            return;
-        }
-
-        // Double-check: runqueue is empty and nothing to steal — safe to ACK.
-        if !self.run_queue.lock().is_empty() {
-            // New work arrived between the first check and now — decline.
-            self.clear_pending_park_request();
-            return;
-        }
-
         if self.park_request_observed_tsc != 0 {
             self.last_park_latency_ns = cycles_to_ns(
                 read_tsc().saturating_sub(self.park_request_observed_tsc),
@@ -531,6 +517,7 @@ impl Scheduler {
             self.event_seq = self.event_seq.wrapping_add(1);
         }
         self.park_request_observed_tsc = 0;
+        self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
         self.write_status(ControlStatus::ParkAck);
         self.write_status(ControlStatus::Parked);
@@ -578,8 +565,43 @@ impl Scheduler {
             return None;
         }
 
+        if unsafe { (*victim_ptr).scheduler.parked_draining.load(Ordering::Acquire) } {
+            let victim = unsafe { &mut *victim_ptr };
+            return victim.scheduler.steal_parked_work();
+        }
+
         let victim = unsafe { &*victim_ptr };
         victim.scheduler.run_queue.lock().steal_overflow_one()
+    }
+
+    fn try_steal_from_parked(&self, victim_id: usize) -> Option<*mut Thread> {
+        let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
+        if victim_ptr.is_null() {
+            return None;
+        }
+
+        if unsafe { (*victim_ptr).scheduler.parked_draining.load(Ordering::Acquire) } {
+            let victim = unsafe { &mut *victim_ptr };
+            return victim.scheduler.steal_parked_work();
+        }
+
+        None
+    }
+
+    fn steal_parked_work(&mut self) -> Option<*mut Thread> {
+        let (result, depth, queue_delay_ns) = {
+            let now_tsc = read_tsc();
+            let mut run_queue = self.run_queue.lock();
+            let result = if self.parked_draining.load(Ordering::Acquire) {
+                run_queue.steal_drainable_one()
+            } else {
+                None
+            };
+            let (depth, queue_delay_ns) = self.metric_snapshot(&run_queue, now_tsc);
+            (result, depth, queue_delay_ns)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
+        result
     }
 
     fn steal_one(&self) -> Option<*mut Thread> {
@@ -605,6 +627,26 @@ impl Scheduler {
             }
 
             if let Some(thread) = self.try_steal_from(victim_id) {
+                return Some(thread);
+            }
+        }
+
+        None
+    }
+
+    fn steal_parked_one(&self) -> Option<*mut Thread> {
+        if MAX_SUPPORTED_VCPUS <= 1 {
+            return None;
+        }
+
+        let self_vcpu = this_vcpu_id();
+
+        for victim_id in 0..MAX_SUPPORTED_VCPUS {
+            if victim_id == self_vcpu {
+                continue;
+            }
+
+            if let Some(thread) = self.try_steal_from_parked(victim_id) {
                 return Some(thread);
             }
         }
@@ -643,6 +685,11 @@ impl Scheduler {
                             self.push_free_thread(current);
                         }
                     }
+                }
+
+                if let Some(stolen) = self.steal_parked_one() {
+                    self.steal_count += 1;
+                    self.enqueue_stolen(stolen);
                 }
 
                 continue;

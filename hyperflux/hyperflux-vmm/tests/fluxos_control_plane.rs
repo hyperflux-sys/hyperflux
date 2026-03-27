@@ -14,6 +14,7 @@ mod common;
 use common::{init_tracing, load_guest_app_binary, run_app, run_app_with_vm};
 
 static SIGUSR1_INIT: Once = Once::new();
+const LOADED_DONOR_PARK_TIMEOUT: Duration = Duration::from_millis(10);
 
 fn install_sigusr1_handler() {
     SIGUSR1_INIT.call_once(|| unsafe {
@@ -703,7 +704,7 @@ fn test_fluxos_parked_vcpu_resumes_running_after_wake() {
 }
 
 #[test]
-fn test_fluxos_parking_timeout_cancel_preserves_progress() {
+fn test_fluxos_loaded_single_vcpu_donor_requires_explicit_wake_to_resume_progress() {
     init_tracing();
 
     let binary = match load_guest_app_binary("parking_recovery_probe") {
@@ -727,15 +728,35 @@ fn test_fluxos_parking_timeout_cancel_preserves_progress() {
 
     vm.control.try_request_park(0).expect("request park");
     assert!(
-        !vm.control
-            .bounded_wait_park_ack(0, DEFAULT_PARK_ACK_TIMEOUT),
-        "park should time out when runnable work is queued locally"
+        vm.control
+            .bounded_wait_park_ack(0, LOADED_DONOR_PARK_TIMEOUT),
+        "loaded single-vCPU donor should now acknowledge park once its parked-work set is published"
     );
     assert_eq!(
         vm.control.vcpu_state(0),
-        VcpuState::Active(0),
-        "timeout cancel should restore the active core assignment"
+        VcpuState::Parked,
+        "guest should reach the parked wait-for-wake boundary after park acknowledgement"
     );
+
+    let metrics = vm.control.read_metrics_snapshot(0);
+    let timing = vm.control.read_timing_snapshot(0);
+    assert!(
+        metrics.runqueue_depth > 0,
+        "parked single-vCPU donor should still publish runnable backlog until the host wakes it"
+    );
+    assert!(
+        timing.inactive_queue_delay_ns > 0,
+        "inactive queue delay should remain non-zero while parked work is stranded behind explicit wake"
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !vm.serial_text()
+            .contains("parking_recovery_probe: recovered"),
+        "single-vCPU parked donor should not complete queued work before the host publishes an explicit wake"
+    );
+
+    vm.publish_wake(0, 0);
     assert!(
         vm.wait_until(Duration::from_secs(5), |fixture| {
             fixture
@@ -754,7 +775,7 @@ fn test_fluxos_parking_timeout_cancel_preserves_progress() {
 }
 
 #[test]
-fn test_fluxos_parking_timeout_cancel_preserves_progress_under_cross_vcpu_steal_pressure() {
+fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake() {
     init_tracing();
 
     let binary = match load_guest_app_binary("parking_steal_pressure_probe") {
@@ -768,6 +789,17 @@ fn test_fluxos_parking_timeout_cancel_preserves_progress_under_cross_vcpu_steal_
     let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.vcpu_state(1) == VcpuState::Yielded
+                && fixture.control.read_metrics_snapshot(0).runqueue_depth > 32
+        }),
+        "parking_steal_pressure_probe never built enough donor backlog before waking the helper. vCPU1 state: {:?}, vCPU0 metrics: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.control.read_metrics_snapshot(0),
+        vm.serial_text()
+    );
+    vm.publish_wake(1, 1);
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
             fixture
                 .serial_text()
                 .contains("parking_steal_pressure_probe: armed")
@@ -779,18 +811,22 @@ fn test_fluxos_parking_timeout_cancel_preserves_progress_under_cross_vcpu_steal_
     vm.request_park_with_wake_retry(1, 1, 32)
         .expect("request park on helper vCPU");
     assert!(
-        !vm.control
-            .bounded_wait_park_ack(1, DEFAULT_PARK_ACK_TIMEOUT),
-        "park should time out when another active vCPU exposes stealable overflow work"
+        vm.control
+            .bounded_wait_park_ack(1, LOADED_DONOR_PARK_TIMEOUT),
+        "parked donor should now acknowledge park under loaded steal pressure once its parked-work set is reachable"
     );
     assert_eq!(
         vm.control.vcpu_state(1),
-        VcpuState::Active(1),
-        "timeout cancel should restore the parked helper vCPU to its active core assignment"
+        VcpuState::Parked,
+        "helper vCPU should remain parked while an active sibling drains its queued work"
     );
+
+    std::thread::sleep(Duration::from_millis(50));
     assert!(
-        vm.control.read_metrics_snapshot(1).steal_count > 0,
-        "helper vCPU should have recorded at least one steal while declining park under overflow pressure"
+        !vm.serial_text()
+            .contains("parking_steal_pressure_probe: coordinator done on vCPU 1"),
+        "parked helper vCPU should not resume local execution without an explicit wake. Serial: '{}'",
+        vm.serial_text()
     );
     assert!(
         vm.wait_until(Duration::from_secs(5), |fixture| {
@@ -798,14 +834,42 @@ fn test_fluxos_parking_timeout_cancel_preserves_progress_under_cross_vcpu_steal_
                 .serial_text()
                 .contains("parking_steal_pressure_probe: recovered")
         }),
-        "cross-vCPU steal-pressure probe did not complete after timeout cancel. Serial: '{}'",
+        "cross-vCPU steal-pressure probe did not complete after a sibling drained the parked donor. Serial: '{}'",
         vm.serial_text()
+    );
+
+    assert!(
+        vm.serial_text()
+            .contains("parking_steal_pressure_probe: post-park enqueue drained on vCPU 0"),
+        "work spawned after ParkAck should remain reachable on the active sibling. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        vm.serial_text()
+            .contains("parking_steal_pressure_probe: coordinator done on vCPU 0"),
+        "saved current context from the parked donor should have resumed on the active sibling. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert_eq!(
+        vm.control.vcpu_state(1),
+        VcpuState::Parked,
+        "parked donor should stay behind the explicit wake boundary even after its work drains"
+    );
+    let donor_metrics = vm.control.read_metrics_snapshot(1);
+    let donor_timing = vm.control.read_timing_snapshot(1);
+    assert_eq!(
+        donor_metrics.runqueue_depth, 0,
+        "remote steals should drain the parked donor's backlog completely"
+    );
+    assert_eq!(
+        donor_timing.inactive_queue_delay_ns, 0,
+        "remote steals should clear the parked donor's inactive pressure once its backlog drains"
     );
 
     let output = vm.finish();
     assert!(
         output.contains("parking_steal_pressure_probe: recovered"),
-        "cross-vCPU steal-pressure probe should halt cleanly. Output: '{}'",
+        "cross-vCPU steal-pressure probe should halt cleanly after parked-work drain. Output: '{}'",
         output
     );
 }

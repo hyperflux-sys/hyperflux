@@ -602,7 +602,7 @@ impl ControlPlane {
                 Ok(())
             }
             (VcpuState::Parking(_), ControlStatus::ParkAck | ControlStatus::Parked)
-            | (VcpuState::Parked, ControlStatus::Parked) => {
+            | (VcpuState::Parked, ControlStatus::ParkAck | ControlStatus::Parked) => {
                 self.set_state(vcpu_id, VcpuState::Parked);
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(())
@@ -860,6 +860,22 @@ mod tests {
         cp.handle_mmio_write(CONTROL_PLANE_BASE + 1, &[ControlStatus::ParkAck as u8]);
 
         assert!(cp.check_parked(0));
+    }
+
+    #[test]
+    fn test_duplicate_park_ack_is_tolerated_after_parked() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate(0);
+        cp.request_park(0);
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("initial park ack");
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("duplicate park ack");
+
+        assert!(cp.check_parked(0));
+        assert_eq!(cp.state(0), VcpuState::Parked);
     }
 
     #[test]
