@@ -239,11 +239,16 @@ impl VmMetrics {
             .map(|v| v.vcpu_id)
     }
 
-    /// Pick the best dormant vCPU to activate.
+    /// Pick the best inactive vCPU to wake.
     pub fn pick_dormant_vcpu(&self) -> Option<usize> {
         self.vcpus
             .iter()
-            .find(|v| v.state == VcpuState::Dormant)
+            .find(|v| {
+                matches!(
+                    v.state,
+                    VcpuState::Dormant | VcpuState::Yielded | VcpuState::Parked
+                )
+            })
             .map(|v| v.vcpu_id)
     }
 

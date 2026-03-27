@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, GUEST_CODE_START};
 use hyperflux_vmm::control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, TransitionError};
+use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass};
 use hyperflux_vmm::vcpu::VcpuRunResult;
-use hyperflux_vmm::{ShutdownReason, VcpuState, Vm, VmConfig};
+use hyperflux_vmm::{ShutdownReason, VCpu, VcpuState, Vm, VmConfig};
 use tracing::info;
 
 mod common;
@@ -34,12 +35,18 @@ impl InteractiveVm {
         self.control
             .publish_wake_on_core(vcpu_id, core_id)
             .expect("wake parked/yielded vCPU");
+        self.interrupt_vcpu(vcpu_id);
     }
 
     fn stage_wake(&self, vcpu_id: usize, core_id: usize) {
         self.control
             .wake_on_core(vcpu_id, core_id)
             .expect("stage wake for parked/yielded vCPU");
+    }
+
+    fn complete_wake(&self, vcpu_id: usize) {
+        self.control.complete_wake(vcpu_id);
+        self.interrupt_vcpu(vcpu_id);
     }
 
     fn set_vcpu_affinity_to_core(&self, vcpu_id: usize, core_id: usize) -> std::io::Result<()> {
@@ -71,6 +78,18 @@ impl InteractiveVm {
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn interrupt_vcpu(&self, vcpu_id: usize) {
+        let tid = *self
+            .tids
+            .get(vcpu_id)
+            .expect("interactive vCPU thread id should exist");
+        assert!(tid > 0, "interactive vCPU thread id must be initialized");
+
+        unsafe {
+            libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
         }
     }
 
@@ -330,6 +349,47 @@ impl Drop for InteractiveVm {
             }
         }
     }
+}
+
+fn available_vm_cores(count: usize) -> Vec<usize> {
+    let affinity = VCpu::get_current_affinity().expect("read current affinity");
+    assert!(
+        affinity.len() >= count,
+        "need at least {count} available cores for two-VM transfer test, got {:?}",
+        affinity
+    );
+    affinity.into_iter().take(count).collect()
+}
+
+fn wait_for_transfer_decision(
+    orchestrator: &Orchestrator,
+    donor: &InteractiveVm,
+    recipient: &InteractiveVm,
+    timeout: Duration,
+) -> ReallocationDecision {
+    let deadline = Instant::now() + timeout;
+    let (last_donor_metrics, last_recipient_metrics) = loop {
+        let donor_metrics = orchestrator.read_vm_metrics(0, VmPriorityClass::BestEffort, &donor.control);
+        let recipient_metrics =
+            orchestrator.read_vm_metrics(1, VmPriorityClass::LatencyCritical, &recipient.control);
+        let decisions =
+            orchestrator.plan_reallocations(&[donor_metrics.clone(), recipient_metrics.clone()]);
+        if decisions.len() == 1 {
+            return decisions[0].clone();
+        }
+        if Instant::now() >= deadline {
+            break (donor_metrics, recipient_metrics);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+
+    panic!(
+        "timed out waiting for a two-VM transfer decision. donor_metrics={:?} recipient_metrics={:?} donor_serial='{}' recipient_serial='{}'",
+        last_donor_metrics,
+        last_recipient_metrics,
+        donor.serial_text(),
+        recipient.serial_text()
+    );
 }
 
 #[test]
@@ -854,7 +914,7 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
 
     vm.set_vcpu_affinity_to_core(1, 1)
         .expect("pin yielded vCPU thread before publishing wake");
-    vm.control.complete_wake(1);
+    vm.complete_wake(1);
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
             fixture
@@ -871,6 +931,135 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
         output.contains("yield_gate_probe: worker on vCPU 1"),
         "yield gate probe should show resumed work after the published wake. Output: '{}'",
         output
+    );
+}
+
+#[test]
+fn test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work() {
+    init_tracing();
+
+    let donor_binary = match load_guest_app_binary("transfer_donor") {
+        Some(b) => b,
+        None => {
+            info!("transfer_donor binary not found, skipping test");
+            return;
+        }
+    };
+    let recipient_binary = match load_guest_app_binary("transfer_recipient") {
+        Some(b) => b,
+        None => {
+            info!("transfer_recipient binary not found, skipping test");
+            return;
+        }
+    };
+
+    let cores = available_vm_cores(4);
+    let donor_core0 = cores[0];
+    let donor_core1 = cores[1];
+    let recipient_core0 = cores[2];
+    let recipient_core1 = cores[3];
+
+    let donor = InteractiveVm::boot_with_active_vcpus(
+        &donor_binary,
+        2,
+        &[(0, donor_core0), (1, donor_core1)],
+    );
+    let recipient = InteractiveVm::boot_with_active_vcpus(
+        &recipient_binary,
+        2,
+        &[(0, recipient_core0), (1, recipient_core1)],
+    );
+
+    assert!(
+        donor.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("transfer_donor: armed")
+        }),
+        "donor did not arm. Serial: '{}'",
+        donor.serial_text()
+    );
+    assert!(
+        recipient.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("transfer_recipient: armed")
+        }),
+        "recipient did not arm. Serial: '{}'",
+        recipient.serial_text()
+    );
+    assert!(
+        recipient.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "recipient secondary vCPU never reached Yielded. State: {:?}, serial: '{}'",
+        recipient.control.vcpu_state(1),
+        recipient.serial_text()
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !recipient
+            .serial_text()
+            .contains("transfer_recipient: worker on vCPU 1"),
+        "recipient made secondary-vCPU progress before transfer. Serial: '{}'",
+        recipient.serial_text()
+    );
+
+    let orchestrator = Orchestrator::new(OrchestratorConfig {
+        queue_delay_grant_threshold_ns: 1,
+        queue_delay_reclaim_threshold_ns: 1_000_000,
+        min_hold_time: Duration::ZERO,
+        ..Default::default()
+    });
+    let decision = wait_for_transfer_decision(
+        &orchestrator,
+        &donor,
+        &recipient,
+        Duration::from_secs(5),
+    );
+
+    assert_eq!(decision.donor_vm, 0);
+    assert_eq!(decision.recipient_vm, 1);
+    assert_eq!(decision.recipient_vcpu, 1);
+    assert!(decision.donor_vcpu <= 1, "unexpected donor vCPU: {:?}", decision);
+    assert!(
+        decision.core_id == donor_core0 || decision.core_id == donor_core1,
+        "decision should donate one of the donor's active cores: {:?}",
+        decision
+    );
+
+    donor
+        .request_park_with_wake_retry(decision.donor_vcpu, decision.core_id, 32)
+        .expect("request donor park");
+    assert!(
+        donor.control
+            .bounded_wait_park_ack(decision.donor_vcpu, DEFAULT_PARK_ACK_TIMEOUT),
+        "donor did not reach ParkAck. Serial: '{}'",
+        donor.serial_text()
+    );
+    donor.set_vcpu_affinity(decision.donor_vcpu, &[donor_core0, donor_core1, recipient_core0])
+        .expect("move donor off transferred core");
+
+    recipient.stage_wake(1, decision.core_id);
+    recipient
+        .set_vcpu_affinity_to_core(1, decision.core_id)
+        .expect("pin recipient to transferred core");
+    recipient.complete_wake(1);
+
+    assert!(
+        recipient.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("transfer_recipient: worker on vCPU 1")
+        }),
+        "recipient never resumed work on vCPU 1 after transfer. State: {:?}, serial: '{}'",
+        recipient.control.vcpu_state(1),
+        recipient.serial_text()
+    );
+    assert!(
+        recipient.wait_until(Duration::from_secs(10), |fixture| {
+            fixture.serial_text().contains("transfer_recipient: done")
+        }),
+        "recipient never completed after transfer. State: {:?}, serial: '{}'",
+        recipient.control.vcpu_state(1),
+        recipient.serial_text()
     );
 }
 

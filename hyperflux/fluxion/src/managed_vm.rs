@@ -117,6 +117,15 @@ impl ManagedVm {
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
     ) -> hyperflux_vmm::Result<()> {
+        self.boot_with_initial_active_vcpus(elf_path, kflux, &[])
+    }
+
+    fn boot_with_initial_active_vcpus(
+        &mut self,
+        elf_path: &Path,
+        kflux: Option<Arc<KfluxHandle>>,
+        active_vcpus: &[(usize, usize)],
+    ) -> hyperflux_vmm::Result<()> {
         // Read the ELF file
         let elf_bytes = fs::read(elf_path).map_err(|e| {
             hyperflux_vmm::Error::InvalidConfig(format!(
@@ -141,6 +150,9 @@ impl ManagedVm {
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
         self.control = Arc::new(vm_control);
         self.kflux = kflux;
+        for &(vcpu_id, core_id) in active_vcpus {
+            self.control.activate_on_core(vcpu_id, core_id);
+        }
 
         // Spawn vCPU threads
         self.spawn_vcpu_threads()?;
@@ -149,6 +161,16 @@ impl ManagedVm {
         info!(vm_id = self.id, "VM booted successfully");
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn boot_with_active_vcpus(
+        &mut self,
+        elf_path: &Path,
+        kflux: Option<Arc<KfluxHandle>>,
+        active_vcpus: &[(usize, usize)],
+    ) -> hyperflux_vmm::Result<()> {
+        self.boot_with_initial_active_vcpus(elf_path, kflux, active_vcpus)
     }
 
     /// Spawn a thread per vCPU, mirroring the existing `Vm::run()` pattern
@@ -192,7 +214,12 @@ impl ManagedVm {
         // Collect all TIDs
         drop(tid_tx);
         self.vcpu_tids = vec![0i32; num_vcpus];
-        for (vcpu_id, tid) in tid_rx {
+        for _ in 0..num_vcpus {
+            let (vcpu_id, tid) = tid_rx.recv().map_err(|e| {
+                hyperflux_vmm::Error::InvalidConfig(format!(
+                    "Failed to collect vCPU thread id during boot: {e}"
+                ))
+            })?;
             if vcpu_id < self.vcpu_tids.len() {
                 self.vcpu_tids[vcpu_id] = tid;
             }
@@ -248,12 +275,14 @@ impl ManagedVm {
                         }
                     }
 
-                    if vcpu_id == 0 {
-                        // BSP halt = VM shutdown when the guest is not waiting
-                        // for a host-owned wake.
-                        shutdown.store(true, Ordering::Release);
+                    if shutdown.load(Ordering::Acquire) {
                         break;
                     }
+
+                    // Managed VMs are long-lived FluxOS guests. A plain HLT on
+                    // any vCPU, including the BSP, is typically an idle / yield
+                    // boundary rather than a VM-lifetime exit signal, so re-enter
+                    // KVM unless shutdown has been requested.
                 }
                 Ok(VcpuRunResult::IoOut { port, data }) => {
                     if port == SERIAL_PORT {

@@ -112,6 +112,14 @@ path = "examples/queue_drain_probe.rs"
 name = "yield_gate_probe"
 path = "examples/yield_gate_probe.rs"
 
+[[example]]
+name = "transfer_donor"
+path = "examples/transfer_donor.rs"
+
+[[example]]
+name = "transfer_recipient"
+path = "examples/transfer_recipient.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

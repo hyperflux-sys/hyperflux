@@ -6,7 +6,7 @@ use hyperflux_fluxos::sched::get_vcpu_id;
 
 hyperflux_fluxos::entry!(main, vcpus = 2);
 
-const NUM_WORKERS: usize = 48;
+const NUM_WORKERS: usize = 40;
 const WORKER_SPIN_ITERS: usize = 40_000;
 
 static COMPLETED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

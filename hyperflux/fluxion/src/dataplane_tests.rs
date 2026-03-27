@@ -1,14 +1,26 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VcpuMetrics, VmMetrics, VmPriorityClass,
 };
 use hyperflux_vmm::vm::VmConfig;
+use hyperflux_vmm::VCpu;
 
 use super::*;
+
+static SIGUSR1_INIT: Once = Once::new();
+
+fn install_sigusr1_handler() {
+    SIGUSR1_INIT.call_once(|| unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    });
+}
 
 struct AlignedMemory {
     ptr: *mut u8,
@@ -85,6 +97,74 @@ fn successful_transfer_decision() -> ReallocationDecision {
     }
 }
 
+fn guest_app_path(name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(format!(
+            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}",
+            name
+        ));
+
+    path.exists().then_some(path)
+}
+
+fn available_vm_cores(count: usize) -> Vec<usize> {
+    let affinity = VCpu::get_current_affinity().expect("read current affinity");
+    assert!(
+        affinity.len() >= count,
+        "need at least {count} available cores for live dataplane test, got {:?}",
+        affinity
+    );
+    affinity.into_iter().take(count).collect()
+}
+
+fn serial_text(vm: &ManagedVm) -> String {
+    String::from_utf8_lossy(&vm.serial_output.lock().unwrap()).into_owned()
+}
+
+fn wait_until<F>(timeout: Duration, mut predicate: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    predicate()
+}
+
+fn wait_for_live_transfer_decision(dataplane: &Dataplane, timeout: Duration) -> ReallocationDecision {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let donor_metrics = dataplane
+            .orchestrator
+            .read_vm_metrics(0, VmPriorityClass::BestEffort, &dataplane.vms[0].control);
+        let recipient_metrics = dataplane
+            .orchestrator
+            .read_vm_metrics(1, VmPriorityClass::LatencyCritical, &dataplane.vms[1].control);
+        let decisions = dataplane
+            .orchestrator
+            .plan_reallocations(&[donor_metrics.clone(), recipient_metrics.clone()]);
+        if decisions.len() == 1 {
+            return decisions[0].clone();
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for live dataplane transfer decision. donor_metrics={:?} recipient_metrics={:?} donor_serial='{}' recipient_serial='{}'",
+                donor_metrics,
+                recipient_metrics,
+                serial_text(&dataplane.vms[0]),
+                serial_text(&dataplane.vms[1])
+            );
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn test_wake_vcpu_rolls_back_state_on_actuation_failure() {
     let fixture = test_vm(0, 101);
@@ -93,6 +173,99 @@ fn test_wake_vcpu_rolls_back_state_on_actuation_failure() {
 
     assert!(!dataplane.wake_vcpu(0, 0, 2));
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_actuate_live_affinity_transfer_completes_guest_work() {
+    install_sigusr1_handler();
+
+    let Some(donor_path) = guest_app_path("transfer_donor") else {
+        return;
+    };
+    let Some(recipient_path) = guest_app_path("transfer_recipient") else {
+        return;
+    };
+
+    let cores = available_vm_cores(4);
+    let config = VmConfig {
+        num_vcpus: 2,
+        memory_size: 0x20_00000,
+    };
+
+    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
+        .expect("create donor vm");
+    donor
+        .boot_with_active_vcpus(&donor_path, None, &[(0, cores[0]), (1, cores[1])])
+        .expect("boot donor vm");
+
+    let mut recipient =
+        ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
+            .expect("create recipient vm");
+    recipient
+        .boot_with_active_vcpus(&recipient_path, None, &[(0, cores[2]), (1, cores[3])])
+        .expect("boot recipient vm");
+
+    let mut dataplane = test_dataplane(cores.clone(), vec![donor, recipient]);
+    dataplane.orchestrator = Orchestrator::new(OrchestratorConfig {
+        queue_delay_grant_threshold_ns: 1,
+        queue_delay_reclaim_threshold_ns: 1_000_000,
+        min_hold_time: Duration::ZERO,
+        ..Default::default()
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&dataplane.vms[0]).contains("transfer_donor: armed")
+        }),
+        "donor did not arm. Serial: '{}'",
+        serial_text(&dataplane.vms[0])
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&dataplane.vms[1]).contains("transfer_recipient: armed")
+        }),
+        "recipient did not arm. Serial: '{}'",
+        serial_text(&dataplane.vms[1])
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            dataplane.vms[1].control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "recipient secondary vCPU never reached Yielded. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !serial_text(&dataplane.vms[1]).contains("transfer_recipient: worker on vCPU 1"),
+        "recipient made secondary-vCPU progress before live dataplane transfer. Serial: '{}'",
+        serial_text(&dataplane.vms[1])
+    );
+
+    let decision = wait_for_live_transfer_decision(&dataplane, Duration::from_secs(5));
+    assert_eq!(decision.donor_vm, 0);
+    assert_eq!(decision.recipient_vm, 1);
+    assert_eq!(decision.recipient_vcpu, 1);
+
+    dataplane.actuate(&decision);
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&dataplane.vms[1]).contains("transfer_recipient: worker on vCPU 1")
+        }),
+        "recipient never resumed work on vCPU 1 after live dataplane transfer. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            serial_text(&dataplane.vms[1]).contains("transfer_recipient: done")
+        }),
+        "recipient never completed after live dataplane transfer. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
 }
 
 #[test]
@@ -284,6 +457,8 @@ fn test_wake_stranded_vms_prioritizes_latency_critical_vm_for_free_core() {
 
     dataplane.wake_stranded_vms(&metrics);
 
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
     assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Dormant);
-    assert_eq!(dataplane.vms[1].control.vcpu_state(1), VcpuState::Active(7));
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.vms[1].control.vcpu_state(1), VcpuState::Dormant);
 }

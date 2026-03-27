@@ -503,6 +503,11 @@ impl Dataplane {
                 let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
                 return;
             }
+
+            self.vms[recipient_idx]
+                .control
+                .complete_wake(decision.recipient_vcpu);
+            self.interrupt_vcpu(recipient_idx, decision.recipient_vcpu);
         }
 
         // Record allocation for hysteresis tracking.
@@ -699,6 +704,7 @@ impl Dataplane {
         if self.actuate_staged_wake(vm_idx, vcpu_id, core_id) {
             if !self.uses_kflux_path() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
+                self.interrupt_vcpu(vm_idx, vcpu_id);
             }
             true
         } else {
@@ -763,6 +769,20 @@ impl Dataplane {
         };
 
         self.set_tid_affinity_to_core(tid, core_id)
+    }
+
+    fn interrupt_vcpu(&self, vm_idx: usize, vcpu_id: usize) {
+        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+            return;
+        };
+
+        if tid <= 0 {
+            return;
+        }
+
+        unsafe {
+            libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+        }
     }
 
     fn set_tid_affinity_to_pool(&self, tid: i32, cores: &[usize]) -> bool {
