@@ -105,6 +105,10 @@ name = "parking_steal_pressure_probe"
 path = "examples/parking_steal_pressure_probe.rs"
 
 [[example]]
+name = "parking_hostile_progress_probe"
+path = "examples/parking_hostile_progress_probe.rs"
+
+[[example]]
 name = "queue_drain_probe"
 path = "examples/queue_drain_probe.rs"
 

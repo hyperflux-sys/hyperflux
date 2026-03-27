@@ -15,7 +15,9 @@ use std::collections::HashSet;
 use tracing::{debug, error, info, warn};
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
-use crate::managed_vm::{ManagedVm, VmId, VmStatus};
+use crate::managed_vm::{ManagedVm, VmFaultInfo, VmId, VmStatus};
+
+const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 
 #[cfg(test)]
 type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
@@ -30,6 +32,22 @@ struct DataplaneTestHooks {
     core_affinity: Option<CoreAffinityHook>,
     force_kflux: bool,
     kflux_activate: Option<CoreAffinityHook>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingDonorRestore {
+    vm_id: VmId,
+    vcpu_id: usize,
+    preferred_core: usize,
+    attempts: u32,
+    last_error: String,
+}
+
+#[derive(Default)]
+struct DonorRestoreStats {
+    retry_total: u64,
+    recovered_total: u64,
+    fault_total: u64,
 }
 
 /// Configuration for the dataplane.
@@ -52,6 +70,10 @@ pub struct Dataplane {
     next_vm_id: VmId,
     /// Cores available for VM vCPUs.
     vm_cores: Vec<usize>,
+    /// Host-owned recovery queue for donors that failed immediate restore.
+    pending_donor_restores: Vec<PendingDonorRestore>,
+    /// Aggregate observability for donor restore recovery/fault outcomes.
+    donor_restore_stats: DonorRestoreStats,
     /// Channel to receive commands from the control thread.
     cmd_rx: mpsc::Receiver<InternalCommand>,
     /// Dataplane core ID (for info reporting).
@@ -91,6 +113,8 @@ impl Dataplane {
             vms: Vec::new(),
             next_vm_id: 0,
             vm_cores: config.vm_cores,
+            pending_donor_restores: Vec::new(),
+            donor_restore_stats: DonorRestoreStats::default(),
             cmd_rx,
             dp_core,
             ctrl_core,
@@ -122,10 +146,13 @@ impl Dataplane {
             // 2. Clean up stopped VMs
             self.cleanup_stopped_vms();
 
-            // 3. Read metrics from all running VMs
+            // 3. Retry any bounded donor restore recoveries before normal scheduling.
+            self.retry_pending_donor_restores();
+
+            // 4. Read metrics from all running VMs
             let metrics = self.collect_metrics();
 
-            // 4. Run orchestrator policy (if we have running VMs)
+            // 5. Run orchestrator policy (if we have running VMs)
             if !metrics.is_empty() {
                 // Priority 1: Wake stranded 0-core VMs (fast-path).
                 // Mirrors Caladan's sched_detect_io_for_idle_runtime().
@@ -136,7 +163,7 @@ impl Dataplane {
                 // Priority 2: Normal reallocation policy
                 let decisions = self.orchestrator.plan_reallocations(&metrics);
 
-                // 5. Actuate decisions
+                // 6. Actuate decisions
                 for decision in &decisions {
                     self.actuate(decision);
                 }
@@ -271,6 +298,11 @@ impl Dataplane {
     fn cmd_metrics(&self, vm_id: Option<VmId>) -> ApiResponse {
         let target_vms: Vec<&ManagedVm> = if let Some(id) = vm_id {
             match self.vms.iter().find(|vm| vm.id == id) {
+                Some(vm) if vm.status == VmStatus::Faulted => {
+                    return ApiResponse::error(format!(
+                        "VM {id} is faulted; metrics are unavailable"
+                    ));
+                }
                 Some(vm) => vec![vm],
                 None => return ApiResponse::error(format!("VM {id} not found")),
             }
@@ -304,7 +336,12 @@ impl Dataplane {
                 "num_vm_cores": self.vm_cores.len(),
                 "vm_cores": self.vm_cores,
                 "num_vms": self.vms.len(),
-                "running_vms": self.vms.iter().filter(|vm| vm.is_running()).count(),
+                "running_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Running).count(),
+                "faulted_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Faulted).count(),
+                "pending_donor_restores": self.pending_donor_restores.len(),
+                "donor_restore_retry_total": self.donor_restore_stats.retry_total,
+                "donor_restore_recovered_total": self.donor_restore_stats.recovered_total,
+                "donor_restore_fault_total": self.donor_restore_stats.fault_total,
             }),
         )
     }
@@ -314,6 +351,10 @@ impl Dataplane {
             Some(vm) => vm,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
+
+        if vm.status == VmStatus::Faulted {
+            return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
+        }
 
         if !vm.is_running() {
             return ApiResponse::error(format!("VM {vm_id} is not running"));
@@ -343,7 +384,7 @@ impl Dataplane {
     fn collect_metrics(&self) -> Vec<VmMetrics> {
         let mut metrics = Vec::new();
         for vm in &self.vms {
-            if vm.is_running() {
+            if vm.is_running() && !self.vm_has_pending_restore(vm.id) {
                 metrics.push(
                     self.orchestrator
                         .read_vm_metrics(vm.id, vm.priority, &vm.control),
@@ -357,15 +398,24 @@ impl Dataplane {
     fn cleanup_stopped_vms(&mut self) {
         for vm in &mut self.vms {
             if vm.status == VmStatus::Running && !vm.is_running() {
-                vm.status = VmStatus::Stopped;
-                debug!(vm_id = vm.id, "VM detected as stopped");
+                if vm.try_reap_vcpu_threads() {
+                    vm.status = VmStatus::Stopped;
+                    debug!(vm_id = vm.id, "VM detected as stopped");
+                }
+            } else if vm.status == VmStatus::Faulted && vm.try_reap_vcpu_threads() {
+                debug!(vm_id = vm.id, "Faulted VM reaped after shutdown");
             }
         }
     }
 
     /// Actuate a reallocation decision.
     ///
-    /// Protocol: park → ACK → deactivate → activate (S3: ACK-before-deactivate).
+    /// Protocol: request donor park → wait for the reclaim-safe `ParkAck` /
+    /// `Parked` boundary → hand the reclaimed core to the recipient.
+    ///
+    /// The donor stays in `Parked` after reclaim rather than transitioning to
+    /// `Dormant`; guest execution remains behind the explicit wake boundary
+    /// until a later host-owned wake path completes.
     ///
     /// Fully lock-free — all ControlPlane methods use per-vCPU AtomicU64.
     ///
@@ -437,7 +487,8 @@ impl Dataplane {
                 return;
             }
 
-            // 4. Spin-wait for guest ACK (timeout: 500µs).
+            // 4. Spin-wait for guest ACK (timeout: bounded by the configured
+            //    ParkAck wait window).
             let park_acked = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
 
             if !park_acked {
@@ -480,7 +531,12 @@ impl Dataplane {
             }
 
             if !self.unpin_vcpu_from_vm_pool(donor_idx, decision.donor_vcpu) {
-                let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
+                self.recover_affinity_donor_or_fault(
+                    donor_idx,
+                    decision.donor_vcpu,
+                    decision.core_id,
+                    "unpin failure",
+                );
                 return;
             }
 
@@ -488,7 +544,12 @@ impl Dataplane {
                 match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
                     Some(previous) => previous,
                     None => {
-                        let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
+                        self.recover_affinity_donor_or_fault(
+                            donor_idx,
+                            decision.donor_vcpu,
+                            decision.core_id,
+                            "recipient wake staging failure",
+                        );
                         return;
                     }
                 };
@@ -500,7 +561,12 @@ impl Dataplane {
                     decision.core_id,
                     staged_previous,
                 );
-                let _ = self.wake_vcpu(donor_idx, decision.donor_vcpu, decision.core_id);
+                self.recover_affinity_donor_or_fault(
+                    donor_idx,
+                    decision.donor_vcpu,
+                    decision.core_id,
+                    "recipient wake actuation failure",
+                );
                 return;
             }
 
@@ -518,7 +584,7 @@ impl Dataplane {
         );
     }
 
-    /// Detect 0-core VMs with stranded work and auto-wake a dormant vCPU.
+    /// Detect 0-core VMs with stranded work and auto-wake an inactive vCPU.
     ///
     /// Mirrors Caladan's `sched_detect_io_for_idle_runtime()`: the host
     /// detects when a parked kthread/VM has pending runqueue work and
@@ -541,8 +607,9 @@ impl Dataplane {
         });
 
         for vm_metrics in stranded_vms {
-            // Find a dormant vCPU to activate
-            let dormant_vcpu = match vm_metrics.pick_dormant_vcpu() {
+            // Find any inactive vCPU that can legally be reactivated. This may
+            // be a Dormant, Yielded, or Parked vCPU.
+            let inactive_vcpu = match vm_metrics.pick_dormant_vcpu() {
                 Some(v) => v,
                 None => continue,
             };
@@ -555,15 +622,20 @@ impl Dataplane {
 
             // Directly activate without going through plan_reallocations
             if let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_metrics.vm_id) {
-                if self.wake_vcpu(vm_idx, dormant_vcpu, core) {
+                if self.vms[vm_idx].status == VmStatus::Faulted
+                    || self.vm_has_pending_restore(vm_metrics.vm_id)
+                {
+                    continue;
+                }
+                if self.wake_vcpu(vm_idx, inactive_vcpu, core) {
                     // Record for hysteresis so plan_reallocations doesn't immediately
                     // preempt the newly woken core on this same cycle.
                     self.orchestrator
-                        .record_allocation(vm_metrics.vm_id, dormant_vcpu, core);
+                        .record_allocation(vm_metrics.vm_id, inactive_vcpu, core);
 
                     info!(
                         vm_id = vm_metrics.vm_id,
-                        vcpu = dormant_vcpu,
+                        vcpu = inactive_vcpu,
                         core,
                         "Auto-woke stranded 0-core VM"
                     );
@@ -577,10 +649,11 @@ impl Dataplane {
     /// A core is "free" if no VM currently has an Active or Parking vCPU
     /// assigned to it.
     fn find_free_core(&self) -> Option<usize> {
+        let reserved = self.reserved_restore_cores();
         let assigned: HashSet<usize> = self
             .vms
             .iter()
-            .filter(|vm| vm.is_running())
+            .filter(|vm| vm.retains_assigned_cores())
             .flat_map(|vm| {
                 (0..vm.control.num_vcpus())
                     .filter_map(|i| vm.control.core_assignment(i))
@@ -590,7 +663,7 @@ impl Dataplane {
 
         self.vm_cores
             .iter()
-            .find(|c| !assigned.contains(c))
+            .find(|c| !assigned.contains(c) && !reserved.contains(c))
             .copied()
     }
 
@@ -600,6 +673,10 @@ impl Dataplane {
             Some(vm) => vm,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
+
+        if vm.status == VmStatus::Faulted {
+            return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
+        }
 
         if !vm.is_running() {
             return ApiResponse::error(format!("VM {vm_id} is not running"));
@@ -614,6 +691,11 @@ impl Dataplane {
 
         if !self.vm_cores.contains(&core_id) {
             return ApiResponse::error(format!("Core {core_id} is not in the VM core pool"));
+        }
+        if self.reserved_restore_cores().contains(&core_id) {
+            return ApiResponse::error(format!(
+                "Core {core_id} is reserved for pending donor restore"
+            ));
         }
 
         let vm_idx = match self
@@ -711,6 +793,25 @@ impl Dataplane {
             self.rollback_staged_wake(vm_idx, vcpu_id, core_id, previous);
             false
         }
+    }
+
+    fn recover_affinity_donor_or_fault(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        reason: &str,
+    ) {
+        if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+            return;
+        }
+
+        if self.can_retry_affinity_restore(vm_idx, vcpu_id) {
+            self.enqueue_pending_donor_restore(vm_idx, vcpu_id, core_id, reason);
+            return;
+        }
+
+        self.fault_vm_for_restore_failure(vm_idx, vcpu_id, core_id, reason, 0);
     }
 
     fn actuate_staged_wake(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
@@ -846,6 +947,156 @@ impl Dataplane {
         }
 
         true
+    }
+
+    fn can_retry_affinity_restore(&self, vm_idx: usize, vcpu_id: usize) -> bool {
+        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+            return false;
+        };
+        if tid <= 0 {
+            return false;
+        }
+
+        matches!(
+            self.vms[vm_idx].control.vcpu_state(vcpu_id),
+            hyperflux_vmm::control::VcpuState::Dormant
+                | hyperflux_vmm::control::VcpuState::Yielded
+                | hyperflux_vmm::control::VcpuState::Parked
+        )
+    }
+
+    fn enqueue_pending_donor_restore(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        reason: &str,
+    ) {
+        let vm_id = self.vms[vm_idx].id;
+        if let Some(existing) = self
+            .pending_donor_restores
+            .iter_mut()
+            .find(|pending| pending.vm_id == vm_id && pending.vcpu_id == vcpu_id)
+        {
+            existing.preferred_core = core_id;
+            existing.last_error = reason.to_string();
+            return;
+        }
+
+        self.donor_restore_stats.retry_total += 1;
+        warn!(
+            vm_id,
+            vcpu_id,
+            preferred_core = core_id,
+            reason,
+            "Queued bounded donor restore retry"
+        );
+        self.pending_donor_restores.push(PendingDonorRestore {
+            vm_id,
+            vcpu_id,
+            preferred_core: core_id,
+            attempts: 0,
+            last_error: reason.to_string(),
+        });
+    }
+
+    fn retry_pending_donor_restores(&mut self) {
+        let mut idx = 0;
+        while idx < self.pending_donor_restores.len() {
+            let pending = self.pending_donor_restores[idx].clone();
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == pending.vm_id) else {
+                self.pending_donor_restores.remove(idx);
+                continue;
+            };
+
+            if self.vms[vm_idx].status == VmStatus::Faulted {
+                self.pending_donor_restores.remove(idx);
+                continue;
+            }
+
+            if self.wake_vcpu(vm_idx, pending.vcpu_id, pending.preferred_core) {
+                self.donor_restore_stats.recovered_total += 1;
+                info!(
+                    vm_id = pending.vm_id,
+                    vcpu_id = pending.vcpu_id,
+                    core_id = pending.preferred_core,
+                    attempts = pending.attempts + 1,
+                    "Pending donor restore recovered"
+                );
+                self.pending_donor_restores.remove(idx);
+                continue;
+            }
+
+            self.pending_donor_restores[idx].attempts += 1;
+            let attempts = self.pending_donor_restores[idx].attempts;
+            if !self.can_retry_affinity_restore(vm_idx, pending.vcpu_id)
+                || attempts >= MAX_PENDING_DONOR_RESTORE_RETRIES
+            {
+                let pending = self.pending_donor_restores.remove(idx);
+                self.fault_vm_for_restore_failure(
+                    vm_idx,
+                    pending.vcpu_id,
+                    pending.preferred_core,
+                    &pending.last_error,
+                    pending.attempts,
+                );
+                continue;
+            }
+
+            warn!(
+                vm_id = pending.vm_id,
+                vcpu_id = pending.vcpu_id,
+                core_id = pending.preferred_core,
+                attempts,
+                "Pending donor restore retry failed"
+            );
+            idx += 1;
+        }
+    }
+
+    fn fault_vm_for_restore_failure(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        reason: &str,
+        retry_count: u32,
+    ) {
+        let vm_id = self.vms[vm_idx].id;
+        self.pending_donor_restores
+            .retain(|pending| !(pending.vm_id == vm_id && pending.vcpu_id == vcpu_id));
+        self.donor_restore_stats.fault_total += 1;
+
+        error!(
+            vm_id,
+            vcpu_id, core_id, retry_count, reason, "Faulting VM after donor restore failure"
+        );
+
+        let vm = &mut self.vms[vm_idx];
+        vm.mark_faulted(VmFaultInfo {
+            kind: "donor_restore_failed",
+            message: format!(
+                "failed to restore donor vCPU {} on core {} after {} (reason: {})",
+                vcpu_id, core_id, retry_count, reason
+            ),
+            vcpu_id,
+            preferred_core: core_id,
+            retry_count,
+        });
+        vm.quarantine();
+    }
+
+    fn vm_has_pending_restore(&self, vm_id: VmId) -> bool {
+        self.pending_donor_restores
+            .iter()
+            .any(|pending| pending.vm_id == vm_id)
+    }
+
+    fn reserved_restore_cores(&self) -> HashSet<usize> {
+        self.pending_donor_restores
+            .iter()
+            .map(|pending| pending.preferred_core)
+            .collect()
     }
 }
 

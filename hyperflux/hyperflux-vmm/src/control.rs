@@ -9,7 +9,7 @@ use hyperflux_common::{
 use tracing::warn;
 
 /// Default timeout for waiting for a ParkAck from the guest.
-pub const DEFAULT_PARK_ACK_TIMEOUT: Duration = Duration::from_micros(500);
+pub const DEFAULT_PARK_ACK_TIMEOUT: Duration = Duration::from_micros(1_000);
 
 // --- Packed VcpuState encoding ---
 //
@@ -194,6 +194,9 @@ pub struct ControlPlane {
     /// Host-owned wake completion epoch for each vCPU. Affinity-backed wait
     /// paths only resume guest execution after this advances.
     wake_completions: Vec<AtomicU64>,
+    /// Bounded allowance for stale ParkAck/Parked statuses that can still
+    /// arrive after a host-owned cancel or wake of a previously parked vCPU.
+    stale_park_status_budget: Vec<AtomicU64>,
     /// Raw pointer to the mmap'd control region in VM memory.
     control_region: *mut u8,
     /// Number of vCPUs managed.
@@ -220,10 +223,13 @@ impl ControlPlane {
             .map(|_| AtomicU64::new(pack_state(STATE_DORMANT, 0)))
             .collect();
         let wake_completions: Vec<AtomicU64> = (0..num_vcpus).map(|_| AtomicU64::new(0)).collect();
+        let stale_park_status_budget: Vec<AtomicU64> =
+            (0..num_vcpus).map(|_| AtomicU64::new(0)).collect();
 
         Self {
             vcpu_states,
             wake_completions,
+            stale_park_status_budget,
             control_region,
             num_vcpus,
         }
@@ -235,6 +241,7 @@ impl ControlPlane {
         Self {
             vcpu_states: Vec::new(),
             wake_completions: Vec::new(),
+            stale_park_status_budget: Vec::new(),
             control_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
@@ -295,6 +302,31 @@ impl ControlPlane {
         TransitionError::IllegalTransition { from, op }
     }
 
+    fn allow_stale_park_statuses(&self, vcpu_id: usize) {
+        // A canceled or superseded park can still surface ParkAck/Parked via
+        // both IO-port and MMIO status paths. Keep the tolerance bounded so
+        // unsolicited park statuses while Active are still rejected.
+        const STALE_PARK_STATUS_BUDGET: u64 = 4;
+        self.stale_park_status_budget[vcpu_id].store(STALE_PARK_STATUS_BUDGET, Ordering::Release);
+    }
+
+    fn consume_stale_park_status(&self, vcpu_id: usize) -> bool {
+        let budget = &self.stale_park_status_budget[vcpu_id];
+        let mut remaining = budget.load(Ordering::Acquire);
+        while remaining > 0 {
+            match budget.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => remaining = observed,
+            }
+        }
+        false
+    }
+
     // --- Per-vCPU atomic state operations ---
 
     /// Request a vCPU to park. Transitions Active → Parking.
@@ -326,6 +358,7 @@ impl ControlPlane {
                 self.set_state(vcpu_id, VcpuState::Active(core_id));
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::None);
+                self.allow_stale_park_statuses(vcpu_id);
                 self.complete_wake(vcpu_id);
                 Ok(())
             }
@@ -384,6 +417,9 @@ impl ControlPlane {
                 self.set_state(vcpu_id, VcpuState::Active(core_id));
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::Activate);
+                if previous == VcpuState::Parked {
+                    self.allow_stale_park_statuses(vcpu_id);
+                }
                 Ok(previous)
             }
             state => Err(Self::illegal_transition(
@@ -516,6 +552,11 @@ impl ControlPlane {
         ControlStatus::from(unsafe { ptr::read_volatile(&block.status) })
     }
 
+    pub fn check_command(&self, vcpu_id: usize) -> ControlCommand {
+        let block = self.get_block(vcpu_id);
+        ControlCommand::from(unsafe { ptr::read_volatile(&block.command) })
+    }
+
     pub fn check_parked(&self, vcpu_id: usize) -> bool {
         let val = self.vcpu_states[vcpu_id].load(Ordering::Acquire);
         let (disc, _) = unpack_state(val);
@@ -601,10 +642,26 @@ impl ControlPlane {
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(())
             }
+            // A ParkAck/Parked status that arrives after the host has already
+            // canceled or completed a wake is stale. Keep the vCPU runnable
+            // instead of surfacing a noisy transition error or reverting it
+            // back to Parked.
+            (VcpuState::Active(_), ControlStatus::ParkAck | ControlStatus::Parked)
+                if self.consume_stale_park_status(vcpu_id) =>
+            {
+                Ok(())
+            }
             (VcpuState::Parking(_), ControlStatus::ParkAck | ControlStatus::Parked)
             | (VcpuState::Parked, ControlStatus::ParkAck | ControlStatus::Parked) => {
                 self.set_state(vcpu_id, VcpuState::Parked);
                 self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
+            }
+            // A late Yield from the pre-wake epoch must not override an
+            // in-flight Activate command or the guest can miss the wake.
+            (VcpuState::Active(_), ControlStatus::Yield)
+                if self.check_command(vcpu_id) == ControlCommand::Activate =>
+            {
                 Ok(())
             }
             (VcpuState::Active(_), ControlStatus::Yield) => {
@@ -932,6 +989,44 @@ mod tests {
     }
 
     #[test]
+    fn test_late_park_status_after_cancel_is_ignored() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 3);
+        cp.try_request_park(0).expect("park request");
+        cp.cancel_park(0).expect("cancel park");
+
+        for stale_status in [ControlStatus::ParkAck, ControlStatus::Parked] {
+            cp.handle_guest_status(0, stale_status)
+                .expect("ignore stale park status after cancel");
+            assert_eq!(cp.state(0), VcpuState::Active(3));
+            assert_eq!(cp.core_assignment(0), Some(3));
+            assert_eq!(
+                cp.handle_mmio_read(CONTROL_PLANE_BASE),
+                vec![ControlCommand::None as u8]
+            );
+        }
+    }
+
+    #[test]
+    fn test_unsolicited_park_status_while_active_is_rejected() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 3);
+
+        let err = cp.handle_guest_status(0, ControlStatus::ParkAck);
+
+        assert!(err.is_err());
+        assert_eq!(cp.state(0), VcpuState::Active(3));
+        assert_eq!(
+            cp.handle_mmio_read(CONTROL_PLANE_BASE),
+            vec![ControlCommand::Activate as u8]
+        );
+    }
+
+    #[test]
     fn test_illegal_guest_status_is_rejected() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -976,6 +1071,25 @@ mod tests {
     }
 
     #[test]
+    fn test_stale_yield_after_wake_is_ignored_while_activate_is_in_flight() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("initial yield transition");
+        cp.wake_on_core(0, 5).expect("stage wake");
+
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("ignore stale yield after wake");
+
+        assert_eq!(cp.state(0), VcpuState::Active(5));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+    }
+
+    #[test]
     fn test_publish_wake_on_core_advances_completion_epoch() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -1004,6 +1118,26 @@ mod tests {
         assert_eq!(cp.check_status(0), ControlStatus::Idle);
         assert!(!cp.poll_park_status(0));
         assert_eq!(cp.state(0), VcpuState::Parking(2));
+    }
+
+    #[test]
+    fn test_delayed_park_ack_after_reissue_confirms_current_park_request() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 4);
+        cp.try_request_park(0).expect("first park request");
+        cp.cancel_park(0).expect("cancel first park request");
+        cp.try_request_park(0).expect("second park request");
+
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("treat delayed park ack as reclaim-safe parked boundary");
+
+        assert_eq!(cp.state(0), VcpuState::Parked);
+        assert_eq!(
+            cp.handle_mmio_read(CONTROL_PLANE_BASE),
+            vec![ControlCommand::None as u8]
+        );
     }
 
     #[test]

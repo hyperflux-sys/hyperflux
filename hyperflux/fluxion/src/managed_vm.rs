@@ -32,8 +32,20 @@ pub enum VmStatus {
     Created,
     /// VM is running (vCPU threads active).
     Running,
+    /// VM hit a host-detected fault and has been quarantined.
+    Faulted,
     /// VM has stopped.
     Stopped,
+}
+
+/// Host-detected fault details for API responses and operator debugging.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VmFaultInfo {
+    pub kind: &'static str,
+    pub message: String,
+    pub vcpu_id: usize,
+    pub preferred_core: usize,
+    pub retry_count: u32,
 }
 
 /// Runtime info about a managed VM, serializable for API responses.
@@ -45,6 +57,8 @@ pub struct VmInfo {
     pub num_vcpus: usize,
     pub memory_mb: usize,
     pub elf_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fault: Option<VmFaultInfo>,
 }
 
 /// A VM managed by the Fluxion dataplane.
@@ -67,6 +81,7 @@ pub struct ManagedVm {
     pub vcpu_tids: Vec<i32>,
     /// Static host-side priority class for orchestrator decisions.
     pub priority: VmPriorityClass,
+    pub fault: Option<VmFaultInfo>,
     /// Shared shutdown flag for vCPU threads.
     shutdown: Arc<AtomicBool>,
     /// Handles to vCPU threads (populated after boot).
@@ -101,6 +116,7 @@ impl ManagedVm {
             elf_path: None,
             vcpu_tids: Vec::new(),
             priority,
+            fault: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             vcpu_handles: Vec::new(),
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -302,6 +318,7 @@ impl ManagedVm {
                         // wait for the host to complete an explicit wake path
                         // before allowing guest progress to resume.
                         if guest_vcpu_id == vcpu_id
+                            && control.should_wait_for_wake(vcpu_id)
                             && matches!(
                                 guest_status,
                                 hyperflux_common::ControlStatus::Yield
@@ -377,22 +394,12 @@ impl ManagedVm {
         self.status == VmStatus::Running && !self.shutdown.load(Ordering::Acquire)
     }
 
-    /// Request shutdown of all vCPU threads.
-    pub fn request_shutdown(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+    pub fn retains_assigned_cores(&self) -> bool {
+        self.status == VmStatus::Running
+            || (self.status == VmStatus::Faulted && !self.vcpu_handles.is_empty())
     }
 
-    /// Wait for all vCPU threads to exit and clean up.
-    pub fn wait_shutdown(&mut self) {
-        self.request_shutdown();
-
-        // Send SIGUSR1 to each vCPU thread to force a VMExit from KVM_RUN.
-        // Without this, threads blocked in KVM_RUN won't see the shutdown
-        // flag until the next naturally occurring VMExit (which may never
-        // happen if the guest is in a HLT loop on a non-BSP vCPU).
-        //
-        // SIGUSR1 triggers EINTR on the KVM_RUN ioctl, which our vCPU
-        // loop handles as VcpuRunResult::Interrupted and re-checks shutdown.
+    fn signal_vcpu_threads(&self) {
         for &tid in &self.vcpu_tids {
             if tid > 0 {
                 unsafe {
@@ -400,10 +407,55 @@ impl ManagedVm {
                 }
             }
         }
+    }
 
+    /// Request shutdown of all vCPU threads.
+    pub fn request_shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    fn join_vcpu_threads(&mut self) {
         for handle in self.vcpu_handles.drain(..) {
             let _ = handle.join();
         }
+    }
+
+    pub fn try_reap_vcpu_threads(&mut self) -> bool {
+        if self
+            .vcpu_handles
+            .iter()
+            .all(std::thread::JoinHandle::is_finished)
+        {
+            self.join_vcpu_threads();
+            return true;
+        }
+        false
+    }
+
+    /// Start fault shutdown without blocking the dataplane thread on joins.
+    pub fn quarantine(&mut self) {
+        self.request_shutdown();
+        self.signal_vcpu_threads();
+        info!(vm_id = self.id, "VM entered fault shutdown");
+    }
+
+    pub fn mark_faulted(&mut self, fault: VmFaultInfo) {
+        self.fault = Some(fault);
+        self.status = VmStatus::Faulted;
+    }
+
+    /// Wait for all vCPU threads to exit and clean up.
+    pub fn wait_shutdown(&mut self) {
+        self.request_shutdown();
+        // Send SIGUSR1 to each vCPU thread to force a VMExit from KVM_RUN.
+        // Without this, threads blocked in KVM_RUN won't see the shutdown
+        // flag until the next naturally occurring VMExit (which may never
+        // happen if the guest is in a HLT loop on a non-BSP vCPU).
+        //
+        // SIGUSR1 triggers EINTR on the KVM_RUN ioctl, which our vCPU
+        // loop handles as VcpuRunResult::Interrupted and re-checks shutdown.
+        self.signal_vcpu_threads();
+        self.join_vcpu_threads();
         self.status = VmStatus::Stopped;
         info!(vm_id = self.id, "VM stopped");
     }
@@ -412,7 +464,9 @@ impl ManagedVm {
     pub fn info(&self) -> VmInfo {
         VmInfo {
             id: self.id,
-            status: if self.is_running() {
+            status: if self.status == VmStatus::Faulted {
+                VmStatus::Faulted
+            } else if self.is_running() {
                 VmStatus::Running
             } else if self.status == VmStatus::Created {
                 VmStatus::Created
@@ -423,13 +477,19 @@ impl ManagedVm {
             num_vcpus: self.config.num_vcpus,
             memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
             elf_path: self.elf_path.clone(),
+            fault: self.fault.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_vcpu_handle(&mut self, handle: JoinHandle<()>) {
+        self.vcpu_handles.push(handle);
     }
 }
 
 impl Drop for ManagedVm {
     fn drop(&mut self) {
-        if self.status == VmStatus::Running {
+        if matches!(self.status, VmStatus::Running | VmStatus::Faulted) {
             self.wait_shutdown();
         }
     }

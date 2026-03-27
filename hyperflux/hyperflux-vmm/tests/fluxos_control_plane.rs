@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, GUEST_CODE_START};
 use hyperflux_vmm::control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, TransitionError};
-use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass};
+use hyperflux_vmm::orchestrator::{
+    Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass,
+};
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::{ShutdownReason, VCpu, VcpuState, Vm, VmConfig};
 use tracing::info;
@@ -370,7 +372,8 @@ fn wait_for_transfer_decision(
 ) -> ReallocationDecision {
     let deadline = Instant::now() + timeout;
     let (last_donor_metrics, last_recipient_metrics) = loop {
-        let donor_metrics = orchestrator.read_vm_metrics(0, VmPriorityClass::BestEffort, &donor.control);
+        let donor_metrics =
+            orchestrator.read_vm_metrics(0, VmPriorityClass::BestEffort, &donor.control);
         let recipient_metrics =
             orchestrator.read_vm_metrics(1, VmPriorityClass::LatencyCritical, &recipient.control);
         let decisions =
@@ -875,6 +878,109 @@ fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake
 }
 
 #[test]
+fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_explicit_wake() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("parking_hostile_progress_probe")
+        .expect("parking_hostile_progress_probe binary should exist for regression coverage");
+
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.vcpu_state(1) == VcpuState::Yielded
+                && fixture
+                    .serial_text()
+                    .contains("parking_hostile_progress_probe: seed backlog ready")
+        }),
+        "parking_hostile_progress_probe never reported seed backlog before waking the helper. vCPU1 state: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+    vm.publish_wake(1, 1);
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("parking_hostile_progress_probe: armed")
+                && fixture.control.vcpu_state(1) == VcpuState::Active(1)
+        }),
+        "parking_hostile_progress_probe did not arm on an active helper backlog. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    vm.request_park_with_wake_retry(1, 1, 32)
+        .expect("request park on hostile helper vCPU");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(1, LOADED_DONOR_PARK_TIMEOUT),
+        "dependency-gated donor should acknowledge park once its parked-work set is reachable"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(1),
+        VcpuState::Parked,
+        "hostile helper vCPU should remain parked while an active sibling drains dependency-sensitive work"
+    );
+
+    assert!(
+        !vm.serial_text()
+            .contains("parking_hostile_progress_probe: coordinator done on vCPU 1"),
+        "parked hostile helper should not resume local execution without an explicit wake. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("parking_hostile_progress_probe: recovered")
+        }),
+        "dependency-gated parked-drain probe did not complete after sibling drain. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    assert!(
+        vm.serial_text()
+            .contains("parking_hostile_progress_probe: gate opened on vCPU 0"),
+        "saved donor continuation never reopened the dependency gate on the active sibling. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        vm.serial_text()
+            .contains("parking_hostile_progress_probe: post-gate enqueue drained on vCPU 0"),
+        "work issued after the dependency gate reopened did not drain on the active sibling. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        vm.serial_text()
+            .contains("parking_hostile_progress_probe: coordinator done on vCPU 0"),
+        "dependency-gated donor continuation did not resume on the active sibling. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert_eq!(
+        vm.control.vcpu_state(1),
+        VcpuState::Parked,
+        "hostile parked donor should stay behind the explicit wake boundary even after dependency drain"
+    );
+    let donor_metrics = vm.control.read_metrics_snapshot(1);
+    let donor_timing = vm.control.read_timing_snapshot(1);
+    assert_eq!(
+        donor_metrics.runqueue_depth, 0,
+        "dependency-gated remote steals should drain the parked donor backlog completely"
+    );
+    assert_eq!(
+        donor_timing.inactive_queue_delay_ns, 0,
+        "dependency-gated remote steals should clear the parked donor inactive pressure once its backlog drains"
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("parking_hostile_progress_probe: recovered"),
+        "dependency-gated parked-drain probe should halt cleanly after parked-work drain. Output: '{}'",
+        output
+    );
+}
+
+#[test]
 fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
     init_tracing();
 
@@ -1072,17 +1178,17 @@ fn test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work() 
         min_hold_time: Duration::ZERO,
         ..Default::default()
     });
-    let decision = wait_for_transfer_decision(
-        &orchestrator,
-        &donor,
-        &recipient,
-        Duration::from_secs(5),
-    );
+    let decision =
+        wait_for_transfer_decision(&orchestrator, &donor, &recipient, Duration::from_secs(5));
 
     assert_eq!(decision.donor_vm, 0);
     assert_eq!(decision.recipient_vm, 1);
     assert_eq!(decision.recipient_vcpu, 1);
-    assert!(decision.donor_vcpu <= 1, "unexpected donor vCPU: {:?}", decision);
+    assert!(
+        decision.donor_vcpu <= 1,
+        "unexpected donor vCPU: {:?}",
+        decision
+    );
     assert!(
         decision.core_id == donor_core0 || decision.core_id == donor_core1,
         "decision should donate one of the donor's active cores: {:?}",
@@ -1093,12 +1199,17 @@ fn test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work() 
         .request_park_with_wake_retry(decision.donor_vcpu, decision.core_id, 32)
         .expect("request donor park");
     assert!(
-        donor.control
+        donor
+            .control
             .bounded_wait_park_ack(decision.donor_vcpu, DEFAULT_PARK_ACK_TIMEOUT),
         "donor did not reach ParkAck. Serial: '{}'",
         donor.serial_text()
     );
-    donor.set_vcpu_affinity(decision.donor_vcpu, &[donor_core0, donor_core1, recipient_core0])
+    donor
+        .set_vcpu_affinity(
+            decision.donor_vcpu,
+            &[donor_core0, donor_core1, recipient_core0],
+        )
         .expect("move donor off transferred core");
 
     recipient.stage_wake(1, decision.core_id);

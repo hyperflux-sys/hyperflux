@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -14,6 +16,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "park_timing_probe",
     "parking_recovery_probe",
     "parking_steal_pressure_probe",
+    "parking_hostile_progress_probe",
     "queue_drain_probe",
     "yield_gate_probe",
     "transfer_donor",
@@ -128,12 +131,48 @@ fn build_guest_apps(guest_apps_dir: &PathBuf) {
         guest_apps_dir.join("link.ld").display()
     );
 
+    verify_guest_app_manifest_examples(guest_apps_dir);
+
     for example in GUEST_APPS_EXAMPLES {
         println!("cargo:warning=Building guest-apps example: {}...", example);
         cargo_build(
             guest_apps_dir,
             &["build", "--release", "--example", example],
             &format!("guest-apps/{}", example),
+        );
+    }
+}
+
+fn verify_guest_app_manifest_examples(guest_apps_dir: &PathBuf) {
+    let manifest_path = guest_apps_dir.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", manifest_path.display()));
+    let manifest: toml::Value = toml::from_str(&manifest)
+        .unwrap_or_else(|e| panic!("Failed to parse {}: {e}", manifest_path.display()));
+    let manifest_examples: Vec<String> = manifest
+        .get("example")
+        .and_then(toml::Value::as_array)
+        .map(|examples| {
+            examples
+                .iter()
+                .filter_map(|entry| entry.get("name").and_then(toml::Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let manifest_example_set: BTreeSet<_> = manifest_examples.iter().cloned().collect();
+    let expected_examples: Vec<String> = GUEST_APPS_EXAMPLES
+        .iter()
+        .map(|example| example.to_string())
+        .collect();
+    let expected_example_set: BTreeSet<_> = expected_examples.iter().cloned().collect();
+    if manifest_examples.len() != manifest_example_set.len()
+        || expected_examples.len() != expected_example_set.len()
+        || manifest_example_set != expected_example_set
+    {
+        panic!(
+            "guest-app example list drifted between build.rs and Cargo.toml. build.rs={:?}; Cargo.toml={:?}",
+            expected_examples, manifest_examples
         );
     }
 }
