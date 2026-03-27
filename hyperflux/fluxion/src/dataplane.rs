@@ -28,6 +28,8 @@ struct DataplaneTestHooks {
     park_wait_result: Option<bool>,
     pool_affinity: Option<PoolAffinityHook>,
     core_affinity: Option<CoreAffinityHook>,
+    force_kflux: bool,
+    kflux_activate: Option<CoreAffinityHook>,
 }
 
 /// Configuration for the dataplane.
@@ -390,7 +392,7 @@ impl Dataplane {
             None => return,
         };
 
-        if self.kflux.is_some() {
+        if self.uses_kflux_path() {
             // ── kFlux path: direct handoff (Caladan ksched_park pattern) ──
             //
             // Pre-stage the ACTIVATE command in kflux_shm BEFORE requesting
@@ -672,13 +674,20 @@ impl Dataplane {
     }
 
     fn restore_kflux_core_owner(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {
-        let Some(kflux) = self.kflux.as_ref() else {
+        if let Some(kflux) = self.kflux.as_ref() {
+            let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+                return;
+            };
+            let _ = kflux.activate(tid, core_id);
             return;
-        };
-        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
-            return;
-        };
-        let _ = kflux.activate(tid, core_id);
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hooks.kflux_activate
+            && let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id)
+        {
+            let _ = hook(tid, core_id);
+        }
     }
 
     fn wake_vcpu(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
@@ -688,6 +697,9 @@ impl Dataplane {
         };
 
         if self.actuate_staged_wake(vm_idx, vcpu_id, core_id) {
+            if !self.uses_kflux_path() {
+                self.vms[vm_idx].control.complete_wake(vcpu_id);
+            }
             true
         } else {
             self.rollback_staged_wake(vm_idx, vcpu_id, core_id, previous);
@@ -707,7 +719,34 @@ impl Dataplane {
             return false;
         }
 
+        #[cfg(test)]
+        if self.test_hooks.force_kflux {
+            let Some(hook) = &self.test_hooks.kflux_activate else {
+                return false;
+            };
+            let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+                return false;
+            };
+            return hook(tid, core_id);
+        }
+
         self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id)
+    }
+
+    fn uses_kflux_path(&self) -> bool {
+        if self.kflux.is_some() {
+            return true;
+        }
+
+        #[cfg(test)]
+        {
+            return self.test_hooks.force_kflux;
+        }
+
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     fn unpin_vcpu_from_vm_pool(&self, vm_idx: usize, vcpu_id: usize) -> bool {

@@ -30,6 +30,63 @@ struct InteractiveVm {
 }
 
 impl InteractiveVm {
+    fn publish_wake(&self, vcpu_id: usize, core_id: usize) {
+        self.control
+            .publish_wake_on_core(vcpu_id, core_id)
+            .expect("wake parked/yielded vCPU");
+    }
+
+    fn stage_wake(&self, vcpu_id: usize, core_id: usize) {
+        self.control
+            .wake_on_core(vcpu_id, core_id)
+            .expect("stage wake for parked/yielded vCPU");
+    }
+
+    fn set_vcpu_affinity_to_core(&self, vcpu_id: usize, core_id: usize) -> std::io::Result<()> {
+        self.set_vcpu_affinity(vcpu_id, &[core_id])
+    }
+
+    fn set_vcpu_affinity_to_empty(&self, vcpu_id: usize) -> std::io::Result<()> {
+        self.set_vcpu_affinity(vcpu_id, &[])
+    }
+
+    fn set_vcpu_affinity(&self, vcpu_id: usize, cores: &[usize]) -> std::io::Result<()> {
+        let tid = *self
+            .tids
+            .get(vcpu_id)
+            .expect("interactive vCPU thread id should exist");
+        assert!(tid > 0, "interactive vCPU thread id must be initialized");
+
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_ZERO(&mut set);
+            for &core_id in cores {
+                libc::CPU_SET(core_id, &mut set);
+            }
+        }
+
+        let ret =
+            unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn wait_for_explicit_wake(
+        vcpu_id: usize,
+        observed_seq: u64,
+        shutdown: &Arc<AtomicBool>,
+        control: &Arc<ControlPlane>,
+    ) -> bool {
+        if !control.should_wait_for_wake(vcpu_id) {
+            return false;
+        }
+
+        control.wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire))
+    }
+
     fn build_vm(binary: &[u8], num_vcpus: usize) -> Vm {
         let config = VmConfig {
             num_vcpus,
@@ -63,7 +120,6 @@ impl InteractiveVm {
                     .spawn(move || {
                         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
                         let _ = tid_tx.send((vcpu.id(), tid));
-
                         loop {
                             if shutdown.load(Ordering::Acquire) {
                                 break;
@@ -71,6 +127,19 @@ impl InteractiveVm {
 
                             match vcpu.run() {
                                 Ok(VcpuRunResult::Halt) => {
+                                    if let Some(observed_seq) = control
+                                        .should_wait_for_wake(vcpu.id())
+                                        .then(|| control.wake_completion_seq(vcpu.id()))
+                                    {
+                                        if Self::wait_for_explicit_wake(
+                                            vcpu.id(),
+                                            observed_seq,
+                                            &shutdown,
+                                            &control,
+                                        ) {
+                                            continue;
+                                        }
+                                    }
                                     if shutdown.load(Ordering::Acquire) {
                                         break;
                                     }
@@ -82,7 +151,25 @@ impl InteractiveVm {
                                         let value = u16::from_le_bytes([data[0], data[1]]);
                                         let guest_vcpu_id = (value >> 8) as usize;
                                         let status = (value & 0xFF) as u8;
+                                        let observed_seq =
+                                            control.wake_completion_seq(guest_vcpu_id);
+                                        let guest_status = ControlStatus::from(status);
                                         control.handle_io_status(guest_vcpu_id, status);
+                                        if guest_vcpu_id == vcpu.id()
+                                            && matches!(
+                                                guest_status,
+                                                ControlStatus::Yield
+                                                    | ControlStatus::ParkAck
+                                                    | ControlStatus::Parked
+                                            )
+                                        {
+                                            let _ = Self::wait_for_explicit_wake(
+                                                vcpu.id(),
+                                                observed_seq,
+                                                &shutdown,
+                                                &control,
+                                            );
+                                        }
                                     }
                                 }
                                 Ok(VcpuRunResult::MmioWrite { addr, data }) => {
@@ -199,7 +286,7 @@ impl InteractiveVm {
                     ) =>
                 {
                     self.control
-                        .wake_on_core(vcpu_id, core_id)
+                        .publish_wake_on_core(vcpu_id, core_id)
                         .expect("reactivate yielded vCPU before park retry");
                     last_error = Some(error);
                     std::thread::yield_now();
@@ -525,14 +612,17 @@ fn test_fluxos_parked_vcpu_resumes_running_after_wake() {
     );
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.control.check_status(0) == ControlStatus::Parked
+            matches!(
+                fixture.control.check_status(0),
+                ControlStatus::ParkAck | ControlStatus::Parked
+            )
         }),
-        "interactive wake test did not reach the guest-local Parked steady state. Status: {:?}, serial: '{}'",
+        "interactive wake test did not reach the host-visible wait-for-wake boundary. Status: {:?}, serial: '{}'",
         vm.control.check_status(0),
         vm.serial_text()
     );
 
-    vm.control.wake_on_core(0, 0).expect("wake parked vCPU");
+    vm.publish_wake(0, 0);
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
             fixture.control.vcpu_state(0) == VcpuState::Active(0)
@@ -656,6 +746,130 @@ fn test_fluxos_parking_timeout_cancel_preserves_progress_under_cross_vcpu_steal_
     assert!(
         output.contains("parking_steal_pressure_probe: recovered"),
         "cross-vCPU steal-pressure probe should halt cleanly. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("yield_gate_probe") {
+        Some(b) => b,
+        None => {
+            info!("yield_gate_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("yield_gate_probe: armed")
+        }),
+        "yield_gate_probe did not reach its armed marker. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "yield_gate_probe never parked the secondary vCPU at the yielded wait-for-wake boundary. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !vm.serial_text()
+            .contains("yield_gate_probe: worker on vCPU 1"),
+        "yielded secondary vCPU stole work without an explicit wake. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    vm.publish_wake(1, 1);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .contains("yield_gate_probe: worker on vCPU 1")
+        }),
+        "yielded secondary vCPU did not resume guest progress after explicit wake. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("yield_gate_probe: worker on vCPU 1"),
+        "yield gate probe should have resumed after explicit wake. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_publish() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("yield_gate_probe") {
+        Some(b) => b,
+        None => {
+            info!("yield_gate_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("yield_gate_probe: armed")
+        }),
+        "yield_gate_probe did not reach its armed marker. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "yield_gate_probe never reached the yielded wait-for-wake boundary. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    vm.stage_wake(1, 1);
+    assert!(
+        vm.set_vcpu_affinity_to_empty(1).is_err(),
+        "empty affinity mask should fail so the wake remains unpublished"
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !vm.serial_text()
+            .contains("yield_gate_probe: worker on vCPU 1"),
+        "staged wake plus failed affinity should not release the yielded vCPU. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    vm.set_vcpu_affinity_to_core(1, 1)
+        .expect("pin yielded vCPU thread before publishing wake");
+    vm.control.complete_wake(1);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .contains("yield_gate_probe: worker on vCPU 1")
+        }),
+        "yielded secondary vCPU did not resume after affinity succeeded and wake was published. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("yield_gate_probe: worker on vCPU 1"),
+        "yield gate probe should show resumed work after the published wake. Output: '{}'",
         output
     );
 }

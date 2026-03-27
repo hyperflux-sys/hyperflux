@@ -419,6 +419,15 @@ impl Vm {
         self.control.wake_on_core(vcpu_id, core_id)
     }
 
+    /// Wake a dormant, parked, or yielded vCPU and publish completion in one step.
+    pub fn publish_wake_on_core(
+        &mut self,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> std::result::Result<VcpuState, crate::control::TransitionError> {
+        self.control.publish_wake_on_core(vcpu_id, core_id)
+    }
+
     /// Deactivate a vCPU (transition from Parked/Yielded to Dormant).
     /// Returns true if successful, false if vCPU was not in a deactivatable state.
     pub fn deactivate(&mut self, vcpu_id: usize) -> bool {

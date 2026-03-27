@@ -229,28 +229,30 @@ impl ManagedVm {
 
             match vcpu.run() {
                 Ok(VcpuRunResult::Halt) => {
+                    if let Some(observed_seq) = control
+                        .should_wait_for_wake(vcpu_id)
+                        .then(|| control.wake_completion_seq(vcpu_id))
+                    {
+                        // FluxOS writes status (IO VMExit) then HLTs (Halt VMExit)
+                        // in separate operations. Carry the wait boundary across
+                        // both exits so staged wakes cannot release the vCPU
+                        // before the host publishes completion.
+                        if Self::wait_for_explicit_wake(
+                            vcpu_id,
+                            observed_seq,
+                            &shutdown,
+                            &control,
+                            kflux.as_ref(),
+                        ) {
+                            continue;
+                        }
+                    }
+
                     if vcpu_id == 0 {
-                        // BSP halt = VM shutdown
+                        // BSP halt = VM shutdown when the guest is not waiting
+                        // for a host-owned wake.
                         shutdown.store(true, Ordering::Release);
                         break;
-                    }
-                    // Non-BSP HLT: check if guest has yielded or parked.
-                    // FluxOS writes status (IO VMExit) then HLTs (Halt VMExit)
-                    // in separate operations — catch the second VMExit here.
-                    if let Some(ref kflux) = kflux {
-                        if control.should_wait_for_wake(vcpu_id) {
-                            // Caladan-style park retry loop (kthread.c:70-86)
-                            loop {
-                                match kflux.park() {
-                                    Ok(_) => break,
-                                    Err(_) => {
-                                        if shutdown.load(Ordering::Acquire) {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
                 Ok(VcpuRunResult::IoOut { port, data }) => {
@@ -261,28 +263,30 @@ impl ManagedVm {
                         let value = u16::from_le_bytes([data[0], data[1]]);
                         let guest_vcpu_id = (value >> 8) as usize;
                         let status = (value & 0xFF) as u8;
+                        let observed_seq = control.wake_completion_seq(guest_vcpu_id);
+                        let guest_status = hyperflux_common::ControlStatus::from(status);
                         debug!(vcpu_id, guest_vcpu_id, status, "Control port IO");
                         // Lock-free: handle_io_status takes &self
                         control.handle_io_status(guest_vcpu_id, status);
 
                         // Park bridge: if this vCPU just signaled Yield/ParkAck,
-                        // block in kflux until the dataplane reactivates us.
-                        if guest_vcpu_id == vcpu_id {
-                            if let Some(ref kflux) = kflux {
-                                if control.should_wait_for_wake(vcpu_id) {
-                                    // Caladan-style park retry loop (kthread.c:70-86)
-                                    loop {
-                                        match kflux.park() {
-                                            Ok(_) => break,
-                                            Err(_) => {
-                                                if shutdown.load(Ordering::Acquire) {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        // wait for the host to complete an explicit wake path
+                        // before allowing guest progress to resume.
+                        if guest_vcpu_id == vcpu_id
+                            && matches!(
+                                guest_status,
+                                hyperflux_common::ControlStatus::Yield
+                                    | hyperflux_common::ControlStatus::ParkAck
+                                    | hyperflux_common::ControlStatus::Parked
+                            )
+                        {
+                            let _ = Self::wait_for_explicit_wake(
+                                vcpu_id,
+                                observed_seq,
+                                &shutdown,
+                                &control,
+                                kflux.as_ref(),
+                            );
                         }
                     }
                 }
@@ -314,6 +318,29 @@ impl ManagedVm {
                 }
             }
         }
+    }
+
+    fn wait_for_explicit_wake(
+        vcpu_id: usize,
+        observed_seq: u64,
+        shutdown: &Arc<AtomicBool>,
+        control: &Arc<ControlPlane>,
+        kflux: Option<&Arc<KfluxHandle>>,
+    ) -> bool {
+        if let Some(kflux) = kflux {
+            loop {
+                match kflux.park() {
+                    Ok(_) => return true,
+                    Err(_) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        control.wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire))
     }
 
     /// Check if the VM is still running.

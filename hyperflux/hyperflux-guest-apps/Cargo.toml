@@ -108,6 +108,10 @@ path = "examples/parking_steal_pressure_probe.rs"
 name = "queue_drain_probe"
 path = "examples/queue_drain_probe.rs"
 
+[[example]]
+name = "yield_gate_probe"
+path = "examples/yield_gate_probe.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

@@ -191,6 +191,9 @@ impl VcpuState {
 pub struct ControlPlane {
     /// Per-vCPU lifecycle state, packed into AtomicU64.
     vcpu_states: Vec<AtomicU64>,
+    /// Host-owned wake completion epoch for each vCPU. Affinity-backed wait
+    /// paths only resume guest execution after this advances.
+    wake_completions: Vec<AtomicU64>,
     /// Raw pointer to the mmap'd control region in VM memory.
     control_region: *mut u8,
     /// Number of vCPUs managed.
@@ -216,9 +219,11 @@ impl ControlPlane {
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
             .map(|_| AtomicU64::new(pack_state(STATE_DORMANT, 0)))
             .collect();
+        let wake_completions: Vec<AtomicU64> = (0..num_vcpus).map(|_| AtomicU64::new(0)).collect();
 
         Self {
             vcpu_states,
+            wake_completions,
             control_region,
             num_vcpus,
         }
@@ -229,6 +234,7 @@ impl ControlPlane {
     pub fn empty() -> Self {
         Self {
             vcpu_states: Vec::new(),
+            wake_completions: Vec::new(),
             control_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
@@ -320,6 +326,7 @@ impl ControlPlane {
                 self.set_state(vcpu_id, VcpuState::Active(core_id));
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::None);
+                self.complete_wake(vcpu_id);
                 Ok(())
             }
             state => Err(Self::illegal_transition(state, LifecycleOp::CancelPark)),
@@ -348,18 +355,24 @@ impl ControlPlane {
 
     /// Activate a vCPU without core tracking (legacy API).
     pub fn activate(&self, vcpu_id: usize) {
-        if let Err(error) = self.wake_on_core(vcpu_id, 0) {
+        if let Err(error) = self.publish_wake_on_core(vcpu_id, 0) {
             warn!(vcpu_id, ?error, "legacy activate rejected");
         }
     }
 
     /// Activate a vCPU and record which physical core it is assigned to.
     pub fn activate_on_core(&self, vcpu_id: usize, core_id: usize) {
-        if let Err(error) = self.wake_on_core(vcpu_id, core_id) {
+        if let Err(error) = self.publish_wake_on_core(vcpu_id, core_id) {
             warn!(vcpu_id, core_id, ?error, "legacy activate_on_core rejected");
         }
     }
 
+    /// Stage a wake transition.
+    ///
+    /// This moves the lifecycle state into `Active(core_id)` and writes the
+    /// guest-visible activate command, but it does not publish wake completion.
+    /// Callers that do not need a staged/actuated split should prefer
+    /// `publish_wake_on_core()`.
     pub fn wake_on_core(
         &self,
         vcpu_id: usize,
@@ -378,6 +391,18 @@ impl ControlPlane {
                 LifecycleOp::WakeOnCore(core_id),
             )),
         }
+    }
+
+    /// Publish a completed wake in one step for callers that do not need to
+    /// separate lifecycle staging from backend actuation.
+    pub fn publish_wake_on_core(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> std::result::Result<VcpuState, TransitionError> {
+        let previous = self.wake_on_core(vcpu_id, core_id)?;
+        self.complete_wake(vcpu_id);
+        Ok(previous)
     }
 
     pub fn rollback_wake(&self, vcpu_id: usize, previous: VcpuState, core_id: usize) -> bool {
@@ -508,6 +533,38 @@ impl ControlPlane {
             self.vcpu_state(vcpu_id),
             VcpuState::Parked | VcpuState::Yielded
         )
+    }
+
+    pub fn wake_completion_seq(&self, vcpu_id: usize) -> u64 {
+        self.wake_completions[vcpu_id].load(Ordering::Acquire)
+    }
+
+    pub fn complete_wake(&self, vcpu_id: usize) {
+        self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Block the caller while this vCPU remains in the explicit wait-for-wake
+    /// boundary until the host publishes a completed wake. Returns `true` if a
+    /// wake completion was observed and `false` if the caller requested an
+    /// early stop.
+    pub fn wait_for_wake_completion<F>(
+        &self,
+        vcpu_id: usize,
+        observed_seq: u64,
+        mut should_stop: F,
+    ) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        loop {
+            if self.wake_completion_seq(vcpu_id) != observed_seq {
+                return true;
+            }
+            if should_stop() {
+                return false;
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Alias for `vcpu_state()` — prefer `vcpu_state()` in new code.
@@ -879,6 +936,43 @@ mod tests {
 
         assert_eq!(cp.state(0), VcpuState::Active(5));
         assert_eq!(cp.core_assignment(0), Some(5));
+    }
+
+    #[test]
+    fn test_wait_for_wake_completion_returns_after_complete_wake() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = std::sync::Arc::new(ControlPlane::new(1, memory.as_mut_ptr()));
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        let waiter = cp.clone();
+        let handle =
+            std::thread::spawn(move || waiter.wait_for_wake_completion(0, observed_seq, || false));
+
+        std::thread::sleep(Duration::from_millis(1));
+        cp.wake_on_core(0, 3).expect("stage wake");
+        cp.complete_wake(0);
+
+        assert!(handle.join().expect("wait thread should complete"));
+    }
+
+    #[test]
+    fn test_publish_wake_on_core_advances_completion_epoch() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        cp.publish_wake_on_core(0, 4).expect("publish yielded wake");
+
+        assert_eq!(cp.state(0), VcpuState::Active(4));
+        assert!(cp.wake_completion_seq(0) > observed_seq);
     }
 
     #[test]

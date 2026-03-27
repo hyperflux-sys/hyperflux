@@ -75,6 +75,16 @@ fn test_dataplane(vm_cores: Vec<usize>, vms: Vec<ManagedVm>) -> Dataplane {
     }
 }
 
+fn successful_transfer_decision() -> ReallocationDecision {
+    ReallocationDecision {
+        donor_vm: 0,
+        donor_vcpu: 0,
+        recipient_vm: 1,
+        recipient_vcpu: 0,
+        core_id: 1,
+    }
+}
+
 #[test]
 fn test_wake_vcpu_rolls_back_state_on_actuation_failure() {
     let fixture = test_vm(0, 101);
@@ -83,6 +93,54 @@ fn test_wake_vcpu_rolls_back_state_on_actuation_failure() {
 
     assert!(!dataplane.wake_vcpu(0, 0, 2));
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
+    for use_kflux in [false, true] {
+        let donor = test_vm(0, 101);
+        let recipient = test_vm(1, 202);
+        donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+        let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+        dataplane.test_hooks.park_wait_result = Some(true);
+
+        if use_kflux {
+            dataplane.test_hooks.force_kflux = true;
+            dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+        } else {
+            dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+            dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+        }
+
+        dataplane.actuate(&successful_transfer_decision());
+
+        assert_eq!(
+            dataplane.vms[0].control.vcpu_state(0),
+            VcpuState::Parked,
+            "donor should park in both actuation modes"
+        );
+        assert_eq!(
+            dataplane.vms[1].control.vcpu_state(0),
+            VcpuState::Active(1),
+            "recipient should become active on the transferred core in both actuation modes"
+        );
+    }
+}
+
+#[test]
+fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.park_wait_result = Some(false);
+
+    dataplane.actuate(&successful_transfer_decision());
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
 }
 
 #[test]
