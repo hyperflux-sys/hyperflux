@@ -32,7 +32,7 @@ Userspace (Fluxion)                    Kernel (kFlux)
 Defines the user-kernel ABI:
 
 - **Character device**: major 281, minor 0
-- **API version**: 1
+- **API version**: 2
 
 **Shared memory structure** (`struct kflux_shm_core`, 64-byte aligned):
 
@@ -40,7 +40,6 @@ Defines the user-kernel ABI:
 | ------------ | ------------- | ------------------------------------- |
 | `gen`        | User → Kernel | Generation counter (epoch)            |
 | `vcpu_tid`   | User → Kernel | TID of vCPU thread to manage          |
-| `target_core`| User → Kernel | Physical core to pin to               |
 | `action`     | User → Kernel | `IDLE`(0), `ACTIVATE`(1), `DEACTIVATE`(2) |
 | `mwait_hint` | User → Kernel | MWAIT hint for idle power state       |
 | `last_gen`   | Kernel → User | Last processed generation             |
@@ -80,6 +79,9 @@ Core functions:
 cd hyperflux/kflux
 make
 # Output: kflux.ko
+
+# Build the integration-test variant that bypasses CAP_SYS_ADMIN checks
+make TEST_MODE=1
 ```
 
 ## Loading/Unloading
@@ -95,6 +97,11 @@ ls -la /dev/kflux
 # Unload
 sudo rmmod kflux
 ```
+
+`TEST_MODE=1` only affects the built module. It is intended for the Fluxion
+integration harness, which still uses `sudo` for `insmod`/`rmmod` but can open
+and `mmap` `/dev/kflux` from an unprivileged test process after it adjusts the
+device permissions.
 
 ## Rust Userspace Bindings
 

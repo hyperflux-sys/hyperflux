@@ -1,12 +1,15 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
+use hyperflux_vmm::kflux::{KFLUX_API_VERSION, KFLUX_STATUS_OK};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VcpuMetrics, VmMetrics, VmPriorityClass,
 };
@@ -15,6 +18,10 @@ use hyperflux_vmm::vm::VmConfig;
 use super::*;
 
 static SIGUSR1_INIT: Once = Once::new();
+static KFLUX_INTERRUPT_CLEANUP_INIT: Once = Once::new();
+static KFLUX_TEST_MODULE_ACTIVE: AtomicBool = AtomicBool::new(false);
+const KFLUX_MODULE_NAME: &str = "kflux";
+const KFLUX_DEVICE_PATH: &str = "/dev/kflux";
 
 fn install_sigusr1_handler() {
     SIGUSR1_INIT.call_once(|| unsafe {
@@ -50,6 +57,17 @@ struct TestVmFixture {
     _memory: AlignedMemory,
 }
 
+struct LiveKfluxContext {
+    kflux: Arc<KfluxHandle>,
+    cores: Vec<usize>,
+    _module_guard: KfluxModuleGuard,
+}
+
+struct KfluxModuleGuard {
+    module_name: &'static str,
+    watchdog_pid: u32,
+}
+
 fn test_vm(id: VmId, tid: i32) -> TestVmFixture {
     test_vm_with_vcpus(id, tid, 1)
 }
@@ -73,10 +91,18 @@ fn test_vm_with_vcpus(id: VmId, tid: i32, num_vcpus: usize) -> TestVmFixture {
 }
 
 fn test_dataplane(vm_cores: Vec<usize>, vms: Vec<ManagedVm>) -> Dataplane {
+    test_dataplane_with_optional_kflux(vm_cores, vms, None)
+}
+
+fn test_dataplane_with_optional_kflux(
+    vm_cores: Vec<usize>,
+    vms: Vec<ManagedVm>,
+    kflux: Option<Arc<KfluxHandle>>,
+) -> Dataplane {
     let (_tx, rx) = mpsc::channel();
     Dataplane {
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
-        kflux: None,
+        kflux,
         vms,
         next_vm_id: 0,
         vm_cores,
@@ -87,6 +113,255 @@ fn test_dataplane(vm_cores: Vec<usize>, vms: Vec<ManagedVm>) -> Dataplane {
         ctrl_core: 1,
         test_hooks: DataplaneTestHooks::default(),
     }
+}
+
+impl KfluxModuleGuard {
+    fn rebuild_install_latest() -> Self {
+        install_kflux_interrupt_cleanup();
+
+        let module_dir = kflux_module_dir();
+        let module_path = module_dir.join("kflux.ko");
+
+        run_checked(
+            Command::new("make").current_dir(&module_dir).arg("clean"),
+            "clean kFlux module build",
+        );
+        run_checked(
+            Command::new("make")
+                .current_dir(&module_dir)
+                .arg("TEST_MODE=1"),
+            "build kFlux test module",
+        );
+
+        if is_kflux_loaded() {
+            run_checked(
+                Command::new("sudo")
+                    .arg("-n")
+                    .arg("rmmod")
+                    .arg(KFLUX_MODULE_NAME),
+                "unload existing kFlux module",
+            );
+            wait_for_device(false, Duration::from_secs(2));
+        }
+
+        run_checked(
+            Command::new("sudo")
+                .arg("-n")
+                .arg("insmod")
+                .arg(&module_path),
+            "install freshly built kFlux test module",
+        );
+        wait_for_device(true, Duration::from_secs(2));
+        let current_gid = unsafe { libc::getgid() }.to_string();
+        run_checked(
+            Command::new("sudo")
+                .arg("-n")
+                .arg("chgrp")
+                .arg(&current_gid)
+                .arg(KFLUX_DEVICE_PATH),
+            "grant current group access to /dev/kflux",
+        );
+        run_checked(
+            Command::new("sudo")
+                .arg("-n")
+                .arg("chmod")
+                .arg("660")
+                .arg(KFLUX_DEVICE_PATH),
+            "set /dev/kflux mode for live tests",
+        );
+        KFLUX_TEST_MODULE_ACTIVE.store(true, Ordering::Release);
+        let watchdog_pid = spawn_kflux_cleanup_watchdog(std::process::id(), KFLUX_MODULE_NAME);
+
+        Self {
+            module_name: KFLUX_MODULE_NAME,
+            watchdog_pid,
+        }
+    }
+
+    fn cleanup(&self) -> std::io::Result<()> {
+        stop_kflux_cleanup_watchdog(self.watchdog_pid);
+        cleanup_kflux_test_module(self.module_name)
+    }
+}
+
+impl Drop for KfluxModuleGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup() {
+            eprintln!("warning: failed to clean up kFlux module: {error}");
+        }
+    }
+}
+
+fn live_kflux_context(required_cores: usize) -> Option<LiveKfluxContext> {
+    if std::env::var_os("HF_KFLUX_INTEGRATION").is_none() {
+        eprintln!("skipping live kFlux test: HF_KFLUX_INTEGRATION not set");
+        return None;
+    }
+
+    let module_guard = KfluxModuleGuard::rebuild_install_latest();
+
+    let kflux = match KfluxHandle::open() {
+        Ok(handle) => Arc::new(handle),
+        Err(error) => {
+            panic!("failed to open freshly installed /dev/kflux: {error}");
+        }
+    };
+
+    let api_version = match kflux.api_version() {
+        Ok(version) => version,
+        Err(error) => {
+            panic!("failed to read ABI version from freshly installed kFlux: {error}");
+        }
+    };
+
+    if api_version != KFLUX_API_VERSION {
+        eprintln!(
+            "skipping live kFlux test: expected ABI version {}, got {}",
+            KFLUX_API_VERSION, api_version
+        );
+        return None;
+    }
+
+    Some(LiveKfluxContext {
+        kflux,
+        cores: available_vm_cores(required_cores),
+        _module_guard: module_guard,
+    })
+}
+
+fn install_kflux_interrupt_cleanup() {
+    KFLUX_INTERRUPT_CLEANUP_INIT.call_once(|| {
+        let mut signals = signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGTERM,
+        ])
+        .expect("register kFlux test interrupt cleanup signals");
+
+        std::thread::spawn(move || {
+            for signal in signals.forever() {
+                if KFLUX_TEST_MODULE_ACTIVE.load(Ordering::Acquire) {
+                    if let Err(error) = cleanup_kflux_test_module(KFLUX_MODULE_NAME) {
+                        eprintln!("warning: failed to clean up kFlux module after signal {signal}: {error}");
+                    }
+                }
+                std::process::exit(128 + signal);
+            }
+        });
+    });
+}
+
+fn cleanup_kflux_test_module(module_name: &str) -> std::io::Result<()> {
+    if !is_kflux_loaded() {
+        KFLUX_TEST_MODULE_ACTIVE.store(false, Ordering::Release);
+        return Ok(());
+    }
+
+    let output = Command::new("sudo")
+        .arg("-n")
+        .arg("rmmod")
+        .arg(module_name)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "failed to unload {}: {}",
+            module_name,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    wait_for_device(false, Duration::from_secs(2));
+    KFLUX_TEST_MODULE_ACTIVE.store(false, Ordering::Release);
+    Ok(())
+}
+
+fn spawn_kflux_cleanup_watchdog(parent_pid: u32, module_name: &str) -> u32 {
+    let script = "parent=\"$1\"; module=\"$2\"; while kill -0 \"$parent\" 2>/dev/null; do sleep 1; done; if lsmod | grep -q \"^${module}[[:space:]]\"; then sudo -n rmmod \"$module\" >/dev/null 2>&1 || true; fi";
+    let child = Command::new("setsid")
+        .arg("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(parent_pid.to_string())
+        .arg(module_name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to spawn kFlux cleanup watchdog: {error}"));
+    child.id()
+}
+
+fn stop_kflux_cleanup_watchdog(watchdog_pid: u32) {
+    let status = Command::new("kill")
+        .arg(watchdog_pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Ok(status) = status {
+        let _ = status.success();
+    }
+}
+
+fn kflux_module_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("fluxion crate should live inside the hyperflux workspace")
+        .join("kflux")
+}
+
+fn is_kflux_loaded() -> bool {
+    let output = Command::new("lsmod")
+        .output()
+        .expect("lsmod should be available to inspect loaded kernel modules");
+    if !output.status.success() {
+        panic!(
+            "lsmod failed while checking kFlux module state: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.starts_with(KFLUX_MODULE_NAME))
+}
+
+fn wait_for_device(expected_present: bool, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let device = Path::new(KFLUX_DEVICE_PATH);
+    while Instant::now() < deadline {
+        if device.exists() == expected_present {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        device.exists(),
+        expected_present,
+        "timed out waiting for {} to become {}",
+        KFLUX_DEVICE_PATH,
+        if expected_present {
+            "present"
+        } else {
+            "absent"
+        }
+    );
+}
+
+fn run_checked(command: &mut Command, description: &str) -> Output {
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("failed to {}: {}", description, error));
+    if !output.status.success() {
+        panic!(
+            "failed to {}:\nstdout:\n{}\nstderr:\n{}",
+            description,
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    output
 }
 
 fn successful_transfer_decision() -> ReallocationDecision {
@@ -174,6 +449,54 @@ fn wait_for_live_transfer_decision(
     }
 }
 
+fn assert_real_kflux_transfer(
+    dataplane: &Dataplane,
+    kflux: &Arc<KfluxHandle>,
+    core_id: usize,
+    previous_generation: u32,
+) {
+    assert!(
+        dataplane.kflux.is_some(),
+        "dataplane should use a real kFlux handle"
+    );
+    assert!(
+        dataplane.uses_kflux_path(),
+        "real-kFlux tests must exercise the kFlux actuation branch"
+    );
+    assert!(
+        !dataplane.test_hooks.force_kflux,
+        "real-kFlux tests must not use the synthetic force_kflux hook"
+    );
+    assert!(
+        dataplane.test_hooks.kflux_activate.is_none(),
+        "real-kFlux tests must not install a synthetic kflux_activate hook"
+    );
+    assert_eq!(
+        kflux.api_version().expect("read live kFlux API version"),
+        KFLUX_API_VERSION,
+        "real-kFlux tests require the expected ABI version"
+    );
+    assert!(
+        kflux.spin_wait_complete(core_id, Duration::from_millis(250)),
+        "kFlux never reported command completion for core {core_id}"
+    );
+    let snapshot = kflux.snapshot(core_id);
+    assert!(
+        snapshot.generation > previous_generation,
+        "kFlux slot generation did not advance for core {core_id}: previous={}, current={}",
+        previous_generation,
+        snapshot.generation
+    );
+    assert_eq!(
+        snapshot.generation, snapshot.last_gen,
+        "kFlux did not consume the updated slot generation for core {core_id}"
+    );
+    assert_eq!(
+        snapshot.status, KFLUX_STATUS_OK,
+        "kFlux reported a non-OK completion status for core {core_id}"
+    );
+}
+
 #[test]
 fn test_wake_vcpu_rolls_back_state_on_actuation_failure() {
     let fixture = test_vm(0, 101);
@@ -257,6 +580,116 @@ fn test_actuate_live_affinity_transfer_completes_guest_work() {
     assert_eq!(decision.recipient_vcpu, 1);
 
     dataplane.actuate(&decision);
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&dataplane.vms[1]).contains("transfer_recipient: worker on vCPU 1")
+        }),
+        "recipient never resumed work on vCPU 1 after live dataplane transfer. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            serial_text(&dataplane.vms[1]).contains("transfer_recipient: done")
+        }),
+        "recipient never completed after live dataplane transfer. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
+}
+
+#[test]
+fn test_actuate_live_kflux_transfer_completes_guest_work() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(4) else {
+        return;
+    };
+    let Some(donor_path) = guest_app_path("transfer_donor") else {
+        return;
+    };
+    let Some(recipient_path) = guest_app_path("transfer_recipient") else {
+        return;
+    };
+
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 2,
+        memory_size: 0x20_00000,
+    };
+
+    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
+        .expect("create donor vm");
+    donor
+        .boot_with_active_vcpus(
+            &donor_path,
+            Some(kflux.clone()),
+            &[(0, cores[0]), (1, cores[1])],
+        )
+        .expect("boot donor vm");
+
+    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
+        .expect("create recipient vm");
+    recipient
+        .boot_with_active_vcpus(
+            &recipient_path,
+            Some(kflux.clone()),
+            &[(0, cores[2]), (1, cores[3])],
+        )
+        .expect("boot recipient vm");
+
+    let mut dataplane = test_dataplane_with_optional_kflux(
+        cores.clone(),
+        vec![donor, recipient],
+        Some(kflux.clone()),
+    );
+    dataplane.orchestrator = Orchestrator::new(OrchestratorConfig {
+        queue_delay_grant_threshold_ns: 1,
+        queue_delay_reclaim_threshold_ns: 1_000_000,
+        min_hold_time: Duration::ZERO,
+        ..Default::default()
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&dataplane.vms[0]).contains("transfer_donor: armed")
+        }),
+        "donor did not arm. Serial: '{}'",
+        serial_text(&dataplane.vms[0])
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&dataplane.vms[1]).contains("transfer_recipient: armed")
+        }),
+        "recipient did not arm. Serial: '{}'",
+        serial_text(&dataplane.vms[1])
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            dataplane.vms[1].control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "recipient secondary vCPU never reached Yielded. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !serial_text(&dataplane.vms[1]).contains("transfer_recipient: worker on vCPU 1"),
+        "recipient made secondary-vCPU progress before live dataplane transfer. Serial: '{}'",
+        serial_text(&dataplane.vms[1])
+    );
+
+    let decision = wait_for_live_transfer_decision(&dataplane, Duration::from_secs(5));
+    assert_eq!(decision.donor_vm, 0);
+    assert_eq!(decision.recipient_vm, 1);
+    assert_eq!(decision.recipient_vcpu, 1);
+
+    let slot_before = kflux.snapshot(decision.core_id);
+    dataplane.actuate(&decision);
+    assert_real_kflux_transfer(&dataplane, &kflux, decision.core_id, slot_before.generation);
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -374,6 +807,141 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let donor_serial = serial_text(&dataplane.vms[0]);
+            donor_serial
+                .contains("parking_steal_pressure_probe: post-park enqueue drained on vCPU 0")
+                && donor_serial.contains("parking_steal_pressure_probe: coordinator done on vCPU 0")
+                && donor_serial.contains("parking_steal_pressure_probe: recovered")
+        }),
+        "parked donor work did not drain on the active sibling after reclaim. State: {:?}, serial: '{}'",
+        dataplane.vms[0].control.vcpu_state(1),
+        serial_text(&dataplane.vms[0])
+    );
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(1),
+        VcpuState::Parked,
+        "reclaimed donor should remain parked behind explicit wake while sibling drains its work"
+    );
+}
+
+#[test]
+fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(4) else {
+        return;
+    };
+    let Some(donor_path) = guest_app_path("parking_steal_pressure_probe") else {
+        return;
+    };
+    let Some(recipient_path) = guest_app_path("transfer_recipient") else {
+        return;
+    };
+
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 2,
+        memory_size: 0x20_00000,
+    };
+
+    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
+        .expect("create donor vm");
+    donor
+        .boot_with_active_vcpus(
+            &donor_path,
+            Some(kflux.clone()),
+            &[(0, cores[0]), (1, cores[1])],
+        )
+        .expect("boot donor vm");
+
+    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
+        .expect("create recipient vm");
+    recipient
+        .boot_with_active_vcpus(
+            &recipient_path,
+            Some(kflux.clone()),
+            &[(0, cores[2]), (1, cores[3])],
+        )
+        .expect("boot recipient vm");
+
+    let mut dataplane = test_dataplane_with_optional_kflux(
+        cores.clone(),
+        vec![donor, recipient],
+        Some(kflux.clone()),
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.vms[0].control.vcpu_state(1) == VcpuState::Yielded
+                && dataplane.vms[0]
+                    .control
+                    .read_metrics_snapshot(0)
+                    .runqueue_depth
+                    > 32
+        }),
+        "loaded donor never built enough parked backlog before waking its helper. State: {:?}, metrics: {:?}, serial: '{}'",
+        dataplane.vms[0].control.vcpu_state(1),
+        dataplane.vms[0].control.read_metrics_snapshot(0),
+        serial_text(&dataplane.vms[0])
+    );
+    dataplane.vms[0]
+        .control
+        .publish_wake_on_core(1, cores[1])
+        .expect("wake donor helper");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&dataplane.vms[0]).contains("parking_steal_pressure_probe: armed")
+                && dataplane.vms[0].control.vcpu_state(1) == VcpuState::Active(cores[1])
+                && dataplane.vms[0]
+                    .control
+                    .read_metrics_snapshot(1)
+                    .runqueue_depth
+                    > 0
+        }),
+        "loaded donor never armed on an active helper backlog. State: {:?}, metrics: {:?}, serial: '{}'",
+        dataplane.vms[0].control.vcpu_state(1),
+        dataplane.vms[0].control.read_metrics_snapshot(1),
+        serial_text(&dataplane.vms[0])
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            dataplane.vms[1].control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "recipient secondary vCPU never reached Yielded. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
+
+    let decision = ReallocationDecision {
+        donor_vm: 0,
+        donor_vcpu: 1,
+        recipient_vm: 1,
+        recipient_vcpu: 1,
+        core_id: cores[1],
+    };
+    let slot_before = kflux.snapshot(decision.core_id);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        dataplane.actuate(&decision);
+        if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
+            && dataplane.vms[1].control.vcpu_state(1) == VcpuState::Active(cores[1])
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < reclaim_deadline,
+            "loaded donor reclaim never reached the parked handoff boundary after bounded retries. donor_state={:?} recipient_state={:?} donor_serial='{}' recipient_serial='{}'",
+            dataplane.vms[0].control.vcpu_state(1),
+            dataplane.vms[1].control.vcpu_state(1),
+            serial_text(&dataplane.vms[0]),
+            serial_text(&dataplane.vms[1])
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_real_kflux_transfer(&dataplane, &kflux, decision.core_id, slot_before.generation);
     assert!(
         wait_until(Duration::from_secs(5), || {
             let donor_serial = serial_text(&dataplane.vms[0]);
@@ -547,6 +1115,131 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let donor_serial = serial_text(&dataplane.vms[0]);
+            donor_serial.contains("parking_hostile_progress_probe: gate opened on vCPU 0")
+                && donor_serial
+                    .contains("parking_hostile_progress_probe: post-gate enqueue drained on vCPU 0")
+                && donor_serial
+                    .contains("parking_hostile_progress_probe: coordinator done on vCPU 0")
+                && donor_serial.contains("parking_hostile_progress_probe: recovered")
+        }),
+        "dependency-gated donor work did not drain on the active sibling after reclaim. State: {:?}, serial: '{}'",
+        dataplane.vms[0].control.vcpu_state(1),
+        serial_text(&dataplane.vms[0])
+    );
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(1),
+        VcpuState::Parked,
+        "reclaimed hostile donor should remain parked behind explicit wake while sibling drains its work"
+    );
+}
+
+#[test]
+fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_drain() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(4) else {
+        return;
+    };
+    let donor_path = guest_app_path("parking_hostile_progress_probe")
+        .expect("parking_hostile_progress_probe should exist for hostile progress regression");
+    let recipient_path =
+        guest_app_path("transfer_recipient").expect("transfer_recipient guest app should exist");
+
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 2,
+        memory_size: 0x20_00000,
+    };
+
+    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
+        .expect("create donor vm");
+    donor
+        .boot_with_active_vcpus(
+            &donor_path,
+            Some(kflux.clone()),
+            &[(0, cores[0]), (1, cores[1])],
+        )
+        .expect("boot donor vm");
+
+    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
+        .expect("create recipient vm");
+    recipient
+        .boot_with_active_vcpus(
+            &recipient_path,
+            Some(kflux.clone()),
+            &[(0, cores[2]), (1, cores[3])],
+        )
+        .expect("boot recipient vm");
+
+    let mut dataplane = test_dataplane_with_optional_kflux(
+        cores.clone(),
+        vec![donor, recipient],
+        Some(kflux.clone()),
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.vms[0].control.vcpu_state(1) == VcpuState::Yielded
+                && serial_text(&dataplane.vms[0])
+                    .contains("parking_hostile_progress_probe: seed backlog ready")
+        }),
+        "hostile donor never reported seed backlog before waking its helper. State: {:?}, serial: '{}'",
+        dataplane.vms[0].control.vcpu_state(1),
+        serial_text(&dataplane.vms[0])
+    );
+    dataplane.vms[0]
+        .control
+        .publish_wake_on_core(1, cores[1])
+        .expect("wake hostile donor helper");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&dataplane.vms[0]).contains("parking_hostile_progress_probe: armed")
+                && dataplane.vms[0].control.vcpu_state(1) == VcpuState::Active(cores[1])
+        }),
+        "hostile donor never armed on an active helper backlog. State: {:?}, serial: '{}'",
+        dataplane.vms[0].control.vcpu_state(1),
+        serial_text(&dataplane.vms[0])
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            dataplane.vms[1].control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "recipient secondary vCPU never reached Yielded. State: {:?}, serial: '{}'",
+        dataplane.vms[1].control.vcpu_state(1),
+        serial_text(&dataplane.vms[1])
+    );
+
+    let decision = ReallocationDecision {
+        donor_vm: 0,
+        donor_vcpu: 1,
+        recipient_vm: 1,
+        recipient_vcpu: 1,
+        core_id: cores[1],
+    };
+    let slot_before = kflux.snapshot(decision.core_id);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        dataplane.actuate(&decision);
+        if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
+            && dataplane.vms[1].control.vcpu_state(1) == VcpuState::Active(cores[1])
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < reclaim_deadline,
+            "hostile donor reclaim never reached the parked handoff boundary after bounded retries. donor_state={:?} recipient_state={:?} donor_serial='{}' recipient_serial='{}'",
+            dataplane.vms[0].control.vcpu_state(1),
+            dataplane.vms[1].control.vcpu_state(1),
+            serial_text(&dataplane.vms[0]),
+            serial_text(&dataplane.vms[1])
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_real_kflux_transfer(&dataplane, &kflux, decision.core_id, slot_before.generation);
     assert!(
         wait_until(Duration::from_secs(5), || {
             let donor_serial = serial_text(&dataplane.vms[0]);

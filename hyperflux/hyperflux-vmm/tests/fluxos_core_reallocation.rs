@@ -1,5 +1,3 @@
-//! Integration tests for the core reallocation orchestrator and metrics pipeline.
-//!
 //! These tests verify the end-to-end flow of the orchestrator policy engine,
 //! including metric-driven decisions, hysteresis, and constraint enforcement.
 

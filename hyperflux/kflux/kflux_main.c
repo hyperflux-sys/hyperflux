@@ -102,6 +102,14 @@ static bool has_mwait;
 static struct cpuidle_state backup_idle_state;
 static int backup_state_count;
 
+static bool kflux_has_admin_access(void) {
+#ifdef KFLUX_TEST_MODE
+  return true;
+#else
+  return capable(CAP_SYS_ADMIN);
+#endif
+}
+
 /*
  * kflux_lookup_task - Find a task by its TID
  *
@@ -514,7 +522,7 @@ out:
  * and read results without any syscall overhead.
  */
 static int kflux_mmap(struct file *file, struct vm_area_struct *vma) {
-  if (!capable(CAP_SYS_ADMIN)) {
+  if (!kflux_has_admin_access()) {
     pr_err("kflux (mmap): not enough permission.\n");
     return -EACCES;
   }
@@ -650,7 +658,7 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
 }
 
 static int kflux_open(struct inode *inode, struct file *file) {
-  if (!capable(CAP_SYS_ADMIN))
+  if (!kflux_has_admin_access())
     return -EPERM;
   return 0;
 }
@@ -694,6 +702,10 @@ static int kflux_init_shm(void) {
 
 static int __init kflux_init(void) {
   int ret;
+
+#ifdef KFLUX_TEST_MODE
+  pr_warn("kflux: built with KFLUX_TEST_MODE, CAP_SYS_ADMIN checks bypassed\n");
+#endif
 
   has_mwait = cpu_has(&boot_cpu_data, X86_FEATURE_MWAIT);
   if (!has_mwait)

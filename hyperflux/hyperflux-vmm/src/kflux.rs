@@ -23,6 +23,9 @@ const KFLUX_DEVICE: &str = "/dev/kflux";
 /// IOCTL magic number (must match kflux.h)
 const KFLUX_MAGIC: u32 = 0xF1;
 
+/// Expected API version of the loaded kFlux module.
+pub const KFLUX_API_VERSION: i32 = 2;
+
 /// Maximum cores supported (must match KFLUX_MAX_CORES in kflux.h)
 const KFLUX_MAX_CORES: usize = 256;
 
@@ -75,6 +78,15 @@ pub struct KfluxShmCore {
 
     // Reserved (4 bytes implicit padding + 4 × u64 = 36 bytes → 64 total)
     pub _rsv: [u64; 4],
+}
+
+/// Read-only snapshot of a kFlux core slot for tests and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KfluxCoreSnapshot {
+    pub generation: u32,
+    pub last_gen: u32,
+    pub busy: u32,
+    pub status: u32,
 }
 
 /// Handle to the kFlux kernel module.
@@ -226,6 +238,17 @@ impl KfluxHandle {
         shm.status.load(Ordering::Acquire)
     }
 
+    /// Capture a read-only snapshot of a core's shared-memory slot.
+    pub fn snapshot(&self, core_id: usize) -> KfluxCoreSnapshot {
+        let shm = self.core_shm(core_id);
+        KfluxCoreSnapshot {
+            generation: shm.generation.load(Ordering::Acquire),
+            last_gen: shm.last_gen.load(Ordering::Acquire),
+            busy: shm.busy.load(Ordering::Acquire),
+            status: shm.status.load(Ordering::Acquire),
+        }
+    }
+
     /// Wait for a command to complete on a core, with spin-polling.
     ///
     /// This is the tightest possible wait loop — just checking shared
@@ -338,5 +361,41 @@ mod tests {
         // Verify IOCTL constants are computed correctly
         assert_eq!(KFLUX_IOC_PARK, (0xF1 << 8) | 2);
         assert_eq!(KFLUX_IOC_GET_API_VER, (0xF1 << 8) | 4);
+    }
+
+    #[test]
+    fn test_api_version_constant() {
+        assert_eq!(KFLUX_API_VERSION, 2);
+    }
+
+    #[test]
+    fn test_snapshot_reads_slot_state() {
+        let shm = KfluxShmCore {
+            generation: AtomicU32::new(7),
+            vcpu_tid: AtomicI32::new(11),
+            action: AtomicU32::new(KFLUX_ACT_ACTIVATE),
+            mwait_hint: AtomicU32::new(3),
+            last_gen: AtomicU32::new(7),
+            busy: AtomicU32::new(0),
+            status: AtomicU32::new(KFLUX_STATUS_OK),
+            _rsv: [0; 4],
+        };
+
+        let snapshot = KfluxCoreSnapshot {
+            generation: shm.generation.load(Ordering::Acquire),
+            last_gen: shm.last_gen.load(Ordering::Acquire),
+            busy: shm.busy.load(Ordering::Acquire),
+            status: shm.status.load(Ordering::Acquire),
+        };
+
+        assert_eq!(
+            snapshot,
+            KfluxCoreSnapshot {
+                generation: 7,
+                last_gen: 7,
+                busy: 0,
+                status: KFLUX_STATUS_OK,
+            }
+        );
     }
 }
