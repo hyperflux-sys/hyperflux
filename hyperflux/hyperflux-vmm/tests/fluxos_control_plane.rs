@@ -180,9 +180,7 @@ impl InteractiveVm {
                                         if guest_vcpu_id == vcpu.id()
                                             && matches!(
                                                 guest_status,
-                                                ControlStatus::Yield
-                                                    | ControlStatus::ParkAck
-                                                    | ControlStatus::Parked
+                                                ControlStatus::Yield | ControlStatus::ParkAck
                                             )
                                         {
                                             let _ = Self::wait_for_explicit_wake(
@@ -624,10 +622,7 @@ fn test_fluxos_publishes_guest_local_park_timing() {
         "guest should acknowledge the park request"
     );
     assert!(
-        matches!(
-            vm.control.check_status(0),
-            ControlStatus::ParkAck | ControlStatus::Parked
-        ),
+        vm.control.check_status(0) == ControlStatus::ParkAck,
         "guest should publish a wait-for-wake status after acknowledging park"
     );
 
@@ -676,10 +671,7 @@ fn test_fluxos_parked_vcpu_resumes_running_after_wake() {
     );
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
-            matches!(
-                fixture.control.check_status(0),
-                ControlStatus::ParkAck | ControlStatus::Parked
-            )
+            fixture.control.check_status(0) == ControlStatus::ParkAck
         }),
         "interactive wake test did not reach the host-visible wait-for-wake boundary. Status: {:?}, serial: '{}'",
         vm.control.check_status(0),

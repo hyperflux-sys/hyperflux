@@ -16,7 +16,7 @@ pub const CONTROL_BLOCK_SIZE: usize = 64;
 /// Shared ABI version for the control-plane block layout.
 ///
 /// Bump this when field ownership, units, or reserved-byte semantics change.
-pub const CONTROL_PLANE_ABI_VERSION: u32 = 2;
+pub const CONTROL_PLANE_ABI_VERSION: u32 = 3;
 
 /// Stack size per vCPU (16KB)
 pub const VCPU_STACK_SIZE: u64 = 0x4000;
@@ -137,8 +137,6 @@ pub enum ControlStatus {
     ParkAck = 2,
     /// vCPU voluntarily yields (no work, idle)
     Yield = 3,
-    /// vCPU is parked (waiting for activation)
-    Parked = 4,
 }
 
 impl From<u8> for ControlStatus {
@@ -147,7 +145,6 @@ impl From<u8> for ControlStatus {
             1 => ControlStatus::Running,
             2 => ControlStatus::ParkAck,
             3 => ControlStatus::Yield,
-            4 => ControlStatus::Parked,
             _ => ControlStatus::Idle,
         }
     }
@@ -286,7 +283,7 @@ mod tests {
         assert_eq!(ControlStatus::from(1), ControlStatus::Running);
         assert_eq!(ControlStatus::from(2), ControlStatus::ParkAck);
         assert_eq!(ControlStatus::from(3), ControlStatus::Yield);
-        assert_eq!(ControlStatus::from(4), ControlStatus::Parked);
+        assert_eq!(ControlStatus::from(4), ControlStatus::Idle);
     }
 
     #[test]

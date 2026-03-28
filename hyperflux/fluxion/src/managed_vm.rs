@@ -323,7 +323,6 @@ impl ManagedVm {
                                 guest_status,
                                 hyperflux_common::ControlStatus::Yield
                                     | hyperflux_common::ControlStatus::ParkAck
-                                    | hyperflux_common::ControlStatus::Parked
                             )
                         {
                             let _ = Self::wait_for_explicit_wake(

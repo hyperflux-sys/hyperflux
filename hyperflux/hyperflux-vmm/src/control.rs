@@ -194,8 +194,8 @@ pub struct ControlPlane {
     /// Host-owned wake completion epoch for each vCPU. Affinity-backed wait
     /// paths only resume guest execution after this advances.
     wake_completions: Vec<AtomicU64>,
-    /// Bounded allowance for stale ParkAck/Parked statuses that can still
-    /// arrive after a host-owned cancel or wake of a previously parked vCPU.
+    /// Bounded allowance for stale ParkAck statuses that can still arrive
+    /// after a host-owned cancel or wake of a previously parked vCPU.
     stale_park_status_budget: Vec<AtomicU64>,
     /// Raw pointer to the mmap'd control region in VM memory.
     control_region: *mut u8,
@@ -249,6 +249,7 @@ impl ControlPlane {
 
     // --- Shared memory access (volatile reads/writes) ---
 
+    #[inline(always)]
     fn get_block(&self, vcpu_id: usize) -> &VcpuControlBlock {
         assert!(vcpu_id < self.num_vcpus);
         let block = unsafe {
@@ -265,6 +266,7 @@ impl ControlPlane {
     ///
     /// SAFETY: Only called by the dataplane thread. Each vCPU has its own
     /// control block at a distinct offset, so no cross-vCPU aliasing.
+    #[inline(always)]
     fn write_command(&self, vcpu_id: usize, cmd: ControlCommand) {
         assert!(vcpu_id < self.num_vcpus);
         unsafe {
@@ -274,6 +276,7 @@ impl ControlPlane {
         }
     }
 
+    #[inline(always)]
     fn write_status(&self, vcpu_id: usize, status: ControlStatus) {
         assert!(vcpu_id < self.num_vcpus);
         unsafe {
@@ -283,6 +286,7 @@ impl ControlPlane {
         }
     }
 
+    #[inline(always)]
     fn set_state(&self, vcpu_id: usize, state: VcpuState) {
         self.vcpu_states[vcpu_id].store(state.to_packed(), Ordering::Release);
     }
@@ -303,10 +307,10 @@ impl ControlPlane {
     }
 
     fn allow_stale_park_statuses(&self, vcpu_id: usize) {
-        // A canceled or superseded park can still surface ParkAck/Parked via
-        // both IO-port and MMIO status paths. Keep the tolerance bounded so
+        // A canceled or superseded park can still surface duplicate ParkAck
+        // notifications from the prior epoch. Keep the tolerance bounded so
         // unsolicited park statuses while Active are still rejected.
-        const STALE_PARK_STATUS_BUDGET: u64 = 4;
+        const STALE_PARK_STATUS_BUDGET: u64 = 2;
         self.stale_park_status_budget[vcpu_id].store(STALE_PARK_STATUS_BUDGET, Ordering::Release);
     }
 
@@ -371,7 +375,7 @@ impl ControlPlane {
     /// Reads from the VcpuControlBlock via volatile read. Lock-free.
     pub fn poll_park_status(&self, vcpu_id: usize) -> bool {
         let status = self.check_status(vcpu_id);
-        status == ControlStatus::ParkAck || status == ControlStatus::Parked
+        status == ControlStatus::ParkAck
     }
 
     /// Finalize a park transition after poll_park_status returned true.
@@ -642,17 +646,17 @@ impl ControlPlane {
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(())
             }
-            // A ParkAck/Parked status that arrives after the host has already
+            // A ParkAck status that arrives after the host has already
             // canceled or completed a wake is stale. Keep the vCPU runnable
             // instead of surfacing a noisy transition error or reverting it
             // back to Parked.
-            (VcpuState::Active(_), ControlStatus::ParkAck | ControlStatus::Parked)
+            (VcpuState::Active(_), ControlStatus::ParkAck)
                 if self.consume_stale_park_status(vcpu_id) =>
             {
                 Ok(())
             }
-            (VcpuState::Parking(_), ControlStatus::ParkAck | ControlStatus::Parked)
-            | (VcpuState::Parked, ControlStatus::ParkAck | ControlStatus::Parked) => {
+            (VcpuState::Parking(_), ControlStatus::ParkAck)
+            | (VcpuState::Parked, ControlStatus::ParkAck) => {
                 self.set_state(vcpu_id, VcpuState::Parked);
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(())
@@ -997,8 +1001,8 @@ mod tests {
         cp.try_request_park(0).expect("park request");
         cp.cancel_park(0).expect("cancel park");
 
-        for stale_status in [ControlStatus::ParkAck, ControlStatus::Parked] {
-            cp.handle_guest_status(0, stale_status)
+        for _ in 0..2 {
+            cp.handle_guest_status(0, ControlStatus::ParkAck)
                 .expect("ignore stale park status after cancel");
             assert_eq!(cp.state(0), VcpuState::Active(3));
             assert_eq!(cp.core_assignment(0), Some(3));

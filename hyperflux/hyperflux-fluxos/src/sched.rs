@@ -520,7 +520,6 @@ impl Scheduler {
         self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
         self.write_status(ControlStatus::ParkAck);
-        self.write_status(ControlStatus::Parked);
 
         loop {
             unsafe { asm!("hlt") };

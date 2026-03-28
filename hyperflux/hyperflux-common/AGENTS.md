@@ -49,13 +49,13 @@ Provides common definitions for memory layout, page table structures, control pl
 **Constants:**
 - `CONTROL_PLANE_BASE`: 0x30000 - Base address for vCPU control blocks
 - `CONTROL_BLOCK_SIZE`: 64 bytes (cache-line aligned)
-- `CONTROL_PLANE_ABI_VERSION`: 1 - Shared ABI version for the control-block layout
+- `CONTROL_PLANE_ABI_VERSION`: 3 - Shared ABI version for the control-block layout
 - `VCPU_STACK_SIZE`: 0x4000 - Stack size per vCPU (16KB)
 - `CONTROL_PORT`: 0x510 - I/O port for guest → host signaling
 
 **Enums:**
 - `ControlCommand`: Host → guest commands (`None`, `ParkRequest`, `Activate`)
-- `ControlStatus`: Guest → host status (`Idle`, `Running`, `ParkAck`, `Yield`, `Parked`)
+- `ControlStatus`: Guest → host status (`Idle`, `Running`, `ParkAck`, `Yield`)
 
 **`VcpuControlBlock`** (64 bytes, cache-line aligned):
 

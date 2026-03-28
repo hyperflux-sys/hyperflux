@@ -410,8 +410,8 @@ impl Dataplane {
 
     /// Actuate a reallocation decision.
     ///
-    /// Protocol: request donor park → wait for the reclaim-safe `ParkAck` /
-    /// `Parked` boundary → hand the reclaimed core to the recipient.
+    /// Protocol: request donor park → wait for the reclaim-safe `ParkAck`
+    /// boundary → hand the reclaimed core to the recipient.
     ///
     /// The donor stays in `Parked` after reclaim rather than transitioning to
     /// `Dormant`; guest execution remains behind the explicit wake boundary

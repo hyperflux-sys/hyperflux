@@ -20,7 +20,7 @@ Main VM struct managing vCPUs and memory.
 - `activate(id)` / `activate_on_core(id, core_id)` - Activate and optionally track core assignment
 - `request_park(id)` - Request safe parking
 - `deactivate(id)` - Transition from Parked/Yielded to Dormant
-- `bounded_wait_park_ack(id, timeout)` - Wait for park acknowledgment with timeout
+- `bounded_wait_park_ack(id, timeout)` - Wait for a guest `ParkAck` and then move the host lifecycle to `Parked`
 - `core_assignment(id)` - Get physical core assigned to a vCPU
 - `check_parked(id)` / `check_yielded(id)` - Poll vCPU control plane flags
 
@@ -31,7 +31,7 @@ Busy-poll shared-memory control plane for vCPU coordination.
 - `request_park(id)` / `activate(id)` / `activate_on_core(id, core_id)` / `deactivate(id)` - State transitions
 - `read_metrics_snapshot(id)` - Read a named `VcpuControlMetrics` snapshot via volatile reads from shared `VcpuControlBlock`
 - `read_metrics(id)` - Compatibility helper returning `(runqueue_depth, queue_delay_ns, yield_count, steal_count)`
-- `bounded_wait_park_ack(id, timeout)` - Tight-loop poll for ParkAck with configurable timeout
+- `bounded_wait_park_ack(id, timeout)` - Tight-loop poll for guest `ParkAck` with configurable timeout
 - `handle_io_status(vcpu_id, status_byte)` - Process guest I/O port writes (CONTROL_PORT)
 - `handle_mmio_write(addr, data)` / `handle_mmio_read(addr)` - Process guest MMIO to CONTROL_PLANE_BASE
 - `core_assignment(id)` / `num_vcpus()` / `vcpu_state(id)` - Query state

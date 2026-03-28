@@ -145,6 +145,9 @@ FluxOS writes status:
 - PARK_ACK: Safe to deschedule
 - YIELD: No work, idle
 
+The host's `Parked` lifecycle state is derived after `ParkAck`; FluxOS does
+not publish a second parked status.
+
 FluxOS also publishes guest-owned scheduler metrics into the shared control block:
 - `runqueue_depth`: runnable uThread count
 - `queue_delay_ns`: explicitly guest-owned but held at `0ns` until live publication is added
