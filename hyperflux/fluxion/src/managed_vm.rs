@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
-use hyperflux_vmm::orchestrator::VmPriorityClass;
+use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vm::{Vm, VmConfig};
 use hyperflux_vmm::{ForcedPreemption, control::TransitionError};
@@ -55,11 +55,50 @@ pub struct VmInfo {
     pub id: VmId,
     pub status: VmStatus,
     pub priority: VmPriorityClass,
+    pub guaranteed_cores: usize,
+    pub initial_cores: usize,
+    pub max_active_cores: usize,
     pub num_vcpus: usize,
     pub memory_mb: usize,
     pub elf_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<VmFaultInfo>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplicitWakeOutcome {
+    Pending,
+    KfluxCoreGranted(i32),
+    ShutdownAbort,
+    KfluxShutdownError,
+    AffinityWakeCompleted,
+    AffinityWakeCancelled,
+}
+
+#[cfg(test)]
+type ExplicitWakeTrace = Arc<std::sync::Mutex<Vec<Vec<ExplicitWakeOutcome>>>>;
+#[cfg(not(test))]
+type ExplicitWakeTrace = ();
+
+#[cfg(test)]
+fn new_explicit_wake_trace(num_vcpus: usize) -> ExplicitWakeTrace {
+    Arc::new(std::sync::Mutex::new(vec![Vec::new(); num_vcpus]))
+}
+
+#[cfg(not(test))]
+fn new_explicit_wake_trace(_num_vcpus: usize) -> ExplicitWakeTrace {}
+
+#[cfg(test)]
+fn record_explicit_wake_outcome(
+    trace: &ExplicitWakeTrace,
+    vcpu_id: usize,
+    outcome: ExplicitWakeOutcome,
+) {
+    let mut trace = trace.lock().expect("explicit wake trace mutex poisoned");
+    if let Some(slot) = trace.get_mut(vcpu_id) {
+        slot.push(outcome);
+    }
 }
 
 /// A VM managed by the Fluxion dataplane.
@@ -82,6 +121,8 @@ pub struct ManagedVm {
     pub vcpu_tids: Vec<i32>,
     /// Static host-side priority class for orchestrator decisions.
     pub priority: VmPriorityClass,
+    /// Host-side startup and elasticity policy.
+    pub scheduling: VmSchedulingConfig,
     pub fault: Option<VmFaultInfo>,
     /// Shared shutdown flag for vCPU threads.
     shutdown: Arc<AtomicBool>,
@@ -93,12 +134,20 @@ pub struct ManagedVm {
     pub serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
     /// kFlux handle for vCPU parking (None if kernel module not loaded).
     kflux: Option<Arc<KfluxHandle>>,
+    /// Test-only trace of how each explicit wake boundary completed.
+    explicit_wake_trace: ExplicitWakeTrace,
 }
 
 impl ManagedVm {
     /// Create a new managed VM (not yet booted).
     pub fn new(id: VmId, config: VmConfig) -> hyperflux_vmm::Result<Self> {
-        Self::new_with_priority(id, config, VmPriorityClass::BestEffort)
+        let num_vcpus = config.num_vcpus;
+        Self::new_with_priority_and_scheduling(
+            id,
+            config,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig::default_for_vcpus(num_vcpus),
+        )
     }
 
     /// Create a new managed VM (not yet booted) with an explicit priority class.
@@ -106,6 +155,22 @@ impl ManagedVm {
         id: VmId,
         config: VmConfig,
         priority: VmPriorityClass,
+    ) -> hyperflux_vmm::Result<Self> {
+        let num_vcpus = config.num_vcpus;
+        Self::new_with_priority_and_scheduling(
+            id,
+            config,
+            priority,
+            VmSchedulingConfig::default_for_vcpus(num_vcpus),
+        )
+    }
+
+    /// Create a new managed VM with explicit host-side scheduling policy.
+    pub fn new_with_priority_and_scheduling(
+        id: VmId,
+        config: VmConfig,
+        priority: VmPriorityClass,
+        scheduling: VmSchedulingConfig,
     ) -> hyperflux_vmm::Result<Self> {
         let num_vcpus = config.num_vcpus;
         let vm = Vm::new(config.clone())?;
@@ -120,12 +185,14 @@ impl ManagedVm {
             elf_path: None,
             vcpu_tids: Vec::new(),
             priority,
+            scheduling,
             fault: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
             vcpu_handles: Vec::new(),
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
+            explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
         })
     }
 
@@ -206,6 +273,7 @@ impl ManagedVm {
         let serial_output = self.serial_output.clone();
         let kflux = self.kflux.clone();
         let forced_preemption = self.forced_preemption.clone();
+        let explicit_wake_trace = self.explicit_wake_trace.clone();
 
         // Collect TIDs via a channel
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
@@ -216,6 +284,7 @@ impl ManagedVm {
             let serial_output = serial_output.clone();
             let kflux = kflux.clone();
             let forced_preemption = forced_preemption.clone();
+            let explicit_wake_trace = explicit_wake_trace.clone();
             let tid_tx = tid_tx.clone();
 
             let handle = std::thread::Builder::new()
@@ -232,6 +301,7 @@ impl ManagedVm {
                         serial_output,
                         kflux,
                         forced_preemption,
+                        explicit_wake_trace,
                     );
                 })
                 .map_err(|e| {
@@ -278,6 +348,7 @@ impl ManagedVm {
         serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
         kflux: Option<Arc<KfluxHandle>>,
         forced_preemption: Arc<ForcedPreemption>,
+        explicit_wake_trace: ExplicitWakeTrace,
     ) {
         let vcpu_id = vcpu.id();
         loop {
@@ -319,6 +390,7 @@ impl ManagedVm {
                             &shutdown,
                             &control,
                             kflux.as_ref(),
+                            &explicit_wake_trace,
                         ) {
                             continue;
                         }
@@ -364,6 +436,7 @@ impl ManagedVm {
                                 &shutdown,
                                 &control,
                                 kflux.as_ref(),
+                                &explicit_wake_trace,
                             );
                         }
                     }
@@ -405,14 +478,40 @@ impl ManagedVm {
         shutdown: &Arc<AtomicBool>,
         control: &Arc<ControlPlane>,
         kflux: Option<&Arc<KfluxHandle>>,
+        explicit_wake_trace: &ExplicitWakeTrace,
     ) -> bool {
+        #[cfg(test)]
+        record_explicit_wake_outcome(explicit_wake_trace, vcpu_id, ExplicitWakeOutcome::Pending);
+
         if let Some(kflux) = kflux {
             loop {
                 match kflux.park() {
-                    Ok(KfluxParkResult::CoreGranted(_)) => return true,
-                    Ok(KfluxParkResult::ShutdownAbort) => return false,
+                    Ok(KfluxParkResult::CoreGranted(core)) => {
+                        #[cfg(test)]
+                        record_explicit_wake_outcome(
+                            explicit_wake_trace,
+                            vcpu_id,
+                            ExplicitWakeOutcome::KfluxCoreGranted(core),
+                        );
+                        return true;
+                    }
+                    Ok(KfluxParkResult::ShutdownAbort) => {
+                        #[cfg(test)]
+                        record_explicit_wake_outcome(
+                            explicit_wake_trace,
+                            vcpu_id,
+                            ExplicitWakeOutcome::ShutdownAbort,
+                        );
+                        return false;
+                    }
                     Err(_) => {
                         if shutdown.load(Ordering::Acquire) {
+                            #[cfg(test)]
+                            record_explicit_wake_outcome(
+                                explicit_wake_trace,
+                                vcpu_id,
+                                ExplicitWakeOutcome::KfluxShutdownError,
+                            );
                             return false;
                         }
                     }
@@ -420,7 +519,19 @@ impl ManagedVm {
             }
         }
 
-        control.wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire))
+        let woke = control
+            .wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire));
+        #[cfg(test)]
+        record_explicit_wake_outcome(
+            explicit_wake_trace,
+            vcpu_id,
+            if woke {
+                ExplicitWakeOutcome::AffinityWakeCompleted
+            } else {
+                ExplicitWakeOutcome::AffinityWakeCancelled
+            },
+        );
+        woke
     }
 
     /// Check if the VM is still running.
@@ -567,6 +678,9 @@ impl ManagedVm {
                 VmStatus::Stopped
             },
             priority: self.priority,
+            guaranteed_cores: self.scheduling.guaranteed_cores,
+            initial_cores: self.scheduling.initial_cores,
+            max_active_cores: self.scheduling.max_active_cores,
             num_vcpus: self.config.num_vcpus,
             memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
             elf_path: self.elf_path.clone(),
@@ -574,9 +688,23 @@ impl ManagedVm {
         }
     }
 
+    pub fn scheduling(&self) -> VmSchedulingConfig {
+        self.scheduling
+    }
+
     #[cfg(test)]
     pub(crate) fn test_push_vcpu_handle(&mut self, handle: JoinHandle<()>) {
         self.vcpu_handles.push(handle);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_wake_outcomes(&self, vcpu_id: usize) -> Vec<ExplicitWakeOutcome> {
+        self.explicit_wake_trace
+            .lock()
+            .expect("explicit wake trace mutex poisoned")
+            .get(vcpu_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 

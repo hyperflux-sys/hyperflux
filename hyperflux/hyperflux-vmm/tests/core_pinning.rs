@@ -508,6 +508,9 @@ fn test_activate_after_yield_path() {
     // Start active
     vm.activate_on_core(0, 1);
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(1));
+    vm.control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest should report running after activation");
 
     vm.control.handle_io_status(0, ControlStatus::Yield as u8);
     assert_eq!(vm.vcpu_state(0), VcpuState::Yielded);

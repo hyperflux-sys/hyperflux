@@ -646,6 +646,12 @@ impl ControlPlane {
             {
                 Ok(())
             }
+            (VcpuState::Active(_), ControlStatus::Running)
+                if self.check_command(vcpu_id) == ControlCommand::Activate =>
+            {
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(())
+            }
             (VcpuState::Parking(_), ControlStatus::Running) => Ok(()),
             (VcpuState::Active(_), ControlStatus::Running) => Ok(()),
             // A ParkAck status that arrives after the host has already
@@ -947,6 +953,8 @@ mod tests {
         let cp = ControlPlane::new(2, memory.as_mut_ptr());
 
         cp.activate(0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
         cp.handle_mmio_write(CONTROL_PLANE_BASE + 1, &[ControlStatus::Yield as u8]);
 
         assert!(cp.check_yielded(0));
@@ -1047,6 +1055,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
         cp.handle_guest_status(0, ControlStatus::Yield)
             .expect("yield transition");
         cp.wake_on_core(0, 5).expect("wake yielded vcpu");
@@ -1061,6 +1071,8 @@ mod tests {
         let cp = std::sync::Arc::new(ControlPlane::new(1, memory.as_mut_ptr()));
 
         cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
         cp.handle_guest_status(0, ControlStatus::Yield)
             .expect("yield transition");
         let observed_seq = cp.wake_completion_seq(0);
@@ -1101,6 +1113,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
         cp.handle_guest_status(0, ControlStatus::Yield)
             .expect("yield transition");
         let observed_seq = cp.wake_completion_seq(0);

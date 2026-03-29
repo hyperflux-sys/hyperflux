@@ -27,7 +27,12 @@ Daemon entry point:
 Unix socket control server:
 - `ControlServer`: Listens on a Unix socket (default: `/var/run/fluxion.sock`)
 - Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
-- `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`
+- `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
+- `Create` now accepts host-side scheduling knobs:
+  - `guaranteed_cores`: hard post-boot floor
+  - `initial_cores`: best-effort bootstrap target
+  - `autostart`: sugar for `initial_cores = 1` when `initial_cores` is omitted
+  - `max_active_cores`: host-side elastic ceiling
 - `InternalCommand`: wraps `ApiCommand` + oneshot response channel for async dispatch to dataplane
 - Thread-safe via `mpsc` channel (control → dataplane)
 
@@ -41,16 +46,22 @@ Caladan-style dataplane polling loop:
   3. Run orchestrator policy (`plan_reallocations`)
   4. Actuate decisions (kFlux fast path or `sched_setaffinity` fallback)
   5. Clean up stopped VMs
+- `cmd_boot()` now has explicit bootstrap semantics:
+  - admit the VM's guaranteed floor against the managed core pool
+  - boot the VM
+  - satisfy `guaranteed_cores` as a hard requirement
+  - then try to reach `initial_cores` opportunistically
 - Dual-path actuation:
   - `actuate_via_kflux()`: writes to shared memory, flushes, spins for completion
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
-- VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`
+- VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`
 
 ### managed_vm.rs
 
 VM lifecycle wrapper for the dataplane:
 - `ManagedVm`: Wraps `Vm` + `ControlPlane` + vCPU thread management
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
+- `scheduling`: per-VM host policy (`guaranteed_cores`, `initial_cores`, `max_active_cores`)
 - `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with I/O handling, net backend, and control plane
 - `wait_shutdown()`: Aborts kFlux-parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
@@ -92,3 +103,4 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 2. **Caladan-inspired**: mirrors Caladan's iokernel with separate control + dataplane threads on dedicated cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.
+5. **Bootstrap policy is distinct from protection**: `initial_cores` controls eager startup, `guaranteed_cores` controls the hard floor, and `max_active_cores` controls elastic headroom.

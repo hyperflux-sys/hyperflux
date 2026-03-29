@@ -63,6 +63,18 @@ enum Command {
         /// Scheduling priority class for this VM.
         #[arg(long, default_value_t = PriorityArg::BestEffort)]
         priority: PriorityArg,
+        /// Hard floor of cores preserved for this VM after boot.
+        #[arg(long, default_value_t = 0)]
+        guaranteed_cores: usize,
+        /// Bootstrap target for the number of active cores after boot.
+        #[arg(long)]
+        initial_cores: Option<usize>,
+        /// Convenience flag for `--initial-cores 1` when `--initial-cores` is omitted.
+        #[arg(long, default_value_t = false)]
+        autostart: bool,
+        /// Host-side ceiling on simultaneously active cores for this VM.
+        #[arg(long)]
+        max_active_cores: Option<usize>,
     },
     /// Load an ELF binary and boot a VM.
     Boot {
@@ -120,8 +132,21 @@ fn main() {
             vcpus,
             memory,
             priority,
+            guaranteed_cores,
+            initial_cores,
+            autostart,
+            max_active_cores,
         } => {
-            json!({"cmd": "create", "vcpus": vcpus, "memory_mb": memory, "priority": priority})
+            json!({
+                "cmd": "create",
+                "vcpus": vcpus,
+                "memory_mb": memory,
+                "priority": priority,
+                "guaranteed_cores": guaranteed_cores,
+                "initial_cores": initial_cores,
+                "autostart": autostart,
+                "max_active_cores": max_active_cores,
+            })
         }
         Command::Boot { vm, elf } => {
             // Resolve relative path to absolute path client-side
@@ -311,6 +336,42 @@ mod tests {
         match cli.command {
             Command::Create { priority, .. } => {
                 assert!(matches!(priority, PriorityArg::LatencyCritical));
+            }
+            _ => panic!("expected create command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parses_create_scheduling_flags() {
+        let cli = Cli::try_parse_from([
+            "hf-ctl",
+            "create",
+            "--vcpus",
+            "4",
+            "--memory",
+            "64",
+            "--guaranteed-cores",
+            "1",
+            "--initial-cores",
+            "2",
+            "--autostart",
+            "--max-active-cores",
+            "3",
+        ])
+        .expect("parse create command with scheduling flags");
+
+        match cli.command {
+            Command::Create {
+                guaranteed_cores,
+                initial_cores,
+                autostart,
+                max_active_cores,
+                ..
+            } => {
+                assert_eq!(guaranteed_cores, 1);
+                assert_eq!(initial_cores, Some(2));
+                assert!(autostart);
+                assert_eq!(max_active_cores, Some(3));
             }
             _ => panic!("expected create command"),
         }

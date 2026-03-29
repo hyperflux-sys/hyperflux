@@ -1,16 +1,15 @@
-//! Dataplane: the Caladan-style orchestrator polling loop.
-//!
 //! Runs on a dedicated core, busy-polling VM metrics from shared memory
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
-//!
-//! Architecture mirrors Caladan's `iokernel/main.c:dataplane_loop()` +
-//! `iokernel/sched.c:sched_poll()`.
 
 use std::sync::Arc;
 use std::sync::mpsc;
 
 use hyperflux_vmm::KfluxHandle;
-use hyperflux_vmm::orchestrator::{Orchestrator, OrchestratorConfig, VmMetrics, VmPriorityClass};
+use hyperflux_vmm::control::VcpuState;
+use hyperflux_vmm::orchestrator::{
+    Orchestrator, OrchestratorConfig, ReallocationDecision, VmMetrics, VmPriorityClass,
+    VmSchedulingConfig,
+};
 use std::collections::HashSet;
 use tracing::{debug, error, info, warn};
 
@@ -28,6 +27,7 @@ type CoreAffinityHook = Arc<dyn Fn(i32, usize) -> bool + Send + Sync>;
 #[derive(Default)]
 struct DataplaneTestHooks {
     park_wait_result: Option<bool>,
+    park_wait_timeout: Option<std::time::Duration>,
     pool_affinity: Option<PoolAffinityHook>,
     core_affinity: Option<CoreAffinityHook>,
     force_kflux: bool,
@@ -125,7 +125,6 @@ impl Dataplane {
 
     /// The main polling loop. Runs forever on the dataplane core.
     ///
-    /// Mirrors Caladan's `dataplane_loop()`:
     /// 1. Process control commands (non-blocking)
     /// 2. Read metrics from all VMs (volatile reads from shm)
     /// 3. Run orchestrator policy
@@ -193,7 +192,19 @@ impl Dataplane {
                 vcpus,
                 memory_mb,
                 priority,
-            } => self.cmd_create(vcpus, memory_mb, priority),
+                guaranteed_cores,
+                initial_cores,
+                autostart,
+                max_active_cores,
+            } => self.cmd_create(
+                vcpus,
+                memory_mb,
+                priority,
+                guaranteed_cores,
+                initial_cores,
+                autostart,
+                max_active_cores,
+            ),
             ApiCommand::Boot { vm_id, elf_path } => self.cmd_boot(vm_id, &elf_path),
             ApiCommand::Destroy { vm_id } => self.cmd_destroy(vm_id),
             ApiCommand::List => self.cmd_list(),
@@ -213,7 +224,22 @@ impl Dataplane {
         vcpus: usize,
         memory_mb: usize,
         priority: VmPriorityClass,
+        guaranteed_cores: usize,
+        initial_cores: Option<usize>,
+        autostart: bool,
+        max_active_cores: Option<usize>,
     ) -> ApiResponse {
+        let scheduling = match Self::normalize_scheduling_config(
+            vcpus,
+            guaranteed_cores,
+            initial_cores,
+            autostart,
+            max_active_cores,
+        ) {
+            Ok(scheduling) => scheduling,
+            Err(message) => return ApiResponse::error(message),
+        };
+
         let config = hyperflux_vmm::vm::VmConfig {
             num_vcpus: vcpus,
             memory_size: (memory_mb as u64) * 1024 * 1024,
@@ -221,14 +247,28 @@ impl Dataplane {
 
         let vm_id = self.next_vm_id;
 
-        match ManagedVm::new_with_priority(vm_id, config, priority) {
+        match ManagedVm::new_with_priority_and_scheduling(vm_id, config, priority, scheduling) {
             Ok(vm) => {
                 self.vms.push(vm);
                 self.next_vm_id += 1;
-                info!(vm_id, vcpus, memory_mb, priority = ?priority, "VM created");
+                info!(
+                    vm_id,
+                    vcpus,
+                    memory_mb,
+                    priority = ?priority,
+                    guaranteed_cores = scheduling.guaranteed_cores,
+                    initial_cores = scheduling.initial_cores,
+                    max_active_cores = scheduling.max_active_cores,
+                    "VM created"
+                );
                 ApiResponse::ok_with_data(
                     format!("VM {vm_id} created"),
-                    serde_json::json!({ "vm_id": vm_id }),
+                    serde_json::json!({
+                        "vm_id": vm_id,
+                        "guaranteed_cores": scheduling.guaranteed_cores,
+                        "initial_cores": scheduling.initial_cores,
+                        "max_active_cores": scheduling.max_active_cores,
+                    }),
                 )
             }
             Err(e) => {
@@ -238,24 +278,63 @@ impl Dataplane {
         }
     }
 
+    fn normalize_scheduling_config(
+        vcpus: usize,
+        guaranteed_cores: usize,
+        initial_cores: Option<usize>,
+        autostart: bool,
+        max_active_cores: Option<usize>,
+    ) -> Result<VmSchedulingConfig, String> {
+        if vcpus == 0 {
+            return Err("VM must have at least one vCPU".to_string());
+        }
+
+        let max_active_cores = max_active_cores.unwrap_or(vcpus);
+        let initial_cores = initial_cores.unwrap_or(if autostart { 1 } else { 0 });
+
+        if guaranteed_cores > initial_cores {
+            return Err(format!(
+                "guaranteed_cores ({guaranteed_cores}) cannot exceed initial_cores ({initial_cores})"
+            ));
+        }
+
+        if initial_cores > max_active_cores {
+            return Err(format!(
+                "initial_cores ({initial_cores}) cannot exceed max_active_cores ({max_active_cores})"
+            ));
+        }
+
+        if max_active_cores > vcpus {
+            return Err(format!(
+                "max_active_cores ({max_active_cores}) cannot exceed vcpus ({vcpus})"
+            ));
+        }
+
+        Ok(VmSchedulingConfig {
+            guaranteed_cores,
+            initial_cores,
+            max_active_cores,
+        })
+    }
+
     fn cmd_boot(&mut self, vm_id: VmId, elf_path: &str) -> ApiResponse {
-        let vm = match self.vms.iter_mut().find(|vm| vm.id == vm_id) {
-            Some(vm) => vm,
+        let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
+            Some(idx) => idx,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
 
-        if vm.status != VmStatus::Created {
+        if self.vms[vm_idx].status != VmStatus::Created {
             return ApiResponse::error(format!(
                 "VM {vm_id} is already {:?}, cannot boot",
-                vm.status
+                self.vms[vm_idx].status
             ));
         }
 
         // Warn if the VM has more vCPUs than available cores
-        if vm.config.num_vcpus > self.vm_cores.len() {
+        if self.vms[vm_idx].config.num_vcpus > self.vm_cores.len() {
             warn!(
                 vm_id,
-                vcpus = vm.config.num_vcpus,
+                vcpus = self.vms[vm_idx].config.num_vcpus,
                 available_cores = self.vm_cores.len(),
                 "VM has more vCPUs than available VM cores — scheduling may not be optimal"
             );
@@ -266,13 +345,162 @@ impl Dataplane {
             return ApiResponse::error(format!("ELF file not found: {}", path.display()));
         }
 
-        match vm.boot(path, self.kflux.clone()) {
-            Ok(()) => ApiResponse::ok(format!("VM {vm_id} booted")),
-            Err(e) => {
-                error!(vm_id, error = %e, "Failed to boot VM");
-                ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"))
-            }
+        let scheduling = self.vms[vm_idx].scheduling();
+        let admitted_guarantees: usize = self
+            .vms
+            .iter()
+            .filter(|vm| vm.id != vm_id && vm.is_running())
+            .map(|vm| vm.scheduling.guaranteed_cores)
+            .sum();
+        if admitted_guarantees + scheduling.guaranteed_cores > self.vm_cores.len() {
+            return ApiResponse::error(format!(
+                "Cannot boot VM {vm_id}: guaranteed core budget would exceed managed core pool ({} + {} > {})",
+                admitted_guarantees,
+                scheduling.guaranteed_cores,
+                self.vm_cores.len()
+            ));
         }
+
+        if let Err(e) = self.vms[vm_idx].boot(path, self.kflux.clone()) {
+            error!(vm_id, error = %e, "Failed to boot VM");
+            return ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"));
+        }
+
+        let guaranteed_assigned = match self.try_bootstrap_vm_to_target(
+            vm_idx,
+            scheduling.guaranteed_cores,
+            true,
+        ) {
+            Ok(count) => count,
+            Err(message) => {
+                error!(vm_id, guaranteed_cores = scheduling.guaranteed_cores, %message, "Boot guarantee satisfaction failed");
+                self.vms[vm_idx].wait_shutdown();
+                return ApiResponse::error(format!("Failed to boot VM {vm_id}: {message}"));
+            }
+        };
+        let opportunistic_target = scheduling.initial_cores.saturating_sub(guaranteed_assigned);
+        let opportunistic_assigned =
+            match self.try_bootstrap_vm_to_target(vm_idx, opportunistic_target, false) {
+                Ok(count) => count,
+                Err(_) => 0,
+            };
+
+        let booted_active_cores = guaranteed_assigned + opportunistic_assigned;
+
+        ApiResponse::ok_with_data(
+            format!("VM {vm_id} booted"),
+            serde_json::json!({
+                "vm_id": vm_id,
+                "guaranteed_cores": scheduling.guaranteed_cores,
+                "initial_cores_target": scheduling.initial_cores,
+                "booted_active_cores": booted_active_cores,
+            }),
+        )
+    }
+
+    fn try_bootstrap_vm_to_target(
+        &mut self,
+        vm_idx: usize,
+        target_count: usize,
+        require_full_target: bool,
+    ) -> Result<usize, String> {
+        let vm_id = self.vms[vm_idx].id;
+        let mut assigned = 0usize;
+
+        while assigned < target_count {
+            if let Some(core_id) = self.find_free_core()
+                && let Some(vcpu_id) = self.next_inactive_vcpu(vm_idx)
+                && self.wake_vcpu(vm_idx, vcpu_id, core_id)
+            {
+                self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+                assigned += 1;
+                continue;
+            }
+
+            let Some(decision) = self.plan_boot_reallocation(vm_idx) else {
+                if require_full_target {
+                    return Err(format!(
+                        "could not satisfy bootstrap target of {} core(s) without violating donor floors",
+                        target_count
+                    ));
+                }
+                break;
+            };
+
+            let recipient_vcpu = decision.recipient_vcpu;
+            let expected_core = decision.core_id;
+            self.actuate(&decision);
+
+            if self.vms[vm_idx].control.vcpu_state(recipient_vcpu)
+                == VcpuState::Active(expected_core)
+            {
+                assigned += 1;
+                continue;
+            }
+
+            if require_full_target {
+                return Err(format!(
+                    "failed to reclaim a safe donor core for VM {} bootstrap",
+                    vm_id
+                ));
+            }
+            break;
+        }
+
+        Ok(assigned)
+    }
+
+    fn next_inactive_vcpu(&self, vm_idx: usize) -> Option<usize> {
+        (0..self.vms[vm_idx].config.num_vcpus).find(|&vcpu_id| {
+            matches!(
+                self.vms[vm_idx].control.vcpu_state(vcpu_id),
+                VcpuState::Dormant | VcpuState::Yielded | VcpuState::Parked
+            )
+        })
+    }
+
+    fn plan_boot_reallocation(&self, recipient_idx: usize) -> Option<ReallocationDecision> {
+        let recipient = &self.vms[recipient_idx];
+        let recipient_vcpu = self.next_inactive_vcpu(recipient_idx)?;
+        let recipient_id = recipient.id;
+        let recipient_priority = recipient.priority;
+        let now = std::time::Instant::now();
+
+        let mut donors = self.collect_metrics();
+        donors.retain(|metrics| {
+            metrics.vm_id != recipient_id
+                && self.orchestrator.can_vm_donate(metrics)
+                && recipient_priority.can_preempt(metrics.priority)
+        });
+        donors.sort_by(|a, b| self.orchestrator.donor_sort_order(a, b));
+
+        for donor in donors {
+            let Some(donor_vcpu) = donor.pick_donor_vcpu() else {
+                continue;
+            };
+            let Some(donor_core) = donor
+                .vcpus
+                .iter()
+                .find(|vcpu| vcpu.vcpu_id == donor_vcpu)
+                .and_then(|vcpu| vcpu.core_id)
+            else {
+                continue;
+            };
+
+            if !self.orchestrator.core_meets_min_hold_time(donor_core, now) {
+                continue;
+            }
+
+            return Some(ReallocationDecision {
+                donor_vm: donor.vm_id,
+                donor_vcpu,
+                recipient_vm: recipient_id,
+                recipient_vcpu,
+                core_id: donor_core,
+            });
+        }
+
+        None
     }
 
     fn cmd_destroy(&mut self, vm_id: VmId) -> ApiResponse {
@@ -313,9 +541,12 @@ impl Dataplane {
         let mut all_metrics = Vec::new();
         for vm in target_vms {
             if vm.status == VmStatus::Running {
-                let metrics = self
-                    .orchestrator
-                    .read_vm_metrics(vm.id, vm.priority, &vm.control);
+                let metrics = self.orchestrator.read_vm_metrics(
+                    vm.id,
+                    vm.priority,
+                    vm.scheduling(),
+                    &vm.control,
+                );
                 all_metrics.push(metrics);
             }
         }
@@ -385,10 +616,12 @@ impl Dataplane {
         let mut metrics = Vec::new();
         for vm in &self.vms {
             if vm.is_running() && !self.vm_has_pending_restore(vm.id) {
-                metrics.push(
-                    self.orchestrator
-                        .read_vm_metrics(vm.id, vm.priority, &vm.control),
-                );
+                metrics.push(self.orchestrator.read_vm_metrics(
+                    vm.id,
+                    vm.priority,
+                    vm.scheduling(),
+                    &vm.control,
+                ));
             }
         }
         metrics
@@ -443,7 +676,7 @@ impl Dataplane {
         };
 
         if self.uses_kflux_path() {
-            // ── kFlux path: direct handoff (Caladan ksched_park pattern) ──
+            // ── kFlux path: direct handoff ──
             //
             // Pre-stage the ACTIVATE command in kflux_shm BEFORE requesting
             // the donor to park. When the donor enters kflux_park(), it finds
@@ -753,9 +986,14 @@ impl Dataplane {
             return result;
         }
 
+        let timeout = self
+            .test_hooks
+            .park_wait_timeout
+            .unwrap_or(hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT);
+
         self.vms[vm_idx]
             .control
-            .bounded_wait_park_ack(vcpu_id, hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT)
+            .bounded_wait_park_ack(vcpu_id, timeout)
     }
 
     fn restore_kflux_core_owner(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {

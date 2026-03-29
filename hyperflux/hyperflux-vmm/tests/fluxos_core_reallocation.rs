@@ -4,6 +4,7 @@
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass,
+    VmSchedulingConfig,
 };
 
 // ─── Helper constructors ────────────────────────────────────────────
@@ -219,7 +220,16 @@ fn test_min_cores_constraint_prevents_donation() {
     let orch = Orchestrator::new(config);
 
     // Donor has exactly min_cores (2), cannot donate
-    let donor = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0), active(1, 1, 100, 0)]);
+    let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        0,
+        VmPriorityClass::BestEffort,
+        VmSchedulingConfig {
+            guaranteed_cores: 2,
+            initial_cores: 2,
+            max_active_cores: 2,
+        },
+        vec![active(0, 0, 100, 0), active(1, 1, 100, 0)],
+    );
 
     let needer = VmMetrics::from_vcpus(1, vec![active(0, 2, 50_000, 10), dormant(1)]);
 
@@ -400,7 +410,7 @@ fn test_vm_can_be_preempted_to_zero_cores_when_idle() {
 
     // VM 0: 1 active core, completely idle (low delay, no depth)
     let idle_vm = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0)]);
-    assert!(idle_vm.can_donate(1_000, 0)); // With min_cores=0, can donate its last core
+    assert!(idle_vm.can_donate(1_000)); // With floor 0, can donate its last core
 
     // VM 1: needs cores (high delay)
     let needy_vm = VmMetrics::from_vcpus(1, vec![active(0, 1, 50_000, 10), dormant(1)]);
@@ -421,7 +431,7 @@ fn test_vm_with_work_not_selected_as_donor_at_high_delay() {
 
     // VM 0: 1 core, HIGH delay → not a donor
     let busy_vm = VmMetrics::from_vcpus(0, vec![active(0, 0, 5_000, 8)]);
-    assert!(!busy_vm.can_donate(1_000, 0)); // delay (5000) >= threshold (1000)
+    assert!(!busy_vm.can_donate(1_000)); // delay (5000) >= threshold (1000)
 
     // VM 1: needs cores
     let needy_vm = VmMetrics::from_vcpus(1, vec![active(0, 1, 50_000, 10), dormant(1)]);
@@ -468,7 +478,7 @@ fn test_zero_core_vm_can_be_reactivated() {
     );
 
     // The dormant vCPU should be findable for activation
-    assert_eq!(zero_core.pick_dormant_vcpu(), Some(1));
+    assert_eq!(zero_core.pick_dormant_vcpu(), Some(0));
 
     // Plan reallocations should now be able to rescue this VM.
     let decisions = orch.plan_reallocations(&[donor, zero_core]);

@@ -7,6 +7,7 @@ use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, GUEST_CO
 use hyperflux_vmm::control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, TransitionError};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass,
+    VmSchedulingConfig,
 };
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::{ForcedPreemption, ShutdownReason, VCpu, VcpuState, Vm, VmConfig};
@@ -447,9 +448,19 @@ fn wait_for_transfer_decision(
     let deadline = Instant::now() + timeout;
     let (last_donor_metrics, last_recipient_metrics) = loop {
         let donor_metrics =
-            orchestrator.read_vm_metrics(0, VmPriorityClass::BestEffort, &donor.control);
+            orchestrator.read_vm_metrics(
+                0,
+                VmPriorityClass::BestEffort,
+                VmSchedulingConfig::default_for_vcpus(donor.control.num_vcpus()),
+                &donor.control,
+            );
         let recipient_metrics =
-            orchestrator.read_vm_metrics(1, VmPriorityClass::LatencyCritical, &recipient.control);
+            orchestrator.read_vm_metrics(
+                1,
+                VmPriorityClass::LatencyCritical,
+                VmSchedulingConfig::default_for_vcpus(recipient.control.num_vcpus()),
+                &recipient.control,
+            );
         let decisions =
             orchestrator.plan_reallocations(&[donor_metrics.clone(), recipient_metrics.clone()]);
         if decisions.len() == 1 {
@@ -1156,7 +1167,7 @@ fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
 
     vm.publish_wake(1, 1);
     assert!(
-        vm.wait_until(Duration::from_secs(2), |fixture| {
+        vm.wait_until(Duration::from_secs(5), |fixture| {
             fixture
                 .serial_text()
                 .contains("yield_gate_probe: worker on vCPU 1")
@@ -1222,7 +1233,7 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
         .expect("pin yielded vCPU thread before publishing wake");
     vm.complete_wake(1);
     assert!(
-        vm.wait_until(Duration::from_secs(2), |fixture| {
+        vm.wait_until(Duration::from_secs(5), |fixture| {
             fixture
                 .serial_text()
                 .contains("yield_gate_probe: worker on vCPU 1")

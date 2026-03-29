@@ -10,6 +10,7 @@
 //! - Makes queue-delay-driven allocation decisions
 //! - Actuates via kFlux shared memory (no syscalls in the hot path)
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -45,7 +46,7 @@ impl VmPriorityClass {
         }
     }
 
-    fn can_preempt(self, donor: Self) -> bool {
+    pub fn can_preempt(self, donor: Self) -> bool {
         !matches!((self, donor), (Self::BestEffort, Self::LatencyCritical))
     }
 }
@@ -68,6 +69,26 @@ impl FromStr for VmPriorityClass {
             "latency_critical" | "lc" => Ok(Self::LatencyCritical),
             "best_effort" | "be" => Ok(Self::BestEffort),
             _ => Err(format!("invalid VM priority class '{value}'")),
+        }
+    }
+}
+
+/// Host-side scheduling contract for a VM.
+///
+/// This is not guest ABI. It is purely provider-controlled scheduling policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VmSchedulingConfig {
+    pub guaranteed_cores: usize,
+    pub initial_cores: usize,
+    pub max_active_cores: usize,
+}
+
+impl VmSchedulingConfig {
+    pub fn default_for_vcpus(vcpus: usize) -> Self {
+        Self {
+            guaranteed_cores: 0,
+            initial_cores: 0,
+            max_active_cores: vcpus,
         }
     }
 }
@@ -132,6 +153,9 @@ pub struct VcpuMetrics {
 pub struct VmMetrics {
     pub vm_id: usize,
     pub priority: VmPriorityClass,
+    pub guaranteed_cores: usize,
+    pub initial_cores: usize,
+    pub max_active_cores: usize,
     pub vcpus: Vec<VcpuMetrics>,
     pub active_core_count: usize,
     pub avg_queue_delay_ns: u64,
@@ -144,13 +168,30 @@ pub struct VmMetrics {
 impl VmMetrics {
     /// Compute aggregate metrics from per-vCPU data.
     pub fn from_vcpus(vm_id: usize, vcpus: Vec<VcpuMetrics>) -> Self {
-        Self::from_vcpus_with_priority(vm_id, VmPriorityClass::BestEffort, vcpus)
+        let scheduling = VmSchedulingConfig::default_for_vcpus(vcpus.len());
+        Self::from_vcpus_with_priority_and_scheduling(
+            vm_id,
+            VmPriorityClass::BestEffort,
+            scheduling,
+            vcpus,
+        )
     }
 
     /// Compute aggregate metrics from per-vCPU data with an explicit priority class.
     pub fn from_vcpus_with_priority(
         vm_id: usize,
         priority: VmPriorityClass,
+        vcpus: Vec<VcpuMetrics>,
+    ) -> Self {
+        let scheduling = VmSchedulingConfig::default_for_vcpus(vcpus.len());
+        Self::from_vcpus_with_priority_and_scheduling(vm_id, priority, scheduling, vcpus)
+    }
+
+    /// Compute aggregate metrics from per-vCPU data with explicit host scheduling policy.
+    pub fn from_vcpus_with_priority_and_scheduling(
+        vm_id: usize,
+        priority: VmPriorityClass,
+        scheduling: VmSchedulingConfig,
         vcpus: Vec<VcpuMetrics>,
     ) -> Self {
         let active_core_count = vcpus
@@ -182,6 +223,9 @@ impl VmMetrics {
         Self {
             vm_id,
             priority,
+            guaranteed_cores: scheduling.guaranteed_cores,
+            initial_cores: scheduling.initial_cores,
+            max_active_cores: scheduling.max_active_cores,
             vcpus,
             active_core_count,
             avg_queue_delay_ns,
@@ -226,8 +270,8 @@ impl VmMetrics {
     /// the delay hasn't been measured yet, the VM may be incorrectly selected.
     /// The ACK-based protocol mitigates this: the guest won't ACK park if it
     /// has pending work, causing the host to timeout and skip the decision.
-    pub fn can_donate(&self, threshold_ns: u64, min_cores: usize) -> bool {
-        self.active_core_count > min_cores && self.avg_queue_delay_ns < threshold_ns
+    pub fn can_donate(&self, threshold_ns: u64) -> bool {
+        self.active_core_count > self.guaranteed_cores && self.avg_queue_delay_ns < threshold_ns
     }
 
     /// Pick the best vCPU to park (lowest queue depth among active vCPUs).
@@ -254,6 +298,10 @@ impl VmMetrics {
 
     pub fn can_receive_preempted_core_from(&self, donor: &Self) -> bool {
         self.priority.can_preempt(donor.priority)
+    }
+
+    pub fn surplus_cores(&self) -> usize {
+        self.active_core_count.saturating_sub(self.guaranteed_cores)
     }
 }
 
@@ -311,6 +359,7 @@ impl Orchestrator {
         &self,
         vm_id: usize,
         priority: VmPriorityClass,
+        scheduling: VmSchedulingConfig,
         control: &ControlPlane,
     ) -> VmMetrics {
         let num_vcpus = control.num_vcpus();
@@ -335,7 +384,30 @@ impl Orchestrator {
             });
         }
 
-        VmMetrics::from_vcpus_with_priority(vm_id, priority, vcpus)
+        VmMetrics::from_vcpus_with_priority_and_scheduling(vm_id, priority, scheduling, vcpus)
+    }
+
+    pub fn can_vm_donate(&self, metrics: &VmMetrics) -> bool {
+        metrics.can_donate(self.config.queue_delay_reclaim_threshold_ns)
+    }
+
+    pub fn can_vm_receive_more(&self, metrics: &VmMetrics) -> bool {
+        metrics.active_core_count < metrics.max_active_cores.min(self.config.max_cores_per_vm)
+    }
+
+    pub fn donor_sort_order(&self, a: &VmMetrics, b: &VmMetrics) -> Ordering {
+        a.priority
+            .donor_rank()
+            .cmp(&b.priority.donor_rank())
+            .then_with(|| a.avg_queue_delay_ns.cmp(&b.avg_queue_delay_ns))
+            .then_with(|| b.surplus_cores().cmp(&a.surplus_cores()))
+    }
+
+    pub fn core_meets_min_hold_time(&self, core_id: usize, now: Instant) -> bool {
+        !self.core_allocations.iter().any(|alloc| {
+            alloc.core_id == core_id
+                && now.duration_since(alloc.assigned_at) < self.config.min_hold_time
+        })
     }
 
     /// Run one iteration of the reallocation policy.
@@ -354,12 +426,7 @@ impl Orchestrator {
 
         let mut donors: Vec<&VmMetrics> = vm_metrics
             .iter()
-            .filter(|m| {
-                m.can_donate(
-                    self.config.queue_delay_reclaim_threshold_ns,
-                    self.config.min_cores_per_vm,
-                )
-            })
+            .filter(|m| self.can_vm_donate(m))
             .collect();
 
         // Sort: neediest VMs first, least-loaded donors first
@@ -369,12 +436,7 @@ impl Orchestrator {
                 .cmp(&a.priority.grant_rank())
                 .then_with(|| b.grant_pressure_ns().cmp(&a.grant_pressure_ns()))
         });
-        donors.sort_by(|a, b| {
-            a.priority
-                .donor_rank()
-                .cmp(&b.priority.donor_rank())
-                .then_with(|| a.avg_queue_delay_ns.cmp(&b.avg_queue_delay_ns))
-        });
+        donors.sort_by(|a, b| self.donor_sort_order(a, b));
 
         // Match donors to needers
         let mut donor_idx = 0;
@@ -425,12 +487,7 @@ impl Orchestrator {
             };
 
             // Check minimum hold time
-            let recently_assigned = self.core_allocations.iter().any(|alloc| {
-                alloc.core_id == core_id
-                    && now.duration_since(alloc.assigned_at) < self.config.min_hold_time
-            });
-
-            if recently_assigned {
+            if !self.core_meets_min_hold_time(core_id, now) {
                 donor_idx += 1;
                 continue;
             }
@@ -442,7 +499,7 @@ impl Orchestrator {
             };
 
             // Check max cores constraint for recipient
-            if needer.active_core_count >= self.config.max_cores_per_vm {
+            if !self.can_vm_receive_more(needer) {
                 continue;
             }
 
@@ -577,14 +634,22 @@ mod tests {
             make_active_vcpu(1, 1, 200, 0),
         ];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
-        assert!(metrics.can_donate(1_000, 1)); // 2 active, min 1
+        let metrics = VmMetrics {
+            guaranteed_cores: 1,
+            ..metrics
+        };
+        assert!(metrics.can_donate(1_000)); // 2 active, floor 1
     }
 
     #[test]
     fn test_cannot_donate_at_min_cores() {
         let vcpus = vec![make_active_vcpu(0, 0, 100, 0)];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
-        assert!(!metrics.can_donate(1_000, 1)); // 1 active = min, can't donate
+        let metrics = VmMetrics {
+            guaranteed_cores: 1,
+            ..metrics
+        };
+        assert!(!metrics.can_donate(1_000)); // 1 active = floor, can't donate
     }
 
     #[test]
@@ -686,6 +751,59 @@ mod tests {
 
         let decisions = orch.plan_reallocations(&[donor, needer]);
         assert_eq!(decisions.len(), 0, "Should not exceed max_cores_per_vm");
+    }
+
+    #[test]
+    fn test_plan_reallocations_respects_vm_guaranteed_floor() {
+        let orch = Orchestrator::with_defaults();
+
+        let donor = VmMetrics {
+            guaranteed_cores: 1,
+            ..VmMetrics::from_vcpus_with_priority(
+                0,
+                VmPriorityClass::BestEffort,
+                vec![make_active_vcpu(0, 0, 100, 0)],
+            )
+        };
+        let needer = VmMetrics::from_vcpus_with_priority(
+            1,
+            VmPriorityClass::LatencyCritical,
+            vec![make_active_vcpu(0, 1, 20_000, 3), make_dormant_vcpu(1)],
+        );
+
+        let decisions = orch.plan_reallocations(&[donor, needer]);
+        assert!(
+            decisions.is_empty(),
+            "donor must not drop below its guarantee"
+        );
+    }
+
+    #[test]
+    fn test_plan_reallocations_respects_vm_specific_max_active_cores() {
+        let orch = Orchestrator::with_defaults();
+
+        let donor = VmMetrics::from_vcpus_with_priority(
+            0,
+            VmPriorityClass::BestEffort,
+            vec![
+                make_active_vcpu(0, 0, 100, 0),
+                make_active_vcpu(1, 1, 100, 0),
+            ],
+        );
+        let needer = VmMetrics {
+            max_active_cores: 1,
+            ..VmMetrics::from_vcpus_with_priority(
+                1,
+                VmPriorityClass::LatencyCritical,
+                vec![make_active_vcpu(0, 2, 20_000, 4), make_dormant_vcpu(1)],
+            )
+        };
+
+        let decisions = orch.plan_reallocations(&[donor, needer]);
+        assert!(
+            decisions.is_empty(),
+            "recipient must not exceed its per-VM max_active_cores"
+        );
     }
 
     #[test]

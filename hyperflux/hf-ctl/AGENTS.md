@@ -10,13 +10,14 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 
 | Command   | Description                          | Arguments                        |
 | --------- | ------------------------------------ | -------------------------------- |
-| `create`  | Create a new VM                      | `--vcpus N --memory M` (MB)      |
+| `create`  | Create a new VM                      | `--vcpus N --memory M` plus optional scheduling flags |
 | `boot`    | Load an ELF binary and boot a VM     | `--vm ID --elf PATH`             |
 | `destroy` | Destroy a running VM                 | `--vm ID`                        |
 | `list`    | List all managed VMs                 | (none)                           |
 | `metrics` | Show live orchestrator metrics       | `--vm ID` (optional)             |
 | `info`    | Show Fluxion daemon status           | (none)                           |
 | `park`    | Request safe parking of a vCPU       | `--vm ID --vcpu ID`              |
+| `wake`    | Force-activate a dormant vCPU        | `--vm ID --vcpu ID --core ID`    |
 
 ## Usage
 
@@ -24,6 +25,12 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 # Create a VM with 4 vCPUs and 64MB memory
 hf-ctl create --vcpus 4 --memory 64
 # Output: vm_id (e.g., "0")
+
+# Create a VM with explicit host-side scheduling policy
+hf-ctl create --vcpus 4 --memory 64 --guaranteed-cores 1 --initial-cores 2 --max-active-cores 3
+
+# Convenience sugar: autostart means "try to start with one core"
+hf-ctl create --vcpus 2 --memory 64 --autostart
 
 # Boot with a guest ELF binary
 hf-ctl boot --vm 0 --elf ./path/to/guest.elf
@@ -36,9 +43,23 @@ hf-ctl metrics
 # Park a specific vCPU
 hf-ctl park --vm 0 --vcpu 2
 
+# Manually wake a dormant vCPU on a chosen core
+hf-ctl wake --vm 0 --vcpu 1 --core 7
+
 # Tear down
 hf-ctl destroy --vm 0
 ```
+
+`create` scheduling flags:
+- `--guaranteed-cores`: hard floor preserved after boot
+- `--initial-cores`: best-effort bootstrap target
+- `--autostart`: shorthand for `--initial-cores 1` when `--initial-cores` is omitted
+- `--max-active-cores`: host-side ceiling on simultaneously active cores
+
+Precedence:
+- explicit `--initial-cores` overrides `--autostart`
+- boot must satisfy `guaranteed_cores` or fail
+- boot only tries to satisfy the portion of `initial_cores` above the guarantee opportunistically
 
 ## Protocol
 
@@ -62,6 +83,7 @@ hf-ctl destroy --vm 0
 - `message`: human-readable status (printed with ✓/✗ prefix)
 - `data`: optional structured data (pretty-printed to stdout)
 - For `create` commands: outputs just the `vm_id` for scripting
+- `boot` responses now include the configured floor/target plus the actual number of active cores assigned at boot
 
 ## Dependencies
 
@@ -71,4 +93,4 @@ hf-ctl destroy --vm 0
 
 ## Tests
 
-`cargo test -p hf-ctl` — covers JSON command construction for all 7 command types.
+`cargo test -p hf-ctl` — covers JSON command construction for the CLI command set.

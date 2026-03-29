@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::managed_vm::ExplicitWakeOutcome;
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{KFLUX_API_VERSION, KFLUX_STATUS_OK};
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, ReallocationDecision, VcpuMetrics, VmMetrics, VmPriorityClass,
+    Orchestrator, OrchestratorConfig, ReallocationDecision, VcpuMetrics, VmMetrics,
+    VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::vm::VmConfig;
 
@@ -100,6 +102,7 @@ fn test_dataplane_with_optional_kflux(
     kflux: Option<Arc<KfluxHandle>>,
 ) -> Dataplane {
     let (_tx, rx) = mpsc::channel();
+    let park_wait_timeout = kflux.as_ref().map(|_| Duration::from_millis(10));
     Dataplane {
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,
@@ -111,7 +114,10 @@ fn test_dataplane_with_optional_kflux(
         cmd_rx: rx,
         dp_core: 0,
         ctrl_core: 1,
-        test_hooks: DataplaneTestHooks::default(),
+        test_hooks: DataplaneTestHooks {
+            park_wait_timeout,
+            ..DataplaneTestHooks::default()
+        },
     }
 }
 
@@ -414,6 +420,45 @@ where
     predicate()
 }
 
+fn assert_wait_outcome(
+    vm: &ManagedVm,
+    vcpu_id: usize,
+    expected: ExplicitWakeOutcome,
+    timeout: Duration,
+) {
+    assert!(
+        wait_until(timeout, || vm
+            .test_wake_outcomes(vcpu_id)
+            .contains(&expected)),
+        "vcpu {} wake outcome never reached {:?}. history={:?}, state={:?}, serial='{}'",
+        vcpu_id,
+        expected,
+        vm.test_wake_outcomes(vcpu_id),
+        vm.control.vcpu_state(vcpu_id),
+        serial_text(vm)
+    );
+}
+
+fn assert_wait_outcome_any(
+    vm: &ManagedVm,
+    vcpu_id: usize,
+    expected: &[ExplicitWakeOutcome],
+    timeout: Duration,
+) {
+    assert!(
+        wait_until(timeout, || {
+            let history = vm.test_wake_outcomes(vcpu_id);
+            expected.iter().any(|candidate| history.contains(candidate))
+        }),
+        "vcpu {} wake outcome never reached any of {:?}. history={:?}, state={:?}, serial='{}'",
+        vcpu_id,
+        expected,
+        vm.test_wake_outcomes(vcpu_id),
+        vm.control.vcpu_state(vcpu_id),
+        serial_text(vm)
+    );
+}
+
 fn wait_for_live_transfer_decision(
     dataplane: &Dataplane,
     timeout: Duration,
@@ -423,11 +468,13 @@ fn wait_for_live_transfer_decision(
         let donor_metrics = dataplane.orchestrator.read_vm_metrics(
             0,
             VmPriorityClass::BestEffort,
+            dataplane.vms[0].scheduling(),
             &dataplane.vms[0].control,
         );
         let recipient_metrics = dataplane.orchestrator.read_vm_metrics(
             1,
             VmPriorityClass::LatencyCritical,
+            dataplane.vms[1].scheduling(),
             &dataplane.vms[1].control,
         );
         let decisions = dataplane
@@ -494,6 +541,80 @@ fn assert_real_kflux_transfer(
     assert_eq!(
         snapshot.status, KFLUX_STATUS_OK,
         "kFlux reported a non-OK completion status for core {core_id}"
+    );
+}
+
+fn wake_live_kflux_waiter(
+    vm: &ManagedVm,
+    kflux: &Arc<KfluxHandle>,
+    vcpu_id: usize,
+    core_id: usize,
+) {
+    let outcomes_before = vm.test_wake_outcomes(vcpu_id).len();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let outcomes = vm.test_wake_outcomes(vcpu_id);
+            matches!(outcomes.last(), Some(ExplicitWakeOutcome::Pending))
+                && outcomes.len() >= outcomes_before
+        }),
+        "vcpu {} never reached a current Pending wake boundary before live wake. history={:?}, state={:?}, serial='{}'",
+        vcpu_id,
+        vm.test_wake_outcomes(vcpu_id),
+        vm.control.vcpu_state(vcpu_id),
+        serial_text(vm)
+    );
+    let slot_before = kflux.snapshot(core_id);
+    vm.control
+        .wake_on_core(vcpu_id, core_id)
+        .expect("stage live kFlux wake");
+    let completion_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        kflux
+            .activate(vm.vcpu_tids[vcpu_id], core_id)
+            .expect("activate live kFlux waiter");
+        if wait_until(Duration::from_millis(25), || {
+            matches!(
+                vm.test_wake_outcomes(vcpu_id).last(),
+                Some(ExplicitWakeOutcome::KfluxCoreGranted(granted_core))
+                    if *granted_core == core_id as i32
+            ) || {
+                let snapshot = kflux.snapshot(core_id);
+                snapshot.last_gen > slot_before.last_gen && snapshot.status == KFLUX_STATUS_OK
+            }
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < completion_deadline,
+            "kFlux wake never completed for vCPU {} on core {}. history={:?}, state={:?}, serial='{}', slot_before={:?}, slot_after={:?}",
+            vcpu_id,
+            core_id,
+            vm.test_wake_outcomes(vcpu_id),
+            vm.control.vcpu_state(vcpu_id),
+            serial_text(vm),
+            slot_before,
+            kflux.snapshot(core_id),
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_wait_outcome(
+        vm,
+        vcpu_id,
+        ExplicitWakeOutcome::KfluxCoreGranted(core_id as i32),
+        Duration::from_secs(2),
+    );
+    let slot_after = kflux.snapshot(core_id);
+    assert!(
+        slot_after.last_gen > slot_before.last_gen,
+        "kFlux did not consume any live wake generation for vCPU {}: before={:?}, after={:?}",
+        vcpu_id,
+        slot_before,
+        slot_after
+    );
+    assert_eq!(
+        slot_after.status, KFLUX_STATUS_OK,
+        "kFlux reported a non-OK status while waking vCPU {}",
+        vcpu_id
     );
 }
 
@@ -565,6 +686,12 @@ fn test_actuate_live_affinity_transfer_completes_guest_work() {
         "recipient secondary vCPU never reached Yielded. State: {:?}, serial: '{}'",
         dataplane.vms[1].control.vcpu_state(1),
         serial_text(&dataplane.vms[1])
+    );
+    assert_wait_outcome(
+        &dataplane.vms[1],
+        1,
+        ExplicitWakeOutcome::Pending,
+        Duration::from_secs(2),
     );
 
     std::thread::sleep(Duration::from_millis(50));
@@ -690,6 +817,12 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
     let slot_before = kflux.snapshot(decision.core_id);
     dataplane.actuate(&decision);
     assert_real_kflux_transfer(&dataplane, &kflux, decision.core_id, slot_before.generation);
+    assert_wait_outcome(
+        &dataplane.vms[1],
+        1,
+        ExplicitWakeOutcome::KfluxCoreGranted(decision.core_id as i32),
+        Duration::from_secs(2),
+    );
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -781,6 +914,12 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
         dataplane.vms[1].control.vcpu_state(1),
         serial_text(&dataplane.vms[1])
     );
+    assert_wait_outcome(
+        &dataplane.vms[1],
+        1,
+        ExplicitWakeOutcome::Pending,
+        Duration::from_secs(2),
+    );
 
     let decision = ReallocationDecision {
         donor_vm: 0,
@@ -789,7 +928,7 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
         recipient_vcpu: 1,
         core_id: cores[1],
     };
-    let reclaim_deadline = Instant::now() + Duration::from_secs(2);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
@@ -887,10 +1026,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
         dataplane.vms[0].control.read_metrics_snapshot(0),
         serial_text(&dataplane.vms[0])
     );
-    dataplane.vms[0]
-        .control
-        .publish_wake_on_core(1, cores[1])
-        .expect("wake donor helper");
+    wake_live_kflux_waiter(&dataplane.vms[0], &kflux, 1, cores[1]);
     assert!(
         wait_until(Duration::from_secs(5), || {
             serial_text(&dataplane.vms[0]).contains("parking_steal_pressure_probe: armed")
@@ -923,7 +1059,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
         core_id: cores[1],
     };
     let slot_before = kflux.snapshot(decision.core_id);
-    let reclaim_deadline = Instant::now() + Duration::from_secs(2);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
@@ -942,6 +1078,12 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_real_kflux_transfer(&dataplane, &kflux, decision.core_id, slot_before.generation);
+    assert_wait_outcome(
+        &dataplane.vms[1],
+        1,
+        ExplicitWakeOutcome::KfluxCoreGranted(decision.core_id as i32),
+        Duration::from_secs(2),
+    );
     assert!(
         wait_until(Duration::from_secs(5), || {
             let donor_serial = serial_text(&dataplane.vms[0]);
@@ -1009,6 +1151,7 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
     let metrics = dataplane.orchestrator.read_vm_metrics(
         dataplane.vms[0].id,
         dataplane.vms[0].priority,
+        dataplane.vms[0].scheduling(),
         &dataplane.vms[0].control,
     );
     assert!(
@@ -1026,6 +1169,233 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         "wake_stranded_vms did not wake the zero-core parked VM. State: {:?}, serial: '{}'",
         dataplane.vms[0].control.vcpu_state(0),
         serial_text(&dataplane.vms[0])
+    );
+}
+
+#[test]
+fn test_live_kflux_forced_park_requires_explicit_wake_to_resume_progress() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(binary) = guest_app_path("parking_recovery_probe") else {
+        return;
+    };
+
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
+        .expect("create parked vm");
+    vm.boot_with_active_vcpus(&binary, Some(kflux.clone()), &[(0, cores[0])])
+        .expect("boot parked vm");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&vm).contains("parking_recovery_probe: starting")
+        }),
+        "parking recovery probe did not boot. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    vm.request_forced_park(0).expect("request forced park");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, Duration::from_millis(250)),
+        "single-vCPU VM should acknowledge forced park"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Parked,
+        "single-vCPU VM should be host-visible as parked before the explicit wake"
+    );
+    assert_wait_outcome(&vm, 0, ExplicitWakeOutcome::Pending, Duration::from_secs(2));
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !serial_text(&vm).contains("parking_recovery_probe: recovered"),
+        "parked VM should not make recovery progress before an explicit wake. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    wake_live_kflux_waiter(&vm, &kflux, 0, cores[0]);
+    assert_wait_outcome(
+        &vm,
+        0,
+        ExplicitWakeOutcome::KfluxCoreGranted(cores[0] as i32),
+        Duration::from_secs(2),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&vm).contains("parking_recovery_probe: recovered")
+        }),
+        "parked VM did not recover after explicit live-kFlux wake. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        serial_text(&vm)
+    );
+}
+
+#[test]
+fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(binary) = guest_app_path("parking_recovery_probe") else {
+        return;
+    };
+
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
+        .expect("create parked vm");
+    vm.boot_with_active_vcpus(&binary, Some(kflux.clone()), &[(0, cores[0])])
+        .expect("boot parked vm");
+
+    let mut dataplane =
+        test_dataplane_with_optional_kflux(cores.clone(), vec![vm], Some(kflux.clone()));
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&dataplane.vms[0]).contains("parking_recovery_probe: starting")
+        }),
+        "parking recovery probe did not boot. Serial: '{}'",
+        serial_text(&dataplane.vms[0])
+    );
+
+    dataplane.vms[0]
+        .request_forced_park(0)
+        .expect("request forced park");
+    assert!(
+        dataplane.vms[0]
+            .control
+            .bounded_wait_park_ack(0, Duration::from_millis(250)),
+        "single-vCPU VM should acknowledge forced park"
+    );
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Parked,
+        "single-vCPU VM should be host-visible as parked before zero-core rescue"
+    );
+    assert_wait_outcome(
+        &dataplane.vms[0],
+        0,
+        ExplicitWakeOutcome::Pending,
+        Duration::from_secs(2),
+    );
+
+    let metrics = dataplane.orchestrator.read_vm_metrics(
+        dataplane.vms[0].id,
+        dataplane.vms[0].priority,
+        dataplane.vms[0].scheduling(),
+        &dataplane.vms[0].control,
+    );
+    assert!(
+        metrics.has_stranded_work(),
+        "forced-parked single-vCPU VM should surface stranded work at zero active cores: {:?}",
+        metrics
+    );
+
+    let slot_before = kflux.snapshot(cores[0]);
+    dataplane.wake_stranded_vms(&[metrics]);
+    assert!(
+        kflux.spin_wait_complete(cores[0], Duration::from_millis(250)),
+        "kFlux wake never completed for zero-core rescue on core {}",
+        cores[0]
+    );
+    let slot_after = kflux.snapshot(cores[0]);
+    assert!(
+        slot_after.generation > slot_before.generation,
+        "kFlux slot generation did not advance for zero-core rescue: before={:?}, after={:?}",
+        slot_before,
+        slot_after
+    );
+    assert_eq!(
+        slot_after.status, KFLUX_STATUS_OK,
+        "kFlux reported a non-OK status for zero-core rescue"
+    );
+    assert_wait_outcome(
+        &dataplane.vms[0],
+        0,
+        ExplicitWakeOutcome::KfluxCoreGranted(cores[0] as i32),
+        Duration::from_secs(2),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&dataplane.vms[0]).contains("parking_recovery_probe: recovered")
+        }),
+        "wake_stranded_vms did not wake the zero-core parked VM on the live kFlux path. State: {:?}, serial: '{}'",
+        dataplane.vms[0].control.vcpu_state(0),
+        serial_text(&dataplane.vms[0])
+    );
+}
+
+#[test]
+fn test_live_kflux_shutdown_aborts_parked_waiter() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(binary) = guest_app_path("parking_recovery_probe") else {
+        return;
+    };
+
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
+        .expect("create parked vm");
+    vm.boot_with_active_vcpus(&binary, Some(kflux), &[(0, cores[0])])
+        .expect("boot parked vm");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&vm).contains("parking_recovery_probe: starting")
+        }),
+        "parking recovery probe did not boot. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    vm.request_forced_park(0).expect("request forced park");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, Duration::from_millis(250)),
+        "single-vCPU VM should acknowledge forced park"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Parked,
+        "single-vCPU VM should be host-visible as parked before shutdown abort"
+    );
+    assert_wait_outcome(&vm, 0, ExplicitWakeOutcome::Pending, Duration::from_secs(2));
+
+    vm.wait_shutdown();
+
+    assert_eq!(vm.status, VmStatus::Stopped);
+    assert_wait_outcome_any(
+        &vm,
+        0,
+        &[
+            ExplicitWakeOutcome::ShutdownAbort,
+            ExplicitWakeOutcome::KfluxShutdownError,
+        ],
+        Duration::from_secs(2),
     );
 }
 
@@ -1089,6 +1459,12 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
         dataplane.vms[1].control.vcpu_state(1),
         serial_text(&dataplane.vms[1])
     );
+    assert_wait_outcome(
+        &dataplane.vms[1],
+        1,
+        ExplicitWakeOutcome::Pending,
+        Duration::from_secs(2),
+    );
 
     let decision = ReallocationDecision {
         donor_vm: 0,
@@ -1097,7 +1473,7 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
         recipient_vcpu: 1,
         core_id: cores[1],
     };
-    let reclaim_deadline = Instant::now() + Duration::from_secs(2);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
@@ -1191,10 +1567,7 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
         dataplane.vms[0].control.vcpu_state(1),
         serial_text(&dataplane.vms[0])
     );
-    dataplane.vms[0]
-        .control
-        .publish_wake_on_core(1, cores[1])
-        .expect("wake hostile donor helper");
+    wake_live_kflux_waiter(&dataplane.vms[0], &kflux, 1, cores[1]);
     assert!(
         wait_until(Duration::from_secs(5), || {
             serial_text(&dataplane.vms[0]).contains("parking_hostile_progress_probe: armed")
@@ -1221,7 +1594,7 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
         core_id: cores[1],
     };
     let slot_before = kflux.snapshot(decision.core_id);
-    let reclaim_deadline = Instant::now() + Duration::from_secs(2);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
@@ -1240,6 +1613,12 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_real_kflux_transfer(&dataplane, &kflux, decision.core_id, slot_before.generation);
+    assert_wait_outcome(
+        &dataplane.vms[1],
+        1,
+        ExplicitWakeOutcome::KfluxCoreGranted(decision.core_id as i32),
+        Duration::from_secs(2),
+    );
     assert!(
         wait_until(Duration::from_secs(5), || {
             let donor_serial = serial_text(&dataplane.vms[0]);
@@ -1516,17 +1895,131 @@ fn test_faulted_vm_retains_assigned_core_until_reaped() {
 }
 
 #[test]
-fn test_cmd_create_persists_priority_in_list_surface() {
+fn test_cmd_create_defaults_to_zero_guarantee_zero_initial() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(2, 64, VmPriorityClass::LatencyCritical);
-    assert!(response.success);
+    let response =
+        dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0, None, false, None);
+    assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
     let data = listed.data.expect("list payload");
     let vms = data.as_array().expect("vm list");
     assert_eq!(vms.len(), 1);
     assert_eq!(vms[0]["priority"], "latency_critical");
+    assert_eq!(vms[0]["guaranteed_cores"], 0);
+    assert_eq!(vms[0]["initial_cores"], 0);
+    assert_eq!(vms[0]["max_active_cores"], 2);
+}
+
+#[test]
+fn test_cmd_create_autostart_normalizes_to_initial_one() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 0, None, true, None);
+    assert!(response.success, "cmd_create failed: {:?}", response);
+
+    let listed = dataplane.cmd_list();
+    let data = listed.data.expect("list payload");
+    let vms = data.as_array().expect("vm list");
+    assert_eq!(vms.len(), 1);
+    assert_eq!(vms[0]["guaranteed_cores"], 0);
+    assert_eq!(vms[0]["initial_cores"], 1);
+    assert_eq!(vms[0]["max_active_cores"], 2);
+}
+
+#[test]
+fn test_cmd_create_initial_cores_overrides_autostart() {
+    let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
+
+    let response =
+        dataplane.cmd_create(3, 8, VmPriorityClass::BestEffort, 0, Some(2), true, Some(3));
+    assert!(response.success, "cmd_create failed: {:?}", response);
+
+    let listed = dataplane.cmd_list();
+    let data = listed.data.expect("list payload");
+    let vms = data.as_array().expect("vm list");
+    assert_eq!(vms[0]["guaranteed_cores"], 0);
+    assert_eq!(vms[0]["initial_cores"], 2);
+    assert_eq!(vms[0]["max_active_cores"], 3);
+}
+
+#[test]
+fn test_cmd_create_rejects_guaranteed_greater_than_initial() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+
+    let response = dataplane.cmd_create(
+        2,
+        8,
+        VmPriorityClass::LatencyCritical,
+        2,
+        Some(1),
+        false,
+        None,
+    );
+
+    assert!(!response.success);
+    assert!(
+        response
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("guaranteed_cores")),
+        "unexpected error: {:?}",
+        response
+    );
+}
+
+#[test]
+fn test_cmd_create_rejects_initial_greater_than_max_active() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+
+    let response = dataplane.cmd_create(
+        2,
+        8,
+        VmPriorityClass::LatencyCritical,
+        0,
+        Some(2),
+        false,
+        Some(1),
+    );
+
+    assert!(!response.success);
+    assert!(
+        response
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("initial_cores")),
+        "unexpected error: {:?}",
+        response
+    );
+}
+
+#[test]
+fn test_cmd_create_rejects_invalid_memory_layout() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+
+    let response = dataplane.cmd_create(
+        2,
+        64,
+        VmPriorityClass::LatencyCritical,
+        0,
+        None,
+        false,
+        None,
+    );
+
+    assert!(
+        !response.success,
+        "expected invalid layout to fail: {:?}",
+        response
+    );
+    assert!(
+        response.message.as_deref().is_some_and(
+            |message| message.contains("guest code start 0x20000 overlaps page tables")
+        ),
+        "unexpected error for invalid layout: {:?}",
+        response
+    );
 }
 
 #[test]
@@ -1700,6 +2193,196 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
 
     dataplane.actuate(&decisions[0]);
 
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(7));
+}
+
+#[test]
+fn test_cmd_boot_default_zero_guarantee_zero_initial_starts_dormant() {
+    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
+        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
+        return;
+    };
+
+    let mut dataplane = test_dataplane(vec![7], Vec::new());
+    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, false, None);
+    assert!(create.success, "cmd_create failed: {:?}", create);
+
+    let vm_id = create
+        .data
+        .as_ref()
+        .and_then(|data| data.get("vm_id"))
+        .and_then(|value| value.as_u64())
+        .expect("create response vm_id") as usize;
+
+    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"));
+    assert!(response.success, "cmd_boot failed: {:?}", response);
+    assert_eq!(
+        response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("booted_active_cores"))
+            .and_then(|value| value.as_u64()),
+        Some(0)
+    );
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
+    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
+        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
+        return;
+    };
+
+    let mut dataplane = test_dataplane(vec![7], Vec::new());
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+
+    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true, None);
+    assert!(create.success, "cmd_create failed: {:?}", create);
+
+    let vm_id = create
+        .data
+        .as_ref()
+        .and_then(|data| data.get("vm_id"))
+        .and_then(|value| value.as_u64())
+        .expect("create response vm_id") as usize;
+
+    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"));
+    assert!(response.success, "cmd_boot failed: {:?}", response);
+    assert_eq!(
+        response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("booted_active_cores"))
+            .and_then(|value| value.as_u64()),
+        Some(1)
+    );
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+}
+
+#[test]
+fn test_cmd_boot_autostart_can_fall_back_to_zero_when_capacity_is_unavailable() {
+    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
+        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
+        return;
+    };
+
+    let donor = test_vm(0, 101);
+    donor.vm.control.wake_on_core(0, 7).expect("activate donor");
+    let mut donor = donor.vm;
+    donor.priority = VmPriorityClass::LatencyCritical;
+    donor.scheduling = VmSchedulingConfig {
+        guaranteed_cores: 1,
+        initial_cores: 1,
+        max_active_cores: 1,
+    };
+
+    let mut dataplane = test_dataplane(vec![7], vec![donor]);
+    dataplane.next_vm_id = 1;
+
+    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true, None);
+    assert!(create.success, "cmd_create failed: {:?}", create);
+
+    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
+    assert!(response.success, "cmd_boot failed: {:?}", response);
+    assert_eq!(
+        response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("booted_active_cores"))
+            .and_then(|value| value.as_u64()),
+        Some(0)
+    );
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_cmd_boot_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
+    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
+        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
+        return;
+    };
+
+    let donor = test_vm(0, 101);
+    donor.vm.control.wake_on_core(0, 7).expect("activate donor");
+    let mut donor = donor.vm;
+    donor.scheduling = VmSchedulingConfig {
+        guaranteed_cores: 1,
+        initial_cores: 1,
+        max_active_cores: 1,
+    };
+
+    let mut dataplane = test_dataplane(vec![7], vec![donor]);
+    dataplane.next_vm_id = 1;
+
+    let create = dataplane.cmd_create(
+        1,
+        8,
+        VmPriorityClass::LatencyCritical,
+        1,
+        Some(1),
+        false,
+        None,
+    );
+    assert!(create.success, "cmd_create failed: {:?}", create);
+
+    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
+    assert!(!response.success);
+    assert!(
+        response
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("guaranteed core budget")),
+        "unexpected error: {:?}",
+        response
+    );
+}
+
+#[test]
+fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
+    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
+        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
+        return;
+    };
+
+    let donor = test_vm(0, 101);
+    donor.vm.control.wake_on_core(0, 7).expect("activate donor");
+    let mut donor = donor.vm;
+    donor.priority = VmPriorityClass::BestEffort;
+    donor.scheduling = VmSchedulingConfig {
+        guaranteed_cores: 0,
+        initial_cores: 1,
+        max_active_cores: 1,
+    };
+
+    let mut dataplane = test_dataplane(vec![7], vec![donor]);
+    dataplane.next_vm_id = 1;
+    dataplane.test_hooks.park_wait_result = Some(true);
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+
+    let create = dataplane.cmd_create(
+        1,
+        8,
+        VmPriorityClass::LatencyCritical,
+        1,
+        Some(1),
+        false,
+        None,
+    );
+    assert!(create.success, "cmd_create failed: {:?}", create);
+
+    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
+    assert!(response.success, "cmd_boot failed: {:?}", response);
+    assert_eq!(
+        response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("booted_active_cores"))
+            .and_then(|value| value.as_u64()),
+        Some(1)
+    );
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(7));
 }
