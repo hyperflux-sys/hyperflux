@@ -1,17 +1,20 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::sched::{TestProbeEvent, configure_test_probe_port, emit_test_probe_event};
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main, vcpus = 2);
 
+const TEST_PROBE_PORT: u16 = 0x511;
 const NUM_WORKERS: usize = 40;
 const WORKER_SPIN_ITERS: usize = 40_000;
 
 static COMPLETED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn main() {
+    configure_test_probe_port(TEST_PROBE_PORT);
+    emit_test_probe_event(TestProbeEvent::Armed);
     serial_println!("yield_gate_probe: armed");
 
     for _ in 0..200_000 {
@@ -31,11 +34,11 @@ fn main() {
         handle.expect("missing handle").join();
     }
 
+    emit_test_probe_event(TestProbeEvent::Completed);
     serial_println!("yield_gate_probe: done");
 }
 
 fn worker() {
-    serial_println!("yield_gate_probe: worker on vCPU {}", get_vcpu_id());
     for _ in 0..WORKER_SPIN_ITERS {
         core::hint::spin_loop();
     }

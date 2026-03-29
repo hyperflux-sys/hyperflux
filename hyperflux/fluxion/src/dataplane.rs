@@ -986,10 +986,13 @@ impl Dataplane {
             return result;
         }
 
+        #[cfg(test)]
         let timeout = self
             .test_hooks
             .park_wait_timeout
             .unwrap_or(hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT);
+        #[cfg(not(test))]
+        let timeout = hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT;
 
         self.vms[vm_idx]
             .control

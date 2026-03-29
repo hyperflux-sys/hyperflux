@@ -2,7 +2,7 @@ use alloc::alloc::Layout;
 use alloc::boxed::Box;
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering, compiler_fence};
 
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus, PAGE_SIZE,
@@ -23,6 +23,35 @@ use crate::thread::{
 
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
+static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
+
+#[repr(u8)]
+pub enum TestProbeEvent {
+    Armed = 1,
+    WakeObserved = 2,
+    Completed = 3,
+}
+
+pub fn configure_test_probe_port(port: u16) {
+    TEST_PROBE_PORT.store(port, Ordering::Release);
+}
+
+pub fn emit_test_probe_event(event: TestProbeEvent) {
+    let port = TEST_PROBE_PORT.load(Ordering::Acquire);
+    if port == 0 {
+        return;
+    }
+
+    let value = ((get_vcpu_id() as u16) << 8) | event as u16;
+    unsafe {
+        asm!(
+            "out dx, ax",
+            in("dx") port,
+            in("ax") value,
+            options(nostack, preserves_flags)
+        );
+    }
+}
 
 #[repr(C)]
 struct RunQueue {
@@ -572,6 +601,7 @@ impl Scheduler {
     fn resume_after_activate(&mut self) {
         self.clear_pending_park_request();
         self.write_status(ControlStatus::Running);
+        emit_test_probe_event(TestProbeEvent::WakeObserved);
     }
 
     pub fn enter_parking(&mut self) {

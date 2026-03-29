@@ -136,6 +136,12 @@ pub enum LifecycleOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestStatusAction {
+    Continue,
+    WaitForWake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionError {
     IllegalTransition { from: VcpuState, op: LifecycleOp },
 }
@@ -622,14 +628,18 @@ impl ControlPlane {
     ///
     /// Called by vCPU threads when the guest writes to the control port.
     /// Uses atomic load/store — no lock needed.
-    pub fn handle_io_status(&self, vcpu_id: usize, status_byte: u8) {
+    pub fn handle_io_status(&self, vcpu_id: usize, status_byte: u8) -> GuestStatusAction {
         if vcpu_id >= self.num_vcpus {
-            return;
+            return GuestStatusAction::Continue;
         }
 
         let status = ControlStatus::from(status_byte);
-        if let Err(error) = self.handle_guest_status(vcpu_id, status) {
-            warn!(vcpu_id, ?status, ?error, "guest status rejected");
+        match self.handle_guest_status(vcpu_id, status) {
+            Ok(action) => action,
+            Err(error) => {
+                warn!(vcpu_id, ?status, ?error, "guest status rejected");
+                GuestStatusAction::Continue
+            }
         }
     }
 
@@ -637,23 +647,23 @@ impl ControlPlane {
         &self,
         vcpu_id: usize,
         status: ControlStatus,
-    ) -> std::result::Result<(), TransitionError> {
+    ) -> std::result::Result<GuestStatusAction, TransitionError> {
         let current = self.vcpu_state(vcpu_id);
         match (current, status) {
-            (_, ControlStatus::Idle) => Ok(()),
+            (_, ControlStatus::Idle) => Ok(GuestStatusAction::Continue),
             (VcpuState::Active(_), ControlStatus::Running)
                 if self.check_command(vcpu_id) == ControlCommand::ParkRequest =>
             {
-                Ok(())
+                Ok(GuestStatusAction::Continue)
             }
             (VcpuState::Active(_), ControlStatus::Running)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
                 self.write_command(vcpu_id, ControlCommand::None);
-                Ok(())
+                Ok(GuestStatusAction::Continue)
             }
-            (VcpuState::Parking(_), ControlStatus::Running) => Ok(()),
-            (VcpuState::Active(_), ControlStatus::Running) => Ok(()),
+            (VcpuState::Parking(_), ControlStatus::Running) => Ok(GuestStatusAction::Continue),
+            (VcpuState::Active(_), ControlStatus::Running) => Ok(GuestStatusAction::Continue),
             // A ParkAck status that arrives after the host has already
             // canceled or completed a wake is stale. Keep the vCPU runnable
             // instead of surfacing a noisy transition error or reverting it
@@ -661,25 +671,25 @@ impl ControlPlane {
             (VcpuState::Active(_), ControlStatus::ParkAck)
                 if self.consume_stale_park_status(vcpu_id) =>
             {
-                Ok(())
+                Ok(GuestStatusAction::Continue)
             }
             (VcpuState::Parking(_), ControlStatus::ParkAck)
             | (VcpuState::Parked, ControlStatus::ParkAck) => {
                 self.set_state(vcpu_id, VcpuState::Parked);
                 self.write_command(vcpu_id, ControlCommand::None);
-                Ok(())
+                Ok(GuestStatusAction::WaitForWake)
             }
             // A late Yield from the pre-wake epoch must not override an
             // in-flight Activate command or the guest can miss the wake.
             (VcpuState::Active(_), ControlStatus::Yield)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
-                Ok(())
+                Ok(GuestStatusAction::Continue)
             }
             (VcpuState::Active(_), ControlStatus::Yield) => {
                 self.set_state(vcpu_id, VcpuState::Yielded);
                 self.write_command(vcpu_id, ControlCommand::None);
-                Ok(())
+                Ok(GuestStatusAction::WaitForWake)
             }
             (state, guest_status) => Err(Self::illegal_transition(
                 state,
@@ -1066,6 +1076,23 @@ mod tests {
     }
 
     #[test]
+    fn test_yield_status_requests_explicit_wake_wait() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+
+        let action = cp
+            .handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+
+        assert_eq!(action, GuestStatusAction::WaitForWake);
+        assert_eq!(cp.state(0), VcpuState::Yielded);
+    }
+
+    #[test]
     fn test_wait_for_wake_completion_returns_after_complete_wake() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = std::sync::Arc::new(ControlPlane::new(1, memory.as_mut_ptr()));
@@ -1100,9 +1127,11 @@ mod tests {
             .expect("initial yield transition");
         cp.wake_on_core(0, 5).expect("stage wake");
 
-        cp.handle_guest_status(0, ControlStatus::Yield)
+        let action = cp
+            .handle_guest_status(0, ControlStatus::Yield)
             .expect("ignore stale yield after wake");
 
+        assert_eq!(action, GuestStatusAction::Continue);
         assert_eq!(cp.state(0), VcpuState::Active(5));
         assert_eq!(cp.check_command(0), ControlCommand::Activate);
     }

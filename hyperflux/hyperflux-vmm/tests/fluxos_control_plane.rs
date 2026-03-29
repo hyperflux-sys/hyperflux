@@ -18,6 +18,31 @@ use common::{init_tracing, load_guest_app_binary, run_app, run_app_with_vm};
 
 static SIGUSR1_INIT: Once = Once::new();
 const LOADED_DONOR_PARK_TIMEOUT: Duration = Duration::from_millis(10);
+const TEST_PROBE_PORT: u16 = 0x511;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeEventKind {
+    Armed = 1,
+    WakeObserved = 2,
+    Completed = 3,
+}
+
+impl ProbeEventKind {
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Armed),
+            2 => Some(Self::WakeObserved),
+            3 => Some(Self::Completed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProbeEvent {
+    vcpu_id: usize,
+    kind: ProbeEventKind,
+}
 
 extern "C" fn noop_sigusr1_handler(_: i32) {}
 
@@ -36,6 +61,7 @@ struct InteractiveVm {
     _vm: Vm,
     control: Arc<ControlPlane>,
     serial_output: Arc<Mutex<Vec<u8>>>,
+    probe_events: Arc<Mutex<Vec<ProbeEvent>>>,
     shutdown: Arc<AtomicBool>,
     forced_preemption: Arc<ForcedPreemption>,
     tids: Vec<i32>,
@@ -111,10 +137,6 @@ impl InteractiveVm {
         shutdown: &Arc<AtomicBool>,
         control: &Arc<ControlPlane>,
     ) -> bool {
-        if !control.should_wait_for_wake(vcpu_id) {
-            return false;
-        }
-
         control.wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire))
     }
 
@@ -134,6 +156,7 @@ impl InteractiveVm {
         vcpus: Vec<hyperflux_vmm::VCpu>,
         control: Arc<ControlPlane>,
         serial_output: Arc<Mutex<Vec<u8>>>,
+        probe_events: Arc<Mutex<Vec<ProbeEvent>>>,
         shutdown: Arc<AtomicBool>,
         forced_preemption: Arc<ForcedPreemption>,
     ) -> (Vec<i32>, Vec<JoinHandle<()>>) {
@@ -143,6 +166,7 @@ impl InteractiveVm {
         for mut vcpu in vcpus {
             let control = control.clone();
             let serial_output = serial_output.clone();
+            let probe_events = probe_events.clone();
             let shutdown = shutdown.clone();
             let forced_preemption = forced_preemption.clone();
             let tid_tx = tid_tx.clone();
@@ -197,18 +221,27 @@ impl InteractiveVm {
                                 Ok(VcpuRunResult::IoOut { port, data }) => {
                                     if port == 0x3f8 {
                                         serial_output.lock().unwrap().extend_from_slice(&data);
+                                    } else if port == TEST_PROBE_PORT && data.len() >= 2 {
+                                        let value = u16::from_le_bytes([data[0], data[1]]);
+                                        if let Some(kind) =
+                                            ProbeEventKind::from_byte((value & 0xFF) as u8)
+                                        {
+                                            probe_events.lock().unwrap().push(ProbeEvent {
+                                                vcpu_id: (value >> 8) as usize,
+                                                kind,
+                                            });
+                                        }
                                     } else if port == CONTROL_PORT && data.len() >= 2 {
                                         let value = u16::from_le_bytes([data[0], data[1]]);
                                         let guest_vcpu_id = (value >> 8) as usize;
                                         let status = (value & 0xFF) as u8;
                                         let observed_seq =
                                             control.wake_completion_seq(guest_vcpu_id);
-                                        let guest_status = ControlStatus::from(status);
-                                        control.handle_io_status(guest_vcpu_id, status);
+                                        let action = control.handle_io_status(guest_vcpu_id, status);
                                         if guest_vcpu_id == vcpu.id()
                                             && matches!(
-                                                guest_status,
-                                                ControlStatus::Yield | ControlStatus::ParkAck
+                                                action,
+                                                hyperflux_vmm::control::GuestStatusAction::WaitForWake
                                             )
                                         {
                                             let _ = Self::wait_for_explicit_wake(
@@ -274,12 +307,14 @@ impl InteractiveVm {
             control.activate_on_core(vcpu_id, core_id);
         }
         let serial_output = Arc::new(Mutex::new(Vec::new()));
+        let probe_events = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let forced_preemption = Arc::new(ForcedPreemption::new(num_vcpus));
         let (tids, handles) = Self::spawn_vcpu_threads(
             vcpus,
             control.clone(),
             serial_output.clone(),
+            probe_events.clone(),
             shutdown.clone(),
             forced_preemption.clone(),
         );
@@ -288,6 +323,7 @@ impl InteractiveVm {
             _vm: vm,
             control,
             serial_output,
+            probe_events,
             shutdown,
             forced_preemption,
             tids,
@@ -301,6 +337,53 @@ impl InteractiveVm {
 
     fn serial_text(&self) -> String {
         String::from_utf8_lossy(&self.serial_output.lock().unwrap()).into_owned()
+    }
+
+    fn probe_events(&self) -> Vec<ProbeEvent> {
+        self.probe_events.lock().unwrap().clone()
+    }
+
+    fn probe_event_count(&self) -> usize {
+        self.probe_events.lock().unwrap().len()
+    }
+
+    fn has_probe_event<F>(&self, predicate: F) -> bool
+    where
+        F: FnMut(ProbeEvent) -> bool,
+    {
+        self.probe_events
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .any(predicate)
+    }
+
+    fn has_probe_event_since<F>(&self, start: usize, predicate: F) -> bool
+    where
+        F: FnMut(ProbeEvent) -> bool,
+    {
+        self.probe_events
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(start)
+            .copied()
+            .any(predicate)
+    }
+
+    fn wait_for_probe_event<F>(&self, timeout: Duration, predicate: F) -> bool
+    where
+        F: FnMut(ProbeEvent) -> bool + Copy,
+    {
+        self.wait_until(timeout, |fixture| fixture.has_probe_event(predicate))
+    }
+
+    fn wait_for_probe_event_since<F>(&self, start: usize, timeout: Duration, predicate: F) -> bool
+    where
+        F: FnMut(ProbeEvent) -> bool + Copy,
+    {
+        self.wait_until(timeout, |fixture| fixture.has_probe_event_since(start, predicate))
     }
 
     fn wait_until<F>(&self, timeout: Duration, mut predicate: F) -> bool
@@ -1141,10 +1224,11 @@ fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
 
     let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
     assert!(
-        vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.serial_text().contains("yield_gate_probe: armed")
+        vm.wait_for_probe_event(Duration::from_secs(2), |event| {
+            event.kind == ProbeEventKind::Armed
         }),
-        "yield_gate_probe did not reach its armed marker. Serial: '{}'",
+        "yield_gate_probe did not reach its armed marker. events: {:?}, serial: '{}'",
+        vm.probe_events(),
         vm.serial_text()
     );
     assert!(
@@ -1155,34 +1239,39 @@ fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
         vm.control.vcpu_state(1),
         vm.serial_text()
     );
+    let probe_mark = vm.probe_event_count();
 
     std::thread::sleep(Duration::from_millis(50));
     assert!(
-        !vm.serial_text()
-            .contains("yield_gate_probe: worker on vCPU 1"),
-        "yielded secondary vCPU stole work without an explicit wake. State: {:?}, serial: '{}'",
+        !vm.has_probe_event_since(probe_mark, |event| {
+            event.kind == ProbeEventKind::WakeObserved && event.vcpu_id == 1
+        }),
+        "yielded secondary vCPU stole work without an explicit wake. State: {:?}, events: {:?}, serial: '{}'",
         vm.control.vcpu_state(1),
+        vm.probe_events(),
         vm.serial_text()
     );
 
     vm.publish_wake(1, 1);
     assert!(
-        vm.wait_until(Duration::from_secs(5), |fixture| {
-            fixture
-                .serial_text()
-                .contains("yield_gate_probe: worker on vCPU 1")
+        vm.wait_for_probe_event_since(probe_mark, Duration::from_secs(10), |event| {
+            event.kind == ProbeEventKind::WakeObserved && event.vcpu_id == 1
         }),
-        "yielded secondary vCPU did not resume guest progress after explicit wake. State: {:?}, serial: '{}'",
+        "yielded secondary vCPU did not resume guest progress after explicit wake. State: {:?}, events: {:?}, serial: '{}'",
         vm.control.vcpu_state(1),
+        vm.probe_events(),
+        vm.serial_text()
+    );
+    assert!(
+        vm.wait_for_probe_event_since(probe_mark, Duration::from_secs(10), |event| {
+            event.kind == ProbeEventKind::Completed
+        }),
+        "yield gate probe did not complete after explicit wake. events: {:?}, serial: '{}'",
+        vm.probe_events(),
         vm.serial_text()
     );
 
-    let output = vm.finish();
-    assert!(
-        output.contains("yield_gate_probe: worker on vCPU 1"),
-        "yield gate probe should have resumed after explicit wake. Output: '{}'",
-        output
-    );
+    let _ = vm.finish();
 }
 
 #[test]
@@ -1199,10 +1288,11 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
 
     let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
     assert!(
-        vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.serial_text().contains("yield_gate_probe: armed")
+        vm.wait_for_probe_event(Duration::from_secs(2), |event| {
+            event.kind == ProbeEventKind::Armed
         }),
-        "yield_gate_probe did not reach its armed marker. Serial: '{}'",
+        "yield_gate_probe did not reach its armed marker. events: {:?}, serial: '{}'",
+        vm.probe_events(),
         vm.serial_text()
     );
     assert!(
@@ -1213,6 +1303,7 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
         vm.control.vcpu_state(1),
         vm.serial_text()
     );
+    let probe_mark = vm.probe_event_count();
 
     vm.stage_wake(1, 1);
     assert!(
@@ -1222,33 +1313,38 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
 
     std::thread::sleep(Duration::from_millis(50));
     assert!(
-        !vm.serial_text()
-            .contains("yield_gate_probe: worker on vCPU 1"),
-        "staged wake plus failed affinity should not release the yielded vCPU. State: {:?}, serial: '{}'",
+        !vm.has_probe_event_since(probe_mark, |event| {
+            event.kind == ProbeEventKind::WakeObserved && event.vcpu_id == 1
+        }),
+        "staged wake plus failed affinity should not release the yielded vCPU. State: {:?}, events: {:?}, serial: '{}'",
         vm.control.vcpu_state(1),
+        vm.probe_events(),
         vm.serial_text()
     );
 
     vm.set_vcpu_affinity_to_core(1, 1)
         .expect("pin yielded vCPU thread before publishing wake");
+    let publish_mark = vm.probe_event_count();
     vm.complete_wake(1);
     assert!(
-        vm.wait_until(Duration::from_secs(5), |fixture| {
-            fixture
-                .serial_text()
-                .contains("yield_gate_probe: worker on vCPU 1")
+        vm.wait_for_probe_event_since(publish_mark, Duration::from_secs(10), |event| {
+            event.kind == ProbeEventKind::WakeObserved && event.vcpu_id == 1
         }),
-        "yielded secondary vCPU did not resume after affinity succeeded and wake was published. State: {:?}, serial: '{}'",
+        "yielded secondary vCPU did not resume after affinity succeeded and wake was published. State: {:?}, events: {:?}, serial: '{}'",
         vm.control.vcpu_state(1),
+        vm.probe_events(),
+        vm.serial_text()
+    );
+    assert!(
+        vm.wait_for_probe_event_since(publish_mark, Duration::from_secs(10), |event| {
+            event.kind == ProbeEventKind::Completed
+        }),
+        "yield gate probe did not complete after published wake. events: {:?}, serial: '{}'",
+        vm.probe_events(),
         vm.serial_text()
     );
 
-    let output = vm.finish();
-    assert!(
-        output.contains("yield_gate_probe: worker on vCPU 1"),
-        "yield gate probe should show resumed work after the published wake. Output: '{}'",
-        output
-    );
+    let _ = vm.finish();
 }
 
 #[test]

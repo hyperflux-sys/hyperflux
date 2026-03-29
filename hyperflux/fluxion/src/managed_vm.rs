@@ -414,20 +414,17 @@ impl ManagedVm {
                         let guest_vcpu_id = (value >> 8) as usize;
                         let status = (value & 0xFF) as u8;
                         let observed_seq = control.wake_completion_seq(guest_vcpu_id);
-                        let guest_status = hyperflux_common::ControlStatus::from(status);
                         debug!(vcpu_id, guest_vcpu_id, status, "Control port IO");
                         // Lock-free: handle_io_status takes &self
-                        control.handle_io_status(guest_vcpu_id, status);
+                        let action = control.handle_io_status(guest_vcpu_id, status);
 
                         // Park bridge: if this vCPU just signaled Yield/ParkAck,
                         // wait for the host to complete an explicit wake path
                         // before allowing guest progress to resume.
                         if guest_vcpu_id == vcpu_id
-                            && control.should_wait_for_wake(vcpu_id)
                             && matches!(
-                                guest_status,
-                                hyperflux_common::ControlStatus::Yield
-                                    | hyperflux_common::ControlStatus::ParkAck
+                                action,
+                                hyperflux_vmm::control::GuestStatusAction::WaitForWake
                             )
                         {
                             let _ = Self::wait_for_explicit_wake(
