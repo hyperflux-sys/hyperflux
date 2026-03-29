@@ -55,6 +55,7 @@ Defines the user-kernel ABI:
 | `KFLUX_IOC_INTR`   | 3    | Send batched IPIs to cores (bitmask)       |
 | `KFLUX_IOC_GET_API_VER` | 4 | Get API version                          |
 | `KFLUX_IOC_GETTID` | 5    | Get calling thread's TID                   |
+| `KFLUX_IOC_ABORT_PARK` | 6 | Wake a parked thread without granting a core |
 
 ### kflux_main.c (module implementation)
 
@@ -68,6 +69,7 @@ Core functions:
 - **`kflux_cpuidle_hijack()`**: Replaces `cpuidle_driver.states[0].enter` with `kflux_idle`, forces `state_count=1`.
 - **`kflux_send_ipi_batch()`**: Sends IPIs to cores specified by bitmask (like Caladan's `KSCHED_IOC_INTR`).
 - **`kflux_mmap()`**: Maps shared memory to userspace (cacheable mapping, not uncached — ordering via generation counter).
+- **`kflux_abort_park()`**: Teardown-only wake path for parked vCPU threads. Clears the parked marker and wakes the task without staging a normal `ACTIVATE`.
 
 **Per-CPU state** (`struct kflux_percpu`):
 - `running_task`: currently pinned task on this core
@@ -103,9 +105,15 @@ integration harness, which still uses `sudo` for `insmod`/`rmmod` but can open
 and `mmap` `/dev/kflux` from an unprivileged test process after it adjusts the
 device permissions.
 
+Production permissions now use a narrower Caladan-style split:
+- `open()` is allowed once the device node itself is accessible
+- `mmap()` remains CAP-gated unless `TEST_MODE=1`
+- `KFLUX_IOC_INTR` and `KFLUX_IOC_ABORT_PARK` remain CAP-gated
+- `KFLUX_IOC_PARK`, `KFLUX_IOC_GET_API_VER`, and `KFLUX_IOC_GETTID` are available after `open()`
+
 ## Rust Userspace Bindings
 
-See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `activate()`, `deactivate()`, `flush()`, `spin_wait_complete()`, `park()`.
+See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `activate()`, `deactivate()`, `abort_park()`, `spin_wait_complete()`, `park()`.
 
 ## Safety Rules for AI Agents
 

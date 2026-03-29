@@ -1,7 +1,7 @@
 use hyperflux_vmm::ShutdownReason;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app};
+use common::{load_guest_app_binary, run_app};
 
 #[test]
 fn test_fluxos_boot_halt() {
@@ -60,7 +60,8 @@ fn test_multi_vcpu_boot() {
 
     assert!(
         output.serial_output.contains("percpu_test"),
-        "percpu_test should print boot output. Got: '{}'",
+        "percpu_test should print boot output. shutdown_reason={:?} output='{}'",
+        output.shutdown_reason,
         output.serial_output
     );
 }

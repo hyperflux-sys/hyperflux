@@ -1,6 +1,7 @@
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use hyperflux_common::{PAGE_SIZE, VcpuControlBlock};
 
@@ -19,6 +20,8 @@ pub struct PerVcpu {
     pub thread_count: usize,
     pub control_block: *mut VcpuControlBlock,
     pub preempt_count: u32,
+    pub preempt_pending: AtomicBool,
+    pub preempt_handler_active: AtomicBool,
     pub mag_caches: [MagazineCache; crate::slab::NUM_SIZE_CLASSES],
 }
 
@@ -33,6 +36,8 @@ impl PerVcpu {
             thread_count: 0,
             control_block: ptr::null_mut(),
             preempt_count: 0,
+            preempt_pending: AtomicBool::new(false),
+            preempt_handler_active: AtomicBool::new(false),
             mag_caches: [const { MagazineCache::new() }; crate::slab::NUM_SIZE_CLASSES],
         }
     }
@@ -64,6 +69,76 @@ pub fn get_percpu() -> &'static mut PerVcpu {
 
 pub fn this_vcpu_id() -> usize {
     get_percpu().vcpu_id
+}
+
+pub fn preempt_disable() {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return;
+    }
+    let percpu = unsafe { &mut *ptr };
+    percpu.preempt_count = percpu.preempt_count.saturating_add(1);
+}
+
+pub fn preempt_enable() {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return;
+    }
+    let percpu = unsafe { &mut *ptr };
+    assert!(percpu.preempt_count > 0, "preempt_enable underflow");
+    percpu.preempt_count -= 1;
+    if percpu.preempt_count == 0 {
+        crate::sched::service_deferred_forced_preempt();
+    }
+}
+
+pub fn request_forced_preempt() {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { &*ptr }
+        .preempt_pending
+        .store(true, Ordering::Release);
+}
+
+pub fn take_forced_preempt() -> bool {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe { &*ptr }
+        .preempt_pending
+        .swap(false, Ordering::AcqRel)
+}
+
+pub fn forced_preempt_pending() -> bool {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe { &*ptr }.preempt_pending.load(Ordering::Acquire)
+}
+
+pub fn enter_preempt_handler() -> bool {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return false;
+    }
+    !unsafe { &*ptr }
+        .preempt_handler_active
+        .swap(true, Ordering::AcqRel)
+}
+
+pub fn exit_preempt_handler() {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { &*ptr }
+        .preempt_handler_active
+        .store(false, Ordering::Release);
 }
 
 pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut PerVcpu {

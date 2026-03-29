@@ -1,16 +1,15 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::{serial_println, spawn, yield_now};
 use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main, vcpus = 2);
 
 const NUM_WORKERS: usize = 40;
 const WORKER_SPIN_ITERS: usize = 40_000;
 
-static SECONDARY_SEEN: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static SECONDARY_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static COMPLETED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn main() {

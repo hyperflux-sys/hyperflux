@@ -19,6 +19,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "parking_hostile_progress_probe",
     "queue_drain_probe",
     "yield_gate_probe",
+    "forced_preempt_probe",
     "transfer_donor",
     "transfer_recipient",
     "many_threads",

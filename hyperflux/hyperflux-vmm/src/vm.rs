@@ -13,9 +13,13 @@ use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    CONTROL_PLANE_BASE, CONTROL_PORT, GUEST_CODE_START, MemoryLayout, PML4_ADDR, STACK_TOP,
-    VCPU_STACK_SIZE,
+    CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MemoryLayout,
+    PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE,
 };
+
+const GDT_NULL: u64 = 0x0000_0000_0000_0000;
+const GDT_CODE64: u64 = 0x00af_9b00_0000_ffff;
+const GDT_DATA64: u64 = 0x00cf_9300_0000_ffff;
 
 #[derive(Clone)]
 pub struct VmConfig {
@@ -92,6 +96,15 @@ pub struct Vm {
 }
 
 impl Vm {
+    fn install_boot_gdt(memory: &mut MemoryRegion) -> Result<()> {
+        let mut gdt = [0u8; GDT_SIZE];
+        for (index, descriptor) in [GDT_NULL, GDT_CODE64, GDT_DATA64].into_iter().enumerate() {
+            let start = index * core::mem::size_of::<u64>();
+            gdt[start..start + 8].copy_from_slice(&descriptor.to_le_bytes());
+        }
+        memory.write_at(GDT_ADDR, &gdt)
+    }
+
     pub fn new(config: VmConfig) -> Result<Self> {
         let layout = MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_STACK_SIZE)?;
 
@@ -119,6 +132,7 @@ impl Vm {
 
         let mut memory = MemoryRegion::new(0, config.memory_size, 0)?;
         setup_identity_page_tables(&mut memory, config.memory_size)?;
+        Self::install_boot_gdt(&mut memory)?;
 
         map_memory_region(
             &vm_fd,
@@ -197,6 +211,10 @@ impl Vm {
 
         match self.vcpus[vcpu_id].run()? {
             VcpuRunResult::Halt => Ok(VmExit::Halt { vcpu_id }),
+            VcpuRunResult::IrqWindowOpen => Ok(VmExit::Error {
+                vcpu_id,
+                message: "unexpected IrqWindowOpen exit".to_string(),
+            }),
             VcpuRunResult::IoOut { port, data } => {
                 if port == CONTROL_PORT && data.len() >= 2 {
                     let value = u16::from_le_bytes([data[0], data[1]]);
@@ -324,7 +342,8 @@ impl Vm {
                                 break;
                             }
                             Ok(
-                                VcpuRunResult::Interrupted
+                                VcpuRunResult::IrqWindowOpen
+                                | VcpuRunResult::Interrupted
                                 | VcpuRunResult::Retry
                                 | VcpuRunResult::IoIn { .. }
                                 | VcpuRunResult::Unknown(_),

@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::{serial_println, spawn};
 use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::{serial_println, spawn};
 
 hyperflux_fluxos::entry!(main);
 

@@ -26,12 +26,14 @@ fn test_guest_app_print_exit() {
 
     assert!(
         output.serial_output.contains("Hello from spawned thread!"),
-        "Should see spawned thread output. Got: '{}'",
+        "Should see spawned thread output. shutdown_reason={:?} output='{}'",
+        output.shutdown_reason,
         output.serial_output
     );
     assert!(
         output.serial_output.contains("thread joined, exiting"),
-        "Should see join completion. Got: '{}'",
+        "Should see join completion. shutdown_reason={:?} output='{}'",
+        output.shutdown_reason,
         output.serial_output
     );
 }

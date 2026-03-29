@@ -2,6 +2,7 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[repr(C)]
 pub struct SpinLock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
@@ -19,26 +20,36 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        loop {
+            crate::interrupts::local_irq_disable();
+            if self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                crate::percpu::preempt_disable();
+                crate::interrupts::local_irq_enable();
+                return SpinLockGuard { lock: self };
+            }
+            crate::interrupts::local_irq_enable();
             while self.locked.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
             }
         }
-        SpinLockGuard { lock: self }
     }
 
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
+        crate::interrupts::local_irq_disable();
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            crate::percpu::preempt_disable();
+            crate::interrupts::local_irq_enable();
             Some(SpinLockGuard { lock: self })
         } else {
+            crate::interrupts::local_irq_enable();
             None
         }
     }
@@ -74,10 +85,14 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
+        crate::interrupts::local_irq_disable();
         self.lock.locked.store(false, Ordering::Release);
+        crate::interrupts::local_irq_enable();
+        crate::percpu::preempt_enable();
     }
 }
 
+#[repr(C)]
 pub struct RawSpinLock {
     locked: AtomicBool,
 }
@@ -90,11 +105,18 @@ impl RawSpinLock {
     }
 
     pub fn lock(&self) {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        loop {
+            crate::interrupts::local_irq_disable();
+            if self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                crate::percpu::preempt_disable();
+                crate::interrupts::local_irq_enable();
+                return;
+            }
+            crate::interrupts::local_irq_enable();
             while self.locked.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
             }
@@ -102,14 +124,24 @@ impl RawSpinLock {
     }
 
     pub fn unlock(&self) {
+        crate::interrupts::local_irq_disable();
         self.locked.store(false, Ordering::Release);
+        crate::interrupts::local_irq_enable();
+        crate::percpu::preempt_enable();
     }
 
     #[allow(dead_code)]
     pub fn try_lock(&self) -> bool {
-        self.locked
+        crate::interrupts::local_irq_disable();
+        let acquired = self
+            .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
+            .is_ok();
+        if acquired {
+            crate::percpu::preempt_disable();
+        }
+        crate::interrupts::local_irq_enable();
+        acquired
     }
 }
 

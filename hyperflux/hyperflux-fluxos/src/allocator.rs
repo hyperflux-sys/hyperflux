@@ -3,7 +3,9 @@ use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use hyperflux_common::{PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK, STACK_POOL_END, STACK_POOL_START};
+use hyperflux_common::{
+    PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK, STACK_POOL_END, STACK_POOL_START,
+};
 
 pub struct StackAllocator {
     next: AtomicUsize,

@@ -77,7 +77,7 @@ struct kflux_intr_req {
  * IOCTL commands
  */
 #define KFLUX_MAGIC 0xF1
-#define KFLUX_IOC_MAXNR 5
+#define KFLUX_IOC_MAXNR 6
 
 /* Attach calling thread as a managed vCPU thread */
 #define KFLUX_IOC_START _IO(KFLUX_MAGIC, 1)
@@ -93,5 +93,8 @@ struct kflux_intr_req {
 
 /* Get calling thread's TID (as seen by the kernel) */
 #define KFLUX_IOC_GETTID _IO(KFLUX_MAGIC, 5)
+
+/* Abort a specific parked thread without granting it a core (arg = tid) */
+#define KFLUX_IOC_ABORT_PARK _IO(KFLUX_MAGIC, 6)
 
 #endif /* _UAPI_KFLUX_H */

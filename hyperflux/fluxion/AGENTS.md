@@ -53,7 +53,7 @@ VM lifecycle wrapper for the dataplane:
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
 - `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with I/O handling, net backend, and control plane
-- `wait_shutdown()`: Sends SIGUSR1 to vCPU threads to break `KVM_RUN`, then joins
+- `wait_shutdown()`: Aborts kFlux-parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)
 - `VmInfo`: Serializable snapshot for API responses
 - `VmStatus`: `Created` → `Running` → `Stopped`

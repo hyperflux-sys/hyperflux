@@ -270,6 +270,42 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
 }
 
 /*
+ * kflux_abort_park - Wake a parked task without granting it a core
+ *
+ * This is a teardown-only control path. It clears the parked ownership
+ * bit so a subsequent activate cannot claim the task, then wakes the
+ * thread so KFLUX_IOC_PARK returns to userspace without a core grant.
+ */
+static int kflux_abort_park(pid_t tid) {
+  struct task_struct *t;
+  unsigned long flags;
+  bool was_parked;
+
+  if (tid <= 0)
+    return -EINVAL;
+
+  rcu_read_lock();
+  t = kflux_lookup_task(tid);
+  if (!t) {
+    rcu_read_unlock();
+    return -ESRCH;
+  }
+
+  raw_spin_lock_irqsave(&t->pi_lock, flags);
+  was_parked = try_mark_task_unparked(t);
+  raw_spin_unlock_irqrestore(&t->pi_lock, flags);
+
+  if (!was_parked) {
+    rcu_read_unlock();
+    return -EALREADY;
+  }
+
+  wake_up_process(t);
+  rcu_read_unlock();
+  return 0;
+}
+
+/*
  * kflux_dispatch_cmd - Dispatch a single command from a shm slot
  *
  * Always called on the LOCAL core with a valid per-CPU pointer.
@@ -634,6 +670,13 @@ park:
  */
 static long kflux_ioctl(struct file *file, unsigned int cmd,
                         unsigned long arg) {
+  pid_t tid;
+
+  if (unlikely(_IOC_TYPE(cmd) != KFLUX_MAGIC))
+    return -ENOTTY;
+  if (unlikely(_IOC_NR(cmd) > KFLUX_IOC_MAXNR))
+    return -ENOTTY;
+
   switch (cmd) {
 
   case KFLUX_IOC_PARK:
@@ -644,6 +687,8 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
     return kflux_park();
 
   case KFLUX_IOC_INTR:
+    if (!kflux_has_admin_access())
+      return -EACCES;
     return kflux_send_ipi_batch((struct kflux_intr_req __user *)arg);
 
   case KFLUX_IOC_GET_API_VER:
@@ -652,16 +697,18 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
   case KFLUX_IOC_GETTID:
     return current->pid;
 
+  case KFLUX_IOC_ABORT_PARK:
+    if (!kflux_has_admin_access())
+      return -EACCES;
+    tid = (pid_t)arg;
+    return kflux_abort_park(tid);
+
   default:
     return -ENOTTY;
   }
 }
 
-static int kflux_open(struct inode *inode, struct file *file) {
-  if (!kflux_has_admin_access())
-    return -EPERM;
-  return 0;
-}
+static int kflux_open(struct inode *inode, struct file *file) { return 0; }
 
 static int kflux_release(struct inode *inode, struct file *file) { return 0; }
 

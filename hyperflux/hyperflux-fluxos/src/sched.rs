@@ -5,20 +5,26 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, compiler_fence};
 
 use hyperflux_common::{
-    ControlCommand, ControlStatus, VcpuControlTiming, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE,
-    CONTROL_PORT, PAGE_SIZE,
+    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus, PAGE_SIZE,
+    VcpuControlTiming,
 };
 
 use crate::allocator::STACK_ALLOCATOR;
-use crate::percpu::{get_percpu, init_percpu, this_vcpu_id, PerVcpu};
+use crate::interrupts::init_interrupts;
+use crate::percpu::{
+    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu,
+    take_forced_preempt, this_vcpu_id,
+};
+use crate::sync::SpinLock;
 use crate::thread::{
-    JoinHandle, SpinLock, Thread, ThreadContext, ThreadState, MAX_SUPPORTED_VCPUS,
-    THREAD_STACK_SIZE,
+    JoinHandle, MAX_SUPPORTED_VCPUS, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadResumeKind,
+    ThreadState,
 };
 
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
 
+#[repr(C)]
 struct RunQueue {
     rq: [*mut Thread; RUN_QUEUE_CAPACITY],
     rq_head: usize,
@@ -76,6 +82,32 @@ impl RunQueue {
             (*self.rq_overflow_tail).next = thread;
         }
         self.rq_overflow_tail = thread;
+        self.total_len += 1;
+    }
+
+    fn enqueue_front_preserving_timestamp(&mut self, thread: *mut Thread) {
+        unsafe {
+            (*thread).next = ptr::null_mut();
+        }
+        self.runnable_tsc_sum = self
+            .runnable_tsc_sum
+            .saturating_add(unsafe { (*thread).runnable_tsc as u128 });
+
+        if self.rq_len < RUN_QUEUE_CAPACITY {
+            self.rq_head = (self.rq_head + RUN_QUEUE_CAPACITY - 1) % RUN_QUEUE_CAPACITY;
+            self.rq[self.rq_head] = thread;
+            self.rq_len += 1;
+            self.total_len += 1;
+            return;
+        }
+
+        unsafe {
+            (*thread).next = self.rq_overflow_head;
+        }
+        self.rq_overflow_head = thread;
+        if self.rq_overflow_tail.is_null() {
+            self.rq_overflow_tail = thread;
+        }
         self.total_len += 1;
     }
 
@@ -162,7 +194,9 @@ impl RunQueue {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
-    unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags))
+    };
     ((hi as u64) << 32) | lo as u64
 }
 
@@ -186,7 +220,10 @@ fn write_timing_word(block: *mut hyperflux_common::VcpuControlBlock, word_idx: u
     }
 }
 
-fn write_timing_snapshot(block: *mut hyperflux_common::VcpuControlBlock, timing: VcpuControlTiming) {
+fn write_timing_snapshot(
+    block: *mut hyperflux_common::VcpuControlBlock,
+    timing: VcpuControlTiming,
+) {
     let host_tsc_khz = timing.host_tsc_khz.to_le_bytes();
     let inactive_queue_delay_ns = timing.inactive_queue_delay_ns.to_le_bytes();
     let last_park_latency_ns = timing.last_park_latency_ns.to_le_bytes();
@@ -198,8 +235,16 @@ fn write_timing_snapshot(block: *mut hyperflux_common::VcpuControlBlock, timing:
     );
     compiler_fence(Ordering::Release);
 
-    write_timing_word(block, 0, u32::from_le_bytes(host_tsc_khz[0..4].try_into().unwrap()));
-    write_timing_word(block, 1, u32::from_le_bytes(host_tsc_khz[4..8].try_into().unwrap()));
+    write_timing_word(
+        block,
+        0,
+        u32::from_le_bytes(host_tsc_khz[0..4].try_into().unwrap()),
+    );
+    write_timing_word(
+        block,
+        1,
+        u32::from_le_bytes(host_tsc_khz[4..8].try_into().unwrap()),
+    );
     write_timing_word(
         block,
         2,
@@ -229,9 +274,10 @@ fn write_timing_snapshot(block: *mut hyperflux_common::VcpuControlBlock, timing:
     );
 }
 
+#[repr(C)]
 pub struct Scheduler {
     vcpu_id: usize,
-    current: *mut Thread,
+    pub(crate) current: *mut Thread,
     run_queue: SpinLock<RunQueue>,
     next_thread_id: usize,
     scheduler_context: ThreadContext,
@@ -337,6 +383,19 @@ impl Scheduler {
         self.publish_metrics(depth, queue_delay_ns);
     }
 
+    pub fn enqueue_preempted(&mut self, thread: *mut Thread) {
+        let (depth, queue_delay_ns) = {
+            let now_tsc = read_tsc();
+            unsafe {
+                (*thread).runnable_tsc = now_tsc;
+            }
+            let mut run_queue = self.run_queue.lock();
+            run_queue.enqueue_front_preserving_timestamp(thread);
+            self.metric_snapshot(&run_queue, now_tsc)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
+    }
+
     pub fn dequeue(&mut self) -> Option<*mut Thread> {
         let (result, depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
@@ -366,6 +425,8 @@ impl Scheduler {
                 percpu.free_list = (*thread).next;
                 (*thread).next = ptr::null_mut();
                 (*thread).done.store(false, Ordering::Release);
+                (*thread).async_context.stack_ptr = 0;
+                (*thread).resume_kind = ThreadResumeKind::Cooperative;
                 (*thread).state = ThreadState::Dead;
             }
             percpu.thread_count += 1;
@@ -388,6 +449,8 @@ impl Scheduler {
         let thread = Box::new(Thread {
             id: self.next_thread_id,
             context: ThreadContext::new(),
+            async_context: crate::thread::AsyncThreadContext::new(),
+            resume_kind: ThreadResumeKind::Cooperative,
             state: ThreadState::Dead,
             runnable_tsc: 0,
             stack_base,
@@ -484,9 +547,12 @@ impl Scheduler {
         self.write_status(ControlStatus::Yield);
         unsafe { asm!("hlt") };
 
-        if let Some(cmd) = self.poll_control_plane()
-            && cmd == ControlCommand::Activate
-        {
+        let block = self.control_block_ptr();
+        let cmd = ControlCommand::from(unsafe { ptr::read_volatile(&(*block).command) });
+        if cmd == ControlCommand::Activate {
+            unsafe {
+                ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
+            }
             self.resume_after_activate();
         }
     }
@@ -524,9 +590,12 @@ impl Scheduler {
         loop {
             unsafe { asm!("hlt") };
 
-            if let Some(cmd) = self.poll_control_plane()
-                && cmd == ControlCommand::Activate
-            {
+            let block = self.control_block_ptr();
+            let cmd = ControlCommand::from(unsafe { ptr::read_volatile(&(*block).command) });
+            if cmd == ControlCommand::Activate {
+                unsafe {
+                    ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
+                }
                 self.resume_after_activate();
                 return;
             }
@@ -564,7 +633,12 @@ impl Scheduler {
             return None;
         }
 
-        if unsafe { (*victim_ptr).scheduler.parked_draining.load(Ordering::Acquire) } {
+        if unsafe {
+            (*victim_ptr)
+                .scheduler
+                .parked_draining
+                .load(Ordering::Acquire)
+        } {
             let victim = unsafe { &mut *victim_ptr };
             return victim.scheduler.steal_parked_work();
         }
@@ -579,7 +653,12 @@ impl Scheduler {
             return None;
         }
 
-        if unsafe { (*victim_ptr).scheduler.parked_draining.load(Ordering::Acquire) } {
+        if unsafe {
+            (*victim_ptr)
+                .scheduler
+                .parked_draining
+                .load(Ordering::Acquire)
+        } {
             let victim = unsafe { &mut *victim_ptr };
             return victim.scheduler.steal_parked_work();
         }
@@ -668,9 +747,20 @@ impl Scheduler {
 
                 unsafe {
                     (*next).state = ThreadState::Running;
-                    let from = &mut self.scheduler_context as *mut ThreadContext;
-                    let to = &(*next).context as *const ThreadContext;
-                    crate::context::context_switch(from, to);
+                    match (*next).resume_kind {
+                        ThreadResumeKind::Cooperative => {
+                            let from = &mut self.scheduler_context as *mut ThreadContext;
+                            let to = &(*next).context as *const ThreadContext;
+                            crate::context::context_switch(from, to);
+                        }
+                        ThreadResumeKind::AsyncInterrupt => {
+                            (*next).resume_kind = ThreadResumeKind::Cooperative;
+                            let from = &mut self.scheduler_context as *mut ThreadContext;
+                            let to =
+                                &(*next).async_context as *const crate::thread::AsyncThreadContext;
+                            crate::context::context_switch_to_async(from, to);
+                        }
+                    }
                 }
 
                 if !self.current.is_null() {
@@ -770,6 +860,7 @@ pub fn init_scheduler(vcpu_id: usize) {
         .init_runtime_stack()
         .expect("failed to allocate scheduler runtime stack");
     percpu.scheduler.init_tsc_khz();
+    init_interrupts();
 }
 
 pub fn get_scheduler(vcpu_id: usize) -> &'static mut Scheduler {
@@ -780,6 +871,37 @@ pub fn get_scheduler(vcpu_id: usize) -> &'static mut Scheduler {
 
 pub fn yield_now() {
     get_percpu().scheduler.yield_current();
+}
+
+pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
+    let percpu = get_percpu();
+    let sched = &mut percpu.scheduler;
+    debug_assert_eq!(sched.current, thread);
+
+    (*thread).resume_kind = ThreadResumeKind::AsyncInterrupt;
+    (*thread).state = ThreadState::Ready;
+    sched.enqueue_preempted(thread);
+    sched.current = ptr::null_mut();
+    let _ = take_forced_preempt();
+    exit_preempt_handler();
+    crate::interrupts::local_irq_enable();
+    let to = &sched.scheduler_context as *const ThreadContext;
+    crate::context::context_switch_nosave(to);
+}
+
+pub fn service_deferred_forced_preempt() {
+    let percpu = get_percpu();
+    if percpu.preempt_count != 0 || !forced_preempt_pending() {
+        return;
+    }
+
+    if percpu.scheduler.current.is_null() {
+        let _ = take_forced_preempt();
+        return;
+    }
+
+    let _ = take_forced_preempt();
+    percpu.scheduler.yield_current();
 }
 
 fn thread_trampoline() -> ! {
@@ -816,6 +938,8 @@ pub fn spawn(entry: fn()) -> Result<JoinHandle, ()> {
             r15: 0,
             rip: thread_entry_wrapper as usize as u64,
         };
+        (*thread).async_context.stack_ptr = 0;
+        (*thread).resume_kind = ThreadResumeKind::Cooperative;
         (*thread).state = ThreadState::Ready;
         (*thread).done.store(false, Ordering::Release);
         (*thread).next = ptr::null_mut();
@@ -882,6 +1006,8 @@ pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, ()> {
             r15: 0,
             rip: closure_entry_wrapper as usize as u64,
         };
+        (*thread).async_context.stack_ptr = 0;
+        (*thread).resume_kind = ThreadResumeKind::Cooperative;
         (*thread).state = ThreadState::Ready;
         (*thread).done.store(false, Ordering::Release);
         (*thread).next = ptr::null_mut();

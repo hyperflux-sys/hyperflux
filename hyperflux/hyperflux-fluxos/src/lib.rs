@@ -7,6 +7,7 @@ pub mod allocator;
 pub mod serial;
 pub mod context;
 pub mod heap;
+pub mod interrupts;
 pub mod net;
 pub mod page_alloc;
 pub mod percpu;

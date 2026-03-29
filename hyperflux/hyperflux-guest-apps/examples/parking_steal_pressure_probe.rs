@@ -18,8 +18,7 @@ static PARKED_CHILDREN_DONE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 static POST_PARK_CHILDREN_DONE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
-static SEED_WORKERS_DONE: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+static SEED_WORKERS_DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn main() {
     serial_println!("parking_steal_pressure_probe: starting");

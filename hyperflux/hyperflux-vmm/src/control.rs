@@ -641,11 +641,13 @@ impl ControlPlane {
         let current = self.vcpu_state(vcpu_id);
         match (current, status) {
             (_, ControlStatus::Idle) => Ok(()),
-            (VcpuState::Active(core_id), ControlStatus::Running) => {
-                self.set_state(vcpu_id, VcpuState::Active(core_id));
-                self.write_command(vcpu_id, ControlCommand::None);
+            (VcpuState::Active(_), ControlStatus::Running)
+                if self.check_command(vcpu_id) == ControlCommand::ParkRequest =>
+            {
                 Ok(())
             }
+            (VcpuState::Parking(_), ControlStatus::Running) => Ok(()),
+            (VcpuState::Active(_), ControlStatus::Running) => Ok(()),
             // A ParkAck status that arrives after the host has already
             // canceled or completed a wake is stale. Keep the vCPU runnable
             // instead of surfacing a noisy transition error or reverting it
@@ -1145,17 +1147,36 @@ mod tests {
     }
 
     #[test]
-    fn test_running_while_parking_is_rejected_and_request_remains_armed() {
+    fn test_running_while_parking_is_ignored_and_request_remains_armed() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 4);
         cp.try_request_park(0).expect("park request");
 
-        let err = cp.handle_guest_status(0, ControlStatus::Running);
-
-        assert!(err.is_err());
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("ignore late running status while parking");
         assert_eq!(cp.state(0), VcpuState::Parking(4));
+        assert_eq!(
+            cp.handle_mmio_read(CONTROL_PLANE_BASE),
+            vec![ControlCommand::ParkRequest as u8]
+        );
+    }
+
+    #[test]
+    fn test_running_does_not_clear_park_request_command_while_active() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 4);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest running after activation");
+        cp.write_command(0, ControlCommand::ParkRequest);
+
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("ignore running status while park request is armed");
+
+        assert_eq!(cp.state(0), VcpuState::Active(4));
         assert_eq!(
             cp.handle_mmio_read(CONTROL_PLANE_BASE),
             vec![ControlCommand::ParkRequest as u8]

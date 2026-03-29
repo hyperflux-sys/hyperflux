@@ -4,8 +4,8 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use hyperflux_fluxos::{serial_println, spawn, yield_now};
 use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);
 

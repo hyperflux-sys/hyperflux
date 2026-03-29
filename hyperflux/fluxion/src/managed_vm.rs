@@ -9,12 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use hyperflux_vmm::control::ControlPlane;
-use hyperflux_vmm::kflux::KfluxHandle;
+use hyperflux_vmm::control::{ControlPlane, VcpuState};
+use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vm::{Vm, VmConfig};
-use tracing::{debug, error, info};
+use hyperflux_vmm::{ForcedPreemption, control::TransitionError};
+use tracing::{debug, error, info, warn};
 
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT};
 
@@ -84,6 +85,8 @@ pub struct ManagedVm {
     pub fault: Option<VmFaultInfo>,
     /// Shared shutdown flag for vCPU threads.
     shutdown: Arc<AtomicBool>,
+    /// Pending forced-preempt requests, consumed by the owner vCPU threads.
+    forced_preemption: Arc<ForcedPreemption>,
     /// Handles to vCPU threads (populated after boot).
     vcpu_handles: Vec<JoinHandle<()>>,
     /// Serial output collected from the VM.
@@ -104,6 +107,7 @@ impl ManagedVm {
         config: VmConfig,
         priority: VmPriorityClass,
     ) -> hyperflux_vmm::Result<Self> {
+        let num_vcpus = config.num_vcpus;
         let vm = Vm::new(config.clone())?;
         let control = Arc::new(ControlPlane::empty());
 
@@ -118,6 +122,7 @@ impl ManagedVm {
             priority,
             fault: None,
             shutdown: Arc::new(AtomicBool::new(false)),
+            forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
             vcpu_handles: Vec::new(),
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
@@ -200,6 +205,7 @@ impl ManagedVm {
         let control = self.control.clone();
         let serial_output = self.serial_output.clone();
         let kflux = self.kflux.clone();
+        let forced_preemption = self.forced_preemption.clone();
 
         // Collect TIDs via a channel
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
@@ -209,6 +215,7 @@ impl ManagedVm {
             let control = control.clone();
             let serial_output = serial_output.clone();
             let kflux = kflux.clone();
+            let forced_preemption = forced_preemption.clone();
             let tid_tx = tid_tx.clone();
 
             let handle = std::thread::Builder::new()
@@ -218,7 +225,14 @@ impl ManagedVm {
                     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
                     let _ = tid_tx.send((vcpu.id(), tid));
 
-                    Self::vcpu_thread_main(vcpu, shutdown, control, serial_output, kflux);
+                    Self::vcpu_thread_main(
+                        vcpu,
+                        shutdown,
+                        control,
+                        serial_output,
+                        kflux,
+                        forced_preemption,
+                    );
                 })
                 .map_err(|e| {
                     hyperflux_vmm::Error::InvalidConfig(format!("Failed to spawn vCPU thread: {e}"))
@@ -263,11 +277,30 @@ impl ManagedVm {
         control: Arc<ControlPlane>,
         serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
         kflux: Option<Arc<KfluxHandle>>,
+        forced_preemption: Arc<ForcedPreemption>,
     ) {
         let vcpu_id = vcpu.id();
         loop {
             if shutdown.load(Ordering::Acquire) {
                 break;
+            }
+
+            if forced_preemption.is_pending(vcpu_id) {
+                if vcpu.interrupt_window_ready() {
+                    if let Err(error) = vcpu.inject_forced_preempt_interrupt() {
+                        error!(
+                            vcpu_id,
+                            error = %error,
+                            "failed to inject forced-preempt interrupt"
+                        );
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                    forced_preemption.clear(vcpu_id);
+                    vcpu.request_interrupt_window(false);
+                } else {
+                    vcpu.request_interrupt_window(true);
+                }
             }
 
             match vcpu.run() {
@@ -350,6 +383,7 @@ impl ManagedVm {
                     shutdown.store(true, Ordering::Release);
                     break;
                 }
+                Ok(VcpuRunResult::IrqWindowOpen) => continue,
                 Ok(
                     VcpuRunResult::Interrupted
                     | VcpuRunResult::Retry
@@ -375,7 +409,8 @@ impl ManagedVm {
         if let Some(kflux) = kflux {
             loop {
                 match kflux.park() {
-                    Ok(_) => return true,
+                    Ok(KfluxParkResult::CoreGranted(_)) => return true,
+                    Ok(KfluxParkResult::ShutdownAbort) => return false,
                     Err(_) => {
                         if shutdown.load(Ordering::Acquire) {
                             return false;
@@ -408,6 +443,55 @@ impl ManagedVm {
         }
     }
 
+    fn signal_vcpu_thread(&self, vcpu_id: usize) {
+        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
+            return;
+        };
+        if tid > 0 {
+            unsafe {
+                libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+            }
+        }
+    }
+
+    fn abort_kflux_waiters_for_shutdown(&self) {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return;
+        };
+        for (vcpu_id, &tid) in self.vcpu_tids.iter().enumerate() {
+            if tid <= 0 {
+                continue;
+            }
+
+            let state = self.control.vcpu_state(vcpu_id);
+            if matches!(state, VcpuState::Dormant) {
+                continue;
+            }
+
+            if let Err(error) = kflux.abort_park(tid) {
+                warn!(
+                    vm_id = self.id,
+                    vcpu_id,
+                    tid,
+                    %error,
+                    "shutdown kFlux abort failed"
+                );
+            }
+        }
+    }
+
+    fn nudge_vcpu_threads_for_shutdown(&self) {
+        self.abort_kflux_waiters_for_shutdown();
+        self.signal_vcpu_threads();
+    }
+
+    pub fn request_forced_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
+        self.control.try_request_park(vcpu_id)?;
+        self.forced_preemption.request(vcpu_id);
+        self.signal_vcpu_thread(vcpu_id);
+        Ok(())
+    }
+
     /// Request shutdown of all vCPU threads.
     pub fn request_shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
@@ -434,7 +518,7 @@ impl ManagedVm {
     /// Start fault shutdown without blocking the dataplane thread on joins.
     pub fn quarantine(&mut self) {
         self.request_shutdown();
-        self.signal_vcpu_threads();
+        self.nudge_vcpu_threads_for_shutdown();
         info!(vm_id = self.id, "VM entered fault shutdown");
     }
 
@@ -446,14 +530,24 @@ impl ManagedVm {
     /// Wait for all vCPU threads to exit and clean up.
     pub fn wait_shutdown(&mut self) {
         self.request_shutdown();
-        // Send SIGUSR1 to each vCPU thread to force a VMExit from KVM_RUN.
-        // Without this, threads blocked in KVM_RUN won't see the shutdown
-        // flag until the next naturally occurring VMExit (which may never
-        // happen if the guest is in a HLT loop on a non-BSP vCPU).
-        //
-        // SIGUSR1 triggers EINTR on the KVM_RUN ioctl, which our vCPU
-        // loop handles as VcpuRunResult::Interrupted and re-checks shutdown.
-        self.signal_vcpu_threads();
+        let mut wait_loops = 0u32;
+        while !self
+            .vcpu_handles
+            .iter()
+            .all(std::thread::JoinHandle::is_finished)
+        {
+            self.nudge_vcpu_threads_for_shutdown();
+            wait_loops += 1;
+            if wait_loops % 1000 == 0 {
+                warn!(
+                    vm_id = self.id,
+                    wait_loops,
+                    "shutdown still waiting on vCPU threads after repeated abort nudges"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
         self.join_vcpu_threads();
         self.status = VmStatus::Stopped;
         info!(vm_id = self.id, "VM stopped");

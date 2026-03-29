@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::thread::SpinLock;
+use crate::sync::SpinLock;
 use hyperflux_common::layout::{HEAP_POOL_END, HEAP_POOL_START, PAGE_SIZE};
 
 const TOTAL_PAGES: usize = (HEAP_POOL_END - HEAP_POOL_START) / PAGE_SIZE;

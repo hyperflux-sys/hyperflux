@@ -1,3 +1,4 @@
+use hyperflux_common::GDT_SIZE;
 use kvm_bindings::kvm_sregs;
 
 pub const CR0_PE: u64 = 1;
@@ -18,11 +19,13 @@ pub const EFER_LME: u64 = 1 << 8;
 pub const EFER_LMA: u64 = 1 << 10;
 pub const EFER_NX: u64 = 1 << 11;
 
-pub fn setup_long_mode_sregs(sregs: &mut kvm_sregs, pml4_addr: u64) {
+pub fn setup_long_mode_sregs(sregs: &mut kvm_sregs, pml4_addr: u64, gdt_addr: u64) {
     sregs.cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_AM | CR0_PG;
     sregs.cr3 = pml4_addr;
     sregs.cr4 = CR4_PAE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE;
     sregs.efer = EFER_LME | EFER_LMA | EFER_SCE | EFER_NX;
+    sregs.gdt.base = gdt_addr;
+    sregs.gdt.limit = (GDT_SIZE - 1) as u16;
 
     sregs.cs.base = 0;
     sregs.cs.limit = 0xffffffff;

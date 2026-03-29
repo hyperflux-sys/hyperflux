@@ -1,11 +1,45 @@
-use kvm_bindings::kvm_regs;
+use kvm_bindings::{kvm_interrupt, kvm_regs};
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::regs::setup_long_mode_sregs;
 use crate::{Error, Result};
+use hyperflux_common::{FORCED_PREEMPT_VECTOR, GDT_ADDR};
 
 /// Maximum number of cores we support for affinity operations.
 const MAX_CPUS: usize = 1024;
+const KVM_INTERRUPT_IOCTL: libc::c_ulong = 0x4004ae86;
+
+pub struct ForcedPreemption {
+    pending: Vec<AtomicBool>,
+}
+
+impl ForcedPreemption {
+    pub fn new(num_vcpus: usize) -> Self {
+        Self {
+            pending: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    pub fn request(&self, vcpu_id: usize) {
+        if let Some(slot) = self.pending.get(vcpu_id) {
+            slot.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn is_pending(&self, vcpu_id: usize) -> bool {
+        self.pending
+            .get(vcpu_id)
+            .is_some_and(|slot| slot.load(Ordering::Acquire))
+    }
+
+    pub fn clear(&self, vcpu_id: usize) {
+        if let Some(slot) = self.pending.get(vcpu_id) {
+            slot.store(false, Ordering::Release);
+        }
+    }
+}
 
 pub struct VCpu {
     id: usize,
@@ -24,14 +58,14 @@ impl VCpu {
 
     pub fn setup_long_mode(&self, pml4_addr: u64, entry_point: u64, stack_top: u64) -> Result<()> {
         let mut sregs = self.vcpu_fd.get_sregs()?;
-        setup_long_mode_sregs(&mut sregs, pml4_addr);
+        setup_long_mode_sregs(&mut sregs, pml4_addr, GDT_ADDR);
         self.vcpu_fd.set_sregs(&sregs)?;
 
         let mut regs = kvm_regs::default();
         regs.rip = entry_point;
         regs.rsp = stack_top;
         regs.rbp = stack_top;
-        regs.rflags = 0x2;
+        regs.rflags = 0x202;
         self.vcpu_fd.set_regs(&regs)?;
 
         Ok(())
@@ -40,6 +74,7 @@ impl VCpu {
     pub fn run(&mut self) -> Result<VcpuRunResult> {
         match self.vcpu_fd.run() {
             Ok(VcpuExit::Hlt) => Ok(VcpuRunResult::Halt),
+            Ok(VcpuExit::IrqWindowOpen) => Ok(VcpuRunResult::IrqWindowOpen),
             Ok(VcpuExit::IoOut(port, data)) => Ok(VcpuRunResult::IoOut {
                 port,
                 data: data.to_vec(),
@@ -58,12 +93,39 @@ impl VCpu {
         }
     }
 
-    pub fn get_regs(&self) -> Result<kvm_regs> {
-        self.vcpu_fd.get_regs().map_err(Error::from)
+    pub fn inject_nmi(&self) -> Result<()> {
+        self.vcpu_fd.nmi().map_err(Error::from)
     }
 
-    pub fn vcpu_fd(&self) -> &VcpuFd {
-        &self.vcpu_fd
+    pub fn inject_interrupt(&self, vector: u8) -> Result<()> {
+        let irq = kvm_interrupt {
+            irq: u32::from(vector),
+        };
+        let ret = unsafe { libc::ioctl(self.vcpu_fd.as_raw_fd(), KVM_INTERRUPT_IOCTL, &irq) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(Error::RunVcpu(format!(
+                "KVM_INTERRUPT(vector={vector}) failed: {}",
+                std::io::Error::last_os_error()
+            )))
+        }
+    }
+
+    pub fn inject_forced_preempt_interrupt(&self) -> Result<()> {
+        self.inject_interrupt(FORCED_PREEMPT_VECTOR)
+    }
+
+    pub fn request_interrupt_window(&mut self, requested: bool) {
+        self.vcpu_fd.get_kvm_run().request_interrupt_window = u8::from(requested);
+    }
+
+    pub fn interrupt_window_ready(&mut self) -> bool {
+        self.vcpu_fd.get_kvm_run().ready_for_interrupt_injection != 0
+    }
+
+    pub fn get_regs(&self) -> Result<kvm_regs> {
+        self.vcpu_fd.get_regs().map_err(Error::from)
     }
 
     /// Pin this vCPU's host thread to a specific physical core.
@@ -179,6 +241,7 @@ impl VCpu {
 #[derive(Debug)]
 pub enum VcpuRunResult {
     Halt,
+    IrqWindowOpen,
     IoOut { port: u16, data: Vec<u8> },
     IoIn { port: u16 },
     MmioRead { addr: u64 },

@@ -9,7 +9,7 @@ use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass,
 };
 use hyperflux_vmm::vcpu::VcpuRunResult;
-use hyperflux_vmm::{ShutdownReason, VCpu, VcpuState, Vm, VmConfig};
+use hyperflux_vmm::{ForcedPreemption, ShutdownReason, VCpu, VcpuState, Vm, VmConfig};
 use tracing::info;
 
 mod common;
@@ -18,9 +18,16 @@ use common::{init_tracing, load_guest_app_binary, run_app, run_app_with_vm};
 static SIGUSR1_INIT: Once = Once::new();
 const LOADED_DONOR_PARK_TIMEOUT: Duration = Duration::from_millis(10);
 
+extern "C" fn noop_sigusr1_handler(_: i32) {}
+
 fn install_sigusr1_handler() {
     SIGUSR1_INIT.call_once(|| unsafe {
-        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = noop_sigusr1_handler as usize;
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        let rc = libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+        assert_eq!(rc, 0, "install SIGUSR1 handler");
     });
 }
 
@@ -29,6 +36,7 @@ struct InteractiveVm {
     control: Arc<ControlPlane>,
     serial_output: Arc<Mutex<Vec<u8>>>,
     shutdown: Arc<AtomicBool>,
+    forced_preemption: Arc<ForcedPreemption>,
     tids: Vec<i32>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -126,6 +134,7 @@ impl InteractiveVm {
         control: Arc<ControlPlane>,
         serial_output: Arc<Mutex<Vec<u8>>>,
         shutdown: Arc<AtomicBool>,
+        forced_preemption: Arc<ForcedPreemption>,
     ) -> (Vec<i32>, Vec<JoinHandle<()>>) {
         let (tid_tx, tid_rx) = mpsc::channel();
         let mut handles = Vec::with_capacity(vcpus.len());
@@ -134,6 +143,7 @@ impl InteractiveVm {
             let control = control.clone();
             let serial_output = serial_output.clone();
             let shutdown = shutdown.clone();
+            let forced_preemption = forced_preemption.clone();
             let tid_tx = tid_tx.clone();
 
             handles.push(
@@ -145,6 +155,23 @@ impl InteractiveVm {
                         loop {
                             if shutdown.load(Ordering::Acquire) {
                                 break;
+                            }
+
+                            if forced_preemption.is_pending(vcpu.id()) {
+                                let ready = vcpu.interrupt_window_ready();
+                                if !ready {
+                                    vcpu.request_interrupt_window(true);
+                                } else {
+                                    vcpu.inject_forced_preempt_interrupt().unwrap_or_else(
+                                        |error| {
+                                            panic!(
+                                                "failed to inject forced-preempt interrupt: {error}"
+                                            )
+                                        },
+                                    );
+                                    forced_preemption.clear(vcpu.id());
+                                    vcpu.request_interrupt_window(false);
+                                }
                             }
 
                             match vcpu.run() {
@@ -206,6 +233,7 @@ impl InteractiveVm {
                                     shutdown.store(true, Ordering::Release);
                                     break;
                                 }
+                                Ok(VcpuRunResult::IrqWindowOpen) => continue,
                                 Ok(
                                     VcpuRunResult::Interrupted
                                     | VcpuRunResult::Retry
@@ -246,11 +274,13 @@ impl InteractiveVm {
         }
         let serial_output = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let forced_preemption = Arc::new(ForcedPreemption::new(num_vcpus));
         let (tids, handles) = Self::spawn_vcpu_threads(
             vcpus,
             control.clone(),
             serial_output.clone(),
             shutdown.clone(),
+            forced_preemption.clone(),
         );
 
         Self {
@@ -258,6 +288,7 @@ impl InteractiveVm {
             control,
             serial_output,
             shutdown,
+            forced_preemption,
             tids,
             handles,
         }
@@ -316,6 +347,51 @@ impl InteractiveVm {
         }
 
         Err(last_error.expect("park retry loop should capture a yielded-state error"))
+    }
+
+    fn request_forced_park(&self, vcpu_id: usize) -> Result<(), TransitionError> {
+        self.control.try_request_park(vcpu_id)?;
+        self.forced_preemption.request(vcpu_id);
+        self.interrupt_vcpu(vcpu_id);
+        Ok(())
+    }
+
+    fn assert_forced_park_cycle(&self, vcpu_id: usize, expected_marker: &str) {
+        self.request_forced_park(vcpu_id)
+            .expect("request forced park");
+        assert!(
+            self.control
+                .bounded_wait_park_ack(vcpu_id, Duration::from_millis(50)),
+            "forced-preempt cycle did not reach ParkAck. State: {:?}, status: {:?}, command: {:?}, serial: '{}'",
+            self.control.vcpu_state(vcpu_id),
+            self.control.check_status(vcpu_id),
+            self.control.check_command(vcpu_id),
+            self.serial_text()
+        );
+        assert_eq!(
+            self.control.vcpu_state(vcpu_id),
+            VcpuState::Parked,
+            "forced-preempted vCPU should become Parked"
+        );
+
+        let serial_while_parked = self.serial_text();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            self.serial_text(),
+            serial_while_parked,
+            "parked non-yielding vCPU should not keep making progress before explicit wake"
+        );
+
+        self.publish_wake(vcpu_id, vcpu_id);
+        assert!(
+            self.wait_until(Duration::from_secs(5), |fixture| {
+                fixture.serial_text().contains(expected_marker)
+                    && fixture.control.check_status(vcpu_id) == ControlStatus::Running
+            }),
+            "forced-preempted vCPU did not resume after explicit wake. State: {:?}, serial: '{}'",
+            self.control.vcpu_state(vcpu_id),
+            self.serial_text()
+        );
     }
 
     fn finish(mut self) -> String {
@@ -765,6 +841,74 @@ fn test_fluxos_loaded_single_vcpu_donor_requires_explicit_wake_to_resume_progres
     assert!(
         output.contains("parking_recovery_probe: recovered"),
         "parking recovery probe should halt cleanly. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_fluxos_forced_preempt_parks_non_yielding_vcpu() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("forced_preempt_probe") {
+        Some(b) => b,
+        None => {
+            info!("forced_preempt_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let vm = InteractiveVm::boot_active(&binary, 1, 0);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            let serial = fixture.serial_text();
+            serial.contains("forced_preempt_probe: armed")
+                && serial.contains("forced_preempt_probe: busy loop active")
+        }),
+        "forced_preempt_probe did not reach the busy loop. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    vm.assert_forced_park_cycle(0, "forced_preempt_probe: checkpoint 1");
+
+    let output = vm.finish();
+    assert!(
+        output.contains("forced_preempt_probe: checkpoint 1"),
+        "forced_preempt_probe should continue running after explicit wake. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_fluxos_forced_preempt_supports_repeated_park_wake_cycles() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("forced_preempt_probe") {
+        Some(b) => b,
+        None => {
+            info!("forced_preempt_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let vm = InteractiveVm::boot_active(&binary, 1, 0);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            let serial = fixture.serial_text();
+            serial.contains("forced_preempt_probe: armed")
+                && serial.contains("forced_preempt_probe: busy loop active")
+        }),
+        "forced_preempt_probe did not reach the busy loop. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    vm.assert_forced_park_cycle(0, "forced_preempt_probe: checkpoint 1");
+    vm.assert_forced_park_cycle(0, "forced_preempt_probe: checkpoint 2");
+    vm.assert_forced_park_cycle(0, "forced_preempt_probe: checkpoint 3");
+
+    let output = vm.finish();
+    assert!(
+        output.contains("forced_preempt_probe: checkpoint 3"),
+        "forced-preempt_probe should continue running after repeated forced parks. Output: '{}'",
         output
     );
 }

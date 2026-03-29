@@ -38,6 +38,8 @@ Busy-poll shared-memory control plane for vCPU coordination.
 
 **ABI note:** `ControlPlane::get_block()` asserts `CONTROL_PLANE_ABI_VERSION` so host reads fail closed on control-block ABI mismatches.
 
+`ControlStatus::Running` is treated as guest acknowledgement that execution resumed. The host-owned lifecycle state remains authoritative, so a late `Running` status must not clear a newer `ParkRequest`.
+
 ### Orchestrator (orchestrator.rs)
 Multi-VM core reallocation policy engine (Caladan-style).
 - `Orchestrator::new(OrchestratorConfig)` - Create with configurable thresholds
@@ -60,7 +62,7 @@ Multi-VM core reallocation policy engine (Caladan-style).
 - `CoreAllocation`: hysteresis tracking record with timestamp
 
 ### KfluxHandle (kflux.rs)
-Safe Rust bindings to the kFlux kernel module. Provides `activate()`, `deactivate()`, `flush()`, `park()`, `spin_wait_complete()` via shared memory and IOCTLs. See `kflux/AGENTS.md` for shared memory layout and safety rules.
+Safe Rust bindings to the kFlux kernel module. Provides `activate()`, `deactivate()`, `abort_park()`, typed `park()` results, and `spin_wait_complete()` via shared memory and IOCTLs. See `kflux/AGENTS.md` for shared memory layout and safety rules.
 
 **Safety**: `KfluxShmCore` layout must exactly match `struct kflux_shm_core` in `kflux.h`.
 
@@ -80,7 +82,11 @@ VMM-side network backend for FluxOS VMs.
 Individual vCPU wrapper.
 - `setup_long_mode(pml4, rip, rsp)` - Configure x86_64 long mode
 - `run()` - Execute until VM exit
+- `inject_forced_preempt_interrupt()` / `request_interrupt_window()` / `interrupt_window_ready()` - Host-side async forced-preempt injection helpers for loaded donor reclaim
 - Each vCPU gets separate stack (offset by `VCPU_STACK_SIZE * vcpu_id` from `STACK_TOP`)
+
+### ForcedPreemption (vcpu.rs)
+Per-vCPU pending-bit helper used by host vCPU threads to stage and inject the guest forced-preempt vector before re-entering `KVM_RUN`.
 
 ### Regs (regs.rs)
 Low-level x86_64 register configuration for long mode (CR0, CR4, EFER, segment registers). See source for constant details.

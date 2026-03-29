@@ -32,7 +32,8 @@ fn main() {
         let idx = (next(&mut seed) as usize) % SLOTS;
         if ptrs[idx] == 0 || (next(&mut seed) & 1) == 0 {
             if ptrs[idx] != 0 {
-                let layout = Layout::from_size_align(sizes[idx], aligns[idx]).expect("valid layout");
+                let layout =
+                    Layout::from_size_align(sizes[idx], aligns[idx]).expect("valid layout");
                 unsafe {
                     dealloc(ptrs[idx] as *mut u8, layout);
                 }

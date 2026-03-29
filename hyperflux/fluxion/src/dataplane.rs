@@ -371,7 +371,7 @@ impl Dataplane {
         // IMPORTANT: We must use the shared ControlPlane (vm.control), not
         // vm.vm.control — the latter was replaced with an empty placeholder
         // during boot when we extracted it for shared access.
-        match vm.control.try_request_park(vcpu_id) {
+        match vm.request_forced_park(vcpu_id) {
             Ok(()) => ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}")),
             Err(e) => ApiResponse::error(format!(
                 "Cannot park VM {vm_id} vCPU {vcpu_id} from {:?}: {e:?}",
@@ -473,8 +473,7 @@ impl Dataplane {
             // 3. Request the donor to park. Guest will ACK → park bridge fires
             //    → kflux_park() → self-dispatches the pre-staged ACTIVATE.
             if self.vms[donor_idx]
-                .control
-                .try_request_park(decision.donor_vcpu)
+                .request_forced_park(decision.donor_vcpu)
                 .is_err()
             {
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
@@ -512,8 +511,7 @@ impl Dataplane {
             // Original ordering: request park → wait ACK → activate.
 
             if self.vms[donor_idx]
-                .control
-                .try_request_park(decision.donor_vcpu)
+                .request_forced_park(decision.donor_vcpu)
                 .is_err()
             {
                 return;

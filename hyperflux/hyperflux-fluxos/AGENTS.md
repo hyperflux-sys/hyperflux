@@ -9,6 +9,7 @@ A minimal library OS that runs inside HyperFlux VMs, providing:
 - `spawn()`, `spawn_closure()`, `yield_now()`, `JoinHandle::join()` APIs
 - Ergonomic `entry!` macro for guest application boot
 - Safe parking protocol for vCPU management
+- Async forced-preemption path for non-yielding donor reclaim
 - Voluntary yield for idle core reclamation
 - MMIO-based control plane communication with VMM
 - Guest-side networking: `TcpStream` and `TcpListener` via shared-memory ring buffers
@@ -39,9 +40,10 @@ Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exa
 ## Modules
 
 - `serial`: Debug output via port 0x3F8
+- `interrupts`: IDT setup, local interrupt enable/disable, forced-preempt vector entry
 - `sync`: Spinlock primitives (`RawSpinLock`, `SpinLock<T>`)
-- `thread`: `Thread`, `ThreadContext`, `ThreadState`, `JoinHandle`
-- `context`: Context switch assembly (`context_switch`, `context_switch_initial`, `context_switch_nosave`)
+- `thread`: `Thread`, `ThreadContext`, `AsyncThreadContext`, `ThreadResumeKind`, `ThreadState`, `JoinHandle`
+- `context`: Context switch assembly (`context_switch`, `context_switch_initial`, `context_switch_nosave`, `context_switch_to_async`, `restore_async_context`)
 - `sched`: Per-vCPU Scheduler, `spawn()`, `spawn_closure()`, `yield_now()`, `get_vcpu_id()`
 - `percpu`: Per-vCPU data structures (`PerVcpu`) and GS register management
 - `allocator`: `StackAllocator` for thread stack allocation from the stack pool (0x100000–0x400000)
@@ -117,7 +119,7 @@ See `hyperflux-common/AGENTS.md` for ring buffer protocol details.
 - Dynamic thread allocation via `StackAllocator` (64KB stacks from stack pool)
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state
 - Work-stealing enabled: vCPUs can steal threads from other vCPUs' run queues when idle
-- Cooperative scheduling only: threads must call `yield_now()` to switch
+- Cooperative scheduling for voluntary yields plus async forced preemption for host-driven donor reclaim
 
 ## vCPU ID Detection
 
@@ -127,10 +129,12 @@ See `hyperflux-common/AGENTS.md` for ring buffer protocol details.
 
 ## Context Switching
 
-Three primitives in `context.rs`:
+Context primitives in `context.rs`:
 - `context_switch(from, to)`: Saves callee-saved registers to `from`, restores from `to`. Two-way: returns when someone switches back.
 - `context_switch_initial(to)`: One-way jump to `to`'s saved context. Never returns.
 - `context_switch_nosave(to)`: Restores context from `to` without saving current state. Used for returning to the scheduler.
+- `context_switch_to_async(from, to)`: Saves the scheduler continuation and resumes an interrupt-preempted thread via `iretq`.
+- `restore_async_context(to)`: Restores an async trap frame and returns to the interrupted instruction stream.
 
 Thread entry: `thread_entry_wrapper` reads the entry function pointer from r12 (set during spawn), calls it, then calls `mark_current_thread_dead()`.
 
@@ -139,6 +143,8 @@ Thread entry: `thread_entry_wrapper` reads the entry function pointer from r12 (
 FluxOS polls MMIO at CONTROL_PLANE_BASE for commands:
 - PARK_REQUEST: Enter safe state and acknowledge
 - ACTIVATE: Resume scheduling
+
+For loaded donors, the host can also inject a forced-preempt interrupt. FluxOS saves the interrupted uThread into an async context, re-enters the scheduler immediately, and then consumes the already-pending `PARK_REQUEST`.
 
 FluxOS writes status:
 - RUNNING: Actively scheduling

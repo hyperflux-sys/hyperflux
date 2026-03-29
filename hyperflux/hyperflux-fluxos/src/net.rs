@@ -22,9 +22,9 @@ use core::ptr;
 use core::sync::atomic::{self, Ordering};
 
 use hyperflux_common::{
-    NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError, NetPacketDesc, NetRingHeader,
     NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_REGION_BASE, NET_RX_RING_OFFSET,
-    NET_TX_RING_OFFSET,
+    NET_TX_RING_OFFSET, NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError, NetPacketDesc,
+    NetRingHeader,
 };
 
 use crate::sync::RawSpinLock;

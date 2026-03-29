@@ -12,7 +12,7 @@ pub mod vm;
 pub use control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, VcpuState};
 pub use kflux::{KfluxHandle, KfluxShmCore};
 pub use orchestrator::{Orchestrator, OrchestratorConfig};
-pub use vcpu::VCpu;
+pub use vcpu::{ForcedPreemption, VCpu};
 pub use vm::{ShutdownReason, Vm, VmConfig, VmExit, VmOutput};
 
 #[derive(Debug, thiserror::Error)]

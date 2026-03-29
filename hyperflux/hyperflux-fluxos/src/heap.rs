@@ -11,8 +11,7 @@ use crate::page_alloc::PAGE_ALLOCATOR;
 #[cfg(feature = "alloc-slab")]
 use crate::percpu::{PerVcpu, rdgsbase};
 #[cfg(feature = "alloc-slab")]
-use crate::slab::{slab_alloc, slab_free, size_to_class};
-
+use crate::slab::{size_to_class, slab_alloc, slab_free};
 
 const MAG_SIZE: usize = 8;
 

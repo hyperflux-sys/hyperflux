@@ -5,9 +5,12 @@ pub const PML4_ADDR: u64 = 0x1000;
 pub const PDPT_ADDR: u64 = 0x2000;
 pub const PD_ADDR: u64 = 0x3000;
 pub const PT_ADDR: u64 = 0x4000;
+pub const GDT_ADDR: u64 = 0x18000;
+pub const GDT_ENTRIES: usize = 3;
+pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
-pub const GUEST_CODE_START: u64 = 0x10000;
+pub const GUEST_CODE_START: u64 = 0x20000;
 
 pub const STACK_SIZE: u64 = 0x4000;
 pub const STACK_TOP: u64 = 0x100000;
@@ -101,6 +104,15 @@ pub enum MemoryLayoutError {
         stack_floor: u64,
         num_vcpus: usize,
     },
+    /// Guest code load base overlaps the page table region.
+    CodePageTableOverlap { guest_code_start: u64, pt_end: u64 },
+    /// Boot GDT overlaps page tables or guest code.
+    BootGdtOverlap {
+        gdt_addr: u64,
+        gdt_end: u64,
+        pt_end: u64,
+        guest_code_start: u64,
+    },
     /// vCPU stacks overlap the control plane region.
     StackControlPlaneOverlap {
         control_plane_end: u64,
@@ -137,6 +149,23 @@ impl core::fmt::Display for MemoryLayoutError {
                 "vCPU stack overflow into page tables: {num_vcpus} vCPUs with {:#x} stacks each \
                  would place stack floor at {stack_floor:#x}, but page tables end at {pt_end:#x}",
                 STACK_SIZE,
+            ),
+            Self::CodePageTableOverlap {
+                guest_code_start,
+                pt_end,
+            } => write!(
+                f,
+                "guest code start {guest_code_start:#x} overlaps page tables ending at {pt_end:#x}",
+            ),
+            Self::BootGdtOverlap {
+                gdt_addr,
+                gdt_end,
+                pt_end,
+                guest_code_start,
+            } => write!(
+                f,
+                "boot GDT range {gdt_addr:#x}..{gdt_end:#x} overlaps page tables ending at \
+                 {pt_end:#x} or guest code starting at {guest_code_start:#x}",
             ),
             Self::StackControlPlaneOverlap {
                 control_plane_end,
@@ -193,6 +222,21 @@ impl MemoryLayout {
         let pt_pages =
             (pages_needed + PT_ENTRIES_PER_TABLE as u64 - 1) / PT_ENTRIES_PER_TABLE as u64;
         let pt_end = PT_ADDR + pt_pages * PAGE_SIZE as u64;
+        if GUEST_CODE_START < pt_end {
+            return Err(MemoryLayoutError::CodePageTableOverlap {
+                guest_code_start: GUEST_CODE_START,
+                pt_end,
+            });
+        }
+        let gdt_end = GDT_ADDR + GDT_SIZE as u64;
+        if GDT_ADDR < pt_end || gdt_end > GUEST_CODE_START {
+            return Err(MemoryLayoutError::BootGdtOverlap {
+                gdt_addr: GDT_ADDR,
+                gdt_end,
+                pt_end,
+                guest_code_start: GUEST_CODE_START,
+            });
+        }
 
         let total_stack_bytes = num_vcpus as u64 * vcpu_stack_size;
         let stack_floor = STACK_TOP.checked_sub(total_stack_bytes).ok_or(
@@ -376,6 +420,17 @@ mod tests {
         assert!(
             msg.contains("0x"),
             "message should contain hex addresses: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_guest_code_starts_above_page_tables_for_default_vm_size() {
+        let layout = MemoryLayout::validate(1, DEFAULT_VM_MEMORY_SIZE, VCPU_STACK_SIZE).unwrap();
+        assert!(
+            GUEST_CODE_START >= layout.pt_end,
+            "guest code start {:#x} must stay above pt_end {:#x}",
+            GUEST_CODE_START,
+            layout.pt_end
         );
     }
 }

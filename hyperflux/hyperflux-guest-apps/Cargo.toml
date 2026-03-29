@@ -117,6 +117,10 @@ name = "yield_gate_probe"
 path = "examples/yield_gate_probe.rs"
 
 [[example]]
+name = "forced_preempt_probe"
+path = "examples/forced_preempt_probe.rs"
+
+[[example]]
 name = "transfer_donor"
 path = "examples/transfer_donor.rs"
 

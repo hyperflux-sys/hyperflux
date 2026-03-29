@@ -10,9 +10,11 @@
 //! - Results are read back from shared memory (no syscall needed for status)
 //! - IOCTLs are used only for initial setup and parking
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::ptr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::{Error, Result};
@@ -55,6 +57,7 @@ const KFLUX_IOC_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 2;
 const KFLUX_IOC_GET_API_VER: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 4;
 #[allow(dead_code)]
 const KFLUX_IOC_GETTID: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 5;
+const KFLUX_IOC_ABORT_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 6;
 
 /// Shared memory entry for a single core slot.
 /// Must match struct kflux_shm_core in kflux.h exactly.
@@ -89,6 +92,13 @@ pub struct KfluxCoreSnapshot {
     pub status: u32,
 }
 
+/// Result of waiting inside `KFLUX_IOC_PARK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KfluxParkResult {
+    CoreGranted(i32),
+    ShutdownAbort,
+}
+
 /// Handle to the kFlux kernel module.
 ///
 /// Provides a safe interface for:
@@ -102,6 +112,8 @@ pub struct KfluxHandle {
     shm_ptr: *mut KfluxShmCore,
     /// Size of the mmap'd region
     shm_size: usize,
+    /// TIDs that were explicitly aborted via `KFLUX_IOC_ABORT_PARK`.
+    pending_abort_tids: Mutex<HashSet<i32>>,
 }
 
 // SAFETY: The shared memory region is designed for concurrent access
@@ -161,6 +173,7 @@ impl KfluxHandle {
             dev_file,
             shm_ptr: shm_ptr as *mut KfluxShmCore,
             shm_size,
+            pending_abort_tids: Mutex::new(HashSet::new()),
         })
     }
 
@@ -273,13 +286,17 @@ impl KfluxHandle {
     /// kflux_do_activate() call. Before sleeping, kflux_park()
     /// self-dispatches any pending command for this core (Caladan pattern).
     ///
-    /// Returns the CPU id (>= 0) on successful wakeup via kFlux,
-    /// or an error if woken by a spurious signal.
-    pub fn park(&self) -> Result<i32> {
+    /// Returns the granted CPU id on a normal wake, `ShutdownAbort` when
+    /// userspace intentionally aborts the parked wait during teardown, or an
+    /// error for unrelated failures.
+    pub fn park(&self) -> Result<KfluxParkResult> {
         let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_PARK) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
+                if self.take_pending_abort_for_current_tid() {
+                    return Ok(KfluxParkResult::ShutdownAbort);
+                }
                 return Err(Error::InvalidConfig("park: spurious wakeup".to_string()));
             }
             return Err(Error::InvalidConfig(format!(
@@ -287,7 +304,45 @@ impl KfluxHandle {
                 err
             )));
         }
-        Ok(ret as i32)
+        Ok(KfluxParkResult::CoreGranted(ret as i32))
+    }
+
+    /// Abort a parked wait without granting the target thread a core.
+    ///
+    /// Returns `Ok(true)` when a parked waiter was found and woken, or
+    /// `Ok(false)` when the target thread was not currently parked.
+    pub fn abort_park(&self, vcpu_tid: i32) -> Result<bool> {
+        self.pending_abort_tids
+            .lock()
+            .expect("pending_abort_tids mutex poisoned")
+            .insert(vcpu_tid);
+
+        let ret = unsafe {
+            libc::ioctl(
+                self.dev_file.as_raw_fd(),
+                KFLUX_IOC_ABORT_PARK,
+                vcpu_tid as libc::c_ulong,
+            )
+        };
+
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EALREADY) | Some(libc::ESRCH) => {
+                    self.clear_pending_abort_tid(vcpu_tid);
+                    Ok(false)
+                }
+                _ => {
+                    self.clear_pending_abort_tid(vcpu_tid);
+                    Err(Error::InvalidConfig(format!(
+                        "KFLUX_IOC_ABORT_PARK failed for tid {}: {}",
+                        vcpu_tid, err
+                    )))
+                }
+            }
+        } else {
+            Ok(true)
+        }
     }
 
     /// Get the API version of the loaded kFlux module.
@@ -317,6 +372,21 @@ impl KfluxHandle {
         let shm = self.core_shm(core_id);
         shm.mwait_hint.store(hint, Ordering::Relaxed);
     }
+
+    fn take_pending_abort_for_current_tid(&self) -> bool {
+        let current_tid = current_tid();
+        self.pending_abort_tids
+            .lock()
+            .expect("pending_abort_tids mutex poisoned")
+            .remove(&current_tid)
+    }
+
+    fn clear_pending_abort_tid(&self, vcpu_tid: i32) {
+        self.pending_abort_tids
+            .lock()
+            .expect("pending_abort_tids mutex poisoned")
+            .remove(&vcpu_tid);
+    }
 }
 
 impl Drop for KfluxHandle {
@@ -325,6 +395,10 @@ impl Drop for KfluxHandle {
             libc::munmap(self.shm_ptr as *mut libc::c_void, self.shm_size);
         }
     }
+}
+
+fn current_tid() -> i32 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
 #[cfg(test)]
@@ -361,6 +435,7 @@ mod tests {
         // Verify IOCTL constants are computed correctly
         assert_eq!(KFLUX_IOC_PARK, (0xF1 << 8) | 2);
         assert_eq!(KFLUX_IOC_GET_API_VER, (0xF1 << 8) | 4);
+        assert_eq!(KFLUX_IOC_ABORT_PARK, (0xF1 << 8) | 6);
     }
 
     #[test]
@@ -396,6 +471,39 @@ mod tests {
                 busy: 0,
                 status: KFLUX_STATUS_OK,
             }
+        );
+    }
+
+    #[test]
+    fn test_take_pending_abort_for_current_tid_consumes_marker() {
+        let handle = KfluxHandle {
+            dev_file: File::open("/dev/null").expect("open /dev/null"),
+            shm_ptr: std::ptr::null_mut(),
+            shm_size: 0,
+            pending_abort_tids: Mutex::new(HashSet::from([current_tid()])),
+        };
+
+        assert!(handle.take_pending_abort_for_current_tid());
+        assert!(!handle.take_pending_abort_for_current_tid());
+    }
+
+    #[test]
+    fn test_clear_pending_abort_tid_removes_marker() {
+        let tid = current_tid();
+        let handle = KfluxHandle {
+            dev_file: File::open("/dev/null").expect("open /dev/null"),
+            shm_ptr: std::ptr::null_mut(),
+            shm_size: 0,
+            pending_abort_tids: Mutex::new(HashSet::from([tid])),
+        };
+
+        handle.clear_pending_abort_tid(tid);
+        assert!(
+            !handle
+                .pending_abort_tids
+                .lock()
+                .expect("pending_abort_tids mutex poisoned")
+                .contains(&tid)
         );
     }
 }
