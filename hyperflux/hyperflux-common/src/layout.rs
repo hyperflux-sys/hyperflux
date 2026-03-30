@@ -1,43 +1,136 @@
+//! Guest physical memory layout for FluxOS VMs.
+//!
+//! # Memory Map (default 32 MB VM, 4 vCPUs)
+//!
+//! ```text
+//!  Guest Physical Address
+//!
+//!  0x0000_0000 ┌────────────────────────────────────────────┐
+//!              │ (unmapped / null guard)                    │ 4 KB
+//!  0x0000_1000 ├────────────────────────────────────────────┤
+//!              │ PML4  (page map level 4)                   │ 4 KB
+//!  0x0000_2000 ├────────────────────────────────────────────┤
+//!              │ PDPT  (page directory pointer table)       │ 4 KB
+//!  0x0000_3000 ├────────────────────────────────────────────┤
+//!              │ PD    (page directory)                     │ 4 KB
+//!  0x0000_4000 ├────────────────────────────────────────────┤
+//!              │ PT[0] (4KB ptes for 0x00_0000–0x1F_FFFF)   │ 4 KB ─┐
+//!  0x0000_5000 ├────────────────────────────────────────────┤       │ 4 KB-mapped
+//!              │ PT[1] (4KB ptes for 0x20_0000–0x3F_FFFF)   │ 4 KB ─┘
+//!  0x0000_6000 ├────────────────────────────────────────────┤ ← PT_END
+//!              │ (mapped, unused)                           │
+//!  0x0000_7000 ├────────────────────────────────────────────┤ ← BOOT_INFO_ADDR
+//!              │ BootInfo (memory_size + reserved, 64 B)    │ 4 KB
+//!  0x0000_8000 ├────────────────────────────────────────────┤
+//!              │ (mapped, unused)                           │
+//!  0x0001_8000 ├────────────────────────────────────────────┤ ← GDT_ADDR
+//!              │ GDT (3 entries × 8 B = 24 B)               │
+//!  0x0002_0000 ├────────────────────────────────────────────┤ ← GUEST_CODE_START
+//!              │ FluxOS kernel + app binary (entrypoint)    │
+//!              │                                            │
+//!  0x0003_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
+//!              │ Per-vCPU control blocks (N × 64 B)         │
+//!              │ (MMIO-based guest <-> host signaling)      │
+//!              ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┤
+//!              │                                            │
+//!              │ ┌── vCPU 3 ──┐ 0x0F_0000 ─ 0x0F_4000       │
+//!              │ ┌── vCPU 2 ──┐ 0x0F_4000 ─ 0x0F_8000       │
+//!              │ ┌── vCPU 1 ──┐ 0x0F_8000 ─ 0x0F_C000       │
+//!              │ ┌── vCPU 0 ──┐ 0x0F_C000 ─ 0x10_0000       │ 16 KB each
+//!  0x0010_0000 ├════════════════════════════════════════════╡ ← STACK_TOP (1 MB)
+//!              │                                            │   STACK_POOL_START
+//!              │ Thread stack pool (FluxOS runtime)         │
+//!              │  ┌─ 64 KB per thread ──────────────────┐   │ 3 MB
+//!              │  │ guard page (4 KB, unmapped at boot) │   │
+//!              │  │ usable stack (60 KB)                │   │
+//!              │  └─────────────────────────────────────┘   │
+//!              │                                            │
+//!  0x0040_0000 ├════════════════════════════════════════════╡ ← STACK_POOL_END
+//!              │                                            │   HEAP_POOL_START (4 MB)
+//!              │                                            │
+//!              │ Heap pool                                  │
+//!              │ (slab allocator: 64/128/256/512/1024 B)    │
+//!              │                                            │
+//!              │     scales with VmConfig::memory_size      │
+//!              │                                            │
+//!              │                                            │
+//!    M - 64 KB ├────────────────────────────────────────────┤ ← heap_pool_end(M)
+//!              │ Net region (64 KB)                         │   net_region_base(M)
+//!              │  +0x0000  NetControlBlock (64 B)           │
+//!              │  +0x0040  TX ring header + slots           │
+//!              │  +0x8000  RX ring header + slots           │
+//!           M  └────────────────────────────────────────────┘ ← end of guest memory
+//! ```
+//!
+//! `M` = `VmConfig::memory_size`, set by the VMM at VM creation (default 32 MB).
+//! The guest reads `M` from [`BootInfo`] at boot to discover its heap boundary.
+//! Valid range: `STACK_TOP` (1 MB) ≤ M ≤ `MAX_SUPPORTED_MEMORY` (1 GB).
+//!
+//! # Paging Scheme (hybrid 4 KB / 2 MB)
+//!
+//! ```text
+//!  PD entry   Range                   Mapping     Why
+//!  ────────   ─────────────────────   ─────────   ─────────────────────────────
+//!  PD[0]      0x00_0000 – 0x1F_FFFF  4 KB (PT[0]) page tables, GDT, code, stacks
+//!  PD[1]      0x20_0000 – 0x3F_FFFF  4 KB (PT[1]) thread stack pool (guard pages)
+//!  PD[2..N]   0x40_0000 – M          2 MB huge    heap + net (no per-page guards)
+//! ```
+//!
+//! PT footprint is **fixed at 2 pages** regardless of VM memory size.
+//! A single PD supports up to 512 × 2 MB = **1 GB** (`MAX_SUPPORTED_MEMORY`).
+//!
+//! # Concrete Addresses by VM Size
+//!
+//! Everything below `HEAP_POOL_START` (0x40_0000) is identical across all sizes.
+//!
+//! ```text
+//!  M (VmConfig)   heap_pool_end(M)   net_region_base(M)   Heap size
+//!  ─────────────  ─────────────────  ──────────────────── ──────────
+//!   32 MB          0x01FF_0000        0x01FF_0000          ~27.9 MB
+//!  256 MB          0x0FFF_0000        0x0FFF_0000          ~252  MB
+//!    1 GB          0x3FFF_0000        0x3FFF_0000          ~1020 MB
+//! ```
+
 pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: usize = 12;
 
-pub const PML4_ADDR: u64 = 0x1000;
-pub const PDPT_ADDR: u64 = 0x2000;
-pub const PD_ADDR: u64 = 0x3000;
-pub const PT_ADDR: u64 = 0x4000;
+pub const PML4_ADDR: u64 = 0x1_000;
+pub const PDPT_ADDR: u64 = 0x2_000;
+pub const PD_ADDR: u64 = 0x3_000;
+pub const PT_ADDR: u64 = 0x4_000;
 
 /// Boot info page written by the VMM before guest entry.
 /// Located in the gap between PT_END (0x6000) and GDT_ADDR (0x18000).
-pub const BOOT_INFO_ADDR: u64 = 0x7000;
+pub const BOOT_INFO_ADDR: u64 = 0x7_000;
 
-pub const GDT_ADDR: u64 = 0x18000;
+pub const GDT_ADDR: u64 = 0x18_000;
 pub const GDT_ENTRIES: usize = 3;
 pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
-pub const GUEST_CODE_START: u64 = 0x20000;
+pub const GUEST_CODE_START: u64 = 0x20_000;
 
-pub const STACK_SIZE: u64 = 0x4000;
-pub const STACK_TOP: u64 = 0x100000;
+pub const STACK_SIZE: u64 = 0x4_000;
+pub const STACK_TOP: u64 = 0x100_000;
 pub const STACK_BASE: u64 = STACK_TOP - STACK_SIZE;
 
 pub const MAX_GPA: u64 = 0x0000_000f_ffff_ffff;
 pub const MAX_VCPUS: usize = 256;
 
 /// Stack pool start address (same as STACK_TOP, start of 3MB stack pool for thread stacks)
-pub const STACK_POOL_START: usize = 0x100000; // == STACK_TOP as usize
+pub const STACK_POOL_START: usize = 0x100_000; // == STACK_TOP as usize
 /// Stack pool end address (exclusive), 3MB total
-pub const STACK_POOL_END: usize = 0x400000; // 3MB stack pool
+pub const STACK_POOL_END: usize = 0x400_000; // 3MB stack pool
 /// Heap pool start address (where slab allocator manages memory)
-pub const HEAP_POOL_START: usize = 0x400000;
+pub const HEAP_POOL_START: usize = 0x400_000;
 /// Heap pool end address (exclusive) for the **default 32 MB** VM layout.
 /// For VMs with more memory, use [`heap_pool_end(memory_size)`] instead.
-pub const HEAP_POOL_END: usize = 0x1FF0000; // ~27.9MB heap pool (32MB default)
+pub const HEAP_POOL_END: usize = 0x1_FF0_000; // ~27.9MB heap pool (32MB default)
 /// Default VM memory size for FluxOS guests (32MB)
-pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2000000;
+pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2_000_000;
 /// Maximum supported VM memory size (1 GB).
 /// Limited by single PD with 512 × 2MB huge page entries.
-pub const MAX_SUPPORTED_MEMORY: u64 = 0x4000_0000;
+pub const MAX_SUPPORTED_MEMORY: u64 = 0x4_000_0000;
 
 /// Compute the heap pool end address for a given VM memory size.
 /// The net region (NET_REGION_SIZE bytes) is always placed at the top of memory,
@@ -552,7 +645,10 @@ mod tests {
         let info = BootInfo::new(0x10000000);
         assert_eq!(info.memory_size, 0x10000000);
         let bytes = info.to_bytes();
-        assert_eq!(u64::from_le_bytes(bytes[0..8].try_into().unwrap()), 0x10000000);
+        assert_eq!(
+            u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            0x10000000
+        );
     }
 
     #[test]
@@ -565,8 +661,17 @@ mod tests {
     #[test]
     fn test_minimum_memory_for_vcpus() {
         // With fixed PT, minimum memory is always STACK_TOP for reasonable vCPU counts
-        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(1, VCPU_STACK_SIZE), STACK_TOP);
-        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(4, VCPU_STACK_SIZE), STACK_TOP);
-        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(62, VCPU_STACK_SIZE), STACK_TOP);
+        assert_eq!(
+            MemoryLayout::minimum_memory_for_vcpus(1, VCPU_STACK_SIZE),
+            STACK_TOP
+        );
+        assert_eq!(
+            MemoryLayout::minimum_memory_for_vcpus(4, VCPU_STACK_SIZE),
+            STACK_TOP
+        );
+        assert_eq!(
+            MemoryLayout::minimum_memory_for_vcpus(62, VCPU_STACK_SIZE),
+            STACK_TOP
+        );
     }
 }
