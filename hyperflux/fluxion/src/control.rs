@@ -29,12 +29,8 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
 pub enum ApiCommand {
     /// Create a new VM with the given configuration.
     Create {
-        /// New canonical field: total vCPUs / elastic ceiling.
-        #[serde(default)]
-        max_cores: Option<usize>,
-        /// Deprecated alias for max_cores.
-        #[serde(default)]
-        vcpus: Option<usize>,
+        /// Total vCPUs / elastic ceiling.
+        max_cores: usize,
         memory_mb: usize,
         #[serde(default)]
         priority: VmPriorityClass,
@@ -283,16 +279,16 @@ mod tests {
 
     #[test]
     fn test_parse_create_command() {
-        let json = r#"{"cmd":"create","vcpus":4,"memory_mb":64}"#;
+        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
-                vcpus,
+                max_cores,
                 memory_mb,
                 priority,
                 ..
             } => {
-                assert_eq!(vcpus, Some(4));
+                assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::BestEffort);
             }
@@ -302,16 +298,16 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_explicit_priority() {
-        let json = r#"{"cmd":"create","vcpus":4,"memory_mb":64,"priority":"latency_critical"}"#;
+        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"priority":"latency_critical"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
-                vcpus,
+                max_cores,
                 memory_mb,
                 priority,
                 ..
             } => {
-                assert_eq!(vcpus, Some(4));
+                assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
             }
@@ -321,41 +317,23 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_bootstrap_fields() {
-        // Test with new max_cores field
         let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"priority":"latency_critical","guaranteed_cores":1,"initial_cores":2,"autostart":true}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
                 max_cores,
-                vcpus,
                 memory_mb,
                 priority,
                 guaranteed_cores,
                 initial_cores,
                 autostart,
             } => {
-                assert_eq!(max_cores, Some(4));
-                assert_eq!(vcpus, None);
+                assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
                 assert_eq!(guaranteed_cores, 1);
                 assert_eq!(initial_cores, Some(2));
                 assert!(autostart);
-            }
-            _ => panic!("Expected Create command"),
-        }
-
-        // Test with deprecated vcpus field
-        let json = r#"{"cmd":"create","vcpus":3,"memory_mb":32}"#;
-        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
-        match cmd {
-            ApiCommand::Create {
-                max_cores,
-                vcpus,
-                ..
-            } => {
-                assert_eq!(max_cores, None);
-                assert_eq!(vcpus, Some(3));
             }
             _ => panic!("Expected Create command"),
         }

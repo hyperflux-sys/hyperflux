@@ -10,6 +10,9 @@ description = "Fluxion: HyperFlux IoKernel — manages VMs and performs microsec
 name = "fluxion"
 path = "src/main.rs"
 
+[features]
+lazy-mem = ["hyperflux-vmm/lazy-mem"]
+
 [dependencies]
 hyperflux-vmm = { path = "../hyperflux-vmm" }
 hyperflux-common = { path = "../hyperflux-common" }

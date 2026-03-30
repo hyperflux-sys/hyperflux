@@ -45,6 +45,19 @@ pub fn load_config(path: &Path) -> Result<Vec<VmSpec>, String> {
     parse_config(&content)
 }
 
+/// Normalize a user-facing priority string to the wire-format expected by
+/// the Fluxion daemon (`latency_critical` / `best_effort`).
+fn normalize_priority(input: &str) -> Result<String, String> {
+    match input {
+        "latency-critical" | "latency_critical" | "lc" => Ok("latency_critical".to_string()),
+        "best-effort" | "best_effort" | "be" => Ok("best_effort".to_string()),
+        other => Err(format!(
+            "invalid priority '{}': expected 'latency-critical' or 'best-effort'",
+            other
+        )),
+    }
+}
+
 /// Parse TOML content into VM specifications.
 fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
     // Try multi-VM format first (has [[vm]] array)
@@ -52,12 +65,17 @@ fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
         if multi.vm.is_empty() {
             return Err("multi-VM config has no [[vm]] entries".to_string());
         }
-        return Ok(multi.vm);
+        let mut specs = multi.vm;
+        for spec in &mut specs {
+            spec.priority = normalize_priority(&spec.priority)?;
+        }
+        return Ok(specs);
     }
 
     // Fall back to single-VM format (bare fields)
-    let spec: VmSpec =
+    let mut spec: VmSpec =
         toml::from_str(content).map_err(|e| format!("failed to parse TOML config: {e}"))?;
+    spec.priority = normalize_priority(&spec.priority)?;
     Ok(vec![spec])
 }
 
@@ -113,7 +131,7 @@ initial_cores = 2
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].memory, 256);
-        assert_eq!(specs[0].priority, "latency-critical");
+        assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
         assert_eq!(specs[0].initial_cores, Some(2));
         assert!(!specs[0].autostart);
@@ -138,9 +156,9 @@ elf = "app_b"
         let specs = parse_config(toml).expect("parse multi VM");
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].max_cores, 4);
-        assert_eq!(specs[0].priority, "latency-critical");
+        assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[1].max_cores, 2);
-        assert_eq!(specs[1].priority, "best-effort"); // default
+        assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
     }
 
@@ -152,7 +170,7 @@ memory = 64
 elf = "app"
 "#;
         let specs = parse_config(toml).expect("parse defaults");
-        assert_eq!(specs[0].priority, "best-effort");
+        assert_eq!(specs[0].priority, "best_effort");
         assert_eq!(specs[0].guaranteed_cores, 0);
         assert_eq!(specs[0].initial_cores, None);
         assert!(!specs[0].autostart);
@@ -184,7 +202,7 @@ elf = "app"
         assert_eq!(spec.max_cores, 4);
         assert_eq!(spec.memory, 128); // unchanged
         assert_eq!(spec.elf, PathBuf::from("override.elf"));
-        assert_eq!(spec.priority, "latency-critical");
+        assert_eq!(spec.priority, "latency-critical");  // merge_cli_overrides passes through raw value
         assert_eq!(spec.initial_cores, Some(2));
         assert!(spec.autostart);
     }

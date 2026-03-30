@@ -1,6 +1,9 @@
 pub const PAGE_PRESENT: u64 = 1;
 pub const PAGE_RW: u64 = 1 << 1;
 pub const PAGE_USER: u64 = 1 << 2;
+/// Page Size bit — when set in a PD entry, maps a 2MB huge page directly
+/// (no PT level needed). Used for identity-mapped regions above 0x400000.
+pub const PAGE_PS: u64 = 1 << 7;
 pub const PAGE_NX: u64 = 1 << 63;
 
 pub const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;

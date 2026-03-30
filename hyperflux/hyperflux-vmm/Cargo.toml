@@ -6,6 +6,12 @@ license.workspace = true
 authors.workspace = true
 description = "Multi-vCPU KVM-based VMM implementation"
 
+[features]
+# Use lazy mmap(MAP_ANONYMOUS) instead of alloc_zeroed for VM memory.
+# Reduces startup latency (pages committed on first access) at the cost
+# of potential EPT faults during early guest execution.
+lazy-mem = []
+
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }
 goblin = "0.10"

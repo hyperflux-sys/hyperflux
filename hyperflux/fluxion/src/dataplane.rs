@@ -190,7 +190,6 @@ impl Dataplane {
         match cmd {
             ApiCommand::Create {
                 max_cores,
-                vcpus,
                 memory_mb,
                 priority,
                 guaranteed_cores,
@@ -198,7 +197,6 @@ impl Dataplane {
                 autostart,
             } => self.cmd_create(
                 max_cores,
-                vcpus,
                 memory_mb,
                 priority,
                 guaranteed_cores,
@@ -221,23 +219,13 @@ impl Dataplane {
 
     fn cmd_create(
         &mut self,
-        max_cores: Option<usize>,
-        vcpus_compat: Option<usize>,
+        num_vcpus: usize,
         memory_mb: usize,
         priority: VmPriorityClass,
         guaranteed_cores: usize,
         initial_cores: Option<usize>,
         autostart: bool,
     ) -> ApiResponse {
-        // Resolve num_vcpus from max_cores (new) or vcpus (deprecated alias)
-        let num_vcpus = match (max_cores, vcpus_compat) {
-            (Some(mc), _) => mc,
-            (None, Some(v)) => {
-                warn!("'vcpus' field is deprecated, use 'max_cores' instead");
-                v
-            }
-            (None, None) => return ApiResponse::error("must specify max_cores (or vcpus)"),
-        };
 
         let scheduling = match Self::normalize_scheduling_config(
             num_vcpus,
@@ -361,31 +349,72 @@ impl Dataplane {
             ));
         }
 
-        if let Err(e) = self.vms[vm_idx].boot(path, self.kflux.clone()) {
+        // ── Phase 1: Compute boot-time core assignments BEFORE spawning threads ──
+        //
+        // This eliminates the race where vCPU threads terminate before the
+        // host can pin them (ESRCH from sched_setaffinity).  We pin as
+        // many free cores as we can find; any guaranteed shortfall is
+        // resolved via donor reallocation in Phase 2.
+        let free_cores = self.find_n_free_cores(scheduling.initial_cores);
+
+        // Pair free cores with sequential vCPU IDs (0, 1, 2, ...)
+        let boot_pins: Vec<(usize, usize)> = free_cores
+            .iter()
+            .enumerate()
+            .map(|(vcpu_id, &core_id)| (vcpu_id, core_id))
+            .collect();
+
+        info!(
+            vm_id,
+            boot_pins = boot_pins.len(),
+            guaranteed = scheduling.guaranteed_cores,
+            initial_target = scheduling.initial_cores,
+            "Booting VM with pre-computed core assignments"
+        );
+
+        // Boot with pinned cores — threads are barrier-held until pinning
+        // completes, so no race with fast-exiting guests.
+        if let Err(e) = self.vms[vm_idx].boot_with_pinned_cores(
+            path,
+            self.kflux.clone(),
+            &boot_pins,
+        ) {
             error!(vm_id, error = %e, "Failed to boot VM");
             return ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"));
         }
 
-        let guaranteed_assigned = match self.try_bootstrap_vm_to_target(
-            vm_idx,
-            scheduling.guaranteed_cores,
-            true,
-        ) {
-            Ok(count) => count,
-            Err(message) => {
-                error!(vm_id, guaranteed_cores = scheduling.guaranteed_cores, %message, "Boot guarantee satisfaction failed");
-                self.vms[vm_idx].wait_shutdown();
-                return ApiResponse::error(format!("Failed to boot VM {vm_id}: {message}"));
-            }
-        };
-        let opportunistic_target = scheduling.initial_cores.saturating_sub(guaranteed_assigned);
-        let opportunistic_assigned =
-            match self.try_bootstrap_vm_to_target(vm_idx, opportunistic_target, false) {
-                Ok(count) => count,
-                Err(_) => 0,
-            };
+        // Record the boot-time allocations in the orchestrator.
+        for &(vcpu_id, core_id) in &boot_pins {
+            self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+        }
 
-        let booted_active_cores = guaranteed_assigned + opportunistic_assigned;
+        let mut booted_active_cores = boot_pins.len();
+
+        // ── Phase 2: Satisfy remaining guaranteed deficit via donor reallocation ──
+        //
+        // If free cores weren't enough for the guaranteed floor, the VM is
+        // now running (threads are alive) and we can safely use
+        // try_bootstrap_vm_to_target which may park donors to reclaim cores.
+        let guaranteed_deficit = scheduling
+            .guaranteed_cores
+            .saturating_sub(booted_active_cores);
+        if guaranteed_deficit > 0 {
+            match self.try_bootstrap_vm_to_target(vm_idx, guaranteed_deficit, true) {
+                Ok(reclaimed) => {
+                    booted_active_cores += reclaimed;
+                }
+                Err(message) => {
+                    error!(
+                        vm_id,
+                        guaranteed_cores = scheduling.guaranteed_cores,
+                        %message,
+                        "Boot guarantee satisfaction failed after donor reallocation"
+                    );
+                    self.vms[vm_idx].wait_shutdown();
+                    return ApiResponse::error(format!("Failed to boot VM {vm_id}: {message}"));
+                }
+            };
+        }
 
         ApiResponse::ok_with_data(
             format!("VM {vm_id} booted"),
@@ -398,6 +427,33 @@ impl Dataplane {
         )
     }
 
+    /// Find up to `count` free cores from the managed VM core pool.
+    fn find_n_free_cores(&self, count: usize) -> Vec<usize> {
+        let reserved = self.reserved_restore_cores();
+        let assigned: HashSet<usize> = self
+            .vms
+            .iter()
+            .filter(|vm| vm.retains_assigned_cores())
+            .flat_map(|vm| {
+                (0..vm.control.num_vcpus())
+                    .filter_map(|i| vm.control.core_assignment(i))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        self.vm_cores
+            .iter()
+            .filter(|c| !assigned.contains(c) && !reserved.contains(c))
+            .take(count)
+            .copied()
+            .collect()
+    }
+
+    /// Attempt to bring a VM up to `target_count` active vCPUs using
+    /// free cores and, if necessary, donor reallocation.
+    ///
+    /// Used for dynamic post-boot reallocation. Boot-time core
+    /// assignment is handled by `boot_with_pinned_cores` instead.
     fn try_bootstrap_vm_to_target(
         &mut self,
         vm_idx: usize,

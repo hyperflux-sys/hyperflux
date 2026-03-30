@@ -194,23 +194,40 @@ impl ManagedVm {
         })
     }
 
-    /// Load an ELF binary and boot the VM.
-    ///
-    /// This spawns vCPU threads and records their TIDs. The threads run
-    /// independently; the dataplane polls their metrics via shared memory.
+    /// Load an ELF binary and boot the VM without any initial core
+    /// assignments.  vCPU threads start on whichever core the OS
+    /// schedules them.
     pub fn boot(
         &mut self,
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
     ) -> hyperflux_vmm::Result<()> {
-        self.boot_with_initial_active_vcpus(elf_path, kflux, &[])
+        self.boot_internal(elf_path, kflux, &[])
     }
 
-    fn boot_with_initial_active_vcpus(
+    /// Load an ELF binary, boot the VM, and pin the given vCPUs to
+    /// physical cores **before** any guest code executes.
+    ///
+    /// `boot_pins` is a slice of `(vcpu_id, core_id)` pairs.  A barrier
+    /// inside `spawn_vcpu_threads` guarantees that every vCPU thread has
+    /// reported its TID and been pinned via `sched_setaffinity` (or
+    /// kFlux) before any thread enters `KVM_RUN`.  This eliminates the
+    /// race where a fast-exiting guest (e.g. `simple_boot`) terminates
+    /// all threads before the host-side bootstrap code can pin them.
+    pub fn boot_with_pinned_cores(
         &mut self,
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
-        active_vcpus: &[(usize, usize)],
+        boot_pins: &[(usize, usize)],
+    ) -> hyperflux_vmm::Result<()> {
+        self.boot_internal(elf_path, kflux, boot_pins)
+    }
+
+    fn boot_internal(
+        &mut self,
+        elf_path: &Path,
+        kflux: Option<Arc<KfluxHandle>>,
+        boot_pins: &[(usize, usize)],
     ) -> hyperflux_vmm::Result<()> {
         // Read the ELF file
         let elf_bytes = fs::read(elf_path).map_err(|e| {
@@ -236,12 +253,13 @@ impl ManagedVm {
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
         self.control = Arc::new(vm_control);
         self.kflux = kflux;
-        for &(vcpu_id, core_id) in active_vcpus {
+        for &(vcpu_id, core_id) in boot_pins {
             self.control.activate_on_core(vcpu_id, core_id);
         }
 
-        // Spawn vCPU threads
-        self.spawn_vcpu_threads()?;
+        // Spawn vCPU threads — the barrier inside guarantees all threads
+        // are alive and pinned before any thread enters KVM_RUN.
+        self.spawn_vcpu_threads(boot_pins)?;
 
         self.status = VmStatus::Running;
         info!(vm_id = self.id, "VM booted successfully");
@@ -256,14 +274,29 @@ impl ManagedVm {
         kflux: Option<Arc<KfluxHandle>>,
         active_vcpus: &[(usize, usize)],
     ) -> hyperflux_vmm::Result<()> {
-        self.boot_with_initial_active_vcpus(elf_path, kflux, active_vcpus)
+        self.boot_internal(elf_path, kflux, active_vcpus)
     }
 
     /// Spawn a thread per vCPU, mirroring the existing `Vm::run()` pattern
     /// but without blocking — threads run detached and report via shared state.
-    fn spawn_vcpu_threads(&mut self) -> hyperflux_vmm::Result<()> {
+    ///
+    /// When `boot_pins` is non-empty a [Barrier] holds every vCPU thread
+    /// **before** its first `KVM_RUN` call, giving the main thread a
+    /// chance to `sched_setaffinity` (or kFlux-activate) the initial
+    /// vCPUs on their assigned cores.  Once all threads are pinned the
+    /// barrier is released and guest execution begins.
+    fn spawn_vcpu_threads(
+        &mut self,
+        boot_pins: &[(usize, usize)],
+    ) -> hyperflux_vmm::Result<()> {
         let mut vcpus = std::mem::take(&mut self.vm.vcpus);
         let num_vcpus = vcpus.len();
+
+        // Use a barrier when boot-time pinning is requested so that no
+        // thread enters KVM_RUN before the main thread has pinned it.
+        // When there are no pins the barrier is still used (N+1
+        // participants) to keep the code path uniform.
+        let barrier = Arc::new(std::sync::Barrier::new(num_vcpus + 1));
 
         // Shared state across all vCPU threads
         let shutdown = self.shutdown.clone();
@@ -284,6 +317,7 @@ impl ManagedVm {
             let forced_preemption = forced_preemption.clone();
             let explicit_wake_trace = explicit_wake_trace.clone();
             let tid_tx = tid_tx.clone();
+            let barrier = barrier.clone();
 
             let handle = std::thread::Builder::new()
                 .name(format!("vcpu-{}-{}", self.id, vcpu.id()))
@@ -291,6 +325,11 @@ impl ManagedVm {
                     // Record this thread's TID
                     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
                     let _ = tid_tx.send((vcpu.id(), tid));
+
+                    // Wait for the main thread to collect all TIDs and
+                    // pin boot-assigned cores. No guest code runs until
+                    // the barrier releases.
+                    barrier.wait();
 
                     Self::vcpu_thread_main(
                         vcpu,
@@ -309,7 +348,7 @@ impl ManagedVm {
             self.vcpu_handles.push(handle);
         }
 
-        // Collect all TIDs
+        // ── Phase 1: collect TIDs (all threads are alive, blocked on barrier) ──
         drop(tid_tx);
         self.vcpu_tids = vec![0i32; num_vcpus];
         for _ in 0..num_vcpus {
@@ -323,13 +362,69 @@ impl ManagedVm {
             }
         }
 
+        // ── Phase 2: pin boot-assigned cores (threads are guaranteed alive) ──
+        for &(vcpu_id, core_id) in boot_pins {
+            let tid = self.vcpu_tids[vcpu_id];
+            if tid > 0 {
+                if !Self::pin_tid_to_core(tid, core_id, self.kflux.as_deref()) {
+                    warn!(
+                        vm_id = self.id,
+                        vcpu_id,
+                        core_id,
+                        tid,
+                        "boot-time pinning failed — vCPU will start unpinned"
+                    );
+                }
+            }
+        }
+
         debug!(
             vm_id = self.id,
             tids = ?self.vcpu_tids,
-            "vCPU threads spawned"
+            boot_pins = boot_pins.len(),
+            "vCPU threads spawned and boot pins applied"
         );
 
+        // ── Phase 3: release all vCPU threads to enter KVM_RUN ──
+        barrier.wait();
+
         Ok(())
+    }
+
+    /// Pin a thread to a physical core, using kFlux when available with
+    /// a `sched_setaffinity` fallback.
+    fn pin_tid_to_core(tid: i32, core_id: usize, kflux: Option<&KfluxHandle>) -> bool {
+        if let Some(kflux) = kflux {
+            match kflux.activate(tid, core_id) {
+                Ok(()) => return true,
+                Err(e) => {
+                    warn!(
+                        tid, core_id, error = %e,
+                        "kFlux bootstrap activate failed, falling back to sched_setaffinity"
+                    );
+                }
+            }
+        }
+
+        unsafe {
+            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut cpuset);
+            libc::CPU_SET(core_id, &mut cpuset);
+            let ret = libc::sched_setaffinity(
+                tid as libc::pid_t,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &cpuset,
+            );
+            if ret != 0 {
+                warn!(
+                    tid, core_id,
+                    error = %std::io::Error::last_os_error(),
+                    "boot-time sched_setaffinity failed"
+                );
+                return false;
+            }
+        }
+        true
     }
 
     /// Main loop for a single vCPU thread.

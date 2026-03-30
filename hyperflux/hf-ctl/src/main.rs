@@ -33,8 +33,8 @@ enum PriorityArg {
 impl std::fmt::Display for PriorityArg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let value = match self {
-            Self::LatencyCritical => "latency-critical",
-            Self::BestEffort => "best-effort",
+            Self::LatencyCritical => "latency_critical",
+            Self::BestEffort => "best_effort",
         };
         f.write_str(value)
     }
@@ -56,9 +56,9 @@ struct Cli {
 enum Command {
     /// Create a new VM.
     Create {
-        /// Total number of vCPUs (elastic ceiling). This is the canonical flag.
+        /// Total number of vCPUs (elastic ceiling).
         #[arg(long)]
-        max_cores: Option<usize>,
+        max_cores: usize,
         /// Memory in MB.
         #[arg(long)]
         memory: usize,
@@ -74,9 +74,6 @@ enum Command {
         /// Convenience flag for `--initial-cores 1` when `--initial-cores` is omitted.
         #[arg(long, default_value_t = false)]
         autostart: bool,
-        /// Deprecated alias for --max-cores.
-        #[arg(long, hide = true)]
-        vcpus: Option<usize>,
     },
     /// Load an ELF binary and boot a VM.
     Boot {
@@ -164,23 +161,10 @@ fn main() {
             guaranteed_cores,
             initial_cores,
             autostart,
-            vcpus,
         } => {
-            // Resolve: max_cores takes precedence over deprecated vcpus
-            let resolved = match (max_cores, vcpus) {
-                (Some(mc), _) => mc,
-                (None, Some(v)) => {
-                    eprintln!("warning: --vcpus is deprecated, use --max-cores instead");
-                    v
-                }
-                (None, None) => {
-                    eprintln!("error: --max-cores is required (or use deprecated --vcpus)");
-                    std::process::exit(1);
-                }
-            };
             json!({
                 "cmd": "create",
-                "max_cores": resolved,
+                "max_cores": max_cores,
                 "memory_mb": memory,
                 "priority": priority,
                 "guaranteed_cores": guaranteed_cores,
@@ -438,7 +422,7 @@ fn handle_run(
         };
         let pri = priority
             .map(|p| p.to_string())
-            .unwrap_or_else(|| "best-effort".to_string());
+            .unwrap_or_else(|| "best_effort".to_string());
 
         vec![config::VmSpec {
             max_cores: mc,
@@ -544,12 +528,12 @@ mod tests {
     fn test_create_command_json() {
         let cmd = json!({
             "cmd": "create",
-            "vcpus": 4,
+            "max_cores": 4,
             "memory_mb": 64,
             "priority": PriorityArg::BestEffort
         });
         assert_eq!(cmd["cmd"], "create");
-        assert_eq!(cmd["vcpus"], 4);
+        assert_eq!(cmd["max_cores"], 4);
         assert_eq!(cmd["memory_mb"], 64);
         assert_eq!(cmd["priority"], "best_effort");
     }
@@ -558,7 +542,7 @@ mod tests {
     fn test_create_command_supports_explicit_latency_critical_priority() {
         let cmd = json!({
             "cmd": "create",
-            "vcpus": 4,
+            "max_cores": 4,
             "memory_mb": 64,
             "priority": PriorityArg::LatencyCritical
         });
@@ -570,7 +554,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "hf-ctl",
             "create",
-            "--vcpus",
+            "--max-cores",
             "4",
             "--memory",
             "64",
@@ -612,7 +596,7 @@ mod tests {
                 autostart,
                 ..
             } => {
-                assert_eq!(max_cores, Some(4));
+                assert_eq!(max_cores, 4);
                 assert_eq!(guaranteed_cores, 1);
                 assert_eq!(initial_cores, Some(2));
                 assert!(autostart);

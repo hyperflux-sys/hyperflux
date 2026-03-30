@@ -48,6 +48,29 @@ pub const STACK_GUARD_PAGES: u64 = 1;
 /// Page table entries per table (512 for x86_64 4-level paging).
 const PT_ENTRIES_PER_TABLE: usize = 512;
 
+/// Number of PD entries that use 4KB page tables (for guard page support).
+/// PD[0] covers 0x000000..0x1FFFFF, PD[1] covers 0x200000..0x3FFFFF.
+/// These regions contain page tables, GDT, guest code, and the stack pool
+/// where FluxOS needs per-page granularity for guard pages.
+pub const PT_4KB_COUNT: usize = 2;
+
+/// Fixed number of PT pages (one per 4KB-mapped PD entry).
+/// With 2MB huge pages for everything above 0x400000, the PT footprint
+/// is constant regardless of VM memory size.
+pub const PT_PAGES: u64 = PT_4KB_COUNT as u64;
+
+/// Fixed end of the page table region.
+/// PML4 at 0x1000, PDPT at 0x2000, PD at 0x3000, PT[0] at 0x4000, PT[1] at 0x5000.
+/// pt_end = PT_ADDR + PT_PAGES * PAGE_SIZE = 0x4000 + 2 * 0x1000 = 0x6000.
+pub const PT_END: u64 = PT_ADDR + PT_PAGES * PAGE_SIZE as u64;
+
+/// 2MB huge page size (PD-level mapping granularity).
+pub const HUGE_PAGE_SIZE: u64 = PT_ENTRIES_PER_TABLE as u64 * PAGE_SIZE as u64; // 0x200000
+
+// Compile-time validation: page tables never overlap guest code or GDT
+const _: () = assert!(PT_END <= GDT_ADDR);
+const _: () = assert!(PT_END <= GUEST_CODE_START);
+
 /// Computed memory layout for a VM configuration.
 ///
 /// Validates that all memory regions (page tables, guest code, control plane,
@@ -194,7 +217,9 @@ impl std::error::Error for MemoryLayoutError {}
 impl MemoryLayout {
     /// Compute and validate the memory layout for the given configuration.
     ///
-    /// Returns `Err` with a descriptive error if the configuration is invalid.
+    /// With the hybrid 2MB/4KB page table scheme, the PT footprint is fixed
+    /// (2 PT pages) regardless of memory size. Validation focuses on vCPU
+    /// stack fitting between pt_end and STACK_TOP.
     pub fn validate(
         num_vcpus: usize,
         memory_size: u64,
@@ -218,16 +243,12 @@ impl MemoryLayout {
             });
         }
 
-        let pages_needed = (memory_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
-        let pt_pages =
-            (pages_needed + PT_ENTRIES_PER_TABLE as u64 - 1) / PT_ENTRIES_PER_TABLE as u64;
-        let pt_end = PT_ADDR + pt_pages * PAGE_SIZE as u64;
-        if GUEST_CODE_START < pt_end {
-            return Err(MemoryLayoutError::CodePageTableOverlap {
-                guest_code_start: GUEST_CODE_START,
-                pt_end,
-            });
-        }
+        // With fixed PT geometry (2MB huge pages), pt_end is constant.
+        let pt_pages = PT_PAGES;
+        let pt_end = PT_END;
+
+        // GDT overlap check (compile-time assertion covers the static case,
+        // but keep runtime check for clarity in error messages)
         let gdt_end = GDT_ADDR + GDT_SIZE as u64;
         if GDT_ADDR < pt_end || gdt_end > GUEST_CODE_START {
             return Err(MemoryLayoutError::BootGdtOverlap {
@@ -273,17 +294,16 @@ impl MemoryLayout {
 
     /// Maximum number of vCPUs that can fit given the current memory size
     /// and stack size, respecting page table and guard constraints.
+    ///
+    /// With fixed PT geometry, this is independent of memory size (as long
+    /// as memory >= STACK_TOP).
     pub fn max_vcpus_for_memory(memory_size: u64, vcpu_stack_size: u64) -> usize {
         if memory_size < STACK_TOP {
             return 0;
         }
 
-        let pages_needed = (memory_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
-        let pt_pages =
-            (pages_needed + PT_ENTRIES_PER_TABLE as u64 - 1) / PT_ENTRIES_PER_TABLE as u64;
-        let pt_end = PT_ADDR + pt_pages * PAGE_SIZE as u64;
         let guard_bytes = STACK_GUARD_PAGES * PAGE_SIZE as u64;
-        let required_floor = pt_end + guard_bytes;
+        let required_floor = PT_END + guard_bytes;
 
         if STACK_TOP <= required_floor {
             return 0;
@@ -295,38 +315,20 @@ impl MemoryLayout {
     }
 
     /// Minimum memory size required for the given number of vCPUs.
-    /// Returns the smallest power-of-two-aligned memory that accommodates
-    /// page tables + guard + stacks + STACK_TOP.
+    /// With fixed PT geometry, this is simply STACK_TOP (stacks must be mapped)
+    /// as long as the stacks fit between pt_end and STACK_TOP.
     pub fn minimum_memory_for_vcpus(num_vcpus: usize, vcpu_stack_size: u64) -> u64 {
-        // Memory must be at least STACK_TOP (so stacks are mapped).
-        // Page table size also depends on memory_size, creating a circular dependency.
-        // Since PT grows very slowly (1 page per 2MB of memory), we iterate:
-        // start from STACK_TOP and increase if PT region is too large.
         let total_stack = num_vcpus as u64 * vcpu_stack_size;
         let guard_bytes = STACK_GUARD_PAGES * PAGE_SIZE as u64;
+        let stack_floor = STACK_TOP.saturating_sub(total_stack);
+        let required_floor = PT_END + guard_bytes;
 
-        // The stack floor must be ≥ pt_end + guard.
-        // stack_floor = STACK_TOP - total_stack
-        // So we need: STACK_TOP - total_stack ≥ PT_ADDR + pt_pages * PAGE_SIZE + guard
-        // And memory must be ≥ STACK_TOP.
-        // This is well-bounded, so a simple check suffices.
-        let mut mem = STACK_TOP;
-        loop {
-            let pages = (mem + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
-            let pt_p = (pages + PT_ENTRIES_PER_TABLE as u64 - 1) / PT_ENTRIES_PER_TABLE as u64;
-            let pt_end = PT_ADDR + pt_p * PAGE_SIZE as u64;
-            let required_floor = pt_end + guard_bytes;
-            let stack_floor = STACK_TOP.saturating_sub(total_stack);
-
-            if stack_floor >= required_floor && mem >= STACK_TOP {
-                return mem;
-            }
-            // This shouldn't happen for reasonable inputs since stacks are below STACK_TOP
-            // and STACK_TOP is fixed. If stacks can't fit, return a sentinel.
-            mem += PAGE_SIZE as u64;
-            if mem > MAX_GPA {
-                return MAX_GPA;
-            }
+        if stack_floor >= required_floor {
+            // Stacks fit — minimum memory is STACK_TOP
+            STACK_TOP
+        } else {
+            // Stacks can't fit between PT and STACK_TOP — return sentinel
+            MAX_GPA
         }
     }
 }
@@ -335,6 +337,19 @@ impl MemoryLayout {
 mod tests {
     use super::*;
     use crate::VCPU_STACK_SIZE;
+
+    #[test]
+    fn test_pt_end_is_fixed() {
+        // With hybrid 2MB/4KB pages, pt_end is always 0x6000 regardless of memory size
+        let layout_8mb = MemoryLayout::validate(1, 0x800000, VCPU_STACK_SIZE).unwrap();
+        let layout_256mb = MemoryLayout::validate(1, 0x10000000, VCPU_STACK_SIZE).unwrap();
+        let layout_1gb = MemoryLayout::validate(1, 0x40000000, VCPU_STACK_SIZE).unwrap();
+
+        assert_eq!(layout_8mb.pt_end, PT_END);
+        assert_eq!(layout_256mb.pt_end, PT_END);
+        assert_eq!(layout_1gb.pt_end, PT_END);
+        assert_eq!(PT_END, 0x6000);
+    }
 
     #[test]
     fn test_single_vcpu_8mb() {
@@ -354,8 +369,23 @@ mod tests {
     }
 
     #[test]
+    fn test_256mb_memory_validates() {
+        // This was the original failure — 256MB required 128 PT pages with 4KB-only,
+        // overflowing GUEST_CODE_START. With 2MB huge pages it's fine.
+        let layout = MemoryLayout::validate(4, 0x10000000, VCPU_STACK_SIZE).unwrap();
+        assert_eq!(layout.pt_end, PT_END); // 0x6000, not 0x84000
+        assert!(GUEST_CODE_START > layout.pt_end);
+    }
+
+    #[test]
+    fn test_1gb_memory_validates() {
+        let layout = MemoryLayout::validate(4, 0x40000000, VCPU_STACK_SIZE).unwrap();
+        assert_eq!(layout.pt_end, PT_END);
+    }
+
+    #[test]
     fn test_64_vcpus_would_collide() {
-        // 64 vCPUs: stack_floor = 0x100000 - 64*0x4000 = 0x0 → overlaps PT at 0x4000
+        // 64 vCPUs: stack_floor = 0x100000 - 64*0x4000 = 0x0 → overlaps PT at 0x6000
         let result = MemoryLayout::validate(64, 0x800000, VCPU_STACK_SIZE);
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -397,22 +427,30 @@ mod tests {
     #[test]
     fn test_max_vcpus_for_8mb() {
         let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_STACK_SIZE);
-        // PT for 8MB: ceil(2048/512) = 4 pages → pt_end = 0x4000 + 4*0x1000 = 0x8000
-        // guard = 0x1000
-        // available = 0x100000 - 0x9000 = 0xF7000 = 1,011,712 bytes
-        // max = 1011712 / 16384 = 61
-        assert_eq!(max, 61);
-        // Verify 61 works
-        assert!(MemoryLayout::validate(61, 0x800000, VCPU_STACK_SIZE).is_ok());
-        // Verify 62 fails (guard page eaten)
-        assert!(MemoryLayout::validate(62, 0x800000, VCPU_STACK_SIZE).is_err());
+        // Fixed PT: pt_end = 0x6000, guard = 0x1000
+        // available = 0x100000 - 0x7000 = 0xF9000 = 1,019,904 bytes
+        // max = 1019904 / 16384 = 62
+        assert_eq!(max, 62);
+        // Verify 62 works
+        assert!(MemoryLayout::validate(62, 0x800000, VCPU_STACK_SIZE).is_ok());
+        // Verify 63 fails
+        assert!(MemoryLayout::validate(63, 0x800000, VCPU_STACK_SIZE).is_err());
+    }
+
+    #[test]
+    fn test_max_vcpus_independent_of_memory_size() {
+        // With fixed PT geometry, max vCPUs should be the same for any memory >= STACK_TOP
+        let max_8mb = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_STACK_SIZE);
+        let max_256mb = MemoryLayout::max_vcpus_for_memory(0x10000000, VCPU_STACK_SIZE);
+        let max_1gb = MemoryLayout::max_vcpus_for_memory(0x40000000, VCPU_STACK_SIZE);
+        assert_eq!(max_8mb, max_256mb);
+        assert_eq!(max_256mb, max_1gb);
     }
 
     #[test]
     fn test_display_messages_are_actionable() {
         let err = MemoryLayout::validate(64, 0x800000, VCPU_STACK_SIZE).unwrap_err();
         let msg = err.to_string();
-        // Should contain both addresses and vCPU count
         assert!(
             msg.contains("64"),
             "message should mention vCPU count: {msg}"
@@ -432,5 +470,13 @@ mod tests {
             GUEST_CODE_START,
             layout.pt_end
         );
+    }
+
+    #[test]
+    fn test_minimum_memory_for_vcpus() {
+        // With fixed PT, minimum memory is always STACK_TOP for reasonable vCPU counts
+        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(1, VCPU_STACK_SIZE), STACK_TOP);
+        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(4, VCPU_STACK_SIZE), STACK_TOP);
+        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(62, VCPU_STACK_SIZE), STACK_TOP);
     }
 }

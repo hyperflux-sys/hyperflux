@@ -108,9 +108,6 @@ Format auto-detection: tries multi-VM (`[[vm]]` array) first, falls back to sing
 - `--initial-cores`: best-effort bootstrap target
 - `--autostart`: shorthand for `--initial-cores 1` when `--initial-cores` is omitted
 
-Deprecated aliases (hidden, emits warning):
-- `--vcpus`: alias for `--max-cores` on the `create` command
-
 Precedence:
 - explicit `--initial-cores` overrides `--autostart`
 - boot must satisfy `guaranteed_cores` or fail

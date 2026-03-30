@@ -1899,7 +1899,7 @@ fn test_cmd_create_defaults_to_zero_guarantee_zero_initial() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
     let response =
-        dataplane.cmd_create(Some(2), None, 8, VmPriorityClass::LatencyCritical, 0, None, false);
+        dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0, None, false);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -1916,7 +1916,7 @@ fn test_cmd_create_defaults_to_zero_guarantee_zero_initial() {
 fn test_cmd_create_autostart_normalizes_to_initial_one() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(Some(2), None, 8, VmPriorityClass::BestEffort, 0, None, true);
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 0, None, true);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -1933,7 +1933,7 @@ fn test_cmd_create_initial_cores_with_autostart() {
     let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
 
     let response =
-        dataplane.cmd_create(Some(3), None, 8, VmPriorityClass::BestEffort, 0, Some(2), true);
+        dataplane.cmd_create(3, 8, VmPriorityClass::BestEffort, 0, Some(2), true);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -1949,8 +1949,7 @@ fn test_cmd_create_rejects_guaranteed_greater_than_initial() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
     let response = dataplane.cmd_create(
-        Some(2),
-        None,
+        2,
         8,
         VmPriorityClass::LatencyCritical,
         2,
@@ -1974,8 +1973,7 @@ fn test_cmd_create_rejects_initial_greater_than_vcpus() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
     let response = dataplane.cmd_create(
-        Some(2),
-        None,
+        2,
         8,
         VmPriorityClass::LatencyCritical,
         0,
@@ -1998,9 +1996,11 @@ fn test_cmd_create_rejects_initial_greater_than_vcpus() {
 fn test_cmd_create_rejects_invalid_memory_layout() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
+    // With hybrid 2MB/4KB PT, memory size no longer causes PT overlap.
+    // Instead, test too many vCPUs which causes stack/PT overlap.
+    // 63 vCPUs with 16KB stacks = 1,032,192 bytes > STACK_TOP - PT_END - guard
     let response = dataplane.cmd_create(
-        Some(2),
-        None,
+        63,
         64,
         VmPriorityClass::LatencyCritical,
         0,
@@ -2015,7 +2015,7 @@ fn test_cmd_create_rejects_invalid_memory_layout() {
     );
     assert!(
         response.message.as_deref().is_some_and(
-            |message| message.contains("guest code start 0x20000 overlaps page tables")
+            |message| message.contains("stack") || message.contains("overlap")
         ),
         "unexpected error for invalid layout: {:?}",
         response
@@ -2205,7 +2205,7 @@ fn test_cmd_boot_default_zero_guarantee_zero_initial_starts_dormant() {
     };
 
     let mut dataplane = test_dataplane(vec![7], Vec::new());
-    let create = dataplane.cmd_create(Some(1), None, 8, VmPriorityClass::BestEffort, 0, None, false);
+    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, false);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2238,7 +2238,7 @@ fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
     let mut dataplane = test_dataplane(vec![7], Vec::new());
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(Some(1), None, 8, VmPriorityClass::BestEffort, 0, None, true);
+    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2280,7 +2280,7 @@ fn test_cmd_boot_autostart_can_fall_back_to_zero_when_capacity_is_unavailable() 
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
     dataplane.next_vm_id = 1;
 
-    let create = dataplane.cmd_create(Some(1), None, 8, VmPriorityClass::BestEffort, 0, None, true);
+    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
@@ -2315,8 +2315,7 @@ fn test_cmd_boot_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
     dataplane.next_vm_id = 1;
 
     let create = dataplane.cmd_create(
-        Some(1),
-        None,
+        1,
         8,
         VmPriorityClass::LatencyCritical,
         1,
@@ -2360,8 +2359,7 @@ fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
     let create = dataplane.cmd_create(
-        Some(1),
-        None,
+        1,
         8,
         VmPriorityClass::LatencyCritical,
         1,
