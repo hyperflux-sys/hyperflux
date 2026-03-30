@@ -230,6 +230,14 @@ impl ManagedVm {
         kflux: Option<Arc<KfluxHandle>>,
         boot_pins: &[(usize, usize)],
     ) -> hyperflux_vmm::Result<()> {
+        // Capture host TSC before any guest setup so boot latency measurement starts here.
+        let boot_tsc: u64 = unsafe {
+            let lo: u32;
+            let hi: u32;
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+            ((hi as u64) << 32) | (lo as u64)
+        };
+
         // Read the ELF file
         let elf_bytes = fs::read(elf_path).map_err(|e| {
             hyperflux_vmm::Error::InvalidConfig(format!(
@@ -257,6 +265,9 @@ impl ManagedVm {
         for &(vcpu_id, core_id) in boot_pins {
             self.control.activate_on_core(vcpu_id, core_id);
         }
+
+        // Record host TSC into BootInfo so the guest can compute startup latency.
+        self.vm.set_boot_tsc(boot_tsc)?;
 
         // Spawn vCPU threads — the barrier inside guarantees all threads
         // are alive and pinned before any thread enters KVM_RUN.
@@ -388,6 +399,18 @@ impl ManagedVm {
         );
 
         // ── Phase 3: release all vCPU threads to enter KVM_RUN ──
+        // Capture host TSC just before barrier release so the guest can compute
+        // total startup latency across both host-side setup and guest boot:
+        //   total_cycles = (vcpu_start_tsc - boot_tsc) + guest_now_tsc
+        // where boot_tsc is host-domain, vcpu_start_tsc is host-domain, and
+        // guest_now_tsc is guest-domain (starting at ~0 when KVM_RUN begins).
+        let vcpu_start_tsc: u64 = unsafe {
+            let lo: u32;
+            let hi: u32;
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+            ((hi as u64) << 32) | (lo as u64)
+        };
+        let _ = self.vm.set_vcpu_start_tsc(vcpu_start_tsc);
         barrier.wait();
 
         Ok(())
@@ -624,6 +647,11 @@ impl ManagedVm {
             },
         );
         woke
+    }
+
+    /// Read the startup latency in TSC cycles written by the guest into BootInfo.
+    pub fn read_startup_latency_cycles(&self) -> u64 {
+        self.vm.read_startup_cycles()
     }
 
     /// Check if the VM is still running.

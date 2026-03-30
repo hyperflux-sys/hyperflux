@@ -121,6 +121,12 @@ enum Command {
         #[arg(long)]
         core: usize,
     },
+    /// Retrieve buffered serial console output for a VM.
+    SerialOutput {
+        /// VM ID.
+        #[arg(long)]
+        vm: usize,
+    },
     /// Create, load, and boot VM(s) in one step.
     Run {
         /// Path to a TOML config file (single-VM or multi-VM).
@@ -190,6 +196,9 @@ fn main() {
         }
         Command::Wake { vm, vcpu, core } => {
             json!({"cmd": "wake", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
+        }
+        Command::SerialOutput { vm } => {
+            json!({"cmd": "serial_output", "vm_id": vm})
         }
         Command::Run { .. } => {
             // Handled separately below

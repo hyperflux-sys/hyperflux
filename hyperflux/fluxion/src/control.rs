@@ -60,6 +60,8 @@ pub enum ApiCommand {
         vcpu_id: usize,
         core_id: usize,
     },
+    /// Retrieve buffered serial console output for a VM.
+    SerialOutput { vm_id: usize },
 }
 
 /// Response sent back to hf-ctl.

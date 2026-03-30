@@ -75,6 +75,8 @@ pub struct Dataplane {
     pub next_vm_id: VmId,
     /// Cores available for VM vCPUs.
     pub vm_cores: Vec<usize>,
+    /// TSC frequency calibrated once at startup (kHz).
+    pub host_tsc_khz: u64,
     /// Host-owned recovery queue for donors that failed immediate restore.
     pub pending_donor_restores: Vec<PendingDonorRestore>,
     /// Aggregate observability for donor restore recovery/fault outcomes.
@@ -115,12 +117,16 @@ impl Dataplane {
             }
         };
 
+        let host_tsc_khz = hyperflux_vmm::control::detect_host_tsc_khz();
+        tracing::info!(host_tsc_khz, "TSC frequency calibrated (one-time)");
+
         Self {
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
             vms: Vec::new(),
             next_vm_id: 0,
             vm_cores: config.vm_cores,
+            host_tsc_khz,
             pending_donor_restores: Vec::new(),
             donor_restore_stats: DonorRestoreStats::default(),
             cmd_rx,
@@ -257,6 +263,7 @@ impl Dataplane {
                 vcpu_id,
                 core_id,
             } => self.cmd_wake(vm_id, vcpu_id, core_id),
+            ApiCommand::SerialOutput { vm_id } => self.cmd_serial_output(vm_id),
         }
     }
 
@@ -284,6 +291,7 @@ impl Dataplane {
         let config = hyperflux_vmm::vm::VmConfig {
             num_vcpus,
             memory_size: (memory_mb as u64) * 1024 * 1024,
+            host_tsc_khz: self.host_tsc_khz,
         };
 
         let vm_id = self.next_vm_id;
@@ -657,6 +665,20 @@ impl Dataplane {
         ApiResponse::ok_with_data(
             format!("{} VM(s) with metrics", all_metrics.len()),
             serde_json::to_value(&all_metrics).unwrap_or_default(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn cmd_serial_output(&self, vm_id: VmId) -> ApiResponse {
+        let vm = match self.vms.iter().find(|vm| vm.id == vm_id) {
+            Some(vm) => vm,
+            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        };
+        let output = vm.serial_output.lock().unwrap();
+        let text = String::from_utf8_lossy(&output).into_owned();
+        ApiResponse::ok_with_data(
+            format!("Serial output for VM {vm_id}"),
+            serde_json::json!({ "vm_id": vm_id, "output": text }),
         )
     }
 

@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# bench/lib/common.sh — Shared helpers for hyperflux benchmarks
+
+# ---------------------------------------------------------------------------
+# Repository layout
+# ---------------------------------------------------------------------------
+
+# bench_repo_root: resolve the repo root from this file's location.
+# Callers should set REPO_ROOT before sourcing, but this is a fallback.
+bench_repo_root() {
+    cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd
+}
+
+REPO_ROOT="${REPO_ROOT:-$(bench_repo_root)}"
+KFLUX_DIR="${REPO_ROOT}/hyperflux/kflux"
+FLUXION_SOCKET="${FLUXION_SOCKET:-/var/run/fluxion.sock}"
+
+# ---------------------------------------------------------------------------
+# TSC / timing helpers
+# ---------------------------------------------------------------------------
+
+# detect_tsc_khz: read TSC frequency from sysfs, print kHz, exit 1 if missing.
+detect_tsc_khz() {
+    local sysfs_path="/sys/devices/system/cpu/cpu0/tsc_freq_khz"
+    if [[ ! -r "${sysfs_path}" ]]; then
+        printf '[bench][error] cannot read TSC frequency from %s\n' "${sysfs_path}" >&2
+        printf '[bench][error] ensure kflux module is loaded and kernel exposes tsc_freq_khz\n' >&2
+        return 1
+    fi
+    cat "${sysfs_path}"
+}
+
+# cycles_to_ns CYCLES TSC_KHZ
+# Print nanoseconds as an integer.
+cycles_to_ns() {
+    local cycles="$1"
+    local tsc_khz="$2"
+    # ns = cycles * 1e6 / tsc_khz   (since tsc_khz is cycles/ms = cycles*1e3/s)
+    awk -v c="${cycles}" -v k="${tsc_khz}" 'BEGIN { printf "%d\n", c * 1000000 / k }'
+}
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+
+# compute_stats VALUE [VALUE ...]
+# Print tab-separated: min max mean p50 p99
+# Values are expected as positional args or on stdin (one per line).
+compute_stats() {
+    local values=("$@")
+    if [[ ${#values[@]} -eq 0 ]]; then
+        # Fall back to reading stdin
+        mapfile -t values
+    fi
+    if [[ ${#values[@]} -eq 0 ]]; then
+        printf '[bench][error] compute_stats: no values provided\n' >&2
+        return 1
+    fi
+    # Write values to awk
+    printf '%s\n' "${values[@]}" | awk '
+    BEGIN { n=0 }
+    /^[0-9]+(\.[0-9]+)?$/ {
+        v[n++] = $1+0
+        sum += $1+0
+    }
+    END {
+        if (n == 0) { print "no data"; exit 1 }
+        # sort
+        for (i=0; i<n; i++) for (j=i+1; j<n; j++) if (v[i]>v[j]) { t=v[i]; v[i]=v[j]; v[j]=t }
+        mean = sum / n
+        p50  = v[int(n*0.50)]
+        p99  = v[int(n*0.99 + 0.5) > n-1 ? n-1 : int(n*0.99 + 0.5)]
+        printf "min=%d max=%d mean=%d p50=%d p99=%d n=%d\n", v[0], v[n-1], mean, p50, p99, n
+    }'
+}
+
+# ---------------------------------------------------------------------------
+# Build helpers
+# ---------------------------------------------------------------------------
+
+# build_cargo_binary PACKAGE [EXTRA_ARGS...]
+# Build a cargo package in release mode. Returns 0 on success.
+build_cargo_binary() {
+    local package="$1"; shift
+    printf '[bench] building %s...\n' "${package}"
+    (cd "${REPO_ROOT}/hyperflux" && cargo build --release -p "${package}" "$@") || {
+        printf '[bench][error] failed to build %s\n' "${package}" >&2
+        return 1
+    }
+}
+
+# build_guest_binary PACKAGE
+# Build a no_std guest binary (x86_64-unknown-none target).
+build_guest_binary() {
+    local package="$1"
+    printf '[bench] building guest binary %s...\n' "${package}"
+    (cd "${REPO_ROOT}/hyperflux/hyperflux-guest-apps/${package}" && \
+        cargo build --release) || {
+        printf '[bench][error] failed to build guest binary %s\n' "${package}" >&2
+        return 1
+    }
+}
+
+# ---------------------------------------------------------------------------
+# kflux kernel module management
+# ---------------------------------------------------------------------------
+
+# ensure_kflux: load kflux if not already loaded. Builds it first if needed.
+# Sets BENCH_LOADED_KFLUX=1 if we loaded it (for cleanup).
+BENCH_LOADED_KFLUX=0
+
+ensure_kflux() {
+    # Always rebuild to ensure the module matches current source
+    printf '[bench] building kflux kernel module...\n'
+    make -C "${KFLUX_DIR}" || {
+        printf '[bench][error] failed to build kflux\n' >&2
+        return 1
+    }
+
+    if [[ -e /dev/kflux ]]; then
+        # Reload: unload the old module and load the freshly built one
+        printf '[bench] reloading kflux with freshly built module...\n'
+        sudo rmmod kflux 2>/dev/null || true
+        # Brief pause for device node cleanup
+        sleep 0.2
+    fi
+
+    printf '[bench] loading kflux kernel module (requires sudo)...\n'
+    sudo insmod "${KFLUX_DIR}/kflux.ko" || {
+        printf '[bench][error] failed to load kflux — check dmesg for details\n' >&2
+        return 1
+    }
+
+    # Wait briefly for device node
+    local retries=10
+    while [[ ! -e /dev/kflux && retries -gt 0 ]]; do
+        sleep 0.1
+        retries=$(( retries - 1 ))
+    done
+
+    if [[ ! -e /dev/kflux ]]; then
+        printf '[bench][error] /dev/kflux did not appear after insmod\n' >&2
+        return 1
+    fi
+
+    # Ensure non-root access
+    sudo chmod 666 /dev/kflux 2>/dev/null || true
+
+    BENCH_LOADED_KFLUX=1
+    printf '[bench] kflux loaded successfully\n'
+}
+
+# unload_kflux: remove kflux module (only if ensure_kflux managed it).
+# Since ensure_kflux always rebuilds and reloads, we always unload on cleanup.
+unload_kflux() {
+    if [[ "${BENCH_LOADED_KFLUX}" -eq 1 ]]; then
+        printf '[bench] unloading kflux kernel module...\n'
+        sudo rmmod kflux 2>/dev/null || true
+        BENCH_LOADED_KFLUX=0
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Fluxion daemon management
+# ---------------------------------------------------------------------------
+
+# BENCH_FLUXION_PID is set when we start fluxion (for cleanup).
+BENCH_FLUXION_PID=""
+
+# _fluxion_is_alive SOCKET
+# Returns 0 if a process is actively listening on the Unix socket, 1 otherwise.
+_fluxion_is_alive() {
+    nc -zU "$1" </dev/null 2>/dev/null
+}
+
+# ensure_fluxion: start fluxion if not already running. Builds it first if needed.
+ensure_fluxion() {
+    local socket="${FLUXION_SOCKET}"
+
+    if _fluxion_is_alive "${socket}"; then
+        printf '[bench] fluxion already running (socket: %s)\n' "${socket}"
+        return 0
+    fi
+
+    # Remove stale socket file if it exists but nothing is listening
+    if [[ -S "${socket}" ]]; then
+        printf '[bench] removing stale fluxion socket at %s\n' "${socket}"
+        sudo rm -f "${socket}"
+    fi
+
+    # Build fluxion + hf-ctl if needed
+    local fluxion_bin="${REPO_ROOT}/hyperflux/target/release/fluxion"
+    local hfctl_bin="${REPO_ROOT}/hyperflux/target/release/hf-ctl"
+
+    if [[ ! -x "${fluxion_bin}" ]] || [[ ! -x "${hfctl_bin}" ]]; then
+        build_cargo_binary fluxion || return 1
+        build_cargo_binary hf-ctl || return 1
+    fi
+
+    printf '[bench] starting fluxion daemon (requires sudo)...\n'
+    sudo "${fluxion_bin}" --socket "${socket}" &
+    BENCH_FLUXION_PID=$!
+
+    # Wait for socket to appear
+    local retries=50
+    while [[ ! -S "${socket}" && retries -gt 0 ]]; do
+        sleep 0.1
+        retries=$(( retries - 1 ))
+    done
+
+    if [[ ! -S "${socket}" ]]; then
+        printf '[bench][error] fluxion socket did not appear at %s after 5s\n' "${socket}" >&2
+        stop_fluxion
+        return 1
+    fi
+
+    printf '[bench] fluxion started (pid=%s, socket=%s)\n' "${BENCH_FLUXION_PID}" "${socket}"
+}
+
+# stop_fluxion: kill fluxion daemon (only if we started it).
+stop_fluxion() {
+    if [[ -n "${BENCH_FLUXION_PID}" ]]; then
+        printf '[bench] stopping fluxion (pid=%s)...\n' "${BENCH_FLUXION_PID}"
+        sudo kill "${BENCH_FLUXION_PID}" 2>/dev/null || true
+        wait "${BENCH_FLUXION_PID}" 2>/dev/null || true
+        BENCH_FLUXION_PID=""
+    fi
+    # Clean up stale socket
+    local socket="${FLUXION_SOCKET}"
+    if [[ -S "${socket}" && -n "${BENCH_FLUXION_PID}" ]]; then
+        sudo rm -f "${socket}" 2>/dev/null || true
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Cleanup trap helper
+# ---------------------------------------------------------------------------
+
+# bench_cleanup: call from an EXIT trap to tear down anything we started.
+bench_cleanup() {
+    stop_fluxion
+    unload_kflux
+}
+
+# ---------------------------------------------------------------------------
+# Legacy pre-flight checks (for scripts that don't want auto-setup)
+# ---------------------------------------------------------------------------
+
+# require_kflux: verify /dev/kflux is accessible (check only, no auto-load).
+require_kflux() {
+    if [[ ! -e /dev/kflux ]]; then
+        printf '[bench][error] /dev/kflux not found — is the kflux kernel module loaded?\n' >&2
+        printf '[bench][error] load with: sudo modprobe kflux  (or insmod path/to/kflux.ko)\n' >&2
+        return 1
+    fi
+}
+
+# require_fluxion: verify fluxion is reachable (check only, no auto-start).
+require_fluxion() {
+    local socket="${FLUXION_SOCKET}"
+    if ! _fluxion_is_alive "${socket}"; then
+        printf '[bench][error] fluxion is not listening on %s\n' "${socket}" >&2
+        printf '[bench][error] start the daemon with: sudo ./fluxion\n' >&2
+        return 1
+    fi
+}
+
+# ensure_binary PATH [BUILD_HINT]
+# Check that PATH is an executable file; print a build suggestion if not.
+ensure_binary() {
+    local bin="$1"
+    local hint="${2:-}"
+    if [[ ! -f "${bin}" ]]; then
+        printf '[bench][error] binary not found: %s\n' "${bin}" >&2
+        if [[ -n "${hint}" ]]; then
+            printf '[bench][error] build it with: %s\n' "${hint}" >&2
+        fi
+        return 1
+    fi
+    if [[ ! -x "${bin}" ]]; then
+        printf '[bench][error] file exists but is not executable: %s\n' "${bin}" >&2
+        return 1
+    fi
+}

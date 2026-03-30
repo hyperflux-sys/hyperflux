@@ -457,27 +457,67 @@ impl MemoryLayout {
 ///
 /// The guest reads this once at boot to discover the actual VM memory size,
 /// which determines the heap pool boundary and net region placement.
+///
+/// Layout (64 bytes, cache-line aligned):
+///   [0..8]   memory_size
+///   [8..16]  boot_tsc        (written by VMM at boot_internal entry, host TSC domain)
+///   [16..24] startup_cycles  (written by guest after it finishes startup)
+///   [24..32] vcpu_start_tsc  (written by VMM just before barrier releases into KVM_RUN, host TSC domain)
+///   [32..64] _reserved
+///
+/// TSC domain note: boot_tsc and vcpu_start_tsc are both host-domain TSC values.
+/// The guest TSC starts at ~0 when KVM_RUN begins (KVM resets vCPU TSC to 0 by default).
+/// Guest startup latency in cycles = (vcpu_start_tsc - boot_tsc) + guest_now_tsc
+///   where (vcpu_start_tsc - boot_tsc) = host-side setup overhead (ELF load, vCPU setup)
+///   and   guest_now_tsc               = guest TSC at measurement point (~= host TSC elapsed since KVM_RUN)
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
     /// Actual VM memory size in bytes (set by VMM from VmConfig::memory_size).
     pub memory_size: u64,
+    /// Host TSC captured at the very start of boot_internal() (host domain).
+    pub boot_tsc: u64,
+    /// TSC delta written by the guest after it finishes startup (host reads this back).
+    pub startup_cycles: u64,
+    /// Host TSC captured just before the barrier releases vCPU threads into KVM_RUN (host domain).
+    /// Guest TSC is ~0 at this point, so: total_cycles = (vcpu_start_tsc - boot_tsc) + guest_now_tsc
+    pub vcpu_start_tsc: u64,
     /// Reserved for future boot parameters.
-    pub _reserved: [u8; 56],
+    pub _reserved: [u8; 32],
 }
 
 impl BootInfo {
     pub const fn new(memory_size: u64) -> Self {
         Self {
             memory_size,
-            _reserved: [0u8; 56],
+            boot_tsc: 0,
+            startup_cycles: 0,
+            vcpu_start_tsc: 0,
+            _reserved: [0u8; 32],
         }
     }
 
     pub fn to_bytes(&self) -> [u8; 64] {
         let mut bytes = [0u8; 64];
         bytes[0..8].copy_from_slice(&self.memory_size.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.boot_tsc.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.startup_cycles.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.vcpu_start_tsc.to_le_bytes());
         bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; 64]) -> Self {
+        let memory_size = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let boot_tsc = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let startup_cycles = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let vcpu_start_tsc = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        Self {
+            memory_size,
+            boot_tsc,
+            startup_cycles,
+            vcpu_start_tsc,
+            _reserved: [0u8; 32],
+        }
     }
 }
 
@@ -644,11 +684,33 @@ mod tests {
     fn test_boot_info_struct_layout() {
         let info = BootInfo::new(0x10000000);
         assert_eq!(info.memory_size, 0x10000000);
+        assert_eq!(info.boot_tsc, 0);
+        assert_eq!(info.startup_cycles, 0);
+        assert_eq!(info.vcpu_start_tsc, 0);
         let bytes = info.to_bytes();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
             0x10000000
         );
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0u64);
+        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 0u64);
+        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 0u64);
+    }
+
+    #[test]
+    fn test_boot_info_round_trip() {
+        let mut bytes = [0u8; 64];
+        bytes[0..8].copy_from_slice(&0x2000000u64.to_le_bytes());
+        bytes[8..16].copy_from_slice(&0xdeadbeef_cafeu64.to_le_bytes());
+        bytes[16..24].copy_from_slice(&12345u64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0xabcd_1234_5678u64.to_le_bytes());
+        let info = BootInfo::from_bytes(&bytes);
+        assert_eq!(info.memory_size, 0x2000000);
+        assert_eq!(info.boot_tsc, 0xdeadbeef_cafe);
+        assert_eq!(info.startup_cycles, 12345);
+        assert_eq!(info.vcpu_start_tsc, 0xabcd_1234_5678);
+        let out = info.to_bytes();
+        assert_eq!(out[0..32], bytes[0..32]);
     }
 
     #[test]

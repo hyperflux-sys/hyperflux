@@ -144,6 +144,7 @@ impl InteractiveVm {
         let config = VmConfig {
             num_vcpus,
             memory_size: 0x2000000,
+            ..VmConfig::default()
         };
         let mut vm = Vm::new(config).expect("Failed to create VM");
         let loaded = vm.load_elf(binary).expect("Failed to load ELF");
@@ -569,6 +570,7 @@ fn test_control_plane_initialization() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
 
     let vm = Vm::new(config).expect("Failed to create VM");
@@ -582,6 +584,7 @@ fn test_request_park_state_transition() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -600,6 +603,7 @@ fn test_mmio_write_simulation() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -765,6 +769,7 @@ fn test_fluxos_publishes_guest_local_park_timing() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("Failed to create VM");
     let loaded = vm.load_elf(&binary).expect("Failed to load ELF");
@@ -1508,6 +1513,7 @@ fn test_vcpu_state_lifecycle() {
     let config = VmConfig {
         num_vcpus: 4,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
 
     let mut vm = Vm::new(config).expect("Failed to create VM");

@@ -82,11 +82,12 @@ fn test_vm_with_vcpus(id: VmId, tid: i32, num_vcpus: usize) -> TestVmFixture {
     let config = VmConfig {
         num_vcpus,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
     let mut vm = ManagedVm::new(id, config.clone()).expect("create managed vm");
     let mut memory = AlignedMemory::new(0x10_0000);
 
-    vm.control = Arc::new(ControlPlane::new(config.num_vcpus, memory.as_mut_ptr()));
+    vm.control = Arc::new(ControlPlane::new(config.num_vcpus, memory.as_mut_ptr(), 3_200_000));
     vm.status = VmStatus::Running;
     vm.vcpu_tids = vec![tid; config.num_vcpus];
 
@@ -132,6 +133,7 @@ fn test_dataplane_with_optional_kflux(
             ..DataplaneTestHooks::default()
         },
         stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        host_tsc_khz: 3_200_000,
     }
 }
 
@@ -657,6 +659,7 @@ fn test_actuate_live_affinity_transfer_completes_guest_work() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
@@ -759,6 +762,7 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
@@ -871,6 +875,7 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
@@ -998,6 +1003,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
@@ -1129,6 +1135,7 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
@@ -1202,6 +1209,7 @@ fn test_live_kflux_forced_park_requires_explicit_wake_to_resume_progress() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
@@ -1270,6 +1278,7 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
@@ -1371,6 +1380,7 @@ fn test_live_kflux_shutdown_aborts_parked_waiter() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
@@ -1426,6 +1436,7 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
@@ -1543,6 +1554,7 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x20_00000,
+        ..VmConfig::default()
     };
 
     let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)

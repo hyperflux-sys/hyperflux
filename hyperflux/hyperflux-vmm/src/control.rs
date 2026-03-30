@@ -25,7 +25,7 @@ const STATE_PARKING: u64 = 2;
 const STATE_PARKED: u64 = 3;
 const STATE_YIELDED: u64 = 4;
 
-fn detect_host_tsc_khz() -> u64 {
+pub fn detect_host_tsc_khz() -> u64 {
     if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/tsc_freq_khz")
         && let Ok(value) = raw.trim().parse::<u64>()
         && value > 0
@@ -210,9 +210,8 @@ pub struct ControlPlane {
 }
 
 impl ControlPlane {
-    pub fn new(num_vcpus: usize, memory_base: *mut u8) -> Self {
+    pub fn new(num_vcpus: usize, memory_base: *mut u8, host_tsc_khz: u64) -> Self {
         let control_region = unsafe { memory_base.add(CONTROL_PLANE_BASE as usize) };
-        let host_tsc_khz = detect_host_tsc_khz();
 
         for i in 0..num_vcpus {
             let block = unsafe {
@@ -811,7 +810,7 @@ mod tests {
     #[test]
     fn test_control_plane_init() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let cp = ControlPlane::new(2, memory.as_mut_ptr(), 3_200_000);
 
         assert_eq!(cp.state(0), VcpuState::Dormant);
         assert_eq!(cp.state(1), VcpuState::Dormant);
@@ -820,7 +819,7 @@ mod tests {
     #[test]
     fn test_read_metrics_snapshot_is_named_and_zeroed() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         let metrics = cp.read_metrics_snapshot(0);
 
@@ -831,7 +830,7 @@ mod tests {
     #[test]
     fn test_read_timing_snapshot_is_zeroed() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         let timing = cp.read_timing_snapshot(0);
         assert!(timing.host_tsc_khz > 0);
@@ -843,7 +842,7 @@ mod tests {
     #[test]
     fn test_read_timing_snapshot_reads_extension_bytes() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
         let timing = VcpuControlTiming {
             host_tsc_khz: 3_200_000,
             inactive_queue_delay_ns: 11_000,
@@ -859,7 +858,7 @@ mod tests {
     #[test]
     fn test_read_timing_snapshot_retries_until_committed_sequence() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
         let final_timing = VcpuControlTiming {
             host_tsc_khz: 3_200_000,
             inactive_queue_delay_ns: 17_000,
@@ -909,7 +908,7 @@ mod tests {
     #[should_panic(expected = "control-plane ABI version mismatch")]
     fn test_read_metrics_snapshot_rejects_abi_version_mismatch() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         write_abi_version(&cp, 0, 0);
 
@@ -919,7 +918,7 @@ mod tests {
     #[test]
     fn test_control_state_transitions() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let cp = ControlPlane::new(2, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate(0);
         assert_eq!(cp.state(0), VcpuState::Active(0));
@@ -931,7 +930,7 @@ mod tests {
     #[test]
     fn test_handle_mmio_write_park_ack() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let cp = ControlPlane::new(2, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate(0);
         cp.request_park(0);
@@ -944,7 +943,7 @@ mod tests {
     #[test]
     fn test_duplicate_park_ack_is_tolerated_after_parked() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate(0);
         cp.request_park(0);
@@ -960,7 +959,7 @@ mod tests {
     #[test]
     fn test_handle_mmio_write_yield() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let cp = ControlPlane::new(2, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate(0);
         cp.handle_guest_status(0, ControlStatus::Running)
@@ -973,7 +972,7 @@ mod tests {
     #[test]
     fn test_request_park_rejects_dormant_vcpu() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         assert!(cp.try_request_park(0).is_err());
         assert_eq!(cp.state(0), VcpuState::Dormant);
@@ -982,7 +981,7 @@ mod tests {
     #[test]
     fn test_cancel_park_restores_active_core_and_clears_command() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 7);
         cp.try_request_park(0).expect("park request");
@@ -999,7 +998,7 @@ mod tests {
     #[test]
     fn test_bounded_wait_timeout_rolls_back_to_active() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 3);
         cp.try_request_park(0).expect("park request");
@@ -1015,7 +1014,7 @@ mod tests {
     #[test]
     fn test_late_park_status_after_cancel_is_ignored() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 3);
         cp.try_request_park(0).expect("park request");
@@ -1036,7 +1035,7 @@ mod tests {
     #[test]
     fn test_unsolicited_park_status_while_active_is_rejected() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 3);
 
@@ -1053,7 +1052,7 @@ mod tests {
     #[test]
     fn test_illegal_guest_status_is_rejected() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         assert!(cp.handle_guest_status(0, ControlStatus::ParkAck).is_err());
         assert_eq!(cp.state(0), VcpuState::Dormant);
@@ -1062,7 +1061,7 @@ mod tests {
     #[test]
     fn test_wake_on_core_from_yielded_is_allowed() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 1);
         cp.handle_guest_status(0, ControlStatus::Running)
@@ -1078,7 +1077,7 @@ mod tests {
     #[test]
     fn test_yield_status_requests_explicit_wake_wait() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 1);
         cp.handle_guest_status(0, ControlStatus::Running)
@@ -1095,7 +1094,7 @@ mod tests {
     #[test]
     fn test_wait_for_wake_completion_returns_after_complete_wake() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = std::sync::Arc::new(ControlPlane::new(1, memory.as_mut_ptr()));
+        let cp = std::sync::Arc::new(ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000));
 
         cp.activate_on_core(0, 1);
         cp.handle_guest_status(0, ControlStatus::Running)
@@ -1118,7 +1117,7 @@ mod tests {
     #[test]
     fn test_stale_yield_after_wake_is_ignored_while_activate_is_in_flight() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 1);
         cp.handle_guest_status(0, ControlStatus::Running)
@@ -1139,7 +1138,7 @@ mod tests {
     #[test]
     fn test_publish_wake_on_core_advances_completion_epoch() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 1);
         cp.handle_guest_status(0, ControlStatus::Running)
@@ -1157,7 +1156,7 @@ mod tests {
     #[test]
     fn test_new_park_request_ignores_stale_park_ack_status() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 2);
         write_guest_status(&cp, 0, ControlStatus::ParkAck);
@@ -1172,7 +1171,7 @@ mod tests {
     #[test]
     fn test_delayed_park_ack_after_reissue_confirms_current_park_request() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 4);
         cp.try_request_park(0).expect("first park request");
@@ -1192,7 +1191,7 @@ mod tests {
     #[test]
     fn test_running_while_parking_is_ignored_and_request_remains_armed() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 4);
         cp.try_request_park(0).expect("park request");
@@ -1209,7 +1208,7 @@ mod tests {
     #[test]
     fn test_running_does_not_clear_park_request_command_while_active() {
         let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 4);
         cp.handle_guest_status(0, ControlStatus::Running)

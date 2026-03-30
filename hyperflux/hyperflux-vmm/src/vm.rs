@@ -26,6 +26,7 @@ const GDT_DATA64: u64 = 0x00cf_9300_0000_ffff;
 pub struct VmConfig {
     pub num_vcpus: usize,
     pub memory_size: u64,
+    pub host_tsc_khz: u64,
 }
 
 impl Default for VmConfig {
@@ -33,6 +34,7 @@ impl Default for VmConfig {
         Self {
             num_vcpus: 1,
             memory_size: 0x2000000,
+            host_tsc_khz: crate::control::detect_host_tsc_khz(),
         }
     }
 }
@@ -160,7 +162,7 @@ impl Vm {
             vcpus.push(vcpu);
         }
 
-        let control = ControlPlane::new(config.num_vcpus, memory.host_addr);
+        let control = ControlPlane::new(config.num_vcpus, memory.host_addr, config.host_tsc_khz);
         let net = NetBackend::new(memory.host_addr, config.memory_size);
 
         Ok(Self {
@@ -400,6 +402,25 @@ impl Vm {
         })
     }
 
+    /// Write the host TSC value captured at boot time into BootInfo at offset 8.
+    pub fn set_boot_tsc(&mut self, tsc: u64) -> Result<()> {
+        self.memory.write_at(BOOT_INFO_ADDR + 8, &tsc.to_le_bytes())
+    }
+
+    /// Write the host TSC captured just before barrier release (just before KVM_RUN) into
+    /// BootInfo at offset 24.  The guest TSC is ~0 at this point, so the guest can compute
+    /// total startup cycles as: (vcpu_start_tsc - boot_tsc) + guest_now_tsc.
+    pub fn set_vcpu_start_tsc(&mut self, tsc: u64) -> Result<()> {
+        self.memory.write_at(BOOT_INFO_ADDR + 24, &tsc.to_le_bytes())
+    }
+
+    /// Read the startup cycles delta written by the guest into BootInfo at offset 16.
+    pub fn read_startup_cycles(&self) -> u64 {
+        let offset = (BOOT_INFO_ADDR + 16) as usize;
+        let slice = self.memory.as_slice();
+        u64::from_le_bytes(slice[offset..offset + 8].try_into().unwrap())
+    }
+
     pub fn num_vcpus(&self) -> usize {
         self.config.num_vcpus
     }
@@ -490,6 +511,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_ok(), "Failed to create VM: {:?}", result.err());
@@ -502,6 +524,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 2,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_ok(), "Failed to create VM: {:?}", result.err());
@@ -514,6 +537,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 0,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_err());
@@ -526,6 +550,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 64,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_err());
@@ -541,6 +566,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x10000000, // 256 MB
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_ok(), "Failed to create 256MB VM: {:?}", result.err());
@@ -551,6 +577,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x4000_0000, // 1 GB
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_ok(), "Failed to create 1GB VM: {:?}", result.err());
@@ -561,6 +588,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x8000_0000, // 2 GB — over MAX_SUPPORTED_MEMORY
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_err());
@@ -576,6 +604,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x10000000, // 256 MB
+            ..VmConfig::default()
         };
         let vm = Vm::new(config).unwrap();
         let mem = vm.memory().as_slice();
@@ -603,6 +632,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x80000, // 512KB, below STACK_TOP
+            ..VmConfig::default()
         };
         let result = Vm::new(config);
         assert!(result.is_err());
@@ -619,6 +649,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: max,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
         assert!(
             Vm::new(config).is_ok(),
@@ -628,6 +659,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: max + 1,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
         assert!(
             Vm::new(config).is_err(),
@@ -641,6 +673,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
 
         let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -661,6 +694,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 2,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
 
         let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -683,6 +717,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 2,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
         let mut vm = Vm::new(config).expect("Failed to create VM");
         vm.load_code(&guest_code_hlt_loop())
@@ -698,6 +733,7 @@ mod tests {
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x800000,
+            ..VmConfig::default()
         };
 
         let mut vm = Vm::new(config).expect("Failed to create VM");

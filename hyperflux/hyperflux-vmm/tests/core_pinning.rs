@@ -133,6 +133,7 @@ fn test_activate_on_core_tracks_core_id() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -152,6 +153,7 @@ fn test_legacy_activate_uses_core_zero() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -165,6 +167,7 @@ fn test_parking_preserves_core_id() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -182,6 +185,7 @@ fn test_dormant_has_no_core_assignment() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let vm = Vm::new(config).expect("create VM");
 
@@ -198,6 +202,7 @@ fn test_deactivate_from_active_fails() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -213,6 +218,7 @@ fn test_deactivate_from_dormant_fails() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -226,6 +232,7 @@ fn test_deactivate_from_parking_fails() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -246,6 +253,7 @@ fn test_full_lifecycle_dormant_active_park_deactivate() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -281,6 +289,7 @@ fn test_multi_vcpu_independent_lifecycle() {
     let config = VmConfig {
         num_vcpus: 4,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -315,6 +324,7 @@ fn test_wake_on_core_rejects_active_vcpu() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -339,6 +349,7 @@ fn test_bounded_wait_park_ack_timeout_zero() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -362,6 +373,7 @@ fn test_bounded_wait_park_ack_short_timeout() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -411,6 +423,7 @@ fn test_check_parked_only_true_when_parked() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -431,6 +444,7 @@ fn test_check_yielded_only_true_when_yielded() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -484,6 +498,7 @@ fn test_activate_same_core_twice() {
     let config = VmConfig {
         num_vcpus: 2,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -501,6 +516,7 @@ fn test_activate_after_yield_path() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -525,6 +541,7 @@ fn test_request_park_on_dormant_vcpu() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
@@ -538,6 +555,7 @@ fn test_wake_on_core_from_parked_tracks_new_core() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x2000000,
+        ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("create VM");
 
