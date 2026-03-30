@@ -34,6 +34,12 @@ fn get_vcpu_id_from_rsp() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    // Initialize page allocator from boot info (required before any allocation)
+    let boot_info = unsafe {
+        &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
+    };
+    hyperflux_fluxos::page_alloc::PAGE_ALLOCATOR.init(boot_info.memory_size);
+
     let boxed = Box::new(0xDEAD_BEEFu64);
     if *boxed != 0xDEAD_BEEFu64 {
         serial_println!("heap_bootstrap_allocator_path: failed");

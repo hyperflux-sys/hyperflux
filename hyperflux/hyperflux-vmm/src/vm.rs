@@ -13,8 +13,9 @@ use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MemoryLayout,
-    PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE,
+    BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE,
+    layout::BootInfo,
 };
 
 const GDT_NULL: u64 = 0x0000_0000_0000_0000;
@@ -106,6 +107,13 @@ impl Vm {
     }
 
     pub fn new(config: VmConfig) -> Result<Self> {
+        if config.memory_size > MAX_SUPPORTED_MEMORY {
+            return Err(Error::InvalidConfig(format!(
+                "memory_size {:#x} exceeds MAX_SUPPORTED_MEMORY {:#x} (1 GB)",
+                config.memory_size, MAX_SUPPORTED_MEMORY
+            )));
+        }
+
         let layout = MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_STACK_SIZE)?;
 
         debug!(
@@ -133,6 +141,10 @@ impl Vm {
         let mut memory = MemoryRegion::new(0, config.memory_size, 0)?;
         setup_identity_page_tables(&mut memory, config.memory_size)?;
         Self::install_boot_gdt(&mut memory)?;
+
+        // Write boot info so FluxOS discovers actual memory size at boot
+        let boot_info = BootInfo::new(config.memory_size);
+        memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
 
         map_memory_region(
             &vm_fd,
@@ -522,6 +534,68 @@ mod tests {
             msg.contains("stack") || msg.contains("page table"),
             "error should mention stack/page table overlap: {msg}"
         );
+    }
+
+    #[test]
+    fn test_create_vm_256mb() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x10000000, // 256 MB
+        };
+        let result = Vm::new(config);
+        assert!(result.is_ok(), "Failed to create 256MB VM: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_create_vm_1gb() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x4000_0000, // 1 GB
+        };
+        let result = Vm::new(config);
+        assert!(result.is_ok(), "Failed to create 1GB VM: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_create_vm_exceeds_max_supported() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x8000_0000, // 2 GB — over MAX_SUPPORTED_MEMORY
+        };
+        let result = Vm::new(config);
+        assert!(result.is_err());
+        let msg = result.err().unwrap().to_string();
+        assert!(
+            msg.contains("MAX_SUPPORTED_MEMORY"),
+            "error should mention MAX_SUPPORTED_MEMORY: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_boot_info_contains_memory_size() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x10000000, // 256 MB
+        };
+        let vm = Vm::new(config).unwrap();
+        let mem = vm.memory().as_slice();
+        let offset = BOOT_INFO_ADDR as usize;
+        let memory_size = u64::from_le_bytes(
+            mem[offset..offset + 8].try_into().unwrap()
+        );
+        assert_eq!(memory_size, 0x10000000);
+    }
+
+    #[test]
+    fn test_boot_info_default_32mb() {
+        let config = VmConfig::default();
+        let vm = Vm::new(config).unwrap();
+        let mem = vm.memory().as_slice();
+        let offset = BOOT_INFO_ADDR as usize;
+        let memory_size = u64::from_le_bytes(
+            mem[offset..offset + 8].try_into().unwrap()
+        );
+        assert_eq!(memory_size, 0x2000000);
     }
 
     #[test]

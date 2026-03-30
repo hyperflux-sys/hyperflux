@@ -21,10 +21,12 @@ use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{self, Ordering};
 
+use core::sync::atomic::AtomicU64;
+
 use hyperflux_common::{
-    NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_REGION_BASE, NET_RX_RING_OFFSET,
-    NET_TX_RING_OFFSET, NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError, NetPacketDesc,
-    NetRingHeader,
+    NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_RX_RING_OFFSET, NET_TX_RING_OFFSET,
+    NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError, NetPacketDesc, NetRingHeader,
+    net::net_region_base,
 };
 
 use crate::sync::RawSpinLock;
@@ -35,31 +37,40 @@ use crate::sync::RawSpinLock;
 /// This is the control path (cold), so the lock is acceptable.
 static CTRL_LOCK: RawSpinLock = RawSpinLock::new();
 
+/// Dynamic net region base address, set once during `init_net(memory_size)`.
+static NET_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Load the dynamic net region base (set by `init_net`).
+#[inline]
+fn net_base() -> u64 {
+    NET_BASE.load(core::sync::atomic::Ordering::Acquire)
+}
+
 // ── Internal helpers ─────────────────────────────────────────────────────
 
 /// Get a volatile pointer to the TX ring header.
 #[inline]
 fn tx_ring_header() -> *mut NetRingHeader {
-    (NET_REGION_BASE + NET_TX_RING_OFFSET) as *mut NetRingHeader
+    (net_base() + NET_TX_RING_OFFSET) as *mut NetRingHeader
 }
 
 /// Get a volatile pointer to the RX ring header.
 #[inline]
 fn rx_ring_header() -> *mut NetRingHeader {
-    (NET_REGION_BASE + NET_RX_RING_OFFSET) as *mut NetRingHeader
+    (net_base() + NET_RX_RING_OFFSET) as *mut NetRingHeader
 }
 
 /// Get a volatile pointer to the control block.
 #[inline]
 fn ctrl_block() -> *mut NetControlBlock {
-    NET_REGION_BASE as *mut NetControlBlock
+    net_base() as *mut NetControlBlock
 }
 
 /// Get a pointer to a TX ring slot by index.
 #[inline]
 fn tx_slot(index: u32) -> *mut NetPacketDesc {
     let base =
-        (NET_REGION_BASE + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        (net_base() + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
     let offset = (index as usize) * core::mem::size_of::<NetPacketDesc>();
     (base + offset) as *mut NetPacketDesc
 }
@@ -68,7 +79,7 @@ fn tx_slot(index: u32) -> *mut NetPacketDesc {
 #[inline]
 fn rx_slot(index: u32) -> *mut NetPacketDesc {
     let base =
-        (NET_REGION_BASE + NET_RX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+        (net_base() + NET_RX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
     let offset = (index as usize) * core::mem::size_of::<NetPacketDesc>();
     (base + offset) as *mut NetPacketDesc
 }
@@ -426,9 +437,13 @@ pub fn tcp_listen(port: u16, backlog: u32) -> Result<TcpListener, NetError> {
 
 /// Initialize the network subsystem ring buffers.
 ///
-/// Called once during FluxOS boot (from vCPU 0 only). Sets up the TX and RX
-/// ring headers in shared memory.
-pub fn init_net() {
+/// Called once during FluxOS boot (from vCPU 0 only). Computes the net region
+/// base from the actual VM memory size and sets up the TX and RX ring headers
+/// in shared memory.
+pub fn init_net(memory_size: u64) {
+    let base = net_region_base(memory_size);
+    NET_BASE.store(base, core::sync::atomic::Ordering::Release);
+
     unsafe {
         let tx = tx_ring_header();
         ptr::write_volatile(tx, NetRingHeader::new(hyperflux_common::NET_RING_SLOTS));

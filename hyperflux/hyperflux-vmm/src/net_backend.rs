@@ -11,9 +11,9 @@ use std::ptr;
 use tracing::debug;
 
 use hyperflux_common::{
-    NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_REGION_BASE, NET_REGION_SIZE,
-    NET_RX_RING_OFFSET, NET_TX_RING_OFFSET, NetControlBlock, NetCtrlCmd, NetCtrlStatus,
-    NetError as GuestNetError, NetPacketDesc, NetRingHeader, PKT_FLAG_FIN,
+    NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_REGION_SIZE, NET_RX_RING_OFFSET,
+    NET_TX_RING_OFFSET, NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError as GuestNetError,
+    NetPacketDesc, NetRingHeader, PKT_FLAG_FIN, net::net_region_base,
 };
 
 /// VMM-side network backend.
@@ -31,6 +31,8 @@ pub struct NetBackend {
     guest_mem_base: *mut u8,
     /// Size of guest memory.
     guest_mem_size: u64,
+    /// Base GPA of the net region, computed as `memory_size - NET_REGION_SIZE`.
+    net_region_base: u64,
     /// Pending accept: listener conn_id for which accept returned WouldBlock.
     /// VMM retries on each poll_rx iteration until a connection arrives.
     pending_accept: Option<u32>,
@@ -49,13 +51,21 @@ impl NetBackend {
     /// - `guest_mem_base`: Host virtual address of the start of guest physical memory.
     /// - `guest_mem_size`: Size of guest physical memory.
     pub fn new(guest_mem_base: *mut u8, guest_mem_size: u64) -> Self {
-        let enabled = guest_mem_size >= NET_REGION_BASE + NET_REGION_SIZE;
+        // Guard against underflow: guest_mem_size=0 is used for dummy placeholders
+        // (e.g., when moving NetBackend into a thread scope via std::mem::replace).
+        let nrb = if guest_mem_size >= NET_REGION_SIZE {
+            net_region_base(guest_mem_size)
+        } else {
+            0
+        };
+        let enabled = guest_mem_size >= NET_REGION_SIZE;
         Self {
             connections: HashMap::new(),
             listeners: HashMap::new(),
             next_conn_id: 1,
             guest_mem_base,
             guest_mem_size,
+            net_region_base: nrb,
             pending_accept: None,
             enabled,
         }
@@ -86,26 +96,27 @@ impl NetBackend {
     /// Get the TX ring header.
     #[inline]
     fn tx_ring(&self) -> *mut NetRingHeader {
-        self.guest_ptr(NET_REGION_BASE + NET_TX_RING_OFFSET)
+        self.guest_ptr(self.net_region_base + NET_TX_RING_OFFSET)
     }
 
     /// Get the RX ring header.
     #[inline]
     fn rx_ring(&self) -> *mut NetRingHeader {
-        self.guest_ptr(NET_REGION_BASE + NET_RX_RING_OFFSET)
+        self.guest_ptr(self.net_region_base + NET_RX_RING_OFFSET)
     }
 
     /// Get the control block.
     #[inline]
     fn ctrl_block(&self) -> *mut NetControlBlock {
-        self.guest_ptr(NET_REGION_BASE)
+        self.guest_ptr(self.net_region_base)
     }
 
     /// Get a TX ring slot.
     #[inline]
     fn tx_slot(&self, index: u32) -> *mut NetPacketDesc {
-        let base_gpa =
-            NET_REGION_BASE + NET_TX_RING_OFFSET + core::mem::size_of::<NetRingHeader>() as u64;
+        let base_gpa = self.net_region_base
+            + NET_TX_RING_OFFSET
+            + core::mem::size_of::<NetRingHeader>() as u64;
         let offset = (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64;
         self.guest_ptr(base_gpa + offset)
     }
@@ -114,8 +125,9 @@ impl NetBackend {
     #[inline]
     #[allow(dead_code)] // Used by future poll_rx optimizations; currently inlined.
     fn rx_slot(&self, index: u32) -> *mut NetPacketDesc {
-        let base_gpa =
-            NET_REGION_BASE + NET_RX_RING_OFFSET + core::mem::size_of::<NetRingHeader>() as u64;
+        let base_gpa = self.net_region_base
+            + NET_RX_RING_OFFSET
+            + core::mem::size_of::<NetRingHeader>() as u64;
         let offset = (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64;
         self.guest_ptr(base_gpa + offset)
     }
@@ -222,7 +234,7 @@ impl NetBackend {
 
             if let Some(stream) = self.connections.get_mut(&conn_id) {
                 // Compute slot pointer directly without going through self
-                let base_gpa = NET_REGION_BASE
+                let base_gpa = self.net_region_base
                     + NET_RX_RING_OFFSET
                     + core::mem::size_of::<NetRingHeader>() as u64;
                 let slot_gpa =
@@ -546,7 +558,7 @@ impl NetBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperflux_common::{NET_REGION_SIZE, NET_RING_SLOTS};
+    use hyperflux_common::{NET_REGION_BASE, NET_REGION_SIZE, NET_RING_SLOTS};
 
     /// Allocate test memory with 64-byte alignment (matching cache-line-aligned
     /// structs like NetRingHeader and NetControlBlock).

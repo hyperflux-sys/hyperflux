@@ -5,6 +5,11 @@ pub const PML4_ADDR: u64 = 0x1000;
 pub const PDPT_ADDR: u64 = 0x2000;
 pub const PD_ADDR: u64 = 0x3000;
 pub const PT_ADDR: u64 = 0x4000;
+
+/// Boot info page written by the VMM before guest entry.
+/// Located in the gap between PT_END (0x6000) and GDT_ADDR (0x18000).
+pub const BOOT_INFO_ADDR: u64 = 0x7000;
+
 pub const GDT_ADDR: u64 = 0x18000;
 pub const GDT_ENTRIES: usize = 3;
 pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
@@ -25,21 +30,43 @@ pub const STACK_POOL_START: usize = 0x100000; // == STACK_TOP as usize
 pub const STACK_POOL_END: usize = 0x400000; // 3MB stack pool
 /// Heap pool start address (where slab allocator manages memory)
 pub const HEAP_POOL_START: usize = 0x400000;
-/// Heap pool end address (exclusive). The last 64KB of VM memory is reserved
-/// for the network I/O ring buffer region (NET_REGION_BASE..NET_REGION_BASE+NET_REGION_SIZE).
-pub const HEAP_POOL_END: usize = 0x1FF0000; // ~27.9MB heap pool
+/// Heap pool end address (exclusive) for the **default 32 MB** VM layout.
+/// For VMs with more memory, use [`heap_pool_end(memory_size)`] instead.
+pub const HEAP_POOL_END: usize = 0x1FF0000; // ~27.9MB heap pool (32MB default)
 /// Default VM memory size for FluxOS guests (32MB)
 pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2000000;
+/// Maximum supported VM memory size (1 GB).
+/// Limited by single PD with 512 × 2MB huge page entries.
+pub const MAX_SUPPORTED_MEMORY: u64 = 0x4000_0000;
+
+/// Compute the heap pool end address for a given VM memory size.
+/// The net region (NET_REGION_SIZE bytes) is always placed at the top of memory,
+/// so the heap ends at `memory_size - NET_REGION_SIZE`.
+#[inline]
+pub const fn heap_pool_end(memory_size: u64) -> usize {
+    (memory_size - crate::net::NET_REGION_SIZE) as usize
+}
+
+/// Maximum number of heap pages that can exist for MAX_SUPPORTED_MEMORY.
+/// Used to size the page allocator bitmap statically.
+pub const MAX_HEAP_PAGES: usize =
+    (MAX_SUPPORTED_MEMORY as usize - crate::net::NET_REGION_SIZE as usize - HEAP_POOL_START)
+        / PAGE_SIZE;
 
 // Compile-time validation of memory layout invariants
 const _: () = assert!(STACK_POOL_START == STACK_TOP as usize);
 const _: () = assert!(STACK_POOL_END == HEAP_POOL_START);
-// Heap pool + net region = total VM memory
+// Heap pool + net region = total VM memory (for 32MB default)
 const _: () = assert!(
     HEAP_POOL_END + crate::net::NET_REGION_SIZE as usize == DEFAULT_VM_MEMORY_SIZE as usize
 );
 const _: () = assert!(STACK_POOL_END > STACK_POOL_START);
 const _: () = assert!(HEAP_POOL_END > HEAP_POOL_START);
+// Boot info page fits in the gap between PT_END and GDT_ADDR
+const _: () = assert!(BOOT_INFO_ADDR >= PT_ADDR + 2 * PAGE_SIZE as u64); // above PT[0],PT[1]
+const _: () = assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
+// MAX_SUPPORTED_MEMORY fits in a single PD (512 × 2MB = 1GB)
+const _: () = assert!(MAX_SUPPORTED_MEMORY <= 512 * 0x200000);
 
 /// Number of 4KB guard pages between the lowest vCPU stack and the page table region.
 /// Provides a safety buffer to catch stack overflows before they corrupt page tables.
@@ -333,6 +360,38 @@ impl MemoryLayout {
     }
 }
 
+/// Boot info block written by the VMM at [`BOOT_INFO_ADDR`] before guest entry.
+///
+/// The guest reads this once at boot to discover the actual VM memory size,
+/// which determines the heap pool boundary and net region placement.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+pub struct BootInfo {
+    /// Actual VM memory size in bytes (set by VMM from VmConfig::memory_size).
+    pub memory_size: u64,
+    /// Reserved for future boot parameters.
+    pub _reserved: [u8; 56],
+}
+
+impl BootInfo {
+    pub const fn new(memory_size: u64) -> Self {
+        Self {
+            memory_size,
+            _reserved: [0u8; 56],
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut bytes = [0u8; 64];
+        bytes[0..8].copy_from_slice(&self.memory_size.to_le_bytes());
+        bytes
+    }
+}
+
+// Ensure BootInfo is cache-line sized
+const _: () = assert!(core::mem::size_of::<BootInfo>() == 64);
+const _: () = assert!(core::mem::align_of::<BootInfo>() == 64);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +529,37 @@ mod tests {
             GUEST_CODE_START,
             layout.pt_end
         );
+    }
+
+    #[test]
+    fn test_heap_pool_end_scales_with_memory() {
+        // 32 MB default → same as HEAP_POOL_END constant
+        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), HEAP_POOL_END);
+        // 256 MB
+        assert_eq!(heap_pool_end(0x10000000), 0x10000000 - 0x10000);
+        // 1 GB
+        assert_eq!(heap_pool_end(0x4000_0000), 0x4000_0000 - 0x10000);
+    }
+
+    #[test]
+    fn test_boot_info_fits_between_pt_and_gdt() {
+        assert!(BOOT_INFO_ADDR >= PT_END);
+        assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
+    }
+
+    #[test]
+    fn test_boot_info_struct_layout() {
+        let info = BootInfo::new(0x10000000);
+        assert_eq!(info.memory_size, 0x10000000);
+        let bytes = info.to_bytes();
+        assert_eq!(u64::from_le_bytes(bytes[0..8].try_into().unwrap()), 0x10000000);
+    }
+
+    #[test]
+    fn test_max_heap_pages() {
+        // For 1 GB: (1GB - 64KB - 4MB) / 4KB
+        let expected = (0x4000_0000usize - 0x10000 - 0x400000) / 4096;
+        assert_eq!(MAX_HEAP_PAGES, expected);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 extern crate alloc;
 
-use hyperflux_common::layout::{HEAP_POOL_END, HEAP_POOL_START, PAGE_SIZE};
+use hyperflux_common::layout::{HEAP_POOL_START, PAGE_SIZE};
 use hyperflux_fluxos::page_alloc::PAGE_ALLOCATOR;
 use hyperflux_fluxos::serial_println;
 use hyperflux_fluxos::slab::slab_alloc;
@@ -13,7 +13,7 @@ hyperflux_fluxos::entry!(main);
 // Exhausts heap pages first, then verifies a small slab request reports OOM.
 fn main() {
     let mut pages_taken = 0usize;
-    let total_pages = (HEAP_POOL_END - HEAP_POOL_START) / PAGE_SIZE;
+    let total_pages = (PAGE_ALLOCATOR.heap_pool_end() - HEAP_POOL_START) / PAGE_SIZE;
     while pages_taken < total_pages {
         if PAGE_ALLOCATOR.alloc_pages(1).is_null() {
             break;

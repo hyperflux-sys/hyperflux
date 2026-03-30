@@ -106,7 +106,16 @@ fn test_dataplane_with_optional_kflux(
     kflux: Option<Arc<KfluxHandle>>,
 ) -> Dataplane {
     let (_tx, rx) = mpsc::channel();
-    let park_wait_timeout = kflux.as_ref().map(|_| Duration::from_millis(10));
+    // The kflux path uses pre-staged ACTIVATE so the donor responds faster;
+    // keep it close to the 1ms production target with a small CI margin.
+    // The affinity path has no pre-staging, so loaded guests need more slack
+    // to poll the ParkRequest command byte before bounded_wait_park_ack
+    // times out and cancel_park fires.
+    let park_wait_timeout = Some(if kflux.is_some() {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(5)
+    });
     Dataplane {
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,

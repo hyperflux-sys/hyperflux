@@ -72,10 +72,19 @@ macro_rules! entry {
         pub extern "C" fn _start() -> ! {
             unsafe { __fluxos_clear_bss() };
 
+            // Read boot info written by VMM to discover actual memory size
+            let boot_info = unsafe {
+                &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
+            };
+            let memory_size = boot_info.memory_size;
+
+            // Initialize page allocator with actual memory size (must precede any alloc)
+            $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
+
             let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
 
             $crate::sched::init_scheduler(vcpu_id);
-            $crate::net::init_net();
+            $crate::net::init_net(memory_size);
 
             $main_fn();
 
@@ -132,6 +141,8 @@ macro_rules! entry {
 
         static __FLUXOS_BSS_READY: AtomicBool = AtomicBool::new(false);
         static __FLUXOS_INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static __FLUXOS_MEMORY_SIZE: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
 
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
@@ -139,6 +150,20 @@ macro_rules! entry {
 
             if vcpu_id == 0 {
                 unsafe { __fluxos_clear_bss() };
+
+                // Read boot info written by VMM to discover actual memory size
+                let boot_info = unsafe {
+                    &*(hyperflux_common::BOOT_INFO_ADDR
+                        as *const hyperflux_common::layout::BootInfo)
+                };
+                let memory_size = boot_info.memory_size;
+
+                // Initialize page allocator with actual memory size (must precede any alloc)
+                $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
+
+                // Store memory_size for init_net after barrier
+                __FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);
+
                 __FLUXOS_BSS_READY.store(true, Ordering::Release);
             } else {
                 while !__FLUXOS_BSS_READY.load(Ordering::Acquire) {
@@ -154,7 +179,8 @@ macro_rules! entry {
             }
 
             if vcpu_id == 0 {
-                $crate::net::init_net();
+                let memory_size = __FLUXOS_MEMORY_SIZE.load(Ordering::Acquire);
+                $crate::net::init_net(memory_size);
                 $main_fn();
 
                 loop {

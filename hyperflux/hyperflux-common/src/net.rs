@@ -49,11 +49,19 @@
 
 // ── Memory region constants ──────────────────────────────────────────────
 
-/// Base GPA for the network I/O region.
+/// Base GPA for the network I/O region in the **default 32 MB** VM layout.
+/// For VMs with more memory, use [`net_region_base(memory_size)`] instead.
 ///
 /// Carved from the end of the 32MB heap pool.
 /// Heap pool shrinks from `0x400000–0x2000000` to `0x400000–0x1FF0000`.
 pub const NET_REGION_BASE: u64 = 0x1FF0000;
+
+/// Compute the net region base address for a given VM memory size.
+/// The net region always occupies the last [`NET_REGION_SIZE`] bytes of guest memory.
+#[inline]
+pub const fn net_region_base(memory_size: u64) -> u64 {
+    memory_size - NET_REGION_SIZE
+}
 
 /// Total size of the network region in bytes (64KB).
 pub const NET_REGION_SIZE: u64 = 0x10000;
@@ -598,6 +606,16 @@ mod tests {
         // original heap pool but at its very end.
         assert!(NET_REGION_BASE >= 0x400000);
         assert!(NET_REGION_BASE + NET_REGION_SIZE <= 0x2000000);
+    }
+
+    #[test]
+    fn test_net_region_base_scales_with_memory() {
+        // 32 MB default → same as NET_REGION_BASE constant
+        assert_eq!(net_region_base(0x2000000), NET_REGION_BASE);
+        // 256 MB
+        assert_eq!(net_region_base(0x10000000), 0x10000000 - NET_REGION_SIZE);
+        // 1 GB
+        assert_eq!(net_region_base(0x4000_0000), 0x4000_0000 - NET_REGION_SIZE);
     }
 
     #[test]
