@@ -46,12 +46,17 @@ macro_rules! entry {
             unsafe {
                 let start = core::ptr::addr_of!(__bss_start) as *mut u8;
                 let end = core::ptr::addr_of!(__bss_end) as *const u8;
-                let mut ptr = start;
-                while (ptr as *const u8) < end {
-                    core::ptr::write_volatile(ptr, 0);
-                    ptr = ptr.add(1);
-                }
+                let len = end as usize - start as usize;
+                core::ptr::write_bytes(start, 0, len);
             }
+        }
+
+        #[inline(always)]
+        fn __fluxos_read_tsc() -> u64 {
+            let lo: u32;
+            let hi: u32;
+            unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)); }
+            ((hi as u64) << 32) | (lo as u64)
         }
 
         fn __fluxos_get_vcpu_id_from_rsp() -> usize {
@@ -70,7 +75,14 @@ macro_rules! entry {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
+            // Capture TSC at very first instruction — measures KVM_RUN entry overhead
+            let entry_tsc = __fluxos_read_tsc();
+
             unsafe { __fluxos_clear_bss() };
+
+            // Write entry TSC and post-BSS TSC (BootInfo at 0x7000 is outside BSS, safe to write after clear)
+            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 32) as *mut u64, entry_tsc); }
+            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 40) as *mut u64, __fluxos_read_tsc()); }
 
             // Read boot info written by VMM to discover actual memory size
             let boot_info = unsafe {
@@ -80,11 +92,13 @@ macro_rules! entry {
 
             // Initialize page allocator with actual memory size (must precede any alloc)
             $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
+            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 48) as *mut u64, __fluxos_read_tsc()); }
 
             let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
 
             $crate::sched::init_scheduler(vcpu_id);
             $crate::net::init_net(memory_size);
+            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 56) as *mut u64, __fluxos_read_tsc()); }
 
             $main_fn();
 
@@ -117,12 +131,17 @@ macro_rules! entry {
             unsafe {
                 let start = core::ptr::addr_of!(__bss_start) as *mut u8;
                 let end = core::ptr::addr_of!(__bss_end) as *const u8;
-                let mut ptr = start;
-                while (ptr as *const u8) < end {
-                    core::ptr::write_volatile(ptr, 0);
-                    ptr = ptr.add(1);
-                }
+                let len = end as usize - start as usize;
+                core::ptr::write_bytes(start, 0, len);
             }
+        }
+
+        #[inline(always)]
+        fn __fluxos_read_tsc() -> u64 {
+            let lo: u32;
+            let hi: u32;
+            unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)); }
+            ((hi as u64) << 32) | (lo as u64)
         }
 
         fn __fluxos_get_vcpu_id_from_rsp() -> usize {
@@ -146,10 +165,17 @@ macro_rules! entry {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
+            // Capture TSC at very first instruction — measures KVM_RUN entry overhead
+            let entry_tsc = __fluxos_read_tsc();
+
             let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
 
             if vcpu_id == 0 {
                 unsafe { __fluxos_clear_bss() };
+
+                // Write entry TSC and post-BSS TSC
+                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 32) as *mut u64, entry_tsc); }
+                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 40) as *mut u64, __fluxos_read_tsc()); }
 
                 // Read boot info written by VMM to discover actual memory size
                 let boot_info = unsafe {
@@ -160,6 +186,7 @@ macro_rules! entry {
 
                 // Initialize page allocator with actual memory size (must precede any alloc)
                 $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
+                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 48) as *mut u64, __fluxos_read_tsc()); }
 
                 // Store memory_size for init_net after barrier
                 __FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);
@@ -181,6 +208,7 @@ macro_rules! entry {
             if vcpu_id == 0 {
                 let memory_size = __FLUXOS_MEMORY_SIZE.load(Ordering::Acquire);
                 $crate::net::init_net(memory_size);
+                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 56) as *mut u64, __fluxos_read_tsc()); }
                 $main_fn();
 
                 loop {

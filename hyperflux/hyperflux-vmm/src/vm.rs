@@ -421,6 +421,21 @@ impl Vm {
         u64::from_le_bytes(slice[offset..offset + 8].try_into().unwrap())
     }
 
+    /// Read the four phase timing probes written by the guest into BootInfo offsets 32..64.
+    /// Returns [phase_bss_tsc, phase_pgalloc_tsc, phase_sched_tsc, phase_net_tsc].
+    pub fn read_phase_timings(&self) -> [u64; 4] {
+        let slice = self.memory.as_slice();
+        let read_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes(slice[off..off + 8].try_into().unwrap())
+        };
+        [
+            read_u64((BOOT_INFO_ADDR + 32) as usize),
+            read_u64((BOOT_INFO_ADDR + 40) as usize),
+            read_u64((BOOT_INFO_ADDR + 48) as usize),
+            read_u64((BOOT_INFO_ADDR + 56) as usize),
+        ]
+    }
+
     pub fn num_vcpus(&self) -> usize {
         self.config.num_vcpus
     }

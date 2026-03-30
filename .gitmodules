@@ -1,3 +1,6 @@
 [submodule "hyperlight"]
 	path = deps/hyperlight
 	url = https://github.com/hyperlight-dev/hyperlight.git
+[submodule "deps/dandelion"]
+	path = deps/dandelion
+	url = https://github.com/eth-easl/dandelion.git

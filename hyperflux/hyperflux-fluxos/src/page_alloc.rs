@@ -7,6 +7,10 @@ use hyperflux_common::layout::{HEAP_POOL_START, MAX_HEAP_PAGES, PAGE_SIZE};
 const MAX_BITMAP_WORDS: usize = (MAX_HEAP_PAGES + 63) / 64;
 
 pub struct PageAllocator {
+    /// Bitmap of allocated pages. Bit = 1 means allocated.
+    /// Only bits 0..total_pages are valid. Bits beyond total_pages are
+    /// undefined (zero-initialized from BSS) and must not be interpreted
+    /// as "free" — all scan loops are bounded by total_pages.
     bitmap: [AtomicU64; MAX_BITMAP_WORDS],
     /// Actual number of usable heap pages, set once at boot via `init()`.
     /// Before `init()` is called, this is 0 (no allocations possible).
@@ -26,20 +30,13 @@ impl PageAllocator {
     /// Initialize the page allocator with the actual VM memory size.
     /// Must be called exactly once at boot, before any allocations.
     ///
-    /// Computes the heap pool end from `memory_size`, sets `total_pages`,
-    /// and marks all bitmap bits beyond the actual heap as allocated
-    /// so they are never handed out.
+    /// Computes the heap pool end from `memory_size` and stores `total_pages`.
+    /// No phantom page marking is needed — all alloc/free paths are bounded
+    /// by `total_pages`, so bits beyond that index are never read or written.
     pub fn init(&self, memory_size: u64) {
         let heap_end = hyperflux_common::layout::heap_pool_end(memory_size);
         let pages = (heap_end - HEAP_POOL_START) / PAGE_SIZE;
         self.total_pages.store(pages, Ordering::Release);
-
-        // Mark pages beyond the actual heap as allocated (bit = 1)
-        for i in pages..MAX_HEAP_PAGES {
-            let word_idx = i / 64;
-            let bit_idx = i % 64;
-            self.bitmap[word_idx].fetch_or(1u64 << bit_idx, Ordering::Relaxed);
-        }
     }
 
     /// Returns the dynamic heap pool end address.

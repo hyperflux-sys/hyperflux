@@ -21,44 +21,35 @@ fn cycles_to_ns(cycles: u64, tsc_khz: u64) -> u64 {
 }
 
 fn main() {
-    // 1. Read boot_tsc (host domain) and vcpu_start_tsc (host domain) from BootInfo.
-    //    boot_tsc       @ offset  8: host TSC at boot_internal() entry
-    //    vcpu_start_tsc @ offset 24: host TSC just before barrier releases into KVM_RUN
-    //
-    //    The guest TSC starts at ~0 when KVM_RUN begins (KVM resets vCPU TSC to 0 by
-    //    default), so we cannot subtract a host-domain boot_tsc from a guest-domain
-    //    now_tsc directly.  Instead:
-    //      total_cycles = (vcpu_start_tsc - boot_tsc) + now_tsc
-    //    where (vcpu_start_tsc - boot_tsc) = host-side setup (ELF load, vCPU setup)
-    //    and   now_tsc                     = guest cycles elapsed since KVM_RUN started
-    let boot_tsc = unsafe {
-        core::ptr::read_volatile((BOOT_INFO_ADDR + 8) as *const u64)
-    };
-    let vcpu_start_tsc = unsafe {
-        core::ptr::read_volatile((BOOT_INFO_ADDR + 24) as *const u64)
-    };
+    // Read host-domain timestamps from BootInfo
+    let boot_tsc = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 8) as *const u64) };
+    let vcpu_start_tsc = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 24) as *const u64) };
 
-    // 2. Capture current guest TSC.
+    // Capture current guest TSC
     let now_tsc = read_tsc();
 
-    // host_setup_cycles = vcpu_start_tsc - boot_tsc  (both host-domain, always positive)
-    // guest_boot_cycles = now_tsc                    (guest-domain, starts at ~0)
+    // Total startup: host setup + guest boot
     let host_setup_cycles = vcpu_start_tsc.wrapping_sub(boot_tsc);
     let delta = host_setup_cycles.wrapping_add(now_tsc);
 
-    // 3. Read host_tsc_khz from VcpuControlBlock extension_bytes[0..8]
-    //    VcpuControlBlock for vcpu 0 is at CONTROL_PLANE_BASE, extension_bytes at offset 36
-    let tsc_khz = unsafe {
-        core::ptr::read_volatile((CONTROL_PLANE_BASE + 36) as *const u64)
-    };
+    // Read host_tsc_khz from VcpuControlBlock extension_bytes[0..8]
+    let tsc_khz = unsafe { core::ptr::read_volatile((CONTROL_PLANE_BASE + 36) as *const u64) };
     let delta_ns = cycles_to_ns(delta, tsc_khz);
 
-    // 4. Write result to BootInfo offset 16 for host to read
-    unsafe {
-        core::ptr::write_volatile((BOOT_INFO_ADDR + 16) as *mut u64, delta);
-    }
+    // Write result to BootInfo offset 16
+    unsafe { core::ptr::write_volatile((BOOT_INFO_ADDR + 16) as *mut u64, delta); }
 
-    // 5. Print to serial for easy capture
+    // Read phase timing probes (new layout):
+    //   offset 32: phase_entry_tsc  (guest TSC at _start entry, before BSS clear)
+    //   offset 40: phase_bss_tsc    (guest TSC after BSS clear)
+    //   offset 48: phase_pgalloc_tsc (guest TSC after page allocator init)
+    //   offset 56: phase_sched_tsc  (guest TSC after scheduler+net init)
+    let phase_entry = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 32) as *const u64) };
+    let phase_bss = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 40) as *const u64) };
+    let phase_pgalloc = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 48) as *const u64) };
+    let phase_sched = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 56) as *const u64) };
+
+    // Print core measurements
     hyperflux_fluxos::serial_println!("STARTUP_LATENCY_CYCLES={}", delta);
     hyperflux_fluxos::serial_println!("STARTUP_LATENCY_NS={}", delta_ns);
     hyperflux_fluxos::serial_println!("HOST_TSC_KHZ={}", tsc_khz);
@@ -66,4 +57,19 @@ fn main() {
     hyperflux_fluxos::serial_println!("VCPU_START_TSC={}", vcpu_start_tsc);
     hyperflux_fluxos::serial_println!("END_TSC={}", now_tsc);
     hyperflux_fluxos::serial_println!("HOST_SETUP_CYCLES={}", host_setup_cycles);
+
+    // Print phase breakdown (all guest TSC domain)
+    hyperflux_fluxos::serial_println!("PHASE_ENTRY_TSC={}", phase_entry);
+    hyperflux_fluxos::serial_println!("PHASE_BSS_TSC={}", phase_bss);
+    hyperflux_fluxos::serial_println!("PHASE_PGALLOC_TSC={}", phase_pgalloc);
+    hyperflux_fluxos::serial_println!("PHASE_SCHED_TSC={}", phase_sched);
+
+    // Print phase deltas
+    if phase_entry > 0 {
+        hyperflux_fluxos::serial_println!("PHASE_KVM_ENTRY_CYCLES={}", phase_entry);
+        hyperflux_fluxos::serial_println!("PHASE_BSS_CYCLES={}", phase_bss - phase_entry);
+        hyperflux_fluxos::serial_println!("PHASE_PGALLOC_CYCLES={}", phase_pgalloc - phase_bss);
+        hyperflux_fluxos::serial_println!("PHASE_SCHED_NET_CYCLES={}", phase_sched - phase_pgalloc);
+        hyperflux_fluxos::serial_println!("PHASE_PROBE_CYCLES={}", now_tsc - phase_sched);
+    }
 }

@@ -463,7 +463,10 @@ impl MemoryLayout {
 ///   [8..16]  boot_tsc        (written by VMM at boot_internal entry, host TSC domain)
 ///   [16..24] startup_cycles  (written by guest after it finishes startup)
 ///   [24..32] vcpu_start_tsc  (written by VMM just before barrier releases into KVM_RUN, host TSC domain)
-///   [32..64] _reserved
+///   [32..40] phase_entry_tsc  (guest TSC at _start entry, before BSS clear)
+///   [40..48] phase_bss_tsc    (guest TSC after BSS clear)
+///   [48..56] phase_pgalloc_tsc (guest TSC after page allocator init)
+///   [56..64] phase_sched_tsc  (guest TSC after scheduler+net init)
 ///
 /// TSC domain note: boot_tsc and vcpu_start_tsc are both host-domain TSC values.
 /// The guest TSC starts at ~0 when KVM_RUN begins (KVM resets vCPU TSC to 0 by default).
@@ -474,16 +477,24 @@ impl MemoryLayout {
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
     /// Actual VM memory size in bytes (set by VMM from VmConfig::memory_size).
-    pub memory_size: u64,
+    pub memory_size: u64,        // [0..8]
     /// Host TSC captured at the very start of boot_internal() (host domain).
-    pub boot_tsc: u64,
+    pub boot_tsc: u64,           // [8..16]
     /// TSC delta written by the guest after it finishes startup (host reads this back).
-    pub startup_cycles: u64,
+    pub startup_cycles: u64,     // [16..24]
     /// Host TSC captured just before the barrier releases vCPU threads into KVM_RUN (host domain).
     /// Guest TSC is ~0 at this point, so: total_cycles = (vcpu_start_tsc - boot_tsc) + guest_now_tsc
-    pub vcpu_start_tsc: u64,
-    /// Reserved for future boot parameters.
-    pub _reserved: [u8; 32],
+    pub vcpu_start_tsc: u64,     // [24..32]
+    // Phase timing probes (guest writes, host reads — all guest TSC domain)
+    /// TSC at the very first instruction of _start (before BSS clear).
+    /// Measures KVM_RUN entry overhead (VMLAUNCH + initial EPT faults).
+    pub phase_entry_tsc: u64,    // [32..40]
+    /// TSC after BSS clear completes.
+    pub phase_bss_tsc: u64,      // [40..48]
+    /// TSC after page allocator init.
+    pub phase_pgalloc_tsc: u64,  // [48..56]
+    /// TSC after scheduler init + net init + entering main.
+    pub phase_sched_tsc: u64,    // [56..64]
 }
 
 impl BootInfo {
@@ -493,7 +504,10 @@ impl BootInfo {
             boot_tsc: 0,
             startup_cycles: 0,
             vcpu_start_tsc: 0,
-            _reserved: [0u8; 32],
+            phase_entry_tsc: 0,
+            phase_bss_tsc: 0,
+            phase_pgalloc_tsc: 0,
+            phase_sched_tsc: 0,
         }
     }
 
@@ -503,6 +517,10 @@ impl BootInfo {
         bytes[8..16].copy_from_slice(&self.boot_tsc.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.startup_cycles.to_le_bytes());
         bytes[24..32].copy_from_slice(&self.vcpu_start_tsc.to_le_bytes());
+        bytes[32..40].copy_from_slice(&self.phase_entry_tsc.to_le_bytes());
+        bytes[40..48].copy_from_slice(&self.phase_bss_tsc.to_le_bytes());
+        bytes[48..56].copy_from_slice(&self.phase_pgalloc_tsc.to_le_bytes());
+        bytes[56..64].copy_from_slice(&self.phase_sched_tsc.to_le_bytes());
         bytes
     }
 
@@ -511,12 +529,19 @@ impl BootInfo {
         let boot_tsc = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let startup_cycles = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
         let vcpu_start_tsc = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let phase_entry_tsc = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let phase_bss_tsc = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let phase_pgalloc_tsc = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        let phase_sched_tsc = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
         Self {
             memory_size,
             boot_tsc,
             startup_cycles,
             vcpu_start_tsc,
-            _reserved: [0u8; 32],
+            phase_entry_tsc,
+            phase_bss_tsc,
+            phase_pgalloc_tsc,
+            phase_sched_tsc,
         }
     }
 }
@@ -687,6 +712,10 @@ mod tests {
         assert_eq!(info.boot_tsc, 0);
         assert_eq!(info.startup_cycles, 0);
         assert_eq!(info.vcpu_start_tsc, 0);
+        assert_eq!(info.phase_entry_tsc, 0);
+        assert_eq!(info.phase_bss_tsc, 0);
+        assert_eq!(info.phase_pgalloc_tsc, 0);
+        assert_eq!(info.phase_sched_tsc, 0);
         let bytes = info.to_bytes();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
@@ -695,6 +724,10 @@ mod tests {
         assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0u64);
         assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 0u64);
         assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 0u64);
+        assert_eq!(u64::from_le_bytes(bytes[32..40].try_into().unwrap()), 0u64);
+        assert_eq!(u64::from_le_bytes(bytes[40..48].try_into().unwrap()), 0u64);
+        assert_eq!(u64::from_le_bytes(bytes[48..56].try_into().unwrap()), 0u64);
+        assert_eq!(u64::from_le_bytes(bytes[56..64].try_into().unwrap()), 0u64);
     }
 
     #[test]
@@ -704,13 +737,21 @@ mod tests {
         bytes[8..16].copy_from_slice(&0xdeadbeef_cafeu64.to_le_bytes());
         bytes[16..24].copy_from_slice(&12345u64.to_le_bytes());
         bytes[24..32].copy_from_slice(&0xabcd_1234_5678u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&111u64.to_le_bytes());
+        bytes[40..48].copy_from_slice(&222u64.to_le_bytes());
+        bytes[48..56].copy_from_slice(&333u64.to_le_bytes());
+        bytes[56..64].copy_from_slice(&444u64.to_le_bytes());
         let info = BootInfo::from_bytes(&bytes);
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.boot_tsc, 0xdeadbeef_cafe);
         assert_eq!(info.startup_cycles, 12345);
         assert_eq!(info.vcpu_start_tsc, 0xabcd_1234_5678);
+        assert_eq!(info.phase_entry_tsc, 111);
+        assert_eq!(info.phase_bss_tsc, 222);
+        assert_eq!(info.phase_pgalloc_tsc, 333);
+        assert_eq!(info.phase_sched_tsc, 444);
         let out = info.to_bytes();
-        assert_eq!(out[0..32], bytes[0..32]);
+        assert_eq!(out, bytes);
     }
 
     #[test]

@@ -1,0 +1,262 @@
+/// Unit tests for the page allocator logic.
+///
+/// The `hyperflux-fluxos` crate is `no_std` with `test = false`, so we cannot
+/// run its test harness directly. Instead we test the same bitmap/bounds logic
+/// here, using the real layout constants from `hyperflux-common`.
+///
+/// These tests verify:
+///   - `total_pages` is derived correctly from `memory_size`
+///   - alloc is bounded by `total_pages` (no phantom pages handed out)
+///   - free rejects out-of-bounds addresses silently
+///   - bitmap words beyond `total_pages` remain zero after init (no phantom marking)
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use hyperflux_common::layout::{HEAP_POOL_START, MAX_HEAP_PAGES, PAGE_SIZE};
+use hyperflux_common::layout::heap_pool_end;
+
+// ---------------------------------------------------------------------------
+// Minimal host-side reimplementation of PageAllocator for testing.
+// Mirrors the production code in hyperflux-fluxos/src/page_alloc.rs exactly.
+// ---------------------------------------------------------------------------
+
+const MAX_BITMAP_WORDS: usize = (MAX_HEAP_PAGES + 63) / 64;
+
+struct TestPageAllocator {
+    bitmap: Vec<AtomicU64>,
+    total_pages: AtomicUsize,
+}
+
+impl TestPageAllocator {
+    fn new() -> Self {
+        let mut bitmap = Vec::with_capacity(MAX_BITMAP_WORDS);
+        for _ in 0..MAX_BITMAP_WORDS {
+            bitmap.push(AtomicU64::new(0));
+        }
+        Self {
+            bitmap,
+            total_pages: AtomicUsize::new(0),
+        }
+    }
+
+    /// Mirrors the new `init()` — just stores total_pages, no phantom marking.
+    fn init(&self, memory_size: u64) {
+        let heap_end = heap_pool_end(memory_size);
+        let pages = (heap_end - HEAP_POOL_START) / PAGE_SIZE;
+        self.total_pages.store(pages, Ordering::Release);
+    }
+
+    fn alloc_page(&self) -> Option<usize> {
+        let total_pages = self.total_pages.load(Ordering::Acquire);
+        let bitmap_words = (total_pages + 63) / 64;
+
+        for word_idx in 0..bitmap_words {
+            loop {
+                let word = self.bitmap[word_idx].load(Ordering::Acquire);
+                if word == !0u64 {
+                    break;
+                }
+                let free_bit = (!word).trailing_zeros() as usize;
+                if free_bit >= 64 {
+                    break;
+                }
+                let page_idx = word_idx * 64 + free_bit;
+                if page_idx >= total_pages {
+                    break;
+                }
+                let new_word = word | (1u64 << free_bit);
+                if self.bitmap[word_idx]
+                    .compare_exchange(word, new_word, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(HEAP_POOL_START + page_idx * PAGE_SIZE);
+                }
+            }
+        }
+        None
+    }
+
+    fn free_page(&self, addr: usize) {
+        let total_pages = self.total_pages.load(Ordering::Acquire);
+        let heap_end = HEAP_POOL_START + total_pages * PAGE_SIZE;
+        if addr < HEAP_POOL_START || addr >= heap_end {
+            return;
+        }
+        let page_idx = (addr - HEAP_POOL_START) / PAGE_SIZE;
+        if page_idx >= total_pages {
+            return;
+        }
+        let word_idx = page_idx / 64;
+        let bit_idx = page_idx % 64;
+        self.bitmap[word_idx].fetch_and(!(1u64 << bit_idx), Ordering::Release);
+    }
+
+    fn bitmap_word(&self, idx: usize) -> u64 {
+        self.bitmap[idx].load(Ordering::Relaxed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn pages_for(memory_size: u64) -> usize {
+    let heap_end = heap_pool_end(memory_size);
+    (heap_end - HEAP_POOL_START) / PAGE_SIZE
+}
+
+// ---------------------------------------------------------------------------
+// Test cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_init_sets_total_pages_correctly() {
+    let alloc = TestPageAllocator::new();
+    // 32 MB: heap_pool_end(0x2000000) = 0x2000000 - 0x10000 = 0x1FF0000
+    // pages = (0x1FF0000 - 0x400000) / 0x1000 = 0x1BF0000 / 0x1000 = 7152
+    alloc.init(0x2000000);
+    assert_eq!(alloc.total_pages.load(Ordering::Relaxed), 7152,
+        "32 MB should yield exactly 7152 pages");
+}
+
+#[test]
+fn test_alloc_respects_total_pages_bound() {
+    let alloc = TestPageAllocator::new();
+    let memory_size: u64 = 0x2000000; // 32 MB
+    alloc.init(memory_size);
+    let heap_end = heap_pool_end(memory_size);
+
+    let mut count = 0;
+    while let Some(addr) = alloc.alloc_page() {
+        assert!(
+            addr >= HEAP_POOL_START && addr < heap_end,
+            "allocated address {:#x} is out of [HEAP_POOL_START={:#x}, heap_end={:#x})",
+            addr, HEAP_POOL_START, heap_end
+        );
+        count += 1;
+        if count > 8000 {
+            panic!("alloc did not stop at total_pages boundary");
+        }
+    }
+    assert_eq!(count, 7152, "should allocate exactly 7152 pages before OOM");
+}
+
+#[test]
+fn test_alloc_does_not_return_phantom_pages() {
+    let alloc = TestPageAllocator::new();
+    let memory_size: u64 = 0x2000000; // 32 MB
+    alloc.init(memory_size);
+    let heap_end = heap_pool_end(memory_size);
+
+    let mut pages = Vec::with_capacity(7152);
+    while let Some(addr) = alloc.alloc_page() {
+        pages.push(addr);
+    }
+
+    assert_eq!(pages.len(), 7152, "must allocate exactly 7152 pages");
+    for &addr in &pages {
+        assert!(
+            addr >= HEAP_POOL_START && addr < heap_end,
+            "page address {:#x} is outside [HEAP_POOL_START={:#x}, heap_end={:#x})",
+            addr, HEAP_POOL_START, heap_end
+        );
+    }
+
+    // 7153rd allocation must return None (OOM)
+    assert!(alloc.alloc_page().is_none(), "7153rd alloc should return None");
+}
+
+#[test]
+fn test_free_rejects_out_of_bounds() {
+    let alloc = TestPageAllocator::new();
+    alloc.init(0x2000000); // 32 MB
+    let heap_end = heap_pool_end(0x2000000);
+
+    // Allocate one page so we have a reference bitmap state
+    let first = alloc.alloc_page().expect("should allocate first page");
+
+    // Attempt to free an address beyond heap_pool_end — must not panic or corrupt
+    alloc.free_page(heap_end);
+    alloc.free_page(heap_end + PAGE_SIZE);
+    alloc.free_page(usize::MAX);
+    alloc.free_page(0); // below HEAP_POOL_START
+
+    // The originally allocated page should still be marked allocated
+    let page_idx = (first - HEAP_POOL_START) / PAGE_SIZE;
+    let word_idx = page_idx / 64;
+    let bit_idx = page_idx % 64;
+    let word = alloc.bitmap_word(word_idx);
+    assert_ne!(
+        word & (1u64 << bit_idx), 0,
+        "first page should still be marked allocated after spurious free calls"
+    );
+}
+
+#[test]
+fn test_init_with_different_memory_sizes() {
+    struct Case { memory_size: u64, expected_pages: usize }
+    let cases = [
+        Case { memory_size: 0x2000000,    expected_pages: pages_for(0x2000000) },    // 32 MB
+        Case { memory_size: 0x4000000,    expected_pages: pages_for(0x4000000) },    // 64 MB
+        Case { memory_size: 0x10000000,   expected_pages: pages_for(0x10000000) },   // 256 MB
+        Case { memory_size: 0x40000000,   expected_pages: pages_for(0x40000000) },   // 1 GB
+    ];
+
+    for case in &cases {
+        let alloc = TestPageAllocator::new();
+        alloc.init(case.memory_size);
+        assert_eq!(
+            alloc.total_pages.load(Ordering::Relaxed),
+            case.expected_pages,
+            "memory_size={:#x} expected {} pages",
+            case.memory_size, case.expected_pages
+        );
+    }
+}
+
+#[test]
+fn test_alloc_after_init_works() {
+    let alloc = TestPageAllocator::new();
+    alloc.init(0x2000000);
+    let heap_end = heap_pool_end(0x2000000);
+
+    let addr = alloc.alloc_page().expect("first alloc should succeed");
+    assert!(
+        addr >= HEAP_POOL_START && addr < heap_end,
+        "allocated address {:#x} should be within heap bounds",
+        addr
+    );
+}
+
+#[test]
+fn test_alloc_free_alloc_cycle() {
+    let alloc = TestPageAllocator::new();
+    alloc.init(0x2000000);
+
+    let first = alloc.alloc_page().expect("first alloc");
+    alloc.free_page(first);
+    let second = alloc.alloc_page().expect("second alloc after free");
+
+    assert_eq!(first, second, "after free, alloc should return the same page");
+}
+
+#[test]
+fn test_bitmap_beyond_total_pages_is_not_marked() {
+    let alloc = TestPageAllocator::new();
+    alloc.init(0x2000000); // 32 MB -> 7152 pages
+
+    let total_pages = alloc.total_pages.load(Ordering::Relaxed);
+    assert_eq!(total_pages, 7152);
+
+    // Words fully beyond total_pages: starting from word ceil(7152/64) = word 112
+    // (word 111 covers pages 7104..7167, of which only 7104..7152 are valid)
+    let first_full_beyond_word = (total_pages + 63) / 64; // = 112
+
+    for word_idx in first_full_beyond_word..MAX_BITMAP_WORDS {
+        let word = alloc.bitmap_word(word_idx);
+        assert_eq!(
+            word, 0,
+            "bitmap word {} (beyond total_pages={}) should be 0 — no phantom marking",
+            word_idx, total_pages
+        );
+    }
+}
