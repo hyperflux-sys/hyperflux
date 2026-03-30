@@ -1,0 +1,12 @@
+# rust-analyzer configuration for hyperflux-fluxos.
+# This crate targets x86_64-unknown-none (bare-metal, no_std) and is excluded
+# from the parent workspace.  These settings tell RA to use the correct target
+# and check mode so completions/errors work without a std sysroot.
+
+[cargo]
+target = "x86_64-unknown-none"
+noDefaultFeatures = true
+
+[check]
+command = "check"
+targets = ["x86_64-unknown-none"]

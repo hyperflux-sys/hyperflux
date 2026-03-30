@@ -16,38 +16,43 @@ use tracing::{debug, error, info, warn};
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 use crate::managed_vm::{ManagedVm, VmFaultInfo, VmId, VmStatus};
 
-const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
+/// Maximum number of retry attempts for a pending donor restore before quarantine.
+#[doc(hidden)]
+pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 type CoreAffinityHook = Arc<dyn Fn(i32, usize) -> bool + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Default)]
-struct DataplaneTestHooks {
-    park_wait_result: Option<bool>,
-    park_wait_timeout: Option<std::time::Duration>,
-    pool_affinity: Option<PoolAffinityHook>,
-    core_affinity: Option<CoreAffinityHook>,
-    force_kflux: bool,
-    kflux_activate: Option<CoreAffinityHook>,
+#[doc(hidden)]
+pub struct DataplaneTestHooks {
+    pub park_wait_result: Option<bool>,
+    pub park_wait_timeout: Option<std::time::Duration>,
+    pub pool_affinity: Option<PoolAffinityHook>,
+    pub core_affinity: Option<CoreAffinityHook>,
+    pub force_kflux: bool,
+    pub kflux_activate: Option<CoreAffinityHook>,
 }
 
 #[derive(Debug, Clone)]
-struct PendingDonorRestore {
-    vm_id: VmId,
-    vcpu_id: usize,
-    preferred_core: usize,
-    attempts: u32,
-    last_error: String,
+#[doc(hidden)]
+pub struct PendingDonorRestore {
+    pub vm_id: VmId,
+    pub vcpu_id: usize,
+    pub preferred_core: usize,
+    pub attempts: u32,
+    pub last_error: String,
 }
 
 #[derive(Default)]
-struct DonorRestoreStats {
-    retry_total: u64,
-    recovered_total: u64,
-    fault_total: u64,
+#[doc(hidden)]
+pub struct DonorRestoreStats {
+    pub retry_total: u64,
+    pub recovered_total: u64,
+    pub fault_total: u64,
 }
 
 /// Configuration for the dataplane.
@@ -61,27 +66,30 @@ pub struct DataplaneConfig {
 /// The dataplane: metrics polling + orchestration + actuation.
 pub struct Dataplane {
     /// The orchestrator engine (policy, metrics, decisions).
-    orchestrator: Orchestrator,
+    pub orchestrator: Orchestrator,
     /// kFlux handle (None if kernel module not loaded).
-    kflux: Option<Arc<KfluxHandle>>,
+    pub kflux: Option<Arc<KfluxHandle>>,
     /// Managed VMs, indexed by VM ID.
-    vms: Vec<ManagedVm>,
+    pub vms: Vec<ManagedVm>,
     /// Next VM ID to assign.
-    next_vm_id: VmId,
+    pub next_vm_id: VmId,
     /// Cores available for VM vCPUs.
-    vm_cores: Vec<usize>,
+    pub vm_cores: Vec<usize>,
     /// Host-owned recovery queue for donors that failed immediate restore.
-    pending_donor_restores: Vec<PendingDonorRestore>,
+    pub pending_donor_restores: Vec<PendingDonorRestore>,
     /// Aggregate observability for donor restore recovery/fault outcomes.
-    donor_restore_stats: DonorRestoreStats,
+    pub donor_restore_stats: DonorRestoreStats,
     /// Channel to receive commands from the control thread.
-    cmd_rx: mpsc::Receiver<InternalCommand>,
+    pub cmd_rx: mpsc::Receiver<InternalCommand>,
     /// Dataplane core ID (for info reporting).
-    dp_core: usize,
+    pub dp_core: usize,
     /// Control core ID (for info reporting).
-    ctrl_core: usize,
-    #[cfg(test)]
-    test_hooks: DataplaneTestHooks,
+    pub ctrl_core: usize,
+    #[cfg(any(test, feature = "testing"))]
+    pub test_hooks: DataplaneTestHooks,
+    /// Test-only stop flag. Set to `true` to break out of `run()`.
+    #[cfg(any(test, feature = "testing"))]
+    pub stop_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Dataplane {
@@ -118,18 +126,35 @@ impl Dataplane {
             cmd_rx,
             dp_core,
             ctrl_core,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             test_hooks: DataplaneTestHooks::default(),
+            #[cfg(any(test, feature = "testing"))]
+            stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     /// The main polling loop. Runs forever on the dataplane core.
     ///
+    /// # Production version (-> !)
+    ///
     /// 1. Process control commands (non-blocking)
     /// 2. Read metrics from all VMs (volatile reads from shm)
     /// 3. Run orchestrator policy
     /// 4. Actuate decisions
+    #[cfg(not(any(test, feature = "testing")))]
     pub fn run(&mut self) -> ! {
+        self.run_loop();
+        unreachable!("dataplane run_loop returned in production build")
+    }
+
+    /// Test version of `run()`: returns `()` so test threads can join cleanly.
+    /// Exits when `stop_flag` is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn run(&mut self) {
+        self.run_loop();
+    }
+
+    fn run_loop(&mut self) {
         info!(
             dp_core = self.dp_core,
             ctrl_core = self.ctrl_core,
@@ -173,7 +198,25 @@ impl Dataplane {
             if self.vms.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+
+            // Test-only: allow the loop to be stopped for clean teardown.
+            // Zero overhead in production since this entire block is compiled out.
+            #[cfg(any(test, feature = "testing"))]
+            if self.stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
         }
+    }
+
+    /// Test-only accessor: run a read-only callback against a specific VM.
+    /// Called on the dataplane thread via a channel-based introspection request.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_vm<F, R>(&self, vm_id: VmId, f: F) -> Option<R>
+    where
+        F: FnOnce(&ManagedVm) -> R,
+    {
+        self.vms.iter().find(|vm| vm.id == vm_id).map(f)
     }
 
     /// Process pending control commands without blocking.
@@ -217,7 +260,8 @@ impl Dataplane {
         }
     }
 
-    fn cmd_create(
+    #[doc(hidden)]
+    pub fn cmd_create(
         &mut self,
         num_vcpus: usize,
         memory_mb: usize,
@@ -305,7 +349,8 @@ impl Dataplane {
         })
     }
 
-    fn cmd_boot(&mut self, vm_id: VmId, elf_path: &str) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn cmd_boot(&mut self, vm_id: VmId, elf_path: &str) -> ApiResponse {
         let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
             Some(idx) => idx,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
@@ -571,7 +616,8 @@ impl Dataplane {
         ApiResponse::ok(format!("VM {vm_id} destroyed"))
     }
 
-    fn cmd_list(&self) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn cmd_list(&self) -> ApiResponse {
         let vms: Vec<_> = self.vms.iter().map(|vm| vm.info()).collect();
         ApiResponse::ok_with_data(
             format!("{} VM(s)", vms.len()),
@@ -579,7 +625,8 @@ impl Dataplane {
         )
     }
 
-    fn cmd_metrics(&self, vm_id: Option<VmId>) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn cmd_metrics(&self, vm_id: Option<VmId>) -> ApiResponse {
         let target_vms: Vec<&ManagedVm> = if let Some(id) = vm_id {
             match self.vms.iter().find(|vm| vm.id == id) {
                 Some(vm) if vm.status == VmStatus::Faulted => {
@@ -613,7 +660,8 @@ impl Dataplane {
         )
     }
 
-    fn cmd_info(&self) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn cmd_info(&self) -> ApiResponse {
         ApiResponse::ok_with_data(
             "Fluxion status",
             serde_json::json!({
@@ -633,7 +681,8 @@ impl Dataplane {
         )
     }
 
-    fn cmd_park(&mut self, vm_id: VmId, vcpu_id: usize) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn cmd_park(&mut self, vm_id: VmId, vcpu_id: usize) -> ApiResponse {
         let vm = match self.vms.iter_mut().find(|vm| vm.id == vm_id) {
             Some(vm) => vm,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
@@ -683,8 +732,8 @@ impl Dataplane {
         metrics
     }
 
-    /// Clean up VMs whose vCPU threads have exited.
-    fn cleanup_stopped_vms(&mut self) {
+    #[doc(hidden)]
+    pub fn cleanup_stopped_vms(&mut self) {
         for vm in &mut self.vms {
             if vm.status == VmStatus::Running && !vm.is_running() {
                 if vm.try_reap_vcpu_threads() {
@@ -709,7 +758,8 @@ impl Dataplane {
     /// Fully lock-free — all ControlPlane methods use per-vCPU AtomicU64.
     ///
     /// On timeout, cancels the park request and skips this decision.
-    fn actuate(&mut self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
+    #[doc(hidden)]
+    pub fn actuate(&mut self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
         debug!(
             donor_vm = decision.donor_vm,
             recipient_vm = decision.recipient_vm,
@@ -878,7 +928,8 @@ impl Dataplane {
     /// re-wakes it. This handles the free-core fast path; if no free core
     /// exists, normal reallocation now sees explicit inactive pressure from
     /// zero-core VMs through `inactive_queue_delay_ns`.
-    fn wake_stranded_vms(&mut self, metrics: &[VmMetrics]) {
+    #[doc(hidden)]
+    pub fn wake_stranded_vms(&mut self, metrics: &[VmMetrics]) {
         let mut stranded_vms: Vec<&VmMetrics> = metrics
             .iter()
             .filter(|vm_metrics| vm_metrics.has_stranded_work())
@@ -935,7 +986,8 @@ impl Dataplane {
     ///
     /// A core is "free" if no VM currently has an Active or Parking vCPU
     /// assigned to it.
-    fn find_free_core(&self) -> Option<usize> {
+    #[doc(hidden)]
+    pub fn find_free_core(&self) -> Option<usize> {
         let reserved = self.reserved_restore_cores();
         let assigned: HashSet<usize> = self
             .vms
@@ -955,7 +1007,8 @@ impl Dataplane {
     }
 
     /// Handle Wake command: activate a dormant vCPU on a specific core.
-    fn cmd_wake(&mut self, vm_id: VmId, vcpu_id: usize, core_id: usize) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn cmd_wake(&mut self, vm_id: VmId, vcpu_id: usize, core_id: usize) -> ApiResponse {
         let vm = match self.vms.iter().find(|vm| vm.id == vm_id) {
             Some(vm) => vm,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
@@ -1032,7 +1085,7 @@ impl Dataplane {
     }
 
     fn wait_for_park_ack(&self, vm_idx: usize, vcpu_id: usize) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(result) = self.test_hooks.park_wait_result {
             if result {
                 let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
@@ -1042,12 +1095,12 @@ impl Dataplane {
             return result;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         let timeout = self
             .test_hooks
             .park_wait_timeout
             .unwrap_or(hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "testing")))]
         let timeout = hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT;
 
         self.vms[vm_idx]
@@ -1064,7 +1117,7 @@ impl Dataplane {
             return;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = &self.test_hooks.kflux_activate
             && let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id)
         {
@@ -1072,7 +1125,8 @@ impl Dataplane {
         }
     }
 
-    fn wake_vcpu(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+    #[doc(hidden)]
+    pub fn wake_vcpu(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
         let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
             Some(previous) => previous,
             None => return false,
@@ -1121,7 +1175,7 @@ impl Dataplane {
             return false;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if self.test_hooks.force_kflux {
             let Some(hook) = &self.test_hooks.kflux_activate else {
                 return false;
@@ -1135,17 +1189,18 @@ impl Dataplane {
         self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id)
     }
 
-    fn uses_kflux_path(&self) -> bool {
+    #[doc(hidden)]
+    pub fn uses_kflux_path(&self) -> bool {
         if self.kflux.is_some() {
             return true;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         {
             return self.test_hooks.force_kflux;
         }
 
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "testing")))]
         {
             false
         }
@@ -1186,7 +1241,7 @@ impl Dataplane {
             return false;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = &self.test_hooks.pool_affinity {
             return hook(tid, cores);
         }
@@ -1216,7 +1271,7 @@ impl Dataplane {
             return false;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = &self.test_hooks.core_affinity {
             return hook(tid, core_id);
         }
@@ -1295,7 +1350,8 @@ impl Dataplane {
         });
     }
 
-    fn retry_pending_donor_restores(&mut self) {
+    #[doc(hidden)]
+    pub fn retry_pending_donor_restores(&mut self) {
         let mut idx = 0;
         while idx < self.pending_donor_restores.len() {
             let pending = self.pending_donor_restores[idx].clone();
@@ -1395,6 +1451,4 @@ impl Dataplane {
     }
 }
 
-#[cfg(test)]
-#[path = "dataplane_tests.rs"]
-mod tests;
+

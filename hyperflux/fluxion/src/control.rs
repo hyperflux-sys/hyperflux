@@ -24,7 +24,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
 // ---------------------------------------------------------------------------
 
 /// A command received from hf-ctl over the Unix socket.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ApiCommand {
     /// Create a new VM with the given configuration.
@@ -63,7 +63,7 @@ pub enum ApiCommand {
 }
 
 /// Response sent back to hf-ctl.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiResponse {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

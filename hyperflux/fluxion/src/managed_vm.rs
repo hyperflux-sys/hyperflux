@@ -65,9 +65,10 @@ pub struct VmInfo {
     pub fault: Option<VmFaultInfo>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExplicitWakeOutcome {
+#[doc(hidden)]
+pub enum ExplicitWakeOutcome {
     Pending,
     KfluxCoreGranted(i32),
     ShutdownAbort,
@@ -76,20 +77,20 @@ pub(crate) enum ExplicitWakeOutcome {
     AffinityWakeCancelled,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 type ExplicitWakeTrace = Arc<std::sync::Mutex<Vec<Vec<ExplicitWakeOutcome>>>>;
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "testing")))]
 type ExplicitWakeTrace = ();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 fn new_explicit_wake_trace(num_vcpus: usize) -> ExplicitWakeTrace {
     Arc::new(std::sync::Mutex::new(vec![Vec::new(); num_vcpus]))
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "testing")))]
 fn new_explicit_wake_trace(_num_vcpus: usize) -> ExplicitWakeTrace {}
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 fn record_explicit_wake_outcome(
     trace: &ExplicitWakeTrace,
     vcpu_id: usize,
@@ -267,8 +268,9 @@ impl ManagedVm {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn boot_with_active_vcpus(
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn boot_with_active_vcpus(
         &mut self,
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
@@ -570,14 +572,14 @@ impl ManagedVm {
         kflux: Option<&Arc<KfluxHandle>>,
         explicit_wake_trace: &ExplicitWakeTrace,
     ) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         record_explicit_wake_outcome(explicit_wake_trace, vcpu_id, ExplicitWakeOutcome::Pending);
 
         if let Some(kflux) = kflux {
             loop {
                 match kflux.park() {
                     Ok(KfluxParkResult::CoreGranted(core)) => {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "testing"))]
                         record_explicit_wake_outcome(
                             explicit_wake_trace,
                             vcpu_id,
@@ -586,7 +588,7 @@ impl ManagedVm {
                         return true;
                     }
                     Ok(KfluxParkResult::ShutdownAbort) => {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "testing"))]
                         record_explicit_wake_outcome(
                             explicit_wake_trace,
                             vcpu_id,
@@ -596,7 +598,7 @@ impl ManagedVm {
                     }
                     Err(_) => {
                         if shutdown.load(Ordering::Acquire) {
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "testing"))]
                             record_explicit_wake_outcome(
                                 explicit_wake_trace,
                                 vcpu_id,
@@ -611,7 +613,7 @@ impl ManagedVm {
 
         let woke = control
             .wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         record_explicit_wake_outcome(
             explicit_wake_trace,
             vcpu_id,
@@ -782,13 +784,15 @@ impl ManagedVm {
         self.scheduling
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_push_vcpu_handle(&mut self, handle: JoinHandle<()>) {
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_push_vcpu_handle(&mut self, handle: JoinHandle<()>) {
         self.vcpu_handles.push(handle);
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_wake_outcomes(&self, vcpu_id: usize) -> Vec<ExplicitWakeOutcome> {
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_wake_outcomes(&self, vcpu_id: usize) -> Vec<ExplicitWakeOutcome> {
         self.explicit_wake_trace
             .lock()
             .expect("explicit wake trace mutex poisoned")

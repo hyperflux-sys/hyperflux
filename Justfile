@@ -62,13 +62,47 @@ build-fluxos:
 build-guest-apps:
   cd {{ guest_apps_dir }} && cargo build --target x86_64-unknown-none --examples
 
-# Build the kFlux kernel module.
+# Build the kFlux kernel module (production, no TEST_MODE bypass).
 build-kflux:
   cd {{ kflux_dir }} && make
 
 # Backwards-compatible alias for the kFlux module build.
 kflux-build:
   @just build-kflux
+
+# Build and load kFlux with TEST_MODE=1 so live tests run without root (requires passwordless sudo).
+kflux-setup:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd {{ kflux_dir }}
+  echo "[kflux-setup] cleaning..."
+  make clean
+  echo "[kflux-setup] building TEST_MODE=1..."
+  make TEST_MODE=1
+  if lsmod | grep -q '^kflux[[:space:]]'; then
+    echo "[kflux-setup] unloading existing module..."
+    sudo -n rmmod kflux
+    sleep 0.2
+  fi
+  echo "[kflux-setup] loading kflux.ko..."
+  sudo -n insmod kflux.ko
+  sleep 0.1
+  # Grant the current user's group rw access to /dev/kflux
+  sudo -n chgrp "$(id -gn)" /dev/kflux
+  sudo -n chmod 660 /dev/kflux
+  echo "[kflux-setup] /dev/kflux ready (TEST_MODE)"
+
+# Unload the kFlux module if it is currently loaded.
+kflux-teardown:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if lsmod | grep -q '^kflux[[:space:]]'; then
+    echo "[kflux-teardown] unloading kflux..."
+    sudo -n rmmod kflux
+    echo "[kflux-teardown] done"
+  else
+    echo "[kflux-teardown] kflux not loaded, nothing to do"
+  fi
 
 # Format all host-side workspace crates.
 fmt:
@@ -80,23 +114,31 @@ test:
 
 # Run every workspace unit, integration, and doc test.
 test-all:
-  cd {{ workspace_dir }} && cargo test --workspace --all-targets -- --test-threads=1
+  cd {{ workspace_dir }} && cargo test --workspace --all-targets --features fluxion/testing -- --test-threads=1
 
-# Run the full test surface with live kFlux integration enabled.
+# Build/load kFlux TEST_MODE, run the full test surface, then unload. Self-contained.
 test-all-live:
-  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets -- --test-threads=1
+  #!/usr/bin/env bash
+  set -euo pipefail
+  trap 'just kflux-teardown' EXIT
+  just kflux-setup
+  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --features fluxion/testing -- --test-threads=1
 
 # Run tests for the shared protocol/types crate.
 test-common:
   cd {{ workspace_dir }} && cargo test -p hyperflux-common --all-targets -- --test-threads=1
 
-# Run the full Fluxion test surface.
+# Run the full Fluxion test surface (no kFlux required).
 test-fluxion:
-  cd {{ workspace_dir }} && cargo test -p fluxion --all-targets -- --test-threads=1
+  cd {{ workspace_dir }} && cargo test -p fluxion --all-targets --features fluxion/testing -- --test-threads=1
 
-# Run Fluxion tests with live /dev/kflux paths enabled.
+# Build/load kFlux TEST_MODE, run full Fluxion suite, then unload. Self-contained.
 test-fluxion-live:
-  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --all-targets -- --test-threads=1
+  #!/usr/bin/env bash
+  set -euo pipefail
+  trap 'just kflux-teardown' EXIT
+  just kflux-setup
+  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --all-targets --features fluxion/testing -- --test-threads=1
 
 # Run the full hyperflux-vmm test surface.
 test-vmm:
@@ -114,17 +156,25 @@ test-vmm-integration:
 test-fluxos:
   cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --test fluxos_boot --test fluxos_control_plane --test fluxos_core_reallocation --test fluxos_guest_apps --test fluxos_heap --test fluxos_net -- --test-threads=1
 
-# Run the FluxOS-backed suites with live kFlux integration enabled.
+# Build/load kFlux TEST_MODE, run FluxOS-backed suites, then unload. Self-contained.
 test-fluxos-live:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  trap 'just kflux-teardown' EXIT
+  just kflux-setup
   cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p hyperflux-vmm --test fluxos_boot --test fluxos_control_plane --test fluxos_core_reallocation --test fluxos_guest_apps --test fluxos_heap --test fluxos_net -- --test-threads=1
 
 # Run hf-ctl unit and CLI tests.
 test-hf-ctl:
   cd {{ workspace_dir }} && cargo test -p hf-ctl --all-targets -- --test-threads=1
 
-# Run focused live kFlux tests through Fluxion.
+# Build/load kFlux TEST_MODE, run focused live kFlux tests, then unload. Self-contained.
 test-kflux-live:
-  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p fluxion live_kflux -- --test-threads=1
+  #!/usr/bin/env bash
+  set -euo pipefail
+  trap 'just kflux-teardown' EXIT
+  just kflux-setup
+  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --features fluxion/testing live_kflux -- --test-threads=1
 
 # Compile the hyperflux-vmm test surface without running it.
 vmm-test-no-run:

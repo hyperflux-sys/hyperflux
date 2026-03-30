@@ -15,10 +15,10 @@
 //! (first available core for control, its HT sibling for dataplane),
 //! following Caladan's sched_init() pattern.
 
-mod control;
-mod dataplane;
-mod managed_vm;
-mod topology;
+use fluxion::control;
+use fluxion::dataplane;
+use fluxion::topology;
+
 
 use std::path::PathBuf;
 use std::sync::mpsc;

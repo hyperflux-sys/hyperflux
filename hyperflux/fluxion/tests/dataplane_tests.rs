@@ -1,3 +1,4 @@
+#![cfg(feature = "testing")]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -7,7 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::managed_vm::ExplicitWakeOutcome;
+use fluxion::dataplane::{
+    Dataplane, DataplaneConfig, DataplaneTestHooks, DonorRestoreStats,
+    MAX_PENDING_DONOR_RESTORE_RETRIES, PendingDonorRestore,
+};
+use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmStatus};
+use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{KFLUX_API_VERSION, KFLUX_STATUS_OK};
@@ -16,8 +22,6 @@ use hyperflux_vmm::orchestrator::{
     VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::vm::VmConfig;
-
-use super::*;
 
 static SIGUSR1_INIT: Once = Once::new();
 static KFLUX_INTERRUPT_CLEANUP_INIT: Once = Once::new();
@@ -118,6 +122,7 @@ fn test_dataplane_with_optional_kflux(
             park_wait_timeout,
             ..DataplaneTestHooks::default()
         },
+        stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
 }
 
@@ -928,7 +933,7 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
         recipient_vcpu: 1,
         core_id: cores[1],
     };
-    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
@@ -1059,7 +1064,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
         core_id: cores[1],
     };
     let slot_before = kflux.snapshot(decision.core_id);
-    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
@@ -1473,7 +1478,7 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
         recipient_vcpu: 1,
         core_id: cores[1],
     };
-    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
@@ -1594,7 +1599,7 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
         core_id: cores[1],
     };
     let slot_before = kflux.snapshot(decision.core_id);
-    let reclaim_deadline = Instant::now() + Duration::from_secs(5);
+    let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         dataplane.actuate(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked

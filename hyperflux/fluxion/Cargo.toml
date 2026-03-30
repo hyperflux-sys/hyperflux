@@ -10,8 +10,15 @@ description = "Fluxion: HyperFlux IoKernel — manages VMs and performs microsec
 name = "fluxion"
 path = "src/main.rs"
 
+[lib]
+name = "fluxion"
+path = "src/lib.rs"
+
 [features]
 lazy-mem = ["hyperflux-vmm/lazy-mem"]
+# Enables test-only hooks, accessors, and stop flags in the library.
+# Used by integration tests in tests/. Never enabled in production builds.
+testing = []
 
 [dependencies]
 hyperflux-vmm = { path = "../hyperflux-vmm" }
