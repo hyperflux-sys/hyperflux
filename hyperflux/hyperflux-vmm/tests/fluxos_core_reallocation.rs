@@ -226,8 +226,8 @@ fn test_min_cores_constraint_prevents_donation() {
         VmSchedulingConfig {
             guaranteed_cores: 2,
             initial_cores: 2,
-            max_active_cores: 2,
         },
+        2,
         vec![active(0, 0, 100, 0), active(1, 1, 100, 0)],
     );
 

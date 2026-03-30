@@ -32,7 +32,7 @@ Unix socket control server:
   - `guaranteed_cores`: hard post-boot floor
   - `initial_cores`: best-effort bootstrap target
   - `autostart`: sugar for `initial_cores = 1` when `initial_cores` is omitted
-  - `max_active_cores`: host-side elastic ceiling
+  - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)
 - `InternalCommand`: wraps `ApiCommand` + oneshot response channel for async dispatch to dataplane
 - Thread-safe via `mpsc` channel (control → dataplane)
 
@@ -61,7 +61,7 @@ Caladan-style dataplane polling loop:
 VM lifecycle wrapper for the dataplane:
 - `ManagedVm`: Wraps `Vm` + `ControlPlane` + vCPU thread management
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
-- `scheduling`: per-VM host policy (`guaranteed_cores`, `initial_cores`, `max_active_cores`)
+- `scheduling`: per-VM host policy (`guaranteed_cores`, `initial_cores`; elastic ceiling is derived from `num_vcpus`)
 - `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with I/O handling, net backend, and control plane
 - `wait_shutdown()`: Aborts kFlux-parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
@@ -103,4 +103,4 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 2. **Caladan-inspired**: mirrors Caladan's iokernel with separate control + dataplane threads on dedicated cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.
-5. **Bootstrap policy is distinct from protection**: `initial_cores` controls eager startup, `guaranteed_cores` controls the hard floor, and `max_active_cores` controls elastic headroom.
+5. **Bootstrap policy is distinct from protection**: `initial_cores` controls eager startup, `guaranteed_cores` controls the hard floor, and the elastic ceiling is always `num_vcpus` (= `max_cores`).

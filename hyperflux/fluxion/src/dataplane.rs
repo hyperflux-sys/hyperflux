@@ -189,21 +189,21 @@ impl Dataplane {
     fn handle_command(&mut self, cmd: ApiCommand) -> ApiResponse {
         match cmd {
             ApiCommand::Create {
+                max_cores,
                 vcpus,
                 memory_mb,
                 priority,
                 guaranteed_cores,
                 initial_cores,
                 autostart,
-                max_active_cores,
             } => self.cmd_create(
+                max_cores,
                 vcpus,
                 memory_mb,
                 priority,
                 guaranteed_cores,
                 initial_cores,
                 autostart,
-                max_active_cores,
             ),
             ApiCommand::Boot { vm_id, elf_path } => self.cmd_boot(vm_id, &elf_path),
             ApiCommand::Destroy { vm_id } => self.cmd_destroy(vm_id),
@@ -221,27 +221,36 @@ impl Dataplane {
 
     fn cmd_create(
         &mut self,
-        vcpus: usize,
+        max_cores: Option<usize>,
+        vcpus_compat: Option<usize>,
         memory_mb: usize,
         priority: VmPriorityClass,
         guaranteed_cores: usize,
         initial_cores: Option<usize>,
         autostart: bool,
-        max_active_cores: Option<usize>,
     ) -> ApiResponse {
+        // Resolve num_vcpus from max_cores (new) or vcpus (deprecated alias)
+        let num_vcpus = match (max_cores, vcpus_compat) {
+            (Some(mc), _) => mc,
+            (None, Some(v)) => {
+                warn!("'vcpus' field is deprecated, use 'max_cores' instead");
+                v
+            }
+            (None, None) => return ApiResponse::error("must specify max_cores (or vcpus)"),
+        };
+
         let scheduling = match Self::normalize_scheduling_config(
-            vcpus,
+            num_vcpus,
             guaranteed_cores,
             initial_cores,
             autostart,
-            max_active_cores,
         ) {
             Ok(scheduling) => scheduling,
             Err(message) => return ApiResponse::error(message),
         };
 
         let config = hyperflux_vmm::vm::VmConfig {
-            num_vcpus: vcpus,
+            num_vcpus,
             memory_size: (memory_mb as u64) * 1024 * 1024,
         };
 
@@ -253,21 +262,21 @@ impl Dataplane {
                 self.next_vm_id += 1;
                 info!(
                     vm_id,
-                    vcpus,
+                    num_vcpus,
                     memory_mb,
                     priority = ?priority,
                     guaranteed_cores = scheduling.guaranteed_cores,
                     initial_cores = scheduling.initial_cores,
-                    max_active_cores = scheduling.max_active_cores,
                     "VM created"
                 );
                 ApiResponse::ok_with_data(
                     format!("VM {vm_id} created"),
                     serde_json::json!({
                         "vm_id": vm_id,
+                        "max_cores": num_vcpus,
+                        "num_vcpus": num_vcpus,
                         "guaranteed_cores": scheduling.guaranteed_cores,
                         "initial_cores": scheduling.initial_cores,
-                        "max_active_cores": scheduling.max_active_cores,
                     }),
                 )
             }
@@ -279,17 +288,15 @@ impl Dataplane {
     }
 
     fn normalize_scheduling_config(
-        vcpus: usize,
+        num_vcpus: usize,
         guaranteed_cores: usize,
         initial_cores: Option<usize>,
         autostart: bool,
-        max_active_cores: Option<usize>,
     ) -> Result<VmSchedulingConfig, String> {
-        if vcpus == 0 {
+        if num_vcpus == 0 {
             return Err("VM must have at least one vCPU".to_string());
         }
 
-        let max_active_cores = max_active_cores.unwrap_or(vcpus);
         let initial_cores = initial_cores.unwrap_or(if autostart { 1 } else { 0 });
 
         if guaranteed_cores > initial_cores {
@@ -298,22 +305,15 @@ impl Dataplane {
             ));
         }
 
-        if initial_cores > max_active_cores {
+        if initial_cores > num_vcpus {
             return Err(format!(
-                "initial_cores ({initial_cores}) cannot exceed max_active_cores ({max_active_cores})"
-            ));
-        }
-
-        if max_active_cores > vcpus {
-            return Err(format!(
-                "max_active_cores ({max_active_cores}) cannot exceed vcpus ({vcpus})"
+                "initial_cores ({initial_cores}) cannot exceed num_vcpus ({num_vcpus})"
             ));
         }
 
         Ok(VmSchedulingConfig {
             guaranteed_cores,
             initial_cores,
-            max_active_cores,
         })
     }
 

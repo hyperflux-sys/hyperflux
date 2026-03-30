@@ -57,7 +57,7 @@ pub struct VmInfo {
     pub priority: VmPriorityClass,
     pub guaranteed_cores: usize,
     pub initial_cores: usize,
-    pub max_active_cores: usize,
+    pub max_cores: usize,
     pub num_vcpus: usize,
     pub memory_mb: usize,
     pub elf_path: Option<String>,
@@ -141,12 +141,11 @@ pub struct ManagedVm {
 impl ManagedVm {
     /// Create a new managed VM (not yet booted).
     pub fn new(id: VmId, config: VmConfig) -> hyperflux_vmm::Result<Self> {
-        let num_vcpus = config.num_vcpus;
         Self::new_with_priority_and_scheduling(
             id,
             config,
             VmPriorityClass::BestEffort,
-            VmSchedulingConfig::default_for_vcpus(num_vcpus),
+            VmSchedulingConfig::default(),
         )
     }
 
@@ -156,12 +155,11 @@ impl ManagedVm {
         config: VmConfig,
         priority: VmPriorityClass,
     ) -> hyperflux_vmm::Result<Self> {
-        let num_vcpus = config.num_vcpus;
         Self::new_with_priority_and_scheduling(
             id,
             config,
             priority,
-            VmSchedulingConfig::default_for_vcpus(num_vcpus),
+            VmSchedulingConfig::default(),
         )
     }
 
@@ -677,7 +675,7 @@ impl ManagedVm {
             priority: self.priority,
             guaranteed_cores: self.scheduling.guaranteed_cores,
             initial_cores: self.scheduling.initial_cores,
-            max_active_cores: self.scheduling.max_active_cores,
+            max_cores: self.config.num_vcpus,
             num_vcpus: self.config.num_vcpus,
             memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
             elf_path: self.elf_path.clone(),

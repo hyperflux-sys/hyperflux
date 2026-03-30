@@ -76,21 +76,12 @@ impl FromStr for VmPriorityClass {
 /// Host-side scheduling contract for a VM.
 ///
 /// This is not guest ABI. It is purely provider-controlled scheduling policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The elastic ceiling (max active cores) is always equal to `num_vcpus` and
+/// is NOT stored here — it lives in `VmConfig::num_vcpus`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VmSchedulingConfig {
     pub guaranteed_cores: usize,
     pub initial_cores: usize,
-    pub max_active_cores: usize,
-}
-
-impl VmSchedulingConfig {
-    pub fn default_for_vcpus(vcpus: usize) -> Self {
-        Self {
-            guaranteed_cores: 0,
-            initial_cores: 0,
-            max_active_cores: vcpus,
-        }
-    }
 }
 
 /// Policy configuration for the orchestrator.
@@ -155,7 +146,8 @@ pub struct VmMetrics {
     pub priority: VmPriorityClass,
     pub guaranteed_cores: usize,
     pub initial_cores: usize,
-    pub max_active_cores: usize,
+    /// Total vCPU count — the elastic ceiling for this VM.
+    pub num_vcpus: usize,
     pub vcpus: Vec<VcpuMetrics>,
     pub active_core_count: usize,
     pub avg_queue_delay_ns: u64,
@@ -168,11 +160,12 @@ pub struct VmMetrics {
 impl VmMetrics {
     /// Compute aggregate metrics from per-vCPU data.
     pub fn from_vcpus(vm_id: usize, vcpus: Vec<VcpuMetrics>) -> Self {
-        let scheduling = VmSchedulingConfig::default_for_vcpus(vcpus.len());
+        let num_vcpus = vcpus.len();
         Self::from_vcpus_with_priority_and_scheduling(
             vm_id,
             VmPriorityClass::BestEffort,
-            scheduling,
+            VmSchedulingConfig::default(),
+            num_vcpus,
             vcpus,
         )
     }
@@ -183,8 +176,14 @@ impl VmMetrics {
         priority: VmPriorityClass,
         vcpus: Vec<VcpuMetrics>,
     ) -> Self {
-        let scheduling = VmSchedulingConfig::default_for_vcpus(vcpus.len());
-        Self::from_vcpus_with_priority_and_scheduling(vm_id, priority, scheduling, vcpus)
+        let num_vcpus = vcpus.len();
+        Self::from_vcpus_with_priority_and_scheduling(
+            vm_id,
+            priority,
+            VmSchedulingConfig::default(),
+            num_vcpus,
+            vcpus,
+        )
     }
 
     /// Compute aggregate metrics from per-vCPU data with explicit host scheduling policy.
@@ -192,6 +191,7 @@ impl VmMetrics {
         vm_id: usize,
         priority: VmPriorityClass,
         scheduling: VmSchedulingConfig,
+        num_vcpus: usize,
         vcpus: Vec<VcpuMetrics>,
     ) -> Self {
         let active_core_count = vcpus
@@ -225,7 +225,7 @@ impl VmMetrics {
             priority,
             guaranteed_cores: scheduling.guaranteed_cores,
             initial_cores: scheduling.initial_cores,
-            max_active_cores: scheduling.max_active_cores,
+            num_vcpus,
             vcpus,
             active_core_count,
             avg_queue_delay_ns,
@@ -384,7 +384,13 @@ impl Orchestrator {
             });
         }
 
-        VmMetrics::from_vcpus_with_priority_and_scheduling(vm_id, priority, scheduling, vcpus)
+        VmMetrics::from_vcpus_with_priority_and_scheduling(
+            vm_id,
+            priority,
+            scheduling,
+            num_vcpus,
+            vcpus,
+        )
     }
 
     pub fn can_vm_donate(&self, metrics: &VmMetrics) -> bool {
@@ -392,7 +398,7 @@ impl Orchestrator {
     }
 
     pub fn can_vm_receive_more(&self, metrics: &VmMetrics) -> bool {
-        metrics.active_core_count < metrics.max_active_cores.min(self.config.max_cores_per_vm)
+        metrics.active_core_count < metrics.num_vcpus.min(self.config.max_cores_per_vm)
     }
 
     pub fn donor_sort_order(&self, a: &VmMetrics, b: &VmMetrics) -> Ordering {
@@ -779,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_reallocations_respects_vm_specific_max_active_cores() {
+    fn test_plan_reallocations_respects_vm_vcpu_ceiling() {
         let orch = Orchestrator::with_defaults();
 
         let donor = VmMetrics::from_vcpus_with_priority(
@@ -791,7 +797,7 @@ mod tests {
             ],
         );
         let needer = VmMetrics {
-            max_active_cores: 1,
+            num_vcpus: 1,
             ..VmMetrics::from_vcpus_with_priority(
                 1,
                 VmPriorityClass::LatencyCritical,
@@ -802,7 +808,7 @@ mod tests {
         let decisions = orch.plan_reallocations(&[donor, needer]);
         assert!(
             decisions.is_empty(),
-            "recipient must not exceed its per-VM max_active_cores"
+            "recipient must not exceed its per-VM num_vcpus ceiling"
         );
     }
 

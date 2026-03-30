@@ -534,14 +534,14 @@ fn wait_for_transfer_decision(
             orchestrator.read_vm_metrics(
                 0,
                 VmPriorityClass::BestEffort,
-                VmSchedulingConfig::default_for_vcpus(donor.control.num_vcpus()),
+                VmSchedulingConfig::default(),
                 &donor.control,
             );
         let recipient_metrics =
             orchestrator.read_vm_metrics(
                 1,
                 VmPriorityClass::LatencyCritical,
-                VmSchedulingConfig::default_for_vcpus(recipient.control.num_vcpus()),
+                VmSchedulingConfig::default(),
                 &recipient.control,
             );
         let decisions =

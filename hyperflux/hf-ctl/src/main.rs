@@ -15,6 +15,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
+mod config;
+
 /// Default socket path matching Fluxion's default.
 const DEFAULT_SOCKET: &str = "/var/run/fluxion.sock";
 
@@ -54,9 +56,9 @@ struct Cli {
 enum Command {
     /// Create a new VM.
     Create {
-        /// Number of vCPUs.
+        /// Total number of vCPUs (elastic ceiling). This is the canonical flag.
         #[arg(long)]
-        vcpus: usize,
+        max_cores: Option<usize>,
         /// Memory in MB.
         #[arg(long)]
         memory: usize,
@@ -72,9 +74,9 @@ enum Command {
         /// Convenience flag for `--initial-cores 1` when `--initial-cores` is omitted.
         #[arg(long, default_value_t = false)]
         autostart: bool,
-        /// Host-side ceiling on simultaneously active cores for this VM.
-        #[arg(long)]
-        max_active_cores: Option<usize>,
+        /// Deprecated alias for --max-cores.
+        #[arg(long, hide = true)]
+        vcpus: Option<usize>,
     },
     /// Load an ELF binary and boot a VM.
     Boot {
@@ -122,6 +124,33 @@ enum Command {
         #[arg(long)]
         core: usize,
     },
+    /// Create, load, and boot VM(s) in one step.
+    Run {
+        /// Path to a TOML config file (single-VM or multi-VM).
+        #[arg(long, short = 'f')]
+        config: Option<PathBuf>,
+        /// Total number of vCPUs (overrides config).
+        #[arg(long)]
+        max_cores: Option<usize>,
+        /// Memory in MB (overrides config).
+        #[arg(long)]
+        memory: Option<usize>,
+        /// Path to guest ELF binary (overrides config).
+        #[arg(long)]
+        elf: Option<PathBuf>,
+        /// Priority class (overrides config).
+        #[arg(long)]
+        priority: Option<PriorityArg>,
+        /// Guaranteed cores floor (overrides config).
+        #[arg(long)]
+        guaranteed_cores: Option<usize>,
+        /// Initial active cores at boot (overrides config).
+        #[arg(long)]
+        initial_cores: Option<usize>,
+        /// Auto-start with 1 core if initial_cores is unset.
+        #[arg(long, default_value_t = false)]
+        autostart: bool,
+    },
 }
 
 fn main() {
@@ -129,23 +158,34 @@ fn main() {
 
     let cmd_json = match &cli.command {
         Command::Create {
-            vcpus,
+            max_cores,
             memory,
             priority,
             guaranteed_cores,
             initial_cores,
             autostart,
-            max_active_cores,
+            vcpus,
         } => {
+            // Resolve: max_cores takes precedence over deprecated vcpus
+            let resolved = match (max_cores, vcpus) {
+                (Some(mc), _) => mc,
+                (None, Some(v)) => {
+                    eprintln!("warning: --vcpus is deprecated, use --max-cores instead");
+                    v
+                }
+                (None, None) => {
+                    eprintln!("error: --max-cores is required (or use deprecated --vcpus)");
+                    std::process::exit(1);
+                }
+            };
             json!({
                 "cmd": "create",
-                "vcpus": vcpus,
+                "max_cores": resolved,
                 "memory_mb": memory,
                 "priority": priority,
                 "guaranteed_cores": guaranteed_cores,
                 "initial_cores": initial_cores,
                 "autostart": autostart,
-                "max_active_cores": max_active_cores,
             })
         }
         Command::Boot { vm, elf } => {
@@ -167,7 +207,37 @@ fn main() {
         Command::Wake { vm, vcpu, core } => {
             json!({"cmd": "wake", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
         }
+        Command::Run { .. } => {
+            // Handled separately below
+            serde_json::Value::Null
+        }
     };
+
+    // The `run` command has its own multi-step handling
+    if let Command::Run {
+        config,
+        max_cores,
+        memory,
+        elf,
+        priority,
+        guaranteed_cores,
+        initial_cores,
+        autostart,
+    } = &cli.command
+    {
+        handle_run(
+            &cli.socket,
+            config.as_deref(),
+            *max_cores,
+            *memory,
+            elf.as_deref(),
+            priority.as_ref(),
+            *guaranteed_cores,
+            *initial_cores,
+            *autostart,
+        );
+        return;
+    }
 
     let response = send_command(&cli.socket, &cmd_json);
 
@@ -290,6 +360,182 @@ fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
     response
 }
 
+/// Handle the unified `run` command: create → boot for each VM spec.
+///
+/// Supports three modes:
+/// 1. Config file only (`--config`)
+/// 2. Config file + CLI overrides (single-VM config only)
+/// 3. CLI flags only (requires --max-cores, --memory, --elf)
+#[allow(clippy::too_many_arguments)]
+fn handle_run(
+    socket_path: &Path,
+    config_path: Option<&Path>,
+    max_cores: Option<usize>,
+    memory: Option<usize>,
+    elf: Option<&Path>,
+    priority: Option<&PriorityArg>,
+    guaranteed_cores: Option<usize>,
+    initial_cores: Option<usize>,
+    autostart: bool,
+) {
+    let has_cli_overrides =
+        max_cores.is_some() || memory.is_some() || elf.is_some() || priority.is_some()
+            || guaranteed_cores.is_some() || initial_cores.is_some() || autostart;
+
+    let specs = if let Some(path) = config_path {
+        let mut specs = match config::load_config(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        };
+
+        // Multi-VM configs do not support CLI overrides
+        if specs.len() > 1 && has_cli_overrides {
+            eprintln!("Error: CLI overrides are not supported with multi-VM config files.");
+            eprintln!("Specify all VM parameters in the TOML file.");
+            process::exit(1);
+        }
+
+        // Single-VM: merge CLI overrides
+        if specs.len() == 1 {
+            config::merge_cli_overrides(
+                &mut specs[0],
+                max_cores,
+                memory,
+                elf,
+                priority.map(|p| p.to_string()).as_deref(),
+                guaranteed_cores,
+                initial_cores,
+                autostart,
+            );
+        }
+
+        specs
+    } else {
+        // No config file — require mandatory CLI args
+        let mc = match max_cores {
+            Some(v) => v,
+            None => {
+                eprintln!("Error: --max-cores is required when not using --config");
+                process::exit(1);
+            }
+        };
+        let mem = match memory {
+            Some(v) => v,
+            None => {
+                eprintln!("Error: --memory is required when not using --config");
+                process::exit(1);
+            }
+        };
+        let elf_path = match elf {
+            Some(p) => p.to_path_buf(),
+            None => {
+                eprintln!("Error: --elf is required when not using --config");
+                process::exit(1);
+            }
+        };
+        let pri = priority
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "best-effort".to_string());
+
+        vec![config::VmSpec {
+            max_cores: mc,
+            memory: mem,
+            elf: elf_path,
+            priority: pri,
+            guaranteed_cores: guaranteed_cores.unwrap_or(0),
+            initial_cores,
+            autostart,
+        }]
+    };
+
+    let mut succeeded = Vec::new();
+
+    for (i, spec) in specs.iter().enumerate() {
+        let elf_abs = canonicalize_elf_path(&spec.elf);
+
+        // Step 1: Create
+        let create_json = json!({
+            "cmd": "create",
+            "max_cores": spec.max_cores,
+            "memory_mb": spec.memory,
+            "priority": spec.priority,
+            "guaranteed_cores": spec.guaranteed_cores,
+            "initial_cores": spec.initial_cores,
+            "autostart": spec.autostart,
+        });
+
+        let response = send_command(socket_path, &create_json);
+        let parsed: serde_json::Value = match serde_json::from_str(&response) {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("Error: invalid response from daemon for VM {i}: {response}");
+                report_partial_success(&succeeded);
+                process::exit(1);
+            }
+        };
+
+        if !parsed["success"].as_bool().unwrap_or(false) {
+            let msg = parsed["message"].as_str().unwrap_or("unknown error");
+            eprintln!("✗ VM {i} create failed: {msg}");
+            report_partial_success(&succeeded);
+            process::exit(1);
+        }
+
+        let vm_id = match parsed["data"]["vm_id"].as_u64() {
+            Some(id) => id as usize,
+            None => {
+                eprintln!("Error: create response missing vm_id for VM {i}");
+                report_partial_success(&succeeded);
+                process::exit(1);
+            }
+        };
+
+        eprintln!("✓ VM {vm_id} created (max_cores={}, memory={}MB)", spec.max_cores, spec.memory);
+
+        // Step 2: Boot
+        let boot_json = json!({
+            "cmd": "boot",
+            "vm_id": vm_id,
+            "elf_path": elf_abs,
+        });
+
+        let response = send_command(socket_path, &boot_json);
+        let parsed: serde_json::Value = match serde_json::from_str(&response) {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("Error: invalid boot response for VM {vm_id}: {response}");
+                report_partial_success(&succeeded);
+                process::exit(1);
+            }
+        };
+
+        if !parsed["success"].as_bool().unwrap_or(false) {
+            let msg = parsed["message"].as_str().unwrap_or("unknown error");
+            eprintln!("✗ VM {vm_id} boot failed: {msg}");
+            report_partial_success(&succeeded);
+            process::exit(1);
+        }
+
+        eprintln!("✓ VM {vm_id} booted (elf={})", spec.elf.display());
+        succeeded.push(vm_id);
+    }
+
+    eprintln!("✓ All {} VM(s) running", succeeded.len());
+}
+
+fn report_partial_success(succeeded: &[usize]) {
+    if !succeeded.is_empty() {
+        eprintln!(
+            "Note: {} VM(s) were successfully created and booted before this error: {:?}",
+            succeeded.len(),
+            succeeded
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,7 +592,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "hf-ctl",
             "create",
-            "--vcpus",
+            "--max-cores",
             "4",
             "--memory",
             "64",
@@ -355,23 +601,21 @@ mod tests {
             "--initial-cores",
             "2",
             "--autostart",
-            "--max-active-cores",
-            "3",
         ])
         .expect("parse create command with scheduling flags");
 
         match cli.command {
             Command::Create {
+                max_cores,
                 guaranteed_cores,
                 initial_cores,
                 autostart,
-                max_active_cores,
                 ..
             } => {
+                assert_eq!(max_cores, Some(4));
                 assert_eq!(guaranteed_cores, 1);
                 assert_eq!(initial_cores, Some(2));
                 assert!(autostart);
-                assert_eq!(max_active_cores, Some(3));
             }
             _ => panic!("expected create command"),
         }

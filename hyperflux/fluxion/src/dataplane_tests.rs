@@ -1899,7 +1899,7 @@ fn test_cmd_create_defaults_to_zero_guarantee_zero_initial() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
     let response =
-        dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0, None, false, None);
+        dataplane.cmd_create(Some(2), None, 8, VmPriorityClass::LatencyCritical, 0, None, false);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -1909,14 +1909,14 @@ fn test_cmd_create_defaults_to_zero_guarantee_zero_initial() {
     assert_eq!(vms[0]["priority"], "latency_critical");
     assert_eq!(vms[0]["guaranteed_cores"], 0);
     assert_eq!(vms[0]["initial_cores"], 0);
-    assert_eq!(vms[0]["max_active_cores"], 2);
+    assert_eq!(vms[0]["max_cores"], 2);
 }
 
 #[test]
 fn test_cmd_create_autostart_normalizes_to_initial_one() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 0, None, true, None);
+    let response = dataplane.cmd_create(Some(2), None, 8, VmPriorityClass::BestEffort, 0, None, true);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -1925,15 +1925,15 @@ fn test_cmd_create_autostart_normalizes_to_initial_one() {
     assert_eq!(vms.len(), 1);
     assert_eq!(vms[0]["guaranteed_cores"], 0);
     assert_eq!(vms[0]["initial_cores"], 1);
-    assert_eq!(vms[0]["max_active_cores"], 2);
+    assert_eq!(vms[0]["max_cores"], 2);
 }
 
 #[test]
-fn test_cmd_create_initial_cores_overrides_autostart() {
+fn test_cmd_create_initial_cores_with_autostart() {
     let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
 
     let response =
-        dataplane.cmd_create(3, 8, VmPriorityClass::BestEffort, 0, Some(2), true, Some(3));
+        dataplane.cmd_create(Some(3), None, 8, VmPriorityClass::BestEffort, 0, Some(2), true);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -1941,7 +1941,7 @@ fn test_cmd_create_initial_cores_overrides_autostart() {
     let vms = data.as_array().expect("vm list");
     assert_eq!(vms[0]["guaranteed_cores"], 0);
     assert_eq!(vms[0]["initial_cores"], 2);
-    assert_eq!(vms[0]["max_active_cores"], 3);
+    assert_eq!(vms[0]["max_cores"], 3);
 }
 
 #[test]
@@ -1949,13 +1949,13 @@ fn test_cmd_create_rejects_guaranteed_greater_than_initial() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
     let response = dataplane.cmd_create(
-        2,
+        Some(2),
+        None,
         8,
         VmPriorityClass::LatencyCritical,
         2,
         Some(1),
         false,
-        None,
     );
 
     assert!(!response.success);
@@ -1970,17 +1970,17 @@ fn test_cmd_create_rejects_guaranteed_greater_than_initial() {
 }
 
 #[test]
-fn test_cmd_create_rejects_initial_greater_than_max_active() {
+fn test_cmd_create_rejects_initial_greater_than_vcpus() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
     let response = dataplane.cmd_create(
-        2,
+        Some(2),
+        None,
         8,
         VmPriorityClass::LatencyCritical,
         0,
-        Some(2),
+        Some(3),
         false,
-        Some(1),
     );
 
     assert!(!response.success);
@@ -1999,13 +1999,13 @@ fn test_cmd_create_rejects_invalid_memory_layout() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
     let response = dataplane.cmd_create(
-        2,
+        Some(2),
+        None,
         64,
         VmPriorityClass::LatencyCritical,
         0,
         None,
         false,
-        None,
     );
 
     assert!(
@@ -2205,7 +2205,7 @@ fn test_cmd_boot_default_zero_guarantee_zero_initial_starts_dormant() {
     };
 
     let mut dataplane = test_dataplane(vec![7], Vec::new());
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, false, None);
+    let create = dataplane.cmd_create(Some(1), None, 8, VmPriorityClass::BestEffort, 0, None, false);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2238,7 +2238,7 @@ fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
     let mut dataplane = test_dataplane(vec![7], Vec::new());
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true, None);
+    let create = dataplane.cmd_create(Some(1), None, 8, VmPriorityClass::BestEffort, 0, None, true);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2275,13 +2275,12 @@ fn test_cmd_boot_autostart_can_fall_back_to_zero_when_capacity_is_unavailable() 
     donor.scheduling = VmSchedulingConfig {
         guaranteed_cores: 1,
         initial_cores: 1,
-        max_active_cores: 1,
     };
 
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
     dataplane.next_vm_id = 1;
 
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true, None);
+    let create = dataplane.cmd_create(Some(1), None, 8, VmPriorityClass::BestEffort, 0, None, true);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
@@ -2310,20 +2309,19 @@ fn test_cmd_boot_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
     donor.scheduling = VmSchedulingConfig {
         guaranteed_cores: 1,
         initial_cores: 1,
-        max_active_cores: 1,
     };
 
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
     dataplane.next_vm_id = 1;
 
     let create = dataplane.cmd_create(
-        1,
+        Some(1),
+        None,
         8,
         VmPriorityClass::LatencyCritical,
         1,
         Some(1),
         false,
-        None,
     );
     assert!(create.success, "cmd_create failed: {:?}", create);
 
@@ -2353,7 +2351,6 @@ fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
     donor.scheduling = VmSchedulingConfig {
         guaranteed_cores: 0,
         initial_cores: 1,
-        max_active_cores: 1,
     };
 
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
@@ -2363,13 +2360,13 @@ fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
     let create = dataplane.cmd_create(
-        1,
+        Some(1),
+        None,
         8,
         VmPriorityClass::LatencyCritical,
         1,
         Some(1),
         false,
-        None,
     );
     assert!(create.success, "cmd_create failed: {:?}", create);
 

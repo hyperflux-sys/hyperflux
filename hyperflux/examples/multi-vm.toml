@@ -1,0 +1,22 @@
+# HyperFlux multi-VM configuration
+#
+# Usage: hf-ctl run -f multi-vm.toml
+#
+# This example provisions two VMs: a latency-critical workload with a
+# guaranteed core floor and a best-effort background workload that
+# donates cores under contention.
+
+[[vm]]
+max_cores = 4
+memory = 256
+elf = "target/x86_64-unknown-none/release/many_threads"
+priority = "latency-critical"
+guaranteed_cores = 2
+initial_cores = 2
+
+[[vm]]
+max_cores = 2
+memory = 128
+elf = "target/x86_64-unknown-none/release/many_threads"
+priority = "best-effort"
+initial_cores = 1
