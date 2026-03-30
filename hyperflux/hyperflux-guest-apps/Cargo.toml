@@ -137,5 +137,9 @@ panic = "abort"
 opt-level = "z"
 lto = true
 
+[features]
+# No-op: allows `--features testing` passed globally by rust-analyzer without error.
+testing = []
+
 [profile.dev]
 panic = "abort"

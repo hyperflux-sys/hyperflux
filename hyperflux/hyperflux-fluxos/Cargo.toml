@@ -24,3 +24,5 @@ panic = "abort"
 default = ["alloc-slab"]
 alloc-slab = []
 alloc-buddy = []
+# No-op: allows `--features testing` passed globally by rust-analyzer without error.
+testing = []
