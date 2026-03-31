@@ -1,4 +1,4 @@
-use kvm_bindings::{kvm_interrupt, kvm_regs, kvm_sregs};
+use kvm_bindings::{kvm_interrupt, kvm_mp_state, kvm_regs, kvm_sregs, KVM_MP_STATE_RUNNABLE};
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,6 +140,11 @@ impl VCpu {
         self.vcpu_fd.set_regs(regs).map_err(Error::from)
     }
 
+    pub fn set_mp_state(&self, state: u32) -> Result<()> {
+        let mp = kvm_mp_state { mp_state: state };
+        self.vcpu_fd.set_mp_state(mp).map_err(Error::from)
+    }
+
     /// Pin this vCPU's host thread to a specific physical core.
     ///
     /// Uses `sched_setaffinity` to restrict this thread to run only on `core_id`.
@@ -269,6 +274,11 @@ impl VcpuResetState {
     /// Apply the golden sregs and set fresh general-purpose registers
     /// with the given entry point and stack top.
     pub fn apply(&self, vcpu: &VCpu, entry_point: u64, stack_top: u64) -> Result<()> {
+        // Reset MP state to RUNNABLE. A vCPU that previously executed HLT
+        // remains in KVM_MP_STATE_HALTED — setting registers alone does not
+        // clear this, and the next KVM_RUN would immediately exit with HLT
+        // without executing any guest code.
+        vcpu.set_mp_state(KVM_MP_STATE_RUNNABLE)?;
         vcpu.set_sregs(&self.sregs)?;
         vcpu.set_regs(&kvm_regs {
             rip: entry_point,

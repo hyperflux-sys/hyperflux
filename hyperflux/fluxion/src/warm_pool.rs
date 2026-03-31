@@ -9,10 +9,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use hyperflux_vmm::vcpu::VcpuResetState;
+use hyperflux_vmm::control::ControlPlane;
+use hyperflux_vmm::kflux::KfluxHandle;
+use hyperflux_vmm::vcpu::{VcpuResetState, VcpuRunResult};
 use hyperflux_vmm::vm::{Vm, VmConfig};
-use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
+use hyperflux_vmm::ForcedPreemption;
+use hyperflux_common::{GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
 use tracing::{debug, info, warn};
+
+use crate::managed_vm::{ExplicitWakeTrace, ManagedVm};
+
+/// Shared mutable state that `boot_warm` populates before waking persistent
+/// threads. Each field is `None` until the first boot cycle.
+pub struct SharedVcpuState {
+    pub shutdown: Arc<AtomicBool>,
+    pub control: Arc<ControlPlane>,
+    pub serial_output: Arc<Mutex<Vec<u8>>>,
+    pub kflux: Option<Arc<KfluxHandle>>,
+    pub forced_preemption: Arc<ForcedPreemption>,
+    /// Channel for reporting TID on each wake cycle.
+    pub tid_tx: std::sync::mpsc::Sender<(usize, i32)>,
+    /// Golden register state to apply before entering KVM_RUN.
+    pub reset_state: VcpuResetState,
+    /// Guest entry point address.
+    pub entry_point: u64,
+    /// Per-vCPU stack top address.
+    pub vcpu_stack_top: u64,
+    /// Test-only trace of explicit wake outcomes.
+    pub explicit_wake_trace: ExplicitWakeTrace,
+}
+
+/// Thread-safe holder for per-boot shared state. `boot_warm` replaces the
+/// inner `Option` before waking threads; threads read it after wake.
+pub type SharedStateHolder = Arc<Mutex<Option<SharedVcpuState>>>;
 
 /// Per-vCPU persistent thread that parks between VM invocations.
 ///
@@ -29,6 +58,8 @@ pub struct PersistentVcpuThread {
     pub shutdown: Arc<AtomicBool>,
     /// Thread handle (joined only at pool destruction, not per VM destroy).
     pub handle: Option<JoinHandle<()>>,
+    /// Per-boot shared state populated by boot_warm before wake.
+    pub shared_state: SharedStateHolder,
 }
 
 impl PersistentVcpuThread {
@@ -40,6 +71,7 @@ impl PersistentVcpuThread {
             park_signal: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
+            shared_state: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -82,6 +114,136 @@ impl Drop for PersistentVcpuThread {
     }
 }
 
+/// Main loop for a persistent vCPU thread.
+///
+/// Parks on condvar between VM invocations. On each wake cycle:
+/// 1. Reads shared state populated by `boot_warm`
+/// 2. Resets vCPU registers to golden state
+/// 3. Reports TID via channel
+/// 4. Calls `vcpu_thread_main` (runs KVM_RUN until park_signal or shutdown)
+/// 5. Clears wake_flag and loops back to park
+fn persistent_vcpu_loop(
+    mut vcpu: hyperflux_vmm::vcpu::VCpu,
+    wake_flag: Arc<AtomicBool>,
+    wake_condvar: Arc<(Mutex<()>, Condvar)>,
+    park_signal: Arc<AtomicBool>,
+    thread_shutdown: Arc<AtomicBool>,
+    shared_state: SharedStateHolder,
+) {
+    loop {
+        // PARK: wait on condvar until wake_flag is set.
+        let (lock, cvar) = &*wake_condvar;
+        {
+            let mut guard = lock.lock().unwrap();
+            while !wake_flag.load(Ordering::Acquire) {
+                guard = cvar.wait(guard).unwrap();
+            }
+        }
+        if thread_shutdown.load(Ordering::Acquire) {
+            wake_flag.store(false, Ordering::Release);
+            break;
+        }
+
+        // Read shared state populated by boot_warm.
+        let state = {
+            let guard = shared_state.lock().unwrap();
+            guard.as_ref().map(|s| SharedVcpuState {
+                shutdown: s.shutdown.clone(),
+                control: s.control.clone(),
+                serial_output: s.serial_output.clone(),
+                kflux: s.kflux.clone(),
+                forced_preemption: s.forced_preemption.clone(),
+                tid_tx: s.tid_tx.clone(),
+                reset_state: s.reset_state.clone(),
+                entry_point: s.entry_point,
+                vcpu_stack_top: s.vcpu_stack_top,
+                explicit_wake_trace: s.explicit_wake_trace.clone(),
+            })
+        };
+
+        match state {
+            Some(state) => {
+                // Reset vCPU registers to golden state for this boot cycle.
+                if let Err(e) = state.reset_state.apply(&vcpu, state.entry_point, state.vcpu_stack_top) {
+                    warn!(vcpu_id = vcpu.id(), error = %e, "failed to reset vCPU registers");
+                    wake_flag.store(false, Ordering::Release);
+                    continue;
+                }
+
+                // Report TID on each wake cycle so boot_warm can collect it.
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                let _ = state.tid_tx.send((vcpu.id(), tid));
+
+                // RUN: enter KVM_RUN loop. Returns when park_signal or shutdown is set.
+                ManagedVm::vcpu_thread_main(
+                    &mut vcpu,
+                    state.shutdown,
+                    state.control,
+                    state.serial_output,
+                    state.kflux,
+                    state.forced_preemption,
+                    state.explicit_wake_trace,
+                    park_signal.clone(),
+                );
+            }
+            None => {
+                // Warmup mode: simple KVM_RUN until HLT.
+                // The warmup guest reads one byte per 4KB page (triggering EPT
+                // population by KVM) then HLTs. No ControlPlane interaction.
+                loop {
+                    match vcpu.run() {
+                        Ok(VcpuRunResult::Halt) => break,
+                        Ok(_) => continue,
+                        Err(e) => {
+                            tracing::error!(vcpu_id = vcpu.id(), error = %e, "warmup KVM_RUN error");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Work complete — clear wake_flag so is_parked() returns true,
+        // then loop back to condvar wait.
+        wake_flag.store(false, Ordering::Release);
+    }
+}
+
+/// Build minimal x86_64 machine code that touches one byte per 4KB page
+/// from address 0 to `warm_size`, then halts in an infinite loop.
+///
+/// Each page touch triggers an EPT violation, causing KVM to populate the
+/// Extended Page Table entry for that page. After all pages are touched,
+/// the guest HLTs in a tight loop (safe for KVM re-entry).
+fn build_warmup_guest(warm_size: u64) -> Vec<u8> {
+    let num_pages = warm_size / 4096;
+    let mut code = Vec::with_capacity(30);
+
+    // xor edi, edi              ; rdi = 0 (start address, zero-extends)
+    code.extend_from_slice(&[0x31, 0xFF]);
+    // mov rcx, imm64            ; rcx = num_pages
+    code.push(0x48); // REX.W
+    code.push(0xB9); // MOV r64, imm64 (rcx = B8+1)
+    code.extend_from_slice(&num_pages.to_le_bytes());
+    // .loop:                     ; offset 12
+    //   mov al, [rdi]           ; READ page → EPT fault → KVM maps it
+    //   (read, not write — avoids corrupting page tables at low addresses)
+    code.extend_from_slice(&[0x8A, 0x07]);
+    //   add rdi, 0x1000         ; next page
+    code.extend_from_slice(&[0x48, 0x81, 0xC7, 0x00, 0x10, 0x00, 0x00]);
+    //   dec rcx
+    code.extend_from_slice(&[0x48, 0xFF, 0xC9]);
+    //   jnz .loop               ; rel8 = -14 (0xF2): target=12, next_ip=26
+    code.extend_from_slice(&[0x75, 0xF2]);
+    // .halt_loop:                ; offset 26
+    //   hlt
+    code.push(0xF4);
+    //   jmp .halt_loop           ; rel8 = -3 (0xFD): target=26, next_ip=29
+    code.extend_from_slice(&[0xEB, 0xFD]);
+
+    code
+}
+
 /// A pre-warmed KVM VM shell ready for reuse.
 ///
 /// Contains a live KVM VM with pre-created vCPUs and persistent threads.
@@ -97,6 +259,61 @@ pub struct WarmVmShell {
     pub persistent_threads: Vec<PersistentVcpuThread>,
     /// Maximum vCPUs this shell supports (all pre-created).
     pub max_vcpus: usize,
+}
+
+impl WarmVmShell {
+    /// Populate EPT entries by running a minimal warmup guest on vCPU 0.
+    ///
+    /// The warmup guest linearly touches one byte per 4KB page up to
+    /// `warm_size`, triggering EPT violations that cause KVM to map each
+    /// page. After completion, subsequent VM boots on this shell get warm
+    /// EPT (~100µs VMRESUME) instead of cold EPT faults.
+    fn warm_kvm_entry(&mut self, warm_size: u64) -> hyperflux_vmm::Result<()> {
+        if self.persistent_threads.is_empty() {
+            return Err(hyperflux_vmm::Error::InvalidConfig(
+                "warm_kvm_entry requires persistent threads".into(),
+            ));
+        }
+
+        // Write warmup guest code into guest memory at GUEST_CODE_START.
+        let warmup_code = build_warmup_guest(warm_size);
+        self.vm.load_code(&warmup_code)?;
+
+        let thread = &self.persistent_threads[0];
+
+        // Signal warmup mode: shared_state = None tells persistent_vcpu_loop
+        // to use the simple KVM_RUN-until-HLT path (no ControlPlane needed).
+        *thread.shared_state.lock().unwrap() = None;
+
+        // Wake thread — it will see None, run simple KVM_RUN loop,
+        // EPT-fault on each page read, HLT when done, and re-park.
+        thread.wake();
+
+        // Wait for thread to complete warmup and re-park on condvar.
+        // With wake_flag clearing moved to end-of-loop-body, is_parked()
+        // returns false while the thread is running and true only when
+        // actually parked on condvar.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !thread.is_parked() {
+            if std::time::Instant::now() > deadline {
+                return Err(hyperflux_vmm::Error::InvalidConfig(
+                    "EPT warmup timed out — vCPU thread did not re-park".into(),
+                ));
+            }
+            std::hint::spin_loop();
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+
+        self.warm_watermark = warm_size;
+
+        debug!(
+            warm_size = %format!("{:#x}", warm_size),
+            pages = warm_size / 4096,
+            "EPT pre-warming complete"
+        );
+
+        Ok(())
+    }
 }
 
 /// Configuration for the warm pool.
@@ -196,7 +413,12 @@ impl WarmPool {
             host_tsc_khz: self.host_tsc_khz,
         };
 
-        let vm = Vm::new(config)?;
+        let mut vm = Vm::new(config)?;
+
+        // Set up long mode on vCPU 0 so we can capture the correct sregs
+        // (CR0, CR3, CR4, EFER, segment regs). Without this, the vCPU
+        // remains in real mode and the golden state would be wrong.
+        vm.setup_vcpus(GUEST_CODE_START)?;
 
         // Capture golden register state from vCPU 0 after long mode setup.
         // All vCPUs share the same sregs (CR0, CR3, CR4, EFER, segment regs).
@@ -204,18 +426,53 @@ impl WarmPool {
             vm.vcpu(0).expect("VM must have at least 1 vCPU"),
         )?;
 
-        // Create persistent thread structs (threads spawned later during integration)
-        let persistent_threads = (0..self.max_vcpus_per_shell)
+        // Create persistent thread structs and spawn OS threads.
+        // VCpus are moved into thread closures permanently — they survive
+        // across VM boot/destroy cycles.
+        let mut persistent_threads: Vec<PersistentVcpuThread> = (0..self.max_vcpus_per_shell)
             .map(|_| PersistentVcpuThread::new())
             .collect();
 
-        Ok(WarmVmShell {
+        let vcpus = std::mem::take(&mut vm.vcpus);
+        for (i, vcpu) in vcpus.into_iter().enumerate() {
+            let thread = &persistent_threads[i];
+            let wake_flag = thread.wake_flag.clone();
+            let wake_condvar = thread.wake_condvar.clone();
+            let park_signal = thread.park_signal.clone();
+            let thread_shutdown = thread.shutdown.clone();
+            let shared_state = thread.shared_state.clone();
+
+            let handle = std::thread::Builder::new()
+                .name(format!("warm-vcpu-{i}"))
+                .spawn(move || {
+                    persistent_vcpu_loop(
+                        vcpu,
+                        wake_flag,
+                        wake_condvar,
+                        park_signal,
+                        thread_shutdown,
+                        shared_state,
+                    );
+                })
+                .expect("failed to spawn persistent vCPU thread");
+
+            persistent_threads[i].handle = Some(handle);
+        }
+
+        let mut shell = WarmVmShell {
             vm,
             reset_state,
-            warm_watermark: warm_memory_size,
+            warm_watermark: 0, // updated by warm_kvm_entry
             persistent_threads,
             max_vcpus: self.max_vcpus_per_shell,
-        })
+        };
+
+        // Populate EPT entries by running a minimal guest that touches
+        // every page up to warm_memory_size. This converts cold EPT faults
+        // (~6.4ms) into warm VMRESUME (~100µs) for the first real boot.
+        shell.warm_kvm_entry(warm_memory_size)?;
+
+        Ok(shell)
     }
 
     /// Acquire a warm shell using the three-tier cascade.

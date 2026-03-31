@@ -17,7 +17,7 @@ use hyperflux_vmm::vm::{Vm, VmConfig};
 #[cfg(feature = "lazy-mem")]
 use hyperflux_vmm::vcpu::VcpuResetState;
 #[cfg(feature = "lazy-mem")]
-use crate::warm_pool::{PersistentVcpuThread, WarmVmShell};
+use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use hyperflux_vmm::{ForcedPreemption, control::TransitionError};
 use tracing::{debug, error, info, warn};
 
@@ -82,17 +82,17 @@ pub enum ExplicitWakeOutcome {
 }
 
 #[cfg(any(test, feature = "testing"))]
-type ExplicitWakeTrace = Arc<std::sync::Mutex<Vec<Vec<ExplicitWakeOutcome>>>>;
+pub(crate) type ExplicitWakeTrace = Arc<std::sync::Mutex<Vec<Vec<ExplicitWakeOutcome>>>>;
 #[cfg(not(any(test, feature = "testing")))]
-type ExplicitWakeTrace = ();
+pub(crate) type ExplicitWakeTrace = ();
 
 #[cfg(any(test, feature = "testing"))]
-fn new_explicit_wake_trace(num_vcpus: usize) -> ExplicitWakeTrace {
+pub(crate) fn new_explicit_wake_trace(num_vcpus: usize) -> ExplicitWakeTrace {
     Arc::new(std::sync::Mutex::new(vec![Vec::new(); num_vcpus]))
 }
 
 #[cfg(not(any(test, feature = "testing")))]
-fn new_explicit_wake_trace(_num_vcpus: usize) -> ExplicitWakeTrace {}
+pub(crate) fn new_explicit_wake_trace(_num_vcpus: usize) -> ExplicitWakeTrace {}
 
 #[cfg(any(test, feature = "testing"))]
 fn record_explicit_wake_outcome(
@@ -232,17 +232,23 @@ impl ManagedVm {
         // Reset memory layout for the new tenant (MADV_DONTNEED + page table rebuild).
         shell.vm.reset(config.clone())?;
 
-        // Re-apply golden register state to each active vCPU slot while they
-        // are still owned by the shell (before spawn_vcpu_threads takes them).
-        for i in 0..num_vcpus {
-            let stack_offset = (i as u64) * hyperflux_common::VCPU_STACK_SIZE;
-            let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
-            if let Some(vcpu) = shell.vm.vcpu(i) {
-                shell.reset_state.apply(
-                    vcpu,
-                    hyperflux_common::GUEST_CODE_START,
-                    vcpu_stack_top,
-                )?;
+        // Re-apply golden register state to each active vCPU slot.
+        // When persistent threads own the VCpus (handle is Some), the vcpus
+        // are inside thread closures and can't be accessed here — boot_warm
+        // passes reset_state through SharedVcpuState so threads reset their
+        // own registers after wake. Only reset here for the cold fallback path.
+        let has_persistent_threads = shell.persistent_threads.iter().any(|t| t.handle.is_some());
+        if !has_persistent_threads {
+            for i in 0..num_vcpus {
+                let stack_offset = (i as u64) * hyperflux_common::VCPU_STACK_SIZE;
+                let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
+                if let Some(vcpu) = shell.vm.vcpu(i) {
+                    shell.reset_state.apply(
+                        vcpu,
+                        hyperflux_common::GUEST_CODE_START,
+                        vcpu_stack_top,
+                    )?;
+                }
             }
         }
 
@@ -287,6 +293,13 @@ impl ManagedVm {
 
         let served_size = self.config.memory_size;
         let max_vcpus = self.persistent_threads.len().max(self.config.num_vcpus);
+
+        // Clear shared state so persistent threads don't hold stale Arcs
+        // from the prior VM lifecycle (control, serial_output, etc.).
+        for thread in &self.persistent_threads {
+            *thread.shared_state.lock().unwrap() = None;
+        }
+
         let persistent_threads = std::mem::take(&mut self.persistent_threads);
 
         // Replace vm with a minimal dummy so the real Vm can be returned to
@@ -388,6 +401,13 @@ impl ManagedVm {
 
         // Spawn vCPU threads — the barrier inside guarantees all threads
         // are alive and pinned before any thread enters KVM_RUN.
+        #[cfg(feature = "lazy-mem")]
+        if !self.persistent_threads.is_empty() {
+            self.boot_warm(boot_pins)?;
+        } else {
+            self.spawn_vcpu_threads(boot_pins)?;
+        }
+        #[cfg(not(feature = "lazy-mem"))]
         self.spawn_vcpu_threads(boot_pins)?;
 
         self.status = VmStatus::Running;
@@ -452,6 +472,7 @@ impl ManagedVm {
             let handle = std::thread::Builder::new()
                 .name(format!("vcpu-{}-{}", self.id, vcpu.id()))
                 .spawn(move || {
+                    let mut vcpu = vcpu;
                     // Record this thread's TID
                     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
                     let _ = tid_tx.send((vcpu.id(), tid));
@@ -461,14 +482,17 @@ impl ManagedVm {
                     // the barrier releases.
                     barrier.wait();
 
+                    // Cold path: park_signal is always false (never parks).
+                    let park_signal = Arc::new(AtomicBool::new(false));
                     Self::vcpu_thread_main(
-                        vcpu,
+                        &mut vcpu,
                         shutdown,
                         control,
                         serial_output,
                         kflux,
                         forced_preemption,
                         explicit_wake_trace,
+                        park_signal,
                     );
                 })
                 .map_err(|e| {
@@ -533,6 +557,97 @@ impl ManagedVm {
         Ok(())
     }
 
+    /// Boot a warm-origin VM by waking its persistent vCPU threads.
+    ///
+    /// Instead of spawning new threads, updates the shared state that
+    /// persistent threads read, resets vCPU registers, wakes threads via
+    /// condvar, collects TIDs, and applies boot pins.
+    #[cfg(feature = "lazy-mem")]
+    fn boot_warm(
+        &mut self,
+        boot_pins: &[(usize, usize)],
+    ) -> hyperflux_vmm::Result<()> {
+        let num_vcpus = self.config.num_vcpus;
+
+        // Collect TIDs via channel — threads report TID on each wake cycle.
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+
+        let reset_state = self.warm_reset_state.as_ref().ok_or_else(|| {
+            hyperflux_vmm::Error::InvalidConfig("warm boot without reset state".into())
+        })?.clone();
+
+        // Determine the entry point from the loaded ELF.
+        let entry_point = hyperflux_common::GUEST_CODE_START;
+
+        for i in 0..num_vcpus {
+            let stack_offset = (i as u64) * hyperflux_common::VCPU_STACK_SIZE;
+            let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
+            let thread = &self.persistent_threads[i];
+
+            // Update shared state holder — thread reads this after wake.
+            // Includes reset_state so the thread can reset its own vCPU registers.
+            *thread.shared_state.lock().unwrap() = Some(SharedVcpuState {
+                shutdown: self.shutdown.clone(),
+                control: self.control.clone(),
+                serial_output: self.serial_output.clone(),
+                kflux: self.kflux.clone(),
+                forced_preemption: self.forced_preemption.clone(),
+                tid_tx: tid_tx.clone(),
+                reset_state: reset_state.clone(),
+                entry_point,
+                vcpu_stack_top,
+                explicit_wake_trace: self.explicit_wake_trace.clone(),
+            });
+
+            // Reset park_signal so threads don't immediately exit KVM_RUN.
+            thread.park_signal.store(false, Ordering::Release);
+        }
+        drop(tid_tx); // Drop our copy so recv sees EOF after all threads send.
+
+        // Wake the N active vCPU threads.
+        for i in 0..num_vcpus {
+            self.persistent_threads[i].wake();
+        }
+
+        // Collect TIDs — each thread reports its TID on wake.
+        self.vcpu_tids = vec![0i32; num_vcpus];
+        for _ in 0..num_vcpus {
+            let (vcpu_id, tid) = tid_rx.recv().map_err(|e| {
+                hyperflux_vmm::Error::InvalidConfig(format!(
+                    "Failed to collect vCPU thread id during warm boot: {e}"
+                ))
+            })?;
+            if vcpu_id < self.vcpu_tids.len() {
+                self.vcpu_tids[vcpu_id] = tid;
+            }
+        }
+
+        // Pin boot-assigned cores.
+        for &(vcpu_id, core_id) in boot_pins {
+            let tid = self.vcpu_tids[vcpu_id];
+            if tid > 0 {
+                if !Self::pin_tid_to_core(tid, core_id, self.kflux.as_deref()) {
+                    warn!(
+                        vm_id = self.id,
+                        vcpu_id,
+                        core_id,
+                        tid,
+                        "warm boot-time pinning failed — vCPU will start unpinned"
+                    );
+                }
+            }
+        }
+
+        debug!(
+            vm_id = self.id,
+            tids = ?self.vcpu_tids,
+            boot_pins = boot_pins.len(),
+            "Persistent vCPU threads woken for warm boot"
+        );
+
+        Ok(())
+    }
+
     /// Pin a thread to a physical core, using kFlux when available with
     /// a `sched_setaffinity` fallback.
     fn pin_tid_to_core(tid: i32, core_id: usize, kflux: Option<&KfluxHandle>) -> bool {
@@ -576,21 +691,24 @@ impl ManagedVm {
     ///
     /// The `control` parameter is `Arc<ControlPlane>` — all methods are `&self`,
     /// so no Mutex is needed for vCPU threads to report status changes.
-    fn vcpu_thread_main(
-        mut vcpu: hyperflux_vmm::vcpu::VCpu,
+    pub(crate) fn vcpu_thread_main(
+        vcpu: &mut hyperflux_vmm::vcpu::VCpu,
         shutdown: Arc<AtomicBool>,
         control: Arc<ControlPlane>,
         serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
         kflux: Option<Arc<KfluxHandle>>,
         forced_preemption: Arc<ForcedPreemption>,
         explicit_wake_trace: ExplicitWakeTrace,
+        park_signal: Arc<AtomicBool>,
     ) {
         let vcpu_id = vcpu.id();
         loop {
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-
+            if park_signal.load(Ordering::Acquire) {
+                break;
+            }
             if forced_preemption.is_pending(vcpu_id) {
                 if vcpu.interrupt_window_ready() {
                     if let Err(error) = vcpu.inject_forced_preempt_interrupt() {
@@ -877,6 +995,38 @@ impl ManagedVm {
 
     /// Wait for all vCPU threads to exit and clean up.
     pub fn wait_shutdown(&mut self) {
+        // Warm-origin VMs: park persistent threads instead of joining them.
+        // Threads survive across VM lifecycles — they park on condvar and
+        // get woken again by the next boot_warm call.
+        #[cfg(feature = "lazy-mem")]
+        if self.warm_origin && !self.persistent_threads.is_empty() {
+            // Signal park on each persistent thread to exit KVM_RUN.
+            for thread in &self.persistent_threads {
+                thread.park();
+            }
+            // Also set shutdown to break any explicit-wake waits.
+            self.shutdown.store(true, Ordering::Release);
+            self.nudge_vcpu_threads_for_shutdown();
+
+            // Wait for threads to re-park on condvar.
+            let mut wait_loops = 0u32;
+            while !self.persistent_threads.iter().all(|t| t.is_parked()) {
+                wait_loops += 1;
+                if wait_loops % 1000 == 0 {
+                    warn!(
+                        vm_id = self.id,
+                        wait_loops,
+                        "warm shutdown still waiting for threads to park"
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            self.status = VmStatus::Stopped;
+            info!(vm_id = self.id, "VM stopped (warm — threads parked)");
+            return;
+        }
+
         self.request_shutdown();
         let mut wait_loops = 0u32;
         while !self

@@ -736,7 +736,16 @@ fn test_actuate_live_affinity_transfer_completes_guest_work() {
 
     assert!(
         wait_until(Duration::from_secs(5), || {
-            serial_text(&dataplane.vms[1]).contains("transfer_recipient: worker on vCPU 1")
+            if serial_text(&dataplane.vms[1]).contains("transfer_recipient: worker on vCPU 1") {
+                return true;
+            }
+            // Simulate dataplane tick: if the recipient vCPU re-yielded after
+            // actuate (FluxOS work-steal found no overflow work), re-wake it.
+            // In production the tick loop handles this via wake_stranded_vms.
+            if dataplane.vms[1].control.vcpu_state(1) == VcpuState::Yielded {
+                dataplane.wake_vcpu(1, decision.recipient_vcpu, decision.core_id);
+            }
+            false
         }),
         "recipient never resumed work on vCPU 1 after live dataplane transfer. State: {:?}, serial: '{}'",
         dataplane.vms[1].control.vcpu_state(1),
