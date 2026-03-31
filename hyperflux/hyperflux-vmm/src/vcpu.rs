@@ -1,4 +1,4 @@
-use kvm_bindings::{kvm_interrupt, kvm_regs};
+use kvm_bindings::{kvm_interrupt, kvm_regs, kvm_sregs};
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,6 +128,18 @@ impl VCpu {
         self.vcpu_fd.get_regs().map_err(Error::from)
     }
 
+    pub fn get_sregs(&self) -> Result<kvm_sregs> {
+        self.vcpu_fd.get_sregs().map_err(Error::from)
+    }
+
+    pub fn set_sregs(&self, sregs: &kvm_sregs) -> Result<()> {
+        self.vcpu_fd.set_sregs(sregs).map_err(Error::from)
+    }
+
+    pub fn set_regs(&self, regs: &kvm_regs) -> Result<()> {
+        self.vcpu_fd.set_regs(regs).map_err(Error::from)
+    }
+
     /// Pin this vCPU's host thread to a specific physical core.
     ///
     /// Uses `sched_setaffinity` to restrict this thread to run only on `core_id`.
@@ -235,6 +247,37 @@ impl VCpu {
     pub fn online_cpus() -> usize {
         let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
         if n < 1 { 1 } else { n as usize }
+    }
+}
+
+/// Golden vCPU state template for warm pool reset.
+/// Captures special registers (sregs) after setup_long_mode so they can be
+/// re-applied without re-running the full setup sequence.
+#[derive(Clone)]
+pub struct VcpuResetState {
+    sregs: kvm_sregs,
+}
+
+impl VcpuResetState {
+    /// Capture the current special register state from a vCPU.
+    /// Call this after setup_long_mode() to snapshot the golden state.
+    pub fn capture(vcpu: &VCpu) -> Result<Self> {
+        let sregs = vcpu.get_sregs()?;
+        Ok(Self { sregs })
+    }
+
+    /// Apply the golden sregs and set fresh general-purpose registers
+    /// with the given entry point and stack top.
+    pub fn apply(&self, vcpu: &VCpu, entry_point: u64, stack_top: u64) -> Result<()> {
+        vcpu.set_sregs(&self.sregs)?;
+        vcpu.set_regs(&kvm_regs {
+            rip: entry_point,
+            rsp: stack_top,
+            rbp: stack_top,
+            rflags: 0x202,
+            ..Default::default()
+        })?;
+        Ok(())
     }
 }
 

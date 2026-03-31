@@ -7,3 +7,5 @@ pub mod control;
 pub mod dataplane;
 pub mod managed_vm;
 pub mod topology;
+#[cfg(feature = "lazy-mem")]
+pub mod warm_pool;

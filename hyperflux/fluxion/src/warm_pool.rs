@@ -1,0 +1,435 @@
+//! Warm VM pool with watermark-based allocation.
+//!
+//! Pre-creates KVM VM structures and reuses them across VM lifecycle
+//! operations to eliminate the ~6.4ms KVM first-entry overhead.
+//!
+//! Requires the `lazy-mem` feature for mmap-backed memory (MADV_DONTNEED reset).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+use hyperflux_vmm::vcpu::VcpuResetState;
+use hyperflux_vmm::vm::{Vm, VmConfig};
+use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
+use tracing::{debug, info, warn};
+
+/// Per-vCPU persistent thread that parks between VM invocations.
+///
+/// Instead of spawning/joining threads per boot/destroy cycle (~1-5ms),
+/// threads are created once and park on a condvar between uses (~10µs wake).
+pub struct PersistentVcpuThread {
+    /// Per-thread wake signal (set by boot to unpark this thread).
+    pub wake_flag: Arc<AtomicBool>,
+    /// Per-thread condvar for selective wake (not a shared barrier).
+    pub wake_condvar: Arc<(Mutex<()>, Condvar)>,
+    /// Shared park signal — set by destroy to make thread exit KVM_RUN loop.
+    pub park_signal: Arc<AtomicBool>,
+    /// Shutdown signal — set by pool Drop to exit thread entirely.
+    pub shutdown: Arc<AtomicBool>,
+    /// Thread handle (joined only at pool destruction, not per VM destroy).
+    pub handle: Option<JoinHandle<()>>,
+}
+
+impl PersistentVcpuThread {
+    /// Create a new persistent thread struct (thread not yet spawned).
+    pub fn new() -> Self {
+        Self {
+            wake_flag: Arc::new(AtomicBool::new(false)),
+            wake_condvar: Arc::new((Mutex::new(()), Condvar::new())),
+            park_signal: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    /// Wake this thread from its parked state.
+    pub fn wake(&self) {
+        self.park_signal.store(false, Ordering::Release);
+        self.wake_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake_condvar;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_one();
+    }
+
+    /// Signal this thread to exit KVM_RUN and return to park state.
+    pub fn park(&self) {
+        self.park_signal.store(true, Ordering::Release);
+    }
+
+    /// Signal this thread to exit its loop entirely (pool shutdown).
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Wake the thread so it can see the shutdown flag
+        self.wake_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake_condvar;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_one();
+    }
+
+    /// Check if the thread is currently parked (waiting on condvar).
+    pub fn is_parked(&self) -> bool {
+        !self.wake_flag.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PersistentVcpuThread {
+    fn drop(&mut self) {
+        self.request_shutdown();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A pre-warmed KVM VM shell ready for reuse.
+///
+/// Contains a live KVM VM with pre-created vCPUs and persistent threads.
+/// The VM is never destroyed while in the pool — only reset between uses.
+pub struct WarmVmShell {
+    /// The KVM VM (alive, never destroyed while in pool).
+    pub vm: Vm,
+    /// Golden vCPU register state template.
+    pub reset_state: VcpuResetState,
+    /// Highest memory_size this shell has served (EPT populated up to here).
+    pub warm_watermark: u64,
+    /// Persistent vCPU threads, one per vCPU slot (parked when not in use).
+    pub persistent_threads: Vec<PersistentVcpuThread>,
+    /// Maximum vCPUs this shell supports (all pre-created).
+    pub max_vcpus: usize,
+}
+
+/// Configuration for the warm pool.
+pub struct WarmPoolConfig {
+    /// Pre-warm specifications: (count, warm_memory_size).
+    /// Each entry creates `count` shells warmed to `warm_memory_size`.
+    pub pre_warm_specs: Vec<(usize, u64)>,
+    /// Max vCPUs per shell. Derived at runtime from layout constants.
+    pub max_vcpus_per_shell: usize,
+    /// Maximum total shells in pool.
+    pub max_shells: usize,
+}
+
+impl WarmPoolConfig {
+    /// Create a default config deriving max_vcpus from available cores and layout.
+    pub fn default_with_cores(num_vm_cores: usize) -> Self {
+        let layout_max = MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_STACK_SIZE);
+        let max_vcpus_per_shell = num_vm_cores.min(layout_max);
+
+        Self {
+            pre_warm_specs: vec![
+                (2, 32 * 1024 * 1024),  // 2 shells warmed to 32MB
+                (1, 64 * 1024 * 1024),  // 1 shell warmed to 64MB
+            ],
+            max_vcpus_per_shell,
+            max_shells: 8,
+        }
+    }
+}
+
+/// Pool of pre-warmed VM shells with watermark-based allocation.
+///
+/// Shells are sorted by `warm_watermark` ascending for best-fit allocation.
+/// The three-tier cascade minimizes EPT faults on reuse.
+pub struct WarmPool {
+    /// Shells sorted by warm_watermark ascending.
+    shells: Vec<WarmVmShell>,
+    /// Maximum shells this pool will hold.
+    max_shells: usize,
+    /// Maximum vCPUs per shell (all shells have the same capacity).
+    max_vcpus_per_shell: usize,
+    /// Host TSC frequency for VmConfig creation.
+    host_tsc_khz: u64,
+}
+
+impl WarmPool {
+    /// Create a new warm pool and pre-warm shells per config.
+    pub fn new(config: WarmPoolConfig, host_tsc_khz: u64) -> Self {
+        let mut pool = Self {
+            shells: Vec::with_capacity(config.max_shells),
+            max_shells: config.max_shells,
+            max_vcpus_per_shell: config.max_vcpus_per_shell,
+            host_tsc_khz,
+        };
+
+        // Pre-warm shells
+        for (count, warm_memory_size) in &config.pre_warm_specs {
+            for i in 0..*count {
+                match pool.create_shell(*warm_memory_size) {
+                    Ok(shell) => {
+                        info!(
+                            watermark = %format!("{:#x}", warm_memory_size),
+                            max_vcpus = config.max_vcpus_per_shell,
+                            shell_idx = i,
+                            "Pre-warmed VM shell"
+                        );
+                        pool.insert_sorted(shell);
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            watermark = %format!("{:#x}", warm_memory_size),
+                            "Failed to pre-warm shell, continuing with fewer"
+                        );
+                    }
+                }
+            }
+        }
+
+        info!(
+            pool_size = pool.shells.len(),
+            max_shells = pool.max_shells,
+            max_vcpus_per_shell = pool.max_vcpus_per_shell,
+            "Warm pool initialized"
+        );
+
+        pool
+    }
+
+    /// Create a single warm VM shell with max memory virtual mapping.
+    fn create_shell(&self, warm_memory_size: u64) -> hyperflux_vmm::Result<WarmVmShell> {
+        // Create VM with MAX_SUPPORTED_MEMORY (1GB) virtual mapping.
+        // Physical pages are lazily committed via mmap.
+        let config = VmConfig {
+            num_vcpus: self.max_vcpus_per_shell,
+            memory_size: MAX_SUPPORTED_MEMORY,
+            host_tsc_khz: self.host_tsc_khz,
+        };
+
+        let vm = Vm::new(config)?;
+
+        // Capture golden register state from vCPU 0 after long mode setup.
+        // All vCPUs share the same sregs (CR0, CR3, CR4, EFER, segment regs).
+        let reset_state = VcpuResetState::capture(
+            vm.vcpu(0).expect("VM must have at least 1 vCPU"),
+        )?;
+
+        // Create persistent thread structs (threads spawned later during integration)
+        let persistent_threads = (0..self.max_vcpus_per_shell)
+            .map(|_| PersistentVcpuThread::new())
+            .collect();
+
+        Ok(WarmVmShell {
+            vm,
+            reset_state,
+            warm_watermark: warm_memory_size,
+            persistent_threads,
+            max_vcpus: self.max_vcpus_per_shell,
+        })
+    }
+
+    /// Acquire a warm shell using the three-tier cascade.
+    ///
+    /// - **Tier 1**: Smallest watermark >= requested_size (zero additional EPT faults)
+    /// - **Tier 2**: Largest watermark < requested_size (partial EPT coverage)
+    /// - **Tier 3**: Returns None — caller must create a cold VM
+    pub fn acquire(&mut self, requested_size: u64) -> Option<WarmVmShell> {
+        if self.shells.is_empty() {
+            return None;
+        }
+
+        // Tier 1: smallest watermark >= requested_size (best-fit)
+        // Shells are sorted ascending by watermark, so find the first >= requested.
+        if let Some(idx) = self.shells.iter().position(|s| s.warm_watermark >= requested_size) {
+            debug!(
+                tier = 1,
+                watermark = %format!("{:#x}", self.shells[idx].warm_watermark),
+                requested = %format!("{:#x}", requested_size),
+                "Warm pool hit: exact or over-provisioned shell"
+            );
+            return Some(self.shells.remove(idx));
+        }
+
+        // Tier 2: largest watermark < requested_size
+        // All shells have watermark < requested (otherwise Tier 1 would have matched).
+        // Take the last one (highest watermark) for maximum EPT coverage.
+        if !self.shells.is_empty() {
+            let idx = self.shells.len() - 1;
+            debug!(
+                tier = 2,
+                watermark = %format!("{:#x}", self.shells[idx].warm_watermark),
+                requested = %format!("{:#x}", requested_size),
+                "Warm pool partial hit: largest available shell"
+            );
+            return Some(self.shells.remove(idx));
+        }
+
+        // Tier 3: pool empty
+        None
+    }
+
+    /// Return a shell to the pool after VM destroy.
+    ///
+    /// Updates watermark and inserts sorted. Evicts lowest-watermark
+    /// shell if pool is full (high-watermark shells serve wider range).
+    pub fn release(&mut self, mut shell: WarmVmShell, served_size: u64) {
+        // Watermark monotonically increases
+        shell.warm_watermark = shell.warm_watermark.max(served_size);
+
+        // Evict lowest-watermark shell if at capacity
+        if self.shells.len() >= self.max_shells {
+            if let Some(min_idx) = self.shells
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.warm_watermark)
+                .map(|(i, _)| i)
+            {
+                // Only evict if the returning shell has a higher watermark
+                if shell.warm_watermark > self.shells[min_idx].warm_watermark {
+                    debug!(
+                        evicted_watermark = %format!("{:#x}", self.shells[min_idx].warm_watermark),
+                        new_watermark = %format!("{:#x}", shell.warm_watermark),
+                        "Evicting lowest-watermark shell to make room"
+                    );
+                    self.shells.remove(min_idx);
+                } else {
+                    // Returning shell has lower watermark than everything in pool; drop it
+                    debug!(
+                        dropped_watermark = %format!("{:#x}", shell.warm_watermark),
+                        "Dropping returned shell (pool full, lower watermark)"
+                    );
+                    return;
+                }
+            }
+        }
+
+        self.insert_sorted(shell);
+    }
+
+    /// Insert a shell into the pool maintaining watermark-ascending sort order.
+    fn insert_sorted(&mut self, shell: WarmVmShell) {
+        let pos = self.shells
+            .binary_search_by_key(&shell.warm_watermark, |s| s.warm_watermark)
+            .unwrap_or_else(|pos| pos);
+        self.shells.insert(pos, shell);
+    }
+
+    /// Number of shells currently in the pool.
+    pub fn len(&self) -> usize {
+        self.shells.len()
+    }
+
+    /// Whether the pool has no shells.
+    pub fn is_empty(&self) -> bool {
+        self.shells.is_empty()
+    }
+
+    /// Maximum vCPUs per shell.
+    pub fn max_vcpus_per_shell(&self) -> usize {
+        self.max_vcpus_per_shell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test Tier 1: smallest sufficient watermark selected.
+    #[test]
+    fn test_tier1_smallest_sufficient_watermark() {
+        let mut pool = mock_pool_with_watermarks(&[32 * MB, 64 * MB, 128 * MB]);
+        let shell = pool.acquire(32 * MB).expect("should get Tier 1 hit");
+        assert_eq!(shell.warm_watermark, 32 * MB);
+        // 64MB and 128MB shells preserved for larger requests
+        assert_eq!(pool.len(), 2);
+    }
+
+    /// Test Tier 1 picks smallest >= requested, not exact match.
+    #[test]
+    fn test_tier1_picks_smallest_over_provisioned() {
+        let mut pool = mock_pool_with_watermarks(&[64 * MB, 128 * MB]);
+        let shell = pool.acquire(50 * MB).expect("should get Tier 1 hit");
+        assert_eq!(shell.warm_watermark, 64 * MB);
+    }
+
+    /// Test Tier 2: largest watermark fallback when no sufficient match.
+    #[test]
+    fn test_tier2_largest_watermark_fallback() {
+        let mut pool = mock_pool_with_watermarks(&[32 * MB, 64 * MB]);
+        let shell = pool.acquire(128 * MB).expect("should get Tier 2 hit");
+        assert_eq!(shell.warm_watermark, 64 * MB);
+    }
+
+    /// Test Tier 3: empty pool returns None.
+    #[test]
+    fn test_tier3_cold_fallback() {
+        let mut pool = mock_pool_with_watermarks(&[]);
+        assert!(pool.acquire(32 * MB).is_none());
+    }
+
+    /// Watermark monotonically increases on release.
+    #[test]
+    fn test_watermark_monotonically_increases() {
+        let mut pool = mock_pool_with_watermarks(&[]);
+        let shell = mock_shell(32 * MB);
+        pool.release(shell, 64 * MB);
+        assert_eq!(pool.shells[0].warm_watermark, 64 * MB);
+
+        let shell = pool.acquire(32 * MB).unwrap();
+        assert_eq!(shell.warm_watermark, 64 * MB);
+        // Release with smaller served_size — watermark stays at 64MB
+        pool.release(shell, 32 * MB);
+        assert_eq!(pool.shells[0].warm_watermark, 64 * MB);
+    }
+
+    /// Full pool evicts lowest watermark shell.
+    #[test]
+    fn test_overflow_evicts_lowest_watermark() {
+        let mut pool = mock_pool_with_watermarks(&[32 * MB, 64 * MB]);
+        pool.max_shells = 2;
+        let shell = mock_shell(128 * MB);
+        pool.release(shell, 128 * MB);
+        // Should have evicted 32MB, kept 64MB and 128MB
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.shells[0].warm_watermark, 64 * MB);
+        assert_eq!(pool.shells[1].warm_watermark, 128 * MB);
+    }
+
+    /// Pool stays sorted after multiple releases.
+    #[test]
+    fn test_pool_sorted_after_releases() {
+        let mut pool = mock_pool_with_watermarks(&[]);
+        pool.release(mock_shell(64 * MB), 64 * MB);
+        pool.release(mock_shell(32 * MB), 32 * MB);
+        pool.release(mock_shell(128 * MB), 128 * MB);
+        let watermarks: Vec<u64> = pool.shells.iter().map(|s| s.warm_watermark).collect();
+        assert_eq!(watermarks, vec![32 * MB, 64 * MB, 128 * MB]);
+    }
+
+    // ── Test helpers ──
+
+    const MB: u64 = 1024 * 1024;
+
+    fn mock_shell(watermark: u64) -> WarmVmShell {
+        // Create a minimal real VM for testing
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x800000, // 8MB minimum
+            host_tsc_khz: 1000000,
+        };
+        let vm = Vm::new(config).expect("failed to create test VM");
+        let reset_state = VcpuResetState::capture(vm.vcpu(0).unwrap())
+            .expect("failed to capture reset state");
+
+        WarmVmShell {
+            vm,
+            reset_state,
+            warm_watermark: watermark,
+            persistent_threads: Vec::new(),
+            max_vcpus: 1,
+        }
+    }
+
+    fn mock_pool_with_watermarks(watermarks: &[u64]) -> WarmPool {
+        let mut pool = WarmPool {
+            shells: Vec::new(),
+            max_shells: 8,
+            max_vcpus_per_shell: 1,
+            host_tsc_khz: 1000000,
+        };
+        for &wm in watermarks {
+            pool.insert_sorted(mock_shell(wm));
+        }
+        pool
+    }
+}

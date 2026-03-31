@@ -134,6 +134,15 @@ fn test_dataplane_with_optional_kflux(
         },
         stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         host_tsc_khz: 3_200_000,
+        #[cfg(feature = "lazy-mem")]
+        warm_pool: fluxion::warm_pool::WarmPool::new(
+            fluxion::warm_pool::WarmPoolConfig {
+                pre_warm_specs: vec![],
+                max_vcpus_per_shell: 1,
+                max_shells: 0,
+            },
+            3_200_000,
+        ),
     }
 }
 

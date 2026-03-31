@@ -88,6 +88,33 @@ impl MemoryRegion {
         // SAFETY: Memory was allocated with the correct size.
         unsafe { std::slice::from_raw_parts_mut(self.host_addr, self.memory_size as usize) }
     }
+
+    /// Release physical pages back to the OS via MADV_DONTNEED.
+    /// Pages are lazily zero-filled by the kernel on next access.
+    /// Only available with mmap-backed memory (lazy-mem feature).
+    #[cfg(feature = "lazy-mem")]
+    pub fn release_region(&self, offset: u64, len: u64) -> Result<()> {
+        if offset + len > self.memory_size {
+            return Err(Error::MemoryAllocation(format!(
+                "release_region out of bounds: offset={:#x} len={:#x} size={:#x}",
+                offset, len, self.memory_size
+            )));
+        }
+        let ret = unsafe {
+            libc::madvise(
+                self.host_addr.add(offset as usize) as *mut libc::c_void,
+                len as usize,
+                libc::MADV_DONTNEED,
+            )
+        };
+        if ret != 0 {
+            return Err(Error::MemoryAllocation(format!(
+                "madvise(MADV_DONTNEED) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for MemoryRegion {

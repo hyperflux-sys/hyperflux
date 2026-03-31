@@ -14,6 +14,10 @@ use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vm::{Vm, VmConfig};
+#[cfg(feature = "lazy-mem")]
+use hyperflux_vmm::vcpu::VcpuResetState;
+#[cfg(feature = "lazy-mem")]
+use crate::warm_pool::{PersistentVcpuThread, WarmVmShell};
 use hyperflux_vmm::{ForcedPreemption, control::TransitionError};
 use tracing::{debug, error, info, warn};
 
@@ -137,6 +141,15 @@ pub struct ManagedVm {
     kflux: Option<Arc<KfluxHandle>>,
     /// Test-only trace of how each explicit wake boundary completed.
     explicit_wake_trace: ExplicitWakeTrace,
+    /// Whether this VM was created from a warm pool shell.
+    #[cfg(feature = "lazy-mem")]
+    warm_origin: bool,
+    /// Golden vCPU register state from the warm shell (used when returning to pool).
+    #[cfg(feature = "lazy-mem")]
+    warm_reset_state: Option<VcpuResetState>,
+    /// Persistent vCPU threads from warm pool (empty for cold-created VMs).
+    #[cfg(feature = "lazy-mem")]
+    persistent_threads: Vec<PersistentVcpuThread>,
 }
 
 impl ManagedVm {
@@ -192,7 +205,111 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
+            #[cfg(feature = "lazy-mem")]
+            warm_origin: false,
+            #[cfg(feature = "lazy-mem")]
+            warm_reset_state: None,
+            #[cfg(feature = "lazy-mem")]
+            persistent_threads: Vec::new(),
         })
+    }
+
+    /// Create a ManagedVm from a pre-warmed pool shell.
+    ///
+    /// The VM memory is reset for the new config and vCPU registers are
+    /// restored to the golden long-mode baseline. Threads are not yet
+    /// started — `boot()` / `boot_with_pinned_cores()` must be called next.
+    #[cfg(feature = "lazy-mem")]
+    pub fn from_warm_shell(
+        id: VmId,
+        mut shell: WarmVmShell,
+        config: VmConfig,
+        priority: VmPriorityClass,
+        scheduling: VmSchedulingConfig,
+    ) -> hyperflux_vmm::Result<Self> {
+        let num_vcpus = config.num_vcpus;
+
+        // Reset memory layout for the new tenant (MADV_DONTNEED + page table rebuild).
+        shell.vm.reset(config.clone())?;
+
+        // Re-apply golden register state to each active vCPU slot while they
+        // are still owned by the shell (before spawn_vcpu_threads takes them).
+        for i in 0..num_vcpus {
+            let stack_offset = (i as u64) * hyperflux_common::VCPU_STACK_SIZE;
+            let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
+            if let Some(vcpu) = shell.vm.vcpu(i) {
+                shell.reset_state.apply(
+                    vcpu,
+                    hyperflux_common::GUEST_CODE_START,
+                    vcpu_stack_top,
+                )?;
+            }
+        }
+
+        let control = Arc::new(ControlPlane::empty());
+        let reset_state = shell.reset_state.clone();
+        let persistent_threads = shell.persistent_threads;
+
+        Ok(Self {
+            id,
+            vm: shell.vm,
+            control,
+            config,
+            status: VmStatus::Created,
+            elf_path: None,
+            vcpu_tids: Vec::new(),
+            priority,
+            scheduling,
+            fault: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
+            vcpu_handles: Vec::new(),
+            serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
+            kflux: None,
+            explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
+            warm_origin: true,
+            warm_reset_state: Some(reset_state),
+            persistent_threads,
+        })
+    }
+
+    /// Extract this VM's resources back into a warm pool shell.
+    ///
+    /// Returns `(WarmVmShell, served_size)` or `None` if the VM was not from
+    /// a warm pool. Must only be called after `wait_shutdown()`.
+    #[cfg(feature = "lazy-mem")]
+    pub fn take_warm_shell(&mut self) -> Option<(WarmVmShell, u64)> {
+        if !self.warm_origin {
+            return None;
+        }
+        let reset_state = self.warm_reset_state.take()?;
+        self.warm_origin = false;
+
+        let served_size = self.config.memory_size;
+        let max_vcpus = self.persistent_threads.len().max(self.config.num_vcpus);
+        let persistent_threads = std::mem::take(&mut self.persistent_threads);
+
+        // Replace vm with a minimal dummy so the real Vm can be returned to
+        // the pool. The ManagedVm (holding the dummy) is dropped immediately
+        // after this call in cmd_destroy, so the dummy lifetime is very short.
+        let dummy_config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x800000,
+            host_tsc_khz: self.config.host_tsc_khz,
+        };
+        let dummy_vm = Vm::new(dummy_config).ok()?;
+        let vm = std::mem::replace(&mut self.vm, dummy_vm);
+
+        Some((
+            WarmVmShell {
+                vm,
+                reset_state,
+                warm_watermark: 0, // release() updates this
+                persistent_threads,
+                max_vcpus,
+            },
+            served_size,
+        ))
     }
 
     /// Load an ELF binary and boot the VM without any initial core

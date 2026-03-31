@@ -436,6 +436,41 @@ impl Vm {
         ]
     }
 
+    /// Reset the VM for reuse with a new configuration.
+    /// Uses MADV_DONTNEED instead of memset for O(1) memory release.
+    /// Requires the lazy-mem feature (mmap-backed memory).
+    #[cfg(feature = "lazy-mem")]
+    pub fn reset(&mut self, new_config: VmConfig) -> Result<()> {
+        // Release all physical pages from prior VM run
+        self.memory.release_region(0, self.config.memory_size)?;
+
+        // Rebuild deterministic structures for new config
+        setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
+        let boot_info = BootInfo::new(new_config.memory_size);
+        self.memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
+        Self::install_boot_gdt(&mut self.memory)?;
+
+        // Rebuild control plane and net backend for new vCPU count
+        self.control = ControlPlane::new(
+            new_config.num_vcpus,
+            self.memory.host_addr,
+            new_config.host_tsc_khz,
+        );
+        self.net = NetBackend::new(self.memory.host_addr, new_config.memory_size);
+        self.config = new_config;
+        Ok(())
+    }
+
+    /// Expose the KVM VM file descriptor for external vCPU creation.
+    pub fn vm_fd(&self) -> &VmFd {
+        &self._vm_fd
+    }
+
+    /// Expose memory host address for external access.
+    pub fn memory_host_addr(&self) -> *mut u8 {
+        self.memory.host_addr
+    }
+
     pub fn num_vcpus(&self) -> usize {
         self.config.num_vcpus
     }
