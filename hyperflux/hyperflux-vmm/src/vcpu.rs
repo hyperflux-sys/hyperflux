@@ -287,6 +287,7 @@ impl VcpuResetState {
             rflags: 0x202,
             ..Default::default()
         })?;
+
         Ok(())
     }
 }

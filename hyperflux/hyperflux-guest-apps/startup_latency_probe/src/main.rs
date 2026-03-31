@@ -25,21 +25,7 @@ fn main() {
     let boot_tsc = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 8) as *const u64) };
     let vcpu_start_tsc = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 24) as *const u64) };
 
-    // Capture current guest TSC
-    let now_tsc = read_tsc();
-
-    // Total startup: host setup + guest boot
-    let host_setup_cycles = vcpu_start_tsc.wrapping_sub(boot_tsc);
-    let delta = host_setup_cycles.wrapping_add(now_tsc);
-
-    // Read host_tsc_khz from VcpuControlBlock extension_bytes[0..8]
-    let tsc_khz = unsafe { core::ptr::read_volatile((CONTROL_PLANE_BASE + 36) as *const u64) };
-    let delta_ns = cycles_to_ns(delta, tsc_khz);
-
-    // Write result to BootInfo offset 16
-    unsafe { core::ptr::write_volatile((BOOT_INFO_ADDR + 16) as *mut u64, delta); }
-
-    // Read phase timing probes (new layout):
+    // Read phase timing probes:
     //   offset 32: phase_entry_tsc  (guest TSC at _start entry, before BSS clear)
     //   offset 40: phase_bss_tsc    (guest TSC after BSS clear)
     //   offset 48: phase_pgalloc_tsc (guest TSC after page allocator init)
@@ -49,6 +35,38 @@ fn main() {
     let phase_pgalloc = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 48) as *const u64) };
     let phase_sched = unsafe { core::ptr::read_volatile((BOOT_INFO_ADDR + 56) as *const u64) };
 
+    // Capture current guest TSC
+    let now_tsc = read_tsc();
+
+    // Host-side setup: time between boot_tsc and vcpu_start_tsc (both host domain).
+    let host_setup_cycles = vcpu_start_tsc.wrapping_sub(boot_tsc);
+
+    // Guest boot time from first instruction to probe (guest TSC domain).
+    let guest_boot_cycles = now_tsc.wrapping_sub(phase_entry);
+
+    // Detect cold vs warm path: on cold boot, guest TSC starts at 0 so
+    // phase_entry IS the KVM entry overhead. On warm boot, guest TSC
+    // continues from a previous epoch so phase_entry is large.
+    // Threshold: if phase_entry > 1 billion cycles (~0.5s at 2GHz), assume warm.
+    let is_warm = phase_entry > 1_000_000_000;
+
+    // Total startup latency:
+    // - Cold: host_setup + now_tsc (includes KVM entry overhead in now_tsc since TSC=0)
+    // - Warm: host_setup + guest_boot_cycles (KVM entry overhead is near-zero
+    //   with pre-populated EPT; phase_entry is not usable as overhead metric)
+    let delta = if is_warm {
+        host_setup_cycles.wrapping_add(guest_boot_cycles)
+    } else {
+        host_setup_cycles.wrapping_add(now_tsc)
+    };
+
+    // Read host_tsc_khz from VcpuControlBlock extension_bytes[0..8]
+    let tsc_khz = unsafe { core::ptr::read_volatile((CONTROL_PLANE_BASE + 36) as *const u64) };
+    let delta_ns = cycles_to_ns(delta, tsc_khz);
+
+    // Write result to BootInfo offset 16
+    unsafe { core::ptr::write_volatile((BOOT_INFO_ADDR + 16) as *mut u64, delta); }
+
     // Print core measurements
     hyperflux_fluxos::serial_println!("STARTUP_LATENCY_CYCLES={}", delta);
     hyperflux_fluxos::serial_println!("STARTUP_LATENCY_NS={}", delta_ns);
@@ -57,6 +75,8 @@ fn main() {
     hyperflux_fluxos::serial_println!("VCPU_START_TSC={}", vcpu_start_tsc);
     hyperflux_fluxos::serial_println!("END_TSC={}", now_tsc);
     hyperflux_fluxos::serial_println!("HOST_SETUP_CYCLES={}", host_setup_cycles);
+    hyperflux_fluxos::serial_println!("GUEST_BOOT_CYCLES={}", guest_boot_cycles);
+    hyperflux_fluxos::serial_println!("WARM_PATH={}", if is_warm { 1 } else { 0 });
 
     // Print phase breakdown (all guest TSC domain)
     hyperflux_fluxos::serial_println!("PHASE_ENTRY_TSC={}", phase_entry);
@@ -64,12 +84,15 @@ fn main() {
     hyperflux_fluxos::serial_println!("PHASE_PGALLOC_TSC={}", phase_pgalloc);
     hyperflux_fluxos::serial_println!("PHASE_SCHED_TSC={}", phase_sched);
 
-    // Print phase deltas
+    // Print phase deltas (relative — works for both cold and warm)
     if phase_entry > 0 {
-        hyperflux_fluxos::serial_println!("PHASE_KVM_ENTRY_CYCLES={}", phase_entry);
-        hyperflux_fluxos::serial_println!("PHASE_BSS_CYCLES={}", phase_bss - phase_entry);
-        hyperflux_fluxos::serial_println!("PHASE_PGALLOC_CYCLES={}", phase_pgalloc - phase_bss);
-        hyperflux_fluxos::serial_println!("PHASE_SCHED_NET_CYCLES={}", phase_sched - phase_pgalloc);
-        hyperflux_fluxos::serial_println!("PHASE_PROBE_CYCLES={}", now_tsc - phase_sched);
+        if !is_warm {
+            // Cold path: phase_entry = KVM entry overhead (TSC started at 0)
+            hyperflux_fluxos::serial_println!("PHASE_KVM_ENTRY_CYCLES={}", phase_entry);
+        }
+        hyperflux_fluxos::serial_println!("PHASE_BSS_CYCLES={}", phase_bss.wrapping_sub(phase_entry));
+        hyperflux_fluxos::serial_println!("PHASE_PGALLOC_CYCLES={}", phase_pgalloc.wrapping_sub(phase_bss));
+        hyperflux_fluxos::serial_println!("PHASE_SCHED_NET_CYCLES={}", phase_sched.wrapping_sub(phase_pgalloc));
+        hyperflux_fluxos::serial_println!("PHASE_PROBE_CYCLES={}", now_tsc.wrapping_sub(phase_sched));
     }
 }

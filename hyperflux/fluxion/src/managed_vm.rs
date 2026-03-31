@@ -604,6 +604,17 @@ impl ManagedVm {
         }
         drop(tid_tx); // Drop our copy so recv sees EOF after all threads send.
 
+        // Capture host TSC just before waking threads — mirrors the cold path's
+        // vcpu_start_tsc written just before barrier release.  The guest computes:
+        //   total_cycles = (vcpu_start_tsc - boot_tsc) + guest_now_tsc
+        let vcpu_start_tsc: u64 = unsafe {
+            let lo: u32;
+            let hi: u32;
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+            ((hi as u64) << 32) | (lo as u64)
+        };
+        let _ = self.vm.set_vcpu_start_tsc(vcpu_start_tsc);
+
         // Wake the N active vCPU threads.
         for i in 0..num_vcpus {
             self.persistent_threads[i].wake();

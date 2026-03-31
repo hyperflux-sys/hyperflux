@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# bench/vm-warm-startup/run.sh — Warm-path VM startup latency benchmark
+#
+# Measures the same host-to-guest latency as bench/vm-startup/, but with the
+# lazy-mem feature enabled and the warm pool pre-populated so that VMs are
+# created via warm_pool.acquire() → boot_warm() (persistent vCPU threads,
+# pre-populated EPT tables, MADV_DONTNEED memory reset).
+#
+# A pool-priming phase creates and destroys VMs before timed iterations begin,
+# donating shells back to the warm pool so subsequent creates hit the warm path.
+#
+# Configuration (environment variables):
+#   ITERATIONS   Number of total boot iterations (default: 100)
+#   WARMUP       Iterations to discard at the start (default: 5)
+#   POOL_PRIME   Create-destroy cycles to populate warm pool (default: 3)
+#   VCPUS        vCPUs per VM (default: 1)
+#   MEMORY_MB    Guest memory in megabytes (default: 32)
+#   SKIP_BUILD   Set to 1 to skip building binaries (default: 0)
+#   SKIP_SETUP   Set to 1 to skip kflux/fluxion setup (assumes already running)
+#   HF_CTL       Path to hf-ctl binary (auto-detected if not set)
+#
+# Exit codes:
+#   0  success
+#   1  setup failure
+#   2  runtime error
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "${SCRIPT_DIR}/../lib/common.sh"
+
+# ---------------------------------------------------------------------------
+# Cleanup on exit — tear down anything we started
+# ---------------------------------------------------------------------------
+trap bench_cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+ITERATIONS="${ITERATIONS:-100}"
+WARMUP="${WARMUP:-5}"
+POOL_PRIME="${POOL_PRIME:-3}"
+VCPUS="${VCPUS:-1}"
+MEMORY_MB="${MEMORY_MB:-32}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
+SKIP_SETUP="${SKIP_SETUP:-0}"
+
+PROBE_BINARY="${REPO_ROOT}/hyperflux/hyperflux-guest-apps/startup_latency_probe/target/x86_64-unknown-none/release/startup_latency_probe"
+HF_CTL="${HF_CTL:-${REPO_ROOT}/hyperflux/target/release/hf-ctl}"
+
+# ---------------------------------------------------------------------------
+# Phase 1: Build binaries (with lazy-mem feature)
+# ---------------------------------------------------------------------------
+if [[ "${SKIP_BUILD}" -ne 1 ]]; then
+    printf '[vm-warm-startup] === Phase 1: Building binaries (lazy-mem) ===\n'
+
+    build_cargo_binary fluxion --features lazy-mem || exit 1
+    build_cargo_binary hf-ctl || exit 1
+    build_guest_binary startup_latency_probe || exit 1
+
+    printf '[vm-warm-startup] all binaries built\n'
+else
+    printf '[vm-warm-startup] skipping build (SKIP_BUILD=1)\n'
+fi
+
+# Verify binaries exist
+if [[ ! -x "${HF_CTL}" ]]; then
+    printf '[vm-warm-startup][error] hf-ctl not found at %s\n' "${HF_CTL}" >&2
+    printf '[vm-warm-startup][error] run without SKIP_BUILD=1 or set HF_CTL\n' >&2
+    exit 1
+fi
+if [[ ! -f "${PROBE_BINARY}" ]]; then
+    printf '[vm-warm-startup][error] startup_latency_probe not found at %s\n' "${PROBE_BINARY}" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 2: Setup kflux + fluxion
+# ---------------------------------------------------------------------------
+if [[ "${SKIP_SETUP}" -ne 1 ]]; then
+    printf '[vm-warm-startup] === Phase 2: Setting up kflux and fluxion ===\n'
+
+    ensure_kflux || exit 1
+    ensure_fluxion || exit 1
+
+    printf '[vm-warm-startup] infrastructure ready\n'
+else
+    printf '[vm-warm-startup] skipping setup (SKIP_SETUP=1)\n'
+    # Verify they're running
+    require_kflux || exit 1
+    require_fluxion || exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 3: Pool priming — populate warm pool with reusable VM shells
+# ---------------------------------------------------------------------------
+printf '[vm-warm-startup] === Phase 3: Priming warm pool (%d cycles) ===\n' "${POOL_PRIME}"
+
+prime_iter=0
+while [[ "${prime_iter}" -lt "${POOL_PRIME}" ]]; do
+    prime_iter=$(( prime_iter + 1 ))
+
+    vm_id="$("${HF_CTL}" --socket "${FLUXION_SOCKET}" create \
+        --max-cores "${VCPUS}" \
+        --memory    "${MEMORY_MB}" \
+        --autostart 2>/dev/null)" || {
+        printf '[vm-warm-startup][error] pool prime %d: create failed\n' "${prime_iter}" >&2
+        continue
+    }
+
+    vm_id="${vm_id//[$'\t\r\n ']}"
+    if [[ -z "${vm_id}" ]]; then
+        printf '[vm-warm-startup][error] pool prime %d: empty vm_id\n' "${prime_iter}" >&2
+        continue
+    fi
+
+    # Boot and wait for guest to halt
+    "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot \
+        --vm  "${vm_id}" \
+        --elf "${PROBE_BINARY}" >/dev/null 2>&1 || true
+
+    deadline=$(( SECONDS + 10 ))
+    while [[ "${SECONDS}" -lt "${deadline}" ]]; do
+        serial_out="$("${HF_CTL}" --socket "${FLUXION_SOCKET}" serial-output \
+            --vm "${vm_id}" 2>/dev/null)" || break
+        if grep -qE 'STARTUP_LATENCY_NS=[0-9]+' <<< "${serial_out}" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+
+    # Destroy — this returns the shell to the warm pool
+    "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || true
+
+    printf '[vm-warm-startup] pool prime %d/%d done\n' "${prime_iter}" "${POOL_PRIME}"
+done
+
+printf '[vm-warm-startup] warm pool primed\n'
+
+# ---------------------------------------------------------------------------
+# Phase 4: Benchmark
+# ---------------------------------------------------------------------------
+printf '[vm-warm-startup] === Phase 4: Running benchmark ===\n'
+
+printf '[vm-warm-startup] iterations=%d warmup=%d pool_prime=%d vcpus=%d memory_mb=%d\n' \
+    "${ITERATIONS}" "${WARMUP}" "${POOL_PRIME}" "${VCPUS}" "${MEMORY_MB}"
+printf '[vm-warm-startup] probe: %s\n' "${PROBE_BINARY}"
+
+# Results directory (optional — only if results/ exists at repo root)
+RESULTS_DIR=""
+RESULTS_ROOT="${REPO_ROOT}/results/vm-warm-startup"
+if [[ -d "${REPO_ROOT}/results" ]]; then
+    RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+    RESULTS_DIR="${RESULTS_ROOT}/${RUN_TS}"
+    mkdir -p "${RESULTS_DIR}"
+    printf '[vm-warm-startup] saving raw results to %s\n' "${RESULTS_DIR}"
+fi
+
+raw_values=()
+error_count=0
+iter=0
+
+while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
+    iter=$(( iter + 1 ))
+
+    # --- Create VM ---
+    vm_id="$("${HF_CTL}" --socket "${FLUXION_SOCKET}" create \
+        --max-cores "${VCPUS}" \
+        --memory    "${MEMORY_MB}" \
+        --autostart 2>/dev/null)" || {
+        printf '[vm-warm-startup][error] iteration %d: hf-ctl create failed\n' "${iter}" >&2
+        error_count=$(( error_count + 1 ))
+        continue
+    }
+
+    # Strip any whitespace/newlines
+    vm_id="${vm_id//[$'\t\r\n ']}"
+
+    if [[ -z "${vm_id}" ]]; then
+        printf '[vm-warm-startup][error] iteration %d: empty vm_id from create\n' "${iter}" >&2
+        error_count=$(( error_count + 1 ))
+        continue
+    fi
+
+    # --- Boot VM and wait for guest to halt ---
+    "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot \
+        --vm  "${vm_id}" \
+        --elf "${PROBE_BINARY}" >/dev/null 2>&1 || true
+
+    # --- Wait for guest to halt and emit its measurement via serial ---
+    latency_ns=""
+    deadline=$(( SECONDS + 10 ))
+    while [[ "${SECONDS}" -lt "${deadline}" ]]; do
+        serial_out="$("${HF_CTL}" --socket "${FLUXION_SOCKET}" serial-output \
+            --vm "${vm_id}" 2>/dev/null)" || break
+        if latency_raw="$(grep -oE 'STARTUP_LATENCY_NS=[0-9]+' <<< "${serial_out}" \
+                            | head -1 | cut -d= -f2)" && [[ -n "${latency_raw}" ]]; then
+            latency_ns="${latency_raw}"
+            break
+        fi
+        sleep 0.05
+    done
+
+    # --- Destroy VM (returns shell to warm pool) ---
+    "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || \
+        printf '[vm-warm-startup][warn] iteration %d: destroy vm %s failed\n' "${iter}" "${vm_id}" >&2
+
+    # --- Record result ---
+    if [[ -z "${latency_ns}" ]]; then
+        printf '[vm-warm-startup][warn] iteration %d: STARTUP_LATENCY_NS not found in output\n' "${iter}" >&2
+        error_count=$(( error_count + 1 ))
+        continue
+    fi
+
+    if [[ "${iter}" -le "${WARMUP}" ]]; then
+        printf '[vm-warm-startup] warmup %d/%d: %s ns (discarded)\n' "${iter}" "${WARMUP}" "${latency_ns}"
+        continue
+    fi
+
+    raw_values+=("${latency_ns}")
+    printf '[vm-warm-startup] iter %d/%d: %s ns\n' "${iter}" "${ITERATIONS}" "${latency_ns}"
+done
+
+# ---------------------------------------------------------------------------
+# Save raw results
+# ---------------------------------------------------------------------------
+if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
+    raw_file="${RESULTS_DIR}/raw_ns.txt"
+    printf '%s\n' "${raw_values[@]}" > "${raw_file}"
+    printf '[vm-warm-startup] raw values saved to %s\n' "${raw_file}"
+
+    {
+        printf 'ITERATIONS=%d\n' "${ITERATIONS}"
+        printf 'WARMUP=%d\n' "${WARMUP}"
+        printf 'POOL_PRIME=%d\n' "${POOL_PRIME}"
+        printf 'VCPUS=%d\n' "${VCPUS}"
+        printf 'MEMORY_MB=%d\n' "${MEMORY_MB}"
+        printf 'FEATURE_FLAGS=lazy-mem\n'
+        printf 'PROBE_BINARY=%s\n' "${PROBE_BINARY}"
+        printf 'TSC_KHZ=from_guest\n'
+        printf 'GIT_COMMIT=%s\n' "$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
+        printf 'HOSTNAME=%s\n' "$(hostname)"
+        printf 'KERNEL=%s\n' "$(uname -r)"
+        printf 'DATE_UTC=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'ERRORS=%d\n' "${error_count}"
+    } > "${RESULTS_DIR}/metadata.env"
+fi
+
+# ---------------------------------------------------------------------------
+# Print statistics
+# ---------------------------------------------------------------------------
+if [[ ${#raw_values[@]} -eq 0 ]]; then
+    printf '[vm-warm-startup][error] no valid measurements collected (errors=%d)\n' "${error_count}" >&2
+    exit 2
+fi
+
+printf '\n[vm-warm-startup] === Results (n=%d, errors=%d) ===\n' "${#raw_values[@]}" "${error_count}"
+printf '[vm-warm-startup] '
+compute_stats "${raw_values[@]}"
+printf '[vm-warm-startup] all values in nanoseconds\n'
