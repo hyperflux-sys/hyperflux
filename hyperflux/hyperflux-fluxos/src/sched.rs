@@ -5,8 +5,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering, compiler_fence};
 
 use hyperflux_common::{
-    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus, PAGE_SIZE,
-    VcpuControlTiming,
+    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
+    METRICS_BASE, METRICS_BLOCK_SIZE, PAGE_SIZE, VcpuControlTiming,
 };
 
 use crate::allocator::STACK_ALLOCATOR;
@@ -253,13 +253,12 @@ fn write_timing_snapshot(
     block: *mut hyperflux_common::VcpuControlBlock,
     timing: VcpuControlTiming,
 ) {
-    let host_tsc_khz = timing.host_tsc_khz.to_le_bytes();
     let inactive_queue_delay_ns = timing.inactive_queue_delay_ns.to_le_bytes();
     let last_park_latency_ns = timing.last_park_latency_ns.to_le_bytes();
 
     write_timing_word(
         block,
-        6,
+        4,
         VcpuControlTiming::encode_event_seq(timing.event_seq, true),
     );
     compiler_fence(Ordering::Release);
@@ -267,38 +266,28 @@ fn write_timing_snapshot(
     write_timing_word(
         block,
         0,
-        u32::from_le_bytes(host_tsc_khz[0..4].try_into().unwrap()),
-    );
-    write_timing_word(
-        block,
-        1,
-        u32::from_le_bytes(host_tsc_khz[4..8].try_into().unwrap()),
-    );
-    write_timing_word(
-        block,
-        2,
         u32::from_le_bytes(inactive_queue_delay_ns[0..4].try_into().unwrap()),
     );
     write_timing_word(
         block,
-        3,
+        1,
         u32::from_le_bytes(inactive_queue_delay_ns[4..8].try_into().unwrap()),
     );
     write_timing_word(
         block,
-        4,
+        2,
         u32::from_le_bytes(last_park_latency_ns[0..4].try_into().unwrap()),
     );
     write_timing_word(
         block,
-        5,
+        3,
         u32::from_le_bytes(last_park_latency_ns[4..8].try_into().unwrap()),
     );
 
     compiler_fence(Ordering::Release);
     write_timing_word(
         block,
-        6,
+        4,
         VcpuControlTiming::encode_event_seq(timing.event_seq, false),
     );
 }
@@ -387,9 +376,8 @@ impl Scheduler {
     }
 
     fn init_tsc_khz(&mut self) {
-        let block = self.control_block_ptr();
-        let bytes = unsafe { ptr::read_volatile(&(*block).extension_bytes) };
-        self.tsc_khz = VcpuControlTiming::from_bytes(bytes).host_tsc_khz;
+        let addr = METRICS_BASE + self.vcpu_id as u64 * METRICS_BLOCK_SIZE as u64 + 24;
+        self.tsc_khz = unsafe { ptr::read_volatile(addr as *const u64) };
     }
 
     pub fn enqueue(&mut self, thread: *mut Thread) {
@@ -552,10 +540,10 @@ impl Scheduler {
         }
 
         let timing = VcpuControlTiming {
-            host_tsc_khz: self.tsc_khz,
             inactive_queue_delay_ns: self.inactive_queue_delay_ns,
             last_park_latency_ns: self.last_park_latency_ns,
             event_seq: self.event_seq,
+            reserved: [0u8; 8],
         };
         unsafe {
             ptr::write_volatile(&mut (*block).runqueue_depth, depth);

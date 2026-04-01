@@ -79,7 +79,7 @@ fn read_timing_word(block: &VcpuControlBlock, word_idx: usize) -> u32 {
 
 #[inline]
 fn read_raw_timing_seq(block: &VcpuControlBlock) -> u32 {
-    read_timing_word(block, 6)
+    read_timing_word(block, 4)
 }
 
 fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming::BYTE_LEN] {
@@ -93,7 +93,7 @@ fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming:
         compiler_fence(Ordering::Acquire);
 
         let mut bytes = [0u8; VcpuControlTiming::BYTE_LEN];
-        for word_idx in 0..6 {
+        for word_idx in 0..4 {
             let word = read_timing_word(block, word_idx);
             let start = word_idx * 4;
             bytes[start..start + 4].copy_from_slice(&word.to_le_bytes());
@@ -103,7 +103,7 @@ fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming:
 
         let seq_after = read_raw_timing_seq(block);
         if seq_before == seq_after && !VcpuControlTiming::raw_event_seq_in_progress(seq_after) {
-            bytes[24..28].copy_from_slice(&seq_after.to_le_bytes());
+            bytes[16..20].copy_from_slice(&seq_after.to_le_bytes());
             return bytes;
         }
 
@@ -210,7 +210,7 @@ pub struct ControlPlane {
 }
 
 impl ControlPlane {
-    pub fn new(num_vcpus: usize, memory_base: *mut u8, host_tsc_khz: u64) -> Self {
+    pub fn new(num_vcpus: usize, memory_base: *mut u8, _host_tsc_khz: u64) -> Self {
         let control_region = unsafe { memory_base.add(CONTROL_PLANE_BASE as usize) };
 
         for i in 0..num_vcpus {
@@ -218,10 +218,6 @@ impl ControlPlane {
                 &mut *(control_region.add(i * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock)
             };
             *block = VcpuControlBlock::new(i as u8);
-            block.set_timing(VcpuControlTiming {
-                host_tsc_khz,
-                ..VcpuControlTiming::default()
-            });
         }
 
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
@@ -777,7 +773,7 @@ mod tests {
         unsafe {
             let block_ptr =
                 cp.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
-            std::ptr::write_volatile(
+    std::ptr::write_volatile(
                 std::ptr::addr_of_mut!((*block_ptr).extension_bytes),
                 timing.to_bytes(),
             );
@@ -833,7 +829,6 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         let timing = cp.read_timing_snapshot(0);
-        assert!(timing.host_tsc_khz > 0);
         assert_eq!(timing.inactive_queue_delay_ns, 0);
         assert_eq!(timing.last_park_latency_ns, 0);
         assert_eq!(timing.event_seq, 0);
@@ -844,10 +839,10 @@ mod tests {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
         let timing = VcpuControlTiming {
-            host_tsc_khz: 3_200_000,
             inactive_queue_delay_ns: 11_000,
             last_park_latency_ns: 27_000,
             event_seq: 7,
+            reserved: [0u8; 8],
         };
 
         write_timing(&cp, 0, timing);
@@ -860,10 +855,10 @@ mod tests {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
         let final_timing = VcpuControlTiming {
-            host_tsc_khz: 3_200_000,
             inactive_queue_delay_ns: 17_000,
             last_park_latency_ns: 29_000,
             event_seq: 9,
+            reserved: [0u8; 8],
         };
         let control_region = cp.control_region as usize;
 
@@ -871,7 +866,7 @@ mod tests {
             let block = &mut *(control_region as *mut VcpuControlBlock);
             let base = std::ptr::addr_of_mut!(block.extension_bytes).cast::<u8>();
             std::ptr::write_volatile(
-                base.add(24).cast::<u32>(),
+                base.add(16).cast::<u32>(),
                 VcpuControlTiming::encode_event_seq(final_timing.event_seq, true),
             );
         }
@@ -883,18 +878,13 @@ mod tests {
                     let block_ptr = control_region as *mut u8;
                     let block = &mut *(block_ptr as *mut VcpuControlBlock);
                     let base = std::ptr::addr_of_mut!(block.extension_bytes).cast::<u8>();
-                    std::ptr::write_volatile(base.add(0).cast::<u32>(), 3_200_000u64 as u32);
-                    std::ptr::write_volatile(
-                        base.add(4).cast::<u32>(),
-                        (3_200_000u64 >> 32) as u32,
-                    );
-                    std::ptr::write_volatile(base.add(8).cast::<u32>(), 17_000u64 as u32);
+                    std::ptr::write_volatile(base.add(0).cast::<u32>(), 17_000u64 as u32);
+                    std::ptr::write_volatile(base.add(4).cast::<u32>(), 0);
+                    std::ptr::write_volatile(base.add(8).cast::<u32>(), 29_000u64 as u32);
                     std::ptr::write_volatile(base.add(12).cast::<u32>(), 0);
-                    std::ptr::write_volatile(base.add(16).cast::<u32>(), 29_000u64 as u32);
-                    std::ptr::write_volatile(base.add(20).cast::<u32>(), 0);
                     std::sync::atomic::compiler_fence(Ordering::Release);
                     std::ptr::write_volatile(
-                        base.add(24).cast::<u32>(),
+                        base.add(16).cast::<u32>(),
                         VcpuControlTiming::encode_event_seq(final_timing.event_seq, false),
                     );
                 }

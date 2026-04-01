@@ -420,40 +420,6 @@ impl Vm {
         })
     }
 
-    /// Write the host TSC value captured at boot time into BootInfo at offset 8.
-    pub fn set_boot_tsc(&mut self, tsc: u64) -> Result<()> {
-        self.memory.write_at(BOOT_INFO_ADDR + 8, &tsc.to_le_bytes())
-    }
-
-    /// Write the host TSC captured just before barrier release (just before KVM_RUN) into
-    /// BootInfo at offset 24.  The guest TSC is ~0 at this point, so the guest can compute
-    /// total startup cycles as: (vcpu_start_tsc - boot_tsc) + guest_now_tsc.
-    pub fn set_vcpu_start_tsc(&mut self, tsc: u64) -> Result<()> {
-        self.memory.write_at(BOOT_INFO_ADDR + 24, &tsc.to_le_bytes())
-    }
-
-    /// Read the startup cycles delta written by the guest into BootInfo at offset 16.
-    pub fn read_startup_cycles(&self) -> u64 {
-        let offset = (BOOT_INFO_ADDR + 16) as usize;
-        let slice = self.memory.as_slice();
-        u64::from_le_bytes(slice[offset..offset + 8].try_into().unwrap())
-    }
-
-    /// Read the four phase timing probes written by the guest into BootInfo offsets 32..64.
-    /// Returns [phase_bss_tsc, phase_pgalloc_tsc, phase_sched_tsc, phase_net_tsc].
-    pub fn read_phase_timings(&self) -> [u64; 4] {
-        let slice = self.memory.as_slice();
-        let read_u64 = |off: usize| -> u64 {
-            u64::from_le_bytes(slice[off..off + 8].try_into().unwrap())
-        };
-        [
-            read_u64((BOOT_INFO_ADDR + 32) as usize),
-            read_u64((BOOT_INFO_ADDR + 40) as usize),
-            read_u64((BOOT_INFO_ADDR + 48) as usize),
-            read_u64((BOOT_INFO_ADDR + 56) as usize),
-        ]
-    }
-
     /// Reset the VM for reuse with a new configuration.
     /// Uses MADV_DONTNEED instead of memset for O(1) memory release.
     /// Requires the lazy-mem feature (mmap-backed memory).

@@ -47,9 +47,6 @@ pub struct VcpuControlMetrics {
 /// naturally aligned for direct `u64` field access.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VcpuControlTiming {
-    /// Host-provided TSC frequency calibration used by FluxOS to publish
-    /// nanosecond-scale metrics without guest-side CPUID probing.
-    pub host_tsc_khz: u64,
     /// Sticky guest hint for runnable delay that remains readable after a vCPU
     /// transitions out of the Active state.
     pub inactive_queue_delay_ns: u64,
@@ -62,6 +59,7 @@ pub struct VcpuControlTiming {
     /// for stable snapshot publication. `event_seq` is the decoded semantic
     /// counter seen by readers and tests.
     pub event_seq: u32,
+    pub reserved: [u8; 8],
 }
 
 impl VcpuControlTiming {
@@ -84,21 +82,19 @@ impl VcpuControlTiming {
 
     pub fn from_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
         Self {
-            host_tsc_khz: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            inactive_queue_delay_ns: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            last_park_latency_ns: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            event_seq: Self::decode_event_seq(u32::from_le_bytes(
-                bytes[24..28].try_into().unwrap(),
-            )),
+            inactive_queue_delay_ns: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            last_park_latency_ns: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            event_seq: Self::decode_event_seq(u32::from_le_bytes(bytes[16..20].try_into().unwrap())),
+            reserved: bytes[20..28].try_into().unwrap(),
         }
     }
 
     pub fn to_bytes(self) -> [u8; Self::BYTE_LEN] {
         let mut bytes = [0u8; Self::BYTE_LEN];
-        bytes[0..8].copy_from_slice(&self.host_tsc_khz.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.inactive_queue_delay_ns.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.last_park_latency_ns.to_le_bytes());
-        bytes[24..28].copy_from_slice(&Self::encode_event_seq(self.event_seq, false).to_le_bytes());
+        bytes[0..8].copy_from_slice(&self.inactive_queue_delay_ns.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.last_park_latency_ns.to_le_bytes());
+        bytes[16..20].copy_from_slice(&Self::encode_event_seq(self.event_seq, false).to_le_bytes());
+        bytes[20..28].copy_from_slice(&self.reserved);
         bytes
     }
 }
@@ -234,12 +230,17 @@ impl VcpuControlBlock {
 
     /// Return the version-gated timing extension for this block.
     pub fn timing(&self) -> VcpuControlTiming {
-        VcpuControlTiming::from_bytes(self.extension_bytes)
+        VcpuControlTiming::from_bytes(
+            self.extension_bytes[..VcpuControlTiming::BYTE_LEN]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     /// Replace the version-gated timing extension for this block.
     pub fn set_timing(&mut self, timing: VcpuControlTiming) {
-        self.extension_bytes = timing.to_bytes();
+        self.extension_bytes = [0u8; 28];
+        self.extension_bytes[..VcpuControlTiming::BYTE_LEN].copy_from_slice(&timing.to_bytes());
     }
 }
 
@@ -326,10 +327,10 @@ mod tests {
     #[test]
     fn test_timing_extension_roundtrips_through_bytes() {
         let timing = VcpuControlTiming {
-            host_tsc_khz: 3_200_000,
             inactive_queue_delay_ns: 2_400,
             last_park_latency_ns: 1_750,
             event_seq: 7,
+            reserved: [0u8; 8],
         };
 
         let bytes = timing.to_bytes();
