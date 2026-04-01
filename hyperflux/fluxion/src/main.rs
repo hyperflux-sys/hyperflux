@@ -156,7 +156,10 @@ fn main() {
 
     // 8. Enter the dataplane loop (never returns)
     let config = DataplaneConfig {
-        orchestrator_config: OrchestratorConfig::default(),
+        orchestrator_config: OrchestratorConfig {
+            active_core_limit: vm_cores.len(),
+            ..OrchestratorConfig::default()
+        },
         vm_cores,
     };
 

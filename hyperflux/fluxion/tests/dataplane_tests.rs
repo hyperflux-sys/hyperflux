@@ -117,11 +117,17 @@ fn test_dataplane_with_optional_kflux(
     } else {
         Duration::from_millis(5)
     });
+    let layout_max = hyperflux_common::MemoryLayout::max_vcpus_for_memory(
+        hyperflux_common::MAX_SUPPORTED_MEMORY,
+        hyperflux_common::VCPU_STACK_SIZE,
+    );
+    let max_vcpus_per_vm = vm_cores.len().min(layout_max);
     Dataplane {
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,
         vms,
         next_vm_id: 0,
+        max_vcpus_per_vm,
         vm_cores,
         pending_donor_restores: Vec::new(),
         donor_restore_stats: DonorRestoreStats::default(),
@@ -2038,7 +2044,7 @@ fn test_cmd_create_rejects_initial_greater_than_vcpus() {
 
 #[test]
 fn test_cmd_create_rejects_invalid_memory_layout() {
-    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+    let mut dataplane = test_dataplane((0..128).collect(), Vec::new());
 
     // With hybrid 2MB/4KB PT, memory size no longer causes PT overlap.
     // Instead, test too many vCPUs which causes stack/PT overlap.
@@ -2058,9 +2064,11 @@ fn test_cmd_create_rejects_invalid_memory_layout() {
         response
     );
     assert!(
-        response.message.as_deref().is_some_and(
-            |message| message.contains("stack") || message.contains("overlap")
-        ),
+        response.message.as_deref().is_some_and(|message| {
+            message.contains("exceeds maximum")
+                || message.contains("stack")
+                || message.contains("overlap")
+        }),
         "unexpected error for invalid layout: {:?}",
         response
     );
@@ -2424,4 +2432,66 @@ fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
     );
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(7));
+}
+
+#[test]
+fn test_cmd_create_rejects_vcpus_exceeding_managed_cores() {
+    // 4 managed cores — requesting 5 vCPUs must be rejected.
+    let mut dataplane = test_dataplane(vec![2, 3, 4, 5], Vec::new());
+
+    let response = dataplane.cmd_create(
+        5,
+        8,
+        VmPriorityClass::BestEffort,
+        0,
+        None,
+        false,
+    );
+
+    assert!(
+        !response.success,
+        "expected rejection when requesting more vCPUs than managed cores: {:?}",
+        response
+    );
+    assert!(
+        response
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("exceeds maximum")),
+        "error should mention exceeding maximum: {:?}",
+        response
+    );
+}
+
+#[test]
+fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
+    // Provide many cores so the layout limit is the binding constraint.
+    let layout_max = hyperflux_common::MemoryLayout::max_vcpus_for_memory(
+        hyperflux_common::MAX_SUPPORTED_MEMORY,
+        hyperflux_common::VCPU_STACK_SIZE,
+    );
+    let mut dataplane = test_dataplane((0..layout_max + 16).collect(), Vec::new());
+
+    let response = dataplane.cmd_create(
+        layout_max + 1,
+        8,
+        VmPriorityClass::BestEffort,
+        0,
+        None,
+        false,
+    );
+
+    assert!(
+        !response.success,
+        "expected rejection when requesting more vCPUs than layout allows: {:?}",
+        response
+    );
+    assert!(
+        response
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("exceeds maximum") && m.contains("layout limit")),
+        "error should mention exceeding maximum with layout limit: {:?}",
+        response
+    );
 }

@@ -243,7 +243,7 @@ fn test_min_cores_constraint_prevents_donation() {
 #[test]
 fn test_max_cores_constraint_prevents_granting() {
     let config = OrchestratorConfig {
-        max_cores_per_vm: 1,
+        active_core_limit: 1,
         ..Default::default()
     };
     let orch = Orchestrator::new(config);
@@ -254,7 +254,7 @@ fn test_max_cores_constraint_prevents_granting() {
     let needer = VmMetrics::from_vcpus(1, vec![active(0, 2, 50_000, 10), dormant(1)]);
 
     let decisions = orch.plan_reallocations(&[donor, needer]);
-    assert!(decisions.is_empty(), "Should not exceed max_cores_per_vm");
+    assert!(decisions.is_empty(), "Should not exceed active_core_limit");
 }
 
 #[test]
@@ -389,14 +389,14 @@ fn test_orchestrator_config_is_configurable() {
         queue_delay_reclaim_threshold_ns: 500,
         min_hold_time: std::time::Duration::from_micros(200),
         min_cores_per_vm: 2,
-        max_cores_per_vm: 8,
+        active_core_limit: 8,
     };
 
     let orch = Orchestrator::new(config);
     assert_eq!(orch.config().poll_interval_us, 50);
     assert_eq!(orch.config().queue_delay_grant_threshold_ns, 5_000);
     assert_eq!(orch.config().min_cores_per_vm, 2);
-    assert_eq!(orch.config().max_cores_per_vm, 8);
+    assert_eq!(orch.config().active_core_limit, 8);
 }
 
 // ─── Zero-Core Preemption Tests ─────────────────────────────────────

@@ -51,7 +51,7 @@ Multi-VM core reallocation policy engine (Caladan-style).
 - `queue_delay_threshold_ns` (default: 5000ns) - threshold for needing more cores
 - `donate_threshold_ns` (default: 1000ns) - below this, VM can donate
 - `min_cores_per_vm` (default: 1) - never reduce below this
-- `max_cores_per_vm` (default: 16) - never exceed this
+- `active_core_limit` (default: managed core count) - max active cores per VM at runtime
 - `hysteresis_window` (default: 100ms) - anti-thrashing cooldown
 
 **Data types**:

@@ -107,7 +107,7 @@ pub struct OrchestratorConfig {
     pub min_cores_per_vm: usize,
 
     /// Maximum number of cores a VM can hold.
-    pub max_cores_per_vm: usize,
+    pub active_core_limit: usize,
 }
 
 impl Default for OrchestratorConfig {
@@ -121,7 +121,7 @@ impl Default for OrchestratorConfig {
             // Actuation uses bounded_wait_park_ack + cancel_park
             // to ensure safe preemption (S3).
             // Host-side auto-wake detects stranded 0-core VMs (Caladan pattern).
-            max_cores_per_vm: 16,
+            active_core_limit: 16,
         }
     }
 }
@@ -398,7 +398,7 @@ impl Orchestrator {
     }
 
     pub fn can_vm_receive_more(&self, metrics: &VmMetrics) -> bool {
-        metrics.active_core_count < metrics.num_vcpus.min(self.config.max_cores_per_vm)
+        metrics.active_core_count < metrics.num_vcpus.min(self.config.active_core_limit)
     }
 
     pub fn donor_sort_order(&self, a: &VmMetrics, b: &VmMetrics) -> Ordering {
@@ -598,7 +598,7 @@ mod tests {
         assert_eq!(config.queue_delay_grant_threshold_ns, 10_000);
         assert_eq!(config.queue_delay_reclaim_threshold_ns, 1_000);
         assert_eq!(config.min_cores_per_vm, 0); // Protocol-based safety
-        assert_eq!(config.max_cores_per_vm, 16);
+        assert_eq!(config.active_core_limit, 16);
     }
 
     #[test]
@@ -732,7 +732,7 @@ mod tests {
     #[test]
     fn test_plan_reallocations_respects_max_cores() {
         let config = OrchestratorConfig {
-            max_cores_per_vm: 2,
+            active_core_limit: 2,
             ..Default::default()
         };
         let orch = Orchestrator::new(config);
@@ -756,7 +756,7 @@ mod tests {
         );
 
         let decisions = orch.plan_reallocations(&[donor, needer]);
-        assert_eq!(decisions.len(), 0, "Should not exceed max_cores_per_vm");
+        assert_eq!(decisions.len(), 0, "Should not exceed active_core_limit");
     }
 
     #[test]

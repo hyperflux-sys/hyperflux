@@ -10,6 +10,7 @@ use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmMetrics, VmPriorityClass,
     VmSchedulingConfig,
 };
+use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
 use std::collections::HashSet;
 use tracing::{debug, error, info, warn};
 
@@ -85,6 +86,9 @@ pub struct Dataplane {
     pub donor_restore_stats: DonorRestoreStats,
     /// Channel to receive commands from the control thread.
     pub cmd_rx: mpsc::Receiver<InternalCommand>,
+    /// Maximum vCPUs any single VM can request, derived from
+    /// min(managed cores, FluxOS layout limit).
+    pub max_vcpus_per_vm: usize,
     /// Dataplane core ID (for info reporting).
     pub dp_core: usize,
     /// Control core ID (for info reporting).
@@ -131,12 +135,16 @@ impl Dataplane {
             WarmPool::new(pool_config, host_tsc_khz)
         };
 
+        let layout_max = MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_STACK_SIZE);
+        let max_vcpus_per_vm = config.vm_cores.len().min(layout_max);
+
         Self {
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
             vms: Vec::new(),
             next_vm_id: 0,
             vm_cores: config.vm_cores,
+            max_vcpus_per_vm,
             host_tsc_khz,
             pending_donor_restores: Vec::new(),
             donor_restore_stats: DonorRestoreStats::default(),
@@ -290,6 +298,16 @@ impl Dataplane {
         initial_cores: Option<usize>,
         autostart: bool,
     ) -> ApiResponse {
+
+        if num_vcpus > self.max_vcpus_per_vm {
+            return ApiResponse::error(format!(
+                "Requested {num_vcpus} vCPUs exceeds maximum of {} \
+                 (min of {} managed cores, {} layout limit)",
+                self.max_vcpus_per_vm,
+                self.vm_cores.len(),
+                MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_STACK_SIZE),
+            ));
+        }
 
         let scheduling = match Self::normalize_scheduling_config(
             num_vcpus,
