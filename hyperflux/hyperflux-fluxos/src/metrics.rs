@@ -78,8 +78,14 @@ pub fn init_metrics(vcpu_id: u32) {
 }
 
 pub fn record_probe(probe_id: u16) {
-    let vcpu_id = crate::percpu::this_vcpu_id();
-    let idx = vcpu_id as usize;
+    // Use null-safe rdgsbase instead of this_vcpu_id() to handle early boot
+    // before the per-CPU GS base is initialized by init_scheduler.
+    let ptr = crate::percpu::rdgsbase();
+    let idx = if ptr.is_null() {
+        0
+    } else {
+        unsafe { (*ptr).vcpu_id }
+    };
     if idx >= MAX_SUPPORTED_VCPUS {
         return;
     }

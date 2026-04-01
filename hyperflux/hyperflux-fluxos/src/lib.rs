@@ -76,11 +76,10 @@ macro_rules! entry {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
-            $crate::metrics::init_metrics(0);
-            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_ENTRY);
-
             unsafe { __fluxos_clear_bss() };
 
+            $crate::metrics::init_metrics(0);
+            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_ENTRY);
             $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_BSS);
 
             // Read boot info written by VMM to discover actual memory size
@@ -166,11 +165,11 @@ macro_rules! entry {
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
             let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
-            $crate::metrics::init_metrics(vcpu_id as u32);
 
             if vcpu_id == 0 {
-                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_ENTRY);
                 unsafe { __fluxos_clear_bss() };
+                $crate::metrics::init_metrics(0);
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_ENTRY);
                 $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_BSS);
 
                 // Read boot info written by VMM to discover actual memory size
@@ -192,6 +191,7 @@ macro_rules! entry {
                 while !__FLUXOS_BSS_READY.load(Ordering::Acquire) {
                     core::hint::spin_loop();
                 }
+                $crate::metrics::init_metrics(vcpu_id as u32);
             }
 
             $crate::sched::init_scheduler(vcpu_id);
