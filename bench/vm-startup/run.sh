@@ -2,8 +2,8 @@
 # bench/vm-startup/run.sh — Self-contained VM startup latency benchmark
 #
 # Measures the time from boot_internal entry on the host to the first guest
-# scheduler tick, reported by the startup_latency_probe guest binary as
-# STARTUP_LATENCY_NS printed to the serial console.
+# scheduler tick, reported by hf-ctl bench-metrics JSON for the
+# startup_latency_probe guest binary.
 #
 # This script is self-contained: it builds binaries, loads kflux, starts
 # fluxion, runs the benchmark, and cleans up on exit.
@@ -47,6 +47,34 @@ SKIP_SETUP="${SKIP_SETUP:-0}"
 
 PROBE_BINARY="${REPO_ROOT}/hyperflux/hyperflux-guest-apps/startup_latency_probe/target/x86_64-unknown-none/release/startup_latency_probe"
 HF_CTL="${HF_CTL:-${REPO_ROOT}/hyperflux/target/release/hf-ctl}"
+
+if ! command -v jq >/dev/null 2>&1; then
+    printf '[vm-startup][error] jq required\n' >&2
+    exit 1
+fi
+
+collect_latency_from_metrics() {
+    local vm_id="$1"
+    local __metrics_var="$2"
+    local deadline metrics_json latency_ns
+
+    deadline=$(( SECONDS + 10 ))
+    while [[ "${SECONDS}" -lt "${deadline}" ]]; do
+        metrics_json="$(${HF_CTL} --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>/dev/null)" || true
+        if [[ -n "${metrics_json}" ]]; then
+            latency_ns="$(jq -r '[.vcpus[0].deltas[]] | add // empty' <<< "${metrics_json}")"
+            if [[ -n "${latency_ns}" ]]; then
+                printf -v "${__metrics_var}" '%s' "${metrics_json}"
+                printf '%s\n' "${latency_ns}"
+                return 0
+            fi
+        fi
+        sleep 0.05
+    done
+
+    printf -v "${__metrics_var}" '%s' ""
+    return 1
+}
 
 # ---------------------------------------------------------------------------
 # Phase 1: Build binaries
@@ -111,6 +139,7 @@ if [[ -d "${REPO_ROOT}/results" ]]; then
 fi
 
 raw_values=()
+raw_metrics_jsons=()
 error_count=0
 iter=0
 
@@ -118,7 +147,7 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
     iter=$(( iter + 1 ))
 
     # --- Create VM ---
-    vm_id="$("${HF_CTL}" --socket "${FLUXION_SOCKET}" create \
+    vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
         --max-cores "${VCPUS}" \
         --memory    "${MEMORY_MB}" \
         --autostart 2>/dev/null)" || {
@@ -127,7 +156,6 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
         continue
     }
 
-    # Strip any whitespace/newlines
     vm_id="${vm_id//[$'\t\r\n ']}"
 
     if [[ -z "${vm_id}" ]]; then
@@ -136,24 +164,19 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
         continue
     fi
 
-    # --- Boot VM and wait for guest to halt ---
+    # --- Boot VM and wait for guest metrics to become available ---
     "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot \
         --vm  "${vm_id}" \
         --elf "${PROBE_BINARY}" >/dev/null 2>&1 || true
 
-    # --- Wait for guest to halt and emit its measurement via serial ---
+    # --- Wait for guest metrics and extract total latency ---
     latency_ns=""
-    deadline=$(( SECONDS + 10 ))
-    while [[ "${SECONDS}" -lt "${deadline}" ]]; do
-        serial_out="$("${HF_CTL}" --socket "${FLUXION_SOCKET}" serial-output \
-            --vm "${vm_id}" 2>/dev/null)" || break
-        if latency_raw="$(grep -oE 'STARTUP_LATENCY_NS=[0-9]+' <<< "${serial_out}" \
-                            | head -1 | cut -d= -f2)" && [[ -n "${latency_raw}" ]]; then
-            latency_ns="${latency_raw}"
-            break
+    metrics_json=""
+    if latency_ns="$(collect_latency_from_metrics "${vm_id}" metrics_json)"; then
+        if [[ -n "${metrics_json}" ]]; then
+            raw_metrics_jsons+=("${metrics_json}")
         fi
-        sleep 0.05
-    done
+    fi
 
     # --- Destroy VM (best-effort) ---
     "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || \
@@ -161,7 +184,7 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
 
     # --- Record result ---
     if [[ -z "${latency_ns}" ]]; then
-        printf '[vm-startup][warn] iteration %d: STARTUP_LATENCY_NS not found in output\n' "${iter}" >&2
+        printf '[vm-startup][warn] iteration %d: metrics not available in time\n' "${iter}" >&2
         error_count=$(( error_count + 1 ))
         continue
     fi
@@ -183,12 +206,18 @@ if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
     printf '%s\n' "${raw_values[@]}" > "${raw_file}"
     printf '[vm-startup] raw values saved to %s\n' "${raw_file}"
 
+    if [[ ${#raw_metrics_jsons[@]} -gt 0 ]]; then
+        printf '%s\n' "${raw_metrics_jsons[@]}" | jq -s '.' > "${RESULTS_DIR}/raw_metrics.json"
+        printf '[vm-startup] raw metrics saved to %s\n' "${RESULTS_DIR}/raw_metrics.json"
+    fi
+
     {
         printf 'ITERATIONS=%d\n' "${ITERATIONS}"
         printf 'WARMUP=%d\n' "${WARMUP}"
         printf 'VCPUS=%d\n' "${VCPUS}"
         printf 'MEMORY_MB=%d\n' "${MEMORY_MB}"
         printf 'PROBE_BINARY=%s\n' "${PROBE_BINARY}"
+        printf 'metrics_source=hf-ctl-bench-metrics\n'
         printf 'TSC_KHZ=from_guest\n'
         printf 'GIT_COMMIT=%s\n' "$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
         printf 'HOSTNAME=%s\n' "$(hostname)"
