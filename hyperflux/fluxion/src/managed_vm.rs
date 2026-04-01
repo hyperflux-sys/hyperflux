@@ -388,6 +388,12 @@ impl ManagedVm {
             self.control.activate_on_core(vcpu_id, core_id);
         }
 
+        let num_vcpus = self.vm.num_vcpus();
+        hyperflux_vmm::metrics::set_boot_start_tsc(
+            self.vm.memory_mut(),
+            num_vcpus,
+        );
+
         // Spawn vCPU threads — the barrier inside guarantees all threads
         // are alive and pinned before any thread enters KVM_RUN.
         #[cfg(feature = "lazy-mem")]

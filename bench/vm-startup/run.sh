@@ -62,8 +62,8 @@ collect_latency_from_metrics() {
     while [[ "${SECONDS}" -lt "${deadline}" ]]; do
         metrics_json="$(${HF_CTL} --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>/dev/null)" || true
         if [[ -n "${metrics_json}" ]]; then
-            latency_ns="$(jq -r '[.vcpus[0].deltas[]] | add // empty' <<< "${metrics_json}")"
-            if [[ -n "${latency_ns}" ]]; then
+            latency_ns="$(jq -r '.vcpus[0].boot_latency_ns // empty' <<< "${metrics_json}")"
+            if [[ -n "${latency_ns}" && "${latency_ns}" != "0" ]]; then
                 printf -v "${__metrics_var}" '%s' "${metrics_json}"
                 printf '%s\n' "${latency_ns}"
                 return 0

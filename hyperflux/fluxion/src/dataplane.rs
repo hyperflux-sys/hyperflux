@@ -815,6 +815,8 @@ impl Dataplane {
                     "tsc_offset": cm.tsc_offset,
                     "probes": probes,
                     "deltas": cm.deltas,
+                    "boot_start_ns": cm.boot_start_ns,
+                    "boot_latency_ns": cm.boot_latency_ns,
                 }));
             }
         }

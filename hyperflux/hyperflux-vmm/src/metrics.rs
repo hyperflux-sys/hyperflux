@@ -13,7 +13,7 @@ use hyperflux_common::layout::{
     MetricsBlockHeader, MetricsProbe, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, METRICS_MAGIC,
     METRICS_VERSION, MAX_PROBES_PER_BLOCK, metrics_block_addr,
 };
-use hyperflux_common::metrics::{ResolvedProbe, guest_tsc_to_host_ns};
+use hyperflux_common::metrics::{ResolvedProbe, guest_tsc_to_host_ns, tsc_to_ns};
 
 /// MSR index for the IA32_TSC register.
 const MSR_IA32_TSC: u32 = 0x10;
@@ -24,6 +24,8 @@ pub struct CollectedMetrics {
     pub tsc_offset: i64,
     pub probes: Vec<ResolvedProbe>,
     pub deltas: Vec<u64>,
+    pub boot_start_ns: u64,
+    pub boot_latency_ns: u64,
 }
 
 /// Read the guest TSC from KVM via MSR and compute the host-guest offset.
@@ -96,7 +98,8 @@ pub fn init_metrics_block(
         host_tsc_khz,
         probe_count: 0,
         flags: 0,
-        reserved: [0u8; 24],
+        boot_start_tsc: 0,
+        reserved: [0u8; 16],
     };
 
     memory.write_at(gpa, &header.to_bytes())?;
@@ -105,6 +108,26 @@ pub fn init_metrics_block(
     memory.write_at(gpa + 64, &probe_area)?;
 
     Ok(())
+}
+
+/// Write the host TSC (`rdtsc`) into every vCPU's metrics header right before
+/// guest entry so that `collect_metrics` can compute end-to-end boot latency.
+pub fn set_boot_start_tsc(memory: &mut MemoryRegion, num_vcpus: usize) {
+    let boot_start_tsc: u64;
+    #[cfg(target_arch = "x86_64")]
+    {
+        boot_start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        boot_start_tsc = 0;
+    }
+
+    for i in 0..num_vcpus {
+        // boot_start_tsc lives at offset 40 within MetricsBlockHeader
+        let gpa = metrics_block_addr(i as u32) + 40;
+        let _ = memory.write_at(gpa, &boot_start_tsc.to_le_bytes());
+    }
 }
 
 /// Parse a vCPU's metrics block and resolve probes to host nanoseconds.
@@ -164,11 +187,25 @@ pub fn collect_metrics(
         deltas.push(probes[i].host_ns.saturating_sub(probes[i - 1].host_ns));
     }
 
+    let boot_start_ns = if header.boot_start_tsc > 0 {
+        tsc_to_ns(header.boot_start_tsc, host_tsc_khz)
+    } else {
+        0
+    };
+
+    let boot_latency_ns = if boot_start_ns > 0 && !probes.is_empty() {
+        probes.last().unwrap().host_ns.saturating_sub(boot_start_ns)
+    } else {
+        0
+    };
+
     Some(CollectedMetrics {
         vcpu_id,
         tsc_offset,
         probes,
         deltas,
+        boot_start_ns,
+        boot_latency_ns,
     })
 }
 

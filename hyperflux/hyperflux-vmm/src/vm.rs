@@ -298,6 +298,7 @@ impl Vm {
 
     pub fn run(&mut self) -> Result<VmOutput> {
         let mut vcpus = std::mem::take(&mut self.vcpus);
+        crate::metrics::set_boot_start_tsc(&mut self.memory, vcpus.len());
         let control = Mutex::new(std::mem::replace(&mut self.control, ControlPlane::empty()));
         let net = Mutex::new(std::mem::replace(
             &mut self.net,

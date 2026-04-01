@@ -217,7 +217,11 @@ pub struct MetricsBlockHeader {
     pub host_tsc_khz: u64,
     pub probe_count: u32,
     pub flags: u32,
-    pub reserved: [u8; 24],
+    /// Host TSC (`rdtsc`) captured right before guest entry (KVM_RUN).
+    /// Used to compute end-to-end boot latency including VMENTRY overhead.
+    /// Written by the host; 0 means not yet set.
+    pub boot_start_tsc: u64,
+    pub reserved: [u8; 16],
 }
 
 impl MetricsBlockHeader {
@@ -230,7 +234,8 @@ impl MetricsBlockHeader {
         bytes[24..32].copy_from_slice(&self.host_tsc_khz.to_le_bytes());
         bytes[32..36].copy_from_slice(&self.probe_count.to_le_bytes());
         bytes[36..40].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[40..64].copy_from_slice(&self.reserved);
+        bytes[40..48].copy_from_slice(&self.boot_start_tsc.to_le_bytes());
+        bytes[48..64].copy_from_slice(&self.reserved);
         bytes
     }
 
@@ -242,8 +247,9 @@ impl MetricsBlockHeader {
         let host_tsc_khz = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         let probe_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
         let flags = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
-        let mut reserved = [0u8; 24];
-        reserved.copy_from_slice(&bytes[40..64]);
+        let boot_start_tsc = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let mut reserved = [0u8; 16];
+        reserved.copy_from_slice(&bytes[48..64]);
         Self {
             magic,
             version,
@@ -252,6 +258,7 @@ impl MetricsBlockHeader {
             host_tsc_khz,
             probe_count,
             flags,
+            boot_start_tsc,
             reserved,
         }
     }
@@ -769,7 +776,8 @@ mod tests {
             host_tsc_khz: 2_400_000,
             probe_count: MAX_PROBES_PER_BLOCK as u32,
             flags: METRICS_FLAG_SEALED,
-            reserved: [0xAB; 24],
+            boot_start_tsc: 999_888_777,
+            reserved: [0xAB; 16],
         };
 
         let bytes = header.to_bytes();
@@ -784,7 +792,8 @@ mod tests {
         assert_eq!(decoded.host_tsc_khz, 2_400_000);
         assert_eq!(decoded.probe_count as usize, MAX_PROBES_PER_BLOCK);
         assert_eq!(decoded.flags, METRICS_FLAG_SEALED);
-        assert_eq!(decoded.reserved, [0xAB; 24]);
+        assert_eq!(decoded.boot_start_tsc, 999_888_777);
+        assert_eq!(decoded.reserved, [0xAB; 16]);
     }
 
     #[test]
