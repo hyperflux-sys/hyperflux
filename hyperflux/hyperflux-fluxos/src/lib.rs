@@ -76,14 +76,12 @@ macro_rules! entry {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
-            // Capture TSC at very first instruction — measures KVM_RUN entry overhead
-            let entry_tsc = __fluxos_read_tsc();
+            $crate::metrics::init_metrics(0);
+            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_ENTRY);
 
             unsafe { __fluxos_clear_bss() };
 
-            // Write entry TSC and post-BSS TSC (BootInfo at 0x7000 is outside BSS, safe to write after clear)
-            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 32) as *mut u64, entry_tsc); }
-            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 40) as *mut u64, __fluxos_read_tsc()); }
+            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_BSS);
 
             // Read boot info written by VMM to discover actual memory size
             let boot_info = unsafe {
@@ -93,15 +91,16 @@ macro_rules! entry {
 
             // Initialize page allocator with actual memory size (must precede any alloc)
             $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
-            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 48) as *mut u64, __fluxos_read_tsc()); }
+            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
 
             let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
 
             $crate::sched::init_scheduler(vcpu_id);
             $crate::net::init_net(memory_size);
-            unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 56) as *mut u64, __fluxos_read_tsc()); }
+            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_SCHED_INIT);
 
             $main_fn();
+            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
 
             loop {
                 unsafe { asm!("hlt") }
@@ -166,17 +165,13 @@ macro_rules! entry {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
-            // Capture TSC at very first instruction — measures KVM_RUN entry overhead
-            let entry_tsc = __fluxos_read_tsc();
-
             let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
+            $crate::metrics::init_metrics(vcpu_id as u32);
 
             if vcpu_id == 0 {
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_ENTRY);
                 unsafe { __fluxos_clear_bss() };
-
-                // Write entry TSC and post-BSS TSC
-                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 32) as *mut u64, entry_tsc); }
-                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 40) as *mut u64, __fluxos_read_tsc()); }
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_BSS);
 
                 // Read boot info written by VMM to discover actual memory size
                 let boot_info = unsafe {
@@ -187,7 +182,7 @@ macro_rules! entry {
 
                 // Initialize page allocator with actual memory size (must precede any alloc)
                 $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
-                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 48) as *mut u64, __fluxos_read_tsc()); }
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
 
                 // Store memory_size for init_net after barrier
                 __FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);
@@ -209,13 +204,15 @@ macro_rules! entry {
             if vcpu_id == 0 {
                 let memory_size = __FLUXOS_MEMORY_SIZE.load(Ordering::Acquire);
                 $crate::net::init_net(memory_size);
-                unsafe { core::ptr::write_volatile((hyperflux_common::BOOT_INFO_ADDR + 56) as *mut u64, __fluxos_read_tsc()); }
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_SCHED_INIT);
                 $main_fn();
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
 
                 loop {
                     unsafe { asm!("hlt") }
                 }
             } else {
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
                 let sched = $crate::sched::get_scheduler(vcpu_id);
                 sched.scheduler_loop()
             }
