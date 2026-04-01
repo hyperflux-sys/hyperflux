@@ -56,6 +56,10 @@ impl VCpu {
         self.id
     }
 
+    pub fn vcpu_fd(&self) -> &VcpuFd {
+        &self.vcpu_fd
+    }
+
     pub fn setup_long_mode(&self, pml4_addr: u64, entry_point: u64, stack_top: u64) -> Result<()> {
         let mut sregs = self.vcpu_fd.get_sregs()?;
         setup_long_mode_sregs(&mut sregs, pml4_addr, GDT_ADDR);

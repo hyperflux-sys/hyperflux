@@ -8,6 +8,7 @@ pub mod serial;
 pub mod context;
 pub mod heap;
 pub mod interrupts;
+pub mod metrics;
 pub mod net;
 pub mod page_alloc;
 pub mod percpu;

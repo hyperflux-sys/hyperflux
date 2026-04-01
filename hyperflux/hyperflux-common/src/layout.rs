@@ -103,6 +103,13 @@ pub const PT_ADDR: u64 = 0x4_000;
 /// Located in the gap between PT_END (0x6000) and GDT_ADDR (0x18000).
 pub const BOOT_INFO_ADDR: u64 = 0x7_000;
 
+pub const METRICS_BASE: u64 = 0x8_000;
+pub const METRICS_BLOCK_SIZE: usize = 0x1000;
+pub const MAX_METRICS_VCPUS: usize = 16;
+pub const METRICS_MAGIC: u64 = 0x4846_5F4D_4554_5249;
+pub const METRICS_VERSION: u32 = 1;
+pub const METRICS_FLAG_SEALED: u32 = 1;
+
 pub const GDT_ADDR: u64 = 0x18_000;
 pub const GDT_ENTRIES: usize = 3;
 pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
@@ -158,8 +165,13 @@ const _: () = assert!(HEAP_POOL_END > HEAP_POOL_START);
 // Boot info page fits in the gap between PT_END and GDT_ADDR
 const _: () = assert!(BOOT_INFO_ADDR >= PT_ADDR + 2 * PAGE_SIZE as u64); // above PT[0],PT[1]
 const _: () = assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
+const _: () = assert!(METRICS_BASE + (MAX_METRICS_VCPUS * METRICS_BLOCK_SIZE) as u64 <= GDT_ADDR);
 // MAX_SUPPORTED_MEMORY fits in a single PD (512 × 2MB = 1GB)
 const _: () = assert!(MAX_SUPPORTED_MEMORY <= 512 * 0x200000);
+
+pub const fn metrics_block_addr(vcpu_id: u32) -> u64 {
+    METRICS_BASE + vcpu_id as u64 * METRICS_BLOCK_SIZE as u64
+}
 
 /// Number of 4KB guard pages between the lowest vCPU stack and the page table region.
 /// Provides a safety buffer to catch stack overflows before they corrupt page tables.
@@ -190,6 +202,76 @@ pub const HUGE_PAGE_SIZE: u64 = PT_ENTRIES_PER_TABLE as u64 * PAGE_SIZE as u64; 
 // Compile-time validation: page tables never overlap guest code or GDT
 const _: () = assert!(PT_END <= GDT_ADDR);
 const _: () = assert!(PT_END <= GUEST_CODE_START);
+
+/// Metrics block header written by the VMM at [`metrics_block_addr`].
+///
+/// The guest uses this to identify the block, discover the vCPU id,
+/// and read timing metadata before the probe payload.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsBlockHeader {
+    pub magic: u64,
+    pub version: u32,
+    pub vcpu_id: u32,
+    pub tsc_offset: i64,
+    pub host_tsc_khz: u64,
+    pub probe_count: u32,
+    pub flags: u32,
+    pub reserved: [u8; 24],
+}
+
+impl MetricsBlockHeader {
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut bytes = [0u8; 64];
+        bytes[0..8].copy_from_slice(&self.magic.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.version.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.vcpu_id.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.tsc_offset.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.host_tsc_khz.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.probe_count.to_le_bytes());
+        bytes[36..40].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[40..64].copy_from_slice(&self.reserved);
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; 64]) -> Self {
+        let magic = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let vcpu_id = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let tsc_offset = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let host_tsc_khz = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let probe_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+        let mut reserved = [0u8; 24];
+        reserved.copy_from_slice(&bytes[40..64]);
+        Self {
+            magic,
+            version,
+            vcpu_id,
+            tsc_offset,
+            host_tsc_khz,
+            probe_count,
+            flags,
+            reserved,
+        }
+    }
+}
+
+/// Probe record stored after [`MetricsBlockHeader`] inside each metrics block.
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsProbe {
+    pub probe_id: u16,
+    pub tsc: u64,
+}
+
+pub const MAX_PROBES_PER_BLOCK: usize =
+    (METRICS_BLOCK_SIZE - core::mem::size_of::<MetricsBlockHeader>())
+        / core::mem::size_of::<MetricsProbe>();
+
+const _: () = assert!(core::mem::size_of::<MetricsBlockHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<MetricsProbe>() == 10);
+const _: () = assert!(MAX_PROBES_PER_BLOCK == 403);
 
 /// Computed memory layout for a VM configuration.
 ///
@@ -752,6 +834,41 @@ mod tests {
         assert_eq!(info.phase_sched_tsc, 444);
         let out = info.to_bytes();
         assert_eq!(out, bytes);
+    }
+
+    #[test]
+    fn test_metrics_block_header_round_trip() {
+        let header = MetricsBlockHeader {
+            magic: METRICS_MAGIC,
+            version: METRICS_VERSION,
+            vcpu_id: 7,
+            tsc_offset: -12345,
+            host_tsc_khz: 2_400_000,
+            probe_count: MAX_PROBES_PER_BLOCK as u32,
+            flags: METRICS_FLAG_SEALED,
+            reserved: [0xAB; 24],
+        };
+
+        let bytes = header.to_bytes();
+        let decoded = MetricsBlockHeader::from_bytes(&bytes);
+
+        assert_eq!(decoded, header);
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(decoded.magic, METRICS_MAGIC);
+        assert_eq!(decoded.version, METRICS_VERSION);
+        assert_eq!(decoded.vcpu_id, 7);
+        assert_eq!(decoded.tsc_offset, -12345);
+        assert_eq!(decoded.host_tsc_khz, 2_400_000);
+        assert_eq!(decoded.probe_count as usize, MAX_PROBES_PER_BLOCK);
+        assert_eq!(decoded.flags, METRICS_FLAG_SEALED);
+        assert_eq!(decoded.reserved, [0xAB; 24]);
+    }
+
+    #[test]
+    fn test_metrics_block_layout_constants() {
+        assert_eq!(MAX_PROBES_PER_BLOCK, 403);
+        assert_eq!(metrics_block_addr(0), METRICS_BASE);
+        assert_eq!(metrics_block_addr(3), METRICS_BASE + 3 * METRICS_BLOCK_SIZE as u64);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use kvm_ioctls::VmFd;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -96,6 +96,7 @@ pub struct Vm {
     config: VmConfig,
     pub control: ControlPlane,
     net: NetBackend,
+    tsc_offsets: Vec<i64>,
 }
 
 impl Vm {
@@ -162,6 +163,22 @@ impl Vm {
             vcpus.push(vcpu);
         }
 
+        let mut tsc_offsets = Vec::with_capacity(config.num_vcpus);
+        for (i, vcpu) in vcpus.iter().enumerate() {
+            let tsc_offset =
+                crate::metrics::capture_tsc_offset(vcpu.vcpu_fd()).unwrap_or_else(|e| {
+                    warn!(vcpu_id = i, error = %e, "TSC offset capture failed, using 0");
+                    0
+                });
+            tsc_offsets.push(tsc_offset);
+            crate::metrics::init_metrics_block(
+                &mut memory,
+                i as u32,
+                tsc_offset,
+                config.host_tsc_khz,
+            )?;
+        }
+
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr, config.host_tsc_khz);
         let net = NetBackend::new(memory.host_addr, config.memory_size);
 
@@ -173,6 +190,7 @@ impl Vm {
             config,
             control,
             net,
+            tsc_offsets,
         })
     }
 
@@ -457,6 +475,17 @@ impl Vm {
             new_config.host_tsc_khz,
         );
         self.net = NetBackend::new(self.memory.host_addr, new_config.memory_size);
+
+        // Re-init metrics blocks zeroed by MADV_DONTNEED (tsc_offsets persist from creation)
+        for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
+            crate::metrics::init_metrics_block(
+                &mut self.memory,
+                i as u32,
+                self.tsc_offsets[i],
+                new_config.host_tsc_khz,
+            )?;
+        }
+
         self.config = new_config;
         Ok(())
     }
@@ -485,6 +514,10 @@ impl Vm {
 
     pub fn memory_mut(&mut self) -> &mut MemoryRegion {
         &mut self.memory
+    }
+
+    pub fn tsc_offsets(&self) -> &[i64] {
+        &self.tsc_offsets
     }
 
     pub fn request_park(&mut self, vcpu_id: usize) {

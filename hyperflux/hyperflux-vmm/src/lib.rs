@@ -3,6 +3,7 @@ pub mod kflux;
 pub mod kvm;
 pub mod loader;
 pub mod memory;
+pub mod metrics;
 pub mod net_backend;
 pub mod orchestrator;
 pub mod regs;
