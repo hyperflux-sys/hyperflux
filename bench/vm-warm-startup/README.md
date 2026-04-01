@@ -28,8 +28,9 @@ tick. The difference is *how* the VM is created and booted:
    cycles run. The destroy path calls `vm.take_warm_shell()` and
    `warm_pool.release()`, donating shells back to the pool.
 3. **Benchmark loop** — each iteration calls `hf-ctl create` (which hits
-   `warm_pool.acquire()`), boots the probe, collects `STARTUP_LATENCY_NS` from
-   serial output, and destroys the VM (returning the shell to the pool).
+   `warm_pool.acquire()`), boots the probe, collects probe timestamps via
+   `hf-ctl bench-metrics --vm <id>`, and destroys the VM (returning the shell
+   to the pool).
 
 ## Running
 

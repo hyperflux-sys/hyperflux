@@ -8,14 +8,13 @@ guest binary.
 
 The probe binary is a minimal bare-metal ELF that:
 
-1. Reads the host-side `boot_tsc` timestamp from the `BootInfo` page (written
-   by the VMM at `BOOT_INFO_ADDR + 8` just before spawning vCPU threads).
-2. Captures the current TSC after the guest scheduler has initialized.
-3. Computes the delta and prints `STARTUP_LATENCY_NS=<value>` to the serial
-   console.
-4. Writes the raw cycle delta back to `BootInfo` at offset 16 for programmatic
-   host-side collection.
-5. Executes `hlt` to terminate.
+1. Records boot-phase timestamps via `MetricsWriter` at key milestones: BSS
+   clear, page allocator init, scheduler init, and application entry.
+2. Seals the per-vCPU metrics block and executes `hlt` to terminate.
+
+The host collects probe data via `hf-ctl bench-metrics --vm <id>`, which reads
+the metrics block from guest memory and converts TSC timestamps to nanoseconds
+using the per-vCPU TSC offset captured at VM creation.
 
 The measurement span includes: ELF loading, vCPU register setup, thread
 spawning, barrier synchronization, kFlux core pinning, KVM_RUN entry, BSS
