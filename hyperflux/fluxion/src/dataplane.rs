@@ -103,6 +103,22 @@ pub struct Dataplane {
     pub warm_pool: WarmPool,
 }
 
+fn probe_id_to_name(probe_id: u16) -> &'static str {
+    match probe_id {
+        0x0001 => "BOOT_ENTRY",
+        0x0002 => "BOOT_BSS",
+        0x0003 => "BOOT_PGALLOC",
+        0x0004 => "BOOT_SCHED_INIT",
+        0x0005 => "BOOT_COMPLETE",
+        0x0100 => "PARK_REQUEST",
+        0x0101 => "PARK_ACK",
+        0x0102 => "WAKE_START",
+        0x0103 => "WAKE_COMPLETE",
+        0x8000..=0x8FFF => "APP_BASE",
+        _ => "UNKNOWN",
+    }
+}
+
 impl Dataplane {
     /// Create a new dataplane.
     pub fn new(
@@ -285,6 +301,7 @@ impl Dataplane {
                 core_id,
             } => self.cmd_wake(vm_id, vcpu_id, core_id),
             ApiCommand::SerialOutput { vm_id } => self.cmd_serial_output(vm_id),
+            ApiCommand::BenchMetrics { vm_id } => self.cmd_bench_metrics(vm_id),
         }
     }
 
@@ -758,6 +775,56 @@ impl Dataplane {
         ApiResponse::ok_with_data(
             format!("Serial output for VM {vm_id}"),
             serde_json::json!({ "vm_id": vm_id, "output": text }),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn cmd_bench_metrics(&self, vm_id: VmId) -> ApiResponse {
+        let vm = match self.vms.iter().find(|vm| vm.id == vm_id) {
+            Some(vm) => vm,
+            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        };
+
+        let memory = vm.vm.memory();
+        let num_vcpus = vm.vm.num_vcpus();
+        let mut vcpus_json = Vec::new();
+
+        for vcpu_id in 0..num_vcpus {
+            let collected = hyperflux_vmm::metrics::collect_metrics(
+                memory,
+                vcpu_id as u32,
+                self.host_tsc_khz,
+            );
+
+            if let Some(cm) = collected {
+                let probes: Vec<serde_json::Value> = cm
+                    .probes
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "probe_id": p.probe_id,
+                            "name": probe_id_to_name(p.probe_id),
+                            "guest_tsc": p.guest_tsc,
+                            "host_ns": p.host_ns,
+                        })
+                    })
+                    .collect();
+
+                vcpus_json.push(serde_json::json!({
+                    "vcpu_id": cm.vcpu_id,
+                    "tsc_offset": cm.tsc_offset,
+                    "probes": probes,
+                    "deltas": cm.deltas,
+                }));
+            }
+        }
+
+        ApiResponse::ok_with_data(
+            format!("Bench metrics for VM {vm_id}"),
+            serde_json::json!({
+                "vm_id": vm_id,
+                "vcpus": vcpus_json,
+            }),
         )
     }
 

@@ -62,6 +62,8 @@ pub enum ApiCommand {
     },
     /// Retrieve buffered serial console output for a VM.
     SerialOutput { vm_id: usize },
+    /// Get benchmark probe metrics from guest metrics region.
+    BenchMetrics { vm_id: usize },
 }
 
 /// Response sent back to hf-ctl.
@@ -451,6 +453,16 @@ mod tests {
         let resp = ApiResponse::ok_with_data("created", data);
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"vm_id\":42"));
+    }
+
+    #[test]
+    fn test_parse_bench_metrics_command() {
+        let json = r#"{"cmd":"bench_metrics","vm_id":0}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::BenchMetrics { vm_id } => assert_eq!(vm_id, 0),
+            _ => panic!("Expected BenchMetrics command"),
+        }
     }
 
     #[test]

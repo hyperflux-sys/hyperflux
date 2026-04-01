@@ -127,6 +127,12 @@ enum Command {
         #[arg(long)]
         vm: usize,
     },
+    /// Get benchmark probe metrics from guest metrics region.
+    BenchMetrics {
+        /// VM ID to read metrics from.
+        #[arg(long)]
+        vm: usize,
+    },
     /// Create, load, and boot VM(s) in one step.
     Run {
         /// Path to a TOML config file (single-VM or multi-VM).
@@ -199,6 +205,9 @@ fn main() {
         }
         Command::SerialOutput { vm } => {
             json!({"cmd": "serial_output", "vm_id": vm})
+        }
+        Command::BenchMetrics { vm } => {
+            json!({"cmd": "bench_metrics", "vm_id": vm})
         }
         Command::Run { .. } => {
             // Handled separately below
@@ -666,5 +675,22 @@ mod tests {
         assert_eq!(cmd["vm_id"], 1);
         assert_eq!(cmd["vcpu_id"], 0);
         assert_eq!(cmd["core_id"], 3);
+    }
+
+    #[test]
+    fn test_bench_metrics_command_json() {
+        let cmd = json!({"cmd": "bench_metrics", "vm_id": 0});
+        assert_eq!(cmd["cmd"], "bench_metrics");
+        assert_eq!(cmd["vm_id"], 0);
+    }
+
+    #[test]
+    fn test_cli_parses_bench_metrics() {
+        let cli = Cli::try_parse_from(["hf-ctl", "bench-metrics", "--vm", "3"])
+            .expect("parse bench-metrics command");
+        match cli.command {
+            Command::BenchMetrics { vm } => assert_eq!(vm, 3),
+            _ => panic!("expected BenchMetrics command"),
+        }
     }
 }
