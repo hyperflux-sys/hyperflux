@@ -1,0 +1,332 @@
+//! Integration tests for the warm pool pre-warm mechanism.
+//!
+//! These tests exercise the full lifecycle of warm VM shells:
+//! pre-warming, acquire, boot, shutdown, release, and reuse.
+//!
+//! # Running
+//!
+//! ```sh
+//! cargo test -p fluxion --features lazy-mem --test warm_pool_integration -- --test-threads=1
+//! ```
+
+#![cfg(feature = "lazy-mem")]
+
+use std::path::PathBuf;
+use std::sync::Once;
+
+use fluxion::managed_vm::ManagedVm;
+use fluxion::warm_pool::{WarmPool, WarmPoolConfig};
+use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
+use hyperflux_vmm::vm::VmConfig;
+
+const MB: u64 = 1024 * 1024;
+const HOST_TSC_KHZ: u64 = 3_200_000;
+const TEST_MEMORY: u64 = 32 * MB;
+
+static SIGUSR1_INIT: Once = Once::new();
+
+fn install_sigusr1_handler() {
+    SIGUSR1_INIT.call_once(|| unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    });
+}
+
+/// Returns the path to a guest app binary, if built.
+/// Follows the same pattern as `daemon_e2e.rs`.
+fn guest_app_path(name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(format!(
+            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}",
+            name
+        ));
+    path.exists().then_some(path)
+}
+
+/// Create a WarmPool with a single pre-warmed shell at the given memory size.
+fn pool_with_one_shell(warm_size: u64) -> WarmPool {
+    install_sigusr1_handler();
+    WarmPool::new(
+        WarmPoolConfig {
+            pre_warm_specs: vec![(1, warm_size)],
+            max_vcpus_per_shell: 1,
+            max_shells: 4,
+        },
+        HOST_TSC_KHZ,
+    )
+}
+
+/// Create a VmConfig suitable for booting from a warm shell.
+fn test_vm_config() -> VmConfig {
+    VmConfig {
+        num_vcpus: 1,
+        memory_size: TEST_MEMORY,
+        host_tsc_khz: HOST_TSC_KHZ,
+    }
+}
+
+/// Boot a ManagedVm from a warm shell, run the guest, wait for shutdown,
+/// and return the shell for reuse.
+///
+/// Panics if any step fails.
+#[allow(dead_code)]
+fn boot_and_return_shell(
+    pool: &mut WarmPool,
+    vm_id: usize,
+    elf_path: &std::path::Path,
+) -> fluxion::warm_pool::WarmVmShell {
+    let shell = pool.acquire(TEST_MEMORY).expect("pool should have a shell");
+    let config = test_vm_config();
+    let mut mvm = ManagedVm::from_warm_shell(
+        vm_id,
+        shell,
+        config.clone(),
+        VmPriorityClass::BestEffort,
+        VmSchedulingConfig::default(),
+    )
+    .expect("from_warm_shell should succeed");
+
+    mvm.boot(elf_path, None)
+        .expect("boot from warm shell should succeed");
+    mvm.wait_shutdown();
+
+    let (shell, served_size) = mvm
+        .take_warm_shell()
+        .expect("take_warm_shell should return shell");
+    pool.release(shell, served_size);
+
+    pool.acquire(TEST_MEMORY)
+        .expect("shell should be back in pool after release")
+}
+
+// ── Pre-warm creates shells with parked persistent threads ──
+
+#[test]
+fn test_prewarm_creates_shell_with_parked_threads() {
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+
+    // Pool should contain exactly 1 pre-warmed shell.
+    assert_eq!(pool.len(), 1, "pool should have 1 shell after pre-warm");
+
+    // Acquire the shell and inspect its state.
+    let shell = pool.acquire(TEST_MEMORY).expect("acquire should succeed");
+    assert_eq!(pool.len(), 0, "pool should be empty after acquire");
+
+    // Watermark should match the pre-warm size.
+    assert_eq!(
+        shell.warm_watermark, TEST_MEMORY,
+        "watermark should equal the pre-warmed memory size"
+    );
+
+    // Persistent threads should exist and all be parked.
+    assert_eq!(
+        shell.persistent_threads.len(),
+        1,
+        "shell should have 1 persistent thread"
+    );
+    for (i, thread) in shell.persistent_threads.iter().enumerate() {
+        assert!(
+            thread.is_parked(),
+            "persistent thread {i} should be parked after pre-warm"
+        );
+    }
+
+    // max_vcpus should match config.
+    assert_eq!(shell.max_vcpus, 1, "max_vcpus should be 1");
+}
+
+// ── Full lifecycle — acquire, boot, shutdown, return to pool ──
+
+#[test]
+fn test_full_lifecycle_acquire_boot_destroy_release() {
+    let elf_path = match guest_app_path("simple_halt") {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: simple_halt guest binary not built");
+            return;
+        }
+    };
+
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+    assert_eq!(pool.len(), 1);
+
+    // === Cycle 1: Acquire → boot → shutdown → return ===
+    let shell = pool.acquire(TEST_MEMORY).expect("acquire should succeed");
+    assert_eq!(pool.len(), 0, "pool empty after acquire");
+
+    let config = test_vm_config();
+    let mut mvm = ManagedVm::from_warm_shell(
+        0, // vm_id
+        shell,
+        config,
+        VmPriorityClass::BestEffort,
+        VmSchedulingConfig::default(),
+    )
+    .expect("from_warm_shell should succeed");
+
+    // Boot the VM with the simple_halt guest (enters FluxOS, halts immediately).
+    mvm.boot(&elf_path, None)
+        .expect("warm boot should succeed");
+
+    // Wait for guest to halt.
+    mvm.wait_shutdown();
+
+    // Extract the shell back for pool return.
+    let (shell, served_size) = mvm
+        .take_warm_shell()
+        .expect("take_warm_shell should return shell after warm-origin VM");
+    assert_eq!(served_size, TEST_MEMORY, "served_size should match config");
+
+    // Persistent threads should be parked after shutdown.
+    for (i, thread) in shell.persistent_threads.iter().enumerate() {
+        assert!(
+            thread.is_parked(),
+            "thread {i} should be parked after wait_shutdown"
+        );
+    }
+
+    // Return to pool.
+    pool.release(shell, served_size);
+    assert_eq!(pool.len(), 1, "pool should have 1 shell after release");
+}
+
+// ── Multi-cycle lifecycle — persistent threads survive reuse ──
+
+#[test]
+fn test_multi_cycle_persistent_threads_survive() {
+    let elf_path = match guest_app_path("simple_halt") {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: simple_halt guest binary not built");
+            return;
+        }
+    };
+
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+    let num_cycles = 3;
+
+    for cycle in 0..num_cycles {
+        let shell = pool
+            .acquire(TEST_MEMORY)
+            .unwrap_or_else(|| panic!("acquire should succeed on cycle {cycle}"));
+
+        // Verify threads are alive and parked before boot.
+        for (i, thread) in shell.persistent_threads.iter().enumerate() {
+            assert!(
+                thread.is_parked(),
+                "cycle {cycle}: thread {i} should be parked before boot"
+            );
+        }
+
+        let config = test_vm_config();
+        let mut mvm = ManagedVm::from_warm_shell(
+            cycle,
+            shell,
+            config,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("cycle {cycle}: from_warm_shell failed: {e}"));
+
+        mvm.boot(&elf_path, None)
+            .unwrap_or_else(|e| panic!("cycle {cycle}: boot failed: {e}"));
+        mvm.wait_shutdown();
+
+        let (shell, served_size) = mvm
+            .take_warm_shell()
+            .unwrap_or_else(|| panic!("cycle {cycle}: take_warm_shell returned None"));
+
+        // Threads should be parked after shutdown.
+        for (i, thread) in shell.persistent_threads.iter().enumerate() {
+            assert!(
+                thread.is_parked(),
+                "cycle {cycle}: thread {i} not parked after shutdown"
+            );
+        }
+
+        // Threads should still have live handles.
+        for (i, thread) in shell.persistent_threads.iter().enumerate() {
+            assert!(
+                thread.handle.is_some(),
+                "cycle {cycle}: thread {i} handle is None — thread died"
+            );
+        }
+
+        pool.release(shell, served_size);
+        assert_eq!(
+            pool.len(),
+            1,
+            "cycle {cycle}: pool should have 1 shell after release"
+        );
+    }
+}
+
+// ── Memory isolation — guest memory zeroed between reuses ──
+
+#[test]
+fn test_memory_zeroed_after_release() {
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+
+    // Acquire shell and write a recognizable pattern into guest memory.
+    let mut shell = pool.acquire(TEST_MEMORY).expect("acquire should succeed");
+
+    // Write a non-zero pattern to a guest memory page (offset 0x50000,
+    // well within the 32MB warmed region, past all structures).
+    let pattern_offset: u64 = 0x50000;
+    let pattern: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+    shell
+        .vm
+        .memory_mut()
+        .write_at(pattern_offset, &pattern)
+        .expect("write_at should succeed");
+
+    // Verify the pattern was written.
+    let mem_slice = shell.vm.memory().as_slice();
+    let written = &mem_slice[pattern_offset as usize..pattern_offset as usize + 8];
+    assert_eq!(written, &pattern, "pattern should be written to guest memory");
+
+    // Release the shell — this calls MADV_DONTNEED (zeroes pages) then re-warms.
+    pool.release(shell, TEST_MEMORY);
+
+    // Re-acquire and verify the pattern is gone (memory zeroed by MADV_DONTNEED).
+    let shell = pool.acquire(TEST_MEMORY).expect("re-acquire should succeed");
+    let mem_slice = shell.vm.memory().as_slice();
+    let after_release = &mem_slice[pattern_offset as usize..pattern_offset as usize + 8];
+    assert_eq!(
+        after_release,
+        &[0u8; 8],
+        "guest memory at offset {:#x} should be zeroed after release — \
+         MADV_DONTNEED must clear tenant data",
+        pattern_offset
+    );
+}
+
+// ── Watermark monotonically increases on release ──
+
+#[test]
+fn test_watermark_increases_on_release() {
+    let mut pool = pool_with_one_shell(TEST_MEMORY); // 32MB watermark
+
+    // Acquire — watermark should be 32MB.
+    let shell = pool.acquire(TEST_MEMORY).expect("acquire");
+    assert_eq!(shell.warm_watermark, TEST_MEMORY);
+
+    // Release with a LARGER served_size — watermark should increase.
+    pool.release(shell, 64 * MB);
+    let shell = pool.acquire(TEST_MEMORY).expect("acquire after 64MB release");
+    assert_eq!(
+        shell.warm_watermark,
+        64 * MB,
+        "watermark should increase to 64MB after serving 64MB"
+    );
+
+    // Release with a SMALLER served_size — watermark should NOT decrease.
+    pool.release(shell, 32 * MB);
+    let shell = pool.acquire(TEST_MEMORY).expect("acquire after 32MB release");
+    assert_eq!(
+        shell.warm_watermark,
+        64 * MB,
+        "watermark should stay at 64MB (monotonic — never decreases)"
+    );
+}
