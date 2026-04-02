@@ -6,11 +6,11 @@
 //! Requires the `lazy-mem` feature for mmap-backed memory (MADV_DONTNEED reset).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use hyperflux_vmm::control::ControlPlane;
-use hyperflux_vmm::kflux::KfluxHandle;
+use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::vcpu::{VcpuResetState, VcpuRunResult};
 use hyperflux_vmm::vm::{Vm, VmConfig};
 use hyperflux_vmm::ForcedPreemption;
@@ -27,8 +27,8 @@ pub struct SharedVcpuState {
     pub serial_output: Arc<Mutex<Vec<u8>>>,
     pub kflux: Option<Arc<KfluxHandle>>,
     pub forced_preemption: Arc<ForcedPreemption>,
-    /// Channel for reporting TID on each wake cycle.
-    pub tid_tx: std::sync::mpsc::Sender<(usize, i32)>,
+    pub ready_tx: std::sync::mpsc::Sender<usize>,
+    pub boot_barrier: Option<Arc<Barrier>>,
     /// Golden register state to apply before entering KVM_RUN.
     pub reset_state: VcpuResetState,
     /// Guest entry point address.
@@ -48,6 +48,8 @@ pub type SharedStateHolder = Arc<Mutex<Option<SharedVcpuState>>>;
 /// Instead of spawning/joining threads per boot/destroy cycle (~1-5ms),
 /// threads are created once and park on a condvar between uses (~10µs wake).
 pub struct PersistentVcpuThread {
+    pub tid: i32,
+    pub kflux: Option<Arc<KfluxHandle>>,
     /// Per-thread wake signal (set by boot to unpark this thread).
     pub wake_flag: Arc<AtomicBool>,
     /// Per-thread condvar for selective wake (not a shared barrier).
@@ -71,6 +73,8 @@ impl PersistentVcpuThread {
     /// Create a new persistent thread struct (thread not yet spawned).
     pub fn new() -> Self {
         Self {
+            tid: 0,
+            kflux: None,
             wake_flag: Arc::new(AtomicBool::new(false)),
             wake_condvar: Arc::new((Mutex::new(()), Condvar::new())),
             park_signal: Arc::new(AtomicBool::new(false)),
@@ -82,12 +86,15 @@ impl PersistentVcpuThread {
     }
 
     /// Wake this thread from its parked state.
-    pub fn wake(&self) {
-        self.park_signal.store(false, Ordering::Release);
+    pub fn wake(&self, core: Option<usize>) {
         self.wake_flag.store(true, Ordering::Release);
-        let (lock, cvar) = &*self.wake_condvar;
-        let _guard = lock.lock().unwrap();
-        cvar.notify_one();
+        if let (Some(kflux), Some(core)) = (&self.kflux, core) {
+            let _ = kflux.activate(self.tid, core);
+        } else {
+            let (lock, cvar) = &*self.wake_condvar;
+            let _guard = lock.lock().unwrap();
+            cvar.notify_one();
+        }
     }
 
     /// Signal this thread to exit KVM_RUN and return to park state.
@@ -98,11 +105,14 @@ impl PersistentVcpuThread {
     /// Signal this thread to exit its loop entirely (pool shutdown).
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        // Wake the thread so it can see the shutdown flag
-        self.wake_flag.store(true, Ordering::Release);
-        let (lock, cvar) = &*self.wake_condvar;
-        let _guard = lock.lock().unwrap();
-        cvar.notify_one();
+        if let Some(kflux) = &self.kflux {
+            let _ = kflux.abort_park(self.tid);
+        } else {
+            self.wake_flag.store(true, Ordering::Release);
+            let (lock, cvar) = &*self.wake_condvar;
+            let _guard = lock.lock().unwrap();
+            cvar.notify_one();
+        }
     }
 
     /// Check if the thread is currently parked (waiting on condvar).
@@ -130,24 +140,44 @@ impl Drop for PersistentVcpuThread {
 /// 5. Clears wake_flag and loops back to park
 fn persistent_vcpu_loop(
     mut vcpu: hyperflux_vmm::vcpu::VCpu,
+    kflux: Option<Arc<KfluxHandle>>,
     wake_flag: Arc<AtomicBool>,
     wake_condvar: Arc<(Mutex<()>, Condvar)>,
     park_signal: Arc<AtomicBool>,
     thread_shutdown: Arc<AtomicBool>,
     shared_state: SharedStateHolder,
     warmup_reset: Arc<Mutex<Option<(VcpuResetState, u64, u64)>>>,
+    tid_tx: std::sync::mpsc::Sender<i32>,
+    initial_barrier: Arc<Barrier>,
 ) {
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    let _ = tid_tx.send(tid);
+    drop(tid_tx);
+
+    initial_barrier.wait();
+
     loop {
-        // PARK: wait on condvar until wake_flag is set.
-        let (lock, cvar) = &*wake_condvar;
-        {
+        wake_flag.store(false, Ordering::Release);
+
+        if let Some(ref kflux) = kflux {
+            match kflux.park() {
+                Ok(KfluxParkResult::CoreGranted(_)) => {}
+                Ok(KfluxParkResult::ShutdownAbort) | Err(_) => break,
+            }
+        } else {
+            let (lock, cvar) = &*wake_condvar;
             let mut guard = lock.lock().unwrap();
-            while !wake_flag.load(Ordering::Acquire) {
+            while !wake_flag.load(Ordering::Acquire) && !thread_shutdown.load(Ordering::Acquire) {
                 guard = cvar.wait(guard).unwrap();
             }
+            if thread_shutdown.load(Ordering::Acquire) {
+                break;
+            }
         }
+
+        wake_flag.store(true, Ordering::Release);
+
         if thread_shutdown.load(Ordering::Acquire) {
-            wake_flag.store(false, Ordering::Release);
             break;
         }
 
@@ -160,7 +190,8 @@ fn persistent_vcpu_loop(
                 serial_output: s.serial_output.clone(),
                 kflux: s.kflux.clone(),
                 forced_preemption: s.forced_preemption.clone(),
-                tid_tx: s.tid_tx.clone(),
+                ready_tx: s.ready_tx.clone(),
+                boot_barrier: s.boot_barrier.clone(),
                 reset_state: s.reset_state.clone(),
                 entry_point: s.entry_point,
                 vcpu_stack_top: s.vcpu_stack_top,
@@ -173,13 +204,16 @@ fn persistent_vcpu_loop(
                 // Reset vCPU registers to golden state for this boot cycle.
                 if let Err(e) = state.reset_state.apply(&vcpu, state.entry_point, state.vcpu_stack_top) {
                     warn!(vcpu_id = vcpu.id(), error = %e, "failed to reset vCPU registers");
-                    wake_flag.store(false, Ordering::Release);
                     continue;
                 }
 
-                // Report TID on each wake cycle so boot_warm can collect it.
-                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
-                let _ = state.tid_tx.send((vcpu.id(), tid));
+                park_signal.store(false, Ordering::Release);
+
+                let _ = state.ready_tx.send(vcpu.id());
+
+                if let Some(barrier) = &state.boot_barrier {
+                    barrier.wait();
+                }
 
                 // RUN: enter KVM_RUN loop. Returns when park_signal or shutdown is set.
                 ManagedVm::vcpu_thread_main(
@@ -201,7 +235,6 @@ fn persistent_vcpu_loop(
                 if let Some((reset_state, entry_point, stack_top)) = warmup_state {
                     if let Err(e) = reset_state.apply(&vcpu, entry_point, stack_top) {
                         tracing::warn!(vcpu_id = vcpu.id(), error = %e, "warmup register reset failed");
-                        wake_flag.store(false, Ordering::Release);
                         continue;
                     }
                 }
@@ -219,9 +252,6 @@ fn persistent_vcpu_loop(
             }
         }
 
-        // Work complete — clear wake_flag so is_parked() returns true,
-        // then loop back to condvar wait.
-        wake_flag.store(false, Ordering::Release);
     }
 }
 
@@ -289,7 +319,7 @@ impl WarmVmShell {
     /// `warm_size`, triggering EPT violations that cause KVM to map each
     /// page. After completion, subsequent VM boots on this shell get warm
     /// EPT (~100µs VMRESUME) instead of cold EPT faults.
-    fn warm_kvm_entry(&mut self, warm_size: u64) -> hyperflux_vmm::Result<()> {
+    fn warm_kvm_entry(&mut self, warm_size: u64, warmup_core: Option<usize>) -> hyperflux_vmm::Result<()> {
         if self.persistent_threads.is_empty() {
             return Err(hyperflux_vmm::Error::InvalidConfig(
                 "warm_kvm_entry requires persistent threads".into(),
@@ -314,7 +344,7 @@ impl WarmVmShell {
 
         // Wake thread — it will see None, run simple KVM_RUN loop,
         // EPT-fault on each page read, HLT when done, and re-park.
-        thread.wake();
+        thread.wake(warmup_core);
 
         // Wait for thread to complete warmup and re-park on condvar.
         // With wake_flag clearing moved to end-of-loop-body, is_parked()
@@ -384,16 +414,29 @@ pub struct WarmPool {
     max_vcpus_per_shell: usize,
     /// Host TSC frequency for VmConfig creation.
     host_tsc_khz: u64,
+    kflux: Option<Arc<KfluxHandle>>,
+    warmup_core: Option<usize>,
 }
 
 impl WarmPool {
     /// Create a new warm pool and pre-warm shells per config.
     pub fn new(config: WarmPoolConfig, host_tsc_khz: u64) -> Self {
+        Self::new_with_kflux(config, host_tsc_khz, None, None)
+    }
+
+    pub fn new_with_kflux(
+        config: WarmPoolConfig,
+        host_tsc_khz: u64,
+        kflux: Option<Arc<KfluxHandle>>,
+        warmup_core: Option<usize>,
+    ) -> Self {
         let mut pool = Self {
             shells: Vec::with_capacity(config.max_shells),
             max_shells: config.max_shells,
             max_vcpus_per_shell: config.max_vcpus_per_shell,
             host_tsc_khz,
+            kflux,
+            warmup_core,
         };
 
         // Pre-warm shells
@@ -460,7 +503,9 @@ impl WarmPool {
             .map(|_| PersistentVcpuThread::new())
             .collect();
 
+        let initial_barrier: Arc<Barrier> = Arc::new(Barrier::new(self.max_vcpus_per_shell + 1));
         let vcpus = std::mem::take(&mut vm.vcpus);
+        let mut tid_receivers = Vec::with_capacity(self.max_vcpus_per_shell);
         for (i, vcpu) in vcpus.into_iter().enumerate() {
             let thread = &persistent_threads[i];
             let wake_flag = thread.wake_flag.clone();
@@ -469,23 +514,47 @@ impl WarmPool {
             let thread_shutdown = thread.shutdown.clone();
             let shared_state = thread.shared_state.clone();
             let warmup_reset = thread.warmup_reset.clone();
+            let kflux = self.kflux.clone();
+            let (tid_tx, tid_rx) = std::sync::mpsc::channel::<i32>();
+            let initial_barrier = initial_barrier.clone();
+            tid_receivers.push(tid_rx);
 
             let handle = std::thread::Builder::new()
                 .name(format!("warm-vcpu-{i}"))
                 .spawn(move || {
                     persistent_vcpu_loop(
                         vcpu,
+                        kflux,
                         wake_flag,
                         wake_condvar,
                         park_signal,
                         thread_shutdown,
                         shared_state,
                         warmup_reset,
+                        tid_tx,
+                        initial_barrier,
                     );
                 })
                 .expect("failed to spawn persistent vCPU thread");
 
             persistent_threads[i].handle = Some(handle);
+        }
+
+        for (i, tid_rx) in tid_receivers.into_iter().enumerate() {
+            persistent_threads[i].tid = tid_rx.recv().map_err(|e| {
+                hyperflux_vmm::Error::InvalidConfig(format!(
+                    "failed to collect persistent vCPU thread tid for slot {i}: {e}"
+                ))
+            })?;
+        }
+        initial_barrier.wait();
+
+        if self.kflux.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        for thread in &mut persistent_threads {
+            thread.kflux = self.kflux.clone();
         }
 
         let mut shell = WarmVmShell {
@@ -499,7 +568,7 @@ impl WarmPool {
         // Populate EPT entries by running a minimal guest that touches
         // every page up to warm_memory_size. This converts cold EPT faults
         // (~6.4ms) into warm VMRESUME (~100µs) for the first real boot.
-        shell.warm_kvm_entry(warm_memory_size)?;
+        shell.warm_kvm_entry(warm_memory_size, self.warmup_core)?;
 
         Ok(shell)
     }
@@ -567,7 +636,7 @@ impl WarmPool {
         }
         if !shell.persistent_threads.is_empty() {
             let warm_size = shell.warm_watermark;
-            if let Err(e) = shell.warm_kvm_entry(warm_size) {
+            if let Err(e) = shell.warm_kvm_entry(warm_size, self.warmup_core) {
                 warn!(error = %e, "warm pool release: EPT re-warm failed, returning with cold EPT");
             }
         }
@@ -732,6 +801,8 @@ mod tests {
             max_shells: 8,
             max_vcpus_per_shell: 1,
             host_tsc_khz: 1000000,
+            kflux: None,
+            warmup_core: None,
         };
         for &wm in watermarks {
             pool.insert_sorted(mock_shell(wm));

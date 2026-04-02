@@ -148,7 +148,8 @@ impl Dataplane {
         #[cfg(feature = "lazy-mem")]
         let warm_pool = {
             let pool_config = WarmPoolConfig::default_with_cores(config.vm_cores.len());
-            WarmPool::new(pool_config, host_tsc_khz)
+            let warmup_core = config.vm_cores.first().copied();
+            WarmPool::new_with_kflux(pool_config, host_tsc_khz, kflux.clone(), warmup_core)
         };
 
         let layout_max = MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_STACK_SIZE);
@@ -1620,5 +1621,3 @@ impl Dataplane {
             .collect()
     }
 }
-
-

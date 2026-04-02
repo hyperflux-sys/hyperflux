@@ -498,7 +498,7 @@ impl ManagedVm {
 
         // ── Phase 1: collect TIDs (all threads are alive, blocked on barrier) ──
         drop(tid_tx);
-        self.vcpu_tids = vec![0i32; num_vcpus];
+        self.vcpu_tids = vec![0i32; self.config.num_vcpus];
         for _ in 0..num_vcpus {
             let (vcpu_id, tid) = tid_rx.recv().map_err(|e| {
                 hyperflux_vmm::Error::InvalidConfig(format!(
@@ -549,75 +549,95 @@ impl ManagedVm {
         &mut self,
         boot_pins: &[(usize, usize)],
     ) -> hyperflux_vmm::Result<()> {
-        let num_vcpus = self.config.num_vcpus;
+        let wake_targets: Vec<(usize, Option<usize>)> = if boot_pins.is_empty() {
+            (0..self.config.num_vcpus).map(|vcpu_id| (vcpu_id, None)).collect()
+        } else {
+            boot_pins
+                .iter()
+                .map(|&(vcpu_id, core_id)| (vcpu_id, Some(core_id)))
+                .collect()
+        };
+        let num_vcpus = wake_targets.len();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<usize>();
 
-        // Collect TIDs via channel — threads report TID on each wake cycle.
-        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let boot_barrier = if self.kflux.is_none() {
+            Some(Arc::new(std::sync::Barrier::new(num_vcpus + 1)))
+        } else {
+            None
+        };
 
         let reset_state = self.warm_reset_state.as_ref().ok_or_else(|| {
             hyperflux_vmm::Error::InvalidConfig("warm boot without reset state".into())
         })?.clone();
-
-        // Determine the entry point from the loaded ELF.
         let entry_point = hyperflux_common::GUEST_CODE_START;
 
-        for i in 0..num_vcpus {
-            let stack_offset = (i as u64) * hyperflux_common::VCPU_STACK_SIZE;
+        for &(vcpu_id, _) in &wake_targets {
+            let stack_offset = (vcpu_id as u64) * hyperflux_common::VCPU_STACK_SIZE;
             let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
-            let thread = &self.persistent_threads[i];
+            let thread = &self.persistent_threads[vcpu_id];
 
-            // Update shared state holder — thread reads this after wake.
-            // Includes reset_state so the thread can reset its own vCPU registers.
             *thread.shared_state.lock().unwrap() = Some(SharedVcpuState {
                 shutdown: self.shutdown.clone(),
                 control: self.control.clone(),
                 serial_output: self.serial_output.clone(),
                 kflux: self.kflux.clone(),
                 forced_preemption: self.forced_preemption.clone(),
-                tid_tx: tid_tx.clone(),
+                ready_tx: ready_tx.clone(),
+                boot_barrier: boot_barrier.clone(),
                 reset_state: reset_state.clone(),
                 entry_point,
                 vcpu_stack_top,
                 explicit_wake_trace: self.explicit_wake_trace.clone(),
             });
-
-            // Reset park_signal so threads don't immediately exit KVM_RUN.
-            thread.park_signal.store(false, Ordering::Release);
         }
-        drop(tid_tx); // Drop our copy so recv sees EOF after all threads send.
+        drop(ready_tx);
 
-        // Wake the N active vCPU threads.
-        for i in 0..num_vcpus {
-            self.persistent_threads[i].wake();
+        for &(vcpu_id, core) in &wake_targets {
+            let thread = &self.persistent_threads[vcpu_id];
+            thread.wake(core);
         }
 
-        // Collect TIDs — each thread reports its TID on wake.
-        self.vcpu_tids = vec![0i32; num_vcpus];
+        self.vcpu_tids = vec![0i32; self.config.num_vcpus];
         for _ in 0..num_vcpus {
-            let (vcpu_id, tid) = tid_rx.recv().map_err(|e| {
-                hyperflux_vmm::Error::InvalidConfig(format!(
-                    "Failed to collect vCPU thread id during warm boot: {e}"
-                ))
+            let vcpu_id = ready_rx.recv().map_err(|_| {
+                hyperflux_vmm::Error::InvalidConfig(
+                    "vCPU thread failed to send ready signal — reset_state.apply() may have failed"
+                        .into(),
+                )
             })?;
+            let tid = self.persistent_threads[vcpu_id].tid;
             if vcpu_id < self.vcpu_tids.len() {
                 self.vcpu_tids[vcpu_id] = tid;
             }
         }
 
-        // Pin boot-assigned cores.
-        for &(vcpu_id, core_id) in boot_pins {
-            let tid = self.vcpu_tids[vcpu_id];
-            if tid > 0 {
-                if !Self::pin_tid_to_core(tid, core_id, self.kflux.as_deref()) {
-                    warn!(
-                        vm_id = self.id,
-                        vcpu_id,
-                        core_id,
-                        tid,
-                        "warm boot-time pinning failed — vCPU will start unpinned"
-                    );
+        if let Some(ref barrier) = boot_barrier {
+            for &(vcpu_id, core_id) in boot_pins {
+                let tid = self.vcpu_tids[vcpu_id];
+                if tid > 0 {
+                    unsafe {
+                        let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_ZERO(&mut cpuset);
+                        libc::CPU_SET(core_id, &mut cpuset);
+                        let ret = libc::sched_setaffinity(
+                            tid as libc::pid_t,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &cpuset,
+                        );
+                        if ret != 0 {
+                            warn!(
+                                vm_id = self.id,
+                                vcpu_id,
+                                core_id,
+                                tid,
+                                error = %std::io::Error::last_os_error(),
+                                "condvar boot-time sched_setaffinity failed"
+                            );
+                        }
+                    }
                 }
             }
+            barrier.wait();
         }
 
         debug!(
