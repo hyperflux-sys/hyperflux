@@ -738,4 +738,78 @@ mod tests {
         }
         pool
     }
+
+    #[test]
+    fn test_warmup_guest_code_structure() {
+        let num_pages: u64 = 8192; // 32MB / 4KB
+        let code = build_warmup_guest(num_pages * 4096);
+
+        // Expected structure:
+        // [0..2]   xor edi, edi          → 31 FF
+        // [2..12]  mov rcx, imm64        → 48 B9 <8 bytes le>
+        // [12..14] mov al, [rdi]         → 8A 07       (READ page)
+        // [14..16] mov [rdi], al         → 88 07       (WRITE back)
+        // [16..23] add rdi, 0x1000       → 48 81 C7 00 10 00 00
+        // [23..26] dec rcx               → 48 FF C9
+        // [26..28] jnz .loop (offset 12) → 75 F0       (rel8 = -16)
+        // [28]     hlt                   → F4
+        // [29..31] jmp .halt_loop        → EB FD       (rel8 = -3)
+
+        assert_eq!(code.len(), 31, "warmup guest should be 31 bytes");
+
+        // xor edi, edi
+        assert_eq!(&code[0..2], &[0x31, 0xFF], "xor edi, edi");
+
+        // mov rcx, imm64
+        assert_eq!(&code[2..4], &[0x48, 0xB9], "REX.W + MOV rcx opcode");
+        let loaded_pages = u64::from_le_bytes(code[4..12].try_into().unwrap());
+        assert_eq!(loaded_pages, num_pages, "num_pages immediate");
+
+        // mov al, [rdi] (read)
+        assert_eq!(&code[12..14], &[0x8A, 0x07], "mov al, [rdi]");
+
+        // mov [rdi], al (writeback)
+        assert_eq!(&code[14..16], &[0x88, 0x07], "mov [rdi], al");
+
+        // add rdi, 0x1000
+        assert_eq!(
+            &code[16..23],
+            &[0x48, 0x81, 0xC7, 0x00, 0x10, 0x00, 0x00],
+            "add rdi, 0x1000"
+        );
+
+        // dec rcx
+        assert_eq!(&code[23..26], &[0x48, 0xFF, 0xC9], "dec rcx");
+
+        // jnz .loop (rel8 back to offset 12; from offset 28, rel8 = 12-28 = -16 = 0xF0)
+        assert_eq!(&code[26..28], &[0x75, 0xF0], "jnz .loop");
+
+        // hlt
+        assert_eq!(code[28], 0xF4, "hlt");
+
+        // jmp .halt_loop (rel8 = -3)
+        assert_eq!(&code[29..31], &[0xEB, 0xFD], "jmp .halt_loop");
+    }
+
+    #[test]
+    fn test_warmup_guest_various_sizes() {
+        // 4KB = 1 page
+        let code_4k = build_warmup_guest(4096);
+        let pages_4k = u64::from_le_bytes(code_4k[4..12].try_into().unwrap());
+        assert_eq!(pages_4k, 1);
+
+        // 1MB = 256 pages
+        let code_1m = build_warmup_guest(1024 * 1024);
+        let pages_1m = u64::from_le_bytes(code_1m[4..12].try_into().unwrap());
+        assert_eq!(pages_1m, 256);
+
+        // 1GB = 262144 pages
+        let code_1g = build_warmup_guest(1024 * 1024 * 1024);
+        let pages_1g = u64::from_le_bytes(code_1g[4..12].try_into().unwrap());
+        assert_eq!(pages_1g, 262144);
+
+        // All should produce the same length code (only immediate differs).
+        assert_eq!(code_4k.len(), code_1m.len());
+        assert_eq!(code_1m.len(), code_1g.len());
+    }
 }
