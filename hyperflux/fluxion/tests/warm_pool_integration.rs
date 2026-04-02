@@ -412,3 +412,152 @@ fn test_warm_boot_pinning_verification() {
         .expect("take warm shell");
     pool.release(shell, served_size);
 }
+
+#[test]
+fn test_multi_cycle_warm_boot_pinning_survives_reuse() {
+    let elf_path = match guest_app_path("simple_halt") {
+        Some(p) => p,
+        None => {
+            eprintln!("Skipping: simple_halt binary not found");
+            return;
+        }
+    };
+
+    let available_cores = get_thread_affinity(0);
+    let current_core = unsafe { libc::sched_getcpu() } as usize;
+    let mut non_current_cores = available_cores
+        .into_iter()
+        .filter(|&core| core != current_core);
+    let core_a = match non_current_cores.next() {
+        Some(core) => core,
+        None => {
+            eprintln!("Skipping: need at least 2 non-current cores");
+            return;
+        }
+    };
+    let core_b = match non_current_cores.next() {
+        Some(core) => core,
+        None => {
+            eprintln!("Skipping: need at least 2 non-current cores");
+            return;
+        }
+    };
+
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+
+    for (cycle, target_core) in [core_a, core_b, core_a].into_iter().enumerate() {
+        let shell = pool.acquire(TEST_MEMORY).expect("acquire shell");
+        let mut mvm = ManagedVm::from_warm_shell(
+            cycle,
+            shell,
+            test_vm_config(),
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig::default(),
+        )
+        .expect("from_warm_shell");
+
+        mvm.boot_with_pinned_cores(&elf_path, None, &[(0, target_core)])
+            .expect("boot_with_pinned_cores");
+
+        let tid = mvm.vcpu_tids[0];
+        assert_ne!(tid, 0, "vCPU TID should be set after boot");
+        let affinity = get_thread_affinity(tid);
+        assert_eq!(
+            affinity,
+            std::collections::HashSet::from([target_core]),
+            "cycle {cycle}: vCPU thread should stay pinned to core {target_core}, got {:?}",
+            affinity
+        );
+
+        mvm.wait_shutdown();
+        let (shell, served_size) = mvm
+            .take_warm_shell()
+            .expect("take_warm_shell should return shell");
+        pool.release(shell, served_size);
+    }
+}
+
+#[test]
+fn test_warm_boot_multi_vcpu_pinning() {
+    let elf_path = match guest_app_path("simple_halt") {
+        Some(p) => p,
+        None => {
+            eprintln!("Skipping: simple_halt binary not found");
+            return;
+        }
+    };
+
+    let available_cores = get_thread_affinity(0);
+    let current_core = unsafe { libc::sched_getcpu() } as usize;
+    let mut non_current_cores = available_cores
+        .into_iter()
+        .filter(|&core| core != current_core);
+    let core_x = match non_current_cores.next() {
+        Some(core) => core,
+        None => {
+            eprintln!("Skipping: need at least 2 non-current cores");
+            return;
+        }
+    };
+    let core_y = match non_current_cores.next() {
+        Some(core) => core,
+        None => {
+            eprintln!("Skipping: need at least 2 non-current cores");
+            return;
+        }
+    };
+
+    let mut pool = WarmPool::new(
+        WarmPoolConfig {
+            pre_warm_specs: vec![(1, TEST_MEMORY)],
+            max_vcpus_per_shell: 2,
+            max_shells: 4,
+        },
+        HOST_TSC_KHZ,
+    );
+
+    let shell = pool.acquire(TEST_MEMORY).expect("acquire shell");
+    let mut mvm = ManagedVm::from_warm_shell(
+        0,
+        shell,
+        VmConfig {
+            num_vcpus: 2,
+            memory_size: TEST_MEMORY,
+            host_tsc_khz: HOST_TSC_KHZ,
+        },
+        VmPriorityClass::BestEffort,
+        VmSchedulingConfig::default(),
+    )
+    .expect("from_warm_shell");
+
+    mvm.boot_with_pinned_cores(&elf_path, None, &[(0, core_x), (1, core_y)])
+        .expect("boot_with_pinned_cores");
+
+    let tid0 = mvm.vcpu_tids[0];
+    let tid1 = mvm.vcpu_tids[1];
+    assert_ne!(tid0, 0, "first vCPU TID should be set after boot");
+    assert_ne!(tid1, 0, "second vCPU TID should be set after boot");
+
+    let affinity0 = get_thread_affinity(tid0);
+    let affinity1 = get_thread_affinity(tid1);
+    assert_eq!(
+        affinity0,
+        std::collections::HashSet::from([core_x]),
+        "first vCPU should be pinned to core_x={}, got {:?}",
+        core_x,
+        affinity0
+    );
+    assert_eq!(
+        affinity1,
+        std::collections::HashSet::from([core_y]),
+        "second vCPU should be pinned to core_y={}, got {:?}",
+        core_y,
+        affinity1
+    );
+
+    mvm.wait_shutdown();
+    let (shell, served_size) = mvm
+        .take_warm_shell()
+        .expect("take_warm_shell should return shell");
+    pool.release(shell, served_size);
+}
