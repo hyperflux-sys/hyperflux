@@ -36,6 +36,16 @@ impl MemoryRegion {
                     std::io::Error::last_os_error()
                 )));
             }
+
+            // Disable THP for consistent 4KB EPT fault behavior.
+            // Without this, mmap may back the region with 2MB transparent huge pages,
+            // causing 16 EPT faults (~240μs) instead of 8192 EPT faults (~4ms).
+            // This ensures reproducible benchmarking at the cost of slightly higher
+            // cold-start latency (always 4KB pages).
+            unsafe {
+                libc::madvise(ptr, memory_size as usize, libc::MADV_NOHUGEPAGE);
+            }
+
             ptr as *mut u8
         };
 

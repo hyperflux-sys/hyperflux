@@ -427,7 +427,7 @@ impl Vm {
     #[cfg(feature = "lazy-mem")]
     pub fn reset(&mut self, new_config: VmConfig) -> Result<()> {
         // Release all physical pages from prior VM run
-        self.memory.release_region(0, self.config.memory_size)?;
+        self.memory.release_region(0, self.memory.memory_size)?;
 
         // Rebuild deterministic structures for new config
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
@@ -444,6 +444,37 @@ impl Vm {
         self.net = NetBackend::new(self.memory.host_addr, new_config.memory_size);
 
         // Re-init metrics blocks zeroed by MADV_DONTNEED (tsc_offsets persist from creation)
+        for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
+            crate::metrics::init_metrics_block(
+                &mut self.memory,
+                i as u32,
+                self.tsc_offsets[i],
+                new_config.host_tsc_khz,
+            )?;
+        }
+
+        self.config = new_config;
+        Ok(())
+    }
+
+    /// Reset the VM for reuse from a pre-cleaned warm pool shell.
+    /// Unlike `reset()`, this does NOT call MADV_DONTNEED because the
+    /// shell was already cleaned during pool release. This preserves
+    /// warm EPT entries for fast boot.
+    #[cfg(feature = "lazy-mem")]
+    pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
+        setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
+        let boot_info = BootInfo::new(new_config.memory_size);
+        self.memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
+        Self::install_boot_gdt(&mut self.memory)?;
+
+        self.control = ControlPlane::new(
+            new_config.num_vcpus,
+            self.memory.host_addr,
+            new_config.host_tsc_khz,
+        );
+        self.net = NetBackend::new(self.memory.host_addr, new_config.memory_size);
+
         for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
             crate::metrics::init_metrics_block(
                 &mut self.memory,

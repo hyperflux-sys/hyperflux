@@ -229,8 +229,7 @@ impl ManagedVm {
     ) -> hyperflux_vmm::Result<Self> {
         let num_vcpus = config.num_vcpus;
 
-        // Reset memory layout for the new tenant (MADV_DONTNEED + page table rebuild).
-        shell.vm.reset(config.clone())?;
+        shell.vm.reset_warm(config.clone())?;
 
         // Re-apply golden register state to each active vCPU slot.
         // When persistent threads own the VCpus (handle is Some), the vcpus

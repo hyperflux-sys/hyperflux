@@ -60,6 +60,11 @@ pub struct PersistentVcpuThread {
     pub handle: Option<JoinHandle<()>>,
     /// Per-boot shared state populated by boot_warm before wake.
     pub shared_state: SharedStateHolder,
+    /// Register reset state for EPT re-warming. When the pool re-warms a
+    /// shell during release, the persistent thread needs to reset vCPU
+    /// registers before running the warmup guest. Set by warm_kvm_entry,
+    /// consumed by persistent_vcpu_loop.
+    pub warmup_reset: Arc<Mutex<Option<(VcpuResetState, u64, u64)>>>,
 }
 
 impl PersistentVcpuThread {
@@ -72,6 +77,7 @@ impl PersistentVcpuThread {
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
             shared_state: Arc::new(Mutex::new(None)),
+            warmup_reset: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -129,6 +135,7 @@ fn persistent_vcpu_loop(
     park_signal: Arc<AtomicBool>,
     thread_shutdown: Arc<AtomicBool>,
     shared_state: SharedStateHolder,
+    warmup_reset: Arc<Mutex<Option<(VcpuResetState, u64, u64)>>>,
 ) {
     loop {
         // PARK: wait on condvar until wake_flag is set.
@@ -190,6 +197,15 @@ fn persistent_vcpu_loop(
                 // Warmup mode: simple KVM_RUN until HLT.
                 // The warmup guest reads one byte per 4KB page (triggering EPT
                 // population by KVM) then HLTs. No ControlPlane interaction.
+                let warmup_state = warmup_reset.lock().unwrap().take();
+                if let Some((reset_state, entry_point, stack_top)) = warmup_state {
+                    if let Err(e) = reset_state.apply(&vcpu, entry_point, stack_top) {
+                        tracing::warn!(vcpu_id = vcpu.id(), error = %e, "warmup register reset failed");
+                        wake_flag.store(false, Ordering::Release);
+                        continue;
+                    }
+                }
+
                 loop {
                     match vcpu.run() {
                         Ok(VcpuRunResult::Halt) => break,
@@ -217,7 +233,7 @@ fn persistent_vcpu_loop(
 /// the guest HLTs in a tight loop (safe for KVM re-entry).
 fn build_warmup_guest(warm_size: u64) -> Vec<u8> {
     let num_pages = warm_size / 4096;
-    let mut code = Vec::with_capacity(30);
+    let mut code = Vec::with_capacity(32);
 
     // xor edi, edi              ; rdi = 0 (start address, zero-extends)
     code.extend_from_slice(&[0x31, 0xFF]);
@@ -227,18 +243,23 @@ fn build_warmup_guest(warm_size: u64) -> Vec<u8> {
     code.extend_from_slice(&num_pages.to_le_bytes());
     // .loop:                     ; offset 12
     //   mov al, [rdi]           ; READ page → EPT fault → KVM maps it
-    //   (read, not write — avoids corrupting page tables at low addresses)
     code.extend_from_slice(&[0x8A, 0x07]);
+    //   mov [rdi], al           ; WRITE same byte back → forces real writable page
+    //   (after MADV_DONTNEED all bytes are 0; writeback is a no-op for data
+    //    but forces the kernel to allocate a real writable page instead of
+    //    mapping the shared zero-page read-only, which would cause COW faults
+    //    on the next VM boot and destroy the warm-EPT benefit)
+    code.extend_from_slice(&[0x88, 0x07]);
     //   add rdi, 0x1000         ; next page
     code.extend_from_slice(&[0x48, 0x81, 0xC7, 0x00, 0x10, 0x00, 0x00]);
     //   dec rcx
     code.extend_from_slice(&[0x48, 0xFF, 0xC9]);
-    //   jnz .loop               ; rel8 = -14 (0xF2): target=12, next_ip=26
-    code.extend_from_slice(&[0x75, 0xF2]);
-    // .halt_loop:                ; offset 26
+    //   jnz .loop               ; rel8 = -16 (0xF0): target=12, next_ip=28
+    code.extend_from_slice(&[0x75, 0xF0]);
+    // .halt_loop:                ; offset 28
     //   hlt
     code.push(0xF4);
-    //   jmp .halt_loop           ; rel8 = -3 (0xFD): target=26, next_ip=29
+    //   jmp .halt_loop           ; rel8 = -3 (0xFD): target=28, next_ip=31
     code.extend_from_slice(&[0xEB, 0xFD]);
 
     code
@@ -284,6 +305,12 @@ impl WarmVmShell {
         // Signal warmup mode: shared_state = None tells persistent_vcpu_loop
         // to use the simple KVM_RUN-until-HLT path (no ControlPlane needed).
         *thread.shared_state.lock().unwrap() = None;
+
+        *thread.warmup_reset.lock().unwrap() = Some((
+            self.reset_state.clone(),
+            hyperflux_common::GUEST_CODE_START,
+            hyperflux_common::STACK_TOP,
+        ));
 
         // Wake thread — it will see None, run simple KVM_RUN loop,
         // EPT-fault on each page read, HLT when done, and re-park.
@@ -441,6 +468,7 @@ impl WarmPool {
             let park_signal = thread.park_signal.clone();
             let thread_shutdown = thread.shutdown.clone();
             let shared_state = thread.shared_state.clone();
+            let warmup_reset = thread.warmup_reset.clone();
 
             let handle = std::thread::Builder::new()
                 .name(format!("warm-vcpu-{i}"))
@@ -452,6 +480,7 @@ impl WarmPool {
                         park_signal,
                         thread_shutdown,
                         shared_state,
+                        warmup_reset,
                     );
                 })
                 .expect("failed to spawn persistent vCPU thread");
@@ -522,6 +551,26 @@ impl WarmPool {
     pub fn release(&mut self, mut shell: WarmVmShell, served_size: u64) {
         // Watermark monotonically increases
         shell.warm_watermark = shell.warm_watermark.max(served_size);
+
+        let reset_config = VmConfig {
+            num_vcpus: shell.max_vcpus,
+            memory_size: shell
+                .vm
+                .memory()
+                .memory_size
+                .min(hyperflux_common::MAX_SUPPORTED_MEMORY),
+            host_tsc_khz: self.host_tsc_khz,
+        };
+        if let Err(e) = shell.vm.reset(reset_config) {
+            warn!(error = %e, "warm pool release: failed to reset shell, dropping");
+            return;
+        }
+        if !shell.persistent_threads.is_empty() {
+            let warm_size = shell.warm_watermark;
+            if let Err(e) = shell.warm_kvm_entry(warm_size) {
+                warn!(error = %e, "warm pool release: EPT re-warm failed, returning with cold EPT");
+            }
+        }
 
         // Evict lowest-watermark shell if at capacity
         if self.shells.len() >= self.max_shells {
