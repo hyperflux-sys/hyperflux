@@ -162,7 +162,16 @@ fn persistent_vcpu_loop(
         if let Some(ref kflux) = kflux {
             match kflux.park() {
                 Ok(KfluxParkResult::CoreGranted(_)) => {}
-                Ok(KfluxParkResult::ShutdownAbort) | Err(_) => break,
+                Ok(KfluxParkResult::ShutdownAbort) | Err(_) => {
+                    if thread_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Spurious EINTR (e.g., SIGUSR1 from ManagedVm::signal_vcpu_threads
+                    // during normal VM shutdown). Not a pool-level shutdown — retry park
+                    // immediately. Do NOT fall through to wake_flag.store(true) which
+                    // would incorrectly signal "awake" and run stale vcpu_thread_main.
+                    continue;
+                }
             }
         } else {
             let (lock, cvar) = &*wake_condvar;
@@ -341,6 +350,16 @@ impl WarmVmShell {
             hyperflux_common::GUEST_CODE_START,
             hyperflux_common::STACK_TOP,
         ));
+
+        // kFlux requires PF_KFLUX_PARKED to be set (via kflux.park() IOCTL) before
+        // kflux_do_activate() will actually pin and wake the thread. The thread sets
+        // wake_flag=false (is_parked()=true) just BEFORE calling kflux.park(), creating
+        // a tiny race window where wait_shutdown() may have exited but the thread has
+        // not yet entered the IOCTL. Give the thread time to complete the park call.
+        // This matches the pattern in create_shell() (see lines 558-560).
+        if thread.kflux.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
 
         // Wake thread — it will see None, run simple KVM_RUN loop,
         // EPT-fault on each page read, HLT when done, and re-park.
