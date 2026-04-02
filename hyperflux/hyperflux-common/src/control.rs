@@ -84,7 +84,9 @@ impl VcpuControlTiming {
         Self {
             inactive_queue_delay_ns: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
             last_park_latency_ns: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            event_seq: Self::decode_event_seq(u32::from_le_bytes(bytes[16..20].try_into().unwrap())),
+            event_seq: Self::decode_event_seq(u32::from_le_bytes(
+                bytes[16..20].try_into().unwrap(),
+            )),
             reserved: bytes[20..28].try_into().unwrap(),
         }
     }

@@ -202,7 +202,7 @@ elf = "app"
         assert_eq!(spec.max_cores, 4);
         assert_eq!(spec.memory, 128); // unchanged
         assert_eq!(spec.elf, PathBuf::from("override.elf"));
-        assert_eq!(spec.priority, "latency-critical");  // merge_cli_overrides passes through raw value
+        assert_eq!(spec.priority, "latency-critical"); // merge_cli_overrides passes through raw value
         assert_eq!(spec.initial_cores, Some(2));
         assert!(spec.autostart);
     }

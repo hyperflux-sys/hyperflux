@@ -14,8 +14,7 @@ use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE,
-    layout::BootInfo,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE, layout::BootInfo,
 };
 
 const GDT_NULL: u64 = 0x0000_0000_0000_0000;
@@ -432,7 +431,8 @@ impl Vm {
         // Rebuild deterministic structures for new config
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         let boot_info = BootInfo::new(new_config.memory_size);
-        self.memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
+        self.memory
+            .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
         Self::install_boot_gdt(&mut self.memory)?;
 
         // Rebuild control plane and net backend for new vCPU count
@@ -465,7 +465,8 @@ impl Vm {
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         let boot_info = BootInfo::new(new_config.memory_size);
-        self.memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
+        self.memory
+            .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
         Self::install_boot_gdt(&mut self.memory)?;
 
         self.control = ControlPlane::new(
@@ -650,7 +651,11 @@ mod tests {
             ..VmConfig::default()
         };
         let result = Vm::new(config);
-        assert!(result.is_ok(), "Failed to create 256MB VM: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "Failed to create 256MB VM: {:?}",
+            result.err()
+        );
     }
 
     #[test]
@@ -661,7 +666,11 @@ mod tests {
             ..VmConfig::default()
         };
         let result = Vm::new(config);
-        assert!(result.is_ok(), "Failed to create 1GB VM: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "Failed to create 1GB VM: {:?}",
+            result.err()
+        );
     }
 
     #[test]
@@ -690,9 +699,7 @@ mod tests {
         let vm = Vm::new(config).unwrap();
         let mem = vm.memory().as_slice();
         let offset = BOOT_INFO_ADDR as usize;
-        let memory_size = u64::from_le_bytes(
-            mem[offset..offset + 8].try_into().unwrap()
-        );
+        let memory_size = u64::from_le_bytes(mem[offset..offset + 8].try_into().unwrap());
         assert_eq!(memory_size, 0x10000000);
     }
 
@@ -702,9 +709,7 @@ mod tests {
         let vm = Vm::new(config).unwrap();
         let mem = vm.memory().as_slice();
         let offset = BOOT_INFO_ADDR as usize;
-        let memory_size = u64::from_le_bytes(
-            mem[offset..offset + 8].try_into().unwrap()
-        );
+        let memory_size = u64::from_le_bytes(mem[offset..offset + 8].try_into().unwrap());
         assert_eq!(memory_size, 0x2000000);
     }
 

@@ -104,11 +104,7 @@ fn boot_and_return_shell(
 fn get_thread_affinity(tid: i32) -> std::collections::HashSet<usize> {
     let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     let ret = unsafe {
-        libc::sched_getaffinity(
-            tid,
-            std::mem::size_of::<libc::cpu_set_t>(),
-            &mut cpuset,
-        )
+        libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut cpuset)
     };
     assert_eq!(ret, 0, "sched_getaffinity failed for tid {tid}");
     let mut set = std::collections::HashSet::new();
@@ -186,8 +182,7 @@ fn test_full_lifecycle_acquire_boot_destroy_release() {
     .expect("from_warm_shell should succeed");
 
     // Boot the VM with the simple_halt guest (enters FluxOS, halts immediately).
-    mvm.boot(&elf_path, None)
-        .expect("warm boot should succeed");
+    mvm.boot(&elf_path, None).expect("warm boot should succeed");
 
     // Wait for guest to halt.
     mvm.wait_shutdown();
@@ -304,18 +299,22 @@ fn test_memory_zeroed_after_release() {
     // Verify the pattern was written.
     let mem_slice = shell.vm.memory().as_slice();
     let written = &mem_slice[pattern_offset as usize..pattern_offset as usize + 8];
-    assert_eq!(written, &pattern, "pattern should be written to guest memory");
+    assert_eq!(
+        written, &pattern,
+        "pattern should be written to guest memory"
+    );
 
     // Release the shell — this calls MADV_DONTNEED (zeroes pages) then re-warms.
     pool.release(shell, TEST_MEMORY);
 
     // Re-acquire and verify the pattern is gone (memory zeroed by MADV_DONTNEED).
-    let shell = pool.acquire(TEST_MEMORY).expect("re-acquire should succeed");
+    let shell = pool
+        .acquire(TEST_MEMORY)
+        .expect("re-acquire should succeed");
     let mem_slice = shell.vm.memory().as_slice();
     let after_release = &mem_slice[pattern_offset as usize..pattern_offset as usize + 8];
     assert_eq!(
-        after_release,
-        &[0u8; 8],
+        after_release, &[0u8; 8],
         "guest memory at offset {:#x} should be zeroed after release — \
          MADV_DONTNEED must clear tenant data",
         pattern_offset
@@ -334,7 +333,9 @@ fn test_watermark_increases_on_release() {
 
     // Release with a LARGER served_size — watermark should increase.
     pool.release(shell, 64 * MB);
-    let shell = pool.acquire(TEST_MEMORY).expect("acquire after 64MB release");
+    let shell = pool
+        .acquire(TEST_MEMORY)
+        .expect("acquire after 64MB release");
     assert_eq!(
         shell.warm_watermark,
         64 * MB,
@@ -343,7 +344,9 @@ fn test_watermark_increases_on_release() {
 
     // Release with a SMALLER served_size — watermark should NOT decrease.
     pool.release(shell, 32 * MB);
-    let shell = pool.acquire(TEST_MEMORY).expect("acquire after 32MB release");
+    let shell = pool
+        .acquire(TEST_MEMORY)
+        .expect("acquire after 32MB release");
     assert_eq!(
         shell.warm_watermark,
         64 * MB,
@@ -407,9 +410,7 @@ fn test_warm_boot_pinning_verification() {
     );
 
     mvm.wait_shutdown();
-    let (shell, served_size) = mvm
-        .take_warm_shell()
-        .expect("take warm shell");
+    let (shell, served_size) = mvm.take_warm_shell().expect("take warm shell");
     pool.release(shell, served_size);
 }
 

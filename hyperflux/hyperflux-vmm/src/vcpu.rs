@@ -1,4 +1,4 @@
-use kvm_bindings::{kvm_interrupt, kvm_mp_state, kvm_regs, kvm_sregs, KVM_MP_STATE_RUNNABLE};
+use kvm_bindings::{KVM_MP_STATE_RUNNABLE, kvm_interrupt, kvm_mp_state, kvm_regs, kvm_sregs};
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};

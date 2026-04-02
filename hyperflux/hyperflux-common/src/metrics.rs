@@ -47,7 +47,10 @@ mod tests {
     #[test]
     fn test_tsc_conversion_basic() {
         assert_eq!(guest_tsc_to_host_ns(1_000_000, 0, 3_200_000), 312_500);
-        assert_eq!(guest_tsc_to_host_ns(1_000_000, 1_000_000, 3_200_000), 625_000);
+        assert_eq!(
+            guest_tsc_to_host_ns(1_000_000, 1_000_000, 3_200_000),
+            625_000
+        );
         assert_eq!(tsc_to_ns(1_000_000, 3_200_000), 312_500);
         assert_eq!(tsc_to_ns(2_000_000, 3_200_000), 625_000);
     }

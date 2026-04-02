@@ -5,13 +5,13 @@
 //! - [`init_metrics_block`]: Zero and initialize a per-vCPU metrics block header
 //! - [`collect_metrics`]: Parse metrics blocks and resolve probes to host nanoseconds
 
-use kvm_bindings::{kvm_msr_entry, Msrs};
+use kvm_bindings::{Msrs, kvm_msr_entry};
 use kvm_ioctls::VcpuFd;
 
 use crate::memory::MemoryRegion;
 use hyperflux_common::layout::{
-    MetricsBlockHeader, MetricsProbe, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, METRICS_MAGIC,
-    METRICS_VERSION, MAX_PROBES_PER_BLOCK, metrics_block_addr,
+    MAX_PROBES_PER_BLOCK, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, METRICS_MAGIC, METRICS_VERSION,
+    MetricsBlockHeader, MetricsProbe, metrics_block_addr,
 };
 use hyperflux_common::metrics::{ResolvedProbe, guest_tsc_to_host_ns, tsc_to_ns};
 
@@ -227,8 +227,7 @@ mod tests {
     fn test_init_metrics_block_writes_correct_header() {
         let mut memory = test_memory();
 
-        init_metrics_block(&mut memory, 0, -5000, 3_200_000)
-            .expect("init_metrics_block failed");
+        init_metrics_block(&mut memory, 0, -5000, 3_200_000).expect("init_metrics_block failed");
 
         let slice = memory.as_slice();
         let gpa = METRICS_BASE as usize;
@@ -251,8 +250,7 @@ mod tests {
     fn test_collect_metrics_parses_probes_correctly() {
         let mut memory = test_memory();
 
-        init_metrics_block(&mut memory, 0, 0, 3_200_000)
-            .expect("init_metrics_block failed");
+        init_metrics_block(&mut memory, 0, 0, 3_200_000).expect("init_metrics_block failed");
 
         let gpa = METRICS_BASE as usize;
         let mem = memory.as_mut_slice();
@@ -309,8 +307,7 @@ mod tests {
     fn test_overflow_protection_max_probes() {
         let mut memory = test_memory();
 
-        init_metrics_block(&mut memory, 0, 0, 3_200_000)
-            .expect("init_metrics_block failed");
+        init_metrics_block(&mut memory, 0, 0, 3_200_000).expect("init_metrics_block failed");
 
         let gpa = METRICS_BASE as usize;
 

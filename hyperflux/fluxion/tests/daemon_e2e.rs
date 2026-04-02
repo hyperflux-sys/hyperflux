@@ -25,9 +25,9 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -198,18 +198,15 @@ impl FluxionDaemonHandle {
         let control_thread = thread::Builder::new()
             .name("test-ctrl".to_string())
             .spawn(move || {
+                use fluxion::control::InternalCommand;
                 use std::io::{BufRead, BufReader, Write};
                 use std::os::unix::fs::PermissionsExt;
                 use std::os::unix::net::UnixListener;
-                use fluxion::control::InternalCommand;
 
-                let listener = UnixListener::bind(&ctrl_socket)
-                    .expect("bind test control socket");
+                let listener = UnixListener::bind(&ctrl_socket).expect("bind test control socket");
                 listener.set_nonblocking(true).expect("set non-blocking");
-                let _ = std::fs::set_permissions(
-                    &ctrl_socket,
-                    std::fs::Permissions::from_mode(0o666),
-                );
+                let _ =
+                    std::fs::set_permissions(&ctrl_socket, std::fs::Permissions::from_mode(0o666));
 
                 while !ctrl_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -221,7 +218,9 @@ impl FluxionDaemonHandle {
                             for line in reader.lines() {
                                 let Ok(line) = line else { break };
                                 let line = line.trim().to_owned();
-                                if line.is_empty() { continue; }
+                                if line.is_empty() {
+                                    continue;
+                                }
 
                                 let resp = match serde_json::from_str::<ApiCommand>(&line) {
                                     Ok(cmd) => {
@@ -233,8 +232,9 @@ impl FluxionDaemonHandle {
                                         if cmd_tx.send(internal).is_err() {
                                             ApiResponse::error("Dataplane not running")
                                         } else {
-                                            resp_rx.recv()
-                                                .unwrap_or_else(|_| ApiResponse::error("No response"))
+                                            resp_rx.recv().unwrap_or_else(|_| {
+                                                ApiResponse::error("No response")
+                                            })
                                         }
                                     }
                                     Err(e) => ApiResponse::error(format!("Invalid JSON: {e}")),
@@ -277,8 +277,7 @@ impl FluxionDaemonHandle {
     /// Send one JSON command over the socket and return the parsed response.
     fn send_cmd(&self, cmd: &ApiCommand) -> ApiResponse {
         let json = serde_json::to_string(cmd).expect("serialize command");
-        let mut stream =
-            UnixStream::connect(&self.socket_path).expect("connect to daemon socket");
+        let mut stream = UnixStream::connect(&self.socket_path).expect("connect to daemon socket");
         stream
             .write_all(format!("{json}\n").as_bytes())
             .expect("write command");
@@ -331,8 +330,7 @@ impl Drop for FluxionDaemonHandle {
 
 /// Returns the cores visible to this process (via `sched_getaffinity`).
 fn available_cores() -> Vec<usize> {
-    hyperflux_vmm::VCpu::get_current_affinity()
-        .unwrap_or_else(|_| vec![0])
+    hyperflux_vmm::VCpu::get_current_affinity().unwrap_or_else(|_| vec![0])
 }
 
 /// Send a `Create` command and assert success, returning the assigned VM ID.
@@ -407,7 +405,10 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
         .expect("list data");
     assert_eq!(vms.len(), 1, "expected exactly 1 VM");
     assert_eq!(vms[0]["id"], vm_id, "vm_id mismatch");
-    assert_eq!(vms[0]["status"], "created", "expected status=created before boot");
+    assert_eq!(
+        vms[0]["status"], "created",
+        "expected status=created before boot"
+    );
 
     // ── Boot ────────────────────────────────────────────────────────────────
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
@@ -437,7 +438,8 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     let info_data = info_resp.data.as_ref().expect("info data");
     assert!(
         info_data.get("num_vms").is_some(),
-        "info should include num_vms (got: {})", info_data
+        "info should include num_vms (got: {})",
+        info_data
     );
 
     // ── Metrics ────────────────────────────────────────────────────────────
@@ -496,7 +498,11 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
         vm_id,
         elf_path: simple_boot.to_str().unwrap().to_owned(),
     });
-    assert!(boot_resp.success, "Boot (kFlux) failed: {:?}", boot_resp.message);
+    assert!(
+        boot_resp.success,
+        "Boot (kFlux) failed: {:?}",
+        boot_resp.message
+    );
 
     // Verify the dataplane did open the kFlux handle (daemon spawned with real kFlux)
     let info_resp = daemon.send_cmd(&ApiCommand::Info);
@@ -507,7 +513,11 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
     );
 
     let destroy_resp = daemon.send_cmd(&ApiCommand::Destroy { vm_id });
-    assert!(destroy_resp.success, "Destroy (kFlux) failed: {:?}", destroy_resp.message);
+    assert!(
+        destroy_resp.success,
+        "Destroy (kFlux) failed: {:?}",
+        destroy_resp.message
+    );
 
     daemon.stop();
 }
@@ -584,18 +594,30 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     thread::sleep(Duration::from_millis(50));
 
     // ── Metrics for each VM (may be empty if VMs not Running yet) ───────────
-    let m0 = daemon.send_cmd(&ApiCommand::Metrics { vm_id: Some(vm0_id) });
+    let m0 = daemon.send_cmd(&ApiCommand::Metrics {
+        vm_id: Some(vm0_id),
+    });
     // Metrics returns success:false only if VM not found or faulted;
     // an empty array is a valid (no running vCPUs) response.
     assert!(
-        m0.success || m0.message.as_deref().map_or(false, |m| m.contains("not found")),
+        m0.success
+            || m0
+                .message
+                .as_deref()
+                .map_or(false, |m| m.contains("not found")),
         "Metrics VM0 failed unexpectedly: {:?}",
         m0.message
     );
 
-    let m1 = daemon.send_cmd(&ApiCommand::Metrics { vm_id: Some(vm1_id) });
+    let m1 = daemon.send_cmd(&ApiCommand::Metrics {
+        vm_id: Some(vm1_id),
+    });
     assert!(
-        m1.success || m1.message.as_deref().map_or(false, |m| m.contains("not found")),
+        m1.success
+            || m1
+                .message
+                .as_deref()
+                .map_or(false, |m| m.contains("not found")),
         "Metrics VM1 failed unexpectedly: {:?}",
         m1.message
     );
@@ -618,7 +640,10 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
             if vm_id_val == vm0_id as u64 {
                 assert_eq!(entry["priority"], "best_effort", "VM0 priority mismatch");
             } else if vm_id_val == vm1_id as u64 {
-                assert_eq!(entry["priority"], "latency_critical", "VM1 priority mismatch");
+                assert_eq!(
+                    entry["priority"], "latency_critical",
+                    "VM1 priority mismatch"
+                );
             }
         }
     }
@@ -661,7 +686,11 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
         initial_cores: Some(1), // only 1 core initially
         autostart: false,
     });
-    assert!(create_resp.success, "Create failed: {:?}", create_resp.message);
+    assert!(
+        create_resp.success,
+        "Create failed: {:?}",
+        create_resp.message
+    );
     let vm_id = create_resp
         .data
         .as_ref()

@@ -385,11 +385,7 @@ impl Orchestrator {
         }
 
         VmMetrics::from_vcpus_with_priority_and_scheduling(
-            vm_id,
-            priority,
-            scheduling,
-            num_vcpus,
-            vcpus,
+            vm_id, priority, scheduling, num_vcpus, vcpus,
         )
     }
 

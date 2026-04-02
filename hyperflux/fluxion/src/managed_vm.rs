@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
+#[cfg(feature = "lazy-mem")]
+use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
-use hyperflux_vmm::vcpu::VcpuRunResult;
-use hyperflux_vmm::vm::{Vm, VmConfig};
 #[cfg(feature = "lazy-mem")]
 use hyperflux_vmm::vcpu::VcpuResetState;
-#[cfg(feature = "lazy-mem")]
-use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
+use hyperflux_vmm::vcpu::VcpuRunResult;
+use hyperflux_vmm::vm::{Vm, VmConfig};
 use hyperflux_vmm::{ForcedPreemption, control::TransitionError};
 use tracing::{debug, error, info, warn};
 
@@ -169,12 +169,7 @@ impl ManagedVm {
         config: VmConfig,
         priority: VmPriorityClass,
     ) -> hyperflux_vmm::Result<Self> {
-        Self::new_with_priority_and_scheduling(
-            id,
-            config,
-            priority,
-            VmSchedulingConfig::default(),
-        )
+        Self::new_with_priority_and_scheduling(id, config, priority, VmSchedulingConfig::default())
     }
 
     /// Create a new managed VM with explicit host-side scheduling policy.
@@ -388,10 +383,7 @@ impl ManagedVm {
         }
 
         let num_vcpus = self.vm.num_vcpus();
-        hyperflux_vmm::metrics::set_boot_start_tsc(
-            self.vm.memory_mut(),
-            num_vcpus,
-        );
+        hyperflux_vmm::metrics::set_boot_start_tsc(self.vm.memory_mut(), num_vcpus);
 
         // Spawn vCPU threads — the barrier inside guarantees all threads
         // are alive and pinned before any thread enters KVM_RUN.
@@ -429,10 +421,7 @@ impl ManagedVm {
     /// chance to `sched_setaffinity` (or kFlux-activate) the initial
     /// vCPUs on their assigned cores.  Once all threads are pinned the
     /// barrier is released and guest execution begins.
-    fn spawn_vcpu_threads(
-        &mut self,
-        boot_pins: &[(usize, usize)],
-    ) -> hyperflux_vmm::Result<()> {
+    fn spawn_vcpu_threads(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<()> {
         let mut vcpus = std::mem::take(&mut self.vm.vcpus);
         let num_vcpus = vcpus.len();
 
@@ -545,12 +534,11 @@ impl ManagedVm {
     /// persistent threads read, resets vCPU registers, wakes threads via
     /// condvar, collects TIDs, and applies boot pins.
     #[cfg(feature = "lazy-mem")]
-    fn boot_warm(
-        &mut self,
-        boot_pins: &[(usize, usize)],
-    ) -> hyperflux_vmm::Result<()> {
+    fn boot_warm(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<()> {
         let wake_targets: Vec<(usize, Option<usize>)> = if boot_pins.is_empty() {
-            (0..self.config.num_vcpus).map(|vcpu_id| (vcpu_id, None)).collect()
+            (0..self.config.num_vcpus)
+                .map(|vcpu_id| (vcpu_id, None))
+                .collect()
         } else {
             boot_pins
                 .iter()
@@ -566,9 +554,13 @@ impl ManagedVm {
             None
         };
 
-        let reset_state = self.warm_reset_state.as_ref().ok_or_else(|| {
-            hyperflux_vmm::Error::InvalidConfig("warm boot without reset state".into())
-        })?.clone();
+        let reset_state = self
+            .warm_reset_state
+            .as_ref()
+            .ok_or_else(|| {
+                hyperflux_vmm::Error::InvalidConfig("warm boot without reset state".into())
+            })?
+            .clone();
         let entry_point = hyperflux_common::GUEST_CODE_START;
 
         for &(vcpu_id, _) in &wake_targets {
@@ -594,7 +586,7 @@ impl ManagedVm {
 
         for &(vcpu_id, core) in &wake_targets {
             let thread = &self.persistent_threads[vcpu_id];
-            thread.wake(core);
+            thread.wake(core, "warm boot")?;
         }
 
         self.vcpu_tids = vec![0i32; self.config.num_vcpus];
@@ -1012,8 +1004,7 @@ impl ManagedVm {
                 if wait_loops % 1000 == 0 {
                     warn!(
                         vm_id = self.id,
-                        wait_loops,
-                        "warm shutdown still waiting for threads to park"
+                        wait_loops, "warm shutdown still waiting for threads to park"
                     );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));

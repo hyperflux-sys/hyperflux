@@ -305,6 +305,25 @@ static int kflux_abort_park(pid_t tid) {
   return 0;
 }
 
+static int kflux_is_parked(pid_t tid) {
+  struct task_struct *t;
+  bool is_parked;
+
+  if (tid <= 0)
+    return -EINVAL;
+
+  rcu_read_lock();
+  t = kflux_lookup_task(tid);
+  if (!t) {
+    rcu_read_unlock();
+    return -ESRCH;
+  }
+
+  is_parked = (READ_ONCE(t->flags) & PF_KFLUX_PARKED) != 0;
+  rcu_read_unlock();
+  return is_parked ? 1 : 0;
+}
+
 /*
  * kflux_dispatch_cmd - Dispatch a single command from a shm slot
  *
@@ -702,6 +721,10 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
       return -EACCES;
     tid = (pid_t)arg;
     return kflux_abort_park(tid);
+
+  case KFLUX_IOC_IS_PARKED:
+    tid = (pid_t)arg;
+    return kflux_is_parked(tid);
 
   default:
     return -ENOTTY;

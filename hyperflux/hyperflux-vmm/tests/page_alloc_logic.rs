@@ -11,8 +11,8 @@
 ///   - bitmap words beyond `total_pages` remain zero after init (no phantom marking)
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use hyperflux_common::layout::{HEAP_POOL_START, MAX_HEAP_PAGES, PAGE_SIZE};
 use hyperflux_common::layout::heap_pool_end;
+use hyperflux_common::layout::{HEAP_POOL_START, MAX_HEAP_PAGES, PAGE_SIZE};
 
 // ---------------------------------------------------------------------------
 // Minimal host-side reimplementation of PageAllocator for testing.
@@ -114,8 +114,11 @@ fn test_init_sets_total_pages_correctly() {
     // 32 MB: heap_pool_end(0x2000000) = 0x2000000 - 0x10000 = 0x1FF0000
     // pages = (0x1FF0000 - 0x400000) / 0x1000 = 0x1BF0000 / 0x1000 = 7152
     alloc.init(0x2000000);
-    assert_eq!(alloc.total_pages.load(Ordering::Relaxed), 7152,
-        "32 MB should yield exactly 7152 pages");
+    assert_eq!(
+        alloc.total_pages.load(Ordering::Relaxed),
+        7152,
+        "32 MB should yield exactly 7152 pages"
+    );
 }
 
 #[test]
@@ -130,7 +133,9 @@ fn test_alloc_respects_total_pages_bound() {
         assert!(
             addr >= HEAP_POOL_START && addr < heap_end,
             "allocated address {:#x} is out of [HEAP_POOL_START={:#x}, heap_end={:#x})",
-            addr, HEAP_POOL_START, heap_end
+            addr,
+            HEAP_POOL_START,
+            heap_end
         );
         count += 1;
         if count > 8000 {
@@ -157,12 +162,17 @@ fn test_alloc_does_not_return_phantom_pages() {
         assert!(
             addr >= HEAP_POOL_START && addr < heap_end,
             "page address {:#x} is outside [HEAP_POOL_START={:#x}, heap_end={:#x})",
-            addr, HEAP_POOL_START, heap_end
+            addr,
+            HEAP_POOL_START,
+            heap_end
         );
     }
 
     // 7153rd allocation must return None (OOM)
-    assert!(alloc.alloc_page().is_none(), "7153rd alloc should return None");
+    assert!(
+        alloc.alloc_page().is_none(),
+        "7153rd alloc should return None"
+    );
 }
 
 #[test]
@@ -186,19 +196,35 @@ fn test_free_rejects_out_of_bounds() {
     let bit_idx = page_idx % 64;
     let word = alloc.bitmap_word(word_idx);
     assert_ne!(
-        word & (1u64 << bit_idx), 0,
+        word & (1u64 << bit_idx),
+        0,
         "first page should still be marked allocated after spurious free calls"
     );
 }
 
 #[test]
 fn test_init_with_different_memory_sizes() {
-    struct Case { memory_size: u64, expected_pages: usize }
+    struct Case {
+        memory_size: u64,
+        expected_pages: usize,
+    }
     let cases = [
-        Case { memory_size: 0x2000000,    expected_pages: pages_for(0x2000000) },    // 32 MB
-        Case { memory_size: 0x4000000,    expected_pages: pages_for(0x4000000) },    // 64 MB
-        Case { memory_size: 0x10000000,   expected_pages: pages_for(0x10000000) },   // 256 MB
-        Case { memory_size: 0x40000000,   expected_pages: pages_for(0x40000000) },   // 1 GB
+        Case {
+            memory_size: 0x2000000,
+            expected_pages: pages_for(0x2000000),
+        }, // 32 MB
+        Case {
+            memory_size: 0x4000000,
+            expected_pages: pages_for(0x4000000),
+        }, // 64 MB
+        Case {
+            memory_size: 0x10000000,
+            expected_pages: pages_for(0x10000000),
+        }, // 256 MB
+        Case {
+            memory_size: 0x40000000,
+            expected_pages: pages_for(0x40000000),
+        }, // 1 GB
     ];
 
     for case in &cases {
@@ -208,7 +234,8 @@ fn test_init_with_different_memory_sizes() {
             alloc.total_pages.load(Ordering::Relaxed),
             case.expected_pages,
             "memory_size={:#x} expected {} pages",
-            case.memory_size, case.expected_pages
+            case.memory_size,
+            case.expected_pages
         );
     }
 }
@@ -236,7 +263,10 @@ fn test_alloc_free_alloc_cycle() {
     alloc.free_page(first);
     let second = alloc.alloc_page().expect("second alloc after free");
 
-    assert_eq!(first, second, "after free, alloc should return the same page");
+    assert_eq!(
+        first, second,
+        "after free, alloc should return the same page"
+    );
 }
 
 #[test]

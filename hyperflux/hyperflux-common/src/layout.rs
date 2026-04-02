@@ -272,9 +272,9 @@ pub struct MetricsProbe {
     pub tsc: u64,
 }
 
-pub const MAX_PROBES_PER_BLOCK: usize =
-    (METRICS_BLOCK_SIZE - core::mem::size_of::<MetricsBlockHeader>())
-        / core::mem::size_of::<MetricsProbe>();
+pub const MAX_PROBES_PER_BLOCK: usize = (METRICS_BLOCK_SIZE
+    - core::mem::size_of::<MetricsBlockHeader>())
+    / core::mem::size_of::<MetricsProbe>();
 
 const _: () = assert!(core::mem::size_of::<MetricsBlockHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<MetricsProbe>() == 10);
@@ -800,7 +800,10 @@ mod tests {
     fn test_metrics_block_layout_constants() {
         assert_eq!(MAX_PROBES_PER_BLOCK, 403);
         assert_eq!(metrics_block_addr(0), METRICS_BASE);
-        assert_eq!(metrics_block_addr(3), METRICS_BASE + 3 * METRICS_BLOCK_SIZE as u64);
+        assert_eq!(
+            metrics_block_addr(3),
+            METRICS_BASE + 3 * METRICS_BLOCK_SIZE as u64
+        );
     }
 
     #[test]

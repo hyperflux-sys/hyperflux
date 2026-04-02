@@ -3,8 +3,7 @@
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass,
-    VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 
 // ─── Helper constructors ────────────────────────────────────────────

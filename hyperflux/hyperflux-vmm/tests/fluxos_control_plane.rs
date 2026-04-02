@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, GUEST_CODE_START};
 use hyperflux_vmm::control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, TransitionError};
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass,
-    VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::{ForcedPreemption, ShutdownReason, VCpu, VcpuState, Vm, VmConfig};
@@ -384,7 +383,9 @@ impl InteractiveVm {
     where
         F: FnMut(ProbeEvent) -> bool + Copy,
     {
-        self.wait_until(timeout, |fixture| fixture.has_probe_event_since(start, predicate))
+        self.wait_until(timeout, |fixture| {
+            fixture.has_probe_event_since(start, predicate)
+        })
     }
 
     fn wait_until<F>(&self, timeout: Duration, mut predicate: F) -> bool
@@ -531,20 +532,18 @@ fn wait_for_transfer_decision(
 ) -> ReallocationDecision {
     let deadline = Instant::now() + timeout;
     let (last_donor_metrics, last_recipient_metrics) = loop {
-        let donor_metrics =
-            orchestrator.read_vm_metrics(
-                0,
-                VmPriorityClass::BestEffort,
-                VmSchedulingConfig::default(),
-                &donor.control,
-            );
-        let recipient_metrics =
-            orchestrator.read_vm_metrics(
-                1,
-                VmPriorityClass::LatencyCritical,
-                VmSchedulingConfig::default(),
-                &recipient.control,
-            );
+        let donor_metrics = orchestrator.read_vm_metrics(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig::default(),
+            &donor.control,
+        );
+        let recipient_metrics = orchestrator.read_vm_metrics(
+            1,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig::default(),
+            &recipient.control,
+        );
         let decisions =
             orchestrator.plan_reallocations(&[donor_metrics.clone(), recipient_metrics.clone()]);
         if decisions.len() == 1 {

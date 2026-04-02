@@ -58,6 +58,7 @@ const KFLUX_IOC_GET_API_VER: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 
 #[allow(dead_code)]
 const KFLUX_IOC_GETTID: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 5;
 const KFLUX_IOC_ABORT_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 6;
+const KFLUX_IOC_IS_PARKED: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 7;
 
 /// Shared memory entry for a single core slot.
 /// Must match struct kflux_shm_core in kflux.h exactly.
@@ -345,6 +346,27 @@ impl KfluxHandle {
         }
     }
 
+    /// Query whether a given thread currently owns the kernel parked marker.
+    pub fn is_parked_tid(&self, vcpu_tid: i32) -> Result<bool> {
+        let ret = unsafe {
+            libc::ioctl(
+                self.dev_file.as_raw_fd(),
+                KFLUX_IOC_IS_PARKED,
+                vcpu_tid as libc::c_ulong,
+            )
+        };
+
+        if ret < 0 {
+            return Err(Error::InvalidConfig(format!(
+                "KFLUX_IOC_IS_PARKED failed for tid {}: {}",
+                vcpu_tid,
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        Ok(ret != 0)
+    }
+
     /// Get the API version of the loaded kFlux module.
     pub fn api_version(&self) -> Result<i32> {
         let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_GET_API_VER) };
@@ -436,6 +458,7 @@ mod tests {
         assert_eq!(KFLUX_IOC_PARK, (0xF1 << 8) | 2);
         assert_eq!(KFLUX_IOC_GET_API_VER, (0xF1 << 8) | 4);
         assert_eq!(KFLUX_IOC_ABORT_PARK, (0xF1 << 8) | 6);
+        assert_eq!(KFLUX_IOC_IS_PARKED, (0xF1 << 8) | 7);
     }
 
     #[test]

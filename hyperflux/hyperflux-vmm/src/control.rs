@@ -773,7 +773,7 @@ mod tests {
         unsafe {
             let block_ptr =
                 cp.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
-    std::ptr::write_volatile(
+            std::ptr::write_volatile(
                 std::ptr::addr_of_mut!((*block_ptr).extension_bytes),
                 timing.to_bytes(),
             );

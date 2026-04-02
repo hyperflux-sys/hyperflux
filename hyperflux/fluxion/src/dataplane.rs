@@ -4,13 +4,13 @@
 use std::sync::Arc;
 use std::sync::mpsc;
 
+use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmMetrics, VmPriorityClass,
     VmSchedulingConfig,
 };
-use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
 use std::collections::HashSet;
 use tracing::{debug, error, info, warn};
 
@@ -316,7 +316,6 @@ impl Dataplane {
         initial_cores: Option<usize>,
         autostart: bool,
     ) -> ApiResponse {
-
         if num_vcpus > self.max_vcpus_per_vm {
             return ApiResponse::error(format!(
                 "Requested {num_vcpus} vCPUs exceeds maximum of {} \
@@ -349,7 +348,8 @@ impl Dataplane {
         #[cfg(feature = "lazy-mem")]
         {
             if let Some(shell) = self.warm_pool.acquire(config.memory_size) {
-                match ManagedVm::from_warm_shell(vm_id, shell, config.clone(), priority, scheduling) {
+                match ManagedVm::from_warm_shell(vm_id, shell, config.clone(), priority, scheduling)
+                {
                     Ok(vm) => {
                         self.vms.push(vm);
                         self.next_vm_id += 1;
@@ -514,11 +514,9 @@ impl Dataplane {
 
         // Boot with pinned cores — threads are barrier-held until pinning
         // completes, so no race with fast-exiting guests.
-        if let Err(e) = self.vms[vm_idx].boot_with_pinned_cores(
-            path,
-            self.kflux.clone(),
-            &boot_pins,
-        ) {
+        if let Err(e) =
+            self.vms[vm_idx].boot_with_pinned_cores(path, self.kflux.clone(), &boot_pins)
+        {
             error!(vm_id, error = %e, "Failed to boot VM");
             return ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"));
         }
@@ -791,11 +789,8 @@ impl Dataplane {
         let mut vcpus_json = Vec::new();
 
         for vcpu_id in 0..num_vcpus {
-            let collected = hyperflux_vmm::metrics::collect_metrics(
-                memory,
-                vcpu_id as u32,
-                self.host_tsc_khz,
-            );
+            let collected =
+                hyperflux_vmm::metrics::collect_metrics(memory, vcpu_id as u32, self.host_tsc_khz);
 
             if let Some(cm) = collected {
                 let probes: Vec<serde_json::Value> = cm

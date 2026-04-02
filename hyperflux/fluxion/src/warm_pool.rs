@@ -5,19 +5,76 @@
 //!
 //! Requires the `lazy-mem` feature for mmap-backed memory (MADV_DONTNEED reset).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use hyperflux_common::{GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
+use hyperflux_vmm::ForcedPreemption;
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::vcpu::{VcpuResetState, VcpuRunResult};
 use hyperflux_vmm::vm::{Vm, VmConfig};
-use hyperflux_vmm::ForcedPreemption;
-use hyperflux_common::{GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
 use tracing::{debug, info, warn};
 
 use crate::managed_vm::{ExplicitWakeTrace, ManagedVm};
+
+const PERSISTENT_THREAD_WAKE_RETRY_SLICE: Duration = Duration::from_micros(25);
+const PERSISTENT_THREAD_WAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn retry_until_generation_changes<Nudge>(
+    generation: &AtomicU64,
+    previous_generation: u64,
+    retry_slice: Duration,
+    timeout: Duration,
+    context: &str,
+    mut nudge: Nudge,
+) -> hyperflux_vmm::Result<()>
+where
+    Nudge: FnMut() -> hyperflux_vmm::Result<()>,
+{
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        nudge()?;
+        if generation.load(Ordering::Acquire) != previous_generation {
+            return Ok(());
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context} timed out waiting for persistent vCPU thread wake acknowledgement"
+            )));
+        }
+
+        let slice_deadline = (now + retry_slice).min(deadline);
+        let mut spins = 0u32;
+        while generation.load(Ordering::Acquire) == previous_generation {
+            if Instant::now() >= slice_deadline {
+                break;
+            }
+
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+        }
+
+        if generation.load(Ordering::Acquire) != previous_generation {
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context} timed out waiting for persistent vCPU thread wake acknowledgement"
+            )));
+        }
+    }
+}
 
 /// Shared mutable state that `boot_warm` populates before waking persistent
 /// threads. Each field is `None` until the first boot cycle.
@@ -50,8 +107,14 @@ pub type SharedStateHolder = Arc<Mutex<Option<SharedVcpuState>>>;
 pub struct PersistentVcpuThread {
     pub tid: i32,
     pub kflux: Option<Arc<KfluxHandle>>,
-    /// Per-thread wake signal (set by boot to unpark this thread).
+    /// Per-thread wake request for the condvar fallback path.
     pub wake_flag: Arc<AtomicBool>,
+    /// Thread-owned quiescent marker. True after the guest run loop has
+    /// exited and the thread has entered the next park cycle.
+    pub parked: Arc<AtomicBool>,
+    /// Thread-owned wake acknowledgement counter. Incremented only after the
+    /// thread actually leaves its parked wait.
+    pub wake_generation: Arc<AtomicU64>,
     /// Per-thread condvar for selective wake (not a shared barrier).
     pub wake_condvar: Arc<(Mutex<()>, Condvar)>,
     /// Shared park signal — set by destroy to make thread exit KVM_RUN loop.
@@ -76,6 +139,8 @@ impl PersistentVcpuThread {
             tid: 0,
             kflux: None,
             wake_flag: Arc::new(AtomicBool::new(false)),
+            parked: Arc::new(AtomicBool::new(false)),
+            wake_generation: Arc::new(AtomicU64::new(0)),
             wake_condvar: Arc::new((Mutex::new(()), Condvar::new())),
             park_signal: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -85,16 +150,29 @@ impl PersistentVcpuThread {
         }
     }
 
-    /// Wake this thread from its parked state.
-    pub fn wake(&self, core: Option<usize>) {
-        self.wake_flag.store(true, Ordering::Release);
-        if let (Some(kflux), Some(core)) = (&self.kflux, core) {
-            let _ = kflux.activate(self.tid, core);
-        } else {
-            let (lock, cvar) = &*self.wake_condvar;
-            let _guard = lock.lock().unwrap();
-            cvar.notify_one();
-        }
+    /// Wake this thread from its parked state and wait for the thread
+    /// itself to acknowledge that it left the parked wait.
+    pub fn wake(&self, core: Option<usize>, context: &str) -> hyperflux_vmm::Result<()> {
+        let previous_generation = self.wake_generation.load(Ordering::Acquire);
+
+        retry_until_generation_changes(
+            self.wake_generation.as_ref(),
+            previous_generation,
+            PERSISTENT_THREAD_WAKE_RETRY_SLICE,
+            PERSISTENT_THREAD_WAKE_TIMEOUT,
+            context,
+            || {
+                if let (Some(kflux), Some(core)) = (&self.kflux, core) {
+                    kflux.activate(self.tid, core)
+                } else {
+                    self.wake_flag.store(true, Ordering::Release);
+                    let (lock, cvar) = &*self.wake_condvar;
+                    let _guard = lock.lock().unwrap();
+                    cvar.notify_one();
+                    Ok(())
+                }
+            },
+        )
     }
 
     /// Signal this thread to exit KVM_RUN and return to park state.
@@ -115,9 +193,44 @@ impl PersistentVcpuThread {
         }
     }
 
-    /// Check if the thread is currently parked (waiting on condvar).
+    /// Wait until the thread has reached a state where a subsequent wake is
+    /// guaranteed to be actionable. In kFlux mode this requires both the
+    /// userspace quiescent marker and the kernel parked marker.
+    pub fn wait_until_ready_to_wake(&self, context: &str) -> hyperflux_vmm::Result<()> {
+        let deadline = Instant::now() + PERSISTENT_THREAD_WAKE_TIMEOUT;
+        let mut spins = 0u32;
+
+        loop {
+            let ready = if let Some(kflux) = &self.kflux {
+                self.is_parked() && kflux.is_parked_tid(self.tid)?
+            } else {
+                self.is_parked()
+            };
+
+            if ready {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                    "{context} timed out waiting for persistent vCPU thread to become wakeable"
+                )));
+            }
+
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+        }
+    }
+
+    /// Check if the thread has exited guest execution and entered the next
+    /// park cycle. In kFlux mode this is a quiescent-state marker, not proof
+    /// that `PF_KFLUX_PARKED` is already visible in the kernel.
     pub fn is_parked(&self) -> bool {
-        !self.wake_flag.load(Ordering::Acquire)
+        self.parked.load(Ordering::Acquire)
     }
 }
 
@@ -142,6 +255,8 @@ fn persistent_vcpu_loop(
     mut vcpu: hyperflux_vmm::vcpu::VCpu,
     kflux: Option<Arc<KfluxHandle>>,
     wake_flag: Arc<AtomicBool>,
+    parked: Arc<AtomicBool>,
+    wake_generation: Arc<AtomicU64>,
     wake_condvar: Arc<(Mutex<()>, Condvar)>,
     park_signal: Arc<AtomicBool>,
     thread_shutdown: Arc<AtomicBool>,
@@ -157,7 +272,7 @@ fn persistent_vcpu_loop(
     initial_barrier.wait();
 
     loop {
-        wake_flag.store(false, Ordering::Release);
+        parked.store(true, Ordering::Release);
 
         if let Some(ref kflux) = kflux {
             match kflux.park() {
@@ -182,9 +297,11 @@ fn persistent_vcpu_loop(
             if thread_shutdown.load(Ordering::Acquire) {
                 break;
             }
+            wake_flag.store(false, Ordering::Release);
         }
 
-        wake_flag.store(true, Ordering::Release);
+        parked.store(false, Ordering::Release);
+        wake_generation.fetch_add(1, Ordering::AcqRel);
 
         if thread_shutdown.load(Ordering::Acquire) {
             break;
@@ -211,7 +328,11 @@ fn persistent_vcpu_loop(
         match state {
             Some(state) => {
                 // Reset vCPU registers to golden state for this boot cycle.
-                if let Err(e) = state.reset_state.apply(&vcpu, state.entry_point, state.vcpu_stack_top) {
+                if let Err(e) =
+                    state
+                        .reset_state
+                        .apply(&vcpu, state.entry_point, state.vcpu_stack_top)
+                {
                     warn!(vcpu_id = vcpu.id(), error = %e, "failed to reset vCPU registers");
                     continue;
                 }
@@ -260,7 +381,6 @@ fn persistent_vcpu_loop(
                 }
             }
         }
-
     }
 }
 
@@ -328,7 +448,11 @@ impl WarmVmShell {
     /// `warm_size`, triggering EPT violations that cause KVM to map each
     /// page. After completion, subsequent VM boots on this shell get warm
     /// EPT (~100µs VMRESUME) instead of cold EPT faults.
-    fn warm_kvm_entry(&mut self, warm_size: u64, warmup_core: Option<usize>) -> hyperflux_vmm::Result<()> {
+    fn warm_kvm_entry(
+        &mut self,
+        warm_size: u64,
+        warmup_core: Option<usize>,
+    ) -> hyperflux_vmm::Result<()> {
         if self.persistent_threads.is_empty() {
             return Err(hyperflux_vmm::Error::InvalidConfig(
                 "warm_kvm_entry requires persistent threads".into(),
@@ -351,34 +475,15 @@ impl WarmVmShell {
             hyperflux_common::STACK_TOP,
         ));
 
-        // kFlux requires PF_KFLUX_PARKED to be set (via kflux.park() IOCTL) before
-        // kflux_do_activate() will actually pin and wake the thread. The thread sets
-        // wake_flag=false (is_parked()=true) just BEFORE calling kflux.park(), creating
-        // a tiny race window where wait_shutdown() may have exited but the thread has
-        // not yet entered the IOCTL. Give the thread time to complete the park call.
-        // This matches the pattern in create_shell() (see lines 558-560).
-        if thread.kflux.is_some() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // Wake thread — the wake path now waits for the thread's own wake
+        // acknowledgement instead of guessing with a fixed sleep before
+        // issuing kFlux ACTIVATE.
+        thread.wake(warmup_core, "warm pool EPT pre-warm")?;
 
-        // Wake thread — it will see None, run simple KVM_RUN loop,
-        // EPT-fault on each page read, HLT when done, and re-park.
-        thread.wake(warmup_core);
-
-        // Wait for thread to complete warmup and re-park on condvar.
-        // With wake_flag clearing moved to end-of-loop-body, is_parked()
-        // returns false while the thread is running and true only when
-        // actually parked on condvar.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !thread.is_parked() {
-            if std::time::Instant::now() > deadline {
-                return Err(hyperflux_vmm::Error::InvalidConfig(
-                    "EPT warmup timed out — vCPU thread did not re-park".into(),
-                ));
-            }
-            std::hint::spin_loop();
-            std::thread::sleep(std::time::Duration::from_micros(100));
-        }
+        // Do not return the shell to the pool until the thread is actually
+        // wakeable again. In kFlux mode that means the kernel parked marker
+        // is visible, not just that userspace has re-entered the park loop.
+        thread.wait_until_ready_to_wake("EPT warmup")?;
 
         self.warm_watermark = warm_size;
 
@@ -411,8 +516,8 @@ impl WarmPoolConfig {
 
         Self {
             pre_warm_specs: vec![
-                (2, 32 * 1024 * 1024),  // 2 shells warmed to 32MB
-                (1, 64 * 1024 * 1024),  // 1 shell warmed to 64MB
+                (2, 32 * 1024 * 1024), // 2 shells warmed to 32MB
+                (1, 64 * 1024 * 1024), // 1 shell warmed to 64MB
             ],
             max_vcpus_per_shell,
             max_shells: 8,
@@ -511,9 +616,8 @@ impl WarmPool {
 
         // Capture golden register state from vCPU 0 after long mode setup.
         // All vCPUs share the same sregs (CR0, CR3, CR4, EFER, segment regs).
-        let reset_state = VcpuResetState::capture(
-            vm.vcpu(0).expect("VM must have at least 1 vCPU"),
-        )?;
+        let reset_state =
+            VcpuResetState::capture(vm.vcpu(0).expect("VM must have at least 1 vCPU"))?;
 
         // Create persistent thread structs and spawn OS threads.
         // VCpus are moved into thread closures permanently — they survive
@@ -528,6 +632,8 @@ impl WarmPool {
         for (i, vcpu) in vcpus.into_iter().enumerate() {
             let thread = &persistent_threads[i];
             let wake_flag = thread.wake_flag.clone();
+            let parked = thread.parked.clone();
+            let wake_generation = thread.wake_generation.clone();
             let wake_condvar = thread.wake_condvar.clone();
             let park_signal = thread.park_signal.clone();
             let thread_shutdown = thread.shutdown.clone();
@@ -545,6 +651,8 @@ impl WarmPool {
                         vcpu,
                         kflux,
                         wake_flag,
+                        parked,
+                        wake_generation,
                         wake_condvar,
                         park_signal,
                         thread_shutdown,
@@ -567,10 +675,6 @@ impl WarmPool {
             })?;
         }
         initial_barrier.wait();
-
-        if self.kflux.is_some() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
 
         for thread in &mut persistent_threads {
             thread.kflux = self.kflux.clone();
@@ -604,7 +708,11 @@ impl WarmPool {
 
         // Tier 1: smallest watermark >= requested_size (best-fit)
         // Shells are sorted ascending by watermark, so find the first >= requested.
-        if let Some(idx) = self.shells.iter().position(|s| s.warm_watermark >= requested_size) {
+        if let Some(idx) = self
+            .shells
+            .iter()
+            .position(|s| s.warm_watermark >= requested_size)
+        {
             debug!(
                 tier = 1,
                 watermark = %format!("{:#x}", self.shells[idx].warm_watermark),
@@ -662,7 +770,8 @@ impl WarmPool {
 
         // Evict lowest-watermark shell if at capacity
         if self.shells.len() >= self.max_shells {
-            if let Some(min_idx) = self.shells
+            if let Some(min_idx) = self
+                .shells
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, s)| s.warm_watermark)
@@ -692,7 +801,8 @@ impl WarmPool {
 
     /// Insert a shell into the pool maintaining watermark-ascending sort order.
     fn insert_sorted(&mut self, shell: WarmVmShell) {
-        let pos = self.shells
+        let pos = self
+            .shells
             .binary_search_by_key(&shell.warm_watermark, |s| s.warm_watermark)
             .unwrap_or_else(|pos| pos);
         self.shells.insert(pos, shell);
@@ -802,8 +912,8 @@ mod tests {
             host_tsc_khz: 1000000,
         };
         let vm = Vm::new(config).expect("failed to create test VM");
-        let reset_state = VcpuResetState::capture(vm.vcpu(0).unwrap())
-            .expect("failed to capture reset state");
+        let reset_state =
+            VcpuResetState::capture(vm.vcpu(0).unwrap()).expect("failed to capture reset state");
 
         WarmVmShell {
             vm,
@@ -827,6 +937,63 @@ mod tests {
             pool.insert_sorted(mock_shell(wm));
         }
         pool
+    }
+
+    #[test]
+    fn test_retry_until_generation_changes_retries_until_nudge_advances() {
+        let generation = AtomicU64::new(0);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        retry_until_generation_changes(
+            &generation,
+            0,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            "test wake retry",
+            || {
+                let attempt = attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                if attempt == 3 {
+                    generation.store(1, Ordering::Release);
+                }
+                Ok(())
+            },
+        )
+        .expect("generation should advance after a bounded number of nudges");
+
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            3,
+            "helper should stop nudging once the thread-owned generation advances"
+        );
+    }
+
+    #[test]
+    fn test_retry_until_generation_changes_times_out_if_generation_stays_stale() {
+        let generation = AtomicU64::new(0);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let error = retry_until_generation_changes(
+            &generation,
+            0,
+            Duration::ZERO,
+            Duration::ZERO,
+            "test timeout",
+            || {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            },
+        )
+        .expect_err("helper should fail closed if the thread never acknowledges wake");
+
+        assert!(
+            matches!(error, hyperflux_vmm::Error::InvalidConfig(_)),
+            "timeout should surface as InvalidConfig, got {error:?}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            1,
+            "helper should at least issue the first wake attempt before timing out"
+        );
     }
 
     #[test]

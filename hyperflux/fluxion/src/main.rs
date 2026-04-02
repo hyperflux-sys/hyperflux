@@ -19,7 +19,6 @@ use fluxion::control;
 use fluxion::dataplane;
 use fluxion::topology;
 
-
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;

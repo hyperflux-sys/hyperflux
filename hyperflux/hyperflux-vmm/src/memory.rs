@@ -1,8 +1,8 @@
-use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PAGE_RW};
 use hyperflux_common::{
     HUGE_PAGE_SIZE, PAGE_SIZE, PAGE_TABLE_ENTRIES, PD_ADDR, PDPT_ADDR, PML4_ADDR, PT_4KB_COUNT,
     PT_ADDR,
 };
+use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PAGE_RW};
 
 use crate::{Error, Result};
 
@@ -134,7 +134,10 @@ impl Drop for MemoryRegion {
             {
                 // SAFETY: Memory was allocated with mmap using this size.
                 unsafe {
-                    libc::munmap(self.host_addr as *mut libc::c_void, self.memory_size as usize);
+                    libc::munmap(
+                        self.host_addr as *mut libc::c_void,
+                        self.memory_size as usize,
+                    );
                 }
             }
 

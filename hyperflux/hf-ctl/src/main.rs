@@ -380,9 +380,13 @@ fn handle_run(
     initial_cores: Option<usize>,
     autostart: bool,
 ) {
-    let has_cli_overrides =
-        max_cores.is_some() || memory.is_some() || elf.is_some() || priority.is_some()
-            || guaranteed_cores.is_some() || initial_cores.is_some() || autostart;
+    let has_cli_overrides = max_cores.is_some()
+        || memory.is_some()
+        || elf.is_some()
+        || priority.is_some()
+        || guaranteed_cores.is_some()
+        || initial_cores.is_some()
+        || autostart;
 
     let specs = if let Some(path) = config_path {
         let mut specs = match config::load_config(path) {
@@ -495,7 +499,10 @@ fn handle_run(
             }
         };
 
-        eprintln!("✓ VM {vm_id} created (max_cores={}, memory={}MB)", spec.max_cores, spec.memory);
+        eprintln!(
+            "✓ VM {vm_id} created (max_cores={}, memory={}MB)",
+            spec.max_cores, spec.memory
+        );
 
         // Step 2: Boot
         let boot_json = json!({
