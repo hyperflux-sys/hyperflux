@@ -100,6 +100,26 @@ fn boot_and_return_shell(
         .expect("shell should be back in pool after release")
 }
 
+/// Read the CPU affinity mask for a given thread (tid=0 means current thread).
+fn get_thread_affinity(tid: i32) -> std::collections::HashSet<usize> {
+    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        libc::sched_getaffinity(
+            tid,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &mut cpuset,
+        )
+    };
+    assert_eq!(ret, 0, "sched_getaffinity failed for tid {tid}");
+    let mut set = std::collections::HashSet::new();
+    for cpu in 0..libc::CPU_SETSIZE as usize {
+        if unsafe { libc::CPU_ISSET(cpu, &cpuset) } {
+            set.insert(cpu);
+        }
+    }
+    set
+}
+
 // ── Pre-warm creates shells with parked persistent threads ──
 
 #[test]
@@ -329,4 +349,66 @@ fn test_watermark_increases_on_release() {
         64 * MB,
         "watermark should stay at 64MB (monotonic — never decreases)"
     );
+}
+
+// ── Pinning verification — vCPU thread affinity after warm boot ──
+
+#[test]
+fn test_warm_boot_pinning_verification() {
+    install_sigusr1_handler();
+
+    let available_cores = get_thread_affinity(0);
+    if available_cores.len() < 2 {
+        eprintln!(
+            "Skipping: need at least 2 cores, have {}",
+            available_cores.len()
+        );
+        return;
+    }
+    let current_core = unsafe { libc::sched_getcpu() } as usize;
+    let target_core = available_cores
+        .iter()
+        .copied()
+        .find(|&c| c != current_core)
+        .unwrap();
+
+    let elf_path = match guest_app_path("simple_halt") {
+        Some(p) => p,
+        None => {
+            eprintln!("Skipping: simple_halt binary not found");
+            return;
+        }
+    };
+
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+    let shell = pool.acquire(TEST_MEMORY).expect("acquire shell");
+    let mut mvm = ManagedVm::from_warm_shell(
+        0,
+        shell,
+        test_vm_config(),
+        VmPriorityClass::BestEffort,
+        VmSchedulingConfig::default(),
+    )
+    .expect("from_warm_shell");
+
+    let boot_pins = vec![(0usize, target_core)];
+    mvm.boot_with_pinned_cores(&elf_path, None, &boot_pins)
+        .expect("boot_with_pinned_cores");
+
+    let tid = mvm.vcpu_tids[0];
+    assert_ne!(tid, 0, "vCPU TID should be set after boot");
+    let affinity = get_thread_affinity(tid);
+    assert_eq!(
+        affinity,
+        std::collections::HashSet::from([target_core]),
+        "vCPU thread should be pinned to target_core={}, got {:?}",
+        target_core,
+        affinity
+    );
+
+    mvm.wait_shutdown();
+    let (shell, served_size) = mvm
+        .take_warm_shell()
+        .expect("take warm shell");
+    pool.release(shell, served_size);
 }
