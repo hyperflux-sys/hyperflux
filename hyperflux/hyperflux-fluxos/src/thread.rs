@@ -1,9 +1,19 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+pub use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 pub const THREAD_STACK_SIZE: usize = 64 * 1024;
-pub const MAX_SUPPORTED_VCPUS: usize = 4;
 
-const _: () = assert!(MAX_SUPPORTED_VCPUS <= hyperflux_common::MAX_VCPUS);
+static RUNTIME_NUM_VCPUS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_runtime_num_vcpus(n: usize) {
+    RUNTIME_NUM_VCPUS.store(n, Ordering::Release);
+}
+
+pub fn num_active_vcpus() -> usize {
+    let n = RUNTIME_NUM_VCPUS.load(Ordering::Acquire);
+    if n == 0 { MAX_SUPPORTED_VCPUS } else { n }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

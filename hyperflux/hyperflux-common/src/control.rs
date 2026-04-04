@@ -8,7 +8,8 @@
 //! Format: `(vcpu_id << 8) | status`
 
 /// Base address for control plane memory region (above page tables, below guest code)
-pub const CONTROL_PLANE_BASE: u64 = 0x30000;
+pub const CONTROL_PLANE_BASE: u64 =
+    crate::layout::GUEST_CODE_START + crate::layout::KERNEL_CODE_REGION_SIZE;
 
 /// Size of each per-vCPU control block in bytes (cache-line aligned)
 pub const CONTROL_BLOCK_SIZE: usize = 64;

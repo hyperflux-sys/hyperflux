@@ -15,6 +15,7 @@ pub use net::*;
 pub use vmem::*;
 
 pub use layout::{
-    MAX_METRICS_VCPUS, MAX_PROBES_PER_BLOCK, METRICS_BASE, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED,
-    METRICS_MAGIC, METRICS_VERSION, MetricsBlockHeader, MetricsProbe, metrics_block_addr,
+    MAX_PROBES_PER_BLOCK, METRICS_BASE, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, METRICS_MAGIC,
+    METRICS_VERSION, MetricsBlockHeader, MetricsProbe, VCPU_ARCHITECTURAL_CAP,
+    MAX_SUPPORTED_VCPUS, metrics_block_addr,
 };

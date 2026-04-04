@@ -18,7 +18,8 @@ Provides common definitions for memory layout, page table structures, control pl
 - `PD_ADDR`: 0x3000 - Page Directory location
 - `PT_ADDR`: 0x4000 - Page Table location (N pages, grows with memory_size)
 - `GUEST_PHYS_START`: 0x0 - Guest physical memory start
-- `GUEST_CODE_START`: 0x10000 - Where guest code is loaded
+- `GDT_ADDR`: 0x28000 - GDT base (const-computed: METRICS_BASE + VCPU_ARCHITECTURAL_CAP × METRICS_BLOCK_SIZE)
+- `GUEST_CODE_START`: 0x30000 - Where guest code is loaded (const-computed: GDT end aligned to 64KB)
 - `STACK_TOP`: 0x100000 - Top of vCPU 0's boot stack (1MB)
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
 - `STACK_POOL_START`: 0x100000 - Start of stack pool region
@@ -29,6 +30,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `STACK_GUARD_PAGES`: 1 - Guard pages between page tables and stack region
 - `MAX_GPA`: `0x0000_000f_ffff_ffff` - Maximum guest physical address
 - `MAX_VCPUS`: 256 - Maximum supported vCPUs
+- `VCPU_ARCHITECTURAL_CAP` / `MAX_SUPPORTED_VCPUS`: 32 - Single source of truth for architectural and supported vCPU caps
 
 **Structs:**
 - `MemoryLayout`: Computes and validates memory layout (page tables, stacks, guard gap) for a VM configuration with methods (`validate`, `max_vcpus_for_memory`, `minimum_memory_for_vcpus`)
@@ -47,7 +49,7 @@ Provides common definitions for memory layout, page table structures, control pl
 ### Control Plane Protocol (control.rs)
 
 **Constants:**
-- `CONTROL_PLANE_BASE`: 0x30000 - Base address for vCPU control blocks
+- `CONTROL_PLANE_BASE`: 0x40000 - Base address for vCPU control blocks (const-computed: GUEST_CODE_START + KERNEL_CODE_REGION_SIZE)
 - `CONTROL_BLOCK_SIZE`: 64 bytes (cache-line aligned)
 - `CONTROL_PLANE_ABI_VERSION`: 3 - Shared ABI version for the control-block layout
 - `VCPU_STACK_SIZE`: 0x4000 - Stack size per vCPU (16KB)

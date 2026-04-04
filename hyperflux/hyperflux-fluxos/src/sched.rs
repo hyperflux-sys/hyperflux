@@ -17,9 +17,10 @@ use crate::percpu::{
 };
 use crate::sync::SpinLock;
 use crate::thread::{
-    JoinHandle, MAX_SUPPORTED_VCPUS, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadResumeKind,
-    ThreadState,
+    JoinHandle, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadResumeKind, ThreadState,
+    num_active_vcpus,
 };
+use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
@@ -705,19 +706,20 @@ impl Scheduler {
             return None;
         }
 
+        let active_vcpus = num_active_vcpus();
         let self_vcpu = this_vcpu_id();
 
         let lo: u32;
         let hi: u32;
         unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi) };
         let seed = ((hi as u64) << 32) | lo as u64;
-        let mut start = (seed as usize) % MAX_SUPPORTED_VCPUS;
+        let mut start = (seed as usize) % active_vcpus;
         if start == self_vcpu {
-            start = (start + 1) % MAX_SUPPORTED_VCPUS;
+            start = (start + 1) % active_vcpus;
         }
 
-        for offset in 0..(MAX_SUPPORTED_VCPUS - 1) {
-            let victim_id = (start + offset) % MAX_SUPPORTED_VCPUS;
+        for offset in 0..(active_vcpus - 1) {
+            let victim_id = (start + offset) % active_vcpus;
             if victim_id == self_vcpu {
                 continue;
             }
@@ -735,9 +737,10 @@ impl Scheduler {
             return None;
         }
 
+        let active_vcpus = num_active_vcpus();
         let self_vcpu = this_vcpu_id();
 
-        for victim_id in 0..MAX_SUPPORTED_VCPUS {
+        for victim_id in 0..active_vcpus {
             if victim_id == self_vcpu {
                 continue;
             }

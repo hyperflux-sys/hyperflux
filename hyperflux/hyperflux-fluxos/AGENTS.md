@@ -33,7 +33,7 @@ Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 ## Memory Layout
 
 Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exact addresses):
-- ELF at `GUEST_CODE_START` (0x10000), control plane at `CONTROL_PLANE_BASE` (0x30000)
+- ELF at `GUEST_CODE_START` (0x30000), control plane at `CONTROL_PLANE_BASE` (0x40000)
 - Stack pool: 0x100000–0x400000 (3MB), heap pool: 0x400000–0x2000000 (28MB)
 - Thread stacks: 64KB each from stack pool; networking at `NET_REGION_BASE`
 
@@ -114,7 +114,7 @@ See `hyperflux-common/AGENTS.md` for ring buffer protocol details.
 
 ## Threading Model
 
-- Up to `MAX_SUPPORTED_VCPUS` (4) vCPUs
+- Up to `MAX_SUPPORTED_VCPUS` (32) vCPUs
 - Thread state: `Dead` → `Ready` → `Running` → `Dead`
 - Dynamic thread allocation via `StackAllocator` (64KB stacks from stack pool)
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state

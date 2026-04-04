@@ -145,7 +145,8 @@ impl Vm {
         Self::install_boot_gdt(&mut memory)?;
 
         // Write boot info so FluxOS discovers actual memory size at boot
-        let boot_info = BootInfo::new(config.memory_size);
+        debug_assert!(config.num_vcpus <= u16::MAX as usize);
+        let boot_info = BootInfo::new(config.memory_size, config.num_vcpus as u16);
         memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
 
         map_memory_region(
@@ -430,7 +431,8 @@ impl Vm {
 
         // Rebuild deterministic structures for new config
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
-        let boot_info = BootInfo::new(new_config.memory_size);
+        debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
+        let boot_info = BootInfo::new(new_config.memory_size, new_config.num_vcpus as u16);
         self.memory
             .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
         Self::install_boot_gdt(&mut self.memory)?;
@@ -459,12 +461,13 @@ impl Vm {
 
     /// Reset the VM for reuse from a pre-cleaned warm pool shell.
     /// Unlike `reset()`, this does NOT call MADV_DONTNEED because the
-    /// shell was already cleaned during pool release. This preserves
-    /// warm EPT entries for fast boot.
+        /// shell was already cleaned during pool release. This preserves
+        /// warm EPT entries for fast boot.
     #[cfg(feature = "lazy-mem")]
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
-        let boot_info = BootInfo::new(new_config.memory_size);
+        debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
+        let boot_info = BootInfo::new(new_config.memory_size, new_config.num_vcpus as u16);
         self.memory
             .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
         Self::install_boot_gdt(&mut self.memory)?;

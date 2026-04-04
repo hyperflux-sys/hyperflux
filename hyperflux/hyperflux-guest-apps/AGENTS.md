@@ -12,7 +12,7 @@ Contains standalone `no_std` guest binaries that link against the FluxOS library
 hyperflux-guest-apps/
 ├── Cargo.toml              # Declares examples, depends on hyperflux-fluxos
 ├── .cargo/config.toml      # Targets x86_64-unknown-none, links with link.ld
-├── link.ld                 # Linker script: code at 0x10000, BSS symbols
+├── link.ld                 # Linker script: code at 0x30000 (GUEST_CODE_START), BSS symbols
 ├── src/lib.rs              # Minimal lib (placeholder for shared utilities)
 └── examples/
     ├── heap/               # Heap allocator tests (10 examples)
@@ -86,7 +86,7 @@ fn worker() {
 
 ## Linker Script (link.ld)
 
-- Code starts at `0x10000` (`GUEST_CODE_START` from `hyperflux-common`)
+- Code starts at `0x30000` (`GUEST_CODE_START` from `hyperflux-common`)
 - Sections: `.text` (entry `_start` first), `.rodata`, `.data`, `.bss`
 - Exports `__bss_start` / `__bss_end` symbols for BSS clearing
 - Discards `.eh_frame`, `.note*`, `.comment*`

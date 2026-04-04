@@ -88,6 +88,17 @@ macro_rules! entry {
             };
             let memory_size = boot_info.memory_size;
 
+            let boot_num_vcpus = boot_info.num_vcpus as usize;
+            if boot_num_vcpus > hyperflux_common::MAX_SUPPORTED_VCPUS {
+                $crate::serial_println!(
+                    "FATAL: BootInfo num_vcpus ({}) exceeds MAX_SUPPORTED_VCPUS ({})",
+                    boot_num_vcpus,
+                    hyperflux_common::MAX_SUPPORTED_VCPUS
+                );
+                panic!("BootInfo num_vcpus exceeds MAX_SUPPORTED_VCPUS");
+            }
+            $crate::thread::set_runtime_num_vcpus(1);
+
             // Initialize page allocator with actual memory size (must precede any alloc)
             $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
             $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
@@ -161,6 +172,7 @@ macro_rules! entry {
         static __FLUXOS_INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
         static __FLUXOS_MEMORY_SIZE: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(0);
+        static __FLUXOS_BOOT_FAILED: AtomicBool = AtomicBool::new(false);
 
         #[unsafe(no_mangle)]
         pub extern "C" fn _start() -> ! {
@@ -187,6 +199,30 @@ macro_rules! entry {
                 __FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);
 
                 __FLUXOS_BSS_READY.store(true, Ordering::Release);
+
+                let boot_num_vcpus = boot_info.num_vcpus as usize;
+                let effective_num_vcpus = if boot_num_vcpus == 0 {
+                    $num_vcpus
+                } else if boot_num_vcpus > hyperflux_common::MAX_SUPPORTED_VCPUS {
+                    $crate::serial_println!(
+                        "FATAL: BootInfo.num_vcpus ({}) exceeds MAX_SUPPORTED_VCPUS ({})",
+                        boot_num_vcpus,
+                        hyperflux_common::MAX_SUPPORTED_VCPUS
+                    );
+                    __FLUXOS_BOOT_FAILED.store(true, Ordering::Release);
+                    panic!("BootInfo num_vcpus exceeds MAX_SUPPORTED_VCPUS");
+                } else if boot_num_vcpus != $num_vcpus {
+                    $crate::serial_println!(
+                        "FATAL: BootInfo.num_vcpus ({}) != entry vcpus ({})",
+                        boot_num_vcpus,
+                        $num_vcpus
+                    );
+                    __FLUXOS_BOOT_FAILED.store(true, Ordering::Release);
+                    panic!("BootInfo num_vcpus mismatch with entry! macro vcpus parameter");
+                } else {
+                    boot_num_vcpus
+                };
+                $crate::thread::set_runtime_num_vcpus(effective_num_vcpus);
             } else {
                 while !__FLUXOS_BSS_READY.load(Ordering::Acquire) {
                     core::hint::spin_loop();
@@ -198,6 +234,11 @@ macro_rules! entry {
             __FLUXOS_INIT_COUNT.fetch_add(1, Ordering::SeqCst);
 
             while __FLUXOS_INIT_COUNT.load(Ordering::SeqCst) < $num_vcpus {
+                if __FLUXOS_BOOT_FAILED.load(Ordering::Acquire) {
+                    loop {
+                        unsafe { asm!("hlt") }
+                    }
+                }
                 core::hint::spin_loop();
             }
 

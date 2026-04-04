@@ -6,7 +6,7 @@ use hyperflux_common::layout::{
     metrics_block_addr, MetricsBlockHeader, MetricsProbe, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED,
 };
 
-use crate::thread::MAX_SUPPORTED_VCPUS;
+use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const MAX_PROBES_PER_BLOCK: u32 =
     ((METRICS_BLOCK_SIZE - size_of::<MetricsBlockHeader>()) / size_of::<MetricsProbe>()) as u32;
