@@ -3,10 +3,7 @@ use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use hyperflux_common::{
-    PAGE_PS, PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK, stack_pd_boundary,
-    stack_region_top,
-};
+use hyperflux_common::{PAGE_PS, PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK};
 
 pub struct StackAllocator {
     next: AtomicUsize,
@@ -67,41 +64,39 @@ impl StackAllocator {
         }
     }
 
-    pub fn init(&self, memory_size: u64, lower_bound: Option<usize>) {
-        let low = lower_bound.unwrap_or_else(|| stack_pd_boundary(memory_size) as usize);
-        let top = stack_region_top(memory_size);
-        self.next.store(top, Ordering::Release);
-        self.end.store(low, Ordering::Release);
+    pub fn init(&self, start: usize, end: usize) {
+        self.next.store(start, Ordering::Release);
+        self.end.store(end, Ordering::Release);
     }
 
     pub fn alloc_stack(&self, layout: Layout) -> *mut u8 {
         let size = layout.size();
         let align = layout.align();
-        let lower_bound = self.end.load(Ordering::Acquire);
+        let upper_bound = self.end.load(Ordering::Acquire);
 
-        if lower_bound == 0 {
+        if upper_bound == 0 {
             return core::ptr::null_mut();
         }
 
         loop {
             let current = self.next.load(Ordering::Acquire);
-            if current < size {
-                return core::ptr::null_mut();
-            }
-            // Subtract size first, then align DOWN
-            let raw_base = current - size;
-            let aligned_base = raw_base & !(align - 1);
+            // Align UP from current
+            let aligned = (current + align - 1) & !(align - 1);
+            let next_ptr = match aligned.checked_add(size) {
+                Some(n) => n,
+                None => return core::ptr::null_mut(),
+            };
 
-            if aligned_base < lower_bound {
+            if next_ptr > upper_bound {
                 return core::ptr::null_mut();
             }
 
             if self
                 .next
-                .compare_exchange(current, aligned_base, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(current, next_ptr, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return aligned_base as *mut u8;
+                return aligned as *mut u8;
             }
         }
     }

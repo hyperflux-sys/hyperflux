@@ -45,7 +45,7 @@ pub extern "C" fn _start() -> ! {
         boot_info.stack_pd_boundary as usize
     };
     hyperflux_fluxos::allocator::STACK_ALLOCATOR
-        .init(boot_info.memory_size, Some(stack_pool_start));
+        .init(hyperflux_common::STACK_TOP as usize, stack_pool_start);
 
     let boxed = Box::new(0xDEAD_BEEFu64);
     if *boxed != 0xDEAD_BEEFu64 {

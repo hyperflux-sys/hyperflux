@@ -102,8 +102,8 @@ Guest physical memory management.
 - Page-aligned allocation
 - Identity-mapped 4-level page tables with 3-phase setup:
   1. Base infrastructure (PD[0]) with 4KB PT[0] for low GPA ranges
-  2. Fixed PT fanout for runtime stack pool (PD[1..N])
-  3. Huge page (2MB) mappings for heap and network regions
+  2. Fixed PT fanout (4KB PTEs) for stacks (PD[1..K])
+  3. Huge page (2MB) mappings for heap (PD[K+1..M]) and network regions
 - Single memory slot covering all guest memory
 
 ### Loader (loader.rs)

@@ -40,21 +40,19 @@
 //!              │ ┌── vCPU 2 ──┐ 0x1FD000 ─ 0x1FE000         │
 //!              │ ┌── vCPU 1 ──┐ 0x1FE000 ─ 0x1FF000         │
 //!              │ ┌── vCPU 0 ──┐ 0x1FF000 ─ 0x20_0000        │ 4 KB each
-//!  0x0020_0000 ├════════════════════════════════════════════╡ ← STACK_TOP / HEAP_POOL_START
-//!              │                                            │
-//!              │ Heap pool                                  │
-//!              │ (slab allocator: 64/128/256/512/1024 B)    │
-//!              │                                            │
-//!              │     scales until stack_pd_boundary(M)      │
-//!              │                                            │
-//!              │                                            │
-//!  stack_pd_boundary(M) ├───────────────────────────────────┤ ← heap_pool_end(M)
+//!  0x0020_0000 ├════════════════════════════════════════════╡ ← STACK_TOP
 //!              │ Thread stack pool (FluxOS runtime)         │
 //!              │  ┌─ 64 KB per thread ──────────────────┐   │
 //!              │  │ guard page (4 KB, unmapped at boot) │   │
 //!              │  │ usable stack (60 KB)                │   │
 //!              │  └─────────────────────────────────────┘   │
-//!    M - 64 KB ├────────────────────────────────────────────┤ ← stack_region_top(M)
+//!  stack_pd_boundary(M) ├───────────────────────────────────┤ ← heap_pool_start(M)
+//!              │ Heap pool                                  │
+//!              │ (slab allocator: 64/128/256/512/1024 B)    │
+//!              │ huge-page mapped from here up to           │
+//!              │ stack_region_top(M)                        │
+//!              │                                            │
+//!    M - 64 KB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = stack_region_top(M)
 //!              │ Net region (64 KB)                         │   net_region_base(M)
 //!              │  +0x0000  NetControlBlock (64 B)           │
 //!              │  +0x0040  TX ring header + slots           │
@@ -72,8 +70,9 @@
 //!  PD entry   Range                   Mapping     Why
 //!  ────────   ─────────────────────   ─────────   ─────────────────────────────
 //!  PD[0]      0x00_0000 – 0x1F_FFFF  4 KB (PT[0]) infra + boot stacks
-//!  PD[1..N]   tail of memory         4 KB         runtime stack pool
-//!  middle     remaining memory       2 MB huge    heap + net (no per-page guards)
+//!  PD[1..K]   STACK_TOP..boundary     4 KB         runtime stack pool
+//!  PD[K..M]   boundary..net base      2 MB huge    heap pool
+//!  high tail  net_region_base..M      4 KB/struct  net metadata + ring buffers
 //! ```
 //!
 //! PT footprint reserves **1 + 128 pages** at compile time to cover the
@@ -82,14 +81,14 @@
 //!
 //! # Concrete Addresses by VM Size
 //!
-//! Everything below `HEAP_POOL_START` (0x20_0000) is identical across all sizes.
+//! Everything below `STACK_TOP` (0x20_0000) is identical across all sizes.
 //!
 //! ```text
-//!  M (VmConfig)   heap_pool_end(M)   net_region_base(M)   Heap size
-//!  ─────────────  ─────────────────  ──────────────────── ──────────
-//!   32 MB          0x0180_0000        0x01FF_0000          22 MB
-//!  256 MB          0x0C00_0000        0x0FFF_0000          190 MB
-//!    1 GB          0x3000_0000        0x3FFF_0000          766 MB
+//!  M (VmConfig)   heap_pool_start(M)  heap_pool_end(M)    Heap size
+//!  ─────────────  ──────────────────  ─────────────────   ─────────
+//!   32 MB          0x00A0_0000        0x01FF_0000         21.9375 MB
+//!  256 MB          0x0420_0000        0x0FFF_0000         188.8125 MB
+//!    1 GB          0x1020_0000        0x3FFF_0000         766.9375 MB
 //! ```
 
 pub const PAGE_SIZE: usize = 4096;
@@ -136,12 +135,12 @@ pub const MAX_SUPPORTED_VCPUS: usize = {
 pub const STACK_SIZE: u64 = crate::control::VCPU_BOOT_STACK_SIZE;
 pub const STACK_TOP: u64 = 0x200_000;
 pub const STACK_BASE: u64 = STACK_TOP - STACK_SIZE;
+#[cfg(test)]
+pub use STACK_TOP as HEAP_POOL_START;
 
 pub const MAX_GPA: u64 = 0x0000_000f_ffff_ffff;
 pub const MAX_VCPUS: usize = 256;
 
-/// Heap pool start address (where slab allocator manages memory)
-pub const HEAP_POOL_START: usize = STACK_TOP as usize;
 /// Default VM memory size for FluxOS guests (32MB)
 pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2_000_000;
 /// Maximum supported VM memory size (1 GB).
@@ -164,31 +163,42 @@ pub const fn stack_pd_count(memory_size: u64) -> usize {
 }
 
 pub const fn stack_pd_boundary(memory_size: u64) -> u64 {
-    memory_size - stack_pd_count(memory_size) as u64 * HUGE_PAGE_SIZE
+    STACK_TOP + stack_pd_count(memory_size) as u64 * HUGE_PAGE_SIZE
 }
 
 pub const fn stack_region_top(memory_size: u64) -> usize {
     (memory_size - crate::net::NET_REGION_SIZE) as usize
 }
 
+/// Returns the runtime heap pool start address (= stack_pd_boundary).
+/// This is where stacks end and heap begins.
+#[inline]
+pub const fn heap_pool_start(memory_size: u64) -> usize {
+    stack_pd_boundary(memory_size) as usize
+}
+
 /// Compute the heap pool end address for a given VM memory size.
 /// The heap ends where the runtime stack region begins.
 #[inline]
 pub const fn heap_pool_end(memory_size: u64) -> usize {
-    stack_pd_boundary(memory_size) as usize
+    stack_region_top(memory_size)
 }
 
 /// Maximum number of heap pages that can exist for MAX_SUPPORTED_MEMORY.
 /// Used to size the page allocator bitmap statically.
-pub const MAX_HEAP_PAGES: usize =
-    (MAX_SUPPORTED_MEMORY as usize * 3 / 4 - HEAP_POOL_START) / PAGE_SIZE;
+pub const MAX_HEAP_PAGES: usize = {
+    let max_boundary = STACK_TOP as usize + MAX_STACK_PT_PAGES * HUGE_PAGE_SIZE as usize;
+    (stack_region_top(MAX_SUPPORTED_MEMORY) - max_boundary) / PAGE_SIZE
+};
 
 // Compile-time validation of memory layout invariants
 const _: () = assert!(PT_PAGES == 129);
 const _: () = assert!(MAX_STACK_PT_PAGES == 128);
 const _: () = assert!(STACK_TOP == 0x20_0000);
-const _: () = assert!(HEAP_POOL_START == STACK_TOP as usize);
-const _: () = assert!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > HEAP_POOL_START);
+const _: () = assert!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE) > STACK_TOP as usize);
+const _: () = assert!(
+    heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > heap_pool_start(DEFAULT_VM_MEMORY_SIZE)
+);
 const _: () = assert!(
     stack_region_top(DEFAULT_VM_MEMORY_SIZE) + crate::net::NET_REGION_SIZE as usize
         == DEFAULT_VM_MEMORY_SIZE as usize
@@ -838,9 +848,16 @@ mod tests {
 
     #[test]
     fn test_heap_pool_end_scales_with_memory() {
-        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x0180_0000);
-        assert_eq!(heap_pool_end(0x10000000), 0x0C00_0000);
-        assert_eq!(heap_pool_end(0x4000_0000), 0x3000_0000);
+        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x01FF_0000);
+        assert_eq!(heap_pool_end(0x10000000), 0x0FFF_0000);
+        assert_eq!(heap_pool_end(0x4000_0000), 0x3FFF_0000);
+    }
+
+    #[test]
+    fn test_heap_pool_start_scales_with_memory() {
+        assert_eq!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE), 0x00A0_0000);
+        assert_eq!(heap_pool_start(0x10000000), 0x0420_0000);
+        assert_eq!(heap_pool_start(0x4000_0000), 0x1020_0000);
     }
 
     #[test]
@@ -851,11 +868,11 @@ mod tests {
 
     #[test]
     fn test_boot_info_struct_layout() {
-        let info = BootInfo::new(0x10000000, 0, 0x0C000000);
+        let info = BootInfo::new(0x10000000, 0, 0x04200000);
         assert_eq!(info.memory_size, 0x10000000);
         assert_eq!(info.num_vcpus, 0);
         assert_eq!(info._pad, [0; 6]);
-        assert_eq!(info.stack_pd_boundary, 0x0C000000);
+        assert_eq!(info.stack_pd_boundary, 0x04200000);
         assert_eq!(info.reserved, [0; 40]);
         let bytes = info.to_bytes();
         assert_eq!(
@@ -864,7 +881,7 @@ mod tests {
         );
         assert_eq!(u16::from_le_bytes(bytes[8..10].try_into().unwrap()), 0);
         assert!(bytes[10..16].iter().all(|b| *b == 0));
-        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 0x0C000000);
+        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 0x04200000);
         assert!(bytes[24..64].iter().all(|b| *b == 0));
     }
 
@@ -874,30 +891,30 @@ mod tests {
         bytes[0..8].copy_from_slice(&0x2000000u64.to_le_bytes());
         bytes[8..10].copy_from_slice(&4u16.to_le_bytes());
         bytes[10..16].fill(0xAB);
-        bytes[16..24].copy_from_slice(&0x01800000u64.to_le_bytes());
+        bytes[16..24].copy_from_slice(&0x00A00000u64.to_le_bytes());
         bytes[24..64].fill(0xCD);
         let info = BootInfo::from_bytes(&bytes);
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.num_vcpus, 4);
         assert_eq!(info._pad, [0xAB; 6]);
-        assert_eq!(info.stack_pd_boundary, 0x01800000);
+        assert_eq!(info.stack_pd_boundary, 0x00A00000);
         assert_eq!(info.reserved, [0xCD; 40]);
         let out = info.to_bytes();
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x2000000);
         assert_eq!(u16::from_le_bytes(out[8..10].try_into().unwrap()), 4);
         assert_eq!(&out[10..16], &[0xAB; 6]);
-        assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), 0x01800000);
+        assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), 0x00A00000);
         assert!(out[24..64].iter().all(|b| *b == 0xCD));
     }
 
     #[test]
     fn test_boot_info_round_trip_with_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 4, 0x01800000);
+        let info = BootInfo::new(0x2000000, 4, 0x00A00000);
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.memory_size, 0x2000000);
         assert_eq!(decoded.num_vcpus, 4);
-        assert_eq!(decoded.stack_pd_boundary, 0x01800000);
+        assert_eq!(decoded.stack_pd_boundary, 0x00A00000);
     }
 
     #[test]
@@ -912,7 +929,7 @@ mod tests {
 
     #[test]
     fn test_boot_info_max_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 256, 0x01800000);
+        let info = BootInfo::new(0x2000000, 256, 0x00A00000);
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.num_vcpus, 256);
@@ -966,8 +983,7 @@ mod tests {
 
     #[test]
     fn test_max_heap_pages() {
-        let expected = (0x4000_0000usize * 3 / 4 - 0x200000) / 4096;
-        assert_eq!(MAX_HEAP_PAGES, expected);
+        assert_eq!(MAX_HEAP_PAGES, 196080);
     }
 
     #[test]
@@ -996,6 +1012,9 @@ mod tests {
 
     #[test]
     fn test_stack_pd_boundary_aligns_to_huge_page() {
+        assert_eq!(stack_pd_boundary(0x2000000), 0x00A0_0000);
+        assert_eq!(stack_pd_boundary(0x10000000), 0x0420_0000);
+        assert_eq!(stack_pd_boundary(0x40000000), 0x1020_0000);
         for memory_size in [0x2000000, 0x10000000, 0x40000000] {
             assert_eq!(stack_pd_boundary(memory_size) % HUGE_PAGE_SIZE, 0);
         }
@@ -1003,8 +1022,8 @@ mod tests {
 
     #[test]
     fn test_boot_info_stack_pd_boundary_round_trip() {
-        let info = BootInfo::new(0x2000000, 4, 0x01800000);
+        let info = BootInfo::new(0x2000000, 4, 0x00A00000);
         let decoded = BootInfo::from_bytes(&info.to_bytes());
-        assert_eq!(decoded.stack_pd_boundary, 0x01800000);
+        assert_eq!(decoded.stack_pd_boundary, 0x00A00000);
     }
 }

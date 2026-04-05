@@ -25,7 +25,6 @@ Provides common definitions for memory layout, page table structures, control pl
 - `GUEST_CODE_START`: 0xD0000 - Where guest code is loaded (const-computed ≈ 0xD0000)
 - `STACK_TOP`: 0x200000 - Top of vCPU 0's boot stack (2MB)
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
-- `HEAP_POOL_START`: 0x200000 - Start of heap pool region
 - `DEFAULT_VM_MEMORY_SIZE`: 0x2000000 - Default VM memory size (32MB)
 - `STACK_FRACTION`: 4 - Fraction of memory reserved for stack PDs (25%)
 - `MAX_STACK_PT_PAGES`: 128 - Max pages reserved for stack page tables
@@ -48,15 +47,24 @@ Provides common definitions for memory layout, page table structures, control pl
 | 0      | `memory_size`        | Actual VM memory size in bytes                      |
 | 8      | `num_vcpus`          | Number of vCPUs configured                          |
 | 10     | `_pad`               | Alignment padding (6 bytes)                         |
-| 16     | `stack_pd_boundary`  | Boundary where stack region starts (and heap ends)  |
+| 16     | `stack_pd_boundary`  | Address where the stack PD region ENDS and heap begins. = STACK_TOP + stack_pd_count(M) × HUGE_PAGE_SIZE (LOW-ish address) |
 | 24     | `reserved`           | 40-byte reserved budget                             |
 
 **Functions:**
 - `stack_pd_count(memory_size)` - Number of PD entries reserved for stacks (25% of memory)
-- `stack_pd_boundary(memory_size)` - Address where the stack PD region begins
+- `stack_pd_boundary(memory_size)` - Address where the stack PD region ends (LOW-ish)
 - `stack_region_top(memory_size)` - Top of the stack region (below net region)
 - `stack_pt_index(stack_pd_idx)` - Address of the 4KB page table for a given stack PD entry
-- `heap_pool_end(memory_size)` - Returns `stack_pd_boundary()`, the end of the heap pool
+- `heap_pool_start(memory_size)` - Address where the heap begins (= `stack_pd_boundary()`)
+- `heap_pool_end(memory_size)` - Returns `stack_region_top(memory_size)`, the top of the heap (below net region)
+
+### Addresses Table (32MB Memory)
+
+| Region          | Start Address | End Address  | Size   |
+| --------------- | ------------- | ------------ | ------ |
+| Stacks          | 0x200000      | 0xA00000     | 8MB    |
+| Heap            | 0xA00000      | 0x1FF0000    | 23.9MB |
+| Network         | 0x1FF0000     | 0x2000000    | 64KB   |
 
 ### Page Table Entries (vmem.rs)
 

@@ -103,7 +103,7 @@ macro_rules! entry {
                 panic!("BootInfo num_vcpus exceeds MAX_SUPPORTED_VCPUS");
             }
             $crate::thread::set_runtime_num_vcpus(1);
-            $crate::allocator::STACK_ALLOCATOR.init(memory_size, Some(stack_pool_start));
+            $crate::allocator::STACK_ALLOCATOR.init(hyperflux_common::STACK_TOP as usize, stack_pool_start);
 
             // Initialize page allocator with actual memory size (must precede any alloc)
             $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
@@ -204,7 +204,7 @@ macro_rules! entry {
 
                 // Initialize page allocator with actual memory size (must precede any alloc)
                 $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
-                $crate::allocator::STACK_ALLOCATOR.init(memory_size, Some(stack_pool_start));
+                $crate::allocator::STACK_ALLOCATOR.init(hyperflux_common::STACK_TOP as usize, stack_pool_start);
                 $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
 
                 // Store memory_size for init_net after barrier

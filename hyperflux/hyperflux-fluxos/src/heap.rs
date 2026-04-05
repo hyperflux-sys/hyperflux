@@ -4,9 +4,6 @@ use core::mem::{align_of, size_of};
 use core::ptr;
 
 use hyperflux_common::PAGE_SIZE;
-#[cfg(feature = "alloc-slab")]
-use hyperflux_common::HEAP_POOL_START;
-
 use crate::page_alloc::PAGE_ALLOCATOR;
 #[cfg(feature = "alloc-slab")]
 use crate::percpu::{PerVcpu, rdgsbase};
@@ -61,7 +58,7 @@ fn current_percpu_ptr() -> *mut PerVcpu {
 
     let addr = percpu as usize;
     let heap_end = crate::page_alloc::PAGE_ALLOCATOR.heap_pool_end();
-    if addr < HEAP_POOL_START || addr + size_of::<PerVcpu>() > heap_end {
+    if addr < crate::page_alloc::PAGE_ALLOCATOR.heap_base() || addr + size_of::<PerVcpu>() > heap_end {
         return ptr::null_mut();
     }
 

@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::SpinLock;
-use hyperflux_common::layout::{HEAP_POOL_START, MAX_HEAP_PAGES, PAGE_SIZE};
+use hyperflux_common::layout::{MAX_HEAP_PAGES, PAGE_SIZE};
 
 /// Maximum bitmap words needed to cover MAX_HEAP_PAGES (1 GB max).
 const MAX_BITMAP_WORDS: usize = (MAX_HEAP_PAGES + 63) / 64;
@@ -16,6 +16,8 @@ pub struct PageAllocator {
     /// Before `init()` is called, this is 0 (no allocations possible).
     total_pages: AtomicUsize,
     multi_page_lock: SpinLock<()>,
+    /// Runtime heap base address, set once at boot via `init()`.
+    heap_base: AtomicUsize,
 }
 
 impl PageAllocator {
@@ -24,6 +26,7 @@ impl PageAllocator {
             bitmap: [const { AtomicU64::new(0) }; MAX_BITMAP_WORDS],
             total_pages: AtomicUsize::new(0),
             multi_page_lock: SpinLock::new(()),
+            heap_base: AtomicUsize::new(0),
         }
     }
 
@@ -34,15 +37,21 @@ impl PageAllocator {
     /// No phantom page marking is needed — all alloc/free paths are bounded
     /// by `total_pages`, so bits beyond that index are never read or written.
     pub fn init(&self, memory_size: u64) {
+        let base = hyperflux_common::layout::heap_pool_start(memory_size);
         let heap_end = hyperflux_common::layout::heap_pool_end(memory_size);
-        let pages = (heap_end - HEAP_POOL_START) / PAGE_SIZE;
+        let pages = (heap_end - base) / PAGE_SIZE;
+        self.heap_base.store(base, Ordering::Release);
         self.total_pages.store(pages, Ordering::Release);
     }
 
-    /// Returns the dynamic heap pool end address.
+    #[inline]
+    pub fn heap_base(&self) -> usize {
+        self.heap_base.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub fn heap_pool_end(&self) -> usize {
-        HEAP_POOL_START + self.total_pages.load(Ordering::Acquire) * PAGE_SIZE
+        self.heap_base() + self.total_pages.load(Ordering::Acquire) * PAGE_SIZE
     }
 
     pub fn alloc_pages(&self, count: usize) -> *mut u8 {
@@ -62,13 +71,14 @@ impl PageAllocator {
         }
 
         let total_pages = self.total_pages.load(Ordering::Acquire);
-        let heap_end = HEAP_POOL_START + total_pages * PAGE_SIZE;
+        let base = self.heap_base();
+        let heap_end = base + total_pages * PAGE_SIZE;
         let addr_val = addr as usize;
-        if addr_val < HEAP_POOL_START || addr_val >= heap_end {
+        if addr_val < base || addr_val >= heap_end {
             return;
         }
 
-        let page_idx = (addr_val - HEAP_POOL_START) / PAGE_SIZE;
+        let page_idx = (addr_val - base) / PAGE_SIZE;
         if page_idx >= total_pages || page_idx.saturating_add(count) > total_pages {
             return;
         }
@@ -108,7 +118,7 @@ impl PageAllocator {
                     .compare_exchange(word, new_word, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    return (HEAP_POOL_START + page_idx * PAGE_SIZE) as *mut u8;
+                    return (self.heap_base() + page_idx * PAGE_SIZE) as *mut u8;
                 }
 
                 // CAS failed (contention) — retry this word
@@ -141,7 +151,7 @@ impl PageAllocator {
                         let b = i % 64;
                         self.bitmap[w].fetch_or(1u64 << b, Ordering::Release);
                     }
-                    return (HEAP_POOL_START + start_page * PAGE_SIZE) as *mut u8;
+                    return (self.heap_base() + start_page * PAGE_SIZE) as *mut u8;
                 }
             } else {
                 consecutive = 0;
