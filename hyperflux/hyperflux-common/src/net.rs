@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn test_net_region_layout_does_not_overlap_heap() {
-        assert!(NET_REGION_BASE >= crate::HEAP_POOL_START as u64);
+        assert!(NET_REGION_BASE >= crate::STACK_TOP);
         assert!(NET_REGION_BASE + NET_REGION_SIZE <= 0x2000000);
     }
 

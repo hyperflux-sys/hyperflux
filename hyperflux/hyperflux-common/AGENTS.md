@@ -53,10 +53,10 @@ Provides common definitions for memory layout, page table structures, control pl
 **Functions:**
 - `stack_pd_count(memory_size)` - Number of PD entries reserved for stacks (25% of memory)
 - `stack_pd_boundary(memory_size)` - Address where the stack PD region ends (LOW-ish)
-- `stack_region_top(memory_size)` - Top of the stack region (below net region)
+- `net_region_base(memory_size)` - Base address of the net region (= `memory_size - NET_REGION_SIZE`)
 - `stack_pt_index(stack_pd_idx)` - Address of the 4KB page table for a given stack PD entry
 - `heap_pool_start(memory_size)` - Address where the heap begins (= `stack_pd_boundary()`)
-- `heap_pool_end(memory_size)` - Returns `stack_region_top(memory_size)`, the top of the heap (below net region)
+- `heap_pool_end(memory_size)` - Returns `net_region_base(memory_size)`, the top of the heap (below net region)
 
 ### Addresses Table (32MB Memory)
 
