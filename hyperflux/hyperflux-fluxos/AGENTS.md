@@ -92,12 +92,15 @@ Guest (FluxOS net.rs)                 Host (VMM NetBackend)
 
 ## Guest Application Entry Point
 
-The `entry!` macro provides ergonomic application entry points with automatic BSS clearing, scheduler init, and panic handler. See `hyperflux-guest-apps/AGENTS.md` for usage examples.
+The `entry!` macro provides ergonomic application entry points with automatic BSS clearing, scheduler init, and panic handler. It spawns the user's `main()` function as the first uThread and then enters the scheduler loop on the boot stack.
 
-- `entry!(main)` — single-vCPU application
-- `entry!(main, vcpus = N)` — multi-vCPU application (other vCPUs auto-enter scheduler loop)
+- `entry!(main)` — single-vCPU application; `main()` runs as a uThread.
+- `entry!(main, vcpus = N)` — multi-vCPU application; `main()` runs as a uThread on vCPU 0, while other vCPUs auto-enter their local scheduler loops.
 
-**Note**: Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`.
+**Note**:
+1. `main()` is a regular uThread: `yield_now()`, `spawn()`, and `JoinHandle::join()` work naturally within it.
+2. When `main()` returns, the guest automatically writes to `SHUTDOWN_PORT` (0x520) to signal VM shutdown.
+3. Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`.
 
 ## Thread Spawning
 

@@ -25,6 +25,10 @@ pub const VCPU_BOOT_STACK_SIZE: u64 = 0x1000;
 /// I/O port for control plane signaling (guest -> host)
 pub const CONTROL_PORT: u16 = 0x510;
 
+/// I/O port for explicit VM shutdown (guest -> host).
+/// Guest writes to this port when main() returns to signal clean VM exit.
+pub const SHUTDOWN_PORT: u16 = 0x520;
+
 /// Guest-published metrics snapshot for a vCPU's control block.
 ///
 /// The fields are guest-owned and host-readable:

@@ -53,7 +53,7 @@
 //!              │ net_region_base(M)                         │
 //!              │                                            │
 //!    M - 64 KB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = net_region_base(M)
-//!              │ Net region (64 KB)                         │   net_region_base(M)
+//!              │ Net region (64 KB)                         │
 //!              │  +0x0000  NetControlBlock (64 B)           │
 //!              │  +0x0040  TX ring header + slots           │
 //!              │  +0x8000  RX ring header + slots           │

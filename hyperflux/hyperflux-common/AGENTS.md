@@ -84,6 +84,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `CONTROL_PLANE_ABI_VERSION`: 3 - Shared ABI version for the control-block layout
 - `VCPU_STACK_SIZE`: 0x4000 - Stack size per vCPU (16KB)
 - `CONTROL_PORT`: 0x510 - I/O port for guest → host signaling
+- `SHUTDOWN_PORT`: 0x520 - I/O port for explicit VM shutdown (guest writes when main() returns)
 
 **Enums:**
 - `ControlCommand`: Host → guest commands (`None`, `ParkRequest`, `Activate`)

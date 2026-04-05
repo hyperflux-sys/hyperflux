@@ -114,15 +114,17 @@ ELF binary loader using the `goblin` crate.
 
 ### VmExit
 Exit reasons from `run_vcpu()`:
-- `Halt` - Guest executed HLT
-- `Shutdown` - Triple fault or shutdown
-- `IoOut` - Port I/O write (serial at `0x3f8`, control at `CONTROL_PORT`, net ports)
+- `Halt` - Guest executed HLT (Idle yield)
+- `Shutdown` - Triple fault or VM shutdown
+- `IoOut` - Port I/O write (serial at `0x3f8`, control at `CONTROL_PORT`, shutdown at `SHUTDOWN_PORT`, net ports)
 - `MmioWrite` / `MmioRead` - Memory-mapped I/O (control plane at `CONTROL_PLANE_BASE`)
 
 ### VmOutput
 Result from `Vm::run()` containing VM execution output:
 - `serial_output: String` - All serial output captured from guest (UART 0x3f8)
 - `shutdown_reason: ShutdownReason` - Why the VM stopped (`Halted`, `Shutdown`, `Error(String)`)
+
+**Note on Shutdown**: VM shutdown is triggered by the guest writing to `SHUTDOWN_PORT` (0x520), not by executing `HLT` on the BSP. All `HLT` instructions from the guest are treated as idle yields.
 
 ## Build System (build.rs)
 

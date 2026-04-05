@@ -115,12 +115,23 @@ macro_rules! entry {
             $crate::net::init_net(memory_size);
             $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_SCHED_INIT);
 
-            $main_fn();
-            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
-
-            loop {
-                unsafe { asm!("hlt") }
+            fn __fluxos_main_wrapper() {
+                $main_fn();
+                unsafe {
+                    core::arch::asm!(
+                        "out dx, al",
+                        in("dx") hyperflux_common::SHUTDOWN_PORT,
+                        in("al") 0u8,
+                        options(nomem, nostack),
+                    );
+                }
             }
+
+            $crate::spawn(__fluxos_main_wrapper).expect("failed to spawn main thread");
+            $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
+            $crate::sched::get_scheduler($crate::sched::get_vcpu_id()).schedule();
+            // schedule() enters scheduler_loop permanently — never returns
+            unreachable!()
         }
 
         #[panic_handler]
@@ -258,12 +269,23 @@ macro_rules! entry {
                 let memory_size = __FLUXOS_MEMORY_SIZE.load(Ordering::Acquire);
                 $crate::net::init_net(memory_size);
                 $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_SCHED_INIT);
-                $main_fn();
-                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
 
-                loop {
-                    unsafe { asm!("hlt") }
+                fn __fluxos_main_wrapper() {
+                    $main_fn();
+                    unsafe {
+                        core::arch::asm!(
+                            "out dx, al",
+                            in("dx") hyperflux_common::SHUTDOWN_PORT,
+                            in("al") 0u8,
+                            options(nomem, nostack),
+                        );
+                    }
                 }
+
+                $crate::spawn(__fluxos_main_wrapper).expect("failed to spawn main thread");
+                $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
+                $crate::sched::get_scheduler($crate::sched::get_vcpu_id()).schedule();
+                unreachable!()
             } else {
                 $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
                 let sched = $crate::sched::get_scheduler(vcpu_id);

@@ -14,7 +14,8 @@ use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP,
+    VCPU_BOOT_STACK_SIZE,
     layout::{BootInfo, stack_pd_boundary, stack_pd_count},
 };
 
@@ -339,17 +340,9 @@ impl Vm {
                         }
                         match vcpu.run() {
                             Ok(VcpuRunResult::Halt) => {
-                                if vcpu_id == 0 {
-                                    let mut reason = shutdown_reason.lock().unwrap();
-                                    if reason.is_none() {
-                                        *reason = Some(ShutdownReason::Halted);
-                                    }
-                                    shutdown.store(true, Ordering::Release);
-                                    break;
-                                } else if shutdown.load(Ordering::Acquire) {
+                                if shutdown.load(Ordering::Acquire) {
                                     break;
                                 }
-                                // Non-BSP vCPU HLT = idle yield, re-enter KVM
                             }
                             Ok(VcpuRunResult::IoOut { port, data }) => {
                                 if port == SERIAL_PORT {
@@ -368,6 +361,13 @@ impl Vm {
                                         .lock()
                                         .unwrap()
                                         .handle_io_status(guest_vcpu_id, status);
+                                } else if port == SHUTDOWN_PORT {
+                                    let mut reason = shutdown_reason.lock().unwrap();
+                                    if reason.is_none() {
+                                        *reason = Some(ShutdownReason::Halted);
+                                    }
+                                    shutdown.store(true, Ordering::Release);
+                                    break;
                                 } else if NetBackend::handles_port(port) {
                                     net.lock().unwrap().handle_io_out(port, &data);
                                 }
@@ -623,6 +623,11 @@ mod tests {
         vec![0xf4, 0xeb, 0xfd]
     }
 
+    fn guest_code_shutdown_port() -> Vec<u8> {
+        // mov edx, 0x520; xor al, al; out dx, al; hlt; jmp $-3
+        vec![0xBA, 0x20, 0x05, 0x00, 0x00, 0x30, 0xC0, 0xEE, 0xF4, 0xEB, 0xFD]
+    }
+
     #[test]
     fn test_create_vm_single_vcpu() {
         let config = VmConfig {
@@ -842,7 +847,7 @@ mod tests {
             ..VmConfig::default()
         };
         let mut vm = Vm::new(config).expect("Failed to create VM");
-        vm.load_code(&guest_code_hlt_loop())
+        vm.load_code(&guest_code_shutdown_port())
             .expect("Failed to load code");
         vm.setup_vcpus(GUEST_CODE_START)
             .expect("Failed to setup vCPUs");
