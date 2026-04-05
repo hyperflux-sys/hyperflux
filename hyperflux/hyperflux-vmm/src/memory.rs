@@ -1,6 +1,5 @@
 use hyperflux_common::{
-    HUGE_PAGE_SIZE, PAGE_SIZE, PAGE_TABLE_ENTRIES, PD_ADDR, PDPT_ADDR, PML4_ADDR, PT_4KB_COUNT,
-    PT_ADDR,
+    HUGE_PAGE_SIZE, PAGE_SIZE, PAGE_TABLE_ENTRIES, PD_ADDR, PDPT_ADDR, PML4_ADDR, PT_ADDR,
 };
 use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PAGE_RW};
 
@@ -153,19 +152,24 @@ impl Drop for MemoryRegion {
     }
 }
 
-/// Build hybrid 2MB/4KB identity-mapped page tables.
+/// Build 3-phase hybrid 2MB/4KB identity-mapped page tables.
 ///
-/// Layout:
+/// Layout (inverted memory model):
 ///   PML4[0] → PDPT
 ///   PDPT[0] → PD
-///   PD[0]   → PT[0] (512 × 4KB entries for 0x000000..0x1FFFFF)
-///   PD[1]   → PT[1] (512 × 4KB entries for 0x200000..0x3FFFFF)
-///   PD[2..N] (PS=1) → 2MB direct maps for the rest of memory
+///   Phase 1: PD[0]               → PT[0] (512 × 4KB entries for 0x000000..0x1FFFFF)
+///   Phase 2: PD[1..heap_pd_end]  → 2MB huge pages (heap + net)
+///   Phase 3: PD[heap_pd_end..N]  → PT[1..stack_pd_count] (4KB entries for stack pool)
 ///
-/// The 4KB-mapped low region supports FluxOS guard pages (unmapping
-/// individual 4KB pages in the stack pool). The 2MB region above
-/// 0x400000 provides constant PT overhead regardless of VM memory size.
-pub fn setup_identity_page_tables(memory: &mut MemoryRegion, max_phys_addr: u64) -> Result<()> {
+/// Phase 1 covers the fixed infrastructure region (page tables, boot info,
+/// GDT, kernel code, control plane, boot stacks). Phase 2 maps the heap
+/// with 2MB pages for constant PT overhead. Phase 3 maps the stack pool
+/// with 4KB pages so FluxOS can unmap individual guard pages.
+pub fn setup_identity_page_tables(
+    memory: &mut MemoryRegion,
+    max_phys_addr: u64,
+    stack_pd_count: usize,
+) -> Result<()> {
     let guest_phys_addr = memory.guest_phys_addr;
     let mem = memory.as_mut_slice();
 
@@ -173,6 +177,10 @@ pub fn setup_identity_page_tables(memory: &mut MemoryRegion, max_phys_addr: u64)
     let pdpt_offset = (PDPT_ADDR - guest_phys_addr) as usize;
     let pd_offset = (PD_ADDR - guest_phys_addr) as usize;
     let pt_base_offset = (PT_ADDR - guest_phys_addr) as usize;
+
+    let total_pd_entries =
+        ((max_phys_addr + HUGE_PAGE_SIZE - 1) / HUGE_PAGE_SIZE) as usize;
+    let heap_pd_end = total_pd_entries - stack_pd_count;
 
     // PML4[0] → PDPT
     let pml4_entry = PDPT_ADDR | PAGE_PRESENT | PAGE_RW;
@@ -182,41 +190,124 @@ pub fn setup_identity_page_tables(memory: &mut MemoryRegion, max_phys_addr: u64)
     let pdpt_entry = PD_ADDR | PAGE_PRESENT | PAGE_RW;
     mem[pdpt_offset..pdpt_offset + 8].copy_from_slice(&pdpt_entry.to_le_bytes());
 
-    // Phase 1: 4KB-mapped PD entries (PD[0..PT_4KB_COUNT])
-    // Each PD entry points to a PT page with 512 × 4KB identity-mapped entries.
-    for pd_idx in 0..PT_4KB_COUNT {
-        let pt_addr = PT_ADDR + (pd_idx as u64 * PAGE_SIZE as u64);
+    // Phase 1: PD[0] → PT[0] with 512 × 4KB identity entries (0x000000–0x1FFFFF)
+    {
+        let pd_entry = PT_ADDR | PAGE_PRESENT | PAGE_RW;
+        mem[pd_offset..pd_offset + 8].copy_from_slice(&pd_entry.to_le_bytes());
+
+        for pt_idx in 0..PAGE_TABLE_ENTRIES {
+            let phys_addr = (pt_idx as u64) * PAGE_SIZE as u64;
+            if phys_addr >= max_phys_addr {
+                break;
+            }
+            let pt_entry = phys_addr | PAGE_PRESENT | PAGE_RW;
+            let pt_offset = pt_base_offset + pt_idx * 8;
+            mem[pt_offset..pt_offset + 8].copy_from_slice(&pt_entry.to_le_bytes());
+        }
+    }
+
+    // Phase 2: PD[1..heap_pd_end] → 2MB huge pages for heap
+    for pd_idx in 1..heap_pd_end {
+        let phys_addr = pd_idx as u64 * HUGE_PAGE_SIZE;
+        let pd_entry = phys_addr | PAGE_PS | PAGE_PRESENT | PAGE_RW;
+        let pd_entry_offset = pd_offset + pd_idx * 8;
+        mem[pd_entry_offset..pd_entry_offset + 8].copy_from_slice(&pd_entry.to_le_bytes());
+    }
+
+    // Phase 3: PD[heap_pd_end..total_pd_entries] → 4KB PTEs for stacks
+    for pd_idx in heap_pd_end..total_pd_entries {
+        let stack_slot = pd_idx - heap_pd_end;
+        let pt_addr = PT_ADDR + (1 + stack_slot as u64) * PAGE_SIZE as u64;
         let pd_entry = pt_addr | PAGE_PRESENT | PAGE_RW;
         let pd_entry_offset = pd_offset + pd_idx * 8;
         mem[pd_entry_offset..pd_entry_offset + 8].copy_from_slice(&pd_entry.to_le_bytes());
 
-        // Fill PT entries: 512 × 4KB identity map
-        let base_phys = (pd_idx as u64) * HUGE_PAGE_SIZE;
+        // Fill PT with 512 × 4KB identity entries for this 2MB range
+        let base_phys = pd_idx as u64 * HUGE_PAGE_SIZE;
         for pt_idx in 0..PAGE_TABLE_ENTRIES {
             let phys_addr = base_phys + (pt_idx as u64) * PAGE_SIZE as u64;
             if phys_addr >= max_phys_addr {
                 break;
             }
             let pt_entry = phys_addr | PAGE_PRESENT | PAGE_RW;
-            let pt_offset = pt_base_offset + (pd_idx * PAGE_SIZE) + (pt_idx * 8);
+            let pt_offset = pt_base_offset + (1 + stack_slot) * PAGE_SIZE + pt_idx * 8;
             mem[pt_offset..pt_offset + 8].copy_from_slice(&pt_entry.to_le_bytes());
         }
     }
 
-    // Phase 2: 2MB huge page PD entries (PD[PT_4KB_COUNT..])
-    // Each PD entry directly maps a 2MB region using the PS (Page Size) bit.
-    let huge_start = PT_4KB_COUNT as u64 * HUGE_PAGE_SIZE;
-    let mut phys_addr = huge_start;
-    let mut pd_idx = PT_4KB_COUNT;
+    Ok(())
+}
 
-    while phys_addr < max_phys_addr && pd_idx < PAGE_TABLE_ENTRIES {
-        let pd_entry = phys_addr | PAGE_PS | PAGE_PRESENT | PAGE_RW;
-        let pd_entry_offset = pd_offset + pd_idx * 8;
-        mem[pd_entry_offset..pd_entry_offset + 8].copy_from_slice(&pd_entry.to_le_bytes());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperflux_common::{PD_ADDR, PTE_ADDR_MASK, PT_ADDR};
 
-        phys_addr += HUGE_PAGE_SIZE;
-        pd_idx += 1;
+    fn read_pde(mem: &MemoryRegion, pd_idx: usize) -> u64 {
+        let offset = (PD_ADDR as usize) + pd_idx * 8;
+        let bytes: [u8; 8] = mem.as_slice()[offset..offset + 8].try_into().unwrap();
+        u64::from_le_bytes(bytes)
     }
 
-    Ok(())
+    #[test]
+    fn test_pd_structure_32mb() {
+        let mut mem = MemoryRegion::new(0, 0x2000000, 0).unwrap();
+        setup_identity_page_tables(&mut mem, 0x2000000, 4).unwrap();
+
+        let pde0 = read_pde(&mem, 0);
+        assert_ne!(pde0 & PAGE_PRESENT, 0);
+        assert_ne!(pde0 & PAGE_RW, 0);
+        assert_eq!(pde0 & PAGE_PS, 0, "PD[0] must not have PS bit");
+        assert_eq!(pde0 & PTE_ADDR_MASK, PT_ADDR);
+
+        for i in 1..12 {
+            let pde = read_pde(&mem, i);
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] not present");
+            assert_ne!(pde & PAGE_RW, 0, "PD[{i}] not writable");
+            assert_ne!(pde & PAGE_PS, 0, "PD[{i}] missing PS bit");
+            let expected = i as u64 * HUGE_PAGE_SIZE;
+            assert_eq!(pde & PTE_ADDR_MASK, expected, "PD[{i}] addr mismatch");
+        }
+
+        for i in 12..16 {
+            let pde = read_pde(&mem, i);
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] not present");
+            assert_ne!(pde & PAGE_RW, 0, "PD[{i}] not writable");
+            assert_eq!(pde & PAGE_PS, 0, "PD[{i}] should not have PS bit");
+            let stack_slot = i - 12;
+            let expected_pt = PT_ADDR + (1 + stack_slot as u64) * PAGE_SIZE as u64;
+            assert_eq!(pde & PTE_ADDR_MASK, expected_pt, "PD[{i}] PT addr mismatch");
+        }
+    }
+
+    #[test]
+    fn test_pd_structure_256mb() {
+        let mut mem = MemoryRegion::new(0, 0x10000000, 0).unwrap();
+        setup_identity_page_tables(&mut mem, 0x10000000, 32).unwrap();
+
+        let pde0 = read_pde(&mem, 0);
+        assert_ne!(pde0 & PAGE_PRESENT, 0);
+        assert_ne!(pde0 & PAGE_RW, 0);
+        assert_eq!(pde0 & PAGE_PS, 0, "PD[0] must not have PS bit");
+        assert_eq!(pde0 & PTE_ADDR_MASK, PT_ADDR);
+
+        for i in 1..96 {
+            let pde = read_pde(&mem, i);
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] not present");
+            assert_ne!(pde & PAGE_RW, 0, "PD[{i}] not writable");
+            assert_ne!(pde & PAGE_PS, 0, "PD[{i}] missing PS bit");
+            let expected = i as u64 * HUGE_PAGE_SIZE;
+            assert_eq!(pde & PTE_ADDR_MASK, expected, "PD[{i}] addr mismatch");
+        }
+
+        for i in 96..128 {
+            let pde = read_pde(&mem, i);
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] not present");
+            assert_ne!(pde & PAGE_RW, 0, "PD[{i}] not writable");
+            assert_eq!(pde & PAGE_PS, 0, "PD[{i}] should not have PS bit");
+            let stack_slot = i - 96;
+            let expected_pt = PT_ADDR + (1 + stack_slot as u64) * PAGE_SIZE as u64;
+            assert_eq!(pde & PTE_ADDR_MASK, expected_pt, "PD[{i}] PT addr mismatch");
+        }
+    }
 }

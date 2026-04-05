@@ -123,7 +123,7 @@ fn test_dataplane_with_optional_kflux(
     });
     let layout_max = hyperflux_common::MemoryLayout::max_vcpus_for_memory(
         hyperflux_common::MAX_SUPPORTED_MEMORY,
-        hyperflux_common::VCPU_STACK_SIZE,
+            hyperflux_common::VCPU_BOOT_STACK_SIZE,
     );
     let max_vcpus_per_vm = vm_cores.len().min(layout_max);
     Dataplane {
@@ -2034,10 +2034,9 @@ fn test_cmd_create_rejects_initial_greater_than_vcpus() {
 fn test_cmd_create_rejects_invalid_memory_layout() {
     let mut dataplane = test_dataplane((0..128).collect(), Vec::new());
 
-    // With hybrid 2MB/4KB PT, memory size no longer causes PT overlap.
-    // Instead, test too many vCPUs which causes stack/PT overlap.
-    // 63 vCPUs with 16KB stacks = 1,032,192 bytes > STACK_TOP - PT_END - guard
-    let response = dataplane.cmd_create(63, 64, VmPriorityClass::LatencyCritical, 0, None, false);
+    // With inverted layout (STACK_TOP=2MB, VCPU_BOOT_STACK_SIZE=4KB), up to 64 vCPUs fit.
+    // Use MAX_VCPUS+1 (257) to trigger TooManyVcpus validation error.
+    let response = dataplane.cmd_create(257, 64, VmPriorityClass::LatencyCritical, 0, None, false);
 
     assert!(
         !response.success,
@@ -2428,7 +2427,7 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
     // Provide many cores so the layout limit is the binding constraint.
     let layout_max = hyperflux_common::MemoryLayout::max_vcpus_for_memory(
         hyperflux_common::MAX_SUPPORTED_MEMORY,
-        hyperflux_common::VCPU_STACK_SIZE,
+        hyperflux_common::VCPU_BOOT_STACK_SIZE,
     );
     let mut dataplane = test_dataplane((0..layout_max + 16).collect(), Vec::new());
 

@@ -19,8 +19,8 @@ pub const CONTROL_BLOCK_SIZE: usize = 64;
 /// Bump this when field ownership, units, or reserved-byte semantics change.
 pub const CONTROL_PLANE_ABI_VERSION: u32 = 3;
 
-/// Stack size per vCPU (16KB)
-pub const VCPU_STACK_SIZE: u64 = 0x4000;
+/// Boot stack size per vCPU (4KB)
+pub const VCPU_BOOT_STACK_SIZE: u64 = 0x1000;
 
 /// I/O port for control plane signaling (guest -> host)
 pub const CONTROL_PORT: u16 = 0x510;

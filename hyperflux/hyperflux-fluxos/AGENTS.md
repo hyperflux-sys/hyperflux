@@ -33,9 +33,10 @@ Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 ## Memory Layout
 
 Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exact addresses):
-- ELF at `GUEST_CODE_START` (0x30000), control plane at `CONTROL_PLANE_BASE` (0x40000)
-- Stack pool: 0x100000–0x400000 (3MB), heap pool: 0x400000–0x2000000 (28MB)
-- Thread stacks: 64KB each from stack pool; networking at `NET_REGION_BASE`
+- ELF at `GUEST_CODE_START` (≈0xD0000), control plane at `CONTROL_PLANE_BASE` (≈0xE0000)
+- Stack pool: grows DOWN from `stack_region_top` (M - NET_REGION_SIZE) toward `stack_pd_boundary` (25% of M)
+- Heap pool: 0x200000 – `stack_pd_boundary` (grows UP with 2MB huge pages)
+- Thread stacks: 64KB each (including 4KB guard page) allocated from stack pool
 
 ## Modules
 
@@ -46,8 +47,8 @@ Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exa
 - `context`: Context switch assembly (`context_switch`, `context_switch_initial`, `context_switch_nosave`, `context_switch_to_async`, `restore_async_context`)
 - `sched`: Per-vCPU Scheduler, `spawn()`, `spawn_closure()`, `yield_now()`, `get_vcpu_id()`
 - `percpu`: Per-vCPU data structures (`PerVcpu`) and GS register management
-- `allocator`: `StackAllocator` for thread stack allocation from the stack pool (0x100000–0x400000)
-- `page_alloc`: Bitmap-based page allocator for the heap pool (0x400000–0x2000000)
+- `allocator`: `StackAllocator` for thread stack allocation from the runtime stack pool. Implements `init()` and performs atomic CAS-decrement from `stack_region_top` toward `stack_pd_boundary`.
+- `page_alloc`: Bitmap-based page allocator for the heap pool (0x200000 – `stack_pd_boundary`)
 - `slab`: Slab allocator with 15 size classes (16B–256KB), per-class spin locks
 - `heap`: `FluxHeapAllocator` — `#[global_allocator]` implementing `GlobalAlloc` with per-vCPU magazine caching; enables `Box`, `Vec`, closures via the `alloc` crate
 - `net`: Guest-side networking — `TcpStream` (connect, send, recv, close) and `TcpListener` (bind, accept, close) via shared-memory ring buffers
@@ -114,7 +115,7 @@ See `hyperflux-common/AGENTS.md` for ring buffer protocol details.
 
 ## Threading Model
 
-- Up to `MAX_SUPPORTED_VCPUS` (32) vCPUs
+- Up to `MAX_SUPPORTED_VCPUS` (64) vCPUs
 - Thread state: `Dead` → `Ready` → `Running` → `Dead`
 - Dynamic thread allocation via `StackAllocator` (64KB stacks from stack pool)
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state

@@ -16,25 +16,47 @@ Provides common definitions for memory layout, page table structures, control pl
 - `PML4_ADDR`: 0x1000 - Page Map Level 4 table location
 - `PDPT_ADDR`: 0x2000 - Page Directory Pointer Table location
 - `PD_ADDR`: 0x3000 - Page Directory location
-- `PT_ADDR`: 0x4000 - Page Table location (N pages, grows with memory_size)
+- `PT_ADDR`: 0x4000 - Page Table location (1 + 128 pages = 0x85000 end)
+- `PT_END`: 0x85000 - Fixed end of the page table region
+- `BOOT_INFO_ADDR`: 0x86000 - Boot info page location
+- `METRICS_BASE`: 0x88000 - Base address for vCPU metrics region
 - `GUEST_PHYS_START`: 0x0 - Guest physical memory start
-- `GDT_ADDR`: 0x28000 - GDT base (const-computed: METRICS_BASE + VCPU_ARCHITECTURAL_CAP × METRICS_BLOCK_SIZE)
-- `GUEST_CODE_START`: 0x30000 - Where guest code is loaded (const-computed: GDT end aligned to 64KB)
-- `STACK_TOP`: 0x100000 - Top of vCPU 0's boot stack (1MB)
+- `GDT_ADDR`: 0xC8000 - GDT base (const-computed ≈ 0xC8000)
+- `GUEST_CODE_START`: 0xD0000 - Where guest code is loaded (const-computed ≈ 0xD0000)
+- `STACK_TOP`: 0x200000 - Top of vCPU 0's boot stack (2MB)
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
-- `STACK_POOL_START`: 0x100000 - Start of stack pool region
-- `STACK_POOL_END`: 0x400000 - End of stack pool region (3MB pool)
-- `HEAP_POOL_START`: 0x400000 - Start of heap pool region
-- `HEAP_POOL_END`: 0x2000000 - End of heap pool region (28MB pool)
+- `HEAP_POOL_START`: 0x200000 - Start of heap pool region
 - `DEFAULT_VM_MEMORY_SIZE`: 0x2000000 - Default VM memory size (32MB)
+- `STACK_FRACTION`: 4 - Fraction of memory reserved for stack PDs (25%)
+- `MAX_STACK_PT_PAGES`: 128 - Max pages reserved for stack page tables
+- `PT_PAGES`: 129 - Total fixed PT pages (1 infra + 128 stack)
 - `STACK_GUARD_PAGES`: 1 - Guard pages between page tables and stack region
 - `MAX_GPA`: `0x0000_000f_ffff_ffff` - Maximum guest physical address
 - `MAX_VCPUS`: 256 - Maximum supported vCPUs
-- `VCPU_ARCHITECTURAL_CAP` / `MAX_SUPPORTED_VCPUS`: 32 - Single source of truth for architectural and supported vCPU caps
+- `VCPU_ARCHITECTURAL_CAP` / `MAX_SUPPORTED_VCPUS`: 64 - Single source of truth for architectural and supported vCPU caps
 
 **Structs:**
 - `MemoryLayout`: Computes and validates memory layout (page tables, stacks, guard gap) for a VM configuration with methods (`validate`, `max_vcpus_for_memory`, `minimum_memory_for_vcpus`)
 - `MemoryLayoutError`: Actionable error types: `ZeroVcpus`, `TooManyVcpus`, `InsufficientMemory`, `StackPageTableOverlap`, `StackControlPlaneOverlap`, `MemoryBelowStackTop`
+
+### Boot Info (layout.rs)
+
+**`BootInfo`** (64 bytes, cache-line aligned):
+
+| Offset | Field                | Description                                         |
+| ------ | -------------------- | --------------------------------------------------- |
+| 0      | `memory_size`        | Actual VM memory size in bytes                      |
+| 8      | `num_vcpus`          | Number of vCPUs configured                          |
+| 10     | `_pad`               | Alignment padding (6 bytes)                         |
+| 16     | `stack_pd_boundary`  | Boundary where stack region starts (and heap ends)  |
+| 24     | `reserved`           | 40-byte reserved budget                             |
+
+**Functions:**
+- `stack_pd_count(memory_size)` - Number of PD entries reserved for stacks (25% of memory)
+- `stack_pd_boundary(memory_size)` - Address where the stack PD region begins
+- `stack_region_top(memory_size)` - Top of the stack region (below net region)
+- `stack_pt_index(stack_pd_idx)` - Address of the 4KB page table for a given stack PD entry
+- `heap_pool_end(memory_size)` - Returns `stack_pd_boundary()`, the end of the heap pool
 
 ### Page Table Entries (vmem.rs)
 

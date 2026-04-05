@@ -19,3 +19,4 @@ pub use layout::{
     METRICS_VERSION, MetricsBlockHeader, MetricsProbe, VCPU_ARCHITECTURAL_CAP,
     MAX_SUPPORTED_VCPUS, metrics_block_addr,
 };
+pub use control::VCPU_BOOT_STACK_SIZE;

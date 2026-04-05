@@ -23,7 +23,7 @@ fn get_vcpu_id_from_rsp() -> usize {
     unsafe { asm!("mov {}, rsp", out(reg) rsp) };
 
     let stack_top = hyperflux_common::STACK_TOP;
-    let vcpu_stack_size = hyperflux_common::VCPU_STACK_SIZE;
+    let vcpu_stack_size = hyperflux_common::VCPU_BOOT_STACK_SIZE;
 
     if rsp >= stack_top {
         0
@@ -39,6 +39,13 @@ pub extern "C" fn _start() -> ! {
         &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
     };
     hyperflux_fluxos::page_alloc::PAGE_ALLOCATOR.init(boot_info.memory_size);
+    let stack_pool_start = if boot_info.stack_pd_boundary == 0 {
+        hyperflux_common::stack_pd_boundary(boot_info.memory_size) as usize
+    } else {
+        boot_info.stack_pd_boundary as usize
+    };
+    hyperflux_fluxos::allocator::STACK_ALLOCATOR
+        .init(boot_info.memory_size, Some(stack_pool_start));
 
     let boxed = Box::new(0xDEAD_BEEFu64);
     if *boxed != 0xDEAD_BEEFu64 {

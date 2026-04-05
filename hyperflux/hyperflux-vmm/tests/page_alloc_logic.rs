@@ -111,13 +111,13 @@ fn pages_for(memory_size: u64) -> usize {
 #[test]
 fn test_init_sets_total_pages_correctly() {
     let alloc = TestPageAllocator::new();
-    // 32 MB: heap_pool_end(0x2000000) = 0x2000000 - 0x10000 = 0x1FF0000
-    // pages = (0x1FF0000 - 0x400000) / 0x1000 = 0x1BF0000 / 0x1000 = 7152
+    // 32 MB: heap_pool_end(0x2000000) = stack_pd_boundary(0x2000000) = 0x1800000
+    // pages = (0x1800000 - 0x200000) / 0x1000 = 0x1600000 / 0x1000 = 5632
     alloc.init(0x2000000);
     assert_eq!(
         alloc.total_pages.load(Ordering::Relaxed),
-        7152,
-        "32 MB should yield exactly 7152 pages"
+        5632,
+        "32 MB should yield exactly 5632 pages"
     );
 }
 
@@ -138,11 +138,11 @@ fn test_alloc_respects_total_pages_bound() {
             heap_end
         );
         count += 1;
-        if count > 8000 {
+        if count > 6000 {
             panic!("alloc did not stop at total_pages boundary");
         }
     }
-    assert_eq!(count, 7152, "should allocate exactly 7152 pages before OOM");
+    assert_eq!(count, 5632, "should allocate exactly 5632 pages before OOM");
 }
 
 #[test]
@@ -152,12 +152,12 @@ fn test_alloc_does_not_return_phantom_pages() {
     alloc.init(memory_size);
     let heap_end = heap_pool_end(memory_size);
 
-    let mut pages = Vec::with_capacity(7152);
+    let mut pages = Vec::with_capacity(5632);
     while let Some(addr) = alloc.alloc_page() {
         pages.push(addr);
     }
 
-    assert_eq!(pages.len(), 7152, "must allocate exactly 7152 pages");
+    assert_eq!(pages.len(), 5632, "must allocate exactly 5632 pages");
     for &addr in &pages {
         assert!(
             addr >= HEAP_POOL_START && addr < heap_end,
@@ -171,7 +171,7 @@ fn test_alloc_does_not_return_phantom_pages() {
     // 7153rd allocation must return None (OOM)
     assert!(
         alloc.alloc_page().is_none(),
-        "7153rd alloc should return None"
+        "5633rd alloc should return None"
     );
 }
 
@@ -272,13 +272,13 @@ fn test_alloc_free_alloc_cycle() {
 #[test]
 fn test_bitmap_beyond_total_pages_is_not_marked() {
     let alloc = TestPageAllocator::new();
-    alloc.init(0x2000000); // 32 MB -> 7152 pages
+    alloc.init(0x2000000); // 32 MB -> 5632 pages
 
     let total_pages = alloc.total_pages.load(Ordering::Relaxed);
-    assert_eq!(total_pages, 7152);
+    assert_eq!(total_pages, 5632);
 
-    // Words fully beyond total_pages: starting from word ceil(7152/64) = word 112
-    // (word 111 covers pages 7104..7167, of which only 7104..7152 are valid)
+    // Words fully beyond total_pages: starting from word ceil(5632/64) = word 88
+    // (5632 is an exact multiple of 64, so word 87 is the last fully valid word)
     let first_full_beyond_word = (total_pages + 63) / 64; // = 112
 
     for word_idx in first_full_beyond_word..MAX_BITMAP_WORDS {

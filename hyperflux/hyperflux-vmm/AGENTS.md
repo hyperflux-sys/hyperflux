@@ -83,7 +83,7 @@ Individual vCPU wrapper.
 - `setup_long_mode(pml4, rip, rsp)` - Configure x86_64 long mode
 - `run()` - Execute until VM exit
 - `inject_forced_preempt_interrupt()` / `request_interrupt_window()` / `interrupt_window_ready()` - Host-side async forced-preempt injection helpers for loaded donor reclaim
-- Each vCPU gets separate stack (offset by `VCPU_STACK_SIZE * vcpu_id` from `STACK_TOP`)
+- Each vCPU gets a separate boot stack (4KB, grows downward from `STACK_TOP`)
 
 ### ForcedPreemption (vcpu.rs)
 Per-vCPU pending-bit helper used by host vCPU threads to stage and inject the guest forced-preempt vector before re-entering `KVM_RUN`.
@@ -100,7 +100,10 @@ KVM initialization and VM creation.
 ### MemoryRegion (memory.rs)
 Guest physical memory management.
 - Page-aligned allocation
-- Identity-mapped 4-level page tables
+- Identity-mapped 4-level page tables with 3-phase setup:
+  1. Base infrastructure (PD[0]) with 4KB PT[0] for low GPA ranges
+  2. Fixed PT fanout for runtime stack pool (PD[1..N])
+  3. Huge page (2MB) mappings for heap and network regions
 - Single memory slot covering all guest memory
 
 ### Loader (loader.rs)

@@ -565,13 +565,9 @@ impl Scheduler {
         self.write_status(ControlStatus::Yield);
         unsafe { asm!("hlt") };
 
-        let block = self.control_block_ptr();
-        let cmd = ControlCommand::from(unsafe { ptr::read_volatile(&(*block).command) });
-        if cmd == ControlCommand::Activate {
-            unsafe {
-                ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
-            }
-            self.resume_after_activate();
+        self.handle_control_plane();
+        if self.park_requested {
+            self.enter_parking();
         }
     }
 
@@ -899,15 +895,19 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
     let sched = &mut percpu.scheduler;
     debug_assert_eq!(sched.current, thread);
 
-    (*thread).resume_kind = ThreadResumeKind::AsyncInterrupt;
-    (*thread).state = ThreadState::Ready;
+    unsafe {
+        (*thread).resume_kind = ThreadResumeKind::AsyncInterrupt;
+        (*thread).state = ThreadState::Ready;
+    }
     sched.enqueue_preempted(thread);
     sched.current = ptr::null_mut();
     let _ = take_forced_preempt();
     exit_preempt_handler();
     crate::interrupts::local_irq_enable();
     let to = &sched.scheduler_context as *const ThreadContext;
-    crate::context::context_switch_nosave(to);
+    unsafe {
+        crate::context::context_switch_nosave(to);
+    }
 }
 
 pub fn service_deferred_forced_preempt() {

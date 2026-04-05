@@ -10,7 +10,9 @@ use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hyperflux_common::{GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
+use hyperflux_common::{
+    GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE,
+};
 use hyperflux_vmm::ForcedPreemption;
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
@@ -511,7 +513,8 @@ pub struct WarmPoolConfig {
 impl WarmPoolConfig {
     /// Create a default config deriving max_vcpus from available cores and layout.
     pub fn default_with_cores(num_vm_cores: usize) -> Self {
-        let layout_max = MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_STACK_SIZE);
+        let layout_max =
+            MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE);
         let max_vcpus_per_shell = num_vm_cores.min(layout_max);
 
         Self {

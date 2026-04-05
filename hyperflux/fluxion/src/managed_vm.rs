@@ -234,7 +234,7 @@ impl ManagedVm {
         let has_persistent_threads = shell.persistent_threads.iter().any(|t| t.handle.is_some());
         if !has_persistent_threads {
             for i in 0..num_vcpus {
-                let stack_offset = (i as u64) * hyperflux_common::VCPU_STACK_SIZE;
+        let stack_offset = (i as u64) * hyperflux_common::VCPU_BOOT_STACK_SIZE;
                 let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
                 if let Some(vcpu) = shell.vm.vcpu(i) {
                     shell.reset_state.apply(
@@ -564,7 +564,7 @@ impl ManagedVm {
         let entry_point = hyperflux_common::GUEST_CODE_START;
 
         for &(vcpu_id, _) in &wake_targets {
-            let stack_offset = (vcpu_id as u64) * hyperflux_common::VCPU_STACK_SIZE;
+        let stack_offset = (vcpu_id as u64) * hyperflux_common::VCPU_BOOT_STACK_SIZE;
             let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
             let thread = &self.persistent_threads[vcpu_id];
 

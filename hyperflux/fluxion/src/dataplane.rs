@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_STACK_SIZE};
+use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE};
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -152,7 +152,8 @@ impl Dataplane {
             WarmPool::new_with_kflux(pool_config, host_tsc_khz, kflux.clone(), warmup_core)
         };
 
-        let layout_max = MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_STACK_SIZE);
+        let layout_max =
+            MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE);
         let max_vcpus_per_vm = config.vm_cores.len().min(layout_max);
 
         Self {
@@ -322,7 +323,7 @@ impl Dataplane {
                  (min of {} managed cores, {} layout limit)",
                 self.max_vcpus_per_vm,
                 self.vm_cores.len(),
-                MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_STACK_SIZE),
+                MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE),
             ));
         }
 

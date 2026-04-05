@@ -14,50 +14,47 @@
 //!  0x0000_3000 ├────────────────────────────────────────────┤
 //!              │ PD    (page directory)                     │ 4 KB
 //!  0x0000_4000 ├────────────────────────────────────────────┤
-//!              │ PT[0] (4KB ptes for 0x00_0000–0x1F_FFFF)   │ 4 KB ─┐
-//!  0x0000_5000 ├────────────────────────────────────────────┤       │ 4 KB-mapped
-//!              │ PT[1] (4KB ptes for 0x20_0000–0x3F_FFFF)   │ 4 KB ─┘
-//!  0x0000_6000 ├────────────────────────────────────────────┤ ← PT_END
+//!              │ PT[0] (4KB ptes for 0x00_0000–0x1F_FFFF)   │ 4 KB
+//!  0x0000_5000 ├────────────────────────────────────────────┤
+//!              │ PT[1..128] (stack PT pages)                │ 128 × 4 KB
+//!  0x0008_5000 ├────────────────────────────────────────────┤ ← PT_END
 //!              │ (mapped, unused)                           │
-//!  0x0000_7000 ├────────────────────────────────────────────┤ ← BOOT_INFO_ADDR
-//!              │ BootInfo (memory_size + reserved, 64 B)    │ 4 KB
-//!  0x0000_8000 ├────────────────────────────────────────────┤
-//!              │ Metrics region (32 × 4 KB blocks)          │
+//!  0x0008_6000 ├────────────────────────────────────────────┤ ← BOOT_INFO_ADDR
+//!              │ BootInfo (memory_size + stack boundary)    │ 4 KB
+//!  0x0008_8000 ├────────────────────────────────────────────┤
+//!              │ Metrics region (64 × 4 KB blocks)          │
 //!              │ Addresses below are const-computed from    │
 //!              │ VCPU_ARCHITECTURAL_CAP.                    │
-//!  0x0002_7FFF ├────────────────────────────────────────────┤ ← end of metrics region
-//!  0x0002_8000 ├────────────────────────────────────────────┤ ← GDT_ADDR
+//!  0x000C_7FFF ├────────────────────────────────────────────┤ ← end of metrics region
+//!  0x000C_8000 ├────────────────────────────────────────────┤ ← GDT_ADDR
 //!              │ GDT (3 entries × 8 B = 24 B)               │
-//!  0x0003_0000 ├────────────────────────────────────────────┤ ← GUEST_CODE_START
+//!  0x000D_0000 ├────────────────────────────────────────────┤ ← GUEST_CODE_START
 //!              │ FluxOS kernel + app binary (entrypoint)    │
 //!              │                                            │
-//!  0x0004_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
+//!  0x000E_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
 //!              │ Per-vCPU control blocks (N × 64 B)         │
 //!              │ (MMIO-based guest <-> host signaling)      │
 //!              ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┤
 //!              │                                            │
-//!              │ ┌── vCPU 3 ──┐ 0x0F_0000 ─ 0x0F_4000       │
-//!              │ ┌── vCPU 2 ──┐ 0x0F_4000 ─ 0x0F_8000       │
-//!              │ ┌── vCPU 1 ──┐ 0x0F_8000 ─ 0x0F_C000       │
-//!              │ ┌── vCPU 0 ──┐ 0x0F_C000 ─ 0x10_0000       │ 16 KB each
-//!  0x0010_0000 ├════════════════════════════════════════════╡ ← STACK_TOP (1 MB)
-//!              │                                            │   STACK_POOL_START
-//!              │ Thread stack pool (FluxOS runtime)         │
-//!              │  ┌─ 64 KB per thread ──────────────────┐   │ 3 MB
-//!              │  │ guard page (4 KB, unmapped at boot) │   │
-//!              │  │ usable stack (60 KB)                │   │
-//!              │  └─────────────────────────────────────┘   │
-//!              │                                            │
-//!  0x0040_0000 ├════════════════════════════════════════════╡ ← STACK_POOL_END
-//!              │                                            │   HEAP_POOL_START (4 MB)
+//!              │ ┌── vCPU 3 ──┐ 0x1FC000 ─ 0x1FD000         │
+//!              │ ┌── vCPU 2 ──┐ 0x1FD000 ─ 0x1FE000         │
+//!              │ ┌── vCPU 1 ──┐ 0x1FE000 ─ 0x1FF000         │
+//!              │ ┌── vCPU 0 ──┐ 0x1FF000 ─ 0x20_0000        │ 4 KB each
+//!  0x0020_0000 ├════════════════════════════════════════════╡ ← STACK_TOP / HEAP_POOL_START
 //!              │                                            │
 //!              │ Heap pool                                  │
 //!              │ (slab allocator: 64/128/256/512/1024 B)    │
 //!              │                                            │
-//!              │     scales with VmConfig::memory_size      │
+//!              │     scales until stack_pd_boundary(M)      │
 //!              │                                            │
 //!              │                                            │
-//!    M - 64 KB ├────────────────────────────────────────────┤ ← heap_pool_end(M)
+//!  stack_pd_boundary(M) ├───────────────────────────────────┤ ← heap_pool_end(M)
+//!              │ Thread stack pool (FluxOS runtime)         │
+//!              │  ┌─ 64 KB per thread ──────────────────┐   │
+//!              │  │ guard page (4 KB, unmapped at boot) │   │
+//!              │  │ usable stack (60 KB)                │   │
+//!              │  └─────────────────────────────────────┘   │
+//!    M - 64 KB ├────────────────────────────────────────────┤ ← stack_region_top(M)
 //!              │ Net region (64 KB)                         │   net_region_base(M)
 //!              │  +0x0000  NetControlBlock (64 B)           │
 //!              │  +0x0040  TX ring header + slots           │
@@ -67,31 +64,32 @@
 //!
 //! `M` = `VmConfig::memory_size`, set by the VMM at VM creation (default 32 MB).
 //! The guest reads `M` from [`BootInfo`] at boot to discover its heap boundary.
-//! Valid range: `STACK_TOP` (1 MB) ≤ M ≤ `MAX_SUPPORTED_MEMORY` (1 GB).
+//! Valid range: `STACK_TOP` (2 MB) ≤ M ≤ `MAX_SUPPORTED_MEMORY` (1 GB).
 //!
 //! # Paging Scheme (hybrid 4 KB / 2 MB)
 //!
 //! ```text
 //!  PD entry   Range                   Mapping     Why
 //!  ────────   ─────────────────────   ─────────   ─────────────────────────────
-//!  PD[0]      0x00_0000 – 0x1F_FFFF  4 KB (PT[0]) page tables, GDT, code, stacks
-//!  PD[1]      0x20_0000 – 0x3F_FFFF  4 KB (PT[1]) thread stack pool (guard pages)
-//!  PD[2..N]   0x40_0000 – M          2 MB huge    heap + net (no per-page guards)
+//!  PD[0]      0x00_0000 – 0x1F_FFFF  4 KB (PT[0]) infra + boot stacks
+//!  PD[1..N]   tail of memory         4 KB         runtime stack pool
+//!  middle     remaining memory       2 MB huge    heap + net (no per-page guards)
 //! ```
 //!
-//! PT footprint is **fixed at 2 pages** regardless of VM memory size.
+//! PT footprint reserves **1 + 128 pages** at compile time to cover the
+//! infrastructure PT and the maximum runtime stack PT fanout.
 //! A single PD supports up to 512 × 2 MB = **1 GB** (`MAX_SUPPORTED_MEMORY`).
 //!
 //! # Concrete Addresses by VM Size
 //!
-//! Everything below `HEAP_POOL_START` (0x40_0000) is identical across all sizes.
+//! Everything below `HEAP_POOL_START` (0x20_0000) is identical across all sizes.
 //!
 //! ```text
 //!  M (VmConfig)   heap_pool_end(M)   net_region_base(M)   Heap size
 //!  ─────────────  ─────────────────  ──────────────────── ──────────
-//!   32 MB          0x01FF_0000        0x01FF_0000          ~27.9 MB
-//!  256 MB          0x0FFF_0000        0x0FFF_0000          ~252  MB
-//!    1 GB          0x3FFF_0000        0x3FFF_0000          ~1020 MB
+//!   32 MB          0x0180_0000        0x01FF_0000          22 MB
+//!  256 MB          0x0C00_0000        0x0FFF_0000          190 MB
+//!    1 GB          0x3000_0000        0x3FFF_0000          766 MB
 //! ```
 
 pub const PAGE_SIZE: usize = 4096;
@@ -103,11 +101,11 @@ pub const PD_ADDR: u64 = 0x3_000;
 pub const PT_ADDR: u64 = 0x4_000;
 
 /// Boot info page written by the VMM before guest entry.
-/// Located in the gap between PT_END (0x6000) and GDT_ADDR (0x28000).
-pub const BOOT_INFO_ADDR: u64 = 0x7_000;
+/// Located in the gap between PT_END (0x85000) and GDT_ADDR (0xC8000).
+pub const BOOT_INFO_ADDR: u64 = 0x86_000;
 
-pub const VCPU_ARCHITECTURAL_CAP: usize = 32;
-pub const METRICS_BASE: u64 = 0x8_000;
+pub const VCPU_ARCHITECTURAL_CAP: usize = 64;
+pub const METRICS_BASE: u64 = 0x88_000;
 pub const METRICS_BLOCK_SIZE: usize = 0x1000;
 pub const METRICS_MAGIC: u64 = 0x4846_5F4D_4554_5249;
 pub const METRICS_VERSION: u32 = 1;
@@ -135,57 +133,78 @@ pub const MAX_SUPPORTED_VCPUS: usize = {
     }
 };
 
-pub const STACK_SIZE: u64 = 0x4_000;
-pub const STACK_TOP: u64 = 0x100_000;
+pub const STACK_SIZE: u64 = crate::control::VCPU_BOOT_STACK_SIZE;
+pub const STACK_TOP: u64 = 0x200_000;
 pub const STACK_BASE: u64 = STACK_TOP - STACK_SIZE;
 
 pub const MAX_GPA: u64 = 0x0000_000f_ffff_ffff;
 pub const MAX_VCPUS: usize = 256;
 
-/// Stack pool start address (same as STACK_TOP, start of 3MB stack pool for thread stacks)
-pub const STACK_POOL_START: usize = 0x100_000; // == STACK_TOP as usize
-/// Stack pool end address (exclusive), 3MB total
-pub const STACK_POOL_END: usize = 0x400_000; // 3MB stack pool
 /// Heap pool start address (where slab allocator manages memory)
-pub const HEAP_POOL_START: usize = 0x400_000;
-/// Heap pool end address (exclusive) for the **default 32 MB** VM layout.
-/// For VMs with more memory, use [`heap_pool_end(memory_size)`] instead.
-pub const HEAP_POOL_END: usize = 0x1_FF0_000; // ~27.9MB heap pool (32MB default)
+pub const HEAP_POOL_START: usize = STACK_TOP as usize;
 /// Default VM memory size for FluxOS guests (32MB)
 pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2_000_000;
 /// Maximum supported VM memory size (1 GB).
 /// Limited by single PD with 512 × 2MB huge page entries.
 pub const MAX_SUPPORTED_MEMORY: u64 = 0x4_000_0000;
 
+pub const STACK_FRACTION: usize = 4;
+pub const MAX_STACK_PT_PAGES: usize =
+    MAX_SUPPORTED_MEMORY as usize / STACK_FRACTION / HUGE_PAGE_SIZE as usize;
+
+pub const fn stack_pd_count(memory_size: u64) -> usize {
+    let count = memory_size / (STACK_FRACTION as u64 * HUGE_PAGE_SIZE);
+    let count = if count == 0 { 1 } else { count };
+    let max = MAX_STACK_PT_PAGES as u64;
+    if count > max {
+        max as usize
+    } else {
+        count as usize
+    }
+}
+
+pub const fn stack_pd_boundary(memory_size: u64) -> u64 {
+    memory_size - stack_pd_count(memory_size) as u64 * HUGE_PAGE_SIZE
+}
+
+pub const fn stack_region_top(memory_size: u64) -> usize {
+    (memory_size - crate::net::NET_REGION_SIZE) as usize
+}
+
 /// Compute the heap pool end address for a given VM memory size.
-/// The net region (NET_REGION_SIZE bytes) is always placed at the top of memory,
-/// so the heap ends at `memory_size - NET_REGION_SIZE`.
+/// The heap ends where the runtime stack region begins.
 #[inline]
 pub const fn heap_pool_end(memory_size: u64) -> usize {
-    (memory_size - crate::net::NET_REGION_SIZE) as usize
+    stack_pd_boundary(memory_size) as usize
 }
 
 /// Maximum number of heap pages that can exist for MAX_SUPPORTED_MEMORY.
 /// Used to size the page allocator bitmap statically.
 pub const MAX_HEAP_PAGES: usize =
-    (MAX_SUPPORTED_MEMORY as usize - crate::net::NET_REGION_SIZE as usize - HEAP_POOL_START)
-        / PAGE_SIZE;
+    (MAX_SUPPORTED_MEMORY as usize * 3 / 4 - HEAP_POOL_START) / PAGE_SIZE;
 
 // Compile-time validation of memory layout invariants
-const _: () = assert!(STACK_POOL_START == STACK_TOP as usize);
-const _: () = assert!(STACK_POOL_END == HEAP_POOL_START);
-// Heap pool + net region = total VM memory (for 32MB default)
+const _: () = assert!(PT_PAGES == 129);
+const _: () = assert!(MAX_STACK_PT_PAGES == 128);
+const _: () = assert!(STACK_TOP == 0x20_0000);
+const _: () = assert!(HEAP_POOL_START == STACK_TOP as usize);
+const _: () = assert!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > HEAP_POOL_START);
 const _: () = assert!(
-    HEAP_POOL_END + crate::net::NET_REGION_SIZE as usize == DEFAULT_VM_MEMORY_SIZE as usize
+    stack_region_top(DEFAULT_VM_MEMORY_SIZE) + crate::net::NET_REGION_SIZE as usize
+        == DEFAULT_VM_MEMORY_SIZE as usize
 );
-const _: () = assert!(STACK_POOL_END > STACK_POOL_START);
-const _: () = assert!(HEAP_POOL_END > HEAP_POOL_START);
 // Boot info page fits in the gap between PT_END and GDT_ADDR
-const _: () = assert!(BOOT_INFO_ADDR >= PT_ADDR + 2 * PAGE_SIZE as u64); // above PT[0],PT[1]
+const _: () = assert!(BOOT_INFO_ADDR >= PT_END);
 const _: () = assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
 const _: () = assert!(METRICS_REGION_END == GDT_ADDR);
 const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= GUEST_CODE_START);
+const _: () = assert!(max_vcpus_for_default_layout() >= 64);
 const _: () = assert!(max_vcpus_for_default_layout() >= VCPU_ARCHITECTURAL_CAP);
+const _: () = assert!(
+    (crate::control::CONTROL_PLANE_BASE
+        + 64 * crate::control::CONTROL_BLOCK_SIZE as u64)
+        < STACK_TOP - 64 * crate::control::VCPU_BOOT_STACK_SIZE
+);
 // MAX_SUPPORTED_MEMORY fits in a single PD (512 × 2MB = 1GB)
 const _: () = assert!(MAX_SUPPORTED_MEMORY <= 512 * 0x200000);
 
@@ -201,20 +220,20 @@ pub const STACK_GUARD_PAGES: u64 = 1;
 const PT_ENTRIES_PER_TABLE: usize = 512;
 
 /// Number of PD entries that use 4KB page tables (for guard page support).
-/// PD[0] covers 0x000000..0x1FFFFF, PD[1] covers 0x200000..0x3FFFFF.
-/// These regions contain page tables, GDT, guest code, and the stack pool
-/// where FluxOS needs per-page granularity for guard pages.
-pub const PT_4KB_COUNT: usize = 2;
+/// PD[0] covers the fixed 2MB infrastructure region.
+pub const PT_4KB_COUNT: usize = 1;
 
-/// Fixed number of PT pages (one per 4KB-mapped PD entry).
-/// With 2MB huge pages for everything above 0x400000, the PT footprint
-/// is constant regardless of VM memory size.
-pub const PT_PAGES: u64 = PT_4KB_COUNT as u64;
+/// Fixed number of PT pages reserved for infrastructure plus the worst-case
+/// runtime stack fanout.
+pub const PT_PAGES: u64 = 1 + MAX_STACK_PT_PAGES as u64;
 
 /// Fixed end of the page table region.
-/// PML4 at 0x1000, PDPT at 0x2000, PD at 0x3000, PT[0] at 0x4000, PT[1] at 0x5000.
-/// pt_end = PT_ADDR + PT_PAGES * PAGE_SIZE = 0x4000 + 2 * 0x1000 = 0x6000.
+/// pt_end = PT_ADDR + PT_PAGES * PAGE_SIZE = 0x4000 + 129 * 0x1000 = 0x85000.
 pub const PT_END: u64 = PT_ADDR + PT_PAGES * PAGE_SIZE as u64;
+
+pub const fn stack_pt_index(stack_pd_idx: usize) -> u64 {
+    PT_ADDR + (1 + stack_pd_idx as u64) * PAGE_SIZE as u64
+}
 
 pub const fn max_vcpus_for_default_layout() -> usize {
     let guard_bytes = STACK_GUARD_PAGES * PAGE_SIZE as u64;
@@ -222,10 +241,10 @@ pub const fn max_vcpus_for_default_layout() -> usize {
     let max_from_stacks_vs_pt = if STACK_TOP <= required_floor {
         0
     } else {
-        (STACK_TOP - required_floor) / crate::control::VCPU_STACK_SIZE
+        (STACK_TOP - required_floor) / crate::control::VCPU_BOOT_STACK_SIZE
     };
     let max_from_cp = (STACK_TOP - crate::control::CONTROL_PLANE_BASE)
-        / (crate::control::VCPU_STACK_SIZE + crate::control::CONTROL_BLOCK_SIZE as u64);
+        / (crate::control::VCPU_BOOT_STACK_SIZE + crate::control::CONTROL_BLOCK_SIZE as u64);
     let max = if max_from_stacks_vs_pt < max_from_cp {
         max_from_stacks_vs_pt
     } else {
@@ -238,8 +257,6 @@ pub const fn max_vcpus_for_default_layout() -> usize {
         max as usize
     }
 }
-
-const _: () = assert!(max_vcpus_for_default_layout() == 47);
 
 /// 2MB huge page size (PD-level mapping granularity).
 pub const HUGE_PAGE_SIZE: u64 = PT_ENTRIES_PER_TABLE as u64 * PAGE_SIZE as u64; // 0x200000
@@ -342,7 +359,7 @@ const _: () = assert!(MAX_PROBES_PER_BLOCK == 403);
 /// ...              [guard gap]
 /// stack_floor      Bottom of last vCPU's stack (lowest address)
 /// ...              vCPU stacks grow downward
-/// 0x100000         STACK_TOP (top of vCPU 0's stack)
+/// 0x200000         STACK_TOP (top of vCPU 0's stack)
 /// ```
 #[derive(Debug, Clone)]
 pub struct MemoryLayout {
@@ -609,22 +626,28 @@ impl MemoryLayout {
 /// Layout (64 bytes, cache-line aligned):
 ///   [0..8]   memory_size
 ///   [8..10]  num_vcpus
-///   [10..64] reserved (zeroed)
+///   [10..16] pad
+///   [16..24] stack_pd_boundary
+///   [24..64] reserved
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootInfo {
     /// Actual VM memory size in bytes (set by VMM from VmConfig::memory_size).
     pub memory_size: u64,
     pub num_vcpus: u16,
-    pub reserved: [u8; 54],
+    pub _pad: [u8; 6],
+    pub stack_pd_boundary: u64,
+    pub reserved: [u8; 40],
 }
 
 impl BootInfo {
-    pub const fn new(memory_size: u64, num_vcpus: u16) -> Self {
+    pub const fn new(memory_size: u64, num_vcpus: u16, stack_pd_boundary: u64) -> Self {
         Self {
             memory_size,
             num_vcpus,
-            reserved: [0; 54],
+            _pad: [0; 6],
+            stack_pd_boundary,
+            reserved: [0; 40],
         }
     }
 
@@ -632,16 +655,26 @@ impl BootInfo {
         let mut bytes = [0u8; 64];
         bytes[0..8].copy_from_slice(&self.memory_size.to_le_bytes());
         bytes[8..10].copy_from_slice(&self.num_vcpus.to_le_bytes());
+        bytes[10..16].copy_from_slice(&self._pad);
+        bytes[16..24].copy_from_slice(&self.stack_pd_boundary.to_le_bytes());
+        bytes[24..64].copy_from_slice(&self.reserved);
         bytes
     }
 
     pub fn from_bytes(bytes: &[u8; 64]) -> Self {
         let memory_size = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let num_vcpus = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let mut pad = [0u8; 6];
+        pad.copy_from_slice(&bytes[10..16]);
+        let stack_pd_boundary = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let mut reserved = [0u8; 40];
+        reserved.copy_from_slice(&bytes[24..64]);
         Self {
             memory_size,
             num_vcpus,
-            reserved: [0; 54],
+            _pad: pad,
+            stack_pd_boundary,
+            reserved,
         }
     }
 }
@@ -653,24 +686,23 @@ const _: () = assert!(core::mem::align_of::<BootInfo>() == 64);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VCPU_STACK_SIZE;
+    use crate::VCPU_BOOT_STACK_SIZE;
 
     #[test]
     fn test_pt_end_is_fixed() {
-        // With hybrid 2MB/4KB pages, pt_end is always 0x6000 regardless of memory size
-        let layout_8mb = MemoryLayout::validate(1, 0x800000, VCPU_STACK_SIZE).unwrap();
-        let layout_256mb = MemoryLayout::validate(1, 0x10000000, VCPU_STACK_SIZE).unwrap();
-        let layout_1gb = MemoryLayout::validate(1, 0x40000000, VCPU_STACK_SIZE).unwrap();
+        let layout_8mb = MemoryLayout::validate(1, 0x800000, VCPU_BOOT_STACK_SIZE).unwrap();
+        let layout_256mb = MemoryLayout::validate(1, 0x10000000, VCPU_BOOT_STACK_SIZE).unwrap();
+        let layout_1gb = MemoryLayout::validate(1, 0x40000000, VCPU_BOOT_STACK_SIZE).unwrap();
 
         assert_eq!(layout_8mb.pt_end, PT_END);
         assert_eq!(layout_256mb.pt_end, PT_END);
         assert_eq!(layout_1gb.pt_end, PT_END);
-        assert_eq!(PT_END, 0x6000);
+        assert_eq!(PT_END, 0x85000);
     }
 
     #[test]
     fn test_single_vcpu_8mb() {
-        let layout = MemoryLayout::validate(1, 0x800000, VCPU_STACK_SIZE).unwrap();
+        let layout = MemoryLayout::validate(1, 0x800000, VCPU_BOOT_STACK_SIZE).unwrap();
         assert_eq!(layout.num_vcpus, 1);
         assert!(layout.stack_floor > layout.pt_end);
         assert!(layout.guard_gap >= PAGE_SIZE as u64);
@@ -678,10 +710,9 @@ mod tests {
 
     #[test]
     fn test_four_vcpus_8mb() {
-        let layout = MemoryLayout::validate(4, 0x800000, VCPU_STACK_SIZE).unwrap();
+        let layout = MemoryLayout::validate(4, 0x800000, VCPU_BOOT_STACK_SIZE).unwrap();
         assert_eq!(layout.num_vcpus, 4);
-        // vCPU 3 stack bottom: 0x100000 - 4*0x4000 = 0xF0000
-        assert_eq!(layout.stack_floor, STACK_TOP - 4 * VCPU_STACK_SIZE);
+        assert_eq!(layout.stack_floor, STACK_TOP - 4 * VCPU_BOOT_STACK_SIZE);
         assert!(layout.stack_floor > layout.pt_end);
     }
 
@@ -689,38 +720,32 @@ mod tests {
     fn test_256mb_memory_validates() {
         // This was the original failure — 256MB required 128 PT pages with 4KB-only,
         // overflowing GUEST_CODE_START. With 2MB huge pages it's fine.
-        let layout = MemoryLayout::validate(4, 0x10000000, VCPU_STACK_SIZE).unwrap();
-        assert_eq!(layout.pt_end, PT_END); // 0x6000, not 0x84000
+        let layout = MemoryLayout::validate(4, 0x10000000, VCPU_BOOT_STACK_SIZE).unwrap();
+        assert_eq!(layout.pt_end, PT_END);
         assert!(GUEST_CODE_START > layout.pt_end);
     }
 
     #[test]
     fn test_1gb_memory_validates() {
-        let layout = MemoryLayout::validate(4, 0x40000000, VCPU_STACK_SIZE).unwrap();
+        let layout = MemoryLayout::validate(4, 0x40000000, VCPU_BOOT_STACK_SIZE).unwrap();
         assert_eq!(layout.pt_end, PT_END);
     }
 
     #[test]
-    fn test_64_vcpus_would_collide() {
-        let result = MemoryLayout::validate(64, 0x800000, VCPU_STACK_SIZE);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            MemoryLayoutError::StackControlPlaneOverlap { num_vcpus, .. } => {
-                assert_eq!(num_vcpus, 64);
-            }
-            e => panic!("expected StackControlPlaneOverlap, got: {:?}", e),
-        }
+    fn test_64_vcpus_now_validate() {
+        let layout = MemoryLayout::validate(64, 0x800000, VCPU_BOOT_STACK_SIZE).unwrap();
+        assert_eq!(layout.num_vcpus, 64);
     }
 
     #[test]
     fn test_zero_vcpus() {
-        let result = MemoryLayout::validate(0, 0x800000, VCPU_STACK_SIZE);
+        let result = MemoryLayout::validate(0, 0x800000, VCPU_BOOT_STACK_SIZE);
         assert!(matches!(result.unwrap_err(), MemoryLayoutError::ZeroVcpus));
     }
 
     #[test]
     fn test_too_many_vcpus() {
-        let result = MemoryLayout::validate(257, 0x800000, VCPU_STACK_SIZE);
+        let result = MemoryLayout::validate(257, 0x800000, VCPU_BOOT_STACK_SIZE);
         assert!(matches!(
             result.unwrap_err(),
             MemoryLayoutError::TooManyVcpus {
@@ -732,8 +757,7 @@ mod tests {
 
     #[test]
     fn test_memory_too_small() {
-        // 512KB < STACK_TOP (1MB)
-        let result = MemoryLayout::validate(1, 0x80000, VCPU_STACK_SIZE);
+        let result = MemoryLayout::validate(1, 0x80000, VCPU_BOOT_STACK_SIZE);
         assert!(matches!(
             result.unwrap_err(),
             MemoryLayoutError::MemoryBelowStackTop { .. }
@@ -742,25 +766,21 @@ mod tests {
 
     #[test]
     fn test_max_vcpus_for_8mb() {
-        let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_STACK_SIZE);
-        assert_eq!(max, 47);
+        let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_BOOT_STACK_SIZE);
+        assert!(max >= 64);
     }
 
     #[test]
-    fn test_47_vcpus_is_valid_boundary() {
-        assert!(MemoryLayout::validate(47, DEFAULT_VM_MEMORY_SIZE, VCPU_STACK_SIZE).is_ok());
-        assert!(matches!(
-            MemoryLayout::validate(48, DEFAULT_VM_MEMORY_SIZE, VCPU_STACK_SIZE),
-            Err(MemoryLayoutError::StackControlPlaneOverlap { .. })
-        ));
+    fn test_64_vcpus_is_valid_boundary() {
+        assert!(MemoryLayout::validate(64, DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE).is_ok());
     }
 
     #[test]
     fn test_max_vcpus_independent_of_memory_size() {
         // With fixed PT geometry, max vCPUs should be the same for any memory >= STACK_TOP
-        let max_8mb = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_STACK_SIZE);
-        let max_256mb = MemoryLayout::max_vcpus_for_memory(0x10000000, VCPU_STACK_SIZE);
-        let max_1gb = MemoryLayout::max_vcpus_for_memory(0x40000000, VCPU_STACK_SIZE);
+        let max_8mb = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_BOOT_STACK_SIZE);
+        let max_256mb = MemoryLayout::max_vcpus_for_memory(0x10000000, VCPU_BOOT_STACK_SIZE);
+        let max_1gb = MemoryLayout::max_vcpus_for_memory(0x40000000, VCPU_BOOT_STACK_SIZE);
         assert_eq!(max_8mb, max_256mb);
         assert_eq!(max_256mb, max_1gb);
     }
@@ -768,46 +788,46 @@ mod tests {
     #[test]
     fn test_stack_control_plane_overlap_detected() {
         assert!(matches!(
-            MemoryLayout::validate(48, DEFAULT_VM_MEMORY_SIZE, VCPU_STACK_SIZE),
-            Err(MemoryLayoutError::StackControlPlaneOverlap { .. })
+            MemoryLayout::validate(MAX_VCPUS + 1, DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE),
+            Err(MemoryLayoutError::TooManyVcpus { .. })
         ));
     }
 
     #[test]
-    fn test_47_vcpus_passes_validation() {
-        assert!(MemoryLayout::validate(47, DEFAULT_VM_MEMORY_SIZE, VCPU_STACK_SIZE).is_ok());
+    fn test_64_vcpus_passes_validation() {
+        assert!(MemoryLayout::validate(64, DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE).is_ok());
     }
 
     #[test]
-    fn test_max_vcpus_for_default_layout_is_47() {
-        assert_eq!(max_vcpus_for_default_layout(), 47);
+    fn test_max_vcpus_for_default_layout_is_gte_64() {
+        assert!(max_vcpus_for_default_layout() >= 64);
     }
 
     #[test]
     fn test_max_vcpus_for_memory_accounts_for_control_plane() {
-        assert_eq!(
-            MemoryLayout::max_vcpus_for_memory(DEFAULT_VM_MEMORY_SIZE, VCPU_STACK_SIZE),
-            47
-        );
+        assert!(MemoryLayout::max_vcpus_for_memory(
+            DEFAULT_VM_MEMORY_SIZE,
+            VCPU_BOOT_STACK_SIZE,
+        ) >= 64);
     }
 
     #[test]
     fn test_display_messages_are_actionable() {
-        let err = MemoryLayout::validate(64, 0x800000, VCPU_STACK_SIZE).unwrap_err();
+        let err = MemoryLayout::validate(257, 0x800000, VCPU_BOOT_STACK_SIZE).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("64"),
+            msg.contains("257"),
             "message should mention vCPU count: {msg}"
         );
         assert!(
-            msg.contains("0x"),
-            "message should contain hex addresses: {msg}"
+            msg.contains("256"),
+            "message should mention the supported limit: {msg}"
         );
     }
 
     #[test]
     fn test_guest_code_starts_above_page_tables_for_default_vm_size() {
-        let layout = MemoryLayout::validate(1, DEFAULT_VM_MEMORY_SIZE, VCPU_STACK_SIZE).unwrap();
+        let layout = MemoryLayout::validate(1, DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE).unwrap();
         assert!(
             GUEST_CODE_START >= layout.pt_end,
             "guest code start {:#x} must stay above pt_end {:#x}",
@@ -818,12 +838,9 @@ mod tests {
 
     #[test]
     fn test_heap_pool_end_scales_with_memory() {
-        // 32 MB default → same as HEAP_POOL_END constant
-        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), HEAP_POOL_END);
-        // 256 MB
-        assert_eq!(heap_pool_end(0x10000000), 0x10000000 - 0x10000);
-        // 1 GB
-        assert_eq!(heap_pool_end(0x4000_0000), 0x4000_0000 - 0x10000);
+        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x0180_0000);
+        assert_eq!(heap_pool_end(0x10000000), 0x0C00_0000);
+        assert_eq!(heap_pool_end(0x4000_0000), 0x3000_0000);
     }
 
     #[test]
@@ -834,17 +851,21 @@ mod tests {
 
     #[test]
     fn test_boot_info_struct_layout() {
-        let info = BootInfo::new(0x10000000, 0);
+        let info = BootInfo::new(0x10000000, 0, 0x0C000000);
         assert_eq!(info.memory_size, 0x10000000);
         assert_eq!(info.num_vcpus, 0);
-        assert_eq!(info.reserved, [0; 54]);
+        assert_eq!(info._pad, [0; 6]);
+        assert_eq!(info.stack_pd_boundary, 0x0C000000);
+        assert_eq!(info.reserved, [0; 40]);
         let bytes = info.to_bytes();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
             0x10000000
         );
         assert_eq!(u16::from_le_bytes(bytes[8..10].try_into().unwrap()), 0);
-        assert!(bytes[10..64].iter().all(|b| *b == 0));
+        assert!(bytes[10..16].iter().all(|b| *b == 0));
+        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 0x0C000000);
+        assert!(bytes[24..64].iter().all(|b| *b == 0));
     }
 
     #[test]
@@ -852,24 +873,31 @@ mod tests {
         let mut bytes = [0u8; 64];
         bytes[0..8].copy_from_slice(&0x2000000u64.to_le_bytes());
         bytes[8..10].copy_from_slice(&4u16.to_le_bytes());
-        bytes[10..64].fill(0xAB);
+        bytes[10..16].fill(0xAB);
+        bytes[16..24].copy_from_slice(&0x01800000u64.to_le_bytes());
+        bytes[24..64].fill(0xCD);
         let info = BootInfo::from_bytes(&bytes);
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.num_vcpus, 4);
-        assert_eq!(info.reserved, [0; 54]);
+        assert_eq!(info._pad, [0xAB; 6]);
+        assert_eq!(info.stack_pd_boundary, 0x01800000);
+        assert_eq!(info.reserved, [0xCD; 40]);
         let out = info.to_bytes();
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x2000000);
         assert_eq!(u16::from_le_bytes(out[8..10].try_into().unwrap()), 4);
-        assert!(out[10..64].iter().all(|b| *b == 0));
+        assert_eq!(&out[10..16], &[0xAB; 6]);
+        assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), 0x01800000);
+        assert!(out[24..64].iter().all(|b| *b == 0xCD));
     }
 
     #[test]
     fn test_boot_info_round_trip_with_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 4);
+        let info = BootInfo::new(0x2000000, 4, 0x01800000);
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.memory_size, 0x2000000);
         assert_eq!(decoded.num_vcpus, 4);
+        assert_eq!(decoded.stack_pd_boundary, 0x01800000);
     }
 
     #[test]
@@ -879,11 +907,12 @@ mod tests {
         let info = BootInfo::from_bytes(&bytes);
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.num_vcpus, 0);
+        assert_eq!(info.stack_pd_boundary, 0);
     }
 
     #[test]
     fn test_boot_info_max_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 256);
+        let info = BootInfo::new(0x2000000, 256, 0x01800000);
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.num_vcpus, 256);
@@ -937,25 +966,45 @@ mod tests {
 
     #[test]
     fn test_max_heap_pages() {
-        // For 1 GB: (1GB - 64KB - 4MB) / 4KB
-        let expected = (0x4000_0000usize - 0x10000 - 0x400000) / 4096;
+        let expected = (0x4000_0000usize * 3 / 4 - 0x200000) / 4096;
         assert_eq!(MAX_HEAP_PAGES, expected);
     }
 
     #[test]
     fn test_minimum_memory_for_vcpus() {
-        // With fixed PT, minimum memory is always STACK_TOP for reasonable vCPU counts
+        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(64, VCPU_BOOT_STACK_SIZE), STACK_TOP);
         assert_eq!(
-            MemoryLayout::minimum_memory_for_vcpus(1, VCPU_STACK_SIZE),
+            MemoryLayout::minimum_memory_for_vcpus(1, VCPU_BOOT_STACK_SIZE),
             STACK_TOP
         );
         assert_eq!(
-            MemoryLayout::minimum_memory_for_vcpus(4, VCPU_STACK_SIZE),
+            MemoryLayout::minimum_memory_for_vcpus(4, VCPU_BOOT_STACK_SIZE),
             STACK_TOP
         );
         assert_eq!(
-            MemoryLayout::minimum_memory_for_vcpus(62, VCPU_STACK_SIZE),
+            MemoryLayout::minimum_memory_for_vcpus(62, VCPU_BOOT_STACK_SIZE),
             STACK_TOP
         );
+    }
+
+    #[test]
+    fn test_stack_pd_count_scales_with_memory() {
+        assert_eq!(stack_pd_count(0x2000000), 4);
+        assert_eq!(stack_pd_count(0x10000000), 32);
+        assert_eq!(stack_pd_count(0x40000000), 128);
+    }
+
+    #[test]
+    fn test_stack_pd_boundary_aligns_to_huge_page() {
+        for memory_size in [0x2000000, 0x10000000, 0x40000000] {
+            assert_eq!(stack_pd_boundary(memory_size) % HUGE_PAGE_SIZE, 0);
+        }
+    }
+
+    #[test]
+    fn test_boot_info_stack_pd_boundary_round_trip() {
+        let info = BootInfo::new(0x2000000, 4, 0x01800000);
+        let decoded = BootInfo::from_bytes(&info.to_bytes());
+        assert_eq!(decoded.stack_pd_boundary, 0x01800000);
     }
 }

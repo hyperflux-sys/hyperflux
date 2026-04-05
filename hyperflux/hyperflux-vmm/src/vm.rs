@@ -14,7 +14,8 @@ use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, STACK_TOP, VCPU_STACK_SIZE, layout::BootInfo,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    layout::{BootInfo, stack_pd_boundary, stack_pd_count},
 };
 
 const GDT_NULL: u64 = 0x0000_0000_0000_0000;
@@ -116,7 +117,11 @@ impl Vm {
             )));
         }
 
-        let layout = MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_STACK_SIZE)?;
+        let layout = MemoryLayout::validate(
+            config.num_vcpus,
+            config.memory_size,
+            VCPU_BOOT_STACK_SIZE,
+        )?;
 
         debug!(
             num_vcpus = config.num_vcpus,
@@ -124,7 +129,10 @@ impl Vm {
             pt_end = %format!("{:#x}", layout.pt_end),
             stack_floor = %format!("{:#x}", layout.stack_floor),
             guard_gap = %format!("{:#x}", layout.guard_gap),
-            max_vcpus = MemoryLayout::max_vcpus_for_memory(config.memory_size, VCPU_STACK_SIZE),
+            max_vcpus = MemoryLayout::max_vcpus_for_memory(
+                config.memory_size,
+                VCPU_BOOT_STACK_SIZE,
+            ),
             "Memory layout validated"
         );
 
@@ -141,12 +149,20 @@ impl Vm {
         let vm_fd = kvm_ctx.create_vm()?;
 
         let mut memory = MemoryRegion::new(0, config.memory_size, 0)?;
-        setup_identity_page_tables(&mut memory, config.memory_size)?;
+        setup_identity_page_tables(
+            &mut memory,
+            config.memory_size,
+            stack_pd_count(config.memory_size),
+        )?;
         Self::install_boot_gdt(&mut memory)?;
 
         // Write boot info so FluxOS discovers actual memory size at boot
         debug_assert!(config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(config.memory_size, config.num_vcpus as u16);
+        let boot_info = BootInfo::new(
+            config.memory_size,
+            config.num_vcpus as u16,
+            stack_pd_boundary(config.memory_size),
+        );
         memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
 
         map_memory_region(
@@ -211,13 +227,13 @@ impl Vm {
         let layout = MemoryLayout::validate(
             self.config.num_vcpus,
             self.config.memory_size,
-            VCPU_STACK_SIZE,
+            VCPU_BOOT_STACK_SIZE,
         )?;
 
         for (i, vcpu) in self.vcpus.iter().enumerate() {
-            let stack_offset = (i as u64) * VCPU_STACK_SIZE;
+            let stack_offset = (i as u64) * VCPU_BOOT_STACK_SIZE;
             let vcpu_stack_top = STACK_TOP - stack_offset;
-            let vcpu_stack_bottom = vcpu_stack_top - VCPU_STACK_SIZE;
+            let vcpu_stack_bottom = vcpu_stack_top - VCPU_BOOT_STACK_SIZE;
 
             if vcpu_stack_bottom < layout.pt_end {
                 return Err(Error::InvalidConfig(format!(
@@ -430,9 +446,17 @@ impl Vm {
         self.memory.release_region(0, self.memory.memory_size)?;
 
         // Rebuild deterministic structures for new config
-        setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
+        setup_identity_page_tables(
+            &mut self.memory,
+            new_config.memory_size,
+            stack_pd_count(new_config.memory_size),
+        )?;
         debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(new_config.memory_size, new_config.num_vcpus as u16);
+        let boot_info = BootInfo::new(
+            new_config.memory_size,
+            new_config.num_vcpus as u16,
+            stack_pd_boundary(new_config.memory_size),
+        );
         self.memory
             .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
         Self::install_boot_gdt(&mut self.memory)?;
@@ -465,9 +489,17 @@ impl Vm {
         /// warm EPT entries for fast boot.
     #[cfg(feature = "lazy-mem")]
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
-        setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
+        setup_identity_page_tables(
+            &mut self.memory,
+            new_config.memory_size,
+            stack_pd_count(new_config.memory_size),
+        )?;
         debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(new_config.memory_size, new_config.num_vcpus as u16);
+        let boot_info = BootInfo::new(
+            new_config.memory_size,
+            new_config.num_vcpus as u16,
+            stack_pd_boundary(new_config.memory_size),
+        );
         self.memory
             .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
         Self::install_boot_gdt(&mut self.memory)?;
@@ -632,8 +664,9 @@ mod tests {
 
     #[test]
     fn test_create_vm_too_many_vcpus_rejected() {
+        use hyperflux_common::layout::MAX_VCPUS;
         let config = VmConfig {
-            num_vcpus: 64,
+            num_vcpus: MAX_VCPUS + 1,
             memory_size: 0x800000,
             ..VmConfig::default()
         };
@@ -641,8 +674,8 @@ mod tests {
         assert!(result.is_err());
         let msg = result.err().unwrap().to_string();
         assert!(
-            msg.contains("stack") || msg.contains("page table"),
-            "error should mention stack/page table overlap: {msg}"
+            msg.contains("maximum"),
+            "error should mention maximum vCPU limit: {msg}"
         );
     }
 
@@ -727,14 +760,14 @@ mod tests {
         assert!(result.is_err());
         let msg = result.err().unwrap().to_string();
         assert!(
-            msg.contains("STACK_TOP") || msg.contains("0x100000"),
+            msg.contains("STACK_TOP") || msg.contains("0x200000"),
             "error should mention STACK_TOP: {msg}"
         );
     }
 
     #[test]
     fn test_create_vm_max_vcpus_for_8mb() {
-        let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_STACK_SIZE);
+        let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_BOOT_STACK_SIZE);
         let config = VmConfig {
             num_vcpus: max,
             memory_size: 0x800000,

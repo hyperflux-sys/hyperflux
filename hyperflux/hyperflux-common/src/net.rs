@@ -601,10 +601,7 @@ mod tests {
 
     #[test]
     fn test_net_region_layout_does_not_overlap_heap() {
-        // Heap pool is 0x400000–HEAP_POOL_END. Net region must be above heap use.
-        // With the inline layout, NET_REGION_BASE is at 0x1FF0000, which is within the
-        // original heap pool but at its very end.
-        assert!(NET_REGION_BASE >= 0x400000);
+        assert!(NET_REGION_BASE >= crate::HEAP_POOL_START as u64);
         assert!(NET_REGION_BASE + NET_REGION_SIZE <= 0x2000000);
     }
 

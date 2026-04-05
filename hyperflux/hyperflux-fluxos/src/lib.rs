@@ -65,7 +65,7 @@ macro_rules! entry {
             unsafe { asm!("mov {}, rsp", out(reg) rsp) };
 
             let stack_top = hyperflux_common::STACK_TOP;
-            let vcpu_stack_size = hyperflux_common::VCPU_STACK_SIZE;
+            let vcpu_stack_size = hyperflux_common::VCPU_BOOT_STACK_SIZE;
 
             if rsp >= stack_top {
                 0
@@ -87,6 +87,11 @@ macro_rules! entry {
                 &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
             };
             let memory_size = boot_info.memory_size;
+            let stack_pool_start = if boot_info.stack_pd_boundary == 0 {
+                hyperflux_common::stack_pd_boundary(memory_size) as usize
+            } else {
+                boot_info.stack_pd_boundary as usize
+            };
 
             let boot_num_vcpus = boot_info.num_vcpus as usize;
             if boot_num_vcpus > hyperflux_common::MAX_SUPPORTED_VCPUS {
@@ -98,6 +103,7 @@ macro_rules! entry {
                 panic!("BootInfo num_vcpus exceeds MAX_SUPPORTED_VCPUS");
             }
             $crate::thread::set_runtime_num_vcpus(1);
+            $crate::allocator::STACK_ALLOCATOR.init(memory_size, Some(stack_pool_start));
 
             // Initialize page allocator with actual memory size (must precede any alloc)
             $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
@@ -159,7 +165,7 @@ macro_rules! entry {
             unsafe { asm!("mov {}, rsp", out(reg) rsp) };
 
             let stack_top = hyperflux_common::STACK_TOP;
-            let vcpu_stack_size = hyperflux_common::VCPU_STACK_SIZE;
+            let vcpu_stack_size = hyperflux_common::VCPU_BOOT_STACK_SIZE;
 
             if rsp >= stack_top {
                 0
@@ -190,9 +196,15 @@ macro_rules! entry {
                         as *const hyperflux_common::layout::BootInfo)
                 };
                 let memory_size = boot_info.memory_size;
+                let stack_pool_start = if boot_info.stack_pd_boundary == 0 {
+                    hyperflux_common::stack_pd_boundary(memory_size) as usize
+                } else {
+                    boot_info.stack_pd_boundary as usize
+                };
 
                 // Initialize page allocator with actual memory size (must precede any alloc)
                 $crate::page_alloc::PAGE_ALLOCATOR.init(memory_size);
+                $crate::allocator::STACK_ALLOCATOR.init(memory_size, Some(stack_pool_start));
                 $crate::metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
 
                 // Store memory_size for init_net after barrier
