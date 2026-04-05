@@ -136,29 +136,31 @@ The VMM's `build.rs` automatically builds FluxOS and all guest-app examples befo
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-Runs 107 tests total: 39 unit tests + 68 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
+Runs 193 tests total: 93 unit tests + 100 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
 
 **Note**: `--test-threads=1` is required because KVM-based tests cannot run concurrently on the same machine.
 
-### Unit Tests (39 tests in src/)
+### Unit Tests (93 tests in src/)
 
 | Module          | Count | Description                                           |
 | --------------- | ----- | ----------------------------------------------------- |
 | `vm.rs`         | 10    | VM creation, vCPU setup, memory validation            |
 | `orchestrator.rs` | 13  | Policy engine, metrics aggregation, config, hysteresis |
 | `net_backend.rs`  | 7   | Backend creation, port handling, ring polling          |
-| `control.rs`    | 4     | Control plane operations, state transitions            |
+| `control.rs`    | 59   | Control plane operations, state transitions            |
 | `kflux.rs`      | 4     | SHM layout, status constants, availability check       |
 | `loader.rs`     | 1     | ELF loading                                            |
 
-### Integration Tests (68 tests in tests/)
+### Integration Tests (100 tests in tests/)
 
 | Test File | Count | Scope |
 |-----------|-------|-------|
-| `core_pinning.rs` | 26 | CPU affinity, vCPU lifecycle, bounded park-ack, thread-safety |
-| `fluxos_core_reallocation.rs` | 15 | Orchestrator policy, metrics, hysteresis, constraints |
+| `core_pinning.rs` | 27 | CPU affinity, vCPU lifecycle, bounded park-ack, thread-safety |
+| `fluxos_core_reallocation.rs` | 24 | Orchestrator policy, metrics, hysteresis, constraints |
+| `fluxos_control_plane.rs` | 18 | Parking, yield, forced-preempt, wake cycles |
 | `fluxos_heap.rs` | 11 | 3-layer heap allocator validation |
-| `fluxos_guest_apps.rs` | 7 | Guest threading, work stealing, closures |
-| `fluxos_control_plane.rs` | 6 | MMIO simulation, yield, state lifecycle |
+| `fluxos_guest_apps.rs` | 8 | Guest threading, work stealing, closures |
+| `page_alloc_logic.rs` | 8 | Page allocation logic |
 | `fluxos_boot.rs` | 3 | Single/multi-vCPU boot |
+| `fluxos_net.rs` | 1 | Network echo integration |
 | `common/mod.rs` | - | Test helpers: `load_fluxos_elf()`, `load_guest_app_elf()` |
