@@ -316,7 +316,7 @@ impl Vm {
     pub fn run(&mut self) -> Result<VmOutput> {
         let mut vcpus = std::mem::take(&mut self.vcpus);
         crate::metrics::set_boot_start_tsc(&mut self.memory, vcpus.len());
-        let control = Mutex::new(std::mem::replace(&mut self.control, ControlPlane::empty()));
+        let control = std::mem::replace(&mut self.control, ControlPlane::empty());
         let net = Mutex::new(std::mem::replace(
             &mut self.net,
             NetBackend::new(std::ptr::null_mut(), 0),
@@ -340,6 +340,19 @@ impl Vm {
                         }
                         match vcpu.run() {
                             Ok(VcpuRunResult::Halt) => {
+                                // If this vCPU is in Parked/Yielded state, block the host
+                                // thread until an explicit wake is issued rather than
+                                // spinning back into KVM_RUN immediately.
+                                if let Some(observed_seq) = control
+                                    .should_wait_for_wake(vcpu_id)
+                                    .then(|| control.wake_completion_seq(vcpu_id))
+                                {
+                                    control.wait_for_wake_completion(
+                                        vcpu_id,
+                                        observed_seq,
+                                        || shutdown.load(Ordering::Acquire),
+                                    );
+                                }
                                 if shutdown.load(Ordering::Acquire) {
                                     break;
                                 }
@@ -357,10 +370,7 @@ impl Vm {
                                         "Received from CTRL_PORT: guest_vcpu_id={}, status={}",
                                         guest_vcpu_id, status
                                     );
-                                    control
-                                        .lock()
-                                        .unwrap()
-                                        .handle_io_status(guest_vcpu_id, status);
+                                    control.handle_io_status(guest_vcpu_id, status);
                                 } else if port == SHUTDOWN_PORT {
                                     let mut reason = shutdown_reason.lock().unwrap();
                                     if reason.is_none() {
@@ -374,12 +384,12 @@ impl Vm {
                             }
                             Ok(VcpuRunResult::MmioWrite { addr, data }) => {
                                 if addr >= CONTROL_PLANE_BASE {
-                                    control.lock().unwrap().handle_mmio_write(addr, &data);
+                                    control.handle_mmio_write(addr, &data);
                                 }
                             }
                             Ok(VcpuRunResult::MmioRead { addr }) => {
                                 if addr >= CONTROL_PLANE_BASE {
-                                    let _ = control.lock().unwrap().handle_mmio_read(addr);
+                                    let _ = control.handle_mmio_read(addr);
                                 }
                             }
                             Ok(VcpuRunResult::Shutdown) => {
@@ -428,7 +438,7 @@ impl Vm {
             .unwrap_or(ShutdownReason::Halted);
 
         self.vcpus = vcpus;
-        self.control = control.into_inner().unwrap();
+        self.control = control;
         self.net = net.into_inner().unwrap();
 
         Ok(VmOutput {
