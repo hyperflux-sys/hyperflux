@@ -908,6 +908,7 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
     let to = &sched.scheduler_context as *const ThreadContext;
     unsafe {
         crate::context::context_switch_nosave(to);
+        core::hint::unreachable_unchecked();
     }
 }
 
