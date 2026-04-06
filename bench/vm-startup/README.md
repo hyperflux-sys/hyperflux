@@ -21,6 +21,13 @@ request reaches Fluxion, ELF loading, vCPU register setup, thread spawning,
 barrier synchronization, kFlux core pinning, KVM_RUN entry, BSS clearing, page
 allocator init, and scheduler init.
 
+## Lazy-create experiment
+
+Set `LAZY_CREATE=1` to build Fluxion with `lazy-mem` while explicitly disabling
+warm-pool prewarming and reuse. This keeps `vm-startup` on the cold path but
+replaces eager guest-memory zeroing with lazy `mmap(MAP_ANONYMOUS)` so you can
+estimate how much cold-start latency comes from `alloc_zeroed`.
+
 ## Running
 
 The script is **self-contained** — it builds all binaries, loads the kflux
@@ -42,6 +49,9 @@ SKIP_SETUP=1 ./bench/vm-startup/run.sh
 
 # Override the host Cargo target dir used for fluxion/hf-ctl builds
 BENCH_CARGO_TARGET_DIR=/tmp/hf-bench-cold ./bench/vm-startup/run.sh
+
+# Cold-path experiment: use lazy mmap-backed guest memory, but no warm pool
+LAZY_CREATE=1 ./bench/vm-startup/run.sh
 ```
 
 > **Note:** Loading kflux and starting fluxion require `sudo`. The script will
@@ -94,6 +104,7 @@ builds. Comparing `min` values across kernel versions isolates the critical path
 | `MEMORY_MB` | `32` | Guest memory in MB |
 | `SKIP_BUILD` | `0` | Set to `1` to skip building binaries |
 | `SKIP_SETUP` | `0` | Set to `1` to skip kflux/fluxion setup (assumes already running) |
+| `LAZY_CREATE` | `0` | Set to `1` to enable `lazy-mem` for cold create while disabling warm-pool reuse |
 | `BENCH_CARGO_TARGET_DIR` | `hyperflux/target/bench-vm-startup-cold` | Cargo target dir for host-side benchmark binaries (`fluxion`, `hf-ctl`) |
 | `HF_CTL` | auto-detected | Path to the hf-ctl binary |
 | `FLUXION_SOCKET` | `/var/run/fluxion.sock` | Fluxion daemon socket path |

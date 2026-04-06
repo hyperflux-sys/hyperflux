@@ -44,7 +44,14 @@ VCPUS="${VCPUS:-1}"
 MEMORY_MB="${MEMORY_MB:-32}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_SETUP="${SKIP_SETUP:-0}"
-BENCH_CARGO_TARGET_DIR="${BENCH_CARGO_TARGET_DIR:-${REPO_ROOT}/hyperflux/target/bench-vm-startup-cold}"
+LAZY_CREATE="${LAZY_CREATE:-0}"
+if [[ -z "${BENCH_CARGO_TARGET_DIR:-}" ]]; then
+    if [[ "${LAZY_CREATE}" -eq 1 ]]; then
+        BENCH_CARGO_TARGET_DIR="${REPO_ROOT}/hyperflux/target/bench-vm-startup-cold-lazy"
+    else
+        BENCH_CARGO_TARGET_DIR="${REPO_ROOT}/hyperflux/target/bench-vm-startup-cold"
+    fi
+fi
 
 PROBE_BINARY="${REPO_ROOT}/hyperflux/hyperflux-guest-apps/startup_latency_probe/target/x86_64-unknown-none/release/startup_latency_probe"
 HF_CTL="${HF_CTL:-$(bench_hfctl_bin)}"
@@ -84,9 +91,13 @@ collect_latency_from_metrics() {
 # Phase 1: Build binaries
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_BUILD}" -ne 1 ]]; then
-    printf '[vm-startup] === Phase 1: Building binaries ===\n'
-
-    build_cargo_binary fluxion || exit 1
+    if [[ "${LAZY_CREATE}" -eq 1 ]]; then
+        printf '[vm-startup] === Phase 1: Building binaries (lazy-mem cold-create experiment) ===\n'
+        build_cargo_binary fluxion --features lazy-mem || exit 1
+    else
+        printf '[vm-startup] === Phase 1: Building binaries ===\n'
+        build_cargo_binary fluxion || exit 1
+    fi
     build_cargo_binary hf-ctl || exit 1
     build_guest_binary startup_latency_probe || exit 1
 
@@ -112,12 +123,23 @@ fi
 if [[ "${SKIP_SETUP}" -ne 1 ]]; then
     printf '[vm-startup] === Phase 2: Setting up kflux and fluxion ===\n'
 
+    if [[ "${LAZY_CREATE}" -eq 1 ]]; then
+        export HF_DISABLE_WARM_POOL=1
+    else
+        unset HF_DISABLE_WARM_POOL || true
+    fi
+
     ensure_kflux || exit 1
     ensure_fluxion || exit 1
 
     printf '[vm-startup] infrastructure ready\n'
 else
     printf '[vm-startup] skipping setup (SKIP_SETUP=1)\n'
+    if [[ "${LAZY_CREATE}" -eq 1 ]]; then
+        export HF_DISABLE_WARM_POOL=1
+    else
+        unset HF_DISABLE_WARM_POOL || true
+    fi
     # Verify they're running
     require_kflux || exit 1
     require_fluxion || exit 1
@@ -132,6 +154,7 @@ printf '[vm-startup] iterations=%d warmup=%d vcpus=%d memory_mb=%d\n' \
     "${ITERATIONS}" "${WARMUP}" "${VCPUS}" "${MEMORY_MB}"
 printf '[vm-startup] probe: %s\n' "${PROBE_BINARY}"
 printf '[vm-startup] cargo target dir: %s\n' "${BENCH_CARGO_TARGET_DIR}"
+printf '[vm-startup] lazy_create=%d\n' "${LAZY_CREATE}"
 
 # Results directory (optional — only if results/ exists at repo root)
 RESULTS_DIR=""
@@ -222,7 +245,13 @@ if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
         printf 'VCPUS=%d\n' "${VCPUS}"
         printf 'MEMORY_MB=%d\n' "${MEMORY_MB}"
         printf 'BENCH_CARGO_TARGET_DIR=%s\n' "${BENCH_CARGO_TARGET_DIR}"
-        printf 'FEATURE_FLAGS=eager\n'
+        if [[ "${LAZY_CREATE}" -eq 1 ]]; then
+            printf 'FEATURE_FLAGS=lazy-mem\n'
+            printf 'WARM_POOL_DISABLED=1\n'
+        else
+            printf 'FEATURE_FLAGS=eager\n'
+            printf 'WARM_POOL_DISABLED=0\n'
+        fi
         printf 'PROBE_BINARY=%s\n' "${PROBE_BINARY}"
         printf 'metrics_source=hf-ctl-bench-metrics\n'
         printf 'TSC_KHZ=from_guest\n'

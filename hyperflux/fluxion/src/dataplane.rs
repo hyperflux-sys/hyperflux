@@ -147,7 +147,11 @@ impl Dataplane {
 
         #[cfg(feature = "lazy-mem")]
         let warm_pool = {
-            let pool_config = WarmPoolConfig::default_with_cores(config.vm_cores.len());
+            let pool_config = if std::env::var_os("HF_DISABLE_WARM_POOL").is_some() {
+                WarmPoolConfig::disabled_with_cores(config.vm_cores.len())
+            } else {
+                WarmPoolConfig::default_with_cores(config.vm_cores.len())
+            };
             let warmup_core = config.vm_cores.first().copied();
             WarmPool::new_with_kflux(pool_config, host_tsc_khz, kflux.clone(), warmup_core)
         };

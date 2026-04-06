@@ -531,6 +531,19 @@ impl WarmPoolConfig {
             max_shells: 8,
         }
     }
+
+    /// Keep lazy mmap-backed allocation enabled but disable warm-pool reuse.
+    pub fn disabled_with_cores(num_vm_cores: usize) -> Self {
+        let layout_max =
+            MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE);
+        let max_vcpus_per_shell = num_vm_cores.min(layout_max);
+
+        Self {
+            pre_warm_specs: Vec::new(),
+            max_vcpus_per_shell,
+            max_shells: 0,
+        }
+    }
 }
 
 /// Pool of pre-warmed VM shells with watermark-based allocation.

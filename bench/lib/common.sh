@@ -230,7 +230,7 @@ ensure_fluxion() {
     fi
 
     printf '[bench] starting fluxion daemon (requires sudo)...\n'
-    sudo "${fluxion_bin}" --socket "${socket}" &
+    sudo --preserve-env=HF_DISABLE_WARM_POOL "${fluxion_bin}" --socket "${socket}" &
     BENCH_FLUXION_PID=$!
 
     # Wait until the daemon is actually listening, not just until the socket
