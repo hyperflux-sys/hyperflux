@@ -2014,6 +2014,43 @@ fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
 }
 
 #[test]
+fn test_actuate_retries_yielded_donor_before_parking_for_affinity_and_kflux() {
+    for use_kflux in [false, true] {
+        let donor = test_vm(0, 101);
+        let recipient = test_vm(1, 202);
+        donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+        donor
+            .vm
+            .control
+            .handle_guest_status(0, hyperflux_common::ControlStatus::Yield)
+            .expect("move donor into yielded wait boundary");
+        let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+        dataplane.test_hooks.park_wait_result = Some(true);
+
+        if use_kflux {
+            dataplane.test_hooks.force_kflux = true;
+            dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+        } else {
+            dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+            dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+        }
+
+        dataplane.actuate(&successful_transfer_decision());
+
+        assert_eq!(
+            dataplane.vms[0].control.vcpu_state(0),
+            VcpuState::Parked,
+            "yielded donor should be reactivated and parked in both actuation modes"
+        );
+        assert_eq!(
+            dataplane.vms[1].control.vcpu_state(0),
+            VcpuState::Active(1),
+            "recipient should still receive the transferred core after yielded donor retry"
+        );
+    }
+}
+
+#[test]
 fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);

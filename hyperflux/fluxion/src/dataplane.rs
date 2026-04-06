@@ -3,7 +3,7 @@
 
 use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE};
 use hyperflux_vmm::KfluxHandle;
-use hyperflux_vmm::control::VcpuState;
+use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmMetrics, VmPriorityClass,
     VmSchedulingConfig,
@@ -21,6 +21,7 @@ use crate::warm_pool::{WarmPool, WarmPoolConfig};
 /// Maximum number of retry attempts for a pending donor restore before quarantine.
 #[doc(hidden)]
 pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
+const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
 
 #[cfg(any(test, feature = "testing"))]
 type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
@@ -1000,10 +1001,11 @@ impl Dataplane {
 
             // 3. Request the donor to park. Guest will ACK → park bridge fires
             //    → kflux_park() → self-dispatches the pre-staged ACTIVATE.
-            if self.vms[donor_idx]
-                .request_forced_park(decision.donor_vcpu)
-                .is_err()
-            {
+            if !self.request_forced_park_with_yield_retry(
+                donor_idx,
+                decision.donor_vcpu,
+                decision.core_id,
+            ) {
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
                 self.rollback_staged_wake(
                     recipient_idx,
@@ -1038,10 +1040,11 @@ impl Dataplane {
             //
             // Original ordering: request park → wait ACK → activate.
 
-            if self.vms[donor_idx]
-                .request_forced_park(decision.donor_vcpu)
-                .is_err()
-            {
+            if !self.request_forced_park_with_yield_retry(
+                donor_idx,
+                decision.donor_vcpu,
+                decision.core_id,
+            ) {
                 return;
             }
 
@@ -1300,6 +1303,54 @@ impl Dataplane {
         self.vms[vm_idx]
             .control
             .bounded_wait_park_ack(vcpu_id, timeout)
+    }
+
+    fn request_forced_park_with_yield_retry(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> bool {
+        for attempt in 0..DONOR_YIELDED_PARK_RETRY_ATTEMPTS {
+            match self.vms[vm_idx].request_forced_park(vcpu_id) {
+                Ok(()) => return true,
+                Err(TransitionError::IllegalTransition {
+                    from: VcpuState::Yielded,
+                    op: LifecycleOp::RequestPark,
+                }) => {
+                    if !self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+                        warn!(
+                            vm_id = self.vms[vm_idx].id,
+                            vcpu_id,
+                            core_id,
+                            attempt,
+                            "failed to reactivate yielded donor for immediate park retry"
+                        );
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(error) => {
+                    warn!(
+                        vm_id = self.vms[vm_idx].id,
+                        vcpu_id,
+                        core_id,
+                        ?error,
+                        "donor park request rejected"
+                    );
+                    return false;
+                }
+            }
+        }
+
+        warn!(
+            vm_id = self.vms[vm_idx].id,
+            vcpu_id,
+            core_id,
+            attempts = DONOR_YIELDED_PARK_RETRY_ATTEMPTS,
+            "donor stayed yielded across repeated park retries"
+        );
+        false
     }
 
     fn restore_kflux_core_owner(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {
