@@ -47,9 +47,10 @@ VCPUS="${VCPUS:-1}"
 MEMORY_MB="${MEMORY_MB:-32}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_SETUP="${SKIP_SETUP:-0}"
+BENCH_CARGO_TARGET_DIR="${BENCH_CARGO_TARGET_DIR:-${REPO_ROOT}/hyperflux/target/bench-vm-startup-warm}"
 
 PROBE_BINARY="${REPO_ROOT}/hyperflux/hyperflux-guest-apps/startup_latency_probe/target/x86_64-unknown-none/release/startup_latency_probe"
-HF_CTL="${HF_CTL:-${REPO_ROOT}/hyperflux/target/release/hf-ctl}"
+HF_CTL="${HF_CTL:-$(bench_hfctl_bin)}"
 
 if ! command -v jq >/dev/null 2>&1; then
     printf '[vm-warm-startup][error] jq required\n' >&2
@@ -59,23 +60,26 @@ fi
 collect_latency_from_metrics() {
     local vm_id="$1"
     local __metrics_var="$2"
-    local deadline metrics_json latency_ns
+    local __latency_var="$3"
+    local retries=200
+    local response_json response_latency_ns
 
-    deadline=$(( SECONDS + 10 ))
-    while [[ "${SECONDS}" -lt "${deadline}" ]]; do
-        metrics_json="$(${HF_CTL} --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>/dev/null)" || true
-        if [[ -n "${metrics_json}" ]]; then
-            latency_ns="$(jq -r '.vcpus[0].boot_latency_ns // empty' <<< "${metrics_json}")"
-            if [[ -n "${latency_ns}" && "${latency_ns}" != "0" ]]; then
-                printf -v "${__metrics_var}" '%s' "${metrics_json}"
-                printf '%s\n' "${latency_ns}"
+    while [[ "${retries}" -gt 0 ]]; do
+        response_json="$(${HF_CTL} --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>/dev/null)" || true
+        if [[ -n "${response_json}" ]]; then
+            response_latency_ns="$(jq -r '.vcpus[0].boot_latency_ns // empty' <<< "${response_json}")"
+            if [[ -n "${response_latency_ns}" && "${response_latency_ns}" != "0" ]]; then
+                printf -v "${__metrics_var}" '%s' "${response_json}"
+                printf -v "${__latency_var}" '%s' "${response_latency_ns}"
                 return 0
             fi
         fi
         sleep 0.05
+        retries=$(( retries - 1 ))
     done
 
     printf -v "${__metrics_var}" '%s' ""
+    printf -v "${__latency_var}" '%s' ""
     return 1
 }
 
@@ -163,6 +167,7 @@ printf '[vm-warm-startup] === Phase 4: Running benchmark ===\n'
 printf '[vm-warm-startup] iterations=%d warmup=%d pool_prime=%d vcpus=%d memory_mb=%d\n' \
     "${ITERATIONS}" "${WARMUP}" "${POOL_PRIME}" "${VCPUS}" "${MEMORY_MB}"
 printf '[vm-warm-startup] probe: %s\n' "${PROBE_BINARY}"
+printf '[vm-warm-startup] cargo target dir: %s\n' "${BENCH_CARGO_TARGET_DIR}"
 
 # Results directory (optional — only if results/ exists at repo root)
 RESULTS_DIR=""
@@ -205,7 +210,7 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
 
     latency_ns=""
     metrics_json=""
-    if latency_ns="$(collect_latency_from_metrics "${vm_id}" metrics_json)"; then
+    if collect_latency_from_metrics "${vm_id}" metrics_json latency_ns; then
         if [[ -n "${metrics_json}" ]]; then
             raw_metrics_jsons+=("${metrics_json}")
         fi
@@ -248,6 +253,7 @@ if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
         printf 'POOL_PRIME=%d\n' "${POOL_PRIME}"
         printf 'VCPUS=%d\n' "${VCPUS}"
         printf 'MEMORY_MB=%d\n' "${MEMORY_MB}"
+        printf 'BENCH_CARGO_TARGET_DIR=%s\n' "${BENCH_CARGO_TARGET_DIR}"
         printf 'FEATURE_FLAGS=lazy-mem\n'
         printf 'PROBE_BINARY=%s\n' "${PROBE_BINARY}"
         printf 'metrics_source=hf-ctl-bench-metrics\n'

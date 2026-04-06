@@ -345,6 +345,7 @@ impl Dataplane {
             memory_size: (memory_mb as u64) * 1024 * 1024,
             host_tsc_khz: self.host_tsc_khz,
         };
+        let create_started_tsc = hyperflux_vmm::metrics::host_tsc_now();
 
         let vm_id = self.next_vm_id;
 
@@ -354,7 +355,10 @@ impl Dataplane {
             if let Some(shell) = self.warm_pool.acquire(config.memory_size) {
                 match ManagedVm::from_warm_shell(vm_id, shell, config.clone(), priority, scheduling)
                 {
-                    Ok(vm) => {
+                    Ok(mut vm) => {
+                        let create_duration_tsc = hyperflux_vmm::metrics::host_tsc_now()
+                            .saturating_sub(create_started_tsc);
+                        vm.set_startup_create_duration_tsc(create_duration_tsc);
                         self.vms.push(vm);
                         self.next_vm_id += 1;
                         info!(
@@ -388,7 +392,10 @@ impl Dataplane {
         }
 
         match ManagedVm::new_with_priority_and_scheduling(vm_id, config, priority, scheduling) {
-            Ok(vm) => {
+            Ok(mut vm) => {
+                let create_duration_tsc =
+                    hyperflux_vmm::metrics::host_tsc_now().saturating_sub(create_started_tsc);
+                vm.set_startup_create_duration_tsc(create_duration_tsc);
                 self.vms.push(vm);
                 self.next_vm_id += 1;
                 info!(

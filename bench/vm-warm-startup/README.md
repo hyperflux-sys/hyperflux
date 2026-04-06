@@ -9,8 +9,8 @@ cold-start latency (eager allocation, fresh threads, empty EPT).
 ## What it measures
 
 The same `startup_latency_probe` guest binary as `vm-startup`, measuring
-host-to-guest latency from `boot_internal` entry to the first guest scheduler
-tick. The difference is *how* the VM is created and booted:
+host-to-guest latency from Fluxion's `create` handling to the first guest
+scheduler tick. The difference is *how* the VM is created and booted:
 
 | Aspect | `vm-startup` (cold) | `vm-warm-startup` (warm) |
 |---|---|---|
@@ -46,6 +46,9 @@ SKIP_BUILD=1 ./bench/vm-warm-startup/run.sh
 
 # Skip setup (kflux and fluxion already running)
 SKIP_SETUP=1 ./bench/vm-warm-startup/run.sh
+
+# Override the host Cargo target dir used for fluxion/hf-ctl builds
+BENCH_CARGO_TARGET_DIR=/tmp/hf-bench-warm ./bench/vm-warm-startup/run.sh
 ```
 
 > **Note:** Loading kflux and starting fluxion require `sudo`. The script will
@@ -63,10 +66,10 @@ Run both benchmarks on the same machine and compare:
 ./bench/vm-warm-startup/run.sh
 ```
 
-> **Important:** The warm benchmark builds fluxion with `--features lazy-mem`,
-> which overwrites the release binary. To run the cold benchmark afterward,
-> either rebuild without the feature or use `SKIP_BUILD=1` with a separate
-> pre-built binary.
+> **Important:** The cold and warm scripts now default to separate Cargo target
+> directories for host binaries, so the warm build no longer overwrites the
+> cold `fluxion`/`hf-ctl` artifacts. You can still override the target
+> directory explicitly with `BENCH_CARGO_TARGET_DIR=...`.
 
 The warm path should show measurably lower p50 and p99, primarily from:
 - Eliminated KVM first-entry overhead (~6.4 ms on cold EPT)
@@ -108,5 +111,6 @@ when the `results/` directory exists at the repo root.
 | `MEMORY_MB` | `32` | Guest memory in MB |
 | `SKIP_BUILD` | `0` | Set to `1` to skip building binaries |
 | `SKIP_SETUP` | `0` | Set to `1` to skip kflux/fluxion setup (assumes already running) |
+| `BENCH_CARGO_TARGET_DIR` | `hyperflux/target/bench-vm-startup-warm` | Cargo target dir for host-side benchmark binaries (`fluxion`, `hf-ctl`) |
 | `HF_CTL` | auto-detected | Path to the hf-ctl binary |
 | `FLUXION_SOCKET` | `/var/run/fluxion.sock` | Fluxion daemon socket path |

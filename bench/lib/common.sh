@@ -15,6 +15,21 @@ REPO_ROOT="${REPO_ROOT:-$(bench_repo_root)}"
 KFLUX_DIR="${REPO_ROOT}/hyperflux/kflux"
 FLUXION_SOCKET="${FLUXION_SOCKET:-/var/run/fluxion.sock}"
 
+# bench_cargo_target_dir: host-side Cargo target root for benchmark binaries.
+# Cold and warm benchmarks can override this to avoid cross-contaminating
+# feature-specific fluxion builds.
+bench_cargo_target_dir() {
+    printf '%s\n' "${BENCH_CARGO_TARGET_DIR:-${REPO_ROOT}/hyperflux/target}"
+}
+
+bench_fluxion_bin() {
+    printf '%s/release/fluxion\n' "$(bench_cargo_target_dir)"
+}
+
+bench_hfctl_bin() {
+    printf '%s/release/hf-ctl\n' "$(bench_cargo_target_dir)"
+}
+
 # ---------------------------------------------------------------------------
 # TSC / timing helpers
 # ---------------------------------------------------------------------------
@@ -82,8 +97,10 @@ compute_stats() {
 # Build a cargo package in release mode. Returns 0 on success.
 build_cargo_binary() {
     local package="$1"; shift
+    local cargo_target_dir
+    cargo_target_dir="$(bench_cargo_target_dir)"
     printf '[bench] building %s...\n' "${package}"
-    (cd "${REPO_ROOT}/hyperflux" && cargo build --release -p "${package}" "$@") || {
+    (cd "${REPO_ROOT}/hyperflux" && cargo build --release --target-dir "${cargo_target_dir}" -p "${package}" "$@") || {
         printf '[bench][error] failed to build %s\n' "${package}" >&2
         return 1
     }
@@ -91,12 +108,25 @@ build_cargo_binary() {
 
 # build_guest_binary PACKAGE
 # Build a no_std guest binary (x86_64-unknown-none target).
+#
+# Supports both:
+# - standalone guest crates under `hyperflux-guest-apps/<name>/`
+# - examples declared in `hyperflux-guest-apps/Cargo.toml`
 build_guest_binary() {
     local package="$1"
+    local guest_root="${REPO_ROOT}/hyperflux/hyperflux-guest-apps"
     printf '[bench] building guest binary %s...\n' "${package}"
-    (cd "${REPO_ROOT}/hyperflux/hyperflux-guest-apps/${package}" && \
-        cargo build --release) || {
-        printf '[bench][error] failed to build guest binary %s\n' "${package}" >&2
+
+    if [[ -f "${guest_root}/${package}/Cargo.toml" ]]; then
+        (cd "${guest_root}/${package}" && cargo build --release) || {
+            printf '[bench][error] failed to build standalone guest binary %s\n' "${package}" >&2
+            return 1
+        }
+        return 0
+    fi
+
+    (cd "${guest_root}" && cargo build --release --example "${package}") || {
+        printf '[bench][error] guest binary %s not found as a standalone crate or shared example\n' "${package}" >&2
         return 1
     }
 }
@@ -189,8 +219,10 @@ ensure_fluxion() {
     fi
 
     # Build fluxion + hf-ctl if needed
-    local fluxion_bin="${REPO_ROOT}/hyperflux/target/release/fluxion"
-    local hfctl_bin="${REPO_ROOT}/hyperflux/target/release/hf-ctl"
+    local fluxion_bin
+    local hfctl_bin
+    fluxion_bin="$(bench_fluxion_bin)"
+    hfctl_bin="$(bench_hfctl_bin)"
 
     if [[ ! -x "${fluxion_bin}" ]] || [[ ! -x "${hfctl_bin}" ]]; then
         build_cargo_binary fluxion || return 1
@@ -201,33 +233,36 @@ ensure_fluxion() {
     sudo "${fluxion_bin}" --socket "${socket}" &
     BENCH_FLUXION_PID=$!
 
-    # Wait for socket to appear
+    # Wait until the daemon is actually listening, not just until the socket
+    # path exists on disk.
     local retries=50
-    while [[ ! -S "${socket}" && retries -gt 0 ]]; do
+    while [[ retries -gt 0 ]]; do
+        if _fluxion_is_alive "${socket}"; then
+            printf '[bench] fluxion started (pid=%s, socket=%s)\n' "${BENCH_FLUXION_PID}" "${socket}"
+            return 0
+        fi
         sleep 0.1
         retries=$(( retries - 1 ))
     done
 
-    if [[ ! -S "${socket}" ]]; then
-        printf '[bench][error] fluxion socket did not appear at %s after 5s\n' "${socket}" >&2
-        stop_fluxion
-        return 1
-    fi
-
-    printf '[bench] fluxion started (pid=%s, socket=%s)\n' "${BENCH_FLUXION_PID}" "${socket}"
+    printf '[bench][error] fluxion did not become ready on %s after 5s\n' "${socket}" >&2
+    stop_fluxion
+    return 1
 }
 
 # stop_fluxion: kill fluxion daemon (only if we started it).
 stop_fluxion() {
+    local socket="${FLUXION_SOCKET}"
+    local started_pid="${BENCH_FLUXION_PID}"
+
     if [[ -n "${BENCH_FLUXION_PID}" ]]; then
         printf '[bench] stopping fluxion (pid=%s)...\n' "${BENCH_FLUXION_PID}"
         sudo kill "${BENCH_FLUXION_PID}" 2>/dev/null || true
         wait "${BENCH_FLUXION_PID}" 2>/dev/null || true
         BENCH_FLUXION_PID=""
     fi
-    # Clean up stale socket
-    local socket="${FLUXION_SOCKET}"
-    if [[ -S "${socket}" && -n "${BENCH_FLUXION_PID}" ]]; then
+    # Clean up a stale socket if we owned the daemon lifecycle.
+    if [[ -S "${socket}" && -n "${started_pid}" ]]; then
         sudo rm -f "${socket}" 2>/dev/null || true
     fi
 }

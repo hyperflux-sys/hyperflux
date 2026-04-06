@@ -2380,6 +2380,27 @@ fn test_cmd_create_autostart_normalizes_to_initial_one() {
 }
 
 #[test]
+fn test_cmd_create_records_startup_create_duration() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+    let before = hyperflux_vmm::metrics::host_tsc_now();
+
+    let response = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true);
+    assert!(response.success, "cmd_create failed: {:?}", response);
+
+    let after = hyperflux_vmm::metrics::host_tsc_now();
+    let vm = dataplane.vms.first().expect("created VM");
+    let recorded = vm.test_startup_create_duration_tsc();
+    assert!(
+        recorded > 0,
+        "cmd_create should record a non-zero create duration for the benchmark path"
+    );
+    assert!(
+        recorded <= after.saturating_sub(before),
+        "recorded create duration should fit inside the observed cmd_create wall-clock window"
+    );
+}
+
+#[test]
 fn test_cmd_create_initial_cores_with_autostart() {
     let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
 

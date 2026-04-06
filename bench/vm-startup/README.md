@@ -1,8 +1,8 @@
 # vm-startup benchmark
 
-Measures VM startup latency: the time from `boot_internal` entry on the host
-to the first guest scheduler tick, as reported by the `startup_latency_probe`
-guest binary.
+Measures VM startup latency: the time from Fluxion's host-side `create`
+handling for a fresh VM to the first guest scheduler tick, as reported by the
+`startup_latency_probe` guest binary.
 
 ## What it measures
 
@@ -16,9 +16,10 @@ The host collects probe data via `hf-ctl bench-metrics --vm <id>`, which reads
 the metrics block from guest memory and converts TSC timestamps to nanoseconds
 using the per-vCPU TSC offset captured at VM creation.
 
-The measurement span includes: ELF loading, vCPU register setup, thread
-spawning, barrier synchronization, kFlux core pinning, KVM_RUN entry, BSS
-clearing, page allocator init, and scheduler init.
+The measurement span includes: host-side VM construction after the `create`
+request reaches Fluxion, ELF loading, vCPU register setup, thread spawning,
+barrier synchronization, kFlux core pinning, KVM_RUN entry, BSS clearing, page
+allocator init, and scheduler init.
 
 ## Running
 
@@ -38,6 +39,9 @@ SKIP_BUILD=1 ./bench/vm-startup/run.sh
 
 # Skip setup (kflux and fluxion already running)
 SKIP_SETUP=1 ./bench/vm-startup/run.sh
+
+# Override the host Cargo target dir used for fluxion/hf-ctl builds
+BENCH_CARGO_TARGET_DIR=/tmp/hf-bench-cold ./bench/vm-startup/run.sh
 ```
 
 > **Note:** Loading kflux and starting fluxion require `sudo`. The script will
@@ -90,5 +94,6 @@ builds. Comparing `min` values across kernel versions isolates the critical path
 | `MEMORY_MB` | `32` | Guest memory in MB |
 | `SKIP_BUILD` | `0` | Set to `1` to skip building binaries |
 | `SKIP_SETUP` | `0` | Set to `1` to skip kflux/fluxion setup (assumes already running) |
+| `BENCH_CARGO_TARGET_DIR` | `hyperflux/target/bench-vm-startup-cold` | Cargo target dir for host-side benchmark binaries (`fluxion`, `hf-ctl`) |
 | `HF_CTL` | auto-detected | Path to the hf-ctl binary |
 | `FLUXION_SOCKET` | `/var/run/fluxion.sock` | Fluxion daemon socket path |

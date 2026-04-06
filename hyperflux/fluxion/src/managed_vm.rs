@@ -6,7 +6,9 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -188,6 +190,8 @@ pub struct ManagedVm {
     pub priority: VmPriorityClass,
     /// Host-side startup and elasticity policy.
     pub scheduling: VmSchedulingConfig,
+    /// Host-side create-path duration to fold into benchmark startup latency.
+    startup_create_duration_tsc: u64,
     pub fault: Option<VmFaultInfo>,
     /// Shared shutdown flag for vCPU threads.
     shutdown: Arc<AtomicBool>,
@@ -253,6 +257,7 @@ impl ManagedVm {
             vcpu_tids: Vec::new(),
             priority,
             scheduling,
+            startup_create_duration_tsc: 0,
             fault: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
@@ -320,6 +325,7 @@ impl ManagedVm {
             vcpu_tids: Vec::new(),
             priority,
             scheduling,
+            startup_create_duration_tsc: 0,
             fault: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
@@ -331,6 +337,16 @@ impl ManagedVm {
             warm_reset_state: Some(reset_state),
             persistent_threads,
         })
+    }
+
+    pub(crate) fn set_startup_create_duration_tsc(&mut self, startup_create_duration_tsc: u64) {
+        self.startup_create_duration_tsc = startup_create_duration_tsc;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_startup_create_duration_tsc(&self) -> u64 {
+        self.startup_create_duration_tsc
     }
 
     /// Extract this VM's resources back into a warm pool shell.
@@ -415,6 +431,20 @@ impl ManagedVm {
         kflux: Option<Arc<KfluxHandle>>,
         boot_pins: &[(usize, usize)],
     ) -> hyperflux_vmm::Result<()> {
+        // Publish a synthetic host-side start marker before any guest setup.
+        // The marker is shifted backward by the Fluxion-internal create-path
+        // duration recorded during `cmd_create`, so boot_latency_ns covers
+        // create + boot without charging the gap between separate user-space
+        // `create` and `boot` commands.
+        let num_vcpus = self.vm.num_vcpus();
+        let boot_start_tsc = hyperflux_vmm::metrics::host_tsc_now()
+            .saturating_sub(self.startup_create_duration_tsc);
+        hyperflux_vmm::metrics::set_boot_start_tsc_value(
+            self.vm.memory_mut(),
+            num_vcpus,
+            boot_start_tsc,
+        );
+
         // Read the ELF file
         let elf_bytes = fs::read(elf_path).map_err(|e| {
             hyperflux_vmm::Error::InvalidConfig(format!(
@@ -442,9 +472,6 @@ impl ManagedVm {
         for &(vcpu_id, core_id) in boot_pins {
             self.control.activate_on_core(vcpu_id, core_id);
         }
-
-        let num_vcpus = self.vm.num_vcpus();
-        hyperflux_vmm::metrics::set_boot_start_tsc(self.vm.memory_mut(), num_vcpus);
 
         // Spawn vCPU threads. The cold kFlux path attaches each thread into
         // the kernel waiter state before the first KVM_RUN; the fallback path
@@ -1095,7 +1122,8 @@ impl ManagedVm {
         shutdown: &Arc<AtomicBool>,
         control: &Arc<ControlPlane>,
         kflux: Option<&Arc<KfluxHandle>>,
-        explicit_wake_trace: &ExplicitWakeTrace,
+        #[cfg(any(test, feature = "testing"))] explicit_wake_trace: &ExplicitWakeTrace,
+        #[cfg(not(any(test, feature = "testing")))] _explicit_wake_trace: &ExplicitWakeTrace,
     ) -> bool {
         #[cfg(any(test, feature = "testing"))]
         record_explicit_wake_outcome(explicit_wake_trace, vcpu_id, ExplicitWakeOutcome::Pending);
@@ -1133,6 +1161,8 @@ impl ManagedVm {
                             vcpu_id,
                             ExplicitWakeOutcome::KfluxCoreGranted(core),
                         );
+                        #[cfg(not(any(test, feature = "testing")))]
+                        let _ = core;
                         return true;
                     }
                     Ok(KfluxParkResult::ShutdownAbort) => {
@@ -1279,7 +1309,7 @@ impl ManagedVm {
             #[cfg(any(test, feature = "testing"))]
             let last_outcome = self.test_wake_outcomes(vcpu_id).last().copied();
             #[cfg(not(any(test, feature = "testing")))]
-            let last_outcome: Option<ExplicitWakeOutcome> = None;
+            let last_outcome = None::<&'static str>;
             per_vcpu.push(format!(
                 "vcpu={vcpu_id} tid={tid} state={state:?} finished={finished} parked={parked:?} last_wake={last_outcome:?}"
             ));

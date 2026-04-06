@@ -28,6 +28,19 @@ pub struct CollectedMetrics {
     pub boot_latency_ns: u64,
 }
 
+/// Read the current host TSC.
+#[inline]
+pub fn host_tsc_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
 /// Read the guest TSC from KVM via MSR and compute the host-guest offset.
 ///
 /// Returns `tsc_offset = host_tsc - guest_tsc` so that:
@@ -110,19 +123,13 @@ pub fn init_metrics_block(
     Ok(())
 }
 
-/// Write the host TSC (`rdtsc`) into every vCPU's metrics header right before
-/// guest entry so that `collect_metrics` can compute end-to-end boot latency.
+/// Write the current host TSC into every vCPU's metrics header.
 pub fn set_boot_start_tsc(memory: &mut MemoryRegion, num_vcpus: usize) {
-    let boot_start_tsc: u64;
-    #[cfg(target_arch = "x86_64")]
-    {
-        boot_start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        boot_start_tsc = 0;
-    }
+    set_boot_start_tsc_value(memory, num_vcpus, host_tsc_now());
+}
 
+/// Write a caller-supplied host TSC into every vCPU's metrics header.
+pub fn set_boot_start_tsc_value(memory: &mut MemoryRegion, num_vcpus: usize, boot_start_tsc: u64) {
     for i in 0..num_vcpus {
         // boot_start_tsc lives at offset 40 within MetricsBlockHeader
         let gpa = metrics_block_addr(i as u32) + 40;
@@ -285,6 +292,44 @@ mod tests {
 
         assert_eq!(collected.deltas[0], 156_250);
         assert_eq!(collected.deltas[1], 218_750);
+    }
+
+    #[test]
+    fn test_set_boot_start_tsc_value_writes_exact_value() {
+        let mut memory = test_memory();
+        init_metrics_block(&mut memory, 0, 0, 3_200_000).expect("init_metrics_block failed");
+
+        set_boot_start_tsc_value(&mut memory, 1, 123_456_789);
+
+        let slice = memory.as_slice();
+        let gpa = METRICS_BASE as usize;
+        let header_bytes: [u8; 64] = slice[gpa..gpa + 64].try_into().unwrap();
+        let header = MetricsBlockHeader::from_bytes(&header_bytes);
+
+        assert_eq!(header.boot_start_tsc, 123_456_789);
+    }
+
+    #[test]
+    fn test_collect_metrics_uses_boot_start_tsc_for_end_to_end_latency() {
+        let mut memory = test_memory();
+        init_metrics_block(&mut memory, 0, 0, 3_200_000).expect("init_metrics_block failed");
+        set_boot_start_tsc_value(&mut memory, 1, 900_000);
+
+        let gpa = METRICS_BASE as usize;
+        let mem = memory.as_mut_slice();
+        mem[gpa + 32..gpa + 36].copy_from_slice(&1u32.to_le_bytes());
+        mem[gpa + 36..gpa + 40].copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
+        write_probe(
+            mem,
+            gpa + 64,
+            hyperflux_common::metrics::PROBE_APP_BASE,
+            1_500_000,
+        );
+
+        let collected = collect_metrics(&memory, 0, 3_200_000).expect("collect_metrics");
+        assert_eq!(collected.boot_start_ns, 281_250);
+        assert_eq!(collected.probes[0].host_ns, 468_750);
+        assert_eq!(collected.boot_latency_ns, 187_500);
     }
 
     #[test]
