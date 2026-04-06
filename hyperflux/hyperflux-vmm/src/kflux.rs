@@ -99,6 +99,7 @@ pub struct KfluxCoreSnapshot {
 pub enum KfluxParkResult {
     CoreGranted(i32),
     ShutdownAbort,
+    InterruptedNoGrant,
 }
 
 /// Handle to the kFlux kernel module.
@@ -294,9 +295,7 @@ impl KfluxHandle {
                 if self.take_pending_abort_for_current_tid() {
                     return Ok(KfluxParkResult::ShutdownAbort);
                 }
-                return Err(Error::InvalidConfig(format!(
-                    "{ioctl_name}: spurious wakeup"
-                )));
+                return Ok(KfluxParkResult::InterruptedNoGrant);
             }
             return Err(Error::InvalidConfig(format!(
                 "{ioctl_name} failed: {}",
@@ -325,8 +324,9 @@ impl KfluxHandle {
     /// pattern).
     ///
     /// Returns the granted CPU id on a normal wake, `ShutdownAbort` when
-    /// userspace intentionally aborts the parked wait during teardown, or an
-    /// error for unrelated failures.
+    /// userspace intentionally aborts the parked wait during teardown,
+    /// `InterruptedNoGrant` for signal-only wakeups that did not carry a core
+    /// grant, or an error for unrelated failures.
     pub fn park(&self) -> Result<KfluxParkResult> {
         self.wait_for_grant(KFLUX_IOC_PARK, "KFLUX_IOC_PARK")
     }

@@ -26,6 +26,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -33,9 +34,14 @@ use std::time::{Duration, Instant};
 
 use fluxion::control::{ApiCommand, ApiResponse};
 use fluxion::dataplane::{Dataplane, DataplaneConfig};
+use fluxion::managed_vm::ManagedVm;
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
 use libc;
 use serde_json;
+
+static SIGUSR1_INIT: Once = Once::new();
+static TEST_TRACING_INIT: Once = Once::new();
+static KFLUX_MODULE_INIT: Once = Once::new();
 
 // ---------------------------------------------------------------------------
 // Integration-test feature gates
@@ -44,6 +50,24 @@ use serde_json;
 /// Returns true if live kFlux integration tests are enabled.
 fn kflux_integration_enabled() -> bool {
     std::env::var("HF_KFLUX_INTEGRATION").map_or(false, |v| v == "1")
+}
+
+fn install_sigusr1_handler() {
+    SIGUSR1_INIT.call_once(|| unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    });
+}
+
+fn init_test_tracing() {
+    TEST_TRACING_INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::from_default_env()
+                    .add_directive(tracing::Level::INFO.into()),
+            )
+            .with_test_writer()
+            .try_init();
+    });
 }
 
 /// Ensures the kFlux kernel module is built fresh with `TEST_MODE=1` and
@@ -115,6 +139,10 @@ fn ensure_kflux_loaded() {
     );
 }
 
+fn ensure_kflux_loaded_once() {
+    KFLUX_MODULE_INIT.call_once(ensure_kflux_loaded);
+}
+
 /// Returns the path to the `parking_recovery_probe` guest binary, if built.
 fn guest_app_path(name: &str) -> Option<PathBuf> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -139,6 +167,21 @@ struct FluxionDaemonHandle {
     control_thread: Option<JoinHandle<()>>,
     /// Keep the TempDir alive so the socket directory is not cleaned up.
     _socket_dir: tempfile::TempDir,
+}
+
+struct ShutdownSnapshotIntervalGuard;
+
+impl ShutdownSnapshotIntervalGuard {
+    fn set(interval_loops: u32) -> Self {
+        ManagedVm::test_configure_shutdown_snapshot_interval(Some(interval_loops));
+        Self
+    }
+}
+
+impl Drop for ShutdownSnapshotIntervalGuard {
+    fn drop(&mut self) {
+        ManagedVm::test_configure_shutdown_snapshot_interval(None);
+    }
 }
 
 /// SAFETY: Dataplane contains `*mut u8` in its MemoryRegion fields, which are
@@ -292,7 +335,8 @@ impl FluxionDaemonHandle {
     }
 
     /// Stop the daemon and join threads.
-    fn stop(mut self) {
+    fn stop(mut self) -> Duration {
+        let stop_started = Instant::now();
         // 1. Signal the dataplane to exit its run_loop on the next iteration.
         self.stop_flag.store(true, Ordering::Relaxed);
 
@@ -311,6 +355,7 @@ impl FluxionDaemonHandle {
         if let Some(dp) = self.dataplane_thread.take() {
             let _ = dp.join();
         }
+        stop_started.elapsed()
     }
 }
 
@@ -371,6 +416,28 @@ fn wait_for_vm_count(daemon: &FluxionDaemonHandle, count: usize, timeout: Durati
         );
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}
+
+fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
+    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm_id });
+    assert!(resp.success, "SerialOutput failed: {:?}", resp.message);
+    resp.data
+        .as_ref()
+        .and_then(|data| data.get("output"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +546,7 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
 
     // Ensure the kFlux TEST_MODE module is installed regardless of whether
     // a prior test run (e.g. dataplane_tests) cleaned it up on exit.
-    ensure_kflux_loaded();
+    ensure_kflux_loaded_once();
 
     let simple_boot = match guest_app_path("simple_boot") {
         Some(p) => p,
@@ -520,6 +587,95 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
     );
 
     daemon.stop();
+}
+
+#[test]
+fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
+    if !kflux_integration_enabled() {
+        eprintln!("SKIP: set HF_KFLUX_INTEGRATION=1 to run kFlux daemon e2e tests");
+        return;
+    }
+
+    init_test_tracing();
+    install_sigusr1_handler();
+    ensure_kflux_loaded_once();
+
+    let probe = match guest_app_path("queue_drain_probe") {
+        Some(path) => path,
+        None => {
+            eprintln!("SKIP: queue_drain_probe guest binary not built");
+            return;
+        }
+    };
+
+    let cores = available_cores();
+    if cores.len() < 4 {
+        eprintln!("SKIP: need at least 4 cores for stop-latency daemon e2e test");
+        return;
+    }
+
+    let _snapshot_guard = ShutdownSnapshotIntervalGuard::set(25);
+    let vm_core = cores[2];
+    let wake_core = cores[3];
+    let daemon = FluxionDaemonHandle::spawn(vec![vm_core, wake_core]);
+
+    let create_resp = daemon.send_cmd(&ApiCommand::Create {
+        max_cores: 2,
+        memory_mb: 8,
+        priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
+        guaranteed_cores: 0,
+        initial_cores: Some(1),
+        autostart: false,
+    });
+    assert!(
+        create_resp.success,
+        "Create failed: {:?}",
+        create_resp.message
+    );
+    let vm_id = create_resp
+        .data
+        .as_ref()
+        .and_then(|d| d["vm_id"].as_u64())
+        .unwrap() as usize;
+
+    let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm_id,
+        elf_path: probe.to_str().unwrap().to_owned(),
+    });
+    assert!(
+        boot_resp.success,
+        "Boot (kFlux) failed: {:?}",
+        boot_resp.message
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_output(&daemon, vm_id).contains("queue_drain_probe: starting")
+        }),
+        "queue_drain_probe never started. serial='{}'",
+        serial_output(&daemon, vm_id)
+    );
+
+    let wake_resp = daemon.send_cmd(&ApiCommand::Wake {
+        vm_id,
+        vcpu_id: 1,
+        core_id: wake_core,
+    });
+    let wake_msg = wake_resp.message.as_deref().unwrap_or("");
+    assert!(
+        wake_resp.success || wake_msg.contains("active"),
+        "Wake (kFlux) failed or VM exited before stop path was exercised: {:?}",
+        wake_resp.message
+    );
+
+    let stop_elapsed = daemon.stop();
+    let stop_threshold = Duration::from_millis(500);
+    assert!(
+        stop_elapsed <= stop_threshold,
+        "daemon.stop() took {:?}, expected <= {:?}",
+        stop_elapsed,
+        stop_threshold
+    );
 }
 
 // ---------------------------------------------------------------------------

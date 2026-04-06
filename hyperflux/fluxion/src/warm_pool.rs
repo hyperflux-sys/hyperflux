@@ -279,7 +279,7 @@ fn persistent_vcpu_loop(
         if let Some(ref kflux) = kflux {
             match kflux.park() {
                 Ok(KfluxParkResult::CoreGranted(_)) => {}
-                Ok(KfluxParkResult::ShutdownAbort) | Err(_) => {
+                Ok(KfluxParkResult::ShutdownAbort) | Ok(KfluxParkResult::InterruptedNoGrant) => {
                     if thread_shutdown.load(Ordering::Acquire) {
                         break;
                     }
@@ -288,6 +288,11 @@ fn persistent_vcpu_loop(
                     // immediately. Do NOT fall through to wake_flag.store(true) which
                     // would incorrectly signal "awake" and run stale vcpu_thread_main.
                     continue;
+                }
+                Err(error) => {
+                    warn!(tid, error = %error, "persistent kFlux park failed; exiting warm-pool thread");
+                    thread_shutdown.store(true, Ordering::Release);
+                    break;
                 }
             }
         } else {

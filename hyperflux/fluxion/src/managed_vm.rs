@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,8 @@ pub enum ExplicitWakeOutcome {
     Pending,
     KfluxCoreGranted(i32),
     ShutdownAbort,
+    ShutdownObservedBeforePark,
+    InterruptedNoGrant,
     KfluxShutdownError,
     AffinityWakeCompleted,
     AffinityWakeCancelled,
@@ -105,6 +107,62 @@ fn record_explicit_wake_outcome(
     let mut trace = trace.lock().expect("explicit wake trace mutex poisoned");
     if let Some(slot) = trace.get_mut(vcpu_id) {
         slot.push(outcome);
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default)]
+struct PreParkGateState {
+    enabled: bool,
+    entered: usize,
+    release: bool,
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn pre_park_gate() -> &'static (std::sync::Mutex<PreParkGateState>, std::sync::Condvar) {
+    static PRE_PARK_GATE: std::sync::OnceLock<(
+        std::sync::Mutex<PreParkGateState>,
+        std::sync::Condvar,
+    )> = std::sync::OnceLock::new();
+    PRE_PARK_GATE.get_or_init(|| {
+        (
+            std::sync::Mutex::new(PreParkGateState::default()),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn shutdown_snapshot_interval_override() -> &'static AtomicU32 {
+    static SHUTDOWN_SNAPSHOT_INTERVAL_OVERRIDE: std::sync::OnceLock<AtomicU32> =
+        std::sync::OnceLock::new();
+    SHUTDOWN_SNAPSHOT_INTERVAL_OVERRIDE.get_or_init(|| AtomicU32::new(0))
+}
+
+fn shutdown_snapshot_interval_loops() -> u32 {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        let override_loops = shutdown_snapshot_interval_override().load(Ordering::Relaxed);
+        if override_loops != 0 {
+            return override_loops;
+        }
+    }
+
+    1000
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn maybe_wait_on_pre_park_gate() {
+    let (lock, cvar) = pre_park_gate();
+    let mut state = lock.lock().expect("pre-park gate mutex poisoned");
+    if !state.enabled {
+        return;
+    }
+
+    state.entered += 1;
+    cvar.notify_all();
+    while !state.release {
+        state = cvar.wait(state).expect("pre-park gate wait mutex poisoned");
     }
 }
 
@@ -487,18 +545,25 @@ impl ManagedVm {
                     }
 
                     if let Some(kflux) = kflux.as_ref() {
-                        match kflux.start() {
-                            Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(_)) => {}
-                            Ok(hyperflux_vmm::kflux::KfluxParkResult::ShutdownAbort) => return,
-                            Err(error) => {
-                                error!(
-                                    vm_id,
-                                    vcpu_id,
-                                    %error,
-                                    "cold kFlux bootstrap attach failed"
-                                );
-                                shutdown.store(true, Ordering::Release);
-                                return;
+                        loop {
+                            match kflux.start() {
+                                Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(_)) => break,
+                                Ok(hyperflux_vmm::kflux::KfluxParkResult::ShutdownAbort) => return,
+                                Ok(hyperflux_vmm::kflux::KfluxParkResult::InterruptedNoGrant) => {
+                                    if shutdown.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                }
+                                Err(error) => {
+                                    error!(
+                                        vm_id,
+                                        vcpu_id,
+                                        %error,
+                                        "cold kFlux bootstrap attach failed"
+                                    );
+                                    shutdown.store(true, Ordering::Release);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1037,6 +1102,29 @@ impl ManagedVm {
 
         if let Some(kflux) = kflux {
             loop {
+                if shutdown.load(Ordering::Acquire) {
+                    #[cfg(any(test, feature = "testing"))]
+                    record_explicit_wake_outcome(
+                        explicit_wake_trace,
+                        vcpu_id,
+                        ExplicitWakeOutcome::ShutdownObservedBeforePark,
+                    );
+                    return false;
+                }
+
+                #[cfg(any(test, feature = "testing"))]
+                maybe_wait_on_pre_park_gate();
+
+                if shutdown.load(Ordering::Acquire) {
+                    #[cfg(any(test, feature = "testing"))]
+                    record_explicit_wake_outcome(
+                        explicit_wake_trace,
+                        vcpu_id,
+                        ExplicitWakeOutcome::ShutdownObservedBeforePark,
+                    );
+                    return false;
+                }
+
                 match kflux.park() {
                     Ok(KfluxParkResult::CoreGranted(core)) => {
                         #[cfg(any(test, feature = "testing"))]
@@ -1056,16 +1144,28 @@ impl ManagedVm {
                         );
                         return false;
                     }
-                    Err(_) => {
-                        if shutdown.load(Ordering::Acquire) {
-                            #[cfg(any(test, feature = "testing"))]
-                            record_explicit_wake_outcome(
-                                explicit_wake_trace,
-                                vcpu_id,
-                                ExplicitWakeOutcome::KfluxShutdownError,
-                            );
-                            return false;
-                        }
+                    Ok(KfluxParkResult::InterruptedNoGrant) => {
+                        #[cfg(any(test, feature = "testing"))]
+                        record_explicit_wake_outcome(
+                            explicit_wake_trace,
+                            vcpu_id,
+                            ExplicitWakeOutcome::InterruptedNoGrant,
+                        );
+                    }
+                    Err(error) => {
+                        #[cfg(any(test, feature = "testing"))]
+                        record_explicit_wake_outcome(
+                            explicit_wake_trace,
+                            vcpu_id,
+                            ExplicitWakeOutcome::KfluxShutdownError,
+                        );
+                        error!(
+                            vcpu_id,
+                            error = %error,
+                            "kFlux explicit-wake wait failed"
+                        );
+                        shutdown.store(true, Ordering::Release);
+                        return false;
                     }
                 }
             }
@@ -1122,37 +1222,79 @@ impl ManagedVm {
         }
     }
 
-    fn abort_kflux_waiters_for_shutdown(&self) {
+    fn nudge_vcpu_threads_for_shutdown(&self) {
         let Some(kflux) = self.kflux.as_ref() else {
+            self.signal_vcpu_threads();
             return;
         };
+
         for (vcpu_id, &tid) in self.vcpu_tids.iter().enumerate() {
             if tid <= 0 {
                 continue;
             }
 
-            let Ok(true) = kflux.is_parked_tid(tid) else {
-                continue;
-            };
-
-            if let Err(error) = kflux.abort_park(tid) {
-                warn!(
-                    vm_id = self.id,
-                    vcpu_id,
-                    tid,
-                    %error,
-                    "shutdown kFlux abort failed"
-                );
+            match kflux.is_parked_tid(tid) {
+                Ok(true) => {
+                    if let Err(error) = kflux.abort_park(tid) {
+                        warn!(
+                            vm_id = self.id,
+                            vcpu_id,
+                            tid,
+                            %error,
+                            "shutdown kFlux abort failed"
+                        );
+                    }
+                }
+                Ok(false) => unsafe {
+                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+                },
+                Err(error) => {
+                    warn!(
+                        vm_id = self.id,
+                        vcpu_id,
+                        tid,
+                        %error,
+                        "shutdown waiter-state query failed; falling back to signal nudge"
+                    );
+                    unsafe {
+                        libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+                    }
+                }
             }
         }
     }
 
-    fn nudge_vcpu_threads_for_shutdown(&self) {
-        self.abort_kflux_waiters_for_shutdown();
-        self.signal_vcpu_threads();
+    fn log_shutdown_wait_snapshot(&self, wait_loops: u32, shutdown_started_at: Instant) {
+        let mut per_vcpu = Vec::with_capacity(self.vcpu_tids.len());
+        for (vcpu_id, &tid) in self.vcpu_tids.iter().enumerate() {
+            let finished = self
+                .vcpu_handles
+                .get(vcpu_id)
+                .is_some_and(std::thread::JoinHandle::is_finished);
+            let state = self.control.vcpu_state(vcpu_id);
+            let parked = self
+                .kflux
+                .as_ref()
+                .and_then(|kflux| kflux.is_parked_tid(tid).ok());
+            #[cfg(any(test, feature = "testing"))]
+            let last_outcome = self.test_wake_outcomes(vcpu_id).last().copied();
+            #[cfg(not(any(test, feature = "testing")))]
+            let last_outcome: Option<ExplicitWakeOutcome> = None;
+            per_vcpu.push(format!(
+                "vcpu={vcpu_id} tid={tid} state={state:?} finished={finished} parked={parked:?} last_wake={last_outcome:?}"
+            ));
+        }
+
+        warn!(
+            vm_id = self.id,
+            wait_loops,
+            elapsed_ms = shutdown_started_at.elapsed().as_millis(),
+            vcpus = %per_vcpu.join("; "),
+            "shutdown still waiting on vCPU threads after repeated abort nudges"
+        );
     }
 
-   pub fn request_forced_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
+    pub fn request_forced_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
         self.control.try_request_park(vcpu_id)?;
         self.forced_preemption.request(vcpu_id);
         self.signal_vcpu_thread(vcpu_id);
@@ -1222,10 +1364,11 @@ impl ManagedVm {
             self.nudge_vcpu_threads_for_shutdown();
 
             // Wait for threads to re-park on condvar.
+            let snapshot_interval_loops = shutdown_snapshot_interval_loops();
             let mut wait_loops = 0u32;
             while !self.persistent_threads.iter().all(|t| t.is_parked()) {
                 wait_loops += 1;
-                if wait_loops % 1000 == 0 {
+                if wait_loops % snapshot_interval_loops == 0 {
                     warn!(
                         vm_id = self.id,
                         wait_loops, "warm shutdown still waiting for threads to park"
@@ -1240,6 +1383,8 @@ impl ManagedVm {
         }
 
         self.request_shutdown();
+        let shutdown_started_at = Instant::now();
+        let snapshot_interval_loops = shutdown_snapshot_interval_loops();
         let mut wait_loops = 0u32;
         while !self
             .vcpu_handles
@@ -1248,12 +1393,8 @@ impl ManagedVm {
         {
             self.nudge_vcpu_threads_for_shutdown();
             wait_loops += 1;
-            if wait_loops % 1000 == 0 {
-                warn!(
-                    vm_id = self.id,
-                    wait_loops,
-                    "shutdown still waiting on vCPU threads after repeated abort nudges"
-                );
+            if wait_loops % snapshot_interval_loops == 0 {
+                self.log_shutdown_wait_snapshot(wait_loops, shutdown_started_at);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -1306,6 +1447,62 @@ impl ManagedVm {
             .get(vcpu_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_configure_pre_park_gate(enabled: bool) {
+        let (lock, cvar) = pre_park_gate();
+        let mut state = lock.lock().expect("pre-park gate mutex poisoned");
+        state.enabled = enabled;
+        state.entered = 0;
+        state.release = !enabled;
+        cvar.notify_all();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_wait_for_pre_park_gate_entry(timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = pre_park_gate();
+        let mut state = lock.lock().expect("pre-park gate mutex poisoned");
+        while state.entered == 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (guard, wait_result) = cvar
+                .wait_timeout(state, wait_for)
+                .expect("pre-park gate wait mutex poisoned");
+            state = guard;
+            if wait_result.timed_out() && state.entered == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_release_pre_park_gate() {
+        let (lock, cvar) = pre_park_gate();
+        let mut state = lock.lock().expect("pre-park gate mutex poisoned");
+        state.release = true;
+        cvar.notify_all();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_configure_shutdown_snapshot_interval(interval_loops: Option<u32>) {
+        let raw = match interval_loops {
+            Some(loops) => {
+                assert!(loops > 0, "shutdown snapshot interval must be positive");
+                loops
+            }
+            None => 0,
+        };
+        shutdown_snapshot_interval_override().store(raw, Ordering::Relaxed);
     }
 
     #[cfg(all(feature = "lazy-mem", any(test, feature = "testing")))]

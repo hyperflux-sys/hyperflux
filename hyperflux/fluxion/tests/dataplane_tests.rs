@@ -35,6 +35,22 @@ fn install_sigusr1_handler() {
     });
 }
 
+struct PreParkGateGuard;
+
+impl PreParkGateGuard {
+    fn enable() -> Self {
+        ManagedVm::test_configure_pre_park_gate(true);
+        Self
+    }
+}
+
+impl Drop for PreParkGateGuard {
+    fn drop(&mut self) {
+        ManagedVm::test_release_pre_park_gate();
+        ManagedVm::test_configure_pre_park_gate(false);
+    }
+}
+
 struct AlignedMemory {
     ptr: *mut u8,
     layout: Layout,
@@ -1636,9 +1652,89 @@ fn test_live_kflux_shutdown_aborts_parked_waiter() {
         0,
         &[
             ExplicitWakeOutcome::ShutdownAbort,
+            ExplicitWakeOutcome::ShutdownObservedBeforePark,
             ExplicitWakeOutcome::KfluxShutdownError,
         ],
         Duration::from_secs(2),
+    );
+}
+
+#[test]
+fn test_live_kflux_shutdown_before_park_short_circuits_waiter_entry() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(binary) = guest_app_path("parking_recovery_probe") else {
+        return;
+    };
+
+    let _gate = PreParkGateGuard::enable();
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
+        .expect("create shutdown vm");
+    vm.boot_with_active_vcpus(&binary, Some(kflux), &[(0, cores[0])])
+        .expect("boot shutdown vm");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&vm).contains("parking_recovery_probe: starting")
+        }),
+        "parking recovery probe did not boot. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    vm.request_forced_park(0).expect("request forced park");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, Duration::from_millis(250)),
+        "single-vCPU VM should acknowledge forced park"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Parked,
+        "single-vCPU VM should be host-visible as parked before gated shutdown"
+    );
+    assert_wait_outcome(&vm, 0, ExplicitWakeOutcome::Pending, Duration::from_secs(2));
+    assert!(
+        ManagedVm::test_wait_for_pre_park_gate_entry(Duration::from_secs(2)),
+        "explicit-wake path never reached the pre-park gate. history={:?}, serial='{}'",
+        vm.test_wake_outcomes(0),
+        serial_text(&vm)
+    );
+
+    vm.request_shutdown();
+    let shutdown_started = Instant::now();
+    ManagedVm::test_release_pre_park_gate();
+    vm.wait_shutdown();
+    let shutdown_elapsed = shutdown_started.elapsed();
+
+    assert_eq!(vm.status, VmStatus::Stopped);
+    assert_wait_outcome(
+        &vm,
+        0,
+        ExplicitWakeOutcome::ShutdownObservedBeforePark,
+        Duration::from_secs(2),
+    );
+    assert!(
+        !vm.test_wake_outcomes(0)
+            .contains(&ExplicitWakeOutcome::KfluxShutdownError),
+        "shutdown before park should not fall back to generic kFlux shutdown error. history={:?}",
+        vm.test_wake_outcomes(0)
+    );
+    assert!(
+        shutdown_elapsed < Duration::from_millis(250),
+        "shutdown should complete promptly once the pre-park gate is released. elapsed={shutdown_elapsed:?}, history={:?}, serial='{}'",
+        vm.test_wake_outcomes(0),
+        serial_text(&vm)
     );
 }
 
