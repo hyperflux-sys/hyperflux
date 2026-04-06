@@ -53,6 +53,7 @@ pub const KFLUX_STATUS_ERR_CORE: u32 = 3;
 pub const KFLUX_STATUS_ERR_PERM: u32 = 4;
 
 // IOCTL command numbers (using _IO encoding: type << 8 | nr)
+const KFLUX_IOC_START: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 1;
 const KFLUX_IOC_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 2;
 const KFLUX_IOC_GET_API_VER: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 4;
 #[allow(dead_code)]
@@ -93,7 +94,7 @@ pub struct KfluxCoreSnapshot {
     pub status: u32,
 }
 
-/// Result of waiting inside `KFLUX_IOC_PARK`.
+/// Result of waiting inside `KFLUX_IOC_START` or `KFLUX_IOC_PARK`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KfluxParkResult {
     CoreGranted(i32),
@@ -281,31 +282,53 @@ impl KfluxHandle {
         }
     }
 
-    /// Park the calling thread via kFlux.
-    ///
-    /// The thread will sleep in the kernel until woken by a
-    /// kflux_do_activate() call. Before sleeping, kflux_park()
-    /// self-dispatches any pending command for this core (Caladan pattern).
-    ///
-    /// Returns the granted CPU id on a normal wake, `ShutdownAbort` when
-    /// userspace intentionally aborts the parked wait during teardown, or an
-    /// error for unrelated failures.
-    pub fn park(&self) -> Result<KfluxParkResult> {
-        let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), KFLUX_IOC_PARK) };
+    fn wait_for_grant(
+        &self,
+        ioctl: libc::c_ulong,
+        ioctl_name: &'static str,
+    ) -> Result<KfluxParkResult> {
+        let ret = unsafe { libc::ioctl(self.dev_file.as_raw_fd(), ioctl) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
                 if self.take_pending_abort_for_current_tid() {
                     return Ok(KfluxParkResult::ShutdownAbort);
                 }
-                return Err(Error::InvalidConfig("park: spurious wakeup".to_string()));
+                return Err(Error::InvalidConfig(format!(
+                    "{ioctl_name}: spurious wakeup"
+                )));
             }
             return Err(Error::InvalidConfig(format!(
-                "KFLUX_IOC_PARK failed: {}",
+                "{ioctl_name} failed: {}",
                 err
             )));
         }
+
         Ok(KfluxParkResult::CoreGranted(ret as i32))
+    }
+
+    /// Attach the calling thread to kFlux and block until a core is granted.
+    ///
+    /// Cold vCPU threads call this before their first `KVM_RUN`, giving the
+    /// host a chance to observe the kernel waiter state before issuing the
+    /// first grant.
+    pub fn start(&self) -> Result<KfluxParkResult> {
+        self.wait_for_grant(KFLUX_IOC_START, "KFLUX_IOC_START")
+    }
+
+    /// Park the calling thread via kFlux.
+    ///
+    /// The thread will sleep in the kernel until woken by a
+    /// `kflux_do_activate()` call. This is the steady-state waiter path used
+    /// after guest-driven `Yield` / `ParkAck` transitions. Before sleeping,
+    /// the kernel self-dispatches any pending command for this core (Caladan
+    /// pattern).
+    ///
+    /// Returns the granted CPU id on a normal wake, `ShutdownAbort` when
+    /// userspace intentionally aborts the parked wait during teardown, or an
+    /// error for unrelated failures.
+    pub fn park(&self) -> Result<KfluxParkResult> {
+        self.wait_for_grant(KFLUX_IOC_PARK, "KFLUX_IOC_PARK")
     }
 
     /// Abort a parked wait without granting the target thread a core.
@@ -455,6 +478,7 @@ mod tests {
     #[test]
     fn test_ioctl_constants() {
         // Verify IOCTL constants are computed correctly
+        assert_eq!(KFLUX_IOC_START, (0xF1 << 8) | 1);
         assert_eq!(KFLUX_IOC_PARK, (0xF1 << 8) | 2);
         assert_eq!(KFLUX_IOC_GET_API_VER, (0xF1 << 8) | 4);
         assert_eq!(KFLUX_IOC_ABORT_PARK, (0xF1 << 8) | 6);

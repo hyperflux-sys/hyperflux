@@ -51,6 +51,7 @@ Caladan-style dataplane polling loop:
   - boot the VM
   - satisfy `guaranteed_cores` as a hard requirement
   - then try to reach `initial_cores` opportunistically
+  - when kFlux is present, cold vCPU threads attach through `KFLUX_IOC_START` and the host waits for the parked waiter state before the first grant
 - Dual-path actuation:
   - `actuate_via_kflux()`: writes to shared memory, flushes, spins for completion
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
@@ -62,9 +63,9 @@ VM lifecycle wrapper for the dataplane:
 - `ManagedVm`: Wraps `Vm` + `ControlPlane` + vCPU thread management
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
 - `scheduling`: per-VM host policy (`guaranteed_cores`, `initial_cores`; elastic ceiling is derived from `num_vcpus`)
-- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux
+- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and cold-boots through `KFLUX_IOC_START` before first `KVM_RUN`
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with I/O handling, net backend, and control plane
-- `wait_shutdown()`: Aborts kFlux-parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
+- `wait_shutdown()`: Aborts kFlux bootstrap waiters and parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)
 - `VmInfo`: Serializable snapshot for API responses
 - `VmStatus`: `Created` → `Running` → `Stopped`

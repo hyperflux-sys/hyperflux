@@ -8,10 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "lazy-mem")]
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
-use hyperflux_vmm::control::{ControlPlane, VcpuState};
+use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 #[cfg(feature = "lazy-mem")]
@@ -25,6 +26,7 @@ use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT};
 
 /// Serial port for output.
 const SERIAL_PORT: u16 = 0x3F8;
+const KFLUX_WAIT_READY_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -333,12 +335,13 @@ impl ManagedVm {
     /// Load an ELF binary, boot the VM, and pin the given vCPUs to
     /// physical cores **before** any guest code executes.
     ///
-    /// `boot_pins` is a slice of `(vcpu_id, core_id)` pairs.  A barrier
+    /// `boot_pins` is a slice of `(vcpu_id, core_id)` pairs. A barrier
     /// inside `spawn_vcpu_threads` guarantees that every vCPU thread has
-    /// reported its TID and been pinned via `sched_setaffinity` before
-    /// any thread enters `KVM_RUN`. This eliminates the
-    /// race where a fast-exiting guest (e.g. `simple_boot`) terminates
-    /// all threads before the host-side bootstrap code can pin them.
+    /// reported its TID before any thread enters `KVM_RUN`. When kFlux is
+    /// available, cold threads first attach via `KFLUX_IOC_START` and the
+    /// host waits for the parked waiter state before issuing the initial
+    /// core grants. The non-kFlux cold path still falls back to
+    /// `sched_setaffinity`.
     pub fn boot_with_pinned_cores(
         &mut self,
         elf_path: &Path,
@@ -385,16 +388,27 @@ impl ManagedVm {
         let num_vcpus = self.vm.num_vcpus();
         hyperflux_vmm::metrics::set_boot_start_tsc(self.vm.memory_mut(), num_vcpus);
 
-        // Spawn vCPU threads — the barrier inside guarantees all threads
-        // are alive and pinned before any thread enters KVM_RUN.
-        #[cfg(feature = "lazy-mem")]
-        if !self.persistent_threads.is_empty() {
-            self.boot_warm(boot_pins)?;
-        } else {
-            self.spawn_vcpu_threads(boot_pins)?;
+        // Spawn vCPU threads. The cold kFlux path attaches each thread into
+        // the kernel waiter state before the first KVM_RUN; the fallback path
+        // still uses the classic barrier + sched_setaffinity bootstrap.
+        let boot_result = {
+            #[cfg(feature = "lazy-mem")]
+            {
+                if !self.persistent_threads.is_empty() {
+                    self.boot_warm(boot_pins)
+                } else {
+                    self.spawn_vcpu_threads(boot_pins)
+                }
+            }
+            #[cfg(not(feature = "lazy-mem"))]
+            {
+                self.spawn_vcpu_threads(boot_pins)
+            }
+        };
+        if let Err(error) = boot_result {
+            self.status = VmStatus::Faulted;
+            return Err(error);
         }
-        #[cfg(not(feature = "lazy-mem"))]
-        self.spawn_vcpu_threads(boot_pins)?;
 
         self.status = VmStatus::Running;
         info!(vm_id = self.id, "VM booted successfully");
@@ -438,6 +452,7 @@ impl ManagedVm {
         let kflux = self.kflux.clone();
         let forced_preemption = self.forced_preemption.clone();
         let explicit_wake_trace = self.explicit_wake_trace.clone();
+        let vm_id = self.id;
 
         // Collect TIDs via a channel
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
@@ -453,17 +468,44 @@ impl ManagedVm {
             let barrier = barrier.clone();
 
             let handle = std::thread::Builder::new()
-                .name(format!("vcpu-{}-{}", self.id, vcpu.id()))
+                .name(format!("vcpu-{}-{}", vm_id, vcpu.id()))
                 .spawn(move || {
                     let mut vcpu = vcpu;
+                    let vcpu_id = vcpu.id();
                     // Record this thread's TID
                     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
-                    let _ = tid_tx.send((vcpu.id(), tid));
+                    let _ = tid_tx.send((vcpu_id, tid));
 
                     // Wait for the main thread to collect all TIDs and
-                    // pin boot-assigned cores. No guest code runs until
+                    // either grant the initial kFlux cores or pin the
+                    // boot-assigned fallback cores. No guest code runs until
                     // the barrier releases.
                     barrier.wait();
+
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    if let Some(kflux) = kflux.as_ref() {
+                        match kflux.start() {
+                            Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(_)) => {}
+                            Ok(hyperflux_vmm::kflux::KfluxParkResult::ShutdownAbort) => return,
+                            Err(error) => {
+                                error!(
+                                    vm_id,
+                                    vcpu_id,
+                                    %error,
+                                    "cold kFlux bootstrap attach failed"
+                                );
+                                shutdown.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
+                    }
+
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
 
                     // Cold path: park_signal is always false (never parks).
                     let park_signal = Arc::new(AtomicBool::new(false));
@@ -497,6 +539,35 @@ impl ManagedVm {
             if vcpu_id < self.vcpu_tids.len() {
                 self.vcpu_tids[vcpu_id] = tid;
             }
+        }
+
+        if let Some(kflux) = self.kflux.as_ref() {
+            // ── Phase 2: wait for every cold thread to enter the kernel waiter ──
+            //
+            // Every cold-created vCPU thread calls KFLUX_IOC_START after the
+            // bootstrap barrier. The host must not grant any core until the
+            // waiter marker is visible, otherwise kflux_do_activate() can race
+            // ahead of PF_KFLUX_PARKED and no-op.
+            barrier.wait();
+
+            for vcpu_id in 0..num_vcpus {
+                self.wait_for_kflux_waiter_ready(vcpu_id, "cold kFlux bootstrap")?;
+            }
+
+            // ── Phase 3: grant the boot-selected cores ──
+            for &(vcpu_id, core_id) in boot_pins {
+                let tid = self.vcpu_tids[vcpu_id];
+                kflux.activate(tid, core_id)?;
+            }
+
+            debug!(
+                vm_id = self.id,
+                tids = ?self.vcpu_tids,
+                boot_pins = boot_pins.len(),
+                "vCPU threads attached to kFlux and boot grants applied"
+            );
+
+            return Ok(());
         }
 
         // ── Phase 2: pin boot-assigned cores (threads are guaranteed alive) ──
@@ -742,6 +813,54 @@ impl ManagedVm {
             return false;
         }
         true
+    }
+
+    pub(crate) fn wait_for_kflux_waiter_ready(
+        &self,
+        vcpu_id: usize,
+        context: &str,
+    ) -> hyperflux_vmm::Result<()> {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return Ok(());
+        };
+        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: missing vCPU tid for vCPU {vcpu_id}"
+            )));
+        };
+        if tid <= 0 {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: invalid vCPU tid {tid} for vCPU {vcpu_id}"
+            )));
+        }
+
+        let deadline = Instant::now() + KFLUX_WAIT_READY_TIMEOUT;
+        let mut spins = 0u32;
+
+        loop {
+            match kflux.is_parked_tid(tid) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "{context}: failed to probe kFlux waiter readiness for tid {tid}: {error}"
+                    )));
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                    "{context}: timed out waiting for kFlux waiter tid {tid} to park"
+                )));
+            }
+
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+        }
     }
 
     /// Pin a thread to a physical core via `sched_setaffinity`.
@@ -1012,10 +1131,9 @@ impl ManagedVm {
                 continue;
             }
 
-            let state = self.control.vcpu_state(vcpu_id);
-            if matches!(state, VcpuState::Dormant) {
+            let Ok(true) = kflux.is_parked_tid(tid) else {
                 continue;
-            }
+            };
 
             if let Err(error) = kflux.abort_park(tid) {
                 warn!(
@@ -1034,7 +1152,7 @@ impl ManagedVm {
         self.signal_vcpu_threads();
     }
 
-    pub fn request_forced_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
+   pub fn request_forced_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
         self.control.try_request_park(vcpu_id)?;
         self.forced_preemption.request(vcpu_id);
         self.signal_vcpu_thread(vcpu_id);

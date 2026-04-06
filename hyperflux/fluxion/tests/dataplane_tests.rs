@@ -485,6 +485,10 @@ fn get_thread_affinity(tid: i32) -> Vec<usize> {
     cpus
 }
 
+fn wait_until_tid_parked(kflux: &KfluxHandle, tid: i32, timeout: Duration) -> bool {
+    wait_until(timeout, || kflux.is_parked_tid(tid).unwrap_or(false))
+}
+
 fn describe_vm_threads(vm: &ManagedVm) -> Vec<(usize, i32, bool, Vec<usize>)> {
     vm.vcpu_tids
         .iter()
@@ -954,13 +958,13 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
 }
 
 #[test]
-fn test_live_kflux_cold_boot_pins_vcpu_threads_to_boot_cores() {
+fn test_live_kflux_cold_boot_bootstraps_selected_vcpu_and_leaves_sibling_parked() {
     install_sigusr1_handler();
 
     let Some(context) = live_kflux_context(2) else {
         return;
     };
-    let Some(donor_path) = guest_app_path("transfer_donor") else {
+    let Some(boot_path) = guest_app_path("simple_boot") else {
         return;
     };
 
@@ -974,28 +978,105 @@ fn test_live_kflux_cold_boot_pins_vcpu_threads_to_boot_cores() {
 
     let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
         .expect("create donor vm");
-    vm.boot_with_active_vcpus(&donor_path, Some(kflux), &[(0, cores[0]), (1, cores[1])])
+    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[(0, cores[0])])
         .expect("boot donor vm");
 
     assert!(
         wait_until(Duration::from_secs(2), || {
-            serial_text(&vm).contains("transfer_donor: armed")
+            serial_text(&vm).contains("FluxOS booted successfully")
         }),
-        "donor did not arm. Serial: '{}'",
+        "selected cold-boot vCPU did not complete the guest boot. Serial: '{}'",
         serial_text(&vm)
     );
 
-    for (vcpu_id, core_id) in cores.iter().copied().enumerate().take(2) {
-        let tid = vm.vcpu_tids[vcpu_id];
-        let affinity = get_thread_affinity(tid);
-        assert_eq!(
-            affinity,
-            vec![core_id],
-            "cold-boot live-kFlux vCPU {vcpu_id} should be pinned to core {core_id}, got tid={tid}, affinity={affinity:?}"
-        );
-    }
+    assert!(
+        wait_until_tid_parked(&kflux, vm.vcpu_tids[1], Duration::from_secs(2)),
+        "cold-boot live-kFlux sibling vCPU never reached the kernel waiter state. tid={}, serial='{}'",
+        vm.vcpu_tids[1],
+        serial_text(&vm)
+    );
 
     vm.wait_shutdown();
+}
+
+#[test]
+fn test_live_kflux_zero_core_cold_boot_starts_dormant() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(boot_path) = guest_app_path("simple_boot") else {
+        return;
+    };
+
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
+        .expect("create zero-core vm");
+    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[])
+        .expect("boot zero-core vm");
+
+    assert!(
+        wait_until_tid_parked(&kflux, vm.vcpu_tids[0], Duration::from_secs(2)),
+        "zero-core live-kFlux boot never attached the vCPU thread to the kernel waiter state. tid={}, serial='{}'",
+        vm.vcpu_tids[0],
+        serial_text(&vm)
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !serial_text(&vm).contains("FluxOS"),
+        "zero-core live-kFlux boot should remain dormant. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    vm.wait_shutdown();
+    assert_eq!(vm.status, VmStatus::Stopped);
+}
+
+#[test]
+fn test_live_kflux_shutdown_aborts_never_granted_bootstrap_waiter() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(boot_path) = guest_app_path("simple_boot") else {
+        return;
+    };
+
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
+        .expect("create shutdown vm");
+    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[])
+        .expect("boot shutdown vm");
+
+    let tid = vm.vcpu_tids[0];
+    assert!(
+        wait_until_tid_parked(&kflux, tid, Duration::from_secs(2)),
+        "shutdown waiter never attached to the kernel waiter state. tid={}, serial='{}'",
+        tid,
+        serial_text(&vm)
+    );
+
+    vm.wait_shutdown();
+    assert_eq!(vm.status, VmStatus::Stopped);
+    assert!(
+        wait_until(Duration::from_secs(2), || !tid_exists(tid)),
+        "never-granted bootstrap waiter tid {} should exit during shutdown",
+        tid
+    );
 }
 
 #[test]
