@@ -6,7 +6,7 @@ use tracing::info;
 mod common;
 use common::{
     init_tracing, load_guest_app_binary, parse_percpu_test_vcpu_ids, parse_work_stealing_vcpu_ids,
-    run_app,
+    run_app_all_active,
 };
 
 #[test]
@@ -21,7 +21,7 @@ fn test_guest_app_print_exit() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "print_exit output");
 
     assert!(
@@ -50,7 +50,7 @@ fn test_guest_app_counter() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "counter output");
 
     assert!(
@@ -72,7 +72,7 @@ fn test_guest_app_many_threads() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "many_threads output");
 
     assert!(
@@ -98,7 +98,7 @@ fn test_work_stealing() {
     let mut last_output = String::new();
 
     for attempt in 0..5 {
-        let output = run_app(&binary, 4);
+        let output = run_app_all_active(&binary, 4);
         info!(
             attempt,
             output = %output.serial_output.replace('\n', "\\n"),
@@ -137,7 +137,7 @@ fn test_parking_recovery_probe_smoke() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(
         output = %output.serial_output.replace('\n', "\\n"),
         "parking_recovery_probe output"
@@ -164,7 +164,7 @@ fn test_stack_guard_page() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
 
     assert!(
         output.serial_output.contains("stack_guard: starting"),
@@ -203,7 +203,7 @@ fn test_percpu_identification() {
     let mut last_output = String::new();
 
     for attempt in 0..5 {
-        let output = run_app(&binary, 4);
+        let output = run_app_all_active(&binary, 4);
         info!(
             attempt,
             output = %output.serial_output.replace('\n', "\\n"),
@@ -236,7 +236,7 @@ fn test_guest_app_closure_spawn() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "closure_spawn output");
 
     assert!(

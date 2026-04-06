@@ -193,9 +193,8 @@ const _: () = assert!(PT_PAGES == 129);
 const _: () = assert!(MAX_STACK_PT_PAGES == 128);
 const _: () = assert!(STACK_TOP == 0x20_0000);
 const _: () = assert!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE) > STACK_TOP as usize);
-const _: () = assert!(
-    heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > heap_pool_start(DEFAULT_VM_MEMORY_SIZE)
-);
+const _: () =
+    assert!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > heap_pool_start(DEFAULT_VM_MEMORY_SIZE));
 const _: () = assert!(
     net_region_base(DEFAULT_VM_MEMORY_SIZE) + crate::net::NET_REGION_SIZE as usize
         == DEFAULT_VM_MEMORY_SIZE as usize
@@ -208,8 +207,7 @@ const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= GUEST_CODE_START);
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);
 const _: () = assert!(max_vcpus_for_default_layout() >= VCPU_ARCHITECTURAL_CAP);
 const _: () = assert!(
-    (crate::control::CONTROL_PLANE_BASE
-        + 64 * crate::control::CONTROL_BLOCK_SIZE as u64)
+    (crate::control::CONTROL_PLANE_BASE + 64 * crate::control::CONTROL_BLOCK_SIZE as u64)
         < STACK_TOP - 64 * crate::control::VCPU_BOOT_STACK_SIZE
 );
 // MAX_SUPPORTED_MEMORY fits in a single PD (512 × 2MB = 1GB)
@@ -812,10 +810,9 @@ mod tests {
 
     #[test]
     fn test_max_vcpus_for_memory_accounts_for_control_plane() {
-        assert!(MemoryLayout::max_vcpus_for_memory(
-            DEFAULT_VM_MEMORY_SIZE,
-            VCPU_BOOT_STACK_SIZE,
-        ) >= 64);
+        assert!(
+            MemoryLayout::max_vcpus_for_memory(DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE,) >= 64
+        );
     }
 
     #[test]
@@ -834,7 +831,8 @@ mod tests {
 
     #[test]
     fn test_guest_code_starts_above_page_tables_for_default_vm_size() {
-        let layout = MemoryLayout::validate(1, DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE).unwrap();
+        let layout =
+            MemoryLayout::validate(1, DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE).unwrap();
         assert!(
             GUEST_CODE_START >= layout.pt_end,
             "guest code start {:#x} must stay above pt_end {:#x}",
@@ -878,7 +876,10 @@ mod tests {
         );
         assert_eq!(u16::from_le_bytes(bytes[8..10].try_into().unwrap()), 0);
         assert!(bytes[10..16].iter().all(|b| *b == 0));
-        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 0x04200000);
+        assert_eq!(
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            0x04200000
+        );
         assert!(bytes[24..64].iter().all(|b| *b == 0));
     }
 
@@ -900,7 +901,10 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x2000000);
         assert_eq!(u16::from_le_bytes(out[8..10].try_into().unwrap()), 4);
         assert_eq!(&out[10..16], &[0xAB; 6]);
-        assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), 0x00A00000);
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().unwrap()),
+            0x00A00000
+        );
         assert!(out[24..64].iter().all(|b| *b == 0xCD));
     }
 
@@ -985,7 +989,10 @@ mod tests {
 
     #[test]
     fn test_minimum_memory_for_vcpus() {
-        assert_eq!(MemoryLayout::minimum_memory_for_vcpus(64, VCPU_BOOT_STACK_SIZE), STACK_TOP);
+        assert_eq!(
+            MemoryLayout::minimum_memory_for_vcpus(64, VCPU_BOOT_STACK_SIZE),
+            STACK_TOP
+        );
         assert_eq!(
             MemoryLayout::minimum_memory_for_vcpus(1, VCPU_BOOT_STACK_SIZE),
             STACK_TOP

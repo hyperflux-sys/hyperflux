@@ -11,8 +11,8 @@
 ///   - bitmap words beyond `total_pages` remain zero after init (no phantom marking)
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use hyperflux_common::layout::{heap_pool_end, heap_pool_start};
 use hyperflux_common::layout::{MAX_HEAP_PAGES, PAGE_SIZE};
+use hyperflux_common::layout::{heap_pool_end, heap_pool_start};
 
 // ---------------------------------------------------------------------------
 // Minimal host-side reimplementation of PageAllocator for testing.

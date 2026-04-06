@@ -5,7 +5,7 @@ use hyperflux_vmm::ShutdownReason;
 use tracing::info;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app};
+use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 
 #[test]
 fn test_heap_size_class_boundaries() {
@@ -19,7 +19,7 @@ fn test_heap_size_class_boundaries() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_size_class_boundaries output");
 
     assert!(
@@ -49,7 +49,7 @@ fn test_heap_allocation_reuse_stability() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_allocation_reuse_stability output");
 
     assert!(
@@ -79,7 +79,7 @@ fn test_heap_alignment_requirements() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_alignment_requirements output");
 
     assert!(
@@ -109,7 +109,7 @@ fn test_heap_small_allocation_oom_signal() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_small_allocation_oom_signal output");
 
     assert!(
@@ -139,7 +139,7 @@ fn test_heap_large_page_allocation_oom_signal() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_large_page_allocation_oom_signal output");
 
     assert!(
@@ -169,7 +169,7 @@ fn test_heap_multivcpu_allocation_stress() {
         }
     };
 
-    let output = run_app(&binary, 4);
+    let output = run_app_all_active(&binary, 4);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_multivcpu_allocation_stress output");
 
     assert!(
@@ -199,7 +199,7 @@ fn test_heap_cross_vcpu_mixed_pressure() {
         }
     };
 
-    let output = run_app(&binary, 4);
+    let output = run_app_all_active(&binary, 4);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_cross_vcpu_mixed_pressure output");
 
     assert!(
@@ -229,7 +229,7 @@ fn test_heap_fragmentation_resilience() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_fragmentation_resilience output");
 
     assert!(
@@ -259,7 +259,7 @@ fn test_heap_bootstrap_allocator_path() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_bootstrap_allocator_path output");
 
     assert!(
@@ -292,7 +292,7 @@ fn test_heap_dealloc_edge_defenses() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_dealloc_edge_defenses output");
 
     assert!(

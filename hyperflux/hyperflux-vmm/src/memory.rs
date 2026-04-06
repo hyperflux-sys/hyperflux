@@ -178,8 +178,7 @@ pub fn setup_identity_page_tables(
     let pd_offset = (PD_ADDR - guest_phys_addr) as usize;
     let pt_base_offset = (PT_ADDR - guest_phys_addr) as usize;
 
-    let total_pd_entries =
-        ((max_phys_addr + HUGE_PAGE_SIZE - 1) / HUGE_PAGE_SIZE) as usize;
+    let total_pd_entries = ((max_phys_addr + HUGE_PAGE_SIZE - 1) / HUGE_PAGE_SIZE) as usize;
     let stack_pd_end = 1 + stack_pd_count;
 
     // PML4[0] → PDPT
@@ -241,7 +240,7 @@ pub fn setup_identity_page_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperflux_common::{PD_ADDR, PTE_ADDR_MASK, PT_ADDR};
+    use hyperflux_common::{PD_ADDR, PT_ADDR, PTE_ADDR_MASK};
 
     fn read_pde(mem: &MemoryRegion, pd_idx: usize) -> u64 {
         let offset = (PD_ADDR as usize) + pd_idx * 8;

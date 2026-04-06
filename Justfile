@@ -79,7 +79,7 @@ kflux-setup:
   make clean
   echo "[kflux-setup] building TEST_MODE=1..."
   make TEST_MODE=1
-  if lsmod | grep -q '^kflux[[:space:]]'; then
+  if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
     echo "[kflux-setup] unloading existing module..."
     sudo -n rmmod kflux
     sleep 0.2
@@ -96,7 +96,7 @@ kflux-setup:
 kflux-teardown:
   #!/usr/bin/env bash
   set -euo pipefail
-  if lsmod | grep -q '^kflux[[:space:]]'; then
+  if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
     echo "[kflux-teardown] unloading kflux..."
     sudo -n rmmod kflux
     echo "[kflux-teardown] done"

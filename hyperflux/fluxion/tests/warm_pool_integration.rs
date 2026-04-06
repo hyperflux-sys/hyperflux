@@ -286,9 +286,10 @@ fn test_memory_zeroed_after_release() {
     // Acquire shell and write a recognizable pattern into guest memory.
     let mut shell = pool.acquire(TEST_MEMORY).expect("acquire should succeed");
 
-    // Write a non-zero pattern to a guest memory page (offset 0x50000,
-    // well within the 32MB warmed region, past all structures).
-    let pattern_offset: u64 = 0x50000;
+    // Write a non-zero pattern into the heap region, safely above the
+    // rebuilt page tables / boot metadata that reset() intentionally rewrites.
+    let pattern_offset: u64 =
+        hyperflux_common::layout::heap_pool_start(TEST_MEMORY) as u64 + 0x2000;
     let pattern: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
     shell
         .vm

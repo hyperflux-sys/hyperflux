@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE};
 use hyperflux_vmm::KfluxHandle;
@@ -22,6 +23,7 @@ use crate::warm_pool::{WarmPool, WarmPoolConfig};
 /// Maximum number of retry attempts for a pending donor restore before quarantine.
 #[doc(hidden)]
 pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
+const KFLUX_WAKE_READY_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[cfg(any(test, feature = "testing"))]
 type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
@@ -251,6 +253,9 @@ impl Dataplane {
                 break;
             }
         }
+
+        #[cfg(any(test, feature = "testing"))]
+        self.shutdown_all_vms_for_teardown();
     }
 
     /// Test-only accessor: run a read-only callback against a specific VM.
@@ -913,6 +918,21 @@ impl Dataplane {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    fn shutdown_all_vms_for_teardown(&mut self) {
+        let mut drained = Vec::new();
+        std::mem::swap(&mut drained, &mut self.vms);
+
+        for mut vm in drained {
+            vm.wait_shutdown();
+
+            #[cfg(feature = "lazy-mem")]
+            if let Some((shell, served_size)) = vm.take_warm_shell() {
+                self.warm_pool.release(shell, served_size);
+            }
+        }
+    }
+
     /// Actuate a reallocation decision.
     ///
     /// Protocol: request donor park → wait for the reclaim-safe `ParkAck`
@@ -966,7 +986,12 @@ impl Dataplane {
 
             // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
             //    No side effect until dispatched by kflux_park() or kflux_idle().
-            if !self.actuate_staged_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+            if !self.actuate_staged_wake(
+                recipient_idx,
+                decision.recipient_vcpu,
+                decision.core_id,
+                staged_previous,
+            ) {
                 self.rollback_staged_wake(
                     recipient_idx,
                     decision.recipient_vcpu,
@@ -1058,7 +1083,12 @@ impl Dataplane {
                     }
                 };
 
-            if !self.actuate_staged_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+            if !self.actuate_staged_wake(
+                recipient_idx,
+                decision.recipient_vcpu,
+                decision.core_id,
+                staged_previous,
+            ) {
                 self.rollback_staged_wake(
                     recipient_idx,
                     decision.recipient_vcpu,
@@ -1299,7 +1329,7 @@ impl Dataplane {
             None => return false,
         };
 
-        if self.actuate_staged_wake(vm_idx, vcpu_id, core_id) {
+        if self.actuate_staged_wake(vm_idx, vcpu_id, core_id, previous) {
             if !self.uses_kflux_path() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
                 self.interrupt_vcpu(vm_idx, vcpu_id);
@@ -1330,9 +1360,24 @@ impl Dataplane {
         self.fault_vm_for_restore_failure(vm_idx, vcpu_id, core_id, reason, 0);
     }
 
-    fn actuate_staged_wake(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+    fn actuate_staged_wake(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        previous: VcpuState,
+    ) -> bool {
+        #[cfg(feature = "lazy-mem")]
+        if matches!(previous, VcpuState::Dormant) && self.vms[vm_idx].has_persistent_thread(vcpu_id)
+        {
+            return self.vms[vm_idx].wake_dormant_persistent_vcpu(vcpu_id, core_id);
+        }
+
         if let Some(kflux) = self.kflux.as_ref() {
             if let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) {
+                if !self.wait_for_kflux_waiter_ready(vm_idx, vcpu_id, tid, previous) {
+                    return false;
+                }
                 if let Err(e) = kflux.activate(tid, core_id) {
                     warn!(vm_id = self.vms[vm_idx].id, vcpu_id, core_id, error = %e, "kFlux activate failed");
                     return false;
@@ -1354,6 +1399,60 @@ impl Dataplane {
         }
 
         self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id)
+    }
+
+    fn wait_for_kflux_waiter_ready(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        tid: i32,
+        previous: VcpuState,
+    ) -> bool {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return true;
+        };
+
+        if !matches!(previous, VcpuState::Yielded | VcpuState::Parked) {
+            return true;
+        }
+
+        let deadline = Instant::now() + KFLUX_WAKE_READY_TIMEOUT;
+        let mut spins = 0u32;
+        loop {
+            match kflux.is_parked_tid(tid) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        vm_id = self.vms[vm_idx].id,
+                        vcpu_id,
+                        tid,
+                        %error,
+                        "kFlux waiter readiness probe failed"
+                    );
+                    return false;
+                }
+            }
+
+            if Instant::now() >= deadline {
+                warn!(
+                    vm_id = self.vms[vm_idx].id,
+                    vcpu_id,
+                    tid,
+                    previous = ?previous,
+                    timeout_us = KFLUX_WAKE_READY_TIMEOUT.as_micros(),
+                    "timed out waiting for kFlux waiter to park before activate"
+                );
+                return false;
+            }
+
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+        }
     }
 
     #[doc(hidden)]

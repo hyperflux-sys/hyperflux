@@ -5,9 +5,11 @@ use std::sync::Once;
 
 use hyperflux_vmm::{Vm, VmConfig, VmOutput};
 
+#[allow(dead_code)]
 static INIT: Once = Once::new();
 
 /// Initialize tracing for tests. Safe to call multiple times.
+#[allow(dead_code)]
 pub fn init_tracing() {
     INIT.call_once(|| {
         tracing_subscriber::fmt()
@@ -38,7 +40,7 @@ pub fn load_guest_app_binary(name: &str) -> Option<Vec<u8>> {
 }
 
 #[allow(dead_code)]
-pub fn run_app(binary: &[u8], num_vcpus: usize) -> VmOutput {
+fn build_vm(binary: &[u8], num_vcpus: usize) -> Vm {
     let config = VmConfig {
         num_vcpus,
         memory_size: 0x2000000,
@@ -48,20 +50,74 @@ pub fn run_app(binary: &[u8], num_vcpus: usize) -> VmOutput {
     let loaded = vm.load_elf(binary).expect("Failed to load ELF");
     vm.setup_vcpus(loaded.entry_point)
         .expect("Failed to setup vCPUs");
-    vm.run().expect("Failed to run VM")
+    vm
 }
 
 #[allow(dead_code)]
-pub fn run_app_with_vm(binary: &[u8], num_vcpus: usize) -> (VmOutput, Vm) {
-    let config = VmConfig {
-        num_vcpus,
-        memory_size: 0x2000000,
-        ..VmConfig::default()
-    };
-    let mut vm = Vm::new(config).expect("Failed to create VM");
-    let loaded = vm.load_elf(binary).expect("Failed to load ELF");
-    vm.setup_vcpus(loaded.entry_point)
-        .expect("Failed to setup vCPUs");
+fn activate_vcpus(vm: &mut Vm, num_vcpus: usize, active_vcpus: &[(usize, usize)]) {
+    assert!(
+        !active_vcpus.is_empty(),
+        "use run_app_unmanaged when you want no initial active vCPUs"
+    );
+
+    let mut activated = BTreeSet::new();
+    for &(vcpu_id, core_id) in active_vcpus {
+        assert!(
+            vcpu_id < num_vcpus,
+            "active vCPU {} exceeds configured vCPU count {}",
+            vcpu_id,
+            num_vcpus
+        );
+        assert!(
+            activated.insert(vcpu_id),
+            "duplicate activation for vCPU {}",
+            vcpu_id
+        );
+        vm.activate_on_core(vcpu_id, core_id);
+    }
+}
+
+#[allow(dead_code)]
+pub fn run_app_unmanaged(binary: &[u8], num_vcpus: usize) -> VmOutput {
+    run_app_with_vm_unmanaged(binary, num_vcpus).0
+}
+
+#[allow(dead_code)]
+pub fn run_app_with_vm_unmanaged(binary: &[u8], num_vcpus: usize) -> (VmOutput, Vm) {
+    let mut vm = build_vm(binary, num_vcpus);
+    let output = vm.run().expect("Failed to run VM");
+    (output, vm)
+}
+
+#[allow(dead_code)]
+pub fn run_app_active_vcpus(
+    binary: &[u8],
+    num_vcpus: usize,
+    active_vcpus: &[(usize, usize)],
+) -> VmOutput {
+    run_app_with_vm_active_vcpus(binary, num_vcpus, active_vcpus).0
+}
+
+#[allow(dead_code)]
+pub fn run_app_all_active(binary: &[u8], num_vcpus: usize) -> VmOutput {
+    run_app_with_vm_all_active(binary, num_vcpus).0
+}
+
+#[allow(dead_code)]
+pub fn run_app_with_vm_all_active(binary: &[u8], num_vcpus: usize) -> (VmOutput, Vm) {
+    let active_vcpus: Vec<(usize, usize)> =
+        (0..num_vcpus).map(|vcpu_id| (vcpu_id, vcpu_id)).collect();
+    run_app_with_vm_active_vcpus(binary, num_vcpus, &active_vcpus)
+}
+
+#[allow(dead_code)]
+pub fn run_app_with_vm_active_vcpus(
+    binary: &[u8],
+    num_vcpus: usize,
+    active_vcpus: &[(usize, usize)],
+) -> (VmOutput, Vm) {
+    let mut vm = build_vm(binary, num_vcpus);
+    activate_vcpus(&mut vm, num_vcpus, active_vcpus);
     let output = vm.run().expect("Failed to run VM");
     (output, vm)
 }

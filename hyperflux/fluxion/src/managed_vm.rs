@@ -234,7 +234,7 @@ impl ManagedVm {
         let has_persistent_threads = shell.persistent_threads.iter().any(|t| t.handle.is_some());
         if !has_persistent_threads {
             for i in 0..num_vcpus {
-        let stack_offset = (i as u64) * hyperflux_common::VCPU_BOOT_STACK_SIZE;
+                let stack_offset = (i as u64) * hyperflux_common::VCPU_BOOT_STACK_SIZE;
                 let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
                 if let Some(vcpu) = shell.vm.vcpu(i) {
                     shell.reset_state.apply(
@@ -335,8 +335,8 @@ impl ManagedVm {
     ///
     /// `boot_pins` is a slice of `(vcpu_id, core_id)` pairs.  A barrier
     /// inside `spawn_vcpu_threads` guarantees that every vCPU thread has
-    /// reported its TID and been pinned via `sched_setaffinity` (or
-    /// kFlux) before any thread enters `KVM_RUN`.  This eliminates the
+    /// reported its TID and been pinned via `sched_setaffinity` before
+    /// any thread enters `KVM_RUN`. This eliminates the
     /// race where a fast-exiting guest (e.g. `simple_boot`) terminates
     /// all threads before the host-side bootstrap code can pin them.
     pub fn boot_with_pinned_cores(
@@ -500,10 +500,16 @@ impl ManagedVm {
         }
 
         // ── Phase 2: pin boot-assigned cores (threads are guaranteed alive) ──
+        //
+        // Cold-start vCPU threads have not yet entered the explicit-wake /
+        // kFlux parked-waiter path, so `kflux.activate()` is the wrong
+        // primitive here: it can stage a command, but it cannot establish the
+        // local `running_task` ownership that later self-dispatch relies on.
+        // Bootstrap pinning must therefore use `sched_setaffinity` directly.
         for &(vcpu_id, core_id) in boot_pins {
             let tid = self.vcpu_tids[vcpu_id];
             if tid > 0 {
-                if !Self::pin_tid_to_core(tid, core_id, self.kflux.as_deref()) {
+                if !Self::pin_tid_to_core(tid, core_id) {
                     warn!(
                         vm_id = self.id,
                         vcpu_id,
@@ -535,18 +541,26 @@ impl ManagedVm {
     /// condvar, collects TIDs, and applies boot pins.
     #[cfg(feature = "lazy-mem")]
     fn boot_warm(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<()> {
-        let wake_targets: Vec<(usize, Option<usize>)> = if boot_pins.is_empty() {
-            (0..self.config.num_vcpus)
-                .map(|vcpu_id| (vcpu_id, None))
-                .collect()
-        } else {
-            boot_pins
-                .iter()
-                .map(|&(vcpu_id, core_id)| (vcpu_id, Some(core_id)))
-                .collect()
-        };
+        let wake_targets: Vec<(usize, Option<usize>)> =
+            if self.kflux.is_some() && boot_pins.is_empty() {
+                // A zero-core boot under kFlux should leave the VM fully armed but
+                // dormant. kFlux wakeups require a concrete core assignment, so
+                // there is no meaningful "wake everything unpinned" fallback here.
+                Vec::new()
+            } else if boot_pins.is_empty() {
+                (0..self.config.num_vcpus)
+                    .map(|vcpu_id| (vcpu_id, None))
+                    .collect()
+            } else {
+                boot_pins
+                    .iter()
+                    .map(|&(vcpu_id, core_id)| (vcpu_id, Some(core_id)))
+                    .collect()
+            };
         let num_vcpus = wake_targets.len();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<usize>();
+        let (dormant_ready_tx, dormant_ready_rx) = std::sync::mpsc::channel::<usize>();
+        drop(dormant_ready_rx);
 
         let boot_barrier = if self.kflux.is_none() {
             Some(Arc::new(std::sync::Barrier::new(num_vcpus + 1)))
@@ -563,10 +577,13 @@ impl ManagedVm {
             .clone();
         let entry_point = hyperflux_common::GUEST_CODE_START;
 
-        for &(vcpu_id, _) in &wake_targets {
-        let stack_offset = (vcpu_id as u64) * hyperflux_common::VCPU_BOOT_STACK_SIZE;
+        for vcpu_id in 0..self.config.num_vcpus {
+            let stack_offset = (vcpu_id as u64) * hyperflux_common::VCPU_BOOT_STACK_SIZE;
             let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
             let thread = &self.persistent_threads[vcpu_id];
+            let participates_in_initial_boot = wake_targets
+                .iter()
+                .any(|(wake_vcpu_id, _)| *wake_vcpu_id == vcpu_id);
 
             *thread.shared_state.lock().unwrap() = Some(SharedVcpuState {
                 shutdown: self.shutdown.clone(),
@@ -574,8 +591,16 @@ impl ManagedVm {
                 serial_output: self.serial_output.clone(),
                 kflux: self.kflux.clone(),
                 forced_preemption: self.forced_preemption.clone(),
-                ready_tx: ready_tx.clone(),
-                boot_barrier: boot_barrier.clone(),
+                ready_tx: if participates_in_initial_boot {
+                    ready_tx.clone()
+                } else {
+                    dormant_ready_tx.clone()
+                },
+                boot_barrier: if participates_in_initial_boot {
+                    boot_barrier.clone()
+                } else {
+                    None
+                },
                 reset_state: reset_state.clone(),
                 entry_point,
                 vcpu_stack_top,
@@ -589,7 +614,12 @@ impl ManagedVm {
             thread.wake(core, "warm boot")?;
         }
 
-        self.vcpu_tids = vec![0i32; self.config.num_vcpus];
+        self.vcpu_tids = self
+            .persistent_threads
+            .iter()
+            .take(self.config.num_vcpus)
+            .map(|thread| thread.tid)
+            .collect();
         for _ in 0..num_vcpus {
             let vcpu_id = ready_rx.recv().map_err(|_| {
                 hyperflux_vmm::Error::InvalidConfig(
@@ -630,6 +660,22 @@ impl ManagedVm {
                 }
             }
             barrier.wait();
+
+            // The boot barrier is only valid for the initial host-orchestrated
+            // entry into KVM_RUN. Persistent threads may later be woken again
+            // after parking or guest-driven dormancy; those later wakes must not
+            // inherit the original barrier or the thread can deadlock waiting
+            // for a host participant that no longer exists.
+            for &(vcpu_id, _) in &wake_targets {
+                if let Some(state) = self.persistent_threads[vcpu_id]
+                    .shared_state
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                {
+                    state.boot_barrier = None;
+                }
+            }
         }
 
         debug!(
@@ -642,21 +688,64 @@ impl ManagedVm {
         Ok(())
     }
 
-    /// Pin a thread to a physical core, using kFlux when available with
-    /// a `sched_setaffinity` fallback.
-    fn pin_tid_to_core(tid: i32, core_id: usize, kflux: Option<&KfluxHandle>) -> bool {
-        if let Some(kflux) = kflux {
-            match kflux.activate(tid, core_id) {
-                Ok(()) => return true,
-                Err(e) => {
-                    warn!(
-                        tid, core_id, error = %e,
-                        "kFlux bootstrap activate failed, falling back to sched_setaffinity"
-                    );
-                }
-            }
+    #[cfg(feature = "lazy-mem")]
+    pub(crate) fn has_persistent_thread(&self, vcpu_id: usize) -> bool {
+        self.warm_origin && self.persistent_threads.get(vcpu_id).is_some()
+    }
+
+    #[cfg(feature = "lazy-mem")]
+    pub(crate) fn wake_dormant_persistent_vcpu(&self, vcpu_id: usize, core_id: usize) -> bool {
+        let Some(thread) = self.persistent_threads.get(vcpu_id) else {
+            return false;
+        };
+        if thread.tid <= 0 {
+            warn!(
+                vm_id = self.id,
+                vcpu_id, core_id, "cannot wake persistent vCPU without a valid host thread tid"
+            );
+            return false;
+        }
+        if thread.shared_state.lock().unwrap().is_none() {
+            warn!(
+                vm_id = self.id,
+                vcpu_id, core_id, "cannot wake persistent vCPU before boot state is armed"
+            );
+            return false;
         }
 
+        if self.kflux.is_some() {
+            if let Err(error) = thread.wake(Some(core_id), "warm dormant wake") {
+                warn!(
+                    vm_id = self.id,
+                    vcpu_id,
+                    core_id,
+                    %error,
+                    "persistent kFlux wake failed"
+                );
+                return false;
+            }
+            return true;
+        }
+
+        if !Self::pin_tid_to_core(thread.tid, core_id) {
+            return false;
+        }
+
+        if let Err(error) = thread.wake(None, "warm dormant wake") {
+            warn!(
+                vm_id = self.id,
+                vcpu_id,
+                core_id,
+                %error,
+                "persistent affinity wake failed"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Pin a thread to a physical core via `sched_setaffinity`.
+    fn pin_tid_to_core(tid: i32, core_id: usize) -> bool {
         unsafe {
             let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_ZERO(&mut cpuset);
@@ -884,6 +973,11 @@ impl ManagedVm {
     }
 
     pub fn retains_assigned_cores(&self) -> bool {
+        #[cfg(feature = "lazy-mem")]
+        if self.status == VmStatus::Faulted && !self.persistent_threads.is_empty() {
+            return !self.persistent_threads_all_parked();
+        }
+
         self.status == VmStatus::Running
             || (self.status == VmStatus::Faulted && !self.vcpu_handles.is_empty())
     }
@@ -958,7 +1052,19 @@ impl ManagedVm {
         }
     }
 
+    #[cfg(feature = "lazy-mem")]
+    fn persistent_threads_all_parked(&self) -> bool {
+        self.persistent_threads
+            .iter()
+            .all(|thread| thread.is_parked())
+    }
+
     pub fn try_reap_vcpu_threads(&mut self) -> bool {
+        #[cfg(feature = "lazy-mem")]
+        if self.warm_origin && !self.persistent_threads.is_empty() {
+            return self.persistent_threads_all_parked();
+        }
+
         if self
             .vcpu_handles
             .iter()
@@ -1082,6 +1188,36 @@ impl ManagedVm {
             .get(vcpu_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    #[cfg(all(feature = "lazy-mem", any(test, feature = "testing")))]
+    #[doc(hidden)]
+    pub fn test_persistent_shared_state_ready(&self, vcpu_id: usize) -> bool {
+        self.persistent_threads
+            .get(vcpu_id)
+            .is_some_and(|thread| thread.shared_state.lock().unwrap().is_some())
+    }
+
+    #[cfg(all(feature = "lazy-mem", any(test, feature = "testing")))]
+    #[doc(hidden)]
+    pub fn test_persistent_wake_generation(&self, vcpu_id: usize) -> Option<u64> {
+        self.persistent_threads
+            .get(vcpu_id)
+            .map(|thread| thread.wake_generation.load(Ordering::Acquire))
+    }
+
+    #[cfg(all(feature = "lazy-mem", any(test, feature = "testing")))]
+    #[doc(hidden)]
+    pub fn test_persistent_boot_barrier_present(&self, vcpu_id: usize) -> Option<bool> {
+        self.persistent_threads.get(vcpu_id).map(|thread| {
+            thread
+                .shared_state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|state| state.boot_barrier.as_ref())
+                .is_some()
+        })
     }
 }
 

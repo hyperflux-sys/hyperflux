@@ -14,8 +14,7 @@ use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP,
-    VCPU_BOOT_STACK_SIZE,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     layout::{BootInfo, stack_pd_boundary, stack_pd_count},
 };
 
@@ -118,11 +117,8 @@ impl Vm {
             )));
         }
 
-        let layout = MemoryLayout::validate(
-            config.num_vcpus,
-            config.memory_size,
-            VCPU_BOOT_STACK_SIZE,
-        )?;
+        let layout =
+            MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_BOOT_STACK_SIZE)?;
 
         debug!(
             num_vcpus = config.num_vcpus,
@@ -347,11 +343,9 @@ impl Vm {
                                     .should_wait_for_wake(vcpu_id)
                                     .then(|| control.wake_completion_seq(vcpu_id))
                                 {
-                                    control.wait_for_wake_completion(
-                                        vcpu_id,
-                                        observed_seq,
-                                        || shutdown.load(Ordering::Acquire),
-                                    );
+                                    control.wait_for_wake_completion(vcpu_id, observed_seq, || {
+                                        shutdown.load(Ordering::Acquire)
+                                    });
                                 }
                                 if shutdown.load(Ordering::Acquire) {
                                     break;
@@ -495,8 +489,8 @@ impl Vm {
 
     /// Reset the VM for reuse from a pre-cleaned warm pool shell.
     /// Unlike `reset()`, this does NOT call MADV_DONTNEED because the
-        /// shell was already cleaned during pool release. This preserves
-        /// warm EPT entries for fast boot.
+    /// shell was already cleaned during pool release. This preserves
+    /// warm EPT entries for fast boot.
     #[cfg(feature = "lazy-mem")]
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         setup_identity_page_tables(
@@ -635,7 +629,9 @@ mod tests {
 
     fn guest_code_shutdown_port() -> Vec<u8> {
         // mov edx, 0x520; xor al, al; out dx, al; hlt; jmp $-3
-        vec![0xBA, 0x20, 0x05, 0x00, 0x00, 0x30, 0xC0, 0xEE, 0xF4, 0xEB, 0xFD]
+        vec![
+            0xBA, 0x20, 0x05, 0x00, 0x00, 0x30, 0xC0, 0xEE, 0xF4, 0xEB, 0xFD,
+        ]
     }
 
     #[test]

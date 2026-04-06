@@ -163,4 +163,4 @@ Runs 193 tests total: 93 unit tests + 100 integration tests. All integration tes
 | `page_alloc_logic.rs` | 8 | Page allocation logic |
 | `fluxos_boot.rs` | 3 | Single/multi-vCPU boot |
 | `fluxos_net.rs` | 1 | Network echo integration |
-| `common/mod.rs` | - | Test helpers: `load_fluxos_elf()`, `load_guest_app_elf()` |
+| `common/mod.rs` | - | Test helpers for guest binary loading plus explicit `run_app_unmanaged*` and `run_app*_active_vcpus` execution modes |

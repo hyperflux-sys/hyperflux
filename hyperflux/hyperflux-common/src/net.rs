@@ -88,13 +88,21 @@ pub const NET_MTU: usize = 1500;
 ///
 /// Guest writes to this port to wake the VMM when the TX ring transitions
 /// from empty to non-empty. This is the only VMExit in the data path.
-pub const NET_DOORBELL_PORT: u16 = 0x520;
+///
+/// Must not collide with the control-plane or shutdown ports.
+pub const NET_DOORBELL_PORT: u16 = 0x521;
 
 /// I/O port for control commands (guest → host).
 ///
 /// Guest writes a control command index to this port, which causes a VMExit.
 /// The VMM reads the full command from the `NetControlBlock` in shared memory.
 pub const NET_CTRL_PORT: u16 = 0x530;
+
+const _: () = assert!(NET_DOORBELL_PORT != crate::control::CONTROL_PORT);
+const _: () = assert!(NET_DOORBELL_PORT != crate::control::SHUTDOWN_PORT);
+const _: () = assert!(NET_CTRL_PORT != crate::control::CONTROL_PORT);
+const _: () = assert!(NET_CTRL_PORT != crate::control::SHUTDOWN_PORT);
+const _: () = assert!(NET_DOORBELL_PORT != NET_CTRL_PORT);
 
 // ── Ring buffer structures ───────────────────────────────────────────────
 
@@ -613,6 +621,15 @@ mod tests {
         assert_eq!(net_region_base(0x10000000), 0x10000000 - NET_REGION_SIZE);
         // 1 GB
         assert_eq!(net_region_base(0x4000_0000), 0x4000_0000 - NET_REGION_SIZE);
+    }
+
+    #[test]
+    fn test_net_ports_do_not_conflict_with_control_ports() {
+        assert_ne!(NET_DOORBELL_PORT, crate::control::CONTROL_PORT);
+        assert_ne!(NET_DOORBELL_PORT, crate::control::SHUTDOWN_PORT);
+        assert_ne!(NET_CTRL_PORT, crate::control::CONTROL_PORT);
+        assert_ne!(NET_CTRL_PORT, crate::control::SHUTDOWN_PORT);
+        assert_ne!(NET_DOORBELL_PORT, NET_CTRL_PORT);
     }
 
     #[test]

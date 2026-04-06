@@ -13,7 +13,9 @@ use hyperflux_vmm::{ForcedPreemption, ShutdownReason, VCpu, VcpuState, Vm, VmCon
 use tracing::info;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app, run_app_with_vm};
+use common::{
+    init_tracing, load_guest_app_binary, run_app_all_active, run_app_with_vm_active_vcpus,
+};
 
 static SIGUSR1_INIT: Once = Once::new();
 const LOADED_DONOR_PARK_TIMEOUT: Duration = Duration::from_millis(10);
@@ -640,7 +642,7 @@ fn test_fluxos_voluntary_yield() {
         }
     };
 
-    let (output, vm) = run_app_with_vm(&binary, 1);
+    let (output, vm) = run_app_with_vm_active_vcpus(&binary, 1, &[(0, 0)]);
     info!(
         state = ?vm.vcpu_state(0),
         yielded = vm.check_yielded(0),
@@ -671,7 +673,7 @@ fn test_fluxos_publishes_live_queue_delay_under_runnable_pressure() {
         }
     };
 
-    let (output, vm) = run_app_with_vm(&binary, 1);
+    let (output, vm) = run_app_with_vm_active_vcpus(&binary, 1, &[(0, 0)]);
     info!(
         serial_output = %output.serial_output.replace('\n', "\\n"),
         shutdown_reason = ?output.shutdown_reason,
@@ -724,7 +726,7 @@ fn test_fluxos_queue_delay_resets_to_zero_after_scheduler_drain() {
         }
     };
 
-    let (output, vm) = run_app_with_vm(&binary, 1);
+    let (output, vm) = run_app_with_vm_active_vcpus(&binary, 1, &[(0, 0)]);
     info!(
         serial_output = %output.serial_output.replace('\n', "\\n"),
         shutdown_reason = ?output.shutdown_reason,
@@ -766,34 +768,25 @@ fn test_fluxos_publishes_guest_local_park_timing() {
         }
     };
 
-    let config = VmConfig {
-        num_vcpus: 1,
-        memory_size: 0x2000000,
-        ..VmConfig::default()
-    };
-    let mut vm = Vm::new(config).expect("Failed to create VM");
-    let loaded = vm.load_elf(&binary).expect("Failed to load ELF");
-    vm.setup_vcpus(loaded.entry_point)
-        .expect("Failed to setup vCPUs");
-    vm.activate_on_core(0, 0);
-    vm.request_park(0);
-
-    let output = vm.run().expect("Failed to run VM");
-    info!(
-        serial_output = %output.serial_output.replace('\n', "\\n"),
-        shutdown_reason = ?output.shutdown_reason,
-        state = ?vm.vcpu_state(0),
-        "park timing publication probe complete"
+    let vm = InteractiveVm::boot_active(&binary, 1, 0);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("park_timing_probe: ready")
+        }),
+        "park_timing_probe did not boot under an active host lifecycle. Serial: '{}'",
+        vm.serial_text()
     );
 
+    vm.control.try_request_park(0).expect("request park");
     assert!(
-        matches!(output.shutdown_reason, ShutdownReason::Halted),
-        "park_timing_probe should stop once the parked guest reaches HLT. Output: '{}', reason: {:?}",
-        output.serial_output,
-        output.shutdown_reason
+        vm.control
+            .bounded_wait_park_ack(0, DEFAULT_PARK_ACK_TIMEOUT),
+        "park_timing_probe should acknowledge park once its run queue drains. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.serial_text()
     );
     assert!(
-        vm.check_parked(0),
+        vm.control.check_parked(0),
         "guest should acknowledge the park request"
     );
     assert!(
@@ -809,6 +802,19 @@ fn test_fluxos_publishes_guest_local_park_timing() {
     assert!(
         timing.event_seq > 0,
         "park timing publication should advance the timing freshness sequence"
+    );
+
+    let final_state = vm.control.vcpu_state(0);
+    let output = vm.finish();
+    info!(
+        serial_output = %output.replace('\n', "\\n"),
+        state = ?final_state,
+        "park timing publication probe complete"
+    );
+    assert!(
+        output.contains("park_timing_probe: ready"),
+        "park_timing_probe should reach its ready marker before the host shuts it down. Output: '{}'",
+        output
     );
 }
 
@@ -1498,7 +1504,7 @@ fn test_vcpu_id_identification() {
         }
     };
 
-    let output = run_app(&binary, 4);
+    let output = run_app_all_active(&binary, 4);
     info!(output = %output.serial_output.replace('\n', "\\n"), "vCPU output");
 
     assert!(

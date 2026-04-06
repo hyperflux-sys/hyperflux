@@ -1,7 +1,7 @@
-use hyperflux_vmm::ShutdownReason;
+use hyperflux_vmm::{ShutdownReason, VcpuState};
 
 mod common;
-use common::{load_guest_app_binary, run_app};
+use common::{load_guest_app_binary, run_app_all_active, run_app_with_vm_all_active};
 
 #[test]
 fn test_fluxos_boot_halt() {
@@ -13,7 +13,7 @@ fn test_fluxos_boot_halt() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
 
     assert_eq!(
         output.shutdown_reason,
@@ -37,7 +37,7 @@ fn test_fluxos_boot() {
         }
     };
 
-    let output = run_app(&binary, 1);
+    let output = run_app_all_active(&binary, 1);
 
     assert!(
         output.serial_output.contains("FluxOS"),
@@ -56,7 +56,7 @@ fn test_multi_vcpu_boot() {
         }
     };
 
-    let output = run_app(&binary, 4);
+    let (output, vm) = run_app_with_vm_all_active(&binary, 4);
 
     assert!(
         output.serial_output.contains("percpu_test"),
@@ -64,4 +64,12 @@ fn test_multi_vcpu_boot() {
         output.shutdown_reason,
         output.serial_output
     );
+    for vcpu_id in 0..4 {
+        assert!(
+            !matches!(vm.vcpu_state(vcpu_id), VcpuState::Dormant),
+            "boot helper should not leave vCPU {} in Dormant state; state was {:?}",
+            vcpu_id,
+            vm.vcpu_state(vcpu_id)
+        );
+    }
 }

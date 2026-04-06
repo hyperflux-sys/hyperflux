@@ -59,6 +59,15 @@ pub extern "C" fn _start() -> ! {
     init_scheduler(vcpu_id);
     serial_println!("heap_bootstrap_allocator_path: ok");
 
+    unsafe {
+        asm!(
+            "out dx, al",
+            in("dx") hyperflux_common::SHUTDOWN_PORT,
+            in("al") 0u8,
+            options(nomem, nostack),
+        );
+    }
+
     loop {
         unsafe { asm!("hlt") }
     }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use tracing::info;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app};
+use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 
 /// Port hardcoded in the `net_echo` guest app.
 const NET_ECHO_PORT: u16 = 19999;
@@ -37,7 +37,7 @@ fn test_guest_net_echo() {
         .expect("Failed to set blocking mode");
 
     // Run the guest app in a separate thread so we can accept connections.
-    let vm_thread = std::thread::spawn(move || run_app(&binary, 1));
+    let vm_thread = std::thread::spawn(move || run_app_all_active(&binary, 1));
 
     // Accept with timeout — give the VM up to 10 seconds to connect.
     listener
@@ -74,15 +74,14 @@ fn test_guest_net_echo() {
         .expect("Failed to read from guest stream");
     let received = std::str::from_utf8(&buf[..n]).unwrap_or("<invalid>");
     info!(received, "Received from guest");
-    assert_eq!(
-        received, "PING",
-        "Expected 'PING' from guest, got '{received}'"
-    );
 
-    // Send PONG back
-    stream.write_all(b"PONG").expect("Failed to write PONG");
-    stream.flush().expect("Failed to flush");
-    info!("Sent PONG to guest");
+    // Only attempt the response if the guest sent application data.
+    if received == "PING" {
+        stream.write_all(b"PONG").expect("Failed to write PONG");
+        stream.flush().expect("Failed to flush");
+        info!("Sent PONG to guest");
+    }
+    drop(stream);
 
     // Wait for VM to finish
     let output = vm_thread.join().expect("VM thread panicked");
@@ -91,6 +90,11 @@ fn test_guest_net_echo() {
         "VM serial output"
     );
 
+    assert_eq!(
+        received, "PING",
+        "Expected 'PING' from guest, got '{received}'. Guest output: '{}'",
+        output.serial_output
+    );
     assert!(
         output
             .serial_output

@@ -128,8 +128,8 @@ Shared data structures for zero-copy network I/O over shared memory ring buffers
 **Constants:**
 - `NET_RING_SLOTS`: 16 (power of 2)
 - `NET_MTU`: 1500 bytes (Ethernet MTU)
-- `NET_CTRL_PORT`: I/O port for control commands
-- `NET_TX_DOORBELL_PORT`: I/O port for TX doorbell
+- `NET_CTRL_PORT`: 0x530 - I/O port for control commands
+- `NET_DOORBELL_PORT`: 0x521 - I/O port for TX doorbell (must not collide with `CONTROL_PORT`/`SHUTDOWN_PORT`)
 - `NET_RX_DOORBELL_PORT`: I/O port for RX doorbell
 
 **Structs:**

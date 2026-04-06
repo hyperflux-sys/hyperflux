@@ -3,7 +3,7 @@
 //! The `NetBackend` reads TX ring buffers from guest physical memory (zero-copy)
 //! and manages host-side TCP connections via `std::net`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{self, SocketAddr, TcpListener, TcpStream};
 use std::ptr;
@@ -23,6 +23,8 @@ use hyperflux_common::{
 pub struct NetBackend {
     /// Host-side TCP connections indexed by conn_id.
     connections: HashMap<u32, TcpStream>,
+    /// Connections for which peer EOF has already been published to the guest.
+    peer_eof_reported: HashSet<u32>,
     /// Host-side TCP listeners indexed by conn_id.
     listeners: HashMap<u32, TcpListener>,
     /// Next conn_id to assign.
@@ -61,6 +63,7 @@ impl NetBackend {
         let enabled = guest_mem_size >= NET_REGION_SIZE;
         Self {
             connections: HashMap::new(),
+            peer_eof_reported: HashSet::new(),
             listeners: HashMap::new(),
             next_conn_id: 1,
             guest_mem_base,
@@ -167,6 +170,7 @@ impl NetBackend {
                 // Connection close
                 debug!(conn_id, "TX: FIN received, closing connection");
                 if let Some(stream) = self.connections.remove(&conn_id) {
+                    self.peer_eof_reported.remove(&conn_id);
                     let _ = stream.shutdown(net::Shutdown::Both);
                 }
             } else if len > 0 {
@@ -181,6 +185,7 @@ impl NetBackend {
                         Err(e) => {
                             debug!(conn_id, error = %e, "TX: send error, dropping connection");
                             self.connections.remove(&conn_id);
+                            self.peer_eof_reported.remove(&conn_id);
                         }
                     }
                 } else {
@@ -216,6 +221,10 @@ impl NetBackend {
         let conn_ids: Vec<u32> = self.connections.keys().copied().collect();
 
         for conn_id in conn_ids {
+            if self.peer_eof_reported.contains(&conn_id) {
+                continue;
+            }
+
             // Volatile reads — guest may update tail concurrently.
             let head = unsafe { ptr::read_volatile(&(*ring).head) };
             let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
@@ -261,6 +270,7 @@ impl NetBackend {
                             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                             ptr::write_volatile(&mut (*ring).head, next_head);
                         }
+                        self.peer_eof_reported.insert(conn_id);
                     }
                     Ok(n) => {
                         debug!(conn_id, n, "RX: received data");
@@ -488,6 +498,7 @@ impl NetBackend {
                 }
 
                 if removed_conn.is_some() || removed_listener.is_some() {
+                    self.peer_eof_reported.remove(&conn_id);
                     debug!(conn_id, "Closed");
                     unsafe {
                         (*block).error_code = GuestNetError::Success as u32;
@@ -930,6 +941,40 @@ mod tests {
         assert_eq!(slot.conn_id, conn_id);
         assert_eq!(slot.len, 0, "FIN packet should have len=0");
         assert_ne!(slot.flags & PKT_FLAG_FIN, 0, "FIN flag should be set");
+    }
+
+    #[test]
+    fn test_rx_fin_on_eof_only_enqueues_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        let ptr = mem.as_mut_ptr();
+        init_rings(ptr);
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        let block = unsafe { &mut *(ptr.add(NET_REGION_BASE as usize) as *mut NetControlBlock) };
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = port;
+        block.status = NetCtrlStatus::Pending as u8;
+        backend.handle_control();
+
+        let (accepted, _) = listener.accept().unwrap();
+        drop(accepted);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        backend.poll_rx();
+        backend.poll_rx();
+
+        let rx_ring = unsafe {
+            &*(ptr.add((NET_REGION_BASE + NET_RX_RING_OFFSET) as usize) as *const NetRingHeader)
+        };
+        assert_eq!(
+            rx_ring.head, 1,
+            "EOF should enqueue a single FIN packet even if poll_rx is called again"
+        );
     }
 
     // ── Control command tests ───────────────────────────────
