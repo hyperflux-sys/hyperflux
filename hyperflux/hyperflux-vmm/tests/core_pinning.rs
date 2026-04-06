@@ -11,6 +11,7 @@
 use std::time::Duration;
 
 use hyperflux_common::ControlStatus;
+use hyperflux_vmm::control::QuiesceReason;
 use hyperflux_vmm::{DEFAULT_PARK_ACK_TIMEOUT, VCpu, VcpuState, Vm, VmConfig};
 
 // ============================================================
@@ -458,6 +459,49 @@ fn test_check_yielded_only_true_when_yielded() {
     // Parking -> not yielded
     vm.request_park(0);
     assert!(!vm.check_yielded(0));
+}
+
+#[test]
+fn test_quiesced_helpers_distinguish_voluntary_idle_from_reclaim() {
+    assert_eq!(
+        VcpuState::Yielded.quiesce_reason(),
+        Some(QuiesceReason::VoluntaryCede)
+    );
+    assert_eq!(
+        VcpuState::Parked.quiesce_reason(),
+        Some(QuiesceReason::ReclaimAcked)
+    );
+    assert!(VcpuState::Yielded.needs_explicit_wake());
+    assert!(VcpuState::Parked.needs_explicit_wake());
+    assert!(VcpuState::Yielded.is_voluntary_idle());
+    assert!(!VcpuState::Yielded.is_reclaim_safe_for_transfer());
+    assert!(!VcpuState::Parked.is_voluntary_idle());
+    assert!(VcpuState::Parked.is_reclaim_safe_for_transfer());
+}
+
+#[test]
+fn test_semantic_helpers_distinguish_voluntary_idle_from_reclaim_safe_wait() {
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x2000000,
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(config).expect("create VM");
+
+    vm.activate_on_core(0, 0);
+    vm.control.handle_io_status(0, ControlStatus::Running as u8);
+    vm.control.handle_io_status(0, ControlStatus::Yield as u8);
+    assert!(vm.needs_explicit_wake(0));
+    assert!(vm.is_voluntary_idle(0));
+    assert!(!vm.is_reclaim_safe_for_transfer(0));
+
+    vm.activate_on_core(0, 0);
+    vm.control.handle_io_status(0, ControlStatus::Running as u8);
+    vm.request_park(0);
+    vm.control.handle_io_status(0, ControlStatus::ParkAck as u8);
+    assert!(vm.needs_explicit_wake(0));
+    assert!(!vm.is_voluntary_idle(0));
+    assert!(vm.is_reclaim_safe_for_transfer(0));
 }
 
 // ============================================================

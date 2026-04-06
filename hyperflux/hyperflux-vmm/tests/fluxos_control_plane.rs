@@ -204,7 +204,7 @@ impl InteractiveVm {
                             match vcpu.run() {
                                 Ok(VcpuRunResult::Halt) => {
                                     if let Some(observed_seq) = control
-                                        .should_wait_for_wake(vcpu.id())
+                                        .needs_explicit_wake(vcpu.id())
                                         .then(|| control.wake_completion_seq(vcpu.id()))
                                     {
                                         if Self::wait_for_explicit_wake(

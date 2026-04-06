@@ -136,9 +136,12 @@ pub enum ControlStatus {
     Idle = 0,
     /// vCPU is actively running uThreads
     Running = 1,
-    /// vCPU acknowledges park request (safe to deschedule)
+    /// vCPU acknowledges a host reclaim request and is now reclaim-safe.
     ParkAck = 2,
-    /// vCPU voluntarily yields (no work, idle)
+    /// vCPU voluntarily enters the explicit idle/wait boundary.
+    ///
+    /// This still requires a host-owned wake to resume execution, but it does
+    /// not imply that the vCPU is reclaim-safe for donor transfer.
     Yield = 3,
 }
 
@@ -150,6 +153,38 @@ impl From<u8> for ControlStatus {
             3 => ControlStatus::Yield,
             _ => ControlStatus::Idle,
         }
+    }
+}
+
+/// Semantic guest-side lifecycle signal derived from the raw wire status byte.
+///
+/// This keeps the ABI stable while letting host code reason in terms that
+/// better reflect the protocol:
+/// - `VoluntaryCede` means the guest reached an explicit idle/wait boundary.
+/// - `ReclaimAck` means the guest reached the reclaim-safe park boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestSignal {
+    Idle,
+    Running,
+    VoluntaryCede,
+    ReclaimAck,
+}
+
+impl From<ControlStatus> for GuestSignal {
+    fn from(status: ControlStatus) -> Self {
+        match status {
+            ControlStatus::Idle => GuestSignal::Idle,
+            ControlStatus::Running => GuestSignal::Running,
+            ControlStatus::ParkAck => GuestSignal::ReclaimAck,
+            ControlStatus::Yield => GuestSignal::VoluntaryCede,
+        }
+    }
+}
+
+impl ControlStatus {
+    #[inline]
+    pub fn guest_signal(self) -> GuestSignal {
+        GuestSignal::from(self)
     }
 }
 
@@ -292,6 +327,20 @@ mod tests {
         assert_eq!(ControlStatus::from(2), ControlStatus::ParkAck);
         assert_eq!(ControlStatus::from(3), ControlStatus::Yield);
         assert_eq!(ControlStatus::from(4), ControlStatus::Idle);
+    }
+
+    #[test]
+    fn test_control_status_maps_to_semantic_guest_signal() {
+        assert_eq!(ControlStatus::Idle.guest_signal(), GuestSignal::Idle);
+        assert_eq!(ControlStatus::Running.guest_signal(), GuestSignal::Running);
+        assert_eq!(
+            ControlStatus::Yield.guest_signal(),
+            GuestSignal::VoluntaryCede
+        );
+        assert_eq!(
+            ControlStatus::ParkAck.guest_signal(),
+            GuestSignal::ReclaimAck
+        );
     }
 
     #[test]

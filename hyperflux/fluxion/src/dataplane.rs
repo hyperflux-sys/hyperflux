@@ -650,10 +650,9 @@ impl Dataplane {
 
     fn next_inactive_vcpu(&self, vm_idx: usize) -> Option<usize> {
         (0..self.vms[vm_idx].config.num_vcpus).find(|&vcpu_id| {
-            matches!(
-                self.vms[vm_idx].control.vcpu_state(vcpu_id),
-                VcpuState::Dormant | VcpuState::Yielded | VcpuState::Parked
-            )
+            let control = &self.vms[vm_idx].control;
+            control.vcpu_state(vcpu_id) == VcpuState::Dormant
+                || control.needs_explicit_wake(vcpu_id)
         })
     }
 
@@ -975,7 +974,7 @@ impl Dataplane {
             // → then sleeps. One schedule() call, no cpuidle roundtrip.
 
             // 1. Set recipient ControlPlane to Active before kflux wakes it.
-            //    The vCPU thread checks check_yielded()/check_parked() on wakeup.
+            //    The vCPU thread resumes from the unified explicit-wake boundary.
             let staged_previous =
                 match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
                     Some(previous) => previous,
@@ -1315,9 +1314,9 @@ impl Dataplane {
             match self.vms[vm_idx].request_forced_park(vcpu_id) {
                 Ok(()) => return true,
                 Err(TransitionError::IllegalTransition {
-                    from: VcpuState::Yielded,
+                    from,
                     op: LifecycleOp::RequestPark,
-                }) => {
+                }) if from.is_voluntary_idle() => {
                     if !self.wake_vcpu(vm_idx, vcpu_id, core_id) {
                         warn!(
                             vm_id = self.vms[vm_idx].id,
@@ -1577,12 +1576,9 @@ impl Dataplane {
             return false;
         }
 
-        matches!(
-            self.vms[vm_idx].control.vcpu_state(vcpu_id),
-            hyperflux_vmm::control::VcpuState::Dormant
-                | hyperflux_vmm::control::VcpuState::Yielded
-                | hyperflux_vmm::control::VcpuState::Parked
-        )
+        let control = &self.vms[vm_idx].control;
+        control.vcpu_state(vcpu_id) == hyperflux_vmm::control::VcpuState::Dormant
+            || control.needs_explicit_wake(vcpu_id)
     }
 
     fn enqueue_pending_donor_restore(

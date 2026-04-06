@@ -562,6 +562,7 @@ impl Scheduler {
     pub fn voluntary_yield(&mut self) {
         self.yield_count += 1;
         self.refresh_metrics();
+        // This is a voluntary explicit-wake boundary, not a reclaim ack.
         self.write_status(ControlStatus::Yield);
         unsafe { asm!("hlt") };
 

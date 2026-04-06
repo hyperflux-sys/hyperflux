@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, ControlCommand,
-    ControlStatus, VcpuControlBlock, VcpuControlMetrics, VcpuControlTiming,
+    ControlStatus, GuestSignal, VcpuControlBlock, VcpuControlMetrics, VcpuControlTiming,
 };
 use tracing::warn;
 
@@ -126,6 +126,12 @@ pub enum VcpuState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuiesceReason {
+    VoluntaryCede,
+    ReclaimAcked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleOp {
     RequestPark,
     CancelPark,
@@ -175,6 +181,26 @@ impl VcpuState {
             VcpuState::Parked => pack_state(STATE_PARKED, 0),
             VcpuState::Yielded => pack_state(STATE_YIELDED, 0),
         }
+    }
+
+    pub fn quiesce_reason(self) -> Option<QuiesceReason> {
+        match self {
+            VcpuState::Parked => Some(QuiesceReason::ReclaimAcked),
+            VcpuState::Yielded => Some(QuiesceReason::VoluntaryCede),
+            _ => None,
+        }
+    }
+
+    pub fn needs_explicit_wake(self) -> bool {
+        self.quiesce_reason().is_some()
+    }
+
+    pub fn is_reclaim_safe_for_transfer(self) -> bool {
+        matches!(self.quiesce_reason(), Some(QuiesceReason::ReclaimAcked))
+    }
+
+    pub fn is_voluntary_idle(self) -> bool {
+        matches!(self.quiesce_reason(), Some(QuiesceReason::VoluntaryCede))
     }
 }
 
@@ -575,10 +601,23 @@ impl ControlPlane {
     }
 
     pub fn should_wait_for_wake(&self, vcpu_id: usize) -> bool {
-        matches!(
-            self.vcpu_state(vcpu_id),
-            VcpuState::Parked | VcpuState::Yielded
-        )
+        self.needs_explicit_wake(vcpu_id)
+    }
+
+    pub fn quiesce_reason(&self, vcpu_id: usize) -> Option<QuiesceReason> {
+        self.vcpu_state(vcpu_id).quiesce_reason()
+    }
+
+    pub fn needs_explicit_wake(&self, vcpu_id: usize) -> bool {
+        self.vcpu_state(vcpu_id).needs_explicit_wake()
+    }
+
+    pub fn is_reclaim_safe_for_transfer(&self, vcpu_id: usize) -> bool {
+        self.vcpu_state(vcpu_id).is_reclaim_safe_for_transfer()
+    }
+
+    pub fn is_voluntary_idle(&self, vcpu_id: usize) -> bool {
+        self.vcpu_state(vcpu_id).is_voluntary_idle()
     }
 
     pub fn wake_completion_seq(&self, vcpu_id: usize) -> u64 {
@@ -644,51 +683,52 @@ impl ControlPlane {
         status: ControlStatus,
     ) -> std::result::Result<GuestStatusAction, TransitionError> {
         let current = self.vcpu_state(vcpu_id);
-        match (current, status) {
-            (_, ControlStatus::Idle) => Ok(GuestStatusAction::Continue),
-            (VcpuState::Active(_), ControlStatus::Running)
+        let signal = status.guest_signal();
+        match (current, signal) {
+            (_, GuestSignal::Idle) => Ok(GuestStatusAction::Continue),
+            (VcpuState::Active(_), GuestSignal::Running)
                 if self.check_command(vcpu_id) == ControlCommand::ParkRequest =>
             {
                 Ok(GuestStatusAction::Continue)
             }
-            (VcpuState::Active(_), ControlStatus::Running)
+            (VcpuState::Active(_), GuestSignal::Running)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::Continue)
             }
-            (VcpuState::Parking(_), ControlStatus::Running) => Ok(GuestStatusAction::Continue),
-            (VcpuState::Active(_), ControlStatus::Running) => Ok(GuestStatusAction::Continue),
+            (VcpuState::Parking(_), GuestSignal::Running) => Ok(GuestStatusAction::Continue),
+            (VcpuState::Active(_), GuestSignal::Running) => Ok(GuestStatusAction::Continue),
             // A ParkAck status that arrives after the host has already
             // canceled or completed a wake is stale. Keep the vCPU runnable
             // instead of surfacing a noisy transition error or reverting it
             // back to Parked.
-            (VcpuState::Active(_), ControlStatus::ParkAck)
+            (VcpuState::Active(_), GuestSignal::ReclaimAck)
                 if self.consume_stale_park_status(vcpu_id) =>
             {
                 Ok(GuestStatusAction::Continue)
             }
-            (VcpuState::Parking(_), ControlStatus::ParkAck)
-            | (VcpuState::Parked, ControlStatus::ParkAck) => {
+            (VcpuState::Parking(_), GuestSignal::ReclaimAck)
+            | (VcpuState::Parked, GuestSignal::ReclaimAck) => {
                 self.set_state(vcpu_id, VcpuState::Parked);
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::WaitForWake)
             }
             // A late Yield from the pre-wake epoch must not override an
             // in-flight Activate command or the guest can miss the wake.
-            (VcpuState::Active(_), ControlStatus::Yield)
+            (VcpuState::Active(_), GuestSignal::VoluntaryCede)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
                 Ok(GuestStatusAction::Continue)
             }
-            (VcpuState::Active(_), ControlStatus::Yield) => {
+            (VcpuState::Active(_), GuestSignal::VoluntaryCede) => {
                 self.set_state(vcpu_id, VcpuState::Yielded);
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::WaitForWake)
             }
-            (state, guest_status) => Err(Self::illegal_transition(
+            (state, _) => Err(Self::illegal_transition(
                 state,
-                LifecycleOp::GuestStatus(guest_status),
+                LifecycleOp::GuestStatus(status),
             )),
         }
     }
@@ -892,6 +932,60 @@ mod tests {
 
             assert_eq!(cp.read_timing_snapshot(0), final_timing);
         });
+    }
+
+    #[test]
+    fn test_vcpu_state_semantic_helpers_distinguish_idle_from_reclaim_safe() {
+        assert!(!VcpuState::Dormant.needs_explicit_wake());
+        assert!(!VcpuState::Active(0).needs_explicit_wake());
+        assert!(!VcpuState::Parking(0).needs_explicit_wake());
+
+        assert!(VcpuState::Yielded.needs_explicit_wake());
+        assert!(VcpuState::Yielded.is_voluntary_idle());
+        assert!(!VcpuState::Yielded.is_reclaim_safe_for_transfer());
+        assert_eq!(
+            VcpuState::Yielded.quiesce_reason(),
+            Some(QuiesceReason::VoluntaryCede)
+        );
+
+        assert!(VcpuState::Parked.needs_explicit_wake());
+        assert!(!VcpuState::Parked.is_voluntary_idle());
+        assert!(VcpuState::Parked.is_reclaim_safe_for_transfer());
+        assert_eq!(
+            VcpuState::Parked.quiesce_reason(),
+            Some(QuiesceReason::ReclaimAcked)
+        );
+    }
+
+    #[test]
+    fn test_control_plane_semantic_helpers_follow_guest_signal_reason() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
+
+        cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running should clear activate");
+        let action = cp
+            .handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield should be accepted");
+        assert_eq!(action, GuestStatusAction::WaitForWake);
+        assert!(cp.needs_explicit_wake(0));
+        assert!(cp.is_voluntary_idle(0));
+        assert!(!cp.is_reclaim_safe_for_transfer(0));
+        assert_eq!(cp.quiesce_reason(0), Some(QuiesceReason::VoluntaryCede));
+
+        cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running should clear activate");
+        cp.request_park(0);
+        let action = cp
+            .handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("park ack should be accepted");
+        assert_eq!(action, GuestStatusAction::WaitForWake);
+        assert!(cp.needs_explicit_wake(0));
+        assert!(!cp.is_voluntary_idle(0));
+        assert!(cp.is_reclaim_safe_for_transfer(0));
+        assert_eq!(cp.quiesce_reason(0), Some(QuiesceReason::ReclaimAcked));
     }
 
     #[test]

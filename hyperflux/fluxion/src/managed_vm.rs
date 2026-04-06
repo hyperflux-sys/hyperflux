@@ -997,7 +997,7 @@ impl ManagedVm {
             match vcpu.run() {
                 Ok(VcpuRunResult::Halt) => {
                     if let Some(observed_seq) = control
-                        .should_wait_for_wake(vcpu_id)
+                        .needs_explicit_wake(vcpu_id)
                         .then(|| control.wake_completion_seq(vcpu_id))
                     {
                         // FluxOS writes status (IO VMExit) then HLTs (Halt VMExit)
@@ -1038,9 +1038,9 @@ impl ManagedVm {
                         // Lock-free: handle_io_status takes &self
                         let action = control.handle_io_status(guest_vcpu_id, status);
 
-                        // Park bridge: if this vCPU just signaled Yield/ParkAck,
-                        // wait for the host to complete an explicit wake path
-                        // before allowing guest progress to resume.
+                        // If this vCPU just signaled a quiescing guest event
+                        // (voluntary cede or reclaim ack), wait for the host to
+                        // complete an explicit wake before allowing progress to resume.
                         if guest_vcpu_id == vcpu_id
                             && matches!(
                                 action,

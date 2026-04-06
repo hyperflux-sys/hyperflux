@@ -17,6 +17,9 @@ Main VM struct managing vCPUs and memory.
 - **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason.
 - `run_vcpu(id)` - Execute single vCPU until exit (pub(crate), for internal/unit testing only)
 - `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`, `Yielded`)
+- `needs_explicit_wake(id)` - True for any quiesced waiter behind the host-owned wake boundary
+- `is_reclaim_safe_for_transfer(id)` - True only after the guest has acknowledged host reclaim (`ParkAck` → host `Parked`)
+- `is_voluntary_idle(id)` - True for a voluntary idle/wait boundary (`Yielded`), which still requires explicit wake but is not reclaim-safe
 - `activate(id)` / `activate_on_core(id, core_id)` - Activate and optionally track core assignment
 - `request_park(id)` - Request safe parking
 - `deactivate(id)` - Transition from Parked/Yielded to Dormant
@@ -29,6 +32,7 @@ Busy-poll shared-memory control plane for vCPU coordination.
 - `ControlPlane::new(num_vcpus, memory_base)` - Creates control plane over mmap'd guest memory
 - `ControlPlane::empty()` - Placeholder for take/replace pattern (not for actual use)
 - `request_park(id)` / `activate(id)` / `activate_on_core(id, core_id)` / `deactivate(id)` - State transitions
+- `needs_explicit_wake(id)` / `is_reclaim_safe_for_transfer(id)` / `is_voluntary_idle(id)` - Semantic helpers that keep policy logic from matching raw `Yielded` / `Parked` spellings directly
 - `read_metrics_snapshot(id)` - Read a named `VcpuControlMetrics` snapshot via volatile reads from shared `VcpuControlBlock`
 - `read_metrics(id)` - Compatibility helper returning `(runqueue_depth, queue_delay_ns, yield_count, steal_count)`
 - `bounded_wait_park_ack(id, timeout)` - Tight-loop poll for guest `ParkAck` with configurable timeout
@@ -39,6 +43,7 @@ Busy-poll shared-memory control plane for vCPU coordination.
 **ABI note:** `ControlPlane::get_block()` asserts `CONTROL_PLANE_ABI_VERSION` so host reads fail closed on control-block ABI mismatches.
 
 `ControlStatus::Running` is treated as guest acknowledgement that execution resumed. The host-owned lifecycle state remains authoritative, so a late `Running` status must not clear a newer `ParkRequest`.
+`ControlStatus::Yield` means the guest entered a voluntary idle/explicit-wake boundary; it is not reclaim-safe. Only `ParkAck` makes a donor reclaim-safe for transfer.
 
 ### Orchestrator (orchestrator.rs)
 Multi-VM core reallocation policy engine (Caladan-style).

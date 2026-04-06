@@ -52,6 +52,9 @@ Caladan-style dataplane polling loop:
   - satisfy `guaranteed_cores` as a hard requirement
   - then try to reach `initial_cores` opportunistically
   - when kFlux is present, cold vCPU threads attach through `KFLUX_IOC_START` and the host waits for the parked waiter state before the first grant
+- Dataplane policy should reason on control-plane semantics, not raw enum spellings:
+  - voluntary idle / explicit-wake wait (`Yielded`) still needs a host wake but is not reclaim-safe
+  - forced reclaim completion (`Parked` after guest `ParkAck`) is reclaim-safe for donor transfer
 - Dual-path actuation:
   - `actuate_via_kflux()`: writes to shared memory, flushes, spins for completion
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback

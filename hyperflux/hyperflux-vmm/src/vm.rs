@@ -336,11 +336,11 @@ impl Vm {
                         }
                         match vcpu.run() {
                             Ok(VcpuRunResult::Halt) => {
-                                // If this vCPU is in Parked/Yielded state, block the host
-                                // thread until an explicit wake is issued rather than
-                                // spinning back into KVM_RUN immediately.
+                                // If this vCPU is behind the explicit wake boundary,
+                                // block the host thread until a completed wake is
+                                // published rather than spinning back into KVM_RUN.
                                 if let Some(observed_seq) = control
-                                    .should_wait_for_wake(vcpu_id)
+                                    .needs_explicit_wake(vcpu_id)
                                     .then(|| control.wake_completion_seq(vcpu_id))
                                 {
                                     control.wait_for_wake_completion(vcpu_id, observed_seq, || {
@@ -568,6 +568,18 @@ impl Vm {
 
     pub fn check_yielded(&self, vcpu_id: usize) -> bool {
         self.control.check_yielded(vcpu_id)
+    }
+
+    pub fn needs_explicit_wake(&self, vcpu_id: usize) -> bool {
+        self.control.needs_explicit_wake(vcpu_id)
+    }
+
+    pub fn is_reclaim_safe_for_transfer(&self, vcpu_id: usize) -> bool {
+        self.control.is_reclaim_safe_for_transfer(vcpu_id)
+    }
+
+    pub fn is_voluntary_idle(&self, vcpu_id: usize) -> bool {
+        self.control.is_voluntary_idle(vcpu_id)
     }
 
     pub fn activate(&mut self, vcpu_id: usize) {

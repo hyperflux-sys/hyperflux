@@ -287,12 +287,7 @@ impl VmMetrics {
     pub fn pick_dormant_vcpu(&self) -> Option<usize> {
         self.vcpus
             .iter()
-            .find(|v| {
-                matches!(
-                    v.state,
-                    VcpuState::Dormant | VcpuState::Yielded | VcpuState::Parked
-                )
-            })
+            .find(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
             .map(|v| v.vcpu_id)
     }
 

@@ -89,6 +89,9 @@ Provides common definitions for memory layout, page table structures, control pl
 **Enums:**
 - `ControlCommand`: Host → guest commands (`None`, `ParkRequest`, `Activate`)
 - `ControlStatus`: Guest → host status (`Idle`, `Running`, `ParkAck`, `Yield`)
+- Semantic split:
+  - `Yield` = guest voluntarily entered the explicit idle/wait boundary; host wake is still required, but donor transfer is not reclaim-safe yet
+  - `ParkAck` = guest acknowledged host reclaim; this is the reclaim-safe transfer boundary
 
 **`VcpuControlBlock`** (64 bytes, cache-line aligned):
 
