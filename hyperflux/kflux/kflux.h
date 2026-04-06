@@ -79,10 +79,10 @@ struct kflux_intr_req {
 #define KFLUX_MAGIC 0xF1
 #define KFLUX_IOC_MAXNR 7
 
-/* Attach calling thread as a managed vCPU thread */
+/* Attach calling thread as a managed vCPU thread and wait for a core grant */
 #define KFLUX_IOC_START _IO(KFLUX_MAGIC, 1)
 
-/* Park calling thread (block until woken by kFlux) */
+/* Park calling thread (steady-state wait path after Yield/ParkAck) */
 #define KFLUX_IOC_PARK _IO(KFLUX_MAGIC, 2)
 
 /* Send batched interrupts to cores */

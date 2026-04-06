@@ -16,11 +16,11 @@ Userspace (Fluxion)                    Kernel (kFlux)
 │  activate():     │──shm write──>    │  cpuidle handler polls   │
 │   gen++, action  │                  │  shm gen counter         │
 │                  │                  │                          │
-│  flush():        │──IOC_START──>    │  kflux_poll_shm()        │
-│                  │                  │  process all pending     │
+│  start():        │──IOC_START──>    │  bootstrap attach wait   │
+│                  │                  │  before first KVM_RUN    │
 │                  │                  │                          │
-│  park():         │──IOC_PARK───>    │  block thread until      │
-│                  │                  │  woken by activate       │
+│  park():         │──IOC_PARK───>    │  steady-state waiter     │
+│                  │                  │  after Yield/ParkAck     │
 └──────────────────┘                  └────────────────────────┘
          mmap'd shared memory: kflux_shm_core[256]
 ```
@@ -50,8 +50,8 @@ Defines the user-kernel ABI:
 
 | IOCTL              | Code | Description                                |
 | ------------------ | ---- | ------------------------------------------ |
-| `KFLUX_IOC_START`  | 1    | Process pending shared-memory commands     |
-| `KFLUX_IOC_PARK`   | 2    | Park calling thread (block until woken)    |
+| `KFLUX_IOC_START`  | 1    | Attach calling thread and wait for its first core grant |
+| `KFLUX_IOC_PARK`   | 2    | Steady-state park/wait path after Yield/ParkAck |
 | `KFLUX_IOC_INTR`   | 3    | Send batched IPIs to cores (bitmask)       |
 | `KFLUX_IOC_GET_API_VER` | 4 | Get API version                          |
 | `KFLUX_IOC_GETTID` | 5    | Get calling thread's TID                   |
@@ -113,7 +113,7 @@ Production permissions now use a narrower Caladan-style split:
 
 ## Rust Userspace Bindings
 
-See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `activate()`, `deactivate()`, `abort_park()`, `spin_wait_complete()`, `park()`.
+See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `start()`, `activate()`, `deactivate()`, `abort_park()`, `spin_wait_complete()`, `park()`.
 
 ## Safety Rules for AI Agents
 

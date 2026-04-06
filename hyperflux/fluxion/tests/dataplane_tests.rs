@@ -35,6 +35,22 @@ fn install_sigusr1_handler() {
     });
 }
 
+struct PreParkGateGuard;
+
+impl PreParkGateGuard {
+    fn enable() -> Self {
+        ManagedVm::test_configure_pre_park_gate(true);
+        Self
+    }
+}
+
+impl Drop for PreParkGateGuard {
+    fn drop(&mut self) {
+        ManagedVm::test_release_pre_park_gate();
+        ManagedVm::test_configure_pre_park_gate(false);
+    }
+}
+
 struct AlignedMemory {
     ptr: *mut u8,
     layout: Layout,
@@ -483,6 +499,10 @@ fn get_thread_affinity(tid: i32) -> Vec<usize> {
         }
     }
     cpus
+}
+
+fn wait_until_tid_parked(kflux: &KfluxHandle, tid: i32, timeout: Duration) -> bool {
+    wait_until(timeout, || kflux.is_parked_tid(tid).unwrap_or(false))
 }
 
 fn describe_vm_threads(vm: &ManagedVm) -> Vec<(usize, i32, bool, Vec<usize>)> {
@@ -954,13 +974,13 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
 }
 
 #[test]
-fn test_live_kflux_cold_boot_pins_vcpu_threads_to_boot_cores() {
+fn test_live_kflux_cold_boot_bootstraps_selected_vcpu_and_leaves_sibling_parked() {
     install_sigusr1_handler();
 
     let Some(context) = live_kflux_context(2) else {
         return;
     };
-    let Some(donor_path) = guest_app_path("transfer_donor") else {
+    let Some(boot_path) = guest_app_path("simple_boot") else {
         return;
     };
 
@@ -974,28 +994,105 @@ fn test_live_kflux_cold_boot_pins_vcpu_threads_to_boot_cores() {
 
     let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
         .expect("create donor vm");
-    vm.boot_with_active_vcpus(&donor_path, Some(kflux), &[(0, cores[0]), (1, cores[1])])
+    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[(0, cores[0])])
         .expect("boot donor vm");
 
     assert!(
         wait_until(Duration::from_secs(2), || {
-            serial_text(&vm).contains("transfer_donor: armed")
+            serial_text(&vm).contains("FluxOS booted successfully")
         }),
-        "donor did not arm. Serial: '{}'",
+        "selected cold-boot vCPU did not complete the guest boot. Serial: '{}'",
         serial_text(&vm)
     );
 
-    for (vcpu_id, core_id) in cores.iter().copied().enumerate().take(2) {
-        let tid = vm.vcpu_tids[vcpu_id];
-        let affinity = get_thread_affinity(tid);
-        assert_eq!(
-            affinity,
-            vec![core_id],
-            "cold-boot live-kFlux vCPU {vcpu_id} should be pinned to core {core_id}, got tid={tid}, affinity={affinity:?}"
-        );
-    }
+    assert!(
+        wait_until_tid_parked(&kflux, vm.vcpu_tids[1], Duration::from_secs(2)),
+        "cold-boot live-kFlux sibling vCPU never reached the kernel waiter state. tid={}, serial='{}'",
+        vm.vcpu_tids[1],
+        serial_text(&vm)
+    );
 
     vm.wait_shutdown();
+}
+
+#[test]
+fn test_live_kflux_zero_core_cold_boot_starts_dormant() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(boot_path) = guest_app_path("simple_boot") else {
+        return;
+    };
+
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
+        .expect("create zero-core vm");
+    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[])
+        .expect("boot zero-core vm");
+
+    assert!(
+        wait_until_tid_parked(&kflux, vm.vcpu_tids[0], Duration::from_secs(2)),
+        "zero-core live-kFlux boot never attached the vCPU thread to the kernel waiter state. tid={}, serial='{}'",
+        vm.vcpu_tids[0],
+        serial_text(&vm)
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !serial_text(&vm).contains("FluxOS"),
+        "zero-core live-kFlux boot should remain dormant. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    vm.wait_shutdown();
+    assert_eq!(vm.status, VmStatus::Stopped);
+}
+
+#[test]
+fn test_live_kflux_shutdown_aborts_never_granted_bootstrap_waiter() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(boot_path) = guest_app_path("simple_boot") else {
+        return;
+    };
+
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
+        .expect("create shutdown vm");
+    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[])
+        .expect("boot shutdown vm");
+
+    let tid = vm.vcpu_tids[0];
+    assert!(
+        wait_until_tid_parked(&kflux, tid, Duration::from_secs(2)),
+        "shutdown waiter never attached to the kernel waiter state. tid={}, serial='{}'",
+        tid,
+        serial_text(&vm)
+    );
+
+    vm.wait_shutdown();
+    assert_eq!(vm.status, VmStatus::Stopped);
+    assert!(
+        wait_until(Duration::from_secs(2), || !tid_exists(tid)),
+        "never-granted bootstrap waiter tid {} should exit during shutdown",
+        tid
+    );
 }
 
 #[test]
@@ -1555,9 +1652,89 @@ fn test_live_kflux_shutdown_aborts_parked_waiter() {
         0,
         &[
             ExplicitWakeOutcome::ShutdownAbort,
+            ExplicitWakeOutcome::ShutdownObservedBeforePark,
             ExplicitWakeOutcome::KfluxShutdownError,
         ],
         Duration::from_secs(2),
+    );
+}
+
+#[test]
+fn test_live_kflux_shutdown_before_park_short_circuits_waiter_entry() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let Some(binary) = guest_app_path("parking_recovery_probe") else {
+        return;
+    };
+
+    let _gate = PreParkGateGuard::enable();
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
+        .expect("create shutdown vm");
+    vm.boot_with_active_vcpus(&binary, Some(kflux), &[(0, cores[0])])
+        .expect("boot shutdown vm");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&vm).contains("parking_recovery_probe: starting")
+        }),
+        "parking recovery probe did not boot. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    vm.request_forced_park(0).expect("request forced park");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, Duration::from_millis(250)),
+        "single-vCPU VM should acknowledge forced park"
+    );
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Parked,
+        "single-vCPU VM should be host-visible as parked before gated shutdown"
+    );
+    assert_wait_outcome(&vm, 0, ExplicitWakeOutcome::Pending, Duration::from_secs(2));
+    assert!(
+        ManagedVm::test_wait_for_pre_park_gate_entry(Duration::from_secs(2)),
+        "explicit-wake path never reached the pre-park gate. history={:?}, serial='{}'",
+        vm.test_wake_outcomes(0),
+        serial_text(&vm)
+    );
+
+    vm.request_shutdown();
+    let shutdown_started = Instant::now();
+    ManagedVm::test_release_pre_park_gate();
+    vm.wait_shutdown();
+    let shutdown_elapsed = shutdown_started.elapsed();
+
+    assert_eq!(vm.status, VmStatus::Stopped);
+    assert_wait_outcome(
+        &vm,
+        0,
+        ExplicitWakeOutcome::ShutdownObservedBeforePark,
+        Duration::from_secs(2),
+    );
+    assert!(
+        !vm.test_wake_outcomes(0)
+            .contains(&ExplicitWakeOutcome::KfluxShutdownError),
+        "shutdown before park should not fall back to generic kFlux shutdown error. history={:?}",
+        vm.test_wake_outcomes(0)
+    );
+    assert!(
+        shutdown_elapsed < Duration::from_millis(250),
+        "shutdown should complete promptly once the pre-park gate is released. elapsed={shutdown_elapsed:?}, history={:?}, serial='{}'",
+        vm.test_wake_outcomes(0),
+        serial_text(&vm)
     );
 }
 

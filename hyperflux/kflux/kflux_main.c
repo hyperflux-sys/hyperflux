@@ -685,6 +685,15 @@ park:
 }
 
 /*
+ * kflux_start - Bootstrap attach path for cold vCPU threads.
+ *
+ * Cold vCPU threads call KFLUX_IOC_START before their first KVM_RUN.
+ * The waiter contract is identical to kflux_park(); the distinction is
+ * only the startup phase in which userspace invokes it.
+ */
+static long kflux_start(void) { return kflux_park(); }
+
+/*
  * kflux_ioctl - Handle ioctl commands from userspace
  */
 static long kflux_ioctl(struct file *file, unsigned int cmd,
@@ -698,9 +707,17 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
 
   switch (cmd) {
 
+  case KFLUX_IOC_START:
+    /*
+     * Bootstrap attach: cold vCPU threads park here before first KVM_RUN.
+     * Once the host grants a core, the thread resumes on that CPU.
+     */
+    return kflux_start();
+
   case KFLUX_IOC_PARK:
     /*
      * Self-dispatch next task and park (Caladan ksched_park pattern).
+     * This is the steady-state waiter path after guest-driven Yield/ParkAck.
      * Returns CPU id (>= 0) on successful wakeup, -EINTR on signal.
      */
     return kflux_park();

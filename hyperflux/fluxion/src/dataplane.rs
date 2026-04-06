@@ -1,10 +1,6 @@
 //! Runs on a dedicated core, busy-polling VM metrics from shared memory
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
-use std::sync::Arc;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
-
 use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE};
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::VcpuState;
@@ -13,6 +9,8 @@ use hyperflux_vmm::orchestrator::{
     VmSchedulingConfig,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
@@ -23,7 +21,6 @@ use crate::warm_pool::{WarmPool, WarmPoolConfig};
 /// Maximum number of retry attempts for a pending donor restore before quarantine.
 #[doc(hidden)]
 pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
-const KFLUX_WAKE_READY_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[cfg(any(test, feature = "testing"))]
 type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
@@ -1365,17 +1362,27 @@ impl Dataplane {
         vm_idx: usize,
         vcpu_id: usize,
         core_id: usize,
-        previous: VcpuState,
+        _previous: VcpuState,
     ) -> bool {
         #[cfg(feature = "lazy-mem")]
-        if matches!(previous, VcpuState::Dormant) && self.vms[vm_idx].has_persistent_thread(vcpu_id)
+        if matches!(_previous, VcpuState::Dormant)
+            && self.vms[vm_idx].has_persistent_thread(vcpu_id)
         {
             return self.vms[vm_idx].wake_dormant_persistent_vcpu(vcpu_id, core_id);
         }
 
         if let Some(kflux) = self.kflux.as_ref() {
             if let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) {
-                if !self.wait_for_kflux_waiter_ready(vm_idx, vcpu_id, tid, previous) {
+                if let Err(error) =
+                    self.vms[vm_idx].wait_for_kflux_waiter_ready(vcpu_id, "kFlux staged wake")
+                {
+                    warn!(
+                        vm_id = self.vms[vm_idx].id,
+                        vcpu_id,
+                        tid,
+                        %error,
+                        "kFlux waiter readiness probe failed"
+                    );
                     return false;
                 }
                 if let Err(e) = kflux.activate(tid, core_id) {
@@ -1399,60 +1406,6 @@ impl Dataplane {
         }
 
         self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id)
-    }
-
-    fn wait_for_kflux_waiter_ready(
-        &self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        tid: i32,
-        previous: VcpuState,
-    ) -> bool {
-        let Some(kflux) = self.kflux.as_ref() else {
-            return true;
-        };
-
-        if !matches!(previous, VcpuState::Yielded | VcpuState::Parked) {
-            return true;
-        }
-
-        let deadline = Instant::now() + KFLUX_WAKE_READY_TIMEOUT;
-        let mut spins = 0u32;
-        loop {
-            match kflux.is_parked_tid(tid) {
-                Ok(true) => return true,
-                Ok(false) => {}
-                Err(error) => {
-                    warn!(
-                        vm_id = self.vms[vm_idx].id,
-                        vcpu_id,
-                        tid,
-                        %error,
-                        "kFlux waiter readiness probe failed"
-                    );
-                    return false;
-                }
-            }
-
-            if Instant::now() >= deadline {
-                warn!(
-                    vm_id = self.vms[vm_idx].id,
-                    vcpu_id,
-                    tid,
-                    previous = ?previous,
-                    timeout_us = KFLUX_WAKE_READY_TIMEOUT.as_micros(),
-                    "timed out waiting for kFlux waiter to park before activate"
-                );
-                return false;
-            }
-
-            if spins < 128 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-            spins = spins.saturating_add(1);
-        }
     }
 
     #[doc(hidden)]
