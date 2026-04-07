@@ -26,7 +26,7 @@ use core::sync::atomic::AtomicU64;
 use hyperflux_common::{
     NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_RX_RING_OFFSET, NET_TX_RING_OFFSET,
     NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError, NetPacketDesc, NetRingHeader,
-    net::net_region_base,
+    layout::net_region_base,
 };
 
 use crate::sync::RawSpinLock;

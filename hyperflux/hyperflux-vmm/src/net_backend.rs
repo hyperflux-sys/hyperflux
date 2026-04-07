@@ -13,7 +13,7 @@ use tracing::debug;
 use hyperflux_common::{
     NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_REGION_SIZE, NET_RX_RING_OFFSET,
     NET_TX_RING_OFFSET, NetControlBlock, NetCtrlCmd, NetCtrlStatus, NetError as GuestNetError,
-    NetPacketDesc, NetRingHeader, PKT_FLAG_FIN, net::net_region_base,
+    NetPacketDesc, NetRingHeader, PKT_FLAG_FIN, layout::net_region_base,
 };
 
 /// VMM-side network backend.

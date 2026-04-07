@@ -163,8 +163,8 @@ pub const fn stack_pd_boundary(memory_size: u64) -> u64 {
     STACK_TOP + stack_pd_count(memory_size) as u64 * HUGE_PAGE_SIZE
 }
 
-pub const fn net_region_base(memory_size: u64) -> usize {
-    (memory_size - crate::net::NET_REGION_SIZE) as usize
+pub const fn net_region_base(memory_size: u64) -> u64 {
+    memory_size - crate::net::NET_REGION_SIZE
 }
 
 /// Returns the runtime heap pool start address (= stack_pd_boundary).
@@ -178,14 +178,14 @@ pub const fn heap_pool_start(memory_size: u64) -> usize {
 /// The heap ends at the net region base.
 #[inline]
 pub const fn heap_pool_end(memory_size: u64) -> usize {
-    net_region_base(memory_size)
+    net_region_base(memory_size) as usize
 }
 
 /// Maximum number of heap pages that can exist for MAX_SUPPORTED_MEMORY.
 /// Used to size the page allocator bitmap statically.
 pub const MAX_HEAP_PAGES: usize = {
     let max_boundary = STACK_TOP as usize + MAX_STACK_PT_PAGES * HUGE_PAGE_SIZE as usize;
-    (net_region_base(MAX_SUPPORTED_MEMORY) - max_boundary) / PAGE_SIZE
+    (net_region_base(MAX_SUPPORTED_MEMORY) as usize - max_boundary) / PAGE_SIZE
 };
 
 // Compile-time validation of memory layout invariants
@@ -196,8 +196,7 @@ const _: () = assert!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE) > STACK_TOP as usi
 const _: () =
     assert!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > heap_pool_start(DEFAULT_VM_MEMORY_SIZE));
 const _: () = assert!(
-    net_region_base(DEFAULT_VM_MEMORY_SIZE) + crate::net::NET_REGION_SIZE as usize
-        == DEFAULT_VM_MEMORY_SIZE as usize
+    net_region_base(DEFAULT_VM_MEMORY_SIZE) + crate::net::NET_REGION_SIZE == DEFAULT_VM_MEMORY_SIZE
 );
 // Boot info page fits in the gap between PT_END and GDT_ADDR
 const _: () = assert!(BOOT_INFO_ADDR >= PT_END);
