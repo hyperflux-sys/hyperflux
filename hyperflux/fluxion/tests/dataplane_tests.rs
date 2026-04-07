@@ -2446,11 +2446,22 @@ fn test_cmd_bench_metrics_includes_startup_breakdown_and_provenance() {
 
     let gpa = hyperflux_common::METRICS_BASE as usize;
     let mem = vm.vm.memory_mut().as_mut_slice();
-    mem[gpa + 16..gpa + 24].copy_from_slice(&0i64.to_le_bytes());
-    mem[gpa + 32..gpa + 36].copy_from_slice(&1u32.to_le_bytes());
-    mem[gpa + 36..gpa + 40].copy_from_slice(&hyperflux_common::METRICS_FLAG_SEALED.to_le_bytes());
-    mem[gpa + 64..gpa + 66].copy_from_slice(&hyperflux_common::PROBE_BOOT_COMPLETE.to_le_bytes());
-    mem[gpa + 66..gpa + 74].copy_from_slice(&2_000_000u64.to_le_bytes());
+    mem[gpa + hyperflux_common::MetricsBlockHeader::TSC_OFFSET_OFFSET
+        ..gpa + hyperflux_common::MetricsBlockHeader::TSC_OFFSET_END]
+        .copy_from_slice(&0i64.to_le_bytes());
+    mem[gpa + hyperflux_common::MetricsBlockHeader::PROBE_COUNT_OFFSET
+        ..gpa + hyperflux_common::MetricsBlockHeader::PROBE_COUNT_END]
+        .copy_from_slice(&1u32.to_le_bytes());
+    mem[gpa + hyperflux_common::MetricsBlockHeader::FLAGS_OFFSET
+        ..gpa + hyperflux_common::MetricsBlockHeader::FLAGS_END]
+        .copy_from_slice(&hyperflux_common::METRICS_FLAG_SEALED.to_le_bytes());
+    let probe_offset = gpa + hyperflux_common::MetricsBlockHeader::probe_offset(0);
+    mem[probe_offset + hyperflux_common::MetricsProbe::PROBE_ID_OFFSET
+        ..probe_offset + hyperflux_common::MetricsProbe::PROBE_ID_END]
+        .copy_from_slice(&hyperflux_common::PROBE_BOOT_COMPLETE.to_le_bytes());
+    mem[probe_offset + hyperflux_common::MetricsProbe::TSC_OFFSET
+        ..probe_offset + hyperflux_common::MetricsProbe::TSC_END]
+        .copy_from_slice(&2_000_000u64.to_le_bytes());
 
     let dataplane = test_dataplane(vec![1], vec![vm]);
     let response = dataplane.cmd_bench_metrics(0);

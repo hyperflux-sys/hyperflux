@@ -184,8 +184,7 @@ pub fn capture_tsc_offset(vcpu_fd: &VcpuFd) -> Result<i64, std::io::Error> {
 /// Initialize a per-vCPU metrics block at the canonical GPA.
 ///
 /// Writes a [`MetricsBlockHeader`] at `metrics_block_addr(vcpu_id)` and zeros
-/// the probe area (bytes 64..4096) so stale data from previous VM runs
-/// doesn't appear valid.
+/// the probe area so stale data from previous VM runs doesn't appear valid.
 pub fn init_metrics_block(
     memory: &mut MemoryRegion,
     vcpu_id: u32,
@@ -207,8 +206,11 @@ pub fn init_metrics_block(
 
     memory.write_at(gpa, &header.to_bytes())?;
 
-    let probe_area = [0u8; METRICS_BLOCK_SIZE - 64];
-    memory.write_at(gpa + 64, &probe_area)?;
+    let probe_area = [0u8; METRICS_BLOCK_SIZE - MetricsBlockHeader::BYTE_LEN];
+    memory.write_at(
+        gpa + MetricsBlockHeader::PROBE_AREA_OFFSET as u64,
+        &probe_area,
+    )?;
 
     Ok(())
 }
@@ -238,7 +240,10 @@ pub fn collect_metrics_with_startup(
         return None;
     }
 
-    let header_bytes: &[u8; 64] = slice[gpa..gpa + 64].try_into().ok()?;
+    let header_bytes: &[u8; MetricsBlockHeader::BYTE_LEN] = slice
+        [gpa..gpa + MetricsBlockHeader::BYTE_LEN]
+        .try_into()
+        .ok()?;
     let header = MetricsBlockHeader::from_bytes(header_bytes);
 
     if header.magic != METRICS_MAGIC {
@@ -255,16 +260,22 @@ pub fn collect_metrics_with_startup(
 
     let probe_count = (header.probe_count as usize).min(MAX_PROBES_PER_BLOCK);
     let tsc_offset = header.tsc_offset;
-    let probe_size = core::mem::size_of::<MetricsProbe>();
-
     let mut probes = Vec::with_capacity(probe_count);
     for i in 0..probe_count {
-        let offset = gpa + 64 + i * probe_size;
-        if offset + probe_size > slice.len() {
+        let offset = gpa + MetricsBlockHeader::probe_offset(i);
+        if offset + MetricsProbe::BYTE_LEN > slice.len() {
             break;
         }
-        let probe_id = u16::from_le_bytes(slice[offset..offset + 2].try_into().unwrap());
-        let tsc = u64::from_le_bytes(slice[offset + 2..offset + 10].try_into().unwrap());
+        let probe_id = u16::from_le_bytes(
+            slice[offset + MetricsProbe::PROBE_ID_OFFSET..offset + MetricsProbe::PROBE_ID_END]
+                .try_into()
+                .unwrap(),
+        );
+        let tsc = u64::from_le_bytes(
+            slice[offset + MetricsProbe::TSC_OFFSET..offset + MetricsProbe::TSC_END]
+                .try_into()
+                .unwrap(),
+        );
 
         let host_ns = guest_tsc_to_host_ns(tsc, tsc_offset, host_tsc_khz);
         probes.push(ResolvedProbe {
@@ -377,8 +388,10 @@ mod tests {
     }
 
     fn write_probe(mem: &mut [u8], offset: usize, probe_id: u16, tsc: u64) {
-        mem[offset..offset + 2].copy_from_slice(&probe_id.to_le_bytes());
-        mem[offset + 2..offset + 10].copy_from_slice(&tsc.to_le_bytes());
+        mem[offset + MetricsProbe::PROBE_ID_OFFSET..offset + MetricsProbe::PROBE_ID_END]
+            .copy_from_slice(&probe_id.to_le_bytes());
+        mem[offset + MetricsProbe::TSC_OFFSET..offset + MetricsProbe::TSC_END]
+            .copy_from_slice(&tsc.to_le_bytes());
     }
 
     #[test]
@@ -389,7 +402,10 @@ mod tests {
 
         let slice = memory.as_slice();
         let gpa = METRICS_BASE as usize;
-        let header_bytes: [u8; 64] = slice[gpa..gpa + 64].try_into().unwrap();
+        let header_bytes: [u8; MetricsBlockHeader::BYTE_LEN] = slice
+            [gpa..gpa + MetricsBlockHeader::BYTE_LEN]
+            .try_into()
+            .unwrap();
         let header = MetricsBlockHeader::from_bytes(&header_bytes);
 
         assert_eq!(header.magic, METRICS_MAGIC);
@@ -400,7 +416,8 @@ mod tests {
         assert_eq!(header.probe_count, 0);
         assert_eq!(header.flags, 0);
 
-        let probe_area = &slice[gpa + 64..gpa + METRICS_BLOCK_SIZE];
+        let probe_area =
+            &slice[gpa + MetricsBlockHeader::PROBE_AREA_OFFSET..gpa + METRICS_BLOCK_SIZE];
         assert!(probe_area.iter().all(|&b| b == 0), "probe area not zeroed");
     }
 
@@ -413,12 +430,30 @@ mod tests {
         let gpa = METRICS_BASE as usize;
         let mem = memory.as_mut_slice();
 
-        mem[gpa + 32..gpa + 36].copy_from_slice(&3u32.to_le_bytes());
-        mem[gpa + 36..gpa + 40].copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
+        mem[gpa + MetricsBlockHeader::PROBE_COUNT_OFFSET
+            ..gpa + MetricsBlockHeader::PROBE_COUNT_END]
+            .copy_from_slice(&3u32.to_le_bytes());
+        mem[gpa + MetricsBlockHeader::FLAGS_OFFSET..gpa + MetricsBlockHeader::FLAGS_END]
+            .copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
 
-        write_probe(mem, gpa + 64, 0x0001, 1_000_000);
-        write_probe(mem, gpa + 74, 0x0002, 1_500_000);
-        write_probe(mem, gpa + 84, 0x0003, 2_200_000);
+        write_probe(
+            mem,
+            gpa + MetricsBlockHeader::probe_offset(0),
+            0x0001,
+            1_000_000,
+        );
+        write_probe(
+            mem,
+            gpa + MetricsBlockHeader::probe_offset(1),
+            0x0002,
+            1_500_000,
+        );
+        write_probe(
+            mem,
+            gpa + MetricsBlockHeader::probe_offset(2),
+            0x0003,
+            2_200_000,
+        );
 
         let result = collect_metrics(&memory, 0, 3_200_000);
         assert!(result.is_some(), "collect_metrics returned None");
@@ -454,11 +489,14 @@ mod tests {
 
         let gpa = METRICS_BASE as usize;
         let mem = memory.as_mut_slice();
-        mem[gpa + 32..gpa + 36].copy_from_slice(&1u32.to_le_bytes());
-        mem[gpa + 36..gpa + 40].copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
+        mem[gpa + MetricsBlockHeader::PROBE_COUNT_OFFSET
+            ..gpa + MetricsBlockHeader::PROBE_COUNT_END]
+            .copy_from_slice(&1u32.to_le_bytes());
+        mem[gpa + MetricsBlockHeader::FLAGS_OFFSET..gpa + MetricsBlockHeader::FLAGS_END]
+            .copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
         write_probe(
             mem,
-            gpa + 64,
+            gpa + MetricsBlockHeader::probe_offset(0),
             hyperflux_common::metrics::PROBE_APP_BASE,
             1_500_000,
         );
@@ -476,9 +514,17 @@ mod tests {
 
         let gpa = METRICS_BASE as usize;
         let mem = memory.as_mut_slice();
-        mem[gpa + 32..gpa + 36].copy_from_slice(&1u32.to_le_bytes());
-        mem[gpa + 36..gpa + 40].copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
-        write_probe(mem, gpa + 64, PROBE_BOOT_COMPLETE, 2_000_000);
+        mem[gpa + MetricsBlockHeader::PROBE_COUNT_OFFSET
+            ..gpa + MetricsBlockHeader::PROBE_COUNT_END]
+            .copy_from_slice(&1u32.to_le_bytes());
+        mem[gpa + MetricsBlockHeader::FLAGS_OFFSET..gpa + MetricsBlockHeader::FLAGS_END]
+            .copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
+        write_probe(
+            mem,
+            gpa + MetricsBlockHeader::probe_offset(0),
+            PROBE_BOOT_COMPLETE,
+            2_000_000,
+        );
 
         let startup = StartupHostTimestamps {
             create_started_tsc: 100_000,
@@ -520,7 +566,10 @@ mod tests {
 
         let slice = memory.as_slice();
         let gpa = METRICS_BASE as usize;
-        let header_bytes: [u8; 64] = slice[gpa..gpa + 64].try_into().unwrap();
+        let header_bytes: [u8; MetricsBlockHeader::BYTE_LEN] = slice
+            [gpa..gpa + MetricsBlockHeader::BYTE_LEN]
+            .try_into()
+            .unwrap();
         let header = MetricsBlockHeader::from_bytes(&header_bytes);
 
         assert_eq!(header.tsc_offset, 0);
@@ -538,12 +587,15 @@ mod tests {
         {
             let mem = memory.as_mut_slice();
             let probe_count = MAX_PROBES_PER_BLOCK as u32;
-            mem[gpa + 32..gpa + 36].copy_from_slice(&probe_count.to_le_bytes());
-            mem[gpa + 36..gpa + 40].copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
+            mem[gpa + MetricsBlockHeader::PROBE_COUNT_OFFSET
+                ..gpa + MetricsBlockHeader::PROBE_COUNT_END]
+                .copy_from_slice(&probe_count.to_le_bytes());
+            mem[gpa + MetricsBlockHeader::FLAGS_OFFSET..gpa + MetricsBlockHeader::FLAGS_END]
+                .copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
 
             for i in 0..MAX_PROBES_PER_BLOCK {
-                let offset = gpa + 64 + i * 10;
-                if offset + 10 > mem.len() {
+                let offset = gpa + MetricsBlockHeader::probe_offset(i);
+                if offset + MetricsProbe::BYTE_LEN > mem.len() {
                     break;
                 }
                 write_probe(mem, offset, i as u16, (i as u64 + 1) * 1_000);
@@ -558,7 +610,8 @@ mod tests {
 
         {
             let mem = memory.as_mut_slice();
-            mem[gpa + 32..gpa + 36]
+            mem[gpa + MetricsBlockHeader::PROBE_COUNT_OFFSET
+                ..gpa + MetricsBlockHeader::PROBE_COUNT_END]
                 .copy_from_slice(&(MAX_PROBES_PER_BLOCK as u32 + 1).to_le_bytes());
         }
 

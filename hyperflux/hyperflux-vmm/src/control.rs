@@ -74,12 +74,17 @@ fn unpack_state(val: u64) -> (u64, usize) {
 #[inline]
 fn read_timing_word(block: &VcpuControlBlock, word_idx: usize) -> u32 {
     let base = ptr::addr_of!(block.extension_bytes).cast::<u8>();
-    unsafe { ptr::read_volatile(base.add(word_idx * 4).cast::<u32>()) }
+    unsafe {
+        ptr::read_volatile(
+            base.add(VcpuControlTiming::word_byte_offset(word_idx))
+                .cast::<u32>(),
+        )
+    }
 }
 
 #[inline]
 fn read_raw_timing_seq(block: &VcpuControlBlock) -> u32 {
-    read_timing_word(block, 4)
+    read_timing_word(block, VcpuControlTiming::EVENT_SEQ_WORD_INDEX)
 }
 
 fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming::BYTE_LEN] {
@@ -93,17 +98,19 @@ fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming:
         compiler_fence(Ordering::Acquire);
 
         let mut bytes = [0u8; VcpuControlTiming::BYTE_LEN];
-        for word_idx in 0..4 {
+        for word_idx in 0..VcpuControlTiming::PAYLOAD_WORD_COUNT {
             let word = read_timing_word(block, word_idx);
-            let start = word_idx * 4;
-            bytes[start..start + 4].copy_from_slice(&word.to_le_bytes());
+            let start = VcpuControlTiming::word_byte_offset(word_idx);
+            bytes[start..start + VcpuControlTiming::WORD_BYTE_LEN]
+                .copy_from_slice(&word.to_le_bytes());
         }
 
         compiler_fence(Ordering::Acquire);
 
         let seq_after = read_raw_timing_seq(block);
         if seq_before == seq_after && !VcpuControlTiming::raw_event_seq_in_progress(seq_after) {
-            bytes[16..20].copy_from_slice(&seq_after.to_le_bytes());
+            bytes[VcpuControlTiming::EVENT_SEQ_OFFSET..VcpuControlTiming::EVENT_SEQ_END]
+                .copy_from_slice(&seq_after.to_le_bytes());
             return bytes;
         }
 

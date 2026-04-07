@@ -289,29 +289,84 @@ pub struct MetricsBlockHeader {
 }
 
 impl MetricsBlockHeader {
-    pub fn to_bytes(&self) -> [u8; 64] {
-        let mut bytes = [0u8; 64];
-        bytes[0..8].copy_from_slice(&self.magic.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.version.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.vcpu_id.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.tsc_offset.to_le_bytes());
-        bytes[24..32].copy_from_slice(&self.host_tsc_khz.to_le_bytes());
-        bytes[32..36].copy_from_slice(&self.probe_count.to_le_bytes());
-        bytes[36..40].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[40..64].copy_from_slice(&self.reserved);
+    pub const BYTE_LEN: usize = core::mem::size_of::<Self>();
+    pub const MAGIC_OFFSET: usize = core::mem::offset_of!(Self, magic);
+    pub const MAGIC_END: usize = Self::MAGIC_OFFSET + core::mem::size_of::<u64>();
+    pub const VERSION_OFFSET: usize = core::mem::offset_of!(Self, version);
+    pub const VERSION_END: usize = Self::VERSION_OFFSET + core::mem::size_of::<u32>();
+    pub const VCPU_ID_OFFSET: usize = core::mem::offset_of!(Self, vcpu_id);
+    pub const VCPU_ID_END: usize = Self::VCPU_ID_OFFSET + core::mem::size_of::<u32>();
+    pub const TSC_OFFSET_OFFSET: usize = core::mem::offset_of!(Self, tsc_offset);
+    pub const TSC_OFFSET_END: usize = Self::TSC_OFFSET_OFFSET + core::mem::size_of::<i64>();
+    pub const HOST_TSC_KHZ_OFFSET: usize = core::mem::offset_of!(Self, host_tsc_khz);
+    pub const HOST_TSC_KHZ_END: usize = Self::HOST_TSC_KHZ_OFFSET + core::mem::size_of::<u64>();
+    pub const PROBE_COUNT_OFFSET: usize = core::mem::offset_of!(Self, probe_count);
+    pub const PROBE_COUNT_END: usize = Self::PROBE_COUNT_OFFSET + core::mem::size_of::<u32>();
+    pub const FLAGS_OFFSET: usize = core::mem::offset_of!(Self, flags);
+    pub const FLAGS_END: usize = Self::FLAGS_OFFSET + core::mem::size_of::<u32>();
+    pub const RESERVED_OFFSET: usize = core::mem::offset_of!(Self, reserved);
+    pub const RESERVED_END: usize = Self::RESERVED_OFFSET + core::mem::size_of::<[u8; 24]>();
+    pub const PROBE_AREA_OFFSET: usize = Self::BYTE_LEN;
+
+    #[inline]
+    pub const fn probe_offset(index: usize) -> usize {
+        Self::PROBE_AREA_OFFSET + index * MetricsProbe::BYTE_LEN
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut bytes = [0u8; Self::BYTE_LEN];
+        bytes[Self::MAGIC_OFFSET..Self::MAGIC_END].copy_from_slice(&self.magic.to_le_bytes());
+        bytes[Self::VERSION_OFFSET..Self::VERSION_END].copy_from_slice(&self.version.to_le_bytes());
+        bytes[Self::VCPU_ID_OFFSET..Self::VCPU_ID_END].copy_from_slice(&self.vcpu_id.to_le_bytes());
+        bytes[Self::TSC_OFFSET_OFFSET..Self::TSC_OFFSET_END]
+            .copy_from_slice(&self.tsc_offset.to_le_bytes());
+        bytes[Self::HOST_TSC_KHZ_OFFSET..Self::HOST_TSC_KHZ_END]
+            .copy_from_slice(&self.host_tsc_khz.to_le_bytes());
+        bytes[Self::PROBE_COUNT_OFFSET..Self::PROBE_COUNT_END]
+            .copy_from_slice(&self.probe_count.to_le_bytes());
+        bytes[Self::FLAGS_OFFSET..Self::FLAGS_END].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[Self::RESERVED_OFFSET..Self::RESERVED_END].copy_from_slice(&self.reserved);
         bytes
     }
 
-    pub fn from_bytes(bytes: &[u8; 64]) -> Self {
-        let magic = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let vcpu_id = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-        let tsc_offset = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
-        let host_tsc_khz = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        let probe_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
-        let flags = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+    pub fn from_bytes(bytes: &[u8; Self::BYTE_LEN]) -> Self {
+        let magic = u64::from_le_bytes(
+            bytes[Self::MAGIC_OFFSET..Self::MAGIC_END]
+                .try_into()
+                .unwrap(),
+        );
+        let version = u32::from_le_bytes(
+            bytes[Self::VERSION_OFFSET..Self::VERSION_END]
+                .try_into()
+                .unwrap(),
+        );
+        let vcpu_id = u32::from_le_bytes(
+            bytes[Self::VCPU_ID_OFFSET..Self::VCPU_ID_END]
+                .try_into()
+                .unwrap(),
+        );
+        let tsc_offset = i64::from_le_bytes(
+            bytes[Self::TSC_OFFSET_OFFSET..Self::TSC_OFFSET_END]
+                .try_into()
+                .unwrap(),
+        );
+        let host_tsc_khz = u64::from_le_bytes(
+            bytes[Self::HOST_TSC_KHZ_OFFSET..Self::HOST_TSC_KHZ_END]
+                .try_into()
+                .unwrap(),
+        );
+        let probe_count = u32::from_le_bytes(
+            bytes[Self::PROBE_COUNT_OFFSET..Self::PROBE_COUNT_END]
+                .try_into()
+                .unwrap(),
+        );
+        let flags = u32::from_le_bytes(
+            bytes[Self::FLAGS_OFFSET..Self::FLAGS_END]
+                .try_into()
+                .unwrap(),
+        );
         let mut reserved = [0u8; 24];
-        reserved.copy_from_slice(&bytes[40..64]);
+        reserved.copy_from_slice(&bytes[Self::RESERVED_OFFSET..Self::RESERVED_END]);
         Self {
             magic,
             version,
@@ -333,12 +388,23 @@ pub struct MetricsProbe {
     pub tsc: u64,
 }
 
-pub const MAX_PROBES_PER_BLOCK: usize = (METRICS_BLOCK_SIZE
-    - core::mem::size_of::<MetricsBlockHeader>())
-    / core::mem::size_of::<MetricsProbe>();
+impl MetricsProbe {
+    pub const BYTE_LEN: usize = core::mem::size_of::<Self>();
+    pub const PROBE_ID_OFFSET: usize = core::mem::offset_of!(Self, probe_id);
+    pub const PROBE_ID_END: usize = Self::PROBE_ID_OFFSET + core::mem::size_of::<u16>();
+    pub const TSC_OFFSET: usize = core::mem::offset_of!(Self, tsc);
+    pub const TSC_END: usize = Self::TSC_OFFSET + core::mem::size_of::<u64>();
+}
 
-const _: () = assert!(core::mem::size_of::<MetricsBlockHeader>() == 64);
-const _: () = assert!(core::mem::size_of::<MetricsProbe>() == 10);
+pub const MAX_PROBES_PER_BLOCK: usize =
+    (METRICS_BLOCK_SIZE - MetricsBlockHeader::BYTE_LEN) / MetricsProbe::BYTE_LEN;
+
+const _: () = assert!(MetricsBlockHeader::BYTE_LEN == 64);
+const _: () = assert!(MetricsBlockHeader::PROBE_COUNT_OFFSET == 32);
+const _: () = assert!(MetricsBlockHeader::FLAGS_OFFSET == 36);
+const _: () = assert!(MetricsBlockHeader::PROBE_AREA_OFFSET == 64);
+const _: () = assert!(MetricsProbe::BYTE_LEN == 10);
+const _: () = assert!(MetricsProbe::TSC_OFFSET == 2);
 const _: () = assert!(MAX_PROBES_PER_BLOCK == 403);
 
 /// Computed memory layout for a VM configuration.
@@ -972,6 +1038,19 @@ mod tests {
             metrics_block_addr(3),
             METRICS_BASE + 3 * METRICS_BLOCK_SIZE as u64
         );
+    }
+
+    #[test]
+    fn test_metrics_block_layout_helpers_match_wire_image() {
+        assert_eq!(MetricsBlockHeader::BYTE_LEN, 64);
+        assert_eq!(MetricsBlockHeader::PROBE_COUNT_OFFSET, 32);
+        assert_eq!(MetricsBlockHeader::FLAGS_OFFSET, 36);
+        assert_eq!(MetricsBlockHeader::PROBE_AREA_OFFSET, 64);
+        assert_eq!(MetricsBlockHeader::probe_offset(2), 84);
+
+        assert_eq!(MetricsProbe::BYTE_LEN, 10);
+        assert_eq!(MetricsProbe::PROBE_ID_OFFSET, 0);
+        assert_eq!(MetricsProbe::TSC_OFFSET, 2);
     }
 
     #[test]
