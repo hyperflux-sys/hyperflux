@@ -26,8 +26,8 @@ const TEST_MEMORY: u64 = 32 * MB;
 static SIGUSR1_INIT: Once = Once::new();
 
 fn install_sigusr1_handler() {
-    SIGUSR1_INIT.call_once(|| unsafe {
-        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    SIGUSR1_INIT.call_once(|| {
+        hyperflux_vmm::kflux::install_sigusr1_handler().expect("install SIGUSR1 handler");
     });
 }
 

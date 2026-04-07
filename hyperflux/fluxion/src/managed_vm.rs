@@ -32,6 +32,7 @@ use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT};
 /// Serial port for output.
 const SERIAL_PORT: u16 = 0x3F8;
 const KFLUX_WAIT_READY_TIMEOUT: Duration = Duration::from_millis(10);
+const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -685,8 +686,12 @@ impl ManagedVm {
 
             // ── Phase 3: grant the boot-selected cores ──
             for &(vcpu_id, core_id) in boot_pins {
-                let tid = self.vcpu_tids[vcpu_id];
-                kflux.activate(tid, core_id)?;
+                if vcpu_id == 0 {
+                    self.grant_kflux_waiter_on_core(vcpu_id, core_id, "cold kFlux bootstrap")?;
+                } else {
+                    let tid = self.vcpu_tids[vcpu_id];
+                    kflux.activate(tid, core_id)?;
+                }
             }
 
             debug!(
@@ -991,6 +996,61 @@ impl ManagedVm {
             if Instant::now() >= deadline {
                 return Err(hyperflux_vmm::Error::InvalidConfig(format!(
                     "{context}: timed out waiting for kFlux waiter tid {tid} to park"
+                )));
+            }
+
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn grant_kflux_waiter_on_core(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+        context: &str,
+    ) -> hyperflux_vmm::Result<()> {
+        self.wait_for_kflux_waiter_ready(vcpu_id, context)?;
+
+        let Some(kflux) = self.kflux.as_ref() else {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: kFlux handle unavailable for vCPU {vcpu_id}"
+            )));
+        };
+        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: missing vCPU tid for vCPU {vcpu_id}"
+            )));
+        };
+        if tid <= 0 {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: invalid vCPU tid {tid} for vCPU {vcpu_id}"
+            )));
+        }
+
+        let deadline = Instant::now() + KFLUX_GRANT_CONSUME_TIMEOUT;
+        let mut spins = 0u32;
+
+        loop {
+            kflux.activate(tid, core_id)?;
+
+            match kflux.is_parked_tid(tid) {
+                Ok(false) => return Ok(()),
+                Ok(true) => {}
+                Err(error) => {
+                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "{context}: failed to probe kFlux waiter exit for tid {tid}: {error}"
+                    )));
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                    "{context}: timed out waiting for tid {tid} to leave the kFlux waiter state on core {core_id}"
                 )));
             }
 

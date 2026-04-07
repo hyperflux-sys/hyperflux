@@ -74,9 +74,7 @@ fn main() {
     // Without this, the default SIGUSR1 action would terminate the process.
     // (KfluxHandle::open() also installs this, but we need it even when
     // kFlux is unavailable.)
-    unsafe {
-        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
-    }
+    hyperflux_vmm::kflux::install_sigusr1_handler().expect("install SIGUSR1 handler");
 
     // 1. Scan CPU topology
     let topo = Topology::scan().expect("Failed to scan CPU topology");

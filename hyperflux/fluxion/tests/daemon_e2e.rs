@@ -53,8 +53,8 @@ fn kflux_integration_enabled() -> bool {
 }
 
 fn install_sigusr1_handler() {
-    SIGUSR1_INIT.call_once(|| unsafe {
-        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+    SIGUSR1_INIT.call_once(|| {
+        hyperflux_vmm::kflux::install_sigusr1_handler().expect("install SIGUSR1 handler");
     });
 }
 
@@ -373,9 +373,23 @@ impl Drop for FluxionDaemonHandle {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Returns the cores visible to this process (via `sched_getaffinity`).
+/// Returns the VM-safe cores visible to this process after reserving cores 0
+/// and 1 for the in-process daemon's control/dataplane threads.
 fn available_cores() -> Vec<usize> {
-    hyperflux_vmm::VCpu::get_current_affinity().unwrap_or_else(|_| vec![0])
+    let affinity = hyperflux_vmm::VCpu::get_current_affinity().unwrap_or_else(|_| vec![0]);
+    let reserved: Vec<usize> = affinity
+        .iter()
+        .copied()
+        .filter(|core| *core == 0 || *core == 1)
+        .collect();
+    if let Some(&core) = reserved.first() {
+        hyperflux_vmm::VCpu::pin_to_core(core)
+            .expect("pin daemon e2e test thread away from VM cores");
+    }
+    affinity
+        .into_iter()
+        .filter(|core| *core != 0 && *core != 1)
+        .collect()
 }
 
 /// Send a `Create` command and assert success, returning the assigned VM ID.
@@ -609,14 +623,14 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     };
 
     let cores = available_cores();
-    if cores.len() < 4 {
-        eprintln!("SKIP: need at least 4 cores for stop-latency daemon e2e test");
+    if cores.len() < 2 {
+        eprintln!("SKIP: need at least 2 VM-safe cores for stop-latency daemon e2e test");
         return;
     }
 
     let _snapshot_guard = ShutdownSnapshotIntervalGuard::set(25);
-    let vm_core = cores[2];
-    let wake_core = cores[3];
+    let vm_core = cores[0];
+    let wake_core = cores[1];
     let daemon = FluxionDaemonHandle::spawn(vec![vm_core, wake_core]);
 
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
@@ -696,19 +710,12 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     };
 
     let cores = available_cores();
-    if cores.len() < 3 {
-        eprintln!("SKIP: need at least 3 cores for two-VM daemon e2e test");
+    if cores.len() < 2 {
+        eprintln!("SKIP: need at least 2 VM-safe cores for two-VM daemon e2e test");
         return;
     }
 
-    // Leave core 0 and 1 for daemon (ctrl + dp), give VMs cores 2+
-    let vm_cores: Vec<usize> = cores.iter().copied().skip(2).collect();
-    if vm_cores.is_empty() {
-        eprintln!("SKIP: no VM cores available after daemon reservation");
-        return;
-    }
-
-    let daemon = FluxionDaemonHandle::spawn(vm_cores);
+    let daemon = FluxionDaemonHandle::spawn(cores);
 
     // Create two VMs
     let vm0 = daemon.send_cmd(&ApiCommand::Create {

@@ -14,8 +14,8 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::{Error, Result};
 
@@ -125,6 +125,32 @@ pub struct KfluxHandle {
 unsafe impl Send for KfluxHandle {}
 unsafe impl Sync for KfluxHandle {}
 
+extern "C" fn noop_sigusr1_handler(_: libc::c_int) {}
+
+/// Install a no-op SIGUSR1 handler so SIGUSR1 interrupts `KVM_RUN` without
+/// terminating the process.
+pub fn install_sigusr1_handler() -> Result<()> {
+    static INSTALL_RESULT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
+    match INSTALL_RESULT.get_or_init(|| unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = noop_sigusr1_handler as usize;
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) != 0 {
+            Err(format!(
+                "failed to install SIGUSR1 handler: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
+    }) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Error::InvalidConfig(error.clone())),
+    }
+}
+
 impl KfluxHandle {
     /// Open the kFlux device and mmap shared memory.
     ///
@@ -137,9 +163,7 @@ impl KfluxHandle {
         // Install a no-op SIGUSR1 handler before any kFlux operations.
         // kFlux's deactivation path sends SIGUSR1 to vCPU threads to force
         // VMExit from KVM_RUN. The VMM must handle this transparently.
-        unsafe {
-            libc::signal(libc::SIGUSR1, libc::SIG_IGN);
-        }
+        install_sigusr1_handler()?;
 
         let dev_file = OpenOptions::new()
             .read(true)

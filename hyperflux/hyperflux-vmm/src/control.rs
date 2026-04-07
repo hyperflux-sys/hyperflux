@@ -1,5 +1,6 @@
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use hyperflux_common::{
@@ -236,10 +237,17 @@ pub struct ControlPlane {
     /// Bounded allowance for stale ParkAck statuses that can still arrive
     /// after a host-owned cancel or wake of a previously parked vCPU.
     stale_park_status_budget: Vec<AtomicU64>,
+    /// Host-side wait surface for affinity-backed explicit-wake waits.
+    wake_waiters: Vec<WakeCompletionWaiter>,
     /// Raw pointer to the mmap'd control region in VM memory.
     control_region: *mut u8,
     /// Number of vCPUs managed.
     num_vcpus: usize,
+}
+
+struct WakeCompletionWaiter {
+    lock: Mutex<()>,
+    cvar: Condvar,
 }
 
 impl ControlPlane {
@@ -259,11 +267,18 @@ impl ControlPlane {
         let wake_completions: Vec<AtomicU64> = (0..num_vcpus).map(|_| AtomicU64::new(0)).collect();
         let stale_park_status_budget: Vec<AtomicU64> =
             (0..num_vcpus).map(|_| AtomicU64::new(0)).collect();
+        let wake_waiters: Vec<WakeCompletionWaiter> = (0..num_vcpus)
+            .map(|_| WakeCompletionWaiter {
+                lock: Mutex::new(()),
+                cvar: Condvar::new(),
+            })
+            .collect();
 
         Self {
             vcpu_states,
             wake_completions,
             stale_park_status_budget,
+            wake_waiters,
             control_region,
             num_vcpus,
         }
@@ -276,6 +291,7 @@ impl ControlPlane {
             vcpu_states: Vec::new(),
             wake_completions: Vec::new(),
             stale_park_status_budget: Vec::new(),
+            wake_waiters: Vec::new(),
             control_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
@@ -633,6 +649,9 @@ impl ControlPlane {
 
     pub fn complete_wake(&self, vcpu_id: usize) {
         self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
+        if let Some(waiter) = self.wake_waiters.get(vcpu_id) {
+            waiter.cvar.notify_all();
+        }
     }
 
     /// Block the caller while this vCPU remains in the explicit wait-for-wake
@@ -648,6 +667,8 @@ impl ControlPlane {
     where
         F: FnMut() -> bool,
     {
+        let waiter = &self.wake_waiters[vcpu_id];
+        let mut guard = waiter.lock.lock().expect("wake waiter mutex poisoned");
         loop {
             if self.wake_completion_seq(vcpu_id) != observed_seq {
                 return true;
@@ -655,7 +676,11 @@ impl ControlPlane {
             if should_stop() {
                 return false;
             }
-            std::thread::yield_now();
+            let (next_guard, _) = waiter
+                .cvar
+                .wait_timeout(guard, Duration::from_micros(200))
+                .expect("wake waiter mutex poisoned during wait");
+            guard = next_guard;
         }
     }
 
