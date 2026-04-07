@@ -246,49 +246,60 @@ fn cycles_to_ns(cycles: u64, tsc_khz: u64) -> u64 {
 fn write_timing_word(block: *mut hyperflux_common::VcpuControlBlock, word_idx: usize, value: u32) {
     let base = unsafe { ptr::addr_of_mut!((*block).extension_bytes).cast::<u8>() };
     unsafe {
-        ptr::write_volatile(base.add(word_idx * 4).cast::<u32>(), value);
+        ptr::write_volatile(
+            base.add(VcpuControlTiming::word_byte_offset(word_idx))
+                .cast::<u32>(),
+            value,
+        );
     }
+}
+
+#[inline]
+fn write_timing_u64(
+    block: *mut hyperflux_common::VcpuControlBlock,
+    byte_offset: usize,
+    value: u64,
+) {
+    let bytes = value.to_le_bytes();
+    let word_idx = VcpuControlTiming::word_index(byte_offset);
+    write_timing_word(
+        block,
+        word_idx,
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+    );
+    write_timing_word(
+        block,
+        word_idx + 1,
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+    );
 }
 
 fn write_timing_snapshot(
     block: *mut hyperflux_common::VcpuControlBlock,
     timing: VcpuControlTiming,
 ) {
-    let inactive_queue_delay_ns = timing.inactive_queue_delay_ns.to_le_bytes();
-    let last_park_latency_ns = timing.last_park_latency_ns.to_le_bytes();
-
     write_timing_word(
         block,
-        4,
+        VcpuControlTiming::EVENT_SEQ_WORD_INDEX,
         VcpuControlTiming::encode_event_seq(timing.event_seq, true),
     );
     compiler_fence(Ordering::Release);
 
-    write_timing_word(
+    write_timing_u64(
         block,
-        0,
-        u32::from_le_bytes(inactive_queue_delay_ns[0..4].try_into().unwrap()),
+        VcpuControlTiming::INACTIVE_QUEUE_DELAY_OFFSET,
+        timing.inactive_queue_delay_ns,
     );
-    write_timing_word(
+    write_timing_u64(
         block,
-        1,
-        u32::from_le_bytes(inactive_queue_delay_ns[4..8].try_into().unwrap()),
-    );
-    write_timing_word(
-        block,
-        2,
-        u32::from_le_bytes(last_park_latency_ns[0..4].try_into().unwrap()),
-    );
-    write_timing_word(
-        block,
-        3,
-        u32::from_le_bytes(last_park_latency_ns[4..8].try_into().unwrap()),
+        VcpuControlTiming::LAST_PARK_LATENCY_OFFSET,
+        timing.last_park_latency_ns,
     );
 
     compiler_fence(Ordering::Release);
     write_timing_word(
         block,
-        4,
+        VcpuControlTiming::EVENT_SEQ_WORD_INDEX,
         VcpuControlTiming::encode_event_seq(timing.event_seq, false),
     );
 }

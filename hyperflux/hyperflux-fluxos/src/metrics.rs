@@ -9,7 +9,7 @@ use hyperflux_common::layout::{
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const MAX_PROBES_PER_BLOCK: u32 =
-    ((METRICS_BLOCK_SIZE - size_of::<MetricsBlockHeader>()) / size_of::<MetricsProbe>()) as u32;
+    ((METRICS_BLOCK_SIZE - MetricsBlockHeader::BYTE_LEN) / MetricsProbe::BYTE_LEN) as u32;
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -29,7 +29,7 @@ pub struct MetricsWriter {
 impl MetricsWriter {
     pub fn init(vcpu_id: u32) -> Self {
         let header = metrics_block_addr(vcpu_id) as *mut MetricsBlockHeader;
-        let probes_base = (header as *mut u8).wrapping_add(size_of::<MetricsBlockHeader>());
+        let probes_base = (header as *mut u8).wrapping_add(MetricsBlockHeader::PROBE_AREA_OFFSET);
 
         Self {
             header,
@@ -40,24 +40,29 @@ impl MetricsWriter {
 
     #[inline(always)]
     pub fn record(&self, probe_id: u16) {
-        let probe_count_ptr = unsafe { (self.header as *mut u8).add(32) as *mut u32 };
+        let probe_count_ptr = unsafe {
+            (self.header as *mut u8).add(MetricsBlockHeader::PROBE_COUNT_OFFSET) as *mut u32
+        };
         let probe_count = unsafe { read_volatile(probe_count_ptr) };
         if probe_count >= self.max_probes {
             return;
         }
 
         let tsc = read_tsc();
-        let probe_ptr = unsafe { self.probes_base.add(probe_count as usize * size_of::<MetricsProbe>()) };
+        let probe_ptr =
+            unsafe { self.probes_base.add(probe_count as usize * MetricsProbe::BYTE_LEN) };
 
         unsafe {
             write_volatile(probe_ptr as *mut u16, probe_id);
-            write_volatile(probe_ptr.add(2) as *mut u64, tsc);
+            write_volatile(probe_ptr.add(MetricsProbe::TSC_OFFSET) as *mut u64, tsc);
             write_volatile(probe_count_ptr, probe_count + 1);
         }
     }
 
     pub fn seal(&self) {
-        let flags_ptr = unsafe { (self.header as *mut u8).add(36) as *mut u32 };
+        let flags_ptr = unsafe {
+            (self.header as *mut u8).add(MetricsBlockHeader::FLAGS_OFFSET) as *mut u32
+        };
         let flags = unsafe { read_volatile(flags_ptr) };
         unsafe { write_volatile(flags_ptr, flags | METRICS_FLAG_SEALED) };
     }

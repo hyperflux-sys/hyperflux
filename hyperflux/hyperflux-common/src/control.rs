@@ -68,7 +68,29 @@ pub struct VcpuControlTiming {
 }
 
 impl VcpuControlTiming {
-    pub const BYTE_LEN: usize = 28;
+    pub const INACTIVE_QUEUE_DELAY_OFFSET: usize = 0;
+    pub const INACTIVE_QUEUE_DELAY_END: usize =
+        Self::INACTIVE_QUEUE_DELAY_OFFSET + core::mem::size_of::<u64>();
+    pub const LAST_PARK_LATENCY_OFFSET: usize = Self::INACTIVE_QUEUE_DELAY_END;
+    pub const LAST_PARK_LATENCY_END: usize =
+        Self::LAST_PARK_LATENCY_OFFSET + core::mem::size_of::<u64>();
+    pub const EVENT_SEQ_OFFSET: usize = Self::LAST_PARK_LATENCY_END;
+    pub const EVENT_SEQ_END: usize = Self::EVENT_SEQ_OFFSET + core::mem::size_of::<u32>();
+    pub const RESERVED_OFFSET: usize = Self::EVENT_SEQ_END;
+    pub const BYTE_LEN: usize = Self::RESERVED_OFFSET + core::mem::size_of::<[u8; 8]>();
+    pub const WORD_BYTE_LEN: usize = core::mem::size_of::<u32>();
+    pub const EVENT_SEQ_WORD_INDEX: usize = Self::EVENT_SEQ_OFFSET / Self::WORD_BYTE_LEN;
+    pub const PAYLOAD_WORD_COUNT: usize = Self::EVENT_SEQ_WORD_INDEX;
+
+    #[inline]
+    pub const fn word_byte_offset(word_idx: usize) -> usize {
+        word_idx * Self::WORD_BYTE_LEN
+    }
+
+    #[inline]
+    pub const fn word_index(byte_offset: usize) -> usize {
+        byte_offset / Self::WORD_BYTE_LEN
+    }
 
     #[inline]
     pub const fn encode_event_seq(event_seq: u32, in_progress: bool) -> u32 {
@@ -87,24 +109,43 @@ impl VcpuControlTiming {
 
     pub fn from_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
         Self {
-            inactive_queue_delay_ns: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            last_park_latency_ns: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            inactive_queue_delay_ns: u64::from_le_bytes(
+                bytes[Self::INACTIVE_QUEUE_DELAY_OFFSET..Self::INACTIVE_QUEUE_DELAY_END]
+                    .try_into()
+                    .unwrap(),
+            ),
+            last_park_latency_ns: u64::from_le_bytes(
+                bytes[Self::LAST_PARK_LATENCY_OFFSET..Self::LAST_PARK_LATENCY_END]
+                    .try_into()
+                    .unwrap(),
+            ),
             event_seq: Self::decode_event_seq(u32::from_le_bytes(
-                bytes[16..20].try_into().unwrap(),
+                bytes[Self::EVENT_SEQ_OFFSET..Self::EVENT_SEQ_END]
+                    .try_into()
+                    .unwrap(),
             )),
-            reserved: bytes[20..28].try_into().unwrap(),
+            reserved: bytes[Self::RESERVED_OFFSET..Self::BYTE_LEN]
+                .try_into()
+                .unwrap(),
         }
     }
 
     pub fn to_bytes(self) -> [u8; Self::BYTE_LEN] {
         let mut bytes = [0u8; Self::BYTE_LEN];
-        bytes[0..8].copy_from_slice(&self.inactive_queue_delay_ns.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.last_park_latency_ns.to_le_bytes());
-        bytes[16..20].copy_from_slice(&Self::encode_event_seq(self.event_seq, false).to_le_bytes());
-        bytes[20..28].copy_from_slice(&self.reserved);
+        bytes[Self::INACTIVE_QUEUE_DELAY_OFFSET..Self::INACTIVE_QUEUE_DELAY_END]
+            .copy_from_slice(&self.inactive_queue_delay_ns.to_le_bytes());
+        bytes[Self::LAST_PARK_LATENCY_OFFSET..Self::LAST_PARK_LATENCY_END]
+            .copy_from_slice(&self.last_park_latency_ns.to_le_bytes());
+        bytes[Self::EVENT_SEQ_OFFSET..Self::EVENT_SEQ_END]
+            .copy_from_slice(&Self::encode_event_seq(self.event_seq, false).to_le_bytes());
+        bytes[Self::RESERVED_OFFSET..Self::BYTE_LEN].copy_from_slice(&self.reserved);
         bytes
     }
 }
+
+const _: () = assert!(VcpuControlTiming::BYTE_LEN == 28);
+const _: () = assert!(VcpuControlTiming::EVENT_SEQ_OFFSET == 16);
+const _: () = assert!(VcpuControlTiming::EVENT_SEQ_WORD_INDEX == 4);
 
 /// Commands from host (VMM) to guest (FluxOS)
 #[repr(u8)]
@@ -393,6 +434,21 @@ mod tests {
 
         assert_eq!(bytes.len(), VcpuControlTiming::BYTE_LEN);
         assert_eq!(VcpuControlTiming::from_bytes(bytes), timing);
+    }
+
+    #[test]
+    fn test_timing_extension_layout_helpers_match_wire_image() {
+        assert_eq!(VcpuControlTiming::INACTIVE_QUEUE_DELAY_OFFSET, 0);
+        assert_eq!(VcpuControlTiming::LAST_PARK_LATENCY_OFFSET, 8);
+        assert_eq!(VcpuControlTiming::EVENT_SEQ_OFFSET, 16);
+        assert_eq!(VcpuControlTiming::RESERVED_OFFSET, 20);
+        assert_eq!(VcpuControlTiming::EVENT_SEQ_WORD_INDEX, 4);
+        assert_eq!(VcpuControlTiming::PAYLOAD_WORD_COUNT, 4);
+        assert_eq!(VcpuControlTiming::word_byte_offset(3), 12);
+        assert_eq!(
+            VcpuControlTiming::word_index(VcpuControlTiming::EVENT_SEQ_OFFSET),
+            4
+        );
     }
 
     #[test]

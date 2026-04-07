@@ -2,56 +2,89 @@ use core::mem::offset_of;
 
 use crate::thread::{AsyncThreadContext, ThreadContext};
 
+const THREAD_CONTEXT_RSP_OFFSET: usize = offset_of!(ThreadContext, rsp);
+const THREAD_CONTEXT_RBX_OFFSET: usize = offset_of!(ThreadContext, rbx);
+const THREAD_CONTEXT_RBP_OFFSET: usize = offset_of!(ThreadContext, rbp);
+const THREAD_CONTEXT_R12_OFFSET: usize = offset_of!(ThreadContext, r12);
+const THREAD_CONTEXT_R13_OFFSET: usize = offset_of!(ThreadContext, r13);
+const THREAD_CONTEXT_R14_OFFSET: usize = offset_of!(ThreadContext, r14);
+const THREAD_CONTEXT_R15_OFFSET: usize = offset_of!(ThreadContext, r15);
+const THREAD_CONTEXT_RIP_OFFSET: usize = offset_of!(ThreadContext, rip);
+
 #[unsafe(naked)]
 pub unsafe extern "C" fn context_switch(_from: *mut ThreadContext, _to: *const ThreadContext) {
     core::arch::naked_asm!(
-        "mov [rdi + 0], rsp",
-        "mov [rdi + 8], rbx",
-        "mov [rdi + 16], rbp",
-        "mov [rdi + 24], r12",
-        "mov [rdi + 32], r13",
-        "mov [rdi + 40], r14",
-        "mov [rdi + 48], r15",
+        "mov [rdi + {rsp_offset}], rsp",
+        "mov [rdi + {rbx_offset}], rbx",
+        "mov [rdi + {rbp_offset}], rbp",
+        "mov [rdi + {r12_offset}], r12",
+        "mov [rdi + {r13_offset}], r13",
+        "mov [rdi + {r14_offset}], r14",
+        "mov [rdi + {r15_offset}], r15",
         "lea rax, [rip + 2f]",
-        "mov [rdi + 56], rax",
-        "mov rsp, [rsi + 0]",
-        "mov rbx, [rsi + 8]",
-        "mov rbp, [rsi + 16]",
-        "mov r12, [rsi + 24]",
-        "mov r13, [rsi + 32]",
-        "mov r14, [rsi + 40]",
-        "mov r15, [rsi + 48]",
-        "jmp [rsi + 56]",
+        "mov [rdi + {rip_offset}], rax",
+        "mov rsp, [rsi + {rsp_offset}]",
+        "mov rbx, [rsi + {rbx_offset}]",
+        "mov rbp, [rsi + {rbp_offset}]",
+        "mov r12, [rsi + {r12_offset}]",
+        "mov r13, [rsi + {r13_offset}]",
+        "mov r14, [rsi + {r14_offset}]",
+        "mov r15, [rsi + {r15_offset}]",
+        "jmp [rsi + {rip_offset}]",
         "2:",
         "ret",
+        rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
+        rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
+        rbp_offset = const THREAD_CONTEXT_RBP_OFFSET,
+        r12_offset = const THREAD_CONTEXT_R12_OFFSET,
+        r13_offset = const THREAD_CONTEXT_R13_OFFSET,
+        r14_offset = const THREAD_CONTEXT_R14_OFFSET,
+        r15_offset = const THREAD_CONTEXT_R15_OFFSET,
+        rip_offset = const THREAD_CONTEXT_RIP_OFFSET,
     )
 }
 
 #[unsafe(naked)]
 pub unsafe extern "C" fn context_switch_initial(_to: *const ThreadContext) -> ! {
     core::arch::naked_asm!(
-        "mov rsp, [rdi + 0]",
-        "mov rbx, [rdi + 8]",
-        "mov rbp, [rdi + 16]",
-        "mov r12, [rdi + 24]",
-        "mov r13, [rdi + 32]",
-        "mov r14, [rdi + 40]",
-        "mov r15, [rdi + 48]",
-        "jmp [rdi + 56]",
+        "mov rsp, [rdi + {rsp_offset}]",
+        "mov rbx, [rdi + {rbx_offset}]",
+        "mov rbp, [rdi + {rbp_offset}]",
+        "mov r12, [rdi + {r12_offset}]",
+        "mov r13, [rdi + {r13_offset}]",
+        "mov r14, [rdi + {r14_offset}]",
+        "mov r15, [rdi + {r15_offset}]",
+        "jmp [rdi + {rip_offset}]",
+        rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
+        rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
+        rbp_offset = const THREAD_CONTEXT_RBP_OFFSET,
+        r12_offset = const THREAD_CONTEXT_R12_OFFSET,
+        r13_offset = const THREAD_CONTEXT_R13_OFFSET,
+        r14_offset = const THREAD_CONTEXT_R14_OFFSET,
+        r15_offset = const THREAD_CONTEXT_R15_OFFSET,
+        rip_offset = const THREAD_CONTEXT_RIP_OFFSET,
     )
 }
 
 #[unsafe(naked)]
 pub unsafe extern "C" fn context_switch_nosave(_to: *const ThreadContext) -> ! {
     core::arch::naked_asm!(
-        "mov rsp, [rdi + 0]",
-        "mov rbx, [rdi + 8]",
-        "mov rbp, [rdi + 16]",
-        "mov r12, [rdi + 24]",
-        "mov r13, [rdi + 32]",
-        "mov r14, [rdi + 40]",
-        "mov r15, [rdi + 48]",
-        "jmp [rdi + 56]",
+        "mov rsp, [rdi + {rsp_offset}]",
+        "mov rbx, [rdi + {rbx_offset}]",
+        "mov rbp, [rdi + {rbp_offset}]",
+        "mov r12, [rdi + {r12_offset}]",
+        "mov r13, [rdi + {r13_offset}]",
+        "mov r14, [rdi + {r14_offset}]",
+        "mov r15, [rdi + {r15_offset}]",
+        "jmp [rdi + {rip_offset}]",
+        rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
+        rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
+        rbp_offset = const THREAD_CONTEXT_RBP_OFFSET,
+        r12_offset = const THREAD_CONTEXT_R12_OFFSET,
+        r13_offset = const THREAD_CONTEXT_R13_OFFSET,
+        r14_offset = const THREAD_CONTEXT_R14_OFFSET,
+        r15_offset = const THREAD_CONTEXT_R15_OFFSET,
+        rip_offset = const THREAD_CONTEXT_RIP_OFFSET,
     )
 }
 
@@ -61,19 +94,27 @@ pub unsafe extern "C" fn context_switch_to_async(
     _to: *const AsyncThreadContext,
 ) {
     core::arch::naked_asm!(
-        "mov [rdi + 0], rsp",
-        "mov [rdi + 8], rbx",
-        "mov [rdi + 16], rbp",
-        "mov [rdi + 24], r12",
-        "mov [rdi + 32], r13",
-        "mov [rdi + 40], r14",
-        "mov [rdi + 48], r15",
+        "mov [rdi + {rsp_offset}], rsp",
+        "mov [rdi + {rbx_offset}], rbx",
+        "mov [rdi + {rbp_offset}], rbp",
+        "mov [rdi + {r12_offset}], r12",
+        "mov [rdi + {r13_offset}], r13",
+        "mov [rdi + {r14_offset}], r14",
+        "mov [rdi + {r15_offset}], r15",
         "lea rax, [rip + 2f]",
-        "mov [rdi + 56], rax",
+        "mov [rdi + {rip_offset}], rax",
         "mov rdi, rsi",
         "jmp {restore}",
         "2:",
         "ret",
+        rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
+        rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
+        rbp_offset = const THREAD_CONTEXT_RBP_OFFSET,
+        r12_offset = const THREAD_CONTEXT_R12_OFFSET,
+        r13_offset = const THREAD_CONTEXT_R13_OFFSET,
+        r14_offset = const THREAD_CONTEXT_R14_OFFSET,
+        r15_offset = const THREAD_CONTEXT_R15_OFFSET,
+        rip_offset = const THREAD_CONTEXT_RIP_OFFSET,
         restore = sym restore_async_context,
     )
 }
