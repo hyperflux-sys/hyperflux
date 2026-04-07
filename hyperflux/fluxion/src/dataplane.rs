@@ -4,6 +4,7 @@
 use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE};
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
+use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmMetrics, VmPriorityClass,
     VmSchedulingConfig,
@@ -349,7 +350,7 @@ impl Dataplane {
             memory_size: (memory_mb as u64) * 1024 * 1024,
             host_tsc_khz: self.host_tsc_khz,
         };
-        let create_started_tsc = hyperflux_vmm::metrics::host_tsc_now();
+        let create_started_tsc = host_tsc_now_fence();
 
         let vm_id = self.next_vm_id;
 
@@ -357,12 +358,23 @@ impl Dataplane {
         #[cfg(feature = "lazy-mem")]
         {
             if let Some(shell) = self.warm_pool.acquire(config.memory_size) {
+                let warm_watermark_bytes = shell.warm_watermark;
+                let warm_pool_hit_tier = if warm_watermark_bytes >= config.memory_size {
+                    WarmPoolHitTier::Tier1ExactOrOver
+                } else {
+                    WarmPoolHitTier::Tier2Partial
+                };
                 match ManagedVm::from_warm_shell(vm_id, shell, config.clone(), priority, scheduling)
                 {
                     Ok(mut vm) => {
-                        let create_duration_tsc = hyperflux_vmm::metrics::host_tsc_now()
-                            .saturating_sub(create_started_tsc);
-                        vm.set_startup_create_duration_tsc(create_duration_tsc);
+                        let create_finished_tsc = host_tsc_now_fence();
+                        vm.record_startup_create_timestamps(
+                            create_started_tsc,
+                            create_finished_tsc,
+                            StartupMode::Warm,
+                            warm_pool_hit_tier,
+                            warm_watermark_bytes,
+                        );
                         self.vms.push(vm);
                         self.next_vm_id += 1;
                         info!(
@@ -397,9 +409,14 @@ impl Dataplane {
 
         match ManagedVm::new_with_priority_and_scheduling(vm_id, config, priority, scheduling) {
             Ok(mut vm) => {
-                let create_duration_tsc =
-                    hyperflux_vmm::metrics::host_tsc_now().saturating_sub(create_started_tsc);
-                vm.set_startup_create_duration_tsc(create_duration_tsc);
+                let create_finished_tsc = host_tsc_now_fence();
+                vm.record_startup_create_timestamps(
+                    create_started_tsc,
+                    create_finished_tsc,
+                    StartupMode::Cold,
+                    WarmPoolHitTier::None,
+                    0,
+                );
                 self.vms.push(vm);
                 self.next_vm_id += 1;
                 info!(
@@ -803,8 +820,12 @@ impl Dataplane {
         let mut vcpus_json = Vec::new();
 
         for vcpu_id in 0..num_vcpus {
-            let collected =
-                hyperflux_vmm::metrics::collect_metrics(memory, vcpu_id as u32, self.host_tsc_khz);
+            let collected = hyperflux_vmm::metrics::collect_metrics_with_startup(
+                memory,
+                vcpu_id as u32,
+                self.host_tsc_khz,
+                Some(vm.startup_timestamps()),
+            );
 
             if let Some(cm) = collected {
                 let probes: Vec<serde_json::Value> = cm
@@ -819,14 +840,39 @@ impl Dataplane {
                         })
                     })
                     .collect();
+                let startup = cm.startup.as_ref().map(|startup| {
+                    serde_json::json!({
+                        "canonical_vcpu": startup.canonical_vcpu,
+                        "startup_mode": startup.startup_mode.as_str(),
+                        "warm_pool_hit_tier": startup.warm_pool_hit_tier.as_str(),
+                        "requested_memory_bytes": startup.requested_memory_bytes,
+                        "warm_watermark_bytes": startup.warm_watermark_bytes,
+                        "raw_host_tsc": {
+                            "create_started": startup.create_started_tsc,
+                            "create_finished": startup.create_finished_tsc,
+                            "boot_started": startup.boot_started_tsc,
+                            "boot_after_elf_load": startup.boot_after_elf_load_tsc,
+                            "guest_admit": startup.guest_admit_tsc,
+                        },
+                        "durations_ns": {
+                            "create_active": startup.create_active_ns,
+                            "boot_load_elf": startup.boot_load_elf_ns,
+                            "boot_host_post_elf": startup.boot_host_post_elf_ns,
+                            "boot_host_prep": startup.boot_host_prep_ns,
+                            "guest_boot": startup.guest_boot_ns,
+                            "total": startup.total_latency_ns,
+                        },
+                        "boot_complete_host_ns": startup.boot_complete_host_ns,
+                    })
+                });
 
                 vcpus_json.push(serde_json::json!({
                     "vcpu_id": cm.vcpu_id,
                     "tsc_offset": cm.tsc_offset,
                     "probes": probes,
                     "deltas": cm.deltas,
-                    "boot_start_ns": cm.boot_start_ns,
                     "boot_latency_ns": cm.boot_latency_ns,
+                    "startup": startup,
                 }));
             }
         }

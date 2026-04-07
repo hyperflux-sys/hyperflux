@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # bench/vm-startup/run.sh — Self-contained VM startup latency benchmark
 #
-# Measures the time from boot_internal entry on the host to the first guest
-# scheduler tick, reported by hf-ctl bench-metrics JSON for the
-# startup_latency_probe guest binary.
+# Measures the canonical per-request startup interval reported by
+# `hf-ctl bench-metrics` for the `startup_latency_probe` guest binary:
+# active create work + host boot-prep work + guest boot work.
+#
+# The idle gap between separate `hf-ctl create` and `hf-ctl boot` commands is
+# intentionally excluded from the reported `boot_latency_ns`.
 #
 # This script is self-contained: it builds binaries, loads kflux, starts
 # fluxion, runs the benchmark, and cleans up on exit.
@@ -169,6 +172,7 @@ fi
 raw_values=()
 raw_metrics_jsons=()
 error_count=0
+noncanonical_count=0
 iter=0
 
 while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
@@ -217,6 +221,16 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
         continue
     fi
 
+    startup_mode="$(jq -r '.vcpus[0].startup.startup_mode // empty' <<< "${metrics_json}")"
+    warm_pool_hit_tier="$(jq -r '.vcpus[0].startup.warm_pool_hit_tier // empty' <<< "${metrics_json}")"
+    if [[ "${startup_mode}" != "cold" || "${warm_pool_hit_tier}" != "none" ]]; then
+        printf '[vm-startup][warn] iteration %d: skipping non-canonical cold sample (startup_mode=%s, warm_pool_hit_tier=%s)\n' \
+            "${iter}" "${startup_mode:-missing}" "${warm_pool_hit_tier:-missing}" >&2
+        noncanonical_count=$(( noncanonical_count + 1 ))
+        error_count=$(( error_count + 1 ))
+        continue
+    fi
+
     if [[ "${iter}" -le "${WARMUP}" ]]; then
         printf '[vm-startup] warmup %d/%d: %s ns (discarded)\n' "${iter}" "${WARMUP}" "${latency_ns}"
         continue
@@ -260,6 +274,7 @@ if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
         printf 'KERNEL=%s\n' "$(uname -r)"
         printf 'DATE_UTC=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'ERRORS=%d\n' "${error_count}"
+        printf 'NONCANONICAL_SAMPLES=%d\n' "${noncanonical_count}"
     } > "${RESULTS_DIR}/metadata.env"
 fi
 
@@ -272,6 +287,7 @@ if [[ ${#raw_values[@]} -eq 0 ]]; then
 fi
 
 printf '\n[vm-startup] === Results (n=%d, errors=%d) ===\n' "${#raw_values[@]}" "${error_count}"
+printf '[vm-startup] canonical cold samples only; skipped non-canonical=%d\n' "${noncanonical_count}"
 printf '[vm-startup] '
 compute_stats "${raw_values[@]}"
 printf '[vm-startup] all values in nanoseconds\n'

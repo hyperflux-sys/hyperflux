@@ -13,10 +13,88 @@ use hyperflux_common::layout::{
     MAX_PROBES_PER_BLOCK, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, METRICS_MAGIC, METRICS_VERSION,
     MetricsBlockHeader, MetricsProbe, metrics_block_addr,
 };
-use hyperflux_common::metrics::{ResolvedProbe, guest_tsc_to_host_ns, tsc_to_ns};
+use hyperflux_common::metrics::{
+    PROBE_BOOT_COMPLETE, ResolvedProbe, guest_tsc_to_host_ns, tsc_to_ns,
+};
 
 /// MSR index for the IA32_TSC register.
 const MSR_IA32_TSC: u32 = 0x10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupMode {
+    #[default]
+    Cold,
+    Warm,
+}
+
+impl StartupMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Warm => "warm",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WarmPoolHitTier {
+    #[default]
+    None,
+    Tier1ExactOrOver,
+    Tier2Partial,
+}
+
+impl WarmPoolHitTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Tier1ExactOrOver => "tier1_exact_or_over",
+            Self::Tier2Partial => "tier2_partial",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupHostTimestamps {
+    pub create_started_tsc: u64,
+    pub create_finished_tsc: u64,
+    pub boot_started_tsc: u64,
+    pub boot_after_elf_load_tsc: u64,
+    pub guest_admit_tsc: u64,
+    pub startup_mode: StartupMode,
+    pub warm_pool_hit_tier: WarmPoolHitTier,
+    pub warm_watermark_bytes: u64,
+    pub requested_memory_bytes: u64,
+}
+
+impl StartupHostTimestamps {
+    pub fn clear_boot_timestamps(&mut self) {
+        self.boot_started_tsc = 0;
+        self.boot_after_elf_load_tsc = 0;
+        self.guest_admit_tsc = 0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupPhaseReport {
+    pub canonical_vcpu: bool,
+    pub startup_mode: StartupMode,
+    pub warm_pool_hit_tier: WarmPoolHitTier,
+    pub requested_memory_bytes: u64,
+    pub warm_watermark_bytes: u64,
+    pub create_started_tsc: u64,
+    pub create_finished_tsc: u64,
+    pub boot_started_tsc: u64,
+    pub boot_after_elf_load_tsc: u64,
+    pub guest_admit_tsc: u64,
+    pub create_active_ns: u64,
+    pub boot_load_elf_ns: u64,
+    pub boot_host_post_elf_ns: u64,
+    pub boot_host_prep_ns: u64,
+    pub guest_boot_ns: u64,
+    pub boot_complete_host_ns: u64,
+    pub total_latency_ns: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct CollectedMetrics {
@@ -24,8 +102,8 @@ pub struct CollectedMetrics {
     pub tsc_offset: i64,
     pub probes: Vec<ResolvedProbe>,
     pub deltas: Vec<u64>,
-    pub boot_start_ns: u64,
     pub boot_latency_ns: u64,
+    pub startup: Option<StartupPhaseReport>,
 }
 
 /// Read the current host TSC.
@@ -34,6 +112,19 @@ pub fn host_tsc_now() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+#[inline]
+pub fn host_tsc_now_fence() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut aux: u32 = 0;
+        unsafe { core::arch::x86_64::__rdtscp(&mut aux) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -111,8 +202,7 @@ pub fn init_metrics_block(
         host_tsc_khz,
         probe_count: 0,
         flags: 0,
-        boot_start_tsc: 0,
-        reserved: [0u8; 16],
+        reserved: [0u8; 24],
     };
 
     memory.write_at(gpa, &header.to_bytes())?;
@@ -123,20 +213,6 @@ pub fn init_metrics_block(
     Ok(())
 }
 
-/// Write the current host TSC into every vCPU's metrics header.
-pub fn set_boot_start_tsc(memory: &mut MemoryRegion, num_vcpus: usize) {
-    set_boot_start_tsc_value(memory, num_vcpus, host_tsc_now());
-}
-
-/// Write a caller-supplied host TSC into every vCPU's metrics header.
-pub fn set_boot_start_tsc_value(memory: &mut MemoryRegion, num_vcpus: usize, boot_start_tsc: u64) {
-    for i in 0..num_vcpus {
-        // boot_start_tsc lives at offset 40 within MetricsBlockHeader
-        let gpa = metrics_block_addr(i as u32) + 40;
-        let _ = memory.write_at(gpa, &boot_start_tsc.to_le_bytes());
-    }
-}
-
 /// Parse a vCPU's metrics block and resolve probes to host nanoseconds.
 ///
 /// Warns if the block is not sealed but still collects probes.
@@ -145,6 +221,15 @@ pub fn collect_metrics(
     memory: &MemoryRegion,
     vcpu_id: u32,
     host_tsc_khz: u64,
+) -> Option<CollectedMetrics> {
+    collect_metrics_with_startup(memory, vcpu_id, host_tsc_khz, None)
+}
+
+pub fn collect_metrics_with_startup(
+    memory: &MemoryRegion,
+    vcpu_id: u32,
+    host_tsc_khz: u64,
+    startup_host: Option<&StartupHostTimestamps>,
 ) -> Option<CollectedMetrics> {
     let gpa = metrics_block_addr(vcpu_id) as usize;
     let slice = memory.as_slice();
@@ -194,26 +279,92 @@ pub fn collect_metrics(
         deltas.push(probes[i].host_ns.saturating_sub(probes[i - 1].host_ns));
     }
 
-    let boot_start_ns = if header.boot_start_tsc > 0 {
-        tsc_to_ns(header.boot_start_tsc, host_tsc_khz)
-    } else {
-        0
-    };
-
-    let boot_latency_ns = if boot_start_ns > 0 && !probes.is_empty() {
-        probes.last().unwrap().host_ns.saturating_sub(boot_start_ns)
-    } else {
-        0
-    };
+    let startup = startup_host
+        .map(|startup_host| build_startup_report(vcpu_id, host_tsc_khz, &probes, startup_host));
+    let boot_latency_ns = startup
+        .as_ref()
+        .map(|startup| startup.total_latency_ns)
+        .unwrap_or(0);
 
     Some(CollectedMetrics {
         vcpu_id,
         tsc_offset,
         probes,
         deltas,
-        boot_start_ns,
         boot_latency_ns,
+        startup,
     })
+}
+
+fn build_startup_report(
+    vcpu_id: u32,
+    host_tsc_khz: u64,
+    probes: &[ResolvedProbe],
+    startup_host: &StartupHostTimestamps,
+) -> StartupPhaseReport {
+    let boot_complete_host_ns = probes
+        .iter()
+        .rev()
+        .find(|probe| probe.probe_id == PROBE_BOOT_COMPLETE)
+        .or_else(|| probes.last())
+        .map(|probe| probe.host_ns)
+        .unwrap_or(0);
+    let create_active_ns = tsc_span_to_ns(
+        startup_host.create_started_tsc,
+        startup_host.create_finished_tsc,
+        host_tsc_khz,
+    );
+    let boot_load_elf_ns = tsc_span_to_ns(
+        startup_host.boot_started_tsc,
+        startup_host.boot_after_elf_load_tsc,
+        host_tsc_khz,
+    );
+    let boot_host_post_elf_ns = tsc_span_to_ns(
+        startup_host.boot_after_elf_load_tsc,
+        startup_host.guest_admit_tsc,
+        host_tsc_khz,
+    );
+    let boot_host_prep_ns = tsc_span_to_ns(
+        startup_host.boot_started_tsc,
+        startup_host.guest_admit_tsc,
+        host_tsc_khz,
+    );
+    let guest_admit_ns = tsc_to_ns(startup_host.guest_admit_tsc, host_tsc_khz);
+    let guest_boot_ns = if boot_complete_host_ns > 0 && guest_admit_ns > 0 {
+        boot_complete_host_ns.saturating_sub(guest_admit_ns)
+    } else {
+        0
+    };
+    let total_latency_ns = create_active_ns
+        .saturating_add(boot_host_prep_ns)
+        .saturating_add(guest_boot_ns);
+
+    StartupPhaseReport {
+        canonical_vcpu: vcpu_id == 0,
+        startup_mode: startup_host.startup_mode,
+        warm_pool_hit_tier: startup_host.warm_pool_hit_tier,
+        requested_memory_bytes: startup_host.requested_memory_bytes,
+        warm_watermark_bytes: startup_host.warm_watermark_bytes,
+        create_started_tsc: startup_host.create_started_tsc,
+        create_finished_tsc: startup_host.create_finished_tsc,
+        boot_started_tsc: startup_host.boot_started_tsc,
+        boot_after_elf_load_tsc: startup_host.boot_after_elf_load_tsc,
+        guest_admit_tsc: startup_host.guest_admit_tsc,
+        create_active_ns,
+        boot_load_elf_ns,
+        boot_host_post_elf_ns,
+        boot_host_prep_ns,
+        guest_boot_ns,
+        boot_complete_host_ns,
+        total_latency_ns,
+    }
+}
+
+fn tsc_span_to_ns(start_tsc: u64, end_tsc: u64, host_tsc_khz: u64) -> u64 {
+    if start_tsc == 0 || end_tsc == 0 {
+        return 0;
+    }
+    tsc_to_ns(end_tsc.saturating_sub(start_tsc), host_tsc_khz)
 }
 
 #[cfg(test)]
@@ -292,28 +443,14 @@ mod tests {
 
         assert_eq!(collected.deltas[0], 156_250);
         assert_eq!(collected.deltas[1], 218_750);
+        assert_eq!(collected.boot_latency_ns, 0);
+        assert!(collected.startup.is_none());
     }
 
     #[test]
-    fn test_set_boot_start_tsc_value_writes_exact_value() {
+    fn test_collect_metrics_without_startup_returns_probe_only_metrics() {
         let mut memory = test_memory();
         init_metrics_block(&mut memory, 0, 0, 3_200_000).expect("init_metrics_block failed");
-
-        set_boot_start_tsc_value(&mut memory, 1, 123_456_789);
-
-        let slice = memory.as_slice();
-        let gpa = METRICS_BASE as usize;
-        let header_bytes: [u8; 64] = slice[gpa..gpa + 64].try_into().unwrap();
-        let header = MetricsBlockHeader::from_bytes(&header_bytes);
-
-        assert_eq!(header.boot_start_tsc, 123_456_789);
-    }
-
-    #[test]
-    fn test_collect_metrics_uses_boot_start_tsc_for_end_to_end_latency() {
-        let mut memory = test_memory();
-        init_metrics_block(&mut memory, 0, 0, 3_200_000).expect("init_metrics_block failed");
-        set_boot_start_tsc_value(&mut memory, 1, 900_000);
 
         let gpa = METRICS_BASE as usize;
         let mem = memory.as_mut_slice();
@@ -327,9 +464,51 @@ mod tests {
         );
 
         let collected = collect_metrics(&memory, 0, 3_200_000).expect("collect_metrics");
-        assert_eq!(collected.boot_start_ns, 281_250);
         assert_eq!(collected.probes[0].host_ns, 468_750);
-        assert_eq!(collected.boot_latency_ns, 187_500);
+        assert_eq!(collected.boot_latency_ns, 0);
+        assert!(collected.startup.is_none());
+    }
+
+    #[test]
+    fn test_collect_metrics_with_startup_builds_explicit_phase_report() {
+        let mut memory = test_memory();
+        init_metrics_block(&mut memory, 0, 0, 3_200_000).expect("init_metrics_block failed");
+
+        let gpa = METRICS_BASE as usize;
+        let mem = memory.as_mut_slice();
+        mem[gpa + 32..gpa + 36].copy_from_slice(&1u32.to_le_bytes());
+        mem[gpa + 36..gpa + 40].copy_from_slice(&METRICS_FLAG_SEALED.to_le_bytes());
+        write_probe(mem, gpa + 64, PROBE_BOOT_COMPLETE, 2_000_000);
+
+        let startup = StartupHostTimestamps {
+            create_started_tsc: 100_000,
+            create_finished_tsc: 500_000,
+            boot_started_tsc: 700_000,
+            boot_after_elf_load_tsc: 900_000,
+            guest_admit_tsc: 1_200_000,
+            startup_mode: StartupMode::Warm,
+            warm_pool_hit_tier: WarmPoolHitTier::Tier1ExactOrOver,
+            warm_watermark_bytes: 32 * 1024 * 1024,
+            requested_memory_bytes: 32 * 1024 * 1024,
+        };
+
+        let collected = collect_metrics_with_startup(&memory, 0, 3_200_000, Some(&startup))
+            .expect("collect_metrics");
+        let startup_report = collected.startup.expect("startup report");
+
+        assert_eq!(startup_report.startup_mode, StartupMode::Warm);
+        assert_eq!(
+            startup_report.warm_pool_hit_tier,
+            WarmPoolHitTier::Tier1ExactOrOver
+        );
+        assert_eq!(startup_report.create_active_ns, 125_000);
+        assert_eq!(startup_report.boot_load_elf_ns, 62_500);
+        assert_eq!(startup_report.boot_host_post_elf_ns, 93_750);
+        assert_eq!(startup_report.boot_host_prep_ns, 156_250);
+        assert_eq!(startup_report.boot_complete_host_ns, 625_000);
+        assert_eq!(startup_report.guest_boot_ns, 250_000);
+        assert_eq!(startup_report.total_latency_ns, 531_250);
+        assert_eq!(collected.boot_latency_ns, 531_250);
     }
 
     #[test]

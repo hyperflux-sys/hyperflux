@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
+use hyperflux_vmm::metrics::{
+    StartupHostTimestamps, StartupMode, WarmPoolHitTier, host_tsc_now_fence,
+};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 #[cfg(feature = "lazy-mem")]
 use hyperflux_vmm::vcpu::VcpuResetState;
@@ -190,8 +193,8 @@ pub struct ManagedVm {
     pub priority: VmPriorityClass,
     /// Host-side startup and elasticity policy.
     pub scheduling: VmSchedulingConfig,
-    /// Host-side create-path duration to fold into benchmark startup latency.
-    startup_create_duration_tsc: u64,
+    /// Raw host-side startup markers and benchmark provenance.
+    startup_timestamps: StartupHostTimestamps,
     pub fault: Option<VmFaultInfo>,
     /// Shared shutdown flag for vCPU threads.
     shutdown: Arc<AtomicBool>,
@@ -257,7 +260,7 @@ impl ManagedVm {
             vcpu_tids: Vec::new(),
             priority,
             scheduling,
-            startup_create_duration_tsc: 0,
+            startup_timestamps: StartupHostTimestamps::default(),
             fault: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
@@ -325,7 +328,7 @@ impl ManagedVm {
             vcpu_tids: Vec::new(),
             priority,
             scheduling,
-            startup_create_duration_tsc: 0,
+            startup_timestamps: StartupHostTimestamps::default(),
             fault: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
@@ -339,14 +342,54 @@ impl ManagedVm {
         })
     }
 
-    pub(crate) fn set_startup_create_duration_tsc(&mut self, startup_create_duration_tsc: u64) {
-        self.startup_create_duration_tsc = startup_create_duration_tsc;
+    pub(crate) fn record_startup_create_timestamps(
+        &mut self,
+        create_started_tsc: u64,
+        create_finished_tsc: u64,
+        startup_mode: StartupMode,
+        warm_pool_hit_tier: WarmPoolHitTier,
+        warm_watermark_bytes: u64,
+    ) {
+        self.startup_timestamps = StartupHostTimestamps {
+            create_started_tsc,
+            create_finished_tsc,
+            boot_started_tsc: 0,
+            boot_after_elf_load_tsc: 0,
+            guest_admit_tsc: 0,
+            startup_mode,
+            warm_pool_hit_tier,
+            warm_watermark_bytes,
+            requested_memory_bytes: self.config.memory_size,
+        };
+    }
+
+    pub(crate) fn startup_timestamps(&self) -> &StartupHostTimestamps {
+        &self.startup_timestamps
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
-    pub fn test_startup_create_duration_tsc(&self) -> u64 {
-        self.startup_create_duration_tsc
+    pub fn test_startup_timestamps(&self) -> StartupHostTimestamps {
+        self.startup_timestamps
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_set_startup_timestamps(&mut self, startup_timestamps: StartupHostTimestamps) {
+        self.startup_timestamps = startup_timestamps;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_set_startup_boot_timestamps(
+        &mut self,
+        boot_started_tsc: u64,
+        boot_after_elf_load_tsc: u64,
+        guest_admit_tsc: u64,
+    ) {
+        self.startup_timestamps.boot_started_tsc = boot_started_tsc;
+        self.startup_timestamps.boot_after_elf_load_tsc = boot_after_elf_load_tsc;
+        self.startup_timestamps.guest_admit_tsc = guest_admit_tsc;
     }
 
     /// Extract this VM's resources back into a warm pool shell.
@@ -431,19 +474,8 @@ impl ManagedVm {
         kflux: Option<Arc<KfluxHandle>>,
         boot_pins: &[(usize, usize)],
     ) -> hyperflux_vmm::Result<()> {
-        // Publish a synthetic host-side start marker before any guest setup.
-        // The marker is shifted backward by the Fluxion-internal create-path
-        // duration recorded during `cmd_create`, so boot_latency_ns covers
-        // create + boot without charging the gap between separate user-space
-        // `create` and `boot` commands.
-        let num_vcpus = self.vm.num_vcpus();
-        let boot_start_tsc = hyperflux_vmm::metrics::host_tsc_now()
-            .saturating_sub(self.startup_create_duration_tsc);
-        hyperflux_vmm::metrics::set_boot_start_tsc_value(
-            self.vm.memory_mut(),
-            num_vcpus,
-            boot_start_tsc,
-        );
+        self.startup_timestamps.clear_boot_timestamps();
+        self.startup_timestamps.boot_started_tsc = host_tsc_now_fence();
 
         // Read the ELF file
         let elf_bytes = fs::read(elf_path).map_err(|e| {
@@ -456,6 +488,7 @@ impl ManagedVm {
         // Load ELF into VM memory
         let loaded = self.vm.load_elf(&elf_bytes)?;
         self.elf_path = Some(elf_path.to_string_lossy().into_owned());
+        self.startup_timestamps.boot_after_elf_load_tsc = host_tsc_now_fence();
 
         // Setup vCPUs with the entry point
         self.vm.setup_vcpus(loaded.entry_point)?;
@@ -476,7 +509,7 @@ impl ManagedVm {
         // Spawn vCPU threads. The cold kFlux path attaches each thread into
         // the kernel waiter state before the first KVM_RUN; the fallback path
         // still uses the classic barrier + sched_setaffinity bootstrap.
-        let boot_result = {
+        let guest_admit_tsc = {
             #[cfg(feature = "lazy-mem")]
             {
                 if !self.persistent_threads.is_empty() {
@@ -490,10 +523,14 @@ impl ManagedVm {
                 self.spawn_vcpu_threads(boot_pins)
             }
         };
-        if let Err(error) = boot_result {
-            self.status = VmStatus::Faulted;
-            return Err(error);
-        }
+        let guest_admit_tsc = match guest_admit_tsc {
+            Ok(guest_admit_tsc) => guest_admit_tsc,
+            Err(error) => {
+                self.status = VmStatus::Faulted;
+                return Err(error);
+            }
+        };
+        self.startup_timestamps.guest_admit_tsc = guest_admit_tsc;
 
         self.status = VmStatus::Running;
         info!(vm_id = self.id, "VM booted successfully");
@@ -520,7 +557,7 @@ impl ManagedVm {
     /// chance to `sched_setaffinity` (or kFlux-activate) the initial
     /// vCPUs on their assigned cores.  Once all threads are pinned the
     /// barrier is released and guest execution begins.
-    fn spawn_vcpu_threads(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<()> {
+    fn spawn_vcpu_threads(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<u64> {
         let mut vcpus = std::mem::take(&mut self.vm.vcpus);
         let num_vcpus = vcpus.len();
 
@@ -659,7 +696,12 @@ impl ManagedVm {
                 "vCPU threads attached to kFlux and boot grants applied"
             );
 
-            return Ok(());
+            let guest_admit_tsc = if boot_pins.is_empty() {
+                0
+            } else {
+                host_tsc_now_fence()
+            };
+            return Ok(guest_admit_tsc);
         }
 
         // ── Phase 2: pin boot-assigned cores (threads are guaranteed alive) ──
@@ -694,7 +736,7 @@ impl ManagedVm {
         // ── Phase 3: release all vCPU threads to enter KVM_RUN ──
         barrier.wait();
 
-        Ok(())
+        Ok(host_tsc_now_fence())
     }
 
     /// Boot a warm-origin VM by waking its persistent vCPU threads.
@@ -703,7 +745,7 @@ impl ManagedVm {
     /// persistent threads read, resets vCPU registers, wakes threads via
     /// condvar, collects TIDs, and applies boot pins.
     #[cfg(feature = "lazy-mem")]
-    fn boot_warm(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<()> {
+    fn boot_warm(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<u64> {
         let wake_targets: Vec<(usize, Option<usize>)> =
             if self.kflux.is_some() && boot_pins.is_empty() {
                 // A zero-core boot under kFlux should leave the VM fully armed but
@@ -795,6 +837,11 @@ impl ManagedVm {
                 self.vcpu_tids[vcpu_id] = tid;
             }
         }
+        let mut guest_admit_tsc = if self.kflux.is_some() && !wake_targets.is_empty() {
+            host_tsc_now_fence()
+        } else {
+            0
+        };
 
         if let Some(ref barrier) = boot_barrier {
             for &(vcpu_id, core_id) in boot_pins {
@@ -823,6 +870,7 @@ impl ManagedVm {
                 }
             }
             barrier.wait();
+            guest_admit_tsc = host_tsc_now_fence();
 
             // The boot barrier is only valid for the initial host-orchestrated
             // entry into KVM_RUN. Persistent threads may later be woken again
@@ -848,7 +896,7 @@ impl ManagedVm {
             "Persistent vCPU threads woken for warm boot"
         );
 
-        Ok(())
+        Ok(guest_admit_tsc)
     }
 
     #[cfg(feature = "lazy-mem")]

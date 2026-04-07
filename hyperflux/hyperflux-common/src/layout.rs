@@ -107,7 +107,7 @@ pub const VCPU_ARCHITECTURAL_CAP: usize = 64;
 pub const METRICS_BASE: u64 = 0x88_000;
 pub const METRICS_BLOCK_SIZE: usize = 0x1000;
 pub const METRICS_MAGIC: u64 = 0x4846_5F4D_4554_5249;
-pub const METRICS_VERSION: u32 = 1;
+pub const METRICS_VERSION: u32 = 2;
 pub const METRICS_FLAG_SEALED: u32 = 1;
 
 const METRICS_REGION_END: u64 =
@@ -284,11 +284,9 @@ pub struct MetricsBlockHeader {
     pub host_tsc_khz: u64,
     pub probe_count: u32,
     pub flags: u32,
-    /// Host TSC (`rdtsc`) captured right before guest entry (KVM_RUN).
-    /// Used to compute end-to-end boot latency including VMENTRY overhead.
-    /// Written by the host; 0 means not yet set.
-    pub boot_start_tsc: u64,
-    pub reserved: [u8; 16],
+    /// Reserved bytes for future metrics-block expansion.
+    /// Boot timing is no longer exported through the guest metrics header.
+    pub reserved: [u8; 24],
 }
 
 impl MetricsBlockHeader {
@@ -301,8 +299,7 @@ impl MetricsBlockHeader {
         bytes[24..32].copy_from_slice(&self.host_tsc_khz.to_le_bytes());
         bytes[32..36].copy_from_slice(&self.probe_count.to_le_bytes());
         bytes[36..40].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[40..48].copy_from_slice(&self.boot_start_tsc.to_le_bytes());
-        bytes[48..64].copy_from_slice(&self.reserved);
+        bytes[40..64].copy_from_slice(&self.reserved);
         bytes
     }
 
@@ -314,9 +311,8 @@ impl MetricsBlockHeader {
         let host_tsc_khz = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         let probe_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
         let flags = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
-        let boot_start_tsc = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
-        let mut reserved = [0u8; 16];
-        reserved.copy_from_slice(&bytes[48..64]);
+        let mut reserved = [0u8; 24];
+        reserved.copy_from_slice(&bytes[40..64]);
         Self {
             magic,
             version,
@@ -325,7 +321,6 @@ impl MetricsBlockHeader {
             host_tsc_khz,
             probe_count,
             flags,
-            boot_start_tsc,
             reserved,
         }
     }
@@ -952,8 +947,7 @@ mod tests {
             host_tsc_khz: 2_400_000,
             probe_count: MAX_PROBES_PER_BLOCK as u32,
             flags: METRICS_FLAG_SEALED,
-            boot_start_tsc: 999_888_777,
-            reserved: [0xAB; 16],
+            reserved: [0xAB; 24],
         };
 
         let bytes = header.to_bytes();
@@ -968,8 +962,7 @@ mod tests {
         assert_eq!(decoded.host_tsc_khz, 2_400_000);
         assert_eq!(decoded.probe_count as usize, MAX_PROBES_PER_BLOCK);
         assert_eq!(decoded.flags, METRICS_FLAG_SEALED);
-        assert_eq!(decoded.boot_start_tsc, 999_888_777);
-        assert_eq!(decoded.reserved, [0xAB; 16]);
+        assert_eq!(decoded.reserved, [0xAB; 24]);
     }
 
     #[test]

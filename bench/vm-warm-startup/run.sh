@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # bench/vm-warm-startup/run.sh — Warm-path VM startup latency benchmark
 #
-# Measures the same host-to-guest latency as bench/vm-startup/, but with the
-# lazy-mem feature enabled and the warm pool pre-populated so that VMs are
-# created via warm_pool.acquire() → boot_warm() (persistent vCPU threads,
-# pre-populated EPT tables, MADV_DONTNEED memory reset).
+# Measures the same canonical per-request startup interval as
+# `bench/vm-startup/run.sh`, but with the lazy-mem feature enabled and the warm
+# pool pre-populated so that VMs are created via
+# `warm_pool.acquire() -> boot_warm()` (persistent vCPU threads, pre-populated
+# EPT tables, MADV_DONTNEED memory reset).
 #
 # A pool-priming phase creates and destroys VMs before timed iterations begin,
 # donating shells back to the warm pool so subsequent creates hit the warm path.
@@ -181,17 +182,20 @@ fi
 
 raw_values=()
 raw_metrics_jsons=()
+noncanonical_metrics_jsons=()
 error_count=0
-iter=0
+noncanonical_count=0
+attempt=0
+accepted=0
 
-while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
-    iter=$(( iter + 1 ))
+while [[ "${accepted}" -lt "${ITERATIONS}" ]]; do
+    attempt=$(( attempt + 1 ))
 
     vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
         --max-cores "${VCPUS}" \
         --memory    "${MEMORY_MB}" \
         --autostart 2>/dev/null)" || {
-        printf '[vm-warm-startup][error] iteration %d: hf-ctl create failed\n' "${iter}" >&2
+        printf '[vm-warm-startup][error] attempt %d: hf-ctl create failed\n' "${attempt}" >&2
         error_count=$(( error_count + 1 ))
         continue
     }
@@ -199,7 +203,7 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
     vm_id="${vm_id//[$'\t\r\n ']}"
 
     if [[ -z "${vm_id}" ]]; then
-        printf '[vm-warm-startup][error] iteration %d: empty vm_id from create\n' "${iter}" >&2
+        printf '[vm-warm-startup][error] attempt %d: empty vm_id from create\n' "${attempt}" >&2
         error_count=$(( error_count + 1 ))
         continue
     fi
@@ -211,27 +215,45 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
     latency_ns=""
     metrics_json=""
     if collect_latency_from_metrics "${vm_id}" metrics_json latency_ns; then
-        if [[ -n "${metrics_json}" ]]; then
-            raw_metrics_jsons+=("${metrics_json}")
-        fi
+        :
     fi
 
     "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || \
-        printf '[vm-warm-startup][warn] iteration %d: destroy vm %s failed\n' "${iter}" "${vm_id}" >&2
+        printf '[vm-warm-startup][warn] attempt %d: destroy vm %s failed\n' "${attempt}" "${vm_id}" >&2
 
     if [[ -z "${latency_ns}" ]]; then
-        printf '[vm-warm-startup][warn] iteration %d: metrics not available in time\n' "${iter}" >&2
+        printf '[vm-warm-startup][warn] attempt %d: metrics not available in time\n' "${attempt}" >&2
         error_count=$(( error_count + 1 ))
         continue
     fi
 
-    if [[ "${iter}" -le "${WARMUP}" ]]; then
-        printf '[vm-warm-startup] warmup %d/%d: %s ns (discarded)\n' "${iter}" "${WARMUP}" "${latency_ns}"
+    startup_mode="$(jq -r '.vcpus[0].startup.startup_mode // empty' <<< "${metrics_json}")"
+    warm_pool_hit_tier="$(jq -r '.vcpus[0].startup.warm_pool_hit_tier // empty' <<< "${metrics_json}")"
+    if [[ "${startup_mode}" != "warm" || "${warm_pool_hit_tier}" != "tier1_exact_or_over" ]]; then
+        printf '[vm-warm-startup][warn] attempt %d: skipping non-canonical warm sample (startup_mode=%s, warm_pool_hit_tier=%s)\n' \
+            "${attempt}" "${startup_mode:-missing}" "${warm_pool_hit_tier:-missing}" >&2
+        noncanonical_count=$(( noncanonical_count + 1 ))
+        if [[ -n "${metrics_json}" ]]; then
+            noncanonical_metrics_jsons+=("${metrics_json}")
+        fi
+        continue
+    fi
+
+    if [[ -n "${metrics_json}" ]]; then
+        raw_metrics_jsons+=("${metrics_json}")
+    fi
+
+    accepted=$(( accepted + 1 ))
+
+    if [[ "${accepted}" -le "${WARMUP}" ]]; then
+        printf '[vm-warm-startup] warmup %d/%d (attempt %d): %s ns (discarded)\n' \
+            "${accepted}" "${WARMUP}" "${attempt}" "${latency_ns}"
         continue
     fi
 
     raw_values+=("${latency_ns}")
-    printf '[vm-warm-startup] iter %d/%d: %s ns\n' "${iter}" "${ITERATIONS}" "${latency_ns}"
+    printf '[vm-warm-startup] iter %d/%d (attempt %d): %s ns\n' \
+        "${accepted}" "${ITERATIONS}" "${attempt}" "${latency_ns}"
 done
 
 # ---------------------------------------------------------------------------
@@ -245,6 +267,10 @@ if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
     if [[ ${#raw_metrics_jsons[@]} -gt 0 ]]; then
         printf '%s\n' "${raw_metrics_jsons[@]}" | jq -s '.' > "${RESULTS_DIR}/raw_metrics.json"
         printf '[vm-warm-startup] raw metrics saved to %s\n' "${RESULTS_DIR}/raw_metrics.json"
+    fi
+    if [[ ${#noncanonical_metrics_jsons[@]} -gt 0 ]]; then
+        printf '%s\n' "${noncanonical_metrics_jsons[@]}" | jq -s '.' > "${RESULTS_DIR}/noncanonical_metrics.json"
+        printf '[vm-warm-startup] non-canonical metrics saved to %s\n' "${RESULTS_DIR}/noncanonical_metrics.json"
     fi
 
     {
@@ -263,6 +289,7 @@ if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
         printf 'KERNEL=%s\n' "$(uname -r)"
         printf 'DATE_UTC=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'ERRORS=%d\n' "${error_count}"
+        printf 'NONCANONICAL_SAMPLES=%d\n' "${noncanonical_count}"
     } > "${RESULTS_DIR}/metadata.env"
 fi
 
@@ -275,6 +302,7 @@ if [[ ${#raw_values[@]} -eq 0 ]]; then
 fi
 
 printf '\n[vm-warm-startup] === Results (n=%d, errors=%d) ===\n' "${#raw_values[@]}" "${error_count}"
+printf '[vm-warm-startup] canonical warm samples only; skipped non-canonical=%d\n' "${noncanonical_count}"
 printf '[vm-warm-startup] '
 compute_stats "${raw_values[@]}"
 printf '[vm-warm-startup] all values in nanoseconds\n'

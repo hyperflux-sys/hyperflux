@@ -17,6 +17,7 @@ use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{KFLUX_API_VERSION, KFLUX_STATUS_OK};
+use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VcpuMetrics, VmMetrics,
     VmPriorityClass, VmSchedulingConfig,
@@ -2380,24 +2381,93 @@ fn test_cmd_create_autostart_normalizes_to_initial_one() {
 }
 
 #[test]
-fn test_cmd_create_records_startup_create_duration() {
+fn test_cmd_create_records_startup_create_timestamps() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
-    let before = hyperflux_vmm::metrics::host_tsc_now();
+    let before = hyperflux_vmm::metrics::host_tsc_now_fence();
 
     let response = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
-    let after = hyperflux_vmm::metrics::host_tsc_now();
+    let after = hyperflux_vmm::metrics::host_tsc_now_fence();
     let vm = dataplane.vms.first().expect("created VM");
-    let recorded = vm.test_startup_create_duration_tsc();
+    let startup = vm.test_startup_timestamps();
     assert!(
-        recorded > 0,
-        "cmd_create should record a non-zero create duration for the benchmark path"
+        startup.create_started_tsc >= before,
+        "create start should be captured at or after the observed pre-create boundary"
     );
     assert!(
-        recorded <= after.saturating_sub(before),
-        "recorded create duration should fit inside the observed cmd_create wall-clock window"
+        startup.create_finished_tsc >= startup.create_started_tsc,
+        "create finish should be monotonic with create start"
     );
+    assert!(
+        startup.create_finished_tsc <= after,
+        "create finish should land inside the observed cmd_create wall-clock window"
+    );
+    assert_eq!(
+        startup.startup_mode,
+        hyperflux_vmm::metrics::StartupMode::Cold,
+        "default cmd_create path in this test should be cold"
+    );
+    assert_eq!(
+        startup.warm_pool_hit_tier,
+        hyperflux_vmm::metrics::WarmPoolHitTier::None,
+        "cold create should not report a warm-pool hit tier"
+    );
+    assert_eq!(
+        startup.requested_memory_bytes,
+        8 * 1024 * 1024,
+        "requested memory should be preserved in startup provenance"
+    );
+    assert_eq!(
+        startup.boot_started_tsc, 0,
+        "boot-specific markers should remain unset before boot"
+    );
+}
+
+#[test]
+fn test_cmd_bench_metrics_includes_startup_breakdown_and_provenance() {
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 8 * 1024 * 1024,
+        host_tsc_khz: 3_200_000,
+    };
+    let mut vm = ManagedVm::new(0, config).expect("create managed vm");
+    vm.test_set_startup_timestamps(hyperflux_vmm::metrics::StartupHostTimestamps {
+        create_started_tsc: 100_000,
+        create_finished_tsc: 500_000,
+        boot_started_tsc: 700_000,
+        boot_after_elf_load_tsc: 900_000,
+        guest_admit_tsc: 1_200_000,
+        startup_mode: StartupMode::Warm,
+        warm_pool_hit_tier: WarmPoolHitTier::Tier1ExactOrOver,
+        warm_watermark_bytes: 8 * 1024 * 1024,
+        requested_memory_bytes: 8 * 1024 * 1024,
+    });
+
+    let gpa = hyperflux_common::METRICS_BASE as usize;
+    let mem = vm.vm.memory_mut().as_mut_slice();
+    mem[gpa + 16..gpa + 24].copy_from_slice(&0i64.to_le_bytes());
+    mem[gpa + 32..gpa + 36].copy_from_slice(&1u32.to_le_bytes());
+    mem[gpa + 36..gpa + 40].copy_from_slice(&hyperflux_common::METRICS_FLAG_SEALED.to_le_bytes());
+    mem[gpa + 64..gpa + 66].copy_from_slice(&hyperflux_common::PROBE_BOOT_COMPLETE.to_le_bytes());
+    mem[gpa + 66..gpa + 74].copy_from_slice(&2_000_000u64.to_le_bytes());
+
+    let dataplane = test_dataplane(vec![1], vec![vm]);
+    let response = dataplane.cmd_bench_metrics(0);
+    assert!(response.success, "bench metrics command should succeed");
+
+    let data = response.data.expect("bench metrics payload");
+    let vcpu = &data["vcpus"][0];
+    assert_eq!(vcpu["boot_latency_ns"], 531_250);
+    assert_eq!(vcpu.get("boot_start_ns"), None);
+    assert_eq!(vcpu.get("boot_after_elf_load_ns"), None);
+    assert_eq!(vcpu["startup"]["startup_mode"], "warm");
+    assert_eq!(vcpu["startup"]["warm_pool_hit_tier"], "tier1_exact_or_over");
+    assert_eq!(vcpu["startup"]["canonical_vcpu"], true);
+    assert_eq!(vcpu["startup"]["durations_ns"]["create_active"], 125_000);
+    assert_eq!(vcpu["startup"]["durations_ns"]["boot_host_prep"], 156_250);
+    assert_eq!(vcpu["startup"]["durations_ns"]["guest_boot"], 250_000);
+    assert_eq!(vcpu["startup"]["durations_ns"]["total"], 531_250);
 }
 
 #[test]

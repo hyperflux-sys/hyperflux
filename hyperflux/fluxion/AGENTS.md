@@ -59,12 +59,14 @@ Caladan-style dataplane polling loop:
   - `actuate_via_kflux()`: writes to shared memory, flushes, spins for completion
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
 - VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`
+- `cmd_bench_metrics()` reports the canonical cold/warm comparison interval as active create work + host boot-prep work + guest boot work, and includes warm-path provenance so non-canonical warm samples can be bucketed separately
 
 ### managed_vm.rs
 
 VM lifecycle wrapper for the dataplane:
 - `ManagedVm`: Wraps `Vm` + `ControlPlane` + vCPU thread management
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
+- Startup benchmarking keeps raw host-side create/boot markers plus warm-path provenance on the `ManagedVm`; sub-phase durations are derived later in the metrics/report path rather than being backdated into a synthetic start timestamp
 - `scheduling`: per-VM host policy (`guaranteed_cores`, `initial_cores`; elastic ceiling is derived from `num_vcpus`)
 - `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and cold-boots through `KFLUX_IOC_START` before first `KVM_RUN`
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with I/O handling, net backend, and control plane

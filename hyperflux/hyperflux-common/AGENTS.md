@@ -119,6 +119,11 @@ Provides common definitions for memory layout, page table structures, control pl
 - `queue_delay_ns` is explicitly defined in nanoseconds but remains zero until live publication is wired
 - `extension_bytes` is a version-gated budget, not scratch space
 
+**Metrics timing markers:**
+- Guest timing stays raw: `MetricsProbe.tsc` is guest-owned raw guest TSC captured at probe time
+- Host normalization happens later via `tsc_offset`
+- `MetricsBlockHeader` no longer carries named boot timing markers; startup timing is host-owned and derived from host-side state plus normalized guest probes
+
 ### Networking Protocol (net.rs)
 
 Shared data structures for zero-copy network I/O over shared memory ring buffers between FluxOS (guest) and VMM (host).

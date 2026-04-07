@@ -117,6 +117,12 @@ ELF binary loader using the `goblin` crate.
 - Loads loadable segments into guest memory
 - Extracts entry point address for vCPU initialization
 
+### Startup metrics (metrics.rs)
+- Guest probes remain raw guest TSC values captured in FluxOS and normalized to the host timeline only in host collection
+- `StartupHostTimestamps` stores host-owned raw create/boot markers plus warm-path provenance for benchmark reporting
+- `collect_metrics_with_startup()` combines guest probes with host raw markers to derive explicit startup sub-phases and the canonical benchmark latency
+- `MetricsBlockHeader` is no longer used to export named boot timing markers; host-owned startup state is the only boot-timing source of truth
+
 ### VmExit
 Exit reasons from `run_vcpu()`:
 - `Halt` - Guest executed HLT (Idle yield)
