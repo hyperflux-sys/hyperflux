@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use hyperflux_fluxos::page_alloc::PAGE_ALLOCATOR;
 use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 
-hyperflux_fluxos::entry!(main, vcpus = 4);
+hyperflux_fluxos::entry!(main);
 
 // Mixes slab-sized and page-sized allocations concurrently across vCPUs.
 const WORKERS: usize = 24;

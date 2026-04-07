@@ -94,8 +94,7 @@ Guest (FluxOS net.rs)                 Host (VMM NetBackend)
 
 The `entry!` macro provides ergonomic application entry points with automatic BSS clearing, scheduler init, and panic handler. It spawns the user's `main()` function as the first uThread and then enters the scheduler loop on the boot stack.
 
-- `entry!(main)` — single-vCPU application; `main()` runs as a uThread.
-- `entry!(main, vcpus = N)` — multi-vCPU application; `main()` runs as a uThread on vCPU 0, while other vCPUs auto-enter their local scheduler loops.
+- `entry!(main)` — runtime-driven application entry; `main()` runs as a uThread on vCPU 0, while any additional admitted vCPUs initialize their local schedulers and enter scheduler loops when the host wakes them.
 
 **Note**:
 1. `main()` is a regular uThread: `yield_now()`, `spawn()`, and `JoinHandle::join()` work naturally within it.

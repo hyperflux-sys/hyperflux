@@ -4,7 +4,7 @@
 use hyperflux_fluxos::sched::{TestProbeEvent, configure_test_probe_port, emit_test_probe_event};
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
-hyperflux_fluxos::entry!(main, vcpus = 2);
+hyperflux_fluxos::entry!(main);
 
 const TEST_PROBE_PORT: u16 = 0x511;
 const NUM_WORKERS: usize = 40;

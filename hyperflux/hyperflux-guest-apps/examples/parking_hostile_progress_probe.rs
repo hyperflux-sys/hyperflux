@@ -4,7 +4,7 @@
 use hyperflux_fluxos::sched::get_vcpu_id;
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
-hyperflux_fluxos::entry!(main, vcpus = 2);
+hyperflux_fluxos::entry!(main);
 
 const NUM_SEED_WORKERS: usize = 40;
 const NUM_DEPENDENT_WAITERS: usize = 4;

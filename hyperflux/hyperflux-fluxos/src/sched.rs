@@ -355,12 +355,7 @@ impl Scheduler {
         Layout::from_size_align(RUNTIME_STACK_SIZE, PAGE_SIZE).map_err(|_| ())
     }
 
-    fn init_runtime_stack(&mut self) -> Result<(), ()> {
-        let layout = Self::runtime_stack_layout()?;
-        let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
-        if stack_base.is_null() {
-            return Err(());
-        }
+    fn init_runtime_stack_context(&mut self, stack_base: *mut u8) {
         unsafe {
             core::ptr::write_bytes(stack_base, 0, RUNTIME_STACK_SIZE);
         }
@@ -384,7 +379,36 @@ impl Scheduler {
             r15: 0,
             rip: scheduler_entry_wrapper as usize as u64,
         };
+    }
+
+    fn init_runtime_stack(&mut self) -> Result<(), ()> {
+        let layout = Self::runtime_stack_layout()?;
+        let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
+        if stack_base.is_null() {
+            return Err(());
+        }
+        self.init_runtime_stack_context(stack_base);
         Ok(())
+    }
+
+    fn reset_for_reentry(&mut self) {
+        self.current = ptr::null_mut();
+        self.run_queue = SpinLock::new(RunQueue::new());
+        self.boot_context = ThreadContext::new();
+        self.boot_pending = false;
+        self.park_requested = false;
+        self.parked_draining.store(false, Ordering::Release);
+        self.queue_delay_ns = 0;
+        self.inactive_queue_delay_ns = 0;
+        self.last_park_latency_ns = 0;
+        self.yield_count = 0;
+        self.steal_count = 0;
+        self.event_seq = 0;
+        self.park_request_observed_tsc = 0;
+
+        if !self.runtime_stack_base.is_null() {
+            self.init_runtime_stack_context(self.runtime_stack_base);
+        }
     }
 
     fn init_tsc_khz(&mut self) {
@@ -880,14 +904,34 @@ pub fn init_scheduler(vcpu_id: usize) {
 
     let control_block = (CONTROL_PLANE_BASE + (vcpu_id as u64 * CONTROL_BLOCK_SIZE as u64))
         as *mut hyperflux_common::VcpuControlBlock;
-    let percpu_ptr = init_percpu(vcpu_id, control_block);
-    SCHEDULERS[vcpu_id].store(percpu_ptr, Ordering::SeqCst);
+    let percpu_ptr = SCHEDULERS[vcpu_id].load(Ordering::SeqCst);
+    if percpu_ptr.is_null() {
+        let percpu_ptr = init_percpu(vcpu_id, control_block);
+        SCHEDULERS[vcpu_id].store(percpu_ptr, Ordering::SeqCst);
+
+        let percpu = get_percpu();
+        percpu
+            .scheduler
+            .init_runtime_stack()
+            .expect("failed to allocate scheduler runtime stack");
+        percpu.thread_count = 0;
+        percpu.preempt_count = 0;
+        percpu.preempt_pending.store(false, Ordering::Release);
+        percpu.preempt_handler_active.store(false, Ordering::Release);
+    } else {
+        unsafe {
+            let percpu = &mut *percpu_ptr;
+            percpu.control_block = control_block;
+            crate::percpu::set_percpu(percpu_ptr);
+            percpu.scheduler.reset_for_reentry();
+            percpu.thread_count = 0;
+            percpu.preempt_count = 0;
+            percpu.preempt_pending.store(false, Ordering::Release);
+            percpu.preempt_handler_active.store(false, Ordering::Release);
+        }
+    }
 
     let percpu = get_percpu();
-    percpu
-        .scheduler
-        .init_runtime_stack()
-        .expect("failed to allocate scheduler runtime stack");
     percpu.scheduler.init_tsc_khz();
     init_interrupts();
 }

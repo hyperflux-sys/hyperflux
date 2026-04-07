@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use hyperflux_fluxos::sched::get_vcpu_id;
 use hyperflux_fluxos::{serial_println, spawn_closure};
 
-hyperflux_fluxos::entry!(main, vcpus = 4);
+hyperflux_fluxos::entry!(main);
 
 fn main() {
     serial_println!("work_stealing: starting");

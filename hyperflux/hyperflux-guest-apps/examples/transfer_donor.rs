@@ -3,7 +3,7 @@
 
 use hyperflux_fluxos::{serial_println, yield_now};
 
-hyperflux_fluxos::entry!(main, vcpus = 2);
+hyperflux_fluxos::entry!(main);
 
 fn main() {
     serial_println!("transfer_donor: armed");

@@ -16,6 +16,10 @@ use std::sync::Once;
 
 use fluxion::managed_vm::ManagedVm;
 use fluxion::warm_pool::{WarmPool, WarmPoolConfig};
+use hyperflux_common::{
+    METRICS_MAGIC, METRICS_VERSION, MetricsBlockHeader, NetControlBlock, VcpuControlBlock,
+    control_block_addr, metrics_block_addr,
+};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vm::VmConfig;
 
@@ -305,6 +309,51 @@ fn test_memory_zeroed_after_release() {
         "pattern should be written to guest memory"
     );
 
+    // Dirty the guest-visible control plane block for vCPU 0.
+    let control_block_offset = control_block_addr(0) as usize;
+    let control_block =
+        unsafe { &mut *(mem_slice.as_ptr().add(control_block_offset) as *mut VcpuControlBlock) };
+    control_block.command = 0xFF;
+    control_block.status = 0xFE;
+    control_block.runqueue_depth = 0xDEADBEEF;
+    control_block.queue_delay_ns = 0xCAFEBABECAFED00D;
+    control_block.yield_count = 0x1111_2222_3333_4444;
+    control_block.steal_count = 0x5555_6666_7777_8888;
+    control_block.extension_bytes = [0xAA; 28];
+
+    // Dirty the metrics header for vCPU 0.
+    let metrics_offset = metrics_block_addr(0) as usize;
+    let metrics_header = unsafe {
+        &mut *(mem_slice.as_ptr().add(metrics_offset) as *mut MetricsBlockHeader)
+    };
+    metrics_header.magic = 0xDEAD_BEEF_DEAD_BEEF;
+    metrics_header.version = 0xFFFF_FFFF;
+    metrics_header.probe_count = 123;
+    metrics_header.flags = 0xFFFF_FFFF;
+    metrics_header.reserved = [0xCC; 24];
+
+    // Dirty the net control block in the shared net region.
+    let net_control_offset = hyperflux_common::layout::net_region_base(TEST_MEMORY) as usize;
+    let net_control = unsafe {
+        &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetControlBlock)
+    };
+    *net_control = NetControlBlock {
+        cmd: 0xFF,
+        status: 0xFE,
+        _pad: [0xAA; 2],
+        conn_id: 0xDEAD_BEEF,
+        remote_ip: 0x01020304,
+        remote_port: 1234,
+        local_port: 4321,
+        proto: 0xCC,
+        backlog: 0xDD,
+        shutdown_how: 0xEE,
+        _pad2: 0xFF,
+        result_conn_id: 0x1234_5678,
+        error_code: 0x8765_4321,
+        _reserved: [0x99; 24],
+    };
+
     // Release the shell — this calls MADV_DONTNEED (zeroes pages) then re-warms.
     pool.release(shell, TEST_MEMORY);
 
@@ -320,6 +369,48 @@ fn test_memory_zeroed_after_release() {
          MADV_DONTNEED must clear tenant data",
         pattern_offset
     );
+
+    // Control plane state must be rebuilt, not retain tenant-written metadata.
+    let control_block = unsafe {
+        &*(mem_slice.as_ptr().add(control_block_offset) as *const VcpuControlBlock)
+    };
+    assert_eq!(control_block.command, hyperflux_common::ControlCommand::None as u8);
+    assert_eq!(control_block.status, hyperflux_common::ControlStatus::Idle as u8);
+    assert_eq!(control_block.vcpu_id, 0);
+    assert_eq!(control_block.runqueue_depth, 0);
+    assert_eq!(control_block.queue_delay_ns, 0);
+    assert_eq!(control_block.yield_count, 0);
+    assert_eq!(control_block.steal_count, 0);
+    assert_eq!(
+        control_block.abi_version,
+        hyperflux_common::CONTROL_PLANE_ABI_VERSION
+    );
+    assert_eq!(control_block.extension_bytes, [0u8; 28]);
+
+    // Metrics header must be reinitialized for the next tenant.
+    let metrics_header = unsafe {
+        &*(mem_slice.as_ptr().add(metrics_offset) as *const MetricsBlockHeader)
+    };
+    assert_eq!(metrics_header.magic, METRICS_MAGIC);
+    assert_eq!(metrics_header.version, METRICS_VERSION);
+    assert_eq!(metrics_header.vcpu_id, 0);
+    assert_eq!(metrics_header.probe_count, 0);
+    assert_eq!(metrics_header.flags, 0);
+    assert_eq!(metrics_header.reserved, [0u8; 24]);
+
+    // Net control region must not retain prior-tenant command data.
+    let net_control = unsafe {
+        &*(mem_slice.as_ptr().add(net_control_offset) as *const NetControlBlock)
+    };
+    assert_eq!(net_control.cmd, 0);
+    assert_eq!(net_control.status, 0);
+    assert_eq!(net_control.conn_id, 0);
+    assert_eq!(net_control.remote_ip, 0);
+    assert_eq!(net_control.remote_port, 0);
+    assert_eq!(net_control.local_port, 0);
+    assert_eq!(net_control.result_conn_id, 0);
+    assert_eq!(net_control.error_code, 0);
+    assert_eq!(net_control._reserved, [0u8; 24]);
 }
 
 // ── Watermark monotonically increases on release ──

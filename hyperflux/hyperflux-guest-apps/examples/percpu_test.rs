@@ -4,7 +4,7 @@
 use hyperflux_fluxos::sched::get_vcpu_id;
 use hyperflux_fluxos::{serial_println, spawn};
 
-hyperflux_fluxos::entry!(main, vcpus = 4);
+hyperflux_fluxos::entry!(main);
 
 fn main() {
     serial_println!("percpu_test boot on vCPU {}", get_vcpu_id());

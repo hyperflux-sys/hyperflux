@@ -38,8 +38,8 @@ hyperflux-guest-apps/
 | `closure_spawn` | `entry!(main)` | Closure-based spawn with value capture |
 | `simple_boot` | `entry!(main)` | Minimal FluxOS boot test |
 | `simple_halt` | raw `_start` | VMM infrastructure test (no FluxOS scheduler) |
-| `percpu_test` | `entry!(main, vcpus=4)` | Multi-vCPU identification |
-| `work_stealing` | `entry!(main, vcpus=4)` | Cross-vCPU work stealing |
+| `percpu_test` | `entry!(main)` | Multi-vCPU identification |
+| `work_stealing` | `entry!(main)` | Cross-vCPU work stealing |
 | `heap/*` (10) | `entry!(main)` | Slab allocator validation: size classes, reuse, alignment, OOM, multi-vCPU stress, fragmentation, bootstrap, dealloc |
 
 ## Writing a New Example
@@ -50,7 +50,7 @@ hyperflux-guest-apps/
 
 use hyperflux_fluxos::{serial_println, spawn};
 
-hyperflux_fluxos::entry!(main);  // or entry!(main, vcpus = N)
+hyperflux_fluxos::entry!(main);
 
 fn main() {
     let handle = spawn(worker).expect("spawn failed");
@@ -74,7 +74,7 @@ fn worker() {
 
 | API | Module | Description |
 |-----|--------|-------------|
-| `entry!(main)` / `entry!(main, vcpus = N)` | `hyperflux_fluxos` | Declarative entry point macro |
+| `entry!(main)` | `hyperflux_fluxos` | Declarative entry point macro |
 | `spawn(fn())` | `hyperflux_fluxos::sched` | Spawn thread from function pointer |
 | `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::sched` | Spawn thread from closure |
 | `yield_now()` | `hyperflux_fluxos` | Cooperative yield |

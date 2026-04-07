@@ -906,4 +906,67 @@ mod tests {
 
         assert_eq!(output, "OK");
     }
+
+    #[cfg(feature = "lazy-mem")]
+    #[test]
+    fn test_reset_clears_host_side_net_backend_state() {
+        use hyperflux_common::net::{NetControlBlock, NetCtrlCmd, NetCtrlStatus};
+
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x2000000,
+            ..VmConfig::default()
+        };
+        let mut vm = Vm::new(config.clone()).expect("Failed to create VM");
+
+        let listen_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("reserve local port")
+            .local_addr()
+            .expect("listener addr")
+            .port();
+
+        let net_block_offset = hyperflux_common::layout::net_region_base(config.memory_size);
+        let block = unsafe {
+            &mut *(vm
+                .memory_mut()
+                .as_mut_slice()
+                .as_mut_ptr()
+                .add(net_block_offset as usize) as *mut NetControlBlock)
+        };
+
+        // Create a listener owned by the current backend.
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Bind as u8;
+        block.local_port = listen_port;
+        block.status = NetCtrlStatus::Pending as u8;
+        vm.net.handle_control();
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+
+        let bind_again_err =
+            std::net::TcpListener::bind(("127.0.0.1", listen_port)).expect_err("listener should still be owned by backend");
+        assert_eq!(bind_again_err.kind(), std::io::ErrorKind::AddrInUse);
+
+        // Create one active outbound connection owned by the backend.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect_port = listener.local_addr().unwrap().port();
+        *block = NetControlBlock::new();
+        block.cmd = NetCtrlCmd::Connect as u8;
+        block.remote_ip = 0x7F000001;
+        block.remote_port = connect_port;
+        block.status = NetCtrlStatus::Pending as u8;
+        vm.net.handle_control();
+        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+        let _accepted = listener.accept().expect("backend should connect");
+        assert_eq!(vm.net.active_connections(), 1);
+
+        vm.reset(config).expect("reset should succeed");
+
+        assert_eq!(
+            vm.net.active_connections(),
+            0,
+            "reset must drop all host-side connections from the prior tenant"
+        );
+        std::net::TcpListener::bind(("127.0.0.1", listen_port))
+            .expect("reset must drop listeners from the prior tenant");
+    }
 }

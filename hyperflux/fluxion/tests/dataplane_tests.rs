@@ -2261,6 +2261,13 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
     );
 
     dataplane.vms[0].wait_shutdown();
+    let serial = serial_text(&dataplane.vms[0]);
+    assert_eq!(
+        serial.matches("parking_recovery_probe: starting").count(),
+        1,
+        "late dormant wake must not restart guest main. Serial: '{}'",
+        serial
+    );
 }
 
 #[test]
