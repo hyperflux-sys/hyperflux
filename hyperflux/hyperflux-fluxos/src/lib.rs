@@ -12,11 +12,13 @@ pub mod heap;
 pub mod interrupts;
 pub mod metrics;
 pub mod net;
+pub mod panic;
 pub mod page_alloc;
 pub mod percpu;
 pub mod sched;
 pub mod slab;
 pub mod sync;
+pub mod tcache;
 pub mod thread;
 
 pub use sched::{init_scheduler, spawn, spawn_closure, yield_now};

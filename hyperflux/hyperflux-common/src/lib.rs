@@ -6,6 +6,7 @@ pub mod control;
 pub mod layout;
 pub mod metrics;
 pub mod net;
+pub mod tcache;
 pub mod vmem;
 
 pub use control::*;
