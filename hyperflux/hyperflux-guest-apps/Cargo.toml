@@ -57,6 +57,18 @@ name = "oom_test"
 path = "examples/tcache/oom_test.rs"
 
 [[example]]
+name = "stack_slowpath_test"
+path = "examples/tcache/stack_slowpath_test.rs"
+
+[[example]]
+name = "concurrent_alloc_test"
+path = "examples/tcache/concurrent_alloc_test.rs"
+
+[[example]]
+name = "stack_churn_stress_test"
+path = "examples/tcache/stack_churn_stress_test.rs"
+
+[[example]]
 name = "heap_size_class_boundaries"
 path = "examples/heap/heap_size_class_boundaries.rs"
 

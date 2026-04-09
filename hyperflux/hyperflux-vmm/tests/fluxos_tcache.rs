@@ -72,3 +72,18 @@ fn guard_page_reuse() {
 fn oom_recovery() {
     run_tcache_app("oom_test", 1, "OOM_RECOVERY_PASS");
 }
+
+#[test]
+fn stack_slowpath() {
+    run_tcache_app("stack_slowpath_test", 1, "STACK_SLOWPATH_PASS");
+}
+
+#[test]
+fn concurrent_alloc() {
+    run_tcache_app("concurrent_alloc_test", 4, "CONCURRENT_ALLOC_PASS");
+}
+
+#[test]
+fn stack_churn_stress() {
+    run_tcache_app("stack_churn_stress_test", 2, "STACK_CHURN_PASS");
+}
