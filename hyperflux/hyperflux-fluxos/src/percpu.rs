@@ -22,6 +22,7 @@ pub struct PerVcpu {
     pub preempt_count: u32,
     pub preempt_pending: AtomicBool,
     pub preempt_handler_active: AtomicBool,
+    #[cfg(feature = "alloc-slab")]
     pub heap_tcache_locals: [TcacheLocal<usize>; crate::slab::NUM_SIZE_CLASSES],
     pub stack_tcache_local: TcacheLocal<StackTcacheNode>,
     pub thread_tcache_local: TcacheLocal<Thread>,
@@ -39,6 +40,7 @@ impl PerVcpu {
             preempt_count: 0,
             preempt_pending: AtomicBool::new(false),
             preempt_handler_active: AtomicBool::new(false),
+            #[cfg(feature = "alloc-slab")]
             heap_tcache_locals: [const { TcacheLocal::new() }; crate::slab::NUM_SIZE_CLASSES],
             stack_tcache_local: TcacheLocal::new(),
             thread_tcache_local: TcacheLocal::new(),
@@ -156,6 +158,7 @@ pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut
         set_percpu(raw);
         crate::allocator::make_stack_tcache().init_local(&mut (*raw).stack_tcache_local);
         crate::sched::make_thread_tcache().init_local(&mut (*raw).thread_tcache_local);
+        #[cfg(feature = "alloc-slab")]
         for class_idx in 0..crate::slab::NUM_SIZE_CLASSES {
             crate::heap::make_heap_tcache(class_idx).init_local(&mut (*raw).heap_tcache_locals[class_idx]);
         }
