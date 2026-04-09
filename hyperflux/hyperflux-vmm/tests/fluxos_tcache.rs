@@ -9,8 +9,8 @@ fn run_tcache_app(name: &str, vcpus: usize, expected_marker: &str) {
 
     let binary = match load_guest_app_binary(name) {
         Some(b) => b,
-        None => {
-            info!(name, "{} binary not found, skipping ignored test", name);
+        Option::None => {
+            info!(name, "{} binary not found, skipping test", name);
             return;
         }
     };
@@ -33,26 +33,23 @@ fn run_tcache_app(name: &str, vcpus: usize, expected_marker: &str) {
 }
 
 #[test]
-#[ignore]
 fn stack_reuse_test() {
     run_tcache_app("stack_reuse_test", 1, "STACK_REUSE_PASS");
 }
 
 #[test]
-#[ignore]
 fn cross_vcpu_reuse_test() {
     run_tcache_app("cross_vcpu_reuse_test", 4, "CROSS_VCPU_PASS: counter=200");
 }
 
 #[test]
-#[ignore]
 fn guard_page_reuse() {
     // Guard page test: stack overflow triggers fault → VM shuts down abnormally (not Halted)
     init_tracing();
     let binary = match load_guest_app_binary("stack_guard") {
         Some(b) => b,
-        None => {
-            info!("stack_guard binary not found, skipping ignored test");
+            Option::None => {
+            info!("stack_guard binary not found, skipping test");
             return;
         }
     };
@@ -72,7 +69,6 @@ fn guard_page_reuse() {
 }
 
 #[test]
-#[ignore]
 fn oom_recovery() {
     run_tcache_app("oom_test", 1, "OOM_RECOVERY_PASS");
 }
