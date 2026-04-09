@@ -18,7 +18,7 @@ use crate::percpu::{
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::sync::SpinLock;
-use crate::tcache::{Tcache, TcacheOps, TcacheShared};
+use crate::tcache::{tcache_alloc, tcache_free, Tcache, TcacheOps, TcacheShared};
 use crate::thread::{
     JoinHandle, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadResumeKind, ThreadState,
     num_active_vcpus,
@@ -508,7 +508,7 @@ impl Scheduler {
         } else {
             let percpu = unsafe { &mut *percpu_ptr };
             let thread_tc = make_thread_tcache();
-            let ptr = thread_tc.alloc(&mut percpu.thread_tcache_local);
+            let ptr = tcache_alloc(&thread_tc, &mut percpu.thread_tcache_local);
             if ptr.is_null() {
                 return Err(());
             }
@@ -526,9 +526,9 @@ impl Scheduler {
         } else {
             let percpu = unsafe { &mut *percpu_ptr };
             let stack_tc = crate::allocator::make_stack_tcache();
-            let usable = stack_tc.alloc(&mut percpu.stack_tcache_local);
+            let usable = tcache_alloc(&stack_tc, &mut percpu.stack_tcache_local);
             if usable.is_null() {
-                make_thread_tcache().free(&mut percpu.thread_tcache_local, thread);
+                tcache_free(&make_thread_tcache(), &mut percpu.thread_tcache_local, thread);
                 return Err(());
             }
             unsafe { usable.cast::<u8>().sub(PAGE_SIZE) }
@@ -539,11 +539,12 @@ impl Scheduler {
                 slab_free(thread.cast::<u8>(), size_of::<Thread>());
             } else {
                 let percpu = unsafe { &mut *percpu_ptr };
-                crate::allocator::make_stack_tcache().free(
+                tcache_free(
+                    &crate::allocator::make_stack_tcache(),
                     &mut percpu.stack_tcache_local,
                     unsafe { stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>() },
                 );
-                make_thread_tcache().free(&mut percpu.thread_tcache_local, thread);
+                tcache_free(&make_thread_tcache(), &mut percpu.thread_tcache_local, thread);
             }
             return Err(());
         }
@@ -884,14 +885,15 @@ impl Scheduler {
 
                             let stack_base = (*current).stack_base;
                             if !stack_base.is_null() {
-                                crate::allocator::make_stack_tcache().free(
+                                tcache_free(
+                                    &crate::allocator::make_stack_tcache(),
                                     &mut percpu.stack_tcache_local,
                                     stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
                                 );
                                 (*current).stack_base = ptr::null_mut();
                             }
 
-                            make_thread_tcache().free(&mut percpu.thread_tcache_local, current);
+                            tcache_free(&make_thread_tcache(), &mut percpu.thread_tcache_local, current);
                         }
                     }
                 }

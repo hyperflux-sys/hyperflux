@@ -6,7 +6,7 @@ use core::ptr;
 use hyperflux_common::PAGE_SIZE;
 use crate::page_alloc::PAGE_ALLOCATOR;
 use crate::slab::{slab_alloc, slab_free, NUM_SIZE_CLASSES, SIZE_CLASSES};
-use crate::tcache::{Tcache, TcacheOps, TcacheShared};
+use crate::tcache::{tcache_alloc, tcache_free, Tcache, TcacheOps, TcacheShared};
 #[cfg(feature = "alloc-slab")]
 use crate::percpu::{PerVcpu, rdgsbase};
 #[cfg(feature = "alloc-slab")]
@@ -121,7 +121,7 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
         }
 
         let percpu_ref = unsafe { &mut *percpu };
-        let item = make_heap_tcache(class_idx).alloc(&mut percpu_ref.heap_tcache_locals[class_idx]);
+        let item = tcache_alloc(&make_heap_tcache(class_idx), &mut percpu_ref.heap_tcache_locals[class_idx]);
         if !item.is_null() {
             return item as *mut u8;
         }
@@ -152,7 +152,11 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
         }
 
         let percpu_ref = unsafe { &mut *percpu };
-        make_heap_tcache(class_idx).free(&mut percpu_ref.heap_tcache_locals[class_idx], ptr.cast::<usize>());
+        tcache_free(
+            &make_heap_tcache(class_idx),
+            &mut percpu_ref.heap_tcache_locals[class_idx],
+            ptr.cast::<usize>(),
+        );
     }
 }
 
