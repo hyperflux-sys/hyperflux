@@ -5,7 +5,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use hyperflux_common::{PAGE_SIZE, VcpuControlBlock};
 
-use crate::heap::MagazineCache;
 use crate::page_alloc::PAGE_ALLOCATOR;
 use crate::tcache::TcacheLocal;
 use crate::sched::Scheduler;
@@ -23,7 +22,7 @@ pub struct PerVcpu {
     pub preempt_count: u32,
     pub preempt_pending: AtomicBool,
     pub preempt_handler_active: AtomicBool,
-    pub mag_caches: [MagazineCache; crate::slab::NUM_SIZE_CLASSES],
+    pub heap_tcache_locals: [TcacheLocal<usize>; crate::slab::NUM_SIZE_CLASSES],
     pub stack_tcache_local: TcacheLocal<StackTcacheNode>,
     pub thread_tcache_local: TcacheLocal<Thread>,
 }
@@ -40,7 +39,7 @@ impl PerVcpu {
             preempt_count: 0,
             preempt_pending: AtomicBool::new(false),
             preempt_handler_active: AtomicBool::new(false),
-            mag_caches: [const { MagazineCache::new() }; crate::slab::NUM_SIZE_CLASSES],
+            heap_tcache_locals: [const { TcacheLocal::new() }; crate::slab::NUM_SIZE_CLASSES],
             stack_tcache_local: TcacheLocal::new(),
             thread_tcache_local: TcacheLocal::new(),
         }
@@ -157,6 +156,9 @@ pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut
         set_percpu(raw);
         crate::allocator::make_stack_tcache().init_local(&mut (*raw).stack_tcache_local);
         crate::sched::make_thread_tcache().init_local(&mut (*raw).thread_tcache_local);
+        for class_idx in 0..crate::slab::NUM_SIZE_CLASSES {
+            crate::heap::make_heap_tcache(class_idx).init_local(&mut (*raw).heap_tcache_locals[class_idx]);
+        }
     }
 
     raw

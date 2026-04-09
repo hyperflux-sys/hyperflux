@@ -5,45 +5,68 @@ use core::ptr;
 
 use hyperflux_common::PAGE_SIZE;
 use crate::page_alloc::PAGE_ALLOCATOR;
+use crate::slab::{slab_alloc, slab_free, NUM_SIZE_CLASSES, SIZE_CLASSES};
+use crate::tcache::{Tcache, TcacheOps, TcacheShared};
 #[cfg(feature = "alloc-slab")]
 use crate::percpu::{PerVcpu, rdgsbase};
 #[cfg(feature = "alloc-slab")]
-use crate::slab::{size_to_class, slab_alloc, slab_free};
+use crate::slab::size_to_class;
 
-const MAG_SIZE: usize = 8;
-
-#[repr(C)]
-pub struct MagazineCache {
-    pub items: [*mut u8; MAG_SIZE],
-    pub count: usize,
+pub struct HeapSlabBackend {
+    size: usize,
 }
 
-impl MagazineCache {
-    pub const fn new() -> Self {
-        Self {
-            items: [ptr::null_mut(); MAG_SIZE],
-            count: 0,
+impl TcacheOps for HeapSlabBackend {
+    fn alloc_batch(&self, count: usize, items: &mut [*mut u8]) -> usize {
+        let mut n = 0;
+        for slot in items.iter_mut().take(count) {
+            let ptr = slab_alloc(self.size);
+            if ptr.is_null() {
+                break;
+            }
+            *slot = ptr;
+            n += 1;
         }
+        n
     }
 
-    #[inline]
-    pub fn pop(&mut self) -> *mut u8 {
-        if self.count == 0 {
-            return ptr::null_mut();
+    fn free_batch(&self, count: usize, items: &[*mut u8]) {
+        for &ptr in items.iter().take(count) {
+            if !ptr.is_null() {
+                slab_free(ptr, self.size);
+            }
         }
-        self.count -= 1;
-        self.items[self.count]
     }
+}
 
-    #[inline]
-    pub fn push(&mut self, item_ptr: *mut u8) -> bool {
-        if self.count >= MAG_SIZE {
-            return false;
-        }
-        self.items[self.count] = item_ptr;
-        self.count += 1;
-        true
-    }
+static HEAP_BACKENDS: [HeapSlabBackend; NUM_SIZE_CLASSES] = [
+    HeapSlabBackend { size: SIZE_CLASSES[0] },
+    HeapSlabBackend { size: SIZE_CLASSES[1] },
+    HeapSlabBackend { size: SIZE_CLASSES[2] },
+    HeapSlabBackend { size: SIZE_CLASSES[3] },
+    HeapSlabBackend { size: SIZE_CLASSES[4] },
+    HeapSlabBackend { size: SIZE_CLASSES[5] },
+    HeapSlabBackend { size: SIZE_CLASSES[6] },
+    HeapSlabBackend { size: SIZE_CLASSES[7] },
+    HeapSlabBackend { size: SIZE_CLASSES[8] },
+    HeapSlabBackend { size: SIZE_CLASSES[9] },
+    HeapSlabBackend { size: SIZE_CLASSES[10] },
+    HeapSlabBackend { size: SIZE_CLASSES[11] },
+    HeapSlabBackend { size: SIZE_CLASSES[12] },
+    HeapSlabBackend { size: SIZE_CLASSES[13] },
+    HeapSlabBackend { size: SIZE_CLASSES[14] },
+];
+
+static HEAP_TCACHE_SHARED: [TcacheShared; NUM_SIZE_CLASSES] = [
+    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
+    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
+    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
+    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
+    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
+];
+
+pub fn make_heap_tcache(class_idx: usize) -> Tcache<'static, usize, HeapSlabBackend> {
+    Tcache::new(&HEAP_BACKENDS[class_idx], &HEAP_TCACHE_SHARED[class_idx])
 }
 
 pub struct FluxHeapAllocator;
@@ -98,10 +121,9 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
         }
 
         let percpu_ref = unsafe { &mut *percpu };
-        let cached = &mut percpu_ref.mag_caches[class_idx];
-        let item_ptr = cached.pop();
-        if !item_ptr.is_null() {
-            return item_ptr;
+        let item = make_heap_tcache(class_idx).alloc(&mut percpu_ref.heap_tcache_locals[class_idx]);
+        if !item.is_null() {
+            return item as *mut u8;
         }
 
         slab_alloc(size)
@@ -130,12 +152,7 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
         }
 
         let percpu_ref = unsafe { &mut *percpu };
-        let cache = &mut percpu_ref.mag_caches[class_idx];
-        if cache.push(ptr) {
-            return;
-        }
-
-        slab_free(ptr, size);
+        make_heap_tcache(class_idx).free(&mut percpu_ref.heap_tcache_locals[class_idx], ptr.cast::<usize>());
     }
 }
 
