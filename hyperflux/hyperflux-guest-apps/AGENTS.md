@@ -41,6 +41,11 @@ hyperflux-guest-apps/
 | `percpu_test` | `entry!(main)` | Multi-vCPU identification |
 | `work_stealing` | `entry!(main)` | Cross-vCPU work stealing |
 | `heap/*` (10) | `entry!(main)` | Slab allocator validation: size classes, reuse, alignment, OOM, multi-vCPU stress, fragmentation, bootstrap, dealloc |
+| `rdtsc_trap_probe` | raw `_start` | Pre-flight check that RDTSC/RDTSCP is not VMExit-trapped; used by check-rdtsc-exiting.sh |
+| `uthread_spawn_probe_common` | N/A | Shared measurement library for uthread spawn latency probes (cold/warm_fast/warm_slow) |
+| `uthread_spawn_probe_cold` | `entry!(main)` | Probe binary: measures spawn latency with cold tcache state |
+| `uthread_spawn_probe_warm_fast` | `entry!(main)` | Probe binary: measures spawn latency with warm fast-path tcache state |
+| `uthread_spawn_probe_warm_slow` | `entry!(main)` | Probe binary: measures spawn latency with warm slow-path tcache state |
 
 ## Writing a New Example
 

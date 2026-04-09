@@ -25,6 +25,7 @@ All scripts source `bench/lib/common.sh` for shared setup, teardown, and statist
 | [`vm-warm-startup/`](vm-warm-startup/README.md) | Warm-path startup latency with pre-warmed VM shells (`lazy-mem` feature) |
 | [`core-realloc/`](core-realloc/README.md) | Latency to reallocate vCPUs across VMs under the orchestrator |
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
+| [`uthread-spawn/`](uthread-spawn/README.md) | uThread spawn latency under cold/warm-fast/warm-slow tcache states (single vCPU) |
 
 ## Running a benchmark
 

@@ -1,3 +1,4 @@
+use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 use kvm_ioctls::VmFd;
 use tracing::{debug, warn};
 
@@ -170,9 +171,14 @@ impl Vm {
             memory.host_addr as u64,
         )?;
 
+        // Get KVM-supported CPUID entries and set them on each vCPU so the guest
+        // sees host-matching features (e.g. RDTSCP, constant_tsc).
+        let supported_cpuid = kvm_ctx.kvm().get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+
         let mut vcpus = Vec::with_capacity(config.num_vcpus);
         for i in 0..config.num_vcpus {
             let vcpu = VCpu::new(&vm_fd, i)?;
+            vcpu.vcpu_fd().set_cpuid2(&supported_cpuid)?;
             vcpus.push(vcpu);
         }
 
@@ -213,11 +219,13 @@ impl Vm {
     }
 
     pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf> {
-        Ok(ElfLoader::load(
+        let loaded = ElfLoader::load(
             elf_bytes,
             self.memory.as_mut_slice(),
             GUEST_CODE_START as usize,
-        )?)
+        )?;
+        self.control.reinit_blocks();
+        Ok(loaded)
     }
 
     pub fn setup_vcpus(&self, entry_point: u64) -> Result<()> {

@@ -1,0 +1,21 @@
+[package]
+name = "uthread_spawn_probe_warm_slow"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "uthread_spawn_probe_warm_slow"
+path = "src/main.rs"
+
+[dependencies]
+hyperflux-fluxos = { path = "../../hyperflux-fluxos" }
+hyperflux-common = { path = "../../hyperflux-common", default-features = false }
+uthread_spawn_probe_common = { path = "../uthread_spawn_probe_common" }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"

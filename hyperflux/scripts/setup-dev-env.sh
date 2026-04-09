@@ -158,6 +158,15 @@ check_kvm_access() {
   [[ -r /dev/kvm && -w /dev/kvm ]]
 }
 
+check_rdtsc_passthrough() {
+  if bash "${SCRIPT_DIR}/check-rdtsc-exiting.sh"; then
+    printf '[check] rdtsc passthrough: OK\n'
+  else
+    warn "rdtsc passthrough check failed; this host may trap RDTSC/RDTSCP. Re-run on a host or VM that allows rdtsc passthrough, then retry --check."
+    return 1
+  fi
+}
+
 maybe_install_baseline() {
   if [[ "${MODE}" != "install" ]]; then
     return 0
@@ -199,6 +208,10 @@ if [[ -f "${HOME}/.cargo/env" ]]; then
 fi
 
 ensure_rust_target || true
+
+if [[ "${MODE}" == "check" ]]; then
+  check_rdtsc_passthrough || true
+fi
 
 kernel_headers_state="missing"
 if check_kernel_headers; then

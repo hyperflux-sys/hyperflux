@@ -10,6 +10,41 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 const MAX_PROBES_PER_BLOCK: u32 =
     ((METRICS_BLOCK_SIZE - MetricsBlockHeader::BYTE_LEN) / MetricsProbe::BYTE_LEN) as u32;
 
+pub fn cpuid_has_rdtscp() -> bool {
+    let edx: u32;
+    let _tmp: u32;
+    unsafe {
+        asm!(
+            "xchg {_tmp:e}, ebx",
+            "cpuid",
+            "xchg {_tmp:e}, ebx",
+            inlateout("eax") 0x8000_0001u32 => _,
+            lateout("ecx") _,
+            lateout("edx") edx,
+            _tmp = lateout(reg) _tmp,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((edx >> 27) & 1) != 0
+}
+
+#[inline(always)]
+pub fn read_tsc_serialized() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "rdtscp",
+            out("eax") lo,
+            out("edx") hi,
+            out("ecx") _,
+            options(nomem, nostack, preserves_flags)
+        );
+        asm!("lfence", options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
 #[inline(always)]
 fn read_tsc() -> u64 {
     let lo: u32;
@@ -54,6 +89,26 @@ impl MetricsWriter {
         unsafe {
             write_volatile(probe_ptr as *mut u16, probe_id);
             write_volatile(probe_ptr.add(MetricsProbe::TSC_OFFSET) as *mut u64, tsc);
+            write_volatile(probe_count_ptr, probe_count + 1);
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_with_value(&self, probe_id: u16, value: u64) {
+        let probe_count_ptr = unsafe {
+            (self.header as *mut u8).add(MetricsBlockHeader::PROBE_COUNT_OFFSET) as *mut u32
+        };
+        let probe_count = unsafe { read_volatile(probe_count_ptr) };
+        if probe_count >= self.max_probes {
+            return;
+        }
+
+        let probe_ptr =
+            unsafe { self.probes_base.add(probe_count as usize * MetricsProbe::BYTE_LEN) };
+
+        unsafe {
+            write_volatile(probe_ptr as *mut u16, probe_id);
+            write_volatile(probe_ptr.add(MetricsProbe::TSC_OFFSET) as *mut u64, value);
             write_volatile(probe_count_ptr, probe_count + 1);
         }
     }

@@ -45,6 +45,14 @@ impl<T> TcacheLocal<T> {
         self.rounds
     }
 
+    pub fn has_loaded(&self) -> bool {
+        !self.loaded.is_null()
+    }
+
+    pub fn has_previous(&self) -> bool {
+        !self.previous.is_null()
+    }
+
     pub const fn capacity(&self) -> usize {
         self.capacity
     }
@@ -586,5 +594,48 @@ mod tests {
     fn backend_owns_test_items() {
         let backend = TestBackend::new(1);
         assert_eq!(backend.state.borrow().owned.len(), 1);
+    }
+
+    #[test]
+    fn test_local_accessors_report_state() {
+        let backend = TestBackend::new(6);
+        let shared = TcacheShared::<4>::new();
+        let cache = Tcache::<TestItem, _, 2, 4>::new(&backend, &shared);
+        let mut local = TcacheLocal::default();
+
+        assert!(!local.has_loaded());
+        assert!(!local.has_previous());
+
+        cache.init_local(&mut local);
+        assert!(!local.has_loaded());
+        assert!(!local.has_previous());
+
+        let a = cache.alloc(&mut local);
+        assert!(!a.is_null());
+        assert!(local.has_loaded());
+        assert!(!local.has_previous());
+
+        let b = cache.alloc(&mut local);
+        let c = cache.alloc(&mut local);
+        let d = cache.alloc(&mut local);
+        assert!(!b.is_null());
+        assert!(!c.is_null());
+        assert!(!d.is_null());
+
+        cache.free(&mut local, a);
+        assert!(local.has_loaded());
+        assert!(!local.has_previous());
+
+        cache.free(&mut local, b);
+        assert!(local.has_loaded());
+        assert!(!local.has_previous());
+
+        cache.free(&mut local, c);
+        assert!(local.has_loaded());
+        assert!(local.has_previous());
+
+        cache.free(&mut local, d);
+        assert!(local.has_loaded());
+        assert!(local.has_previous());
     }
 }

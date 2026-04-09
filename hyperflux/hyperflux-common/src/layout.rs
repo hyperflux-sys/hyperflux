@@ -116,7 +116,7 @@ const METRICS_REGION_END: u64 =
 pub const GDT_ADDR: u64 = METRICS_REGION_END;
 pub const GDT_ENTRIES: usize = 3;
 pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
-pub const KERNEL_CODE_REGION_SIZE: u64 = 0x10000;
+pub const KERNEL_CODE_REGION_SIZE: u64 = 0x20000;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
 pub const GUEST_CODE_START: u64 = {

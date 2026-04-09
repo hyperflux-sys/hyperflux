@@ -317,3 +317,17 @@ ensure_binary() {
         return 1
     fi
 }
+
+require_rdtsc_passthrough() {
+    local script="${REPO_ROOT}/hyperflux/scripts/check-rdtsc-exiting.sh"
+    if [[ ! -x "${script}" ]]; then
+        printf '[bench][error] check-rdtsc-exiting.sh not found at %s\n' "${script}" >&2
+        return 2
+    fi
+    if ! bash "${script}" >/dev/null 2>&1; then
+        printf '[bench][error] rdtsc passthrough check failed. Bench would produce garbage.\n' >&2
+        printf '[bench][error] Run %s for diagnostic output.\n' "${script}" >&2
+        return 1
+    fi
+    return 0
+}

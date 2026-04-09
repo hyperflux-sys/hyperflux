@@ -1,0 +1,20 @@
+[package]
+name = "uthread_spawn_probe_common"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "uthread_spawn_probe_common"
+path = "src/lib.rs"
+
+[dependencies]
+hyperflux-fluxos = { path = "../../hyperflux-fluxos" }
+hyperflux-common = { path = "../../hyperflux-common", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"

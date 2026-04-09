@@ -13,6 +13,25 @@ pub const PROBE_WAKE_COMPLETE: u16 = 0x0103;
 
 pub const PROBE_APP_BASE: u16 = 0x8000;
 
+pub const PROBE_SPAWN_BASELINE_OVERHEAD: u16 = PROBE_APP_BASE + 0x00;
+pub const PROBE_SPAWN_CALL_MIN: u16 = PROBE_APP_BASE + 0x01;
+pub const PROBE_SPAWN_CALL_P50: u16 = PROBE_APP_BASE + 0x02;
+pub const PROBE_SPAWN_CALL_P90: u16 = PROBE_APP_BASE + 0x03;
+pub const PROBE_SPAWN_CALL_P99: u16 = PROBE_APP_BASE + 0x04;
+pub const PROBE_SPAWN_CALL_MAX: u16 = PROBE_APP_BASE + 0x05;
+pub const PROBE_SPAWN_TO_ENTRY_MIN: u16 = PROBE_APP_BASE + 0x06;
+pub const PROBE_SPAWN_TO_ENTRY_P50: u16 = PROBE_APP_BASE + 0x07;
+pub const PROBE_SPAWN_TO_ENTRY_P90: u16 = PROBE_APP_BASE + 0x08;
+pub const PROBE_SPAWN_TO_ENTRY_P99: u16 = PROBE_APP_BASE + 0x09;
+pub const PROBE_SPAWN_TO_ENTRY_MAX: u16 = PROBE_APP_BASE + 0x0A;
+pub const PROBE_SPAWN_JOIN_RT_MIN: u16 = PROBE_APP_BASE + 0x0B;
+pub const PROBE_SPAWN_JOIN_RT_P50: u16 = PROBE_APP_BASE + 0x0C;
+pub const PROBE_SPAWN_JOIN_RT_P90: u16 = PROBE_APP_BASE + 0x0D;
+pub const PROBE_SPAWN_JOIN_RT_P99: u16 = PROBE_APP_BASE + 0x0E;
+pub const PROBE_SPAWN_JOIN_RT_MAX: u16 = PROBE_APP_BASE + 0x0F;
+pub const PROBE_SPAWN_TCACHE_STATE_FAIL: u16 = PROBE_APP_BASE + 0x10;
+pub const PROBE_SPAWN_NO_RDTSCP: u16 = PROBE_APP_BASE + 0x11;
+
 #[inline]
 pub fn guest_tsc_to_host_ns(guest_tsc: u64, tsc_offset: i64, host_tsc_khz: u64) -> u64 {
     if host_tsc_khz == 0 {
@@ -43,6 +62,7 @@ pub struct ResolvedProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn test_tsc_conversion_basic() {
@@ -61,5 +81,33 @@ mod tests {
         let _ = tsc_to_ns(u64::MAX - 100, 3_200_000);
         assert_eq!(guest_tsc_to_host_ns(42, 0, 0), 0);
         assert_eq!(tsc_to_ns(42, 0), 0);
+    }
+
+    #[test]
+    fn test_spawn_probe_ids_unique() {
+        let ids: HashSet<u16> = [
+            PROBE_SPAWN_BASELINE_OVERHEAD,
+            PROBE_SPAWN_CALL_MIN,
+            PROBE_SPAWN_CALL_P50,
+            PROBE_SPAWN_CALL_P90,
+            PROBE_SPAWN_CALL_P99,
+            PROBE_SPAWN_CALL_MAX,
+            PROBE_SPAWN_TO_ENTRY_MIN,
+            PROBE_SPAWN_TO_ENTRY_P50,
+            PROBE_SPAWN_TO_ENTRY_P90,
+            PROBE_SPAWN_TO_ENTRY_P99,
+            PROBE_SPAWN_TO_ENTRY_MAX,
+            PROBE_SPAWN_JOIN_RT_MIN,
+            PROBE_SPAWN_JOIN_RT_P50,
+            PROBE_SPAWN_JOIN_RT_P90,
+            PROBE_SPAWN_JOIN_RT_P99,
+            PROBE_SPAWN_JOIN_RT_MAX,
+            PROBE_SPAWN_TCACHE_STATE_FAIL,
+            PROBE_SPAWN_NO_RDTSCP,
+        ]
+        .iter()
+        .cloned()
+        .collect();
+        assert_eq!(ids.len(), 18, "All PROBE_SPAWN_* IDs must be unique");
     }
 }

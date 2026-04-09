@@ -297,6 +297,25 @@ impl ControlPlane {
         }
     }
 
+    /// Re-initialize per-vCPU control blocks after a destructive memory write
+    /// (e.g. ELF load, which zeros `memsz - filesz` and can overlap
+    /// `CONTROL_PLANE_BASE` for guest binaries with large BSS sections).
+    ///
+    /// This rewrites `vcpu_id` and `abi_version` back to their canonical values
+    /// while leaving the host-side atomic lifecycle state untouched. Must only
+    /// be called before the guest vCPUs begin running.
+    pub fn reinit_blocks(&self) {
+        if self.control_region.is_null() {
+            return;
+        }
+        for i in 0..self.num_vcpus {
+            let block = unsafe {
+                &mut *(self.control_region.add(i * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock)
+            };
+            *block = VcpuControlBlock::new(i as u8);
+        }
+    }
+
     // --- Shared memory access (volatile reads/writes) ---
 
     #[inline(always)]

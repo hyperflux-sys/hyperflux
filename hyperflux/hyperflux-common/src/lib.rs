@@ -2,6 +2,7 @@
 
 pub const FORCED_PREEMPT_VECTOR: u8 = 0x20;
 
+pub mod bench_stats;
 pub mod control;
 pub mod layout;
 pub mod metrics;
