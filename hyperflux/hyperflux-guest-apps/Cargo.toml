@@ -45,6 +45,18 @@ name = "closure_spawn"
 path = "examples/closure_spawn.rs"
 
 [[example]]
+name = "stack_reuse_test"
+path = "examples/tcache/stack_reuse_test.rs"
+
+[[example]]
+name = "cross_vcpu_reuse_test"
+path = "examples/tcache/cross_vcpu_reuse_test.rs"
+
+[[example]]
+name = "oom_test"
+path = "examples/tcache/oom_test.rs"
+
+[[example]]
 name = "heap_size_class_boundaries"
 path = "examples/heap/heap_size_class_boundaries.rs"
 
