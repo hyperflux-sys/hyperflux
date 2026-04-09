@@ -7,9 +7,18 @@ use hyperflux_common::tcache::TcacheOps;
 use hyperflux_common::{PAGE_PS, PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK};
 
 use crate::sync::SpinLock;
+use crate::tcache::{Tcache, TcacheShared};
 use crate::thread::THREAD_STACK_SIZE;
 
 const STACK_GUARD_SIZE: usize = PAGE_SIZE;
+pub const STACK_MAG_SIZE: usize = 8;
+
+#[repr(C)]
+pub struct StackTcacheNode {
+    _next: *mut u8,
+}
+
+pub static STACK_TCACHE_SHARED: TcacheShared = TcacheShared::new();
 
 #[repr(C)]
 pub struct FreeStackPool {
@@ -68,7 +77,7 @@ impl FreeStackPool {
         for slot in items.iter_mut().take(limit) {
             let stack_ptr = self.pop();
             if !stack_ptr.is_null() {
-                *slot = stack_ptr;
+                *slot = Self::usable_area(stack_ptr);
                 allocated += 1;
                 continue;
             }
@@ -81,7 +90,7 @@ impl FreeStackPool {
                 break;
             }
 
-            *slot = stack_ptr;
+            *slot = Self::usable_area(stack_ptr);
             allocated += 1;
         }
 
@@ -89,8 +98,11 @@ impl FreeStackPool {
     }
 
     pub fn free_batch(&self, count: usize, items: &[*mut u8]) {
-        for &stack_ptr in items.iter().take(core::cmp::min(count, items.len())) {
-            self.push(stack_ptr);
+        for &usable_ptr in items.iter().take(core::cmp::min(count, items.len())) {
+            if usable_ptr.is_null() {
+                continue;
+            }
+            self.push(unsafe { usable_ptr.sub(STACK_GUARD_SIZE) });
         }
     }
 }
@@ -204,6 +216,10 @@ impl StackAllocator {
 
 pub static STACK_ALLOCATOR: StackAllocator = StackAllocator::new();
 pub static FREE_STACK_POOL: FreeStackPool = FreeStackPool::new();
+
+pub fn make_stack_tcache() -> Tcache<'static, StackTcacheNode, FreeStackPool, STACK_MAG_SIZE> {
+    Tcache::new(&FREE_STACK_POOL, &STACK_TCACHE_SHARED)
+}
 
 pub fn stack_free(stack_ptr: *mut u8) {
     FREE_STACK_POOL.push(stack_ptr);

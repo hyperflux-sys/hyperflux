@@ -12,7 +12,6 @@ pub mod heap;
 pub mod interrupts;
 pub mod metrics;
 pub mod net;
-pub mod panic;
 pub mod page_alloc;
 pub mod percpu;
 pub mod sched;

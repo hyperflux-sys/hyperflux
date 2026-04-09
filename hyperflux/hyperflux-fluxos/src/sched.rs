@@ -1,6 +1,7 @@
 use alloc::alloc::Layout;
 use alloc::boxed::Box;
 use core::arch::asm;
+use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering, compiler_fence};
 
@@ -9,13 +10,15 @@ use hyperflux_common::{
     METRICS_BASE, METRICS_BLOCK_SIZE, PAGE_SIZE, VcpuControlTiming,
 };
 
-use crate::allocator::STACK_ALLOCATOR;
+use crate::allocator::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
     PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu,
-    take_forced_preempt, this_vcpu_id,
+    take_forced_preempt, this_vcpu_id, rdgsbase,
 };
+use crate::slab::{slab_alloc, slab_free};
 use crate::sync::SpinLock;
+use crate::tcache::{Tcache, TcacheOps, TcacheShared};
 use crate::thread::{
     JoinHandle, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadResumeKind, ThreadState,
     num_active_vcpus,
@@ -25,6 +28,38 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub struct ThreadSlabBackend;
+
+impl TcacheOps for ThreadSlabBackend {
+    fn alloc_batch(&self, count: usize, items: &mut [*mut u8]) -> usize {
+        let mut allocated = 0;
+        for slot in items.iter_mut().take(count) {
+            let ptr = slab_alloc(size_of::<Thread>());
+            if ptr.is_null() {
+                break;
+            }
+            *slot = ptr;
+            allocated += 1;
+        }
+        allocated
+    }
+
+    fn free_batch(&self, count: usize, items: &[*mut u8]) {
+        for &ptr in items.iter().take(count) {
+            if !ptr.is_null() {
+                slab_free(ptr, size_of::<Thread>());
+            }
+        }
+    }
+}
+
+pub static THREAD_SLAB_BACKEND: ThreadSlabBackend = ThreadSlabBackend;
+pub static THREAD_TCACHE_SHARED: TcacheShared = TcacheShared::new();
+
+pub fn make_thread_tcache() -> Tcache<'static, Thread, ThreadSlabBackend> {
+    Tcache::new(&THREAD_SLAB_BACKEND, &THREAD_TCACHE_SHARED)
+}
 
 #[repr(u8)]
 pub enum TestProbeEvent {
@@ -461,59 +496,81 @@ impl Scheduler {
         result
     }
 
-    fn push_free_thread(&mut self, thread: *mut Thread) {
-        let percpu = get_percpu();
-        unsafe {
-            (*thread).next = percpu.free_list;
-            percpu.free_list = thread;
-        }
-    }
-
     fn get_or_create_thread(&mut self) -> Result<*mut Thread, ()> {
-        let percpu = get_percpu();
+        let percpu_ptr = rdgsbase();
 
-        if !percpu.free_list.is_null() {
-            let thread = percpu.free_list;
-            unsafe {
-                percpu.free_list = (*thread).next;
-                (*thread).next = ptr::null_mut();
-                (*thread).done.store(false, Ordering::Release);
-                (*thread).async_context.stack_ptr = 0;
-                (*thread).resume_kind = ThreadResumeKind::Cooperative;
-                (*thread).state = ThreadState::Dead;
+        let thread = if percpu_ptr.is_null() {
+            let ptr = slab_alloc(size_of::<Thread>());
+            if ptr.is_null() {
+                return Err(());
             }
-            percpu.thread_count += 1;
-            return Ok(thread);
-        }
+            ptr.cast::<Thread>()
+        } else {
+            let percpu = unsafe { &mut *percpu_ptr };
+            let thread_tc = make_thread_tcache();
+            let ptr = thread_tc.alloc(&mut percpu.thread_tcache_local);
+            if ptr.is_null() {
+                return Err(());
+            }
+            ptr
+        };
 
-        let stack_layout = Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
-        let stack_base = STACK_ALLOCATOR.alloc_stack(stack_layout);
-        if stack_base.is_null() {
+        let stack_base = if percpu_ptr.is_null() {
+            let stack_layout = Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
+            let ptr = STACK_ALLOCATOR.alloc_stack(stack_layout);
+            if ptr.is_null() {
+                slab_free(thread.cast::<u8>(), size_of::<Thread>());
+                return Err(());
+            }
+            ptr
+        } else {
+            let percpu = unsafe { &mut *percpu_ptr };
+            let stack_tc = crate::allocator::make_stack_tcache();
+            let usable = stack_tc.alloc(&mut percpu.stack_tcache_local);
+            if usable.is_null() {
+                make_thread_tcache().free(&mut percpu.thread_tcache_local, thread);
+                return Err(());
+            }
+            unsafe { usable.cast::<u8>().sub(PAGE_SIZE) }
+        };
+
+        if unsafe { crate::allocator::set_page_not_present(stack_base as usize) }.is_err() {
+            if percpu_ptr.is_null() {
+                slab_free(thread.cast::<u8>(), size_of::<Thread>());
+            } else {
+                let percpu = unsafe { &mut *percpu_ptr };
+                crate::allocator::make_stack_tcache().free(
+                    &mut percpu.stack_tcache_local,
+                    unsafe { stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>() },
+                );
+                make_thread_tcache().free(&mut percpu.thread_tcache_local, thread);
+            }
             return Err(());
         }
-        unsafe {
-            core::ptr::write_bytes(stack_base, 0, THREAD_STACK_SIZE);
-        }
 
         unsafe {
-            crate::allocator::set_page_not_present(stack_base as usize)?;
+            ptr::write(
+                thread,
+                Thread {
+                    id: self.next_thread_id,
+                    context: ThreadContext::new(),
+                    async_context: crate::thread::AsyncThreadContext::new(),
+                    resume_kind: ThreadResumeKind::Cooperative,
+                    state: ThreadState::Dead,
+                    runnable_tsc: 0,
+                    stack_base,
+                    stack_size: THREAD_STACK_SIZE,
+                    done: AtomicBool::new(false),
+                    next: ptr::null_mut(),
+                },
+            );
         }
 
-        let thread = Box::new(Thread {
-            id: self.next_thread_id,
-            context: ThreadContext::new(),
-            async_context: crate::thread::AsyncThreadContext::new(),
-            resume_kind: ThreadResumeKind::Cooperative,
-            state: ThreadState::Dead,
-            runnable_tsc: 0,
-            stack_base,
-            stack_size: THREAD_STACK_SIZE,
-            done: AtomicBool::new(false),
-            next: ptr::null_mut(),
-        });
         self.next_thread_id += 1;
-        percpu.thread_count += 1;
-        Ok(Box::into_raw(thread))
+        if !percpu_ptr.is_null() {
+            get_percpu().thread_count += 1;
+        }
+        Ok(thread)
     }
 
     fn control_block_ptr(&self) -> *mut hyperflux_common::VcpuControlBlock {
@@ -824,7 +881,17 @@ impl Scheduler {
                         if (*current).state == ThreadState::Dead {
                             let percpu = get_percpu();
                             percpu.thread_count = percpu.thread_count.saturating_sub(1);
-                            self.push_free_thread(current);
+
+                            let stack_base = (*current).stack_base;
+                            if !stack_base.is_null() {
+                                crate::allocator::make_stack_tcache().free(
+                                    &mut percpu.stack_tcache_local,
+                                    stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
+                                );
+                                (*current).stack_base = ptr::null_mut();
+                            }
+
+                            make_thread_tcache().free(&mut percpu.thread_tcache_local, current);
                         }
                     }
                 }

@@ -62,6 +62,8 @@ struct TcacheDepot<const DEPOT_CAP: usize> {
     len: usize,
 }
 
+unsafe impl<const DEPOT_CAP: usize> Send for TcacheDepot<DEPOT_CAP> {}
+
 impl<const DEPOT_CAP: usize> TcacheDepot<DEPOT_CAP> {
     const fn new() -> Self {
         Self {
