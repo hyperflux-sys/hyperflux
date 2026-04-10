@@ -3,20 +3,21 @@ use kvm_ioctls::VmFd;
 use tracing::{debug, warn};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use crate::control::{ControlPlane, VcpuState};
-use crate::kvm::{KvmContext, map_memory_region};
+use crate::kvm::{map_memory_region, KvmContext};
 use crate::loader::{ElfLoader, LoadedElf};
-use crate::memory::{MemoryRegion, setup_identity_page_tables};
+use crate::memory::{setup_identity_page_tables, MemoryRegion};
 use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
-    layout::{BootInfo, stack_pd_boundary, stack_pd_count},
+    layout::{stack_pd_boundary, stack_pd_count, BootInfo},
+    MemoryLayout, BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE,
+    GUEST_CODE_START, MAX_SUPPORTED_MEMORY, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP,
+    VCPU_BOOT_STACK_SIZE,
 };
 
 const GDT_NULL: u64 = 0x0000_0000_0000_0000;
@@ -329,6 +330,26 @@ impl Vm {
         let (tx, rx) = mpsc::channel::<u8>();
 
         std::thread::scope(|s| {
+            let net_rx = &net;
+            let shutdown_rx = &shutdown;
+            s.spawn(move || {
+                loop {
+                    if shutdown_rx.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    {
+                        // Guest `recv()` yields cooperatively inside FluxOS and
+                        // does not force a VM exit, so RX progress in this test
+                        // harness must not depend on incidental scheduler or
+                        // control-plane exits from the guest.
+                        net_rx.lock().unwrap().poll_rx();
+                    }
+
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            });
+
             for vcpu in &mut vcpus {
                 let tx = tx.clone();
                 let control = &control;
@@ -950,8 +971,8 @@ mod tests {
         vm.net.handle_control();
         assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
 
-        let bind_again_err =
-            std::net::TcpListener::bind(("127.0.0.1", listen_port)).expect_err("listener should still be owned by backend");
+        let bind_again_err = std::net::TcpListener::bind(("127.0.0.1", listen_port))
+            .expect_err("listener should still be owned by backend");
         assert_eq!(bind_again_err.kind(), std::io::ErrorKind::AddrInUse);
 
         // Create one active outbound connection owned by the backend.

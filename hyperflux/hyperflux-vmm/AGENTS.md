@@ -14,7 +14,7 @@ Main VM struct managing vCPUs and memory.
 - `load_elf(&[u8]) -> Result<LoadedElf>` - Load guest ELF binary and set entry point
 - `load_code(&[u8]) -> Result<()>` - Write raw bytes to `GUEST_CODE_START`
 - `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader. Re-validates per-vCPU stack bounds.
-- **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason.
+- **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason. Also keeps a background `poll_rx()` loop alive so guest `TcpStream::recv()` progress does not rely on incidental scheduler/control VMExits.
 - `run_vcpu(id)` - Execute single vCPU until exit (pub(crate), for internal/unit testing only)
 - `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`, `Yielded`)
 - `needs_explicit_wake(id)` - True for any quiesced waiter behind the host-owned wake boundary

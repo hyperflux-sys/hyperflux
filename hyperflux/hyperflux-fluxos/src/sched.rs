@@ -592,10 +592,14 @@ impl Scheduler {
         }
     }
 
-    fn write_status(&self, status: ControlStatus) {
+    #[inline(always)]
+    fn write_status_fast(&self, status: ControlStatus) {
         let block = self.control_block_ptr();
         unsafe { ptr::write_volatile(&mut (*block).status, status as u8) };
+    }
 
+    fn write_status_notify(&self, status: ControlStatus) {
+        self.write_status_fast(status);
         let port_value: u16 = ((self.vcpu_id as u16) << 8) | (status as u16);
         unsafe {
             asm!(
@@ -656,7 +660,7 @@ impl Scheduler {
         self.yield_count += 1;
         self.refresh_metrics();
         // This is a voluntary explicit-wake boundary, not a reclaim ack.
-        self.write_status(ControlStatus::Yield);
+        self.write_status_notify(ControlStatus::Yield);
         unsafe { asm!("hlt") };
 
         self.handle_control_plane();
@@ -679,7 +683,7 @@ impl Scheduler {
 
     fn resume_after_activate(&mut self) {
         self.clear_pending_park_request();
-        self.write_status(ControlStatus::Running);
+        self.write_status_fast(ControlStatus::Running);
         emit_test_probe_event(TestProbeEvent::WakeObserved);
     }
 
@@ -694,7 +698,7 @@ impl Scheduler {
         self.park_request_observed_tsc = 0;
         self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
-        self.write_status(ControlStatus::ParkAck);
+        self.write_status_notify(ControlStatus::ParkAck);
 
         loop {
             unsafe { asm!("hlt") };
@@ -728,7 +732,7 @@ impl Scheduler {
 
     fn enter_scheduler_from_boot(&mut self, return_to_boot: bool) {
         self.boot_pending = return_to_boot;
-        self.write_status(ControlStatus::Running);
+        self.write_status_fast(ControlStatus::Running);
         unsafe {
             let from = &mut self.boot_context as *mut ThreadContext;
             let to = &self.scheduler_context as *const ThreadContext;
@@ -854,7 +858,7 @@ impl Scheduler {
 
             if let Some(next) = self.dequeue() {
                 self.current = next;
-                self.write_status(ControlStatus::Running);
+                self.write_status_fast(ControlStatus::Running);
 
                 unsafe {
                     (*next).state = ThreadState::Running;
