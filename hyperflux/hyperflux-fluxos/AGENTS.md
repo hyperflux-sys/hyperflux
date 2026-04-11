@@ -33,8 +33,8 @@ Binary output: `target/x86_64-unknown-none/release/hyperflux-fluxos`
 ## Memory Layout
 
 Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exact addresses):
-- ELF at `GUEST_CODE_START` (≈0xD0000), control plane at `CONTROL_PLANE_BASE` (≈0xF0000 with `KERNEL_CODE_REGION_SIZE = 0x20000`)
-- Stack pool: grows UP from `STACK_TOP` (0x200000) toward `stack_pd_boundary` (25% of M)
+- ELF at `GUEST_CODE_START` (0x200000), control plane at `CONTROL_PLANE_BASE` (0xF0000)
+- Stack pool: grows UP from `binary_end_aligned` toward `stack_pd_boundary` (25% of M)
 - Heap pool: starts at `stack_pd_boundary` (runtime from `BootInfo`), ends at `net_region_base` (grows UP with 2MB huge pages)
 - Thread stacks: 64KB each (including 4KB guard page) allocated from stack pool
 

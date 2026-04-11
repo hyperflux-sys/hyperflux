@@ -22,8 +22,9 @@ Provides common definitions for memory layout, page table structures, control pl
 - `METRICS_BASE`: 0x88000 - Base address for vCPU metrics region
 - `GUEST_PHYS_START`: 0x0 - Guest physical memory start
 - `GDT_ADDR`: 0xC8000 - GDT base (const-computed ≈ 0xC8000)
-- `GUEST_CODE_START`: 0xD0000 - Where guest code is loaded (const-computed ≈ 0xD0000)
+- `GUEST_CODE_START`: 0x200000 - Where guest code is loaded (const-computed ≈ 0x200000)
 - `STACK_TOP`: 0x200000 - Top of vCPU 0's boot stack (2MB)
+- `CONTROL_PLANE_BASE`: 0xF0000 - Base address for vCPU control blocks
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
 - `DEFAULT_VM_MEMORY_SIZE`: 0x2000000 - Default VM memory size (32MB)
 - `STACK_FRACTION`: 4 - Fraction of memory reserved for stack PDs (25%)
@@ -79,7 +80,7 @@ Provides common definitions for memory layout, page table structures, control pl
 ### Control Plane Protocol (control.rs)
 
 **Constants:**
-- `CONTROL_PLANE_BASE`: 0x40000 - Base address for vCPU control blocks (const-computed: GUEST_CODE_START + KERNEL_CODE_REGION_SIZE)
+- `CONTROL_PLANE_BASE`: 0xF0000 - Base address for vCPU control blocks
 - `CONTROL_BLOCK_SIZE`: 64 bytes (cache-line aligned)
 - `CONTROL_PLANE_ABI_VERSION`: 3 - Shared ABI version for the control-block layout
 - `VCPU_STACK_SIZE`: 0x4000 - Stack size per vCPU (16KB)

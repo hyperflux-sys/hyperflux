@@ -106,9 +106,10 @@ KVM initialization and VM creation.
 Guest physical memory management.
 - Page-aligned allocation
 - Identity-mapped 4-level page tables with 3-phase setup:
-  1. Base infrastructure (PD[0]) with 4KB PT[0] for low GPA ranges
-  2. Fixed PT fanout (4KB PTEs) for stacks (PD[1..K])
-  3. Huge page (2MB) mappings for heap (PD[K+1..M]) and network regions
+  1. Base infrastructure (PD[0]) with 4KB PT[0] for low GPA ranges (null guard, PT, BootInfo, Metrics, GDT, CP, boot stacks)
+  2. Binary loaded at 0x200000, maps PD[1..B] as 2MB huge pages (RW)
+  3. Stacks start after binary (PD[B+1..K]) with 4KB PTEs (thread stacks with guard pages, starts at binary_end_aligned)
+  4. Huge page (2MB) mappings for heap (PD[K+1..N]) and network regions
 - Single memory slot covering all guest memory
 
 ### Loader (loader.rs)
