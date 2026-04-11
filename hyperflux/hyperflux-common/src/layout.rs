@@ -5,59 +5,63 @@
 //! ```text
 //!  Guest Physical Address
 //!
-//!  0x0000_0000 ┌────────────────────────────────────────────┐
-//!              │ (unmapped / null guard)                    │ 4 KB
-//!  0x0000_1000 ├────────────────────────────────────────────┤
-//!              │ PML4  (page map level 4)                   │ 4 KB
-//!  0x0000_2000 ├────────────────────────────────────────────┤
-//!              │ PDPT  (page directory pointer table)       │ 4 KB
-//!  0x0000_3000 ├────────────────────────────────────────────┤
-//!              │ PD    (page directory)                     │ 4 KB
-//!  0x0000_4000 ├────────────────────────────────────────────┤
-//!              │ PT[0] (4KB ptes for 0x00_0000–0x1F_FFFF)   │ 4 KB
-//!  0x0000_5000 ├────────────────────────────────────────────┤
-//!              │ PT[1..128] (stack PT pages)                │ 128 × 4 KB
-//!  0x0008_5000 ├────────────────────────────────────────────┤ ← PT_END
-//!              │ (mapped, unused)                           │
-//!  0x0008_6000 ├────────────────────────────────────────────┤ ← BOOT_INFO_ADDR
-//!              │ BootInfo (memory_size + stack boundary)    │ 4 KB
-//!  0x0008_8000 ├────────────────────────────────────────────┤
-//!              │ Metrics region (64 × 4 KB blocks)          │
-//!              │ Addresses below are const-computed from    │
-//!              │ VCPU_ARCHITECTURAL_CAP.                    │
-//!  0x000C_7FFF ├────────────────────────────────────────────┤ ← end of metrics region
-//!  0x000C_8000 ├────────────────────────────────────────────┤ ← GDT_ADDR
-//!              │ GDT (3 entries × 8 B = 24 B)               │
-//!  0x0020_0000 ├────────────────────────────────────────────┤ ← GUEST_CODE_START
-//!              │ FluxOS kernel + app binary (entrypoint)    │
-//!              │                                            │
-//!  0x000F_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
-//!              │ Per-vCPU control blocks (N × 64 B)         │
-//!              │ (MMIO-based guest <-> host signaling)      │
-//!              ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┤
-//!              │                                            │
-//!              │ ┌── vCPU 3 ──┐ 0x1FC000 ─ 0x1FD000         │
-//!              │ ┌── vCPU 2 ──┐ 0x1FD000 ─ 0x1FE000         │
-//!              │ ┌── vCPU 1 ──┐ 0x1FE000 ─ 0x1FF000         │
-//!              │ ┌── vCPU 0 ──┐ 0x1FF000 ─ 0x20_0000        │ 4 KB each
-//!  0x0020_0000 ├════════════════════════════════════════════╡ ← STACK_TOP
-//!              │ Thread stack pool (FluxOS runtime)         │
-//!              │  ┌─ 64 KB per thread ──────────────────┐   │
-//!              │  │ guard page (4 KB, unmapped at boot) │   │
-//!              │  │ usable stack (60 KB)                │   │
-//!              │  └─────────────────────────────────────┘   │
-//!  stack_pd_boundary(M) ├───────────────────────────────────┤ ← heap_pool_start(M)
-//!              │ Heap pool                                  │
-//!              │ (slab allocator: 64/128/256/512/1024 B)    │
-//!              │ huge-page mapped from here up to           │
-//!              │ net_region_base(M)                         │
-//!              │                                            │
-//!    M - 64 KB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = net_region_base(M)
-//!              │ Net region (64 KB)                         │
-//!              │  +0x0000  NetControlBlock (64 B)           │
-//!              │  +0x0040  TX ring header + slots           │
-//!              │  +0x8000  RX ring header + slots           │
-//!           M  └────────────────────────────────────────────┘ ← end of guest memory
+//!         0x0000_0000 ┌────────────────────────────────────────────┐
+//!                     │ (unmapped / null guard)                    │ 4 KB
+//!         0x0000_1000 ├────────────────────────────────────────────┤
+//!                     │ PML4  (page map level 4)                   │ 4 KB
+//!         0x0000_2000 ├────────────────────────────────────────────┤
+//!                     │ PDPT  (page directory pointer table)       │ 4 KB
+//!         0x0000_3000 ├────────────────────────────────────────────┤
+//!                     │ PD    (page directory)                     │ 4 KB
+//!         0x0000_4000 ├────────────────────────────────────────────┤
+//!                     │ PT[0] (4KB ptes for 0x00_0000–0x1F_FFFF)   │ 4 KB
+//!         0x0000_5000 ├────────────────────────────────────────────┤
+//!                     │ PT[1..128] (stack PT pages)                │ 128 × 4 KB
+//!         0x0008_5000 ├────────────────────────────────────────────┤ ← PT_END
+//!                     │ (mapped, unused)                           │
+//!         0x0008_6000 ├────────────────────────────────────────────┤ ← BOOT_INFO_ADDR
+//!                     │ BootInfo (memory_size, stack_start, etc.)  │ 4 KB
+//!         0x0008_8000 ├────────────────────────────────────────────┤
+//!                     │ Metrics region (64 × 4 KB blocks)          │
+//!                     │ Addresses below are const-computed from    │
+//!                     │ VCPU_ARCHITECTURAL_CAP.                    │
+//!         0x000C_7FFF ├────────────────────────────────────────────┤ ← end of metrics region
+//!         0x000C_8000 ├────────────────────────────────────────────┤ ← GDT_ADDR
+//!                     │ GDT (3 entries × 8 B = 24 B)               │
+//!                     │                                            │
+//!                     │          (gap, mapped, unused)             │
+//!                     │                                            │
+//!         0x000F_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
+//!                     │ Per-vCPU control blocks (N × 64 B)         │
+//!                     │ (MMIO-based guest <-> host signaling)      │
+//!                     ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  ┤
+//!                     │ vCPU boot stacks (N × 4 KB, grow ↓)        │
+//!                     │ ┌── vCPU 3 ──┐ 0x1FC000 ─ 0x1FD000         │
+//!                     │ ┌── vCPU 2 ──┐ 0x1FD000 ─ 0x1FE000         │
+//!                     │ ┌── vCPU 1 ──┐ 0x1FE000 ─ 0x1FF000         │
+//!                     │ ┌── vCPU 0 ──┐ 0x1FF000 ─ 0x20_0000        │ 4 KB each
+//!         0x0020_0000 ├════════════════════════════════════════════╡ ← STACK_TOP = GUEST_CODE_START
+//!                     │ FluxOS kernel + app binary (entrypoint)    │
+//!                     │ Mapped with 2 MB huge pages (PD[1..B])     │
+//!                     │                                            │
+//!  binary_end_aligned ├────────────────────────────────────────────┤ ← BootInfo.stack_start
+//!                     │ Thread stack pool (FluxOS runtime)         │
+//!                     │  ┌─ 64 KB per thread ──────────────────┐   │
+//!                     │  │ guard page (4 KB, unmapped at boot) │   │
+//!                     │  │ usable stack (60 KB)                │   │
+//!                     │  └─────────────────────────────────────┘   │
+//!                     │ Mapped with 4 KB PTEs (PD[B+1..K])         │
+//!   stack_pd_boundary ├────────────────────────────────────────────┤ ← heap_pool_start
+//!                     │ Heap pool                                  │
+//!                     │ (slab allocator: 64/128/256/512/1024 B)    │
+//!                     │ Mapped with 2 MB huge pages (PD[K+1..N])   │
+//!                     │                                            │
+//!           M - 64 KB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = net_region_base(M)
+//!                     │ Net region (64 KB)                         │
+//!                     │  +0x0000  NetControlBlock (64 B)           │
+//!                     │  +0x0040  TX ring header + slots           │
+//!                     │  +0x8000  RX ring header + slots           │
+//!                  M  └────────────────────────────────────────────┘ ← end of guest memory
 //! ```
 //!
 //! `M` = `VmConfig::memory_size`, set by the VMM at VM creation (default 32 MB).
@@ -67,12 +71,16 @@
 //! # Paging Scheme (hybrid 4 KB / 2 MB)
 //!
 //! ```text
-//!  PD entry   Range                   Mapping     Why
-//!  ────────   ─────────────────────   ─────────   ─────────────────────────────
-//!  PD[0]      0x00_0000 – 0x1F_FFFF  4 KB (PT[0]) infra + boot stacks
-//!  PD[1..K]   STACK_TOP..boundary     4 KB         runtime stack pool
-//!  PD[K..M]   boundary..net base      2 MB huge    heap pool
-//!  high tail  net_region_base..M      4 KB/struct  net metadata + ring buffers
+//!  PD entry     Range                    Mapping      Why
+//!  ────────     ─────────────────────    ─────────    ─────────────────────────────
+//!  PD[0]        0x00_0000 – 0x1F_FFFF   4 KB (PT[0])  infra + boot stacks
+//!  PD[1..B]     GUEST_CODE_START..       2 MB huge     FluxOS binary (B = binary PD count)
+//!               binary_end_aligned
+//!  PD[B+1..K]   binary_end_aligned..     4 KB          runtime thread stack pool
+//!               stack_pd_boundary
+//!  PD[K+1..N]   stack_pd_boundary..      2 MB huge     heap pool
+//!               net_region_base
+//!  high tail    net_region_base..M       4 KB/struct   net metadata + ring buffers
 //! ```
 //!
 //! PT footprint reserves **1 + 128 pages** at compile time to cover the
@@ -81,7 +89,7 @@
 //!
 //! # Concrete Addresses by VM Size
 //!
-//! Everything below `STACK_TOP` (0x20_0000) is identical across all sizes.
+//! Everything below `STACK_TOP` (0x20_0000) is identical across all sizes (infrastructure zone).
 //!
 //! ```text
 //!  M (VmConfig)   heap_pool_start(M)  heap_pool_end(M)    Heap size
@@ -90,6 +98,12 @@
 //!  256 MB          0x0420_0000        0x0FFF_0000         188.8125 MB
 //!    1 GB          0x1020_0000        0x3FFF_0000         766.9375 MB
 //! ```
+//!
+//! NOTE: The above are compile-time values assuming no binary loaded.
+//! At runtime, `finalize_layout(load_size)` shifts `stack_pd_boundary`
+//! to `binary_end_aligned(load_size) + stack_pd_count(M) × 2 MB`, and
+//! `heap_pool_start` shifts accordingly. The binary region occupies
+//! PD[1..B] and reduces the available heap.
 
 pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: usize = 12;
