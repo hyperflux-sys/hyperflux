@@ -7,12 +7,12 @@
 //! status changes.
 //! Format: `(vcpu_id << 8) | status`
 
-/// Base address for control plane memory region (above page tables, below guest code)
-pub const CONTROL_PLANE_BASE: u64 =
-    crate::layout::GUEST_CODE_START + crate::layout::KERNEL_CODE_REGION_SIZE;
+/// Fixed base address for per-vCPU control blocks in infrastructure zone (PD[0]).
+pub const CONTROL_PLANE_BASE: u64 = 0x000F_0000;
 
 /// Size of each per-vCPU control block in bytes (cache-line aligned)
 pub const CONTROL_BLOCK_SIZE: usize = 64;
+const _: () = assert!(CONTROL_PLANE_BASE == 0x000F_0000);
 
 /// Shared ABI version for the control-plane block layout.
 ///

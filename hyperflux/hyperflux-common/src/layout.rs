@@ -28,10 +28,10 @@
 //!  0x000C_7FFF ├────────────────────────────────────────────┤ ← end of metrics region
 //!  0x000C_8000 ├────────────────────────────────────────────┤ ← GDT_ADDR
 //!              │ GDT (3 entries × 8 B = 24 B)               │
-//!  0x000D_0000 ├────────────────────────────────────────────┤ ← GUEST_CODE_START
+//!  0x0020_0000 ├────────────────────────────────────────────┤ ← GUEST_CODE_START
 //!              │ FluxOS kernel + app binary (entrypoint)    │
 //!              │                                            │
-//!  0x000E_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
+//!  0x000F_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
 //!              │ Per-vCPU control blocks (N × 64 B)         │
 //!              │ (MMIO-based guest <-> host signaling)      │
 //!              ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┤
@@ -116,13 +116,9 @@ const METRICS_REGION_END: u64 =
 pub const GDT_ADDR: u64 = METRICS_REGION_END;
 pub const GDT_ENTRIES: usize = 3;
 pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
-pub const KERNEL_CODE_REGION_SIZE: u64 = 0x20000;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
-pub const GUEST_CODE_START: u64 = {
-    let after_gdt = GDT_ADDR + GDT_SIZE as u64;
-    (after_gdt + 0xFFFF) & !0xFFFF
-};
+pub const GUEST_CODE_START: u64 = STACK_TOP;
 pub const MAX_SUPPORTED_VCPUS: usize = {
     let layout_max = max_vcpus_for_default_layout();
     if VCPU_ARCHITECTURAL_CAP <= layout_max {
@@ -182,7 +178,8 @@ pub const fn heap_pool_end(memory_size: u64) -> usize {
 }
 
 /// Maximum number of heap pages that can exist for MAX_SUPPORTED_MEMORY.
-/// Used to size the page allocator bitmap statically.
+/// Used to size the page allocator bitmap statically; this is an over-estimate
+/// once the guest binary occupies PD[1..B].
 pub const MAX_HEAP_PAGES: usize = {
     let max_boundary = STACK_TOP as usize + MAX_STACK_PT_PAGES * HUGE_PAGE_SIZE as usize;
     (net_region_base(MAX_SUPPORTED_MEMORY) as usize - max_boundary) / PAGE_SIZE
@@ -192,6 +189,7 @@ pub const MAX_HEAP_PAGES: usize = {
 const _: () = assert!(PT_PAGES == 129);
 const _: () = assert!(MAX_STACK_PT_PAGES == 128);
 const _: () = assert!(STACK_TOP == 0x20_0000);
+const _: () = assert!(GUEST_CODE_START == STACK_TOP);
 const _: () = assert!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE) > STACK_TOP as usize);
 const _: () =
     assert!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > heap_pool_start(DEFAULT_VM_MEMORY_SIZE));
@@ -268,6 +266,19 @@ pub const HUGE_PAGE_SIZE: u64 = PT_ENTRIES_PER_TABLE as u64 * PAGE_SIZE as u64; 
 // Compile-time validation: page tables never overlap guest code or GDT
 const _: () = assert!(PT_END <= GDT_ADDR);
 const _: () = assert!(PT_END <= GUEST_CODE_START);
+
+/// Compute the 2MB-aligned end address of the binary region.
+///
+/// The binary is loaded at `GUEST_CODE_START` (= `STACK_TOP` = 0x200000).
+/// This returns the first 2MB-aligned address after the binary ends,
+/// which is where the thread stack pool starts.
+///
+/// - `load_size == 0`: returns `GUEST_CODE_START` (no binary, 0 binary PDs)
+/// - `load_size > 0`: rounds up to the next 2MB boundary
+pub const fn binary_end_aligned(load_size: u64) -> u64 {
+    let end = GUEST_CODE_START + load_size;
+    (end + HUGE_PAGE_SIZE - 1) & !(HUGE_PAGE_SIZE - 1)
+}
 
 /// Metrics block header written by the VMM at [`metrics_block_addr`].
 ///
@@ -702,17 +713,24 @@ pub struct BootInfo {
     pub num_vcpus: u16,
     pub _pad: [u8; 6],
     pub stack_pd_boundary: u64,
-    pub reserved: [u8; 40],
+    pub stack_start: u64,
+    pub reserved: [u8; 32],
 }
 
 impl BootInfo {
-    pub const fn new(memory_size: u64, num_vcpus: u16, stack_pd_boundary: u64) -> Self {
+    pub const fn new(
+        memory_size: u64,
+        num_vcpus: u16,
+        stack_pd_boundary: u64,
+        stack_start: u64,
+    ) -> Self {
         Self {
             memory_size,
             num_vcpus,
             _pad: [0; 6],
             stack_pd_boundary,
-            reserved: [0; 40],
+            stack_start,
+            reserved: [0; 32],
         }
     }
 
@@ -722,7 +740,8 @@ impl BootInfo {
         bytes[8..10].copy_from_slice(&self.num_vcpus.to_le_bytes());
         bytes[10..16].copy_from_slice(&self._pad);
         bytes[16..24].copy_from_slice(&self.stack_pd_boundary.to_le_bytes());
-        bytes[24..64].copy_from_slice(&self.reserved);
+        bytes[24..32].copy_from_slice(&self.stack_start.to_le_bytes());
+        bytes[32..64].copy_from_slice(&self.reserved);
         bytes
     }
 
@@ -732,13 +751,15 @@ impl BootInfo {
         let mut pad = [0u8; 6];
         pad.copy_from_slice(&bytes[10..16]);
         let stack_pd_boundary = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-        let mut reserved = [0u8; 40];
-        reserved.copy_from_slice(&bytes[24..64]);
+        let stack_start = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let mut reserved = [0u8; 32];
+        reserved.copy_from_slice(&bytes[32..64]);
         Self {
             memory_size,
             num_vcpus,
             _pad: pad,
             stack_pd_boundary,
+            stack_start,
             reserved,
         }
     }
@@ -923,12 +944,13 @@ mod tests {
 
     #[test]
     fn test_boot_info_struct_layout() {
-        let info = BootInfo::new(0x10000000, 0, 0x04200000);
+        let info = BootInfo::new(0x10000000, 0, 0x04200000, STACK_TOP);
         assert_eq!(info.memory_size, 0x10000000);
         assert_eq!(info.num_vcpus, 0);
         assert_eq!(info._pad, [0; 6]);
         assert_eq!(info.stack_pd_boundary, 0x04200000);
-        assert_eq!(info.reserved, [0; 40]);
+        assert_eq!(info.stack_start, STACK_TOP);
+        assert_eq!(info.reserved, [0; 32]);
         let bytes = info.to_bytes();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
@@ -940,7 +962,8 @@ mod tests {
             u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
             0x04200000
         );
-        assert!(bytes[24..64].iter().all(|b| *b == 0));
+        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), STACK_TOP);
+        assert!(bytes[32..64].iter().all(|b| *b == 0));
     }
 
     #[test]
@@ -950,13 +973,15 @@ mod tests {
         bytes[8..10].copy_from_slice(&4u16.to_le_bytes());
         bytes[10..16].fill(0xAB);
         bytes[16..24].copy_from_slice(&0x00A00000u64.to_le_bytes());
-        bytes[24..64].fill(0xCD);
+        bytes[24..32].copy_from_slice(&STACK_TOP.to_le_bytes());
+        bytes[32..64].fill(0xCD);
         let info = BootInfo::from_bytes(&bytes);
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.num_vcpus, 4);
         assert_eq!(info._pad, [0xAB; 6]);
         assert_eq!(info.stack_pd_boundary, 0x00A00000);
-        assert_eq!(info.reserved, [0xCD; 40]);
+        assert_eq!(info.stack_start, STACK_TOP);
+        assert_eq!(info.reserved, [0xCD; 32]);
         let out = info.to_bytes();
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x2000000);
         assert_eq!(u16::from_le_bytes(out[8..10].try_into().unwrap()), 4);
@@ -965,17 +990,19 @@ mod tests {
             u64::from_le_bytes(out[16..24].try_into().unwrap()),
             0x00A00000
         );
-        assert!(out[24..64].iter().all(|b| *b == 0xCD));
+        assert_eq!(u64::from_le_bytes(out[24..32].try_into().unwrap()), STACK_TOP);
+        assert!(out[32..64].iter().all(|b| *b == 0xCD));
     }
 
     #[test]
     fn test_boot_info_round_trip_with_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 4, 0x00A00000);
+        let info = BootInfo::new(0x2000000, 4, 0x00A00000, STACK_TOP);
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.memory_size, 0x2000000);
         assert_eq!(decoded.num_vcpus, 4);
         assert_eq!(decoded.stack_pd_boundary, 0x00A00000);
+        assert_eq!(decoded.stack_start, STACK_TOP);
     }
 
     #[test]
@@ -986,11 +1013,12 @@ mod tests {
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.num_vcpus, 0);
         assert_eq!(info.stack_pd_boundary, 0);
+        assert_eq!(info.stack_start, 0);
     }
 
     #[test]
     fn test_boot_info_max_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 256, 0x00A00000);
+        let info = BootInfo::new(0x2000000, 256, 0x00A00000, STACK_TOP);
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.num_vcpus, 256);
@@ -1097,8 +1125,23 @@ mod tests {
 
     #[test]
     fn test_boot_info_stack_pd_boundary_round_trip() {
-        let info = BootInfo::new(0x2000000, 4, 0x00A00000);
+        let info = BootInfo::new(0x2000000, 4, 0x00A00000, STACK_TOP);
         let decoded = BootInfo::from_bytes(&info.to_bytes());
         assert_eq!(decoded.stack_pd_boundary, 0x00A00000);
+    }
+
+    #[test]
+    fn test_boot_info_stack_start_round_trip() {
+        let info = BootInfo::new(0x2000000, 4, 0x00A00000, 0x0010_0000);
+        let decoded = BootInfo::from_bytes(&info.to_bytes());
+        assert_eq!(decoded.stack_start, 0x0010_0000);
+    }
+
+    #[test]
+    fn test_binary_end_aligned() {
+        assert_eq!(binary_end_aligned(0), STACK_TOP);
+        assert_eq!(binary_end_aligned(1), 0x400000);
+        assert_eq!(binary_end_aligned(0x200000), 0x400000);
+        assert_eq!(binary_end_aligned(0x1FF_FFFF), 0x2200000);
     }
 }

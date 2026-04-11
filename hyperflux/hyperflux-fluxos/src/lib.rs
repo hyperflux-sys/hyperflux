@@ -132,6 +132,11 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
         } else {
             boot_info.stack_pd_boundary as usize
         };
+        let stack_start = if boot_info.stack_start == 0 {
+            hyperflux_common::STACK_TOP as usize
+        } else {
+            boot_info.stack_start as usize
+        };
 
         let boot_num_vcpus = boot_info.num_vcpus as usize;
         if boot_num_vcpus == 0 {
@@ -150,8 +155,8 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
         }
 
         thread::set_runtime_num_vcpus(boot_num_vcpus);
-        allocator::STACK_ALLOCATOR.init(hyperflux_common::STACK_TOP as usize, stack_pool_start);
-        page_alloc::PAGE_ALLOCATOR.init(memory_size);
+        allocator::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
+        page_alloc::PAGE_ALLOCATOR.init(stack_pool_start, memory_size);
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
         FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);
         FLUXOS_BOOT_STATE.store(BOOT_STATE_READY, Ordering::Release);

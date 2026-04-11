@@ -38,14 +38,18 @@ pub extern "C" fn _start() -> ! {
     let boot_info = unsafe {
         &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
     };
-    hyperflux_fluxos::page_alloc::PAGE_ALLOCATOR.init(boot_info.memory_size);
     let stack_pool_start = if boot_info.stack_pd_boundary == 0 {
         hyperflux_common::stack_pd_boundary(boot_info.memory_size) as usize
     } else {
         boot_info.stack_pd_boundary as usize
     };
-    hyperflux_fluxos::allocator::STACK_ALLOCATOR
-        .init(hyperflux_common::STACK_TOP as usize, stack_pool_start);
+    hyperflux_fluxos::page_alloc::PAGE_ALLOCATOR.init(stack_pool_start, boot_info.memory_size);
+    let stack_start = if boot_info.stack_start == 0 {
+        hyperflux_common::STACK_TOP as usize
+    } else {
+        boot_info.stack_start as usize
+    };
+    hyperflux_fluxos::allocator::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
 
     let boxed = Box::new(0xDEAD_BEEFu64);
     if *boxed != 0xDEAD_BEEFu64 {

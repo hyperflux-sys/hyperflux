@@ -3,8 +3,8 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* Must match GUEST_CODE_START in hyperflux-common/src/layout.rs (0xD0000) */
-    . = 0xD0000;
+    /* Must match GUEST_CODE_START in hyperflux-common/src/layout.rs (0x200000) */
+    . = 0x200000;
     
     .text : {
         *(.text._start)

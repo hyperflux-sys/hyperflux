@@ -9,12 +9,15 @@ use std::time::Duration;
 use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{map_memory_region, KvmContext};
 use crate::loader::{ElfLoader, LoadedElf};
-use crate::memory::{setup_identity_page_tables, MemoryRegion};
+use crate::memory::{finalize_binary_layout, setup_identity_page_tables, MemoryRegion};
 use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    layout::{stack_pd_boundary, stack_pd_count, BootInfo},
+    layout::{
+        binary_end_aligned, stack_pd_boundary, stack_pd_count, BootInfo, HUGE_PAGE_SIZE,
+    },
+    net::NET_REGION_SIZE,
     MemoryLayout, BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE,
     GUEST_CODE_START, MAX_SUPPORTED_MEMORY, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP,
     VCPU_BOOT_STACK_SIZE,
@@ -148,11 +151,7 @@ impl Vm {
         let vm_fd = kvm_ctx.create_vm()?;
 
         let mut memory = MemoryRegion::new(0, config.memory_size, 0)?;
-        setup_identity_page_tables(
-            &mut memory,
-            config.memory_size,
-            stack_pd_count(config.memory_size),
-        )?;
+        setup_identity_page_tables(&mut memory, config.memory_size)?;
         Self::install_boot_gdt(&mut memory)?;
 
         // Write boot info so FluxOS discovers actual memory size at boot
@@ -161,6 +160,7 @@ impl Vm {
             config.memory_size,
             config.num_vcpus as u16,
             stack_pd_boundary(config.memory_size),
+            STACK_TOP,
         );
         memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
 
@@ -219,12 +219,35 @@ impl Vm {
         self.memory.write_at(offset, code)
     }
 
+    pub fn finalize_layout(&mut self, load_size: u64) -> Result<()> {
+        let binary_end = binary_end_aligned(load_size);
+        let binary_pd_count = ((binary_end - GUEST_CODE_START) / HUGE_PAGE_SIZE) as usize;
+        let stack_pd_count = stack_pd_count(self.config.memory_size);
+        let stack_pd_boundary = binary_end + stack_pd_count as u64 * HUGE_PAGE_SIZE;
+        if stack_pd_boundary + NET_REGION_SIZE > self.config.memory_size {
+            return Err(Error::InvalidConfig(format!(
+                "binary too large for memory_size {:#x}: stack boundary {:#x} leaves no room for net region",
+                self.config.memory_size, stack_pd_boundary
+            )));
+        }
+        finalize_binary_layout(&mut self.memory, binary_pd_count, stack_pd_count)?;
+        debug_assert!(self.config.num_vcpus <= u16::MAX as usize);
+        let boot_info = BootInfo::new(
+            self.config.memory_size,
+            self.config.num_vcpus as u16,
+            stack_pd_boundary,
+            binary_end,
+        );
+        self.memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())
+    }
+
     pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf> {
         let loaded = ElfLoader::load(
             elf_bytes,
             self.memory.as_mut_slice(),
             GUEST_CODE_START as usize,
         )?;
+        self.finalize_layout(loaded.load_size as u64)?;
         self.control.reinit_blocks();
         Ok(loaded)
     }
@@ -478,16 +501,13 @@ impl Vm {
         self.memory.release_region(0, self.memory.memory_size)?;
 
         // Rebuild deterministic structures for new config
-        setup_identity_page_tables(
-            &mut self.memory,
-            new_config.memory_size,
-            stack_pd_count(new_config.memory_size),
-        )?;
+        setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
         let boot_info = BootInfo::new(
             new_config.memory_size,
             new_config.num_vcpus as u16,
             stack_pd_boundary(new_config.memory_size),
+            STACK_TOP,
         );
         self.memory
             .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
@@ -521,16 +541,13 @@ impl Vm {
     /// warm EPT entries for fast boot.
     #[cfg(feature = "lazy-mem")]
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
-        setup_identity_page_tables(
-            &mut self.memory,
-            new_config.memory_size,
-            stack_pd_count(new_config.memory_size),
-        )?;
+        setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
         let boot_info = BootInfo::new(
             new_config.memory_size,
             new_config.num_vcpus as u16,
             stack_pd_boundary(new_config.memory_size),
+            STACK_TOP,
         );
         self.memory
             .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
@@ -662,6 +679,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyperflux_common::layout::binary_end_aligned;
 
     fn guest_code_hlt_loop() -> Vec<u8> {
         vec![0xf4, 0xeb, 0xfd]
@@ -798,6 +816,33 @@ mod tests {
         let offset = BOOT_INFO_ADDR as usize;
         let memory_size = u64::from_le_bytes(mem[offset..offset + 8].try_into().unwrap());
         assert_eq!(memory_size, 0x2000000);
+    }
+
+    #[test]
+    fn test_finalize_layout_writes_boot_info() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let load_size = HUGE_PAGE_SIZE + 0x1234;
+        vm.memory.write_at(GUEST_CODE_START, &[0xaa; 16]).unwrap();
+        vm.finalize_layout(load_size).unwrap();
+
+        let boot_info = BootInfo::from_bytes(
+            &vm.memory().as_slice()[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(boot_info.stack_start, binary_end_aligned(load_size));
+        assert_eq!(
+            boot_info.stack_pd_boundary,
+            boot_info.stack_start + stack_pd_count(vm.config.memory_size) as u64 * HUGE_PAGE_SIZE
+        );
+    }
+
+    #[test]
+    fn test_binary_too_large_for_memory() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let load_size = vm.config.memory_size - GUEST_CODE_START - NET_REGION_SIZE + HUGE_PAGE_SIZE;
+        let err = vm.finalize_layout(load_size).unwrap_err().to_string();
+        assert!(err.contains("binary too large"), "got: {err}");
     }
 
     #[test]
