@@ -338,4 +338,96 @@ mod tests {
         assert_ne!(pte0 & PAGE_PRESENT, 0);
         assert_ne!(pte0 & PAGE_RW, 0);
     }
+
+    #[test]
+    fn test_binary_spans_multiple_pds() {
+        // Binary occupying 2 PDs (PD[1], PD[2]), stacks in PD[3..6], heap in PD[7..15]
+        let mut mem = MemoryRegion::new(0, 0x2000000, 0).unwrap();
+        setup_identity_page_tables(&mut mem, 0x2000000).unwrap();
+        finalize_binary_layout(&mut mem, 2, 4).unwrap();
+
+        // PD[1] and PD[2] are binary — keep PAGE_PS (huge pages)
+        for i in 1..=2 {
+            let pde = read_pde(&mem, i);
+            assert_ne!(pde & PAGE_PS, 0, "PD[{i}] (binary) should have PAGE_PS");
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] not present");
+        }
+
+        // PD[3..6] are stacks — must NOT have PAGE_PS (4KB PTEs for guard pages)
+        for i in 3..=6 {
+            let pde = read_pde(&mem, i);
+            assert_eq!(pde & PAGE_PS, 0, "PD[{i}] (stack) should not have PAGE_PS");
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] not present");
+        }
+
+        // PD[7..15] are heap — keep PAGE_PS (huge pages)
+        for i in 7..16 {
+            let pde = read_pde(&mem, i);
+            assert_ne!(pde & PAGE_PS, 0, "PD[{i}] (heap) should have PAGE_PS");
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] not present");
+        }
+    }
+
+    #[test]
+    fn test_binary_exactly_on_2mb_boundary() {
+        // Binary ends exactly at PD[1] end (0x400000), so no wasted PD at boundary.
+        // First stack PD is PD[2], which should use PT[1].
+        let mut mem = MemoryRegion::new(0, 0x2000000, 0).unwrap();
+        setup_identity_page_tables(&mut mem, 0x2000000).unwrap();
+        finalize_binary_layout(&mut mem, 1, 4).unwrap();
+
+        // PD[2] (first stack PD) should point to PT[1]
+        let stack_pde = read_pde(&mem, 2);
+        let pt_addr = stack_pde & PTE_ADDR_MASK;
+        assert_eq!(
+            pt_addr,
+            PT_ADDR + 1 * PAGE_SIZE as u64,
+            "PD[2] should map to PT[1]"
+        );
+
+        // PTE[0] of PT[1] should map physical 2*HUGE_PAGE_SIZE (0x400000)
+        let pte0 = read_entry(&mem, pt_addr, 0);
+        assert_eq!(
+            pte0 & PTE_ADDR_MASK,
+            2 * HUGE_PAGE_SIZE,
+            "PT[1][0] should map 0x400000 (no gap between binary and stack)"
+        );
+        assert_ne!(pte0 & PAGE_PRESENT, 0);
+        assert_ne!(pte0 & PAGE_RW, 0);
+    }
+
+    #[test]
+    fn test_pd_binary_entries_have_page_ps() {
+        let mut mem = MemoryRegion::new(0, 0x2000000, 0).unwrap();
+        setup_identity_page_tables(&mut mem, 0x2000000).unwrap();
+        finalize_binary_layout(&mut mem, 1, 4).unwrap();
+
+        let binary_pde = read_pde(&mem, 1);
+        assert_ne!(
+            binary_pde & PAGE_PS,
+            0,
+            "PD[1] (binary) must have PAGE_PS for 2MB huge page mapping"
+        );
+        assert_ne!(binary_pde & PAGE_PRESENT, 0);
+        assert_ne!(binary_pde & PAGE_RW, 0);
+    }
+
+    #[test]
+    fn test_pd_stack_entries_no_page_ps() {
+        let mut mem = MemoryRegion::new(0, 0x2000000, 0).unwrap();
+        setup_identity_page_tables(&mut mem, 0x2000000).unwrap();
+        finalize_binary_layout(&mut mem, 1, 4).unwrap();
+
+        // PD[2..5] are stack PDs — must NOT have PAGE_PS (need 4KB PTEs for guards)
+        for i in 2..=5 {
+            let pde = read_pde(&mem, i);
+            assert_eq!(
+                pde & PAGE_PS,
+                0,
+                "PD[{i}] (stack) must not have PAGE_PS — needs 4KB page table"
+            );
+            assert_ne!(pde & PAGE_PRESENT, 0, "PD[{i}] must still be present");
+            assert_ne!(pde & PAGE_RW, 0, "PD[{i}] must still be writable");
+        }
+    }
 }

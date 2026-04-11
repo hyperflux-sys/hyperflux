@@ -1043,4 +1043,38 @@ mod tests {
         std::net::TcpListener::bind(("127.0.0.1", listen_port))
             .expect("reset must drop listeners from the prior tenant");
     }
+
+    #[test]
+    fn test_boot_info_stack_start_matches_binary_end_aligned() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.memory.write_at(GUEST_CODE_START, &[0xcc; 16]).unwrap();
+        vm.finalize_layout(1024).unwrap();
+
+        let boot_info = BootInfo::from_bytes(
+            &vm.memory().as_slice()[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            boot_info.stack_start,
+            binary_end_aligned(1024),
+            "stack_start must equal binary_end_aligned(1024) = 0x400000"
+        );
+    }
+
+    #[test]
+    fn test_binary_zero_size_uses_guest_code_start() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.finalize_layout(0).unwrap();
+
+        let boot_info = BootInfo::from_bytes(
+            &vm.memory().as_slice()[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            boot_info.stack_start, STACK_TOP,
+            "binary_end_aligned(0) should equal STACK_TOP (no binary)"
+        );
+    }
 }
