@@ -132,8 +132,13 @@ impl<const DEPOT_CAP: usize> Default for TcacheShared<DEPOT_CAP> {
     }
 }
 
-pub struct Tcache<'a, T, O, const MAG_SIZE: usize = DEFAULT_MAGAZINE_SIZE, const DEPOT_CAP: usize = MAX_DEPOT_MAGAZINES>
-where
+pub struct Tcache<
+    'a,
+    T,
+    O,
+    const MAG_SIZE: usize = DEFAULT_MAGAZINE_SIZE,
+    const DEPOT_CAP: usize = MAX_DEPOT_MAGAZINES,
+> where
     O: TcacheOps,
 {
     ops: &'a O,
@@ -147,8 +152,14 @@ where
 {
     pub fn new(ops: &'a O, shared: &'a TcacheShared<DEPOT_CAP>) -> Self {
         assert!(MAG_SIZE > 0, "magazine size must be non-zero");
-        assert!(size_of::<T>() >= size_of::<usize>(), "items must reserve next-pointer space");
-        assert!(align_of::<T>() >= align_of::<usize>(), "items must be pointer-aligned");
+        assert!(
+            size_of::<T>() >= size_of::<usize>(),
+            "items must reserve next-pointer space"
+        );
+        assert!(
+            align_of::<T>() >= align_of::<usize>(),
+            "items must be pointer-aligned"
+        );
 
         Self {
             ops,
@@ -478,7 +489,10 @@ mod tests {
             cache.alloc(&mut local),
         ];
 
-        assert_eq!(ptr_ids(&reallocated), ptr_ids(&allocated.into_iter().rev().collect::<Vec<_>>()));
+        assert_eq!(
+            ptr_ids(&reallocated),
+            ptr_ids(&allocated.into_iter().rev().collect::<Vec<_>>())
+        );
     }
 
     #[test]

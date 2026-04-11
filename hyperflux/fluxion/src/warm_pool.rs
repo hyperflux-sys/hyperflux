@@ -10,9 +10,7 @@ use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hyperflux_common::{
-    GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE,
-};
+use hyperflux_common::{GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MAX_SUPPORTED_VCPUS};
 use hyperflux_vmm::ForcedPreemption;
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
@@ -509,18 +507,16 @@ pub struct WarmPoolConfig {
     /// Pre-warm specifications: (count, warm_memory_size).
     /// Each entry creates `count` shells warmed to `warm_memory_size`.
     pub pre_warm_specs: Vec<(usize, u64)>,
-    /// Max vCPUs per shell. Derived at runtime from layout constants.
+    /// Max vCPUs per shell. Derived at runtime from the current FluxOS cap.
     pub max_vcpus_per_shell: usize,
     /// Maximum total shells in pool.
     pub max_shells: usize,
 }
 
 impl WarmPoolConfig {
-    /// Create a default config deriving max_vcpus from available cores and layout.
+    /// Create a default config deriving max_vcpus from available cores and FluxOS support.
     pub fn default_with_cores(num_vm_cores: usize) -> Self {
-        let layout_max =
-            MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE);
-        let max_vcpus_per_shell = num_vm_cores.min(layout_max);
+        let max_vcpus_per_shell = num_vm_cores.min(MAX_SUPPORTED_VCPUS);
 
         Self {
             pre_warm_specs: vec![
@@ -534,9 +530,7 @@ impl WarmPoolConfig {
 
     /// Keep lazy mmap-backed allocation enabled but disable warm-pool reuse.
     pub fn disabled_with_cores(num_vm_cores: usize) -> Self {
-        let layout_max =
-            MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE);
-        let max_vcpus_per_shell = num_vm_cores.min(layout_max);
+        let max_vcpus_per_shell = num_vm_cores.min(MAX_SUPPORTED_VCPUS);
 
         Self {
             pre_warm_specs: Vec::new(),

@@ -32,8 +32,8 @@ Provides common definitions for memory layout, page table structures, control pl
 - `PT_PAGES`: 129 - Total fixed PT pages (1 infra + 128 stack)
 - `STACK_GUARD_PAGES`: 1 - Guard pages between page tables and stack region
 - `MAX_GPA`: `0x0000_000f_ffff_ffff` - Maximum guest physical address
-- `MAX_VCPUS`: 256 - Maximum supported vCPUs
-- `VCPU_ARCHITECTURAL_CAP` / `MAX_SUPPORTED_VCPUS`: 64 - Single source of truth for architectural and supported vCPU caps
+- `MAX_VCPUS`: 256 - Physical layout ceiling retained for geometry/headroom calculations
+- `VCPU_ARCHITECTURAL_CAP` / `MAX_SUPPORTED_VCPUS`: 64 - Current guest/host supported vCPU cap; admission should treat this as ground truth
 
 **Structs:**
 - `MemoryLayout`: Computes and validates memory layout (page tables, stacks, guard gap) for a VM configuration with methods (`validate`, `max_vcpus_for_memory`, `minimum_memory_for_vcpus`)
@@ -49,7 +49,8 @@ Provides common definitions for memory layout, page table structures, control pl
 | 8      | `num_vcpus`          | Number of vCPUs configured                          |
 | 10     | `_pad`               | Alignment padding (6 bytes)                         |
 | 16     | `stack_pd_boundary`  | Address where the stack PD region ENDS and heap begins. = STACK_TOP + stack_pd_count(M) × HUGE_PAGE_SIZE (LOW-ish address) |
-| 24     | `reserved`           | 40-byte reserved budget                             |
+| 24     | `stack_start`        | Runtime binary end / thread-stack pool start        |
+| 32     | `reserved`           | 32-byte reserved budget                             |
 
 **Functions:**
 - `stack_pd_count(memory_size)` - Number of PD entries reserved for stacks (25% of memory)

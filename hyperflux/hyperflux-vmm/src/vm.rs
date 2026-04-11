@@ -3,24 +3,21 @@ use kvm_ioctls::VmFd;
 use tracing::{debug, warn};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use crate::control::{ControlPlane, VcpuState};
-use crate::kvm::{map_memory_region, KvmContext};
+use crate::kvm::{KvmContext, map_memory_region};
 use crate::loader::{ElfLoader, LoadedElf};
-use crate::memory::{finalize_binary_layout, setup_identity_page_tables, MemoryRegion};
+use crate::memory::{MemoryRegion, finalize_binary_layout, setup_identity_page_tables};
 use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    layout::{
-        binary_end_aligned, stack_pd_boundary, stack_pd_count, BootInfo, HUGE_PAGE_SIZE,
-    },
+    BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::NET_REGION_SIZE,
-    MemoryLayout, BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE,
-    GUEST_CODE_START, MAX_SUPPORTED_MEMORY, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP,
-    VCPU_BOOT_STACK_SIZE,
 };
 
 const GDT_NULL: u64 = 0x0000_0000_0000_0000;
@@ -733,9 +730,8 @@ mod tests {
 
     #[test]
     fn test_create_vm_too_many_vcpus_rejected() {
-        use hyperflux_common::layout::MAX_VCPUS;
         let config = VmConfig {
-            num_vcpus: MAX_VCPUS + 1,
+            num_vcpus: hyperflux_common::MAX_SUPPORTED_VCPUS + 1,
             memory_size: 0x800000,
             ..VmConfig::default()
         };
@@ -864,6 +860,7 @@ mod tests {
     #[test]
     fn test_create_vm_max_vcpus_for_8mb() {
         let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_BOOT_STACK_SIZE);
+        assert_eq!(max, hyperflux_common::MAX_SUPPORTED_VCPUS);
         let config = VmConfig {
             num_vcpus: max,
             memory_size: 0x800000,

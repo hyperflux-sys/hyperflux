@@ -133,6 +133,7 @@ pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
 pub const GUEST_CODE_START: u64 = STACK_TOP;
+/// Guest/host supported vCPU cap for the current FluxOS ABI.
 pub const MAX_SUPPORTED_VCPUS: usize = {
     let layout_max = max_vcpus_for_default_layout();
     if VCPU_ARCHITECTURAL_CAP <= layout_max {
@@ -146,6 +147,7 @@ pub const STACK_SIZE: u64 = crate::control::VCPU_BOOT_STACK_SIZE;
 pub const STACK_TOP: u64 = 0x200_000;
 pub const STACK_BASE: u64 = STACK_TOP - STACK_SIZE;
 pub const MAX_GPA: u64 = 0x0000_000f_ffff_ffff;
+/// Physical layout ceiling retained for geometry/headroom checks.
 pub const MAX_VCPUS: usize = 256;
 
 /// Default VM memory size for FluxOS guests (32MB)
@@ -474,7 +476,7 @@ pub struct MemoryLayout {
 pub enum MemoryLayoutError {
     /// No vCPUs requested.
     ZeroVcpus,
-    /// Requested more vCPUs than MAX_VCPUS.
+    /// Requested more vCPUs than the current supported cap.
     TooManyVcpus { requested: usize, max: usize },
     /// Memory too small to hold page tables + guard + stacks.
     InsufficientMemory {
@@ -589,10 +591,10 @@ impl MemoryLayout {
         if num_vcpus == 0 {
             return Err(MemoryLayoutError::ZeroVcpus);
         }
-        if num_vcpus > MAX_VCPUS {
+        if num_vcpus > MAX_SUPPORTED_VCPUS {
             return Err(MemoryLayoutError::TooManyVcpus {
                 requested: num_vcpus,
-                max: MAX_VCPUS,
+                max: MAX_SUPPORTED_VCPUS,
             });
         }
 
@@ -686,13 +688,17 @@ impl MemoryLayout {
         let max_from_cp = (STACK_TOP - crate::control::CONTROL_PLANE_BASE)
             / (vcpu_stack_size + crate::control::CONTROL_BLOCK_SIZE as u64);
         let max = max_from_stacks_vs_pt.min(max_from_cp);
-        max.min(MAX_VCPUS as u64) as usize
+        max.min(MAX_SUPPORTED_VCPUS as u64) as usize
     }
 
     /// Minimum memory size required for the given number of vCPUs.
     /// With fixed PT geometry, this is simply STACK_TOP (stacks must be mapped)
     /// as long as the stacks fit between pt_end and STACK_TOP.
     pub fn minimum_memory_for_vcpus(num_vcpus: usize, vcpu_stack_size: u64) -> u64 {
+        if num_vcpus > MAX_SUPPORTED_VCPUS {
+            return MAX_GPA;
+        }
+
         let total_stack = num_vcpus as u64 * vcpu_stack_size;
         let guard_bytes = STACK_GUARD_PAGES * PAGE_SIZE as u64;
         let stack_floor = STACK_TOP.saturating_sub(total_stack);
@@ -846,13 +852,15 @@ mod tests {
 
     #[test]
     fn test_too_many_vcpus() {
-        let result = MemoryLayout::validate(257, 0x800000, VCPU_BOOT_STACK_SIZE);
+        let result =
+            MemoryLayout::validate(MAX_SUPPORTED_VCPUS + 1, 0x800000, VCPU_BOOT_STACK_SIZE);
         assert!(matches!(
             result.unwrap_err(),
             MemoryLayoutError::TooManyVcpus {
-                requested: 257,
-                max: 256
+                requested,
+                max
             }
+            if requested == MAX_SUPPORTED_VCPUS + 1 && max == MAX_SUPPORTED_VCPUS
         ));
     }
 
@@ -868,7 +876,7 @@ mod tests {
     #[test]
     fn test_max_vcpus_for_8mb() {
         let max = MemoryLayout::max_vcpus_for_memory(0x800000, VCPU_BOOT_STACK_SIZE);
-        assert!(max >= 64);
+        assert_eq!(max, MAX_SUPPORTED_VCPUS);
     }
 
     #[test]
@@ -889,7 +897,11 @@ mod tests {
     #[test]
     fn test_stack_control_plane_overlap_detected() {
         assert!(matches!(
-            MemoryLayout::validate(MAX_VCPUS + 1, DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE),
+            MemoryLayout::validate(
+                MAX_SUPPORTED_VCPUS + 1,
+                DEFAULT_VM_MEMORY_SIZE,
+                VCPU_BOOT_STACK_SIZE
+            ),
             Err(MemoryLayoutError::TooManyVcpus { .. })
         ));
     }
@@ -906,21 +918,23 @@ mod tests {
 
     #[test]
     fn test_max_vcpus_for_memory_accounts_for_control_plane() {
-        assert!(
-            MemoryLayout::max_vcpus_for_memory(DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE,) >= 64
+        assert_eq!(
+            MemoryLayout::max_vcpus_for_memory(DEFAULT_VM_MEMORY_SIZE, VCPU_BOOT_STACK_SIZE,),
+            MAX_SUPPORTED_VCPUS
         );
     }
 
     #[test]
     fn test_display_messages_are_actionable() {
-        let err = MemoryLayout::validate(257, 0x800000, VCPU_BOOT_STACK_SIZE).unwrap_err();
+        let requested = MAX_SUPPORTED_VCPUS + 1;
+        let err = MemoryLayout::validate(requested, 0x800000, VCPU_BOOT_STACK_SIZE).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("257"),
+            msg.contains(&requested.to_string()),
             "message should mention vCPU count: {msg}"
         );
         assert!(
-            msg.contains("256"),
+            msg.contains(&MAX_SUPPORTED_VCPUS.to_string()),
             "message should mention the supported limit: {msg}"
         );
     }
@@ -977,7 +991,10 @@ mod tests {
             u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
             0x04200000
         );
-        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), STACK_TOP);
+        assert_eq!(
+            u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            STACK_TOP
+        );
         assert!(bytes[32..64].iter().all(|b| *b == 0));
     }
 
@@ -1005,7 +1022,10 @@ mod tests {
             u64::from_le_bytes(out[16..24].try_into().unwrap()),
             0x00A00000
         );
-        assert_eq!(u64::from_le_bytes(out[24..32].try_into().unwrap()), STACK_TOP);
+        assert_eq!(
+            u64::from_le_bytes(out[24..32].try_into().unwrap()),
+            STACK_TOP
+        );
         assert!(out[32..64].iter().all(|b| *b == 0xCD));
     }
 

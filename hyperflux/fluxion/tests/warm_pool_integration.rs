@@ -323,9 +323,8 @@ fn test_memory_zeroed_after_release() {
 
     // Dirty the metrics header for vCPU 0.
     let metrics_offset = metrics_block_addr(0) as usize;
-    let metrics_header = unsafe {
-        &mut *(mem_slice.as_ptr().add(metrics_offset) as *mut MetricsBlockHeader)
-    };
+    let metrics_header =
+        unsafe { &mut *(mem_slice.as_ptr().add(metrics_offset) as *mut MetricsBlockHeader) };
     metrics_header.magic = 0xDEAD_BEEF_DEAD_BEEF;
     metrics_header.version = 0xFFFF_FFFF;
     metrics_header.probe_count = 123;
@@ -334,9 +333,8 @@ fn test_memory_zeroed_after_release() {
 
     // Dirty the net control block in the shared net region.
     let net_control_offset = hyperflux_common::layout::net_region_base(TEST_MEMORY) as usize;
-    let net_control = unsafe {
-        &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetControlBlock)
-    };
+    let net_control =
+        unsafe { &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetControlBlock) };
     *net_control = NetControlBlock {
         cmd: 0xFF,
         status: 0xFE,
@@ -371,11 +369,16 @@ fn test_memory_zeroed_after_release() {
     );
 
     // Control plane state must be rebuilt, not retain tenant-written metadata.
-    let control_block = unsafe {
-        &*(mem_slice.as_ptr().add(control_block_offset) as *const VcpuControlBlock)
-    };
-    assert_eq!(control_block.command, hyperflux_common::ControlCommand::None as u8);
-    assert_eq!(control_block.status, hyperflux_common::ControlStatus::Idle as u8);
+    let control_block =
+        unsafe { &*(mem_slice.as_ptr().add(control_block_offset) as *const VcpuControlBlock) };
+    assert_eq!(
+        control_block.command,
+        hyperflux_common::ControlCommand::None as u8
+    );
+    assert_eq!(
+        control_block.status,
+        hyperflux_common::ControlStatus::Idle as u8
+    );
     assert_eq!(control_block.vcpu_id, 0);
     assert_eq!(control_block.runqueue_depth, 0);
     assert_eq!(control_block.queue_delay_ns, 0);
@@ -388,9 +391,8 @@ fn test_memory_zeroed_after_release() {
     assert_eq!(control_block.extension_bytes, [0u8; 28]);
 
     // Metrics header must be reinitialized for the next tenant.
-    let metrics_header = unsafe {
-        &*(mem_slice.as_ptr().add(metrics_offset) as *const MetricsBlockHeader)
-    };
+    let metrics_header =
+        unsafe { &*(mem_slice.as_ptr().add(metrics_offset) as *const MetricsBlockHeader) };
     assert_eq!(metrics_header.magic, METRICS_MAGIC);
     assert_eq!(metrics_header.version, METRICS_VERSION);
     assert_eq!(metrics_header.vcpu_id, 0);
@@ -399,9 +401,8 @@ fn test_memory_zeroed_after_release() {
     assert_eq!(metrics_header.reserved, [0u8; 24]);
 
     // Net control region must not retain prior-tenant command data.
-    let net_control = unsafe {
-        &*(mem_slice.as_ptr().add(net_control_offset) as *const NetControlBlock)
-    };
+    let net_control =
+        unsafe { &*(mem_slice.as_ptr().add(net_control_offset) as *const NetControlBlock) };
     assert_eq!(net_control.cmd, 0);
     assert_eq!(net_control.status, 0);
     assert_eq!(net_control.conn_id, 0);

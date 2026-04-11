@@ -48,7 +48,7 @@ fn guard_page_reuse() {
     init_tracing();
     let binary = match load_guest_app_binary("stack_guard") {
         Some(b) => b,
-            Option::None => {
+        Option::None => {
             info!("stack_guard binary not found, skipping test");
             return;
         }
@@ -61,7 +61,10 @@ fn guard_page_reuse() {
         output.serial_output
     );
     assert!(
-        matches!(output.shutdown_reason, ShutdownReason::Shutdown | ShutdownReason::Error(_)),
+        matches!(
+            output.shutdown_reason,
+            ShutdownReason::Shutdown | ShutdownReason::Error(_)
+        ),
         "Expected abnormal VM exit after guard page fault. Got: {:?}, output: '{}'",
         output.shutdown_reason,
         output.serial_output

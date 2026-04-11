@@ -134,11 +134,7 @@ fn test_dataplane_with_optional_kflux(
     } else {
         Duration::from_millis(5)
     });
-    let layout_max = hyperflux_common::MemoryLayout::max_vcpus_for_memory(
-        hyperflux_common::MAX_SUPPORTED_MEMORY,
-        hyperflux_common::VCPU_BOOT_STACK_SIZE,
-    );
-    let max_vcpus_per_vm = vm_cores.len().min(layout_max);
+    let max_vcpus_per_vm = vm_cores.len().min(hyperflux_common::MAX_SUPPORTED_VCPUS);
     Dataplane {
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,
@@ -2651,9 +2647,15 @@ fn test_cmd_create_rejects_initial_greater_than_vcpus() {
 fn test_cmd_create_rejects_invalid_memory_layout() {
     let mut dataplane = test_dataplane((0..128).collect(), Vec::new());
 
-    // With inverted layout (STACK_TOP=2MB, VCPU_BOOT_STACK_SIZE=4KB), up to 64 vCPUs fit.
-    // Use MAX_VCPUS+1 (257) to trigger TooManyVcpus validation error.
-    let response = dataplane.cmd_create(257, 64, VmPriorityClass::LatencyCritical, 0, None, false);
+    // FluxOS currently hard-caps supported vCPUs, and host admission should match it.
+    let response = dataplane.cmd_create(
+        hyperflux_common::MAX_SUPPORTED_VCPUS + 1,
+        64,
+        VmPriorityClass::LatencyCritical,
+        0,
+        None,
+        false,
+    );
 
     assert!(
         !response.success,
@@ -3041,15 +3043,12 @@ fn test_cmd_create_rejects_vcpus_exceeding_managed_cores() {
 
 #[test]
 fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
-    // Provide many cores so the layout limit is the binding constraint.
-    let layout_max = hyperflux_common::MemoryLayout::max_vcpus_for_memory(
-        hyperflux_common::MAX_SUPPORTED_MEMORY,
-        hyperflux_common::VCPU_BOOT_STACK_SIZE,
-    );
-    let mut dataplane = test_dataplane((0..layout_max + 16).collect(), Vec::new());
+    // Provide many cores so the FluxOS-supported vCPU cap is the binding constraint.
+    let supported_max = hyperflux_common::MAX_SUPPORTED_VCPUS;
+    let mut dataplane = test_dataplane((0..supported_max + 16).collect(), Vec::new());
 
     let response = dataplane.cmd_create(
-        layout_max + 1,
+        supported_max + 1,
         8,
         VmPriorityClass::BestEffort,
         0,
@@ -3059,15 +3058,15 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
 
     assert!(
         !response.success,
-        "expected rejection when requesting more vCPUs than layout allows: {:?}",
+        "expected rejection when requesting more vCPUs than FluxOS supports: {:?}",
         response
     );
     assert!(
         response
             .message
             .as_deref()
-            .is_some_and(|m| m.contains("exceeds maximum") && m.contains("layout limit")),
-        "error should mention exceeding maximum with layout limit: {:?}",
+            .is_some_and(|m| m.contains("exceeds maximum") && m.contains("FluxOS-supported")),
+        "error should mention exceeding the FluxOS-supported limit: {:?}",
         response
     );
 }

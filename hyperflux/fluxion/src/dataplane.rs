@@ -1,7 +1,7 @@
 //! Runs on a dedicated core, busy-polling VM metrics from shared memory
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
-use hyperflux_common::{MAX_SUPPORTED_MEMORY, MemoryLayout, VCPU_BOOT_STACK_SIZE};
+use hyperflux_common::MAX_SUPPORTED_VCPUS;
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
@@ -88,7 +88,7 @@ pub struct Dataplane {
     /// Channel to receive commands from the control thread.
     pub cmd_rx: mpsc::Receiver<InternalCommand>,
     /// Maximum vCPUs any single VM can request, derived from
-    /// min(managed cores, FluxOS layout limit).
+    /// min(managed cores, FluxOS supported vCPU cap).
     pub max_vcpus_per_vm: usize,
     /// Dataplane core ID (for info reporting).
     pub dp_core: usize,
@@ -157,9 +157,7 @@ impl Dataplane {
             WarmPool::new_with_kflux(pool_config, host_tsc_khz, kflux.clone(), warmup_core)
         };
 
-        let layout_max =
-            MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE);
-        let max_vcpus_per_vm = config.vm_cores.len().min(layout_max);
+        let max_vcpus_per_vm = config.vm_cores.len().min(MAX_SUPPORTED_VCPUS);
 
         Self {
             orchestrator: Orchestrator::new(config.orchestrator_config),
@@ -328,10 +326,10 @@ impl Dataplane {
         if num_vcpus > self.max_vcpus_per_vm {
             return ApiResponse::error(format!(
                 "Requested {num_vcpus} vCPUs exceeds maximum of {} \
-                 (min of {} managed cores, {} layout limit)",
+                 (min of {} managed cores, {} FluxOS-supported vCPU limit)",
                 self.max_vcpus_per_vm,
                 self.vm_cores.len(),
-                MemoryLayout::max_vcpus_for_memory(MAX_SUPPORTED_MEMORY, VCPU_BOOT_STACK_SIZE),
+                MAX_SUPPORTED_VCPUS,
             ));
         }
 

@@ -329,11 +329,19 @@ mod tests {
 
         let stack_pde = read_pde(&mem, 2);
         let pt_addr = stack_pde & PTE_ADDR_MASK;
-        assert_eq!(pt_addr, PT_ADDR + PAGE_SIZE as u64, "PD[2] should use PT[1]");
+        assert_eq!(
+            pt_addr,
+            PT_ADDR + PAGE_SIZE as u64,
+            "PD[2] should use PT[1]"
+        );
 
         let pte0 = read_entry(&mem, pt_addr, 0);
         let pte1 = read_entry(&mem, pt_addr, 1);
-        assert_eq!(pte0 & PTE_ADDR_MASK, 2 * HUGE_PAGE_SIZE, "PT[1][0] addr mismatch");
+        assert_eq!(
+            pte0 & PTE_ADDR_MASK,
+            2 * HUGE_PAGE_SIZE,
+            "PT[1][0] addr mismatch"
+        );
         assert_eq!(pte1 & PTE_ADDR_MASK, 2 * HUGE_PAGE_SIZE + PAGE_SIZE as u64);
         assert_ne!(pte0 & PAGE_PRESENT, 0);
         assert_ne!(pte0 & PAGE_RW, 0);
