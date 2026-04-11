@@ -704,7 +704,8 @@ impl MemoryLayout {
 ///   [8..10]  num_vcpus
 ///   [10..16] pad
 ///   [16..24] stack_pd_boundary
-///   [24..64] reserved
+///   [24..32] stack_start
+///   [32..64] reserved
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootInfo {
