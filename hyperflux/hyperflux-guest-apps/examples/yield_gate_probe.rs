@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::sched::{TestProbeEvent, configure_test_probe_port, emit_test_probe_event};
+use hyperflux_fluxos::fluxos::experimental::{
+    TestProbeEvent, configure_test_probe_port, emit_test_probe_event,
+};
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);

@@ -15,9 +15,11 @@ use hyperflux_common::metrics::{
 };
 pub use hyperflux_common::bench_stats::{compute_percentiles, Percentiles};
 
-use hyperflux_fluxos::metrics::{cpuid_has_rdtscp, read_tsc_serialized, MetricsWriter};
-use hyperflux_fluxos::percpu::{get_percpu, preempt_disable, preempt_enable};
-use hyperflux_fluxos::sched::spawn;
+use hyperflux_fluxos::fluxos::experimental::{
+    MetricsWriter, cpuid_has_rdtscp, read_tsc_serialized,
+};
+use hyperflux_fluxos::fluxos::experimental::runtime::{get_percpu, preempt_disable, preempt_enable};
+use hyperflux_fluxos::spawn;
 use hyperflux_fluxos::serial_println;
 
 pub const MEASUREMENT_COUNT: usize = 1000;

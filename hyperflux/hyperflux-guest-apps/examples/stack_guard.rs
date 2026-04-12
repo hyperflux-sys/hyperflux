@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
 use hyperflux_fluxos::{serial_println, spawn};
 
 hyperflux_fluxos::entry!(main);
@@ -23,7 +23,7 @@ fn overflow_worker() {
 }
 
 fn main() {
-    serial_println!("stack_guard: starting on vCPU {}", get_vcpu_id());
+    serial_println!("stack_guard: starting on vCPU {}", current_vcpu_id());
 
     let handle = spawn(overflow_worker).expect("failed to spawn overflow worker");
     handle.join();

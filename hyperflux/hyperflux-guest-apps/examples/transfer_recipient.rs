@@ -1,7 +1,10 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::sched::get_vcpu_id;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
+use hyperflux_fluxos::sync::Notify;
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);
@@ -9,8 +12,8 @@ hyperflux_fluxos::entry!(main);
 const NUM_WORKERS: usize = 40;
 const WORKER_SPIN_ITERS: usize = 40_000;
 
-static SECONDARY_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static COMPLETED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static SECONDARY_SEEN: AtomicBool = AtomicBool::new(false);
+static SECONDARY_READY: Notify = Notify::new();
 
 fn main() {
     serial_println!("transfer_recipient: armed");
@@ -24,12 +27,8 @@ fn main() {
         *slot = Some(spawn(worker).expect("failed to spawn transfer worker"));
     }
 
-    while !SECONDARY_SEEN.load(core::sync::atomic::Ordering::Acquire) {
-        yield_now();
-    }
-
-    while COMPLETED.load(core::sync::atomic::Ordering::Acquire) < NUM_WORKERS {
-        yield_now();
+    if !SECONDARY_SEEN.load(Ordering::Acquire) {
+        SECONDARY_READY.wait();
     }
 
     for handle in handles {
@@ -41,14 +40,15 @@ fn main() {
 
 fn worker() {
     loop {
-        if get_vcpu_id() == 1 {
-            if !SECONDARY_SEEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        if current_vcpu_id() == 1 {
+            if !SECONDARY_SEEN.swap(true, Ordering::AcqRel) {
                 serial_println!("transfer_recipient: worker on vCPU 1");
+                SECONDARY_READY.notify_one();
             }
             break;
         }
 
-        if SECONDARY_SEEN.load(core::sync::atomic::Ordering::Acquire) {
+        if SECONDARY_SEEN.load(Ordering::Acquire) {
             break;
         }
 
@@ -57,7 +57,4 @@ fn worker() {
         }
         yield_now();
     }
-
-    COMPLETED.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    yield_now();
 }

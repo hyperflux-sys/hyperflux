@@ -27,6 +27,8 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "work_stealing",
     "percpu_test",
     "closure_spawn",
+    "notify_coordination",
+    "condvar_coordination",
     "stack_reuse_test",
     "cross_vcpu_reuse_test",
     "oom_test",

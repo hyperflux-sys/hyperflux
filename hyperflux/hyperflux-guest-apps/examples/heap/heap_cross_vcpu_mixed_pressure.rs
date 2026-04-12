@@ -5,7 +5,7 @@ extern crate alloc;
 
 use alloc::alloc::{Layout, alloc, dealloc};
 use alloc::boxed::Box;
-use hyperflux_fluxos::page_alloc::PAGE_ALLOCATOR;
+use hyperflux_fluxos::fluxos::experimental::heap::PAGE_ALLOCATOR;
 use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 
 hyperflux_fluxos::entry!(main);

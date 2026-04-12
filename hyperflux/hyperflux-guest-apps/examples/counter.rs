@@ -2,7 +2,7 @@
 #![no_main]
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);
@@ -12,7 +12,7 @@ const NUM_THREADS: usize = 4;
 const INCREMENTS_PER_THREAD: u32 = 10;
 
 fn main() {
-    serial_println!("counter: starting on vCPU {}", get_vcpu_id());
+    serial_println!("counter: starting on vCPU {}", current_vcpu_id());
 
     let mut handles = [None, None, None, None];
     for i in 0..NUM_THREADS {

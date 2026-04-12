@@ -45,6 +45,14 @@ name = "closure_spawn"
 path = "examples/closure_spawn.rs"
 
 [[example]]
+name = "notify_coordination"
+path = "examples/notify_coordination.rs"
+
+[[example]]
+name = "condvar_coordination"
+path = "examples/condvar_coordination.rs"
+
+[[example]]
 name = "stack_reuse_test"
 path = "examples/tcache/stack_reuse_test.rs"
 

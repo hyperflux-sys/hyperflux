@@ -6,6 +6,10 @@ Example guest applications running on FluxOS LibOS.
 
 Contains standalone `no_std` guest binaries that link against the FluxOS library crate (`hyperflux-fluxos`) to demonstrate and test LibOS functionality. Each example is compiled as an ELF binary loaded into a VM by the VMM's ELF loader.
 
+The guest-app tree now has two lanes:
+- Stable app/workload examples should use the public `thread`, `sync`, `time`, `net`, and `hint` surfaces.
+- Probe / benchmark / allocator-sensitive examples may use `fluxos::experimental`.
+
 ## Structure
 
 ```
@@ -36,6 +40,8 @@ hyperflux-guest-apps/
 | `many_threads` | `entry!(main)` | 40 threads in batches of 8, counter to 320 |
 | `stack_guard` | `entry!(main)` | Deep recursion to trigger guard page fault |
 | `closure_spawn` | `entry!(main)` | Closure-based spawn with value capture |
+| `notify_coordination` | `entry!(main)` | Notify-based blocked-thread coordination smoke |
+| `condvar_coordination` | `entry!(main)` | `Mutex` + `Condvar` coordination smoke |
 | `simple_boot` | `entry!(main)` | Minimal FluxOS boot test |
 | `simple_halt` | raw `_start` | VMM infrastructure test (no FluxOS scheduler) |
 | `percpu_test` | `entry!(main)` | Multi-vCPU identification |
@@ -80,14 +86,17 @@ fn worker() {
 | API | Module | Description |
 |-----|--------|-------------|
 | `entry!(main)` | `hyperflux_fluxos` | Declarative entry point macro |
-| `spawn(fn())` | `hyperflux_fluxos::sched` | Spawn thread from function pointer |
-| `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::sched` | Spawn thread from closure |
-| `yield_now()` | `hyperflux_fluxos` | Cooperative yield |
+| `spawn(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn thread from function pointer |
+| `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn thread from closure |
+| `yield_now()` | `hyperflux_fluxos::thread` or crate root | Cooperative fairness hint for runnable work |
+| `park()` / `park_timeout()` | `hyperflux_fluxos::thread` | Low-level blocked-thread power APIs |
 | `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until thread completes |
-| `get_vcpu_id()` | `hyperflux_fluxos::sched` | Get current vCPU ID |
+| `Mutex`, `Condvar`, `Notify` | `hyperflux_fluxos::sync` | Stable blocked coordination primitives |
 | `serial_println!()` | `hyperflux_fluxos` | Print to serial port (0x3f8) |
-| `TcpStream::connect()` | `hyperflux_fluxos::net` | TCP connect via VMM |
+| `TcpStream::connect()` | `hyperflux_fluxos::net` | Typed TCP connect via `SocketAddrV4` |
 | `TcpListener::bind()` | `hyperflux_fluxos::net` | TCP listen via VMM |
+| `current_vcpu_id()` | `hyperflux_fluxos::fluxos::experimental` | Experimental vCPU inspection for probes/tests |
+| `MetricsWriter`, TSC helpers | `hyperflux_fluxos::fluxos::experimental` | Probe and benchmark instrumentation |
 
 ## Linker Script (link.ld)
 

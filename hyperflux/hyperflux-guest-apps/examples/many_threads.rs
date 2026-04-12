@@ -4,7 +4,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);
@@ -15,7 +15,7 @@ const INCREMENTS_PER_THREAD: u32 = 8;
 const MAX_IN_FLIGHT_THREADS: usize = 8;
 
 fn main() {
-    serial_println!("many_threads: starting on vCPU {}", get_vcpu_id());
+    serial_println!("many_threads: starting on vCPU {}", current_vcpu_id());
 
     let mut launched = 0;
     while launched < NUM_THREADS {

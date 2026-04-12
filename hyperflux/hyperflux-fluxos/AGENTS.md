@@ -5,14 +5,16 @@ FluxOS - Lightweight guest LibOS for HyperFlux.
 ## Purpose
 
 A minimal library OS that runs inside HyperFlux VMs, providing:
-- Cooperative multithreading with per-vCPU local schedulers
-- `spawn()`, `spawn_closure()`, `yield_now()`, `JoinHandle::join()` APIs
+- Cooperative multithreading with per-vCPU local schedulers plus a blocked-task foundation
+- Stable guest-facing modules: `thread`, `sync`, `time`, `net`, `hint`, and logging macros
+- Power APIs: `park()`, `park_timeout()`, `WaitQueue`, `Notify`, `Condvar`, `Semaphore`, `Barrier`
 - Ergonomic `entry!` macro for guest application boot
 - Safe parking protocol for vCPU management
 - Async forced-preemption path for non-yielding donor reclaim
 - Voluntary yield for idle core reclamation
 - MMIO-based control plane communication with VMM
-- Guest-side networking: `TcpStream` and `TcpListener` via shared-memory ring buffers
+- Guest-side networking: typed `Ipv4Addr` / `SocketAddrV4`, blocking `TcpStream` / `TcpListener`, and `try_*` power-user methods
+- Guest-local advisory extensions under `fluxos::advisory` and experimental hooks under `fluxos::experimental`
 
 ## Dual Role
 
@@ -38,21 +40,19 @@ Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exa
 - Heap pool: starts at `stack_pd_boundary` (runtime from `BootInfo`), ends at `net_region_base` (grows UP with 2MB huge pages)
 - Thread stacks: 64KB each (including 4KB guard page) allocated from stack pool
 
-## Modules
+## API Surface
 
-- `serial`: Debug output via port 0x3F8
-- `interrupts`: IDT setup, local interrupt enable/disable, forced-preempt vector entry
-- `sync`: Spinlock primitives (`RawSpinLock`, `SpinLock<T>`)
-- `thread`: `Thread`, `ThreadContext`, `AsyncThreadContext`, `ThreadResumeKind`, `ThreadState`, `JoinHandle`
-- `context`: Context switch assembly (`context_switch`, `context_switch_initial`, `context_switch_nosave`, `context_switch_to_async`, `restore_async_context`)
-- `sched`: Per-vCPU Scheduler, `spawn()`, `spawn_closure()`, `yield_now()`, `get_vcpu_id()`
-- `percpu`: Per-vCPU data structures (`PerVcpu`) and GS register management
-- `allocator`: `StackAllocator` for thread stack allocation from the runtime stack pool. Implements `init()` and performs atomic CAS-increment from `STACK_TOP` toward `stack_pd_boundary`.
-- `page_alloc`: Bitmap-based page allocator for the heap pool (starts at `stack_pd_boundary`)
-- `slab`: Slab allocator with 15 size classes (16B–256KB), per-class spin locks
-- `heap`: `FluxHeapAllocator` — `#[global_allocator]` implementing `GlobalAlloc` with per-vCPU magazine caching; enables `Box`, `Vec`, closures via the `alloc` crate
-- `net`: Guest-side networking — `TcpStream` (connect, send, recv, close) and `TcpListener` (bind, accept, close) via shared-memory ring buffers
-- `panic`: Default panic handler for guest isolation
+- Stable guest APIs:
+  - `thread`: spawn, join, yield, park/unpark, batch/head spawn, current-thread handles
+  - `sync`: `Mutex`, `Condvar`, `Barrier`, `Semaphore`, `Notify`, `WaitQueue`, `mpsc`, `oneshot`, `Once`
+  - `time`: `Instant`, `Duration`, `sleep`, `sleep_until`
+  - `net`: `Ipv4Addr`, `SocketAddrV4`, `TcpStream`, `TcpListener`, `try_send`, `try_recv`, `try_accept`
+  - `hint`: `spin_loop()`
+  - `fluxos::advisory`: task class and parallelism hints
+  - `fluxos::experimental`: vCPU id, metrics/probes, benchmark hooks, and allocator/runtime internals for probes/tests
+- Internal runtime modules:
+  - `interrupts`, `context`, `sched`, `percpu`, `allocator`, `page_alloc`, `slab`, `heap`, `tcache`
+  - Treat these as implementation details unless an example/test explicitly routes through `fluxos::experimental`
 
 ### Heap Allocator Architecture (3-layer design)
 
@@ -85,8 +85,8 @@ Guest (FluxOS net.rs)                 Host (VMM NetBackend)
 4. VMM reads TX ring, sends via host TCP
 
 **Control path (cold — always VMExits):**
-- `issue_ctrl_command()`: writes to `NetControlBlock`, triggers `NET_CTRL_PORT` VMExit, busy-waits for response
-- Protected by `CTRL_LOCK` spinlock (one control command at a time)
+- `issue_ctrl_command()`: writes to `NetControlBlock`, triggers `NET_CTRL_PORT` VMExit, and blocks cooperatively for the response
+- Protected by a guest `Mutex<()>` so blocked waits do not hold a raw scheduler spinlock
 
 **NetError enum**: `RingFull`, `ConnectionClosed`, `ConnectionRefused`, `InvalidAddress`, `BindFailed`, `ControlFailed`
 
@@ -97,32 +97,34 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 - `entry!(main)` — runtime-driven application entry; `main()` runs as a uThread on vCPU 0, while any additional admitted vCPUs initialize their local schedulers and enter scheduler loops when the host wakes them.
 
 **Note**:
-1. `main()` is a regular uThread: `yield_now()`, `spawn()`, and `JoinHandle::join()` work naturally within it.
+1. `main()` is a regular uThread: `spawn()`, blocked sync APIs, and `JoinHandle::join()` work naturally within it.
 2. When `main()` returns, the guest automatically writes to `SHUTDOWN_PORT` (0x520) to signal VM shutdown.
 3. Applications using `entry!` must NOT define their own `#[panic_handler]` or `_start`.
 
-## Thread Spawning
+## Threading
 
-- `spawn(fn()) -> Result<JoinHandle, ()>` — zero-allocation function pointer spawn
-- `spawn_closure(Box<dyn FnOnce()>) -> Result<JoinHandle, ()>` — closure-based spawn (double-boxing for thin pointer in r12)
-- `JoinHandle::join()` — block until thread completes
+- `spawn(fn()) -> Result<JoinHandle, SpawnError>` — zero-allocation function pointer spawn
+- `spawn_closure(Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError>` — closure-based spawn (double-boxing for thin pointer in r12)
+- `spawn_head()` / `spawn_batch()` — power-user scheduling helpers
+- `JoinHandle::join()` — blocks through the blocked-task substrate, not a yield loop
+- `park()` / `park_timeout()` / `UnparkHandle::unpark()` — low-level thread blocking primitives used by `sync`
 
 ## Networking
 
 Guest-side TCP via shared-memory ring buffers:
-- `TcpStream`: `connect(ip, port)`, `send(&[u8])`, `recv(&mut [u8])`, `close()`
-- `TcpListener`: `bind(port, backlog)`, `accept()`, `close()`
+- `TcpStream`: `connect(SocketAddrV4)`, `connect_raw(ip, port)`, `send`, `recv`, `try_send`, `try_recv`, `close`
+- `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`
 
 See `hyperflux-common/AGENTS.md` for ring buffer protocol details.
 
 ## Threading Model
 
 - Up to `MAX_SUPPORTED_VCPUS` (64) vCPUs
-- Thread state: `Dead` → `Ready` → `Running` → `Dead`
+- Thread state: `Dead` → `Ready` → `Running` / `Blocked` → `Dead`
 - Dynamic thread allocation via `StackAllocator` (64KB stacks from stack pool)
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state
 - Work-stealing enabled: vCPUs can steal threads from other vCPUs' run queues when idle
-- Cooperative scheduling for voluntary yields plus async forced preemption for host-driven donor reclaim
+- Cooperative scheduling for runnable work plus blocked-task wakeups, voluntary yield when no runnable work exists, and async forced preemption for host-driven donor reclaim
 
 ## vCPU ID Detection
 
@@ -164,3 +166,4 @@ FluxOS also publishes guest-owned scheduler metrics into the shared control bloc
 - `steal_count`: cumulative work steals
 - `read_tsc_serialized()`: RDTSCP + LFENCE serialized timestamp read for benchmarking (CPUID-gated)
 - `record_with_value(probe_id, value)`: Publish a pre-computed value to the metrics block (for benchmark probes)
+- Expose these to guests through `fluxos::experimental`, not the stable app-facing modules

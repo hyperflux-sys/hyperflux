@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::sched::get_vcpu_id;
+use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
 use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);
@@ -80,7 +80,7 @@ fn seed_worker() {
     let mut coordinator = false;
 
     loop {
-        let vcpu_id = get_vcpu_id();
+        let vcpu_id = current_vcpu_id();
         if vcpu_id == 0
             && !ARMED.load(core::sync::atomic::Ordering::Acquire)
             && !SEED_BACKLOG_READY.swap(true, core::sync::atomic::Ordering::AcqRel)
@@ -108,7 +108,7 @@ fn seed_worker() {
     }
 
     if coordinator {
-        while get_vcpu_id() == 1 {
+        while current_vcpu_id() == 1 {
             for _ in 0..SPIN_ITERS {
                 core::hint::spin_loop();
             }
@@ -117,7 +117,7 @@ fn seed_worker() {
 
         serial_println!(
             "parking_hostile_progress_probe: gate opened on vCPU {}",
-            get_vcpu_id()
+            current_vcpu_id()
         );
         GATE_OPEN.store(true, core::sync::atomic::Ordering::Release);
 
@@ -138,11 +138,11 @@ fn seed_worker() {
 
         serial_println!(
             "parking_hostile_progress_probe: post-gate enqueue drained on vCPU {}",
-            get_vcpu_id()
+            current_vcpu_id()
         );
         serial_println!(
             "parking_hostile_progress_probe: coordinator done on vCPU {}",
-            get_vcpu_id()
+            current_vcpu_id()
         );
         COORDINATOR_DONE.store(true, core::sync::atomic::Ordering::Release);
     }

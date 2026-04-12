@@ -13,19 +13,19 @@ use crate::allocator::StackTcacheNode;
 
 #[repr(C)]
 pub struct PerVcpu {
-    pub vcpu_id: usize,
-    pub self_ptr: *mut PerVcpu,
-    pub scheduler: Scheduler,
-    pub runtime_stack_top: *mut u8,
-    pub thread_count: usize,
-    pub control_block: *mut VcpuControlBlock,
-    pub preempt_count: u32,
-    pub preempt_pending: AtomicBool,
-    pub preempt_handler_active: AtomicBool,
+    pub(crate) vcpu_id: usize,
+    pub(crate) self_ptr: *mut PerVcpu,
+    pub(crate) scheduler: Scheduler,
+    pub(crate) runtime_stack_top: *mut u8,
+    pub(crate) thread_count: usize,
+    pub(crate) control_block: *mut VcpuControlBlock,
+    pub(crate) preempt_count: u32,
+    pub(crate) preempt_pending: AtomicBool,
+    pub(crate) preempt_handler_active: AtomicBool,
     #[cfg(feature = "alloc-slab")]
-    pub heap_tcache_locals: [TcacheLocal<usize>; crate::slab::NUM_SIZE_CLASSES],
-    pub stack_tcache_local: TcacheLocal<StackTcacheNode>,
-    pub thread_tcache_local: TcacheLocal<Thread>,
+    pub(crate) heap_tcache_locals: [TcacheLocal<usize>; crate::slab::NUM_SIZE_CLASSES],
+    pub(crate) stack_tcache_local: TcacheLocal<StackTcacheNode>,
+    pub(crate) thread_tcache_local: TcacheLocal<Thread>,
 }
 
 impl PerVcpu {

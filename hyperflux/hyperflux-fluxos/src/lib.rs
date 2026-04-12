@@ -4,24 +4,31 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-pub mod allocator;
+mod allocator;
 #[macro_use]
 pub mod serial;
-pub mod context;
-pub mod heap;
-pub mod interrupts;
+mod context;
+mod heap;
+mod interrupts;
+pub mod log;
 pub mod metrics;
 pub mod net;
-pub mod page_alloc;
-pub mod percpu;
-pub mod sched;
-pub mod slab;
+mod page_alloc;
+mod percpu;
+mod sched;
+mod slab;
 pub mod sync;
-pub mod tcache;
+mod tcache;
 pub mod thread;
+pub mod time;
+pub mod hint;
+pub mod fluxos;
 
-pub use sched::{init_scheduler, spawn, spawn_closure, yield_now};
-pub use thread::JoinHandle;
+pub use sched::init_scheduler;
+pub use thread::{
+    JoinHandle, available_parallelism, current, park, park_timeout, spawn, spawn_batch,
+    spawn_closure, spawn_head, spawn_local, yield_now,
+};
 
 const BOOT_STATE_UNINITIALIZED: u8 = 0;
 const BOOT_STATE_INITIALIZING: u8 = 1;

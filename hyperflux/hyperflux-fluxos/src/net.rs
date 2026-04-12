@@ -20,8 +20,8 @@
 use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{self, Ordering};
-
 use core::sync::atomic::AtomicU64;
+use core::time::Duration;
 
 use hyperflux_common::{
     NET_CTRL_PORT, NET_DOORBELL_PORT, NET_MTU, NET_RX_RING_OFFSET, NET_TX_RING_OFFSET,
@@ -29,13 +29,13 @@ use hyperflux_common::{
     layout::net_region_base,
 };
 
-use crate::sync::RawSpinLock;
+use crate::sync::Mutex;
 
 /// Spinlock protecting the shared `NetControlBlock`.
 ///
 /// Only one guest thread/vCPU may issue a control command at a time.
 /// This is the control path (cold), so the lock is acceptable.
-static CTRL_LOCK: RawSpinLock = RawSpinLock::new();
+static CTRL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Dynamic net region base address, set once during `init_net(memory_size)`.
 static NET_BASE: AtomicU64 = AtomicU64::new(0);
@@ -101,11 +101,11 @@ fn port_out_u16(port: u16, value: u16) {
 ///
 /// 1. Write command fields to the `NetControlBlock` in shared memory.
 /// 2. Write to `NET_CTRL_PORT` to trigger a VMExit.
-/// 3. Busy-wait (with yield) for the VMM to set `status != Pending`.
+/// 3. Block cooperatively until the VMM sets `status != Pending`.
 fn issue_ctrl_command(setup: impl FnOnce(&mut NetControlBlock)) -> Result<u32, NetError> {
     // Acquire the control block lock — prevents concurrent control commands
     // from interleaving writes to the shared NetControlBlock.
-    CTRL_LOCK.lock();
+    let _guard = CTRL_LOCK.lock();
 
     let block = ctrl_block();
     let result = unsafe {
@@ -133,15 +133,76 @@ fn issue_ctrl_command(setup: impl FnOnce(&mut NetControlBlock)) -> Result<u32, N
                     break Err(NetError::from(err_code));
                 }
                 NetCtrlStatus::Pending => {
-                    // Cooperative yield — let other threads run while waiting
-                    crate::yield_now();
+                    let _ = crate::thread::park_timeout(Duration::from_micros(50));
                 }
             }
         }
     };
 
-    CTRL_LOCK.unlock();
     result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Addr {
+    octets: [u8; 4],
+}
+
+impl Ipv4Addr {
+    pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Self {
+        Self {
+            octets: [a, b, c, d],
+        }
+    }
+
+    pub const fn octets(self) -> [u8; 4] {
+        self.octets
+    }
+
+    pub const fn into_u32(self) -> u32 {
+        ((self.octets[0] as u32) << 24)
+            | ((self.octets[1] as u32) << 16)
+            | ((self.octets[2] as u32) << 8)
+            | (self.octets[3] as u32)
+    }
+}
+
+impl From<u32> for Ipv4Addr {
+    fn from(value: u32) -> Self {
+        Self {
+            octets: [
+                ((value >> 24) & 0xFF) as u8,
+                ((value >> 16) & 0xFF) as u8,
+                ((value >> 8) & 0xFF) as u8,
+                (value & 0xFF) as u8,
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketAddrV4 {
+    ip: Ipv4Addr,
+    port: u16,
+}
+
+impl SocketAddrV4 {
+    pub const fn new(ip: Ipv4Addr, port: u16) -> Self {
+        Self { ip, port }
+    }
+
+    pub const fn ip(self) -> Ipv4Addr {
+        self.ip
+    }
+
+    pub const fn port(self) -> u16 {
+        self.port
+    }
+}
+
+impl From<(u32, u16)> for SocketAddrV4 {
+    fn from(value: (u32, u16)) -> Self {
+        Self::new(Ipv4Addr::from(value.0), value.1)
+    }
 }
 
 // ── TcpStream ────────────────────────────────────────────────────────────
@@ -164,14 +225,19 @@ impl TcpStream {
     /// # Arguments
     /// - `ip`: IPv4 address as a `u32` in host byte order (e.g., `0x7F000001` = 127.0.0.1)
     /// - `port`: TCP port number
-    pub fn connect(ip: u32, port: u16) -> Result<Self, NetError> {
+    pub fn connect(addr: impl Into<SocketAddrV4>) -> Result<Self, NetError> {
+        let addr = addr.into();
         let conn_id = issue_ctrl_command(|cb| {
             cb.cmd = NetCtrlCmd::Connect as u8;
-            cb.remote_ip = ip;
-            cb.remote_port = port;
+            cb.remote_ip = addr.ip().into_u32();
+            cb.remote_port = addr.port();
             cb.proto = 0; // TCP
         })?;
         Ok(Self { conn_id })
+    }
+
+    pub fn connect_raw(ip: u32, port: u16) -> Result<Self, NetError> {
+        Self::connect((ip, port))
     }
 
     /// Send data over the connection.
@@ -191,58 +257,59 @@ impl TcpStream {
         while !remaining.is_empty() {
             let chunk_len = core::cmp::min(remaining.len(), NET_MTU);
 
-            // Wait for a free slot in the TX ring
             loop {
-                let ring = tx_ring_header();
-                let head = unsafe { ptr::read_volatile(&(*ring).head) };
-                let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-                let size = unsafe { ptr::read_volatile(&(*ring).size) };
-
-                let next_head = (head + 1) & (size - 1);
-                if next_head != tail {
-                    // Write packet descriptor to the ring slot
-                    let slot = tx_slot(head);
-                    unsafe {
-                        ptr::write_volatile(&mut (*slot).conn_id, self.conn_id);
-                        ptr::write_volatile(&mut (*slot).len, chunk_len as u16);
-                        ptr::write_volatile(&mut (*slot).flags, 0);
-
-                        // Copy data into the inline buffer
-                        let data_ptr = &mut (*slot).data as *mut [u8; NET_MTU] as *mut u8;
-                        core::ptr::copy_nonoverlapping(remaining.as_ptr(), data_ptr, chunk_len);
+                match self.try_send(&remaining[..chunk_len])? {
+                    Some(written) => {
+                        sent += written;
+                        remaining = &remaining[written..];
+                        break;
                     }
-
-                    // Check if ring was empty (doorbell needed)
-                    let was_empty = head == tail;
-
-                    // Ensure all data writes are visible before publishing head.
-                    // x86 TSO guarantees store-store order in hardware, but the
-                    // Rust compiler may reorder non-volatile copy_nonoverlapping
-                    // past volatile write_volatile. This fence prevents that.
-                    atomic::fence(Ordering::Release);
-
-                    // Advance head (publish the slot)
-                    unsafe {
-                        ptr::write_volatile(&mut (*ring).head, next_head);
+                    None => {
+                        let _ = crate::thread::park_timeout(Duration::from_micros(50));
                     }
-
-                    // Ring doorbell if ring was empty (wake VMM)
-                    if was_empty {
-                        port_out_u16(NET_DOORBELL_PORT, 0);
-                    }
-
-                    break;
                 }
-
-                // TX ring full — yield and retry
-                crate::yield_now();
             }
-
-            sent += chunk_len;
-            remaining = &remaining[chunk_len..];
         }
 
         Ok(sent)
+    }
+
+    pub fn try_send(&self, data: &[u8]) -> Result<Option<usize>, NetError> {
+        if data.is_empty() {
+            return Ok(Some(0));
+        }
+
+        let ring = tx_ring_header();
+        let head = unsafe { ptr::read_volatile(&(*ring).head) };
+        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+        let size = unsafe { ptr::read_volatile(&(*ring).size) };
+
+        let next_head = (head + 1) & (size - 1);
+        if next_head == tail {
+            return Ok(None);
+        }
+
+        let chunk_len = core::cmp::min(data.len(), NET_MTU);
+        let slot = tx_slot(head);
+        unsafe {
+            ptr::write_volatile(&mut (*slot).conn_id, self.conn_id);
+            ptr::write_volatile(&mut (*slot).len, chunk_len as u16);
+            ptr::write_volatile(&mut (*slot).flags, 0);
+
+            let data_ptr = &mut (*slot).data as *mut [u8; NET_MTU] as *mut u8;
+            core::ptr::copy_nonoverlapping(data.as_ptr(), data_ptr, chunk_len);
+        }
+
+        let was_empty = head == tail;
+        atomic::fence(Ordering::Release);
+        unsafe {
+            ptr::write_volatile(&mut (*ring).head, next_head);
+        }
+        if was_empty {
+            port_out_u16(NET_DOORBELL_PORT, 0);
+        }
+
+        Ok(Some(chunk_len))
     }
 
     /// Receive data from the connection.
@@ -257,56 +324,58 @@ impl TcpStream {
         }
 
         loop {
-            let ring = rx_ring_header();
-            let head = unsafe { ptr::read_volatile(&(*ring).head) };
-            let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-
-            if head != tail {
-                // Ensure we read the slot data after seeing the updated head.
-                atomic::fence(Ordering::Acquire);
-
-                // Data available — read from the current tail slot
-                let slot = rx_slot(tail);
-                let pkt_conn_id = unsafe { ptr::read_volatile(&(*slot).conn_id) };
-                let pkt_len = unsafe { ptr::read_volatile(&(*slot).len) } as usize;
-                let pkt_flags = unsafe { ptr::read_volatile(&(*slot).flags) };
-
-                // Single-connection only. In a multi-connection scenario,
-                // advancing tail for non-matching packets would permanently
-                // drop data belonging to other connections. This assertion
-                // catches misuse early.
-                debug_assert_eq!(
-                    pkt_conn_id, self.conn_id,
-                    "recv(): RX ring contains packet for conn_id {} but this stream is conn_id {}. \
-                     Multi-connection RX demux is not yet implemented.",
-                    pkt_conn_id, self.conn_id
-                );
-
-                let copy_len = core::cmp::min(pkt_len, buf.len());
-
-                unsafe {
-                    let data_ptr = &(*slot).data as *const [u8; NET_MTU] as *const u8;
-                    core::ptr::copy_nonoverlapping(data_ptr, buf.as_mut_ptr(), copy_len);
+            match self.try_recv(buf)? {
+                Some(read) => return Ok(read),
+                None => {
+                    let _ = crate::thread::park_timeout(Duration::from_micros(50));
                 }
-
-                // Advance tail (consume the slot)
-                let size = unsafe { ptr::read_volatile(&(*ring).size) };
-                let next_tail = (tail + 1) & (size - 1);
-                unsafe {
-                    ptr::write_volatile(&mut (*ring).tail, next_tail);
-                }
-
-                // Check for connection close
-                if pkt_flags & hyperflux_common::PKT_FLAG_FIN != 0 {
-                    return if copy_len > 0 { Ok(copy_len) } else { Ok(0) };
-                }
-
-                return Ok(copy_len);
             }
-
-            // RX ring empty — cooperative yield and retry
-            crate::yield_now();
         }
+    }
+
+    pub fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
+
+        let ring = rx_ring_header();
+        let head = unsafe { ptr::read_volatile(&(*ring).head) };
+        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+
+        if head == tail {
+            return Ok(None);
+        }
+
+        atomic::fence(Ordering::Acquire);
+        let slot = rx_slot(tail);
+        let pkt_conn_id = unsafe { ptr::read_volatile(&(*slot).conn_id) };
+        let pkt_len = unsafe { ptr::read_volatile(&(*slot).len) } as usize;
+        let pkt_flags = unsafe { ptr::read_volatile(&(*slot).flags) };
+
+        debug_assert_eq!(
+            pkt_conn_id, self.conn_id,
+            "recv(): RX ring contains packet for conn_id {} but this stream is conn_id {}. \
+             Multi-connection RX demux is not yet implemented.",
+            pkt_conn_id, self.conn_id
+        );
+
+        let copy_len = core::cmp::min(pkt_len, buf.len());
+        unsafe {
+            let data_ptr = &(*slot).data as *const [u8; NET_MTU] as *const u8;
+            core::ptr::copy_nonoverlapping(data_ptr, buf.as_mut_ptr(), copy_len);
+        }
+
+        let size = unsafe { ptr::read_volatile(&(*ring).size) };
+        let next_tail = (tail + 1) & (size - 1);
+        unsafe {
+            ptr::write_volatile(&mut (*ring).tail, next_tail);
+        }
+
+        if pkt_flags & hyperflux_common::PKT_FLAG_FIN != 0 {
+            return Ok(Some(copy_len));
+        }
+
+        Ok(Some(copy_len))
     }
 
     /// Close the connection.
@@ -352,7 +421,7 @@ impl Drop for TcpStream {
                 }
                 break;
             }
-            crate::yield_now();
+            let _ = crate::thread::park_timeout(Duration::from_micros(50));
         }
 
         // Issue Close control command
@@ -398,13 +467,40 @@ impl TcpListener {
     ///
     /// Blocks (via cooperative yield) until a connection is available.
     pub fn accept(&self) -> Result<TcpStream, NetError> {
-        let new_conn_id = issue_ctrl_command(|cb| {
+        loop {
+            match self.try_accept()? {
+                Some(stream) => return Ok(stream),
+                None => {
+                    let _ = crate::thread::park_timeout(Duration::from_micros(50));
+                }
+            }
+        }
+    }
+
+    pub fn try_accept(&self) -> Result<Option<TcpStream>, NetError> {
+        let block = ctrl_block();
+        let _guard = CTRL_LOCK.lock();
+        let result = unsafe {
+            let mut cb = NetControlBlock::new();
             cb.cmd = NetCtrlCmd::Accept as u8;
             cb.conn_id = self.conn_id;
-        })?;
-        Ok(TcpStream {
-            conn_id: new_conn_id,
-        })
+            cb.status = NetCtrlStatus::Pending as u8;
+            ptr::write_volatile(block, cb);
+            port_out_u16(NET_CTRL_PORT, cb.cmd as u16);
+
+            match NetCtrlStatus::from(ptr::read_volatile(&(*block).status)) {
+                NetCtrlStatus::Complete => {
+                    let conn_id = ptr::read_volatile(&(*block).result_conn_id);
+                    Ok(Some(TcpStream { conn_id }))
+                }
+                NetCtrlStatus::Error => {
+                    let err_code = ptr::read_volatile(&(*block).error_code);
+                    Err(NetError::from(err_code))
+                }
+                NetCtrlStatus::Pending => Ok(None),
+            }
+        };
+        result
     }
 
     /// Close the listener.
@@ -426,8 +522,8 @@ impl Drop for TcpListener {
 // ── Convenience functions ────────────────────────────────────────────────
 
 /// Connect to a remote TCP endpoint (convenience wrapper).
-pub fn tcp_connect(ip: u32, port: u16) -> Result<TcpStream, NetError> {
-    TcpStream::connect(ip, port)
+pub fn tcp_connect(addr: impl Into<SocketAddrV4>) -> Result<TcpStream, NetError> {
+    TcpStream::connect(addr)
 }
 
 /// Listen on a local TCP port (convenience wrapper).

@@ -252,3 +252,69 @@ fn test_guest_app_closure_spawn() {
         output.serial_output
     );
 }
+
+#[test]
+fn test_guest_app_notify_coordination() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("notify_coordination") {
+        Some(b) => b,
+        None => {
+            info!("notify_coordination binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_app_all_active(&binary, 1);
+    info!(
+        output = %output.serial_output.replace('\n', "\\n"),
+        "notify_coordination output"
+    );
+
+    assert!(
+        output
+            .serial_output
+            .contains("notify_coordination: worker woke"),
+        "notify worker never resumed. Got: '{}'",
+        output.serial_output
+    );
+    assert!(
+        output.serial_output.contains("notify_coordination: done"),
+        "notify coordination app did not complete. Got: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
+fn test_guest_app_condvar_coordination() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("condvar_coordination") {
+        Some(b) => b,
+        None => {
+            info!("condvar_coordination binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_app_all_active(&binary, 1);
+    info!(
+        output = %output.serial_output.replace('\n', "\\n"),
+        "condvar_coordination output"
+    );
+
+    assert!(
+        output
+            .serial_output
+            .contains("condvar_coordination: worker woke"),
+        "condvar worker never resumed. Got: '{}'",
+        output.serial_output
+    );
+    assert!(
+        output
+            .serial_output
+            .contains("condvar_coordination: done"),
+        "condvar coordination app did not complete. Got: '{}'",
+        output.serial_output
+    );
+}

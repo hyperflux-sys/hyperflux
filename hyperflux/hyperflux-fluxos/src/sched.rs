@@ -1,9 +1,11 @@
 use alloc::alloc::Layout;
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize, Ordering, compiler_fence};
+use core::time::Duration;
 
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
@@ -20,7 +22,8 @@ use crate::slab::{slab_alloc, slab_free};
 use crate::sync::SpinLock;
 use crate::tcache::{tcache_alloc, tcache_free, Tcache, TcacheOps, TcacheShared};
 use crate::thread::{
-    JoinHandle, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadResumeKind, ThreadState,
+    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext,
+    ThreadResumeKind, ThreadState,
     num_active_vcpus,
 };
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
@@ -278,6 +281,19 @@ fn cycles_to_ns(cycles: u64, tsc_khz: u64) -> u64 {
 }
 
 #[inline]
+fn duration_to_cycles(duration: Duration, tsc_khz: u64) -> u64 {
+    if tsc_khz == 0 {
+        return 0;
+    }
+
+    let nanos = duration.as_nanos();
+    nanos
+        .saturating_mul(tsc_khz as u128)
+        .saturating_div(1_000_000)
+        .min(u64::MAX as u128) as u64
+}
+
+#[inline]
 fn write_timing_word(block: *mut hyperflux_common::VcpuControlBlock, word_idx: usize, value: u32) {
     let base = unsafe { ptr::addr_of_mut!((*block).extension_bytes).cast::<u8>() };
     unsafe {
@@ -344,6 +360,8 @@ pub struct Scheduler {
     vcpu_id: usize,
     pub(crate) current: *mut Thread,
     run_queue: SpinLock<RunQueue>,
+    sleep_head: *mut Thread,
+    blocked_threads: AtomicUsize,
     next_thread_id: usize,
     scheduler_context: ThreadContext,
     runtime_stack_base: *mut u8,
@@ -368,6 +386,8 @@ impl Scheduler {
             vcpu_id,
             current: ptr::null_mut(),
             run_queue: SpinLock::new(RunQueue::new()),
+            sleep_head: ptr::null_mut(),
+            blocked_threads: AtomicUsize::new(0),
             next_thread_id: 0,
             scheduler_context: ThreadContext::new(),
             runtime_stack_base: ptr::null_mut(),
@@ -429,6 +449,8 @@ impl Scheduler {
     fn reset_for_reentry(&mut self) {
         self.current = ptr::null_mut();
         self.run_queue = SpinLock::new(RunQueue::new());
+        self.sleep_head = ptr::null_mut();
+        self.blocked_threads.store(0, Ordering::Release);
         self.boot_context = ThreadContext::new();
         self.boot_pending = false;
         self.park_requested = false;
@@ -451,7 +473,12 @@ impl Scheduler {
         self.tsc_khz = unsafe { ptr::read_volatile(addr as *const u64) };
     }
 
-    pub fn enqueue(&mut self, thread: *mut Thread) {
+    pub(crate) fn enqueue(&mut self, thread: *mut Thread) {
+        unsafe {
+            (*thread)
+                .home_vcpu_hint
+                .store(self.vcpu_id, Ordering::Release);
+        }
         let (depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
             let mut run_queue = self.run_queue.lock();
@@ -462,6 +489,11 @@ impl Scheduler {
     }
 
     fn enqueue_stolen(&mut self, thread: *mut Thread) {
+        unsafe {
+            (*thread)
+                .home_vcpu_hint
+                .store(self.vcpu_id, Ordering::Release);
+        }
         let (depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
             let mut run_queue = self.run_queue.lock();
@@ -471,7 +503,12 @@ impl Scheduler {
         self.publish_metrics(depth, queue_delay_ns);
     }
 
-    pub fn enqueue_preempted(&mut self, thread: *mut Thread) {
+    pub(crate) fn enqueue_preempted(&mut self, thread: *mut Thread) {
+        unsafe {
+            (*thread)
+                .home_vcpu_hint
+                .store(self.vcpu_id, Ordering::Release);
+        }
         let (depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
             unsafe {
@@ -484,7 +521,7 @@ impl Scheduler {
         self.publish_metrics(depth, queue_delay_ns);
     }
 
-    pub fn dequeue(&mut self) -> Option<*mut Thread> {
+    pub(crate) fn dequeue(&mut self) -> Option<*mut Thread> {
         let (result, depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
             let mut run_queue = self.run_queue.lock();
@@ -557,12 +594,21 @@ impl Scheduler {
                     context: ThreadContext::new(),
                     async_context: crate::thread::AsyncThreadContext::new(),
                     resume_kind: ThreadResumeKind::Cooperative,
-                    state: ThreadState::Dead,
+                    state: core::sync::atomic::AtomicU8::new(ThreadState::Dead.as_u8()),
                     runnable_tsc: 0,
                     stack_base,
                     stack_size: THREAD_STACK_SIZE,
-                    done: AtomicBool::new(false),
+                    join_state: JoinState::new(),
+                    park_permit: AtomicBool::new(false),
+                    park_timed_out: AtomicBool::new(false),
+                    parked_deadline_tsc: core::sync::atomic::AtomicUsize::new(0),
+                    task_class: core::sync::atomic::AtomicU8::new(
+                        crate::thread::TaskClass::Default.as_u8(),
+                    ),
+                    parallelism_hint: core::sync::atomic::AtomicUsize::new(0),
                     next: ptr::null_mut(),
+                    sleep_next: ptr::null_mut(),
+                    home_vcpu_hint: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                 },
             );
         }
@@ -847,9 +893,105 @@ impl Scheduler {
         None
     }
 
+    fn service_timeouts(&mut self) -> bool {
+        if self.sleep_head.is_null() {
+            return false;
+        }
+
+        let now_tsc = read_tsc();
+        let mut woke_any = false;
+        let mut prev: *mut Thread = ptr::null_mut();
+        let mut current = self.sleep_head;
+
+        while !current.is_null() {
+            let next = unsafe { (*current).sleep_next };
+            let deadline_tsc = unsafe { (*current).parked_deadline_tsc.load(Ordering::Acquire) } as u64;
+            let state = unsafe { (*current).state() };
+            let expired = deadline_tsc != 0 && deadline_tsc <= now_tsc;
+            let stale = state != ThreadState::Blocked || deadline_tsc == 0;
+
+            if expired || stale {
+                if prev.is_null() {
+                    self.sleep_head = next;
+                } else {
+                    unsafe {
+                        (*prev).sleep_next = next;
+                    }
+                }
+                unsafe {
+                    (*current).sleep_next = ptr::null_mut();
+                }
+
+                if expired && state == ThreadState::Blocked {
+                    unsafe {
+                        (*current).park_timed_out.store(true, Ordering::Release);
+                        (*current).park_permit.store(false, Ordering::Release);
+                        (*current).parked_deadline_tsc.store(0, Ordering::Release);
+                        (*current).set_state(ThreadState::Ready);
+                    }
+                    self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
+                    self.enqueue(current);
+                    woke_any = true;
+                }
+
+                current = next;
+                continue;
+            }
+
+            prev = current;
+            current = next;
+        }
+
+        woke_any
+    }
+
+    fn park_current_with_deadline(&mut self, deadline_tsc: Option<u64>) -> bool {
+        let current = self.current;
+        assert!(!current.is_null(), "park_current requires a running guest thread");
+
+        unsafe {
+            if (*current).consume_park_permit() {
+                return false;
+            }
+
+            (*current).park_timed_out.store(false, Ordering::Release);
+            (*current)
+                .parked_deadline_tsc
+                .store(deadline_tsc.unwrap_or(0) as usize, Ordering::Release);
+            (*current).set_state(ThreadState::Blocked);
+            self.blocked_threads.fetch_add(1, Ordering::AcqRel);
+
+            if deadline_tsc.is_some() {
+                (*current).sleep_next = self.sleep_head;
+                self.sleep_head = current;
+            } else {
+                (*current).sleep_next = ptr::null_mut();
+            }
+        }
+
+        self.current = ptr::null_mut();
+
+        unsafe {
+            let from = &mut (*current).context as *mut ThreadContext;
+            let to = &self.scheduler_context as *const ThreadContext;
+            crate::context::context_switch(from, to);
+        }
+
+        unsafe {
+            (*current).park_permit.store(false, Ordering::Release);
+        }
+        let timed_out = unsafe { (*current).park_timed_out.swap(false, Ordering::AcqRel) };
+        unsafe {
+            (*current).parked_deadline_tsc.store(0, Ordering::Release);
+            (*current).sleep_next = ptr::null_mut();
+        }
+        timed_out
+    }
+
     pub fn scheduler_loop(&mut self) -> ! {
         loop {
             self.handle_control_plane();
+            let _ = self.service_timeouts();
 
             if self.park_requested {
                 self.enter_parking();
@@ -861,7 +1003,7 @@ impl Scheduler {
                 self.write_status_fast(ControlStatus::Running);
 
                 unsafe {
-                    (*next).state = ThreadState::Running;
+                    (*next).set_state(ThreadState::Running);
                     match (*next).resume_kind {
                         ThreadResumeKind::Cooperative => {
                             let from = &mut self.scheduler_context as *mut ThreadContext;
@@ -883,9 +1025,14 @@ impl Scheduler {
                     self.current = ptr::null_mut();
 
                     unsafe {
-                        if (*current).state == ThreadState::Dead {
+                        if (*current).state() == ThreadState::Dead {
                             let percpu = get_percpu();
                             percpu.thread_count = percpu.thread_count.saturating_sub(1);
+
+                            if !(*current).join_state.is_null() {
+                                JoinState::release((*current).join_state);
+                                (*current).join_state = ptr::null_mut();
+                            }
 
                             let stack_base = (*current).stack_base;
                             if !stack_base.is_null() {
@@ -926,6 +1073,12 @@ impl Scheduler {
                 continue;
             }
 
+            if self.blocked_threads.load(Ordering::Acquire) > 0 {
+                self.write_status_fast(ControlStatus::Running);
+                unsafe { asm!("hlt") };
+                continue;
+            }
+
             self.voluntary_yield();
         }
     }
@@ -939,7 +1092,7 @@ impl Scheduler {
             let current = self.current;
 
             unsafe {
-                (*current).state = ThreadState::Ready;
+                (*current).set_state(ThreadState::Ready);
             }
             self.enqueue(current);
             self.current = ptr::null_mut();
@@ -1015,8 +1168,103 @@ pub fn get_scheduler(vcpu_id: usize) -> &'static mut Scheduler {
     unsafe { &mut (*ptr).scheduler }
 }
 
+pub(crate) fn current_thread_ptr() -> *mut Thread {
+    let percpu = get_percpu();
+    percpu.scheduler.current
+}
+
 pub fn yield_now() {
     get_percpu().scheduler.yield_current();
+}
+
+pub(crate) fn park_current(timeout: Option<Duration>) -> bool {
+    let sched = &mut get_percpu().scheduler;
+    match timeout {
+        Some(duration) if duration.is_zero() => true,
+        Some(duration) => {
+            let deadline_tsc = read_tsc().saturating_add(duration_to_cycles(duration, sched.tsc_khz));
+            sched.park_current_with_deadline(Some(deadline_tsc))
+        }
+        None => sched.park_current_with_deadline(None),
+    }
+}
+
+pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
+    if thread.is_null() {
+        return false;
+    }
+
+    let percpu_ptr = rdgsbase();
+    let already_signaled = unsafe { (*thread).park_permit.swap(true, Ordering::AcqRel) };
+    if already_signaled {
+        return false;
+    }
+
+    unsafe {
+        (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
+    }
+
+    if unsafe { (*thread).state() } == ThreadState::Blocked && !percpu_ptr.is_null() {
+        let blocked_owner = unsafe { (*thread).home_vcpu_hint.load(Ordering::Acquire) };
+        if blocked_owner < MAX_SUPPORTED_VCPUS {
+            let owner_ptr = SCHEDULERS[blocked_owner].load(Ordering::SeqCst);
+            if !owner_ptr.is_null() {
+                unsafe {
+                    (*owner_ptr)
+                        .scheduler
+                        .blocked_threads
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+        unsafe {
+            (*thread).set_state(ThreadState::Ready);
+            (*percpu_ptr).scheduler.enqueue(thread);
+        }
+    }
+
+    true
+}
+
+pub(crate) fn current_tsc_khz() -> u64 {
+    get_percpu().scheduler.tsc_khz
+}
+
+pub(crate) fn current_task_class() -> crate::thread::TaskClass {
+    let thread = current_thread_ptr();
+    assert!(!thread.is_null(), "current task class requires a running guest thread");
+    crate::thread::TaskClass::from(unsafe { (*thread).task_class.load(Ordering::Acquire) })
+}
+
+pub(crate) fn set_current_task_class(class: crate::thread::TaskClass) {
+    let thread = current_thread_ptr();
+    assert!(!thread.is_null(), "set_current_task_class requires a running guest thread");
+    unsafe {
+        (*thread)
+            .task_class
+            .store(class.as_u8(), Ordering::Release);
+    }
+}
+
+pub(crate) fn current_parallelism_hint() -> usize {
+    let thread = current_thread_ptr();
+    assert!(
+        !thread.is_null(),
+        "current parallelism hint requires a running guest thread"
+    );
+    unsafe { (*thread).parallelism_hint.load(Ordering::Acquire) }
+}
+
+pub(crate) fn set_current_parallelism_hint(hint: usize) {
+    let thread = current_thread_ptr();
+    assert!(
+        !thread.is_null(),
+        "set_current_parallelism_hint requires a running guest thread"
+    );
+    unsafe {
+        (*thread).parallelism_hint.store(hint, Ordering::Release);
+    }
 }
 
 pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
@@ -1026,7 +1274,7 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
 
     unsafe {
         (*thread).resume_kind = ThreadResumeKind::AsyncInterrupt;
-        (*thread).state = ThreadState::Ready;
+        (*thread).set_state(ThreadState::Ready);
     }
     sched.enqueue_preempted(thread);
     sched.current = ptr::null_mut();
@@ -1062,14 +1310,16 @@ fn thread_trampoline() -> ! {
     }
 }
 
-pub fn spawn(entry: fn()) -> Result<JoinHandle, ()> {
+pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
     let vcpu_id = this_vcpu_id();
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
-        return Err(());
+        return Err(SpawnError::ResourceExhausted);
     }
 
     let sched = &mut get_percpu().scheduler;
-    let thread = sched.get_or_create_thread()?;
+    let thread = sched
+        .get_or_create_thread()
+        .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {
         let stack_top = (*thread).stack_base.add((*thread).stack_size);
@@ -1092,14 +1342,17 @@ pub fn spawn(entry: fn()) -> Result<JoinHandle, ()> {
         };
         (*thread).async_context.stack_ptr = 0;
         (*thread).resume_kind = ThreadResumeKind::Cooperative;
-        (*thread).state = ThreadState::Ready;
-        (*thread).done.store(false, Ordering::Release);
+        (*thread).set_state(ThreadState::Ready);
+        (*thread).park_permit.store(false, Ordering::Release);
+        (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
         (*thread).next = ptr::null_mut();
+        (*thread).sleep_next = ptr::null_mut();
     }
 
     sched.enqueue(thread);
-    let done_flag = unsafe { &(*thread).done as *const AtomicBool };
-    Ok(JoinHandle::new(done_flag))
+    let join_state = unsafe { (*thread).join_state };
+    Ok(JoinHandle::new(join_state))
 }
 
 extern "C" fn thread_entry_wrapper() {
@@ -1127,14 +1380,73 @@ pub fn get_vcpu_id() -> usize {
 /// IMPORTANT: Uses double-boxing (`Box<Box<dyn FnOnce()>>`) because `Box<dyn FnOnce()>`
 /// is a fat pointer (16 bytes) that won't fit in a single u64 register. The double-box
 /// produces a thin pointer (8 bytes) that can be stored in r12.
-pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, ()> {
+pub fn spawn_local(entry: fn()) -> Result<JoinHandle, SpawnError> {
+    spawn(entry)
+}
+
+pub fn spawn_head(entry: fn()) -> Result<JoinHandle, SpawnError> {
     let vcpu_id = this_vcpu_id();
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
-        return Err(());
+        return Err(SpawnError::ResourceExhausted);
     }
 
     let sched = &mut get_percpu().scheduler;
-    let thread = sched.get_or_create_thread()?;
+    let thread = sched
+        .get_or_create_thread()
+        .map_err(|_| SpawnError::ResourceExhausted)?;
+
+    unsafe {
+        let stack_top = (*thread).stack_base.add((*thread).stack_size);
+        let trampoline_addr = thread_trampoline as usize as u64;
+        let entry_addr = entry as usize as u64;
+
+        let rsp = (stack_top as u64) - 16;
+        let ret_addr_ptr = rsp as *mut u64;
+        ptr::write(ret_addr_ptr, trampoline_addr);
+
+        (*thread).context = ThreadContext {
+            rsp,
+            rbx: 0,
+            rbp: 0,
+            r12: entry_addr,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: thread_entry_wrapper as usize as u64,
+        };
+        (*thread).async_context.stack_ptr = 0;
+        (*thread).resume_kind = ThreadResumeKind::Cooperative;
+        (*thread).set_state(ThreadState::Ready);
+        (*thread).park_permit.store(false, Ordering::Release);
+        (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
+        (*thread).next = ptr::null_mut();
+        (*thread).sleep_next = ptr::null_mut();
+    }
+
+    sched.enqueue_preempted(thread);
+    let join_state = unsafe { (*thread).join_state };
+    Ok(JoinHandle::new(join_state))
+}
+
+pub fn spawn_batch(entries: &[fn()]) -> Result<Vec<JoinHandle>, SpawnError> {
+    let mut handles = Vec::with_capacity(entries.len());
+    for &entry in entries {
+        handles.push(spawn(entry)?);
+    }
+    Ok(handles)
+}
+
+pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
+    let vcpu_id = this_vcpu_id();
+    if vcpu_id >= MAX_SUPPORTED_VCPUS {
+        return Err(SpawnError::ResourceExhausted);
+    }
+
+    let sched = &mut get_percpu().scheduler;
+    let thread = sched
+        .get_or_create_thread()
+        .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {
         let stack_top = (*thread).stack_base.add((*thread).stack_size);
@@ -1160,14 +1472,17 @@ pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, ()> {
         };
         (*thread).async_context.stack_ptr = 0;
         (*thread).resume_kind = ThreadResumeKind::Cooperative;
-        (*thread).state = ThreadState::Ready;
-        (*thread).done.store(false, Ordering::Release);
+        (*thread).set_state(ThreadState::Ready);
+        (*thread).park_permit.store(false, Ordering::Release);
+        (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
         (*thread).next = ptr::null_mut();
+        (*thread).sleep_next = ptr::null_mut();
     }
 
     sched.enqueue(thread);
-    let done_flag = unsafe { &(*thread).done as *const AtomicBool };
-    Ok(JoinHandle::new(done_flag))
+    let join_state = unsafe { (*thread).join_state };
+    Ok(JoinHandle::new(join_state))
 }
 
 extern "C" fn closure_entry_wrapper() {
@@ -1201,8 +1516,8 @@ unsafe fn mark_current_thread_dead() {
         let current = sched.current;
 
         unsafe {
-            (*current).done.store(true, Ordering::Release);
-            (*current).state = ThreadState::Dead;
+            JoinState::mark_done((*current).join_state);
+            (*current).set_state(ThreadState::Dead);
         }
 
         unsafe {

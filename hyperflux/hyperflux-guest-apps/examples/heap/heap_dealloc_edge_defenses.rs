@@ -2,7 +2,7 @@
 #![no_main]
 
 use core::alloc::{GlobalAlloc, Layout};
-use hyperflux_fluxos::heap::HEAP_ALLOCATOR;
+use hyperflux_fluxos::fluxos::experimental::heap::HEAP_ALLOCATOR;
 use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::net::TcpStream;
+use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);
@@ -11,7 +11,7 @@ fn main() {
 
     // Connect to 127.0.0.1:19999 — hardcoded well-known port.
     // The integration test binds this port before launching the VM.
-    let stream = match TcpStream::connect(0x7F000001, 19999) {
+    let stream = match TcpStream::connect(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 19999)) {
         Ok(s) => s,
         Err(e) => {
             serial_println!("net_echo: connect failed: {:?}", e);

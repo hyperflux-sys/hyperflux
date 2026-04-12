@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::metrics::{cpuid_has_rdtscp, read_tsc_serialized};
+use hyperflux_fluxos::fluxos::experimental::{cpuid_has_rdtscp, read_tsc_serialized};
 use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);

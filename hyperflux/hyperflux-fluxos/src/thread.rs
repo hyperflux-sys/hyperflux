@@ -1,4 +1,7 @@
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use alloc::boxed::Box;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::time::Duration;
 
 pub use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
@@ -17,7 +20,7 @@ pub fn num_active_vcpus() -> usize {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct ThreadContext {
+pub(crate) struct ThreadContext {
     pub rsp: u64,
     pub rbx: u64,
     pub rbp: u64,
@@ -52,24 +55,24 @@ impl Default for ThreadContext {
 }
 
 #[repr(C, align(16))]
-pub struct FxSaveArea {
+pub(crate) struct FxSaveArea {
     pub bytes: [u8; 512],
 }
 
 impl FxSaveArea {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { bytes: [0; 512] }
     }
 }
 
 #[repr(C)]
-pub struct AsyncThreadContext {
+pub(crate) struct AsyncThreadContext {
     pub stack_ptr: u64,
     pub fxsave: FxSaveArea,
 }
 
 impl AsyncThreadContext {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             stack_ptr: 0,
             fxsave: FxSaveArea::new(),
@@ -79,48 +82,284 @@ impl AsyncThreadContext {
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadResumeKind {
+pub(crate) enum ThreadResumeKind {
     Cooperative = 0,
     AsyncInterrupt = 1,
 }
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadState {
+pub(crate) enum ThreadState {
     Dead = 0,
     Ready = 1,
     Running = 2,
+    Blocked = 3,
 }
 
-pub struct JoinHandle {
-    done_flag: *const AtomicBool,
-}
-
-impl JoinHandle {
-    pub fn new(done_flag: *const AtomicBool) -> Self {
-        Self { done_flag }
+impl ThreadState {
+    pub(crate) const fn as_u8(self) -> u8 {
+        self as u8
     }
+}
 
-    pub fn join(self) {
-        while unsafe { !(*self.done_flag).load(Ordering::Acquire) } {
-            crate::sched::yield_now();
+impl From<u8> for ThreadState {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => ThreadState::Ready,
+            2 => ThreadState::Running,
+            3 => ThreadState::Blocked,
+            _ => ThreadState::Dead,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskClass {
+    Default = 0,
+    LatencySensitive = 1,
+    Background = 2,
+}
+
+impl TaskClass {
+    pub(crate) const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl From<u8> for TaskClass {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => TaskClass::LatencySensitive,
+            2 => TaskClass::Background,
+            _ => TaskClass::Default,
         }
     }
 }
 
 #[repr(C)]
-pub struct Thread {
+pub(crate) struct JoinState {
+    done: AtomicBool,
+    waiter: AtomicPtr<Thread>,
+    refs: AtomicUsize,
+}
+
+impl JoinState {
+    pub(crate) fn new() -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            done: AtomicBool::new(false),
+            waiter: AtomicPtr::new(ptr::null_mut()),
+            refs: AtomicUsize::new(2),
+        }))
+    }
+
+    pub(crate) unsafe fn mark_done(ptr: *mut Self) {
+        if ptr.is_null() {
+            return;
+        }
+        let state = unsafe { &*ptr };
+        state.done.store(true, Ordering::Release);
+        let waiter = state.waiter.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !waiter.is_null() {
+            crate::sched::unpark_thread(waiter);
+        }
+    }
+
+    pub(crate) unsafe fn done(ptr: *mut Self) -> bool {
+        !ptr.is_null() && unsafe { &*ptr }.done.load(Ordering::Acquire)
+    }
+
+    pub(crate) unsafe fn register_waiter(ptr: *mut Self, waiter: *mut Thread) {
+        if ptr.is_null() {
+            return;
+        }
+        unsafe { &*ptr }.waiter.store(waiter, Ordering::Release);
+    }
+
+    pub(crate) unsafe fn clear_waiter(ptr: *mut Self, waiter: *mut Thread) {
+        if ptr.is_null() {
+            return;
+        }
+        let state = unsafe { &*ptr };
+        let _ = state.waiter.compare_exchange(
+            waiter,
+            ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub(crate) unsafe fn release(ptr: *mut Self) {
+        if ptr.is_null() {
+            return;
+        }
+        let state = unsafe { &*ptr };
+        if state.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            drop(unsafe { Box::from_raw(ptr) });
+        }
+    }
+}
+
+pub struct ParkTimeoutResult {
+    timed_out: bool,
+}
+
+impl ParkTimeoutResult {
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct UnparkHandle {
+    thread: *mut Thread,
+}
+
+impl UnparkHandle {
+    pub fn unpark(&self) -> bool {
+        crate::sched::unpark_thread(self.thread)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CurrentThread {
+    thread: *mut Thread,
+}
+
+impl CurrentThread {
+    pub fn unpark_handle(&self) -> UnparkHandle {
+        UnparkHandle { thread: self.thread }
+    }
+}
+
+pub struct JoinHandle {
+    join_state: *mut JoinState,
+}
+
+impl JoinHandle {
+    pub(crate) fn new(join_state: *mut JoinState) -> Self {
+        Self { join_state }
+    }
+
+    pub fn join(self) {
+        let join_state = self.join_state;
+        if join_state.is_null() {
+            return;
+        }
+
+        if unsafe { JoinState::done(join_state) } {
+            unsafe { JoinState::release(join_state) };
+            core::mem::forget(self);
+            return;
+        }
+
+        let waiter = crate::sched::current_thread_ptr();
+        assert!(!waiter.is_null(), "join() requires a running guest thread");
+
+        unsafe { JoinState::register_waiter(join_state, waiter) };
+
+        if !unsafe { JoinState::done(join_state) } {
+            park();
+        }
+
+        unsafe {
+            JoinState::clear_waiter(join_state, waiter);
+            JoinState::release(join_state);
+        }
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for JoinHandle {
+    fn drop(&mut self) {
+        unsafe { JoinState::release(self.join_state) };
+        self.join_state = ptr::null_mut();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnError {
+    ResourceExhausted,
+}
+
+pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
+    crate::sched::spawn(entry)
+}
+
+pub fn spawn_local(entry: fn()) -> Result<JoinHandle, SpawnError> {
+    crate::sched::spawn_local(entry)
+}
+
+pub fn spawn_head(entry: fn()) -> Result<JoinHandle, SpawnError> {
+    crate::sched::spawn_head(entry)
+}
+
+pub fn spawn_batch(entries: &[fn()]) -> Result<alloc::vec::Vec<JoinHandle>, SpawnError> {
+    crate::sched::spawn_batch(entries)
+}
+
+pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
+    crate::sched::spawn_closure(f)
+}
+
+pub fn yield_now() {
+    crate::sched::yield_now();
+}
+
+pub fn park() {
+    let _ = crate::sched::park_current(None);
+}
+
+pub fn park_timeout(duration: Duration) -> ParkTimeoutResult {
+    ParkTimeoutResult {
+        timed_out: crate::sched::park_current(Some(duration)),
+    }
+}
+
+pub fn current() -> CurrentThread {
+    let thread = crate::sched::current_thread_ptr();
+    assert!(!thread.is_null(), "current() requires a running guest thread");
+    CurrentThread { thread }
+}
+
+pub fn available_parallelism() -> usize {
+    num_active_vcpus()
+}
+
+#[repr(C)]
+pub(crate) struct Thread {
     pub id: usize,
     pub context: ThreadContext,
     pub async_context: AsyncThreadContext,
     pub resume_kind: ThreadResumeKind,
-    pub state: ThreadState,
+    pub(crate) state: AtomicU8,
     pub runnable_tsc: u64,
     pub stack_base: *mut u8,
     pub stack_size: usize,
-    pub done: AtomicBool,
+    pub join_state: *mut JoinState,
+    pub park_permit: AtomicBool,
+    pub park_timed_out: AtomicBool,
+    pub parked_deadline_tsc: AtomicUsize,
+    pub task_class: AtomicU8,
+    pub parallelism_hint: AtomicUsize,
     pub next: *mut Thread,
+    pub sleep_next: *mut Thread,
+    pub home_vcpu_hint: AtomicUsize,
 }
 
 unsafe impl Send for Thread {}
 unsafe impl Sync for Thread {}
+
+impl Thread {
+    pub(crate) fn state(&self) -> ThreadState {
+        ThreadState::from(self.state.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_state(&self, state: ThreadState) {
+        self.state.store(state.as_u8(), Ordering::Release);
+    }
+
+    pub(crate) fn consume_park_permit(&self) -> bool {
+        self.park_permit.swap(false, Ordering::AcqRel)
+    }
+}
