@@ -23,6 +23,9 @@ use crate::warm_pool::{WarmPool, WarmPoolConfig};
 #[doc(hidden)]
 pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
+#[cfg(not(any(test, feature = "testing")))]
+const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
+    std::time::Duration::from_millis(1);
 
 #[cfg(any(test, feature = "testing"))]
 type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
@@ -999,6 +1002,7 @@ impl Dataplane {
     /// On timeout, cancels the park request and skips this decision.
     #[doc(hidden)]
     pub fn actuate(&mut self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
+        let started = std::time::Instant::now();
         debug!(
             donor_vm = decision.donor_vm,
             recipient_vm = decision.recipient_vm,
@@ -1079,6 +1083,36 @@ impl Dataplane {
                     donor_vm = decision.donor_vm,
                     donor_vcpu = decision.donor_vcpu,
                     "Park ACK timeout, skipping reallocation"
+                );
+                self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+                self.rollback_staged_wake(
+                    recipient_idx,
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    staged_previous,
+                );
+                return;
+            }
+
+            // 5. The donor's ParkAck only proves the guest reached the reclaim
+            //    boundary; it does not prove the donor thread has already
+            //    executed kflux_park() and consumed the staged ACTIVATE on the
+            //    transferred core. Wait for the recipient waiter to actually
+            //    leave the parked state before we report the reallocation as
+            //    complete.
+            if self.kflux.is_some()
+                && let Err(error) = self.vms[recipient_idx].finalize_kflux_staged_wake_on_core(
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    "kFlux staged wake",
+                )
+            {
+                warn!(
+                    recipient_vm = decision.recipient_vm,
+                    recipient_vcpu = decision.recipient_vcpu,
+                    core_id = decision.core_id,
+                    %error,
+                    "kFlux staged wake did not complete after donor ParkAck"
                 );
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
                 self.rollback_staged_wake(
@@ -1170,6 +1204,31 @@ impl Dataplane {
             decision.recipient_vcpu,
             decision.core_id,
         );
+        self.maybe_warn_on_slow_reallocation(decision, started.elapsed());
+    }
+
+    fn maybe_warn_on_slow_reallocation(
+        &self,
+        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
+        elapsed: std::time::Duration,
+    ) {
+        #[cfg(any(test, feature = "testing"))]
+        let _ = (decision, elapsed);
+
+        #[cfg(not(any(test, feature = "testing")))]
+        if elapsed > REALLOCATION_LATENCY_WARN_THRESHOLD {
+            warn!(
+                donor_vm = decision.donor_vm,
+                donor_vcpu = decision.donor_vcpu,
+                recipient_vm = decision.recipient_vm,
+                recipient_vcpu = decision.recipient_vcpu,
+                core_id = decision.core_id,
+                kflux = self.uses_kflux_path(),
+                elapsed_us = elapsed.as_micros() as u64,
+                threshold_us = REALLOCATION_LATENCY_WARN_THRESHOLD.as_micros() as u64,
+                "core reallocation exceeded latency budget"
+            );
+        }
     }
 
     /// Detect 0-core VMs with stranded work and auto-wake an inactive vCPU.
