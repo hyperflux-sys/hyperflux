@@ -1274,15 +1274,19 @@ fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
         vm.serial_text()
     );
     assert!(
-        vm.wait_for_probe_event_since(probe_mark, Duration::from_secs(10), |event| {
-            event.kind == ProbeEventKind::Completed
+        vm.wait_until(Duration::from_secs(10), |fixture| {
+            fixture.serial_text().contains("yield_gate_probe: done")
         }),
-        "yield gate probe did not complete after explicit wake. events: {:?}, serial: '{}'",
+        "yield gate probe did not complete cleanly after explicit wake. events: {:?}, serial: '{}'",
         vm.probe_events(),
         vm.serial_text()
     );
-
-    let _ = vm.finish();
+    let output = vm.finish();
+    assert!(
+        output.contains("yield_gate_probe: done"),
+        "yield gate probe did not preserve its completion marker after explicit wake. output: '{}'",
+        output
+    );
 }
 
 #[test]
@@ -1347,15 +1351,19 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
         vm.serial_text()
     );
     assert!(
-        vm.wait_for_probe_event_since(publish_mark, Duration::from_secs(10), |event| {
-            event.kind == ProbeEventKind::Completed
+        vm.wait_until(Duration::from_secs(10), |fixture| {
+            fixture.serial_text().contains("yield_gate_probe: done")
         }),
-        "yield gate probe did not complete after published wake. events: {:?}, serial: '{}'",
+        "yield gate probe did not complete cleanly after published wake. events: {:?}, serial: '{}'",
         vm.probe_events(),
         vm.serial_text()
     );
-
-    let _ = vm.finish();
+    let output = vm.finish();
+    assert!(
+        output.contains("yield_gate_probe: done"),
+        "yield gate probe did not preserve its completion marker after published wake. output: '{}'",
+        output
+    );
 }
 
 #[test]

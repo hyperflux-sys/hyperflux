@@ -481,6 +481,28 @@ impl TcpListener {
         let block = ctrl_block();
         let _guard = CTRL_LOCK.lock();
         let result = unsafe {
+            let existing_cmd = NetCtrlCmd::from(ptr::read_volatile(&(*block).cmd));
+            let existing_conn_id = ptr::read_volatile(&(*block).conn_id);
+            let existing_status = NetCtrlStatus::from(ptr::read_volatile(&(*block).status));
+
+            if existing_cmd == NetCtrlCmd::Accept && existing_conn_id == self.conn_id {
+                match existing_status {
+                    NetCtrlStatus::Complete => {
+                        let accepted_conn_id = ptr::read_volatile(&(*block).result_conn_id);
+                        ptr::write_volatile(block, NetControlBlock::new());
+                        return Ok(Some(TcpStream {
+                            conn_id: accepted_conn_id,
+                        }));
+                    }
+                    NetCtrlStatus::Error => {
+                        let err_code = ptr::read_volatile(&(*block).error_code);
+                        ptr::write_volatile(block, NetControlBlock::new());
+                        return Err(NetError::from(err_code));
+                    }
+                    NetCtrlStatus::Pending => {}
+                }
+            }
+
             let mut cb = NetControlBlock::new();
             cb.cmd = NetCtrlCmd::Accept as u8;
             cb.conn_id = self.conn_id;

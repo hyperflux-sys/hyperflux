@@ -1,0 +1,60 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
+
+use hyperflux_fluxos::sync::oneshot;
+use hyperflux_fluxos::time::{self, Instant};
+use hyperflux_fluxos::{current, park, park_timeout, serial_println, spawn_closure};
+
+hyperflux_fluxos::entry!(main);
+
+static WORKER_RESUMED: AtomicBool = AtomicBool::new(false);
+
+fn main() {
+    let (tx, rx) = oneshot::channel();
+    let worker = spawn_closure(Box::new(move || {
+        let handle = current().unpark_handle();
+        tx.send(handle);
+        park();
+        WORKER_RESUMED.store(true, Ordering::Release);
+    }))
+    .expect("spawn_closure failed");
+
+    let handle = rx.recv();
+    time::sleep(Duration::from_millis(1));
+    assert!(handle.unpark(), "unpark should wake the blocked worker");
+    worker.join();
+    assert!(WORKER_RESUMED.load(Ordering::Acquire));
+
+    assert!(park_timeout(Duration::from_millis(2)).timed_out());
+    assert!(time::timeout(Duration::from_millis(2)).timed_out());
+
+    let sleep_start = Instant::now();
+    time::sleep(Duration::from_millis(3));
+    assert!(sleep_start.elapsed() >= Duration::from_millis(1));
+
+    let deadline_base = Instant::now();
+    let deadline = deadline_base
+        .checked_add(Duration::from_millis(3))
+        .expect("checked_add should not overflow");
+    assert!(
+        deadline.checked_sub(Duration::from_millis(1)).is_some(),
+        "checked_sub should stay in range for nearby deadlines"
+    );
+    time::sleep_until(deadline);
+    let after_deadline = Instant::now();
+    assert!(
+        after_deadline
+            .checked_duration_since(deadline_base)
+            .expect("checked_duration_since should succeed")
+            >= Duration::from_millis(1)
+    );
+    assert!(after_deadline.saturating_duration_since(deadline_base) >= Duration::from_millis(1));
+
+    serial_println!("api_blocking_time: success");
+}

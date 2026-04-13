@@ -6,15 +6,25 @@ use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);
 
+const ECHO_PORTS: [u16; 4] = [31999, 31989, 31979, 31969];
+
 fn main() {
     serial_println!("net_echo: starting");
 
-    // Connect to 127.0.0.1:19999 — hardcoded well-known port.
-    // The integration test binds this port before launching the VM.
-    let stream = match TcpStream::connect(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 19999)) {
-        Ok(s) => s,
-        Err(e) => {
-            serial_println!("net_echo: connect failed: {:?}", e);
+    let mut stream = None;
+    for port in ECHO_PORTS {
+        match TcpStream::connect(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port)) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(_e) => {}
+        }
+    }
+    let stream = match stream {
+        Some(stream) => stream,
+        None => {
+            serial_println!("net_echo: connect failed");
             return;
         }
     };

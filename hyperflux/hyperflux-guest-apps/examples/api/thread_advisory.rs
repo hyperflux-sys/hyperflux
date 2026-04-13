@@ -1,0 +1,89 @@
+#![no_std]
+#![no_main]
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use hyperflux_fluxos::fluxos::{
+    advisory::{self, TaskClass},
+    runtime,
+};
+use hyperflux_fluxos::{
+    available_parallelism, current, hint, serial_println, spawn, spawn_batch, spawn_head,
+    spawn_local,
+};
+
+hyperflux_fluxos::entry!(main);
+
+static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+
+fn worker_local() {
+    COMPLETED.fetch_add(1, Ordering::SeqCst);
+}
+
+fn worker_head() {
+    COMPLETED.fetch_add(1, Ordering::SeqCst);
+}
+
+fn worker_regular() {
+    COMPLETED.fetch_add(1, Ordering::SeqCst);
+}
+
+fn worker_batch_a() {
+    COMPLETED.fetch_add(1, Ordering::SeqCst);
+}
+
+fn worker_batch_b() {
+    COMPLETED.fetch_add(1, Ordering::SeqCst);
+}
+
+fn main() {
+    let active = available_parallelism();
+    let runtime_active = runtime::active_vcpus();
+    let max = runtime::max_vcpus();
+
+    assert_eq!(active, runtime_active);
+    assert!(max >= active);
+    let _ = current();
+
+    advisory::set_task_class(TaskClass::Background);
+    advisory::set_parallelism_hint(0);
+    assert_eq!(advisory::task_class(), TaskClass::Background);
+    assert_eq!(advisory::parallelism_hint(), 0);
+
+    {
+        let _burst = advisory::burst_scope();
+        assert_eq!(advisory::task_class(), TaskClass::LatencySensitive);
+        assert_eq!(advisory::parallelism_hint(), 1);
+        for _ in 0..16 {
+            hint::spin_loop();
+        }
+    }
+
+    assert_eq!(advisory::task_class(), TaskClass::Background);
+    assert_eq!(advisory::parallelism_hint(), 0);
+
+    advisory::set_task_class(TaskClass::Default);
+    advisory::set_parallelism_hint(7);
+    assert_eq!(advisory::task_class(), TaskClass::Default);
+    assert_eq!(advisory::parallelism_hint(), 7);
+
+    let local = spawn_local(worker_local).expect("spawn_local failed");
+    let head = spawn_head(worker_head).expect("spawn_head failed");
+    let regular = spawn(worker_regular).expect("spawn failed");
+    let batch =
+        spawn_batch(&[worker_batch_a, worker_batch_b]).expect("spawn_batch should succeed");
+
+    local.join();
+    head.join();
+    regular.join();
+    for handle in batch {
+        handle.join();
+    }
+
+    assert_eq!(COMPLETED.load(Ordering::SeqCst), 5);
+    serial_println!(
+        "api_thread_advisory: success active={} max={}",
+        active,
+        max
+    );
+}

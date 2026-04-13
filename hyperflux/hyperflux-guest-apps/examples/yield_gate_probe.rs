@@ -13,7 +13,6 @@ const NUM_WORKERS: usize = 40;
 const WORKER_SPIN_ITERS: usize = 40_000;
 
 static COMPLETED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 fn main() {
     configure_test_probe_port(TEST_PROBE_PORT);
     emit_test_probe_event(TestProbeEvent::Armed);

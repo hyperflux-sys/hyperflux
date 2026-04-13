@@ -53,6 +53,30 @@ name = "condvar_coordination"
 path = "examples/condvar_coordination.rs"
 
 [[example]]
+name = "api_thread_advisory"
+path = "examples/api/thread_advisory.rs"
+
+[[example]]
+name = "api_blocking_time"
+path = "examples/api/blocking_time.rs"
+
+[[example]]
+name = "api_sync"
+path = "examples/api/sync.rs"
+
+[[example]]
+name = "api_channels"
+path = "examples/api/channels.rs"
+
+[[example]]
+name = "api_net_client"
+path = "examples/api/net_client.rs"
+
+[[example]]
+name = "api_net_listener"
+path = "examples/api/net_listener.rs"
+
+[[example]]
 name = "stack_reuse_test"
 path = "examples/tcache/stack_reuse_test.rs"
 

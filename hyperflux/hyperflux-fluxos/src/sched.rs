@@ -601,6 +601,7 @@ impl Scheduler {
                     join_state: JoinState::new(),
                     park_permit: AtomicBool::new(false),
                     park_timed_out: AtomicBool::new(false),
+                    wait_queue_waiting: AtomicBool::new(false),
                     parked_deadline_tsc: core::sync::atomic::AtomicUsize::new(0),
                     task_class: core::sync::atomic::AtomicU8::new(
                         crate::thread::TaskClass::Default.as_u8(),
@@ -1195,6 +1196,9 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
     }
 
     let percpu_ptr = rdgsbase();
+    unsafe {
+        (*thread).set_wait_queue_waiting(false);
+    }
     let already_signaled = unsafe { (*thread).park_permit.swap(true, Ordering::AcqRel) };
     if already_signaled {
         return false;
@@ -1345,6 +1349,7 @@ pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
         (*thread).set_state(ThreadState::Ready);
         (*thread).park_permit.store(false, Ordering::Release);
         (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).wait_queue_waiting.store(false, Ordering::Release);
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
         (*thread).next = ptr::null_mut();
         (*thread).sleep_next = ptr::null_mut();
@@ -1419,6 +1424,7 @@ pub fn spawn_head(entry: fn()) -> Result<JoinHandle, SpawnError> {
         (*thread).set_state(ThreadState::Ready);
         (*thread).park_permit.store(false, Ordering::Release);
         (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).wait_queue_waiting.store(false, Ordering::Release);
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
         (*thread).next = ptr::null_mut();
         (*thread).sleep_next = ptr::null_mut();
@@ -1475,6 +1481,7 @@ pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
         (*thread).set_state(ThreadState::Ready);
         (*thread).park_permit.store(false, Ordering::Release);
         (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).wait_queue_waiting.store(false, Ordering::Release);
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
         (*thread).next = ptr::null_mut();
         (*thread).sleep_next = ptr::null_mut();

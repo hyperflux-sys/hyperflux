@@ -2,21 +2,134 @@
 //!
 //! Verifies guest→VMM TCP data transfer via the `net_echo` guest app.
 
+use std::any::Any;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc;
 use std::time::Duration;
 
+use hyperflux_vmm::VCpu;
 use tracing::info;
 
 mod common;
 use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 
-/// Port hardcoded in the `net_echo` guest app.
-const NET_ECHO_PORT: u16 = 19999;
+const NET_ECHO_PORTS: &[u16] = &[31999, 31989, 31979, 31969];
+const API_NET_CLIENT_WRAPPER_PORTS: &[u16] = &[32011, 32021, 32031, 32041];
+const API_NET_CLIENT_RAW_PORTS: &[u16] = &[32012, 32022, 32032, 32042];
+const API_NET_LISTENER_ACTIVE_PORTS: &[u16] = &[32114, 32124, 32134, 32144];
+
+fn bind_first_available(ports: &[u16]) -> (TcpListener, u16) {
+    for &port in ports {
+        match TcpListener::bind(format!("127.0.0.1:{port}")) {
+            Ok(listener) => {
+                listener
+                    .set_nonblocking(true)
+                    .expect("Failed to set listener nonblocking");
+                return (listener, port);
+            }
+            Err(_) => continue,
+        }
+    }
+    panic!("Failed to bind any candidate listener port from {:?}", ports);
+}
+
+fn accept_with_timeout(listener: &TcpListener, port: u16, timeout: Duration) -> TcpStream {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                info!(%peer, port, "Accepted connection");
+                return stream;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() > deadline {
+                    panic!("Timed out waiting for connection on port {port}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("Accept failed on port {port}: {e}"),
+        }
+    }
+}
+
+fn connect_any_with_timeout(ports: &[u16], timeout: Duration) -> (TcpStream, u16) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        for &port in ports {
+            let addr: SocketAddr = format!("127.0.0.1:{port}")
+                .parse()
+                .expect("loopback socket address should parse");
+            if let Ok(stream) = TcpStream::connect(addr) {
+                return (stream, port);
+            }
+        }
+
+        if std::time::Instant::now() > deadline {
+            panic!("Timed out connecting to any port in {:?}", ports);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn read_exact_with_timeout(stream: &mut TcpStream, expected: &[u8]) {
+    let mut buf = vec![0u8; expected.len()];
+    stream
+        .read_exact(&mut buf)
+        .expect("Failed to read expected bytes");
+    assert_eq!(buf, expected, "Unexpected payload from peer");
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn normalize_host_affinity() {
+    VCpu::unpin().expect("failed to restore host thread affinity before net test");
+}
+
+fn spawn_task<T, F>(task: F) -> mpsc::Receiver<Result<T, String>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        normalize_host_affinity();
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).map_err(panic_message);
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+fn recv_task<T>(
+    label: &str,
+    rx: mpsc::Receiver<Result<T, String>>,
+    timeout: Duration,
+) -> T {
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => panic!("{label} panicked: {err}"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{label} timed out after {:?}", timeout)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("{label} exited without reporting a result")
+        }
+    }
+}
 
 #[test]
 fn test_guest_net_echo() {
     init_tracing();
+    normalize_host_affinity();
 
     let binary = match load_guest_app_binary("net_echo") {
         Some(b) => b,
@@ -26,10 +139,7 @@ fn test_guest_net_echo() {
         }
     };
 
-    // Bind TCP listener on the well-known port before launching the VM.
-    // Use SO_REUSEADDR to handle rapid test re-runs.
-    let listener = TcpListener::bind(format!("127.0.0.1:{NET_ECHO_PORT}"))
-        .expect("Failed to bind net_echo listener");
+    let (listener, echo_port) = bind_first_available(NET_ECHO_PORTS);
 
     // Set a timeout on accept to prevent hangs if the guest never connects.
     listener
@@ -37,7 +147,7 @@ fn test_guest_net_echo() {
         .expect("Failed to set blocking mode");
 
     // Run the guest app in a separate thread so we can accept connections.
-    let vm_thread = std::thread::spawn(move || run_app_all_active(&binary, 1));
+    let vm_rx = spawn_task(move || run_app_all_active(&binary, 1));
 
     // Accept with timeout — give the VM up to 10 seconds to connect.
     listener
@@ -56,7 +166,7 @@ fn test_guest_net_echo() {
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() > accept_deadline {
-                    panic!("Timed out waiting for guest to connect on port {NET_ECHO_PORT}");
+                    panic!("Timed out waiting for guest to connect on port {echo_port}");
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -84,7 +194,7 @@ fn test_guest_net_echo() {
     drop(stream);
 
     // Wait for VM to finish
-    let output = vm_thread.join().expect("VM thread panicked");
+    let output = recv_task("guest net_echo VM", vm_rx, Duration::from_secs(10));
     info!(
         serial = %output.serial_output.replace('\n', "\\n"),
         "VM serial output"
@@ -100,6 +210,122 @@ fn test_guest_net_echo() {
             .serial_output
             .contains("net_echo: sent PING, received: PONG"),
         "Serial output should contain echo result. Got: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
+fn test_api_net_client() {
+    init_tracing();
+    normalize_host_affinity();
+
+    let binary = match load_guest_app_binary("api_net_client") {
+        Some(b) => b,
+        None => {
+            info!("api_net_client binary not found, skipping test");
+            return;
+        }
+    };
+
+    let (wrapper_listener, wrapper_port) = bind_first_available(API_NET_CLIENT_WRAPPER_PORTS);
+    let (raw_listener, raw_port) = bind_first_available(API_NET_CLIENT_RAW_PORTS);
+
+    let wrapper_server = spawn_task(move || {
+        let mut stream = accept_with_timeout(&wrapper_listener, wrapper_port, Duration::from_secs(10));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set_read_timeout for wrapper stream");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set_write_timeout for wrapper stream");
+        read_exact_with_timeout(&mut stream, b"PING");
+        stream.write_all(b"PONG").expect("write wrapper response");
+        stream.flush().expect("flush wrapper response");
+
+        let mut eof = [0u8; 1];
+        let n = stream.read(&mut eof).expect("read wrapper EOF");
+        assert_eq!(n, 0, "guest should close the wrapper-side connection");
+    });
+
+    let raw_server = spawn_task(move || {
+        let mut stream = accept_with_timeout(&raw_listener, raw_port, Duration::from_secs(10));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set_read_timeout for raw stream");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set_write_timeout for raw stream");
+        read_exact_with_timeout(&mut stream, b"RAW");
+        stream.write_all(b"ACK").expect("write raw response");
+        stream.flush().expect("flush raw response");
+
+        let mut eof = [0u8; 1];
+        let n = stream.read(&mut eof).expect("read raw EOF");
+        assert_eq!(n, 0, "guest should close the raw connection");
+    });
+
+    let guest_vm = spawn_task(move || run_app_all_active(&binary, 1));
+    let output = recv_task("api_net_client guest VM", guest_vm, Duration::from_secs(10));
+    info!(
+        output = %output.serial_output.replace('\n', "\\n"),
+        "api_net_client output"
+    );
+
+    recv_task("wrapper host server", wrapper_server, Duration::from_secs(10));
+    recv_task("raw host server", raw_server, Duration::from_secs(10));
+
+    assert!(
+        output.serial_output.contains("api_net_client: success"),
+        "Expected client success marker. Got: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
+fn test_api_net_listener() {
+    init_tracing();
+    normalize_host_affinity();
+
+    let binary = match load_guest_app_binary("api_net_listener") {
+        Some(b) => b,
+        None => {
+            info!("api_net_listener binary not found, skipping test");
+            return;
+        }
+    };
+
+    let host_client = spawn_task(move || {
+        let (mut stream, _port) =
+            connect_any_with_timeout(API_NET_LISTENER_ACTIVE_PORTS, Duration::from_secs(10));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set_read_timeout for listener client");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set_write_timeout for listener client");
+
+        stream.write_all(b"HELLO").expect("write HELLO to guest");
+        stream.flush().expect("flush HELLO");
+        read_exact_with_timeout(&mut stream, b"WORLD");
+
+        stream
+            .shutdown(Shutdown::Write)
+            .expect("shutdown host write half after receiving WORLD");
+        let mut eof = [0u8; 1];
+        let n = stream.read(&mut eof).expect("read guest EOF");
+        assert_eq!(n, 0, "guest should close the listener-side stream");
+    });
+
+    let guest_vm = spawn_task(move || run_app_all_active(&binary, 1));
+    recv_task("listener host client", host_client, Duration::from_secs(10));
+    let output = recv_task("api_net_listener guest VM", guest_vm, Duration::from_secs(10));
+    info!(
+        output = %output.serial_output.replace('\n', "\\n"),
+        "api_net_listener output"
+    );
+    assert!(
+        output.serial_output.contains("api_net_listener: success"),
+        "Expected listener success marker. Got: '{}'",
         output.serial_output
     );
 }

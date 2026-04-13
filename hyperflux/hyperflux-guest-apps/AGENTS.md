@@ -24,6 +24,13 @@ hyperflux-guest-apps/
     ├── counter.rs          # 4 threads, AtomicU32 increment to 40
     ├── simple_boot.rs      # FluxOS boot test (single vCPU)
     ├── simple_halt.rs      # VMM infrastructure test (raw _start)
+    ├── api/                 # FluxOS API contract fixtures
+    │   ├── thread_advisory.rs # Stable thread/runtime/advisory coverage
+    │   ├── blocking_time.rs   # park/unpark + timeout/sleep coverage
+    │   ├── sync.rs            # WaitQueue / sync / coordination coverage
+    │   ├── channels.rs        # mpsc / oneshot coverage
+    │   ├── net_client.rs      # Typed client-side networking coverage
+    │   └── net_listener.rs    # Guest-listener networking coverage
     ├── many_threads.rs     # 40 threads in batches of 8
     ├── stack_guard.rs      # Stack overflow protection test
     ├── closure_spawn.rs    # Closure-based thread spawning
@@ -42,6 +49,12 @@ hyperflux-guest-apps/
 | `closure_spawn` | `entry!(main)` | Closure-based spawn with value capture |
 | `notify_coordination` | `entry!(main)` | Notify-based blocked-thread coordination smoke |
 | `condvar_coordination` | `entry!(main)` | `Mutex` + `Condvar` coordination smoke |
+| `api_thread_advisory` | `entry!(main)` | Stable thread/runtime/advisory smoke for `spawn_*`, active/max vCPU reporting, scoped advisory restore, and `hint::spin_loop()` |
+| `api_blocking_time` | `entry!(main)` | `park`, explicit `UnparkHandle`, `park_timeout`, `sleep`, `sleep_until`, and `Instant` lower-bound timing checks |
+| `api_sync` | `entry!(main)` | `WaitQueue`, timeout variants, `Barrier`, `Semaphore`, and `Once` contract coverage |
+| `api_channels` | `entry!(main)` | `mpsc` FIFO + `try_recv`, plus `oneshot` success and timeout cases |
+| `api_net_client` | `entry!(main)` | `Ipv4Addr` / `SocketAddrV4`, `tcp_connect`, `connect_raw`, `try_send`, `try_recv`, `conn_id`, and explicit close |
+| `api_net_listener` | `entry!(main)` | `TcpListener::bind`, `tcp_listen`, `try_accept`, `accept`, guest-server I/O, and explicit close |
 | `simple_boot` | `entry!(main)` | Minimal FluxOS boot test |
 | `simple_halt` | raw `_start` | VMM infrastructure test (no FluxOS scheduler) |
 | `percpu_test` | `entry!(main)` | Multi-vCPU identification |
@@ -79,7 +92,7 @@ fn worker() {
 **After creating the example:**
 1. Add `[[example]]` entry in `Cargo.toml`
 2. Add the example name to `GUEST_APPS_EXAMPLES` in `hyperflux-vmm/build.rs`
-3. Add a corresponding integration test in `hyperflux-vmm/tests/fluxos_guest_apps.rs` (or `tests/fluxos_heap.rs` if applicable)
+3. Add a corresponding integration test in `hyperflux-vmm/tests/fluxos_guest_apps.rs`, `tests/fluxos_api.rs`, `tests/fluxos_net.rs`, or another focused suite as appropriate
 
 ## FluxOS API Used
 
@@ -91,10 +104,18 @@ fn worker() {
 | `yield_now()` | `hyperflux_fluxos::thread` or crate root | Cooperative fairness hint for runnable work |
 | `park()` / `park_timeout()` | `hyperflux_fluxos::thread` | Low-level blocked-thread power APIs |
 | `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until thread completes |
+| `current()` / `UnparkHandle::unpark()` | `hyperflux_fluxos::thread` | Current-thread inspection and explicit wake handles |
 | `Mutex`, `Condvar`, `Notify` | `hyperflux_fluxos::sync` | Stable blocked coordination primitives |
+| `WaitQueue`, `Barrier`, `Semaphore`, `Once` | `hyperflux_fluxos::sync` | Stable blocked coordination and one-time init primitives |
+| `mpsc`, `oneshot` | `hyperflux_fluxos::sync` | Guest-local channels |
+| `sleep`, `sleep_until`, `Instant` | `hyperflux_fluxos::time` | Guest-local timing and deadline helpers |
+| `tcp_connect`, `tcp_listen` | `hyperflux_fluxos::net` | Convenience wrappers for typed connect/listen |
 | `serial_println!()` | `hyperflux_fluxos` | Print to serial port (0x3f8) |
 | `TcpStream::connect()` | `hyperflux_fluxos::net` | Typed TCP connect via `SocketAddrV4` |
 | `TcpListener::bind()` | `hyperflux_fluxos::net` | TCP listen via VMM |
+| `fluxos::runtime::{active_vcpus,max_vcpus}` | `hyperflux_fluxos::fluxos::runtime` | Stable runtime-capacity reporting |
+| `fluxos::advisory::*` | `hyperflux_fluxos::fluxos::advisory` | Stable guest-local task-class and parallelism hints |
+| `hint::spin_loop()` | `hyperflux_fluxos::hint` | Stable CPU spin hint |
 | `current_vcpu_id()` | `hyperflux_fluxos::fluxos::experimental` | Experimental vCPU inspection for probes/tests |
 | `MetricsWriter`, TSC helpers | `hyperflux_fluxos::fluxos::experimental` | Probe and benchmark instrumentation |
 

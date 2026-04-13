@@ -148,32 +148,35 @@ The VMM's `build.rs` automatically builds FluxOS and all guest-app examples befo
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-Runs 197 tests total: 93 unit tests + 104 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
+Runs 227 tests total: 110 unit tests + 117 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
 
 **Note**: `--test-threads=1` is required because KVM-based tests cannot run concurrently on the same machine.
 
-### Unit Tests (93 tests in src/)
+### Unit Tests (110 tests in src/)
 
 | Module          | Count | Description                                           |
 | --------------- | ----- | ----------------------------------------------------- |
-| `vm.rs`         | 10    | VM creation, vCPU setup, memory validation            |
-| `orchestrator.rs` | 13  | Policy engine, metrics aggregation, config, hysteresis |
-| `net_backend.rs`  | 7   | Backend creation, port handling, ring polling          |
-| `control.rs`    | 59   | Control plane operations, state transitions            |
-| `kflux.rs`      | 4     | SHM layout, status constants, availability check       |
+| `vm.rs`         | 20    | VM creation, vCPU setup, memory validation, boot-info, networking reset |
+| `orchestrator.rs` | 15  | Policy engine, metrics aggregation, config, hysteresis |
+| `net_backend.rs`  | 24  | Backend creation, control commands, TX/RX ring handling |
+| `control.rs`    | 27   | Control plane operations, lifecycle helpers, stale-status handling |
+| `kflux.rs`      | 8     | SHM layout, ioctl constants, pending-abort bookkeeping |
 | `loader.rs`     | 1     | ELF loading                                            |
+| `memory.rs`     | 9     | Hybrid PT geometry and identity-mapping layout         |
+| `metrics.rs`    | 6     | Probe parsing and startup phase reporting              |
 
-### Integration Tests (104 tests in tests/)
+### Integration Tests (117 tests in tests/)
 
 | Test File | Count | Scope |
 |-----------|-------|-------|
-| `core_pinning.rs` | 27 | CPU affinity, vCPU lifecycle, bounded park-ack, thread-safety |
+| `core_pinning.rs` | 29 | CPU affinity, vCPU lifecycle, bounded park-ack, thread-safety |
+| `fluxos_api.rs` | 4 | Stable/advisory FluxOS API thread, sync, channel, and timing coverage |
 | `fluxos_core_reallocation.rs` | 24 | Orchestrator policy, metrics, hysteresis, constraints |
 | `fluxos_control_plane.rs` | 18 | Parking, yield, forced-preempt, wake cycles |
 | `fluxos_heap.rs` | 11 | 3-layer heap allocator validation |
-| `fluxos_guest_apps.rs` | 8 | Guest threading, work stealing, closures |
+| `fluxos_guest_apps.rs` | 10 | Guest threading, coordination, work stealing, closures |
 | `page_alloc_logic.rs` | 8 | Page allocation logic |
 | `fluxos_boot.rs` | 3 | Single/multi-vCPU boot |
-| `fluxos_net.rs` | 1 | Network echo integration |
-| `fluxos_tcache.rs` | 4 | Stack/thread reuse, cross-vCPU, guard-page, OOM |
+| `fluxos_net.rs` | 3 | Network echo plus client/listener API v1 integration |
+| `fluxos_tcache.rs` | 7 | Stack/thread reuse, cross-vCPU, guard-page, OOM, churn |
 | `common/mod.rs` | - | Test helpers for guest binary loading plus explicit `run_app_unmanaged*` and `run_app*_active_vcpus` execution modes |

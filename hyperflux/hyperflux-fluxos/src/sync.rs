@@ -227,11 +227,15 @@ impl WaitQueue {
                 if (*current).consume_park_permit() {
                     return;
                 }
+                (*current).set_wait_queue_waiting(true);
             }
             push_waiter(&mut waiters, current);
         }
 
         let _ = crate::sched::park_current(None);
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
+        }
     }
 
     pub fn wait_timeout(&self, timeout: Duration) -> WaitTimeoutResult {
@@ -247,24 +251,37 @@ impl WaitQueue {
                 if (*current).consume_park_permit() {
                     return WaitTimeoutResult { timed_out: false };
                 }
+                (*current).set_wait_queue_waiting(true);
             }
             push_waiter(&mut waiters, current);
         }
 
-        WaitTimeoutResult {
+        let result = WaitTimeoutResult {
             timed_out: crate::sched::park_current(Some(timeout)),
+        };
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
         }
+        result
     }
 
     pub fn wake_one(&self) -> bool {
-        let waiter = {
-            let mut waiters = self.waiters.lock();
-            pop_waiter(&mut waiters)
-        };
-        if waiter.is_null() {
-            return false;
+        loop {
+            let waiter = {
+                let mut waiters = self.waiters.lock();
+                pop_waiter(&mut waiters)
+            };
+            if waiter.is_null() {
+                return false;
+            }
+            let registered = unsafe { (*waiter).take_wait_queue_waiting() };
+            if !registered {
+                continue;
+            }
+            if crate::sched::unpark_thread(waiter) {
+                return true;
+            }
         }
-        crate::sched::unpark_thread(waiter)
     }
 
     pub fn wake_all(&self) -> usize {
@@ -328,11 +345,15 @@ impl<T> Mutex<T> {
                     if (*current).consume_park_permit() {
                         continue;
                     }
+                    (*current).set_wait_queue_waiting(true);
                 }
                 push_waiter(&mut waiters, current);
             }
 
             let _ = crate::sched::park_current(None);
+            unsafe {
+                (*current).set_wait_queue_waiting(false);
+            }
         }
     }
 
@@ -395,12 +416,16 @@ impl Condvar {
             mutex.unlock();
             unsafe {
                 if !(*current).consume_park_permit() {
+                    (*current).set_wait_queue_waiting(true);
                     push_waiter(&mut waiters, current);
                 }
             }
         }
 
         let _ = crate::sched::park_current(None);
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
+        }
         mutex.lock()
     }
 
@@ -422,12 +447,16 @@ impl Condvar {
             mutex.unlock();
             unsafe {
                 if !(*current).consume_park_permit() {
+                    (*current).set_wait_queue_waiting(true);
                     push_waiter(&mut waiters, current);
                 }
             }
         }
 
         let timed_out = crate::sched::park_current(Some(timeout));
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
+        }
         (mutex.lock(), WaitTimeoutResult { timed_out })
     }
 

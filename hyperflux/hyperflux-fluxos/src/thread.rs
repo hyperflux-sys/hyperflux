@@ -339,6 +339,7 @@ pub(crate) struct Thread {
     pub join_state: *mut JoinState,
     pub park_permit: AtomicBool,
     pub park_timed_out: AtomicBool,
+    pub wait_queue_waiting: AtomicBool,
     pub parked_deadline_tsc: AtomicUsize,
     pub task_class: AtomicU8,
     pub parallelism_hint: AtomicUsize,
@@ -361,5 +362,13 @@ impl Thread {
 
     pub(crate) fn consume_park_permit(&self) -> bool {
         self.park_permit.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_wait_queue_waiting(&self, waiting: bool) {
+        self.wait_queue_waiting.store(waiting, Ordering::Release);
+    }
+
+    pub(crate) fn take_wait_queue_waiting(&self) -> bool {
+        self.wait_queue_waiting.swap(false, Ordering::AcqRel)
     }
 }
