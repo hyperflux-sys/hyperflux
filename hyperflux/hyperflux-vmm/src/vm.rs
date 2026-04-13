@@ -490,12 +490,13 @@ impl Vm {
     }
 
     /// Reset the VM for reuse with a new configuration.
-    /// Uses MADV_DONTNEED instead of memset for O(1) memory release.
-    /// Requires the lazy-mem feature (mmap-backed memory).
-    #[cfg(feature = "lazy-mem")]
+    ///
+    /// The memory reset strategy follows the active allocation mode:
+    /// `MADV_DONTNEED` for lazy mmap-backed memory, or zero-fill for eager
+    /// allocation.
     pub fn reset(&mut self, new_config: VmConfig) -> Result<()> {
-        // Release all physical pages from prior VM run
-        self.memory.release_region(0, self.memory.memory_size)?;
+        // Reset all guest-visible bytes from the prior VM run.
+        self.memory.reset_region(0, self.memory.memory_size)?;
 
         // Rebuild deterministic structures for new config
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
@@ -535,8 +536,7 @@ impl Vm {
     /// Reset the VM for reuse from a pre-cleaned warm pool shell.
     /// Unlike `reset()`, this does NOT call MADV_DONTNEED because the
     /// shell was already cleaned during pool release. This preserves
-    /// warm EPT entries for fast boot.
-    #[cfg(feature = "lazy-mem")]
+    /// warm EPT entries for fast boot regardless of allocation strategy.
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
@@ -978,7 +978,6 @@ mod tests {
         assert_eq!(output, "OK");
     }
 
-    #[cfg(feature = "lazy-mem")]
     #[test]
     fn test_reset_clears_host_side_net_backend_state() {
         use hyperflux_common::net::{NetControlBlock, NetCtrlCmd, NetCtrlStatus};

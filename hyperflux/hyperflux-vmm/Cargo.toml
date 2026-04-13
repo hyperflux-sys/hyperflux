@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Multi-vCPU KVM-based VMM implementation"
 
 [features]
+default = ["lazy-mem"]
 # Use lazy mmap(MAP_ANONYMOUS) instead of alloc_zeroed for VM memory.
 # Reduces startup latency (pages committed on first access) at the cost
 # of potential EPT faults during early guest execution.

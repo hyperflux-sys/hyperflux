@@ -6,10 +6,9 @@
 //! # Running
 //!
 //! ```sh
-//! cargo test -p fluxion --features lazy-mem --test warm_pool_integration -- --test-threads=1
+//! cargo test -p fluxion --test warm_pool_integration -- --test-threads=1
+//! cargo test -p fluxion --no-default-features --test warm_pool_integration -- --test-threads=1
 //! ```
-
-#![cfg(feature = "lazy-mem")]
 
 use std::path::PathBuf;
 use std::sync::Once;

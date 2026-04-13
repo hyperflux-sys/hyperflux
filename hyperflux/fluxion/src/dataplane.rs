@@ -16,7 +16,6 @@ use tracing::{debug, error, info, warn};
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 use crate::managed_vm::{ManagedVm, VmFaultInfo, VmId, VmStatus};
-#[cfg(feature = "lazy-mem")]
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
 
 /// Maximum number of retry attempts for a pending donor restore before quarantine.
@@ -103,7 +102,6 @@ pub struct Dataplane {
     #[cfg(any(test, feature = "testing"))]
     pub stop_flag: Arc<std::sync::atomic::AtomicBool>,
     /// Warm VM pool for reusing KVM structures across VM lifecycles.
-    #[cfg(feature = "lazy-mem")]
     pub warm_pool: WarmPool,
 }
 
@@ -149,7 +147,6 @@ impl Dataplane {
         let host_tsc_khz = hyperflux_vmm::control::detect_host_tsc_khz();
         tracing::info!(host_tsc_khz, "TSC frequency calibrated (one-time)");
 
-        #[cfg(feature = "lazy-mem")]
         let warm_pool = {
             let pool_config = if std::env::var_os("HF_DISABLE_WARM_POOL").is_some() {
                 WarmPoolConfig::disabled_with_cores(config.vm_cores.len())
@@ -179,7 +176,6 @@ impl Dataplane {
             test_hooks: DataplaneTestHooks::default(),
             #[cfg(any(test, feature = "testing"))]
             stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(feature = "lazy-mem")]
             warm_pool,
         }
     }
@@ -355,55 +351,50 @@ impl Dataplane {
 
         let vm_id = self.next_vm_id;
 
-        // Try warm pool first (lazy-mem only).
-        #[cfg(feature = "lazy-mem")]
-        {
-            if let Some(shell) = self.warm_pool.acquire(config.memory_size) {
-                let warm_watermark_bytes = shell.warm_watermark;
-                let warm_pool_hit_tier = if warm_watermark_bytes >= config.memory_size {
-                    WarmPoolHitTier::Tier1ExactOrOver
-                } else {
-                    WarmPoolHitTier::Tier2Partial
-                };
-                match ManagedVm::from_warm_shell(vm_id, shell, config.clone(), priority, scheduling)
-                {
-                    Ok(mut vm) => {
-                        let create_finished_tsc = host_tsc_now_fence();
-                        vm.record_startup_create_timestamps(
-                            create_started_tsc,
-                            create_finished_tsc,
-                            StartupMode::Warm,
-                            warm_pool_hit_tier,
-                            warm_watermark_bytes,
-                        );
-                        self.vms.push(vm);
-                        self.next_vm_id += 1;
-                        info!(
-                            vm_id,
-                            num_vcpus,
-                            memory_mb,
-                            priority = ?priority,
-                            guaranteed_cores = scheduling.guaranteed_cores,
-                            initial_cores = scheduling.initial_cores,
-                            warm = true,
-                            "VM created from warm pool"
-                        );
-                        return ApiResponse::ok_with_data(
-                            format!("VM {vm_id} created (warm)"),
-                            serde_json::json!({
-                                "vm_id": vm_id,
-                                "max_cores": num_vcpus,
-                                "num_vcpus": num_vcpus,
-                                "guaranteed_cores": scheduling.guaranteed_cores,
-                                "initial_cores": scheduling.initial_cores,
-                                "warm": true,
-                            }),
-                        );
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Warm shell reset failed, falling back to cold create");
-                        // Fall through to cold path
-                    }
+        if let Some(shell) = self.warm_pool.acquire(config.memory_size) {
+            let warm_watermark_bytes = shell.warm_watermark;
+            let warm_pool_hit_tier = if warm_watermark_bytes >= config.memory_size {
+                WarmPoolHitTier::Tier1ExactOrOver
+            } else {
+                WarmPoolHitTier::Tier2Partial
+            };
+            match ManagedVm::from_warm_shell(vm_id, shell, config.clone(), priority, scheduling) {
+                Ok(mut vm) => {
+                    let create_finished_tsc = host_tsc_now_fence();
+                    vm.record_startup_create_timestamps(
+                        create_started_tsc,
+                        create_finished_tsc,
+                        StartupMode::Warm,
+                        warm_pool_hit_tier,
+                        warm_watermark_bytes,
+                    );
+                    self.vms.push(vm);
+                    self.next_vm_id += 1;
+                    info!(
+                        vm_id,
+                        num_vcpus,
+                        memory_mb,
+                        priority = ?priority,
+                        guaranteed_cores = scheduling.guaranteed_cores,
+                        initial_cores = scheduling.initial_cores,
+                        warm = true,
+                        "VM created from warm pool"
+                    );
+                    return ApiResponse::ok_with_data(
+                        format!("VM {vm_id} created (warm)"),
+                        serde_json::json!({
+                            "vm_id": vm_id,
+                            "max_cores": num_vcpus,
+                            "num_vcpus": num_vcpus,
+                            "guaranteed_cores": scheduling.guaranteed_cores,
+                            "initial_cores": scheduling.initial_cores,
+                            "warm": true,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    warn!(error = %e, "Warm shell reset failed, falling back to cold create");
+                    // Fall through to cold path
                 }
             }
         }
@@ -739,12 +730,9 @@ impl Dataplane {
         vm.wait_shutdown();
 
         // Return the shell to the warm pool if this VM came from one.
-        #[cfg(feature = "lazy-mem")]
-        {
-            if let Some((shell, served_size)) = vm.take_warm_shell() {
-                self.warm_pool.release(shell, served_size);
-                info!(vm_id, served_size, "VM shell returned to warm pool");
-            }
+        if let Some((shell, served_size)) = vm.take_warm_shell() {
+            self.warm_pool.release(shell, served_size);
+            info!(vm_id, served_size, "VM shell returned to warm pool");
         }
 
         info!(vm_id, "VM destroyed");
@@ -895,6 +883,7 @@ impl Dataplane {
                 "dataplane_core": self.dp_core,
                 "control_core": self.ctrl_core,
                 "kflux_available": self.kflux.is_some(),
+                "warm_pool_enabled": self.warm_pool.is_enabled(),
                 "num_vm_cores": self.vm_cores.len(),
                 "vm_cores": self.vm_cores,
                 "num_vms": self.vms.len(),
@@ -981,7 +970,6 @@ impl Dataplane {
         for mut vm in drained {
             vm.wait_shutdown();
 
-            #[cfg(feature = "lazy-mem")]
             if let Some((shell, served_size)) = vm.take_warm_shell() {
                 self.warm_pool.release(shell, served_size);
             }
@@ -1528,7 +1516,6 @@ impl Dataplane {
         core_id: usize,
         _previous: VcpuState,
     ) -> bool {
-        #[cfg(feature = "lazy-mem")]
         if matches!(_previous, VcpuState::Dormant)
             && self.vms[vm_idx].has_persistent_thread(vcpu_id)
         {

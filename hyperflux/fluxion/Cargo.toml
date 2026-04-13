@@ -15,13 +15,14 @@ name = "fluxion"
 path = "src/lib.rs"
 
 [features]
+default = ["lazy-mem"]
 lazy-mem = ["hyperflux-vmm/lazy-mem"]
 # Enables test-only hooks, accessors, and stop flags in the library.
 # Used by integration tests in tests/. Never enabled in production builds.
 testing = []
 
 [dependencies]
-hyperflux-vmm = { path = "../hyperflux-vmm" }
+hyperflux-vmm = { path = "../hyperflux-vmm", default-features = false }
 hyperflux-common = { path = "../hyperflux-common" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

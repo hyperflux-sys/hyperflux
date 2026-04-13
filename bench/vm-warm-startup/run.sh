@@ -2,8 +2,8 @@
 # bench/vm-warm-startup/run.sh — Warm-path VM startup latency benchmark
 #
 # Measures the same canonical per-request startup interval as
-# `bench/vm-startup/run.sh`, but with the lazy-mem feature enabled and the warm
-# pool pre-populated so that VMs are created via
+# `bench/vm-startup/run.sh`, but with the default lazy-memory build and the
+# warm pool pre-populated so that VMs are created via
 # `warm_pool.acquire() -> boot_warm()` (persistent vCPU threads, pre-populated
 # EPT tables, MADV_DONTNEED memory reset).
 #
@@ -85,12 +85,12 @@ collect_latency_from_metrics() {
 }
 
 # ---------------------------------------------------------------------------
-# Phase 1: Build binaries (with lazy-mem feature)
+# Phase 1: Build binaries (default lazy-mem + warm pool enabled)
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_BUILD}" -ne 1 ]]; then
-    printf '[vm-warm-startup] === Phase 1: Building binaries (lazy-mem) ===\n'
+    printf '[vm-warm-startup] === Phase 1: Building binaries (default lazy-mem) ===\n'
 
-    build_cargo_binary fluxion --features lazy-mem || exit 1
+    build_cargo_binary fluxion || exit 1
     build_cargo_binary hf-ctl || exit 1
     build_guest_binary startup_latency_probe || exit 1
 
@@ -115,6 +115,8 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_SETUP}" -ne 1 ]]; then
     printf '[vm-warm-startup] === Phase 2: Setting up kflux and fluxion ===\n'
+    unset HF_DISABLE_WARM_POOL || true
+    export BENCH_EXPECT_WARM_POOL=enabled
 
     ensure_kflux || exit 1
     ensure_fluxion || exit 1
@@ -122,6 +124,8 @@ if [[ "${SKIP_SETUP}" -ne 1 ]]; then
     printf '[vm-warm-startup] infrastructure ready\n'
 else
     printf '[vm-warm-startup] skipping setup (SKIP_SETUP=1)\n'
+    unset HF_DISABLE_WARM_POOL || true
+    export BENCH_EXPECT_WARM_POOL=enabled
     require_kflux || exit 1
     require_fluxion || exit 1
 fi
@@ -280,7 +284,7 @@ if [[ -n "${RESULTS_DIR}" && ${#raw_values[@]} -gt 0 ]]; then
         printf 'VCPUS=%d\n' "${VCPUS}"
         printf 'MEMORY_MB=%d\n' "${MEMORY_MB}"
         printf 'BENCH_CARGO_TARGET_DIR=%s\n' "${BENCH_CARGO_TARGET_DIR}"
-        printf 'FEATURE_FLAGS=lazy-mem\n'
+        printf 'FEATURE_FLAGS=lazy-mem-default\n'
         printf 'PROBE_BINARY=%s\n' "${PROBE_BINARY}"
         printf 'metrics_source=hf-ctl-bench-metrics\n'
         printf 'TSC_KHZ=from_guest\n'

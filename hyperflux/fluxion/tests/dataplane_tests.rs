@@ -153,7 +153,6 @@ fn test_dataplane_with_optional_kflux(
         },
         stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         host_tsc_khz: 3_200_000,
-        #[cfg(feature = "lazy-mem")]
         warm_pool: fluxion::warm_pool::WarmPool::new(
             fluxion::warm_pool::WarmPoolConfig {
                 pre_warm_specs: vec![],
@@ -165,7 +164,6 @@ fn test_dataplane_with_optional_kflux(
     }
 }
 
-#[cfg(feature = "lazy-mem")]
 fn test_dataplane_with_warm_pool(
     vm_cores: Vec<usize>,
     warm_memory_size: u64,
@@ -2193,7 +2191,6 @@ fn test_cmd_wake_failure_preserves_original_state() {
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
 }
 
-#[cfg(feature = "lazy-mem")]
 #[test]
 fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
     install_sigusr1_handler();
@@ -2385,6 +2382,7 @@ fn test_actuate_faults_vm_when_recipient_pin_failure_cannot_restore_donor() {
     let info_data = info.data.expect("info payload");
     assert_eq!(info_data["faulted_vms"], 1);
     assert_eq!(info_data["donor_restore_fault_total"], 1);
+    assert_eq!(info_data["warm_pool_enabled"], false);
 
     let metrics = dataplane.cmd_metrics(Some(0));
     assert!(

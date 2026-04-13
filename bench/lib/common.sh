@@ -203,11 +203,90 @@ _fluxion_is_alive() {
     nc -zU "$1" </dev/null 2>/dev/null
 }
 
+bench_expected_warm_pool_mode() {
+    case "${BENCH_EXPECT_WARM_POOL:-}" in
+        enabled|disabled)
+            printf '%s\n' "${BENCH_EXPECT_WARM_POOL}"
+            return 0
+            ;;
+        "")
+            return 1
+            ;;
+        *)
+            printf '[bench][error] invalid BENCH_EXPECT_WARM_POOL=%s (expected enabled|disabled)\n' \
+                "${BENCH_EXPECT_WARM_POOL}" >&2
+            return 2
+            ;;
+    esac
+}
+
+_fluxion_warm_pool_mode() {
+    local socket="$1"
+    local hfctl_bin="$2"
+    local info_json raw
+
+    info_json="$("${hfctl_bin}" --socket "${socket}" info 2>/dev/null)" || return 1
+    raw="$(sed -n 's/.*"warm_pool_enabled"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' <<< "${info_json}" | head -n1)"
+
+    case "${raw}" in
+        true)
+            printf 'enabled\n'
+            ;;
+        false)
+            printf 'disabled\n'
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+ensure_fluxion_mode_matches() {
+    local socket="$1"
+    local hfctl_bin="$2"
+    local expected actual expected_status
+
+    expected="$(bench_expected_warm_pool_mode)"
+    expected_status=$?
+    if [[ "${expected_status}" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ "${expected_status}" -ne 0 ]]; then
+        return "${expected_status}"
+    fi
+
+    if ! actual="$(_fluxion_warm_pool_mode "${socket}" "${hfctl_bin}")"; then
+        printf '[bench][error] could not determine warm-pool mode of fluxion on %s\n' "${socket}" >&2
+        printf '[bench][error] make sure hf-ctl can reach the daemon and parse `hf-ctl info`\n' >&2
+        return 1
+    fi
+
+    if [[ "${actual}" != "${expected}" ]]; then
+        printf '[bench][error] fluxion on %s has warm-pool mode %s but benchmark expects %s\n' \
+            "${socket}" "${actual}" "${expected}" >&2
+        printf '[bench][error] stop the existing daemon and rerun so the benchmark can start a mode-matched fluxion\n' >&2
+        return 1
+    fi
+
+    return 0
+}
+
 # ensure_fluxion: start fluxion if not already running. Builds it first if needed.
 ensure_fluxion() {
     local socket="${FLUXION_SOCKET}"
+    local fluxion_bin
+    local hfctl_bin
+
+    fluxion_bin="$(bench_fluxion_bin)"
+    hfctl_bin="${HF_CTL:-$(bench_hfctl_bin)}"
+
+    if [[ ! -x "${hfctl_bin}" ]]; then
+        build_cargo_binary hf-ctl || return 1
+        hfctl_bin="${HF_CTL:-$(bench_hfctl_bin)}"
+    fi
 
     if _fluxion_is_alive "${socket}"; then
+        ensure_fluxion_mode_matches "${socket}" "${hfctl_bin}" || return 1
         printf '[bench] fluxion already running (socket: %s)\n' "${socket}"
         return 0
     fi
@@ -218,15 +297,9 @@ ensure_fluxion() {
         sudo rm -f "${socket}"
     fi
 
-    # Build fluxion + hf-ctl if needed
-    local fluxion_bin
-    local hfctl_bin
-    fluxion_bin="$(bench_fluxion_bin)"
-    hfctl_bin="$(bench_hfctl_bin)"
-
-    if [[ ! -x "${fluxion_bin}" ]] || [[ ! -x "${hfctl_bin}" ]]; then
+    # Build fluxion if needed
+    if [[ ! -x "${fluxion_bin}" ]]; then
         build_cargo_binary fluxion || return 1
-        build_cargo_binary hf-ctl || return 1
     fi
 
     printf '[bench] starting fluxion daemon (requires sudo)...\n'
@@ -238,6 +311,10 @@ ensure_fluxion() {
     local retries=50
     while [[ retries -gt 0 ]]; do
         if _fluxion_is_alive "${socket}"; then
+            ensure_fluxion_mode_matches "${socket}" "${hfctl_bin}" || {
+                stop_fluxion
+                return 1
+            }
             printf '[bench] fluxion started (pid=%s, socket=%s)\n' "${BENCH_FLUXION_PID}" "${socket}"
             return 0
         fi
@@ -293,11 +370,13 @@ require_kflux() {
 # require_fluxion: verify fluxion is reachable (check only, no auto-start).
 require_fluxion() {
     local socket="${FLUXION_SOCKET}"
+    local hfctl_bin="${HF_CTL:-$(bench_hfctl_bin)}"
     if ! _fluxion_is_alive "${socket}"; then
         printf '[bench][error] fluxion is not listening on %s\n' "${socket}" >&2
         printf '[bench][error] start the daemon with: sudo ./fluxion\n' >&2
         return 1
     fi
+    ensure_fluxion_mode_matches "${socket}" "${hfctl_bin}" || return 1
 }
 
 # ensure_binary PATH [BUILD_HINT]

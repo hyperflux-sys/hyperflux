@@ -116,9 +116,13 @@ test:
 test-all:
   cd {{ workspace_dir }} && cargo test --workspace --all-targets --features fluxion/testing -- --test-threads=1
 
-# Run every workspace test with lazy-mem enabled.
+# Backwards-compatible alias for the default lazy-mem test surface.
 test-all-lazy-mem:
-  cd {{ workspace_dir }} && cargo test --workspace --all-targets --features fluxion/testing,fluxion/lazy-mem -- --test-threads=1
+  @just test-all
+
+# Run every workspace test with eager allocation (`lazy-mem` disabled).
+test-all-eager:
+  cd {{ workspace_dir }} && cargo test --workspace --all-targets --no-default-features --features fluxion/testing -- --test-threads=1
 
 # Build/load kFlux TEST_MODE, run the full test surface, then unload. Self-contained.
 test-all-live:
@@ -128,13 +132,17 @@ test-all-live:
   just kflux-setup
   cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --features fluxion/testing -- --test-threads=1
 
-# Build/load kFlux TEST_MODE, run the full test surface with lazy-mem, then unload.
+# Backwards-compatible alias for the default lazy-mem live surface.
 test-all-lazy-mem-live:
+  @just test-all-live
+
+# Build/load kFlux TEST_MODE, run the eager test surface, then unload.
+test-all-eager-live:
   #!/usr/bin/env bash
   set -euo pipefail
   trap 'just kflux-teardown' EXIT
   just kflux-setup
-  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --features fluxion/testing,fluxion/lazy-mem -- --test-threads=1
+  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --no-default-features --features fluxion/testing -- --test-threads=1
 
 # Run tests for the shared protocol/types crate.
 test-common:
@@ -144,9 +152,13 @@ test-common:
 test-fluxion:
   cd {{ workspace_dir }} && cargo test -p fluxion --all-targets --features fluxion/testing -- --test-threads=1
 
-# Run the full Fluxion test surface with lazy-mem enabled.
+# Backwards-compatible alias for the default lazy-mem Fluxion surface.
 test-fluxion-lazy-mem:
-  cd {{ workspace_dir }} && cargo test -p fluxion --all-targets --features fluxion/testing,fluxion/lazy-mem -- --test-threads=1
+  @just test-fluxion
+
+# Run the full Fluxion test surface with eager allocation.
+test-fluxion-eager:
+  cd {{ workspace_dir }} && cargo test -p fluxion --all-targets --no-default-features --features fluxion/testing -- --test-threads=1
 
 # Build/load kFlux TEST_MODE, run full Fluxion suite, then unload. Self-contained.
 test-fluxion-live:
@@ -156,21 +168,29 @@ test-fluxion-live:
   just kflux-setup
   cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --all-targets --features fluxion/testing -- --test-threads=1
 
-# Build/load kFlux TEST_MODE, run Fluxion suite with lazy-mem, then unload.
+# Backwards-compatible alias for the default lazy-mem Fluxion live surface.
 test-fluxion-lazy-mem-live:
+  @just test-fluxion-live
+
+# Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
+test-fluxion-eager-live:
   #!/usr/bin/env bash
   set -euo pipefail
   trap 'just kflux-teardown' EXIT
   just kflux-setup
-  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --all-targets --features fluxion/testing,fluxion/lazy-mem -- --test-threads=1
+  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --all-targets --no-default-features --features fluxion/testing -- --test-threads=1
 
 # Run the full hyperflux-vmm test surface.
 test-vmm:
   cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --all-targets -- --test-threads=1
 
-# Run the full hyperflux-vmm test surface with lazy-mem enabled.
+# Backwards-compatible alias for the default lazy-mem hyperflux-vmm surface.
 test-vmm-lazy-mem:
-  cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --all-targets --features lazy-mem -- --test-threads=1
+  @just test-vmm
+
+# Run the full hyperflux-vmm test surface with eager allocation.
+test-vmm-eager:
+  cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --all-targets --no-default-features -- --test-threads=1
 
 # Run only hyperflux-vmm library/unit tests.
 test-vmm-unit:
@@ -214,24 +234,24 @@ vmm-test:
 
 # ---------- Full Feature Matrix ----------
 
-# Run the complete test matrix: default features, then lazy-mem. Covers all code paths.
+# Run the complete test matrix: default lazy-mem, then eager. Covers both code paths.
 test-full-matrix:
   #!/usr/bin/env bash
   set -euo pipefail
-  echo "=== [1/2] default features ==="
+  echo "=== [1/2] default lazy-mem ==="
   just test-all
   echo ""
-  echo "=== [2/2] lazy-mem ==="
-  just test-all-lazy-mem
+  echo "=== [2/2] eager (--no-default-features) ==="
+  just test-all-eager
 
-# Run the complete test matrix with kFlux live: default, then lazy-mem. Maximum coverage.
+# Run the complete test matrix with kFlux live: default lazy-mem, then eager.
 test-full-matrix-live:
   #!/usr/bin/env bash
   set -euo pipefail
   trap 'just kflux-teardown' EXIT
   just kflux-setup
-  echo "=== [1/2] default features + kFlux ==="
+  echo "=== [1/2] default lazy-mem + kFlux ==="
   cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --features fluxion/testing -- --test-threads=1
   echo ""
-  echo "=== [2/2] lazy-mem + kFlux ==="
-  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --features fluxion/testing,fluxion/lazy-mem -- --test-threads=1
+  echo "=== [2/2] eager (--no-default-features) + kFlux ==="
+  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --no-default-features --features fluxion/testing -- --test-threads=1

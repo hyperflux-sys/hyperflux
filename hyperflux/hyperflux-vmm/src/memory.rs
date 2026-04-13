@@ -98,30 +98,42 @@ impl MemoryRegion {
         unsafe { std::slice::from_raw_parts_mut(self.host_addr, self.memory_size as usize) }
     }
 
-    /// Release physical pages back to the OS via MADV_DONTNEED.
-    /// Pages are lazily zero-filled by the kernel on next access.
-    /// Only available with mmap-backed memory (lazy-mem feature).
-    #[cfg(feature = "lazy-mem")]
-    pub fn release_region(&self, offset: u64, len: u64) -> Result<()> {
+    /// Reset a guest-memory range back to zero for VM-shell reuse.
+    ///
+    /// With `lazy-mem`, this releases physical pages back to the kernel via
+    /// `MADV_DONTNEED` so they are re-committed lazily on next access. Without
+    /// `lazy-mem`, the same API falls back to an explicit zero-fill of the
+    /// existing mapping.
+    pub fn reset_region(&mut self, offset: u64, len: u64) -> Result<()> {
         if offset + len > self.memory_size {
             return Err(Error::MemoryAllocation(format!(
-                "release_region out of bounds: offset={:#x} len={:#x} size={:#x}",
+                "reset_region out of bounds: offset={:#x} len={:#x} size={:#x}",
                 offset, len, self.memory_size
             )));
         }
-        let ret = unsafe {
-            libc::madvise(
-                self.host_addr.add(offset as usize) as *mut libc::c_void,
-                len as usize,
-                libc::MADV_DONTNEED,
-            )
-        };
-        if ret != 0 {
-            return Err(Error::MemoryAllocation(format!(
-                "madvise(MADV_DONTNEED) failed: {}",
-                std::io::Error::last_os_error()
-            )));
+
+        #[cfg(feature = "lazy-mem")]
+        {
+            let ret = unsafe {
+                libc::madvise(
+                    self.host_addr.add(offset as usize) as *mut libc::c_void,
+                    len as usize,
+                    libc::MADV_DONTNEED,
+                )
+            };
+            if ret != 0 {
+                return Err(Error::MemoryAllocation(format!(
+                    "madvise(MADV_DONTNEED) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
         }
+
+        #[cfg(not(feature = "lazy-mem"))]
+        unsafe {
+            std::ptr::write_bytes(self.host_addr.add(offset as usize), 0, len as usize);
+        }
+
         Ok(())
     }
 }

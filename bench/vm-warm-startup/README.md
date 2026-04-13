@@ -4,7 +4,8 @@ Measures VM startup latency through the **warm path**: pre-warmed VM shells with
 persistent vCPU threads, pre-populated EPT tables, and lazy memory commitment.
 
 This complements [`vm-startup/`](../vm-startup/README.md), which measures
-cold-start latency (eager allocation, fresh threads, empty EPT).
+cold-start latency with the same default lazy-memory build but without warm-pool
+reuse.
 
 ## What it measures
 
@@ -14,16 +15,17 @@ scheduler tick. The difference is *how* the VM is created and booted:
 
 | Aspect | `vm-startup` (cold) | `vm-warm-startup` (warm) |
 |---|---|---|
-| Memory allocation | `alloc_zeroed` (eager) | `mmap MAP_ANONYMOUS` (lazy) |
+| Memory allocation | `mmap MAP_ANONYMOUS` (lazy, default) | `mmap MAP_ANONYMOUS` (lazy, default) |
 | EPT state | Empty — every page faults on first access | Pre-populated by warmup guest |
 | vCPU threads | `spawn_vcpu_threads` (~1-5 ms) | `boot_warm` condvar wake (~10 µs) |
 | VM shell | Fresh KVM VM per iteration | Recycled from warm pool |
-| Memory reset | N/A | `MADV_DONTNEED` release + page table rebuild |
+| Warm-pool reuse | Disabled | Enabled |
+| Shell reset | Fresh VM allocation | Allocation-strategy-specific reset + page table rebuild |
 
 ## How it works
 
-1. **Build** — fluxion and hf-ctl are built with `--features lazy-mem`, which
-   enables the `WarmPool` allocator and lazy memory paths.
+1. **Build** — fluxion and hf-ctl are built with default features, which now
+   include `lazy-mem`.
 2. **Pool priming** — before any timed iteration, `POOL_PRIME` create→boot→destroy
    cycles run. The destroy path calls `vm.take_warm_shell()` and
    `warm_pool.release()`, donating shells back to the pool.
@@ -31,6 +33,10 @@ scheduler tick. The difference is *how* the VM is created and booted:
    `warm_pool.acquire()`), boots the probe, collects probe timestamps via
    `hf-ctl bench-metrics --vm <id>`, and destroys the VM (returning the shell
    to the pool).
+
+If a Fluxion daemon is already running, the script now checks that warm-pool
+reuse is enabled and fails closed on mismatch instead of silently reusing a
+daemon configured for cold-path startup.
 
 ## Running
 
@@ -59,7 +65,7 @@ BENCH_CARGO_TARGET_DIR=/tmp/hf-bench-warm ./bench/vm-warm-startup/run.sh
 Run both benchmarks on the same machine and compare:
 
 ```bash
-# Cold-start baseline (no lazy-mem)
+# Cold-start baseline (lazy-mem, no warm pool)
 ./bench/vm-startup/run.sh
 
 # Warm-start (lazy-mem + pre-warmed pool)
@@ -74,12 +80,12 @@ Run both benchmarks on the same machine and compare:
 The warm path should show measurably lower p50 and p99, primarily from:
 - Eliminated KVM first-entry overhead (~6.4 ms on cold EPT)
 - Thread wake vs spawn (~10 µs vs ~1-5 ms)
-- Lazy page commitment vs eager zeroing
+- Reusing pre-warmed shells instead of cold VM construction
 
 ## Output
 
 ```
-[vm-warm-startup] === Phase 1: Building binaries (lazy-mem) ===
+[vm-warm-startup] === Phase 1: Building binaries (default lazy-mem) ===
 ...
 [vm-warm-startup] === Phase 3: Priming warm pool (3 cycles) ===
 [vm-warm-startup] pool prime 1/3 done

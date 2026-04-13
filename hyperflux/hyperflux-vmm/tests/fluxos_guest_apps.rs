@@ -311,9 +311,7 @@ fn test_guest_app_condvar_coordination() {
         output.serial_output
     );
     assert!(
-        output
-            .serial_output
-            .contains("condvar_coordination: done"),
+        output.serial_output.contains("condvar_coordination: done"),
         "condvar coordination app did not complete. Got: '{}'",
         output.serial_output
     );

@@ -16,13 +16,16 @@ This requires `sudo` for kflux and fluxion. Set `SKIP_BUILD=1` or `SKIP_SETUP=1`
 to skip individual phases if you already have binaries built or infrastructure running.
 
 All scripts source `bench/lib/common.sh` for shared setup, teardown, and statistics helpers.
+Startup-oriented scripts also validate the warm-pool mode of any already-running
+Fluxion daemon and fail closed on a mismatch instead of silently reusing the
+wrong mode.
 
 ## Benchmarks
 
 | Directory | What it measures |
 |---|---|
-| [`vm-startup/`](vm-startup/README.md) | Host-side latency from Fluxion `create` handling to first guest scheduler tick |
-| [`vm-warm-startup/`](vm-warm-startup/README.md) | Warm-path startup latency with pre-warmed VM shells (`lazy-mem` feature) |
+| [`vm-startup/`](vm-startup/README.md) | Cold-path startup latency with default lazy memory and warm-pool reuse disabled |
+| [`vm-warm-startup/`](vm-warm-startup/README.md) | Warm-path startup latency with default lazy memory and pre-warmed VM shells |
 | [`core-realloc/`](core-realloc/README.md) | Latency to reallocate vCPUs across VMs under the orchestrator |
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
 | [`uthread-spawn/`](uthread-spawn/README.md) | uThread spawn latency under cold/warm-fast/warm-slow tcache states (single vCPU) |

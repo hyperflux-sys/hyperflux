@@ -3,7 +3,9 @@
 //! Pre-creates KVM VM structures and reuses them across VM lifecycle
 //! operations to eliminate the ~6.4ms KVM first-entry overhead.
 //!
-//! Requires the `lazy-mem` feature for mmap-backed memory (MADV_DONTNEED reset).
+//! Works with both guest-memory allocation strategies. In `lazy-mem` mode the
+//! shell reset path uses `MADV_DONTNEED`; in eager mode it falls back to an
+//! explicit zero-fill before rebuilding deterministic guest state.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
@@ -528,7 +530,8 @@ impl WarmPoolConfig {
         }
     }
 
-    /// Keep lazy mmap-backed allocation enabled but disable warm-pool reuse.
+    /// Disable warm-pool reuse while leaving the active memory allocation
+    /// strategy unchanged.
     pub fn disabled_with_cores(num_vm_cores: usize) -> Self {
         let max_vcpus_per_shell = num_vm_cores.min(MAX_SUPPORTED_VCPUS);
 
@@ -831,6 +834,11 @@ impl WarmPool {
     /// Whether the pool has no shells.
     pub fn is_empty(&self) -> bool {
         self.shells.is_empty()
+    }
+
+    /// Whether warm-pool reuse is enabled for this process.
+    pub fn is_enabled(&self) -> bool {
+        self.max_shells > 0
     }
 
     /// Maximum vCPUs per shell.

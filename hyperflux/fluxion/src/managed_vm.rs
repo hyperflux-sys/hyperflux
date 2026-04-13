@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "lazy-mem")]
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
@@ -20,7 +19,6 @@ use hyperflux_vmm::metrics::{
     StartupHostTimestamps, StartupMode, WarmPoolHitTier, host_tsc_now_fence,
 };
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
-#[cfg(feature = "lazy-mem")]
 use hyperflux_vmm::vcpu::VcpuResetState;
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vm::{Vm, VmConfig};
@@ -219,13 +217,10 @@ pub struct ManagedVm {
     /// Test-only trace of how each explicit wake boundary completed.
     explicit_wake_trace: ExplicitWakeTrace,
     /// Whether this VM was created from a warm pool shell.
-    #[cfg(feature = "lazy-mem")]
     warm_origin: bool,
     /// Golden vCPU register state from the warm shell (used when returning to pool).
-    #[cfg(feature = "lazy-mem")]
     warm_reset_state: Option<VcpuResetState>,
     /// Persistent vCPU threads from warm pool (empty for cold-created VMs).
-    #[cfg(feature = "lazy-mem")]
     persistent_threads: Vec<PersistentVcpuThread>,
 }
 
@@ -278,11 +273,8 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
-            #[cfg(feature = "lazy-mem")]
             warm_origin: false,
-            #[cfg(feature = "lazy-mem")]
             warm_reset_state: None,
-            #[cfg(feature = "lazy-mem")]
             persistent_threads: Vec::new(),
         })
     }
@@ -292,7 +284,6 @@ impl ManagedVm {
     /// The VM memory is reset for the new config and vCPU registers are
     /// restored to the golden long-mode baseline. Threads are not yet
     /// started — `boot()` / `boot_with_pinned_cores()` must be called next.
-    #[cfg(feature = "lazy-mem")]
     pub fn from_warm_shell(
         id: VmId,
         mut shell: WarmVmShell,
@@ -406,7 +397,6 @@ impl ManagedVm {
     ///
     /// Returns `(WarmVmShell, served_size)` or `None` if the VM was not from
     /// a warm pool. Must only be called after `wait_shutdown()`.
-    #[cfg(feature = "lazy-mem")]
     pub fn take_warm_shell(&mut self) -> Option<(WarmVmShell, u64)> {
         if !self.warm_origin {
             return None;
@@ -520,16 +510,9 @@ impl ManagedVm {
         // the kernel waiter state before the first KVM_RUN; the fallback path
         // still uses the classic barrier + sched_setaffinity bootstrap.
         let guest_admit_tsc = {
-            #[cfg(feature = "lazy-mem")]
-            {
-                if !self.persistent_threads.is_empty() {
-                    self.boot_warm(boot_pins)
-                } else {
-                    self.spawn_vcpu_threads(boot_pins)
-                }
-            }
-            #[cfg(not(feature = "lazy-mem"))]
-            {
+            if !self.persistent_threads.is_empty() {
+                self.boot_warm(boot_pins)
+            } else {
                 self.spawn_vcpu_threads(boot_pins)
             }
         };
@@ -758,7 +741,6 @@ impl ManagedVm {
     /// Instead of spawning new threads, updates the shared state that
     /// persistent threads read, resets vCPU registers, wakes threads via
     /// condvar, collects TIDs, and applies boot pins.
-    #[cfg(feature = "lazy-mem")]
     fn boot_warm(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<u64> {
         let wake_targets: Vec<(usize, Option<usize>)> =
             if self.kflux.is_some() && boot_pins.is_empty() {
@@ -913,12 +895,10 @@ impl ManagedVm {
         Ok(guest_admit_tsc)
     }
 
-    #[cfg(feature = "lazy-mem")]
     pub(crate) fn has_persistent_thread(&self, vcpu_id: usize) -> bool {
         self.warm_origin && self.persistent_threads.get(vcpu_id).is_some()
     }
 
-    #[cfg(feature = "lazy-mem")]
     pub(crate) fn wake_dormant_persistent_vcpu(&self, vcpu_id: usize, core_id: usize) -> bool {
         let Some(thread) = self.persistent_threads.get(vcpu_id) else {
             return false;
@@ -1409,7 +1389,6 @@ impl ManagedVm {
     }
 
     pub fn retains_assigned_cores(&self) -> bool {
-        #[cfg(feature = "lazy-mem")]
         if self.status == VmStatus::Faulted && !self.persistent_threads.is_empty() {
             return !self.persistent_threads_all_parked();
         }
@@ -1529,7 +1508,6 @@ impl ManagedVm {
         }
     }
 
-    #[cfg(feature = "lazy-mem")]
     fn persistent_threads_all_parked(&self) -> bool {
         self.persistent_threads
             .iter()
@@ -1537,7 +1515,6 @@ impl ManagedVm {
     }
 
     pub fn try_reap_vcpu_threads(&mut self) -> bool {
-        #[cfg(feature = "lazy-mem")]
         if self.warm_origin && !self.persistent_threads.is_empty() {
             return self.persistent_threads_all_parked();
         }
@@ -1570,7 +1547,6 @@ impl ManagedVm {
         // Warm-origin VMs: park persistent threads instead of joining them.
         // Threads survive across VM lifecycles — they park on condvar and
         // get woken again by the next boot_warm call.
-        #[cfg(feature = "lazy-mem")]
         if self.warm_origin && !self.persistent_threads.is_empty() {
             // Signal park on each persistent thread to exit KVM_RUN.
             for thread in &self.persistent_threads {
@@ -1722,7 +1698,7 @@ impl ManagedVm {
         shutdown_snapshot_interval_override().store(raw, Ordering::Relaxed);
     }
 
-    #[cfg(all(feature = "lazy-mem", any(test, feature = "testing")))]
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_persistent_shared_state_ready(&self, vcpu_id: usize) -> bool {
         self.persistent_threads
@@ -1730,7 +1706,7 @@ impl ManagedVm {
             .is_some_and(|thread| thread.shared_state.lock().unwrap().is_some())
     }
 
-    #[cfg(all(feature = "lazy-mem", any(test, feature = "testing")))]
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_persistent_wake_generation(&self, vcpu_id: usize) -> Option<u64> {
         self.persistent_threads
@@ -1738,7 +1714,7 @@ impl ManagedVm {
             .map(|thread| thread.wake_generation.load(Ordering::Acquire))
     }
 
-    #[cfg(all(feature = "lazy-mem", any(test, feature = "testing")))]
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_persistent_boot_barrier_present(&self, vcpu_id: usize) -> Option<bool> {
         self.persistent_threads.get(vcpu_id).map(|thread| {
