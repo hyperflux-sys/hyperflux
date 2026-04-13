@@ -9,7 +9,7 @@ pub const SIZE_CLASSES: [usize; 15] = [
     16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144,
 ];
 pub const NUM_SIZE_CLASSES: usize = SIZE_CLASSES.len();
-const MAX_SLAB_SIZE: usize = SIZE_CLASSES[SIZE_CLASSES.len() - 1];
+const MAX_SLAB_SIZE: usize = SIZE_CLASSES[NUM_SIZE_CLASSES - 1];
 
 pub struct SlabClass {
     pub size: usize,
@@ -54,10 +54,10 @@ impl SlabClass {
 
         let pages_per_item = self.size.div_ceil(PAGE_SIZE);
         if pages_per_item > 1 {
-            return crate::page_alloc::PAGE_ALLOCATOR.alloc_pages(pages_per_item);
+            return crate::page_pool::PAGE_ALLOCATOR.alloc_pages(pages_per_item);
         }
 
-        let page = crate::page_alloc::PAGE_ALLOCATOR.alloc_pages(1);
+        let page = crate::page_pool::PAGE_ALLOCATOR.alloc_pages(1);
         if page.is_null() {
             return ptr::null_mut();
         }
@@ -109,6 +109,18 @@ pub struct SlabAllocator {
     classes: [SlabClass; NUM_SIZE_CLASSES],
 }
 
+const fn build_slab_classes() -> [SlabClass; NUM_SIZE_CLASSES] {
+    let mut classes = [const { SlabClass::new(0) }; NUM_SIZE_CLASSES];
+    let mut idx = 0;
+
+    while idx < NUM_SIZE_CLASSES {
+        classes[idx] = SlabClass::new(SIZE_CLASSES[idx]);
+        idx += 1;
+    }
+
+    classes
+}
+
 pub fn size_to_class(size: usize) -> Option<usize> {
     if size == 0 {
         return Some(0);
@@ -132,7 +144,7 @@ pub fn slab_alloc(size: usize) -> *mut u8 {
         Some(class_idx) => SLAB_ALLOCATOR.classes[class_idx].alloc(),
         None => {
             let pages_needed = size.div_ceil(PAGE_SIZE);
-            crate::page_alloc::PAGE_ALLOCATOR.alloc_pages(pages_needed)
+            crate::page_pool::PAGE_ALLOCATOR.alloc_pages(pages_needed)
         }
     }
 }
@@ -146,34 +158,18 @@ pub fn slab_free(ptr: *mut u8, size: usize) {
         Some(class_idx) => {
             let pages_per_item = SIZE_CLASSES[class_idx].div_ceil(PAGE_SIZE);
             if pages_per_item > 1 {
-                crate::page_alloc::PAGE_ALLOCATOR.free_pages(ptr, pages_per_item);
+                crate::page_pool::PAGE_ALLOCATOR.free_pages(ptr, pages_per_item);
             } else {
                 SLAB_ALLOCATOR.classes[class_idx].free(ptr);
             }
         }
         None => {
             let pages_needed = size.div_ceil(PAGE_SIZE);
-            crate::page_alloc::PAGE_ALLOCATOR.free_pages(ptr, pages_needed);
+            crate::page_pool::PAGE_ALLOCATOR.free_pages(ptr, pages_needed);
         }
     }
 }
 
 pub static SLAB_ALLOCATOR: SlabAllocator = SlabAllocator {
-    classes: [
-        SlabClass::new(16),
-        SlabClass::new(32),
-        SlabClass::new(64),
-        SlabClass::new(128),
-        SlabClass::new(256),
-        SlabClass::new(512),
-        SlabClass::new(1024),
-        SlabClass::new(2048),
-        SlabClass::new(4096),
-        SlabClass::new(8192),
-        SlabClass::new(16384),
-        SlabClass::new(32768),
-        SlabClass::new(65536),
-        SlabClass::new(131072),
-        SlabClass::new(262144),
-    ],
+    classes: build_slab_classes(),
 };

@@ -284,13 +284,13 @@ pub mod experimental {
     }
 
     pub mod heap {
-        pub use crate::heap::{FluxHeapAllocator, HEAP_ALLOCATOR};
-        pub use crate::page_alloc::PAGE_ALLOCATOR;
+        pub use crate::global_heap::{FluxHeapAllocator, HEAP_ALLOCATOR};
+        pub use crate::page_pool::PAGE_ALLOCATOR;
         pub use crate::slab::slab_alloc;
     }
 
     pub mod runtime {
-        pub use crate::allocator::STACK_ALLOCATOR;
+        pub use crate::stack_pool::STACK_ALLOCATOR;
         pub use crate::percpu::{get_percpu, preempt_disable, preempt_enable};
         pub use crate::sched::init_scheduler;
     }

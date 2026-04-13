@@ -2,7 +2,7 @@ use core::alloc::{GlobalAlloc, Layout};
 #[cfg(feature = "alloc-slab")]
 use core::mem::{align_of, size_of};
 
-use crate::page_alloc::PAGE_ALLOCATOR;
+use crate::page_pool::PAGE_ALLOCATOR;
 #[cfg(feature = "alloc-slab")]
 use crate::percpu::{PerVcpu, rdgsbase};
 #[cfg(feature = "alloc-slab")]
@@ -14,6 +14,7 @@ use crate::tcache::{Tcache, TcacheOps, TcacheShared, tcache_alloc, tcache_free};
 use hyperflux_common::PAGE_SIZE;
 
 #[cfg(feature = "alloc-slab")]
+#[derive(Clone, Copy)]
 pub struct HeapSlabBackend {
     size: usize,
 }
@@ -43,72 +44,26 @@ impl TcacheOps for HeapSlabBackend {
 }
 
 #[cfg(feature = "alloc-slab")]
-static HEAP_BACKENDS: [HeapSlabBackend; NUM_SIZE_CLASSES] = [
-    HeapSlabBackend {
-        size: SIZE_CLASSES[0],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[1],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[2],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[3],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[4],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[5],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[6],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[7],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[8],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[9],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[10],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[11],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[12],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[13],
-    },
-    HeapSlabBackend {
-        size: SIZE_CLASSES[14],
-    },
-];
+const fn build_heap_backends() -> [HeapSlabBackend; NUM_SIZE_CLASSES] {
+    let mut backends = [HeapSlabBackend { size: 0 }; NUM_SIZE_CLASSES];
+    let mut idx = 0;
+
+    while idx < NUM_SIZE_CLASSES {
+        backends[idx] = HeapSlabBackend {
+            size: SIZE_CLASSES[idx],
+        };
+        idx += 1;
+    }
+
+    backends
+}
 
 #[cfg(feature = "alloc-slab")]
-static HEAP_TCACHE_SHARED: [TcacheShared; NUM_SIZE_CLASSES] = [
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-    TcacheShared::new(),
-];
+static HEAP_BACKENDS: [HeapSlabBackend; NUM_SIZE_CLASSES] = build_heap_backends();
+
+#[cfg(feature = "alloc-slab")]
+static HEAP_TCACHE_SHARED: [TcacheShared; NUM_SIZE_CLASSES] =
+    [const { TcacheShared::new() }; NUM_SIZE_CLASSES];
 
 #[cfg(feature = "alloc-slab")]
 pub fn make_heap_tcache(class_idx: usize) -> Tcache<'static, usize, HeapSlabBackend> {
@@ -126,8 +81,8 @@ fn current_percpu_ptr() -> *mut PerVcpu {
     }
 
     let addr = percpu as usize;
-    let heap_end = crate::page_alloc::PAGE_ALLOCATOR.heap_pool_end();
-    if addr < crate::page_alloc::PAGE_ALLOCATOR.heap_base()
+    let heap_end = crate::page_pool::PAGE_ALLOCATOR.heap_pool_end();
+    if addr < crate::page_pool::PAGE_ALLOCATOR.heap_base()
         || addr + size_of::<PerVcpu>() > heap_end
     {
         return core::ptr::null_mut();

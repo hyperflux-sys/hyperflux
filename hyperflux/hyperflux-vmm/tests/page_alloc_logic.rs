@@ -16,7 +16,7 @@ use hyperflux_common::layout::{heap_pool_end, heap_pool_start};
 
 // ---------------------------------------------------------------------------
 // Minimal host-side reimplementation of PageAllocator for testing.
-// Mirrors the production code in hyperflux-fluxos/src/page_alloc.rs exactly.
+// Mirrors the production code in hyperflux-fluxos/src/page_pool.rs exactly.
 // ---------------------------------------------------------------------------
 
 const MAX_BITMAP_WORDS: usize = (MAX_HEAP_PAGES + 63) / 64;

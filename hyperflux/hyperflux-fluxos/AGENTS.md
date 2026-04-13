@@ -53,7 +53,7 @@ Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exa
   - `fluxos::advisory`: task class and parallelism hints
   - `fluxos::experimental`: vCPU id, metrics/probes, benchmark hooks, and allocator/runtime internals for probes/tests
 - Internal runtime modules:
-  - `interrupts`, `context`, `sched`, `percpu`, `allocator`, `page_alloc`, `slab`, `heap`, `tcache`
+  - `interrupts`, `context`, `sched`, `percpu`, `stack_pool`, `stack_guard`, `thread_alloc`, `page_pool`, `slab`, `global_heap`, `tcache`
   - Treat these as implementation details unless an example/test explicitly routes through `fluxos::experimental`
 
 ### Heap Allocator Architecture (3-layer design)

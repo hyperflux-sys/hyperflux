@@ -12,15 +12,17 @@ use hyperflux_common::{
     METRICS_BASE, METRICS_BLOCK_SIZE, PAGE_SIZE, VcpuControlTiming,
 };
 
-use crate::allocator::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
     PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
     take_forced_preempt, this_vcpu_id,
 };
 use crate::slab::{slab_alloc, slab_free};
+use crate::stack_guard::set_page_not_present;
+use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::sync::SpinLock;
-use crate::tcache::{Tcache, TcacheOps, TcacheShared, tcache_alloc, tcache_free};
+use crate::tcache::{tcache_alloc, tcache_free};
+use crate::thread_alloc::make_thread_tcache;
 use crate::thread::{
     JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadPlacement,
     ThreadResumeKind, ThreadState, num_configured_vcpus,
@@ -30,38 +32,6 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
-
-pub struct ThreadSlabBackend;
-
-impl TcacheOps for ThreadSlabBackend {
-    fn alloc_batch(&self, count: usize, items: &mut [*mut u8]) -> usize {
-        let mut allocated = 0;
-        for slot in items.iter_mut().take(count) {
-            let ptr = slab_alloc(size_of::<Thread>());
-            if ptr.is_null() {
-                break;
-            }
-            *slot = ptr;
-            allocated += 1;
-        }
-        allocated
-    }
-
-    fn free_batch(&self, count: usize, items: &[*mut u8]) {
-        for &ptr in items.iter().take(count) {
-            if !ptr.is_null() {
-                slab_free(ptr, size_of::<Thread>());
-            }
-        }
-    }
-}
-
-pub static THREAD_SLAB_BACKEND: ThreadSlabBackend = ThreadSlabBackend;
-pub static THREAD_TCACHE_SHARED: TcacheShared = TcacheShared::new();
-
-pub fn make_thread_tcache() -> Tcache<'static, Thread, ThreadSlabBackend> {
-    Tcache::new(&THREAD_SLAB_BACKEND, &THREAD_TCACHE_SHARED)
-}
 
 #[repr(u8)]
 pub enum TestProbeEvent {
@@ -616,7 +586,7 @@ impl Scheduler {
             ptr
         } else {
             let percpu = unsafe { &mut *percpu_ptr };
-            let stack_tc = crate::allocator::make_stack_tcache();
+            let stack_tc = crate::stack_pool::make_stack_tcache();
             let usable = tcache_alloc(&stack_tc, &mut percpu.stack_tcache_local);
             if usable.is_null() {
                 tcache_free(
@@ -629,13 +599,13 @@ impl Scheduler {
             unsafe { usable.cast::<u8>().sub(PAGE_SIZE) }
         };
 
-        if unsafe { crate::allocator::set_page_not_present(stack_base as usize) }.is_err() {
+        if unsafe { set_page_not_present(stack_base as usize) }.is_err() {
             if percpu_ptr.is_null() {
                 slab_free(thread.cast::<u8>(), size_of::<Thread>());
             } else {
                 let percpu = unsafe { &mut *percpu_ptr };
                 tcache_free(
-                    &crate::allocator::make_stack_tcache(),
+                    &crate::stack_pool::make_stack_tcache(),
                     &mut percpu.stack_tcache_local,
                     unsafe { stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>() },
                 );
@@ -1112,7 +1082,7 @@ impl Scheduler {
                             let stack_base = (*current).stack_base;
                             if !stack_base.is_null() {
                                 tcache_free(
-                                    &crate::allocator::make_stack_tcache(),
+                                    &crate::stack_pool::make_stack_tcache(),
                                     &mut percpu.stack_tcache_local,
                                     stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
                                 );

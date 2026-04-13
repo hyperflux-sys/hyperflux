@@ -4,23 +4,25 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-mod allocator;
+mod stack_pool;
 #[macro_use]
 pub mod serial;
 mod context;
 pub mod fluxos;
-mod heap;
+mod global_heap;
 pub mod hint;
 mod interrupts;
 pub mod log;
 pub mod metrics;
 pub mod net;
-mod page_alloc;
+mod page_pool;
 mod percpu;
 mod sched;
 mod slab;
+mod stack_guard;
 pub mod sync;
 mod tcache;
+mod thread_alloc;
 pub mod thread;
 pub mod time;
 
@@ -164,8 +166,8 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
 
         thread::set_runtime_configured_vcpus(boot_num_vcpus);
         fluxos::init_boot_config(boot_info.config_base, boot_info.config_len as usize);
-        allocator::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
-        page_alloc::PAGE_ALLOCATOR.init(stack_pool_start, memory_size);
+        stack_pool::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
+        page_pool::PAGE_ALLOCATOR.init(stack_pool_start, memory_size);
         sync::init_shutdown_token();
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
         FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);
