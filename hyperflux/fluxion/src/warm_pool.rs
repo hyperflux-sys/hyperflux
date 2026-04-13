@@ -623,6 +623,7 @@ impl WarmPool {
             num_vcpus: self.max_vcpus_per_shell,
             memory_size: MAX_SUPPORTED_MEMORY,
             host_tsc_khz: self.host_tsc_khz,
+            ..VmConfig::default()
         };
 
         let mut vm = Vm::new(config)?;
@@ -774,6 +775,7 @@ impl WarmPool {
                 .memory_size
                 .min(hyperflux_common::MAX_SUPPORTED_MEMORY),
             host_tsc_khz: self.host_tsc_khz,
+            ..VmConfig::default()
         };
         if let Err(e) = shell.vm.reset(reset_config) {
             warn!(error = %e, "warm pool release: failed to reset shell, dropping");
@@ -933,6 +935,7 @@ mod tests {
             num_vcpus: 1,
             memory_size: 0x800000, // 8MB minimum
             host_tsc_khz: 1000000,
+            ..VmConfig::default()
         };
         let vm = Vm::new(config).expect("failed to create test VM");
         let reset_state =

@@ -422,6 +422,7 @@ impl ManagedVm {
             num_vcpus: 1,
             memory_size: 0x800000,
             host_tsc_khz: self.config.host_tsc_khz,
+            ..VmConfig::default()
         };
         let dummy_vm = Vm::new(dummy_config).ok()?;
         let vm = std::mem::replace(&mut self.vm, dummy_vm);

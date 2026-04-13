@@ -81,6 +81,18 @@ name = "api_runtime_capacity"
 path = "examples/api/runtime_capacity.rs"
 
 [[example]]
+name = "api_runtime_config"
+path = "examples/api/runtime_config.rs"
+
+[[example]]
+name = "api_cancellation"
+path = "examples/api/cancellation.rs"
+
+[[example]]
+name = "api_time_plus_interval"
+path = "examples/api/time_plus_interval.rs"
+
+[[example]]
 name = "api_net_client"
 path = "examples/api/net_client.rs"
 

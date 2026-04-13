@@ -26,7 +26,8 @@ pub mod time;
 
 pub use sched::init_scheduler;
 pub use thread::{
-    JoinHandle, available_parallelism, current, park, park_timeout, spawn, spawn_batch,
+    JoinHandle, JoinTimeoutError, JoinWaitError, TryJoinError, available_parallelism, current,
+    park, park_cancelable, park_timeout, park_timeout_cancelable, spawn, spawn_batch,
     spawn_closure, spawn_head, spawn_pinned, spawn_pinned_closure, yield_now,
 };
 
@@ -162,8 +163,10 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
         }
 
         thread::set_runtime_configured_vcpus(boot_num_vcpus);
+        fluxos::init_boot_config(boot_info.config_base, boot_info.config_len as usize);
         allocator::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
         page_alloc::PAGE_ALLOCATOR.init(stack_pool_start, memory_size);
+        sync::init_shutdown_token();
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
         FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);
         FLUXOS_BOOT_STATE.store(BOOT_STATE_READY, Ordering::Release);

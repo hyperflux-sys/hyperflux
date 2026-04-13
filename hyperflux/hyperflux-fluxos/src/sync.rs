@@ -1,8 +1,11 @@
 use core::cell::UnsafeCell;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::{Deref, DerefMut};
+use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
+
+use alloc::sync::Arc;
 
 #[repr(C)]
 pub(crate) struct SpinLock<T> {
@@ -154,6 +157,202 @@ impl Default for RawSpinLock {
 }
 
 #[derive(Default)]
+struct CancelWaiterState {
+    head: *mut crate::thread::Thread,
+    tail: *mut crate::thread::Thread,
+}
+
+unsafe impl Send for CancelWaiterState {}
+
+fn push_cancel_waiter(state: &mut CancelWaiterState, thread: *mut crate::thread::Thread) {
+    unsafe {
+        (*thread).cancel_next = ptr::null_mut();
+    }
+    if state.tail.is_null() {
+        state.head = thread;
+        state.tail = thread;
+        return;
+    }
+
+    unsafe {
+        (*state.tail).cancel_next = thread;
+    }
+    state.tail = thread;
+}
+
+fn pop_cancel_waiter(state: &mut CancelWaiterState) -> *mut crate::thread::Thread {
+    if state.head.is_null() {
+        return ptr::null_mut();
+    }
+
+    let thread = state.head;
+    unsafe {
+        state.head = (*thread).cancel_next;
+        if state.head.is_null() {
+            state.tail = ptr::null_mut();
+        }
+        (*thread).cancel_next = ptr::null_mut();
+    }
+    thread
+}
+
+fn remove_cancel_waiter(state: &mut CancelWaiterState, thread: *mut crate::thread::Thread) -> bool {
+    let mut prev: *mut crate::thread::Thread = ptr::null_mut();
+    let mut current = state.head;
+
+    while !current.is_null() {
+        let next = unsafe { (*current).cancel_next };
+        if current == thread {
+            if prev.is_null() {
+                state.head = next;
+            } else {
+                unsafe {
+                    (*prev).cancel_next = next;
+                }
+            }
+            if state.tail == current {
+                state.tail = prev;
+            }
+            unsafe {
+                (*current).cancel_next = ptr::null_mut();
+            }
+            return true;
+        }
+        prev = current;
+        current = next;
+    }
+
+    false
+}
+
+struct CancellationState {
+    cancelled: AtomicBool,
+    waiters: SpinLock<CancelWaiterState>,
+}
+
+static SHUTDOWN_TOKEN_STATE: CancellationState = CancellationState {
+    cancelled: AtomicBool::new(false),
+    waiters: SpinLock::new(CancelWaiterState {
+        head: ptr::null_mut(),
+        tail: ptr::null_mut(),
+    }),
+};
+
+enum CancellationTokenInner {
+    Owned(Arc<CancellationState>),
+    Static(&'static CancellationState),
+}
+
+pub struct CancellationToken {
+    inner: CancellationTokenInner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self {
+            inner: CancellationTokenInner::Owned(Arc::new(CancellationState {
+                cancelled: AtomicBool::new(false),
+                waiters: SpinLock::new(CancelWaiterState::default()),
+            })),
+        }
+    }
+
+    fn state(&self) -> &CancellationState {
+        match &self.inner {
+            CancellationTokenInner::Owned(inner) => inner.as_ref(),
+            CancellationTokenInner::Static(inner) => inner,
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        let state = self.state();
+        if state.cancelled.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+
+        loop {
+            let waiter = {
+                let mut waiters = state.waiters.lock();
+                pop_cancel_waiter(&mut waiters)
+            };
+            if waiter.is_null() {
+                return true;
+            }
+            let registered = unsafe { (*waiter).take_cancel_waiting() };
+            if !registered {
+                continue;
+            }
+            let _ = crate::sched::unpark_thread(waiter);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state().cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_waiter(&self, thread: *mut crate::thread::Thread) -> bool {
+        if thread.is_null() || self.is_cancelled() {
+            return false;
+        }
+
+        let state = self.state();
+        let mut waiters = state.waiters.lock();
+        if self.is_cancelled() {
+            return false;
+        }
+        unsafe {
+            (*thread).set_cancel_waiting(true);
+        }
+        push_cancel_waiter(&mut waiters, thread);
+        true
+    }
+
+    pub(crate) fn unregister_waiter(&self, thread: *mut crate::thread::Thread) {
+        if thread.is_null() {
+            return;
+        }
+
+        let state = self.state();
+        let mut waiters = state.waiters.lock();
+        let _ = remove_cancel_waiter(&mut waiters, thread);
+        unsafe {
+            (*thread).set_cancel_waiting(false);
+            (*thread).cancel_next = ptr::null_mut();
+        }
+    }
+}
+
+impl Clone for CancellationToken {
+    fn clone(&self) -> Self {
+        match &self.inner {
+            CancellationTokenInner::Owned(inner) => Self {
+                inner: CancellationTokenInner::Owned(inner.clone()),
+            },
+            CancellationTokenInner::Static(inner) => Self {
+                inner: CancellationTokenInner::Static(inner),
+            },
+        }
+    }
+}
+
+pub(crate) fn init_shutdown_token() {
+    SHUTDOWN_TOKEN_STATE
+        .cancelled
+        .store(false, Ordering::Release);
+    let mut waiters = SHUTDOWN_TOKEN_STATE.waiters.lock();
+    *waiters = CancelWaiterState::default();
+}
+
+pub(crate) fn shutdown_token() -> CancellationToken {
+    CancellationToken {
+        inner: CancellationTokenInner::Static(&SHUTDOWN_TOKEN_STATE),
+    }
+}
+
+#[derive(Default)]
 struct WaitQueueState {
     head: *mut crate::thread::Thread,
     tail: *mut crate::thread::Thread,
@@ -266,6 +465,68 @@ impl WaitQueue {
             (*current).set_wait_queue_waiting(false);
         }
         result
+    }
+
+    pub fn wait_cancelable(&self, token: &CancellationToken) -> Result<(), Cancelled> {
+        let current = crate::sched::current_thread_ptr();
+        assert!(
+            !current.is_null(),
+            "WaitQueue::wait_cancelable() requires a running guest thread"
+        );
+
+        {
+            let mut waiters = self.waiters.lock();
+            unsafe {
+                if (*current).consume_park_permit() {
+                    return Ok(());
+                }
+                (*current).set_wait_queue_waiting(true);
+            }
+            push_waiter(&mut waiters, current);
+        }
+
+        let outcome = crate::thread::wait_with_cancel(None, Some(token));
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
+        }
+        if matches!(outcome, crate::thread::WaitOutcome::Cancelled) {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn wait_timeout_cancelable(
+        &self,
+        timeout: Duration,
+        token: &CancellationToken,
+    ) -> Result<WaitTimeoutResult, Cancelled> {
+        let current = crate::sched::current_thread_ptr();
+        assert!(
+            !current.is_null(),
+            "WaitQueue::wait_timeout_cancelable() requires a running guest thread"
+        );
+
+        {
+            let mut waiters = self.waiters.lock();
+            unsafe {
+                if (*current).consume_park_permit() {
+                    return Ok(WaitTimeoutResult { timed_out: false });
+                }
+                (*current).set_wait_queue_waiting(true);
+            }
+            push_waiter(&mut waiters, current);
+        }
+
+        let outcome = crate::thread::wait_with_cancel(Some(timeout), Some(token));
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
+        }
+        match outcome {
+            crate::thread::WaitOutcome::Cancelled => Err(Cancelled),
+            crate::thread::WaitOutcome::Ready => Ok(WaitTimeoutResult { timed_out: false }),
+            crate::thread::WaitOutcome::TimedOut => Ok(WaitTimeoutResult { timed_out: true }),
+        }
     }
 
     pub fn wake_one(&self) -> bool {
@@ -469,6 +730,83 @@ impl Condvar {
         (mutex.lock(), WaitTimeoutResult { timed_out })
     }
 
+    pub fn wait_cancelable<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        token: &CancellationToken,
+    ) -> (MutexGuard<'a, T>, Result<(), Cancelled>) {
+        let mutex = guard.mutex;
+        let current = crate::sched::current_thread_ptr();
+        assert!(
+            !current.is_null(),
+            "Condvar::wait_cancelable() requires a running guest thread"
+        );
+
+        let _guard = ManuallyDrop::new(guard);
+        {
+            let mut waiters = self.waiters.waiters.lock();
+            mutex.unlock();
+            unsafe {
+                if !(*current).consume_park_permit() {
+                    (*current).set_wait_queue_waiting(true);
+                    push_waiter(&mut waiters, current);
+                }
+            }
+        }
+
+        let outcome = crate::thread::wait_with_cancel(None, Some(token));
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
+        }
+        let mutex = mutex.lock();
+        if matches!(outcome, crate::thread::WaitOutcome::Cancelled) {
+            (mutex, Err(Cancelled))
+        } else {
+            (mutex, Ok(()))
+        }
+    }
+
+    pub fn wait_timeout_cancelable<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        timeout: Duration,
+        token: &CancellationToken,
+    ) -> (MutexGuard<'a, T>, Result<WaitTimeoutResult, Cancelled>) {
+        let mutex = guard.mutex;
+        let current = crate::sched::current_thread_ptr();
+        assert!(
+            !current.is_null(),
+            "Condvar::wait_timeout_cancelable() requires a running guest thread"
+        );
+
+        let _guard = ManuallyDrop::new(guard);
+        {
+            let mut waiters = self.waiters.waiters.lock();
+            mutex.unlock();
+            unsafe {
+                if !(*current).consume_park_permit() {
+                    (*current).set_wait_queue_waiting(true);
+                    push_waiter(&mut waiters, current);
+                }
+            }
+        }
+
+        let outcome = crate::thread::wait_with_cancel(Some(timeout), Some(token));
+        unsafe {
+            (*current).set_wait_queue_waiting(false);
+        }
+        let mutex = mutex.lock();
+        match outcome {
+            crate::thread::WaitOutcome::Cancelled => (mutex, Err(Cancelled)),
+            crate::thread::WaitOutcome::Ready => {
+                (mutex, Ok(WaitTimeoutResult { timed_out: false }))
+            }
+            crate::thread::WaitOutcome::TimedOut => {
+                (mutex, Ok(WaitTimeoutResult { timed_out: true }))
+            }
+        }
+    }
+
     pub fn notify_one(&self) -> bool {
         self.waiters.wake_one()
     }
@@ -528,6 +866,19 @@ impl Notify {
         let mut state = self.state.lock();
         *state = usize::MAX / 2;
         self.condvar.notify_all();
+    }
+
+    pub fn wait_cancelable(&self, token: &CancellationToken) -> Result<(), Cancelled> {
+        let mut state = self.state.lock();
+        while *state == 0 {
+            let (next_state, result) = self.condvar.wait_cancelable(state, token);
+            state = next_state;
+            if result.is_err() && *state == 0 {
+                return Err(Cancelled);
+            }
+        }
+        *state -= 1;
+        Ok(())
     }
 }
 
@@ -631,6 +982,19 @@ impl Semaphore {
         state.permits = state.permits.saturating_add(1);
         self.condvar.notify_one();
     }
+
+    pub fn acquire_cancelable(&self, token: &CancellationToken) -> Result<(), Cancelled> {
+        let mut state = self.state.lock();
+        while state.permits == 0 {
+            let (next_state, result) = self.condvar.wait_cancelable(state, token);
+            state = next_state;
+            if result.is_err() && state.permits == 0 {
+                return Err(Cancelled);
+            }
+        }
+        state.permits -= 1;
+        Ok(())
+    }
 }
 
 pub struct Once<T> {
@@ -677,7 +1041,7 @@ impl<T> Once<T> {
 }
 
 pub mod mpsc {
-    use super::{Condvar, Mutex};
+    use super::{CancellationToken, Condvar, Mutex};
     use alloc::collections::VecDeque;
     use alloc::sync::Arc;
 
@@ -783,6 +1147,28 @@ pub mod mpsc {
     pub enum RecvTimeoutError {
         Timeout,
         Closed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RecvCancelableError {
+        Closed,
+        Cancelled,
+    }
+
+    pub enum SendCancelableError<T> {
+        Closed(T),
+        Cancelled(T),
+    }
+
+    impl<T: core::fmt::Debug> core::fmt::Debug for SendCancelableError<T> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                SendCancelableError::Closed(value) => f.debug_tuple("Closed").field(value).finish(),
+                SendCancelableError::Cancelled(value) => {
+                    f.debug_tuple("Cancelled").field(value).finish()
+                }
+            }
+        }
     }
 
     pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
@@ -921,6 +1307,43 @@ pub mod mpsc {
         pub fn is_closed(&self) -> bool {
             self.inner.state.lock().receiver_closed
         }
+
+        pub fn send_cancelable(
+            &self,
+            value: T,
+            token: &CancellationToken,
+        ) -> Result<(), SendCancelableError<T>> {
+            let mut state = self.inner.state.lock();
+            let mut value = Some(value);
+
+            loop {
+                if state.receiver_closed {
+                    return Err(SendCancelableError::Closed(value.take().unwrap()));
+                }
+                if state
+                    .capacity
+                    .is_none_or(|capacity| state.queue.len() < capacity)
+                {
+                    state.queue.push_back(value.take().unwrap());
+                    self.inner.recv_ready.notify_one();
+                    return Ok(());
+                }
+
+                drop(state);
+                let outcome = crate::thread::wait_with_cancel(None, Some(token));
+                state = self.inner.state.lock();
+                if state.receiver_closed {
+                    return Err(SendCancelableError::Closed(value.take().unwrap()));
+                }
+                if matches!(outcome, crate::thread::WaitOutcome::Cancelled)
+                    && state
+                        .capacity
+                        .is_some_and(|capacity| state.queue.len() >= capacity)
+                {
+                    return Err(SendCancelableError::Cancelled(value.take().unwrap()));
+                }
+            }
+        }
     }
 
     impl<T> Receiver<T> {
@@ -989,6 +1412,31 @@ pub mod mpsc {
                 self.inner.send_ready.notify_all();
             }
         }
+
+        pub fn recv_cancelable(&self, token: &CancellationToken) -> Result<T, RecvCancelableError> {
+            let mut state = self.inner.state.lock();
+            loop {
+                if let Some(value) = state.queue.pop_front() {
+                    self.inner.send_ready.notify_one();
+                    return Ok(value);
+                }
+                if state.sender_count == 0 || state.receiver_closed {
+                    return Err(RecvCancelableError::Closed);
+                }
+
+                drop(state);
+                let outcome = crate::thread::wait_with_cancel(None, Some(token));
+                state = self.inner.state.lock();
+                if state.sender_count == 0 || state.receiver_closed {
+                    return Err(RecvCancelableError::Closed);
+                }
+                if matches!(outcome, crate::thread::WaitOutcome::Cancelled)
+                    && state.queue.is_empty()
+                {
+                    return Err(RecvCancelableError::Cancelled);
+                }
+            }
+        }
     }
 
     impl<T> Drop for Receiver<T> {
@@ -999,7 +1447,7 @@ pub mod mpsc {
 }
 
 pub mod oneshot {
-    use super::{Condvar, Mutex};
+    use super::{CancellationToken, Condvar, Mutex};
     use alloc::sync::Arc;
     use core::time::Duration;
 
@@ -1034,6 +1482,12 @@ pub mod oneshot {
     pub enum RecvTimeoutError {
         Timeout,
         Closed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RecvCancelableError {
+        Closed,
+        Cancelled,
     }
 
     pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
@@ -1134,6 +1588,33 @@ pub mod oneshot {
                 }
             }
         }
+
+        pub fn recv_cancelable(
+            &mut self,
+            token: &CancellationToken,
+        ) -> Result<T, RecvCancelableError> {
+            let mut state = self.inner.state.lock();
+            loop {
+                match core::mem::replace(&mut *state, State::Consumed) {
+                    State::Value(value) => return Ok(value),
+                    State::SenderDropped | State::ReceiverDropped | State::Consumed => {
+                        *state = State::Consumed;
+                        return Err(RecvCancelableError::Closed);
+                    }
+                    State::Empty => {
+                        *state = State::Empty;
+                        drop(state);
+                        let outcome = crate::thread::wait_with_cancel(None, Some(token));
+                        state = self.inner.state.lock();
+                        if matches!(outcome, crate::thread::WaitOutcome::Cancelled)
+                            && matches!(*state, State::Empty)
+                        {
+                            return Err(RecvCancelableError::Cancelled);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     impl<T> Drop for Receiver<T> {
@@ -1152,5 +1633,19 @@ pub mod oneshot {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CancellationToken;
+
+    #[test]
+    fn test_cancellation_token_cancel_is_idempotent() {
+        let token = CancellationToken::new();
+        assert!(!token.is_cancelled());
+        assert!(token.cancel());
+        assert!(token.is_cancelled());
+        assert!(!token.cancel());
     }
 }

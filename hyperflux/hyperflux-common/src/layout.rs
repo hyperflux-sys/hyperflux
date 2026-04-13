@@ -33,6 +33,9 @@
 //!                     │ Host-owned runtime-capacity block          │
 //!                     │ (stable live-capacity snapshot for guest)  │ 64 B
 //!                     │                                            │
+//!         0x000D_1000 ├────────────────────────────────────────────┤ ← BOOT_CONFIG_BASE
+//!                     │ Boot config region (args/env/blob)         │ 16 KB
+//!                     │                                            │
 //!                     │          (gap, mapped, unused)             │
 //!                     │                                            │
 //!         0x000F_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
@@ -134,6 +137,11 @@ const METRICS_REGION_END: u64 =
 pub const GDT_ADDR: u64 = METRICS_REGION_END;
 pub const GDT_ENTRIES: usize = 3;
 pub const GDT_SIZE: usize = GDT_ENTRIES * 8;
+pub const BOOT_CONFIG_BASE: u64 = 0x0D_1000;
+pub const BOOT_CONFIG_SIZE: usize = 16 * 1024;
+pub const BOOT_CONFIG_MAGIC: u32 = 0x4846_4347; // "HFCG"
+pub const BOOT_CONFIG_VERSION: u16 = 1;
+pub const BOOT_INFO_FLAG_HAS_BOOT_CONFIG: u32 = 1;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
 pub const GUEST_CODE_START: u64 = STACK_TOP;
@@ -220,11 +228,11 @@ const _: () = assert!(
 const _: () = assert!(BOOT_INFO_ADDR >= PT_END);
 const _: () = assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
 const _: () = assert!(METRICS_REGION_END == GDT_ADDR);
-const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= GUEST_CODE_START);
+const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= BOOT_CONFIG_BASE);
 const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE >= GDT_ADDR + GDT_SIZE as u64);
-const _: () = assert!(
-    crate::control::RUNTIME_CAPACITY_BASE + PAGE_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE
-);
+const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE + PAGE_SIZE as u64 <= BOOT_CONFIG_BASE);
+const _: () =
+    assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE);
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);
 const _: () = assert!(max_vcpus_for_default_layout() >= VCPU_ARCHITECTURAL_CAP);
 const _: () = assert!(
@@ -722,6 +730,139 @@ impl MemoryLayout {
     }
 }
 
+/// Boot config region written by the VMM at [`BOOT_CONFIG_BASE`] before guest entry.
+///
+/// The guest reads this immutable region at runtime to expose `args()`,
+/// `env()`, and a raw config blob.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootConfigHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub flags: u16,
+    pub argc: u32,
+    pub envc: u32,
+    pub argv_offset: u32,
+    pub env_offset: u32,
+    pub string_pool_offset: u32,
+    pub blob_offset: u32,
+    pub blob_len: u32,
+    pub reserved: [u8; 28],
+}
+
+impl BootConfigHeader {
+    pub const BYTE_LEN: usize = 64;
+
+    pub const fn empty() -> Self {
+        Self {
+            magic: BOOT_CONFIG_MAGIC,
+            version: BOOT_CONFIG_VERSION,
+            flags: 0,
+            argc: 0,
+            envc: 0,
+            argv_offset: Self::BYTE_LEN as u32,
+            env_offset: Self::BYTE_LEN as u32,
+            string_pool_offset: Self::BYTE_LEN as u32,
+            blob_offset: Self::BYTE_LEN as u32,
+            blob_len: 0,
+            reserved: [0; 28],
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut bytes = [0u8; Self::BYTE_LEN];
+        bytes[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.version.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.argc.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.envc.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.argv_offset.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.env_offset.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.string_pool_offset.to_le_bytes());
+        bytes[28..32].copy_from_slice(&self.blob_offset.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.blob_len.to_le_bytes());
+        bytes[36..64].copy_from_slice(&self.reserved);
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; Self::BYTE_LEN]) -> Self {
+        let mut reserved = [0u8; 28];
+        reserved.copy_from_slice(&bytes[36..64]);
+        Self {
+            magic: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            version: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            flags: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+            argc: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            envc: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            argv_offset: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            env_offset: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+            string_pool_offset: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            blob_offset: u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            blob_len: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
+            reserved,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootConfigArgEntry {
+    pub offset: u32,
+    pub len: u32,
+}
+
+impl BootConfigArgEntry {
+    pub const BYTE_LEN: usize = 8;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut bytes = [0u8; Self::BYTE_LEN];
+        bytes[0..4].copy_from_slice(&self.offset.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.len.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; Self::BYTE_LEN]) -> Self {
+        Self {
+            offset: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            len: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootConfigEnvEntry {
+    pub key_offset: u32,
+    pub key_len: u32,
+    pub value_offset: u32,
+    pub value_len: u32,
+}
+
+impl BootConfigEnvEntry {
+    pub const BYTE_LEN: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut bytes = [0u8; Self::BYTE_LEN];
+        bytes[0..4].copy_from_slice(&self.key_offset.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.key_len.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.value_offset.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.value_len.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; Self::BYTE_LEN]) -> Self {
+        Self {
+            key_offset: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            key_len: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            value_offset: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            value_len: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<BootConfigHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<BootConfigHeader>() == 64);
+
 /// Boot info block written by the VMM at [`BOOT_INFO_ADDR`] before guest entry.
 ///
 /// The guest reads this once at boot to discover the actual VM memory size,
@@ -733,7 +874,10 @@ impl MemoryLayout {
 ///   [10..16] pad
 ///   [16..24] stack_pd_boundary
 ///   [24..32] stack_start
-///   [32..64] reserved
+///   [32..40] config_base
+///   [40..44] config_len
+///   [44..48] flags
+///   [48..64] reserved
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootInfo {
@@ -743,7 +887,10 @@ pub struct BootInfo {
     pub _pad: [u8; 6],
     pub stack_pd_boundary: u64,
     pub stack_start: u64,
-    pub reserved: [u8; 32],
+    pub config_base: u64,
+    pub config_len: u32,
+    pub flags: u32,
+    pub reserved: [u8; 16],
 }
 
 impl BootInfo {
@@ -752,6 +899,9 @@ impl BootInfo {
         num_vcpus: u16,
         stack_pd_boundary: u64,
         stack_start: u64,
+        config_base: u64,
+        config_len: u32,
+        flags: u32,
     ) -> Self {
         Self {
             memory_size,
@@ -759,7 +909,10 @@ impl BootInfo {
             _pad: [0; 6],
             stack_pd_boundary,
             stack_start,
-            reserved: [0; 32],
+            config_base,
+            config_len,
+            flags,
+            reserved: [0; 16],
         }
     }
 
@@ -770,7 +923,10 @@ impl BootInfo {
         bytes[10..16].copy_from_slice(&self._pad);
         bytes[16..24].copy_from_slice(&self.stack_pd_boundary.to_le_bytes());
         bytes[24..32].copy_from_slice(&self.stack_start.to_le_bytes());
-        bytes[32..64].copy_from_slice(&self.reserved);
+        bytes[32..40].copy_from_slice(&self.config_base.to_le_bytes());
+        bytes[40..44].copy_from_slice(&self.config_len.to_le_bytes());
+        bytes[44..48].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[48..64].copy_from_slice(&self.reserved);
         bytes
     }
 
@@ -781,14 +937,20 @@ impl BootInfo {
         pad.copy_from_slice(&bytes[10..16]);
         let stack_pd_boundary = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
         let stack_start = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        let mut reserved = [0u8; 32];
-        reserved.copy_from_slice(&bytes[32..64]);
+        let config_base = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let config_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+        let mut reserved = [0u8; 16];
+        reserved.copy_from_slice(&bytes[48..64]);
         Self {
             memory_size,
             num_vcpus,
             _pad: pad,
             stack_pd_boundary,
             stack_start,
+            config_base,
+            config_len,
+            flags,
             reserved,
         }
     }
@@ -981,13 +1143,24 @@ mod tests {
 
     #[test]
     fn test_boot_info_struct_layout() {
-        let info = BootInfo::new(0x10000000, 0, 0x04200000, STACK_TOP);
+        let info = BootInfo::new(
+            0x10000000,
+            0,
+            0x04200000,
+            STACK_TOP,
+            BOOT_CONFIG_BASE,
+            96,
+            BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
+        );
         assert_eq!(info.memory_size, 0x10000000);
         assert_eq!(info.num_vcpus, 0);
         assert_eq!(info._pad, [0; 6]);
         assert_eq!(info.stack_pd_boundary, 0x04200000);
         assert_eq!(info.stack_start, STACK_TOP);
-        assert_eq!(info.reserved, [0; 32]);
+        assert_eq!(info.config_base, BOOT_CONFIG_BASE);
+        assert_eq!(info.config_len, 96);
+        assert_eq!(info.flags, BOOT_INFO_FLAG_HAS_BOOT_CONFIG);
+        assert_eq!(info.reserved, [0; 16]);
         let bytes = info.to_bytes();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
@@ -1003,7 +1176,16 @@ mod tests {
             u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
             STACK_TOP
         );
-        assert!(bytes[32..64].iter().all(|b| *b == 0));
+        assert_eq!(
+            u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+            BOOT_CONFIG_BASE
+        );
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 96);
+        assert_eq!(
+            u32::from_le_bytes(bytes[44..48].try_into().unwrap()),
+            BOOT_INFO_FLAG_HAS_BOOT_CONFIG
+        );
+        assert!(bytes[48..64].iter().all(|b| *b == 0));
     }
 
     #[test]
@@ -1014,14 +1196,20 @@ mod tests {
         bytes[10..16].fill(0xAB);
         bytes[16..24].copy_from_slice(&0x00A00000u64.to_le_bytes());
         bytes[24..32].copy_from_slice(&STACK_TOP.to_le_bytes());
-        bytes[32..64].fill(0xCD);
+        bytes[32..40].copy_from_slice(&BOOT_CONFIG_BASE.to_le_bytes());
+        bytes[40..44].copy_from_slice(&160u32.to_le_bytes());
+        bytes[44..48].copy_from_slice(&BOOT_INFO_FLAG_HAS_BOOT_CONFIG.to_le_bytes());
+        bytes[48..64].fill(0xCD);
         let info = BootInfo::from_bytes(&bytes);
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.num_vcpus, 4);
         assert_eq!(info._pad, [0xAB; 6]);
         assert_eq!(info.stack_pd_boundary, 0x00A00000);
         assert_eq!(info.stack_start, STACK_TOP);
-        assert_eq!(info.reserved, [0xCD; 32]);
+        assert_eq!(info.config_base, BOOT_CONFIG_BASE);
+        assert_eq!(info.config_len, 160);
+        assert_eq!(info.flags, BOOT_INFO_FLAG_HAS_BOOT_CONFIG);
+        assert_eq!(info.reserved, [0xCD; 16]);
         let out = info.to_bytes();
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x2000000);
         assert_eq!(u16::from_le_bytes(out[8..10].try_into().unwrap()), 4);
@@ -1034,18 +1222,37 @@ mod tests {
             u64::from_le_bytes(out[24..32].try_into().unwrap()),
             STACK_TOP
         );
-        assert!(out[32..64].iter().all(|b| *b == 0xCD));
+        assert_eq!(
+            u64::from_le_bytes(out[32..40].try_into().unwrap()),
+            BOOT_CONFIG_BASE
+        );
+        assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 160);
+        assert_eq!(
+            u32::from_le_bytes(out[44..48].try_into().unwrap()),
+            BOOT_INFO_FLAG_HAS_BOOT_CONFIG
+        );
+        assert!(out[48..64].iter().all(|b| *b == 0xCD));
     }
 
     #[test]
     fn test_boot_info_round_trip_with_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 4, 0x00A00000, STACK_TOP);
+        let info = BootInfo::new(
+            0x2000000,
+            4,
+            0x00A00000,
+            STACK_TOP,
+            BOOT_CONFIG_BASE,
+            BootConfigHeader::BYTE_LEN as u32,
+            BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
+        );
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.memory_size, 0x2000000);
         assert_eq!(decoded.num_vcpus, 4);
         assert_eq!(decoded.stack_pd_boundary, 0x00A00000);
         assert_eq!(decoded.stack_start, STACK_TOP);
+        assert_eq!(decoded.config_base, BOOT_CONFIG_BASE);
+        assert_eq!(decoded.config_len, BootConfigHeader::BYTE_LEN as u32);
     }
 
     #[test]
@@ -1057,11 +1264,21 @@ mod tests {
         assert_eq!(info.num_vcpus, 0);
         assert_eq!(info.stack_pd_boundary, 0);
         assert_eq!(info.stack_start, 0);
+        assert_eq!(info.config_base, 0);
+        assert_eq!(info.config_len, 0);
     }
 
     #[test]
     fn test_boot_info_max_num_vcpus() {
-        let info = BootInfo::new(0x2000000, 256, 0x00A00000, STACK_TOP);
+        let info = BootInfo::new(
+            0x2000000,
+            256,
+            0x00A00000,
+            STACK_TOP,
+            BOOT_CONFIG_BASE,
+            BootConfigHeader::BYTE_LEN as u32,
+            BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
+        );
         let bytes = info.to_bytes();
         let decoded = BootInfo::from_bytes(&bytes);
         assert_eq!(decoded.num_vcpus, 256);
@@ -1071,6 +1288,46 @@ mod tests {
     fn test_boot_info_size_unchanged() {
         assert_eq!(core::mem::size_of::<BootInfo>(), 64);
         assert_eq!(core::mem::align_of::<BootInfo>(), 64);
+    }
+
+    #[test]
+    fn test_boot_config_header_round_trip() {
+        let header = BootConfigHeader {
+            magic: BOOT_CONFIG_MAGIC,
+            version: BOOT_CONFIG_VERSION,
+            flags: 7,
+            argc: 2,
+            envc: 3,
+            argv_offset: 64,
+            env_offset: 80,
+            string_pool_offset: 128,
+            blob_offset: 192,
+            blob_len: 24,
+            reserved: [0xAB; 28],
+        };
+
+        let decoded = BootConfigHeader::from_bytes(&header.to_bytes());
+        assert_eq!(decoded, header);
+    }
+
+    #[test]
+    fn test_boot_config_entries_round_trip() {
+        let arg = BootConfigArgEntry { offset: 96, len: 5 };
+        assert_eq!(BootConfigArgEntry::from_bytes(&arg.to_bytes()), arg);
+
+        let env = BootConfigEnvEntry {
+            key_offset: 128,
+            key_len: 3,
+            value_offset: 136,
+            value_len: 7,
+        };
+        assert_eq!(BootConfigEnvEntry::from_bytes(&env.to_bytes()), env);
+    }
+
+    #[test]
+    fn test_boot_config_region_fits_before_control_plane() {
+        assert!(BOOT_CONFIG_BASE >= GDT_ADDR + GDT_SIZE as u64);
+        assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE);
     }
 
     #[test]
@@ -1168,14 +1425,22 @@ mod tests {
 
     #[test]
     fn test_boot_info_stack_pd_boundary_round_trip() {
-        let info = BootInfo::new(0x2000000, 4, 0x00A00000, STACK_TOP);
+        let info = BootInfo::new(0x2000000, 4, 0x00A00000, STACK_TOP, BOOT_CONFIG_BASE, 0, 0);
         let decoded = BootInfo::from_bytes(&info.to_bytes());
         assert_eq!(decoded.stack_pd_boundary, 0x00A00000);
     }
 
     #[test]
     fn test_boot_info_stack_start_round_trip() {
-        let info = BootInfo::new(0x2000000, 4, 0x00A00000, 0x0010_0000);
+        let info = BootInfo::new(
+            0x2000000,
+            4,
+            0x00A00000,
+            0x0010_0000,
+            BOOT_CONFIG_BASE,
+            0,
+            0,
+        );
         let decoded = BootInfo::from_bytes(&info.to_bytes());
         assert_eq!(decoded.stack_start, 0x0010_0000);
     }

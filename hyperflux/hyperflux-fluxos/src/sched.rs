@@ -664,6 +664,7 @@ impl Scheduler {
                     park_permit: AtomicBool::new(false),
                     park_timed_out: AtomicBool::new(false),
                     wait_queue_waiting: AtomicBool::new(false),
+                    cancel_waiting: AtomicBool::new(false),
                     parked_deadline_tsc: core::sync::atomic::AtomicUsize::new(0),
                     task_class: core::sync::atomic::AtomicU8::new(
                         crate::thread::TaskClass::Default.as_u8(),
@@ -672,6 +673,7 @@ impl Scheduler {
                     placement: core::sync::atomic::AtomicU8::new(ThreadPlacement::Movable.as_u8()),
                     pinned_vcpu: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                     next: ptr::null_mut(),
+                    cancel_next: ptr::null_mut(),
                     sleep_next: ptr::null_mut(),
                     home_vcpu_hint: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                 },
@@ -1447,12 +1449,14 @@ unsafe fn prepare_thread_context(
         (*thread).park_permit.store(false, Ordering::Release);
         (*thread).park_timed_out.store(false, Ordering::Release);
         (*thread).wait_queue_waiting.store(false, Ordering::Release);
+        (*thread).cancel_waiting.store(false, Ordering::Release);
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
         (*thread)
             .placement
             .store(placement.as_u8(), Ordering::Release);
         (*thread).pinned_vcpu.store(bound_vcpu, Ordering::Release);
         (*thread).next = ptr::null_mut();
+        (*thread).cancel_next = ptr::null_mut();
         (*thread).sleep_next = ptr::null_mut();
         (*thread)
             .home_vcpu_hint

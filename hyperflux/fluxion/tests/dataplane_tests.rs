@@ -2549,6 +2549,7 @@ fn test_cmd_bench_metrics_includes_startup_breakdown_and_provenance() {
         num_vcpus: 1,
         memory_size: 8 * 1024 * 1024,
         host_tsc_khz: 3_200_000,
+        ..VmConfig::default()
     };
     let mut vm = ManagedVm::new(0, config).expect("create managed vm");
     vm.test_set_startup_timestamps(hyperflux_vmm::metrics::StartupHostTimestamps {

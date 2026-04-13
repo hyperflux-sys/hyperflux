@@ -1,5 +1,23 @@
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+static FLUXOS_BOOT_CONFIG_BASE: AtomicU64 = AtomicU64::new(0);
+static FLUXOS_BOOT_CONFIG_LEN: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn init_boot_config(base: u64, len: usize) {
+    FLUXOS_BOOT_CONFIG_BASE.store(base, Ordering::Release);
+    FLUXOS_BOOT_CONFIG_LEN.store(len, Ordering::Release);
+}
+
 pub mod runtime {
+    use core::sync::atomic::Ordering;
     use core::time::Duration;
+
+    use super::{FLUXOS_BOOT_CONFIG_BASE, FLUXOS_BOOT_CONFIG_LEN};
+    use crate::sync::CancellationToken;
+    use hyperflux_common::{
+        BOOT_CONFIG_MAGIC, BOOT_CONFIG_VERSION, BootConfigArgEntry, BootConfigEnvEntry,
+        BootConfigHeader,
+    };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct CapacitySnapshot {
@@ -7,6 +25,77 @@ pub mod runtime {
         pub active_vcpus: usize,
         pub quiesced_vcpus: usize,
         pub generation: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Args<'a> {
+        config: &'a [u8],
+        header: Option<BootConfigHeader>,
+        index: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Env<'a> {
+        config: &'a [u8],
+        header: Option<BootConfigHeader>,
+        index: u32,
+    }
+
+    fn boot_config_slice() -> &'static [u8] {
+        let base = FLUXOS_BOOT_CONFIG_BASE.load(Ordering::Acquire);
+        let len = FLUXOS_BOOT_CONFIG_LEN.load(Ordering::Acquire);
+        if base == 0 || len == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(base as *const u8, len) }
+        }
+    }
+
+    fn boot_config_header(config: &[u8]) -> Option<BootConfigHeader> {
+        if config.len() < BootConfigHeader::BYTE_LEN {
+            return None;
+        }
+        let header =
+            BootConfigHeader::from_bytes(config[0..BootConfigHeader::BYTE_LEN].try_into().unwrap());
+        (header.magic == BOOT_CONFIG_MAGIC && header.version == BOOT_CONFIG_VERSION)
+            .then_some(header)
+    }
+
+    fn arg_entry(
+        config: &[u8],
+        header: BootConfigHeader,
+        index: u32,
+    ) -> Option<BootConfigArgEntry> {
+        if index >= header.argc {
+            return None;
+        }
+        let start = header.argv_offset as usize + index as usize * BootConfigArgEntry::BYTE_LEN;
+        let end = start + BootConfigArgEntry::BYTE_LEN;
+        config
+            .get(start..end)
+            .map(|bytes| BootConfigArgEntry::from_bytes(bytes.try_into().unwrap()))
+    }
+
+    fn env_entry(
+        config: &[u8],
+        header: BootConfigHeader,
+        index: u32,
+    ) -> Option<BootConfigEnvEntry> {
+        if index >= header.envc {
+            return None;
+        }
+        let start = header.env_offset as usize + index as usize * BootConfigEnvEntry::BYTE_LEN;
+        let end = start + BootConfigEnvEntry::BYTE_LEN;
+        config
+            .get(start..end)
+            .map(|bytes| BootConfigEnvEntry::from_bytes(bytes.try_into().unwrap()))
+    }
+
+    fn slice_utf8<'a>(config: &'a [u8], offset: u32, len: u32) -> Option<&'a str> {
+        let start = offset as usize;
+        let end = start + len as usize;
+        let bytes = config.get(start..end)?;
+        core::str::from_utf8(bytes).ok()
     }
 
     fn count_mask_bits(mask: u64, configured_vcpus: usize) -> usize {
@@ -49,6 +138,71 @@ pub mod runtime {
             active_vcpus: count_mask_bits(snapshot.active_mask, configured_vcpus),
             quiesced_vcpus: count_mask_bits(snapshot.quiesced_mask, configured_vcpus),
             generation: snapshot.generation,
+        }
+    }
+
+    pub fn args() -> Args<'static> {
+        let config = boot_config_slice();
+        Args {
+            config,
+            header: boot_config_header(config),
+            index: 0,
+        }
+    }
+
+    pub fn env() -> Env<'static> {
+        let config = boot_config_slice();
+        Env {
+            config,
+            header: boot_config_header(config),
+            index: 0,
+        }
+    }
+
+    pub fn env_var(key: &str) -> Option<&'static str> {
+        env().find_map(|(candidate, value)| (candidate == key).then_some(value))
+    }
+
+    pub fn config_blob() -> &'static [u8] {
+        let config = boot_config_slice();
+        let Some(header) = boot_config_header(config) else {
+            return &[];
+        };
+        let start = header.blob_offset as usize;
+        let end = start + header.blob_len as usize;
+        config.get(start..end).unwrap_or(&[])
+    }
+
+    pub fn shutdown_token() -> CancellationToken {
+        crate::sync::shutdown_token()
+    }
+
+    pub fn signal_shutdown() {
+        let _ = shutdown_token().cancel();
+    }
+
+    impl<'a> Iterator for Args<'a> {
+        type Item = &'a str;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let header = self.header?;
+            let entry = arg_entry(self.config, header, self.index)?;
+            self.index += 1;
+            slice_utf8(self.config, entry.offset, entry.len)
+        }
+    }
+
+    impl<'a> Iterator for Env<'a> {
+        type Item = (&'a str, &'a str);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let header = self.header?;
+            let entry = env_entry(self.config, header, self.index)?;
+            self.index += 1;
+            Some((
+                slice_utf8(self.config, entry.key_offset, entry.key_len)?,
+                slice_utf8(self.config, entry.value_offset, entry.value_len)?,
+            ))
         }
     }
 }

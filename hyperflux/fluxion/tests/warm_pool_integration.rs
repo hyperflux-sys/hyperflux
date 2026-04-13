@@ -66,6 +66,7 @@ fn test_vm_config() -> VmConfig {
         num_vcpus: 1,
         memory_size: TEST_MEMORY,
         host_tsc_khz: HOST_TSC_KHZ,
+        ..VmConfig::default()
     }
 }
 
@@ -617,6 +618,7 @@ fn test_warm_boot_multi_vcpu_pinning() {
             num_vcpus: 2,
             memory_size: TEST_MEMORY,
             host_tsc_khz: HOST_TSC_KHZ,
+            ..VmConfig::default()
         },
         VmPriorityClass::BestEffort,
         VmSchedulingConfig::default(),

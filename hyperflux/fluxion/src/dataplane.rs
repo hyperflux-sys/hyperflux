@@ -346,6 +346,7 @@ impl Dataplane {
             num_vcpus,
             memory_size: (memory_mb as u64) * 1024 * 1024,
             host_tsc_khz: self.host_tsc_khz,
+            ..hyperflux_vmm::vm::VmConfig::default()
         };
         let create_started_tsc = host_tsc_now_fence();
 

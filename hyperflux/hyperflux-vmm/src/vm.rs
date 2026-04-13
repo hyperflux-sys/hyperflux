@@ -14,8 +14,10 @@ use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
-    BOOT_INFO_ADDR, CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    BOOT_CONFIG_BASE, BOOT_CONFIG_MAGIC, BOOT_CONFIG_SIZE, BOOT_CONFIG_VERSION, BOOT_INFO_ADDR,
+    BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader,
+    CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY,
+    MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::NET_REGION_SIZE,
 };
@@ -29,6 +31,9 @@ pub struct VmConfig {
     pub num_vcpus: usize,
     pub memory_size: u64,
     pub host_tsc_khz: u64,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub config_blob: Vec<u8>,
 }
 
 impl Default for VmConfig {
@@ -37,6 +42,9 @@ impl Default for VmConfig {
             num_vcpus: 1,
             memory_size: 0x2000000,
             host_tsc_khz: crate::control::detect_host_tsc_khz(),
+            args: Vec::new(),
+            env: Vec::new(),
+            config_blob: Vec::new(),
         }
     }
 }
@@ -102,6 +110,129 @@ pub struct Vm {
 }
 
 impl Vm {
+    fn encode_boot_config(config: &VmConfig) -> Result<(Vec<u8>, u32)> {
+        let argc = config.args.len() as u32;
+        let envc = config.env.len() as u32;
+        let argv_offset = BootConfigHeader::BYTE_LEN;
+        let env_offset = argv_offset + config.args.len() * BootConfigArgEntry::BYTE_LEN;
+        let string_pool_offset = env_offset + config.env.len() * BootConfigEnvEntry::BYTE_LEN;
+        let mut payload = vec![0u8; BOOT_CONFIG_SIZE];
+        let mut cursor = string_pool_offset;
+        let mut arg_entries = Vec::with_capacity(config.args.len());
+        let mut env_entries = Vec::with_capacity(config.env.len());
+
+        for arg in &config.args {
+            let bytes = arg.as_bytes();
+            let end = cursor + bytes.len();
+            if end > BOOT_CONFIG_SIZE {
+                return Err(Error::InvalidConfig(format!(
+                    "boot config exceeds {} bytes while encoding argv",
+                    BOOT_CONFIG_SIZE
+                )));
+            }
+            payload[cursor..end].copy_from_slice(bytes);
+            arg_entries.push(BootConfigArgEntry {
+                offset: cursor as u32,
+                len: bytes.len() as u32,
+            });
+            cursor = end;
+        }
+
+        for (key, value) in &config.env {
+            let key_bytes = key.as_bytes();
+            let key_end = cursor + key_bytes.len();
+            if key_end > BOOT_CONFIG_SIZE {
+                return Err(Error::InvalidConfig(format!(
+                    "boot config exceeds {} bytes while encoding env key",
+                    BOOT_CONFIG_SIZE
+                )));
+            }
+            payload[cursor..key_end].copy_from_slice(key_bytes);
+            let key_offset = cursor as u32;
+            cursor = key_end;
+
+            let value_bytes = value.as_bytes();
+            let value_end = cursor + value_bytes.len();
+            if value_end > BOOT_CONFIG_SIZE {
+                return Err(Error::InvalidConfig(format!(
+                    "boot config exceeds {} bytes while encoding env value",
+                    BOOT_CONFIG_SIZE
+                )));
+            }
+            payload[cursor..value_end].copy_from_slice(value_bytes);
+            env_entries.push(BootConfigEnvEntry {
+                key_offset,
+                key_len: key_bytes.len() as u32,
+                value_offset: cursor as u32,
+                value_len: value_bytes.len() as u32,
+            });
+            cursor = value_end;
+        }
+
+        let blob_offset = cursor;
+        let blob_end = blob_offset + config.config_blob.len();
+        if blob_end > BOOT_CONFIG_SIZE {
+            return Err(Error::InvalidConfig(format!(
+                "boot config exceeds {} bytes while encoding config blob",
+                BOOT_CONFIG_SIZE
+            )));
+        }
+        payload[blob_offset..blob_end].copy_from_slice(&config.config_blob);
+
+        let header = BootConfigHeader {
+            magic: BOOT_CONFIG_MAGIC,
+            version: BOOT_CONFIG_VERSION,
+            flags: 0,
+            argc,
+            envc,
+            argv_offset: argv_offset as u32,
+            env_offset: env_offset as u32,
+            string_pool_offset: string_pool_offset as u32,
+            blob_offset: blob_offset as u32,
+            blob_len: config.config_blob.len() as u32,
+            reserved: [0; 28],
+        };
+        payload[0..BootConfigHeader::BYTE_LEN].copy_from_slice(&header.to_bytes());
+
+        let mut argv_cursor = argv_offset;
+        for entry in arg_entries {
+            payload[argv_cursor..argv_cursor + BootConfigArgEntry::BYTE_LEN]
+                .copy_from_slice(&entry.to_bytes());
+            argv_cursor += BootConfigArgEntry::BYTE_LEN;
+        }
+
+        let mut env_cursor = env_offset;
+        for entry in env_entries {
+            payload[env_cursor..env_cursor + BootConfigEnvEntry::BYTE_LEN]
+                .copy_from_slice(&entry.to_bytes());
+            env_cursor += BootConfigEnvEntry::BYTE_LEN;
+        }
+
+        Ok((payload, blob_end.max(BootConfigHeader::BYTE_LEN) as u32))
+    }
+
+    fn write_boot_metadata(
+        memory: &mut MemoryRegion,
+        config: &VmConfig,
+        stack_pd_boundary_addr: u64,
+        stack_start: u64,
+    ) -> Result<()> {
+        let (boot_config, boot_config_len) = Self::encode_boot_config(config)?;
+        memory.write_at(BOOT_CONFIG_BASE, &boot_config)?;
+
+        debug_assert!(config.num_vcpus <= u16::MAX as usize);
+        let boot_info = BootInfo::new(
+            config.memory_size,
+            config.num_vcpus as u16,
+            stack_pd_boundary_addr,
+            stack_start,
+            BOOT_CONFIG_BASE,
+            boot_config_len,
+            BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
+        );
+        memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())
+    }
+
     fn install_boot_gdt(memory: &mut MemoryRegion) -> Result<()> {
         let mut gdt = [0u8; GDT_SIZE];
         for (index, descriptor) in [GDT_NULL, GDT_CODE64, GDT_DATA64].into_iter().enumerate() {
@@ -151,15 +282,12 @@ impl Vm {
         setup_identity_page_tables(&mut memory, config.memory_size)?;
         Self::install_boot_gdt(&mut memory)?;
 
-        // Write boot info so FluxOS discovers actual memory size at boot
-        debug_assert!(config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(
-            config.memory_size,
-            config.num_vcpus as u16,
+        Self::write_boot_metadata(
+            &mut memory,
+            &config,
             stack_pd_boundary(config.memory_size),
             STACK_TOP,
-        );
-        memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
+        )?;
 
         map_memory_region(
             &vm_fd,
@@ -228,14 +356,12 @@ impl Vm {
             )));
         }
         finalize_binary_layout(&mut self.memory, binary_pd_count, stack_pd_count)?;
-        debug_assert!(self.config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(
-            self.config.memory_size,
-            self.config.num_vcpus as u16,
+        Self::write_boot_metadata(
+            &mut self.memory,
+            &self.config,
             stack_pd_boundary,
             binary_end,
-        );
-        self.memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())
+        )
     }
 
     pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf> {
@@ -500,15 +626,12 @@ impl Vm {
 
         // Rebuild deterministic structures for new config
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
-        debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(
-            new_config.memory_size,
-            new_config.num_vcpus as u16,
+        Self::write_boot_metadata(
+            &mut self.memory,
+            &new_config,
             stack_pd_boundary(new_config.memory_size),
             STACK_TOP,
-        );
-        self.memory
-            .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
+        )?;
         Self::install_boot_gdt(&mut self.memory)?;
 
         // Rebuild control plane and net backend for new vCPU count
@@ -539,15 +662,12 @@ impl Vm {
     /// warm EPT entries for fast boot regardless of allocation strategy.
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
-        debug_assert!(new_config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(
-            new_config.memory_size,
-            new_config.num_vcpus as u16,
+        Self::write_boot_metadata(
+            &mut self.memory,
+            &new_config,
             stack_pd_boundary(new_config.memory_size),
             STACK_TOP,
-        );
-        self.memory
-            .write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())?;
+        )?;
         Self::install_boot_gdt(&mut self.memory)?;
 
         self.control = ControlPlane::new(
@@ -676,7 +796,10 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperflux_common::layout::binary_end_aligned;
+    use hyperflux_common::{
+        BOOT_CONFIG_BASE, BOOT_INFO_ADDR, BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BootConfigArgEntry,
+        BootConfigEnvEntry, BootConfigHeader, layout::binary_end_aligned,
+    };
 
     fn guest_code_hlt_loop() -> Vec<u8> {
         vec![0xf4, 0xeb, 0xfd]
@@ -802,6 +925,102 @@ mod tests {
         let offset = BOOT_INFO_ADDR as usize;
         let memory_size = u64::from_le_bytes(mem[offset..offset + 8].try_into().unwrap());
         assert_eq!(memory_size, 0x10000000);
+    }
+
+    #[test]
+    fn test_encode_boot_config_empty_payload_has_header_only() {
+        let (payload, used_len) =
+            Vm::encode_boot_config(&VmConfig::default()).expect("encode empty boot config");
+        let header = BootConfigHeader::from_bytes(
+            payload[0..BootConfigHeader::BYTE_LEN].try_into().unwrap(),
+        );
+
+        assert_eq!(used_len as usize, BootConfigHeader::BYTE_LEN);
+        assert_eq!(header.magic, hyperflux_common::BOOT_CONFIG_MAGIC);
+        assert_eq!(header.version, hyperflux_common::BOOT_CONFIG_VERSION);
+        assert_eq!(header.argc, 0);
+        assert_eq!(header.envc, 0);
+        assert_eq!(header.blob_len, 0);
+    }
+
+    #[test]
+    fn test_encode_boot_config_rejects_over_budget_payload() {
+        let config = VmConfig {
+            config_blob: vec![0u8; hyperflux_common::BOOT_CONFIG_SIZE + 1],
+            ..VmConfig::default()
+        };
+        let error = Vm::encode_boot_config(&config).expect_err("oversized boot config should fail");
+        assert!(
+            error
+                .to_string()
+                .contains(&hyperflux_common::BOOT_CONFIG_SIZE.to_string()),
+            "error should mention the boot config budget"
+        );
+    }
+
+    #[test]
+    fn test_boot_info_contains_config_locator_and_boot_config_payload() {
+        let config = VmConfig {
+            args: vec![
+                "guest-app".to_string(),
+                "--mode".to_string(),
+                "serve".to_string(),
+            ],
+            env: vec![("MODE".to_string(), "serve".to_string())],
+            config_blob: b"guest-config-v1".to_vec(),
+            ..VmConfig::default()
+        };
+        let vm = Vm::new(config.clone()).expect("vm with boot config should build");
+        let mem = vm.memory.as_slice();
+
+        let boot_info = hyperflux_common::layout::BootInfo::from_bytes(
+            mem[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(boot_info.config_base, BOOT_CONFIG_BASE);
+        assert!(boot_info.flags & BOOT_INFO_FLAG_HAS_BOOT_CONFIG != 0);
+        assert!(boot_info.config_len as usize >= BootConfigHeader::BYTE_LEN);
+
+        let header = BootConfigHeader::from_bytes(
+            mem[BOOT_CONFIG_BASE as usize..BOOT_CONFIG_BASE as usize + BootConfigHeader::BYTE_LEN]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(header.argc, 3);
+        assert_eq!(header.envc, 1);
+        assert_eq!(header.blob_len, config.config_blob.len() as u32);
+
+        let first_arg = BootConfigArgEntry::from_bytes(
+            mem[BOOT_CONFIG_BASE as usize + header.argv_offset as usize
+                ..BOOT_CONFIG_BASE as usize
+                    + header.argv_offset as usize
+                    + BootConfigArgEntry::BYTE_LEN]
+                .try_into()
+                .unwrap(),
+        );
+        let first_arg_bytes = &mem[BOOT_CONFIG_BASE as usize + first_arg.offset as usize
+            ..BOOT_CONFIG_BASE as usize + first_arg.offset as usize + first_arg.len as usize];
+        assert_eq!(core::str::from_utf8(first_arg_bytes).unwrap(), "guest-app");
+
+        let first_env = BootConfigEnvEntry::from_bytes(
+            mem[BOOT_CONFIG_BASE as usize + header.env_offset as usize
+                ..BOOT_CONFIG_BASE as usize
+                    + header.env_offset as usize
+                    + BootConfigEnvEntry::BYTE_LEN]
+                .try_into()
+                .unwrap(),
+        );
+        let key_bytes = &mem[BOOT_CONFIG_BASE as usize + first_env.key_offset as usize
+            ..BOOT_CONFIG_BASE as usize
+                + first_env.key_offset as usize
+                + first_env.key_len as usize];
+        let value_bytes = &mem[BOOT_CONFIG_BASE as usize + first_env.value_offset as usize
+            ..BOOT_CONFIG_BASE as usize
+                + first_env.value_offset as usize
+                + first_env.value_len as usize];
+        assert_eq!(core::str::from_utf8(key_bytes).unwrap(), "MODE");
+        assert_eq!(core::str::from_utf8(value_bytes).unwrap(), "serve");
     }
 
     #[test]

@@ -23,6 +23,8 @@ Provides common definitions for memory layout, page table structures, control pl
 - `GUEST_PHYS_START`: 0x0 - Guest physical memory start
 - `GDT_ADDR`: 0xC8000 - GDT base (const-computed ≈ 0xC8000)
 - `RUNTIME_CAPACITY_BASE`: 0xD0000 - Host-owned runtime-capacity block
+- `BOOT_CONFIG_BASE`: 0xD1000 - Guest boot config region
+- `BOOT_CONFIG_SIZE`: 16 KB - Fixed argv/env/blob payload budget
 - `GUEST_CODE_START`: 0x200000 - Where guest code is loaded (const-computed ≈ 0x200000)
 - `STACK_TOP`: 0x200000 - Top of vCPU 0's boot stack (2MB)
 - `CONTROL_PLANE_BASE`: 0xF0000 - Base address for vCPU control blocks
@@ -54,7 +56,17 @@ Provides common definitions for memory layout, page table structures, control pl
 | 10     | `_pad`               | Alignment padding (6 bytes)                         |
 | 16     | `stack_pd_boundary`  | Address where the stack PD region ENDS and heap begins. = STACK_TOP + stack_pd_count(M) × HUGE_PAGE_SIZE (LOW-ish address) |
 | 24     | `stack_start`        | Runtime binary end / thread-stack pool start        |
-| 32     | `reserved`           | 32-byte reserved budget                             |
+| 32     | `config_base`        | Boot config region base address                     |
+| 40     | `config_len`         | Bytes of valid boot config payload                  |
+| 44     | `flags`              | Boot-info / config flags                            |
+| 48     | `reserved`           | 16-byte reserved budget                             |
+
+**Boot config payload**:
+- `BootConfigHeader` (64 bytes, cache-line aligned)
+- argv table of `(offset,len)` entries
+- env table of `(key_offset,key_len,value_offset,value_len)` entries
+- UTF-8 string pool
+- raw config blob bytes
 
 **Functions:**
 - `stack_pd_count(memory_size)` - Number of PD entries reserved for stacks (25% of memory)
@@ -118,6 +130,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `control_block_addr(vcpu_id)` - Calculates address of a vCPU's control block
 - `metrics()` - Returns a named `VcpuControlMetrics` snapshot
 - `runtime_capacity_block_addr()` - Returns the fixed address of the host-owned runtime-capacity block
+- Boot config helpers: `BootConfigHeader`, `BootConfigArgEntry`, `BootConfigEnvEntry`
 
 **Ownership contract:**
 - `command` is host-owned and guest-readable

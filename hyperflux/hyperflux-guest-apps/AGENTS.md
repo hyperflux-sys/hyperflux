@@ -27,6 +27,9 @@ hyperflux-guest-apps/
     ├── api/                 # FluxOS API contract fixtures
     │   ├── thread_advisory.rs # Stable thread/runtime/advisory coverage
     │   ├── runtime_capacity.rs # Stable live-capacity reporting / wait coverage
+    │   ├── runtime_config.rs   # Stable boot config / args/env/blob coverage
+    │   ├── cancellation.rs     # Stable cancellation / shutdown / join coverage
+    │   ├── time_plus_interval.rs # Stable deadline / ticker / monotonic time coverage
     │   ├── blocking_time.rs   # park/unpark + timeout/sleep coverage
     │   ├── sync.rs            # WaitQueue / sync / coordination coverage
     │   ├── channels.rs        # mpsc / oneshot coverage
@@ -57,6 +60,9 @@ hyperflux-guest-apps/
 | `api_sync` | `entry!(main)` | `WaitQueue`, timeout variants, `Barrier`, `Semaphore`, and `Once` contract coverage |
 | `api_channels` | `entry!(main)` | `mpsc` close/full/timeout behavior plus `oneshot` close, timeout, and retry-friendly receive cases |
 | `api_runtime_capacity` | `entry!(main)` | Stable timeout/no-change coverage for `wait_for_capacity_change()` plus configured/live snapshot reads |
+| `api_runtime_config` | `entry!(main)` | Boot-time `args()`, `env()`, `env_var()`, and `config_blob()` coverage for empty and populated configs |
+| `api_cancellation` | `entry!(main)` | `CancellationToken`, shutdown token, cancelable joins, cancelable sleeps, and cancelable channel waits |
+| `api_time_plus_interval` | `entry!(main)` | `Deadline`, `Interval`, `ticker`, monotonic semantics, and cancelable ticker coverage |
 | `runtime_capacity_change_probe` | `entry!(main)` | Interactive host-driven runtime-capacity change probe used by control-plane regressions |
 | `api_net_client` | `entry!(main)` | `Ipv4Addr` / `SocketAddrV4`, `tcp_connect`, `connect_raw`, `try_send`, `try_recv`, `conn_id`, and explicit close |
 | `api_net_listener` | `entry!(main)` | `TcpListener::bind`, `tcp_listen`, `try_accept`, `accept`, guest-server I/O, and explicit close |
@@ -115,13 +121,14 @@ fn worker() {
 | `current()` / `UnparkHandle::unpark()` | `hyperflux_fluxos::thread` | Current-thread inspection and explicit wake handles |
 | `Mutex`, `Condvar`, `Notify` | `hyperflux_fluxos::sync` | Stable blocked coordination primitives |
 | `WaitQueue`, `Barrier`, `Semaphore`, `Once` | `hyperflux_fluxos::sync` | Stable blocked coordination and one-time init primitives |
-| `mpsc`, `oneshot` | `hyperflux_fluxos::sync` | Guest-local channels |
-| `sleep`, `sleep_until`, `Instant` | `hyperflux_fluxos::time` | Guest-local timing and deadline helpers |
+| `CancellationToken` | `hyperflux_fluxos::sync` | Guest-local cooperative cancellation and shutdown propagation |
+| `mpsc`, `oneshot` | `hyperflux_fluxos::sync` | Guest-local channels with close/timeout/cancel-aware variants |
+| `sleep`, `sleep_until`, `Instant`, `Deadline`, `Interval` | `hyperflux_fluxos::time` | Guest-local monotonic timing, deadlines, and ticker helpers |
 | `tcp_connect`, `tcp_listen` | `hyperflux_fluxos::net` | Convenience wrappers for typed connect/listen |
 | `serial_println!()` | `hyperflux_fluxos` | Print to serial port (0x3f8) |
 | `TcpStream::connect()` | `hyperflux_fluxos::net` | Typed TCP connect via `SocketAddrV4` |
 | `TcpListener::bind()` | `hyperflux_fluxos::net` | TCP listen via VMM |
-| `fluxos::runtime::{configured_vcpus,max_vcpus,capacity,wait_for_capacity_change}` | `hyperflux_fluxos::fluxos::runtime` | Stable configured-count plus live runtime-capacity reporting |
+| `fluxos::runtime::{configured_vcpus,max_vcpus,capacity,wait_for_capacity_change,args,env,env_var,config_blob,shutdown_token,signal_shutdown}` | `hyperflux_fluxos::fluxos::runtime` | Stable runtime-capacity, boot config, and cooperative shutdown surface |
 | `fluxos::advisory::*` | `hyperflux_fluxos::fluxos::advisory` | Stable guest-local task-class and parallelism hints |
 | `hint::spin_loop()` | `hyperflux_fluxos::hint` | Stable CPU spin hint |
 | `current_vcpu_id()` | `hyperflux_fluxos::fluxos::experimental` | Experimental vCPU inspection for probes/tests |

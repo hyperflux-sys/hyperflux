@@ -8,6 +8,8 @@ use hyperflux_common::{
     RuntimeCapacitySnapshot,
 };
 
+use crate::sync::{CancellationToken, Cancelled};
+
 pub const THREAD_STACK_SIZE: usize = 64 * 1024;
 const CAPACITY_WAIT_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
@@ -239,11 +241,19 @@ impl JoinState {
         !ptr.is_null() && unsafe { &*ptr }.done.load(Ordering::Acquire)
     }
 
-    pub(crate) unsafe fn register_waiter(ptr: *mut Self, waiter: *mut Thread) {
+    pub(crate) unsafe fn try_register_waiter(ptr: *mut Self, waiter: *mut Thread) -> bool {
         if ptr.is_null() {
-            return;
+            return true;
         }
-        unsafe { &*ptr }.waiter.store(waiter, Ordering::Release);
+        let state = unsafe { &*ptr };
+        let current = state.waiter.load(Ordering::Acquire);
+        if current == waiter {
+            return true;
+        }
+        state
+            .waiter
+            .compare_exchange(ptr::null_mut(), waiter, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub(crate) unsafe fn clear_waiter(ptr: *mut Self, waiter: *mut Thread) {
@@ -280,6 +290,45 @@ impl ParkTimeoutResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Ready,
+    TimedOut,
+    Cancelled,
+}
+
+pub(crate) fn wait_with_cancel(
+    timeout: Option<Duration>,
+    token: Option<&CancellationToken>,
+) -> WaitOutcome {
+    let current = crate::sched::current_thread_ptr();
+    assert!(
+        !current.is_null(),
+        "cancel-aware waits require a running guest thread"
+    );
+
+    if let Some(token) = token {
+        if token.is_cancelled() || !token.register_waiter(current) {
+            return WaitOutcome::Cancelled;
+        }
+    }
+
+    let timed_out = crate::sched::park_current(timeout);
+
+    if let Some(token) = token {
+        token.unregister_waiter(current);
+        if token.is_cancelled() {
+            return WaitOutcome::Cancelled;
+        }
+    }
+
+    if timed_out {
+        WaitOutcome::TimedOut
+    } else {
+        WaitOutcome::Ready
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct UnparkHandle {
     thread: *mut Thread,
@@ -308,9 +357,132 @@ pub struct JoinHandle {
     join_state: *mut JoinState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryJoinError {
+    Pending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinTimeoutError {
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinWaitError {
+    TimedOut,
+    Cancelled,
+}
+
 impl JoinHandle {
     pub(crate) fn new(join_state: *mut JoinState) -> Self {
         Self { join_state }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        unsafe { JoinState::done(self.join_state) }
+    }
+
+    pub fn try_join(&self) -> Result<(), TryJoinError> {
+        if self.is_finished() {
+            Ok(())
+        } else {
+            Err(TryJoinError::Pending)
+        }
+    }
+
+    pub fn join_timeout(&self, duration: Duration) -> Result<(), JoinTimeoutError> {
+        let join_state = self.join_state;
+        if join_state.is_null() || unsafe { JoinState::done(join_state) } {
+            return Ok(());
+        }
+
+        let waiter = crate::sched::current_thread_ptr();
+        assert!(
+            !waiter.is_null(),
+            "join_timeout() requires a running guest thread"
+        );
+        assert!(
+            unsafe { JoinState::try_register_waiter(join_state, waiter) },
+            "concurrent join waiters are not supported"
+        );
+
+        let timed_out = crate::sched::park_current(Some(duration));
+        unsafe {
+            JoinState::clear_waiter(join_state, waiter);
+        }
+        if unsafe { JoinState::done(join_state) } || !timed_out {
+            Ok(())
+        } else {
+            Err(JoinTimeoutError::TimedOut)
+        }
+    }
+
+    pub fn join_cancelable(&self, token: &CancellationToken) -> Result<(), Cancelled> {
+        let join_state = self.join_state;
+        if join_state.is_null() || unsafe { JoinState::done(join_state) } {
+            return Ok(());
+        }
+
+        let waiter = crate::sched::current_thread_ptr();
+        assert!(
+            !waiter.is_null(),
+            "join_cancelable() requires a running guest thread"
+        );
+        assert!(
+            unsafe { JoinState::try_register_waiter(join_state, waiter) },
+            "concurrent join waiters are not supported"
+        );
+
+        let outcome = wait_with_cancel(None, Some(token));
+        unsafe {
+            JoinState::clear_waiter(join_state, waiter);
+        }
+        if unsafe { JoinState::done(join_state) } {
+            Ok(())
+        } else if matches!(outcome, WaitOutcome::Cancelled) {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn join_timeout_cancelable(
+        &self,
+        duration: Duration,
+        token: &CancellationToken,
+    ) -> Result<(), JoinWaitError> {
+        let join_state = self.join_state;
+        if join_state.is_null() || unsafe { JoinState::done(join_state) } {
+            return Ok(());
+        }
+
+        let waiter = crate::sched::current_thread_ptr();
+        assert!(
+            !waiter.is_null(),
+            "join_timeout_cancelable() requires a running guest thread"
+        );
+        assert!(
+            unsafe { JoinState::try_register_waiter(join_state, waiter) },
+            "concurrent join waiters are not supported"
+        );
+
+        let outcome = wait_with_cancel(Some(duration), Some(token));
+        unsafe {
+            JoinState::clear_waiter(join_state, waiter);
+        }
+        if unsafe { JoinState::done(join_state) } {
+            Ok(())
+        } else {
+            match outcome {
+                WaitOutcome::Cancelled => Err(JoinWaitError::Cancelled),
+                WaitOutcome::TimedOut => Err(JoinWaitError::TimedOut),
+                WaitOutcome::Ready => Ok(()),
+            }
+        }
+    }
+
+    pub fn detach(self) {
+        drop(self);
     }
 
     pub fn join(self) {
@@ -328,7 +500,10 @@ impl JoinHandle {
         let waiter = crate::sched::current_thread_ptr();
         assert!(!waiter.is_null(), "join() requires a running guest thread");
 
-        unsafe { JoinState::register_waiter(join_state, waiter) };
+        assert!(
+            unsafe { JoinState::try_register_waiter(join_state, waiter) },
+            "concurrent join waiters are not supported"
+        );
 
         if !unsafe { JoinState::done(join_state) } {
             park();
@@ -392,6 +567,24 @@ pub fn park_timeout(duration: Duration) -> ParkTimeoutResult {
     }
 }
 
+pub fn park_cancelable(token: &CancellationToken) -> Result<(), Cancelled> {
+    match wait_with_cancel(None, Some(token)) {
+        WaitOutcome::Cancelled => Err(Cancelled),
+        WaitOutcome::Ready | WaitOutcome::TimedOut => Ok(()),
+    }
+}
+
+pub fn park_timeout_cancelable(
+    duration: Duration,
+    token: &CancellationToken,
+) -> Result<ParkTimeoutResult, Cancelled> {
+    match wait_with_cancel(Some(duration), Some(token)) {
+        WaitOutcome::Cancelled => Err(Cancelled),
+        WaitOutcome::Ready => Ok(ParkTimeoutResult { timed_out: false }),
+        WaitOutcome::TimedOut => Ok(ParkTimeoutResult { timed_out: true }),
+    }
+}
+
 pub fn current() -> CurrentThread {
     let thread = crate::sched::current_thread_ptr();
     assert!(
@@ -419,12 +612,14 @@ pub(crate) struct Thread {
     pub park_permit: AtomicBool,
     pub park_timed_out: AtomicBool,
     pub wait_queue_waiting: AtomicBool,
+    pub cancel_waiting: AtomicBool,
     pub parked_deadline_tsc: AtomicUsize,
     pub task_class: AtomicU8,
     pub parallelism_hint: AtomicUsize,
     pub placement: AtomicU8,
     pub pinned_vcpu: AtomicUsize,
     pub next: *mut Thread,
+    pub cancel_next: *mut Thread,
     pub sleep_next: *mut Thread,
     pub home_vcpu_hint: AtomicUsize,
 }
@@ -451,6 +646,14 @@ impl Thread {
 
     pub(crate) fn take_wait_queue_waiting(&self) -> bool {
         self.wait_queue_waiting.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_cancel_waiting(&self, waiting: bool) {
+        self.cancel_waiting.store(waiting, Ordering::Release);
+    }
+
+    pub(crate) fn take_cancel_waiting(&self) -> bool {
+        self.cancel_waiting.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn placement(&self) -> ThreadPlacement {

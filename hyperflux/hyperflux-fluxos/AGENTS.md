@@ -8,6 +8,7 @@ A minimal library OS that runs inside HyperFlux VMs, providing:
 - Cooperative multithreading with per-vCPU local schedulers plus a blocked-task foundation
 - Stable guest-facing modules: `thread`, `sync`, `time`, `net`, `hint`, and logging macros
 - Stable runtime-capacity reporting via `fluxos::runtime::{configured_vcpus,capacity,wait_for_capacity_change}`
+- Stable boot/runtime config access via `fluxos::runtime::{args,env,env_var,config_blob}`
 - Power APIs: `park()`, `park_timeout()`, `WaitQueue`, `Notify`, `Condvar`, `Semaphore`, `Barrier`
 - Ergonomic `entry!` macro for guest application boot
 - Safe parking protocol for vCPU management
@@ -44,9 +45,9 @@ Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exa
 ## API Surface
 
 - Stable guest APIs:
-  - `thread`: movable spawn, hard-pinned spawn (`spawn_pinned*`), join, yield, park/unpark, batch/head spawn, current-thread handles
-  - `sync`: `Mutex`, `Condvar`, `Barrier`, `Semaphore`, `Notify`, `WaitQueue`, close-aware `mpsc`, close-aware `oneshot`, `Once`
-  - `time`: `Instant`, `Duration`, `sleep`, `sleep_until`
+  - `thread`: movable spawn, hard-pinned spawn (`spawn_pinned*`), join, yield, park/unpark, batch/head spawn, current-thread handles, and non-blocking/timed join helpers
+  - `sync`: `Mutex`, `Condvar`, `Barrier`, `Semaphore`, `Notify`, `WaitQueue`, `CancellationToken`, close-aware `mpsc`, close-aware `oneshot`, `Once`
+  - `time`: monotonic `Instant`, `Deadline`, `Interval`, `sleep`, `sleep_until`, and cancelable deadline/ticker waits
   - `net`: `Ipv4Addr`, `SocketAddrV4`, `TcpStream`, `TcpListener`, `try_send`, `try_recv`, `try_accept`
   - `hint`: `spin_loop()`
   - `fluxos::advisory`: task class and parallelism hints
@@ -108,14 +109,22 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 - `spawn_closure(Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError>` — movable closure-based spawn (double-boxing for thin pointer in r12)
 - `spawn_pinned(fn()) -> Result<JoinHandle, SpawnError>` / `spawn_pinned_closure(...)` — hard-pin work to the current guest vCPU; pinned threads are not stolen and can strand while that vCPU is quiesced
 - `spawn_head()` / `spawn_batch()` — power-user scheduling helpers
-- `JoinHandle::join()` — blocks through the blocked-task substrate, not a yield loop
-- `park()` / `park_timeout()` / `UnparkHandle::unpark()` — low-level thread blocking primitives used by `sync`
+- `JoinHandle::{join,is_finished,try_join,join_timeout,detach}` — blocking plus polling/timed lifecycle helpers; `join()` remains the consuming path
+- `JoinHandle::{join_cancelable,join_timeout_cancelable}` — cooperative cancellation-aware join helpers
+- `park()` / `park_timeout()` / `park_cancelable()` / `park_timeout_cancelable()` / `UnparkHandle::unpark()` — low-level blocked-thread primitives used by `sync` and `time`
 - `fluxos::runtime::configured_vcpus()` — boot-time configured guest vCPU count
 - `fluxos::runtime::capacity()` / `wait_for_capacity_change()` — live host-published capacity snapshot (active/quiesced/generation)
+- `fluxos::runtime::{args,env,env_var,config_blob}` — immutable boot-time config surface written by the VMM
+- `fluxos::runtime::{shutdown_token,signal_shutdown}` — guest-local cooperative shutdown signal; does not directly terminate the VM
 
 ## Advisory TODO
 
 `fluxos::advisory::{TaskClass, parallelism_hint}` remains metadata-only today. The scheduler and host policy do not yet consume these hints for placement or allocation decisions; document future enforcement work before relying on them semantically.
+
+## Boot Config
+
+- FluxOS now reads immutable boot config metadata from `BootInfo::{config_base,config_len,flags}` and parses the payload from the dedicated `BOOT_CONFIG_BASE` region.
+- Args/env/config blob are boot-time only in v1. There is no host-driven runtime config mutation path yet.
 
 ## Networking
 

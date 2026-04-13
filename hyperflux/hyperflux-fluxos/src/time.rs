@@ -2,6 +2,8 @@ pub use core::time::Duration;
 
 use core::cmp::Ordering;
 
+use crate::sync::{CancellationToken, Cancelled};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant {
     tsc: u64,
@@ -71,6 +73,13 @@ pub fn sleep(duration: Duration) {
     let _ = crate::thread::park_timeout(duration);
 }
 
+pub fn sleep_cancelable(duration: Duration, token: &CancellationToken) -> Result<(), Cancelled> {
+    if duration.is_zero() {
+        return Ok(());
+    }
+    crate::thread::park_timeout_cancelable(duration, token).map(|_| ())
+}
+
 pub fn sleep_until(deadline: Instant) {
     match deadline.cmp(&Instant::now()) {
         Ordering::Less | Ordering::Equal => {}
@@ -80,6 +89,105 @@ pub fn sleep_until(deadline: Instant) {
     }
 }
 
+pub fn sleep_until_cancelable(
+    deadline: Instant,
+    token: &CancellationToken,
+) -> Result<(), Cancelled> {
+    match deadline.cmp(&Instant::now()) {
+        Ordering::Less | Ordering::Equal => Ok(()),
+        Ordering::Greater => sleep_cancelable(deadline.duration_since(Instant::now()), token),
+    }
+}
+
 pub fn timeout(duration: Duration) -> crate::thread::ParkTimeoutResult {
     crate::thread::park_timeout(duration)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadline {
+    at: Instant,
+}
+
+impl Deadline {
+    pub fn at(at: Instant) -> Self {
+        Self { at }
+    }
+
+    pub fn after(duration: Duration) -> Self {
+        Self::at(
+            Instant::now()
+                .checked_add(duration)
+                .expect("deadline_after should be representable"),
+        )
+    }
+
+    pub fn remaining(self) -> Duration {
+        self.at.saturating_duration_since(Instant::now())
+    }
+
+    pub fn is_expired(self) -> bool {
+        self.at <= Instant::now()
+    }
+
+    pub fn sleep(self) {
+        sleep_until(self.at);
+    }
+
+    pub fn sleep_cancelable(self, token: &CancellationToken) -> Result<(), Cancelled> {
+        sleep_until_cancelable(self.at, token)
+    }
+}
+
+pub fn deadline_after(duration: Duration) -> Deadline {
+    Deadline::after(duration)
+}
+
+pub struct Interval {
+    period: Duration,
+    next_tick: Instant,
+}
+
+impl Interval {
+    pub fn every(period: Duration) -> Self {
+        assert!(!period.is_zero(), "interval period must be non-zero");
+        let now = Instant::now();
+        Self {
+            period,
+            next_tick: now
+                .checked_add(period)
+                .expect("interval next_tick should be representable"),
+        }
+    }
+
+    fn advance_after_fire(&mut self, fired_at: Instant) {
+        let mut next_tick = self.next_tick;
+        while next_tick <= fired_at {
+            next_tick = next_tick
+                .checked_add(self.period)
+                .expect("interval next_tick advance should be representable");
+        }
+        self.next_tick = next_tick;
+    }
+
+    pub fn tick(&mut self) -> Instant {
+        sleep_until(self.next_tick);
+        let fired_at = Instant::now();
+        self.advance_after_fire(fired_at);
+        fired_at
+    }
+
+    pub fn tick_cancelable(&mut self, token: &CancellationToken) -> Result<Instant, Cancelled> {
+        sleep_until_cancelable(self.next_tick, token)?;
+        let fired_at = Instant::now();
+        self.advance_after_fire(fired_at);
+        Ok(fired_at)
+    }
+}
+
+pub fn interval(period: Duration) -> Interval {
+    Interval::every(period)
+}
+
+pub fn ticker(period: Duration) -> Interval {
+    interval(period)
 }
