@@ -5,11 +5,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use hyperflux_common::{PAGE_SIZE, VcpuControlBlock};
 
-use crate::page_alloc::PAGE_ALLOCATOR;
-use crate::tcache::TcacheLocal;
-use crate::sched::Scheduler;
-use crate::thread::Thread;
 use crate::allocator::StackTcacheNode;
+use crate::page_alloc::PAGE_ALLOCATOR;
+use crate::sched::Scheduler;
+use crate::tcache::TcacheLocal;
+use crate::thread::Thread;
 
 #[repr(C)]
 pub struct PerVcpu {
@@ -160,7 +160,8 @@ pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut
         crate::sched::make_thread_tcache().init_local(&mut (*raw).thread_tcache_local);
         #[cfg(feature = "alloc-slab")]
         for class_idx in 0..crate::slab::NUM_SIZE_CLASSES {
-            crate::heap::make_heap_tcache(class_idx).init_local(&mut (*raw).heap_tcache_locals[class_idx]);
+            crate::heap::make_heap_tcache(class_idx)
+                .init_local(&mut (*raw).heap_tcache_locals[class_idx]);
         }
     }
 

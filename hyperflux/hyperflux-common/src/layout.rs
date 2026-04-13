@@ -29,6 +29,10 @@
 //!         0x000C_8000 ├────────────────────────────────────────────┤ ← GDT_ADDR
 //!                     │ GDT (3 entries × 8 B = 24 B)               │
 //!                     │                                            │
+//!         0x000D_0000 ├────────────────────────────────────────────┤ ← RUNTIME_CAPACITY_BASE
+//!                     │ Host-owned runtime-capacity block          │
+//!                     │ (stable live-capacity snapshot for guest)  │ 64 B
+//!                     │                                            │
 //!                     │          (gap, mapped, unused)             │
 //!                     │                                            │
 //!         0x000F_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
@@ -217,6 +221,10 @@ const _: () = assert!(BOOT_INFO_ADDR >= PT_END);
 const _: () = assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
 const _: () = assert!(METRICS_REGION_END == GDT_ADDR);
 const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= GUEST_CODE_START);
+const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE >= GDT_ADDR + GDT_SIZE as u64);
+const _: () = assert!(
+    crate::control::RUNTIME_CAPACITY_BASE + PAGE_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE
+);
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);
 const _: () = assert!(max_vcpus_for_default_layout() >= VCPU_ARCHITECTURAL_CAP);
 const _: () = assert!(

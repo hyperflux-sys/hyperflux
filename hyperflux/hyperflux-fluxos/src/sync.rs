@@ -1,5 +1,5 @@
-use core::mem::{ManuallyDrop, MaybeUninit};
 use core::cell::UnsafeCell;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
@@ -219,7 +219,10 @@ impl WaitQueue {
 
     pub fn wait(&self) {
         let current = crate::sched::current_thread_ptr();
-        assert!(!current.is_null(), "WaitQueue::wait() requires a running guest thread");
+        assert!(
+            !current.is_null(),
+            "WaitQueue::wait() requires a running guest thread"
+        );
 
         {
             let mut waiters = self.waiters.lock();
@@ -330,7 +333,10 @@ impl<T> Mutex<T> {
             }
 
             let current = crate::sched::current_thread_ptr();
-            assert!(!current.is_null(), "Mutex::lock() requires a running guest thread");
+            assert!(
+                !current.is_null(),
+                "Mutex::lock() requires a running guest thread"
+            );
             {
                 let mut waiters = self.waiters.waiters.lock();
                 if self
@@ -408,7 +414,10 @@ impl Condvar {
     pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         let mutex = guard.mutex;
         let current = crate::sched::current_thread_ptr();
-        assert!(!current.is_null(), "Condvar::wait() requires a running guest thread");
+        assert!(
+            !current.is_null(),
+            "Condvar::wait() requires a running guest thread"
+        );
 
         let _guard = ManuallyDrop::new(guard);
         {
@@ -673,124 +682,473 @@ pub mod mpsc {
     use alloc::sync::Arc;
 
     struct Inner<T> {
-        queue: Mutex<VecDeque<T>>,
-        ready: Condvar,
+        state: Mutex<State<T>>,
+        recv_ready: Condvar,
+        send_ready: Condvar,
+    }
+
+    struct State<T> {
+        queue: VecDeque<T>,
+        capacity: Option<usize>,
+        sender_count: usize,
+        receiver_closed: bool,
     }
 
     pub struct Sender<T> {
         inner: Arc<Inner<T>>,
     }
 
+    pub struct Receiver<T> {
+        inner: Arc<Inner<T>>,
+    }
+
+    pub enum SendError<T> {
+        Closed(T),
+    }
+
+    impl<T: core::fmt::Debug> core::fmt::Debug for SendError<T> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                SendError::Closed(value) => f.debug_tuple("Closed").field(value).finish(),
+            }
+        }
+    }
+
+    impl<T> SendError<T> {
+        pub fn into_inner(self) -> T {
+            match self {
+                SendError::Closed(value) => value,
+            }
+        }
+    }
+
+    pub enum TrySendError<T> {
+        Full(T),
+        Closed(T),
+    }
+
+    impl<T: core::fmt::Debug> core::fmt::Debug for TrySendError<T> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                TrySendError::Full(value) => f.debug_tuple("Full").field(value).finish(),
+                TrySendError::Closed(value) => f.debug_tuple("Closed").field(value).finish(),
+            }
+        }
+    }
+
+    impl<T> TrySendError<T> {
+        pub fn into_inner(self) -> T {
+            match self {
+                TrySendError::Full(value) | TrySendError::Closed(value) => value,
+            }
+        }
+    }
+
+    pub enum SendTimeoutError<T> {
+        TimedOut(T),
+        Closed(T),
+    }
+
+    impl<T: core::fmt::Debug> core::fmt::Debug for SendTimeoutError<T> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                SendTimeoutError::TimedOut(value) => {
+                    f.debug_tuple("TimedOut").field(value).finish()
+                }
+                SendTimeoutError::Closed(value) => f.debug_tuple("Closed").field(value).finish(),
+            }
+        }
+    }
+
+    impl<T> SendTimeoutError<T> {
+        pub fn into_inner(self) -> T {
+            match self {
+                SendTimeoutError::TimedOut(value) | SendTimeoutError::Closed(value) => value,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RecvError {
+        Closed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TryRecvError {
+        Empty,
+        Closed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RecvTimeoutError {
+        Timeout,
+        Closed,
+    }
+
+    pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+        build_channel(None)
+    }
+
+    pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+        assert!(capacity > 0, "bounded mpsc capacity must be non-zero");
+        build_channel(Some(capacity))
+    }
+
+    fn build_channel<T>(capacity: Option<usize>) -> (Sender<T>, Receiver<T>) {
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State {
+                queue: VecDeque::new(),
+                capacity,
+                sender_count: 1,
+                receiver_closed: false,
+            }),
+            recv_ready: Condvar::new(),
+            send_ready: Condvar::new(),
+        });
+        (
+            Sender {
+                inner: inner.clone(),
+            },
+            Receiver { inner },
+        )
+    }
+
     impl<T> Clone for Sender<T> {
         fn clone(&self) -> Self {
+            let mut state = self.inner.state.lock();
+            state.sender_count = state.sender_count.saturating_add(1);
+            drop(state);
             Self {
                 inner: self.inner.clone(),
             }
         }
     }
 
-    pub struct Receiver<T> {
-        inner: Arc<Inner<T>>,
-    }
-
-    pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-        let inner = Arc::new(Inner {
-            queue: Mutex::new(VecDeque::new()),
-            ready: Condvar::new(),
-        });
-        (
-            Sender {
-                inner: inner.clone(),
-            },
-            Receiver { inner },
-        )
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            let mut state = self.inner.state.lock();
+            if state.sender_count > 0 {
+                state.sender_count -= 1;
+                if state.sender_count == 0 {
+                    self.inner.recv_ready.notify_all();
+                }
+            }
+        }
     }
 
     impl<T> Sender<T> {
-        pub fn send(&self, value: T) {
-            let mut queue = self.inner.queue.lock();
-            queue.push_back(value);
-            self.inner.ready.notify_one();
+        pub fn send(&self, value: T) -> Result<(), SendError<T>> {
+            let mut state = self.inner.state.lock();
+            let mut value = Some(value);
+
+            loop {
+                if state.receiver_closed {
+                    return Err(SendError::Closed(value.take().unwrap()));
+                }
+                if state
+                    .capacity
+                    .is_none_or(|capacity| state.queue.len() < capacity)
+                {
+                    state.queue.push_back(value.take().unwrap());
+                    self.inner.recv_ready.notify_one();
+                    return Ok(());
+                }
+                state = self.inner.send_ready.wait(state);
+            }
+        }
+
+        pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+            let mut state = self.inner.state.lock();
+            if state.receiver_closed {
+                return Err(TrySendError::Closed(value));
+            }
+            if state
+                .capacity
+                .is_some_and(|capacity| state.queue.len() >= capacity)
+            {
+                return Err(TrySendError::Full(value));
+            }
+
+            state.queue.push_back(value);
+            self.inner.recv_ready.notify_one();
+            Ok(())
+        }
+
+        pub fn send_timeout(
+            &self,
+            value: T,
+            timeout: core::time::Duration,
+        ) -> Result<(), SendTimeoutError<T>> {
+            let deadline = crate::time::Instant::now()
+                .checked_add(timeout)
+                .expect("mpsc send_timeout deadline should be representable");
+            let mut state = self.inner.state.lock();
+            let mut value = Some(value);
+
+            loop {
+                if state.receiver_closed {
+                    return Err(SendTimeoutError::Closed(value.take().unwrap()));
+                }
+                if state
+                    .capacity
+                    .is_none_or(|capacity| state.queue.len() < capacity)
+                {
+                    state.queue.push_back(value.take().unwrap());
+                    self.inner.recv_ready.notify_one();
+                    return Ok(());
+                }
+
+                let now = crate::time::Instant::now();
+                if now >= deadline {
+                    return Err(SendTimeoutError::TimedOut(value.take().unwrap()));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_state, result) = self.inner.send_ready.wait_timeout(state, remaining);
+                state = next_state;
+                if result.timed_out()
+                    && state
+                        .capacity
+                        .is_some_and(|capacity| state.queue.len() >= capacity)
+                {
+                    if state.receiver_closed {
+                        return Err(SendTimeoutError::Closed(value.take().unwrap()));
+                    }
+                    return Err(SendTimeoutError::TimedOut(value.take().unwrap()));
+                }
+            }
+        }
+
+        pub fn is_closed(&self) -> bool {
+            self.inner.state.lock().receiver_closed
         }
     }
 
     impl<T> Receiver<T> {
-        pub fn recv(&self) -> T {
-            let mut queue = self.inner.queue.lock();
+        pub fn recv(&self) -> Result<T, RecvError> {
+            let mut state = self.inner.state.lock();
             loop {
-                if let Some(value) = queue.pop_front() {
-                    return value;
+                if let Some(value) = state.queue.pop_front() {
+                    self.inner.send_ready.notify_one();
+                    return Ok(value);
                 }
-                queue = self.inner.ready.wait(queue);
+                if state.sender_count == 0 || state.receiver_closed {
+                    return Err(RecvError::Closed);
+                }
+                state = self.inner.recv_ready.wait(state);
             }
         }
 
-        pub fn try_recv(&self) -> Option<T> {
-            self.inner.queue.lock().pop_front()
+        pub fn try_recv(&self) -> Result<T, TryRecvError> {
+            let mut state = self.inner.state.lock();
+            if let Some(value) = state.queue.pop_front() {
+                self.inner.send_ready.notify_one();
+                return Ok(value);
+            }
+            if state.sender_count == 0 || state.receiver_closed {
+                Err(TryRecvError::Closed)
+            } else {
+                Err(TryRecvError::Empty)
+            }
+        }
+
+        pub fn recv_timeout(&self, timeout: core::time::Duration) -> Result<T, RecvTimeoutError> {
+            let deadline = crate::time::Instant::now()
+                .checked_add(timeout)
+                .expect("mpsc recv_timeout deadline should be representable");
+            let mut state = self.inner.state.lock();
+
+            loop {
+                if let Some(value) = state.queue.pop_front() {
+                    self.inner.send_ready.notify_one();
+                    return Ok(value);
+                }
+                if state.sender_count == 0 || state.receiver_closed {
+                    return Err(RecvTimeoutError::Closed);
+                }
+
+                let now = crate::time::Instant::now();
+                if now >= deadline {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_state, result) = self.inner.recv_ready.wait_timeout(state, remaining);
+                state = next_state;
+                if result.timed_out() && state.queue.is_empty() {
+                    if state.sender_count == 0 || state.receiver_closed {
+                        return Err(RecvTimeoutError::Closed);
+                    }
+                    return Err(RecvTimeoutError::Timeout);
+                }
+            }
+        }
+
+        pub fn close(&self) {
+            let mut state = self.inner.state.lock();
+            if !state.receiver_closed {
+                state.receiver_closed = true;
+                self.inner.send_ready.notify_all();
+            }
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 }
 
 pub mod oneshot {
-    use super::{Condvar, Mutex, WaitTimeoutResult};
+    use super::{Condvar, Mutex};
     use alloc::sync::Arc;
     use core::time::Duration;
 
     struct Inner<T> {
-        value: Mutex<Option<T>>,
+        state: Mutex<State<T>>,
         ready: Condvar,
+    }
+
+    enum State<T> {
+        Empty,
+        Value(T),
+        SenderDropped,
+        ReceiverDropped,
+        Consumed,
     }
 
     pub struct Sender<T> {
         inner: Arc<Inner<T>>,
+        completed: bool,
     }
 
     pub struct Receiver<T> {
         inner: Arc<Inner<T>>,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RecvError {
+        Closed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RecvTimeoutError {
+        Timeout,
+        Closed,
+    }
+
     pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
         let inner = Arc::new(Inner {
-            value: Mutex::new(None),
+            state: Mutex::new(State::Empty),
             ready: Condvar::new(),
         });
         (
             Sender {
                 inner: inner.clone(),
+                completed: false,
             },
             Receiver { inner },
         )
     }
 
     impl<T> Sender<T> {
-        pub fn send(self, value: T) {
-            let mut slot = self.inner.value.lock();
-            *slot = Some(value);
-            self.inner.ready.notify_one();
+        pub fn send(mut self, value: T) -> Result<(), T> {
+            let mut state = self.inner.state.lock();
+            let result = match core::mem::replace(&mut *state, State::Consumed) {
+                State::Empty => {
+                    *state = State::Value(value);
+                    self.inner.ready.notify_one();
+                    Ok(())
+                }
+                State::ReceiverDropped | State::Consumed | State::SenderDropped => {
+                    *state = State::ReceiverDropped;
+                    Err(value)
+                }
+                State::Value(existing) => {
+                    *state = State::Value(existing);
+                    Err(value)
+                }
+            };
+            self.completed = true;
+            result
+        }
+    }
+
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            if self.completed {
+                return;
+            }
+
+            let mut state = self.inner.state.lock();
+            if matches!(*state, State::Empty) {
+                *state = State::SenderDropped;
+                self.inner.ready.notify_one();
+            }
+            self.completed = true;
         }
     }
 
     impl<T> Receiver<T> {
-        pub fn recv(self) -> T {
-            let mut slot = self.inner.value.lock();
+        pub fn recv(&mut self) -> Result<T, RecvError> {
+            let mut state = self.inner.state.lock();
             loop {
-                if let Some(value) = slot.take() {
-                    return value;
+                match core::mem::replace(&mut *state, State::Consumed) {
+                    State::Value(value) => return Ok(value),
+                    State::SenderDropped | State::ReceiverDropped | State::Consumed => {
+                        *state = State::Consumed;
+                        return Err(RecvError::Closed);
+                    }
+                    State::Empty => {
+                        *state = State::Empty;
+                        state = self.inner.ready.wait(state);
+                    }
                 }
-                slot = self.inner.ready.wait(slot);
             }
         }
 
-        pub fn recv_timeout(self, timeout: Duration) -> Result<T, WaitTimeoutResult> {
-            let mut slot = self.inner.value.lock();
+        pub fn recv_timeout(&mut self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+            let deadline = crate::time::Instant::now()
+                .checked_add(timeout)
+                .expect("oneshot recv_timeout deadline should be representable");
+            let mut state = self.inner.state.lock();
             loop {
-                if let Some(value) = slot.take() {
-                    return Ok(value);
+                match core::mem::replace(&mut *state, State::Consumed) {
+                    State::Value(value) => return Ok(value),
+                    State::SenderDropped | State::ReceiverDropped | State::Consumed => {
+                        *state = State::Consumed;
+                        return Err(RecvTimeoutError::Closed);
+                    }
+                    State::Empty => {
+                        *state = State::Empty;
+                        let now = crate::time::Instant::now();
+                        if now >= deadline {
+                            return Err(RecvTimeoutError::Timeout);
+                        }
+                        let remaining = deadline.saturating_duration_since(now);
+                        let (next_state, result) = self.inner.ready.wait_timeout(state, remaining);
+                        state = next_state;
+                        if result.timed_out() && matches!(*state, State::Empty) {
+                            return Err(RecvTimeoutError::Timeout);
+                        }
+                    }
                 }
-                let (next_slot, result) = self.inner.ready.wait_timeout(slot, timeout);
-                slot = next_slot;
-                if result.timed_out() && slot.is_none() {
-                    return Err(result);
+            }
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        fn drop(&mut self) {
+            let mut state = self.inner.state.lock();
+            match core::mem::replace(&mut *state, State::Consumed) {
+                State::Empty => {
+                    *state = State::ReceiverDropped;
+                    self.inner.ready.notify_one();
+                }
+                State::Value(_) => {
+                    *state = State::Consumed;
+                }
+                State::SenderDropped | State::ReceiverDropped | State::Consumed => {
+                    *state = State::Consumed;
                 }
             }
         }

@@ -48,7 +48,10 @@ fn main() {
     }
 
     let w1_count = WAVE1_INDEX.load(Ordering::SeqCst);
-    serial_println!("stack_slowpath_test: wave1 done, {} addrs recorded", w1_count);
+    serial_println!(
+        "stack_slowpath_test: wave1 done, {} addrs recorded",
+        w1_count
+    );
 
     CURRENT_WAVE.store(2, Ordering::SeqCst);
 

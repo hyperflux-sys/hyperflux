@@ -3,19 +3,67 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 
-pub use hyperflux_common::MAX_SUPPORTED_VCPUS;
+use hyperflux_common::{
+    MAX_SUPPORTED_VCPUS, RUNTIME_CAPACITY_ABI_VERSION, RUNTIME_CAPACITY_BASE, RuntimeCapacityBlock,
+    RuntimeCapacitySnapshot,
+};
 
 pub const THREAD_STACK_SIZE: usize = 64 * 1024;
+const CAPACITY_WAIT_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
-static RUNTIME_NUM_VCPUS: AtomicUsize = AtomicUsize::new(0);
+static RUNTIME_CONFIGURED_VCPUS: AtomicUsize = AtomicUsize::new(0);
 
-pub fn set_runtime_num_vcpus(n: usize) {
-    RUNTIME_NUM_VCPUS.store(n, Ordering::Release);
+pub fn set_runtime_configured_vcpus(n: usize) {
+    RUNTIME_CONFIGURED_VCPUS.store(n, Ordering::Release);
 }
 
-pub fn num_active_vcpus() -> usize {
-    let n = RUNTIME_NUM_VCPUS.load(Ordering::Acquire);
+pub fn num_configured_vcpus() -> usize {
+    let n = RUNTIME_CONFIGURED_VCPUS.load(Ordering::Acquire);
     if n == 0 { MAX_SUPPORTED_VCPUS } else { n }
+}
+
+fn runtime_capacity_block() -> &'static RuntimeCapacityBlock {
+    let block = unsafe { &*(RUNTIME_CAPACITY_BASE as *const RuntimeCapacityBlock) };
+    assert_eq!(
+        block.abi_version, RUNTIME_CAPACITY_ABI_VERSION,
+        "runtime-capacity ABI version mismatch"
+    );
+    block
+}
+
+pub(crate) fn read_runtime_capacity_snapshot() -> RuntimeCapacitySnapshot {
+    runtime_capacity_block().stable_snapshot()
+}
+
+pub(crate) fn wait_for_runtime_capacity_change(
+    observed_generation: u64,
+    timeout: Option<Duration>,
+) -> RuntimeCapacitySnapshot {
+    let deadline = timeout.map(|duration| {
+        crate::time::Instant::now()
+            .checked_add(duration)
+            .expect("capacity-change deadline should be representable")
+    });
+
+    loop {
+        let snapshot = read_runtime_capacity_snapshot();
+        if snapshot.generation != observed_generation {
+            return snapshot;
+        }
+
+        if let Some(deadline) = deadline {
+            let now = crate::time::Instant::now();
+            if now >= deadline {
+                return snapshot;
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            let sleep_for = core::cmp::min(remaining, CAPACITY_WAIT_POLL_INTERVAL);
+            let _ = crate::sched::park_current(Some(sleep_for));
+        } else {
+            let _ = crate::sched::park_current(Some(CAPACITY_WAIT_POLL_INTERVAL));
+        }
+    }
 }
 
 #[repr(C)]
@@ -137,6 +185,28 @@ impl From<u8> for TaskClass {
     }
 }
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadPlacement {
+    Movable = 0,
+    Pinned = 1,
+}
+
+impl ThreadPlacement {
+    pub(crate) const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl From<u8> for ThreadPlacement {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => ThreadPlacement::Pinned,
+            _ => ThreadPlacement::Movable,
+        }
+    }
+}
+
 #[repr(C)]
 pub(crate) struct JoinState {
     done: AtomicBool,
@@ -228,7 +298,9 @@ pub struct CurrentThread {
 
 impl CurrentThread {
     pub fn unpark_handle(&self) -> UnparkHandle {
-        UnparkHandle { thread: self.thread }
+        UnparkHandle {
+            thread: self.thread,
+        }
     }
 }
 
@@ -286,8 +358,8 @@ pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
     crate::sched::spawn(entry)
 }
 
-pub fn spawn_local(entry: fn()) -> Result<JoinHandle, SpawnError> {
-    crate::sched::spawn_local(entry)
+pub fn spawn_pinned(entry: fn()) -> Result<JoinHandle, SpawnError> {
+    crate::sched::spawn_pinned(entry)
 }
 
 pub fn spawn_head(entry: fn()) -> Result<JoinHandle, SpawnError> {
@@ -300,6 +372,10 @@ pub fn spawn_batch(entries: &[fn()]) -> Result<alloc::vec::Vec<JoinHandle>, Spaw
 
 pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
     crate::sched::spawn_closure(f)
+}
+
+pub fn spawn_pinned_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
+    crate::sched::spawn_pinned_closure(f)
 }
 
 pub fn yield_now() {
@@ -318,12 +394,15 @@ pub fn park_timeout(duration: Duration) -> ParkTimeoutResult {
 
 pub fn current() -> CurrentThread {
     let thread = crate::sched::current_thread_ptr();
-    assert!(!thread.is_null(), "current() requires a running guest thread");
+    assert!(
+        !thread.is_null(),
+        "current() requires a running guest thread"
+    );
     CurrentThread { thread }
 }
 
 pub fn available_parallelism() -> usize {
-    num_active_vcpus()
+    num_configured_vcpus()
 }
 
 #[repr(C)]
@@ -343,6 +422,8 @@ pub(crate) struct Thread {
     pub parked_deadline_tsc: AtomicUsize,
     pub task_class: AtomicU8,
     pub parallelism_hint: AtomicUsize,
+    pub placement: AtomicU8,
+    pub pinned_vcpu: AtomicUsize,
     pub next: *mut Thread,
     pub sleep_next: *mut Thread,
     pub home_vcpu_hint: AtomicUsize,
@@ -370,5 +451,9 @@ impl Thread {
 
     pub(crate) fn take_wait_queue_waiting(&self) -> bool {
         self.wait_queue_waiting.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn placement(&self) -> ThreadPlacement {
+        ThreadPlacement::from(self.placement.load(Ordering::Acquire))
     }
 }

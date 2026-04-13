@@ -141,11 +141,7 @@ fn wait_until_flag(flag: &AtomicBool, timeout: Duration, context: &str) {
         .checked_add(timeout)
         .expect("deadline should be representable");
     while !flag.load(Ordering::Acquire) {
-        assert!(
-            time::Instant::now() < deadline,
-            "{}",
-            context
-        );
+        assert!(time::Instant::now() < deadline, "{}", context);
         yield_now();
     }
 }
@@ -165,7 +161,11 @@ fn main() {
     wait_all_b.join();
     assert_eq!(WAIT_ALL_WOKEN.load(Ordering::SeqCst), 2);
 
-    assert!(WAIT_TIMEOUT_QUEUE.wait_timeout(Duration::from_millis(2)).timed_out());
+    assert!(
+        WAIT_TIMEOUT_QUEUE
+            .wait_timeout(Duration::from_millis(2))
+            .timed_out()
+    );
 
     let wait_timeout_stale_timeout =
         spawn(wait_timeout_stale_timeout_worker).expect("stale timeout worker should spawn");
@@ -248,7 +248,11 @@ fn main() {
     condvar_stale_timeout.join();
     condvar_stale_waiter.join();
 
-    assert!(TIMEOUT_SEMAPHORE.acquire_timeout(Duration::from_millis(2)).timed_out());
+    assert!(
+        TIMEOUT_SEMAPHORE
+            .acquire_timeout(Duration::from_millis(2))
+            .timed_out()
+    );
     let releaser = spawn(semaphore_releaser).expect("semaphore releaser should spawn");
     assert!(
         !TIMEOUT_SEMAPHORE

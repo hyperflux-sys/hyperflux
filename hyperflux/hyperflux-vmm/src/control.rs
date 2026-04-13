@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, ControlCommand,
-    ControlStatus, GuestSignal, VcpuControlBlock, VcpuControlMetrics, VcpuControlTiming,
+    ControlStatus, GuestSignal, RUNTIME_CAPACITY_ABI_VERSION, RUNTIME_CAPACITY_BASE,
+    RuntimeCapacityBlock, RuntimeCapacitySnapshot, VcpuControlBlock, VcpuControlMetrics,
+    VcpuControlTiming,
 };
 use tracing::warn;
 
@@ -241,6 +243,8 @@ pub struct ControlPlane {
     wake_waiters: Vec<WakeCompletionWaiter>,
     /// Raw pointer to the mmap'd control region in VM memory.
     control_region: *mut u8,
+    /// Raw pointer to the host-owned runtime-capacity block in VM memory.
+    runtime_capacity_region: *mut RuntimeCapacityBlock,
     /// Number of vCPUs managed.
     num_vcpus: usize,
 }
@@ -253,12 +257,17 @@ struct WakeCompletionWaiter {
 impl ControlPlane {
     pub fn new(num_vcpus: usize, memory_base: *mut u8, _host_tsc_khz: u64) -> Self {
         let control_region = unsafe { memory_base.add(CONTROL_PLANE_BASE as usize) };
+        let runtime_capacity_region =
+            unsafe { memory_base.add(RUNTIME_CAPACITY_BASE as usize) as *mut RuntimeCapacityBlock };
 
         for i in 0..num_vcpus {
             let block = unsafe {
                 &mut *(control_region.add(i * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock)
             };
             *block = VcpuControlBlock::new(i as u8);
+        }
+        unsafe {
+            *runtime_capacity_region = RuntimeCapacityBlock::new();
         }
 
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
@@ -280,6 +289,7 @@ impl ControlPlane {
             stale_park_status_budget,
             wake_waiters,
             control_region,
+            runtime_capacity_region,
             num_vcpus,
         }
     }
@@ -293,6 +303,7 @@ impl ControlPlane {
             stale_park_status_budget: Vec::new(),
             wake_waiters: Vec::new(),
             control_region: std::ptr::null_mut(),
+            runtime_capacity_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
     }
@@ -331,6 +342,16 @@ impl ControlPlane {
         block
     }
 
+    #[inline(always)]
+    fn get_runtime_capacity_block(&self) -> &RuntimeCapacityBlock {
+        let block = unsafe { &*self.runtime_capacity_region };
+        assert_eq!(
+            block.abi_version, RUNTIME_CAPACITY_ABI_VERSION,
+            "runtime-capacity ABI version mismatch"
+        );
+        block
+    }
+
     /// Write a command byte to a vCPU's control block in shared memory.
     ///
     /// SAFETY: Only called by the dataplane thread. Each vCPU has its own
@@ -355,20 +376,86 @@ impl ControlPlane {
         }
     }
 
+    fn compute_runtime_capacity_masks(&self) -> (u64, u64) {
+        let mut active_mask = 0u64;
+        let mut quiesced_mask = 0u64;
+
+        for vcpu_id in 0..self.num_vcpus.min(64) {
+            match self.vcpu_state(vcpu_id) {
+                VcpuState::Active(_) | VcpuState::Parking(_) => active_mask |= 1u64 << vcpu_id,
+                VcpuState::Parked | VcpuState::Yielded => quiesced_mask |= 1u64 << vcpu_id,
+                VcpuState::Dormant => {}
+            }
+        }
+
+        (active_mask, quiesced_mask)
+    }
+
+    fn refresh_runtime_capacity(&self) {
+        if self.runtime_capacity_region.is_null() {
+            return;
+        }
+
+        let block = self.get_runtime_capacity_block();
+        let (active_mask, quiesced_mask) = self.compute_runtime_capacity_masks();
+
+        loop {
+            let raw_generation = block.raw_generation.load(Ordering::Acquire);
+            if RuntimeCapacityBlock::raw_generation_in_progress(raw_generation) {
+                std::hint::spin_loop();
+                continue;
+            }
+
+            let locked_generation = raw_generation.wrapping_add(1);
+            match block.raw_generation.compare_exchange(
+                raw_generation,
+                locked_generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let previous_active = block.active_mask.load(Ordering::Relaxed);
+                    let previous_quiesced = block.quiesced_mask.load(Ordering::Relaxed);
+
+                    if previous_active != active_mask || previous_quiesced != quiesced_mask {
+                        compiler_fence(Ordering::Release);
+                        block.active_mask.store(active_mask, Ordering::Relaxed);
+                        block.quiesced_mask.store(quiesced_mask, Ordering::Relaxed);
+                        compiler_fence(Ordering::Release);
+                        block
+                            .raw_generation
+                            .store(raw_generation.wrapping_add(2), Ordering::Release);
+                    } else {
+                        block
+                            .raw_generation
+                            .store(raw_generation, Ordering::Release);
+                    }
+                    return;
+                }
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+    }
+
     #[inline(always)]
     fn set_state(&self, vcpu_id: usize, state: VcpuState) {
         self.vcpu_states[vcpu_id].store(state.to_packed(), Ordering::Release);
+        self.refresh_runtime_capacity();
     }
 
     fn compare_exchange_state(&self, vcpu_id: usize, current: VcpuState, next: VcpuState) -> bool {
-        self.vcpu_states[vcpu_id]
+        let updated = self.vcpu_states[vcpu_id]
             .compare_exchange(
                 current.to_packed(),
                 next.to_packed(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        if updated {
+            self.refresh_runtime_capacity();
+        }
+        updated
     }
 
     fn illegal_transition(from: VcpuState, op: LifecycleOp) -> TransitionError {
@@ -586,6 +673,10 @@ impl ControlPlane {
         assert!(vcpu_id < self.num_vcpus);
         let block = self.get_block(vcpu_id);
         VcpuControlTiming::from_bytes(read_stable_timing_bytes(block))
+    }
+
+    pub fn read_runtime_capacity_snapshot(&self) -> RuntimeCapacitySnapshot {
+        self.get_runtime_capacity_block().stable_snapshot()
     }
 
     /// Get the number of vCPUs managed by this control plane.
@@ -871,6 +962,10 @@ mod tests {
         }
     }
 
+    fn runtime_capacity(cp: &ControlPlane) -> RuntimeCapacitySnapshot {
+        cp.read_runtime_capacity_snapshot()
+    }
+
     struct AlignedMemory {
         ptr: *mut u8,
         layout: Layout,
@@ -901,6 +996,110 @@ mod tests {
 
         assert_eq!(cp.state(0), VcpuState::Dormant);
         assert_eq!(cp.state(1), VcpuState::Dormant);
+        assert_eq!(runtime_capacity(&cp), RuntimeCapacitySnapshot::default());
+    }
+
+    #[test]
+    fn test_runtime_capacity_snapshot_tracks_yield_and_wake() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
+
+        cp.activate_on_core(0, 0);
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0b1,
+                quiesced_mask: 0,
+                generation: 1,
+            }
+        );
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running status should clear the activate command");
+
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield status should succeed");
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0,
+                quiesced_mask: 0b1,
+                generation: 2,
+            }
+        );
+
+        cp.publish_wake_on_core(0, 0)
+            .expect("wake from yielded should succeed");
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0b1,
+                quiesced_mask: 0,
+                generation: 3,
+            }
+        );
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running status should clear the wake command");
+    }
+
+    #[test]
+    fn test_runtime_capacity_snapshot_tracks_parked_and_dormant_states() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
+
+        cp.activate_on_core(0, 0);
+        let after_activate = runtime_capacity(&cp);
+
+        cp.request_park(0);
+        assert_eq!(
+            runtime_capacity(&cp),
+            after_activate,
+            "Active -> Parking should not change guest-visible capacity"
+        );
+
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("park ack should succeed");
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0,
+                quiesced_mask: 0b1,
+                generation: after_activate.generation + 1,
+            }
+        );
+
+        cp.publish_wake_on_core(0, 0)
+            .expect("wake from parked should succeed");
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0b1,
+                quiesced_mask: 0,
+                generation: after_activate.generation + 2,
+            }
+        );
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running status should clear the wake command");
+
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield status should succeed after waking the parked vCPU");
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0,
+                quiesced_mask: 0b1,
+                generation: after_activate.generation + 3,
+            }
+        );
+
+        assert!(cp.deactivate(0));
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0,
+                quiesced_mask: 0,
+                generation: after_activate.generation + 4,
+            }
+        );
     }
 
     #[test]

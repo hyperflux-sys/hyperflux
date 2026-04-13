@@ -32,11 +32,7 @@ fn main() {
     if count == expected {
         serial_println!("CONCURRENT_ALLOC_PASS: count={}", count);
     } else {
-        serial_println!(
-            "CONCURRENT_ALLOC_FAIL: expected={} got={}",
-            expected,
-            count
-        );
+        serial_println!("CONCURRENT_ALLOC_FAIL: expected={} got={}", expected, count);
     }
 }
 

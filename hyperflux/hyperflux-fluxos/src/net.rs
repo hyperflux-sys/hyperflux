@@ -19,8 +19,8 @@
 
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{self, Ordering};
 use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{self, Ordering};
 use core::time::Duration;
 
 use hyperflux_common::{
@@ -69,8 +69,7 @@ fn ctrl_block() -> *mut NetControlBlock {
 /// Get a pointer to a TX ring slot by index.
 #[inline]
 fn tx_slot(index: u32) -> *mut NetPacketDesc {
-    let base =
-        (net_base() + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+    let base = (net_base() + NET_TX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
     let offset = (index as usize) * core::mem::size_of::<NetPacketDesc>();
     (base + offset) as *mut NetPacketDesc
 }
@@ -78,8 +77,7 @@ fn tx_slot(index: u32) -> *mut NetPacketDesc {
 /// Get a pointer to an RX ring slot by index.
 #[inline]
 fn rx_slot(index: u32) -> *mut NetPacketDesc {
-    let base =
-        (net_base() + NET_RX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
+    let base = (net_base() + NET_RX_RING_OFFSET) as usize + core::mem::size_of::<NetRingHeader>();
     let offset = (index as usize) * core::mem::size_of::<NetPacketDesc>();
     (base + offset) as *mut NetPacketDesc
 }

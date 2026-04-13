@@ -8,7 +8,9 @@ mod allocator;
 #[macro_use]
 pub mod serial;
 mod context;
+pub mod fluxos;
 mod heap;
+pub mod hint;
 mod interrupts;
 pub mod log;
 pub mod metrics;
@@ -21,13 +23,11 @@ pub mod sync;
 mod tcache;
 pub mod thread;
 pub mod time;
-pub mod hint;
-pub mod fluxos;
 
 pub use sched::init_scheduler;
 pub use thread::{
     JoinHandle, available_parallelism, current, park, park_timeout, spawn, spawn_batch,
-    spawn_closure, spawn_head, spawn_local, yield_now,
+    spawn_closure, spawn_head, spawn_pinned, spawn_pinned_closure, yield_now,
 };
 
 const BOOT_STATE_UNINITIALIZED: u8 = 0;
@@ -161,7 +161,7 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
             panic!("BootInfo num_vcpus exceeds MAX_SUPPORTED_VCPUS");
         }
 
-        thread::set_runtime_num_vcpus(boot_num_vcpus);
+        thread::set_runtime_configured_vcpus(boot_num_vcpus);
         allocator::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
         page_alloc::PAGE_ALLOCATOR.init(stack_pool_start, memory_size);
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);

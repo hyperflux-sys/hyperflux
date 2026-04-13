@@ -22,9 +22,13 @@ Provides common definitions for memory layout, page table structures, control pl
 - `METRICS_BASE`: 0x88000 - Base address for vCPU metrics region
 - `GUEST_PHYS_START`: 0x0 - Guest physical memory start
 - `GDT_ADDR`: 0xC8000 - GDT base (const-computed ≈ 0xC8000)
+- `RUNTIME_CAPACITY_BASE`: 0xD0000 - Host-owned runtime-capacity block
 - `GUEST_CODE_START`: 0x200000 - Where guest code is loaded (const-computed ≈ 0x200000)
 - `STACK_TOP`: 0x200000 - Top of vCPU 0's boot stack (2MB)
 - `CONTROL_PLANE_BASE`: 0xF0000 - Base address for vCPU control blocks
+- `RUNTIME_CAPACITY_BASE`: 0xD0000 - Base address for the host-owned runtime-capacity block
+- `RUNTIME_CAPACITY_BLOCK_SIZE`: 64 bytes (cache-line aligned)
+- `RUNTIME_CAPACITY_ABI_VERSION`: 1 - Shared ABI version for the runtime-capacity block
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
 - `DEFAULT_VM_MEMORY_SIZE`: 0x2000000 - Default VM memory size (32MB)
 - `STACK_FRACTION`: 4 - Fraction of memory reserved for stack PDs (25%)
@@ -113,6 +117,7 @@ Provides common definitions for memory layout, page table structures, control pl
 **Functions:**
 - `control_block_addr(vcpu_id)` - Calculates address of a vCPU's control block
 - `metrics()` - Returns a named `VcpuControlMetrics` snapshot
+- `runtime_capacity_block_addr()` - Returns the fixed address of the host-owned runtime-capacity block
 
 **Ownership contract:**
 - `command` is host-owned and guest-readable
@@ -120,6 +125,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `vcpu_id` and `abi_version` are init-only metadata written during control-plane setup
 - `queue_delay_ns` is explicitly defined in nanoseconds but remains zero until live publication is wired
 - `extension_bytes` is a version-gated budget, not scratch space
+- `RuntimeCapacityBlock` is host-owned. The guest reads stable snapshots via the raw generation seqlock word and must not write this block.
 
 **Metrics timing markers:**
 - Guest timing stays raw: `MetricsProbe.tsc` is guest-owned raw guest TSC captured at probe time

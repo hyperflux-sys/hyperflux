@@ -2,16 +2,16 @@ use core::alloc::{GlobalAlloc, Layout};
 #[cfg(feature = "alloc-slab")]
 use core::mem::{align_of, size_of};
 
-use hyperflux_common::PAGE_SIZE;
 use crate::page_alloc::PAGE_ALLOCATOR;
-#[cfg(feature = "alloc-slab")]
-use crate::slab::{slab_alloc, slab_free, NUM_SIZE_CLASSES, SIZE_CLASSES};
-#[cfg(feature = "alloc-slab")]
-use crate::tcache::{tcache_alloc, tcache_free, Tcache, TcacheOps, TcacheShared};
 #[cfg(feature = "alloc-slab")]
 use crate::percpu::{PerVcpu, rdgsbase};
 #[cfg(feature = "alloc-slab")]
 use crate::slab::size_to_class;
+#[cfg(feature = "alloc-slab")]
+use crate::slab::{NUM_SIZE_CLASSES, SIZE_CLASSES, slab_alloc, slab_free};
+#[cfg(feature = "alloc-slab")]
+use crate::tcache::{Tcache, TcacheOps, TcacheShared, tcache_alloc, tcache_free};
+use hyperflux_common::PAGE_SIZE;
 
 #[cfg(feature = "alloc-slab")]
 pub struct HeapSlabBackend {
@@ -44,30 +44,70 @@ impl TcacheOps for HeapSlabBackend {
 
 #[cfg(feature = "alloc-slab")]
 static HEAP_BACKENDS: [HeapSlabBackend; NUM_SIZE_CLASSES] = [
-    HeapSlabBackend { size: SIZE_CLASSES[0] },
-    HeapSlabBackend { size: SIZE_CLASSES[1] },
-    HeapSlabBackend { size: SIZE_CLASSES[2] },
-    HeapSlabBackend { size: SIZE_CLASSES[3] },
-    HeapSlabBackend { size: SIZE_CLASSES[4] },
-    HeapSlabBackend { size: SIZE_CLASSES[5] },
-    HeapSlabBackend { size: SIZE_CLASSES[6] },
-    HeapSlabBackend { size: SIZE_CLASSES[7] },
-    HeapSlabBackend { size: SIZE_CLASSES[8] },
-    HeapSlabBackend { size: SIZE_CLASSES[9] },
-    HeapSlabBackend { size: SIZE_CLASSES[10] },
-    HeapSlabBackend { size: SIZE_CLASSES[11] },
-    HeapSlabBackend { size: SIZE_CLASSES[12] },
-    HeapSlabBackend { size: SIZE_CLASSES[13] },
-    HeapSlabBackend { size: SIZE_CLASSES[14] },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[0],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[1],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[2],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[3],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[4],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[5],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[6],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[7],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[8],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[9],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[10],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[11],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[12],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[13],
+    },
+    HeapSlabBackend {
+        size: SIZE_CLASSES[14],
+    },
 ];
 
 #[cfg(feature = "alloc-slab")]
 static HEAP_TCACHE_SHARED: [TcacheShared; NUM_SIZE_CLASSES] = [
-    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
-    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
-    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
-    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
-    TcacheShared::new(), TcacheShared::new(), TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
+    TcacheShared::new(),
 ];
 
 #[cfg(feature = "alloc-slab")]
@@ -87,7 +127,9 @@ fn current_percpu_ptr() -> *mut PerVcpu {
 
     let addr = percpu as usize;
     let heap_end = crate::page_alloc::PAGE_ALLOCATOR.heap_pool_end();
-    if addr < crate::page_alloc::PAGE_ALLOCATOR.heap_base() || addr + size_of::<PerVcpu>() > heap_end {
+    if addr < crate::page_alloc::PAGE_ALLOCATOR.heap_base()
+        || addr + size_of::<PerVcpu>() > heap_end
+    {
         return core::ptr::null_mut();
     }
 
@@ -127,7 +169,10 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
         }
 
         let percpu_ref = unsafe { &mut *percpu };
-        let item = tcache_alloc(&make_heap_tcache(class_idx), &mut percpu_ref.heap_tcache_locals[class_idx]);
+        let item = tcache_alloc(
+            &make_heap_tcache(class_idx),
+            &mut percpu_ref.heap_tcache_locals[class_idx],
+        );
         if !item.is_null() {
             return item as *mut u8;
         }

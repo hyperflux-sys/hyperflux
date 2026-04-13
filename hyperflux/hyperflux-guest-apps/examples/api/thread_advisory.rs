@@ -9,7 +9,7 @@ use hyperflux_fluxos::fluxos::{
 };
 use hyperflux_fluxos::{
     available_parallelism, current, hint, serial_println, spawn, spawn_batch, spawn_head,
-    spawn_local,
+    spawn_pinned,
 };
 
 hyperflux_fluxos::entry!(main);
@@ -38,11 +38,15 @@ fn worker_batch_b() {
 
 fn main() {
     let active = available_parallelism();
-    let runtime_active = runtime::active_vcpus();
+    let runtime_configured = runtime::configured_vcpus();
     let max = runtime::max_vcpus();
+    let capacity = runtime::capacity();
 
-    assert_eq!(active, runtime_active);
+    assert_eq!(active, runtime_configured);
     assert!(max >= active);
+    assert_eq!(capacity.configured_vcpus, runtime_configured);
+    assert!(capacity.active_vcpus <= capacity.configured_vcpus);
+    assert!(capacity.quiesced_vcpus <= capacity.configured_vcpus);
     let _ = current();
 
     advisory::set_task_class(TaskClass::Background);
@@ -67,11 +71,10 @@ fn main() {
     assert_eq!(advisory::task_class(), TaskClass::Default);
     assert_eq!(advisory::parallelism_hint(), 7);
 
-    let local = spawn_local(worker_local).expect("spawn_local failed");
+    let local = spawn_pinned(worker_local).expect("spawn_pinned failed");
     let head = spawn_head(worker_head).expect("spawn_head failed");
     let regular = spawn(worker_regular).expect("spawn failed");
-    let batch =
-        spawn_batch(&[worker_batch_a, worker_batch_b]).expect("spawn_batch should succeed");
+    let batch = spawn_batch(&[worker_batch_a, worker_batch_b]).expect("spawn_batch should succeed");
 
     local.join();
     head.join();
@@ -81,9 +84,5 @@ fn main() {
     }
 
     assert_eq!(COMPLETED.load(Ordering::SeqCst), 5);
-    serial_println!(
-        "api_thread_advisory: success active={} max={}",
-        active,
-        max
-    );
+    serial_println!("api_thread_advisory: success active={} max={}", active, max);
 }

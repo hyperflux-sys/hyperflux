@@ -37,6 +37,14 @@ name = "work_stealing"
 path = "examples/work_stealing.rs"
 
 [[example]]
+name = "runtime_capacity_change_probe"
+path = "examples/runtime_capacity_change_probe.rs"
+
+[[example]]
+name = "pinned_task_probe"
+path = "examples/pinned_task_probe.rs"
+
+[[example]]
 name = "percpu_test"
 path = "examples/percpu_test.rs"
 
@@ -67,6 +75,10 @@ path = "examples/api/sync.rs"
 [[example]]
 name = "api_channels"
 path = "examples/api/channels.rs"
+
+[[example]]
+name = "api_runtime_capacity"
+path = "examples/api/runtime_capacity.rs"
 
 [[example]]
 name = "api_net_client"

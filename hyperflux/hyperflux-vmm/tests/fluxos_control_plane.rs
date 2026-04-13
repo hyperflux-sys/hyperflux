@@ -1222,6 +1222,163 @@ fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_exp
 }
 
 #[test]
+fn test_runtime_capacity_wait_observes_host_park_transition() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("runtime_capacity_change_probe") {
+        Some(b) => b,
+        None => {
+            info!("runtime_capacity_change_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let cores = available_vm_cores(2);
+    let parked_core = cores[1];
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, cores[0]), (1, parked_core)]);
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .contains("runtime_capacity_change_probe: initial")
+        }),
+        "runtime_capacity_change_probe did not publish its initial snapshot. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    vm.request_park_with_wake_retry(1, parked_core, 32)
+        .expect("request park on runtime-capacity helper vCPU");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(1, LOADED_DONOR_PARK_TIMEOUT),
+        "runtime-capacity helper vCPU did not reach ParkAck. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("runtime_capacity_change_probe: changed")
+                && fixture.control.vcpu_state(1) == VcpuState::Parked
+        }),
+        "runtime-capacity change probe did not observe the parked helper transition. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("runtime_capacity_change_probe: success"),
+        "runtime-capacity change probe did not finish cleanly. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_pinned_tasks_stay_local_and_strand_until_explicit_wake() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("pinned_task_probe") {
+        Some(b) => b,
+        None => {
+            info!("pinned_task_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let cores = available_vm_cores(2);
+    let pinned_core = cores[0];
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, pinned_core), (1, cores[1])]);
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            let serial = fixture.serial_text();
+            serial.contains("pinned_task_probe: pinned-start vcpu=0")
+                && serial.contains("pinned_task_probe: pinned-closure vcpu=0")
+                && serial.contains("pinned_task_probe: backlog ready")
+        }),
+        "pinned probe did not reach the expected initial markers. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.control.vcpu_state(1) == VcpuState::Yielded
+        }),
+        "pinned probe secondary vCPU never reached Yielded before the explicit wake. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+    vm.publish_wake(1, cores[1]);
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .contains("pinned_task_probe: movable vcpu=1")
+        }),
+        "movable work never resumed on vCPU 1 after explicitly waking it. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
+    let movable_markers_before_park = vm
+        .serial_text()
+        .matches("pinned_task_probe: movable vcpu=")
+        .count();
+    vm.request_park_with_wake_retry(0, pinned_core, 32)
+        .expect("request park on pinned worker vCPU");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, LOADED_DONOR_PARK_TIMEOUT),
+        "pinned worker vCPU did not reach ParkAck. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.serial_text()
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .matches("pinned_task_probe: movable vcpu=")
+                .count()
+                > movable_markers_before_park
+        }),
+        "movable work did not continue draining while the pinned vCPU was parked. Serial: '{}'",
+        vm.serial_text()
+    );
+    assert!(
+        !vm.serial_text()
+            .contains("pinned_task_probe: pinned-after-sleep"),
+        "pinned task should not resume its delayed timer while its bound vCPU is parked. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    vm.publish_wake(0, pinned_core);
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("pinned_task_probe: pinned-after-sleep vcpu=0")
+                && fixture.serial_text().contains("pinned_task_probe: success")
+        }),
+        "pinned task did not resume on its bound vCPU after explicit wake. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("pinned_task_probe: pinned-start vcpu=0")
+            && output.contains("pinned_task_probe: pinned-closure vcpu=0")
+            && output.contains("pinned_task_probe: pinned-after-sleep vcpu=0"),
+        "pinned probe should keep all pinned markers on vCPU 0. Output: '{}'",
+        output
+    );
+}
+
+#[test]
 fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
     init_tracing();
 

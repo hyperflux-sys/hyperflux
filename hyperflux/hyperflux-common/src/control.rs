@@ -7,12 +7,23 @@
 //! status changes.
 //! Format: `(vcpu_id << 8) | status`
 
+use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+
 /// Fixed base address for per-vCPU control blocks in infrastructure zone (PD[0]).
 pub const CONTROL_PLANE_BASE: u64 = 0x000F_0000;
 
 /// Size of each per-vCPU control block in bytes (cache-line aligned)
 pub const CONTROL_BLOCK_SIZE: usize = 64;
 const _: () = assert!(CONTROL_PLANE_BASE == 0x000F_0000);
+
+/// Fixed base address for the host-owned runtime-capacity block.
+pub const RUNTIME_CAPACITY_BASE: u64 = 0x000D_0000;
+
+/// Size of the runtime-capacity block in bytes (cache-line aligned).
+pub const RUNTIME_CAPACITY_BLOCK_SIZE: usize = 64;
+
+/// Shared ABI version for the runtime-capacity block layout.
+pub const RUNTIME_CAPACITY_ABI_VERSION: u32 = 1;
 
 /// Shared ABI version for the control-plane block layout.
 ///
@@ -229,6 +240,86 @@ impl ControlStatus {
     }
 }
 
+/// Host-owned live-capacity snapshot derived from vCPU lifecycle state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeCapacitySnapshot {
+    pub active_mask: u64,
+    pub quiesced_mask: u64,
+    pub generation: u64,
+}
+
+/// Host-owned runtime-capacity block shared with the guest.
+///
+/// `raw_generation` implements a seqlock-style stable snapshot protocol:
+/// even values are stable snapshots, odd values indicate an in-progress write.
+#[repr(C, align(64))]
+pub struct RuntimeCapacityBlock {
+    pub raw_generation: AtomicU64,
+    pub active_mask: AtomicU64,
+    pub quiesced_mask: AtomicU64,
+    pub abi_version: u32,
+    pub reserved: [u8; 36],
+}
+
+impl RuntimeCapacityBlock {
+    pub const fn new() -> Self {
+        Self {
+            raw_generation: AtomicU64::new(0),
+            active_mask: AtomicU64::new(0),
+            quiesced_mask: AtomicU64::new(0),
+            abi_version: RUNTIME_CAPACITY_ABI_VERSION,
+            reserved: [0u8; 36],
+        }
+    }
+
+    #[inline]
+    pub const fn encode_generation(generation: u64, in_progress: bool) -> u64 {
+        (generation << 1) | in_progress as u64
+    }
+
+    #[inline]
+    pub const fn decode_generation(raw_generation: u64) -> u64 {
+        raw_generation >> 1
+    }
+
+    #[inline]
+    pub const fn raw_generation_in_progress(raw_generation: u64) -> bool {
+        (raw_generation & 1) != 0
+    }
+
+    pub fn stable_snapshot(&self) -> RuntimeCapacitySnapshot {
+        loop {
+            let raw_before = self.raw_generation.load(Ordering::Acquire);
+            if Self::raw_generation_in_progress(raw_before) {
+                core::hint::spin_loop();
+                continue;
+            }
+
+            compiler_fence(Ordering::Acquire);
+            let active_mask = self.active_mask.load(Ordering::Relaxed);
+            let quiesced_mask = self.quiesced_mask.load(Ordering::Relaxed);
+            compiler_fence(Ordering::Acquire);
+
+            let raw_after = self.raw_generation.load(Ordering::Acquire);
+            if raw_before == raw_after && !Self::raw_generation_in_progress(raw_after) {
+                return RuntimeCapacitySnapshot {
+                    active_mask,
+                    quiesced_mask,
+                    generation: Self::decode_generation(raw_after),
+                };
+            }
+
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Default for RuntimeCapacityBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Per-vCPU control block for MMIO communication.
 ///
 /// Layout (64 bytes total, cache-line aligned):
@@ -339,6 +430,12 @@ pub const fn control_block_addr(vcpu_id: usize) -> u64 {
     CONTROL_PLANE_BASE + (vcpu_id as u64 * CONTROL_BLOCK_SIZE as u64)
 }
 
+/// Return the fixed address of the runtime-capacity block.
+#[inline]
+pub const fn runtime_capacity_block_addr() -> u64 {
+    RUNTIME_CAPACITY_BASE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +448,19 @@ mod tests {
     #[test]
     fn test_control_block_alignment() {
         assert_eq!(core::mem::align_of::<VcpuControlBlock>(), 64);
+    }
+
+    #[test]
+    fn test_runtime_capacity_block_size() {
+        assert_eq!(
+            core::mem::size_of::<RuntimeCapacityBlock>(),
+            RUNTIME_CAPACITY_BLOCK_SIZE
+        );
+    }
+
+    #[test]
+    fn test_runtime_capacity_block_alignment() {
+        assert_eq!(core::mem::align_of::<RuntimeCapacityBlock>(), 64);
     }
 
     #[test]
@@ -389,6 +499,11 @@ mod tests {
         assert_eq!(control_block_addr(0), CONTROL_PLANE_BASE);
         assert_eq!(control_block_addr(1), CONTROL_PLANE_BASE + 64);
         assert_eq!(control_block_addr(2), CONTROL_PLANE_BASE + 128);
+    }
+
+    #[test]
+    fn test_runtime_capacity_block_addr() {
+        assert_eq!(runtime_capacity_block_addr(), RUNTIME_CAPACITY_BASE);
     }
 
     #[test]
@@ -456,5 +571,48 @@ mod tests {
         let block = VcpuControlBlock::new(1);
 
         assert_eq!(block.timing(), VcpuControlTiming::default());
+    }
+
+    #[test]
+    fn test_runtime_capacity_generation_encoding() {
+        let raw = RuntimeCapacityBlock::encode_generation(7, true);
+        assert_eq!(RuntimeCapacityBlock::decode_generation(raw), 7);
+        assert!(RuntimeCapacityBlock::raw_generation_in_progress(raw));
+        assert!(!RuntimeCapacityBlock::raw_generation_in_progress(
+            RuntimeCapacityBlock::encode_generation(7, false)
+        ));
+    }
+
+    #[test]
+    fn test_runtime_capacity_block_defaults_to_zeroed_snapshot() {
+        let block = RuntimeCapacityBlock::new();
+
+        assert_eq!(block.abi_version, RUNTIME_CAPACITY_ABI_VERSION);
+        assert_eq!(block.stable_snapshot(), RuntimeCapacitySnapshot::default());
+    }
+
+    #[test]
+    fn test_runtime_capacity_block_stable_snapshot_reads_published_state() {
+        let block = RuntimeCapacityBlock::new();
+
+        block.raw_generation.store(
+            RuntimeCapacityBlock::encode_generation(1, true),
+            Ordering::Release,
+        );
+        block.active_mask.store(0b101, Ordering::Relaxed);
+        block.quiesced_mask.store(0b010, Ordering::Relaxed);
+        block.raw_generation.store(
+            RuntimeCapacityBlock::encode_generation(1, false),
+            Ordering::Release,
+        );
+
+        assert_eq!(
+            block.stable_snapshot(),
+            RuntimeCapacitySnapshot {
+                active_mask: 0b101,
+                quiesced_mask: 0b010,
+                generation: 1,
+            }
+        );
     }
 }

@@ -23,8 +23,7 @@ pub fn tcache_free<T, O, const MAG_SIZE: usize, const DEPOT_CAP: usize>(
     tc: &Tcache<'_, T, O, MAG_SIZE, DEPOT_CAP>,
     local: &mut TcacheLocal<T>,
     item: *mut T,
-)
-where
+) where
     O: TcacheOps,
 {
     preempt_disable();

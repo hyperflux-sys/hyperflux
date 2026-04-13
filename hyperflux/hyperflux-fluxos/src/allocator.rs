@@ -4,7 +4,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hyperflux_common::tcache::TcacheOps;
-use hyperflux_common::{PAGE_PS, PAGE_PRESENT, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK};
+use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK};
 
 use crate::sync::SpinLock;
 use crate::tcache::{Tcache, TcacheShared};
@@ -82,9 +82,8 @@ impl FreeStackPool {
                 continue;
             }
 
-            let layout = unsafe {
-                Layout::from_size_align_unchecked(THREAD_STACK_SIZE, STACK_GUARD_SIZE)
-            };
+            let layout =
+                unsafe { Layout::from_size_align_unchecked(THREAD_STACK_SIZE, STACK_GUARD_SIZE) };
             let stack_ptr = STACK_ALLOCATOR.alloc_stack(layout);
             if stack_ptr.is_null() {
                 break;

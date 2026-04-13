@@ -7,6 +7,7 @@ FluxOS - Lightweight guest LibOS for HyperFlux.
 A minimal library OS that runs inside HyperFlux VMs, providing:
 - Cooperative multithreading with per-vCPU local schedulers plus a blocked-task foundation
 - Stable guest-facing modules: `thread`, `sync`, `time`, `net`, `hint`, and logging macros
+- Stable runtime-capacity reporting via `fluxos::runtime::{configured_vcpus,capacity,wait_for_capacity_change}`
 - Power APIs: `park()`, `park_timeout()`, `WaitQueue`, `Notify`, `Condvar`, `Semaphore`, `Barrier`
 - Ergonomic `entry!` macro for guest application boot
 - Safe parking protocol for vCPU management
@@ -43,8 +44,8 @@ Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exa
 ## API Surface
 
 - Stable guest APIs:
-  - `thread`: spawn, join, yield, park/unpark, batch/head spawn, current-thread handles
-  - `sync`: `Mutex`, `Condvar`, `Barrier`, `Semaphore`, `Notify`, `WaitQueue`, `mpsc`, `oneshot`, `Once`
+  - `thread`: movable spawn, hard-pinned spawn (`spawn_pinned*`), join, yield, park/unpark, batch/head spawn, current-thread handles
+  - `sync`: `Mutex`, `Condvar`, `Barrier`, `Semaphore`, `Notify`, `WaitQueue`, close-aware `mpsc`, close-aware `oneshot`, `Once`
   - `time`: `Instant`, `Duration`, `sleep`, `sleep_until`
   - `net`: `Ipv4Addr`, `SocketAddrV4`, `TcpStream`, `TcpListener`, `try_send`, `try_recv`, `try_accept`
   - `hint`: `spin_loop()`
@@ -103,11 +104,18 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 
 ## Threading
 
-- `spawn(fn()) -> Result<JoinHandle, SpawnError>` — zero-allocation function pointer spawn
-- `spawn_closure(Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError>` — closure-based spawn (double-boxing for thin pointer in r12)
+- `spawn(fn()) -> Result<JoinHandle, SpawnError>` — movable function-pointer spawn
+- `spawn_closure(Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError>` — movable closure-based spawn (double-boxing for thin pointer in r12)
+- `spawn_pinned(fn()) -> Result<JoinHandle, SpawnError>` / `spawn_pinned_closure(...)` — hard-pin work to the current guest vCPU; pinned threads are not stolen and can strand while that vCPU is quiesced
 - `spawn_head()` / `spawn_batch()` — power-user scheduling helpers
 - `JoinHandle::join()` — blocks through the blocked-task substrate, not a yield loop
 - `park()` / `park_timeout()` / `UnparkHandle::unpark()` — low-level thread blocking primitives used by `sync`
+- `fluxos::runtime::configured_vcpus()` — boot-time configured guest vCPU count
+- `fluxos::runtime::capacity()` / `wait_for_capacity_change()` — live host-published capacity snapshot (active/quiesced/generation)
+
+## Advisory TODO
+
+`fluxos::advisory::{TaskClass, parallelism_hint}` remains metadata-only today. The scheduler and host policy do not yet consume these hints for placement or allocation decisions; document future enforcement work before relying on them semantically.
 
 ## Networking
 

@@ -15,16 +15,15 @@ use hyperflux_common::{
 use crate::allocator::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
-    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu,
-    take_forced_preempt, this_vcpu_id, rdgsbase,
+    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
+    take_forced_preempt, this_vcpu_id,
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::sync::SpinLock;
-use crate::tcache::{tcache_alloc, tcache_free, Tcache, TcacheOps, TcacheShared};
+use crate::tcache::{Tcache, TcacheOps, TcacheShared, tcache_alloc, tcache_free};
 use crate::thread::{
-    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext,
-    ThreadResumeKind, ThreadState,
-    num_active_vcpus,
+    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadPlacement,
+    ThreadResumeKind, ThreadState, num_configured_vcpus,
 };
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
@@ -359,7 +358,9 @@ fn write_timing_snapshot(
 pub struct Scheduler {
     vcpu_id: usize,
     pub(crate) current: *mut Thread,
-    run_queue: SpinLock<RunQueue>,
+    movable_run_queue: SpinLock<RunQueue>,
+    pinned_run_queue: SpinLock<RunQueue>,
+    prefer_pinned_next: bool,
     sleep_head: *mut Thread,
     blocked_threads: AtomicUsize,
     next_thread_id: usize,
@@ -385,7 +386,9 @@ impl Scheduler {
         Self {
             vcpu_id,
             current: ptr::null_mut(),
-            run_queue: SpinLock::new(RunQueue::new()),
+            movable_run_queue: SpinLock::new(RunQueue::new()),
+            pinned_run_queue: SpinLock::new(RunQueue::new()),
+            prefer_pinned_next: false,
             sleep_head: ptr::null_mut(),
             blocked_threads: AtomicUsize::new(0),
             next_thread_id: 0,
@@ -448,7 +451,9 @@ impl Scheduler {
 
     fn reset_for_reentry(&mut self) {
         self.current = ptr::null_mut();
-        self.run_queue = SpinLock::new(RunQueue::new());
+        self.movable_run_queue = SpinLock::new(RunQueue::new());
+        self.pinned_run_queue = SpinLock::new(RunQueue::new());
+        self.prefer_pinned_next = false;
         self.sleep_head = ptr::null_mut();
         self.blocked_threads.store(0, Ordering::Release);
         self.boot_context = ThreadContext::new();
@@ -473,60 +478,108 @@ impl Scheduler {
         self.tsc_khz = unsafe { ptr::read_volatile(addr as *const u64) };
     }
 
-    pub(crate) fn enqueue(&mut self, thread: *mut Thread) {
+    fn metric_snapshot(&self, movable: &RunQueue, pinned: &RunQueue, now_tsc: u64) -> (u32, u64) {
+        let depth = movable.len().saturating_add(pinned.len());
+        if depth == 0 {
+            return (0, 0);
+        }
+
+        let runnable_tsc_sum = movable
+            .runnable_tsc_sum
+            .saturating_add(pinned.runnable_tsc_sum);
+        let now_total = (now_tsc as u128).saturating_mul(depth as u128);
+        let wait_cycles = now_total.saturating_sub(runnable_tsc_sum) / depth as u128;
+        let queue_delay_ns = cycles_to_ns(wait_cycles.min(u64::MAX as u128) as u64, self.tsc_khz);
+        (depth, queue_delay_ns)
+    }
+
+    fn is_thread_pinned(thread: *mut Thread) -> bool {
+        unsafe { (*thread).placement() == ThreadPlacement::Pinned }
+    }
+
+    fn enqueue_with_timestamp(
+        &mut self,
+        thread: *mut Thread,
+        now_tsc: u64,
+        push_front: bool,
+        preserve_timestamp: bool,
+    ) {
         unsafe {
             (*thread)
                 .home_vcpu_hint
                 .store(self.vcpu_id, Ordering::Release);
+            if !preserve_timestamp {
+                (*thread).runnable_tsc = now_tsc;
+            }
         }
+
         let (depth, queue_delay_ns) = {
-            let now_tsc = read_tsc();
-            let mut run_queue = self.run_queue.lock();
-            run_queue.enqueue_ready(thread, now_tsc);
-            self.metric_snapshot(&run_queue, now_tsc)
+            let mut movable = self.movable_run_queue.lock();
+            let mut pinned = self.pinned_run_queue.lock();
+            let target = if Self::is_thread_pinned(thread) {
+                &mut pinned
+            } else {
+                &mut movable
+            };
+
+            if push_front {
+                target.enqueue_front_preserving_timestamp(thread);
+            } else if preserve_timestamp {
+                target.enqueue_preserving_timestamp(thread);
+            } else {
+                target.enqueue_ready(thread, now_tsc);
+            }
+
+            self.metric_snapshot(&movable, &pinned, now_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
+    }
+
+    pub(crate) fn enqueue(&mut self, thread: *mut Thread) {
+        self.enqueue_with_timestamp(thread, read_tsc(), false, false);
     }
 
     fn enqueue_stolen(&mut self, thread: *mut Thread) {
-        unsafe {
-            (*thread)
-                .home_vcpu_hint
-                .store(self.vcpu_id, Ordering::Release);
-        }
-        let (depth, queue_delay_ns) = {
-            let now_tsc = read_tsc();
-            let mut run_queue = self.run_queue.lock();
-            run_queue.enqueue_preserving_timestamp(thread);
-            self.metric_snapshot(&run_queue, now_tsc)
-        };
-        self.publish_metrics(depth, queue_delay_ns);
+        debug_assert!(
+            !Self::is_thread_pinned(thread),
+            "pinned threads must never be enqueued via steal paths"
+        );
+        self.enqueue_with_timestamp(thread, read_tsc(), false, true);
     }
 
     pub(crate) fn enqueue_preempted(&mut self, thread: *mut Thread) {
-        unsafe {
-            (*thread)
-                .home_vcpu_hint
-                .store(self.vcpu_id, Ordering::Release);
-        }
-        let (depth, queue_delay_ns) = {
-            let now_tsc = read_tsc();
-            unsafe {
-                (*thread).runnable_tsc = now_tsc;
-            }
-            let mut run_queue = self.run_queue.lock();
-            run_queue.enqueue_front_preserving_timestamp(thread);
-            self.metric_snapshot(&run_queue, now_tsc)
-        };
-        self.publish_metrics(depth, queue_delay_ns);
+        self.enqueue_with_timestamp(thread, read_tsc(), true, false);
     }
 
     pub(crate) fn dequeue(&mut self) -> Option<*mut Thread> {
         let (result, depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
-            let mut run_queue = self.run_queue.lock();
-            let result = run_queue.dequeue();
-            let (depth, queue_delay_ns) = self.metric_snapshot(&run_queue, now_tsc);
+            let mut movable = self.movable_run_queue.lock();
+            let mut pinned = self.pinned_run_queue.lock();
+            let movable_len = movable.len();
+            let pinned_len = pinned.len();
+
+            let result = match (movable_len > 0, pinned_len > 0) {
+                (false, false) => None,
+                (true, false) => {
+                    self.prefer_pinned_next = true;
+                    movable.dequeue()
+                }
+                (false, true) => {
+                    self.prefer_pinned_next = false;
+                    pinned.dequeue()
+                }
+                (true, true) if self.prefer_pinned_next => {
+                    self.prefer_pinned_next = false;
+                    pinned.dequeue()
+                }
+                (true, true) => {
+                    self.prefer_pinned_next = true;
+                    movable.dequeue()
+                }
+            };
+
+            let (depth, queue_delay_ns) = self.metric_snapshot(&movable, &pinned, now_tsc);
             (result, depth, queue_delay_ns)
         };
         self.publish_metrics(depth, queue_delay_ns);
@@ -553,7 +606,8 @@ impl Scheduler {
         };
 
         let stack_base = if percpu_ptr.is_null() {
-            let stack_layout = Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
+            let stack_layout =
+                Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
             let ptr = STACK_ALLOCATOR.alloc_stack(stack_layout);
             if ptr.is_null() {
                 slab_free(thread.cast::<u8>(), size_of::<Thread>());
@@ -565,7 +619,11 @@ impl Scheduler {
             let stack_tc = crate::allocator::make_stack_tcache();
             let usable = tcache_alloc(&stack_tc, &mut percpu.stack_tcache_local);
             if usable.is_null() {
-                tcache_free(&make_thread_tcache(), &mut percpu.thread_tcache_local, thread);
+                tcache_free(
+                    &make_thread_tcache(),
+                    &mut percpu.thread_tcache_local,
+                    thread,
+                );
                 return Err(());
             }
             unsafe { usable.cast::<u8>().sub(PAGE_SIZE) }
@@ -581,7 +639,11 @@ impl Scheduler {
                     &mut percpu.stack_tcache_local,
                     unsafe { stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>() },
                 );
-                tcache_free(&make_thread_tcache(), &mut percpu.thread_tcache_local, thread);
+                tcache_free(
+                    &make_thread_tcache(),
+                    &mut percpu.thread_tcache_local,
+                    thread,
+                );
             }
             return Err(());
         }
@@ -607,6 +669,8 @@ impl Scheduler {
                         crate::thread::TaskClass::Default.as_u8(),
                     ),
                     parallelism_hint: core::sync::atomic::AtomicUsize::new(0),
+                    placement: core::sync::atomic::AtomicU8::new(ThreadPlacement::Movable.as_u8()),
+                    pinned_vcpu: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                     next: ptr::null_mut(),
                     sleep_next: ptr::null_mut(),
                     home_vcpu_hint: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
@@ -657,17 +721,12 @@ impl Scheduler {
         }
     }
 
-    fn metric_snapshot(&self, run_queue: &RunQueue, now_tsc: u64) -> (u32, u64) {
-        let depth = run_queue.len();
-        let queue_delay_ns = cycles_to_ns(run_queue.avg_queue_delay_tsc(now_tsc), self.tsc_khz);
-        (depth, queue_delay_ns)
-    }
-
     fn refresh_metrics(&mut self) {
         let (depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
-            let run_queue = self.run_queue.lock();
-            self.metric_snapshot(&run_queue, now_tsc)
+            let movable = self.movable_run_queue.lock();
+            let pinned = self.pinned_run_queue.lock();
+            self.metric_snapshot(&movable, &pinned, now_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
     }
@@ -700,7 +759,10 @@ impl Scheduler {
     }
 
     pub fn check_idle(&self) -> bool {
-        self.run_queue.lock().is_empty() && self.current.is_null() && !self.boot_pending
+        self.movable_run_queue.lock().is_empty()
+            && self.pinned_run_queue.lock().is_empty()
+            && self.current.is_null()
+            && !self.boot_pending
     }
 
     pub fn voluntary_yield(&mut self) {
@@ -721,9 +783,10 @@ impl Scheduler {
         self.park_request_observed_tsc = 0;
         let (depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
-            let run_queue = self.run_queue.lock();
+            let movable = self.movable_run_queue.lock();
+            let pinned = self.pinned_run_queue.lock();
             self.parked_draining.store(false, Ordering::Release);
-            self.metric_snapshot(&run_queue, now_tsc)
+            self.metric_snapshot(&movable, &pinned, now_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
     }
@@ -804,7 +867,11 @@ impl Scheduler {
         }
 
         let victim = unsafe { &*victim_ptr };
-        victim.scheduler.run_queue.lock().steal_overflow_one()
+        victim
+            .scheduler
+            .movable_run_queue
+            .lock()
+            .steal_overflow_one()
     }
 
     fn try_steal_from_parked(&self, victim_id: usize) -> Option<*mut Thread> {
@@ -829,13 +896,14 @@ impl Scheduler {
     fn steal_parked_work(&mut self) -> Option<*mut Thread> {
         let (result, depth, queue_delay_ns) = {
             let now_tsc = read_tsc();
-            let mut run_queue = self.run_queue.lock();
+            let mut movable = self.movable_run_queue.lock();
+            let pinned = self.pinned_run_queue.lock();
             let result = if self.parked_draining.load(Ordering::Acquire) {
-                run_queue.steal_drainable_one()
+                movable.steal_drainable_one()
             } else {
                 None
             };
-            let (depth, queue_delay_ns) = self.metric_snapshot(&run_queue, now_tsc);
+            let (depth, queue_delay_ns) = self.metric_snapshot(&movable, &pinned, now_tsc);
             (result, depth, queue_delay_ns)
         };
         self.publish_metrics(depth, queue_delay_ns);
@@ -847,20 +915,20 @@ impl Scheduler {
             return None;
         }
 
-        let active_vcpus = num_active_vcpus();
+        let configured_vcpus = num_configured_vcpus();
         let self_vcpu = this_vcpu_id();
 
         let lo: u32;
         let hi: u32;
         unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi) };
         let seed = ((hi as u64) << 32) | lo as u64;
-        let mut start = (seed as usize) % active_vcpus;
+        let mut start = (seed as usize) % configured_vcpus;
         if start == self_vcpu {
-            start = (start + 1) % active_vcpus;
+            start = (start + 1) % configured_vcpus;
         }
 
-        for offset in 0..(active_vcpus - 1) {
-            let victim_id = (start + offset) % active_vcpus;
+        for offset in 0..(configured_vcpus - 1) {
+            let victim_id = (start + offset) % configured_vcpus;
             if victim_id == self_vcpu {
                 continue;
             }
@@ -878,10 +946,10 @@ impl Scheduler {
             return None;
         }
 
-        let active_vcpus = num_active_vcpus();
+        let configured_vcpus = num_configured_vcpus();
         let self_vcpu = this_vcpu_id();
 
-        for victim_id in 0..active_vcpus {
+        for victim_id in 0..configured_vcpus {
             if victim_id == self_vcpu {
                 continue;
             }
@@ -906,7 +974,8 @@ impl Scheduler {
 
         while !current.is_null() {
             let next = unsafe { (*current).sleep_next };
-            let deadline_tsc = unsafe { (*current).parked_deadline_tsc.load(Ordering::Acquire) } as u64;
+            let deadline_tsc =
+                unsafe { (*current).parked_deadline_tsc.load(Ordering::Acquire) } as u64;
             let state = unsafe { (*current).state() };
             let expired = deadline_tsc != 0 && deadline_tsc <= now_tsc;
             let stale = state != ThreadState::Blocked || deadline_tsc == 0;
@@ -948,7 +1017,10 @@ impl Scheduler {
 
     fn park_current_with_deadline(&mut self, deadline_tsc: Option<u64>) -> bool {
         let current = self.current;
-        assert!(!current.is_null(), "park_current requires a running guest thread");
+        assert!(
+            !current.is_null(),
+            "park_current requires a running guest thread"
+        );
 
         unsafe {
             if (*current).consume_park_permit() {
@@ -1045,7 +1117,11 @@ impl Scheduler {
                                 (*current).stack_base = ptr::null_mut();
                             }
 
-                            tcache_free(&make_thread_tcache(), &mut percpu.thread_tcache_local, current);
+                            tcache_free(
+                                &make_thread_tcache(),
+                                &mut percpu.thread_tcache_local,
+                                current,
+                            );
                         }
                     }
                 }
@@ -1144,7 +1220,9 @@ pub fn init_scheduler(vcpu_id: usize) {
         percpu.thread_count = 0;
         percpu.preempt_count = 0;
         percpu.preempt_pending.store(false, Ordering::Release);
-        percpu.preempt_handler_active.store(false, Ordering::Release);
+        percpu
+            .preempt_handler_active
+            .store(false, Ordering::Release);
     } else {
         unsafe {
             let percpu = &mut *percpu_ptr;
@@ -1154,7 +1232,9 @@ pub fn init_scheduler(vcpu_id: usize) {
             percpu.thread_count = 0;
             percpu.preempt_count = 0;
             percpu.preempt_pending.store(false, Ordering::Release);
-            percpu.preempt_handler_active.store(false, Ordering::Release);
+            percpu
+                .preempt_handler_active
+                .store(false, Ordering::Release);
         }
     }
 
@@ -1183,7 +1263,8 @@ pub(crate) fn park_current(timeout: Option<Duration>) -> bool {
     match timeout {
         Some(duration) if duration.is_zero() => true,
         Some(duration) => {
-            let deadline_tsc = read_tsc().saturating_add(duration_to_cycles(duration, sched.tsc_khz));
+            let deadline_tsc =
+                read_tsc().saturating_add(duration_to_cycles(duration, sched.tsc_khz));
             sched.park_current_with_deadline(Some(deadline_tsc))
         }
         None => sched.park_current_with_deadline(None),
@@ -1209,7 +1290,7 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
     }
 
-    if unsafe { (*thread).state() } == ThreadState::Blocked && !percpu_ptr.is_null() {
+    if unsafe { (*thread).state() } == ThreadState::Blocked {
         let blocked_owner = unsafe { (*thread).home_vcpu_hint.load(Ordering::Acquire) };
         if blocked_owner < MAX_SUPPORTED_VCPUS {
             let owner_ptr = SCHEDULERS[blocked_owner].load(Ordering::SeqCst);
@@ -1222,9 +1303,24 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
                 }
             }
         }
-        unsafe {
-            (*thread).set_state(ThreadState::Ready);
-            (*percpu_ptr).scheduler.enqueue(thread);
+
+        let target_vcpu = unsafe {
+            match (*thread).placement() {
+                ThreadPlacement::Pinned => (*thread).pinned_vcpu.load(Ordering::Acquire),
+                ThreadPlacement::Movable if !percpu_ptr.is_null() => {
+                    (*percpu_ptr).scheduler.vcpu_id
+                }
+                ThreadPlacement::Movable => blocked_owner,
+            }
+        };
+        if target_vcpu < MAX_SUPPORTED_VCPUS {
+            let target_ptr = SCHEDULERS[target_vcpu].load(Ordering::SeqCst);
+            if !target_ptr.is_null() {
+                unsafe {
+                    (*thread).set_state(ThreadState::Ready);
+                    (*target_ptr).scheduler.enqueue(thread);
+                }
+            }
         }
     }
 
@@ -1237,17 +1333,21 @@ pub(crate) fn current_tsc_khz() -> u64 {
 
 pub(crate) fn current_task_class() -> crate::thread::TaskClass {
     let thread = current_thread_ptr();
-    assert!(!thread.is_null(), "current task class requires a running guest thread");
+    assert!(
+        !thread.is_null(),
+        "current task class requires a running guest thread"
+    );
     crate::thread::TaskClass::from(unsafe { (*thread).task_class.load(Ordering::Acquire) })
 }
 
 pub(crate) fn set_current_task_class(class: crate::thread::TaskClass) {
     let thread = current_thread_ptr();
-    assert!(!thread.is_null(), "set_current_task_class requires a running guest thread");
+    assert!(
+        !thread.is_null(),
+        "set_current_task_class requires a running guest thread"
+    );
     unsafe {
-        (*thread)
-            .task_class
-            .store(class.as_u8(), Ordering::Release);
+        (*thread).task_class.store(class.as_u8(), Ordering::Release);
     }
 }
 
@@ -1314,7 +1414,57 @@ fn thread_trampoline() -> ! {
     }
 }
 
-pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
+unsafe fn prepare_thread_context(
+    thread: *mut Thread,
+    entry_register: u64,
+    entry_wrapper: u64,
+    placement: ThreadPlacement,
+    bound_vcpu: usize,
+) {
+    let stack_top = unsafe { (*thread).stack_base.add((*thread).stack_size) };
+    let trampoline_addr = thread_trampoline as usize as u64;
+
+    let rsp = (stack_top as u64) - 16;
+    let ret_addr_ptr = rsp as *mut u64;
+    unsafe {
+        ptr::write(ret_addr_ptr, trampoline_addr);
+    }
+
+    unsafe {
+        (*thread).context = ThreadContext {
+            rsp,
+            rbx: 0,
+            rbp: 0,
+            r12: entry_register,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: entry_wrapper,
+        };
+        (*thread).async_context.stack_ptr = 0;
+        (*thread).resume_kind = ThreadResumeKind::Cooperative;
+        (*thread).set_state(ThreadState::Ready);
+        (*thread).park_permit.store(false, Ordering::Release);
+        (*thread).park_timed_out.store(false, Ordering::Release);
+        (*thread).wait_queue_waiting.store(false, Ordering::Release);
+        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
+        (*thread)
+            .placement
+            .store(placement.as_u8(), Ordering::Release);
+        (*thread).pinned_vcpu.store(bound_vcpu, Ordering::Release);
+        (*thread).next = ptr::null_mut();
+        (*thread).sleep_next = ptr::null_mut();
+        (*thread)
+            .home_vcpu_hint
+            .store(bound_vcpu, Ordering::Release);
+    }
+}
+
+fn spawn_with_placement(
+    entry: fn(),
+    placement: ThreadPlacement,
+    enqueue_front: bool,
+) -> Result<JoinHandle, SpawnError> {
     let vcpu_id = this_vcpu_id();
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
         return Err(SpawnError::ResourceExhausted);
@@ -1326,38 +1476,27 @@ pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
         .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {
-        let stack_top = (*thread).stack_base.add((*thread).stack_size);
-        let trampoline_addr = thread_trampoline as usize as u64;
-        let entry_addr = entry as usize as u64;
-
-        let rsp = (stack_top as u64) - 16;
-        let ret_addr_ptr = rsp as *mut u64;
-        ptr::write(ret_addr_ptr, trampoline_addr);
-
-        (*thread).context = ThreadContext {
-            rsp,
-            rbx: 0,
-            rbp: 0,
-            r12: entry_addr,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-            rip: thread_entry_wrapper as usize as u64,
-        };
-        (*thread).async_context.stack_ptr = 0;
-        (*thread).resume_kind = ThreadResumeKind::Cooperative;
-        (*thread).set_state(ThreadState::Ready);
-        (*thread).park_permit.store(false, Ordering::Release);
-        (*thread).park_timed_out.store(false, Ordering::Release);
-        (*thread).wait_queue_waiting.store(false, Ordering::Release);
-        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
-        (*thread).next = ptr::null_mut();
-        (*thread).sleep_next = ptr::null_mut();
+        prepare_thread_context(
+            thread,
+            entry as usize as u64,
+            thread_entry_wrapper as usize as u64,
+            placement,
+            vcpu_id,
+        );
     }
 
-    sched.enqueue(thread);
+    if enqueue_front {
+        sched.enqueue_preempted(thread);
+    } else {
+        sched.enqueue(thread);
+    }
+
     let join_state = unsafe { (*thread).join_state };
     Ok(JoinHandle::new(join_state))
+}
+
+pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
+    spawn_with_placement(entry, ThreadPlacement::Movable, false)
 }
 
 extern "C" fn thread_entry_wrapper() {
@@ -1380,59 +1519,12 @@ pub fn get_vcpu_id() -> usize {
     this_vcpu_id()
 }
 
-/// Spawn a closure-based thread.
-///
-/// IMPORTANT: Uses double-boxing (`Box<Box<dyn FnOnce()>>`) because `Box<dyn FnOnce()>`
-/// is a fat pointer (16 bytes) that won't fit in a single u64 register. The double-box
-/// produces a thin pointer (8 bytes) that can be stored in r12.
-pub fn spawn_local(entry: fn()) -> Result<JoinHandle, SpawnError> {
-    spawn(entry)
+pub fn spawn_pinned(entry: fn()) -> Result<JoinHandle, SpawnError> {
+    spawn_with_placement(entry, ThreadPlacement::Pinned, false)
 }
 
 pub fn spawn_head(entry: fn()) -> Result<JoinHandle, SpawnError> {
-    let vcpu_id = this_vcpu_id();
-    if vcpu_id >= MAX_SUPPORTED_VCPUS {
-        return Err(SpawnError::ResourceExhausted);
-    }
-
-    let sched = &mut get_percpu().scheduler;
-    let thread = sched
-        .get_or_create_thread()
-        .map_err(|_| SpawnError::ResourceExhausted)?;
-
-    unsafe {
-        let stack_top = (*thread).stack_base.add((*thread).stack_size);
-        let trampoline_addr = thread_trampoline as usize as u64;
-        let entry_addr = entry as usize as u64;
-
-        let rsp = (stack_top as u64) - 16;
-        let ret_addr_ptr = rsp as *mut u64;
-        ptr::write(ret_addr_ptr, trampoline_addr);
-
-        (*thread).context = ThreadContext {
-            rsp,
-            rbx: 0,
-            rbp: 0,
-            r12: entry_addr,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-            rip: thread_entry_wrapper as usize as u64,
-        };
-        (*thread).async_context.stack_ptr = 0;
-        (*thread).resume_kind = ThreadResumeKind::Cooperative;
-        (*thread).set_state(ThreadState::Ready);
-        (*thread).park_permit.store(false, Ordering::Release);
-        (*thread).park_timed_out.store(false, Ordering::Release);
-        (*thread).wait_queue_waiting.store(false, Ordering::Release);
-        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
-        (*thread).next = ptr::null_mut();
-        (*thread).sleep_next = ptr::null_mut();
-    }
-
-    sched.enqueue_preempted(thread);
-    let join_state = unsafe { (*thread).join_state };
-    Ok(JoinHandle::new(join_state))
+    spawn_with_placement(entry, ThreadPlacement::Movable, true)
 }
 
 pub fn spawn_batch(entries: &[fn()]) -> Result<Vec<JoinHandle>, SpawnError> {
@@ -1443,7 +1535,10 @@ pub fn spawn_batch(entries: &[fn()]) -> Result<Vec<JoinHandle>, SpawnError> {
     Ok(handles)
 }
 
-pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
+fn spawn_closure_with_placement(
+    f: Box<dyn FnOnce()>,
+    placement: ThreadPlacement,
+) -> Result<JoinHandle, SpawnError> {
     let vcpu_id = this_vcpu_id();
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
         return Err(SpawnError::ResourceExhausted);
@@ -1455,41 +1550,29 @@ pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
         .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {
-        let stack_top = (*thread).stack_base.add((*thread).stack_size);
-        let trampoline_addr = thread_trampoline as usize as u64;
-
         // Double-box to get a thin pointer: Box<Box<dyn FnOnce()>>
         let double_boxed = Box::new(f);
         let closure_ptr = Box::into_raw(double_boxed) as u64;
-
-        let rsp = (stack_top as u64) - 16;
-        let ret_addr_ptr = rsp as *mut u64;
-        ptr::write(ret_addr_ptr, trampoline_addr);
-
-        (*thread).context = ThreadContext {
-            rsp,
-            rbx: 0,
-            rbp: 0,
-            r12: closure_ptr,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-            rip: closure_entry_wrapper as usize as u64,
-        };
-        (*thread).async_context.stack_ptr = 0;
-        (*thread).resume_kind = ThreadResumeKind::Cooperative;
-        (*thread).set_state(ThreadState::Ready);
-        (*thread).park_permit.store(false, Ordering::Release);
-        (*thread).park_timed_out.store(false, Ordering::Release);
-        (*thread).wait_queue_waiting.store(false, Ordering::Release);
-        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
-        (*thread).next = ptr::null_mut();
-        (*thread).sleep_next = ptr::null_mut();
+        prepare_thread_context(
+            thread,
+            closure_ptr,
+            closure_entry_wrapper as usize as u64,
+            placement,
+            vcpu_id,
+        );
     }
 
     sched.enqueue(thread);
     let join_state = unsafe { (*thread).join_state };
     Ok(JoinHandle::new(join_state))
+}
+
+pub fn spawn_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
+    spawn_closure_with_placement(f, ThreadPlacement::Movable)
+}
+
+pub fn spawn_pinned_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError> {
+    spawn_closure_with_placement(f, ThreadPlacement::Pinned)
 }
 
 extern "C" fn closure_entry_wrapper() {

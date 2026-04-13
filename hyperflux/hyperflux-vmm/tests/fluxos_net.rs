@@ -31,7 +31,10 @@ fn bind_first_available(ports: &[u16]) -> (TcpListener, u16) {
             Err(_) => continue,
         }
     }
-    panic!("Failed to bind any candidate listener port from {:?}", ports);
+    panic!(
+        "Failed to bind any candidate listener port from {:?}",
+        ports
+    );
 }
 
 fn accept_with_timeout(listener: &TcpListener, port: u16, timeout: Duration) -> TcpStream {
@@ -109,11 +112,7 @@ where
     rx
 }
 
-fn recv_task<T>(
-    label: &str,
-    rx: mpsc::Receiver<Result<T, String>>,
-    timeout: Duration,
-) -> T {
+fn recv_task<T>(label: &str, rx: mpsc::Receiver<Result<T, String>>, timeout: Duration) -> T {
     match rx.recv_timeout(timeout) {
         Ok(Ok(value)) => value,
         Ok(Err(err)) => panic!("{label} panicked: {err}"),
@@ -231,7 +230,8 @@ fn test_api_net_client() {
     let (raw_listener, raw_port) = bind_first_available(API_NET_CLIENT_RAW_PORTS);
 
     let wrapper_server = spawn_task(move || {
-        let mut stream = accept_with_timeout(&wrapper_listener, wrapper_port, Duration::from_secs(10));
+        let mut stream =
+            accept_with_timeout(&wrapper_listener, wrapper_port, Duration::from_secs(10));
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set_read_timeout for wrapper stream");
@@ -271,7 +271,11 @@ fn test_api_net_client() {
         "api_net_client output"
     );
 
-    recv_task("wrapper host server", wrapper_server, Duration::from_secs(10));
+    recv_task(
+        "wrapper host server",
+        wrapper_server,
+        Duration::from_secs(10),
+    );
     recv_task("raw host server", raw_server, Duration::from_secs(10));
 
     assert!(
@@ -318,7 +322,11 @@ fn test_api_net_listener() {
 
     let guest_vm = spawn_task(move || run_app_all_active(&binary, 1));
     recv_task("listener host client", host_client, Duration::from_secs(10));
-    let output = recv_task("api_net_listener guest VM", guest_vm, Duration::from_secs(10));
+    let output = recv_task(
+        "api_net_listener guest VM",
+        guest_vm,
+        Duration::from_secs(10),
+    );
     info!(
         output = %output.serial_output.replace('\n', "\\n"),
         "api_net_listener output"

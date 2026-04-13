@@ -2,7 +2,7 @@ use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 use hyperflux_common::layout::{
-    metrics_block_addr, MetricsBlockHeader, MetricsProbe, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED,
+    METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, MetricsBlockHeader, MetricsProbe, metrics_block_addr,
 };
 
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
@@ -49,7 +49,9 @@ pub fn read_tsc_serialized() -> u64 {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
-    unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)); }
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
     ((hi as u64) << 32) | (lo as u64)
 }
 
@@ -83,8 +85,10 @@ impl MetricsWriter {
         }
 
         let tsc = read_tsc();
-        let probe_ptr =
-            unsafe { self.probes_base.add(probe_count as usize * MetricsProbe::BYTE_LEN) };
+        let probe_ptr = unsafe {
+            self.probes_base
+                .add(probe_count as usize * MetricsProbe::BYTE_LEN)
+        };
 
         unsafe {
             write_volatile(probe_ptr as *mut u16, probe_id);
@@ -103,8 +107,10 @@ impl MetricsWriter {
             return;
         }
 
-        let probe_ptr =
-            unsafe { self.probes_base.add(probe_count as usize * MetricsProbe::BYTE_LEN) };
+        let probe_ptr = unsafe {
+            self.probes_base
+                .add(probe_count as usize * MetricsProbe::BYTE_LEN)
+        };
 
         unsafe {
             write_volatile(probe_ptr as *mut u16, probe_id);
@@ -114,15 +120,15 @@ impl MetricsWriter {
     }
 
     pub fn seal(&self) {
-        let flags_ptr = unsafe {
-            (self.header as *mut u8).add(MetricsBlockHeader::FLAGS_OFFSET) as *mut u32
-        };
+        let flags_ptr =
+            unsafe { (self.header as *mut u8).add(MetricsBlockHeader::FLAGS_OFFSET) as *mut u32 };
         let flags = unsafe { read_volatile(flags_ptr) };
         unsafe { write_volatile(flags_ptr, flags | METRICS_FLAG_SEALED) };
     }
 }
 
-static mut METRICS_WRITERS: [Option<MetricsWriter>; MAX_SUPPORTED_VCPUS] = [None; MAX_SUPPORTED_VCPUS];
+static mut METRICS_WRITERS: [Option<MetricsWriter>; MAX_SUPPORTED_VCPUS] =
+    [None; MAX_SUPPORTED_VCPUS];
 
 pub fn init_metrics(vcpu_id: u32) {
     let writer = MetricsWriter::init(vcpu_id);

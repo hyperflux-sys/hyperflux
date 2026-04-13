@@ -15,9 +15,7 @@ impl Instant {
     }
 
     pub fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
-        self.tsc
-            .checked_sub(earlier.tsc)
-            .map(cycles_to_duration)
+        self.tsc.checked_sub(earlier.tsc).map(cycles_to_duration)
     }
 
     pub fn duration_since(self, earlier: Self) -> Duration {

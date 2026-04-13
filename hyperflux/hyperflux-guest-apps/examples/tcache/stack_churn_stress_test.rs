@@ -31,11 +31,7 @@ fn main() {
     if count == expected {
         serial_println!("STACK_CHURN_PASS: count={}", count);
     } else {
-        serial_println!(
-            "STACK_CHURN_FAIL: expected={} got={}",
-            expected,
-            count
-        );
+        serial_println!("STACK_CHURN_FAIL: expected={} got={}", expected, count);
     }
 }
 

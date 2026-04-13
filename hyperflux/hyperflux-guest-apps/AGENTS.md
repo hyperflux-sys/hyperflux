@@ -26,6 +26,7 @@ hyperflux-guest-apps/
     ├── simple_halt.rs      # VMM infrastructure test (raw _start)
     ├── api/                 # FluxOS API contract fixtures
     │   ├── thread_advisory.rs # Stable thread/runtime/advisory coverage
+    │   ├── runtime_capacity.rs # Stable live-capacity reporting / wait coverage
     │   ├── blocking_time.rs   # park/unpark + timeout/sleep coverage
     │   ├── sync.rs            # WaitQueue / sync / coordination coverage
     │   ├── channels.rs        # mpsc / oneshot coverage
@@ -34,6 +35,8 @@ hyperflux-guest-apps/
     ├── many_threads.rs     # 40 threads in batches of 8
     ├── stack_guard.rs      # Stack overflow protection test
     ├── closure_spawn.rs    # Closure-based thread spawning
+    ├── runtime_capacity_change_probe.rs # Interactive live-capacity change probe
+    ├── pinned_task_probe.rs # Hard-pinned thread behavior under parking
     ├── percpu_test.rs      # Multi-vCPU identification test
     └── work_stealing.rs    # Cross-vCPU work stealing demonstration
 ```
@@ -49,12 +52,15 @@ hyperflux-guest-apps/
 | `closure_spawn` | `entry!(main)` | Closure-based spawn with value capture |
 | `notify_coordination` | `entry!(main)` | Notify-based blocked-thread coordination smoke |
 | `condvar_coordination` | `entry!(main)` | `Mutex` + `Condvar` coordination smoke |
-| `api_thread_advisory` | `entry!(main)` | Stable thread/runtime/advisory smoke for `spawn_*`, active/max vCPU reporting, scoped advisory restore, and `hint::spin_loop()` |
+| `api_thread_advisory` | `entry!(main)` | Stable thread/runtime/advisory smoke for movable vs pinned spawn, configured/max vCPU reporting, capacity snapshot, scoped advisory restore, and `hint::spin_loop()` |
 | `api_blocking_time` | `entry!(main)` | `park`, explicit `UnparkHandle`, `park_timeout`, `sleep`, `sleep_until`, and `Instant` lower-bound timing checks |
 | `api_sync` | `entry!(main)` | `WaitQueue`, timeout variants, `Barrier`, `Semaphore`, and `Once` contract coverage |
-| `api_channels` | `entry!(main)` | `mpsc` FIFO + `try_recv`, plus `oneshot` success and timeout cases |
+| `api_channels` | `entry!(main)` | `mpsc` close/full/timeout behavior plus `oneshot` close, timeout, and retry-friendly receive cases |
+| `api_runtime_capacity` | `entry!(main)` | Stable timeout/no-change coverage for `wait_for_capacity_change()` plus configured/live snapshot reads |
+| `runtime_capacity_change_probe` | `entry!(main)` | Interactive host-driven runtime-capacity change probe used by control-plane regressions |
 | `api_net_client` | `entry!(main)` | `Ipv4Addr` / `SocketAddrV4`, `tcp_connect`, `connect_raw`, `try_send`, `try_recv`, `conn_id`, and explicit close |
 | `api_net_listener` | `entry!(main)` | `TcpListener::bind`, `tcp_listen`, `try_accept`, `accept`, guest-server I/O, and explicit close |
+| `pinned_task_probe` | `entry!(main)` | Probe binary for hard-pinned-thread locality, stranding, and wake-after-park behavior |
 | `simple_boot` | `entry!(main)` | Minimal FluxOS boot test |
 | `simple_halt` | raw `_start` | VMM infrastructure test (no FluxOS scheduler) |
 | `percpu_test` | `entry!(main)` | Multi-vCPU identification |
@@ -99,8 +105,10 @@ fn worker() {
 | API | Module | Description |
 |-----|--------|-------------|
 | `entry!(main)` | `hyperflux_fluxos` | Declarative entry point macro |
-| `spawn(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn thread from function pointer |
-| `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn thread from closure |
+| `spawn(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn movable thread from function pointer |
+| `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn movable thread from closure |
+| `spawn_pinned(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned thread bound to the current guest vCPU |
+| `spawn_pinned_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned closure bound to the current guest vCPU |
 | `yield_now()` | `hyperflux_fluxos::thread` or crate root | Cooperative fairness hint for runnable work |
 | `park()` / `park_timeout()` | `hyperflux_fluxos::thread` | Low-level blocked-thread power APIs |
 | `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until thread completes |
@@ -113,11 +121,15 @@ fn worker() {
 | `serial_println!()` | `hyperflux_fluxos` | Print to serial port (0x3f8) |
 | `TcpStream::connect()` | `hyperflux_fluxos::net` | Typed TCP connect via `SocketAddrV4` |
 | `TcpListener::bind()` | `hyperflux_fluxos::net` | TCP listen via VMM |
-| `fluxos::runtime::{active_vcpus,max_vcpus}` | `hyperflux_fluxos::fluxos::runtime` | Stable runtime-capacity reporting |
+| `fluxos::runtime::{configured_vcpus,max_vcpus,capacity,wait_for_capacity_change}` | `hyperflux_fluxos::fluxos::runtime` | Stable configured-count plus live runtime-capacity reporting |
 | `fluxos::advisory::*` | `hyperflux_fluxos::fluxos::advisory` | Stable guest-local task-class and parallelism hints |
 | `hint::spin_loop()` | `hyperflux_fluxos::hint` | Stable CPU spin hint |
 | `current_vcpu_id()` | `hyperflux_fluxos::fluxos::experimental` | Experimental vCPU inspection for probes/tests |
 | `MetricsWriter`, TSC helpers | `hyperflux_fluxos::fluxos::experimental` | Probe and benchmark instrumentation |
+
+## Advisory TODO
+
+`fluxos::advisory::{TaskClass, parallelism_hint}` is still metadata-only. Keep examples/tests honest about that until scheduler and host-policy work starts consuming these hints.
 
 ## Linker Script (link.ld)
 

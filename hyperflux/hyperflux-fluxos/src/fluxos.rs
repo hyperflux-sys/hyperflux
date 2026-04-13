@@ -1,10 +1,55 @@
 pub mod runtime {
-    pub fn active_vcpus() -> usize {
+    use core::time::Duration;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CapacitySnapshot {
+        pub configured_vcpus: usize,
+        pub active_vcpus: usize,
+        pub quiesced_vcpus: usize,
+        pub generation: u64,
+    }
+
+    fn count_mask_bits(mask: u64, configured_vcpus: usize) -> usize {
+        let visible_mask = if configured_vcpus >= u64::BITS as usize {
+            u64::MAX
+        } else {
+            (1u64 << configured_vcpus) - 1
+        };
+        (mask & visible_mask).count_ones() as usize
+    }
+
+    pub fn configured_vcpus() -> usize {
         crate::thread::available_parallelism()
     }
 
     pub fn max_vcpus() -> usize {
-        crate::thread::MAX_SUPPORTED_VCPUS
+        hyperflux_common::MAX_SUPPORTED_VCPUS
+    }
+
+    pub fn capacity() -> CapacitySnapshot {
+        let configured_vcpus = configured_vcpus();
+        let snapshot = crate::thread::read_runtime_capacity_snapshot();
+        CapacitySnapshot {
+            configured_vcpus,
+            active_vcpus: count_mask_bits(snapshot.active_mask, configured_vcpus),
+            quiesced_vcpus: count_mask_bits(snapshot.quiesced_mask, configured_vcpus),
+            generation: snapshot.generation,
+        }
+    }
+
+    pub fn wait_for_capacity_change(
+        observed_generation: u64,
+        timeout: Option<Duration>,
+    ) -> CapacitySnapshot {
+        let configured_vcpus = configured_vcpus();
+        let snapshot =
+            crate::thread::wait_for_runtime_capacity_change(observed_generation, timeout);
+        CapacitySnapshot {
+            configured_vcpus,
+            active_vcpus: count_mask_bits(snapshot.active_mask, configured_vcpus),
+            quiesced_vcpus: count_mask_bits(snapshot.quiesced_mask, configured_vcpus),
+            generation: snapshot.generation,
+        }
     }
 }
 

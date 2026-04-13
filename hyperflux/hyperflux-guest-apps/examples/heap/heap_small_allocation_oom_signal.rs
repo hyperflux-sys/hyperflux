@@ -5,8 +5,8 @@ extern crate alloc;
 
 use hyperflux_common::layout::PAGE_SIZE;
 use hyperflux_fluxos::fluxos::experimental::heap::PAGE_ALLOCATOR;
-use hyperflux_fluxos::serial_println;
 use hyperflux_fluxos::fluxos::experimental::heap::slab_alloc;
+use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);
 

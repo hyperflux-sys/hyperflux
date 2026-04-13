@@ -16,16 +16,16 @@ hyperflux_fluxos::entry!(main);
 static WORKER_RESUMED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = oneshot::channel();
     let worker = spawn_closure(Box::new(move || {
         let handle = current().unpark_handle();
-        tx.send(handle);
+        assert!(tx.send(handle).is_ok(), "oneshot send should succeed");
         park();
         WORKER_RESUMED.store(true, Ordering::Release);
     }))
     .expect("spawn_closure failed");
 
-    let handle = rx.recv();
+    let handle = rx.recv().expect("oneshot recv should succeed");
     time::sleep(Duration::from_millis(1));
     assert!(handle.unpark(), "unpark should wake the blocked worker");
     worker.join();

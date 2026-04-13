@@ -26,12 +26,23 @@ fn main() {
 
     let probe = spawn(probe_worker).expect("failed to spawn probe worker");
     probe.join();
-    serial_println!("oom_test: probe live_workers={}", LIVE_WORKERS.load(Ordering::SeqCst));
+    serial_println!(
+        "oom_test: probe live_workers={}",
+        LIVE_WORKERS.load(Ordering::SeqCst)
+    );
 
-    if let Some(handle) = held0 { handle.join(); }
-    if let Some(handle) = held1 { handle.join(); }
-    if let Some(handle) = held2 { handle.join(); }
-    if let Some(handle) = held3 { handle.join(); }
+    if let Some(handle) = held0 {
+        handle.join();
+    }
+    if let Some(handle) = held1 {
+        handle.join();
+    }
+    if let Some(handle) = held2 {
+        handle.join();
+    }
+    if let Some(handle) = held3 {
+        handle.join();
+    }
 
     for _ in 0..4 {
         let handle = spawn(worker).expect("failed to respawn worker");

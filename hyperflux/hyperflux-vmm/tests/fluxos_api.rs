@@ -53,3 +53,8 @@ fn test_api_sync() {
 fn test_api_channels() {
     run_guest_and_assert_marker("api_channels", 1, "api_channels: success");
 }
+
+#[test]
+fn test_api_runtime_capacity() {
+    run_guest_and_assert_marker("api_runtime_capacity", 2, "api_runtime_capacity: success");
+}
