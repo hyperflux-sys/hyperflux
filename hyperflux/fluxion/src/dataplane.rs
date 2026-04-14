@@ -5,6 +5,7 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
+use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmMetrics, VmPriorityClass,
     VmSchedulingConfig,
@@ -67,6 +68,14 @@ pub struct DataplaneConfig {
     pub orchestrator_config: OrchestratorConfig,
     /// Cores available for VM vCPUs.
     pub vm_cores: Vec<usize>,
+    /// Core used by the shared network reactor.
+    pub net_core: usize,
+    /// Shared network reactor handle (None in unit tests that do not spawn it).
+    pub net_reactor: Option<NetReactorHandle>,
+    /// Sender used by the reactor to request a host wake for a VM.
+    pub net_wake_tx: Option<mpsc::Sender<VmId>>,
+    /// Receiver drained by the dataplane to process pending network wake requests.
+    pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
 }
 
 /// The dataplane: metrics polling + orchestration + actuation.
@@ -96,6 +105,16 @@ pub struct Dataplane {
     pub dp_core: usize,
     /// Control core ID (for info reporting).
     pub ctrl_core: usize,
+    /// Network reactor core ID (for info reporting).
+    pub net_core: usize,
+    /// Shared network reactor handle.
+    pub net_reactor: Option<NetReactorHandle>,
+    /// Sender used to build per-VM wake callbacks for the reactor.
+    pub net_wake_tx: Option<mpsc::Sender<VmId>>,
+    /// Receiver for inbound network wake requests.
+    pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
+    /// VMs with pending network-driven wake requests.
+    pub pending_network_wakes: HashSet<VmId>,
     #[cfg(any(test, feature = "testing"))]
     pub test_hooks: DataplaneTestHooks,
     /// Test-only stop flag. Set to `true` to break out of `run()`.
@@ -172,6 +191,11 @@ impl Dataplane {
             cmd_rx,
             dp_core,
             ctrl_core,
+            net_core: config.net_core,
+            net_reactor: config.net_reactor,
+            net_wake_tx: config.net_wake_tx,
+            net_wake_rx: config.net_wake_rx,
+            pending_network_wakes: HashSet::new(),
             #[cfg(any(test, feature = "testing"))]
             test_hooks: DataplaneTestHooks::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -213,6 +237,9 @@ impl Dataplane {
         loop {
             // 1. Process control commands (non-blocking drain)
             self.process_control_commands();
+
+            // 1b. Convert any reactor wake requests into normal host wake actions.
+            self.process_network_wake_events();
 
             // 2. Clean up stopped VMs
             self.cleanup_stopped_vms();
@@ -546,6 +573,8 @@ impl Dataplane {
             return ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"));
         }
 
+        self.register_vm_network(vm_idx);
+
         // Record the boot-time allocations in the orchestrator.
         for &(vcpu_id, core_id) in &boot_pins {
             self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
@@ -727,6 +756,7 @@ impl Dataplane {
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
 
+        self.unregister_vm_network(vm_id);
         let mut vm = self.vms.remove(pos);
         vm.wait_shutdown();
 
@@ -883,6 +913,7 @@ impl Dataplane {
             serde_json::json!({
                 "dataplane_core": self.dp_core,
                 "control_core": self.ctrl_core,
+                "net_core": self.net_core,
                 "kflux_available": self.kflux.is_some(),
                 "warm_pool_enabled": self.warm_pool.is_enabled(),
                 "num_vm_cores": self.vm_cores.len(),
@@ -951,14 +982,87 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cleanup_stopped_vms(&mut self) {
+        let mut unregister_ids = Vec::new();
         for vm in &mut self.vms {
             if vm.status == VmStatus::Running && !vm.is_running() {
                 if vm.try_reap_vcpu_threads() {
+                    unregister_ids.push(vm.id);
                     vm.status = VmStatus::Stopped;
                     debug!(vm_id = vm.id, "VM detected as stopped");
                 }
             } else if vm.status == VmStatus::Faulted && vm.try_reap_vcpu_threads() {
+                unregister_ids.push(vm.id);
                 debug!(vm_id = vm.id, "Faulted VM reaped after shutdown");
+            }
+        }
+        for vm_id in unregister_ids {
+            self.unregister_vm_network(vm_id);
+        }
+    }
+
+    fn register_vm_network(&mut self, vm_idx: usize) {
+        let Some(reactor) = self.net_reactor.clone() else {
+            return;
+        };
+        let vm_id = self.vms[vm_idx].id;
+        let backend = self.vms[vm_idx].net_backend();
+        let wake_cb: Option<NetWakeCallback> = self.net_wake_tx.as_ref().map(|tx| {
+            let tx = tx.clone();
+            Arc::new(move || {
+                let _ = tx.send(vm_id);
+            }) as NetWakeCallback
+        });
+        reactor.register_vm(vm_id as u64, backend, wake_cb);
+    }
+
+    fn unregister_vm_network(&mut self, vm_id: VmId) {
+        if let Some(reactor) = self.net_reactor.as_ref() {
+            reactor.unregister_vm(vm_id as u64);
+        }
+        self.pending_network_wakes.remove(&vm_id);
+    }
+
+    fn process_network_wake_events(&mut self) {
+        if let Some(rx) = self.net_wake_rx.as_ref() {
+            while let Ok(vm_id) = rx.try_recv() {
+                self.pending_network_wakes.insert(vm_id);
+            }
+        }
+
+        let pending: Vec<VmId> = self.pending_network_wakes.iter().copied().collect();
+        for vm_id in pending {
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
+                self.pending_network_wakes.remove(&vm_id);
+                continue;
+            };
+
+            if self.vms[vm_idx].status != VmStatus::Running {
+                self.pending_network_wakes.remove(&vm_id);
+                continue;
+            }
+
+            let has_active_vcpu = (0..self.vms[vm_idx].control.num_vcpus()).any(|vcpu_id| {
+                matches!(
+                    self.vms[vm_idx].control.vcpu_state(vcpu_id),
+                    VcpuState::Active(_) | VcpuState::Parking(_)
+                )
+            });
+            if has_active_vcpu {
+                self.pending_network_wakes.remove(&vm_id);
+                continue;
+            }
+
+            let Some(vcpu_id) = self.next_inactive_vcpu(vm_idx) else {
+                continue;
+            };
+            let Some(core_id) = self.find_free_core() else {
+                continue;
+            };
+
+            if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+                self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+                self.pending_network_wakes.remove(&vm_id);
+                info!(vm_id, vcpu_id, core_id, "reactor woke VM for pending network work");
             }
         }
     }

@@ -82,7 +82,7 @@ Provides common definitions for memory layout, page table structures, control pl
 | --------------- | ------------- | ------------ | ------ |
 | Stacks          | 0x200000      | 0xA00000     | 8MB    |
 | Heap            | 0xA00000      | 0x1FF0000    | 23.9MB |
-| Network         | 0x1FF0000     | 0x2000000    | 64KB   |
+| Network         | 0x1E00000     | 0x2000000    | 2MB    |
 
 ### Page Table Entries (vmem.rs)
 
@@ -147,28 +147,38 @@ Provides common definitions for memory layout, page table structures, control pl
 
 ### Networking Protocol (net.rs)
 
-Shared data structures for zero-copy network I/O over shared memory ring buffers between FluxOS (guest) and VMM (host).
+Shared types for the v1 queue-group networking ABI between FluxOS (guest) and the host reactor.
 
-**Memory layout** (within guest physical memory):
-- `NET_REGION_BASE`: Start of networking region
-- `NET_TX_RING_OFFSET`: 0x0000 - TX ring header offset
-- `NET_RX_RING_OFFSET`: 0x8000 - RX ring header offset
+**Memory layout** (within the 2MB net region):
+- `NetRegionHeader` at offset `0x0000`
+- command ring (`NetQueueHeader` + `NetCommand[64]`)
+- completion ring (`NetQueueHeader` + `NetCompletion[64]`)
+- TX queue (`NetQueueHeader` + `NetDesc[256]`)
+- RX queue (`NetQueueHeader` + `NetDesc[256]`)
+- `NetConnEntry[256]` host-owned connection table
+- packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
 
 **Constants:**
-- `NET_RING_SLOTS`: 16 (power of 2)
-- `NET_MTU`: 1500 bytes (Ethernet MTU)
-- `NET_CTRL_PORT`: 0x530 - I/O port for control commands
-- `NET_DOORBELL_PORT`: 0x521 - I/O port for TX doorbell (must not collide with `CONTROL_PORT`/`SHUTDOWN_PORT`)
-- `NET_RX_DOORBELL_PORT`: I/O port for RX doorbell
+- `NET_ABI_VERSION = 1`
+- `NET_REGION_SIZE = 2MB`
+- `NET_QUEUE_SHARDS = 1` for the first cut
+- `NET_DESC_RING_LEN = 256`
+- `NET_CTRL_RING_LEN = 64`
+- `NET_MAX_CONNS = 256`
+- `NET_CTRL_PORT = 0x530` for command-ring kicks
+- `NET_DOORBELL_PORT = 0x521` for TX doorbells
 
 **Structs:**
-- `NetRingHeader` (64-byte aligned): Ring buffer header with `head`, `tail`, `size`, `flags`. Producer/consumer protocol: TX guest→VMM, RX VMM→guest.
-- `NetPacketDesc`: Packet descriptor with `conn_id`, `len`, `flags`, and inline `data[NET_MTU]`.
-- `NetControlBlock` (64-byte aligned): Control command block for connect/listen/accept/close operations.
+- `NetRegionHeader` - ABI/version/offset metadata for the whole net region
+- `NetQueueHeader` - generic ring header (`head`, `tail`, `size`, `flags`)
+- `NetCommand` - guest→host cold-path commands (`Connect`, `Bind`, `Listen`, `Accept`, `Close`, `Shutdown`)
+- `NetCompletion` - host→guest replies keyed by `seq`
+- `NetDesc` - TX/RX descriptor (`conn_id`, `buf_idx`, `len`, `flags`, `seq`)
+- `NetConnEntry` - host-owned connection/listener state shared for observability and future expansion
 
-**Packet flags:** `PKT_FLAG_FIN`, `PKT_FLAG_RST`, `PKT_FLAG_CONNECT_OK`, `PKT_FLAG_CONNECT_ERR`, `PKT_FLAG_ACCEPT_OK`
-
-**Ring flag:** `RING_FLAG_NEEDS_NOTIFY` - set by producer when doorbell is needed.
+**Flags:**
+- `PKT_FLAG_FIN`, `PKT_FLAG_RST`
+- `NET_QUEUE_FLAG_NEEDS_NOTIFY`
 
 ## no_std Support
 

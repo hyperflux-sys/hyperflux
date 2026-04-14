@@ -18,6 +18,7 @@ use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::metrics::{
     StartupHostTimestamps, StartupMode, WarmPoolHitTier, host_tsc_now_fence,
 };
+use hyperflux_vmm::net_backend::{NetBackend, NetBackendHandle};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuResetState;
 use hyperflux_vmm::vcpu::VcpuRunResult;
@@ -568,6 +569,7 @@ impl ManagedVm {
         let kflux = self.kflux.clone();
         let forced_preemption = self.forced_preemption.clone();
         let explicit_wake_trace = self.explicit_wake_trace.clone();
+        let net = self.vm.net_backend();
         let vm_id = self.id;
 
         // Collect TIDs via a channel
@@ -580,6 +582,7 @@ impl ManagedVm {
             let kflux = kflux.clone();
             let forced_preemption = forced_preemption.clone();
             let explicit_wake_trace = explicit_wake_trace.clone();
+            let net = net.clone();
             let tid_tx = tid_tx.clone();
             let barrier = barrier.clone();
 
@@ -637,6 +640,7 @@ impl ManagedVm {
                         shutdown,
                         control,
                         serial_output,
+                        net,
                         kflux,
                         forced_preemption,
                         explicit_wake_trace,
@@ -791,6 +795,7 @@ impl ManagedVm {
                 shutdown: self.shutdown.clone(),
                 control: self.control.clone(),
                 serial_output: self.serial_output.clone(),
+                net: self.vm.net_backend(),
                 kflux: self.kflux.clone(),
                 forced_preemption: self.forced_preemption.clone(),
                 ready_tx: if participates_in_initial_boot {
@@ -1158,6 +1163,7 @@ impl ManagedVm {
         shutdown: Arc<AtomicBool>,
         control: Arc<ControlPlane>,
         serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
+        net: NetBackendHandle,
         kflux: Option<Arc<KfluxHandle>>,
         forced_preemption: Arc<ForcedPreemption>,
         explicit_wake_trace: ExplicitWakeTrace,
@@ -1251,6 +1257,8 @@ impl ManagedVm {
                                 &explicit_wake_trace,
                             );
                         }
+                    } else if NetBackend::handles_port(port) {
+                        net.lock().unwrap().handle_io_out(port, &data);
                     }
                 }
                 Ok(VcpuRunResult::MmioWrite { addr, data }) => {
@@ -1387,6 +1395,10 @@ impl ManagedVm {
     /// Check if the VM is still running.
     pub fn is_running(&self) -> bool {
         self.status == VmStatus::Running && !self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub fn net_backend(&self) -> NetBackendHandle {
+        self.vm.net_backend()
     }
 
     pub fn retains_assigned_cores(&self) -> bool {

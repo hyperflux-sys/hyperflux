@@ -18,6 +18,8 @@ const NET_ECHO_PORTS: &[u16] = &[31999, 31989, 31979, 31969];
 const API_NET_CLIENT_WRAPPER_PORTS: &[u16] = &[32011, 32021, 32031, 32041];
 const API_NET_CLIENT_RAW_PORTS: &[u16] = &[32012, 32022, 32032, 32042];
 const API_NET_LISTENER_ACTIVE_PORTS: &[u16] = &[32114, 32124, 32134, 32144];
+const API_NET_MULTI_A_PORTS: &[u16] = &[32051, 32061, 32071, 32081];
+const API_NET_MULTI_B_PORTS: &[u16] = &[32052, 32062, 32072, 32082];
 
 fn bind_first_available(ports: &[u16]) -> (TcpListener, u16) {
     for &port in ports {
@@ -334,6 +336,71 @@ fn test_api_net_listener() {
     assert!(
         output.serial_output.contains("api_net_listener: success"),
         "Expected listener success marker. Got: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
+fn test_api_net_multi_client_demuxes_two_connections() {
+    init_tracing();
+    normalize_host_affinity();
+
+    let binary = match load_guest_app_binary("api_net_multi_client") {
+        Some(b) => b,
+        None => {
+            info!("api_net_multi_client binary not found, skipping test");
+            return;
+        }
+    };
+
+    let (listener_a, port_a) = bind_first_available(API_NET_MULTI_A_PORTS);
+    let (listener_b, port_b) = bind_first_available(API_NET_MULTI_B_PORTS);
+
+    let server_a = spawn_task(move || {
+        let mut stream = accept_with_timeout(&listener_a, port_a, Duration::from_secs(10));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set_read_timeout for stream A");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set_write_timeout for stream A");
+        read_exact_with_timeout(&mut stream, b"A1");
+        std::thread::sleep(Duration::from_millis(50));
+        stream.write_all(b"A-OK").expect("write A response");
+        stream.flush().expect("flush A response");
+        let mut eof = [0u8; 1];
+        let n = stream.read(&mut eof).expect("read A EOF");
+        assert_eq!(n, 0, "guest should close stream A");
+    });
+
+    let server_b = spawn_task(move || {
+        let mut stream = accept_with_timeout(&listener_b, port_b, Duration::from_secs(10));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set_read_timeout for stream B");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set_write_timeout for stream B");
+        read_exact_with_timeout(&mut stream, b"B1");
+        stream.write_all(b"B-OK").expect("write B response");
+        stream.flush().expect("flush B response");
+        let mut eof = [0u8; 1];
+        let n = stream.read(&mut eof).expect("read B EOF");
+        assert_eq!(n, 0, "guest should close stream B");
+    });
+
+    let guest_vm = spawn_task(move || run_app_all_active(&binary, 1));
+    let output = recv_task(
+        "api_net_multi_client guest VM",
+        guest_vm,
+        Duration::from_secs(10),
+    );
+    recv_task("multi server A", server_a, Duration::from_secs(10));
+    recv_task("multi server B", server_b, Duration::from_secs(10));
+
+    assert!(
+        output.serial_output.contains("api_net_multi_client: success"),
+        "Expected multi-client success marker. Got: '{}'",
         output.serial_output
     );
 }

@@ -3,7 +3,7 @@ use kvm_ioctls::VmFd;
 use tracing::{debug, warn};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::control::{ControlPlane, VcpuState};
@@ -105,7 +105,7 @@ pub struct Vm {
     memory: MemoryRegion,
     config: VmConfig,
     pub control: ControlPlane,
-    net: NetBackend,
+    net: Arc<Mutex<NetBackend>>,
     tsc_offsets: Vec<i64>,
 }
 
@@ -325,7 +325,7 @@ impl Vm {
         }
 
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr, config.host_tsc_khz);
-        let net = NetBackend::new(memory.host_addr, config.memory_size);
+        let net = Arc::new(Mutex::new(NetBackend::new(memory.host_addr, config.memory_size)));
 
         Ok(Self {
             _kvm_ctx: kvm_ctx,
@@ -467,39 +467,19 @@ impl Vm {
     pub fn run(&mut self) -> Result<VmOutput> {
         let mut vcpus = std::mem::take(&mut self.vcpus);
         let control = std::mem::replace(&mut self.control, ControlPlane::empty());
-        let net = Mutex::new(std::mem::replace(
-            &mut self.net,
-            NetBackend::new(std::ptr::null_mut(), 0),
-        ));
+        let net = self.net.clone();
         let shutdown = AtomicBool::new(false);
         let shutdown_reason: Mutex<Option<ShutdownReason>> = Mutex::new(None);
         let (tx, rx) = mpsc::channel::<u8>();
+        let (net_reactor, net_reactor_thread) =
+            crate::net_backend::spawn_net_reactor("vm-net-reactor", None)?;
+        net_reactor.register_vm(0, net.clone(), None);
 
         std::thread::scope(|s| {
-            let net_rx = &net;
-            let shutdown_rx = &shutdown;
-            s.spawn(move || {
-                loop {
-                    if shutdown_rx.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    {
-                        // Guest `recv()` yields cooperatively inside FluxOS and
-                        // does not force a VM exit, so RX progress in this test
-                        // harness must not depend on incidental scheduler or
-                        // control-plane exits from the guest.
-                        net_rx.lock().unwrap().poll_rx();
-                    }
-
-                    std::thread::sleep(Duration::from_micros(50));
-                }
-            });
-
             for vcpu in &mut vcpus {
                 let tx = tx.clone();
                 let control = &control;
-                let net = &net;
+                let net = net.clone();
                 let shutdown = &shutdown;
                 let shutdown_reason = &shutdown_reason;
                 s.spawn(move || {
@@ -586,14 +566,14 @@ impl Vm {
                             }
                         }
 
-                        // Poll for inbound network data after each vCPU iteration.
-                        // This is lightweight (returns immediately if no connections).
-                        net.lock().unwrap().poll_rx();
                     }
                 });
             }
             drop(tx);
         });
+
+        net_reactor.shutdown();
+        let _ = net_reactor_thread.join();
 
         let mut serial_output = String::new();
         for byte in rx.try_iter() {
@@ -607,8 +587,6 @@ impl Vm {
 
         self.vcpus = vcpus;
         self.control = control;
-        self.net = net.into_inner().unwrap();
-
         Ok(VmOutput {
             serial_output,
             shutdown_reason,
@@ -640,7 +618,10 @@ impl Vm {
             self.memory.host_addr,
             new_config.host_tsc_khz,
         );
-        self.net = NetBackend::new(self.memory.host_addr, new_config.memory_size);
+        self.net = Arc::new(Mutex::new(NetBackend::new(
+            self.memory.host_addr,
+            new_config.memory_size,
+        )));
 
         // Re-init metrics blocks zeroed by MADV_DONTNEED (tsc_offsets persist from creation)
         for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
@@ -675,7 +656,10 @@ impl Vm {
             self.memory.host_addr,
             new_config.host_tsc_khz,
         );
-        self.net = NetBackend::new(self.memory.host_addr, new_config.memory_size);
+        self.net = Arc::new(Mutex::new(NetBackend::new(
+            self.memory.host_addr,
+            new_config.memory_size,
+        )));
 
         for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
             crate::metrics::init_metrics_block(
@@ -698,6 +682,10 @@ impl Vm {
     /// Expose memory host address for external access.
     pub fn memory_host_addr(&self) -> *mut u8 {
         self.memory.host_addr
+    }
+
+    pub fn net_backend(&self) -> Arc<Mutex<NetBackend>> {
+        self.net.clone()
     }
 
     pub fn num_vcpus(&self) -> usize {
@@ -1199,7 +1187,10 @@ mod tests {
 
     #[test]
     fn test_reset_clears_host_side_net_backend_state() {
-        use hyperflux_common::net::{NetControlBlock, NetCtrlCmd, NetCtrlStatus};
+        use hyperflux_common::net::{
+            NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NetCmdKind, NetCommand,
+            NetCompletion, NetCompletionStatus, NetQueueHeader,
+        };
 
         let config = VmConfig {
             num_vcpus: 1,
@@ -1215,21 +1206,29 @@ mod tests {
             .port();
 
         let net_block_offset = hyperflux_common::layout::net_region_base(config.memory_size);
-        let block = unsafe {
-            &mut *(vm
-                .memory_mut()
-                .as_mut_slice()
-                .as_mut_ptr()
-                .add(net_block_offset as usize) as *mut NetControlBlock)
+        let mem_ptr = vm.memory_mut().as_mut_slice().as_mut_ptr();
+        let cmd_ring = unsafe {
+            &mut *(mem_ptr.add((net_block_offset + NET_COMMAND_RING_OFFSET) as usize)
+                as *mut NetQueueHeader)
         };
+        let cmd_slots_base = (net_block_offset + NET_COMMAND_RING_OFFSET) as usize
+            + core::mem::size_of::<NetQueueHeader>();
+        let completion_slots_base = (net_block_offset + NET_COMPLETION_RING_OFFSET) as usize
+            + core::mem::size_of::<NetQueueHeader>();
 
         // Create a listener owned by the current backend.
-        *block = NetControlBlock::new();
-        block.cmd = NetCtrlCmd::Bind as u8;
-        block.local_port = listen_port;
-        block.status = NetCtrlStatus::Pending as u8;
-        vm.net.handle_control();
-        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+        let bind_cmd = unsafe { &mut *(mem_ptr.add(cmd_slots_base) as *mut NetCommand) };
+        *bind_cmd = NetCommand::new(NetCmdKind::Bind, 1);
+        bind_cmd.local_port = listen_port;
+        cmd_ring.head = 1;
+        vm.net.lock().unwrap().process_command_ring();
+        let bind_completion =
+            unsafe { &*(mem_ptr.add(completion_slots_base) as *const NetCompletion) };
+        assert_eq!(
+            bind_completion.status(),
+            NetCompletionStatus::Complete,
+            "bind should complete successfully"
+        );
 
         let bind_again_err = std::net::TcpListener::bind(("127.0.0.1", listen_port))
             .expect_err("listener should still be owned by backend");
@@ -1238,20 +1237,31 @@ mod tests {
         // Create one active outbound connection owned by the backend.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let connect_port = listener.local_addr().unwrap().port();
-        *block = NetControlBlock::new();
-        block.cmd = NetCtrlCmd::Connect as u8;
-        block.remote_ip = 0x7F000001;
-        block.remote_port = connect_port;
-        block.status = NetCtrlStatus::Pending as u8;
-        vm.net.handle_control();
-        assert_eq!(NetCtrlStatus::from(block.status), NetCtrlStatus::Complete);
+        let connect_cmd = unsafe {
+            &mut *(mem_ptr.add(cmd_slots_base + core::mem::size_of::<NetCommand>())
+                as *mut NetCommand)
+        };
+        *connect_cmd = NetCommand::new(NetCmdKind::Connect, 2);
+        connect_cmd.remote_ip = 0x7F000001;
+        connect_cmd.remote_port = connect_port;
+        cmd_ring.head = 2;
+        vm.net.lock().unwrap().process_command_ring();
+        let connect_completion = unsafe {
+            &*(mem_ptr.add(completion_slots_base + core::mem::size_of::<NetCompletion>())
+                as *const NetCompletion)
+        };
+        assert_eq!(
+            connect_completion.status(),
+            NetCompletionStatus::Complete,
+            "connect should complete successfully"
+        );
         let _accepted = listener.accept().expect("backend should connect");
-        assert_eq!(vm.net.active_connections(), 1);
+        assert_eq!(vm.net.lock().unwrap().active_connections(), 1);
 
         vm.reset(config).expect("reset should succeed");
 
         assert_eq!(
-            vm.net.active_connections(),
+            vm.net.lock().unwrap().active_connections(),
             0,
             "reset must drop all host-side connections from the prior tenant"
         );

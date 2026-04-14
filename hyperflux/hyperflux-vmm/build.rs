@@ -41,6 +41,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "api_time_plus_interval",
     "api_net_client",
     "api_net_listener",
+    "api_net_multi_client",
     "stack_reuse_test",
     "cross_vcpu_reuse_test",
     "oom_test",

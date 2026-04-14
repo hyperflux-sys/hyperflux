@@ -16,8 +16,12 @@ use std::sync::Once;
 use fluxion::managed_vm::ManagedVm;
 use fluxion::warm_pool::{WarmPool, WarmPoolConfig};
 use hyperflux_common::{
-    METRICS_MAGIC, METRICS_VERSION, MetricsBlockHeader, NetControlBlock, VcpuControlBlock,
-    control_block_addr, metrics_block_addr,
+    METRICS_MAGIC, METRICS_VERSION, MetricsBlockHeader, VcpuControlBlock, control_block_addr,
+    metrics_block_addr,
+    net::{
+        NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_RX_QUEUE_OFFSET,
+        NET_TX_QUEUE_OFFSET, NetQueueHeader, NetRegionHeader,
+    },
 };
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vm::VmConfig;
@@ -331,26 +335,43 @@ fn test_memory_zeroed_after_release() {
     metrics_header.flags = 0xFFFF_FFFF;
     metrics_header.reserved = [0xCC; 24];
 
-    // Dirty the net control block in the shared net region.
+    // Dirty the net region header and queue headers in the shared net region.
     let net_control_offset = hyperflux_common::layout::net_region_base(TEST_MEMORY) as usize;
-    let net_control =
-        unsafe { &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetControlBlock) };
-    *net_control = NetControlBlock {
-        cmd: 0xFF,
-        status: 0xFE,
-        _pad: [0xAA; 2],
-        conn_id: 0xDEAD_BEEF,
-        remote_ip: 0x01020304,
-        remote_port: 1234,
-        local_port: 4321,
-        proto: 0xCC,
-        backlog: 0xDD,
-        shutdown_how: 0xEE,
-        _pad2: 0xFF,
-        result_conn_id: 0x1234_5678,
-        error_code: 0x8765_4321,
-        _reserved: [0x99; 24],
+    let net_header =
+        unsafe { &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetRegionHeader) };
+    *net_header = NetRegionHeader {
+        abi_version: 0xFFFF_FFFF,
+        queue_shards: 0xAAAA,
+        flags: 0x5555,
+        command_ring_offset: 0x0102_0304,
+        completion_ring_offset: 0x1112_1314,
+        tx_queue_offset: 0x2122_2324,
+        rx_queue_offset: 0x3132_3334,
+        conn_table_offset: 0x4142_4344,
+        packet_arena_offset: 0x5152_5354,
+        packet_buf_size: 0x6162_6364,
+        packet_slot_count: 0x7172_7374,
+        tx_packet_slots: 0x8182_8384,
+        rx_packet_slots: 0x9192_9394,
+        _reserved: [0x99; 12],
     };
+    for offset in [
+        NET_COMMAND_RING_OFFSET,
+        NET_COMPLETION_RING_OFFSET,
+        NET_TX_QUEUE_OFFSET,
+        NET_RX_QUEUE_OFFSET,
+    ] {
+        let queue = unsafe {
+            &mut *(mem_slice.as_ptr().add(net_control_offset + offset as usize) as *mut NetQueueHeader)
+        };
+        *queue = NetQueueHeader {
+            head: 11,
+            tail: 7,
+            size: 64,
+            flags: 0xDEAD_BEEF,
+            _reserved: [0xAA; 48],
+        };
+    }
 
     // Release the shell — this calls MADV_DONTNEED (zeroes pages) then re-warms.
     pool.release(shell, TEST_MEMORY);
@@ -400,18 +421,30 @@ fn test_memory_zeroed_after_release() {
     assert_eq!(metrics_header.flags, 0);
     assert_eq!(metrics_header.reserved, [0u8; 24]);
 
-    // Net control region must not retain prior-tenant command data.
-    let net_control =
-        unsafe { &*(mem_slice.as_ptr().add(net_control_offset) as *const NetControlBlock) };
-    assert_eq!(net_control.cmd, 0);
-    assert_eq!(net_control.status, 0);
-    assert_eq!(net_control.conn_id, 0);
-    assert_eq!(net_control.remote_ip, 0);
-    assert_eq!(net_control.remote_port, 0);
-    assert_eq!(net_control.local_port, 0);
-    assert_eq!(net_control.result_conn_id, 0);
-    assert_eq!(net_control.error_code, 0);
-    assert_eq!(net_control._reserved, [0u8; 24]);
+    // Net region must not retain prior-tenant transport state.
+    let net_header =
+        unsafe { &*(mem_slice.as_ptr().add(net_control_offset) as *const NetRegionHeader) };
+    assert_eq!(net_header.abi_version, 0);
+    assert_eq!(net_header.queue_shards, 0);
+    assert_eq!(net_header.command_ring_offset, 0);
+    assert_eq!(net_header.completion_ring_offset, 0);
+    assert_eq!(net_header.tx_queue_offset, 0);
+    assert_eq!(net_header.rx_queue_offset, 0);
+    for offset in [
+        NET_COMMAND_RING_OFFSET,
+        NET_COMPLETION_RING_OFFSET,
+        NET_TX_QUEUE_OFFSET,
+        NET_RX_QUEUE_OFFSET,
+    ] {
+        let queue = unsafe {
+            &*(mem_slice.as_ptr().add(net_control_offset + offset as usize) as *const NetQueueHeader)
+        };
+        assert_eq!(queue.head, 0);
+        assert_eq!(queue.tail, 0);
+        assert_eq!(queue.size, 0);
+        assert_eq!(queue.flags, 0);
+        assert_eq!(queue._reserved, [0u8; 48]);
+    }
 }
 
 // ── Watermark monotonically increases on release ──

@@ -70,27 +70,26 @@ FluxHeapAllocator (#[global_allocator])
 ### Networking Architecture (net.rs)
 
 ```
-Guest (FluxOS net.rs)                 Host (VMM NetBackend)
-┌──────────────────────┐             ┌──────────────────────┐
-│ TcpStream.send()     │──TX ring──> │ poll_tx() → host TCP │
-│ TcpStream.recv()     │<─RX ring── │ poll_rx() ← host TCP │
-│ TcpStream.connect()  │──ctrl cmd─> │ handle_control()     │
-│ TcpListener.bind()   │──ctrl cmd─> │   (Connect/Listen/   │
-│ TcpListener.accept() │<─ctrl rsp── │    Accept/Close)     │
-└──────────────────────┘             └──────────────────────┘
+Guest (FluxOS net.rs)                    Host (reactor + NetBackend)
+┌────────────────────────┐              ┌────────────────────────────┐
+│ TcpStream.send()       │──TX desc───> │ drain_tx() → host TCP      │
+│ TcpStream.recv()       │<─RX desc──── │ epoll reactor ← host TCP   │
+│ TcpStream.connect()    │──cmd ring──> │ process_command_ring()     │
+│ TcpListener.accept()   │<─completion─ │ completion ring + wake cb  │
+└────────────────────────┘              └────────────────────────────┘
 ```
 
-**Data path (hot path — no VMExit unless ring was empty):**
-1. Guest writes packet data to TX ring slot
-2. Guest advances TX ring `head` (volatile write)
-3. If `NEEDS_NOTIFY` flag set, guest writes to doorbell port (triggers VMExit)
-4. VMM reads TX ring, sends via host TCP
+**Data path:**
+1. Guest copies payload bytes into a fixed packet buffer in the shared arena.
+2. Guest publishes a TX `NetDesc` and rings `NET_DOORBELL_PORT`.
+3. The host backend drains TX descriptors and writes to host TCP sockets.
+4. The host reactor writes inbound data into RX packet buffers and publishes RX `NetDesc`s.
+5. FluxOS drains RX descriptors into guest-local per-connection queues so multi-connection receive does not depend on the shared RX tail matching the current stream.
 
-**Control path (cold — always VMExits):**
-- `issue_ctrl_command()`: writes to `NetControlBlock`, triggers `NET_CTRL_PORT` VMExit, and blocks cooperatively for the response
-- Protected by a guest `Mutex<()>` so blocked waits do not hold a raw scheduler spinlock
-
-**NetError enum**: `RingFull`, `ConnectionClosed`, `ConnectionRefused`, `InvalidAddress`, `BindFailed`, `ControlFailed`
+**Control path:**
+- `Connect`, `Bind`, `Listen`, `Accept`, `Close`, and `Shutdown` are sequence-numbered `NetCommand`s on the command ring.
+- Host replies arrive on the completion ring as `NetCompletion`s.
+- The first cut keeps timeout-based waits (`park_timeout`) and does not use a host-to-guest network interrupt.
 
 ## Guest Application Entry Point
 
@@ -128,11 +127,11 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 
 ## Networking
 
-Guest-side TCP via shared-memory ring buffers:
+Guest-side TCP via the queue-group shared-memory ABI:
 - `TcpStream`: `connect(SocketAddrV4)`, `connect_raw(ip, port)`, `send`, `recv`, `try_send`, `try_recv`, `close`
 - `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`
 
-See `hyperflux-common/AGENTS.md` for ring buffer protocol details.
+See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 
 ## Threading Model
 

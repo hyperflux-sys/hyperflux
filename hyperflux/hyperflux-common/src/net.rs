@@ -1,94 +1,66 @@
-//! Networking protocol definitions for FluxOS-VMM communication.
+//! Shared networking ABI for FluxOS <-> host communication.
 //!
-//! This module defines the shared data structures used by both the guest (FluxOS)
-//! and the host (VMM) for zero-copy network I/O over shared memory ring buffers.
+//! The first mature layout keeps a para-virtual shared-memory transport, but
+//! replaces the old single control block plus inline packet descriptors with a
+//! queue-group ABI:
 //!
-//! # Architecture
+//! - one command ring (guest -> host)
+//! - one completion ring (host -> guest)
+//! - one TX descriptor ring (guest -> host)
+//! - one RX descriptor ring (host -> guest)
+//! - one host-owned connection table
+//! - one shared packet arena with fixed-size buffer slots
 //!
-//! ```text
-//!  ┌─────────────────────────────────────────────────────────┐
-//!  │                   FluxOS (Guest)                        │
-//!  │                                                         │
-//!  │  Guest App ──→ net::send() ──→ TX Ring (shared memory)  │
-//!  │  Guest App ←── net::recv() ←── RX Ring (shared memory)  │
-//!  │                             ↓                           │
-//!  │        port_out(NET_DOORBELL) when ring was empty        │
-//!  └────────────────────────────┬────────────────────────────┘
-//!                               │ VMExit (rare, batched)
-//!  ┌────────────────────────────┴────────────────────────────┐
-//!  │                    Fluxion VMM (Host)                    │
-//!  │                                                         │
-//!  │  NetBackend reads TX ring at host_addr+offset (0 copy)  │
-//!  │  NetBackend writes RX ring at host_addr+offset (0 copy) │
-//!  └─────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # Zero-Copy
-//!
-//! Guest physical memory is mapped at the host's `host_addr` via KVM
-//! `SET_USER_MEMORY_REGION`. The ring buffers reside within this shared
-//! mapping, so all data written by the guest is directly readable by the
-//! VMM without any copy—and vice versa.
-//!
-//! # Memory Layout (inline at end of heap pool)
-//!
-//! ```text
-//! 0x1FF0000  ┌──────────────────────┐  NET_REGION_BASE
-//!            │  NetControlBlock      │  64 bytes, cache-line aligned
-//! 0x1FF0040  ├──────────────────────┤
-//!            │  TX NetRingHeader     │  64 bytes
-//! 0x1FF0080  ├──────────────────────┤
-//!            │  TX Ring Slots        │  NET_RING_SLOTS × sizeof(NetPacketDesc)
-//!            │  (16 × 1516 = 24256) │
-//! 0x1FF5F00  ├──────────────────────┤  (approx, aligned)
-//!            │  RX NetRingHeader     │  64 bytes
-//!            ├──────────────────────┤
-//!            │  RX Ring Slots        │  NET_RING_SLOTS × sizeof(NetPacketDesc)
-//! 0x1FFBE00  └──────────────────────┘  (approx)
-//! ```
+//! v1 intentionally instantiates only one queue shard per VM. The ABI shape is
+//! already queue-group friendly so the host can add more shards later without
+//! another transport redesign.
 
 // ── Memory region constants ──────────────────────────────────────────────
 
-/// Base GPA for the network I/O region in the **default 32 MB** VM layout.
-/// For VMs with more memory, use [`crate::layout::net_region_base`] instead.
-///
-/// Carved from the end of the 32MB heap pool.
-/// Heap pool shrinks from `0x400000–0x2000000` to `0x400000–0x1FF0000`.
-pub const NET_REGION_BASE: u64 = 0x1FF0000;
+/// Base GPA for the network I/O region in the default 32 MiB VM layout.
+pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 
-/// Total size of the network region in bytes (64KB).
-pub const NET_REGION_SIZE: u64 = 0x10000;
+/// Total size of the network region in bytes (2 MiB).
+pub const NET_REGION_SIZE: u64 = 0x20_0000;
 
-/// Offset of the `NetControlBlock` from `NET_REGION_BASE`.
-pub const NET_CONTROL_BLOCK_OFFSET: u64 = 0x0;
+/// Shared ABI version for the network layout.
+pub const NET_ABI_VERSION: u32 = 1;
 
-/// Offset of the TX ring header from `NET_REGION_BASE`.
-pub const NET_TX_RING_OFFSET: u64 = 0x40;
+/// Number of queue shards provisioned by the ABI.
+pub const NET_QUEUE_SHARDS: u32 = 1;
 
-/// Offset of the RX ring header from `NET_REGION_BASE`.
-/// Placed at the midpoint of the region to give each ring ~32KB.
-pub const NET_RX_RING_OFFSET: u64 = 0x8000;
+/// Ring length for TX/RX descriptor queues.
+pub const NET_DESC_RING_LEN: u32 = 256;
 
-/// Number of slots per ring (must be a power of 2).
-pub const NET_RING_SLOTS: u32 = 16;
+/// Ring length for command/completion queues.
+pub const NET_CTRL_RING_LEN: u32 = 64;
 
-/// Maximum inline packet data size (Ethernet MTU).
-pub const NET_MTU: usize = 1500;
+/// Size of each fixed packet buffer in the shared arena.
+pub const NET_PACKET_BUF_SIZE: usize = 2048;
+
+/// Maximum host-visible connection or listener IDs.
+pub const NET_MAX_CONNS: u32 = 256;
+
+/// Number of TX packet buffers reserved in the shared arena.
+pub const NET_TX_PACKET_SLOTS: u32 = NET_DESC_RING_LEN;
+
+/// Number of RX packet buffers reserved in the shared arena.
+pub const NET_RX_PACKET_SLOTS: u32 = NET_DESC_RING_LEN;
+
+/// Total number of packet buffers in the shared arena.
+pub const NET_PACKET_SLOT_COUNT: u32 = NET_TX_PACKET_SLOTS + NET_RX_PACKET_SLOTS;
+
+const fn align_up(value: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
 
 // ── I/O ports ────────────────────────────────────────────────────────────
 
-/// I/O port for doorbell notifications (guest → host).
-///
-/// Guest writes to this port to wake the VMM when the TX ring transitions
-/// from empty to non-empty. This is the only VMExit in the data path.
-///
-/// Must not collide with the control-plane or shutdown ports.
+/// Guest -> host doorbell for TX descriptors.
 pub const NET_DOORBELL_PORT: u16 = 0x521;
 
-/// I/O port for control commands (guest → host).
-///
-/// Guest writes a control command index to this port, which causes a VMExit.
-/// The VMM reads the full command from the `NetControlBlock` in shared memory.
+/// Guest -> host doorbell for command-ring work.
 pub const NET_CTRL_PORT: u16 = 0x530;
 
 const _: () = assert!(NET_DOORBELL_PORT != crate::control::CONTROL_PORT);
@@ -97,42 +69,27 @@ const _: () = assert!(NET_CTRL_PORT != crate::control::CONTROL_PORT);
 const _: () = assert!(NET_CTRL_PORT != crate::control::SHUTDOWN_PORT);
 const _: () = assert!(NET_DOORBELL_PORT != NET_CTRL_PORT);
 
-// ── Ring buffer structures ───────────────────────────────────────────────
+// ── Generic queue header ─────────────────────────────────────────────────
 
-/// Ring buffer header, shared between guest and host.
-///
-/// Uses explicit `u32` fields instead of `AtomicU32` because this struct lives
-/// in guest physical memory and is accessed via volatile reads/writes on both
-/// sides. Atomicity is guaranteed by the x86 architecture for naturally-aligned
-/// 32-bit loads/stores, and ordering is provided by the VMExit/VMEnter barrier.
-///
-/// # Producer/Consumer protocol
-///
-/// - **TX ring**: Guest produces (advances `head`), VMM consumes (advances `tail`).
-/// - **RX ring**: VMM produces (advances `head`), Guest consumes (advances `tail`).
-///
-/// Ring is empty when `head == tail`.
-/// Ring is full when `(head + 1) % size == tail`.
+/// Shared ring header used by command, completion, TX, and RX queues.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
-pub struct NetRingHeader {
-    /// Producer index — points to the next slot to write.
+pub struct NetQueueHeader {
+    /// Producer index.
     pub head: u32,
-    /// Consumer index — points to the next slot to read.
+    /// Consumer index.
     pub tail: u32,
-    /// Number of slots in the ring (must be a power of 2).
+    /// Ring size (must be a power of two).
     pub size: u32,
-    /// Ring flags (see `RING_FLAG_*` constants).
+    /// Flags (see `NET_QUEUE_FLAG_*`).
     pub flags: u32,
-    /// Reserved for future use (pads to 64-byte cache line).
     pub _reserved: [u8; 48],
 }
 
-/// Flag: set by producer when doorbell is needed (ring was empty).
-pub const RING_FLAG_NEEDS_NOTIFY: u32 = 1 << 0;
+/// Ring flag: producer would like a doorbell notification.
+pub const NET_QUEUE_FLAG_NEEDS_NOTIFY: u32 = 1 << 0;
 
-impl NetRingHeader {
-    /// Create a new ring header with the given number of slots.
+impl NetQueueHeader {
     pub const fn new(size: u32) -> Self {
         Self {
             head: 0,
@@ -143,247 +100,326 @@ impl NetRingHeader {
         }
     }
 
-    /// Returns `true` if the ring is empty (head == tail).
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.head == self.tail
     }
 
-    /// Returns `true` if the ring is full.
-    #[inline]
-    pub const fn is_full(&self) -> bool {
-        self.next_index(self.head) == self.tail
-    }
-
-    /// Returns the number of occupied slots.
-    #[inline]
-    pub const fn len(&self) -> u32 {
-        if self.head >= self.tail {
-            self.head - self.tail
-        } else {
-            self.size - self.tail + self.head
-        }
-    }
-
-    /// Returns the number of free slots available for writing.
-    #[inline]
-    pub const fn available(&self) -> u32 {
-        self.size - 1 - self.len()
-    }
-
-    /// Compute the next index with wraparound (uses mask for power-of-2 sizes).
     #[inline]
     pub const fn next_index(&self, index: u32) -> u32 {
         (index + 1) & (self.size - 1)
     }
 
-    /// Returns `true` if the NEEDS_NOTIFY flag is set.
     #[inline]
-    pub const fn needs_notify(&self) -> bool {
-        (self.flags & RING_FLAG_NEEDS_NOTIFY) != 0
+    pub const fn is_full(&self) -> bool {
+        self.next_index(self.head) == self.tail
     }
 }
 
-// ── Packet descriptor ────────────────────────────────────────────────────
+// ── Region header ────────────────────────────────────────────────────────
 
-/// Packet descriptor stored in a ring slot.
-///
-/// Contains a connection identifier, metadata flags, and inline packet data.
-/// The data is stored inline (up to MTU) to enable zero-copy: the VMM reads
-/// this struct directly from guest physical memory at `host_addr + offset`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct NetPacketDesc {
-    /// Connection ID assigned by the VMM on connect/accept.
-    pub conn_id: u32,
-    /// Length of valid data in `data` (0..=NET_MTU).
-    pub len: u16,
-    /// Packet flags (see `PKT_FLAG_*` constants).
+/// Shared header at the beginning of the network region.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+pub struct NetRegionHeader {
+    pub abi_version: u32,
+    pub queue_shards: u16,
     pub flags: u16,
-    /// Inline packet payload (MTU-sized).
-    pub data: [u8; NET_MTU],
+    pub command_ring_offset: u32,
+    pub completion_ring_offset: u32,
+    pub tx_queue_offset: u32,
+    pub rx_queue_offset: u32,
+    pub conn_table_offset: u32,
+    pub packet_arena_offset: u32,
+    pub packet_buf_size: u32,
+    pub packet_slot_count: u32,
+    pub tx_packet_slots: u32,
+    pub rx_packet_slots: u32,
+    pub _reserved: [u8; 12],
 }
 
-/// Flag: this packet signals a FIN (connection close by sender).
-pub const PKT_FLAG_FIN: u16 = 1 << 0;
-/// Flag: this packet signals a RST (connection reset).
-pub const PKT_FLAG_RST: u16 = 1 << 1;
-/// Flag: VMM → guest acknowledgement of a successful connect.
-pub const PKT_FLAG_CONNECT_OK: u16 = 1 << 2;
-/// Flag: VMM → guest acknowledgement of a failed connect.
-pub const PKT_FLAG_CONNECT_ERR: u16 = 1 << 3;
-/// Flag: VMM → guest notification of a new accepted connection.
-pub const PKT_FLAG_ACCEPT_OK: u16 = 1 << 4;
-
-impl NetPacketDesc {
-    /// Create an empty packet descriptor.
-    pub const fn empty() -> Self {
+impl NetRegionHeader {
+    pub const fn new() -> Self {
         Self {
-            conn_id: 0,
-            len: 0,
+            abi_version: NET_ABI_VERSION,
+            queue_shards: NET_QUEUE_SHARDS as u16,
             flags: 0,
-            data: [0u8; NET_MTU],
+            command_ring_offset: NET_COMMAND_RING_OFFSET as u32,
+            completion_ring_offset: NET_COMPLETION_RING_OFFSET as u32,
+            tx_queue_offset: NET_TX_QUEUE_OFFSET as u32,
+            rx_queue_offset: NET_RX_QUEUE_OFFSET as u32,
+            conn_table_offset: NET_CONN_TABLE_OFFSET as u32,
+            packet_arena_offset: NET_PACKET_ARENA_OFFSET as u32,
+            packet_buf_size: NET_PACKET_BUF_SIZE as u32,
+            packet_slot_count: NET_PACKET_SLOT_COUNT,
+            tx_packet_slots: NET_TX_PACKET_SLOTS,
+            rx_packet_slots: NET_RX_PACKET_SLOTS,
+            _reserved: [0u8; 12],
         }
     }
 }
 
-impl core::fmt::Debug for NetPacketDesc {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("NetPacketDesc")
-            .field("conn_id", &self.conn_id)
-            .field("len", &self.len)
-            .field("flags", &format_args!("{:#06x}", self.flags))
-            .field(
-                "data",
-                &format_args!(
-                    "[{}; first {:?}]",
-                    self.len,
-                    &self.data[..core::cmp::min(self.len as usize, 16)]
-                ),
-            )
-            .finish()
+impl Default for NetRegionHeader {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-// ── Control block ────────────────────────────────────────────────────────
+// ── Control path ─────────────────────────────────────────────────────────
 
-/// Network control block in shared memory.
-///
-/// Used for control-path commands (connect, bind, listen, accept, close).
-/// The guest writes a command to this block, then writes to `NET_CTRL_PORT`
-/// to trigger a VMExit. The VMM reads the command, executes it, and writes
-/// the response back to this block.
-///
-/// This is a cold path — VMExits are acceptable for connection setup/teardown.
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy)]
-pub struct NetControlBlock {
-    /// Command tag (see `NetCtrlCmd`).
-    pub cmd: u8,
-    /// Command status: 0 = pending, 1 = complete, 2 = error.
-    pub status: u8,
-    /// Padding for alignment.
-    pub _pad: [u8; 2],
-
-    /// Connection ID (used by commands that operate on existing connections).
-    pub conn_id: u32,
-
-    /// Remote IPv4 address (for Connect).
-    pub remote_ip: u32,
-    /// Remote port (for Connect).
-    pub remote_port: u16,
-    /// Local port (for Bind/Listen).
-    pub local_port: u16,
-    /// Protocol: 0 = TCP, 1 = UDP (future).
-    pub proto: u8,
-    /// Backlog for Listen.
-    pub backlog: u8,
-    /// Shutdown mode: 0 = read, 1 = write, 2 = both.
-    pub shutdown_how: u8,
-    /// Padding.
-    pub _pad2: u8,
-
-    /// Result connection ID (returned by Connect/Accept).
-    pub result_conn_id: u32,
-    /// Error code (0 = success).
-    pub error_code: u32,
-
-    /// Reserved for future use.
-    pub _reserved: [u8; 24],
-}
-
-/// Control command types.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetCtrlCmd {
-    /// No command.
+pub enum NetCmdKind {
     None = 0,
-    /// Connect to a remote address (TCP). Writes result to `result_conn_id`.
     Connect = 1,
-    /// Bind a local port.
     Bind = 2,
-    /// Listen on a bound port.
     Listen = 3,
-    /// Accept a connection from a listener.
     Accept = 4,
-    /// Close a connection.
     Close = 5,
-    /// Shutdown a connection (half-close).
     Shutdown = 6,
 }
 
-impl From<u8> for NetCtrlCmd {
+impl From<u8> for NetCmdKind {
     fn from(value: u8) -> Self {
         match value {
-            1 => NetCtrlCmd::Connect,
-            2 => NetCtrlCmd::Bind,
-            3 => NetCtrlCmd::Listen,
-            4 => NetCtrlCmd::Accept,
-            5 => NetCtrlCmd::Close,
-            6 => NetCtrlCmd::Shutdown,
-            _ => NetCtrlCmd::None,
+            1 => Self::Connect,
+            2 => Self::Bind,
+            3 => Self::Listen,
+            4 => Self::Accept,
+            5 => Self::Close,
+            6 => Self::Shutdown,
+            _ => Self::None,
         }
     }
 }
 
-/// Control command status values.
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy)]
+pub struct NetCommand {
+    pub seq: u32,
+    pub kind: u8,
+    pub proto: u8,
+    pub backlog: u8,
+    pub shutdown_how: u8,
+    pub conn_id: u32,
+    pub remote_ip: u32,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub _reserved: [u8; 12],
+}
+
+impl NetCommand {
+    pub const fn new(kind: NetCmdKind, seq: u32) -> Self {
+        Self {
+            seq,
+            kind: kind as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: 0,
+            remote_ip: 0,
+            remote_port: 0,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        }
+    }
+
+    pub fn kind(&self) -> NetCmdKind {
+        NetCmdKind::from(self.kind)
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetCtrlStatus {
-    /// Command pending (guest has written, VMM hasn't processed).
+pub enum NetCompletionStatus {
     Pending = 0,
-    /// Command completed successfully.
     Complete = 1,
-    /// Command failed (see `error_code`).
     Error = 2,
 }
 
-impl From<u8> for NetCtrlStatus {
+impl From<u8> for NetCompletionStatus {
     fn from(value: u8) -> Self {
         match value {
-            1 => NetCtrlStatus::Complete,
-            2 => NetCtrlStatus::Error,
-            _ => NetCtrlStatus::Pending,
+            1 => Self::Complete,
+            2 => Self::Error,
+            _ => Self::Pending,
         }
     }
 }
 
-/// Error codes for control commands.
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy)]
+pub struct NetCompletion {
+    pub seq: u32,
+    pub kind: u8,
+    pub status: u8,
+    pub _pad0: [u8; 2],
+    pub conn_id: u32,
+    pub error_code: u32,
+    pub _reserved: [u8; 16],
+}
+
+impl NetCompletion {
+    pub const fn empty() -> Self {
+        Self {
+            seq: 0,
+            kind: NetCmdKind::None as u8,
+            status: NetCompletionStatus::Pending as u8,
+            _pad0: [0u8; 2],
+            conn_id: 0,
+            error_code: NetError::Success as u32,
+            _reserved: [0u8; 16],
+        }
+    }
+
+    pub fn kind(&self) -> NetCmdKind {
+        NetCmdKind::from(self.kind)
+    }
+
+    pub fn status(&self) -> NetCompletionStatus {
+        NetCompletionStatus::from(self.status)
+    }
+
+    pub fn error(&self) -> NetError {
+        NetError::from(self.error_code)
+    }
+}
+
+impl Default for NetCompletion {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+// ── Data path ────────────────────────────────────────────────────────────
+
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy)]
+pub struct NetDesc {
+    pub seq: u32,
+    pub conn_id: u32,
+    pub buf_idx: u32,
+    pub len: u16,
+    pub flags: u16,
+    pub _reserved: [u8; 16],
+}
+
+impl NetDesc {
+    pub const fn empty() -> Self {
+        Self {
+            seq: 0,
+            conn_id: 0,
+            buf_idx: 0,
+            len: 0,
+            flags: 0,
+            _reserved: [0u8; 16],
+        }
+    }
+}
+
+impl Default for NetDesc {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Packet flag: connection closed cleanly.
+pub const PKT_FLAG_FIN: u16 = 1 << 0;
+/// Packet flag: connection reset / abrupt close.
+pub const PKT_FLAG_RST: u16 = 1 << 1;
+
+// ── Connection table ─────────────────────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetConnState {
+    Free = 0,
+    Bound = 1,
+    Listening = 2,
+    Connected = 3,
+    Closed = 4,
+}
+
+impl From<u8> for NetConnState {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => Self::Bound,
+            2 => Self::Listening,
+            3 => Self::Connected,
+            4 => Self::Closed,
+            _ => Self::Free,
+        }
+    }
+}
+
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy)]
+pub struct NetConnEntry {
+    pub conn_id: u32,
+    pub state: u8,
+    pub proto: u8,
+    pub queue_shard: u8,
+    pub flags: u8,
+    pub peer_ip: u32,
+    pub peer_port: u16,
+    pub local_port: u16,
+    pub _reserved: [u8; 16],
+}
+
+impl NetConnEntry {
+    pub const fn empty() -> Self {
+        Self {
+            conn_id: 0,
+            state: NetConnState::Free as u8,
+            proto: 0,
+            queue_shard: 0,
+            flags: 0,
+            peer_ip: 0,
+            peer_port: 0,
+            local_port: 0,
+            _reserved: [0u8; 16],
+        }
+    }
+
+    pub fn state(&self) -> NetConnState {
+        NetConnState::from(self.state)
+    }
+}
+
+impl Default for NetConnEntry {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+// ── Errors ───────────────────────────────────────────────────────────────
+
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
-    /// No error.
     Success = 0,
-    /// Connection refused.
     ConnectionRefused = 1,
-    /// Address already in use.
     AddrInUse = 2,
-    /// Connection ID not found.
     BadConnId = 3,
-    /// Operation timed out.
     TimedOut = 4,
-    /// Network unreachable.
     NetworkUnreachable = 5,
-    /// Too many open connections.
     TooManyConns = 6,
-    /// Invalid argument.
     InvalidArg = 7,
-    /// Internal error.
     Internal = 255,
 }
 
 impl From<u32> for NetError {
     fn from(value: u32) -> Self {
         match value {
-            0 => NetError::Success,
-            1 => NetError::ConnectionRefused,
-            2 => NetError::AddrInUse,
-            3 => NetError::BadConnId,
-            4 => NetError::TimedOut,
-            5 => NetError::NetworkUnreachable,
-            6 => NetError::TooManyConns,
-            7 => NetError::InvalidArg,
-            _ => NetError::Internal,
+            0 => Self::Success,
+            1 => Self::ConnectionRefused,
+            2 => Self::AddrInUse,
+            3 => Self::BadConnId,
+            4 => Self::TimedOut,
+            5 => Self::NetworkUnreachable,
+            6 => Self::TooManyConns,
+            7 => Self::InvalidArg,
+            _ => Self::Internal,
         }
     }
 }
@@ -391,121 +427,135 @@ impl From<u32> for NetError {
 impl core::fmt::Display for NetError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            NetError::Success => write!(f, "success"),
-            NetError::ConnectionRefused => write!(f, "connection refused"),
-            NetError::AddrInUse => write!(f, "address already in use"),
-            NetError::BadConnId => write!(f, "bad connection ID"),
-            NetError::TimedOut => write!(f, "operation timed out"),
-            NetError::NetworkUnreachable => write!(f, "network unreachable"),
-            NetError::TooManyConns => write!(f, "too many open connections"),
-            NetError::InvalidArg => write!(f, "invalid argument"),
-            NetError::Internal => write!(f, "internal error"),
+            Self::Success => write!(f, "success"),
+            Self::ConnectionRefused => write!(f, "connection refused"),
+            Self::AddrInUse => write!(f, "address already in use"),
+            Self::BadConnId => write!(f, "bad connection ID"),
+            Self::TimedOut => write!(f, "operation timed out"),
+            Self::NetworkUnreachable => write!(f, "network unreachable"),
+            Self::TooManyConns => write!(f, "too many open connections"),
+            Self::InvalidArg => write!(f, "invalid argument"),
+            Self::Internal => write!(f, "internal error"),
         }
     }
 }
 
-impl NetControlBlock {
-    /// Create an empty control block.
-    pub const fn new() -> Self {
-        Self {
-            cmd: NetCtrlCmd::None as u8,
-            status: NetCtrlStatus::Pending as u8,
-            _pad: [0u8; 2],
-            conn_id: 0,
-            remote_ip: 0,
-            remote_port: 0,
-            local_port: 0,
-            proto: 0,
-            backlog: 0,
-            shutdown_how: 0,
-            _pad2: 0,
-            result_conn_id: 0,
-            error_code: 0,
-            _reserved: [0u8; 24],
-        }
-    }
+// ── Offsets and address helpers ──────────────────────────────────────────
 
-    /// Get the command as an enum.
-    pub fn cmd(&self) -> NetCtrlCmd {
-        NetCtrlCmd::from(self.cmd)
-    }
+pub const NET_REGION_HEADER_OFFSET: u64 = 0;
+pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
+    NET_REGION_HEADER_OFFSET + core::mem::size_of::<NetRegionHeader>() as u64,
+    64,
+);
+pub const NET_COMMAND_SLOTS_OFFSET: u64 = NET_COMMAND_RING_OFFSET + 64;
+pub const NET_COMPLETION_RING_OFFSET: u64 = align_up(
+    NET_COMMAND_SLOTS_OFFSET + (NET_CTRL_RING_LEN as u64) * core::mem::size_of::<NetCommand>() as u64,
+    64,
+);
+pub const NET_COMPLETION_SLOTS_OFFSET: u64 = NET_COMPLETION_RING_OFFSET + 64;
+pub const NET_TX_QUEUE_OFFSET: u64 = align_up(
+    NET_COMPLETION_SLOTS_OFFSET
+        + (NET_CTRL_RING_LEN as u64) * core::mem::size_of::<NetCompletion>() as u64,
+    64,
+);
+pub const NET_TX_DESC_SLOTS_OFFSET: u64 = NET_TX_QUEUE_OFFSET + 64;
+pub const NET_RX_QUEUE_OFFSET: u64 = align_up(
+    NET_TX_DESC_SLOTS_OFFSET + (NET_DESC_RING_LEN as u64) * core::mem::size_of::<NetDesc>() as u64,
+    64,
+);
+pub const NET_RX_DESC_SLOTS_OFFSET: u64 = NET_RX_QUEUE_OFFSET + 64;
+pub const NET_CONN_TABLE_OFFSET: u64 = align_up(
+    NET_RX_DESC_SLOTS_OFFSET + (NET_DESC_RING_LEN as u64) * core::mem::size_of::<NetDesc>() as u64,
+    64,
+);
+pub const NET_PACKET_ARENA_OFFSET: u64 = align_up(
+    NET_CONN_TABLE_OFFSET + (NET_MAX_CONNS as u64) * core::mem::size_of::<NetConnEntry>() as u64,
+    64,
+);
+pub const NET_PACKET_ARENA_SIZE: u64 = NET_REGION_SIZE - NET_PACKET_ARENA_OFFSET;
 
-    /// Get the status as an enum.
-    pub fn status(&self) -> NetCtrlStatus {
-        NetCtrlStatus::from(self.status)
-    }
+pub const NET_RX_PACKET_BASE_IDX: u32 = NET_TX_PACKET_SLOTS;
 
-    /// Get the error code as an enum.
-    pub fn error(&self) -> NetError {
-        NetError::from(self.error_code)
-    }
-}
-
-impl Default for NetControlBlock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ── Helper functions ─────────────────────────────────────────────────────
-
-/// Compute the GPA of the TX ring's first slot.
 #[inline]
-pub const fn tx_ring_slots_base() -> u64 {
-    NET_REGION_BASE + NET_TX_RING_OFFSET + core::mem::size_of::<NetRingHeader>() as u64
+pub const fn command_ring_slots_base() -> u64 {
+    NET_REGION_BASE + NET_COMMAND_SLOTS_OFFSET
 }
 
-/// Compute the GPA of the RX ring's first slot.
 #[inline]
-pub const fn rx_ring_slots_base() -> u64 {
-    NET_REGION_BASE + NET_RX_RING_OFFSET + core::mem::size_of::<NetRingHeader>() as u64
+pub const fn completion_ring_slots_base() -> u64 {
+    NET_REGION_BASE + NET_COMPLETION_SLOTS_OFFSET
 }
 
-/// Compute the GPA of a specific TX ring slot.
 #[inline]
-pub const fn tx_slot_addr(index: u32) -> u64 {
-    tx_ring_slots_base() + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64
+pub const fn tx_desc_slots_base() -> u64 {
+    NET_REGION_BASE + NET_TX_DESC_SLOTS_OFFSET
 }
 
-/// Compute the GPA of a specific RX ring slot.
 #[inline]
-pub const fn rx_slot_addr(index: u32) -> u64 {
-    rx_ring_slots_base() + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64
+pub const fn rx_desc_slots_base() -> u64 {
+    NET_REGION_BASE + NET_RX_DESC_SLOTS_OFFSET
+}
+
+#[inline]
+pub const fn conn_table_base() -> u64 {
+    NET_REGION_BASE + NET_CONN_TABLE_OFFSET
+}
+
+#[inline]
+pub const fn packet_arena_base() -> u64 {
+    NET_REGION_BASE + NET_PACKET_ARENA_OFFSET
+}
+
+#[inline]
+pub const fn command_slot_addr(index: u32) -> u64 {
+    command_ring_slots_base() + (index as u64) * core::mem::size_of::<NetCommand>() as u64
+}
+
+#[inline]
+pub const fn completion_slot_addr(index: u32) -> u64 {
+    completion_ring_slots_base() + (index as u64) * core::mem::size_of::<NetCompletion>() as u64
+}
+
+#[inline]
+pub const fn tx_desc_addr(index: u32) -> u64 {
+    tx_desc_slots_base() + (index as u64) * core::mem::size_of::<NetDesc>() as u64
+}
+
+#[inline]
+pub const fn rx_desc_addr(index: u32) -> u64 {
+    rx_desc_slots_base() + (index as u64) * core::mem::size_of::<NetDesc>() as u64
+}
+
+#[inline]
+pub const fn conn_entry_addr(index: u32) -> u64 {
+    conn_table_base() + (index as u64) * core::mem::size_of::<NetConnEntry>() as u64
+}
+
+#[inline]
+pub const fn packet_buf_addr(buf_idx: u32) -> u64 {
+    packet_arena_base() + (buf_idx as u64) * NET_PACKET_BUF_SIZE as u64
 }
 
 // ── Compile-time validation ──────────────────────────────────────────────
 
-// Ensure ring header is cache-line sized.
-const _: () = assert!(core::mem::size_of::<NetRingHeader>() == 64);
-const _: () = assert!(core::mem::align_of::<NetRingHeader>() == 64);
-
-// Ensure control block is cache-line sized.
-const _: () = assert!(core::mem::size_of::<NetControlBlock>() == 64);
-const _: () = assert!(core::mem::align_of::<NetControlBlock>() == 64);
-
-// Ensure packet descriptor size is as expected.
-const _: () = assert!(core::mem::size_of::<NetPacketDesc>() == 1508);
-
-// Ensure ring slots fit within the 32KB half-region.
-// TX: header (64) + 16 × 1508 = 64 + 24128 = 24192 bytes < 32768 ✓
+const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);
+const _: () = assert!(core::mem::size_of::<NetCompletion>() == 32);
+const _: () = assert!(core::mem::size_of::<NetDesc>() == 32);
+const _: () = assert!(core::mem::size_of::<NetConnEntry>() == 32);
+const _: () = assert!(NET_DESC_RING_LEN > 0 && (NET_DESC_RING_LEN & (NET_DESC_RING_LEN - 1)) == 0);
+const _: () = assert!(NET_CTRL_RING_LEN > 0 && (NET_CTRL_RING_LEN & (NET_CTRL_RING_LEN - 1)) == 0);
+const _: () = assert!(NET_PACKET_ARENA_OFFSET < NET_REGION_SIZE);
 const _: () = assert!(
-    core::mem::size_of::<NetRingHeader>() as u64
-        + (NET_RING_SLOTS as u64) * core::mem::size_of::<NetPacketDesc>() as u64
-        <= (NET_RX_RING_OFFSET - NET_TX_RING_OFFSET)
-);
-
-// Ensure RX ring fits within the remaining region.
-const _: () = assert!(
-    NET_RX_RING_OFFSET
-        + core::mem::size_of::<NetRingHeader>() as u64
-        + (NET_RING_SLOTS as u64) * core::mem::size_of::<NetPacketDesc>() as u64
+    NET_PACKET_ARENA_OFFSET
+        + (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64
         <= NET_REGION_SIZE
 );
-
-// Ensure NET_RING_SLOTS is a power of 2 (required for mask-based wraparound).
-const _: () = assert!(NET_RING_SLOTS > 0 && (NET_RING_SLOTS & (NET_RING_SLOTS - 1)) == 0);
-
-// Ensure net region starts within the default 32MB VM memory.
+const _: () = assert!(NET_PACKET_ARENA_SIZE >= (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64);
+const _: () = assert!(NET_TX_PACKET_SLOTS >= NET_DESC_RING_LEN);
+const _: () = assert!(NET_RX_PACKET_SLOTS >= NET_DESC_RING_LEN);
 const _: () = assert!(NET_REGION_BASE + NET_REGION_SIZE <= 0x2000000);
 
 #[cfg(test)]
@@ -513,129 +563,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ring_header_empty() {
-        let ring = NetRingHeader::new(16);
-        assert!(ring.is_empty());
-        assert!(!ring.is_full());
-        assert_eq!(ring.len(), 0);
-        assert_eq!(ring.available(), 15); // size - 1
-    }
-
-    #[test]
-    fn test_ring_header_full() {
-        let mut ring = NetRingHeader::new(16);
-        // Advance head to size - 1 (fill 15 slots, leaving tail at 0)
-        ring.head = 15;
-        assert!(ring.is_full());
-        assert!(!ring.is_empty());
-        assert_eq!(ring.len(), 15);
-        assert_eq!(ring.available(), 0);
-    }
-
-    #[test]
-    fn test_ring_header_wraparound() {
-        let mut ring = NetRingHeader::new(16);
-        ring.head = 3;
-        ring.tail = 14;
-        // slots used: 14,15,0,1,2 — wait, head=3, tail=14
-        // len = size - tail + head = 16 - 14 + 3 = 5
-        assert_eq!(ring.len(), 5);
-        assert_eq!(ring.available(), 10); // 15 - 5
-        assert!(!ring.is_empty());
-        assert!(!ring.is_full());
-    }
-
-    #[test]
-    fn test_ring_next_index_wraps() {
-        let ring = NetRingHeader::new(16);
+    fn test_queue_header_wraparound() {
+        let ring = NetQueueHeader::new(8);
         assert_eq!(ring.next_index(0), 1);
-        assert_eq!(ring.next_index(14), 15);
-        assert_eq!(ring.next_index(15), 0); // wrap
+        assert_eq!(ring.next_index(7), 0);
     }
 
     #[test]
-    fn test_control_block_cmd_conversion() {
-        assert_eq!(NetCtrlCmd::from(0), NetCtrlCmd::None);
-        assert_eq!(NetCtrlCmd::from(1), NetCtrlCmd::Connect);
-        assert_eq!(NetCtrlCmd::from(2), NetCtrlCmd::Bind);
-        assert_eq!(NetCtrlCmd::from(3), NetCtrlCmd::Listen);
-        assert_eq!(NetCtrlCmd::from(4), NetCtrlCmd::Accept);
-        assert_eq!(NetCtrlCmd::from(5), NetCtrlCmd::Close);
-        assert_eq!(NetCtrlCmd::from(6), NetCtrlCmd::Shutdown);
-        assert_eq!(NetCtrlCmd::from(255), NetCtrlCmd::None);
+    fn test_region_header_defaults() {
+        let header = NetRegionHeader::new();
+        assert_eq!(header.abi_version, NET_ABI_VERSION);
+        assert_eq!(header.queue_shards as u32, NET_QUEUE_SHARDS);
+        assert_eq!(header.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
+        assert_eq!(header.packet_slot_count, NET_PACKET_SLOT_COUNT);
     }
 
     #[test]
-    fn test_control_block_status_conversion() {
-        assert_eq!(NetCtrlStatus::from(0), NetCtrlStatus::Pending);
-        assert_eq!(NetCtrlStatus::from(1), NetCtrlStatus::Complete);
-        assert_eq!(NetCtrlStatus::from(2), NetCtrlStatus::Error);
-        assert_eq!(NetCtrlStatus::from(99), NetCtrlStatus::Pending);
+    fn test_offsets_are_monotonic() {
+        assert!(NET_COMMAND_RING_OFFSET < NET_COMPLETION_RING_OFFSET);
+        assert!(NET_COMPLETION_RING_OFFSET < NET_TX_QUEUE_OFFSET);
+        assert!(NET_TX_QUEUE_OFFSET < NET_RX_QUEUE_OFFSET);
+        assert!(NET_RX_QUEUE_OFFSET < NET_CONN_TABLE_OFFSET);
+        assert!(NET_CONN_TABLE_OFFSET < NET_PACKET_ARENA_OFFSET);
     }
 
     #[test]
-    fn test_error_conversion() {
-        assert_eq!(NetError::from(0), NetError::Success);
-        assert_eq!(NetError::from(1), NetError::ConnectionRefused);
-        assert_eq!(NetError::from(7), NetError::InvalidArg);
-        assert_eq!(NetError::from(999), NetError::Internal);
+    fn test_packet_buffer_addresses_are_aligned() {
+        assert_eq!(packet_buf_addr(0) % 64, 0);
+        assert_eq!(packet_buf_addr(1) - packet_buf_addr(0), NET_PACKET_BUF_SIZE as u64);
     }
 
     #[test]
-    fn test_slot_address_computation() {
-        let tx_base = tx_ring_slots_base();
-        assert_eq!(tx_base, NET_REGION_BASE + NET_TX_RING_OFFSET + 64);
-
-        let slot_size = core::mem::size_of::<NetPacketDesc>() as u64;
-        assert_eq!(tx_slot_addr(0), tx_base);
-        assert_eq!(tx_slot_addr(1), tx_base + slot_size);
-        assert_eq!(tx_slot_addr(15), tx_base + 15 * slot_size);
+    fn test_packet_slots_fit_region() {
+        let end = packet_buf_addr(NET_PACKET_SLOT_COUNT - 1) + NET_PACKET_BUF_SIZE as u64;
+        assert!(end <= NET_REGION_BASE + NET_REGION_SIZE);
     }
 
     #[test]
-    fn test_packet_desc_empty() {
-        let pkt = NetPacketDesc::empty();
-        assert_eq!(pkt.conn_id, 0);
-        assert_eq!(pkt.len, 0);
-        assert_eq!(pkt.flags, 0);
-    }
-
-    #[test]
-    fn test_net_region_layout_does_not_overlap_heap() {
-        assert!(NET_REGION_BASE >= crate::STACK_TOP);
-        assert!(NET_REGION_BASE + NET_REGION_SIZE <= 0x2000000);
-    }
-
-    #[test]
-    fn test_net_region_base_scales_with_memory() {
-        // 32 MB default → same as NET_REGION_BASE constant
+    fn test_net_region_base_scales_with_vm_size() {
         assert_eq!(crate::layout::net_region_base(0x2000000), NET_REGION_BASE);
-        // 256 MB
         assert_eq!(
             crate::layout::net_region_base(0x10000000),
             0x10000000 - NET_REGION_SIZE
         );
-        // 1 GB
+    }
+
+    #[test]
+    fn test_command_and_completion_status_enums() {
+        assert_eq!(NetCmdKind::from(NetCmdKind::Accept as u8), NetCmdKind::Accept);
         assert_eq!(
-            crate::layout::net_region_base(0x4000_0000),
-            0x4000_0000 - NET_REGION_SIZE
+            NetCompletionStatus::from(NetCompletionStatus::Complete as u8),
+            NetCompletionStatus::Complete
         );
     }
 
     #[test]
-    fn test_net_ports_do_not_conflict_with_control_ports() {
-        assert_ne!(NET_DOORBELL_PORT, crate::control::CONTROL_PORT);
-        assert_ne!(NET_DOORBELL_PORT, crate::control::SHUTDOWN_PORT);
-        assert_ne!(NET_CTRL_PORT, crate::control::CONTROL_PORT);
-        assert_ne!(NET_CTRL_PORT, crate::control::SHUTDOWN_PORT);
-        assert_ne!(NET_DOORBELL_PORT, NET_CTRL_PORT);
+    fn test_connection_state_decode() {
+        assert_eq!(NetConnState::from(NetConnState::Listening as u8), NetConnState::Listening);
+        assert_eq!(NetConnState::from(0xFF), NetConnState::Free);
     }
 
     #[test]
-    fn test_needs_notify_flag() {
-        let mut ring = NetRingHeader::new(16);
-        assert!(!ring.needs_notify());
-        ring.flags |= RING_FLAG_NEEDS_NOTIFY;
-        assert!(ring.needs_notify());
+    fn test_command_completion_and_desc_defaults() {
+        let cmd = NetCommand::new(NetCmdKind::Connect, 7);
+        assert_eq!(cmd.seq, 7);
+        assert_eq!(cmd.kind(), NetCmdKind::Connect);
+
+        let completion = NetCompletion::empty();
+        assert_eq!(completion.status(), NetCompletionStatus::Pending);
+        assert_eq!(completion.error(), NetError::Success);
+
+        let desc = NetDesc::empty();
+        assert_eq!(desc.buf_idx, 0);
+        assert_eq!(desc.len, 0);
     }
 }

@@ -101,6 +101,10 @@ name = "api_net_listener"
 path = "examples/api/net_listener.rs"
 
 [[example]]
+name = "api_net_multi_client"
+path = "examples/api/net_multi_client.rs"
+
+[[example]]
 name = "stack_reuse_test"
 path = "examples/tcache/stack_reuse_test.rs"
 

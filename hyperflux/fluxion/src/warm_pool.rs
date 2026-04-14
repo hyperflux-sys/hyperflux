@@ -16,6 +16,7 @@ use hyperflux_common::{GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MAX_SUPPORTED_VCP
 use hyperflux_vmm::ForcedPreemption;
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
+use hyperflux_vmm::net_backend::NetBackendHandle;
 use hyperflux_vmm::vcpu::{VcpuResetState, VcpuRunResult};
 use hyperflux_vmm::vm::{Vm, VmConfig};
 use tracing::{debug, info, warn};
@@ -84,6 +85,7 @@ pub struct SharedVcpuState {
     pub shutdown: Arc<AtomicBool>,
     pub control: Arc<ControlPlane>,
     pub serial_output: Arc<Mutex<Vec<u8>>>,
+    pub net: NetBackendHandle,
     pub kflux: Option<Arc<KfluxHandle>>,
     pub forced_preemption: Arc<ForcedPreemption>,
     pub ready_tx: std::sync::mpsc::Sender<usize>,
@@ -321,6 +323,7 @@ fn persistent_vcpu_loop(
                 shutdown: s.shutdown.clone(),
                 control: s.control.clone(),
                 serial_output: s.serial_output.clone(),
+                net: s.net.clone(),
                 kflux: s.kflux.clone(),
                 forced_preemption: s.forced_preemption.clone(),
                 ready_tx: s.ready_tx.clone(),
@@ -358,6 +361,7 @@ fn persistent_vcpu_loop(
                     state.shutdown,
                     state.control,
                     state.serial_output,
+                    state.net,
                     state.kflux,
                     state.forced_preemption,
                     state.explicit_wake_trace,

@@ -14,7 +14,7 @@ Main VM struct managing vCPUs and memory.
 - `load_elf(&[u8]) -> Result<LoadedElf>` - Load guest ELF binary and set entry point
 - `load_code(&[u8]) -> Result<()>` - Write raw bytes to `GUEST_CODE_START`
 - `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader. Re-validates per-vCPU stack bounds.
-- **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason. Also keeps a background `poll_rx()` loop alive so guest `TcpStream::recv()` progress does not rely on incidental scheduler/control VMExits.
+- **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason. Spawns a local host reactor thread so guest networking progress does not depend on incidental scheduler/control VMExits.
 - `run_vcpu(id)` - Execute single vCPU until exit (pub(crate), for internal/unit testing only)
 - `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`, `Yielded`)
 - `needs_explicit_wake(id)` - True for any quiesced waiter behind the host-owned wake boundary
@@ -72,16 +72,16 @@ Safe Rust bindings to the kFlux kernel module. Provides `start()` for bootstrap 
 **Safety**: `KfluxShmCore` layout must exactly match `struct kflux_shm_core` in `kflux.h`.
 
 ### NetBackend (net_backend.rs)
-VMM-side network backend for FluxOS VMs.
+Passive shared-memory network backend for FluxOS VMs plus host reactor utilities.
 - `NetBackend::new(guest_mem_base, guest_mem_size)` - Create backend over guest physical memory
-- `poll_tx()` - Read TX ring for outbound packets, send via host TCP sockets
-- `poll_rx()` - Read host sockets, enqueue to RX ring (zero-copy into guest memory)
-- `handle_control()` - Process guest control commands (Connect, Listen, Accept, Close)
-- `handles_port(port)` - Check if I/O port should be handled by net backend
-- `handle_io_out(port, data)` - Handle doorbell/control port writes
-- `active_connections()` - Count active TCP connections
+- `process_command_ring()` - Drain guest cold-path commands from the command ring
+- `drain_tx()` - Read guest TX descriptors and send via host TCP sockets
+- `flush_reactor_housekeeping()` - Push pending RX data and completions into guest-visible rings
+- `registered_fds()` / `handle_ready_fd(fd, events)` - Expose readiness-driven host I/O to the reactor
+- `handles_port(port)` / `handle_io_out(port, data)` - Handle guest doorbell/control kicks
+- `active_connections()` - Count active host TCP streams
 
-**Supported control operations**: `Connect`, `Listen`, `Accept`, `Close`
+The shared ABI is now queue-group based: command ring, completion ring, TX/RX descriptor rings, connection table, and fixed packet arena. `spawn_net_reactor()` provides an epoll-backed reactor thread used both by `Vm::run()` and Fluxion.
 
 ### VCpu (vcpu.rs)
 Individual vCPU wrapper.
@@ -158,7 +158,7 @@ Runs 227 tests total: 110 unit tests + 117 integration tests. All integration te
 | --------------- | ----- | ----------------------------------------------------- |
 | `vm.rs`         | 20    | VM creation, vCPU setup, memory validation, boot-info, networking reset |
 | `orchestrator.rs` | 15  | Policy engine, metrics aggregation, config, hysteresis |
-| `net_backend.rs`  | 24  | Backend creation, control commands, TX/RX ring handling |
+| `net_backend.rs`  | 24  | Queue-group ABI backend, epoll reactor, command/completion handling |
 | `control.rs`    | 27   | Control plane operations, lifecycle helpers, stale-status handling |
 | `kflux.rs`      | 8     | SHM layout, ioctl constants, pending-abort bookkeeping |
 | `loader.rs`     | 1     | ELF loading                                            |

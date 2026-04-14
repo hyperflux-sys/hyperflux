@@ -4,10 +4,11 @@ Fluxion: The HyperFlux IoKernel — manages VMs and performs microsecond-scale c
 
 ## Purpose
 
-A long-running daemon modeled after Caladan's iokernel that manages VMs with microsecond-scale core reallocation. Runs two threads:
+A long-running daemon modeled after Caladan's iokernel that manages VMs with microsecond-scale core reallocation. Runs three long-lived threads:
 
 - **Dataplane thread** (dedicated core): busy-polls VM metrics from shared memory and actuates core reallocation decisions via kFlux shm or `sched_setaffinity`.
 - **Control thread** (separate core): Unix socket server for VM lifecycle management via `hf-ctl`.
+- **Net reactor thread** (separate core): epoll-based host networking for all VMs; owns readiness polling and converts inbound traffic into shared-memory RX descriptors plus wake requests.
 
 For the architecture diagram, see the root [AGENTS.md](../../AGENTS.md).
 
@@ -16,9 +17,10 @@ For the architecture diagram, see the root [AGENTS.md](../../AGENTS.md).
 ### main.rs
 
 Daemon entry point:
-- CLI parsing via `clap` (control core, dataplane core, allowed cores, socket path)
+- CLI parsing via `clap` (`control_core`, `dataplane_core`, `net_core`, `allowed_cores`, socket path)
 - CPU topology scanning (sysfs)
 - SIGUSR1 no-op handler installation (required for kFlux deactivation signals)
+- Net reactor thread spawning + pinning
 - Control thread spawning + pinning
 - Dataplane thread pinning + loop entry
 
@@ -69,7 +71,7 @@ VM lifecycle wrapper for the dataplane:
 - Startup benchmarking keeps raw host-side create/boot markers plus warm-path provenance on the `ManagedVm`; sub-phase durations are derived later in the metrics/report path rather than being backdated into a synthetic start timestamp
 - `scheduling`: per-VM host policy (`guaranteed_cores`, `initial_cores`; elastic ceiling is derived from `num_vcpus`)
 - `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and cold-boots through `KFLUX_IOC_START` before first `KVM_RUN`
-- `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with I/O handling, net backend, and control plane
+- `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with serial/control/net I/O handling and the shared `NetBackend`
 - `wait_shutdown()`: Aborts kFlux bootstrap waiters and parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)
 - `VmInfo`: Serializable snapshot for API responses
@@ -80,8 +82,8 @@ VM lifecycle wrapper for the dataplane:
 CPU topology scanner (sysfs):
 - `Topology::scan()`: reads `/sys/devices/system/cpu/cpu*/topology/` for core_id, package_id, NUMA node
 - `ht_sibling()`: finds hyperthreading sibling
-- `auto_select_cores()`: picks control + dataplane cores (first available + HT sibling, following Caladan's `sched_init()`)
-- `vm_cores()`: computes available cores for VMs (all except control + dataplane)
+- `auto_select_cores_with_net()`: picks control + dataplane + net-reactor cores
+- `vm_cores_with_net()`: computes available VM cores (all except control + dataplane + net reactor)
 - `parse_cpu_list()`: parses "0-3,5,7-9" format
 - `pin_thread_to_core()`: wraps `sched_setaffinity`
 
@@ -105,8 +107,8 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 
 ## Key Design Decisions
 
-1. **Single-threaded dataplane**: all VM management happens on the dataplane thread to avoid locking. Control commands dispatched via channel.
-2. **Caladan-inspired**: mirrors Caladan's iokernel with separate control + dataplane threads on dedicated cores.
+1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/callback rather than mutating VM state directly.
+2. **Caladan-inspired threading**: separate control, dataplane, and communication cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.
 5. **Bootstrap policy is distinct from protection**: `initial_cores` controls eager startup, `guaranteed_cores` controls the hard floor, and the elastic ceiling is always `num_vcpus` (= `max_cores`).

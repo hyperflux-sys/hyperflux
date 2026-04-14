@@ -45,6 +45,11 @@ struct Cli {
     #[arg(long)]
     dataplane_core: Option<usize>,
 
+    /// Core to pin the shared network reactor thread to.
+    /// Default: first free core that is not control/dataplane.
+    #[arg(long)]
+    net_core: Option<usize>,
+
     /// Comma-separated list or range of cores available for VMs.
     /// Example: "0-7" or "2,4,6,8". Default: all cores except control/dataplane.
     #[arg(long)]
@@ -83,41 +88,66 @@ fn main() {
     // 2. Parse allowed cores (if specified)
     let allowed_cores: Option<Vec<usize>> = cli.allowed_cores.as_ref().map(|s| parse_cpu_list(s));
 
-    // 3. Determine control and dataplane cores
-    let (ctrl_core, dp_core) = match (cli.control_core, cli.dataplane_core) {
-        (Some(c), Some(d)) => (c, d),
-        (Some(c), None) => {
-            let dp = topo
-                .ht_sibling(c)
-                .or_else(|| {
-                    // Pick next available core
-                    topo.cpus.keys().find(|&&k| k != c).copied()
-                })
-                .unwrap_or(c);
-            (c, dp)
+    // 3. Determine control, dataplane, and network-reactor cores
+    let (ctrl_core, dp_core, net_core) = match (cli.control_core, cli.dataplane_core, cli.net_core)
+    {
+        (Some(c), Some(d), Some(n)) => (c, d, n),
+        (Some(c), Some(d), None) => {
+            let n = topo
+                .cpus
+                .keys()
+                .copied()
+                .find(|&cpu| cpu != c && cpu != d)
+                .unwrap_or(d);
+            (c, d, n)
         }
-        (None, Some(d)) => {
+        (Some(c), None, net) => {
+            let d = topo
+                .ht_sibling(c)
+                .or_else(|| topo.cpus.keys().find(|&&k| k != c).copied())
+                .unwrap_or(c);
+            let n = net
+                .or_else(|| topo.cpus.keys().copied().find(|&cpu| cpu != c && cpu != d))
+                .unwrap_or(d);
+            (c, d, n)
+        }
+        (None, Some(d), net) => {
             let c = topo
                 .ht_sibling(d)
                 .or_else(|| topo.cpus.keys().find(|&&k| k != d).copied())
                 .unwrap_or(d);
-            (c, d)
+            let n = net
+                .or_else(|| topo.cpus.keys().copied().find(|&cpu| cpu != c && cpu != d))
+                .unwrap_or(d);
+            (c, d, n)
         }
-        (None, None) => topo
-            .auto_select_cores(allowed_cores.as_deref())
+        (None, None, Some(n)) => {
+            let (c, d) = topo
+                .auto_select_cores(allowed_cores.as_deref())
+                .expect("No cores available for Fluxion");
+            (c, d, n)
+        }
+        (None, None, None) => topo
+            .auto_select_cores_with_net(allowed_cores.as_deref())
             .expect("No cores available for Fluxion"),
     };
 
-    info!(ctrl_core, dp_core, "Core assignment");
+    info!(ctrl_core, dp_core, net_core, "Core assignment");
 
-    // 4. Compute VM-available cores (everything except ctrl + dp)
-    let vm_cores = topo.vm_cores(ctrl_core, dp_core, allowed_cores.as_deref());
+    // 4. Compute VM-available cores (everything except ctrl + dp + net)
+    let vm_cores = topo.vm_cores_with_net(ctrl_core, dp_core, net_core, allowed_cores.as_deref());
     info!(vm_cores = ?vm_cores, "Cores available for VMs");
 
-    // 5. Create the command channel (control → dataplane)
+    // 5. Spawn the network reactor thread before VM boot can begin.
+    let (net_wake_tx, net_wake_rx) = mpsc::channel();
+    let (net_reactor, _net_reactor_handle) =
+        hyperflux_vmm::net_backend::spawn_net_reactor("fluxion-net", Some(net_core))
+            .expect("Failed to spawn net reactor thread");
+
+    // 6. Create the command channel (control → dataplane)
     let (cmd_tx, cmd_rx) = mpsc::channel();
 
-    // 6. Spawn the control thread
+    // 7. Spawn the control thread
     let socket_path = cli.socket.clone();
     let _control_handle = thread::Builder::new()
         .name("fluxion-ctrl".to_string())
@@ -140,7 +170,7 @@ fn main() {
         })
         .expect("Failed to spawn control thread");
 
-    // 7. Pin current thread to dataplane core
+    // 8. Pin current thread to dataplane core
     if let Err(e) = pin_thread_to_core(dp_core) {
         tracing::warn!(
             core = dp_core,
@@ -151,13 +181,17 @@ fn main() {
         info!(core = dp_core, "Dataplane thread pinned");
     }
 
-    // 8. Enter the dataplane loop (never returns)
+    // 9. Enter the dataplane loop (never returns)
     let config = DataplaneConfig {
         orchestrator_config: OrchestratorConfig {
             active_core_limit: vm_cores.len(),
             ..OrchestratorConfig::default()
         },
         vm_cores,
+        net_core,
+        net_reactor: Some(net_reactor),
+        net_wake_tx: Some(net_wake_tx),
+        net_wake_rx: Some(net_wake_rx),
     };
 
     let mut dataplane = Dataplane::new(config, cmd_rx, dp_core, ctrl_core);

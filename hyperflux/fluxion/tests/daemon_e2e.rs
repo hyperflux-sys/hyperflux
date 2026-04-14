@@ -22,7 +22,7 @@
 //! HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --features fluxion/testing --test daemon_e2e -- --test-threads=1
 //! ```
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -163,6 +163,8 @@ fn guest_app_path(name: &str) -> Option<PathBuf> {
 struct FluxionDaemonHandle {
     socket_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
+    net_reactor: Option<hyperflux_vmm::net_backend::NetReactorHandle>,
+    net_thread: Option<JoinHandle<()>>,
     dataplane_thread: Option<JoinHandle<()>>,
     control_thread: Option<JoinHandle<()>>,
     /// Keep the TempDir alive so the socket directory is not cleaned up.
@@ -209,11 +211,19 @@ impl FluxionDaemonHandle {
 
         // Dataplane ↔ control thread channel
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (net_wake_tx, net_wake_rx) = mpsc::channel();
+        let (net_reactor, net_thread) =
+            hyperflux_vmm::net_backend::spawn_net_reactor("test-net-reactor", None)
+                .expect("spawn test net reactor");
 
         // Build the dataplane
         let config = DataplaneConfig {
             orchestrator_config: OrchestratorConfig::default(),
             vm_cores,
+            net_core: 2,
+            net_reactor: Some(net_reactor.clone()),
+            net_wake_tx: Some(net_wake_tx),
+            net_wake_rx: Some(net_wake_rx),
         };
         let dataplane = Dataplane::new(config, cmd_rx, 0, 1);
 
@@ -311,6 +321,8 @@ impl FluxionDaemonHandle {
         Self {
             socket_path,
             stop_flag,
+            net_reactor: Some(net_reactor),
+            net_thread: Some(net_thread),
             dataplane_thread: Some(dataplane_thread),
             control_thread: Some(control_thread),
             _socket_dir: socket_dir,
@@ -355,6 +367,12 @@ impl FluxionDaemonHandle {
         if let Some(dp) = self.dataplane_thread.take() {
             let _ = dp.join();
         }
+        if let Some(net_reactor) = self.net_reactor.take() {
+            net_reactor.shutdown();
+        }
+        if let Some(net) = self.net_thread.take() {
+            let _ = net.join();
+        }
         stop_started.elapsed()
     }
 }
@@ -363,6 +381,9 @@ impl Drop for FluxionDaemonHandle {
     fn drop(&mut self) {
         // Best-effort cleanup if not already stopped.
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(net_reactor) = self.net_reactor.take() {
+            net_reactor.shutdown();
+        }
         // Unblock the accept loop before removing the socket.
         let _ = UnixStream::connect(&self.socket_path);
         let _ = std::fs::remove_file(&self.socket_path);
@@ -453,6 +474,45 @@ fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
         .unwrap_or_default()
         .to_owned()
 }
+
+fn wait_for_serial_substring(
+    daemon: &FluxionDaemonHandle,
+    vm_id: usize,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = serial_output(daemon, vm_id);
+        if output.contains(needle) {
+            return output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for serial output to contain '{needle}'. last='{}'",
+            output
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn connect_any_with_timeout(ports: &[u16], timeout: Duration) -> std::net::TcpStream {
+    let deadline = Instant::now() + timeout;
+    loop {
+        for &port in ports {
+            if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                return stream;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Timed out connecting to any daemon guest listener port in {:?}",
+            ports
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Test 1 — VM lifecycle over socket (affinity path)
@@ -813,6 +873,78 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
 
     daemon.stop();
 }
+
+#[test]
+fn test_daemon_e2e_net_listener_affinity() {
+    let listener_guest = match guest_app_path("api_net_listener") {
+        Some(path) => path,
+        None => {
+            eprintln!("SKIP: api_net_listener guest binary not built");
+            return;
+        }
+    };
+
+    let daemon = FluxionDaemonHandle::spawn(available_cores());
+    let create_resp = daemon.send_cmd(&ApiCommand::Create {
+        max_cores: 1,
+        memory_mb: 32,
+        priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
+        guaranteed_cores: 0,
+        initial_cores: Some(1),
+        autostart: false,
+    });
+    assert!(
+        create_resp.success,
+        "Create listener VM failed: {:?}",
+        create_resp.message
+    );
+    let vm_id = create_resp
+        .data
+        .as_ref()
+        .and_then(|d| d["vm_id"].as_u64())
+        .unwrap() as usize;
+
+    let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm_id,
+        elf_path: listener_guest.to_str().unwrap().to_owned(),
+    });
+    assert!(
+        boot_resp.success,
+        "Boot listener VM failed: {:?}",
+        boot_resp.message
+    );
+
+    let host_client = thread::spawn(|| {
+        let mut stream = connect_any_with_timeout(&[32114, 32124, 32134, 32144], Duration::from_secs(10));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set_read_timeout for daemon listener client");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set_write_timeout for daemon listener client");
+        stream.write_all(b"HELLO").expect("write HELLO to daemon guest");
+        stream.flush().expect("flush HELLO");
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).expect("read WORLD from daemon guest");
+        assert_eq!(&buf, b"WORLD");
+    });
+
+    let output = wait_for_serial_substring(
+        &daemon,
+        vm_id,
+        "api_net_listener: success",
+        Duration::from_secs(10),
+    );
+    host_client.join().unwrap();
+    assert!(
+        output.contains("api_net_listener: success"),
+        "Expected listener success marker. Got: '{}'",
+        output
+    );
+
+    daemon.stop();
+}
+
 
 // ---------------------------------------------------------------------------
 // Test 4 — Wake command relay through socket (affinity path)

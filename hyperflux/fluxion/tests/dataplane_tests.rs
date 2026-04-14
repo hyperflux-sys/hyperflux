@@ -1,5 +1,6 @@
 #![cfg(feature = "testing")]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,6 +148,11 @@ fn test_dataplane_with_optional_kflux(
         cmd_rx: rx,
         dp_core: 0,
         ctrl_core: 1,
+        net_core: 2,
+        net_reactor: None,
+        net_wake_tx: None,
+        net_wake_rx: None,
+        pending_network_wakes: HashSet::new(),
         test_hooks: DataplaneTestHooks {
             park_wait_timeout,
             ..DataplaneTestHooks::default()
