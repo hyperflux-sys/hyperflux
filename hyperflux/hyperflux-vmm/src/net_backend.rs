@@ -20,9 +20,13 @@ use hyperflux_common::{
     NetQueueHeader, NetRegionHeader, layout::net_region_base, PKT_FLAG_FIN, PKT_FLAG_RST,
 };
 
-/// Event mask used by the host poller.
+/// Event mask used by the host poller for read-only interest.
 const POLL_READ_EVENTS: u32 =
     (libc::EPOLLIN | libc::EPOLLERR | libc::EPOLLRDHUP | libc::EPOLLHUP) as u32;
+
+/// Event mask used by the host poller when a connection also has a
+/// deferred-write buffer waiting on kernel send-buffer headroom.
+const POLL_READ_WRITE_EVENTS: u32 = POLL_READ_EVENTS | libc::EPOLLOUT as u32;
 
 pub type NetBackendHandle = Arc<Mutex<NetBackend>>;
 pub type NetWakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -147,7 +151,17 @@ impl HostNetPoller for EpollPoller {
                 } != 0
                 {
                     let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(libc::ENOENT) {
+                    let raw = err.raw_os_error();
+                    // EBADF: the fd has already been closed (e.g., the
+                    // owning connection was dropped). The kernel
+                    // auto-removes closed fds from epoll; swallow and
+                    // forget so the reactor loop keeps making forward
+                    // progress. Without this, every subsequent `sync()`
+                    // call returns Err and the reactor spins logging
+                    // "Bad file descriptor (os error 9)" indefinitely.
+                    // ENOENT: already removed from epoll by some other
+                    // path; also benign.
+                    if raw != Some(libc::ENOENT) && raw != Some(libc::EBADF) {
                         return Err(err);
                     }
                 }
@@ -402,8 +416,45 @@ fn run_net_reactor(mut poller: EpollPoller, rx: mpsc::Receiver<NetReactorCommand
     }
 }
 
+/// Per-connection host state, including a deferred-write buffer used when
+/// the kernel's send buffer is temporarily full.
+///
+/// Design note (deferred write buffer):
+/// Per-connection sockets are non-blocking (set at `process_connect` and
+/// `handle_listener_ready`). A non-blocking `write_all` can return
+/// `Err(io::ErrorKind::WouldBlock)` when the kernel socket buffer is full
+/// under load — this is a NORMAL transient condition, not a fatal error.
+/// Previously `drain_tx` treated any error identically and dropped the
+/// connection, causing the peer to see `UnexpectedEof` on `read_exact`.
+///
+/// Instead, on `WouldBlock` we stash the unwritten bytes in `pending_write`
+/// and ask the reactor (via `EPOLLOUT`) to wake us when the kernel has
+/// drained its buffer. The `handle_connection_ready` path then flushes
+/// the pending bytes and drops `EPOLLOUT` interest once fully drained.
+///
+/// If a FIN/close TX descriptor arrives while `pending_write` is still
+/// populated (e.g., HTTP-style "send reply then FIN"), we set
+/// `close_after_flush = true` rather than closing immediately. The close
+/// runs only once the buffer has been fully written.
 struct HostConnection {
     stream: TcpStream,
+    /// Bytes that couldn't be written synchronously — waiting for
+    /// `EPOLLOUT` to signal kernel send-buffer headroom.
+    pending_write: VecDeque<u8>,
+    /// When true, the connection should be closed (shutdown + removed)
+    /// as soon as `pending_write` drains. Set by `drain_tx` when a
+    /// FIN descriptor arrives while a write is still pending.
+    close_after_flush: bool,
+}
+
+impl HostConnection {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            pending_write: VecDeque::new(),
+            close_after_flush: false,
+        }
+    }
 }
 
 struct HostListener {
@@ -739,7 +790,7 @@ impl NetBackend {
                 match self.alloc_conn_id() {
                     Ok(conn_id) => {
                         self.set_conn_entry(conn_id, NetConnState::Connected, stream.local_addr().ok().map(|a| a.port()).unwrap_or(0), cmd.remote_ip, cmd.remote_port);
-                        self.connections.insert(conn_id, HostConnection { stream });
+                        self.connections.insert(conn_id, HostConnection::new(stream));
                         self.queue_completion(
                             cmd.seq,
                             NetCmdKind::Connect,
@@ -997,7 +1048,21 @@ impl NetBackend {
             let len = (desc.len as usize).min(NET_PACKET_BUF_SIZE);
 
             if desc.flags & PKT_FLAG_FIN != 0 {
-                if let Some(connection) = self.connections.remove(&desc.conn_id) {
+                // If the peer still has data queued in pending_write, we
+                // must not close the socket yet — that would discard the
+                // unwritten reply bytes. Mark the connection for closure
+                // and let `flush_pending_write` perform the shutdown
+                // once EPOLLOUT drains the buffer.
+                let has_pending = self
+                    .connections
+                    .get(&desc.conn_id)
+                    .map(|c| !c.pending_write.is_empty())
+                    .unwrap_or(false);
+                if has_pending {
+                    if let Some(connection) = self.connections.get_mut(&desc.conn_id) {
+                        connection.close_after_flush = true;
+                    }
+                } else if let Some(connection) = self.connections.remove(&desc.conn_id) {
                     let _ = connection.stream.shutdown(net::Shutdown::Both);
                     self.clear_conn_entry(desc.conn_id);
                     self.free_conn_id(desc.conn_id);
@@ -1005,12 +1070,11 @@ impl NetBackend {
             } else {
                 let payload_ptr = self.packet_buf(desc.buf_idx);
                 let payload = unsafe { core::slice::from_raw_parts(payload_ptr, len) };
-                if let Some(connection) = self.connections.get_mut(&desc.conn_id) {
-                    if connection.stream.write_all(payload).is_err() {
-                        self.connections.remove(&desc.conn_id);
-                        self.clear_conn_entry(desc.conn_id);
-                        self.free_conn_id(desc.conn_id);
-                    }
+                // Copy into a Vec so we don't hold an aliasing pointer
+                // into guest memory across the write_or_buffer call.
+                let payload_vec = payload.to_vec();
+                if self.connections.contains_key(&desc.conn_id) {
+                    self.write_or_buffer(desc.conn_id, &payload_vec);
                 }
             }
 
@@ -1020,6 +1084,129 @@ impl NetBackend {
                 ptr::write_volatile(&mut (*ring).tail, next_tail);
             }
         }
+    }
+
+    /// Try to write `payload` on `conn_id`'s socket. Any bytes that
+    /// would block are appended to the connection's `pending_write`
+    /// buffer so the reactor's `EPOLLOUT` handler can flush them later.
+    ///
+    /// On a hard I/O error (anything other than `WouldBlock`), the
+    /// connection is removed and its slot released — same behavior as
+    /// before the deferred-write fix for non-transient errors.
+    fn write_or_buffer(&mut self, conn_id: u32, payload: &[u8]) {
+        let Some(connection) = self.connections.get_mut(&conn_id) else {
+            return;
+        };
+
+        // If a previous write already stashed bytes, append and let the
+        // EPOLLOUT path drain them in order. Don't try to push through
+        // synchronously — writing new bytes before old ones would
+        // reorder the byte stream.
+        if !connection.pending_write.is_empty() {
+            connection.pending_write.extend(payload.iter().copied());
+            return;
+        }
+
+        let mut written = 0usize;
+        let mut hard_error = false;
+        while written < payload.len() {
+            match connection.stream.write(&payload[written..]) {
+                Ok(0) => {
+                    // Peer closed the write end; treat as hard error.
+                    hard_error = true;
+                    break;
+                }
+                Ok(n) => written += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    hard_error = true;
+                    break;
+                }
+            }
+        }
+
+        if hard_error {
+            self.connections.remove(&conn_id);
+            self.clear_conn_entry(conn_id);
+            self.free_conn_id(conn_id);
+            return;
+        }
+
+        if written < payload.len() {
+            connection
+                .pending_write
+                .extend(payload[written..].iter().copied());
+            // Ask the reactor to notify us on EPOLLOUT so we can
+            // flush the remainder.
+            self.notify_reactor();
+        }
+    }
+
+    /// Flush as much of `pending_write` as the kernel will accept.
+    /// Returns whether the buffer was fully drained (i.e. EPOLLOUT
+    /// interest should be removed). If the connection was marked
+    /// `close_after_flush` and the buffer drained, the connection is
+    /// shut down and removed.
+    fn flush_pending_write(&mut self, conn_id: u32) -> bool {
+        let Some(connection) = self.connections.get_mut(&conn_id) else {
+            return true;
+        };
+
+        let mut hard_error = false;
+        let mut would_block = false;
+        while !connection.pending_write.is_empty() {
+            // Write the largest contiguous run we can in one syscall.
+            // `as_slices()` returns (front, back); writing `front`
+            // makes progress and eventually flips the back into the
+            // new front on wraparound.
+            let (front, _back) = connection.pending_write.as_slices();
+            debug_assert!(!front.is_empty());
+            let write_result = connection.stream.write(front);
+            match write_result {
+                Ok(0) => {
+                    hard_error = true;
+                    break;
+                }
+                Ok(n) => {
+                    for _ in 0..n {
+                        connection.pending_write.pop_front();
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    would_block = true;
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    hard_error = true;
+                    break;
+                }
+            }
+        }
+
+        if would_block {
+            return false;
+        }
+
+        if hard_error {
+            self.connections.remove(&conn_id);
+            self.clear_conn_entry(conn_id);
+            self.free_conn_id(conn_id);
+            return true;
+        }
+
+        // Buffer is empty; if the connection was waiting for this
+        // before closing, perform the shutdown now.
+        let close_now =
+            connection.pending_write.is_empty() && connection.close_after_flush;
+        if close_now {
+            let connection = self.connections.remove(&conn_id).unwrap();
+            let _ = connection.stream.shutdown(net::Shutdown::Both);
+            self.clear_conn_entry(conn_id);
+            self.free_conn_id(conn_id);
+        }
+        true
     }
 
     pub fn flush_reactor_housekeeping(&mut self) {
@@ -1036,9 +1223,18 @@ impl NetBackend {
             });
         }
         for connection in self.connections.values() {
+            // Modulate epoll interest: connections with buffered outbound
+            // bytes need EPOLLOUT so the reactor wakes us when the kernel
+            // has send-buffer headroom; the mask drops back to
+            // read-only once the buffer drains (see `flush_pending_write`).
+            let events = if connection.pending_write.is_empty() {
+                POLL_READ_EVENTS
+            } else {
+                POLL_READ_WRITE_EVENTS
+            };
             regs.push(NetPollRegistration {
                 fd: connection.stream.as_raw_fd(),
-                events: POLL_READ_EVENTS,
+                events,
             });
         }
         regs
@@ -1093,7 +1289,7 @@ impl NetBackend {
                 peer_ip,
                 peer.port(),
             );
-            self.connections.insert(conn_id, HostConnection { stream });
+            self.connections.insert(conn_id, HostConnection::new(stream));
 
             if let Some(listener) = self.listeners.get_mut(&listener_id) {
                 if let Some(seq) = listener.pending_accept_seq.take() {
@@ -1161,11 +1357,21 @@ impl NetBackend {
         delivered
     }
 
-    pub fn handle_ready_fd(&mut self, fd: RawFd, _events: u32) -> bool {
+    pub fn handle_ready_fd(&mut self, fd: RawFd, events: u32) -> bool {
         if let Some(listener_id) = self.listener_id_by_fd(fd) {
             return self.handle_listener_ready(listener_id);
         }
         if let Some(conn_id) = self.connection_id_by_fd(fd) {
+            // EPOLLOUT means the kernel send buffer has headroom —
+            // flush any deferred-write bytes first. The flush may
+            // remove the connection (hard error or close-after-flush
+            // completion), so guard subsequent RX handling.
+            if events & libc::EPOLLOUT as u32 != 0 {
+                self.flush_pending_write(conn_id);
+                if !self.connections.contains_key(&conn_id) {
+                    return false;
+                }
+            }
             return self.handle_connection_ready(conn_id);
         }
         false
@@ -1430,6 +1636,329 @@ mod tests {
             unsafe { ptr.add((NET_REGION_BASE + hyperflux_common::NET_PACKET_ARENA_OFFSET) as usize + (NET_RX_PACKET_BASE_IDX as usize * NET_PACKET_BUF_SIZE)) };
         let data = unsafe { std::slice::from_raw_parts(buf_ptr, 5) };
         assert_eq!(data, b"hello");
+    }
+
+    /// Shrink a stream's SO_SNDBUF to the smallest value the kernel
+    /// will honor (typically 4096 on Linux after the kernel doubles
+    /// the supplied value). Returns the effective size.
+    fn set_small_sndbuf(stream: &TcpStream) -> usize {
+        let fd = stream.as_raw_fd();
+        let want: libc::c_int = 1024;
+        unsafe {
+            let ret = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &want as *const _ as *const libc::c_void,
+                core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            assert_eq!(ret, 0, "setsockopt SO_SNDBUF failed");
+        }
+        let mut got: libc::c_int = 0;
+        let mut optlen = core::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        unsafe {
+            let ret = libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &mut got as *mut _ as *mut libc::c_void,
+                &mut optlen,
+            );
+            assert_eq!(ret, 0, "getsockopt SO_SNDBUF failed");
+        }
+        got as usize
+    }
+
+    /// Regression test for the drain_tx WouldBlock bug.
+    ///
+    /// Before the fix, `drain_tx` called `stream.write_all(payload)` on a
+    /// non-blocking socket and removed the connection on ANY error,
+    /// including `WouldBlock` — silently discarding reply bytes and
+    /// causing peers to observe `UnexpectedEof` on subsequent reads.
+    ///
+    /// This test:
+    ///   1. Puts a real non-blocking TCP pair into `NetBackend`.
+    ///   2. Shrinks the write side's SO_SNDBUF so a single 2KB payload
+    ///      fills the kernel buffer and a second write hits WouldBlock.
+    ///   3. Asserts the connection survives (is NOT removed) and the
+    ///      bytes live on in `pending_write`.
+    ///   4. Asserts the registered epoll mask now includes EPOLLOUT so
+    ///      the reactor will be notified when there's send-buffer
+    ///      headroom again.
+    ///   5. Drains the peer, invokes `handle_ready_fd` with EPOLLOUT,
+    ///      and asserts the buffer flushes and EPOLLOUT is dropped.
+    ///   6. Verifies that every byte that was enqueued arrives intact,
+    ///      in order, on the peer.
+    #[test]
+    fn test_drain_tx_wouldblock_defers_close_and_buffers() {
+        use std::io::Read as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        init_region(mem.as_mut_ptr());
+        let ptr = mem.as_mut_ptr();
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        backend.process_connect(NetCommand {
+            seq: 1,
+            kind: NetCmdKind::Connect as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: 0,
+            remote_ip: 0x7F00_0001,
+            remote_port: port,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        });
+        backend.flush_pending_completions();
+        let (mut peer, _) = listener.accept().unwrap();
+
+        let conn_id = backend.connections.keys().copied().next().unwrap();
+        // Small sndbuf on our side — the kernel refuses to accept more
+        // than this into its TCP send buffer at once, so a large payload
+        // will WouldBlock before the peer has had time to drain.
+        let sndbuf = set_small_sndbuf(&backend.connections.get(&conn_id).unwrap().stream);
+        assert!(sndbuf >= 1024, "kernel gave us sndbuf={}", sndbuf);
+
+        // Build a payload much larger than sndbuf; with SO_SNDBUF clamped
+        // to a few KB, pushing 1MB synchronously will reliably WouldBlock
+        // before the peer has pulled any bytes off the wire.
+        let big_payload: Vec<u8> = (0..(1024 * 1024)).map(|i| (i & 0xFF) as u8).collect();
+
+        // Drive write_or_buffer directly; this is the same path
+        // drain_tx takes for a non-FIN TX descriptor.
+        backend.write_or_buffer(conn_id, &big_payload);
+
+        // The connection MUST still be present — this is the core
+        // assertion: WouldBlock must not cause removal.
+        assert!(
+            backend.connections.contains_key(&conn_id),
+            "connection removed on WouldBlock — bug regressed!"
+        );
+        let pending_len = backend.connections.get(&conn_id).unwrap().pending_write.len();
+        assert!(
+            pending_len > 0,
+            "no bytes buffered despite payload exceeding sndbuf; pending_len={}",
+            pending_len
+        );
+        assert!(
+            pending_len <= big_payload.len(),
+            "pending_write larger than payload itself"
+        );
+
+        // Epoll mask must now advertise EPOLLOUT for this fd.
+        let fd = backend.connections.get(&conn_id).unwrap().stream.as_raw_fd();
+        let reg = backend
+            .registered_fds()
+            .into_iter()
+            .find(|r| r.fd == fd)
+            .expect("connection fd not in registered_fds");
+        assert!(
+            reg.events & libc::EPOLLOUT as u32 != 0,
+            "EPOLLOUT not requested while buffer pending (events={:#x})",
+            reg.events
+        );
+
+        // Drain the peer in a background thread so the kernel gets
+        // continuous send-buffer headroom as we call flush_pending_write.
+        // Use blocking reads so the reader doesn't spin.
+        let payload_len = big_payload.len();
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::with_capacity(payload_len);
+            let mut tmp = [0u8; 16 * 1024];
+            peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while received.len() < payload_len && std::time::Instant::now() < deadline {
+                match peer.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&tmp[..n]),
+                    Err(_) => {
+                        // Timeout or transient; just retry.
+                        continue;
+                    }
+                }
+            }
+            received
+        });
+
+        // Simulate repeated EPOLLOUT-only wakeups by calling the
+        // private flusher directly. We specifically don't go through
+        // `handle_ready_fd(..., EPOLLOUT)` because that would also
+        // issue a speculative read on the socket — while the peer
+        // thread is actively draining, a speculative read can race
+        // against a not-yet-arrived FIN and see partial bytes. The
+        // flusher is the real unit under test anyway.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while backend
+            .connections
+            .get(&conn_id)
+            .map(|c| !c.pending_write.is_empty())
+            .unwrap_or(false)
+        {
+            backend.flush_pending_write(conn_id);
+            // Tiny yield so the reader thread makes progress — the
+            // kernel has per-TCP in-flight limits that require the
+            // peer to ACK before more bytes can be sent.
+            std::thread::sleep(Duration::from_micros(500));
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "pending_write did not drain within 15s; remaining={}",
+                    backend
+                        .connections
+                        .get(&conn_id)
+                        .map(|c| c.pending_write.len())
+                        .unwrap_or(0)
+                );
+            }
+        }
+
+        let received = reader.join().expect("reader thread panicked");
+        assert_eq!(
+            received.len(),
+            big_payload.len(),
+            "peer received {} bytes but driver enqueued {}",
+            received.len(),
+            big_payload.len()
+        );
+        assert_eq!(
+            &received, &big_payload,
+            "byte stream corrupted after deferred flush"
+        );
+
+        // After full drain, EPOLLOUT interest should be dropped.
+        let reg = backend
+            .registered_fds()
+            .into_iter()
+            .find(|r| r.fd == fd)
+            .expect("connection fd not in registered_fds after drain");
+        assert_eq!(
+            reg.events & libc::EPOLLOUT as u32,
+            0,
+            "EPOLLOUT still requested after buffer drained (events={:#x})",
+            reg.events
+        );
+    }
+
+    /// Companion regression test: a FIN descriptor arriving while the
+    /// deferred-write buffer is still populated must not close the
+    /// socket until the buffer drains. Before the fix, the FIN would
+    /// shut down the socket immediately (and earlier, the WouldBlock
+    /// path had already silently removed the connection anyway), so
+    /// the peer saw truncated data.
+    #[test]
+    fn test_drain_tx_fin_deferred_until_pending_write_flushes() {
+        use std::io::Read as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        init_region(mem.as_mut_ptr());
+        let ptr = mem.as_mut_ptr();
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        backend.process_connect(NetCommand {
+            seq: 1,
+            kind: NetCmdKind::Connect as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: 0,
+            remote_ip: 0x7F00_0001,
+            remote_port: port,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        });
+        backend.flush_pending_completions();
+        let (mut peer, _) = listener.accept().unwrap();
+        let conn_id = backend.connections.keys().copied().next().unwrap();
+        set_small_sndbuf(&backend.connections.get(&conn_id).unwrap().stream);
+
+        // Force a buffered write.
+        let big_payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 7) & 0xFF) as u8).collect();
+        backend.write_or_buffer(conn_id, &big_payload);
+        assert!(backend.connections.contains_key(&conn_id));
+        assert!(
+            !backend
+                .connections
+                .get(&conn_id)
+                .unwrap()
+                .pending_write
+                .is_empty()
+        );
+
+        // Now push a FIN descriptor through drain_tx (simulating the
+        // guest sending "reply then close" where the reply is the
+        // buffered payload and the FIN is the close).
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize) as *mut NetQueueHeader)
+        };
+        let slot = unsafe {
+            &mut *(ptr
+                .add(
+                    (NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize
+                        + core::mem::size_of::<NetQueueHeader>(),
+                ) as *mut NetDesc)
+        };
+        *slot = NetDesc {
+            seq: 0,
+            conn_id,
+            buf_idx: 0,
+            len: 0,
+            flags: PKT_FLAG_FIN,
+            _reserved: [0u8; 16],
+        };
+        tx_ring.head = 1;
+        backend.drain_tx();
+
+        // The connection MUST still exist — FIN was deferred.
+        assert!(
+            backend.connections.contains_key(&conn_id),
+            "FIN closed connection while pending_write still populated — bug!"
+        );
+        assert!(
+            backend
+                .connections
+                .get(&conn_id)
+                .unwrap()
+                .close_after_flush,
+            "close_after_flush flag not set"
+        );
+
+        // Drain the peer in a background thread + fire EPOLLOUT until
+        // the connection closes. Since close_after_flush is set, the
+        // connection should be GONE once it drains.
+        let payload_len = big_payload.len();
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::with_capacity(payload_len);
+            let mut tmp = [0u8; 16 * 1024];
+            peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while received.len() < payload_len && std::time::Instant::now() < deadline {
+                match peer.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&tmp[..n]),
+                    Err(_) => continue,
+                }
+            }
+            received
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while backend.connections.contains_key(&conn_id) {
+            backend.flush_pending_write(conn_id);
+            std::thread::sleep(Duration::from_micros(500));
+            if std::time::Instant::now() > deadline {
+                panic!("FIN-after-drain close did not occur within 15s");
+            }
+        }
+
+        let received = reader.join().expect("reader thread panicked");
+        assert_eq!(
+            received, big_payload,
+            "peer did not receive full payload despite deferred FIN"
+        );
     }
 
     #[test]

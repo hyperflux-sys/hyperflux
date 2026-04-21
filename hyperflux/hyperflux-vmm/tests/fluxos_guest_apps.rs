@@ -316,3 +316,176 @@ fn test_guest_app_condvar_coordination() {
         output.serial_output
     );
 }
+
+/// LC microservice calibration smoke test.
+///
+/// Boots `lc_microservice_calibrate`, parses the `CAL iter=...` serial
+/// lines emitted by the guest for each of the 7 logspace iteration
+/// sweep points, validates the ordering and sanity bounds, and writes
+/// a committable `eval/lc/calibration.json` artifact derived from the
+/// observed cycles-per-iteration statistics.
+#[test]
+fn lc_microservice_calibrate_smoke() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    init_tracing();
+
+    let binary = match load_guest_app_binary("lc_microservice_calibrate") {
+        Some(b) => b,
+        None => {
+            info!("lc_microservice_calibrate binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_app_all_active(&binary, 1);
+    info!(
+        output = %output.serial_output.replace('\n', "\\n"),
+        "lc_microservice_calibrate output"
+    );
+
+    const EXPECTED_SWEEP: [u64; 7] = [100, 316, 1000, 3162, 10000, 31623, 100000];
+
+    // Parse all `CAL iter=...` lines.
+    struct CalEntry {
+        iter: u64,
+        min: u64,
+        p50: u64,
+        max: u64,
+    }
+
+    let mut entries: Vec<CalEntry> = Vec::new();
+    for line in output.serial_output.lines() {
+        let line = line.trim();
+        if !line.starts_with("CAL iter=") {
+            continue;
+        }
+        // Expected: "CAL iter=N min=X p50=Y max=Z"
+        let mut iter = None;
+        let mut min = None;
+        let mut p50 = None;
+        let mut max = None;
+        for token in line.split_whitespace() {
+            if let Some((k, v)) = token.split_once('=') {
+                let parsed = v.parse::<u64>().ok();
+                match k {
+                    "iter" => iter = parsed,
+                    "min" => min = parsed,
+                    "p50" => p50 = parsed,
+                    "max" => max = parsed,
+                    _ => {}
+                }
+            }
+        }
+        match (iter, min, p50, max) {
+            (Some(iter), Some(min), Some(p50), Some(max)) => {
+                entries.push(CalEntry { iter, min, p50, max });
+            }
+            _ => panic!(
+                "malformed CAL line: '{}' (output: '{}')",
+                line,
+                output.serial_output.replace('\n', "\\n")
+            ),
+        }
+    }
+
+    assert_eq!(
+        entries.len(),
+        EXPECTED_SWEEP.len(),
+        "expected {} CAL iter= lines, got {}. Output: '{}'",
+        EXPECTED_SWEEP.len(),
+        entries.len(),
+        output.serial_output.replace('\n', "\\n")
+    );
+
+    assert!(
+        output.serial_output.contains("CAL DONE"),
+        "missing CAL DONE terminator. Output: '{}'",
+        output.serial_output.replace('\n', "\\n")
+    );
+
+    for (i, entry) in entries.iter().enumerate() {
+        assert_eq!(
+            entry.iter, EXPECTED_SWEEP[i],
+            "sweep order mismatch at index {}: expected iter={}, got iter={}",
+            i, EXPECTED_SWEEP[i], entry.iter
+        );
+        assert!(
+            entry.min <= entry.p50 && entry.p50 <= entry.max,
+            "order gate failed for iter={}: min={} p50={} max={}",
+            entry.iter,
+            entry.min,
+            entry.p50,
+            entry.max
+        );
+        // cycles_per_iter bounds: tight wrapping_add Fibonacci on x86_64
+        // should land between 0.5 and 10 cycles/iter at any reasonable clock.
+        let cpi = entry.p50 as f64 / entry.iter as f64;
+        assert!(
+            cpi >= 0.5 && cpi <= 10.0,
+            "cycles_per_iter out of bounds [0.5, 10.0] for iter={}: p50={} cpi={}",
+            entry.iter,
+            entry.p50,
+            cpi
+        );
+    }
+
+    // Resolve `eval/lc/calibration.json` relative to the workspace root.
+    // CARGO_MANIFEST_DIR points at hyperflux-vmm. Workspace layout:
+    //   <repo>/hyperflux/hyperflux-vmm  (manifest)
+    //   <repo>/eval/lc/calibration.json (target)
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("resolve repo root from CARGO_MANIFEST_DIR");
+    let out_dir = repo_root.join("eval").join("lc");
+    std::fs::create_dir_all(&out_dir)
+        .unwrap_or_else(|e| panic!("create_dir_all({}) failed: {}", out_dir.display(), e));
+    let out_path = out_dir.join("calibration.json");
+
+    // Resolve commit hash via `git rev-parse HEAD`, fallback to "unknown".
+    let commit = Command::new("git")
+        .arg("rev-parse")
+        .arg("HEAD")
+        .current_dir(&*repo_root)
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                String::from_utf8(o.stdout).ok().map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // Hand-format JSON (no serde_json dev-dep available).
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str("  \"schema_version\": 1,\n");
+    json.push_str("  \"source\": \"lc_microservice_calibrate guest binary\",\n");
+    json.push_str(&format!("  \"commit\": \"{}\",\n", commit));
+    json.push_str("  \"iteration_sweep\": [\n");
+    for (i, entry) in entries.iter().enumerate() {
+        let cpi_p50 = entry.p50 as f64 / entry.iter as f64;
+        let comma = if i + 1 == entries.len() { "" } else { "," };
+        json.push_str(&format!(
+            "    {{\"iterations\": {}, \"min_cycles\": {}, \"p50_cycles\": {}, \"max_cycles\": {}, \"cycles_per_iter_p50\": {:.4}}}{}\n",
+            entry.iter, entry.min, entry.p50, entry.max, cpi_p50, comma
+        ));
+    }
+    json.push_str("  ],\n");
+    json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the eval host. Convert to microseconds by dividing by the host TSC frequency (typically the nominal CPU MHz from /proc/cpuinfo, but TSC frequency can differ \\u2014 use dmesg 'Refined TSC clocksource calibration' or `lscpu` as authoritative.). Target: for an N-\\u03bcs compute budget on this host, pick iterations \\u2248 (N \\u00d7 TSC_MHz) / cycles_per_iter_p50.\"\n");
+    json.push_str("}\n");
+
+    std::fs::write(&out_path, &json)
+        .unwrap_or_else(|e| panic!("write({}) failed: {}", out_path.display(), e));
+    info!(
+        path = %out_path.display(),
+        bytes = json.len(),
+        "wrote eval/lc/calibration.json"
+    );
+}

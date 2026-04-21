@@ -20,6 +20,7 @@ const API_NET_CLIENT_RAW_PORTS: &[u16] = &[32012, 32022, 32032, 32042];
 const API_NET_LISTENER_ACTIVE_PORTS: &[u16] = &[32114, 32124, 32134, 32144];
 const API_NET_MULTI_A_PORTS: &[u16] = &[32051, 32061, 32071, 32081];
 const API_NET_MULTI_B_PORTS: &[u16] = &[32052, 32062, 32072, 32082];
+const LC_MICROSERVICE_SKELETON_PORTS: &[u16] = &[32201, 32211, 32221, 32231];
 
 fn bind_first_available(ports: &[u16]) -> (TcpListener, u16) {
     for &port in ports {
@@ -401,6 +402,103 @@ fn test_api_net_multi_client_demuxes_two_connections() {
     assert!(
         output.serial_output.contains("api_net_multi_client: success"),
         "Expected multi-client success marker. Got: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
+fn lc_microservice_skeleton_smoke() {
+    init_tracing();
+    normalize_host_affinity();
+
+    let binary = match load_guest_app_binary("lc_microservice_skeleton") {
+        Some(b) => b,
+        None => {
+            info!("lc_microservice_skeleton binary not found, skipping test");
+            return;
+        }
+    };
+
+    const NUM_REQUESTS: usize = 3;
+    const ITERATIONS: u32 = 10_000;
+
+    let host_client = spawn_task(move || {
+        let mut cycle_samples = Vec::with_capacity(NUM_REQUESTS);
+        for i in 0..NUM_REQUESTS {
+            let (mut stream, port) = connect_any_with_timeout(
+                LC_MICROSERVICE_SKELETON_PORTS,
+                Duration::from_secs(10),
+            );
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set_read_timeout for lc client");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("set_write_timeout for lc client");
+
+            stream
+                .write_all(&ITERATIONS.to_le_bytes())
+                .expect("write iteration count");
+            stream.flush().expect("flush iteration count");
+
+            let mut reply = [0u8; 8];
+            stream
+                .read_exact(&mut reply)
+                .expect("read cycle reply");
+            let cycles = u64::from_le_bytes(reply);
+
+            // Drain any trailing bytes (FIN from guest).
+            let mut eof = [0u8; 1];
+            let _ = stream.read(&mut eof);
+
+            info!(request = i, port, cycles, "lc_microservice reply");
+            cycle_samples.push(cycles);
+        }
+        cycle_samples
+    });
+
+    let guest_vm = spawn_task(move || run_app_all_active(&binary, 1));
+
+    let samples = recv_task("lc_microservice host client", host_client, Duration::from_secs(30));
+    let output = recv_task(
+        "lc_microservice_skeleton guest VM",
+        guest_vm,
+        Duration::from_secs(30),
+    );
+    info!(
+        output = %output.serial_output.replace('\n', "\\n"),
+        "lc_microservice_skeleton output"
+    );
+
+    assert_eq!(
+        samples.len(),
+        NUM_REQUESTS,
+        "expected {} cycle samples, got {}",
+        NUM_REQUESTS,
+        samples.len()
+    );
+    for (i, cycles) in samples.iter().enumerate() {
+        assert!(
+            *cycles > 0,
+            "sample {} had zero cycles (compute likely elided). Guest output: '{}'",
+            i,
+            output.serial_output
+        );
+        assert!(
+            *cycles < 1_000_000_000,
+            "sample {} had implausibly large cycle count {} for {} iterations. Guest output: '{}'",
+            i,
+            cycles,
+            ITERATIONS,
+            output.serial_output
+        );
+    }
+
+    assert!(
+        output
+            .serial_output
+            .contains("lc_microservice_skeleton: success"),
+        "Expected success marker. Got: '{}'",
         output.serial_output
     );
 }

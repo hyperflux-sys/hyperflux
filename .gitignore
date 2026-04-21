@@ -103,3 +103,6 @@ flake.lock
 /default.nix
 
 .claude/
+
+## Research raw outputs
+/results/
