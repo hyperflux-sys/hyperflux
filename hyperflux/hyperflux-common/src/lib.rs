@@ -8,12 +8,14 @@ pub mod layout;
 pub mod metrics;
 pub mod net;
 pub mod tcache;
+pub mod telemetry;
 pub mod vmem;
 
 pub use control::*;
 pub use layout::*;
 pub use metrics::*;
 pub use net::*;
+pub use telemetry::*;
 pub use vmem::*;
 
 pub use control::VCPU_BOOT_STACK_SIZE;
