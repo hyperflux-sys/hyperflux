@@ -63,11 +63,15 @@
 //!                     │ (slab allocator: 64/128/256/512/1024 B)    │
 //!                     │ Mapped with 2 MB huge pages (PD[K+1..N])   │
 //!                     │                                            │
-//!           M - 64 KB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = net_region_base(M)
-//!                     │ Net region (64 KB)                         │
-//!                     │  +0x0000  NetControlBlock (64 B)           │
-//!                     │  +0x0040  TX ring header + slots           │
-//!                     │  +0x8000  RX ring header + slots           │
+//!            M - 2 MB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = net_region_base(M)
+//!                     │ Net region (2 MB = NET_REGION_SIZE)        │
+//!                     │   NetRegionHeader                          │
+//!                     │   Command / Completion rings (ctrl plane)  │
+//!                     │   TX / RX descriptor queues (data plane)   │
+//!                     │   Conn table                               │
+//!                     │   Packet arena (NET_PACKET_ARENA_SIZE)     │
+//!                     │ See `hyperflux-common/src/net.rs` for the  │
+//!                     │ authoritative offsets (NET_*_OFFSET).      │
 //!                  M  └────────────────────────────────────────────┘ ← end of guest memory
 //! ```
 //!
@@ -101,9 +105,9 @@
 //! ```text
 //!  M (VmConfig)   heap_pool_start(M)  heap_pool_end(M)    Heap size
 //!  ─────────────  ──────────────────  ─────────────────   ─────────
-//!   32 MB          0x00A0_0000        0x01FF_0000         21.9375 MB
-//!  256 MB          0x0420_0000        0x0FFF_0000         188.8125 MB
-//!    1 GB          0x1020_0000        0x3FFF_0000         766.9375 MB
+//!   32 MB          0x00A0_0000        0x01E0_0000          20 MB
+//!  256 MB          0x0420_0000        0x0FE0_0000         188 MB
+//!    1 GB          0x1020_0000        0x3FE0_0000         764 MB
 //! ```
 //!
 //! NOTE: The above are compile-time values assuming no binary loaded.
@@ -1123,13 +1127,21 @@ mod tests {
 
     #[test]
     fn test_heap_pool_end_scales_with_memory() {
-        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x01FF_0000);
-        assert_eq!(heap_pool_end(0x10000000), 0x0FFF_0000);
-        assert_eq!(heap_pool_end(0x4000_0000), 0x3FFF_0000);
+        // Sentinel: `heap_pool_end(M) = M - NET_REGION_SIZE`. If NET_REGION_SIZE
+        // changes (see hyperflux-common/src/net.rs), update these expectations
+        // deliberately so downstream consumers of `heap_pool_end` are forced to
+        // reconcile with the new memory map.
+        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x01E0_0000);
+        assert_eq!(heap_pool_end(0x10000000), 0x0FE0_0000);
+        assert_eq!(heap_pool_end(0x4000_0000), 0x3FE0_0000);
     }
 
     #[test]
     fn test_heap_pool_start_scales_with_memory() {
+        // Sentinel: `heap_pool_start(M) = STACK_TOP + stack_pd_count(M) × HUGE_PAGE_SIZE`.
+        // Depends on STACK_TOP, HUGE_PAGE_SIZE, and STACK_FRACTION — NOT on
+        // NET_REGION_SIZE. These values are stable across net-region bumps; they
+        // only move if the stack/heap boundary geometry itself is retuned.
         assert_eq!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE), 0x00A0_0000);
         assert_eq!(heap_pool_start(0x10000000), 0x0420_0000);
         assert_eq!(heap_pool_start(0x4000_0000), 0x1020_0000);
@@ -1383,7 +1395,11 @@ mod tests {
 
     #[test]
     fn test_max_heap_pages() {
-        assert_eq!(MAX_HEAP_PAGES, 196080);
+        // Sentinel: MAX_HEAP_PAGES =
+        //   (net_region_base(MAX_SUPPORTED_MEMORY) - (STACK_TOP + MAX_STACK_PT_PAGES × HUGE_PAGE_SIZE)) / PAGE_SIZE
+        // Depends on NET_REGION_SIZE via net_region_base(). If NET_REGION_SIZE
+        // changes, update this expectation to acknowledge the new bitmap sizing.
+        assert_eq!(MAX_HEAP_PAGES, 195584);
     }
 
     #[test]

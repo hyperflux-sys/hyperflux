@@ -121,14 +121,17 @@ fn pages_for(memory_size: u64) -> usize {
 
 #[test]
 fn test_init_sets_total_pages_correctly() {
+    let memory_size: u64 = 0x2000000; // 32 MB
     let alloc = TestPageAllocator::new();
-    // 32 MB: heap_pool_start(0x2000000) = 0xA00000, heap_pool_end(0x2000000) = 0x1FF0000
-    // pages = (0x1FF0000 - 0xA00000) / 0x1000 = 0x15F0000 / 0x1000 = 5616
-    alloc.init(0x2000000);
+    alloc.init(memory_size);
+    let expected = pages_for(memory_size);
     assert_eq!(
         alloc.total_pages.load(Ordering::Relaxed),
-        5616,
-        "32 MB should yield exactly 5616 pages"
+        expected,
+        "memory_size={:#x} should yield exactly {} pages \
+         (derived from (heap_pool_end - heap_pool_start) / PAGE_SIZE)",
+        memory_size,
+        expected,
     );
 }
 
@@ -140,6 +143,11 @@ fn test_alloc_respects_total_pages_bound() {
     let heap_end = heap_pool_end(memory_size);
 
     let base = heap_pool_start(memory_size);
+    let expected_pages = pages_for(memory_size);
+    // Runaway guard: a broken allocator should not issue more pages than
+    // total_pages. Use a small margin above `expected_pages` so the guard
+    // trips quickly instead of allocating into the entire bitmap.
+    let runaway_bound = expected_pages + 64;
     let mut count = 0;
     while let Some(addr) = alloc.alloc_page() {
         assert!(
@@ -150,11 +158,19 @@ fn test_alloc_respects_total_pages_bound() {
             heap_end
         );
         count += 1;
-        if count > 6000 {
-            panic!("alloc did not stop at total_pages boundary");
+        if count > runaway_bound {
+            panic!(
+                "alloc did not stop at total_pages boundary \
+                 (count={} > runaway_bound={}, expected_pages={})",
+                count, runaway_bound, expected_pages,
+            );
         }
     }
-    assert_eq!(count, 5616, "should allocate exactly 5616 pages before OOM");
+    assert_eq!(
+        count, expected_pages,
+        "should allocate exactly {} pages before OOM",
+        expected_pages,
+    );
 }
 
 #[test]
@@ -165,12 +181,18 @@ fn test_alloc_does_not_return_phantom_pages() {
     let heap_end = heap_pool_end(memory_size);
 
     let base = heap_pool_start(memory_size);
-    let mut pages = Vec::with_capacity(5616);
+    let expected_pages = pages_for(memory_size);
+    let mut pages = Vec::with_capacity(expected_pages);
     while let Some(addr) = alloc.alloc_page() {
         pages.push(addr);
     }
 
-    assert_eq!(pages.len(), 5616, "must allocate exactly 5616 pages");
+    assert_eq!(
+        pages.len(),
+        expected_pages,
+        "must allocate exactly {} pages",
+        expected_pages,
+    );
     for &addr in &pages {
         assert!(
             addr >= base && addr < heap_end,
@@ -183,7 +205,8 @@ fn test_alloc_does_not_return_phantom_pages() {
 
     assert!(
         alloc.alloc_page().is_none(),
-        "5617th alloc should return None"
+        "alloc past total_pages (>{}) must return None",
+        expected_pages,
     );
 }
 
@@ -284,11 +307,16 @@ fn test_alloc_free_alloc_cycle() {
 
 #[test]
 fn test_bitmap_beyond_total_pages_is_not_marked() {
+    let memory_size: u64 = 0x2000000; // 32 MB
     let alloc = TestPageAllocator::new();
-    alloc.init(0x2000000); // 32 MB -> 5616 pages
+    alloc.init(memory_size);
 
     let total_pages = alloc.total_pages.load(Ordering::Relaxed);
-    assert_eq!(total_pages, 5616);
+    assert_eq!(
+        total_pages,
+        pages_for(memory_size),
+        "total_pages must match the layout-derived expectation",
+    );
 
     let first_full_beyond_word = (total_pages + 63) / 64;
 
