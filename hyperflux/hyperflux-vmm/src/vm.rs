@@ -1187,9 +1187,11 @@ mod tests {
 
     #[test]
     fn test_reset_clears_host_side_net_backend_state() {
+        use hyperflux_common::NET_CTRL_RING_LEN;
         use hyperflux_common::net::{
-            NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NetCmdKind, NetCommand,
-            NetCompletion, NetCompletionStatus, NetQueueHeader,
+            NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_REGION_HEADER_OFFSET,
+            NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetQueueHeader,
+            NetRegionHeader,
         };
 
         let config = VmConfig {
@@ -1207,6 +1209,29 @@ mod tests {
 
         let net_block_offset = hyperflux_common::layout::net_region_base(config.memory_size);
         let mem_ptr = vm.memory_mut().as_mut_slice().as_mut_ptr();
+
+        // The guest OS normally initializes these headers (see
+        // hyperflux-fluxos/src/net.rs). This test exercises the host backend
+        // without a running guest, so it must populate the region/ring
+        // headers itself — mirroring `net_backend::tests::init_region`.
+        unsafe {
+            core::ptr::write(
+                mem_ptr.add((net_block_offset + NET_REGION_HEADER_OFFSET) as usize)
+                    as *mut NetRegionHeader,
+                NetRegionHeader::new(),
+            );
+            core::ptr::write(
+                mem_ptr.add((net_block_offset + NET_COMMAND_RING_OFFSET) as usize)
+                    as *mut NetQueueHeader,
+                NetQueueHeader::new(NET_CTRL_RING_LEN),
+            );
+            core::ptr::write(
+                mem_ptr.add((net_block_offset + NET_COMPLETION_RING_OFFSET) as usize)
+                    as *mut NetQueueHeader,
+                NetQueueHeader::new(NET_CTRL_RING_LEN),
+            );
+        }
+
         let cmd_ring = unsafe {
             &mut *(mem_ptr.add((net_block_offset + NET_COMMAND_RING_OFFSET) as usize)
                 as *mut NetQueueHeader)
