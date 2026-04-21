@@ -1,3 +1,5 @@
+pub mod lc_workload;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
