@@ -221,6 +221,10 @@ name = "lc_microservice_calibrate"
 path = "examples/lc_microservice_calibrate.rs"
 
 [[example]]
+name = "lc_spawn_cost_probe"
+path = "examples/lc_spawn_cost_probe.rs"
+
+[[example]]
 name = "lc_microservice_pattern_a"
 path = "examples/lc_microservice_pattern_a.rs"
 

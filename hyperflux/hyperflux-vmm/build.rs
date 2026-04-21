@@ -24,6 +24,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "transfer_recipient",
     "lc_microservice_skeleton",
     "lc_microservice_calibrate",
+    "lc_spawn_cost_probe",
     "lc_microservice_pattern_a",
     "lc_microservice_pattern_b",
     "many_threads",
