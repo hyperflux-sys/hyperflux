@@ -224,6 +224,10 @@ path = "examples/lc_microservice_calibrate.rs"
 name = "lc_microservice_pattern_a"
 path = "examples/lc_microservice_pattern_a.rs"
 
+[[example]]
+name = "lc_microservice_pattern_b"
+path = "examples/lc_microservice_pattern_b.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

@@ -25,6 +25,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "lc_microservice_skeleton",
     "lc_microservice_calibrate",
     "lc_microservice_pattern_a",
+    "lc_microservice_pattern_b",
     "many_threads",
     "stack_guard",
     "work_stealing",
