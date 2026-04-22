@@ -77,6 +77,9 @@ use hyperflux_fluxos::{serial_println, spawn_closure};
 #[cfg(not(test))]
 hyperflux_fluxos::entry!(main);
 
+#[cfg(not(test))]
+use tpch_common::{recv_exact, SHUTDOWN_SENTINEL};
+
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// Rows scanned per cooperative yield.
@@ -89,9 +92,6 @@ const YIELD_EVERY: usize = 4096;
 /// TCP port the Q6 query driver connects to.
 const LISTEN_PORT: u16 = 9092;
 const LISTEN_BACKLOG: u32 = 8;
-
-/// `query_id` value that triggers graceful shutdown.
-const SHUTDOWN_SENTINEL: u32 = 0xFFFF;
 
 // ── Q6 predicate constants (stored values, ×100 scaling) ─────────────────────
 //
@@ -378,22 +378,6 @@ fn execute_q6(dataset: &Arc<Dataset>) -> u128 {
         .iter()
         .copied()
         .fold(0u128, u128::wrapping_add)
-}
-
-// ── TCP recv helper (guest binary only) ──────────────────────────────────────
-
-/// Read exactly `buf.len()` bytes from `stream`. Returns `false` on EOF or error.
-#[cfg(not(test))]
-fn recv_exact(stream: &hyperflux_fluxos::net::TcpStream, buf: &mut [u8]) -> bool {
-    let mut received = 0;
-    while received < buf.len() {
-        match stream.recv(&mut buf[received..]) {
-            Ok(0) => return false,
-            Ok(n) => received += n,
-            Err(_) => return false,
-        }
-    }
-    true
 }
 
 // ── Main (guest binary only) ──────────────────────────────────────────────────

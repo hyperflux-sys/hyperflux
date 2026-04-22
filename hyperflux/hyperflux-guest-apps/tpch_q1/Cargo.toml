@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 hyperflux-fluxos = { path = "../../hyperflux-fluxos" }
 hyperflux-common = { path = "../../hyperflux-common", default-features = false }
+tpch_common      = { path = "../tpch_common", features = ["guest-runtime"] }
 
 [profile.release]
 panic = "abort"

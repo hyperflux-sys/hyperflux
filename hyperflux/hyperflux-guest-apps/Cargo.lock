@@ -22,11 +22,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpch_common"
+version = "0.1.0"
+dependencies = [
+ "hyperflux-fluxos",
+]
+
+[[package]]
 name = "tpch_q1"
 version = "0.1.0"
 dependencies = [
  "hyperflux-common",
  "hyperflux-fluxos",
+ "tpch_common",
 ]
 
 [[package]]
@@ -35,4 +43,5 @@ version = "0.1.0"
 dependencies = [
  "hyperflux-common",
  "hyperflux-fluxos",
+ "tpch_common",
 ]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["tpch_q1", "tpch_q6"]
+members = ["tpch_common", "tpch_q1", "tpch_q6"]
 
 [package]
 name = "hyperflux-guest-apps"

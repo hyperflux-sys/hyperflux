@@ -51,6 +51,7 @@ use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::TcpListener;
 use hyperflux_fluxos::{open_attached_dir, AttachedDirExt, AttachedFile};
 use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
+use tpch_common::{recv_exact, Q1_REPLY_LEN, SHUTDOWN_SENTINEL};
 
 hyperflux_fluxos::entry!(main);
 
@@ -59,9 +60,6 @@ hyperflux_fluxos::entry!(main);
 /// TCP port Q1 listens on.
 const Q1_PORT: u16 = 9091;
 const LISTEN_BACKLOG: u32 = 4;
-
-/// Shutdown sentinel: query_id = 0xFFFF breaks the accept loop.
-const QUERY_SHUTDOWN: u32 = 0xFFFF;
 
 /// Q1 predicate: l_shipdate ≤ 1998-09-02 (= 1998-12-01 − 90 days).
 /// 1998-12-01 = 10 561 days since Unix epoch; 10 561 − 90 = 10 471.
@@ -72,9 +70,6 @@ const YIELD_EVERY: usize = 4096;
 
 /// Number of (returnflag, linestatus) groups in Q1 at SF-1.
 const N_GROUPS: usize = 4;
-
-/// Reply buffer size in bytes (fixed; see module doc for layout).
-const REPLY_LEN: usize = 264;
 
 // ── AggAccum ──────────────────────────────────────────────────────────────────
 
@@ -300,7 +295,7 @@ fn run_q1(ds: &'static Dataset) -> [AggAccum; N_GROUPS] {
 ///
 /// See module-level wire-protocol doc for byte layout.
 fn build_reply(
-    buf:            &mut [u8; REPLY_LEN],
+    buf:            &mut [u8; Q1_REPLY_LEN],
     query_id:       u32,
     submit_tsc:     u64,
     exec_start_tsc: u64,
@@ -343,21 +338,7 @@ fn build_reply(
         w64!(a.count);
     }
     // off = 40 + 4 × (4 + 4 + 6×8) = 40 + 4 × 56 = 40 + 224 = 264.
-    debug_assert_eq!(off, REPLY_LEN);
-}
-
-// ── TCP helpers ───────────────────────────────────────────────────────────────
-
-/// Read exactly `buf.len()` bytes; returns `false` on EOF or error.
-fn read_exact(stream: &hyperflux_fluxos::net::TcpStream, buf: &mut [u8]) -> bool {
-    let mut received = 0;
-    while received < buf.len() {
-        match stream.recv(&mut buf[received..]) {
-            Ok(0) | Err(_) => return false,
-            Ok(n)          => received += n,
-        }
-    }
-    true
+    debug_assert_eq!(off, Q1_REPLY_LEN);
 }
 
 // ── Accept loop ───────────────────────────────────────────────────────────────
@@ -377,7 +358,7 @@ fn accept_loop(ds: &'static Dataset) {
 
         // Read 12-byte request header.
         let mut req = [0u8; 12];
-        if !read_exact(&stream, &mut req) {
+        if !recv_exact(&stream, &mut req) {
             drop(stream);
             continue;
         }
@@ -386,7 +367,7 @@ fn accept_loop(ds: &'static Dataset) {
         let submit_tsc = u64::from_le_bytes([req[4], req[5],  req[6],  req[7],
                                              req[8], req[9],  req[10], req[11]]);
 
-        if query_id == QUERY_SHUTDOWN {
+        if query_id == SHUTDOWN_SENTINEL {
             serial_println!("tpch_q1: shutdown sentinel (query_id=0x{:x})", query_id);
             drop(stream);
             break;
@@ -397,7 +378,7 @@ fn accept_loop(ds: &'static Dataset) {
         let exec_end_tsc   = read_tsc_serialized();
         let reply_tsc      = read_tsc_serialized();
 
-        let mut reply_buf = [0u8; REPLY_LEN];
+        let mut reply_buf = [0u8; Q1_REPLY_LEN];
         build_reply(
             &mut reply_buf,
             query_id,

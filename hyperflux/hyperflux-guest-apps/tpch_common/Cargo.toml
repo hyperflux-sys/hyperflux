@@ -1,0 +1,29 @@
+[package]
+name = "tpch_common"
+version = "0.1.0"
+edition = "2024"
+description = "Shared TCP wire-format helpers for TPC-H guest query crates"
+
+[lib]
+name = "tpch_common"
+path = "src/lib.rs"
+
+[features]
+# Enables `recv_exact` and its `hyperflux-fluxos` dep.  Must be activated by any
+# guest-binary crate that calls `recv_exact` (e.g. tpch_q1, tpch_q6).
+#
+# NOT in `default` so that `cargo test -p tpch_common --target x86_64-unknown-linux-gnu`
+# compiles without pulling in hyperflux-fluxos, which registers a bare-metal
+# `#[global_allocator]` incompatible with the std test harness.
+guest-runtime = ["hyperflux-fluxos"]
+
+[dependencies]
+hyperflux-fluxos = { path = "../../hyperflux-fluxos", optional = true }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"
