@@ -171,48 +171,15 @@ fn write_q1_files(dir: &Path, cols: &Columns) {
     write_u32_col(dir.join("l_shipdate.bin"),      &cols.shipdate);
 }
 
-/// Write `lineitem_q6.bin` in the packed format the Q6 guest reads.
-///
-/// Layout (all LE):
-///   `[u8; 8]`  magic = `b"LITEMQ6\0"`
-///   `u64`      row_count
-///   `[u32; row_count]` l_shipdate   (8-byte aligned via padding)
-///   `[u64; row_count]` l_quantity
-///   `[u64; row_count]` l_extendedprice
-///   `[u64; row_count]` l_discount
-fn write_q6_file(dir: &Path, cols: &Columns) {
-    let rows     = cols.shipdate.len();
-    let sd_bytes = rows * 4;
-    let sd_align = (sd_bytes + 7) & !7;
-    let pad      = sd_align - sd_bytes;
-
-    let mut buf = Vec::with_capacity(16 + sd_align + rows * 8 * 3);
-    buf.extend_from_slice(b"LITEMQ6\0");
-    buf.extend_from_slice(&(rows as u64).to_le_bytes());
-    for &sd in &cols.shipdate {
-        buf.extend_from_slice(&sd.to_le_bytes());
-    }
-    buf.resize(buf.len() + pad, 0u8); // alignment padding
-    for &qty in &cols.quantity {
-        buf.extend_from_slice(&qty.to_le_bytes());
-    }
-    for &ep in &cols.extendedprice {
-        buf.extend_from_slice(&ep.to_le_bytes());
-    }
-    for &disc in &cols.discount {
-        buf.extend_from_slice(&disc.to_le_bytes());
-    }
-    fs::write(dir.join("lineitem_q6.bin"), buf).expect("write lineitem_q6.bin");
-}
-
 // ── Public fixture generator ──────────────────────────────────────────────────
 
 /// Generate a deterministic smoke dataset with `rows` lineitem rows.
 ///
-/// Creates a temp directory containing both Q1 column files and the Q6 packed
-/// binary.  The PRNG seed is fixed so results are reproducible across runs.
+/// Writes 7 separate per-column files (the canonical layout from
+/// `eval/tpch/`) — both Q1 and Q6 consume this same layout.  PRNG seed is
+/// fixed so the bytes are reproducible across runs.
 ///
-/// Returns a [`TempDir`] RAII guard.  Keep it alive for the duration of the
+/// Returns a [`TempDir`] RAII guard; keep it alive for the duration of the
 /// test — dropping it deletes the directory.
 ///
 /// Pass `fixture.path()` as `AttachedDirSpec { label: "data", host_path: ... }`.
@@ -221,7 +188,6 @@ pub fn make_smoke_fixture(rows: usize) -> TempDir {
     let d    = TempDir::new("smoke");
     let cols = generate_dummy(rows);
     write_q1_files(d.path(), &cols);
-    write_q6_file(d.path(), &cols);
     d
 }
 

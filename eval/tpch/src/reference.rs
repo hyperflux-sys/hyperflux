@@ -2,23 +2,12 @@
 //!
 //! These functions compute the canonical Q1/Q6 answers against the same binary
 //! column files the guest apps read, using identical predicates and aggregates.
-//! Used in VMM smoke tests to assert byte-exact guest-vs-host result match.
+//! Used by the `reference-run` binary for dataset validation and available to
+//! VMM smoke tests for byte-exact guest-vs-host result match.
 //!
-//! ## Usage (post-unblock wiring)
-//!
-//! 1. Add `pub mod reference;` to `eval/tpch/src/lib.rs` (and add a `[lib]`
-//!    section to `eval/tpch/Cargo.toml`).
-//! 2. Add `tpch-dataset-gen = { path = "../../eval/tpch" }` as a dev-dependency
-//!    in `hyperflux/hyperflux-vmm/Cargo.toml`.
-//! 3. Import in smoke tests: `use tpch_dataset_gen::reference::{...};`
-//!
-//! Alternatively, inline the function bodies directly into the test files
-//! (both approaches are equivalent; inline avoids the cross-workspace dep).
-//!
-//! ## NOT COMPILED until wired in
-//!
-//! This file is a draft only — it is NOT included in any `mod` chain yet.
-//! Do NOT add `mod reference;` to `main.rs`.
+//! Wired into the crate via `pub mod reference;` in `src/lib.rs`; callers may
+//! also inline the function bodies directly into test files if they want to
+//! avoid the cross-workspace dep.
 
 use std::fs;
 use std::io;

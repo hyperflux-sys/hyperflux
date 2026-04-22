@@ -21,15 +21,17 @@
 //!   `result_lo:      u64`  — lower 64 bits of the u128 SUM
 //!   `result_hi:      u64`  — upper 64 bits of the u128 SUM
 //!
-//! ## Dataset binary format  (`data:/lineitem_q6.bin`)
+//! ## Dataset loading (canonical per-column layout)
 //!
-//! Offset   0: `[u8; 8]`             magic = `b"LITEMQ6\0"`
-//! Offset   8: `u64 LE`              `row_count`
-//! Offset  16: `[u32 LE; row_count]` `l_shipdate`   (days since 1970-01-01)
-//! (padded to 8-byte align after the shipdate column)
-//!              `[u64 LE; row_count]` `l_quantity`    (×100)
-//!              `[u64 LE; row_count]` `l_extendedprice` (×100)
-//!              `[u64 LE; row_count]` `l_discount`    (×100)
+//! Reads 4 separate column files from the attached directory labeled `"data"`
+//! (matches the `eval/tpch/` generator output and Q1's convention):
+//!   `/l_shipdate.bin`      — `[u32 LE; row_count]` days since 1970-01-01
+//!   `/l_quantity.bin`      — `[u64 LE; row_count]` ×100-scaled
+//!   `/l_extendedprice.bin` — `[u64 LE; row_count]` ×100-scaled
+//!   `/l_discount.bin`      — `[u64 LE; row_count]` ×100-scaled
+//!
+//! Row count is derived from `l_shipdate.bin.size() / 4`. All four columns
+//! must agree on row count or dataset loading fails.
 //!
 //! ## Unit tests
 //!
@@ -195,81 +197,10 @@ struct Dataset {
     discount: Vec<u64>,
 }
 
-#[cfg(not(test))]
-impl Dataset {
-    /// Parse the Q6 binary format from `buf`.
-    ///
-    /// Returns `None` if the magic is wrong, the buffer is too short, or any
-    /// column slice would overflow the buffer.
-    // `off` is updated by the last read_u64_col!() invocation but not read after;
-    // this is intentional — the macro is uniform across all three columns.
-    #[allow(unused_assignments)]
-    fn from_bytes(buf: &[u8]) -> Option<Self> {
-        const MAGIC: &[u8; 8] = b"LITEMQ6\0";
-
-        if buf.len() < 16 || &buf[..8] != MAGIC {
-            return None;
-        }
-
-        let row_count = u64::from_le_bytes([
-            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-        ]) as usize;
-
-        let mut off = 16usize;
-
-        // l_shipdate: row_count × u32
-        let sd_bytes = row_count.checked_mul(4)?;
-        let sd_end = off.checked_add(sd_bytes)?;
-        if sd_end > buf.len() {
-            return None;
-        }
-        let shipdate: Vec<u32> = buf[off..sd_end]
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        off = sd_end;
-
-        // Pad to 8-byte alignment.
-        let rem = off % 8;
-        if rem != 0 {
-            off = off.checked_add(8 - rem)?;
-        }
-
-        // Helper: parse one column of u64.
-        let col_bytes = row_count.checked_mul(8)?;
-
-        macro_rules! read_u64_col {
-            () => {{
-                let col_end = off.checked_add(col_bytes)?;
-                if col_end > buf.len() {
-                    return None;
-                }
-                let col: Vec<u64> = buf[off..col_end]
-                    .chunks_exact(8)
-                    .map(|c| {
-                        u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                    })
-                    .collect();
-                off = col_end;
-                col
-            }};
-        }
-
-        let quantity = read_u64_col!();
-        let extendedprice = read_u64_col!();
-        let discount = read_u64_col!();
-
-        Some(Dataset {
-            row_count,
-            shipdate,
-            quantity,
-            extendedprice,
-            discount,
-        })
-    }
-}
-
 // ── Dataset loading (guest binary only) ──────────────────────────────────────
+//
+// Reads the canonical per-column layout from `eval/tpch/` (same convention as
+// Q1). Each column is its own file under the attached "data" dir.
 
 #[cfg(not(test))]
 fn load_dataset() -> Option<Dataset> {
@@ -280,29 +211,73 @@ fn load_dataset() -> Option<Dataset> {
             return None;
         }
     };
-    let mut file = match dir.open("/lineitem_q6.bin") {
-        Ok(f) => f,
-        Err(e) => {
-            serial_println!("tpch_q6: open /lineitem_q6.bin failed: {:?}", e);
-            return None;
-        }
-    };
-    let size = file.size() as usize;
-    let mut buf = vec![0u8; size];
-    match file.read(&mut buf) {
-        Ok(_) => {}
-        Err(e) => {
-            serial_println!("tpch_q6: read /lineitem_q6.bin failed: {:?}", e);
-            return None;
-        }
+
+    macro_rules! read_col {
+        ($path:literal, $elem:ty, $parse:expr) => {{
+            let mut f = match dir.open($path) {
+                Ok(f) => f,
+                Err(e) => {
+                    serial_println!("tpch_q6: open {} failed: {:?}", $path, e);
+                    return None;
+                }
+            };
+            let size_bytes = f.size() as usize;
+            let elem_size = core::mem::size_of::<$elem>();
+            if size_bytes % elem_size != 0 {
+                serial_println!(
+                    "tpch_q6: {} size {} is not a multiple of {}",
+                    $path, size_bytes, elem_size
+                );
+                return None;
+            }
+            let mut raw = vec![0u8; size_bytes];
+            if let Err(e) = f.read(&mut raw) {
+                serial_println!("tpch_q6: read {} failed: {:?}", $path, e);
+                return None;
+            }
+            let out: Vec<$elem> = raw
+                .chunks_exact(elem_size)
+                .map($parse)
+                .collect();
+            out
+        }};
     }
-    match Dataset::from_bytes(&buf) {
-        Some(ds) => Some(ds),
-        None => {
-            serial_println!("tpch_q6: dataset parse failed (bad magic or truncated file)");
-            None
-        }
+
+    let shipdate: Vec<u32> = read_col!(
+        "/l_shipdate.bin",
+        u32,
+        |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+    );
+    let quantity: Vec<u64> = read_col!(
+        "/l_quantity.bin",
+        u64,
+        |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+    );
+    let extendedprice: Vec<u64> = read_col!(
+        "/l_extendedprice.bin",
+        u64,
+        |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+    );
+    let discount: Vec<u64> = read_col!(
+        "/l_discount.bin",
+        u64,
+        |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+    );
+
+    let row_count = shipdate.len();
+    if quantity.len() != row_count
+        || extendedprice.len() != row_count
+        || discount.len() != row_count
+    {
+        serial_println!(
+            "tpch_q6: column row counts differ: sd={} qty={} ep={} disc={}",
+            row_count, quantity.len(), extendedprice.len(), discount.len()
+        );
+        return None;
     }
+
+    serial_println!("tpch_q6: dataset loaded: {} rows", row_count);
+    Some(Dataset { row_count, shipdate, quantity, extendedprice, discount })
 }
 
 // ── Fan-out query execution (guest binary only) ───────────────────────────────

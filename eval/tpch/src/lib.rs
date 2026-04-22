@@ -21,6 +21,8 @@
 //!
 //! Shutdown sentinel for both queries: `query_id == 0xFFFF`.
 
+pub mod reference;
+
 use std::time::Duration;
 
 // ── Parsed reply structures ───────────────────────────────────────────────────
