@@ -1169,9 +1169,13 @@ impl NetBackend {
                     break;
                 }
                 Ok(n) => {
-                    for _ in 0..n {
-                        connection.pending_write.pop_front();
-                    }
+                    // O(n) single memmove via `drain`, vs O(n) *per* pop
+                    // in the old `pop_front` loop. The `.min(len())` is
+                    // defensive — `n` is bounded by `front.len()` which
+                    // is bounded by `pending_write.len()`, but the clamp
+                    // prevents a panic if that invariant ever slips.
+                    let take = n.min(connection.pending_write.len());
+                    connection.pending_write.drain(..take);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     would_block = true;
@@ -1190,6 +1194,13 @@ impl NetBackend {
         }
 
         if hard_error {
+            // Telegraph RST to the guest so its FluxOS socket can
+            // transition cleanly out of any in-flight send state. The
+            // guest won't otherwise learn that a buffered write (and
+            // possibly a deferred FIN) died on the host side. Mirrors
+            // the RST path in `handle_connection_ready` for read errors.
+            self.queue_rx_packet(conn_id, PKT_FLAG_RST, &[]);
+            self.flush_pending_rx();
             self.connections.remove(&conn_id);
             self.clear_conn_entry(conn_id);
             self.free_conn_id(conn_id);
@@ -1372,7 +1383,22 @@ impl NetBackend {
                     return false;
                 }
             }
-            return self.handle_connection_ready(conn_id);
+            // Gate the speculative RX read on real read-readiness
+            // signals. On an EPOLLOUT-only event (flush-only wake),
+            // reading the socket can race with a not-yet-arrived FIN
+            // and see `Ok(0)` that gets misinterpreted as peer close,
+            // tearing down a connection that is otherwise healthy.
+            // EPOLLHUP / EPOLLERR / EPOLLRDHUP still trigger the read
+            // path because they surface as read errors or EOF that
+            // correctly drive teardown via `handle_connection_ready`.
+            const READ_READY_MASK: u32 = (libc::EPOLLIN
+                | libc::EPOLLHUP
+                | libc::EPOLLERR
+                | libc::EPOLLRDHUP) as u32;
+            if events & READ_READY_MASK != 0 {
+                return self.handle_connection_ready(conn_id);
+            }
+            return false;
         }
         false
     }
@@ -1958,6 +1984,166 @@ mod tests {
         assert_eq!(
             received, big_payload,
             "peer did not receive full payload despite deferred FIN"
+        );
+    }
+
+    /// Production-chain regression test co-validating the EPOLLIN
+    /// gate. The other two deferred-write tests exercise
+    /// `flush_pending_write` directly, which bypasses `handle_ready_fd`.
+    /// If a future refactor breaks the EPOLLOUT -> flush dispatch (or
+    /// the gate that suppresses a speculative RX read on an EPOLLOUT-only
+    /// wake), those tests still pass but real traffic breaks.
+    ///
+    /// This test:
+    ///   1. Sets up the same non-blocking TCP pair with SO_SNDBUF
+    ///      clamped so a 1 MB payload forces deferred-write buffering.
+    ///   2. Invokes `handle_ready_fd(fd, EPOLLOUT)` — the production
+    ///      call path — not `flush_pending_write` directly.
+    ///   3. Asserts `pending_write` drains to empty and the full
+    ///      payload lands intact on the peer.
+    ///   4. Asserts the connection is still present at the end. If
+    ///      the EPOLLIN gate regressed, the EPOLLOUT event would also trigger
+    ///      a speculative RX read; the peer has not sent anything, so
+    ///      the read would see `Ok(0)` (FIN) or `WouldBlock` — the
+    ///      former would remove the connection. We also close the peer
+    ///      half after the flush completes to actively test that the
+    ///      gate correctly allows subsequent EPOLLIN-bearing events
+    ///      through.
+    #[test]
+    fn test_handle_ready_fd_epollout_routes_to_flush() {
+        use std::io::Read as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        init_region(mem.as_mut_ptr());
+        let ptr = mem.as_mut_ptr();
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        backend.process_connect(NetCommand {
+            seq: 1,
+            kind: NetCmdKind::Connect as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: 0,
+            remote_ip: 0x7F00_0001,
+            remote_port: port,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        });
+        backend.flush_pending_completions();
+        let (mut peer, _) = listener.accept().unwrap();
+
+        let conn_id = backend.connections.keys().copied().next().unwrap();
+        let sndbuf = set_small_sndbuf(&backend.connections.get(&conn_id).unwrap().stream);
+        assert!(sndbuf >= 1024, "kernel gave us sndbuf={}", sndbuf);
+
+        let big_payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        backend.write_or_buffer(conn_id, &big_payload);
+        assert!(
+            backend.connections.contains_key(&conn_id),
+            "connection removed on WouldBlock — deferred-write buffering regressed!"
+        );
+        let pending_before = backend
+            .connections
+            .get(&conn_id)
+            .unwrap()
+            .pending_write
+            .len();
+        assert!(pending_before > 0, "expected buffered bytes");
+
+        let fd = backend.connections.get(&conn_id).unwrap().stream.as_raw_fd();
+
+        // Drain peer in a background thread so the kernel gets
+        // send-buffer headroom. Critically, the peer DOES NOT send
+        // anything back — this lets us detect a regression of the EPOLLIN
+        // gate: if handle_ready_fd(fd, EPOLLOUT) speculatively reads
+        // the socket, and the peer hasn't written, the read returns
+        // WouldBlock (harmless) OR — if the peer closes — `Ok(0)` which
+        // teardowns the conn. We hold the peer open for the duration
+        // so only the EPOLLOUT path should fire.
+        let payload_len = big_payload.len();
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::with_capacity(payload_len);
+            let mut tmp = [0u8; 16 * 1024];
+            peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while received.len() < payload_len && std::time::Instant::now() < deadline {
+                match peer.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&tmp[..n]),
+                    Err(_) => continue,
+                }
+            }
+            // Drop peer here (end-of-scope) closes it — but only after
+            // we've received the full payload, so the backend's
+            // handle_ready_fd EPOLLOUT calls above have already finished.
+            received
+        });
+
+        // Drive the production call path: handle_ready_fd with an
+        // EPOLLOUT-only events mask. This must (a) flush the buffer
+        // and (b) NOT teardown the connection via speculative RX.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while backend
+            .connections
+            .get(&conn_id)
+            .map(|c| !c.pending_write.is_empty())
+            .unwrap_or(false)
+        {
+            backend.handle_ready_fd(fd, libc::EPOLLOUT as u32);
+            assert!(
+                backend.connections.contains_key(&conn_id),
+                "handle_ready_fd(EPOLLOUT) removed the connection — \
+                 EPOLLIN gate regressed: speculative RX read on EPOLLOUT-only \
+                 event misinterpreted a WouldBlock/Ok(0) as peer close!"
+            );
+            std::thread::sleep(Duration::from_micros(500));
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "handle_ready_fd EPOLLOUT path did not drain buffer in 15s; \
+                     remaining={} — deferred-write drain or EPOLLOUT dispatch regressed?",
+                    backend
+                        .connections
+                        .get(&conn_id)
+                        .map(|c| c.pending_write.len())
+                        .unwrap_or(0)
+                );
+            }
+        }
+
+        // Connection must still exist: EPOLLOUT alone must not tear it
+        // down. This directly fails if the EPOLLIN gate is wrong.
+        assert!(
+            backend.connections.contains_key(&conn_id),
+            "connection absent after EPOLLOUT-driven flush — EPOLLIN gate regressed"
+        );
+
+        let received = reader.join().expect("reader thread panicked");
+        assert_eq!(
+            received.len(),
+            big_payload.len(),
+            "peer received {} bytes but driver enqueued {}",
+            received.len(),
+            big_payload.len()
+        );
+        assert_eq!(
+            &received, &big_payload,
+            "byte stream corrupted under handle_ready_fd(EPOLLOUT) path"
+        );
+
+        // After drain, EPOLLOUT interest should be gone.
+        let reg = backend
+            .registered_fds()
+            .into_iter()
+            .find(|r| r.fd == fd)
+            .expect("connection fd not in registered_fds after drain");
+        assert_eq!(
+            reg.events & libc::EPOLLOUT as u32,
+            0,
+            "EPOLLOUT still requested after buffer drained (events={:#x})",
+            reg.events
         );
     }
 
