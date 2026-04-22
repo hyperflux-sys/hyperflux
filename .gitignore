@@ -106,3 +106,7 @@ flake.lock
 
 ## Research raw outputs
 /results/
+
+## Third-party checkouts (manual, not submodules).
+## Currently: tpch-kit (TPC-H dbgen source + dists.dss, fetched manually).
+/third_party/
