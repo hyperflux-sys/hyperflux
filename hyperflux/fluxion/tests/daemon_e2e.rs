@@ -534,7 +534,7 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     let daemon = FluxionDaemonHandle::spawn(cores);
 
     // ── Create ──────────────────────────────────────────────────────────────
-    let vm_id = create_vm(&daemon, 1, 8);
+    let vm_id = create_vm(&daemon, 1, 32);
 
     // ── List (created, 1 VM) ────────────────────────────────────────────────
     let list_resp = daemon.send_cmd(&ApiCommand::List);
@@ -633,7 +633,7 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
     let cores = available_cores();
     let daemon = FluxionDaemonHandle::spawn(cores);
 
-    let vm_id = create_vm(&daemon, 1, 8);
+    let vm_id = create_vm(&daemon, 1, 32);
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
@@ -695,7 +695,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
 
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
         max_cores: 2,
-        memory_mb: 8,
+        memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         initial_cores: Some(1),
@@ -780,7 +780,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     // Create two VMs
     let vm0 = daemon.send_cmd(&ApiCommand::Create {
         max_cores: 1,
-        memory_mb: 8,
+        memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         initial_cores: None,
@@ -791,7 +791,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
 
     let vm1 = daemon.send_cmd(&ApiCommand::Create {
         max_cores: 1,
-        memory_mb: 8,
+        memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
         initial_cores: None,
@@ -975,7 +975,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     // Create VM with 2 vCPUs — one will start dormant
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
         max_cores: 2,
-        memory_mb: 8,
+        memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         initial_cores: Some(1), // only 1 core initially
@@ -1057,7 +1057,7 @@ fn test_daemon_e2e_info_reflects_state() {
     // Create a VM and verify the count updates
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
         max_cores: 1,
-        memory_mb: 8,
+        memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         initial_cores: None,
