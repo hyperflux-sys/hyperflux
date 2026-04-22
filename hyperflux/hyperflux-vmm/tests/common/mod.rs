@@ -1,4 +1,5 @@
 pub mod lc_workload;
+pub mod tpch_fixture;
 
 use std::collections::BTreeSet;
 use std::fs;

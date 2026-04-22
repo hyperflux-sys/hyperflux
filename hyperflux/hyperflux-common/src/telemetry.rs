@@ -289,6 +289,119 @@ impl HarvestSink for FileSink {
 }
 
 // ---------------------------------------------------------------------------
+// WorkloadMetric — per-query telemetry record for the TPC-H driver.
+//
+// Emitted once per successfully parsed query reply by the host-side
+// `tpch-driver` binary.  The NDJSON format is intentionally compatible with
+// the same log file as HarvestEvent: consumers use the `kind` discriminator
+// to route each record type.
+//
+// Writers are hand-rolled (no serde_json) to keep hyperflux-common free of
+// heavy deps, matching the existing HarvestEvent approach.
+//
+// Backward-compat guarantee: HarvestEvent records already carry
+// `"kind":"harvest_event"` at position 0.  WorkloadMetric records carry
+// `"kind":"workload_metric"`.  Neither format has changed, so existing
+// consumers that read only `harvest_event` records are unaffected.
+// ---------------------------------------------------------------------------
+
+/// Schema version for [`WorkloadMetric`] NDJSON records.
+///
+/// Bump whenever a field is added, removed, or changes meaning.
+pub const WORKLOAD_METRIC_SCHEMA_VERSION: u32 = 1;
+
+/// Per-query telemetry record emitted by the host-side TPC-H driver.
+///
+/// One record is written per successfully parsed query reply.  All TSC fields
+/// are guest-side values echoed back in the reply (Q1 echoes the host's
+/// `submit_tsc`; Q6 uses its own accept-time TSC).
+pub struct WorkloadMetric {
+    /// Query target label from the scenario config (e.g. `"q1"`, `"q6"`).
+    pub target: alloc::string::String,
+    /// Query ID sent in the request (0 for Q6 which does not echo it).
+    pub query_id: u32,
+    /// Wall-clock round-trip time measured by the driver, in nanoseconds.
+    pub rtt_ns: u64,
+    /// Guest TSC at accept / echoed host submit_tsc (Q1) or guest accept (Q6).
+    pub submit_tsc: u64,
+    /// Guest TSC immediately before query computation began.
+    pub exec_start_tsc: u64,
+    /// Guest TSC immediately after query computation finished.
+    pub exec_end_tsc: u64,
+    /// Guest TSC immediately before the reply was sent over TCP.
+    pub reply_tsc: u64,
+}
+
+/// Serialize a [`WorkloadMetric`] to its NDJSON form (no trailing newline).
+///
+/// `rdtsc_at_emit` is supplied by the caller (driver samples host TSC or uses
+/// 0 as a placeholder) so this function stays dependency-free.
+///
+/// Format (key order mirrors the HarvestEvent format §3.1 convention):
+///   `{"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":N,...}`
+pub fn serialize_workload_metric_jsonl(
+    metric: &WorkloadMetric,
+    rdtsc_at_emit: u64,
+    out: &mut alloc::string::String,
+) {
+    use core::fmt::Write as _;
+    let _ = write!(
+        out,
+        "{{\"kind\":\"workload_metric\",\"schema_version\":{sv},\
+         \"rdtsc_at_emit\":{rdtsc},\"target\":\"{target}\",\
+         \"query_id\":{qid},\"rtt_ns\":{rtt},\
+         \"submit_tsc\":{sub},\"exec_start_tsc\":{es},\
+         \"exec_end_tsc\":{ee},\"reply_tsc\":{rep}}}",
+        sv     = WORKLOAD_METRIC_SCHEMA_VERSION,
+        rdtsc  = rdtsc_at_emit,
+        target = metric.target,
+        qid    = metric.query_id,
+        rtt    = metric.rtt_ns,
+        sub    = metric.submit_tsc,
+        es     = metric.exec_start_tsc,
+        ee     = metric.exec_end_tsc,
+        rep    = metric.reply_tsc,
+    );
+}
+
+/// Trait object interface for workload-metric emission.
+///
+/// Analogous to [`HarvestSink`].  Implementations MUST be `Send + Sync`.
+/// Emission is off the latency-critical path (one record per query reply).
+#[cfg(feature = "std")]
+pub trait WorkloadMetricSink: Send + Sync {
+    /// Append one workload metric to the sink. `rdtsc_at_emit` is the host TSC
+    /// (or monotonic proxy) sampled at the moment the caller decided to emit.
+    fn emit_metric(
+        &self,
+        rdtsc_at_emit: u64,
+        metric: &WorkloadMetric,
+    ) -> std::io::Result<()>;
+}
+
+/// [`WorkloadMetricSink`] impl for [`FileSink`]: appends `workload_metric`
+/// NDJSON records to the same append-only log file used by [`HarvestSink`].
+///
+/// Records from both event types coexist in the log; the `kind` field routes
+/// each line to its consumer.
+#[cfg(feature = "std")]
+impl WorkloadMetricSink for FileSink {
+    fn emit_metric(
+        &self,
+        rdtsc_at_emit: u64,
+        metric: &WorkloadMetric,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut line = alloc::string::String::with_capacity(256);
+        serialize_workload_metric_jsonl(metric, rdtsc_at_emit, &mut line);
+        line.push('\n');
+        let mut guard = self.inner.lock().expect("telemetry FileSink mutex poisoned");
+        guard.write_all(line.as_bytes())?;
+        guard.flush()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TimingPoint stub.
 //
 // Emission is not wired yet. We freeze the struct shape and the
@@ -425,5 +538,121 @@ mod emitter_tests {
             "expected u64::MAX sentinel in: {}",
             out
         );
+    }
+
+    /// Round-trip: emit one WorkloadMetric via FileSink → read file back →
+    /// verify all fields are present and correctly formatted.
+    #[test]
+    fn file_sink_round_trip_workload_metric() {
+        use std::io::{BufRead, BufReader};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hyperflux-wm-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp_dir.join("workload_metrics.jsonl");
+        let _ = std::fs::remove_file(&log_path);
+
+        let sink = FileSink::new(&log_path).expect("FileSink::new");
+
+        let metric = WorkloadMetric {
+            target:         String::from("q1"),
+            query_id:       7,
+            rtt_ns:         125_000,
+            submit_tsc:     2_000_000,
+            exec_start_tsc: 2_010_000,
+            exec_end_tsc:   2_060_000,
+            reply_tsc:      2_065_000,
+        };
+        sink.emit_metric(9_999_999, &metric).expect("emit_metric");
+        sink.flush().expect("flush");
+        drop(sink);
+
+        let file = std::fs::File::open(&log_path).unwrap();
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "expected one line in {}", log_path.display());
+        // No second line expected.
+        let mut next = String::new();
+        assert_eq!(reader.read_line(&mut next).unwrap(), 0);
+
+        assert!(line.ends_with('\n'));
+        let line = line.trim_end_matches('\n');
+
+        // Discriminator + version.
+        assert!(line.starts_with("{\"kind\":\"workload_metric\","));
+        assert!(line.contains("\"schema_version\":1"));
+        assert!(line.contains("\"rdtsc_at_emit\":9999999"));
+
+        // Payload fields.
+        assert!(line.contains("\"target\":\"q1\""));
+        assert!(line.contains("\"query_id\":7"));
+        assert!(line.contains("\"rtt_ns\":125000"));
+        assert!(line.contains("\"submit_tsc\":2000000"));
+        assert!(line.contains("\"exec_start_tsc\":2010000"));
+        assert!(line.contains("\"exec_end_tsc\":2060000"));
+        assert!(line.contains("\"reply_tsc\":2065000"));
+
+        // `reserved` / internal fields must NOT appear.
+        assert!(!line.contains("\"reserved\""));
+
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    /// WorkloadMetric and HarvestEvent records coexist in the same log file
+    /// without interference.  Verifies that the `kind` discriminator correctly
+    /// separates the two record types (format doc §3).
+    #[test]
+    fn harvest_and_workload_metric_coexist_in_same_log() {
+        use std::io::{BufRead, BufReader};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hyperflux-mixed-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp_dir.join("mixed.jsonl");
+        let _ = std::fs::remove_file(&log_path);
+
+        let sink = FileSink::new(&log_path).expect("FileSink::new");
+
+        // Emit a HarvestEvent first.
+        let mut harvest = HarvestEvent::new();
+        harvest.harvest_id = 1;
+        harvest.donor_vm_id = 2;
+        sink.emit(100, &harvest).expect("emit harvest");
+
+        // Emit a WorkloadMetric second.
+        let metric = WorkloadMetric {
+            target:         String::from("q6"),
+            query_id:       0,
+            rtt_ns:         80_000,
+            submit_tsc:     3_000_000,
+            exec_start_tsc: 3_005_000,
+            exec_end_tsc:   3_075_000,
+            reply_tsc:      3_080_000,
+        };
+        sink.emit_metric(200, &metric).expect("emit_metric");
+        sink.flush().expect("flush");
+        drop(sink);
+
+        let file = std::fs::File::open(&log_path).unwrap();
+        let reader = BufReader::new(file);
+        let lines: Vec<String> = reader.lines().map(|l| l.unwrap()).collect();
+        assert_eq!(lines.len(), 2, "expected exactly 2 NDJSON lines");
+
+        assert!(lines[0].contains("\"kind\":\"harvest_event\""),
+            "line 0 should be harvest_event: {}", lines[0]);
+        assert!(lines[0].contains("\"harvest_id\":1"));
+
+        assert!(lines[1].contains("\"kind\":\"workload_metric\""),
+            "line 1 should be workload_metric: {}", lines[1]);
+        assert!(lines[1].contains("\"target\":\"q6\""));
+
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 }

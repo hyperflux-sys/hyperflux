@@ -1,3 +1,6 @@
+[workspace]
+members = ["tpch_q1", "tpch_q6"]
+
 [package]
 name = "hyperflux-guest-apps"
 version = "0.1.0"

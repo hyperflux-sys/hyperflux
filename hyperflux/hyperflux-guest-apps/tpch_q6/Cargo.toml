@@ -1,0 +1,12 @@
+[package]
+name = "tpch_q6"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "tpch_q6"
+path = "src/main.rs"
+
+[dependencies]
+hyperflux-fluxos = { path = "../../hyperflux-fluxos" }
+hyperflux-common = { path = "../../hyperflux-common", default-features = false }
