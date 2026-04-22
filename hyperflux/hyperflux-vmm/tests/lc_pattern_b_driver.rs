@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,16 @@ use common::lc_workload::{
 // The Pattern B driver uses a distinct port block from the skeleton test
 // (3220x) and the Pattern A driver (3230x) to keep parallel test runs from colliding.
 const LC_PATTERN_B_PORTS: &[u16] = &[32401, 32411, 32421, 32431];
+
+// Both tests share LC_PATTERN_B_PORTS and the guest's hardcoded listen-port
+// list. Serialize within this binary for the same reason as pattern_a.
+static LC_PATTERN_B_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_test_lock() -> MutexGuard<'static, ()> {
+    LC_PATTERN_B_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 // -----------------------------------------------------------------------
 // Pattern-B telemetry sample (7 TSC fields from the 56-byte reply)
@@ -327,6 +337,7 @@ const SANITY_QUEUE_WAIT_P99_UPPER: u64 = 5_000_000;
 
 #[test]
 fn lc_pattern_b_poisson_smoke() {
+    let _test_lock = acquire_test_lock();
     init_tracing();
     normalize_host_affinity();
 
@@ -497,6 +508,7 @@ fn lc_pattern_b_poisson_smoke() {
 
 #[test]
 fn lc_pattern_b_step_function_smoke() {
+    let _test_lock = acquire_test_lock();
     init_tracing();
     normalize_host_affinity();
 
