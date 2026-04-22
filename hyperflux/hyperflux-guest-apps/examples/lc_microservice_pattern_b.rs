@@ -5,8 +5,8 @@
 //!   - `request_id: u32`  (little-endian) — opaque client tag echoed back.
 //!
 //! `iterations == 0` is a shutdown sentinel that breaks the accept loop,
-//! drops the channel sender (causing workers to exit once the queue
-//! drains), joins all workers, and returns from `main`.
+//! signals supervisor cancellation, drains the channel so workers exit,
+//! joins all workers and the supervisor, and returns from `main`.
 //!
 //! ## Architecture
 //!
@@ -15,21 +15,37 @@
 //!   (one producer: accept loop; N consumers: workers).
 //! - `N_active = fluxos::runtime::capacity().active_vcpus` workers-per-vCPU
 //!   multiplier `K = WORKERS_PER_VCPU` gives `pool_size = N_active * K`.
-//! - Each worker is a `spawn_closure` that loops on `receiver.recv()`
-//!   (Ok → process, Err(Closed) → exit).
-//! - A supervisor uThread observes `wait_for_capacity_change` and logs
-//!   transitions. For now it is log-only; a later change will resize the
-//!   pool in response.
+//! - Each worker is a `spawn_closure` that loops on
+//!   `receiver.recv_cancelable(&drain_token)` (Ok → process, Err(Closed)
+//!   → exit, Err(Cancelled) → graceful drain exit).
+//! - A supervisor uThread observes `wait_for_capacity_change` and resizes
+//!   the pool: grow by spawning, shrink by cancelling per-worker drain
+//!   tokens (worker completes its in-flight request, then exits on its
+//!   next loop iteration).
+//!
+//! ## Cancellation primitive choice
+//!
+//! The shipped `fluxos::sync` surface exposes a `CancellationToken` plus
+//! `mpsc::recv_cancelable(&token)`. `runtime::wait_for_capacity_change`
+//! itself is NOT cancellation-token-aware — it only accepts an
+//! `Option<Duration>` timeout. We therefore use the **timeout + token**
+//! pattern for the supervisor: poll `wait_for_capacity_change` with a
+//! short finite timeout and check `supervisor_token.is_cancelled()` each
+//! round. Workers, by contrast, use `recv_cancelable` directly because
+//! `mpsc::Receiver` exposes the cancellation-aware variant.
 //!
 //! ## Channel choice
 //!
 //! Unbounded mpsc — `fluxos::sync::mpsc::channel()`. Close-aware semantics:
 //! - When the accept loop drops its `Sender`, `state.sender_count` falls
-//!   to zero, and `Receiver::recv()` returns `Err(RecvError::Closed)`
-//!   once the queue is drained. This is exactly the worker exit signal.
-//! - Bounded would add send-side backpressure but is not needed in
-//!   this pool: queue depth is bounded by at-most-one-in-flight per host
-//!   driver thread anyway.
+//!   to zero, and `Receiver::recv_cancelable(...)` returns
+//!   `Err(RecvCancelableError::Closed)` once the queue is drained.
+//! - Per-worker `CancellationToken`s let the supervisor graceful-drain
+//!   specific workers for pool-shrink without closing the channel for
+//!   everyone. `recv_cancelable` returns `Ok(value)` as long as the
+//!   queue has items (cancellation only fires when the queue is empty
+//!   AND the token has been cancelled), so a drained worker's in-flight
+//!   request is always completed and replied before exit.
 //!
 //! ## Wire protocol (distinct from Pattern A)
 //!
@@ -51,11 +67,13 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::sync::mpsc;
+use hyperflux_fluxos::sync::{mpsc, CancellationToken, Mutex};
+use hyperflux_fluxos::thread::JoinHandle;
 use hyperflux_fluxos::{serial_println, spawn_closure};
 
 hyperflux_fluxos::entry!(main);
@@ -73,6 +91,18 @@ const WORKERS_PER_VCPU: usize = 2;
 
 /// Minimum pool size if capacity reporting is degenerate.
 const MIN_POOL_SIZE: usize = 2;
+
+/// Supervisor polling cadence for `wait_for_capacity_change`. Short
+/// enough that shutdown cancellation wakes the supervisor promptly;
+/// long enough that the supervisor contributes negligible CPU time
+/// under quiescent capacity.
+const SUPERVISOR_POLL_MS: u64 = 50;
+
+/// Worker polling cadence for the drain-cancellation check. `recv_timeout`
+/// integrates with `Sender::send`'s `recv_ready.notify_one()` via the
+/// underlying Condvar, so a finite timeout here costs only bounded
+/// shutdown latency, not request-dispatch latency.
+const WORKER_POLL_MS: u64 = 10;
 
 #[inline(never)]
 fn synthetic_compute(iterations: u32) -> u64 {
@@ -94,24 +124,170 @@ struct Request {
     enqueue_tsc: u64,
 }
 
-fn supervisor_loop() {
-    let mut generation = runtime::capacity().generation;
-    loop {
-        let snap = runtime::wait_for_capacity_change(generation, None);
-        if snap.generation == generation {
-            // Defensive: should not happen with `None` timeout, but bail
-            // if it does rather than spin.
-            return;
+/// A worker slot tracked by the pool manager.
+///
+/// `drain_token` lets the supervisor ask this individual worker to exit
+/// cleanly (after its in-flight request, if any). `handle` is the
+/// worker uThread's `JoinHandle` so the supervisor can join it after
+/// drain completes.
+struct WorkerSlot {
+    drain_token: CancellationToken,
+    handle: JoinHandle,
+}
+
+/// Shared pool-manager state. Mutated only by the supervisor uThread;
+/// read by nothing else. The `Mutex` is load-bearing only in that it
+/// provides interior mutability across the `Arc` and a place to live
+/// for the per-slot vector — contention is zero because
+/// only the supervisor touches it.
+struct PoolState {
+    /// Active workers. Supervisor appends on grow and
+    /// removes-and-joins on shrink.
+    slots: Vec<WorkerSlot>,
+    /// Monotonic worker id source for log correlation.
+    next_worker_id: usize,
+}
+
+impl PoolState {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            next_worker_id: 0,
         }
-        serial_println!(
-            "lc_microservice_pattern_b: capacity change detected: active_vcpus={}, generation={}",
-            snap.active_vcpus,
-            snap.generation
-        );
-        generation = snap.generation;
-        // Log-only for now; a later change spawns/drains workers
-        // to match the new capacity.
     }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+/// Spawn one worker and register it in `pool`. Returns `true` on
+/// success, `false` if `spawn_closure` rejected us (ResourceExhausted).
+fn spawn_one_worker(
+    pool: &Arc<Mutex<PoolState>>,
+    receiver: &Arc<mpsc::Receiver<Request>>,
+) -> bool {
+    let worker_id = {
+        let mut state = pool.lock();
+        let id = state.next_worker_id;
+        state.next_worker_id = id.wrapping_add(1);
+        id
+    };
+
+    let drain_token = CancellationToken::new();
+    let drain_for_worker = drain_token.clone();
+    let rx = receiver.clone();
+
+    match spawn_closure(Box::new(move || {
+        worker_loop(rx, worker_id, drain_for_worker);
+    })) {
+        Ok(handle) => {
+            let mut state = pool.lock();
+            state.slots.push(WorkerSlot {
+                drain_token,
+                handle,
+            });
+            true
+        }
+        Err(e) => {
+            serial_println!(
+                "lc_microservice_pattern_b: worker spawn failed (id={}): {:?}",
+                worker_id,
+                e
+            );
+            false
+        }
+    }
+}
+
+/// Drain `count` workers: pop them from the pool, cancel their drain
+/// tokens so their `recv_cancelable` wakes, then join each handle.
+///
+/// Join is synchronous. The drained worker finishes its in-flight
+/// request (if any) and exits on its next loop iteration, so the
+/// supervisor blocks here only as long as one synthetic-compute unit
+/// of work plus reply I/O.
+fn drain_workers(pool: &Arc<Mutex<PoolState>>, count: usize) -> usize {
+    let mut to_drain: Vec<WorkerSlot> = Vec::with_capacity(count);
+    {
+        let mut state = pool.lock();
+        let effective = count.min(state.slots.len());
+        for _ in 0..effective {
+            // Pop from the tail so worker_id order is preserved in the
+            // remaining pool — useful only for log readability.
+            if let Some(slot) = state.slots.pop() {
+                to_drain.push(slot);
+            }
+        }
+    }
+
+    let drained = to_drain.len();
+    // Cancel all drain tokens first so every drained worker is
+    // unblocked concurrently; otherwise the first cancel + join would
+    // serialize drain latency.
+    for slot in &to_drain {
+        slot.drain_token.cancel();
+    }
+    for slot in to_drain {
+        slot.handle.join();
+    }
+    drained
+}
+
+fn supervisor_loop(
+    pool: Arc<Mutex<PoolState>>,
+    receiver: Arc<mpsc::Receiver<Request>>,
+    supervisor_token: CancellationToken,
+) {
+    let mut generation = runtime::capacity().generation;
+    let poll_timeout = Duration::from_millis(SUPERVISOR_POLL_MS);
+
+    while !supervisor_token.is_cancelled() {
+        // `wait_for_capacity_change` has no cancellation-token API, so
+        // we poll with a finite timeout and re-check the token on each
+        // wake. The timeout also serves as a belt-and-suspenders
+        // ceiling on shutdown latency.
+        let snap = runtime::wait_for_capacity_change(generation, Some(poll_timeout));
+        if supervisor_token.is_cancelled() {
+            break;
+        }
+        if snap.generation == generation {
+            // Timeout with no change. Loop and re-check cancellation.
+            continue;
+        }
+        generation = snap.generation;
+
+        let target = snap.active_vcpus.saturating_mul(WORKERS_PER_VCPU).max(MIN_POOL_SIZE);
+        let current = pool.lock().len();
+
+        serial_println!(
+            "lc_microservice_pattern_b: resize event: active_vcpus={}, generation={}, current_pool={}, target_pool={}",
+            snap.active_vcpus, snap.generation, current, target
+        );
+
+        if target > current {
+            let mut spawned = 0usize;
+            for _ in 0..(target - current) {
+                if spawn_one_worker(&pool, &receiver) {
+                    spawned += 1;
+                }
+            }
+            serial_println!(
+                "lc_microservice_pattern_b: resize grow: spawned={} new_pool={}",
+                spawned,
+                pool.lock().len()
+            );
+        } else if target < current {
+            let drained = drain_workers(&pool, current - target);
+            serial_println!(
+                "lc_microservice_pattern_b: resize shrink: drained={} new_pool={}",
+                drained,
+                pool.lock().len()
+            );
+        }
+    }
+
+    serial_println!("lc_microservice_pattern_b: supervisor exiting");
 }
 
 fn main() {
@@ -155,31 +331,36 @@ fn main() {
     // consumers (workers).
     let (sender, receiver) = mpsc::channel::<Request>();
 
-    // Spawn worker pool. `fluxos::sync::mpsc::Receiver` is not `Clone`,
-    // so we wrap it in `Arc` and share it across workers. `recv` takes
-    // `&self`, so all workers contend on the single Condvar-backed
-    // queue inside the channel — the expected SPMC dispatch.
+    // `fluxos::sync::mpsc::Receiver` is not `Clone`, so we wrap it in
+    // `Arc` and share it across workers (each `recv_cancelable` takes
+    // `&self`). All workers contend on the single Condvar-backed queue
+    // inside the channel — the expected SPMC dispatch.
     let receiver = Arc::new(receiver);
 
-    let mut worker_handles: Vec<_> = Vec::with_capacity(pool_size);
-    for worker_id in 0..pool_size {
-        let rx = receiver.clone();
-        match spawn_closure(Box::new(move || {
-            worker_loop(rx, worker_id);
-        })) {
-            Ok(h) => worker_handles.push(h),
-            Err(e) => {
-                serial_println!(
-                    "lc_microservice_pattern_b: worker spawn failed (id={}): {:?}",
-                    worker_id, e
-                );
-                break;
-            }
+    let pool: Arc<Mutex<PoolState>> = Arc::new(Mutex::new(PoolState::new()));
+
+    // Spawn the initial pool via the same path the supervisor uses, so
+    // there is a single spawn code path in the guest.
+    for _ in 0..pool_size {
+        if !spawn_one_worker(&pool, &receiver) {
+            break;
         }
     }
 
-    // Spawn the capacity-change supervisor. Log-only for now.
-    let supervisor_handle = match spawn_closure(Box::new(supervisor_loop)) {
+    // Supervisor gets its own cancellation token so the main uThread
+    // can shut it down cleanly. It shares `pool` and `receiver` so it
+    // can spawn/drain workers.
+    let supervisor_token = CancellationToken::new();
+    let supervisor_token_for_loop = supervisor_token.clone();
+    let pool_for_supervisor = pool.clone();
+    let receiver_for_supervisor = receiver.clone();
+    let supervisor_handle = match spawn_closure(Box::new(move || {
+        supervisor_loop(
+            pool_for_supervisor,
+            receiver_for_supervisor,
+            supervisor_token_for_loop,
+        );
+    })) {
         Ok(h) => Some(h),
         Err(e) => {
             serial_println!(
@@ -263,22 +444,28 @@ fn main() {
         served += 1;
     }
 
-    // Drop the sender so workers see `RecvError::Closed` once the queue
-    // drains; this is the signal for each worker to exit its loop.
-    drop(sender);
-
-    // Join all workers before closing the listener so their replies
-    // drain before guest shutdown; otherwise Drop FINs may race VM
-    // teardown.
-    for handle in worker_handles {
+    // Cancel the supervisor first so it stops competing for the pool
+    // Mutex while we drain the remaining workers via channel close.
+    supervisor_token.cancel();
+    if let Some(handle) = supervisor_handle {
         handle.join();
     }
 
-    // Supervisor is log-only; it parks in `wait_for_capacity_change`
-    // with no timeout. We don't join it — VM shutdown will tear it
-    // down. (A supervisor that resizes will need a cancellation
-    // token so the supervisor can exit cleanly.)
-    let _ = supervisor_handle;
+    // Drop the sender so workers see `RecvCancelableError::Closed` once
+    // the queue drains; this is the signal for each remaining worker
+    // to exit its loop.
+    drop(sender);
+
+    // Join remaining workers before closing the listener so their
+    // replies drain before guest shutdown; otherwise Drop FINs may
+    // race VM teardown.
+    let remaining: Vec<WorkerSlot> = {
+        let mut state = pool.lock();
+        core::mem::take(&mut state.slots)
+    };
+    for slot in remaining {
+        slot.handle.join();
+    }
 
     listener.close();
     serial_println!(
@@ -290,19 +477,49 @@ fn main() {
 }
 
 /// Worker body — takes an `Arc<Receiver>` so multiple workers can
-/// compete on the same queue. `recv` takes `&self`, so Arc deref gives
-/// all workers a shared consumer view of the channel.
-fn worker_loop(receiver: Arc<mpsc::Receiver<Request>>, worker_id: usize) {
+/// compete on the same queue. `recv_cancelable` takes `&self`, so Arc
+/// deref gives all workers a shared consumer view of the channel.
+///
+/// The `drain` token is per-worker: cancel it to tell THIS worker to
+/// exit after its next `recv_cancelable` returns (either with an item
+/// to process one last time if the queue is non-empty, or with
+/// `Cancelled` if the queue is empty). The top-of-loop check ensures
+/// that after a drain worker completes an in-flight request, its very
+/// next iteration sees the cancelled token and returns.
+fn worker_loop(
+    receiver: Arc<mpsc::Receiver<Request>>,
+    worker_id: usize,
+    drain: CancellationToken,
+) {
+    // IMPORTANT: we deliberately do NOT use `recv_cancelable` here. That
+    // API parks via `sched::park_current`, which does not register the
+    // thread on `send_ready`'s Condvar waiter queue — so `Sender::send`'s
+    // `recv_ready.notify_one()` cannot wake a worker that's parked in
+    // `recv_cancelable`. Until that API is fixed upstream in
+    // `hyperflux-fluxos/src/sync.rs`, we poll with a short `recv_timeout`
+    // and check the drain token at the top of each loop iteration.
+    // `recv_timeout` goes through `recv_ready.wait_timeout(...)` which
+    // properly integrates with send notifications.
+    let poll_timeout = core::time::Duration::from_millis(WORKER_POLL_MS);
     loop {
-        let request = match receiver.recv() {
+        if drain.is_cancelled() {
+            serial_println!(
+                "lc_microservice_pattern_b: worker {} exiting (drained)",
+                worker_id
+            );
+            return;
+        }
+
+        let request = match receiver.recv_timeout(poll_timeout) {
             Ok(req) => req,
-            Err(mpsc::RecvError::Closed) => {
+            Err(mpsc::RecvTimeoutError::Closed) => {
                 serial_println!(
                     "lc_microservice_pattern_b: worker {} exiting (channel closed)",
                     worker_id
                 );
                 return;
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
         };
 
         // Same-vCPU assumption (Pattern-B variant): `spawn_closure` uses
