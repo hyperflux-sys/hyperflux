@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,19 @@ use common::lc_workload::{
 // The Pattern A driver uses a distinct port block from the skeleton test
 // to keep parallel test runs (and slot-based retries) from colliding.
 const LC_PATTERN_A_PORTS: &[u16] = &[32301, 32311, 32321, 32331];
+
+// Both tests in this binary share LC_PATTERN_A_PORTS and the guest's
+// hardcoded listen-port list. Running them concurrently caused host drivers
+// to cross-talk with the wrong VM and the first finisher's shutdown sentinel
+// would tear down the VM mid-read for the sibling. Serialize within this
+// binary (cross-binary parallelism is unaffected).
+static LC_PATTERN_A_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_test_lock() -> MutexGuard<'static, ()> {
+    LC_PATTERN_A_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 // -----------------------------------------------------------------------
 // Host test scaffolding (mirrors fluxos_net.rs conventions)
@@ -208,6 +221,7 @@ const SANITY_P99_UPPER_STEP: u64 = 10_000_000;
 
 #[test]
 fn lc_pattern_a_poisson_smoke() {
+    let _test_lock = acquire_test_lock();
     init_tracing();
     normalize_host_affinity();
 
@@ -328,6 +342,7 @@ fn lc_pattern_a_poisson_smoke() {
 
 #[test]
 fn lc_pattern_a_step_function_smoke() {
+    let _test_lock = acquire_test_lock();
     init_tracing();
     normalize_host_affinity();
 
