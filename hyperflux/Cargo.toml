@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["hyperflux-common", "hyperflux-vmm", "fluxion", "hf-ctl"]
+# `default-members` is required so `cargo build --features cooperative-only`
+# at the workspace root resolves to a concrete set of packages that all
+# declare the feature. The ablation build invokes the command
+# in this exact form. See `docs/reference/cooperative-only-ablation.md` §4.
+default-members = ["hyperflux-common", "hyperflux-vmm", "fluxion", "hf-ctl"]
 exclude = ["hyperflux-fluxos", "hyperflux-guest-apps"]
 
 [workspace.package]

@@ -20,6 +20,10 @@ lazy-mem = ["hyperflux-vmm/lazy-mem"]
 # Enables test-only hooks, accessors, and stop flags in the library.
 # Used by integration tests in tests/. Never enabled in production builds.
 testing = []
+# Cooperative-only ablation. Disables forced-preempt IPI
+# scheduling in Fluxion while retaining the cooperative park path. Cascades
+# to hyperflux-vmm. See `docs/reference/cooperative-only-ablation.md` §3.
+cooperative-only = ["hyperflux-vmm/cooperative-only"]
 
 [dependencies]
 hyperflux-vmm = { path = "../hyperflux-vmm", default-features = false }

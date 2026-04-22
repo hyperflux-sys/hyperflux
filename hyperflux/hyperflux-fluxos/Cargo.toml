@@ -26,3 +26,9 @@ alloc-slab = []
 alloc-buddy = []
 # No-op: allows `--features testing` passed globally by rust-analyzer without error.
 testing = []
+# Cooperative-only ablation. When active, the forced-preempt
+# IDT vector is installed with an inert iretq-only naked stub instead of the
+# real async interrupt handler. Functional disable — ABI stable, no guest
+# code ever enters the scheduling path via this vector.
+# See `docs/reference/cooperative-only-ablation.md` §3.3.
+cooperative-only = []

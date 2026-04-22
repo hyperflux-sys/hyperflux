@@ -232,6 +232,14 @@ path = "examples/lc_microservice_pattern_a.rs"
 name = "lc_microservice_pattern_b"
 path = "examples/lc_microservice_pattern_b.rs"
 
+[[example]]
+name = "adversarial_donor_compute"
+path = "examples/adversarial_donor_compute.rs"
+
+[[example]]
+name = "adversarial_donor_lock_holding"
+path = "examples/adversarial_donor_lock_holding.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

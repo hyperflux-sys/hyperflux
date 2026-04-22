@@ -12,6 +12,11 @@ default = ["lazy-mem"]
 # Reduces startup latency (pages committed on first access) at the cost
 # of potential EPT faults during early guest execution.
 lazy-mem = []
+# Cooperative-only ablation. Disables the forced-preempt
+# dispatch path in the park handler and propagates the feature to the
+# bundled hyperflux-fluxos sub-build via build.rs (using
+# CARGO_FEATURE_COOPERATIVE_ONLY). See `docs/reference/cooperative-only-ablation.md` §3.
+cooperative-only = []
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }

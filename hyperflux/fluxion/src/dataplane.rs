@@ -2,6 +2,9 @@
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
+use hyperflux_common::telemetry::{
+    HARVEST_RECOVERY_PENDING, HarvestEvent, HarvestSink, TELEMETRY_SCHEMA_VERSION,
+};
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
@@ -18,6 +21,45 @@ use tracing::{debug, error, info, warn};
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 use crate::managed_vm::{ManagedVm, VmFaultInfo, VmId, VmStatus};
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
+
+/// Construct the discriminated `TransitionError` representing a park-ack
+/// timeout. Under the `cooperative-only` ablation build (surface
+/// #2), timeouts are attributed explicitly to forced-preempt being disabled
+/// so the harvest-event emitter can stamp the failure with
+/// `"cooperative_only_forced_preempt_disabled"`. Under the default build, the
+/// discriminator is an `IllegalTransition` with `LifecycleOp::ConfirmPark`,
+/// which preserves the existing "timeout → emit park_ack_timeout" routing.
+/// See `docs/reference/cooperative-only-ablation.md` §3.
+#[inline]
+fn park_ack_timeout_error(
+    control: &hyperflux_vmm::control::ControlPlane,
+    vcpu_id: usize,
+) -> TransitionError {
+    #[cfg(feature = "cooperative-only")]
+    {
+        let _ = (control, vcpu_id);
+        TransitionError::ForcedPreemptDisabled
+    }
+    #[cfg(not(feature = "cooperative-only"))]
+    {
+        TransitionError::IllegalTransition {
+            from: control.vcpu_state(vcpu_id),
+            op: LifecycleOp::ConfirmPark,
+        }
+    }
+}
+
+/// Reason label stamped on the emitted [`HarvestEvent`] when `wait_for_park_ack`
+/// times out on a given path. Under `cooperative-only`, the failure is
+/// attributed to forced-preempt being disabled — see
+/// `docs/reference/cooperative-only-ablation.md` §3.
+#[inline]
+fn park_ack_failure_reason(err: &TransitionError, default_reason: &'static str) -> &'static str {
+    match err {
+        TransitionError::ForcedPreemptDisabled => "cooperative_only_forced_preempt_disabled",
+        _ => default_reason,
+    }
+}
 
 /// Maximum number of retry attempts for a pending donor restore before quarantine.
 #[doc(hidden)]
@@ -122,6 +164,27 @@ pub struct Dataplane {
     pub stop_flag: Arc<std::sync::atomic::AtomicBool>,
     /// Warm VM pool for reusing KVM structures across VM lifecycles.
     pub warm_pool: WarmPool,
+    /// Unified-log sink for `HarvestEvent` records.
+    ///
+    /// `None` means emission is disabled (the default — existing constructors
+    /// and tests stay unchanged). Set via [`Dataplane::set_harvest_sink`].
+    /// Arc-wrapped so the sink can be shared across threads that
+    /// emit.
+    pub harvest_sink: Option<Arc<dyn HarvestSink>>,
+    /// Monotonic per-host harvest counter; increments once per `actuate()`
+    /// call that proceeds past the donor+recipient lookup stage.
+    pub next_harvest_id: u64,
+}
+
+/// Per-harvest context captured when `actuate()` begins and consumed by the
+/// emit helpers at each success / failure return. Kept on the stack so no
+/// heap allocation is required on the harvest hot path.
+#[derive(Debug, Clone, Copy)]
+struct HarvestContext {
+    harvest_id: u64,
+    harvest_start_tsc: u64,
+    donor_vm_id: u32,
+    recipient_vm_id: u32,
 }
 
 fn probe_id_to_name(probe_id: u16) -> &'static str {
@@ -201,6 +264,120 @@ impl Dataplane {
             #[cfg(any(test, feature = "testing"))]
             stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_pool,
+            harvest_sink: None,
+            next_harvest_id: 0,
+        }
+    }
+
+    /// Attach a unified-log sink for `HarvestEvent` records.
+    ///
+    /// Must be called before `run()`. Passing `None` (via a plain
+    /// re-assignment) disables emission. The sink is Arc-shared so future
+    /// recovery-retry paths (currently deferred) can share the same writer.
+    pub fn set_harvest_sink(&mut self, sink: Arc<dyn HarvestSink>) {
+        self.harvest_sink = Some(sink);
+    }
+
+    /// Allocate the next harvest-id and capture `harvest_start_tsc`.
+    /// Called once per `actuate()` invocation after both VM indices resolve.
+    fn begin_harvest(
+        &mut self,
+        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
+    ) -> HarvestContext {
+        let harvest_id = self.next_harvest_id;
+        self.next_harvest_id = self.next_harvest_id.wrapping_add(1);
+        HarvestContext {
+            harvest_id,
+            harvest_start_tsc: host_tsc_now_fence(),
+            donor_vm_id: decision.donor_vm as u32,
+            recipient_vm_id: decision.recipient_vm as u32,
+        }
+    }
+
+    /// Emit a successful harvest. `cores_transferred` is the number of cores
+    /// handed to the recipient (today always 1 per actuate call, but the
+    /// schema keeps a byte for future batching).
+    fn emit_harvest_success(&self, ctx: &HarvestContext, cores_transferred: u8) {
+        let Some(sink) = self.harvest_sink.as_ref() else {
+            return;
+        };
+        let now = host_tsc_now_fence();
+        let mut event = HarvestEvent::new();
+        event.harvest_id = ctx.harvest_id;
+        event.harvest_start_tsc = ctx.harvest_start_tsc;
+        event.harvest_end_tsc = now;
+        event.donor_vm_id = ctx.donor_vm_id;
+        event.recipient_vm_id = ctx.recipient_vm_id;
+        event.cores_transferred = cores_transferred;
+        event.schema_version = TELEMETRY_SCHEMA_VERSION;
+        // recovery_point_tsc stays at HARVEST_RECOVERY_PENDING sentinel;
+        // offline analysis fills it from sampled donor_throughput_post.
+        if let Err(err) = sink.emit(now, &event) {
+            warn!(
+                harvest_id = ctx.harvest_id,
+                error = %err,
+                "failed to emit success harvest event"
+            );
+        }
+    }
+
+    /// Emit an aborted / failed harvest. The sentinel
+    /// [`HARVEST_RECOVERY_PENDING`] in `recovery_point_tsc` marks the event
+    /// as "not yet recovered"; `cores_transferred = 0` flags a failed
+    /// reallocation so analysis can bucket failures separately from
+    /// successes without needing an extra field.
+    fn emit_harvest_failure(&self, ctx: &HarvestContext, reason: &'static str) {
+        let Some(sink) = self.harvest_sink.as_ref() else {
+            return;
+        };
+        let now = host_tsc_now_fence();
+        let mut event = HarvestEvent::new();
+        event.harvest_id = ctx.harvest_id;
+        event.harvest_start_tsc = ctx.harvest_start_tsc;
+        event.harvest_end_tsc = now;
+        event.recovery_point_tsc = HARVEST_RECOVERY_PENDING;
+        event.donor_vm_id = ctx.donor_vm_id;
+        event.recipient_vm_id = ctx.recipient_vm_id;
+        event.cores_transferred = 0;
+        event.schema_version = TELEMETRY_SCHEMA_VERSION;
+        if let Err(err) = sink.emit(now, &event) {
+            warn!(
+                harvest_id = ctx.harvest_id,
+                reason,
+                error = %err,
+                "failed to emit failure harvest event"
+            );
+        } else {
+            debug!(harvest_id = ctx.harvest_id, reason, "emitted failure harvest event");
+        }
+    }
+
+    /// Emit a stranded-wake event.
+    /// No donor is involved, so `donor_vm_id` is set to the sentinel
+    /// `u32::MAX`. Analysis scripts MUST treat that value as the
+    /// "stranded_wake / no donor" bucket rather than as a real donor VM.
+    fn emit_stranded_wake(&mut self, recipient_vm_id: u32) {
+        let Some(sink) = self.harvest_sink.as_ref() else {
+            return;
+        };
+        let now = host_tsc_now_fence();
+        let harvest_id = self.next_harvest_id;
+        self.next_harvest_id = self.next_harvest_id.wrapping_add(1);
+        let mut event = HarvestEvent::new();
+        event.harvest_id = harvest_id;
+        event.harvest_start_tsc = now;
+        event.harvest_end_tsc = now;
+        event.donor_vm_id = u32::MAX; // sentinel: no donor (stranded wake)
+        event.recipient_vm_id = recipient_vm_id;
+        event.cores_transferred = 1;
+        event.schema_version = TELEMETRY_SCHEMA_VERSION;
+        if let Err(err) = sink.emit(now, &event) {
+            warn!(
+                harvest_id,
+                recipient_vm_id,
+                error = %err,
+                "failed to emit stranded-wake harvest event"
+            );
         }
     }
 
@@ -1117,6 +1294,10 @@ impl Dataplane {
             None => return,
         };
 
+        // Begin harvest-event context. From here, every early
+        // return must emit a failure event so every harvest attempt is recorded.
+        let harvest_ctx = self.begin_harvest(decision);
+
         if self.uses_kflux_path() {
             // ── kFlux path: direct handoff ──
             //
@@ -1130,7 +1311,12 @@ impl Dataplane {
             let staged_previous =
                 match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
                     Some(previous) => previous,
-                    None => return,
+                    None => {
+                        // Pre-actuate stage failure: no state change yet,
+                        // but emit so the aborted attempt is recorded.
+                        self.emit_harvest_failure(&harvest_ctx, "kflux_stage_wake_rejected");
+                        return;
+                    }
                 };
 
             // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
@@ -1147,6 +1333,8 @@ impl Dataplane {
                     decision.core_id,
                     staged_previous,
                 );
+                // kFlux ACTIVATE pre-stage failed after stage_wake.
+                self.emit_harvest_failure(&harvest_ctx, "kflux_actuate_staged_wake_failed");
                 return;
             }
 
@@ -1164,17 +1352,20 @@ impl Dataplane {
                     decision.core_id,
                     staged_previous,
                 );
+                // Donor park request rejected.
+                self.emit_harvest_failure(&harvest_ctx, "kflux_park_request_rejected");
                 return;
             }
 
             // 4. Spin-wait for guest ACK (timeout: bounded by the configured
             //    ParkAck wait window).
-            let park_acked = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
+            let park_ack_result = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
 
-            if !park_acked {
+            if let Err(park_err) = park_ack_result {
                 warn!(
                     donor_vm = decision.donor_vm,
                     donor_vcpu = decision.donor_vcpu,
+                    ?park_err,
                     "Park ACK timeout, skipping reallocation"
                 );
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
@@ -1183,6 +1374,14 @@ impl Dataplane {
                     decision.recipient_vcpu,
                     decision.core_id,
                     staged_previous,
+                );
+                // Park-ACK timeout on kFlux path. Under
+                // `cooperative-only`, `park_ack_failure_reason` remaps this
+                // to `cooperative_only_forced_preempt_disabled` so
+                // analysis can bucket ablation failures distinctly.
+                self.emit_harvest_failure(
+                    &harvest_ctx,
+                    park_ack_failure_reason(&park_err, "kflux_park_ack_timeout"),
                 );
                 return;
             }
@@ -1214,6 +1413,8 @@ impl Dataplane {
                     decision.core_id,
                     staged_previous,
                 );
+                // Post-ACK: kFlux staged wake did not complete.
+                self.emit_harvest_failure(&harvest_ctx, "kflux_staged_wake_incomplete");
                 return;
             }
         } else {
@@ -1226,16 +1427,27 @@ impl Dataplane {
                 decision.donor_vcpu,
                 decision.core_id,
             ) {
+                // Affinity path: donor park request rejected.
+                self.emit_harvest_failure(&harvest_ctx, "affinity_park_request_rejected");
                 return;
             }
 
-            let park_acked = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
+            let park_ack_result = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
 
-            if !park_acked {
+            if let Err(park_err) = park_ack_result {
                 warn!(
                     donor_vm = decision.donor_vm,
                     donor_vcpu = decision.donor_vcpu,
+                    ?park_err,
                     "Park ACK timeout, skipping reallocation"
+                );
+                // Affinity path: park-ACK timeout. Under
+                // `cooperative-only`, `park_ack_failure_reason` remaps this
+                // to `cooperative_only_forced_preempt_disabled` so
+                // analysis can bucket ablation failures distinctly.
+                self.emit_harvest_failure(
+                    &harvest_ctx,
+                    park_ack_failure_reason(&park_err, "affinity_park_ack_timeout"),
                 );
                 return;
             }
@@ -1247,6 +1459,8 @@ impl Dataplane {
                     decision.core_id,
                     "unpin failure",
                 );
+                // Affinity path: sched_setaffinity unpin failed.
+                self.emit_harvest_failure(&harvest_ctx, "affinity_unpin_failed");
                 return;
             }
 
@@ -1260,6 +1474,8 @@ impl Dataplane {
                             decision.core_id,
                             "recipient wake staging failure",
                         );
+                        // Affinity: recipient staging rejected after donor unpin.
+                        self.emit_harvest_failure(&harvest_ctx, "affinity_stage_wake_rejected");
                         return;
                     }
                 };
@@ -1282,6 +1498,8 @@ impl Dataplane {
                     decision.core_id,
                     "recipient wake actuation failure",
                 );
+                // Affinity: recipient pin (sched_setaffinity) failed.
+                self.emit_harvest_failure(&harvest_ctx, "affinity_actuate_staged_wake_failed");
                 return;
             }
 
@@ -1298,6 +1516,11 @@ impl Dataplane {
             decision.core_id,
         );
         self.maybe_warn_on_slow_reallocation(decision, started.elapsed());
+
+        // Emit the completed harvest event. One core per
+        // `actuate()` call today; the byte in the schema reserves room for
+        // future batched transfers.
+        self.emit_harvest_success(&harvest_ctx, 1);
     }
 
     fn maybe_warn_on_slow_reallocation(
@@ -1380,6 +1603,11 @@ impl Dataplane {
                         core,
                         "Auto-woke stranded 0-core VM"
                     );
+
+                    // Emit stranded-wake event.
+                    // No donor → donor_vm_id is the u32::MAX sentinel; analysis
+                    // scripts bucket these separately from donor harvests.
+                    self.emit_stranded_wake(vm_metrics.vm_id as u32);
                 }
             }
         }
@@ -1487,15 +1715,30 @@ impl Dataplane {
             .rollback_wake(vcpu_id, previous, core_id);
     }
 
-    fn wait_for_park_ack(&self, vm_idx: usize, vcpu_id: usize) -> bool {
+    /// Wait for the donor to acknowledge the park request.
+    ///
+    /// Returns `Ok(())` if the guest acked within the bounded timeout. Returns
+    /// `Err(TransitionError::ForcedPreemptDisabled)` under the
+    /// `cooperative-only` ablation build when the
+    /// guest did not reach a cooperative yield point before the timeout — in
+    /// default builds this same situation would be resolved by forced-preempt
+    /// IPI injection. Returns the sentinel `Err(TransitionError::IllegalTransition
+    /// { op: LifecycleOp::ConfirmPark, .. })` on the default build's timeout
+    /// path so callers receive a discriminated error instead of a plain bool.
+    /// See `docs/reference/cooperative-only-ablation.md` §3.2.
+    fn wait_for_park_ack(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+    ) -> std::result::Result<(), TransitionError> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(result) = self.test_hooks.park_wait_result {
             if result {
                 let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
-            } else {
-                let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+                return Ok(());
             }
-            return result;
+            let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+            return Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id));
         }
 
         #[cfg(any(test, feature = "testing"))]
@@ -1506,9 +1749,14 @@ impl Dataplane {
         #[cfg(not(any(test, feature = "testing")))]
         let timeout = hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT;
 
-        self.vms[vm_idx]
+        if self.vms[vm_idx]
             .control
             .bounded_wait_park_ack(vcpu_id, timeout)
+        {
+            Ok(())
+        } else {
+            Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id))
+        }
     }
 
     fn request_forced_park_with_yield_retry(

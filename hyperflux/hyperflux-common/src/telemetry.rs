@@ -146,3 +146,284 @@ impl Default for HarvestEvent {
 const _: () = assert!(core::mem::size_of::<HarvestEvent>() == HarvestEvent::BYTE_LEN);
 const _: () = assert!(core::mem::align_of::<HarvestEvent>() == 64);
 const _: () = assert!(TELEMETRY_SCHEMA_VERSION == 1);
+
+// ---------------------------------------------------------------------------
+// Unified-log emission.
+//
+// The `HarvestSink` trait + `FileSink` impl serialize `HarvestEvent` to the
+// per-run JSON-Lines log documented in `docs/reference/telemetry-format.md`.
+//
+// Writers are hand-rolled (no serde_json) to keep `hyperflux-common` free of
+// heavy deps. The JSON key order matches the table in §3.1 of the format doc;
+// the `reserved` padding field is intentionally NOT serialized (§3.1 and §7
+// of that doc).
+//
+// Thread-safety: emission happens from many call-sites on the dataplane
+// thread today and potentially from other threads in the future. The sink
+// wraps its writer in a `Mutex` so the trait object is `Send + Sync` by
+// construction.
+// ---------------------------------------------------------------------------
+
+/// Serialize a [`HarvestEvent`] into the unified-log JSON line form (without
+/// the trailing newline). Available in both `std` and `no_std` builds because
+/// the helper uses only `core::fmt` and a caller-owned string buffer.
+///
+/// `rdtsc_at_emit` is supplied by the caller — `hyperflux-common` deliberately
+/// does not reach for a TSC primitive so this helper stays dependency-free.
+/// In practice the Fluxion dataplane passes `host_tsc_now_fence()` at the
+/// point of emission.
+///
+/// Emits a single `schema_version` key per record (per the format doc §6)
+/// — the outer common field and the struct's inner field
+/// collapse to one value, which must always equal
+/// [`TELEMETRY_SCHEMA_VERSION`].
+pub fn serialize_harvest_event_jsonl(
+    event: &HarvestEvent,
+    rdtsc_at_emit: u64,
+    out: &mut alloc::string::String,
+) {
+    use core::fmt::Write as _;
+    let _ = write!(
+        out,
+        "{{\"kind\":\"harvest_event\",\"schema_version\":{sv},\"rdtsc_at_emit\":{rdtsc},\
+         \"harvest_id\":{hid},\"harvest_start_tsc\":{hs},\"harvest_end_tsc\":{he},\
+         \"recovery_point_tsc\":{rp},\"donor_vm_id\":{dv},\"recipient_vm_id\":{rv},\
+         \"donor_throughput_pre\":{tpre},\"donor_throughput_post\":{tpost},\
+         \"stall_count\":{stall},\"donor_throughput_during\":[",
+        sv = event.schema_version,
+        rdtsc = rdtsc_at_emit,
+        hid = event.harvest_id,
+        hs = event.harvest_start_tsc,
+        he = event.harvest_end_tsc,
+        rp = event.recovery_point_tsc,
+        dv = event.donor_vm_id,
+        rv = event.recipient_vm_id,
+        tpre = event.donor_throughput_pre,
+        tpost = event.donor_throughput_post,
+        stall = event.stall_count,
+    );
+    for (i, sample) in event.donor_throughput_during.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", sample);
+    }
+    let _ = write!(
+        out,
+        "],\"cores_transferred\":{ct}}}",
+        ct = event.cores_transferred
+    );
+    // Intentionally NOT emitting `event.reserved` ([u8; 39]): that field is
+    // cache-line padding (see `HarvestEvent` doc comment §Layout) and would
+    // otherwise leak 39 zero bytes into every record. Format doc §3.1 and §7
+    // pin this decision.
+}
+
+#[cfg(feature = "std")]
+extern crate alloc;
+#[cfg(not(feature = "std"))]
+extern crate alloc;
+
+/// Trait object interface for harvest-event emission.
+///
+/// Implementations MUST be `Send + Sync`. Emission happens off the
+/// latency-critical path (harvest volume is low), so the trait uses a shared
+/// reference and takes an owned `&HarvestEvent`.
+#[cfg(feature = "std")]
+pub trait HarvestSink: Send + Sync {
+    /// Append one harvest event to the sink. `rdtsc_at_emit` is the host TSC
+    /// sampled at the moment the caller decided to emit.
+    fn emit(&self, rdtsc_at_emit: u64, event: &HarvestEvent) -> std::io::Result<()>;
+}
+
+/// Append-only JSON-Lines file sink.
+///
+/// Creates parent directories on construction. Flushes per record because
+/// harvest volume is low (≤ a few per ms peak) and recovery from a mid-run
+/// crash should keep every published record on disk.
+#[cfg(feature = "std")]
+pub struct FileSink {
+    inner: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
+}
+
+#[cfg(feature = "std")]
+impl FileSink {
+    /// Open (or create) the telemetry log at `path` in append mode. Creates
+    /// any missing parent directories.
+    pub fn new<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)?;
+        Ok(Self {
+            inner: std::sync::Mutex::new(std::io::BufWriter::new(file)),
+        })
+    }
+
+    /// Force-flush the buffered writer. Callers normally do not need this —
+    /// `emit()` flushes per-record — but it is useful for teardown.
+    pub fn flush(&self) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut guard = self.inner.lock().expect("telemetry FileSink mutex poisoned");
+        guard.flush()
+    }
+}
+
+#[cfg(feature = "std")]
+impl HarvestSink for FileSink {
+    fn emit(&self, rdtsc_at_emit: u64, event: &HarvestEvent) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut line = alloc::string::String::with_capacity(512);
+        serialize_harvest_event_jsonl(event, rdtsc_at_emit, &mut line);
+        line.push('\n');
+        let mut guard = self.inner.lock().expect("telemetry FileSink mutex poisoned");
+        guard.write_all(line.as_bytes())?;
+        guard.flush()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TimingPoint stub.
+//
+// Emission is not wired yet. We freeze the struct shape and the
+// closed `phase` enum HERE so emission can be wired without re-negotiating
+// the format. The stub is gated behind the `timing-emit` Cargo feature,
+// defaulted off in this release; the default will flip once
+// emission is wired into dataplane + vmm.
+//
+// See `docs/reference/telemetry-format.md` §3.2 for the shape contract.
+// ---------------------------------------------------------------------------
+
+/// Closed set of timing phases recognized by the unified log.
+///
+/// Adding a variant is a schema-breaking change per
+/// `docs/reference/telemetry-format.md` §4 rule 4 and requires a bump of the
+/// per-kind `schema_version` for `timing_point` records.
+#[cfg(feature = "timing-emit")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingPhase {
+    Activate,
+    ParkRequest,
+    ParkAck,
+    Deactivate,
+    FullTransfer,
+    DataplaneLoop,
+    ForcedPreemptEntry,
+    ForcedPreemptExit,
+}
+
+/// Reserved timing-point record shape.
+///
+/// TODO: populate emission at the 8 phases enumerated by
+/// [`TimingPhase`]. This struct is the authoritative Rust-side shape; any
+/// rename here propagates to `docs/reference/telemetry-format.md` §3.2 in the
+/// same commit.
+#[cfg(feature = "timing-emit")]
+#[derive(Debug, Clone, Copy)]
+pub struct TimingPoint {
+    pub phase: TimingPhase,
+    pub rdtsc_start: u64,
+    pub rdtsc_end: u64,
+    pub cpu_id: u32,
+    pub vcpu_id: u32,
+}
+
+#[cfg(all(test, feature = "std"))]
+mod emitter_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    /// Round-trip sanity: emit one fake [`HarvestEvent`] → read file back →
+    /// parse as JSON (by inspection — this crate has no serde_json dep) →
+    /// verify the key fields landed with the right values.
+    #[test]
+    fn file_sink_round_trip_one_harvest_event() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hyperflux-telemetry-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp_dir.join("telemetry.jsonl");
+        // Remove any stale file from prior test runs.
+        let _ = std::fs::remove_file(&log_path);
+
+        let sink = FileSink::new(&log_path).expect("FileSink::new");
+
+        let mut event = HarvestEvent::new();
+        event.harvest_id = 42;
+        event.harvest_start_tsc = 1_000_000;
+        event.harvest_end_tsc = 1_003_000;
+        event.recovery_point_tsc = 1_004_250;
+        event.donor_vm_id = 3;
+        event.recipient_vm_id = 7;
+        event.donor_throughput_pre = 12_800;
+        event.donor_throughput_post = 12_540;
+        event.stall_count = 0;
+        event.donor_throughput_during =
+            [9600, 9420, 9380, 9410, 9500, 9540, 9610, 9650];
+        event.cores_transferred = 2;
+
+        sink.emit(1_003_123, &event).expect("emit");
+        sink.flush().expect("flush");
+        drop(sink);
+
+        let file = std::fs::File::open(&log_path).unwrap();
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "expected one line in {}", log_path.display());
+        // No second line expected.
+        let mut next = String::new();
+        assert_eq!(reader.read_line(&mut next).unwrap(), 0);
+
+        // The file writer terminates each record with a newline.
+        assert!(line.ends_with('\n'));
+        let line = line.trim_end_matches('\n');
+
+        // Discriminator + common fields.
+        assert!(line.starts_with("{\"kind\":\"harvest_event\","));
+        assert!(line.contains("\"schema_version\":1"));
+        assert!(line.contains("\"rdtsc_at_emit\":1003123"));
+
+        // HarvestEvent fields in §3.1 order.
+        assert!(line.contains("\"harvest_id\":42"));
+        assert!(line.contains("\"harvest_start_tsc\":1000000"));
+        assert!(line.contains("\"harvest_end_tsc\":1003000"));
+        assert!(line.contains("\"recovery_point_tsc\":1004250"));
+        assert!(line.contains("\"donor_vm_id\":3"));
+        assert!(line.contains("\"recipient_vm_id\":7"));
+        assert!(line.contains("\"donor_throughput_pre\":12800"));
+        assert!(line.contains("\"donor_throughput_post\":12540"));
+        assert!(line.contains("\"stall_count\":0"));
+        assert!(line.contains(
+            "\"donor_throughput_during\":[9600,9420,9380,9410,9500,9540,9610,9650]"
+        ));
+        assert!(line.contains("\"cores_transferred\":2"));
+
+        // `reserved` padding must NOT be serialized (format doc §3.1, §7).
+        assert!(!line.contains("\"reserved\""));
+
+        // Cleanup.
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    /// Pending-recovery sentinel serializes as the u64::MAX literal.
+    #[test]
+    fn harvest_event_serializes_recovery_pending_sentinel() {
+        let event = HarvestEvent::new(); // recovery_point_tsc = HARVEST_RECOVERY_PENDING
+        let mut out = String::new();
+        serialize_harvest_event_jsonl(&event, 0, &mut out);
+        assert!(
+            out.contains("\"recovery_point_tsc\":18446744073709551615"),
+            "expected u64::MAX sentinel in: {}",
+            out
+        );
+    }
+}

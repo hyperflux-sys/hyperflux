@@ -167,6 +167,8 @@ fn test_dataplane_with_optional_kflux(
             },
             3_200_000,
         ),
+        harvest_sink: None,
+        next_harvest_id: 0,
     }
 }
 
@@ -3082,4 +3084,521 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
         "error should mention exceeding the FluxOS-supported limit: {:?}",
         response
     );
+}
+
+// =============================================================================
+// Telemetry coverage regression test.
+//
+// Exercises N = 10 successful harvests against the non-live (mock-hooked)
+// dataplane and asserts:
+//   (a) The JSON-Lines sink contains exactly N `"kind":"harvest_event"`
+//       records — every harvest is attributed, over the subset of
+//       inline emission sites.
+//   (b) Every record carries `stall_count:0` — the mechanism guarantee
+//       (no stranded work), which the
+//       cooperative-donor fixture is expected to satisfy trivially because
+//       no guest work is enqueued in the test harness.
+//   (c) Every record carries the pinned `schema_version:1` field.
+//   (d) Running the same test twice back-to-back yields the same shape.
+//
+// Scope note: this regression covers the success-path emission site
+// (and the stranded-wake emit is exercised separately). The
+// recovery-queue sites are intentionally deferred; extending this
+// regression to cover them is left to the
+// follow-up slice that threads a harvest_id through `PendingDonorRestore`.
+// =============================================================================
+
+fn harvest_event_coverage_temp_log_path(tag: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hyperflux-harvest-coverage-{tag}-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp telemetry dir");
+    dir.join("telemetry.jsonl")
+}
+
+fn run_n_successful_harvests_with_sink(log_path: &Path, n: usize) {
+    // Two VMs, both with 1 vCPU. Start VM 0 Active on core 1, VM 1 Dormant.
+    let vm0 = test_vm(0, 101);
+    let vm1 = test_vm(1, 202);
+    vm0.vm
+        .control
+        .wake_on_core(0, 1)
+        .expect("activate VM 0 vcpu 0 on core 1");
+
+    let mut dataplane = test_dataplane(vec![1, 2], vec![vm0.vm, vm1.vm]);
+
+    // Mock the actuation primitives so the affinity path succeeds without a
+    // live kernel — mirrors `test_actuate_success_matches_final_states_for_affinity_and_kflux`.
+    dataplane.test_hooks.park_wait_result = Some(true);
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+
+    // Attach the unified-log FileSink.
+    let sink = hyperflux_common::telemetry::FileSink::new(log_path)
+        .expect("open FileSink for regression log");
+    dataplane.set_harvest_sink(Arc::new(sink));
+
+    // Alternate donor/recipient roles each iteration so the transferred core
+    // naturally returns to the other VM: iteration k parks the currently
+    // active VM and activates the currently parked one.
+    for i in 0..n {
+        let (donor, recipient) = if i % 2 == 0 { (0, 1) } else { (1, 0) };
+        let decision = ReallocationDecision {
+            donor_vm: donor,
+            donor_vcpu: 0,
+            recipient_vm: recipient,
+            recipient_vcpu: 0,
+            core_id: 1,
+        };
+        dataplane.actuate(&decision);
+    }
+}
+
+fn parse_telemetry_jsonl(log_path: &Path) -> Vec<String> {
+    let contents = std::fs::read_to_string(log_path).expect("read telemetry.jsonl");
+    contents
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.to_string())
+        .collect()
+}
+
+fn assert_harvest_event_regression_invariants(lines: &[String], expected_n: usize) {
+    // (a) Exactly N harvest_event records.
+    let harvest_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+    assert_eq!(
+        harvest_events.len(),
+        expected_n,
+        "expected {expected_n} harvest_event records, found {}. Full log:\n{}",
+        harvest_events.len(),
+        lines.join("\n"),
+    );
+
+    // (b) Every record has stall_count:0 (no-stranded-work guarantee under
+    //     the cooperative-donor fixture — no guest work is enqueued).
+    for line in &harvest_events {
+        assert!(
+            line.contains("\"stall_count\":0"),
+            "expected stall_count:0 in every harvest event. Offending line: {line}",
+        );
+        // (c) schema_version pinned at 1.
+        assert!(
+            line.contains("\"schema_version\":1"),
+            "expected schema_version:1 in every harvest event. Offending line: {line}",
+        );
+        // Every record must carry the key attribution fields. These are the
+        // sanity-checks that would fail if the emit helper regressed.
+        assert!(line.contains("\"harvest_id\":"));
+        assert!(line.contains("\"harvest_start_tsc\":"));
+        assert!(line.contains("\"harvest_end_tsc\":"));
+        assert!(line.contains("\"donor_vm_id\":"));
+        assert!(line.contains("\"recipient_vm_id\":"));
+        // Padding must not be serialized (format doc §3.1).
+        assert!(
+            !line.contains("\"reserved\""),
+            "reserved padding must not appear in the JSON output: {line}",
+        );
+    }
+}
+
+#[test]
+fn test_harvest_event_coverage_regression_one_hundred_percent_of_wired_sites() {
+    const N: usize = 10;
+    let log_path = harvest_event_coverage_temp_log_path("coverage");
+    let _ = std::fs::remove_file(&log_path);
+
+    run_n_successful_harvests_with_sink(&log_path, N);
+
+    let lines = parse_telemetry_jsonl(&log_path);
+    assert_harvest_event_regression_invariants(&lines, N);
+
+    // Cleanup.
+    let _ = std::fs::remove_file(&log_path);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+#[test]
+fn test_harvest_event_coverage_regression_is_stable_across_reruns() {
+    // Run (a) the same workload twice back-to-back (into two distinct logs)
+    // and verify both produce the same per-line invariants. This protects
+    // against flakes where the emitter depends on ambient state that would
+    // drift between runs.
+    const N: usize = 10;
+
+    let log_path_1 = harvest_event_coverage_temp_log_path("stable-1");
+    let log_path_2 = harvest_event_coverage_temp_log_path("stable-2");
+    let _ = std::fs::remove_file(&log_path_1);
+    let _ = std::fs::remove_file(&log_path_2);
+
+    run_n_successful_harvests_with_sink(&log_path_1, N);
+    run_n_successful_harvests_with_sink(&log_path_2, N);
+
+    let lines_1 = parse_telemetry_jsonl(&log_path_1);
+    let lines_2 = parse_telemetry_jsonl(&log_path_2);
+    assert_harvest_event_regression_invariants(&lines_1, N);
+    assert_harvest_event_regression_invariants(&lines_2, N);
+    assert_eq!(
+        lines_1.len(),
+        lines_2.len(),
+        "rerun produced a different record count ({} vs {})",
+        lines_1.len(),
+        lines_2.len(),
+    );
+
+    // Cleanup.
+    for p in [&log_path_1, &log_path_2] {
+        let _ = std::fs::remove_file(p);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+/// Regression anchor for the stranded-wake emission bucket.
+///
+/// Stranded wakes have no donor. The emit path therefore fills
+/// `donor_vm_id` with the `u32::MAX` sentinel so analysis scripts can bucket
+/// those events separately from real donor harvests. This test pins that
+/// contract: any refactor that changes the sentinel value must also update
+/// the analysis scripts in lockstep.
+#[test]
+fn test_stranded_wake_emits_sentinel_donor_vm_id() {
+    let log_path = harvest_event_coverage_temp_log_path("stranded");
+    let _ = std::fs::remove_file(&log_path);
+
+    // Single VM with 2 vCPUs. vCPU 0 is Parked with one runnable uThread
+    // stranded behind it; vCPU 1 is Dormant. The dataplane will auto-wake
+    // an inactive vCPU onto the free core.
+    let stranded = test_vm_with_vcpus(0, 101, 2);
+    let mut dataplane = test_dataplane(vec![7], vec![stranded.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+
+    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
+        .expect("open FileSink for stranded-wake regression");
+    dataplane.set_harvest_sink(Arc::new(sink));
+
+    let metrics = vec![VmMetrics::from_vcpus_with_priority(
+        0,
+        VmPriorityClass::LatencyCritical,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Parked,
+                core_id: None,
+                runqueue_depth: 3,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 15_000,
+                yield_count: 0,
+                steal_count: 0,
+            },
+            VcpuMetrics {
+                vcpu_id: 1,
+                state: VcpuState::Dormant,
+                core_id: None,
+                ..Default::default()
+            },
+        ],
+    )];
+
+    dataplane.wake_stranded_vms(&metrics);
+
+    let lines = parse_telemetry_jsonl(&log_path);
+    let stranded_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+
+    assert_eq!(
+        stranded_events.len(),
+        1,
+        "expected exactly one stranded-wake harvest event; got {}. Lines:\n{}",
+        stranded_events.len(),
+        lines.join("\n"),
+    );
+
+    // The load-bearing sentinel: u32::MAX = 4294967295.
+    assert!(
+        stranded_events[0].contains("\"donor_vm_id\":4294967295"),
+        "stranded-wake event must use u32::MAX sentinel for donor_vm_id. Got: {}",
+        stranded_events[0],
+    );
+    // Recipient = the stranded VM itself (id = 0).
+    assert!(
+        stranded_events[0].contains("\"recipient_vm_id\":0"),
+        "stranded-wake event must record recipient_vm_id. Got: {}",
+        stranded_events[0],
+    );
+    // Schema version pinned.
+    assert!(
+        stranded_events[0].contains("\"schema_version\":1"),
+        "stranded-wake event must carry schema_version:1. Got: {}",
+        stranded_events[0],
+    );
+    // cores_transferred = 1 for a successful wake.
+    assert!(
+        stranded_events[0].contains("\"cores_transferred\":1"),
+        "stranded-wake event must record cores_transferred:1. Got: {}",
+        stranded_events[0],
+    );
+
+    // Cleanup.
+    let _ = std::fs::remove_file(&log_path);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+// =============================================================================
+// Adversarial donor regression matrix (4 cells).
+//
+// Two fixtures (compute-bound, lock-holding) × two modes (HyperFlux full,
+// cooperative-only) = 4 regression cells. The full-mode cells (A, C) run on
+// the canonical regression surface and anchor the reclaim-success path for
+// each fixture. The cooperative-only cells (B, D) are `#[cfg]`-gated to the
+// `cooperative-only` feature — they exercise the ablation's failure
+// path and MUST be deterministic, non-hanging, and produce a
+// `HarvestEvent` failure record (cores_transferred:0,
+// recovery_point_tsc:HARVEST_RECOVERY_PENDING) through the normal emit path.
+//
+// The fixtures themselves (`hyperflux-guest-apps/examples/adversarial_donor_*.rs`)
+// are logical/named in these tests — the dataplane is exercised via the
+// mocked harness (same pattern as
+// `test_harvest_event_coverage_regression_*`). The mock injects a bounded
+// `park_wait_result` so the cooperative-only failure surfaces deterministically
+// as an `Err(TransitionError::ForcedPreemptDisabled)` (via the `cooperative-only`
+// gate) instead of hanging on a guest that never cooperatively yields.
+//
+// Runbook:
+//   A, C (full):             cargo test --features fluxion/testing -- \
+//                            test_adversarial_donor_.*_hyperflux_full
+//   B, D (cooperative-only): cargo test \
+//                            --features fluxion/testing,fluxion/cooperative-only \
+//                            -- test_adversarial_donor_.*_cooperative_only
+//
+// stall_count observation: in this mocked harness the pre-park
+// scheduler-queue snapshot is empty, so `stall_count` is 0 across all four
+// cells. Live measurements populate this from a live-guest
+// runqueue snapshot (see `docs/reference/cooperative-only-ablation.md` §3.1);
+// wiring that plumbing is a future extension of the harvest context.
+// This test suite asserts on the deterministic, non-zero-cost invariants
+// available today: presence of the failure record, correct sentinel values,
+// and no hang.
+// =============================================================================
+
+/// Shared scaffolding for the 4 adversarial-donor regression cells. Returns
+/// the list of parsed telemetry lines after running a single mocked
+/// `actuate()` with the given `park_wait_result` and optional kFlux path.
+fn run_adversarial_donor_mocked(
+    tag: &str,
+    park_wait_result: bool,
+    force_kflux: bool,
+) -> Vec<String> {
+    let vm0 = test_vm(0, 101);
+    let vm1 = test_vm(1, 202);
+    vm0.vm
+        .control
+        .wake_on_core(0, 1)
+        .expect("activate VM 0 vcpu 0 on core 1");
+
+    let mut dataplane = test_dataplane(vec![1, 2], vec![vm0.vm, vm1.vm]);
+    dataplane.test_hooks.park_wait_result = Some(park_wait_result);
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    if force_kflux {
+        dataplane.test_hooks.force_kflux = true;
+        dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+    }
+
+    let log_path = harvest_event_coverage_temp_log_path(tag);
+    let _ = std::fs::remove_file(&log_path);
+    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
+        .expect("open FileSink for adversarial-donor regression");
+    dataplane.set_harvest_sink(Arc::new(sink));
+
+    let decision = ReallocationDecision {
+        donor_vm: 0,
+        donor_vcpu: 0,
+        recipient_vm: 1,
+        recipient_vcpu: 0,
+        core_id: 1,
+    };
+
+    // Bounded guard: if any production-side change regresses the `cooperative-only` gate
+    // and the call starts blocking, fail loudly rather than hanging CI.
+    let actuate_started = Instant::now();
+    dataplane.actuate(&decision);
+    assert!(
+        actuate_started.elapsed() <= Duration::from_millis(500),
+        "adversarial-donor actuate() exceeded 500ms bound — cooperative-only \
+         gate regressed or test-hook wiring is broken",
+    );
+
+    let lines = parse_telemetry_jsonl(&log_path);
+
+    let _ = std::fs::remove_file(&log_path);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+
+    lines
+}
+
+/// Cell A: compute-bound adversarial donor × HyperFlux full. Forced-preempt
+/// is the primary reclaim mechanism; in this mocked harness we simulate the
+/// ack-arrived-in-time outcome that forced-preempt guarantees in production.
+/// Expected: harvest succeeds → one `HarvestEvent` with `cores_transferred:1`
+/// and `stall_count:0`.
+#[test]
+fn test_adversarial_donor_compute_hyperflux_full() {
+    let lines = run_adversarial_donor_mocked("adv-compute-full", true, false);
+
+    let harvest_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+    assert_eq!(
+        harvest_events.len(),
+        1,
+        "expected exactly one harvest_event (success) for compute-bound × full; got {}. \
+         Lines: {}",
+        harvest_events.len(),
+        lines.join("\n")
+    );
+    let event = harvest_events[0];
+    assert!(
+        event.contains("\"cores_transferred\":1"),
+        "compute-bound × full must report cores_transferred:1. Got: {event}"
+    );
+    assert!(
+        event.contains("\"stall_count\":0"),
+        "compute-bound × full must report stall_count:0 (stranded-work mechanism \
+         guarantee). Got: {event}"
+    );
+    assert!(event.contains("\"schema_version\":1"));
+}
+
+/// Cell C: lock-holding adversarial donor × HyperFlux full. In production, the
+/// lock-holder may extend yield gaps but the ACK-boundary steal path keeps stall_count=0
+/// (reclaim proceeds via forced-preempt). In the mocked harness we simulate
+/// that successful ack. Expected: identical shape to Cell A — one
+/// `HarvestEvent` with `cores_transferred:1` and `stall_count:0`.
+#[test]
+fn test_adversarial_donor_lock_holding_hyperflux_full() {
+    let lines = run_adversarial_donor_mocked("adv-lock-full", true, false);
+
+    let harvest_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+    assert_eq!(
+        harvest_events.len(),
+        1,
+        "expected exactly one harvest_event (success) for lock-holding × full; got {}. \
+         Lines: {}",
+        harvest_events.len(),
+        lines.join("\n")
+    );
+    let event = harvest_events[0];
+    assert!(
+        event.contains("\"cores_transferred\":1"),
+        "lock-holding × full must report cores_transferred:1. Got: {event}"
+    );
+    assert!(
+        event.contains("\"stall_count\":0"),
+        "lock-holding × full must report stall_count:0 (ACK-boundary steal \
+         preserves stall_count=0 even under lock contention). Got: {event}"
+    );
+    assert!(event.contains("\"schema_version\":1"));
+}
+
+/// Cell B: compute-bound adversarial donor × cooperative-only ablation.
+/// Under `--features cooperative-only`, the host skips the IPI
+/// injection, returns `ForcedPreemptDisabled` on park-ack
+/// timeout, and the guest installs the inert IDT handler. The mocked
+/// `park_wait_result = false` simulates the adversarial donor that never
+/// reaches a cooperative yield point. Expected: harvest FAILS → one
+/// `HarvestEvent` with `cores_transferred:0` and the
+/// `HARVEST_RECOVERY_PENDING` sentinel in `recovery_point_tsc`. This is the
+/// cooperative-only ablation's raw material. Test completes in bounded time — NOT a hang.
+#[cfg(feature = "cooperative-only")]
+#[test]
+fn test_adversarial_donor_compute_cooperative_only() {
+    let lines = run_adversarial_donor_mocked("adv-compute-coop", false, false);
+
+    let harvest_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+    assert_eq!(
+        harvest_events.len(),
+        1,
+        "expected exactly one harvest_event (failure) for compute-bound × \
+         cooperative-only; got {}. Lines: {}",
+        harvest_events.len(),
+        lines.join("\n")
+    );
+    let event = harvest_events[0];
+    assert!(
+        event.contains("\"cores_transferred\":0"),
+        "compute-bound × cooperative-only must report cores_transferred:0 \
+         (harvest failed — adversarial donor unreclaimable without \
+         forced-preempt). Got: {event}"
+    );
+    // u64::MAX = HARVEST_RECOVERY_PENDING sentinel.
+    assert!(
+        event.contains("\"recovery_point_tsc\":18446744073709551615"),
+        "compute-bound × cooperative-only must stamp recovery_point_tsc \
+         with the HARVEST_RECOVERY_PENDING sentinel. Got: {event}"
+    );
+    assert!(event.contains("\"schema_version\":1"));
+}
+
+/// Cell D: lock-holding adversarial donor × cooperative-only ablation.
+/// The lock contention turns every yield gap into a permanent stall under
+/// cooperative-only — the donor is definitionally non-reclaimable in this
+/// mode. The mocked `park_wait_result = false` simulates the stalled ack.
+/// Expected: harvest FAILS identically to Cell B. This cell plus Cell B form
+/// the two rows of the "Expected Failure Modes" table in
+/// `docs/reference/cooperative-only-ablation.md`.
+/// Test completes in bounded time — NOT a hang.
+#[cfg(feature = "cooperative-only")]
+#[test]
+fn test_adversarial_donor_lock_holding_cooperative_only() {
+    let lines = run_adversarial_donor_mocked("adv-lock-coop", false, false);
+
+    let harvest_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+    assert_eq!(
+        harvest_events.len(),
+        1,
+        "expected exactly one harvest_event (failure) for lock-holding × \
+         cooperative-only; got {}. Lines: {}",
+        harvest_events.len(),
+        lines.join("\n")
+    );
+    let event = harvest_events[0];
+    assert!(
+        event.contains("\"cores_transferred\":0"),
+        "lock-holding × cooperative-only must report cores_transferred:0 \
+         (lock-holder never reaches cooperative yield — donor \
+         unreclaimable). Got: {event}"
+    );
+    assert!(
+        event.contains("\"recovery_point_tsc\":18446744073709551615"),
+        "lock-holding × cooperative-only must stamp recovery_point_tsc \
+         with the HARVEST_RECOVERY_PENDING sentinel. Got: {event}"
+    );
+    assert!(event.contains("\"schema_version\":1"));
 }

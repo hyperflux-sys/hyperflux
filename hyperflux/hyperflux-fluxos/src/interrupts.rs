@@ -87,6 +87,20 @@ pub fn local_irq_enable() {
 }
 
 pub fn init_interrupts() {
+    // Cooperative-only ablation: under the
+    // `cooperative-only` feature the forced-preempt IDT vector is installed
+    // with an inert naked-asm stub that does nothing but `iretq`. This is
+    // the *functional disable* variant from
+    // `docs/reference/cooperative-only-ablation.md` §3.3 — the vector stays in
+    // the IDT so the ABI is stable and a stray IPI will not crash FluxOS,
+    // but the handler never dispatches into the scheduler. In practice the
+    // IPI is also never injected (see surface #1 in Fluxion), so the inert
+    // handler is belt-and-braces.
+    #[cfg(not(feature = "cooperative-only"))]
+    let handler_addr = forced_preempt_handler_entry as usize;
+    #[cfg(feature = "cooperative-only")]
+    let handler_addr = forced_preempt_handler_inert as usize;
+
     match IDT_INIT.compare_exchange(
         IDT_UNINITIALIZED,
         IDT_INITIALIZING,
@@ -94,8 +108,7 @@ pub fn init_interrupts() {
         Ordering::Acquire,
     ) {
         Ok(_) => unsafe {
-            IDT[FORCED_PREEMPT_VECTOR as usize] =
-                IdtEntry::new(forced_preempt_handler_entry as usize);
+            IDT[FORCED_PREEMPT_VECTOR as usize] = IdtEntry::new(handler_addr);
             IDT_INIT.store(IDT_READY, Ordering::Release);
         },
         Err(IDT_READY) => {}
@@ -114,6 +127,17 @@ pub fn init_interrupts() {
     unsafe {
         asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
     }
+}
+
+/// Inert forced-preempt handler used only under the `cooperative-only`
+/// ablation build. Returns immediately via `iretq`
+/// without touching the scheduler. Kept as a separate naked symbol so the
+/// default-build handler below is byte-identical across build modes.
+/// See `docs/reference/cooperative-only-ablation.md` §3.3.
+#[cfg(feature = "cooperative-only")]
+#[unsafe(naked)]
+unsafe extern "C" fn forced_preempt_handler_inert() -> ! {
+    core::arch::naked_asm!("iretq")
 }
 
 #[unsafe(naked)]

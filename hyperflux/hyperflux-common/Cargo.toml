@@ -9,5 +9,13 @@ description = "Shared types and constants for HyperFlux VMM"
 [features]
 default = ["std"]
 std = []
+# Reserves the `TimingPoint` emission shape. When disabled
+# (the default in this release) the struct and helpers exist but no emission
+# code is generated. The default flips once emission is wired.
+timing-emit = []
+# No-op stub so the workspace-level `--features cooperative-only` invocation
+# can include hyperflux-common without error. The ABI is unchanged under the
+# ablation. See `docs/reference/cooperative-only-ablation.md` §4.
+cooperative-only = []
 
 [dependencies]

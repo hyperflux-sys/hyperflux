@@ -1505,6 +1505,13 @@ impl ManagedVm {
 
     pub fn request_forced_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
         self.control.try_request_park(vcpu_id)?;
+        // Cooperative-only ablation: skip queueing
+        // the forced-preempt IPI so the guest only receives the cooperative
+        // `ParkRequest` command. An adversarial donor that never reaches a
+        // cooperative yield point will cause `wait_for_park_ack` to time out,
+        // surfacing `TransitionError::ForcedPreemptDisabled` in the dataplane.
+        // See `docs/reference/cooperative-only-ablation.md` §3.1.
+        #[cfg(not(feature = "cooperative-only"))]
         self.forced_preemption.request(vcpu_id);
         self.signal_vcpu_thread(vcpu_id);
         Ok(())

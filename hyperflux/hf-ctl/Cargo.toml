@@ -10,6 +10,12 @@ description = "hf-ctl: CLI tool for managing VMs through the Fluxion daemon"
 name = "hf-ctl"
 path = "src/main.rs"
 
+[features]
+# No-op stub so `cargo build --features cooperative-only` at workspace root
+# (with hf-ctl in default-members) is accepted. hf-ctl is unaffected by the
+# ablation. See `docs/reference/cooperative-only-ablation.md` §4.
+cooperative-only = []
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

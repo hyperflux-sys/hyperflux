@@ -27,6 +27,8 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "lc_spawn_cost_probe",
     "lc_microservice_pattern_a",
     "lc_microservice_pattern_b",
+    "adversarial_donor_compute",
+    "adversarial_donor_lock_holding",
     "many_threads",
     "stack_guard",
     "work_stealing",
@@ -123,7 +125,22 @@ fn build_fluxos(fluxos_dir: &PathBuf) {
     );
 
     println!("cargo:warning=Building hyperflux-fluxos...");
-    cargo_build(fluxos_dir, &["build", "--release"], "hyperflux-fluxos");
+    // Propagate the `cooperative-only` ablation feature from
+    // the outer hyperflux-vmm build into the fluxos sub-build. Cargo sets
+    // `CARGO_FEATURE_COOPERATIVE_ONLY=1` on the build.rs env when the outer
+    // crate is built with `--features cooperative-only`. The fluxos manifest
+    // declares a matching `cooperative-only` feature (interrupts.rs surface
+    // #3) so passing `--features cooperative-only` to the sub-invocation is
+    // sufficient; `exclude = ["hyperflux-fluxos"]` in the workspace root
+    // means feature unification does not cover this automatically. See
+    // `docs/reference/cooperative-only-ablation.md` §4.
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_COOPERATIVE_ONLY");
+    let cooperative_only = env::var_os("CARGO_FEATURE_COOPERATIVE_ONLY").is_some();
+    let mut args: Vec<&str> = vec!["build", "--release"];
+    if cooperative_only {
+        args.extend_from_slice(&["--features", "cooperative-only"]);
+    }
+    cargo_build(fluxos_dir, &args, "hyperflux-fluxos");
 }
 
 fn build_guest_apps(guest_apps_dir: &PathBuf) {
