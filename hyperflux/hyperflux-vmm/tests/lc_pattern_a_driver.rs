@@ -314,7 +314,7 @@ fn lc_pattern_a_poisson_smoke() {
 
     // Write artifact.
     let tag = format!("{}_seed{}", unix_ts_seconds(), SEED);
-    let path = write_artifact("poisson", &tag, &samples, &raw_e2e, &labels, &values);
+    let path = write_artifact("poisson", &tag, "a", &samples, &raw_e2e, &labels, &values);
     println!("lc_pattern_a_poisson_smoke: artifact {}", path.display());
 
     assert!(
@@ -467,6 +467,7 @@ fn lc_pattern_a_step_function_smoke() {
     let path = write_artifact(
         "step_function",
         &tag,
+        "a",
         &samples,
         &combined_e2e,
         &combined_labels,

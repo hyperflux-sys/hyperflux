@@ -177,6 +177,7 @@ pub fn results_dir(subdir: &str, tag: &str) -> PathBuf {
 pub fn write_artifact(
     subdir: &str,
     tag: &str,
+    pattern: &str,
     samples: &[RequestSample],
     e2e_cycles: &[u64],
     percentile_labels: &[&str],
@@ -191,6 +192,7 @@ pub fn write_artifact(
     s.push_str(&format!("  \"schema_version\": 1,\n"));
     s.push_str(&format!("  \"subdir\": \"{}\",\n", subdir));
     s.push_str(&format!("  \"tag\": \"{}\",\n", tag));
+    s.push_str(&format!("  \"pattern\": \"{}\",\n", pattern));
     s.push_str(&format!("  \"sample_count\": {},\n", samples.len()));
 
     s.push_str("  \"percentiles\": {\n");
