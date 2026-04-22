@@ -4,6 +4,7 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
+pub mod attached_dir;
 mod stack_pool;
 #[macro_use]
 pub mod serial;
@@ -26,6 +27,7 @@ mod thread_alloc;
 pub mod thread;
 pub mod time;
 
+pub use attached_dir::{AttachedDir, AttachedDirError, AttachedDirExt, AttachedFile, open_attached_dir};
 pub use sched::init_scheduler;
 pub use thread::{
     JoinHandle, JoinTimeoutError, JoinWaitError, TryJoinError, available_parallelism, current,

@@ -2,6 +2,7 @@
 
 pub const FORCED_PREEMPT_VECTOR: u8 = 0x20;
 
+pub mod attached_dir;
 pub mod bench_stats;
 pub mod control;
 pub mod layout;
@@ -11,6 +12,7 @@ pub mod tcache;
 pub mod telemetry;
 pub mod vmem;
 
+pub use attached_dir::*;
 pub use control::*;
 pub use layout::*;
 pub use metrics::*;

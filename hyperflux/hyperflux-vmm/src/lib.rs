@@ -1,3 +1,4 @@
+pub mod attached_dir;
 pub mod control;
 pub mod kflux;
 pub mod kvm;
@@ -10,6 +11,9 @@ pub mod regs;
 pub mod vcpu;
 pub mod vm;
 
+pub use attached_dir::{
+    AttachedDirConfigError, AttachedDirSpec, AttachedDirState, validate_attached_dirs,
+};
 pub use control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, VcpuState};
 pub use kflux::{KfluxHandle, KfluxShmCore};
 pub use orchestrator::{Orchestrator, OrchestratorConfig};

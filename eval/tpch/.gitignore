@@ -1,0 +1,6 @@
+# Generated dataset directories — regenerable, not committed.
+/dataset/
+/tmp-*/
+
+# Cargo build artifacts.
+/target/

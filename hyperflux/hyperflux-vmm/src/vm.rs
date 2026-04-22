@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::attached_dir::{AttachedDirSpec, AttachedDirState, validate_attached_dirs};
 use crate::control::{ControlPlane, VcpuState};
 use crate::kvm::{KvmContext, map_memory_region};
 use crate::loader::{ElfLoader, LoadedElf};
@@ -18,6 +19,7 @@ use hyperflux_common::{
     BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader,
     CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY,
     MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::NET_REGION_SIZE,
 };
@@ -34,6 +36,10 @@ pub struct VmConfig {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub config_blob: Vec<u8>,
+    /// Operator-supplied read-only host directories exposed to the guest via
+    /// the `attached_dir` subsystem. Empty by default; the subsystem is dormant
+    /// unless at least one spec is provided.
+    pub attached_dirs: Vec<AttachedDirSpec>,
 }
 
 impl Default for VmConfig {
@@ -45,7 +51,17 @@ impl Default for VmConfig {
             args: Vec::new(),
             env: Vec::new(),
             config_blob: Vec::new(),
+            attached_dirs: Vec::new(),
         }
+    }
+}
+
+impl VmConfig {
+    /// Enforce the `attached_dir` subsystem's VM-construction invariants
+    /// (count ≤ 4, label grammar, reserved-word rejection, uniqueness).
+    /// A misconfigured VM never starts.
+    pub fn validate_attached_dirs(&self) -> Result<()> {
+        validate_attached_dirs(&self.attached_dirs).map_err(|e| Error::InvalidConfig(e.to_string()))
     }
 }
 
@@ -106,6 +122,7 @@ pub struct Vm {
     config: VmConfig,
     pub control: ControlPlane,
     net: Arc<Mutex<NetBackend>>,
+    attached_dir: Arc<AttachedDirState>,
     tsc_offsets: Vec<i64>,
 }
 
@@ -250,6 +267,9 @@ impl Vm {
             )));
         }
 
+        // Reject malformed attachment sets before allocating anything.
+        config.validate_attached_dirs()?;
+
         let layout =
             MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_BOOT_STACK_SIZE)?;
 
@@ -326,6 +346,11 @@ impl Vm {
 
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr, config.host_tsc_khz);
         let net = Arc::new(Mutex::new(NetBackend::new(memory.host_addr, config.memory_size)));
+        let attached_dir =
+            AttachedDirState::new(&config.attached_dirs, memory.host_addr, config.memory_size)
+                .map_err(|e| {
+                    Error::InvalidConfig(format!("failed to open attached directory: {e}"))
+                })?;
 
         Ok(Self {
             _kvm_ctx: kvm_ctx,
@@ -335,6 +360,7 @@ impl Vm {
             config,
             control,
             net,
+            attached_dir,
             tsc_offsets,
         })
     }
@@ -431,6 +457,10 @@ impl Vm {
                         guest_vcpu_id, status
                     );
                     self.control.handle_io_status(guest_vcpu_id, status);
+                } else if port == ATTACHED_DIR_PORT {
+                    // `attached_dir` hypercall doorbell — service synchronously
+                    // from the vCPU thread. See `attached_dir::handle_doorbell`.
+                    self.attached_dir.handle_doorbell();
                 }
                 Ok(VmExit::IoOut {
                     vcpu_id,
@@ -474,6 +504,7 @@ impl Vm {
         let mut vcpus = std::mem::take(&mut self.vcpus);
         let control = std::mem::replace(&mut self.control, ControlPlane::empty());
         let net = self.net.clone();
+        let attached_dir = self.attached_dir.clone();
         let shutdown = AtomicBool::new(false);
         let shutdown_reason: Mutex<Option<ShutdownReason>> = Mutex::new(None);
         let (tx, rx) = mpsc::channel::<u8>();
@@ -486,6 +517,7 @@ impl Vm {
                 let tx = tx.clone();
                 let control = &control;
                 let net = net.clone();
+                let attached_dir = attached_dir.clone();
                 let shutdown = &shutdown;
                 let shutdown_reason = &shutdown_reason;
                 s.spawn(move || {
@@ -532,6 +564,12 @@ impl Vm {
                                     }
                                     shutdown.store(true, Ordering::Release);
                                     break;
+                                } else if port == ATTACHED_DIR_PORT {
+                                    // `attached_dir` hypercall doorbell. Runs
+                                    // inline in this vCPU thread; the host-side
+                                    // handle-table mutex is the only cross-vCPU
+                                    // serialization point.
+                                    attached_dir.handle_doorbell();
                                 } else if NetBackend::handles_port(port) {
                                     net.lock().unwrap().handle_io_out(port, &data);
                                 }
@@ -628,6 +666,13 @@ impl Vm {
             self.memory.host_addr,
             new_config.memory_size,
         )));
+        new_config.validate_attached_dirs()?;
+        self.attached_dir = AttachedDirState::new(
+            &new_config.attached_dirs,
+            self.memory.host_addr,
+            new_config.memory_size,
+        )
+        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
 
         // Re-init metrics blocks zeroed by MADV_DONTNEED (tsc_offsets persist from creation)
         for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
@@ -666,6 +711,13 @@ impl Vm {
             self.memory.host_addr,
             new_config.memory_size,
         )));
+        new_config.validate_attached_dirs()?;
+        self.attached_dir = AttachedDirState::new(
+            &new_config.attached_dirs,
+            self.memory.host_addr,
+            new_config.memory_size,
+        )
+        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
 
         for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
             crate::metrics::init_metrics_block(
@@ -692,6 +744,11 @@ impl Vm {
 
     pub fn net_backend(&self) -> Arc<Mutex<NetBackend>> {
         self.net.clone()
+    }
+
+    /// Access the per-VM `attached_dir` subsystem state (for tests + telemetry).
+    pub fn attached_dir(&self) -> &Arc<AttachedDirState> {
+        &self.attached_dir
     }
 
     pub fn num_vcpus(&self) -> usize {

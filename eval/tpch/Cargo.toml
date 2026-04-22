@@ -1,0 +1,22 @@
+[package]
+name = "tpch-dataset-gen"
+version = "0.1.0"
+edition = "2021"
+description = "TPC-H lineitem column-binary dataset generator (dummy + dbgen wrapper)"
+
+# Standalone crate — eval/tpch/ is NOT a member of the hyperflux/ workspace.
+# The hyperflux/ workspace is hermetic (system KVM crates, etc.) and eval
+# tooling dependencies (serde_json) must not leak into it.
+# This matches the pattern of eval/snapshots/Cargo.toml.
+#
+# Build:  cargo build --manifest-path eval/tpch/Cargo.toml
+# Test:   cargo test  --manifest-path eval/tpch/Cargo.toml
+# Run:    cargo run   --manifest-path eval/tpch/Cargo.toml -- --mode dummy --rows 1000 --out /tmp/tpch-out
+
+[[bin]]
+name = "tpch-dataset-gen"
+path = "src/main.rs"
+
+[dependencies]
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
