@@ -349,10 +349,16 @@ impl Vm {
         let binary_pd_count = ((binary_end - GUEST_CODE_START) / HUGE_PAGE_SIZE) as usize;
         let stack_pd_count = stack_pd_count(self.config.memory_size);
         let stack_pd_boundary = binary_end + stack_pd_count as u64 * HUGE_PAGE_SIZE;
-        if stack_pd_boundary + NET_REGION_SIZE > self.config.memory_size {
+        if stack_pd_boundary + NET_REGION_SIZE >= self.config.memory_size {
             return Err(Error::InvalidConfig(format!(
-                "binary too large for memory_size {:#x}: stack boundary {:#x} leaves no room for net region",
-                self.config.memory_size, stack_pd_boundary
+                "binary too large for memory_size {:#x}: stack boundary {:#x} leaves \
+                 {} byte(s) of heap before the net region — guest PAGE_ALLOCATOR would \
+                 init with zero usable pages",
+                self.config.memory_size,
+                stack_pd_boundary,
+                self.config
+                    .memory_size
+                    .saturating_sub(stack_pd_boundary + NET_REGION_SIZE)
             )));
         }
         finalize_binary_layout(&mut self.memory, binary_pd_count, stack_pd_count)?;
@@ -1046,6 +1052,17 @@ mod tests {
         let load_size = vm.config.memory_size - GUEST_CODE_START - NET_REGION_SIZE + HUGE_PAGE_SIZE;
         let err = vm.finalize_layout(load_size).unwrap_err().to_string();
         assert!(err.contains("binary too large"), "got: {err}");
+    }
+
+    #[test]
+    fn test_finalize_layout_rejects_zero_heap() {
+        let config = VmConfig {
+            memory_size: 0x800000, // 8 MB — exactly where stack_pd_boundary meets net_region_base
+            ..VmConfig::default()
+        };
+        let mut vm = Vm::new(config).unwrap();
+        let err = vm.finalize_layout(HUGE_PAGE_SIZE).unwrap_err().to_string();
+        assert!(err.contains("zero usable pages"), "got: {err}");
     }
 
     #[test]

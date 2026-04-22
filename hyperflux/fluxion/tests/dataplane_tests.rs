@@ -2208,9 +2208,9 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
         return;
     };
 
-    let mut dataplane = test_dataplane_with_warm_pool(vec![0, 1], 8 * 1024 * 1024, 2);
+    let mut dataplane = test_dataplane_with_warm_pool(vec![0, 1], 32 * 1024 * 1024, 2);
 
-    let create = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 0, Some(1), false);
+    let create = dataplane.cmd_create(2, 32, VmPriorityClass::BestEffort, 0, Some(1), false);
     assert!(create.success, "warm create failed: {:?}", create.message);
     assert_eq!(
         create.data.as_ref().and_then(|data| data["warm"].as_bool()),
@@ -2871,7 +2871,7 @@ fn test_cmd_boot_default_zero_guarantee_zero_initial_starts_dormant() {
     };
 
     let mut dataplane = test_dataplane(vec![7], Vec::new());
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, false);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None, false);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2904,7 +2904,7 @@ fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
     let mut dataplane = test_dataplane(vec![7], Vec::new());
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None, true);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2946,7 +2946,7 @@ fn test_cmd_boot_autostart_can_fall_back_to_zero_when_capacity_is_unavailable() 
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
     dataplane.next_vm_id = 1;
 
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None, true);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
@@ -3017,7 +3017,7 @@ fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1, Some(1), false);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::LatencyCritical, 1, Some(1), false);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
