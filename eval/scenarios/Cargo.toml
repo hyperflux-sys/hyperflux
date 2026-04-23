@@ -44,3 +44,8 @@ eval-snapshots = { path = "../snapshots" }
 # RequestSample struct, so the scenario LC adapter and the legacy
 # hyperflux-vmm smoke drivers stay in cadence.
 eval-lc-common = { path = "../lc-common" }
+
+# tpch-dataset-gen provides drain helpers (DrainRecord, DrainResult,
+# connect_drain, read_drain) + WorkloadMetric for the TPC-H adapter.
+# Extracted from selfloop_driver.rs.
+tpch-dataset-gen = { path = "../tpch" }

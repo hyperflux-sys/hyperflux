@@ -318,3 +318,118 @@ impl TelemetrySink for WorkloadMetricFileSink {
         let _ = guard.flush();
     }
 }
+
+// ── Mode B drain helpers ──────────────────────────────────────────────────────
+//
+// Extracted from `eval/tpch/src/bin/selfloop_driver.rs` so that the scenario
+// adapter (`eval/scenarios/src/workloads/tpch.rs`) and the standalone
+// `tpch-selfloop-driver` binary share one implementation.
+
+/// One parsed `PerQueryMetric` record extracted from a Mode B drain packet.
+///
+/// Mirrors the guest's `tpch_common::PerQueryMetric` layout but on the host
+/// side where it is deserialized from the binary TCP stream.
+#[derive(Debug, Clone)]
+pub struct DrainRecord {
+    /// Sequential query index within the run (0-based).
+    pub seq: u32,
+    /// Guest TSC at the moment the query was submitted.
+    pub submit_tsc: u64,
+    /// Guest TSC immediately before the scan began.
+    pub exec_start_tsc: u64,
+    /// Guest TSC immediately after the scan returned.
+    pub exec_end_tsc: u64,
+}
+
+/// Result of a complete Mode B drain operation (one guest self-loop run).
+#[derive(Debug)]
+pub struct DrainResult {
+    /// `QUERY_KIND_Q1` (1) or `QUERY_KIND_Q6` (2).
+    pub query_kind: u32,
+    /// Total elapsed TSC ticks for the self-loop run.
+    pub total_wall_tsc: u64,
+    /// Per-query timing records in sequence order.
+    pub records: Vec<DrainRecord>,
+}
+
+// Internal constants — mirror `tpch_common` and `selfloop_driver.rs`.
+const SELFLOOP_DRAIN_MAGIC: &[u8] = b"SELFLOOP";
+const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 1;
+
+/// Connect to `127.0.0.1:port` by polling every 50 ms until connected or
+/// `timeout` elapses.
+///
+/// Returns `None` if no connection could be established within `timeout`.
+pub fn connect_drain(port: u16, timeout: std::time::Duration) -> Option<std::net::TcpStream> {
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    let addr: SocketAddr = format!("127.0.0.1:{}", port)
+        .parse()
+        .expect("loopback addr");
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)) {
+            Ok(s) => return Some(s),
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Parse a complete Mode B drain packet from an already-connected `TcpStream`.
+///
+/// Reads the 32-byte `DrainHeader`, verifies magic + schema version, then
+/// reads `record_count × 32-byte PerQueryMetric` records.
+///
+/// Returns `Err(String)` on short read, bad magic, or unsupported schema.
+pub fn read_drain(stream: &mut std::net::TcpStream) -> Result<DrainResult, String> {
+    let mut hdr = [0u8; 32];
+    if !drain_read_exact(stream, &mut hdr) {
+        return Err("failed to read 32-byte drain header".into());
+    }
+
+    if &hdr[0..8] != SELFLOOP_DRAIN_MAGIC {
+        return Err(format!("bad drain magic: {:?}", &hdr[0..8]));
+    }
+    let schema_version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if schema_version != SELFLOOP_DRAIN_SCHEMA_VERSION {
+        return Err(format!("unsupported drain schema_version {}", schema_version));
+    }
+    let query_kind     = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    let record_count   = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    // hdr[20..24] = _pad (ignored)
+    let total_wall_tsc = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+
+    let mut records = Vec::with_capacity(record_count as usize);
+    for _ in 0..record_count {
+        let mut rec = [0u8; 32];
+        if !drain_read_exact(stream, &mut rec) {
+            return Err("failed to read PerQueryMetric record".into());
+        }
+        let seq            = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        // rec[4..8] = _pad (ignored)
+        let submit_tsc     = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let exec_start_tsc = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+        let exec_end_tsc   = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+        records.push(DrainRecord { seq, submit_tsc, exec_start_tsc, exec_end_tsc });
+    }
+
+    Ok(DrainResult { query_kind, total_wall_tsc, records })
+}
+
+/// Read exactly `buf.len()` bytes from the stream. Returns `false` on EOF or error.
+fn drain_read_exact(stream: &mut std::net::TcpStream, buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    let mut got = 0;
+    while got < buf.len() {
+        match stream.read(&mut buf[got..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n)          => got += n,
+        }
+    }
+    true
+}

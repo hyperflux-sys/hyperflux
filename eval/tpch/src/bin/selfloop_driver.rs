@@ -32,22 +32,21 @@
 //! One `WorkloadMetric` object per line, in the format of `docs/reference/telemetry-format.md`.
 
 use std::fs;
-use std::io::{BufWriter, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tpch_dataset_gen::{WorkloadMetric, WORKLOAD_METRIC_SCHEMA_VERSION};
+use tpch_dataset_gen::{
+    WorkloadMetric, WORKLOAD_METRIC_SCHEMA_VERSION,
+    connect_drain, read_drain,
+};
 
 // ── Drain protocol constants (mirror of tpch_common) ─────────────────────────
 
-const Q1_SELFLOOP_DRAIN_PORT: u16   = 9093;
-const Q6_SELFLOOP_DRAIN_PORT: u16   = 9094;
-const QUERY_KIND_Q1: u32            = 1;
-const QUERY_KIND_Q6: u32            = 2;
-const SELFLOOP_DRAIN_MAGIC: &[u8]   = b"SELFLOOP";
-const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 1;
+const Q1_SELFLOOP_DRAIN_PORT: u16 = 9093;
+const Q6_SELFLOOP_DRAIN_PORT: u16 = 9094;
+const QUERY_KIND_Q1: u32          = 1;
+const QUERY_KIND_Q6: u32          = 2;
 
 // ── Query type ────────────────────────────────────────────────────────────────
 
@@ -187,80 +186,7 @@ fn make_config_dir(queries: u32, duration_ms: u64) -> PathBuf {
     dir
 }
 
-// ── TCP helpers ───────────────────────────────────────────────────────────────
-
-/// Poll `127.0.0.1:port` every 50 ms until connected or `timeout` expires.
-fn connect_drain(port: u16, timeout: Duration) -> Option<TcpStream> {
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-    let deadline = Instant::now() + timeout;
-    loop {
-        match TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
-            Ok(s) => return Some(s),
-            Err(_) => {}
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Read exactly `buf.len()` bytes.  Returns false on short read / EOF / error.
-fn read_exact(stream: &mut TcpStream, buf: &mut [u8]) -> bool {
-    let mut got = 0;
-    while got < buf.len() {
-        match stream.read(&mut buf[got..]) {
-            Ok(0) | Err(_) => return false,
-            Ok(n)          => got += n,
-        }
-    }
-    true
-}
-
-// ── Drain parser ──────────────────────────────────────────────────────────────
-
-struct DrainRecord {
-    seq:            u32,
-    submit_tsc:     u64,
-    exec_start_tsc: u64,
-    exec_end_tsc:   u64,
-}
-
-/// Read and parse the binary drain packet.
-/// Returns `(query_kind, total_wall_tsc, records)`.
-fn read_drain_packet(stream: &mut TcpStream) -> Result<(u32, u64, Vec<DrainRecord>), String> {
-    let mut hdr = [0u8; 32];
-    if !read_exact(stream, &mut hdr) {
-        return Err("failed to read 32-byte drain header".into());
-    }
-
-    if &hdr[0..8] != SELFLOOP_DRAIN_MAGIC {
-        return Err(format!("bad drain magic: {:?}", &hdr[0..8]));
-    }
-    let schema_version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    if schema_version != SELFLOOP_DRAIN_SCHEMA_VERSION {
-        return Err(format!("unsupported schema_version {}", schema_version));
-    }
-    let query_kind     = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-    let record_count   = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
-    // hdr[20..24] = _pad (ignored)
-    let total_wall_tsc = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
-
-    let mut records = Vec::with_capacity(record_count as usize);
-    for _ in 0..record_count {
-        let mut rec = [0u8; 32];
-        if !read_exact(stream, &mut rec) {
-            return Err("failed to read PerQueryMetric record".into());
-        }
-        let seq            = u32::from_le_bytes(rec[0..4].try_into().unwrap());
-        // rec[4..8] = _pad (ignored)
-        let submit_tsc     = u64::from_le_bytes(rec[8..16].try_into().unwrap());
-        let exec_start_tsc = u64::from_le_bytes(rec[16..24].try_into().unwrap());
-        let exec_end_tsc   = u64::from_le_bytes(rec[24..32].try_into().unwrap());
-        records.push(DrainRecord { seq, submit_tsc, exec_start_tsc, exec_end_tsc });
-    }
-    Ok((query_kind, total_wall_tsc, records))
-}
+// TCP helpers and drain parser extracted to tpch_dataset_gen::connect_drain / read_drain.
 
 // ── Telemetry writer ──────────────────────────────────────────────────────────
 
@@ -340,8 +266,8 @@ fn main() {
     eprintln!("tpch-selfloop-driver: drain connected");
 
     // ── 4. Parse drain packet ─────────────────────────────────────────────────
-    let (query_kind, total_wall_tsc, records) = match read_drain_packet(&mut stream) {
-        Ok(t)    => t,
+    let drain = match read_drain(&mut stream) {
+        Ok(d)    => d,
         Err(msg) => {
             eprintln!("error: drain parse failed: {}", msg);
             let _ = fs::remove_dir_all(&config_dir);
@@ -350,30 +276,30 @@ fn main() {
     };
     drop(stream);
 
-    if query_kind != args.query.query_kind() {
+    if drain.query_kind != args.query.query_kind() {
         eprintln!(
             "error: drain query_kind={} ≠ expected {} (--query {:?})",
-            query_kind, args.query.query_kind(), args.query
+            drain.query_kind, args.query.query_kind(), args.query
         );
         let _ = fs::remove_dir_all(&config_dir);
         std::process::exit(1);
     }
-    if records.len() > args.queries as usize {
+    if drain.records.len() > args.queries as usize {
         eprintln!(
             "error: drain record_count {} > --queries {}",
-            records.len(), args.queries
+            drain.records.len(), args.queries
         );
         let _ = fs::remove_dir_all(&config_dir);
         std::process::exit(1);
     }
     eprintln!(
         "tpch-selfloop-driver: drain ok — {} records, total_wall_tsc={}",
-        records.len(), total_wall_tsc
+        drain.records.len(), drain.total_wall_tsc
     );
 
     // ── 5. Emit WorkloadMetric JSONL ──────────────────────────────────────────
     let target = args.query.target_name();
-    for rec in &records {
+    for rec in &drain.records {
         let metric = WorkloadMetric {
             kind:           "workload_metric".to_string(),
             schema_version: WORKLOAD_METRIC_SCHEMA_VERSION,
@@ -398,7 +324,7 @@ fn main() {
 
     println!(
         "tpch-selfloop-driver: done — {} records → {}",
-        records.len(),
+        drain.records.len(),
         telemetry_path.display()
     );
 

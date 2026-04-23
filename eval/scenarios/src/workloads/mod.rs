@@ -37,8 +37,10 @@ use std::time::Duration;
 
 use crate::config::{ActuationMode, LcPattern, VmConfig, VmRole};
 
+pub mod adversarial;
 pub mod lc;
 pub mod noop;
+pub mod tpch;
 
 /// Implemented by per-workload adapters under
 /// `eval/scenarios/src/workloads/`. Each adapter owns the
@@ -219,12 +221,18 @@ impl WorkloadFactory for DefaultFactory {
                 let adapter = lc::LcWorkload::from_vm(vm, self.lc_pattern)?;
                 Ok(Box::new(adapter))
             }
-            WorkloadKind::TpchSelfloop { .. } => Err(WorkloadError::NotImplemented(
-                "tpch_selfloop (adapter pending)",
-            )),
-            WorkloadKind::AdversarialDonor { .. } => Err(WorkloadError::NotImplemented(
-                "adversarial_donor (adapter pending)",
-            )),
+            WorkloadKind::TpchSelfloop { queries, sf, dataset_dir_override } => {
+                let adapter = tpch::TpchWorkload::new(
+                    queries,
+                    *sf,
+                    dataset_dir_override.clone(),
+                );
+                Ok(Box::new(adapter))
+            }
+            WorkloadKind::AdversarialDonor { variant } => {
+                let adapter = adversarial::AdversarialWorkload::new(*variant);
+                Ok(Box::new(adapter))
+            }
         }
     }
 }
