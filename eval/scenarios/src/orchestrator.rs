@@ -250,12 +250,8 @@ impl Orchestrator {
         };
 
         // ── Step 8: finalize (flush, summary, manifest rewrite) ────
-        let counts = snapshot::finalize(
-            &paths,
-            self.actuation_mode,
-            self.lc_pattern,
-            vm_id_mappings,
-        )?;
+        let counts =
+            snapshot::finalize(&paths, self.actuation_mode, self.lc_pattern, vm_id_mappings)?;
         guard.disarm();
 
         let elapsed = started.elapsed();
@@ -300,10 +296,7 @@ fn build_context(
 
 /// Build the optional workload-metric sink handle to hand to adapters.
 /// `None` when the scenario disables workload-metric emission.
-fn adapter_sink(
-    scenario: &Scenario,
-    paths: &SnapshotPaths,
-) -> Option<Arc<dyn WorkloadMetricSink>> {
+fn adapter_sink(scenario: &Scenario, paths: &SnapshotPaths) -> Option<Arc<dyn WorkloadMetricSink>> {
     if scenario.telemetry.emit_workload_metrics {
         Some(paths.sink.clone() as Arc<dyn WorkloadMetricSink>)
     } else {
@@ -313,10 +306,7 @@ fn adapter_sink(
 
 /// Build the optional harvest sink handle to hand to the daemon.
 /// `None` when the scenario disables harvest-event emission.
-fn harvest_sink(
-    scenario: &Scenario,
-    paths: &SnapshotPaths,
-) -> Option<Arc<dyn HarvestSink>> {
+fn harvest_sink(scenario: &Scenario, paths: &SnapshotPaths) -> Option<Arc<dyn HarvestSink>> {
     if scenario.telemetry.emit_harvest_events {
         Some(paths.sink.clone() as Arc<dyn HarvestSink>)
     } else {
@@ -425,7 +415,7 @@ fn run_full_drivers(
         Vec::new();
     let mut vm_id_mappings: Vec<eval_snapshots::VmIdMapping> = Vec::new();
 
-    for (slot_id, adapter) in adapters {
+    for (slot_id, mut adapter) in adapters {
         let vm = scenario
             .vms
             .iter()
@@ -433,7 +423,7 @@ fn run_full_drivers(
             .expect("adapter vm id always matches scenario vms")
             .clone();
 
-        let vm_id = maybe_create_and_boot(&daemon, &vm, adapter.as_ref())?;
+        let vm_id = maybe_create_and_boot(&daemon, &vm, adapter.as_mut(), duration)?;
         vm_id_mappings.push(snapshot::vm_id_mapping(
             vm.id.clone(),
             vm_id,
@@ -450,7 +440,6 @@ fn run_full_drivers(
             lc_pattern,
             actuation_mode,
         );
-        let mut adapter = adapter;
         let slot_label = slot_id.clone();
         let handle = thread::Builder::new()
             .name(format!("driver-{}", slot_label))
@@ -502,19 +491,24 @@ fn run_full_drivers(
 /// Best-effort VM create + boot against the daemon. Returns the
 /// daemon-assigned VM ID, or `None` if the adapter opted out of VM
 /// creation (noop/host-side workloads).
+///
+/// Takes `&mut dyn Workload` + the scenario duration so
+/// adapters can materialize host-side `attached_dirs` (e.g. TPC-H's
+/// `run.cfg` temp dir) sized to the scenario before Boot is sent.
 fn maybe_create_and_boot(
     daemon: &FluxionDaemonHandle,
     vm: &VmConfig,
-    adapter: &dyn Workload,
+    adapter: &mut dyn Workload,
+    duration: Duration,
 ) -> Result<Option<usize>, OrchestratorError> {
-    // Build a probe context to query guest_elf. A fully-populated
-    // context isn't needed here; the adapter only uses VmConfig-derived
-    // fields to pick its binary.
+    // Build a probe context carrying the scenario duration. Adapters
+    // that need to size a `run.cfg` to the scenario (TPC-H) key on
+    // this; adapters that only inspect VmConfig-derived fields ignore.
     let probe_ctx = WorkloadContext {
         vm_id: None,
         scenario_vm_id: vm.id.clone(),
         role: vm.role,
-        duration: Duration::from_secs(0),
+        duration,
         stop_flag: Arc::new(AtomicBool::new(false)),
         snapshot_dir: PathBuf::new(),
         telemetry_sink: None,
@@ -524,6 +518,11 @@ fn maybe_create_and_boot(
     let Some(elf_path) = adapter.guest_elf(&probe_ctx) else {
         return Ok(None);
     };
+
+    // Query attached_dirs AFTER guest_elf confirmed we intend to boot,
+    // so adapters that materialize host state only pay the cost when
+    // the VM is actually being created.
+    let attached_dirs = adapter.attached_dirs(&probe_ctx)?;
 
     let priority = match vm.role {
         VmRole::LatencyCritical => VmPriorityClass::LatencyCritical,
@@ -558,6 +557,7 @@ fn maybe_create_and_boot(
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
         elf_path: elf_path.to_string_lossy().into_owned(),
+        attached_dirs,
     });
     if !boot_resp.success {
         return Err(OrchestratorError::DaemonBootFailed(format!(

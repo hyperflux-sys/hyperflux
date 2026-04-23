@@ -751,6 +751,30 @@ impl Vm {
         &self.attached_dir
     }
 
+    /// Replace the `attached_dir` subsystem state with a fresh set of
+    /// specs, rebuilding only the attachment table + handle state.
+    ///
+    /// Intended to be called **after** `Vm::new()` but **before** any
+    /// vCPU thread is started, so in-flight guest hypercalls observe
+    /// the new table atomically from the host side. The VM's memory,
+    /// net backend, control plane, and vCPU fds are all preserved.
+    ///
+    /// Used by the Fluxion daemon to thread `ApiCommand::Boot`-supplied
+    /// `attached_dirs` into an already-created VM — this
+    /// keeps the daemon's Create-then-Boot two-step lifecycle intact
+    /// without forcing the operator to wire attached dirs into Create.
+    pub fn set_attached_dirs(&mut self, specs: Vec<AttachedDirSpec>) -> Result<()> {
+        self.config.attached_dirs = specs;
+        self.config.validate_attached_dirs()?;
+        self.attached_dir = AttachedDirState::new(
+            &self.config.attached_dirs,
+            self.memory.host_addr,
+            self.config.memory_size,
+        )
+        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
+        Ok(())
+    }
+
     pub fn num_vcpus(&self) -> usize {
         self.config.num_vcpus
     }

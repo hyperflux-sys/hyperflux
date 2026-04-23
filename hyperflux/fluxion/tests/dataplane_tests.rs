@@ -2228,6 +2228,7 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
     let boot = dataplane.cmd_boot(
         vm_id,
         elf_path.to_str().expect("transfer_recipient path utf8"),
+        Vec::new(),
     );
     assert!(boot.success, "warm boot failed: {:?}", boot.message);
     assert_eq!(
@@ -2883,7 +2884,7 @@ fn test_cmd_boot_default_zero_guarantee_zero_initial_starts_dormant() {
         .and_then(|value| value.as_u64())
         .expect("create response vm_id") as usize;
 
-    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"));
+    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(response.success, "cmd_boot failed: {:?}", response);
     assert_eq!(
         response
@@ -2916,7 +2917,7 @@ fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
         .and_then(|value| value.as_u64())
         .expect("create response vm_id") as usize;
 
-    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"));
+    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(response.success, "cmd_boot failed: {:?}", response);
     assert_eq!(
         response
@@ -2951,7 +2952,7 @@ fn test_cmd_boot_autostart_can_fall_back_to_zero_when_capacity_is_unavailable() 
     let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None, true);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
-    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
+    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(response.success, "cmd_boot failed: {:?}", response);
     assert_eq!(
         response
@@ -2985,7 +2986,7 @@ fn test_cmd_boot_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
     let create = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1, Some(1), false);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
-    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
+    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(!response.success);
     assert!(
         response
@@ -3022,7 +3023,7 @@ fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
     let create = dataplane.cmd_create(1, 32, VmPriorityClass::LatencyCritical, 1, Some(1), false);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
-    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"));
+    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(response.success, "cmd_boot failed: {:?}", response);
     assert_eq!(
         response

@@ -43,7 +43,12 @@ pub const RESERVED_LABELS: &[&str] = &["host", "system", "boot", "self", "root"]
 /// Operator-supplied attachment specification: a label plus a host-side
 /// directory path. The label is what the guest will request via
 /// `open_attached_dir(label)`; the path is what the host chroots into.
-#[derive(Debug, Clone)]
+///
+/// Implements `Serialize`/`Deserialize` so the spec can travel over the
+/// Fluxion control-plane JSON wire as part of `ApiCommand::Boot`
+/// commands. PathBuf serializes as the host path string; callers
+/// are responsible for using paths the daemon process can resolve.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AttachedDirSpec {
     pub label: String,
     pub host_path: PathBuf,

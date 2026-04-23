@@ -337,6 +337,7 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
         elf_path: simple_boot.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
     });
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
 
@@ -420,6 +421,7 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
         elf_path: simple_boot.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
     });
     assert!(
         boot_resp.success,
@@ -497,6 +499,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
         elf_path: probe.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
     });
     assert!(
         boot_resp.success,
@@ -586,12 +589,14 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     let boot0 = daemon.send_cmd(&ApiCommand::Boot {
         vm_id: vm0_id,
         elf_path: probe.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
     });
     assert!(boot0.success, "Boot VM0 failed: {:?}", boot0.message);
 
     let boot1 = daemon.send_cmd(&ApiCommand::Boot {
         vm_id: vm1_id,
         elf_path: probe.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
     });
     assert!(boot1.success, "Boot VM1 failed: {:?}", boot1.message);
 
@@ -689,6 +694,7 @@ fn test_daemon_e2e_net_listener_affinity() {
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
         elf_path: listener_guest.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
     });
     assert!(
         boot_resp.success,
@@ -777,6 +783,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
         elf_path: probe.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
     });
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
 

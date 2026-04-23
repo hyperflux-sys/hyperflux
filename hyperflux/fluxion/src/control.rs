@@ -12,6 +12,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use hyperflux_vmm::AttachedDirSpec;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
@@ -42,7 +43,18 @@ pub enum ApiCommand {
         autostart: bool,
     },
     /// Load an ELF binary and boot a VM.
-    Boot { vm_id: usize, elf_path: String },
+    ///
+    /// `attached_dirs` is an optional list of host directories exposed
+    /// to the guest via the `attached_dir` subsystem. Defaults to the
+    /// empty vector to preserve wire-compatibility with older
+    /// clients; when empty, the daemon leaves the VM's
+    /// attachment table untouched and the subsystem is dormant.
+    Boot {
+        vm_id: usize,
+        elf_path: String,
+        #[serde(default)]
+        attached_dirs: Vec<AttachedDirSpec>,
+    },
     /// Destroy a running VM.
     Destroy { vm_id: usize },
     /// List all managed VMs.
@@ -348,9 +360,45 @@ mod tests {
         let json = r#"{"cmd":"boot","vm_id":0,"elf_path":"/abs/path/to/app"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Boot { vm_id, elf_path } => {
+            ApiCommand::Boot {
+                vm_id,
+                elf_path,
+                attached_dirs,
+            } => {
                 assert_eq!(vm_id, 0);
                 assert_eq!(elf_path, "/abs/path/to/app");
+                assert!(
+                    attached_dirs.is_empty(),
+                    "legacy wire must default attached_dirs to empty"
+                );
+            }
+            _ => panic!("Expected Boot command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_boot_command_with_attached_dirs() {
+        let json = r#"{
+            "cmd":"boot",
+            "vm_id":3,
+            "elf_path":"/bin/guest",
+            "attached_dirs":[
+                {"label":"data","host_path":"/tmp/dataset"},
+                {"label":"config","host_path":"/tmp/cfg"}
+            ]
+        }"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Boot {
+                vm_id,
+                elf_path,
+                attached_dirs,
+            } => {
+                assert_eq!(vm_id, 3);
+                assert_eq!(elf_path, "/bin/guest");
+                assert_eq!(attached_dirs.len(), 2);
+                assert_eq!(attached_dirs[0].label, "data");
+                assert_eq!(attached_dirs[1].label, "config");
             }
             _ => panic!("Expected Boot command"),
         }

@@ -512,7 +512,11 @@ impl Dataplane {
                 initial_cores,
                 autostart,
             ),
-            ApiCommand::Boot { vm_id, elf_path } => self.cmd_boot(vm_id, &elf_path),
+            ApiCommand::Boot {
+                vm_id,
+                elf_path,
+                attached_dirs,
+            } => self.cmd_boot(vm_id, &elf_path, attached_dirs),
             ApiCommand::Destroy { vm_id } => self.cmd_destroy(vm_id),
             ApiCommand::List => self.cmd_list(),
             ApiCommand::Metrics { vm_id } => self.cmd_metrics(vm_id),
@@ -686,7 +690,12 @@ impl Dataplane {
     }
 
     #[doc(hidden)]
-    pub fn cmd_boot(&mut self, vm_id: VmId, elf_path: &str) -> ApiResponse {
+    pub fn cmd_boot(
+        &mut self,
+        vm_id: VmId,
+        elf_path: &str,
+        attached_dirs: Vec<hyperflux_vmm::AttachedDirSpec>,
+    ) -> ApiResponse {
         let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
             Some(idx) => idx,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
@@ -712,6 +721,18 @@ impl Dataplane {
         let path = std::path::Path::new(elf_path);
         if !path.exists() {
             return ApiResponse::error(format!("ELF file not found: {}", path.display()));
+        }
+
+        // Thread Boot-supplied attached_dirs into the VM
+        // before any vCPU thread starts. Empty vec (legacy default)
+        // short-circuits the rebuild so no-op Boots stay byte-for-byte
+        // equivalent to the legacy code path.
+        if !attached_dirs.is_empty() {
+            if let Err(e) = self.vms[vm_idx].vm.set_attached_dirs(attached_dirs) {
+                return ApiResponse::error(format!(
+                    "Failed to apply attached_dirs for VM {vm_id}: {e}"
+                ));
+            }
         }
 
         let scheduling = self.vms[vm_idx].scheduling();

@@ -36,6 +36,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use hyperflux_common::telemetry::WorkloadMetricSink;
+use hyperflux_vmm::AttachedDirSpec;
 
 use crate::config::{ActuationMode, LcPattern, VmConfig, VmRole};
 
@@ -63,6 +64,23 @@ pub trait Workload: Send {
     /// that case; `ctx.vm_id` will be `None`.
     fn guest_elf(&self, _ctx: &WorkloadContext) -> Option<PathBuf> {
         None
+    }
+
+    /// Host-side directories to expose to the guest via the
+    /// `attached_dir` subsystem at Boot time. The
+    /// orchestrator calls this **after** `guest_elf` returned `Some(_)`
+    /// and threads the result into `ApiCommand::Boot::attached_dirs`.
+    ///
+    /// Adapters that need host files (e.g. TPC-H's dataset + `run.cfg`)
+    /// implement this; everything else inherits the empty-vec default
+    /// and the daemon leaves the VM's attachment table dormant. May
+    /// materialize state on the host (temp dirs, config files) which
+    /// the adapter is responsible for cleaning up in `run`.
+    fn attached_dirs(
+        &mut self,
+        _ctx: &WorkloadContext,
+    ) -> Result<Vec<AttachedDirSpec>, WorkloadError> {
+        Ok(Vec::new())
     }
 
     /// Drive the workload. Runs inside a dedicated `std::thread`
@@ -138,7 +156,10 @@ impl std::fmt::Debug for WorkloadContext {
             .field("snapshot_dir", &self.snapshot_dir)
             .field(
                 "telemetry_sink",
-                &self.telemetry_sink.as_ref().map(|_| "<dyn WorkloadMetricSink>"),
+                &self
+                    .telemetry_sink
+                    .as_ref()
+                    .map(|_| "<dyn WorkloadMetricSink>"),
             )
             .field("lc_pattern", &self.lc_pattern)
             .field("actuation_mode", &self.actuation_mode)
@@ -251,12 +272,12 @@ impl WorkloadFactory for DefaultFactory {
                 let adapter = lc::LcWorkload::from_vm(vm, self.lc_pattern)?;
                 Ok(Box::new(adapter))
             }
-            WorkloadKind::TpchSelfloop { queries, sf, dataset_dir_override } => {
-                let adapter = tpch::TpchWorkload::new(
-                    queries,
-                    *sf,
-                    dataset_dir_override.clone(),
-                );
+            WorkloadKind::TpchSelfloop {
+                queries,
+                sf,
+                dataset_dir_override,
+            } => {
+                let adapter = tpch::TpchWorkload::new(queries, *sf, dataset_dir_override.clone());
                 Ok(Box::new(adapter))
             }
             WorkloadKind::AdversarialDonor { variant } => {
