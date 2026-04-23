@@ -10,7 +10,9 @@
 //! - Makes queue-delay-driven allocation decisions
 //! - Actuates via kFlux shared memory (no syscalls in the hot path)
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -130,6 +132,19 @@ pub struct OrchestratorConfig {
     /// bound (an ablation can drive it to 0.25 to widen the harvest
     /// envelope); higher values strangle harvest opportunities.
     pub min_retained_fraction: f32,
+
+    /// Pair-level cooldown after a completed harvest or reclaim.
+    ///
+    /// After a (donor_vm, recipient_vm) pair completes a core transfer,
+    /// that same directed pair is suppressed for `cooldown_ms` milliseconds
+    /// to prevent oscillation when the needer's pressure dips briefly and
+    /// then recovers. This is an additional hysteresis layer alongside the
+    /// per-core `min_hold_time` guard — `min_hold_time` tracks individual
+    /// core movements while this tracks the VM-pair relationship.
+    ///
+    /// Default `500` ms. Setting `= 0`
+    /// disables pair-level cooldown entirely.
+    pub cooldown_ms: u64,
 }
 
 impl Default for OrchestratorConfig {
@@ -151,6 +166,10 @@ impl Default for OrchestratorConfig {
             // ratio (N−C)/N ≥ 0.5 in expectation. Lower values are reserved
             // for ablations.
             min_retained_fraction: 0.5,
+            // 500 ms suppresses oscillation when the
+            // needer's pressure dips briefly after a harvest and recovers on
+            // the next tick.
+            cooldown_ms: 500,
         }
     }
 }
@@ -362,6 +381,15 @@ pub struct Orchestrator {
     config: OrchestratorConfig,
     /// Track when each core was last assigned (for hysteresis)
     core_allocations: Vec<CoreAllocation>,
+    /// Pair-level cooldown map. Keyed by (donor_vm_id, recipient_vm_id);
+    /// value is the `Instant` at which the most recent transfer for that
+    /// directed pair was recorded. Entries are pruned opportunistically in
+    /// `plan_reallocations` to keep the map bounded.
+    ///
+    /// `RefCell` provides interior mutability so `plan_reallocations` can
+    /// record and check cooldowns within its `&self` signature, matching the
+    /// single-threaded dedicated-core model of the dataplane loop.
+    pair_cooldowns: RefCell<HashMap<(usize, usize), Instant>>,
 }
 
 impl Orchestrator {
@@ -370,6 +398,7 @@ impl Orchestrator {
         Self {
             config,
             core_allocations: Vec::new(),
+            pair_cooldowns: RefCell::new(HashMap::new()),
         }
     }
 
@@ -448,9 +477,20 @@ impl Orchestrator {
     ///
     /// Given metrics from multiple VMs, produces a list of reallocation
     /// decisions (core movements from donors to needers).
+    ///
+    /// Also records each emitted (donor_vm, recipient_vm) pair in the
+    /// `pair_cooldowns` map and prunes expired entries so the same pair
+    /// is suppressed for `config.cooldown_ms` after each transfer.
     pub fn plan_reallocations(&self, vm_metrics: &[VmMetrics]) -> Vec<ReallocationDecision> {
         let mut decisions = Vec::new();
         let now = Instant::now();
+        let pair_cooldown = Duration::from_millis(self.config.cooldown_ms);
+
+        // Opportunistic prune: drop expired pair-cooldown entries so the map
+        // stays bounded even under sustained harvest traffic.
+        self.pair_cooldowns
+            .borrow_mut()
+            .retain(|_, ts| now.duration_since(*ts) < pair_cooldown);
 
         // Identify needers and donors
         let mut needers: Vec<&VmMetrics> = vm_metrics
@@ -567,6 +607,17 @@ impl Orchestrator {
                 }
             }
 
+            // Pair-level cooldown check: suppress the same (donor, recipient)
+            // directed pair for `cooldown_ms` after a completed transfer to
+            // prevent oscillation when needer pressure dips briefly and recovers.
+            let pair_key = (donor.vm_id, needer.vm_id);
+            if let Some(&cooldown_start) = self.pair_cooldowns.borrow().get(&pair_key) {
+                if now.duration_since(cooldown_start) < pair_cooldown {
+                    donor_idx += 1;
+                    continue;
+                }
+            }
+
             decisions.push(ReallocationDecision {
                 donor_vm: donor.vm_id,
                 donor_vcpu,
@@ -574,6 +625,10 @@ impl Orchestrator {
                 recipient_vcpu,
                 core_id,
             });
+
+            // Record the pair so subsequent calls within the cooldown window
+            // are suppressed.
+            self.pair_cooldowns.borrow_mut().insert(pair_key, now);
 
             donor_idx += 1;
         }

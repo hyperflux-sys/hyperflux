@@ -111,10 +111,16 @@ fn lc_needer() -> VmMetrics {
 /// Case (i): default `min_retained_fraction = 0.5` on a 4-vCPU donor.
 /// `ceil(0.5 × 4) = 2`, so the donor must be permitted to drop from 4→3 and
 /// 3→2, but the 2→1 candidate must be rejected (would leave 1 < 2).
+///
+/// `cooldown_ms = 0` disables the pair-level cooldown so rapid successive
+/// calls on the same orchestrator isolate the retained-fraction bound as the only gate.
+/// These calls model different post-harvest snapshots (donor active-core count
+/// varies), not the same state at high frequency.
 #[test]
 fn default_half_floor_rejects_third_harvest() {
     let cfg = OrchestratorConfig {
         min_retained_fraction: 0.5,
+        cooldown_ms: 0,
         ..Default::default()
     };
     let orch = Orchestrator::new(cfg);
@@ -151,10 +157,14 @@ fn default_half_floor_rejects_third_harvest() {
 /// active core; the 1→0 candidate must be rejected (would leave 0 < 1).
 ///
 /// Guards against the bound being permanently stuck closed at the default.
+///
+/// `cooldown_ms = 0` disables the pair-level cooldown so rapid successive
+/// calls isolate the retained-fraction bound — same rationale as Case (i).
 #[test]
 fn relaxed_quarter_floor_permits_down_to_one() {
     let cfg = OrchestratorConfig {
         min_retained_fraction: 0.25,
+        cooldown_ms: 0,
         ..Default::default()
     };
     let orch = Orchestrator::new(cfg);
