@@ -28,6 +28,10 @@ path = "src/bin/driver.rs"
 name = "tpch-reference-run"
 path = "src/bin/reference_run.rs"
 
+[[bin]]
+name = "tpch-selfloop-driver"
+path = "src/bin/selfloop_driver.rs"
+
 [dependencies]
 serde        = { version = "1", features = ["derive"] }
 serde_json   = "1"

@@ -3,9 +3,18 @@ name = "tpch_q6"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "tpch_q6"
-path = "src/main.rs"
+path = "src/bin/tpch_q6.rs"
+test = false
+
+[[bin]]
+name = "tpch_q6_selfloop"
+path = "src/bin/tpch_q6_selfloop.rs"
+test = false
 
 [dependencies]
 hyperflux-fluxos = { path = "../../hyperflux-fluxos" }

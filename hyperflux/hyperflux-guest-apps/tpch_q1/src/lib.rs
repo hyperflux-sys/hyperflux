@@ -1,75 +1,58 @@
-//! TPC-H Q1 — Pricing Summary Report
+//! TPC-H Q1 library — Pricing Summary Report.
 //!
-//! Implements TPC-H Query 1 as a FluxOS guest app.  The query scans the
-//! `lineitem` table (loaded at boot from the host-attached "data" directory)
-//! and computes per-(returnflag, linestatus) aggregates for all rows where
-//! `l_shipdate <= 1998-09-02` (= 1998-12-01 minus 90 days).
+//! Exposes the pure scan kernel (`scan_chunk`), dataset type, loader, and
+//! fan-out executor so both the host-driven Mode A binary (`tpch_q1`) and the
+//! forthcoming guest self-loop binary (`tpch_q1_selfloop`) can share identical
+//! logic with zero duplication.
 //!
-//! ## Architecture
+//! ## no_std compatibility
 //!
-//! - `main()`: load dataset from attached_dir, then enter TCP accept loop.
-//! - Per query: fan out to `active_vcpus` uThreads via `spawn_closure`, each
-//!   scanning a row chunk; collect via `JoinHandle::join()` barrier; merge
-//!   partial `[AggAccum; N_GROUPS]`; reply to host driver.
-//! - `YIELD_EVERY = 4096`: mandatory cooperative-yield cadence.
+//! This crate is `no_std` when compiled as a guest binary.  In test mode the
+//! compiler uses the host std library so the test harness can link normally.
 //!
-//! ## Wire protocol (matches the tpch-driver)
+//! ## Unit tests
 //!
-//! REQUEST  (12 bytes, little-endian):
-//!   u32 query_id    — 0xFFFF is the shutdown sentinel
-//!   u64 submit_tsc  — host-side TSC at submission time
-//!
-//! REPLY  (264 bytes, little-endian):
-//!   u32 query_id
-//!   u64 submit_tsc    (echoed)
-//!   u64 exec_start_tsc
-//!   u64 exec_end_tsc
-//!   u64 reply_tsc
-//!   u32 result_count  (always 4)
-//!   [per group × 4]
-//!     u8  returnflag
-//!     u8  linestatus
-//!     u16 _pad
-//!     u32 _pad2
-//!     u64 sum_qty
-//!     u64 sum_base_price
-//!     u64 sum_disc_price   (= Σ ep × (100 − disc); divide by 10 000 for real)
-//!     u64 sum_charge       (= Σ ep × (100 − disc) × (100 + tax); ÷ 1 000 000)
-//!     u64 sum_disc
-//!     u64 count
+//! Run with:
+//!   `cargo test -p tpch_q1 --target x86_64-unknown-linux-gnu`
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
 
+// `alloc` is needed for Vec/Arc/Box in the guest binary.
+// In test mode std already provides alloc implicitly.
+#[cfg(not(test))]
 extern crate alloc;
 
+// ── Guest-runtime imports (not available in test builds) ─────────────────────
+
+#[cfg(not(test))]
 use alloc::boxed::Box;
+#[cfg(not(test))]
+pub use alloc::sync::Arc;
+#[cfg(not(test))]
 use alloc::vec::Vec;
 
-use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
+#[cfg(not(test))]
 use hyperflux_fluxos::fluxos::runtime;
-use hyperflux_fluxos::net::TcpListener;
+#[cfg(not(test))]
 use hyperflux_fluxos::{open_attached_dir, AttachedDirExt, AttachedFile};
-use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
-use tpch_common::{recv_exact, Q1_REPLY_LEN, SHUTDOWN_SENTINEL};
-
-hyperflux_fluxos::entry!(main);
+#[cfg(not(test))]
+use hyperflux_fluxos::{serial_println, spawn_closure};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-/// TCP port Q1 listens on.
-const Q1_PORT: u16 = 9091;
-const LISTEN_BACKLOG: u32 = 4;
-
 /// Q1 predicate: l_shipdate ≤ 1998-09-02 (= 1998-12-01 − 90 days).
 /// 1998-12-01 = 10 561 days since Unix epoch; 10 561 − 90 = 10 471.
-const Q1_SHIPDATE_CUTOFF: u32 = 10_471;
+pub const Q1_SHIPDATE_CUTOFF: u32 = 10_471;
 
 /// Cooperative-yield cadence — yield every this many rows.
-const YIELD_EVERY: usize = 4096;
+///
+/// **Must remain a visible literal in this file** (auditability
+/// requirement).  Both Mode A and Mode B call the same `scan_chunk`, so the
+/// cadence is automatically identical across modes.
+pub const YIELD_EVERY: usize = 4096;
 
 /// Number of (returnflag, linestatus) groups in Q1 at SF-1.
-const N_GROUPS: usize = 4;
+pub const N_GROUPS: usize = 4;
 
 // ── AggAccum ──────────────────────────────────────────────────────────────────
 
@@ -85,19 +68,19 @@ const N_GROUPS: usize = 4;
 ///   max disc_price term  = 10^7 × 100 = 10^9  → Σ ≤ 6×10^15 (u64 max 1.8×10^19 ✓)
 ///   max charge term      = 10^9 × 108 ≈ 10^11 → Σ ≤ 6.5×10^17 ✓
 #[derive(Clone, Copy, Default)]
-struct AggAccum {
-    sum_qty:        u64,
-    sum_base_price: u64,
-    sum_disc_price: u64,
-    sum_charge:     u64,
-    sum_disc:       u64,
-    count:          u64,
+pub struct AggAccum {
+    pub sum_qty:        u64,
+    pub sum_base_price: u64,
+    pub sum_disc_price: u64,
+    pub sum_charge:     u64,
+    pub sum_disc:       u64,
+    pub count:          u64,
 }
 
 // ── Group mapping ─────────────────────────────────────────────────────────────
 
 /// TPC-H Q1 group keys in the canonical ORDER BY order.
-const GROUP_KEYS: [(u8, u8); N_GROUPS] = [
+pub const GROUP_KEYS: [(u8, u8); N_GROUPS] = [
     (b'A', b'F'),
     (b'N', b'F'),
     (b'N', b'O'),
@@ -108,7 +91,7 @@ const GROUP_KEYS: [(u8, u8); N_GROUPS] = [
 /// Returns `N_GROUPS` (sentinel) for any row that doesn't match a known group;
 /// those rows are silently skipped in the scan loop.
 #[inline(always)]
-fn group_index(rf: u8, ls: u8) -> usize {
+pub fn group_index(rf: u8, ls: u8) -> usize {
     match (rf, ls) {
         (b'A', b'F') => 0,
         (b'N', b'F') => 1,
@@ -132,17 +115,20 @@ fn merge_into(dst: &mut AggAccum, src: &AggAccum) {
 // ── Dataset ───────────────────────────────────────────────────────────────────
 
 /// In-guest copy of the lineitem columns required by Q1 and Q6.
-struct Dataset {
-    rows:          usize,
-    returnflag:    Vec<u8>,  // ASCII: 'A'=65, 'N'=78, 'R'=82
-    linestatus:    Vec<u8>,  // ASCII: 'F'=70, 'O'=79
-    quantity:      Vec<u64>, // ×100 scaled
-    extendedprice: Vec<u64>, // ×100 scaled
-    discount:      Vec<u64>, // ×100 scaled (0..10 → 0%..10%)
-    tax:           Vec<u64>, // ×100 scaled (0..8  → 0%..8%)
-    shipdate:      Vec<u32>, // days since Unix epoch 1970-01-01
+pub struct Dataset {
+    pub rows:          usize,
+    pub returnflag:    Vec<u8>,  // ASCII: 'A'=65, 'N'=78, 'R'=82
+    pub linestatus:    Vec<u8>,  // ASCII: 'F'=70, 'O'=79
+    pub quantity:      Vec<u64>, // ×100 scaled
+    pub extendedprice: Vec<u64>, // ×100 scaled
+    pub discount:      Vec<u64>, // ×100 scaled (0..10 → 0%..10%)
+    pub tax:           Vec<u64>, // ×100 scaled (0..8  → 0%..8%)
+    pub shipdate:      Vec<u32>, // days since Unix epoch 1970-01-01
 }
 
+// ── Dataset loading (guest-runtime only) ──────────────────────────────────────
+
+#[cfg(not(test))]
 fn read_u8_col(f: &mut AttachedFile) -> Vec<u8> {
     let n = f.size() as usize;
     let mut buf = alloc::vec![0u8; n];
@@ -150,6 +136,7 @@ fn read_u8_col(f: &mut AttachedFile) -> Vec<u8> {
     buf
 }
 
+#[cfg(not(test))]
 fn read_u64_col(f: &mut AttachedFile) -> Vec<u64> {
     let n = (f.size() as usize) / 8;
     let mut raw = alloc::vec![0u8; n * 8];
@@ -162,6 +149,7 @@ fn read_u64_col(f: &mut AttachedFile) -> Vec<u64> {
     out
 }
 
+#[cfg(not(test))]
 fn read_u32_col(f: &mut AttachedFile) -> Vec<u32> {
     let n = (f.size() as usize) / 4;
     let mut raw = alloc::vec![0u8; n * 4];
@@ -174,7 +162,9 @@ fn read_u32_col(f: &mut AttachedFile) -> Vec<u32> {
     out
 }
 
-fn load_dataset() -> Dataset {
+/// Load the Q1 dataset from the host-attached "data" directory.
+#[cfg(not(test))]
+pub fn load_dataset() -> Dataset {
     let dir = open_attached_dir("data").expect("open attached_dir 'data'");
 
     let returnflag    = read_u8_col (&mut dir.open("/l_returnflag.bin")   .expect("l_returnflag.bin"));
@@ -195,18 +185,21 @@ fn load_dataset() -> Dataset {
 /// Scan `ds.rows[start..end]` and return per-group partial aggregates.
 ///
 /// **Cooperative-yield invariant:** `yield_now()` is called once
-/// for every `YIELD_EVERY` rows processed.  This ensures the FluxOS scheduler
-/// can park this donor uThread during a harvest window within a bounded
-/// latency.  Violating this invariant breaks the cooperative-only row of the
-/// ablation results.
-fn scan_chunk(ds: &Dataset, start: usize, end: usize) -> [AggAccum; N_GROUPS] {
+/// for every `YIELD_EVERY` rows processed in the guest binary (omitted only
+/// in the test build via `#[cfg(not(test))]`).  This ensures the FluxOS
+/// scheduler can park this donor uThread during a harvest window within a
+/// bounded latency.  Violating this invariant breaks the cooperative-only row
+/// of the ablation results.
+pub fn scan_chunk(ds: &Dataset, start: usize, end: usize) -> [AggAccum; N_GROUPS] {
     let mut acc = [AggAccum::default(); N_GROUPS];
 
     let mut row = start;
     while row < end {
         // Mandatory cooperative yield every YIELD_EVERY rows.
+        // Omitted in test builds so the host test harness links normally.
         if row != start && (row - start) % YIELD_EVERY == 0 {
-            yield_now();
+            #[cfg(not(test))]
+            hyperflux_fluxos::yield_now();
         }
 
         // Q1 predicate: shipdate ≤ cutoff.
@@ -236,14 +229,15 @@ fn scan_chunk(ds: &Dataset, start: usize, end: usize) -> [AggAccum; N_GROUPS] {
     acc
 }
 
-// ── Parallel Q1 execution ─────────────────────────────────────────────────────
+// ── Parallel Q1 execution (guest-runtime only) ────────────────────────────────
 
 /// Run Q1 with intra-query parallelism across all active vCPUs.
 ///
 /// Fan-out model: one `spawn_closure` uThread per active vCPU, each scanning
 /// an equal row chunk.  A `JoinHandle::join()` barrier collects all partial
 /// results before the merge pass.
-fn run_q1(ds: &'static Dataset) -> [AggAccum; N_GROUPS] {
+#[cfg(not(test))]
+pub fn execute_q1(ds: &Arc<Dataset>) -> [AggAccum; N_GROUPS] {
     let n_workers = runtime::capacity().active_vcpus.max(1);
     let rows_per_worker = (ds.rows + n_workers - 1) / n_workers;
 
@@ -251,22 +245,18 @@ fn run_q1(ds: &'static Dataset) -> [AggAccum; N_GROUPS] {
     let mut slots: Vec<[AggAccum; N_GROUPS]> =
         (0..n_workers).map(|_| [AggAccum::default(); N_GROUPS]).collect();
 
-    // Transmit raw pointers as usize to satisfy 'static closure requirement.
-    // Safety: JoinHandle::join() provides the ordering barrier; each slot is
-    // written by exactly one closure (no aliasing).
     let mut handles: Vec<hyperflux_fluxos::JoinHandle> = Vec::with_capacity(n_workers);
-    let ds_ptr = ds as *const Dataset as usize;
 
     for i in 0..n_workers {
         let slot_ptr = &mut slots[i] as *mut [AggAccum; N_GROUPS] as usize;
         let start = i * rows_per_worker;
         let end   = core::cmp::min(start + rows_per_worker, ds.rows);
+        let ds_clone = Arc::clone(ds);
 
         let handle = spawn_closure(Box::new(move || {
-            // Safety: ds lives for the process lifetime (Box::leaked in main).
-            let ds_ref = unsafe { &*(ds_ptr as *const Dataset) };
-            let partial = scan_chunk(ds_ref, start, end);
-            // Safety: slot_ptr is exclusive; join() below is the barrier.
+            let partial = scan_chunk(&*ds_clone, start, end);
+            // Safety: slot_ptr is exclusive to this closure; join() below is
+            // the ordering barrier — no aliasing possible.
             unsafe { *(slot_ptr as *mut [AggAccum; N_GROUPS]) = partial; }
         }))
         .expect("spawn_closure failed");
@@ -289,132 +279,14 @@ fn run_q1(ds: &'static Dataset) -> [AggAccum; N_GROUPS] {
     result
 }
 
-// ── Reply serialisation ───────────────────────────────────────────────────────
-
-/// Serialise the Q1 reply into `buf`.
-///
-/// See module-level wire-protocol doc for byte layout.
-fn build_reply(
-    buf:            &mut [u8; Q1_REPLY_LEN],
-    query_id:       u32,
-    submit_tsc:     u64,
-    exec_start_tsc: u64,
-    exec_end_tsc:   u64,
-    reply_tsc:      u64,
-    groups:         &[AggAccum; N_GROUPS],
-) {
-    let mut off = 0usize;
-
-    macro_rules! w32 { ($v:expr) => {
-        let v: u32 = $v;
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes()); off += 4;
-    }}
-    macro_rules! w64 { ($v:expr) => {
-        let v: u64 = $v;
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes()); off += 8;
-    }}
-
-    w32!(query_id);        // 4  → off=4
-    w64!(submit_tsc);      // 8  → off=12
-    w64!(exec_start_tsc);  // 8  → off=20
-    w64!(exec_end_tsc);    // 8  → off=28
-    w64!(reply_tsc);       // 8  → off=36
-    w32!(N_GROUPS as u32); // 4  → off=40
-
-    for g in 0..N_GROUPS {
-        let a = &groups[g];
-        let (rf, ls) = GROUP_KEYS[g];
-        buf[off]     = rf;
-        buf[off + 1] = ls;
-        buf[off + 2] = 0; // _pad
-        buf[off + 3] = 0; // _pad
-        off += 4;
-        w32!(0u32);              // _pad2 → off += 4
-        w64!(a.sum_qty);
-        w64!(a.sum_base_price);
-        w64!(a.sum_disc_price);
-        w64!(a.sum_charge);
-        w64!(a.sum_disc);
-        w64!(a.count);
-    }
-    // off = 40 + 4 × (4 + 4 + 6×8) = 40 + 4 × 56 = 40 + 224 = 264.
-    debug_assert_eq!(off, Q1_REPLY_LEN);
-}
-
-// ── Accept loop ───────────────────────────────────────────────────────────────
-
-fn accept_loop(ds: &'static Dataset) {
-    let listener = match TcpListener::bind(Q1_PORT, LISTEN_BACKLOG) {
-        Ok(l)  => l,
-        Err(e) => { serial_println!("tpch_q1: bind({}) failed: {:?}", Q1_PORT, e); return; }
-    };
-    serial_println!("tpch_q1: listening on port {}", Q1_PORT);
-
-    loop {
-        let stream = match listener.accept() {
-            Ok(s)  => s,
-            Err(e) => { serial_println!("tpch_q1: accept failed: {:?}", e); break; }
-        };
-
-        // Read 12-byte request header.
-        let mut req = [0u8; 12];
-        if !recv_exact(&stream, &mut req) {
-            drop(stream);
-            continue;
-        }
-
-        let query_id   = u32::from_le_bytes([req[0], req[1],  req[2],  req[3]]);
-        let submit_tsc = u64::from_le_bytes([req[4], req[5],  req[6],  req[7],
-                                             req[8], req[9],  req[10], req[11]]);
-
-        if query_id == SHUTDOWN_SENTINEL {
-            serial_println!("tpch_q1: shutdown sentinel (query_id=0x{:x})", query_id);
-            drop(stream);
-            break;
-        }
-
-        let exec_start_tsc = read_tsc_serialized();
-        let groups         = run_q1(ds);
-        let exec_end_tsc   = read_tsc_serialized();
-        let reply_tsc      = read_tsc_serialized();
-
-        let mut reply_buf = [0u8; Q1_REPLY_LEN];
-        build_reply(
-            &mut reply_buf,
-            query_id,
-            submit_tsc,
-            exec_start_tsc,
-            exec_end_tsc,
-            reply_tsc,
-            &groups,
-        );
-
-        if let Err(e) = stream.send(&reply_buf) {
-            serial_println!("tpch_q1: send reply failed: {:?}", e);
-        }
-        drop(stream);
-    }
-}
-
-// ── Entry ─────────────────────────────────────────────────────────────────────
-
-fn main() {
-    serial_println!("tpch_q1: booting, loading lineitem columns from attached_dir 'data'");
-    // Box::leak gives a 'static reference; the dataset lives for the entire
-    // VM lifetime and is shared read-only across all query uThreads.
-    let ds: &'static Dataset = Box::leak(Box::new(load_dataset()));
-    accept_loop(ds);
-    serial_println!("tpch_q1: exiting");
-}
-
 // ── Unit tests ────────────────────────────────────────────────────────────────
 //
 // These tests exercise `scan_chunk` directly against hand-crafted column data
 // and assert `[AggAccum; N_GROUPS]` matches hand-computed reference values.
 //
 // NOTE: compiled only under `#[cfg(test)]`; not included in the bare-metal
-// release binary.  Running them requires a host-target build (see project
-// docs on guest-app unit-testing strategy).
+// release binary.  Running them requires a host-target build:
+//   cargo test -p tpch_q1 --target x86_64-unknown-linux-gnu
 
 #[cfg(test)]
 mod tests {

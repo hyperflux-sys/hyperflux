@@ -550,6 +550,107 @@ pub fn send_q6_shutdown(port: u16, connect_timeout: Duration) {
     let _ = stream.flush();
 }
 
+// ── Mode B drain protocol helpers ────────────────────────────────────────────
+
+/// TCP port on which the Q1 self-loop guest opens its drain listener.
+#[allow(dead_code)]
+pub const Q1_SELFLOOP_DRAIN_PORT: u16 = 9093;
+
+/// TCP port on which the Q6 self-loop guest opens its drain listener.
+#[allow(dead_code)]
+pub const Q6_SELFLOOP_DRAIN_PORT: u16 = 9094;
+
+/// `DrainHeader::query_kind` discriminant for TPC-H Q1.
+#[allow(dead_code)]
+pub const QUERY_KIND_Q1: u32 = 1;
+
+/// `DrainHeader::query_kind` discriminant for TPC-H Q6.
+#[allow(dead_code)]
+pub const QUERY_KIND_Q6: u32 = 2;
+
+/// Magic bytes at the start of every drain packet header.
+#[allow(dead_code)]
+pub const SELFLOOP_DRAIN_MAGIC: &[u8; 8] = b"SELFLOOP";
+
+/// Schema version embedded in `DrainHeader::schema_version`.
+#[allow(dead_code)]
+pub const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 1;
+
+/// One parsed `PerQueryMetric` record from a Mode B drain packet (host side).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct DrainRecord {
+    pub seq:            u32,
+    pub submit_tsc:     u64,
+    pub exec_start_tsc: u64,
+    pub exec_end_tsc:   u64,
+}
+
+/// Parsed drain packet returned by [`read_drain_packet`].
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct DrainPacket {
+    /// `QUERY_KIND_Q1` or `QUERY_KIND_Q6`.
+    pub query_kind:     u32,
+    /// Total elapsed TSC ticks for the entire self-loop run.
+    pub total_wall_tsc: u64,
+    /// Per-query timing records in query-sequence order.
+    pub records:        Vec<DrainRecord>,
+}
+
+/// Read and parse a binary drain packet from an open `TcpStream`.
+///
+/// Reads 32 bytes (header) then `record_count × 32 bytes` (records).
+/// Panics on I/O error, bad magic, or unsupported schema version so smoke
+/// tests fail loudly rather than silently mis-asserting.
+#[allow(dead_code)]
+pub fn read_drain_packet(stream: &mut TcpStream) -> DrainPacket {
+    // Header (32 bytes).
+    let mut hdr = [0u8; 32];
+    recv_exact(stream, &mut hdr);
+
+    assert_eq!(
+        &hdr[0..8], SELFLOOP_DRAIN_MAGIC as &[u8],
+        "drain magic mismatch: {:?}", &hdr[0..8]
+    );
+    let schema_version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    assert_eq!(
+        schema_version, SELFLOOP_DRAIN_SCHEMA_VERSION,
+        "unsupported drain schema_version {}", schema_version
+    );
+    let query_kind     = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    let record_count   = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    // hdr[20..24] = _pad (ignored)
+    let total_wall_tsc = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+
+    // Records (record_count × 32 bytes).
+    let mut records = Vec::with_capacity(record_count as usize);
+    for _ in 0..record_count {
+        let mut rec = [0u8; 32];
+        recv_exact(stream, &mut rec);
+        let seq            = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        // rec[4..8] = _pad (ignored)
+        let submit_tsc     = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let exec_start_tsc = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+        let exec_end_tsc   = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+        records.push(DrainRecord { seq, submit_tsc, exec_start_tsc, exec_end_tsc });
+    }
+
+    DrainPacket { query_kind, total_wall_tsc, records }
+}
+
+/// Create a tempdir containing `run.cfg` with the given parameters.
+///
+/// Pass the returned [`TempDir`]'s path as `AttachedDirSpec { label: "config", host_path: ... }`.
+/// Keep the guard alive for the duration of the VM run — dropping it deletes the directory.
+#[allow(dead_code)]
+pub fn make_config_dir(queries: u32, duration_ms: u64) -> TempDir {
+    let d = TempDir::new("cfg");
+    let content = format!("queries={}\nduration_ms={}\n", queries, duration_ms);
+    std::fs::write(d.path().join("run.cfg"), &content).expect("write run.cfg");
+    d
+}
+
 // ── Spawn / recv helpers (mirrors lc_pattern_a_driver.rs) ─────────────────────
 
 use std::sync::mpsc;

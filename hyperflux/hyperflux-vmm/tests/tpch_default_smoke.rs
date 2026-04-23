@@ -30,8 +30,8 @@ use common::tpch_fixture::{
     AggAccum, GROUP_KEYS, TempDir,
     connect_with_timeout, load_columns, load_tpch_binary, make_smoke_fixture,
     parse_q1_reply, parse_q6_reply, q1_reference, q6_reference,
-    recv_exact, recv_task, send_q1_request, send_q1_shutdown,
-    send_q6_request, send_q6_shutdown, spawn_task,
+    recv_exact, recv_task, send_q1_request,
+    send_q6_request, spawn_task,
 };
 
 use hyperflux_vmm::{AttachedDirSpec, Vm, VmConfig};
@@ -143,24 +143,26 @@ fn tpch_default_smoke() {
         let connect_to     = profile.connect;
         let vm_memory      = profile.memory_size;
 
-        // Host driver: N queries, each on a fresh connection.
+        // Host driver: N queries over one persistent connection.
         let driver = spawn_task(move || {
             std::thread::sleep(driver_warmup);
             let mut all_groups: Vec<[AggAccum; 4]> = Vec::with_capacity(N_QUERIES);
 
+            let mut stream = connect_with_timeout(Q1_PORT, connect_to);
+            stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+
             for seq in 0..N_QUERIES {
-                let mut stream = connect_with_timeout(Q1_PORT, connect_to);
-                stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
                 send_q1_request(&mut stream, seq as u32 + 1, 0);
 
                 let mut buf = [0u8; 264];
                 recv_exact(&mut stream, &mut buf);
                 let reply = parse_q1_reply(&buf);
                 all_groups.push(reply.groups);
-                drop(stream);
             }
 
-            send_q1_shutdown(Q1_PORT, Duration::from_secs(5));
+            // Send shutdown sentinel on the persistent stream.
+            send_q1_request(&mut stream, 0xFFFF, 0);
+            drop(stream);
             all_groups
         });
 
@@ -223,14 +225,15 @@ fn tpch_default_smoke() {
         let connect_to     = profile.connect;
         let vm_memory      = profile.memory_size;
 
-        // Host driver: N queries, each on a fresh connection.
+        // Host driver: N queries over one persistent connection.
         let driver = spawn_task(move || {
             std::thread::sleep(driver_warmup);
             let mut results: Vec<u128> = Vec::with_capacity(N_QUERIES);
 
+            let mut stream = connect_with_timeout(Q6_PORT, connect_to);
+            stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+
             for seq in 0..N_QUERIES {
-                let mut stream = connect_with_timeout(Q6_PORT, connect_to);
-                stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
                 send_q6_request(&mut stream, seq as u32 + 1);
 
                 let mut buf = [0u8; 48];
@@ -245,10 +248,11 @@ fn tpch_default_smoke() {
                 );
 
                 results.push(reply.result);
-                drop(stream);
             }
 
-            send_q6_shutdown(Q6_PORT, Duration::from_secs(5));
+            // Send shutdown sentinel on the persistent stream.
+            send_q6_request(&mut stream, 0xFFFF);
+            drop(stream);
             results
         });
 

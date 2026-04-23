@@ -167,11 +167,13 @@ fn read_exact(stream: &mut TcpStream, buf: &mut [u8]) -> bool {
 
 // ── Per-target driver loop ────────────────────────────────────────────────────
 
-/// Drive `iters` queries against one target, populate a latency histogram, and
-/// call `sink.on_reply` for each successfully parsed reply.
+/// Drive `iters` queries against one target on a single persistent TCP
+/// connection, populate a latency histogram, and call `sink.on_reply` for
+/// each successfully parsed reply.
 ///
-/// A new TCP connection is opened per query (matching the guest accept loop).
-/// After all iterations a shutdown sentinel is sent so the guest exits cleanly.
+/// One TCP connection is opened before the query loop and reused for all
+/// iterations.  The shutdown sentinel (`query_id = 0xFFFF`) is sent on the
+/// same stream at the end so the guest accept loop exits cleanly.
 fn run_target(cfg: &TargetConfig, host: &str, iters: u32, sink: &Arc<dyn TelemetrySink>) {
     let addr = format!("{}:{}", host, cfg.port);
 
@@ -179,16 +181,17 @@ fn run_target(cfg: &TargetConfig, host: &str, iters: u32, sink: &Arc<dyn Telemet
     let mut hist: Histogram<u64> =
         Histogram::new_with_bounds(1, 60_000_000_000, 3).expect("histogram bounds");
 
+    // Open ONE persistent connection for the full batch.
+    let mut stream = match TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[{}] connect failed: {}", cfg.name, e);
+            return;
+        }
+    };
+
     for seq in 0..iters {
         let query_id = seq + 1;
-
-        let mut stream = match TcpStream::connect(&addr) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[{}] connect failed (iter {}): {}", cfg.name, seq, e);
-                continue;
-            }
-        };
 
         let t0 = Instant::now();
 
@@ -231,8 +234,6 @@ fn run_target(cfg: &TargetConfig, host: &str, iters: u32, sink: &Arc<dyn Telemet
             _ => None,
         };
 
-        drop(stream);
-
         if let Some(reply) = reply_opt {
             let rtt_ns = (reply.rtt.as_nanos() as u64).max(1);
             let _ = hist.record(rtt_ns);
@@ -240,14 +241,13 @@ fn run_target(cfg: &TargetConfig, host: &str, iters: u32, sink: &Arc<dyn Telemet
         }
     }
 
-    // Send shutdown sentinel so the guest accept loop exits.
-    if let Ok(mut s) = TcpStream::connect(&addr) {
-        match cfg.query_type.as_str() {
-            "Q1" => { let _ = s.write_all(&q1_request(0xFFFF, 0)); }
-            "Q6" => { let _ = s.write_all(&q6_request(0xFFFF)); }
-            _    => {}
-        }
+    // Send shutdown sentinel on the same stream so the guest accept loop exits.
+    match cfg.query_type.as_str() {
+        "Q1" => { let _ = stream.write_all(&q1_request(0xFFFF, 0)); }
+        "Q6" => { let _ = stream.write_all(&q6_request(0xFFFF)); }
+        _    => {}
     }
+    drop(stream);
 
     // Print per-target summary.
     if hist.len() == 0 {
