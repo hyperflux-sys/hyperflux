@@ -390,6 +390,7 @@ fn test_orchestrator_config_is_configurable() {
         min_cores_per_vm: 2,
         active_core_limit: 8,
         needer_warmup_grace_ms: 2000,
+        min_retained_fraction: 0.5,
     };
 
     let orch = Orchestrator::new(config);
