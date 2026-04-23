@@ -108,6 +108,12 @@ pub struct OrchestratorConfig {
 
     /// Maximum number of cores a VM can hold.
     pub active_core_limit: usize,
+
+    /// Grace period after a VM transitions to Running during which it is NOT
+    /// eligible to be selected as a needer. Suppresses boot-transient harvests
+    /// that would otherwise fire on the first policy tick after guest admit.
+    /// Default chosen to cover observed ~1 s boot pressure window with safety margin.
+    pub needer_warmup_grace_ms: u64,
 }
 
 impl Default for OrchestratorConfig {
@@ -122,6 +128,7 @@ impl Default for OrchestratorConfig {
             // to ensure safe preemption (S3).
             // Host-side auto-wake detects stranded 0-core VMs (Caladan pattern).
             active_core_limit: 16,
+            needer_warmup_grace_ms: 2000,
         }
     }
 }
@@ -155,6 +162,10 @@ pub struct VmMetrics {
     pub total_runqueue_depth: u32,
     pub total_yield_count: u64,
     pub total_steal_count: u64,
+    /// True when the VM is still within its needer-warmup grace window. Set by
+    /// `read_vm_metrics` based on the ManagedVm's Running-transition timestamp.
+    /// Orchestrator uses this to skip the VM from the needers set only.
+    pub is_warming_up: bool,
 }
 
 impl VmMetrics {
@@ -233,6 +244,7 @@ impl VmMetrics {
             total_runqueue_depth,
             total_yield_count,
             total_steal_count,
+            is_warming_up: false,
         }
     }
 
@@ -356,6 +368,7 @@ impl Orchestrator {
         priority: VmPriorityClass,
         scheduling: VmSchedulingConfig,
         control: &ControlPlane,
+        is_warming_up: bool,
     ) -> VmMetrics {
         let num_vcpus = control.num_vcpus();
         let mut vcpus = Vec::with_capacity(num_vcpus);
@@ -379,9 +392,11 @@ impl Orchestrator {
             });
         }
 
-        VmMetrics::from_vcpus_with_priority_and_scheduling(
+        let mut metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
             vm_id, priority, scheduling, num_vcpus, vcpus,
-        )
+        );
+        metrics.is_warming_up = is_warming_up;
+        metrics
     }
 
     pub fn can_vm_donate(&self, metrics: &VmMetrics) -> bool {
@@ -418,7 +433,7 @@ impl Orchestrator {
         // Identify needers and donors
         let mut needers: Vec<&VmMetrics> = vm_metrics
             .iter()
-            .filter(|m| m.needs_cores(self.config.queue_delay_grant_threshold_ns))
+            .filter(|m| !m.is_warming_up && m.needs_cores(self.config.queue_delay_grant_threshold_ns))
             .collect();
 
         let mut donors: Vec<&VmMetrics> = vm_metrics

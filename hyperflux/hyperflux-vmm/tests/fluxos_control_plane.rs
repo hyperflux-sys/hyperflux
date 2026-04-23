@@ -539,12 +539,14 @@ fn wait_for_transfer_decision(
             VmPriorityClass::BestEffort,
             VmSchedulingConfig::default(),
             &donor.control,
+            false,
         );
         let recipient_metrics = orchestrator.read_vm_metrics(
             1,
             VmPriorityClass::LatencyCritical,
             VmSchedulingConfig::default(),
             &recipient.control,
+            false,
         );
         let decisions =
             orchestrator.plan_reallocations(&[donor_metrics.clone(), recipient_metrics.clone()]);

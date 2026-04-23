@@ -586,12 +586,14 @@ fn wait_for_live_transfer_decision(
             VmPriorityClass::BestEffort,
             dataplane.vms[0].scheduling(),
             &dataplane.vms[0].control,
+            false,
         );
         let recipient_metrics = dataplane.orchestrator.read_vm_metrics(
             1,
             VmPriorityClass::LatencyCritical,
             dataplane.vms[1].scheduling(),
             &dataplane.vms[1].control,
+            false,
         );
         let decisions = dataplane
             .orchestrator
@@ -1456,6 +1458,7 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].priority,
         dataplane.vms[0].scheduling(),
         &dataplane.vms[0].control,
+        false,
     );
     assert!(
         metrics.has_stranded_work(),
@@ -1605,6 +1608,7 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].priority,
         dataplane.vms[0].scheduling(),
         &dataplane.vms[0].control,
+        false,
     );
     assert!(
         metrics.has_stranded_work(),

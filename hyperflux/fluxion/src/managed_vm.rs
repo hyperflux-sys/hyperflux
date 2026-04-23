@@ -223,6 +223,13 @@ pub struct ManagedVm {
     warm_reset_state: Option<VcpuResetState>,
     /// Persistent vCPU threads from warm pool (empty for cold-created VMs).
     persistent_threads: Vec<PersistentVcpuThread>,
+    /// Host wall-clock instant at which this VM most recently transitioned to
+    /// `VmStatus::Running`. Used by the orchestrator's needer-warmup grace
+    /// filter to suppress boot-transient harvests.
+    /// `None` when the VM is not currently Running (Created / Stopped / Faulted,
+    /// or a warm-pool shell that has been released). The orchestrator treats
+    /// `None` as "still warming up" (safe default).
+    pub(crate) running_since: Option<Instant>,
 }
 
 impl ManagedVm {
@@ -277,6 +284,7 @@ impl ManagedVm {
             warm_origin: false,
             warm_reset_state: None,
             persistent_threads: Vec::new(),
+            running_since: None,
         })
     }
 
@@ -341,6 +349,7 @@ impl ManagedVm {
             warm_origin: true,
             warm_reset_state: Some(reset_state),
             persistent_threads,
+            running_since: None,
         })
     }
 
@@ -527,6 +536,11 @@ impl ManagedVm {
         };
         self.startup_timestamps.guest_admit_tsc = guest_admit_tsc;
 
+        // Record the Running-transition wall-clock instant BEFORE flipping the
+        // status so that a reader observing `VmStatus::Running` never sees a
+        // stale/None `running_since`. Used by the orchestrator needer-warmup
+        // grace filter.
+        self.running_since = Some(Instant::now());
         self.status = VmStatus::Running;
         info!(vm_id = self.id, "VM booted successfully");
 
@@ -1560,6 +1574,10 @@ impl ManagedVm {
     pub fn mark_faulted(&mut self, fault: VmFaultInfo) {
         self.fault = Some(fault);
         self.status = VmStatus::Faulted;
+        // A faulted VM is no longer eligible for needer-warmup accounting.
+        // Clearing here also keeps the invariant "running_since is Some iff
+        // status == Running".
+        self.running_since = None;
     }
 
     /// Wait for all vCPU threads to exit and clean up.
@@ -1591,6 +1609,11 @@ impl ManagedVm {
             }
 
             self.status = VmStatus::Stopped;
+            // Warm-pool reuse path: clearing here means the next boot_internal
+            // will re-stamp running_since, so the grace window restarts per
+            // VM lifecycle rather than carrying over from the prior tenant
+            // (see the `running_since` field).
+            self.running_since = None;
             info!(vm_id = self.id, "VM stopped (warm — threads parked)");
             return;
         }
@@ -1614,6 +1637,9 @@ impl ManagedVm {
 
         self.join_vcpu_threads();
         self.status = VmStatus::Stopped;
+        // Maintain the "Some iff Running" invariant on the cold shutdown path
+        // (see the `running_since` field).
+        self.running_since = None;
         info!(vm_id = self.id, "VM stopped");
     }
 

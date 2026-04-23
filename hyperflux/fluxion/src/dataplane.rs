@@ -1006,13 +1006,24 @@ impl Dataplane {
         };
 
         let mut all_metrics = Vec::new();
+        let warmup_grace =
+            std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm in target_vms {
             if vm.status == VmStatus::Running {
+                // VMs still inside the warmup grace
+                // window are tagged so plan_reallocations skips them as
+                // needers. `unwrap_or(true)` safely treats a VM with no
+                // running_since timestamp as warming up.
+                let is_warming_up = vm
+                    .running_since
+                    .map(|t| t.elapsed() < warmup_grace)
+                    .unwrap_or(true);
                 let metrics = self.orchestrator.read_vm_metrics(
                     vm.id,
                     vm.priority,
                     vm.scheduling(),
                     &vm.control,
+                    is_warming_up,
                 );
                 all_metrics.push(metrics);
             }
@@ -1177,13 +1188,26 @@ impl Dataplane {
     /// Collect metrics from all running VMs.
     fn collect_metrics(&self) -> Vec<VmMetrics> {
         let mut metrics = Vec::new();
+        // Boot-transient pressure suppression. A VM
+        // within its warmup grace window after status→Running is tagged
+        // `is_warming_up=true`, causing `plan_reallocations` to skip it from
+        // the needers set only (donor eligibility unaffected).
+        let warmup_grace =
+            std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm in &self.vms {
             if vm.is_running() && !self.vm_has_pending_restore(vm.id) {
+                // `unwrap_or(true)` safely treats a VM without a
+                // running_since timestamp as still warming up.
+                let is_warming_up = vm
+                    .running_since
+                    .map(|t| t.elapsed() < warmup_grace)
+                    .unwrap_or(true);
                 metrics.push(self.orchestrator.read_vm_metrics(
                     vm.id,
                     vm.priority,
                     vm.scheduling(),
                     &vm.control,
+                    is_warming_up,
                 ));
             }
         }
