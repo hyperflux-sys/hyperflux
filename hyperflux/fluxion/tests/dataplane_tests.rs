@@ -2410,6 +2410,7 @@ fn test_find_free_core_reserves_pending_restore_core() {
         preferred_core: 2,
         attempts: 0,
         last_error: "test".to_string(),
+        harvest_ctx: None,
     });
 
     assert_eq!(
@@ -2429,6 +2430,7 @@ fn test_cmd_wake_rejects_reserved_restore_core() {
         preferred_core: 2,
         attempts: 0,
         last_error: "test".to_string(),
+        harvest_ctx: None,
     });
 
     let response = dataplane.cmd_wake(0, 0, 2);
@@ -3103,9 +3105,11 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
 //
 // Scope note: this regression covers the success-path emission site
 // (and the stranded-wake emit is exercised separately). The
-// recovery-queue sites are intentionally deferred; extending this
-// regression to cover them is left to the
-// follow-up slice that threads a harvest_id through `PendingDonorRestore`.
+// recovery-queue sites are covered by the dedicated
+// `test_harvest_event_recovery_queue_*` tests further below — they thread
+// the same `harvest_id` through `PendingDonorRestore` so retry success /
+// retry failure / fault emissions all share the original actuate-site
+// harvest_id.
 // =============================================================================
 
 fn harvest_event_coverage_temp_log_path(tag: &str) -> PathBuf {
@@ -3350,6 +3354,216 @@ fn test_stranded_wake_emits_sentinel_donor_vm_id() {
         "stranded-wake event must record cores_transferred:1. Got: {}",
         stranded_events[0],
     );
+
+    // Cleanup.
+    let _ = std::fs::remove_file(&log_path);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+// =============================================================================
+// Recovery-queue emission regressions.
+//
+// The original coverage regression covers the 13 inline emission sites in
+// `actuate()`. The 2 remaining sites — retry success and retry/fault outcome
+// from the pending-donor-restore queue — went uncovered until this change
+// threaded `HarvestContext` through `PendingDonorRestore`, allowing the
+// retry/fault emissions to share the same `harvest_id` as the original
+// actuate-site failure, so every harvest maps to exactly one record chain.
+//
+// Two scenarios anchor the bijection:
+//   (1) inline-fail → enqueued → retry SUCCEEDS → success record. Total
+//       records: 2 (initial failure + retry success), same harvest_id.
+//   (2) inline-fail → enqueued → retry FAILS k times until MAX → fault.
+//       Total records: 1 (initial failure) + (MAX-1) retry failures + 1
+//       fault = MAX + 1 records, all with the same harvest_id.
+// =============================================================================
+
+/// Extract the `harvest_id` integer from a single JSONL line. Hand-rolled
+/// (no serde_json) to mirror the rest of this test file.
+fn extract_harvest_id(line: &str) -> u64 {
+    let key = "\"harvest_id\":";
+    let start = line.find(key).expect("line has harvest_id field") + key.len();
+    let tail = &line[start..];
+    let end = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(tail.len());
+    tail[..end].parse().expect("harvest_id parses as u64")
+}
+
+#[test]
+fn test_harvest_event_recovery_queue_retry_success_shares_harvest_id() {
+    // Scenario: actuate() succeeds at park but the affinity unpin fails AND
+    // the inline wake_vcpu also fails (`pool_affinity` and `core_affinity`
+    // both return false), so the donor enters the pending-restore queue. On
+    // the next `retry_pending_donor_restores()` tick, `core_affinity` flips
+    // true so wake_vcpu succeeds → retry-success emission.
+    //
+    // Expected emission shape (2 records, same harvest_id):
+    //   [0] initial actuate-site failure: cores_transferred=0
+    //   [1] retry-success:                cores_transferred=1
+    let log_path = harvest_event_coverage_temp_log_path("recovery-retry-success");
+    let _ = std::fs::remove_file(&log_path);
+
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.park_wait_result = Some(true);
+    // Force the affinity-unpin failure path; recovery's inline wake_vcpu
+    // also fails because core_affinity is false on the first tick.
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
+
+    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
+        .expect("open FileSink for recovery-queue regression");
+    dataplane.set_harvest_sink(Arc::new(sink));
+
+    dataplane.actuate(&successful_transfer_decision());
+
+    // Confirm the donor entered the recovery queue.
+    assert_eq!(
+        dataplane.pending_donor_restores.len(),
+        1,
+        "expected donor to enter the recovery queue after inline recover failed",
+    );
+
+    // Now flip core_affinity true so the retry succeeds.
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.retry_pending_donor_restores();
+
+    assert!(
+        dataplane.pending_donor_restores.is_empty(),
+        "retry should drain the queue on success",
+    );
+    assert_eq!(dataplane.donor_restore_stats.recovered_total, 1);
+
+    let lines = parse_telemetry_jsonl(&log_path);
+    let harvest_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+    assert_eq!(
+        harvest_events.len(),
+        2,
+        "expected exactly 2 harvest events (initial failure + retry success); got {}. \
+         Lines:\n{}",
+        harvest_events.len(),
+        lines.join("\n"),
+    );
+
+    // Same harvest_id across both records.
+    let id_initial = extract_harvest_id(harvest_events[0]);
+    let id_retry = extract_harvest_id(harvest_events[1]);
+    assert_eq!(
+        id_initial, id_retry,
+        "retry-success record must share harvest_id with the initial actuate failure: \
+         initial={}, retry={}",
+        id_initial, id_retry,
+    );
+
+    // Initial = failure (cores_transferred:0).
+    assert!(
+        harvest_events[0].contains("\"cores_transferred\":0"),
+        "initial record must report cores_transferred:0. Got: {}",
+        harvest_events[0],
+    );
+    // Retry = success (cores_transferred:1).
+    assert!(
+        harvest_events[1].contains("\"cores_transferred\":1"),
+        "retry-success record must report cores_transferred:1. Got: {}",
+        harvest_events[1],
+    );
+
+    // Cleanup.
+    let _ = std::fs::remove_file(&log_path);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+#[test]
+fn test_harvest_event_recovery_queue_retry_exhaustion_then_fault_shares_harvest_id() {
+    // Scenario: same setup as the retry-success test, but core_affinity stays
+    // false across all retries → MAX_PENDING_DONOR_RESTORE_RETRIES retries
+    // exhaust → fault path fires → fault emission.
+    //
+    // Expected record count (with MAX = `MAX_PENDING_DONOR_RESTORE_RETRIES`):
+    //   [0]                  initial actuate-site failure  (cores_transferred:0)
+    //   [1..=MAX-1]          per-tick retry-failed records (cores_transferred:0)
+    //   [MAX]                terminal fault record         (cores_transferred:0)
+    // Total = MAX + 1 records, all sharing the same harvest_id.
+    let log_path =
+        harvest_event_coverage_temp_log_path("recovery-retry-exhaust-fault");
+    let _ = std::fs::remove_file(&log_path);
+
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.park_wait_result = Some(true);
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
+
+    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
+        .expect("open FileSink for recovery-queue fault regression");
+    dataplane.set_harvest_sink(Arc::new(sink));
+
+    dataplane.actuate(&successful_transfer_decision());
+    assert_eq!(dataplane.pending_donor_restores.len(), 1);
+
+    for _ in 0..MAX_PENDING_DONOR_RESTORE_RETRIES {
+        dataplane.retry_pending_donor_restores();
+    }
+
+    assert!(dataplane.pending_donor_restores.is_empty());
+    assert_eq!(dataplane.vms[0].status, VmStatus::Faulted);
+    assert_eq!(dataplane.donor_restore_stats.fault_total, 1);
+
+    let lines = parse_telemetry_jsonl(&log_path);
+    let harvest_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+
+    // 1 initial failure + (MAX-1) retry-failed records + 1 fault = MAX + 1.
+    let expected = (MAX_PENDING_DONOR_RESTORE_RETRIES as usize) + 1;
+    assert_eq!(
+        harvest_events.len(),
+        expected,
+        "expected exactly {} harvest events (1 initial + {} retry-failed + 1 fault); \
+         got {}. Lines:\n{}",
+        expected,
+        MAX_PENDING_DONOR_RESTORE_RETRIES - 1,
+        harvest_events.len(),
+        lines.join("\n"),
+    );
+
+    // Every record must share the same harvest_id (one harvest, one chain).
+    let id_initial = extract_harvest_id(harvest_events[0]);
+    for (i, line) in harvest_events.iter().enumerate() {
+        let id = extract_harvest_id(line);
+        assert_eq!(
+            id, id_initial,
+            "record [{}] harvest_id={} must match initial id={}; line: {}",
+            i, id, id_initial, line,
+        );
+        // All records here are failures (cores_transferred:0).
+        assert!(
+            line.contains("\"cores_transferred\":0"),
+            "all recovery-path records must report cores_transferred:0; line[{}]: {}",
+            i,
+            line,
+        );
+        // Pending sentinel for recovery_point_tsc on every failure record.
+        assert!(
+            line.contains("\"recovery_point_tsc\":18446744073709551615"),
+            "failure records must carry HARVEST_RECOVERY_PENDING sentinel; line[{}]: {}",
+            i,
+            line,
+        );
+    }
 
     // Cleanup.
     let _ = std::fs::remove_file(&log_path);

@@ -94,6 +94,14 @@ pub struct PendingDonorRestore {
     pub preferred_core: usize,
     pub attempts: u32,
     pub last_error: String,
+    /// Recovery-queue emission: the original
+    /// `HarvestContext` of the failed `actuate()` whose donor we are now
+    /// trying to restore. Threaded so retry success / retry failure / fault
+    /// emissions share the same `harvest_id` / `donor_vm_id` /
+    /// `recipient_vm_id` as the initial actuate-site failure event. `None`
+    /// for entries enqueued by paths that do not have a harvest context
+    /// (none today; reserved for future callers).
+    pub harvest_ctx: Option<HarvestContext>,
 }
 
 #[derive(Default)]
@@ -179,12 +187,16 @@ pub struct Dataplane {
 /// Per-harvest context captured when `actuate()` begins and consumed by the
 /// emit helpers at each success / failure return. Kept on the stack so no
 /// heap allocation is required on the harvest hot path.
+///
+/// Public (with `#[doc(hidden)]`) so it can appear inside
+/// [`PendingDonorRestore`], which is itself `pub` for testing access.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-struct HarvestContext {
-    harvest_id: u64,
-    harvest_start_tsc: u64,
-    donor_vm_id: u32,
-    recipient_vm_id: u32,
+pub struct HarvestContext {
+    pub harvest_id: u64,
+    pub harvest_start_tsc: u64,
+    pub donor_vm_id: u32,
+    pub recipient_vm_id: u32,
 }
 
 fn probe_id_to_name(probe_id: u16) -> &'static str {
@@ -1453,14 +1465,18 @@ impl Dataplane {
             }
 
             if !self.unpin_vcpu_from_vm_pool(donor_idx, decision.donor_vcpu) {
+                // Affinity path: sched_setaffinity unpin failed. Emit the
+                // initial actuate-site failure FIRST so timeline ordering is
+                // preserved if `recover_affinity_donor_or_fault` emits a
+                // downstream fault keyed by the same harvest_id.
+                self.emit_harvest_failure(&harvest_ctx, "affinity_unpin_failed");
                 self.recover_affinity_donor_or_fault(
                     donor_idx,
                     decision.donor_vcpu,
                     decision.core_id,
                     "unpin failure",
+                    Some(harvest_ctx),
                 );
-                // Affinity path: sched_setaffinity unpin failed.
-                self.emit_harvest_failure(&harvest_ctx, "affinity_unpin_failed");
                 return;
             }
 
@@ -1468,14 +1484,17 @@ impl Dataplane {
                 match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
                     Some(previous) => previous,
                     None => {
+                        // Affinity: recipient staging rejected after donor unpin.
+                        // Emit the initial failure first; recovery emissions follow
+                        // (see `PendingDonorRestore::harvest_ctx`).
+                        self.emit_harvest_failure(&harvest_ctx, "affinity_stage_wake_rejected");
                         self.recover_affinity_donor_or_fault(
                             donor_idx,
                             decision.donor_vcpu,
                             decision.core_id,
                             "recipient wake staging failure",
+                            Some(harvest_ctx),
                         );
-                        // Affinity: recipient staging rejected after donor unpin.
-                        self.emit_harvest_failure(&harvest_ctx, "affinity_stage_wake_rejected");
                         return;
                     }
                 };
@@ -1492,14 +1511,16 @@ impl Dataplane {
                     decision.core_id,
                     staged_previous,
                 );
+                // Affinity: recipient pin (sched_setaffinity) failed. Emit
+                // initial failure first; recovery emissions (if any) follow.
+                self.emit_harvest_failure(&harvest_ctx, "affinity_actuate_staged_wake_failed");
                 self.recover_affinity_donor_or_fault(
                     donor_idx,
                     decision.donor_vcpu,
                     decision.core_id,
                     "recipient wake actuation failure",
+                    Some(harvest_ctx),
                 );
-                // Affinity: recipient pin (sched_setaffinity) failed.
-                self.emit_harvest_failure(&harvest_ctx, "affinity_actuate_staged_wake_failed");
                 return;
             }
 
@@ -1849,17 +1870,33 @@ impl Dataplane {
         vcpu_id: usize,
         core_id: usize,
         reason: &str,
+        harvest_ctx: Option<HarvestContext>,
     ) {
         if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+            // Inline-recovery success: the donor was successfully
+            // restored without entering the pending-restore queue. The caller
+            // (actuate()) already emitted a failure record for the original
+            // harvest, so we do NOT emit a separate event here — the donor
+            // restore is internal recovery, not a new harvest. The
+            // initial-failure record already accounts for the failed
+            // reallocation; emitting again would count one harvest twice.
             return;
         }
 
         if self.can_retry_affinity_restore(vm_idx, vcpu_id) {
-            self.enqueue_pending_donor_restore(vm_idx, vcpu_id, core_id, reason);
+            self.enqueue_pending_donor_restore(
+                vm_idx,
+                vcpu_id,
+                core_id,
+                reason,
+                harvest_ctx,
+            );
             return;
         }
 
-        self.fault_vm_for_restore_failure(vm_idx, vcpu_id, core_id, reason, 0);
+        // Cannot retry, fault immediately. Emission lives in
+        // `fault_vm_for_restore_failure`.
+        self.fault_vm_for_restore_failure(vm_idx, vcpu_id, core_id, reason, 0, harvest_ctx);
     }
 
     fn actuate_staged_wake(
@@ -2041,6 +2078,7 @@ impl Dataplane {
         vcpu_id: usize,
         core_id: usize,
         reason: &str,
+        harvest_ctx: Option<HarvestContext>,
     ) {
         let vm_id = self.vms[vm_idx].id;
         if let Some(existing) = self
@@ -2050,6 +2088,9 @@ impl Dataplane {
         {
             existing.preferred_core = core_id;
             existing.last_error = reason.to_string();
+            // Re-failed attempts re-use the original harvest_ctx (set on first
+            // enqueue); never overwrite it so the harvest_id stays stable for
+            // the retry-success / retry-fail / fault emissions downstream.
             return;
         }
 
@@ -2061,12 +2102,17 @@ impl Dataplane {
             reason,
             "Queued bounded donor restore retry"
         );
+        // Enqueue is an INTERMEDIATE state. The actuate-site
+        // failure event has already been emitted by the caller, so we do not
+        // emit here — the eventual outcome (retry success / retry fail / fault)
+        // owns the next emission, keyed by the same harvest_id we store.
         self.pending_donor_restores.push(PendingDonorRestore {
             vm_id,
             vcpu_id,
             preferred_core: core_id,
             attempts: 0,
             last_error: reason.to_string(),
+            harvest_ctx,
         });
     }
 
@@ -2094,6 +2140,16 @@ impl Dataplane {
                     attempts = pending.attempts + 1,
                     "Pending donor restore recovered"
                 );
+                // Retry success: the donor's original harvest is
+                // now considered repaired. Emit a success event keyed by the
+                // SAME harvest_id as the initial actuate-site failure so the
+                // two records stay linked to one harvest. cores_transferred=1 mirrors the
+                // single-core actuate transfer; the recipient never received
+                // the core, but the harvest record's cores_transferred byte
+                // here represents the retry outcome (donor restored).
+                if let Some(ctx) = pending.harvest_ctx {
+                    self.emit_harvest_success(&ctx, 1);
+                }
                 self.pending_donor_restores.remove(idx);
                 continue;
             }
@@ -2104,12 +2160,15 @@ impl Dataplane {
                 || attempts >= MAX_PENDING_DONOR_RESTORE_RETRIES
             {
                 let pending = self.pending_donor_restores.remove(idx);
+                // Retries exhausted, route to fault path.
+                // Emission lives in `fault_vm_for_restore_failure`.
                 self.fault_vm_for_restore_failure(
                     vm_idx,
                     pending.vcpu_id,
                     pending.preferred_core,
                     &pending.last_error,
                     pending.attempts,
+                    pending.harvest_ctx,
                 );
                 continue;
             }
@@ -2121,6 +2180,13 @@ impl Dataplane {
                 attempts,
                 "Pending donor restore retry failed"
             );
+            // Retry failed, still retryable: emit a failure record
+            // keyed by the SAME harvest_id as the initial actuate-site
+            // failure. Each tick that re-fails is its own observable event
+            // for recovery-latency analysis.
+            if let Some(ctx) = self.pending_donor_restores[idx].harvest_ctx {
+                self.emit_harvest_failure(&ctx, "affinity_restore_retry_failed");
+            }
             idx += 1;
         }
     }
@@ -2132,6 +2198,7 @@ impl Dataplane {
         core_id: usize,
         reason: &str,
         retry_count: u32,
+        harvest_ctx: Option<HarvestContext>,
     ) {
         let vm_id = self.vms[vm_idx].id;
         self.pending_donor_restores
@@ -2155,6 +2222,14 @@ impl Dataplane {
             retry_count,
         });
         vm.quarantine();
+
+        // Final fault: emit a terminal failure event keyed by the
+        // SAME harvest_id as the initial actuate-site failure. This closes
+        // the record chain for harvests that travelled the recovery queue and
+        // exhausted retries.
+        if let Some(ctx) = harvest_ctx {
+            self.emit_harvest_failure(&ctx, "affinity_restore_faulted");
+        }
     }
 
     fn vm_has_pending_restore(&self, vm_id: VmId) -> bool {
