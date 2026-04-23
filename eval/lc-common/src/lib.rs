@@ -165,6 +165,12 @@ pub fn assert_slo(samples: &[u64], slo_cycles: u64, violation_fraction_max: f64)
 /// becomes the driver-side `submit_tsc` field in the
 /// emitted `WorkloadMetric` record.
 ///
+/// `rtt_ns` is the host-wall-clock round-trip time measured by a
+/// short-lived `Instant` captured immediately before the TCP write and
+/// elapsed immediately after the reply read. It is intentionally kept
+/// in the host-wall-clock domain and must NOT be derived from TSC
+/// subtraction.
+///
 /// Host vs guest TSC do not share a clock domain, so
 /// `accept_tsc - host_submit_tsc` is a spawn+schedule-delay proxy, not
 /// an absolute cycle count.
@@ -187,6 +193,11 @@ pub struct RequestSample {
     /// Host `rdtsc` at submit. Feeds `WorkloadMetric.submit_tsc` per
     /// the Pattern A TSC mapping (row "submit_tsc").
     pub host_submit_tsc: u64,
+    /// Host-wall-clock round-trip time in nanoseconds. Measured from a
+    /// short-lived `Instant::now()` captured immediately before the TCP
+    /// write to `elapsed()` immediately after the reply read. Feeds
+    /// `WorkloadMetric.rtt_ns` directly — never derived from TSC.
+    pub rtt_ns: u64,
 }
 
 // ---------------------------------------------------------------------

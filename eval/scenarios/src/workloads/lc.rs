@@ -401,6 +401,10 @@ fn send_one_request(
 
     let host_submit_ns = driver_start.elapsed().as_nanos() as u64;
     let host_submit_tsc = read_host_tsc();
+    // Capture a short-lived Instant immediately before the TCP write so
+    // rtt_ns measures only the wire round-trip in the host-wall-clock
+    // domain. Must NOT be derived from TSC.
+    let rtt_start = Instant::now();
     stream
         .write_all(&header)
         .map_err(|e| format!("write header: {e}"))?;
@@ -412,6 +416,7 @@ fn send_one_request(
             stream
                 .read_exact(&mut reply)
                 .map_err(|e| format!("read reply: {e}"))?;
+            let rtt_ns = rtt_start.elapsed().as_nanos() as u64;
             let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
             // Drain trailing FIN byte if present.
             let mut eof = [0u8; 1];
@@ -432,6 +437,7 @@ fn send_one_request(
                 host_submit_ns,
                 host_reply_recv_ns,
                 host_submit_tsc,
+                rtt_ns,
             }
         }
         LcPattern::B => {
@@ -439,6 +445,7 @@ fn send_one_request(
             stream
                 .read_exact(&mut reply)
                 .map_err(|e| format!("read reply: {e}"))?;
+            let rtt_ns = rtt_start.elapsed().as_nanos() as u64;
             let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
             let mut eof = [0u8; 1];
             let _ = stream.read(&mut eof);
@@ -470,6 +477,7 @@ fn send_one_request(
                 host_submit_ns,
                 host_reply_recv_ns,
                 host_submit_tsc,
+                rtt_ns,
             }
         }
     };
@@ -479,15 +487,16 @@ fn send_one_request(
 /// Build a `WorkloadMetric` from a sample. TSC field mapping is the
 /// contract shared with `lc_pattern_a_driver` (Pattern A) and `lc_pattern_b_driver`
 /// (Pattern B); see the module-level doc for the full mapping table.
+///
+/// `rtt_ns` is taken directly from `sample.rtt_ns` (host-wall-clock,
+/// measured in `send_one_request`). It is NOT re-derived here to ensure
+/// it stays in the host-wall-clock domain.
 fn build_workload_metric(pattern: LcPattern, sample: &RequestSample) -> WorkloadMetric {
-    let rtt_ns = sample
-        .host_reply_recv_ns
-        .saturating_sub(sample.host_submit_ns);
     match pattern {
         LcPattern::A => WorkloadMetric {
             target: String::from("lc_a"),
             query_id: sample.request_id,
-            rtt_ns,
+            rtt_ns: sample.rtt_ns,
             submit_tsc: sample.host_submit_tsc,
             exec_start_tsc: sample.accept_tsc,
             exec_end_tsc: sample.compute_end_tsc,
@@ -496,7 +505,7 @@ fn build_workload_metric(pattern: LcPattern, sample: &RequestSample) -> Workload
         LcPattern::B => WorkloadMetric {
             target: String::from("lc_b"),
             query_id: sample.request_id,
-            rtt_ns,
+            rtt_ns: sample.rtt_ns,
             // Pattern-B mapping:
             // submit_tsc     = enqueue_tsc      (stored in sample.accept_tsc)
             // exec_start_tsc = dequeue_tsc      (stored in sample.compute_end_tsc)

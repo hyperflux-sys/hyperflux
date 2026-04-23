@@ -124,7 +124,7 @@ pub fn write_artifact(
     s.push_str("  \"samples\": [\n");
     for (i, sm) in samples.iter().enumerate() {
         s.push_str(&format!(
-            "    {{\"request_id\": {}, \"accept_tsc\": {}, \"compute_start_tsc\": {}, \"compute_end_tsc\": {}, \"reply_done_tsc\": {}, \"host_submit_ns\": {}, \"host_reply_recv_ns\": {}, \"host_submit_tsc\": {}}}",
+            "    {{\"request_id\": {}, \"accept_tsc\": {}, \"compute_start_tsc\": {}, \"compute_end_tsc\": {}, \"reply_done_tsc\": {}, \"host_submit_ns\": {}, \"host_reply_recv_ns\": {}, \"host_submit_tsc\": {}, \"rtt_ns\": {}}}",
             sm.request_id,
             sm.accept_tsc,
             sm.compute_start_tsc,
@@ -132,7 +132,8 @@ pub fn write_artifact(
             sm.reply_done_tsc,
             sm.host_submit_ns,
             sm.host_reply_recv_ns,
-            sm.host_submit_tsc
+            sm.host_submit_tsc,
+            sm.rtt_ns
         ));
         if i + 1 < samples.len() {
             s.push(',');

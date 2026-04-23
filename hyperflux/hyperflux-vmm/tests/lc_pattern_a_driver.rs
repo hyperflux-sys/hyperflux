@@ -133,11 +133,15 @@ fn send_one_request(
     // the same clock domain, so `accept_tsc - host_submit_tsc` is a
     // "spawn + schedule delay" proxy, not an absolute cycle count.
     let host_submit_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    // Short-lived Instant for host-wall-clock RTT (invariant:
+    // rtt_ns must not be derived from TSC subtraction).
+    let rtt_start = Instant::now();
     stream.write_all(&header).expect("write request header");
     stream.flush().expect("flush request header");
 
     let mut reply = [0u8; 40];
     stream.read_exact(&mut reply).expect("read reply");
+    let rtt_ns = rtt_start.elapsed().as_nanos() as u64;
     let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
 
     // Drain trailing FIN byte if present.
@@ -159,6 +163,7 @@ fn send_one_request(
         host_submit_ns,
         host_reply_recv_ns,
         host_submit_tsc,
+        rtt_ns,
     }
 }
 
