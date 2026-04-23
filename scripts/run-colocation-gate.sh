@@ -18,14 +18,26 @@
 #
 # Lifecycle:
 #   1. Ensure kflux is loaded — skip insmod if `lsmod` shows it already
-#   2. Ensure fluxion is running — start in background if not, record PID
-#   3. Wait for the Unix socket to appear (timeout: 10 s)
-#   4. Build colocation-runner + colocation-evaluate (release)
-#   5. Pre-build guest ELFs via the hyperflux-vmm build.rs cascade
-#   6. For each of {affinity, kflux} × {a, b}, invoke the runner with
-#      `--fluxion-socket` pointing at the live daemon
-#   7. Aggregate the four snapshot dirs through colocation-evaluate
-#   8. Tear down — stop fluxion if WE started it, unload kflux if WE loaded it
+#   2. Build fluxion + colocation-runner + colocation-evaluate (release)
+#   3. Pre-build guest ELFs via the hyperflux-vmm build.rs cascade
+#   4. For each of {affinity, kflux} × {a, b}:
+#        a. Start fluxion with `--telemetry-output <per-run-jsonl>` so
+#           the daemon's dataplane appends harvest_event records to a
+#           dedicated per-run file
+#        b. Wait for the socket, then invoke the runner with
+#           `--fluxion-socket` pointing at the live daemon — the runner
+#           emits workload_metric records into its own snapshot's
+#           `raw/telemetry.jsonl`
+#        c. Stop fluxion and wait for it to drain
+#        d. Append fluxion's per-run jsonl into the runner's snapshot's
+#           `raw/telemetry.jsonl` so the snapshot contains BOTH record
+#           kinds (workload_metric + harvest_event). The merge happens
+#           AFTER the runner's finalize step, so telemetry_summary.txt
+#           may under-count harvest events — but the colocation evaluator
+#           reads telemetry.jsonl directly, so the gate verdict sees
+#           every record.
+#   5. Aggregate the four snapshot dirs through colocation-evaluate
+#   6. Tear down — unload kflux if WE loaded it
 #
 # Pre-existing kflux/fluxion state is preserved on exit (the script only
 # tears down what it started). All sudo calls are gated on a state probe
@@ -61,30 +73,36 @@ FLUXION_BIN="hyperflux/target/release/fluxion"
 RUNNER_BIN="eval/scenarios/target/release/colocation-runner"
 EVAL_BIN="eval/scenarios/target/release/colocation-evaluate"
 
-# Per-gate-run socket so we never collide with a running production daemon.
+# Per-gate-run scratch dir holds the socket + per-run fluxion logs +
+# per-run fluxion telemetry jsonl files. We never collide with a running
+# production daemon because we mint a fresh socket path here.
 SOCKET_DIR="$(mktemp -d -t fluxion-colocation-gate.XXXXXX)"
-SOCKET_PATH="$SOCKET_DIR/fluxion.sock"
-FLUXION_LOG="$SOCKET_DIR/fluxion.log"
 
-# Lifecycle bookkeeping — only tear down what we started.
+# Lifecycle bookkeeping — only tear down what we started. Fluxion is
+# now restarted per run, so FLUXION_PID is set/cleared inside
+# `run_one` and the cleanup handler just reaps whatever is currently
+# alive.
 WE_LOADED_KFLUX=0
-WE_STARTED_FLUXION=0
 FLUXION_PID=0
+
+stop_fluxion() {
+  local pid="${1:-$FLUXION_PID}"
+  if [[ "$pid" -gt 0 ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    # Give it 3 s to drain; SIGKILL if it lingers.
+    for _ in 1 2 3 4 5 6; do
+      sleep 0.5
+      if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  FLUXION_PID=0
+}
 
 cleanup() {
   local exit_code=$?
-  if [[ "$WE_STARTED_FLUXION" == "1" && "$FLUXION_PID" -gt 0 ]]; then
-    if kill -0 "$FLUXION_PID" 2>/dev/null; then
-      echo "[run-colocation-gate] stopping fluxion (PID $FLUXION_PID)"
-      kill -TERM "$FLUXION_PID" 2>/dev/null || true
-      # Give it 3 s to drain; SIGKILL if it lingers.
-      for _ in 1 2 3 4 5 6; do
-        sleep 0.5
-        if ! kill -0 "$FLUXION_PID" 2>/dev/null; then break; fi
-      done
-      kill -KILL "$FLUXION_PID" 2>/dev/null || true
-    fi
-  fi
+  stop_fluxion
   if [[ "$WE_LOADED_KFLUX" == "1" ]]; then
     if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
       echo "[run-colocation-gate] unloading kflux (we loaded it)"
@@ -137,46 +155,77 @@ if [[ ! -x "$EVAL_BIN" ]]; then
   exit 3
 fi
 
-# ── 3. ensure a fluxion daemon is reachable on $SOCKET_PATH ───────────
-echo "[run-colocation-gate] starting fluxion on private socket: $SOCKET_PATH"
-"$FLUXION_BIN" --socket "$SOCKET_PATH" >"$FLUXION_LOG" 2>&1 &
-FLUXION_PID=$!
-WE_STARTED_FLUXION=1
-
-# Wait for the socket to appear (10 s budget).
-for _ in $(seq 1 100); do
-  if [[ -S "$SOCKET_PATH" ]]; then break; fi
-  if ! kill -0 "$FLUXION_PID" 2>/dev/null; then
-    echo "[run-colocation-gate] ERROR: fluxion exited before opening socket. Log:" >&2
-    sed 's/^/[fluxion] /' "$FLUXION_LOG" >&2 || true
-    exit 3
-  fi
-  sleep 0.1
-done
-if [[ ! -S "$SOCKET_PATH" ]]; then
-  echo "[run-colocation-gate] ERROR: fluxion did not open $SOCKET_PATH within 10 s" >&2
-  sed 's/^/[fluxion] /' "$FLUXION_LOG" >&2 || true
-  exit 3
-fi
-echo "[run-colocation-gate] fluxion ready (PID $FLUXION_PID, socket $SOCKET_PATH)"
-
-# ── 4. run the four canonical combinations ───────────────────────────
+# ── 3. run the four canonical combinations ───────────────────────────
 declare -a SNAPSHOT_DIRS=()
 declare -a RUN_LABELS=()
 
+# Each run gets its own fluxion instance + dedicated telemetry
+# output file. After the runner's snapshot is finalized we concatenate
+# fluxion's per-run telemetry into the snapshot's `raw/telemetry.jsonl`
+# so the file contains BOTH kinds of records.
 run_one() {
   local actuation="$1" lc_pattern="$2"
+  local idx="${#SNAPSHOT_DIRS[@]}"
   local label="${actuation}-${lc_pattern}"
   echo
-  echo "[run-colocation-gate] === run ${#SNAPSHOT_DIRS[@]} of 4: actuation=$actuation lc_pattern=$lc_pattern ==="
+  echo "[run-colocation-gate] === run $idx of 4: actuation=$actuation lc_pattern=$lc_pattern ==="
+
+  local run_tag="run${idx}-${label}"
+  local socket_path="$SOCKET_DIR/fluxion-${run_tag}.sock"
+  local fluxion_log="$SOCKET_DIR/fluxion-${run_tag}.log"
+  # Fluxion writes its harvest_event records here; we merge into the
+  # snapshot's raw/telemetry.jsonl once the runner exits.
+  local fluxion_jsonl="$SOCKET_DIR/fluxion-${run_tag}.jsonl"
+
+  echo "[run-colocation-gate] starting fluxion (socket=$socket_path telemetry=$fluxion_jsonl)"
+  "$FLUXION_BIN" \
+    --socket "$socket_path" \
+    --telemetry-output "$fluxion_jsonl" \
+    >"$fluxion_log" 2>&1 &
+  FLUXION_PID=$!
+
+  # Wait for the socket to appear (10 s budget).
+  local ready=0
+  for _ in $(seq 1 100); do
+    if [[ -S "$socket_path" ]]; then ready=1; break; fi
+    if ! kill -0 "$FLUXION_PID" 2>/dev/null; then
+      echo "[run-colocation-gate] ERROR: fluxion exited before opening socket. Log:" >&2
+      sed 's/^/[fluxion] /' "$fluxion_log" >&2 || true
+      return 3
+    fi
+    sleep 0.1
+  done
+  if [[ "$ready" != "1" ]]; then
+    echo "[run-colocation-gate] ERROR: fluxion did not open $socket_path within 10 s" >&2
+    sed 's/^/[fluxion] /' "$fluxion_log" >&2 || true
+    stop_fluxion
+    return 3
+  fi
+  echo "[run-colocation-gate] fluxion ready (PID $FLUXION_PID)"
+
   local before
   before=$(ls -td "results/$SCENARIO_NAME/$SCENARIO_NAME"/*/ 2>/dev/null | head -1 || true)
+  local runner_rc=0
   TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
     "$RUNNER_BIN" \
       --config "$CONFIG" \
       --actuation "$actuation" \
       --lc-pattern "$lc_pattern" \
-      --fluxion-socket "$SOCKET_PATH"
+      --fluxion-socket "$socket_path" \
+    || runner_rc=$?
+
+  # Stop fluxion BEFORE the merge so its FileSink flushes + closes
+  # and no stray emit interleaves with our append. stop_fluxion sends
+  # SIGTERM, waits up to 3 s, then SIGKILL.
+  stop_fluxion
+
+  if [[ "$runner_rc" != "0" ]]; then
+    echo "[run-colocation-gate] ERROR: colocation-runner exited nonzero ($runner_rc) for $label" >&2
+    echo "[run-colocation-gate] fluxion log tail for $run_tag:" >&2
+    tail -40 "$fluxion_log" 2>/dev/null | sed 's/^/[fluxion] /' >&2 || true
+    return 1
+  fi
+
   local newest
   newest=$(ls -td "results/$SCENARIO_NAME/$SCENARIO_NAME"/*/ 2>/dev/null | head -1 || true)
   if [[ -z "$newest" || "$newest" == "$before" ]]; then
@@ -190,6 +239,19 @@ run_one() {
     cat "${newest}raw/INCOMPLETE" >&2 || true
     return 1
   fi
+
+  # Merge fluxion's harvest_event jsonl into the snapshot's
+  # telemetry.jsonl so the evaluator sees both record kinds. Files
+  # are per-record NDJSON, so a concat-append is sufficient; both
+  # writers already emit "\n"-terminated lines.
+  local snapshot_telemetry="${newest}raw/telemetry.jsonl"
+  local harvest_count=0
+  if [[ -s "$fluxion_jsonl" ]]; then
+    harvest_count=$(grep -c '"kind":"harvest_event"' "$fluxion_jsonl" 2>/dev/null || echo 0)
+    cat "$fluxion_jsonl" >> "$snapshot_telemetry"
+  fi
+  echo "[run-colocation-gate] $label: merged $harvest_count fluxion harvest_event records into $snapshot_telemetry"
+
   SNAPSHOT_DIRS+=("${newest%/}")
   RUN_LABELS+=("$label")
   echo "[run-colocation-gate] $label snapshot: ${newest%/}"

@@ -20,6 +20,7 @@ use fluxion::dataplane;
 use fluxion::topology;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 
@@ -28,6 +29,7 @@ use tracing::info;
 
 use control::ControlServer;
 use dataplane::{Dataplane, DataplaneConfig};
+use hyperflux_common::telemetry::{FileSink, HarvestSink};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
 use topology::{Topology, parse_cpu_list, pin_thread_to_core};
 
@@ -58,6 +60,22 @@ struct Cli {
     /// Path to the Unix socket for the control plane.
     #[arg(long, default_value = control::DEFAULT_SOCKET_PATH)]
     socket: PathBuf,
+
+    /// Path to the telemetry log that the dataplane will
+    /// append `harvest_event` NDJSON records to. When set, fluxion opens
+    /// its own `FileSink` at this path and wires it into the dataplane
+    /// as the `HarvestSink` — mirroring what `FluxionDaemonHandle::
+    /// spawn_with_harvest_sink` does for the in-process (CI) path.
+    ///
+    /// Absent (default): no harvest-event sink is attached and the
+    /// dataplane silently drops records (the original behavior — preserved
+    /// for every caller that does not opt in).
+    ///
+    /// Parent directories are created on demand; harvest records are
+    /// flushed per-emit so a mid-run crash leaves every published
+    /// record on disk.
+    #[arg(long, value_name = "PATH")]
+    telemetry_output: Option<PathBuf>,
 }
 
 fn main() {
@@ -195,6 +213,34 @@ fn main() {
     };
 
     let mut dataplane = Dataplane::new(config, cmd_rx, dp_core, ctrl_core);
+
+    // Wire an out-of-process harvest-event sink if the
+    // operator requested one via `--telemetry-output`. Mirrors the
+    // in-process `FluxionDaemonHandle::spawn_with_harvest_sink` path so
+    // colocation snapshots produced by `scripts/run-colocation-gate.sh` contain
+    // `harvest_event` NDJSON records alongside the `workload_metric`
+    // records emitted by the scenario runner.
+    if let Some(path) = cli.telemetry_output.as_ref() {
+        match FileSink::new(path) {
+            Ok(sink) => {
+                let sink: Arc<dyn HarvestSink> = Arc::new(sink);
+                dataplane.set_harvest_sink(sink);
+                info!(path = %path.display(), "Harvest-event sink attached");
+            }
+            Err(e) => {
+                // Fail loudly — telemetry is the whole reason the flag
+                // was passed. Exiting here avoids silently producing a
+                // "vacuous pass via zero events" snapshot downstream.
+                eprintln!(
+                    "fluxion: --telemetry-output {}: {}",
+                    path.display(),
+                    e
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
     info!("Entering dataplane loop");
     dataplane.run();
 }
