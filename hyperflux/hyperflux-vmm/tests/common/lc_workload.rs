@@ -137,7 +137,12 @@ pub fn assert_slo(samples: &[u64], slo_cycles: u64, violation_fraction_max: f64)
 ///
 /// TSC fields come from the guest reply; `host_submit_ns` and
 /// `host_reply_recv_ns` are host-side `Instant` deltas (in nanoseconds
-/// since the driver start) for coarse wall-clock context.
+/// since the driver start) for coarse wall-clock context. `host_submit_tsc`
+/// is the host `rdtsc` read immediately before the request write; it
+/// becomes the driver-side `submit_tsc` field in the emitted
+/// `WorkloadMetric` record. Host vs guest TSC do not share a clock domain,
+/// so `accept_tsc - host_submit_tsc` is a proxy, not an absolute cycle
+/// count.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestSample {
     pub request_id: u32,
@@ -147,6 +152,7 @@ pub struct RequestSample {
     pub reply_done_tsc: u64,
     pub host_submit_ns: u64,
     pub host_reply_recv_ns: u64,
+    pub host_submit_tsc: u64,
 }
 
 // -----------------------------------------------------------------------
@@ -221,14 +227,15 @@ pub fn write_artifact(
     s.push_str("  \"samples\": [\n");
     for (i, sm) in samples.iter().enumerate() {
         s.push_str(&format!(
-            "    {{\"request_id\": {}, \"accept_tsc\": {}, \"compute_start_tsc\": {}, \"compute_end_tsc\": {}, \"reply_done_tsc\": {}, \"host_submit_ns\": {}, \"host_reply_recv_ns\": {}}}",
+            "    {{\"request_id\": {}, \"accept_tsc\": {}, \"compute_start_tsc\": {}, \"compute_end_tsc\": {}, \"reply_done_tsc\": {}, \"host_submit_ns\": {}, \"host_reply_recv_ns\": {}, \"host_submit_tsc\": {}}}",
             sm.request_id,
             sm.accept_tsc,
             sm.compute_start_tsc,
             sm.compute_end_tsc,
             sm.reply_done_tsc,
             sm.host_submit_ns,
-            sm.host_reply_recv_ns
+            sm.host_reply_recv_ns,
+            sm.host_submit_tsc
         ));
         if i + 1 < samples.len() {
             s.push(',');

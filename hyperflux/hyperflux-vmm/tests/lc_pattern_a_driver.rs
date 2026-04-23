@@ -5,12 +5,15 @@
 //! collects per-request TSC samples, computes latency percentiles, and
 //! writes CDF artifacts under `/results/lc-pattern-a/`.
 
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hyperflux_common::telemetry::{FileSink, WorkloadMetric, WorkloadMetricSink};
 use hyperflux_vmm::VCpu;
 use tracing::info;
 
@@ -124,6 +127,12 @@ fn send_one_request(
     header[4..8].copy_from_slice(&request_id.to_le_bytes());
 
     let host_submit_ns = driver_start.elapsed().as_nanos() as u64;
+    // Host rdtsc captured immediately before the write so the emitted
+    // WorkloadMetric.submit_tsc field carries a driver-side TSC (Pattern A
+    // `submit_tsc`). Host/guest TSCs are not in
+    // the same clock domain, so `accept_tsc - host_submit_tsc` is a
+    // "spawn + schedule delay" proxy, not an absolute cycle count.
+    let host_submit_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     stream.write_all(&header).expect("write request header");
     stream.flush().expect("flush request header");
 
@@ -149,6 +158,7 @@ fn send_one_request(
         reply_done_tsc,
         host_submit_ns,
         host_reply_recv_ns,
+        host_submit_tsc,
     }
 }
 
@@ -206,6 +216,152 @@ pub fn run_pattern_a_workload(
     // already produces this ordering, but keep the sort for robustness.
     samples.sort_by_key(|s| s.request_id);
     samples
+}
+
+// -----------------------------------------------------------------------
+// WorkloadMetric telemetry emission
+//
+// Emits one `workload_metric` NDJSON record per Pattern-A sample into the
+// unified telemetry log consumed by `FileSink`. Mirrors the TPC-H
+// driver's post-reply emission (`eval/tpch/src/bin/driver.rs:295-310`) and
+// the Pattern-B emission in `lc_pattern_b_driver.rs` with the following
+// LC-specific semantic overloading of `WorkloadMetric`:
+//
+//   - `target`          = "lc_a"
+//   - `query_id`        = Pattern-A request_id (repurposed — TPC-H-only comment)
+//   - `rtt_ns`          = host_reply_recv_ns - host_submit_ns
+//   - `submit_tsc`      = host_submit_tsc       (driver-side host rdtsc)
+//   - `exec_start_tsc`  = accept_tsc            (guest TCP accept,
+//                                                 "guest accept tsc
+//                                                 (just before compute starts)";
+//                                                 Pattern A has no queue,
+//                                                 so accept ≈ "just before
+//                                                 compute starts")
+//   - `exec_end_tsc`    = compute_end_tsc       (compute finished)
+//   - `reply_tsc`       = reply_done_tsc        (reply wire send done)
+//
+// The reply's `compute_start_tsc` is unused by the canonical 7-field
+// `WorkloadMetric`. It remains in
+// the standalone artifact written by `write_artifact` for
+// analyst deep-dives.
+//
+// Host vs guest TSC domains: `host_submit_tsc` is host rdtsc while
+// `accept_tsc` is guest rdtsc; the two clocks are not synchronized.
+// `exec_start_tsc - submit_tsc` is a "spawn + schedule delay" proxy
+// (still useful, just a different phase), not an absolute
+// cycle count. Analysts aware of the domain split can still use the
+// ordering and relative magnitudes.
+// -----------------------------------------------------------------------
+
+/// Build a per-test telemetry log path under the system temp dir. Matches
+/// the coverage-regression convention in
+/// `hyperflux/fluxion/tests/dataplane_tests.rs` (uses `std::env::temp_dir`
+/// + pid + monotonic nanos for uniqueness; no extra dev-dep needed).
+fn per_test_telemetry_path(tag: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hyperflux-lc-a-t16a-{tag}-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp telemetry dir");
+    dir.join("telemetry.jsonl")
+}
+
+/// Emit one `workload_metric` record per sample into `telemetry_path`.
+/// `rdtsc_at_emit` is passed as 0 per the telemetry.rs docstring — the
+/// driver has no stable host-rdtsc path at the point of emission-building
+/// (`host_submit_tsc` already captures the host clock at submit time).
+fn emit_pattern_a_workload_metrics(telemetry_path: &Path, samples: &[RequestSample]) {
+    let sink = FileSink::new(telemetry_path).expect("open FileSink for lc_a telemetry");
+    for sm in samples {
+        let rtt_ns = sm.host_reply_recv_ns.saturating_sub(sm.host_submit_ns);
+        let metric = WorkloadMetric {
+            target:         String::from("lc_a"),
+            query_id:       sm.request_id,
+            rtt_ns,
+            submit_tsc:     sm.host_submit_tsc,
+            exec_start_tsc: sm.accept_tsc,
+            exec_end_tsc:   sm.compute_end_tsc,
+            reply_tsc:      sm.reply_done_tsc,
+        };
+        sink.emit_metric(0, &metric).expect("emit lc_a workload_metric");
+    }
+    sink.flush().expect("flush lc_a telemetry sink");
+}
+
+/// Parse `telemetry.jsonl`, return all lines containing `"target":"lc_a"`.
+fn read_lc_a_records(telemetry_path: &Path) -> Vec<String> {
+    let contents = fs::read_to_string(telemetry_path).expect("read telemetry.jsonl");
+    contents
+        .lines()
+        .filter(|l| !l.is_empty() && l.contains("\"target\":\"lc_a\""))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+/// Extract a `u64` field from a single NDJSON line (hand-rolled — telemetry
+/// crate intentionally has no serde_json dep; tests follow suit). Panics if
+/// the key is missing or malformed, which is the correct behaviour for a
+/// schema regression assertion.
+fn extract_u64_field(line: &str, key: &str) -> u64 {
+    let needle = format!("\"{}\":", key);
+    let start = line
+        .find(&needle)
+        .unwrap_or_else(|| panic!("key {:?} not found in line: {}", key, line))
+        + needle.len();
+    let tail = &line[start..];
+    let end = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(tail.len());
+    tail[..end]
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("parse {:?} from {:?}: {}", key, &tail[..end], e))
+}
+
+/// Assert the telemetry log holds ≥`expected_min` `target:"lc_a"` records
+/// with schema discriminator + version pinned. Unlike Pattern B, we do NOT
+/// assert `exec_start_tsc >= submit_tsc` because `submit_tsc` is host TSC
+/// and `exec_start_tsc` (= guest `accept_tsc`) is guest TSC — the two live
+/// in separate clock domains and their subtraction is a proxy, not a
+/// physical invariant (see emission comment above).
+fn assert_lc_a_telemetry_invariants(telemetry_path: &Path, expected_min: usize) {
+    let records = read_lc_a_records(telemetry_path);
+    assert!(
+        records.len() >= expected_min,
+        "expected ≥{} lc_a records in {}, got {}. File contents truncated below:\n{}",
+        expected_min,
+        telemetry_path.display(),
+        records.len(),
+        records.join("\n").chars().take(2048).collect::<String>()
+    );
+    for line in &records {
+        assert!(
+            line.contains("\"kind\":\"workload_metric\""),
+            "lc_a record missing workload_metric kind: {}",
+            line
+        );
+        assert!(
+            line.contains("\"schema_version\":1"),
+            "lc_a record missing schema_version:1: {}",
+            line
+        );
+        // Guest-side causal ordering: compute must end after reply is sent,
+        // i.e. `reply_tsc >= exec_end_tsc`. Actually reply happens AFTER
+        // compute_end, so reply_tsc >= exec_end_tsc. Both are guest TSCs —
+        // same clock domain — so this IS a physical invariant.
+        let exec_end = extract_u64_field(line, "exec_end_tsc");
+        let reply_tsc = extract_u64_field(line, "reply_tsc");
+        assert!(
+            reply_tsc >= exec_end,
+            "reply_tsc={} < exec_end_tsc={} (guest-domain causal invariant) in: {}",
+            reply_tsc,
+            exec_end,
+            line
+        );
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -330,6 +486,20 @@ fn lc_pattern_a_poisson_smoke() {
     let tag = format!("{}_seed{}", unix_ts_seconds(), SEED);
     let path = write_artifact("poisson", &tag, "a", &samples, &raw_e2e, &labels, &values);
     println!("lc_pattern_a_poisson_smoke: artifact {}", path.display());
+
+    // Emit one workload_metric per sample into the unified
+    // telemetry log and assert the lc_a records land with the expected
+    // schema discriminators + guest-domain causal invariant. Emission is
+    // batch-after-collection (off the latency path) — same shape as
+    // Pattern B's `lc_pattern_b_poisson_smoke` emission block.
+    let telemetry_path = per_test_telemetry_path("poisson");
+    emit_pattern_a_workload_metrics(&telemetry_path, &samples);
+    assert_lc_a_telemetry_invariants(&telemetry_path, COUNT);
+    println!(
+        "lc_pattern_a_poisson_smoke: telemetry {} ({} lc_a records)",
+        telemetry_path.display(),
+        COUNT
+    );
 
     assert!(
         output
