@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "name": "colocation-canonical",
+  "description": "Canonical colocation scenario. 1 LC microservice VM (latency_critical recipient) + 1 TPC-H Q1+Q6 BE VM (self-loop, continuous saturating donor) + 1 adversarial compute-bound donor VM, colocated under one Fluxion daemon. 120s step-function LC load (30s @ 1k qps -> 20s @ 8k qps -> 30s @ 1k qps -> 40s @ 1k qps tail). Runs 4 times per gate: {affinity, kflux} x {Pattern A, Pattern B}. Rates assume 62-core Intel Xeon Gold 6530; tune rate_high_qps if the host core budget is smaller.",
+  "duration_s": 120,
+  "actuation_mode": "affinity",
+  "lc_pattern": "a",
+  "snapshot_root": "results/colocation-canonical",
+  "vms": [
+    {
+      "id": "lc",
+      "role": "latency_critical",
+      "vcpus_max": 8,
+      "memory_mb": 64,
+      "workload": "lc_microservice",
+      "compute_us": 1000,
+      "slo_p99_us": 5000,
+      "load": {
+        "shape": "step_function",
+        "rate_low_qps": 1000,
+        "rate_high_qps": 8000,
+        "t_low_pre_s": 30,
+        "t_burst_s": 20,
+        "t_low_post_s": 30,
+        "t_tail_s": 40,
+        "seed": 42
+      }
+    },
+    {
+      "id": "be",
+      "role": "best_effort",
+      "vcpus_max": 8,
+      "memory_mb": 1024,
+      "workload": "tpch_selfloop",
+      "queries": ["q1", "q6"],
+      "sf": 1.0,
+      "dataset_dir_override": null
+    },
+    {
+      "id": "adv",
+      "role": "best_effort",
+      "vcpus_max": 4,
+      "memory_mb": 32,
+      "workload": "adversarial_donor",
+      "variant": "compute_bound"
+    }
+  ],
+  "telemetry": {
+    "file_name": "telemetry.jsonl",
+    "emit_workload_metrics": true,
+    "emit_harvest_events": true
+  }
+}

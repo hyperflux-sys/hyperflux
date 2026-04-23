@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "name": "colocation-canonical-short",
+  "description": "Short variant of the canonical colocation scenario for `just test-all-live` regression. 30s total (10s baseline + 10s burst + 10s baseline). Pattern A + affinity mode only. Uses TPC-H SF-0.01 (~10 MB) to keep boot/setup under the 90s CI budget. Single Q1 query only (no Q6) to minimize disk I/O. The 10s post-burst baseline leaves little room to observe donor recovery.",
+  "duration_s": 30,
+  "actuation_mode": "affinity",
+  "lc_pattern": "a",
+  "snapshot_root": "results/colocation-canonical-short",
+  "vms": [
+    {
+      "id": "lc",
+      "role": "latency_critical",
+      "vcpus_max": 8,
+      "memory_mb": 64,
+      "workload": "lc_microservice",
+      "compute_us": 1000,
+      "slo_p99_us": 5000,
+      "load": {
+        "shape": "step_function",
+        "rate_low_qps": 1000,
+        "rate_high_qps": 8000,
+        "t_low_pre_s": 10,
+        "t_burst_s": 10,
+        "t_low_post_s": 10,
+        "t_tail_s": 0,
+        "seed": 42
+      }
+    },
+    {
+      "id": "be",
+      "role": "best_effort",
+      "vcpus_max": 4,
+      "memory_mb": 512,
+      "workload": "tpch_selfloop",
+      "queries": ["q1"],
+      "sf": 0.01,
+      "dataset_dir_override": null
+    },
+    {
+      "id": "adv",
+      "role": "best_effort",
+      "vcpus_max": 2,
+      "memory_mb": 32,
+      "workload": "adversarial_donor",
+      "variant": "compute_bound"
+    }
+  ],
+  "telemetry": {
+    "file_name": "telemetry.jsonl",
+    "emit_workload_metrics": true,
+    "emit_harvest_events": true
+  }
+}
