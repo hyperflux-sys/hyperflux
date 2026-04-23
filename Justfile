@@ -287,13 +287,18 @@ test-colocation-short:
     ./eval/scenarios/target/release/colocation-runner \
       --config eval/scenarios/colocation-canonical-short.json \
       --actuation affinity --lc-pattern a
-  # Step 4: evaluate most-recent snapshot.
+  # Step 4: locate most-recent snapshot.
   # Single-snapshot mode: N_harvest == 0 is a vacuous pass — see evaluator note above.
   SNAPSHOT=$(ls -td results/colocation-canonical-short/*/* 2>/dev/null | grep -E '[0-9]{8}T[0-9]{6}Z$' | head -1)
   if [[ -z "$SNAPSHOT" ]]; then
     echo "[test-colocation-short] ERROR: no snapshot found under results/colocation-canonical-short/" >&2
     exit 1
   fi
+  # Step 5: offline-derive donor_throughput + recovery_point.
+  # Must precede colocation-evaluate — the evaluator prefers derived/harvest-enriched.jsonl
+  # when present. Harmless on zero-harvest snapshots (no-op with exit 0).
+  ./eval/scenarios/target/release/snapshot-derive "$SNAPSHOT"
+  # Step 6: evaluate the (now enriched) snapshot.
   ./eval/scenarios/target/release/colocation-evaluate "$SNAPSHOT"
 
 # ---------- Colocation Full External-Daemon Gate ----------

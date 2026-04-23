@@ -72,6 +72,7 @@ KFLUX_KO="hyperflux/kflux/kflux.ko"
 FLUXION_BIN="hyperflux/target/release/fluxion"
 RUNNER_BIN="eval/scenarios/target/release/colocation-runner"
 EVAL_BIN="eval/scenarios/target/release/colocation-evaluate"
+DERIVE_BIN="eval/scenarios/target/release/snapshot-derive"
 
 # Per-gate-run scratch dir holds the socket + per-run fluxion logs +
 # per-run fluxion telemetry jsonl files. We never collide with a running
@@ -152,6 +153,10 @@ if [[ ! -x "$RUNNER_BIN" ]]; then
 fi
 if [[ ! -x "$EVAL_BIN" ]]; then
   echo "[run-colocation-gate] ERROR: colocation-evaluate missing at $EVAL_BIN" >&2
+  exit 3
+fi
+if [[ ! -x "$DERIVE_BIN" ]]; then
+  echo "[run-colocation-gate] ERROR: snapshot-derive missing at $DERIVE_BIN" >&2
   exit 3
 fi
 
@@ -251,6 +256,16 @@ run_one() {
     cat "$fluxion_jsonl" >> "$snapshot_telemetry"
   fi
   echo "[run-colocation-gate] $label: merged $harvest_count fluxion harvest_event records into $snapshot_telemetry"
+
+  # Offline-derive donor_throughput_{pre,during,post} +
+  # recovery_point_tsc from correlated workload_metric records. The
+  # evaluator prefers derived/harvest-enriched.jsonl when present, so
+  # this pre-pass must run before colocation-evaluate sees the snapshot.
+  # Fluxion stays control-plane-only — derivation is offline by design.
+  if ! "$DERIVE_BIN" "${newest%/}"; then
+    echo "[run-colocation-gate] ERROR: snapshot-derive failed for $label (snapshot ${newest%/})" >&2
+    return 1
+  fi
 
   SNAPSHOT_DIRS+=("${newest%/}")
   RUN_LABELS+=("$label")
