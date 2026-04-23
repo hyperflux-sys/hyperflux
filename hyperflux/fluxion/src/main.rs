@@ -200,11 +200,47 @@ fn main() {
     }
 
     // 9. Enter the dataplane loop (never returns)
+    //
+    // Three tunables can be overridden via environment variables for the
+    // policy sweep (`eval/scenarios/scripts/sweep-policy.sh`).
+    // All other fields stay at their validated defaults; only these three
+    // were identified as the sensitivity axes.
+    //
+    //   FLUXION_POLL_US              — poll_interval_us (u64, microseconds)
+    //   FLUXION_GRANT_THRESHOLD_NS   — queue_delay_grant_threshold_ns (u64, ns)
+    //   FLUXION_WARMUP_GRACE_MS      — needer_warmup_grace_ms (u64, ms)
+    //
+    // Absent (default): each field falls back to OrchestratorConfig::default().
+    let oc_base = OrchestratorConfig::default();
+    let orchestrator_config = OrchestratorConfig {
+        active_core_limit: vm_cores.len(),
+        poll_interval_us: std::env::var("FLUXION_POLL_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(oc_base.poll_interval_us),
+        queue_delay_grant_threshold_ns: std::env::var("FLUXION_GRANT_THRESHOLD_NS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(oc_base.queue_delay_grant_threshold_ns),
+        needer_warmup_grace_ms: std::env::var("FLUXION_WARMUP_GRACE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(oc_base.needer_warmup_grace_ms),
+        ..oc_base
+    };
+    if std::env::var("FLUXION_POLL_US").is_ok()
+        || std::env::var("FLUXION_GRANT_THRESHOLD_NS").is_ok()
+        || std::env::var("FLUXION_WARMUP_GRACE_MS").is_ok()
+    {
+        info!(
+            poll_us = orchestrator_config.poll_interval_us,
+            grant_ns = orchestrator_config.queue_delay_grant_threshold_ns,
+            warmup_ms = orchestrator_config.needer_warmup_grace_ms,
+            "OrchestratorConfig overridden via env vars (sweep mode)"
+        );
+    }
     let config = DataplaneConfig {
-        orchestrator_config: OrchestratorConfig {
-            active_core_limit: vm_cores.len(),
-            ..OrchestratorConfig::default()
-        },
+        orchestrator_config,
         vm_cores,
         net_core,
         net_reactor: Some(net_reactor),

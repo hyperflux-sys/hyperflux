@@ -79,7 +79,7 @@ impl FluxionDaemonHandle {
     /// `available_cores()` helper used by daemon-e2e tests handles this
     /// by reserving cores 0 and 1 for the daemon.
     pub fn spawn(vm_cores: Vec<usize>) -> Self {
-        Self::spawn_inner(vm_cores, None)
+        Self::spawn_inner(vm_cores, None, OrchestratorConfig::default())
     }
 
     /// Like [`Self::spawn`] but also wires an `Arc<dyn HarvestSink>`
@@ -94,15 +94,39 @@ impl FluxionDaemonHandle {
         vm_cores: Vec<usize>,
         harvest_sink: Option<Arc<dyn HarvestSink>>,
     ) -> Self {
-        Self::spawn_inner(vm_cores, harvest_sink)
+        Self::spawn_inner(vm_cores, harvest_sink, OrchestratorConfig::default())
     }
 
-    /// Internal: the actual spawn body. Split out so the two public
-    /// entry points (`spawn`, `spawn_with_harvest_sink`) share one
-    /// implementation and can't drift.
+    /// Like [`Self::spawn`] but overrides the [`OrchestratorConfig`] used by
+    /// the dataplane. Intended for policy-sweep tests that need
+    /// to exercise non-default tunable values (e.g. reduced
+    /// `needer_warmup_grace_ms` or `queue_delay_grant_threshold_ns`) without
+    /// touching the production defaults.
+    pub fn spawn_with_config(
+        vm_cores: Vec<usize>,
+        orchestrator_config: OrchestratorConfig,
+    ) -> Self {
+        Self::spawn_inner(vm_cores, None, orchestrator_config)
+    }
+
+    /// Combines [`Self::spawn_with_harvest_sink`] and [`Self::spawn_with_config`]:
+    /// overrides both the [`OrchestratorConfig`] and the harvest-event sink.
+    /// Used by the policy burst regression test so harvest events are captured
+    /// in-memory alongside a custom tunable surface.
+    pub fn spawn_with_config_and_harvest_sink(
+        vm_cores: Vec<usize>,
+        harvest_sink: Option<Arc<dyn HarvestSink>>,
+        orchestrator_config: OrchestratorConfig,
+    ) -> Self {
+        Self::spawn_inner(vm_cores, harvest_sink, orchestrator_config)
+    }
+
+    /// Internal: the actual spawn body. Split out so all public entry points
+    /// share one implementation and can't drift.
     fn spawn_inner(
         vm_cores: Vec<usize>,
         harvest_sink: Option<Arc<dyn HarvestSink>>,
+        orchestrator_config: OrchestratorConfig,
     ) -> Self {
         // Allocate a temporary directory for the socket
         let socket_dir = tempfile::tempdir().expect("create temp dir for daemon socket");
@@ -117,7 +141,7 @@ impl FluxionDaemonHandle {
 
         // Build the dataplane
         let config = DataplaneConfig {
-            orchestrator_config: OrchestratorConfig::default(),
+            orchestrator_config,
             vm_cores,
             net_core: 2,
             net_reactor: Some(net_reactor.clone()),
