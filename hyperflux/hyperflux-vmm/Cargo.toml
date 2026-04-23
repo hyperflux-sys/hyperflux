@@ -30,6 +30,12 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Shared LC-microservice driver helpers. Kept in one crate so the
+# legacy smoke drivers (tests/lc_pattern_{a,b}_driver.rs) and the new
+# scenario runner (eval/scenarios/src/workloads/lc.rs) share one source
+# of truth. Path crosses the workspace boundary intentionally — same
+# pattern as how eval/snapshots consumes hyperflux-common.
+eval-lc-common = { path = "../../eval/lc-common" }
 
 [build-dependencies]
 toml = "0.8"

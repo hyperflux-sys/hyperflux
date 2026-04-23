@@ -39,3 +39,8 @@ hyperflux-common = { path = "../../hyperflux/hyperflux-common" }
 # the orchestrator to seed the snapshot directory and finalize the
 # manifest at run-end.
 eval-snapshots = { path = "../snapshots" }
+
+# eval-lc-common provides the shared LC arrival-process generators +
+# RequestSample struct, so the scenario LC adapter and the legacy
+# hyperflux-vmm smoke drivers stay in cadence.
+eval-lc-common = { path = "../lc-common" }

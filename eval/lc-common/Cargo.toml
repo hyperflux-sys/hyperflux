@@ -1,0 +1,25 @@
+[package]
+name = "eval-lc-common"
+version = "0.1.0"
+edition = "2024"
+description = "Shared LC-microservice driver helpers (arrival-process RNG, percentile analysis, RequestSample) consumed by both hyperflux-vmm/tests/lc_pattern_{a,b}_driver.rs and eval/scenarios/src/workloads/lc.rs."
+
+# Standalone crate — NOT a member of the hyperflux/ workspace so eval
+# tooling stays insulated from the KVM/system dependency surface. Same
+# precedent as eval/snapshots/, eval/tpch/, eval/scenarios/.
+#
+# Build:  cargo build --manifest-path eval/lc-common/Cargo.toml
+# Test:   cargo test  --manifest-path eval/lc-common/Cargo.toml
+#
+# Single source-of-truth for Poisson + step-function arrival-process
+# generation. Cadence drift between the existing LC smoke drivers and
+# the scenario runner would be a silent analysis hazard, so the
+# helpers live here and both consumers depend on them via path.
+
+[lib]
+name = "eval_lc_common"
+path = "src/lib.rs"
+
+[dependencies]
+# No external deps — pure-stdlib helpers. Keeping the dep surface tiny
+# makes the path-dep chain from hyperflux-vmm's dev-deps trivial.

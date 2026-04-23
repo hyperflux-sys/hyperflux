@@ -148,6 +148,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "eval-lc-common"
+version = "0.1.0"
+
+[[package]]
 name = "fastrand"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -238,6 +242,7 @@ version = "0.1.0"
 name = "hyperflux-vmm"
 version = "0.1.0"
 dependencies = [
+ "eval-lc-common",
  "goblin",
  "hyperflux-common",
  "kvm-bindings",

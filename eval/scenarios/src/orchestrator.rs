@@ -135,7 +135,7 @@ impl Orchestrator {
             actuation_mode,
             lc_pattern,
             results_root,
-            factory: Box::new(DefaultFactory),
+            factory: Box::new(DefaultFactory::with_lc_pattern(lc_pattern)),
         }
     }
 
@@ -155,6 +155,11 @@ impl Orchestrator {
 
     pub fn with_lc_pattern(mut self, pattern: LcPattern) -> Self {
         self.lc_pattern = pattern;
+        // Keep the default factory in sync with the runner's selected
+        // pattern so the LC adapter builds against the correct guest
+        // ELF. Custom factories supplied via `with_factory` are
+        // untouched — the caller is responsible for pattern wiring.
+        self.factory = Box::new(DefaultFactory::with_lc_pattern(pattern));
         self
     }
 

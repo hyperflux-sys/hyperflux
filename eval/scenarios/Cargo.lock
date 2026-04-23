@@ -148,10 +148,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eval-lc-common"
+version = "0.1.0"
+
+[[package]]
 name = "eval-scenarios"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "eval-lc-common",
  "eval-snapshots",
  "fluxion",
  "hyperflux-common",

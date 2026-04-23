@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use crate::config::{ActuationMode, LcPattern, VmConfig, VmRole};
 
+pub mod lc;
 pub mod noop;
 
 /// Implemented by per-workload adapters under
@@ -182,15 +183,42 @@ impl WorkloadFactory for StubFactory {
 /// to the LC / TPC-H / adversarial adapter. The LC arm comes first;
 /// the TPC-H + adversarial arms follow. Until then each arm
 /// returns `WorkloadError::NotImplemented`.
-pub struct DefaultFactory;
+pub struct DefaultFactory {
+    /// Pattern selector threaded into LC adapters. Defaults to
+    /// [`LcPattern::A`] so a factory built without an explicit pattern
+    /// still compiles; the orchestrator always injects the
+    /// scenario-resolved pattern via [`DefaultFactory::with_lc_pattern`].
+    lc_pattern: LcPattern,
+}
+
+impl Default for DefaultFactory {
+    fn default() -> Self {
+        Self {
+            lc_pattern: LcPattern::A,
+        }
+    }
+}
+
+impl DefaultFactory {
+    /// Build a factory with a specific LC pattern selector. The
+    /// orchestrator calls this with the scenario's effective
+    /// `lc_pattern` (CLI override applied) so every LC adapter built
+    /// this run drives the same pattern.
+    pub fn with_lc_pattern(pattern: LcPattern) -> Self {
+        Self {
+            lc_pattern: pattern,
+        }
+    }
+}
 
 impl WorkloadFactory for DefaultFactory {
     fn build(&self, vm: &VmConfig) -> Result<Box<dyn Workload>, WorkloadError> {
         use crate::config::WorkloadKind;
         match &vm.workload {
-            WorkloadKind::LcMicroservice { .. } => Err(WorkloadError::NotImplemented(
-                "lc_microservice (adapter pending)",
-            )),
+            WorkloadKind::LcMicroservice { .. } => {
+                let adapter = lc::LcWorkload::from_vm(vm, self.lc_pattern)?;
+                Ok(Box::new(adapter))
+            }
             WorkloadKind::TpchSelfloop { .. } => Err(WorkloadError::NotImplemented(
                 "tpch_selfloop (adapter pending)",
             )),
