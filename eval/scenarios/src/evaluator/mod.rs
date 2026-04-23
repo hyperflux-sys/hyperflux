@@ -43,6 +43,7 @@ pub mod stall;
 pub mod throughput;
 pub mod recovery;
 pub mod attribution;
+pub mod harvest_derive;
 
 use std::collections::HashMap;
 use std::fs;

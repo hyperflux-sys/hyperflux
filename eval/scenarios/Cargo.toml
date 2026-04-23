@@ -25,6 +25,10 @@ path = "src/bin/colocation-runner.rs"
 name = "colocation-evaluate"
 path = "src/bin/colocation-evaluate.rs"
 
+[[bin]]
+name = "snapshot-derive"
+path = "src/bin/snapshot-derive.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
