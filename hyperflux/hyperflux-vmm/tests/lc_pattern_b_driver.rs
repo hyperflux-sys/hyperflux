@@ -10,11 +10,12 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hyperflux_common::telemetry::{FileSink, WorkloadMetric, WorkloadMetricSink};
 use hyperflux_vmm::VCpu;
 use tracing::info;
 
@@ -321,6 +322,135 @@ fn write_pattern_b_artifact(
 }
 
 // -----------------------------------------------------------------------
+// WorkloadMetric telemetry emission
+//
+// Emits one `workload_metric` NDJSON record per Pattern-B sample into the
+// unified telemetry log consumed by `FileSink`. This mirrors the
+// TPC-H driver's post-reply emission (`eval/tpch/src/bin/driver.rs:295-310`)
+// with the following LC-specific semantic overloading of `WorkloadMetric`:
+//
+//   - `target`          = "lc_b"
+//   - `query_id`        = Pattern-B request_id (repurposed — TPC-H-only comment)
+//   - `rtt_ns`          = host_reply_recv_ns - host_submit_ns
+//   - `submit_tsc`      = enqueue_tsc         (channel enqueue on guest)
+//   - `exec_start_tsc`  = dequeue_tsc         (worker dequeue — queue-wait ends)
+//   - `exec_end_tsc`    = compute_end_tsc     (compute finished)
+//   - `reply_tsc`       = reply_done_tsc      (reply wire send done)
+//
+// The reply's `accept_tsc` and `compute_start_tsc` are unused by the
+// canonical 7-field `WorkloadMetric`.
+// They remain in the standalone artifact written by
+// `write_pattern_b_artifact` for analyst deep-dives.
+//
+// Queue-wait non-negativity: `exec_start_tsc - submit_tsc = dequeue - enqueue`
+// is a physical invariant (worker can only dequeue after enqueue). The
+// smoke test asserts it explicitly as an end-to-end emission regression.
+// -----------------------------------------------------------------------
+
+/// Build a per-test telemetry log path under the system temp dir. Matches
+/// the coverage-regression convention in
+/// `hyperflux/fluxion/tests/dataplane_tests.rs` (uses `std::env::temp_dir`
+/// + pid + monotonic nanos for uniqueness; no extra dev-dep needed).
+fn per_test_telemetry_path(tag: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hyperflux-lc-b-t16b-{tag}-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp telemetry dir");
+    dir.join("telemetry.jsonl")
+}
+
+/// Emit one `workload_metric` record per sample into `telemetry_path`.
+/// `rdtsc_at_emit` is passed as 0 per the telemetry.rs docstring — the
+/// driver has no stable host-rdtsc path and uses the documented placeholder.
+fn emit_pattern_b_workload_metrics(telemetry_path: &Path, samples: &[PatternBSample]) {
+    let sink = FileSink::new(telemetry_path).expect("open FileSink for lc_b telemetry");
+    for sm in samples {
+        let rtt_ns = sm.host_reply_recv_ns.saturating_sub(sm.host_submit_ns);
+        let metric = WorkloadMetric {
+            target:         String::from("lc_b"),
+            query_id:       sm.request_id,
+            rtt_ns,
+            submit_tsc:     sm.enqueue_tsc,
+            exec_start_tsc: sm.dequeue_tsc,
+            exec_end_tsc:   sm.compute_end_tsc,
+            reply_tsc:      sm.reply_done_tsc,
+        };
+        sink.emit_metric(0, &metric).expect("emit lc_b workload_metric");
+    }
+    sink.flush().expect("flush lc_b telemetry sink");
+}
+
+/// Parse `telemetry.jsonl`, return all lines containing `"target":"lc_b"`.
+fn read_lc_b_records(telemetry_path: &Path) -> Vec<String> {
+    let contents = fs::read_to_string(telemetry_path).expect("read telemetry.jsonl");
+    contents
+        .lines()
+        .filter(|l| !l.is_empty() && l.contains("\"target\":\"lc_b\""))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+/// Extract a `u64` field from a single NDJSON line (hand-rolled — telemetry
+/// crate intentionally has no serde_json dep; tests follow suit). Panics if
+/// the key is missing or malformed, which is the correct behaviour for a
+/// schema regression assertion.
+fn extract_u64_field(line: &str, key: &str) -> u64 {
+    let needle = format!("\"{}\":", key);
+    let start = line.find(&needle).unwrap_or_else(|| {
+        panic!("key {:?} not found in line: {}", key, line)
+    }) + needle.len();
+    let tail = &line[start..];
+    let end = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(tail.len());
+    tail[..end]
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("parse {:?} from {:?}: {}", key, &tail[..end], e))
+}
+
+/// Assert the telemetry log holds ≥1 `target:"lc_b"` record AND that every
+/// record has `exec_start_tsc >= submit_tsc` (queue-wait non-negative —
+/// a request cannot start before it was submitted).
+fn assert_lc_b_telemetry_invariants(telemetry_path: &Path, expected_min: usize) {
+    let records = read_lc_b_records(telemetry_path);
+    assert!(
+        records.len() >= expected_min,
+        "expected ≥{} lc_b records in {}, got {}. File contents truncated below:\n{}",
+        expected_min,
+        telemetry_path.display(),
+        records.len(),
+        records.join("\n").chars().take(2048).collect::<String>()
+    );
+    for line in &records {
+        // Schema discriminator + version (defense-in-depth).
+        assert!(
+            line.contains("\"kind\":\"workload_metric\""),
+            "lc_b record missing workload_metric kind: {}",
+            line
+        );
+        assert!(
+            line.contains("\"schema_version\":1"),
+            "lc_b record missing schema_version:1: {}",
+            line
+        );
+        let submit = extract_u64_field(line, "submit_tsc");
+        let exec_start = extract_u64_field(line, "exec_start_tsc");
+        assert!(
+            exec_start >= submit,
+            "queue-wait negative: exec_start_tsc={} < submit_tsc={} in: {}",
+            exec_start,
+            submit,
+            line
+        );
+    }
+}
+
+// -----------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------
 
@@ -496,6 +626,20 @@ fn lc_pattern_b_poisson_smoke() {
         &values,
     );
     println!("lc_pattern_b_poisson_smoke: artifact {}", path.display());
+
+    // Emit one workload_metric per sample into the unified
+    // telemetry log and assert the lc_b records land with non-negative
+    // queue-wait. Emission is batch-after-collection (off the latency
+    // path) rather than interleaved with the workload loop — same analytical
+    // content, simpler wiring into the existing test.
+    let telemetry_path = per_test_telemetry_path("poisson");
+    emit_pattern_b_workload_metrics(&telemetry_path, &samples);
+    assert_lc_b_telemetry_invariants(&telemetry_path, COUNT);
+    println!(
+        "lc_pattern_b_poisson_smoke: telemetry {} ({} lc_b records)",
+        telemetry_path.display(),
+        COUNT
+    );
 
     assert!(
         output
