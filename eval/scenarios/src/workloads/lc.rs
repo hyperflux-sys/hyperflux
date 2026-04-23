@@ -47,7 +47,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eval_lc_common::{poisson_intervals, step_function_intervals, RequestSample};
-use hyperflux_common::telemetry::{FileSink, WorkloadMetric, WorkloadMetricSink};
+use hyperflux_common::telemetry::WorkloadMetric;
 
 use crate::config::{LcPattern, LoadShape, VmConfig, WorkloadKind};
 use crate::workloads::{Workload, WorkloadContext, WorkloadError};
@@ -263,12 +263,10 @@ impl Workload for LcWorkload {
         let ports = self.ports();
         let pattern = self.pattern;
 
-        // Open the telemetry sink up-front so emission error surfaces
-        // early. None when the scenario disables workload metrics.
-        let mut sink: Option<FileSink> = match &ctx.telemetry_path {
-            Some(path) => Some(FileSink::new(path).map_err(WorkloadError::Io)?),
-            None => None,
-        };
+        // Use the orchestrator's shared sink rather than opening a
+        // per-adapter FileSink. `None` when the scenario disables
+        // workload-metric emission.
+        let sink = ctx.telemetry_sink.as_ref();
 
         // Brief pause so the guest has time to bind its listener before
         // the first connect attempt races (same 200ms budget as the
@@ -276,7 +274,7 @@ impl Workload for LcWorkload {
         // prompt.
         sleep_with_flag(Duration::from_millis(200), ctx, deadline);
         if should_stop(ctx, deadline) {
-            return flush_sink(sink);
+            return Ok(());
         }
 
         let driver_start = Instant::now();
@@ -320,7 +318,7 @@ impl Workload for LcWorkload {
                         break 'outer;
                     }
                 };
-                if let Some(sink) = sink.as_mut() {
+                if let Some(sink) = sink {
                     let metric = build_workload_metric(pattern, &sample);
                     sink.emit_metric(0, &metric).map_err(WorkloadError::Io)?;
                     emitted = emitted.saturating_add(1);
@@ -337,7 +335,9 @@ impl Workload for LcWorkload {
             "[lc] driver exit: pattern={:?} vm={} emitted={} metrics",
             pattern, ctx.scenario_vm_id, emitted
         );
-        flush_sink(sink)
+        // No per-adapter flush — orchestrator owns the shared sink
+        // and flushes during `finalize_snapshot`.
+        Ok(())
     }
 }
 
@@ -448,7 +448,11 @@ fn send_one_request(
             let enqueue_tsc = u64::from_le_bytes(reply[16..24].try_into().unwrap());
             let dequeue_tsc = u64::from_le_bytes(reply[24..32].try_into().unwrap());
             let compute_start_tsc = u64::from_le_bytes(reply[32..40].try_into().unwrap());
-            let compute_end_tsc = u64::from_le_bytes(reply[40..48].try_into().unwrap());
+            // Compute-end TSC is emitted by the guest but unused here
+            // — the Pattern B `WorkloadMetric` derivation uses
+            // dequeue_tsc as exec_start and compute_start_tsc as
+            // exec_end (see `build_workload_metric` mapping notes).
+            let _compute_end_tsc = u64::from_le_bytes(reply[40..48].try_into().unwrap());
             let reply_done_tsc = u64::from_le_bytes(reply[48..56].try_into().unwrap());
 
             // For Pattern B, overload `RequestSample` to carry the
@@ -585,11 +589,3 @@ fn drain_idle(ctx: &WorkloadContext) -> Result<(), WorkloadError> {
     Ok(())
 }
 
-/// Flush + close the sink. Best-effort — emission errors already
-/// propagated during the loop.
-fn flush_sink(sink: Option<FileSink>) -> Result<(), WorkloadError> {
-    if let Some(sink) = sink {
-        sink.flush().map_err(WorkloadError::Io)?;
-    }
-    Ok(())
-}

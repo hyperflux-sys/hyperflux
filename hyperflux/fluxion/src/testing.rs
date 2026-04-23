@@ -27,6 +27,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use hyperflux_common::telemetry::HarvestSink;
 use hyperflux_vmm::net_backend::{self, NetReactorHandle};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
 
@@ -78,6 +79,31 @@ impl FluxionDaemonHandle {
     /// `available_cores()` helper used by daemon-e2e tests handles this
     /// by reserving cores 0 and 1 for the daemon.
     pub fn spawn(vm_cores: Vec<usize>) -> Self {
+        Self::spawn_inner(vm_cores, None)
+    }
+
+    /// Like [`Self::spawn`] but also wires an `Arc<dyn HarvestSink>`
+    /// into the dataplane before launching its thread. Used by the
+    /// scenario runner so harvest-event + workload-metric records
+    /// land in the **same** `telemetry.jsonl` file.
+    ///
+    /// Callers pass `None` to mirror [`Self::spawn`] exactly. Passing
+    /// `Some(sink)` is equivalent to calling `Dataplane::set_harvest_sink`
+    /// pre-thread-spawn.
+    pub fn spawn_with_harvest_sink(
+        vm_cores: Vec<usize>,
+        harvest_sink: Option<Arc<dyn HarvestSink>>,
+    ) -> Self {
+        Self::spawn_inner(vm_cores, harvest_sink)
+    }
+
+    /// Internal: the actual spawn body. Split out so the two public
+    /// entry points (`spawn`, `spawn_with_harvest_sink`) share one
+    /// implementation and can't drift.
+    fn spawn_inner(
+        vm_cores: Vec<usize>,
+        harvest_sink: Option<Arc<dyn HarvestSink>>,
+    ) -> Self {
         // Allocate a temporary directory for the socket
         let socket_dir = tempfile::tempdir().expect("create temp dir for daemon socket");
         let socket_path = socket_dir.path().join("fluxion-test.sock");
@@ -98,7 +124,15 @@ impl FluxionDaemonHandle {
             net_wake_tx: Some(net_wake_tx),
             net_wake_rx: Some(net_wake_rx),
         };
-        let dataplane = Dataplane::new(config, cmd_rx, 0, 1);
+        let mut dataplane = Dataplane::new(config, cmd_rx, 0, 1);
+
+        // Wire the harvest sink BEFORE the dataplane moves into its
+        // thread — `set_harvest_sink` takes `&mut self` and the
+        // dataplane is thereafter owned exclusively by the dataplane
+        // thread.
+        if let Some(sink) = harvest_sink {
+            dataplane.set_harvest_sink(sink);
+        }
 
         // Grab a clone of the stop flag
         let stop_flag = dataplane.stop_flag.clone();

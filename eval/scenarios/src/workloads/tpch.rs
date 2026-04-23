@@ -33,16 +33,17 @@
 //! 6. Repeats until `ctx.duration` elapses or `ctx.stop_flag` is raised.
 
 use std::fs;
-use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hyperflux_vmm::{AttachedDirSpec, Vm, VmConfig};
-use tpch_dataset_gen::{
-    DrainResult, WorkloadMetric, WORKLOAD_METRIC_SCHEMA_VERSION, connect_drain, read_drain,
+use hyperflux_common::telemetry::{
+    WorkloadMetric as CommonWorkloadMetric, WorkloadMetricSink,
 };
+use hyperflux_vmm::{AttachedDirSpec, Vm, VmConfig};
+use tpch_dataset_gen::{DrainResult, connect_drain, read_drain};
 
 use super::{Workload, WorkloadContext, WorkloadError};
 use crate::config::TpchQuery;
@@ -259,8 +260,8 @@ impl Workload for TpchWorkload {
 
             // ── Emit WorkloadMetric records ───────────────────────────────────
             let n = drain_result.records.len() as u64;
-            if let Some(ref telemetry_path) = ctx.telemetry_path {
-                emit_metrics(telemetry_path, &drain_result, "q1")?;
+            if let Some(sink) = ctx.telemetry_sink.as_ref() {
+                emit_metrics(sink, &drain_result, "q1")?;
             }
             total_records += n;
 
@@ -339,29 +340,22 @@ fn make_cycle_config_dir(cycle: u32, duration_ms: u64) -> Result<PathBuf, Worklo
     Ok(dir)
 }
 
-/// Append `WorkloadMetric` JSONL records for every drain record to the
-/// telemetry file at `telemetry_path`.
+/// Emit one `WorkloadMetric` per drain record through the orchestrator's
+/// shared [`WorkloadMetricSink`] (single source-of-truth sink —
+/// legacy per-adapter `BufWriter` path replaced).
+///
+/// Records serialize as the canonical hand-rolled NDJSON format from
+/// `hyperflux_common::telemetry::serialize_workload_metric_jsonl`; the
+/// on-disk bytes are byte-identical to the serde-backed format emitted
+/// by the legacy `selfloop_driver` binary (both carry
+/// `{"kind":"workload_metric","schema_version":1,...}` key order).
 fn emit_metrics(
-    telemetry_path: &PathBuf,
+    sink: &Arc<dyn WorkloadMetricSink>,
     drain: &DrainResult,
     target: &str,
 ) -> Result<(), WorkloadError> {
-    if let Some(parent) = telemetry_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(telemetry_path)?;
-    let mut writer = BufWriter::new(file);
-
     for rec in &drain.records {
-        let metric = WorkloadMetric {
-            kind:           "workload_metric".to_string(),
-            schema_version: WORKLOAD_METRIC_SCHEMA_VERSION,
-            rdtsc_at_emit:  0,
+        let metric = CommonWorkloadMetric {
             target:         target.to_string(),
             query_id:       rec.seq,
             rtt_ns:         0, // self-loop: no host round-trip
@@ -370,11 +364,7 @@ fn emit_metrics(
             exec_end_tsc:   rec.exec_end_tsc,
             reply_tsc:      rec.exec_end_tsc, // no reply phase; proxy with exec_end
         };
-        let json = serde_json::to_string(&metric)
-            .map_err(|e| WorkloadError::Other(format!("JSON serialize: {}", e)))?;
-        writer.write_all(json.as_bytes())?;
-        writer.write_all(b"\n")?;
+        sink.emit_metric(0, &metric).map_err(WorkloadError::Io)?;
     }
-    writer.flush()?;
     Ok(())
 }

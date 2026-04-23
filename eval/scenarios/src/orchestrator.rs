@@ -3,17 +3,24 @@
 //! The [`Orchestrator`] walks this sequence:
 //!
 //! 1. Parse scenario (performed upstream by [`Scenario::load`]).
-//! 2. Create snapshot dir + seed manifest.
-//! 3. Spawn Fluxion daemon in-process via
-//!    [`fluxion::testing::FluxionDaemonHandle`].
-//! 4. For each VM: `create_vm` → `boot` → spawn driver thread.
+//! 2. Create snapshot dir + seed manifest + open shared [`FileSink`].
+//! 3. Spawn Fluxion daemon via
+//!    [`fluxion::testing::FluxionDaemonHandle::spawn_with_harvest_sink`],
+//!    wiring the shared sink as the dataplane's `HarvestSink`.
+//! 4. For each VM: `create_vm` → `boot` → spawn driver thread. Each
+//!    driver receives the same shared sink through its
+//!    [`WorkloadContext::telemetry_sink`].
 //! 5. Wait for `duration_s` (or a driver thread exit, whichever first).
 //! 6. Raise `stop_flag`; join driver threads.
 //! 7. Destroy VMs, stop daemon.
-//! 8. Return a [`RunReport`].
+//! 8. `snapshot::finalize(...)`:
+//!    - flushes the shared sink
+//!    - writes `raw/telemetry_summary.txt`
+//!    - rewrites `manifest.json` with actuation/lc_pattern/vm_ids.
 //!
-//! Steps 2 and 8 also handle telemetry-sink wiring + manifest
-//! finalization. The colocation evaluator consumes the output snapshot.
+//! On any failure path after step 2, the `IncompleteGuard` writes a
+//! `raw/INCOMPLETE` sentinel so downstream tooling can tell the
+//! snapshot is unusable.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,10 +30,11 @@ use std::time::{Duration, Instant};
 
 use fluxion::control::ApiCommand;
 use fluxion::testing::FluxionDaemonHandle;
+use hyperflux_common::telemetry::{HarvestSink, WorkloadMetricSink};
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::vcpu::VCpu;
 
-use crate::config::{ActuationMode, LcPattern, Scenario, VmConfig, VmRole};
+use crate::config::{ActuationMode, LcPattern, Scenario, VmConfig, VmRole, WorkloadKind};
 use crate::snapshot::{self, SnapshotError, SnapshotPaths};
 use crate::workloads::{
     DefaultFactory, StubFactory, Workload, WorkloadContext, WorkloadError, WorkloadFactory,
@@ -108,6 +116,10 @@ pub struct RunReport {
     /// One entry per driver thread. `Ok` = clean exit, `Err` = driver
     /// error returned from [`Workload::run`].
     pub driver_results: Vec<(String, Result<(), String>)>,
+    /// Counts of telemetry records keyed by `"<kind>[:<target>]"`.
+    /// Mirrors `manifest.telemetry_summary` and
+    /// `raw/telemetry_summary.txt`.
+    pub telemetry_counts: std::collections::BTreeMap<String, u64>,
 }
 
 /// Orchestrator entry point. Construct with [`Orchestrator::new`] +
@@ -157,9 +169,15 @@ impl Orchestrator {
         self.lc_pattern = pattern;
         // Keep the default factory in sync with the runner's selected
         // pattern so the LC adapter builds against the correct guest
-        // ELF. Custom factories supplied via `with_factory` are
-        // untouched — the caller is responsible for pattern wiring.
-        self.factory = Box::new(DefaultFactory::with_lc_pattern(pattern));
+        // ELF. Preserve `StubFactory` under `RunMode::Noop` so the
+        // CLI order `--workload-noop --lc-pattern a` still reaches
+        // the stub path — without this guard, a later pattern set
+        // silently reverts to `DefaultFactory` (a past regression).
+        // Custom factories supplied via `with_factory` are untouched —
+        // the caller is responsible for pattern wiring.
+        if self.mode != RunMode::Noop {
+            self.factory = Box::new(DefaultFactory::with_lc_pattern(pattern));
+        }
         self
     }
 
@@ -180,65 +198,88 @@ impl Orchestrator {
     pub fn run(self) -> Result<RunReport, OrchestratorError> {
         let started = Instant::now();
 
-        // ── Step 2: create snapshot dir + seed manifest ───────────────
-        let SnapshotPaths { root, telemetry_path } =
-            snapshot::create(&self.scenario, &self.results_root)?;
-        eprintln!(
-            "[scenarios] snapshot dir: {}",
-            root.display()
-        );
+        // ── Step 2: create snapshot dir + seed manifest + open sink ─
+        let paths = snapshot::create(&self.scenario, &self.results_root)?;
+        eprintln!("[scenarios] snapshot dir: {}", paths.root.display());
+
+        // Arm an INCOMPLETE guard before any fallible step. It writes
+        // `raw/INCOMPLETE` on Drop unless explicitly disarmed at the
+        // successful finalize point. Catches panics via stack unwind
+        // and `?`-early-returns alike.
+        let mut guard = IncompleteGuard::arm(&paths.root);
 
         // Build per-VM workload adapters up-front so config errors
         // surface before any daemon cost.
-        let mut adapters: Vec<(String, Box<dyn Workload>)> = Vec::with_capacity(self.scenario.vms.len());
+        let mut adapters: Vec<(String, Box<dyn Workload>)> =
+            Vec::with_capacity(self.scenario.vms.len());
         for vm in &self.scenario.vms {
             let w = self.factory.build(vm)?;
             adapters.push((vm.id.clone(), w));
         }
 
         // Noop mode: skip daemon + VMs entirely, still run drivers.
-        // This is what the plumbing tests exercise. Full mode is covered
-        // by the real workload adapters once they land.
-        let driver_results = match self.mode {
-            RunMode::Noop => run_noop_drivers(
-                &self.scenario,
-                &root,
-                &telemetry_path,
-                self.lc_pattern,
-                self.actuation_mode,
-                adapters,
-            ),
+        // Full mode: daemon + per-VM create/boot/drive/destroy.
+        let (driver_results, vm_id_mappings) = match self.mode {
+            RunMode::Noop => {
+                let results = run_noop_drivers(
+                    &self.scenario,
+                    &paths,
+                    self.lc_pattern,
+                    self.actuation_mode,
+                    adapters,
+                );
+                // In noop mode no VMs are booted — mappings reflect
+                // that so downstream evaluation can distinguish run modes.
+                let mappings = self
+                    .scenario
+                    .vms
+                    .iter()
+                    .map(|v| {
+                        snapshot::vm_id_mapping(v.id.clone(), None, workload_kind_str(&v.workload))
+                    })
+                    .collect();
+                (results, mappings)
+            }
             RunMode::Full => run_full_drivers(
                 &self.scenario,
-                &root,
-                &telemetry_path,
+                &paths,
                 self.lc_pattern,
                 self.actuation_mode,
                 adapters,
             )?,
         };
 
+        // ── Step 8: finalize (flush, summary, manifest rewrite) ────
+        let counts = snapshot::finalize(
+            &paths,
+            self.actuation_mode,
+            self.lc_pattern,
+            vm_id_mappings,
+        )?;
+        guard.disarm();
+
         let elapsed = started.elapsed();
         Ok(RunReport {
             scenario_name: self.scenario.name.clone(),
-            snapshot_dir: root,
-            telemetry_path,
+            snapshot_dir: paths.root,
+            telemetry_path: paths.telemetry_path,
             actuation_mode: self.actuation_mode,
             lc_pattern: self.lc_pattern,
             mode: self.mode,
             elapsed,
             driver_results,
+            telemetry_counts: counts,
         })
     }
 }
 
 /// Build a [`WorkloadContext`] for a VM slot + shared shutdown flag.
+#[allow(clippy::too_many_arguments)]
 fn build_context(
     vm: &VmConfig,
     vm_id: Option<usize>,
     snapshot_dir: &Path,
-    telemetry_path: &Path,
-    emit_workload_metrics: bool,
+    telemetry_sink: Option<Arc<dyn WorkloadMetricSink>>,
     duration: Duration,
     stop_flag: Arc<AtomicBool>,
     lc_pattern: LcPattern,
@@ -251,13 +292,35 @@ fn build_context(
         duration,
         stop_flag,
         snapshot_dir: snapshot_dir.to_path_buf(),
-        telemetry_path: if emit_workload_metrics {
-            Some(telemetry_path.to_path_buf())
-        } else {
-            None
-        },
+        telemetry_sink,
         lc_pattern,
         actuation_mode,
+    }
+}
+
+/// Build the optional workload-metric sink handle to hand to adapters.
+/// `None` when the scenario disables workload-metric emission.
+fn adapter_sink(
+    scenario: &Scenario,
+    paths: &SnapshotPaths,
+) -> Option<Arc<dyn WorkloadMetricSink>> {
+    if scenario.telemetry.emit_workload_metrics {
+        Some(paths.sink.clone() as Arc<dyn WorkloadMetricSink>)
+    } else {
+        None
+    }
+}
+
+/// Build the optional harvest sink handle to hand to the daemon.
+/// `None` when the scenario disables harvest-event emission.
+fn harvest_sink(
+    scenario: &Scenario,
+    paths: &SnapshotPaths,
+) -> Option<Arc<dyn HarvestSink>> {
+    if scenario.telemetry.emit_harvest_events {
+        Some(paths.sink.clone() as Arc<dyn HarvestSink>)
+    } else {
+        None
     }
 }
 
@@ -265,19 +328,17 @@ fn build_context(
 /// threading + snapshot-paths plumbing.
 fn run_noop_drivers(
     scenario: &Scenario,
-    snapshot_dir: &Path,
-    telemetry_path: &Path,
+    paths: &SnapshotPaths,
     lc_pattern: LcPattern,
     actuation_mode: ActuationMode,
     adapters: Vec<(String, Box<dyn Workload>)>,
 ) -> Vec<(String, Result<(), String>)> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let duration = Duration::from_secs(scenario.duration_s);
-    let emit = scenario.telemetry.emit_workload_metrics;
+    let sink = adapter_sink(scenario, paths);
 
     let mut handles: Vec<(String, JoinHandle<Result<(), WorkloadError>>)> = Vec::new();
     for (slot_id, mut adapter) in adapters {
-        // Find the matching VmConfig for context construction.
         let vm = scenario
             .vms
             .iter()
@@ -286,9 +347,8 @@ fn run_noop_drivers(
         let ctx = build_context(
             vm,
             None, // noop = no vm_id
-            snapshot_dir,
-            telemetry_path,
-            emit,
+            &paths.root,
+            sink.clone(),
             duration,
             stop_flag.clone(),
             lc_pattern,
@@ -302,8 +362,6 @@ fn run_noop_drivers(
     }
 
     // Wait for the scenario duration OR for any driver to error out.
-    // A noop driver shouldn't error, but keep the contract identical
-    // to the full path.
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
         if handles.iter().any(|(_, h)| h.is_finished()) {
@@ -319,50 +377,53 @@ fn run_noop_drivers(
         .map(|(id, h)| {
             let res = h
                 .join()
-                .map_err(|payload| panic_payload_str(payload))
+                .map_err(panic_payload_str)
                 .and_then(|inner| inner.map_err(|e| e.to_string()));
             (id, res)
         })
         .collect()
 }
 
-/// Drive adapters in full mode: spawn a real Fluxion daemon, create +
-/// boot each VM that has a guest ELF, then run drivers. The VM IDs
-/// assigned by the daemon are propagated into each
-/// [`WorkloadContext`].
+/// Drive adapters in full mode: spawn a real Fluxion daemon (with the
+/// shared HarvestSink wired in), create + boot each VM that has a
+/// guest ELF, then run drivers. Returns driver results + observed
+/// vm_id mappings for manifest finalization.
 fn run_full_drivers(
     scenario: &Scenario,
-    snapshot_dir: &Path,
-    telemetry_path: &Path,
+    paths: &SnapshotPaths,
     lc_pattern: LcPattern,
     actuation_mode: ActuationMode,
     adapters: Vec<(String, Box<dyn Workload>)>,
-) -> Result<Vec<(String, Result<(), String>)>, OrchestratorError> {
-    // ── Step 3: spawn daemon ──────────────────────────────────────────
-    //
-    // Daemon honors `actuation_mode` implicitly via the kFlux-available
-    // path inside `Dataplane::new`. Setting `actuation_mode = Kflux`
-    // without the kernel module loaded falls back to affinity with a
-    // tracing warning, which matches existing daemon_e2e behavior.
+) -> Result<
+    (
+        Vec<(String, Result<(), String>)>,
+        Vec<eval_snapshots::VmIdMapping>,
+    ),
+    OrchestratorError,
+> {
+    // ── Step 3: spawn daemon with the shared HarvestSink ──────────
     let vm_cores = available_vm_cores();
     if vm_cores.is_empty() {
         return Err(OrchestratorError::DaemonCreateFailed(
             "no VM-safe cores available after reserving cores 0/1 for the daemon".to_string(),
         ));
     }
-    let daemon = FluxionDaemonHandle::spawn(vm_cores);
+    let daemon =
+        FluxionDaemonHandle::spawn_with_harvest_sink(vm_cores, harvest_sink(scenario, paths));
     eprintln!(
-        "[scenarios] daemon spawned, socket={}",
-        daemon.socket_path().display()
+        "[scenarios] daemon spawned, socket={} harvest_sink={}",
+        daemon.socket_path().display(),
+        scenario.telemetry.emit_harvest_events
     );
 
-    // ── Step 4: create + boot each VM; spawn driver threads ─────────
+    // ── Step 4: create + boot each VM; spawn driver threads ──────
     let stop_flag = Arc::new(AtomicBool::new(false));
     let duration = Duration::from_secs(scenario.duration_s);
-    let emit = scenario.telemetry.emit_workload_metrics;
+    let sink = adapter_sink(scenario, paths);
 
     let mut handles: Vec<(String, Option<usize>, JoinHandle<Result<(), WorkloadError>>)> =
         Vec::new();
+    let mut vm_id_mappings: Vec<eval_snapshots::VmIdMapping> = Vec::new();
 
     for (slot_id, adapter) in adapters {
         let vm = scenario
@@ -373,12 +434,17 @@ fn run_full_drivers(
             .clone();
 
         let vm_id = maybe_create_and_boot(&daemon, &vm, adapter.as_ref())?;
+        vm_id_mappings.push(snapshot::vm_id_mapping(
+            vm.id.clone(),
+            vm_id,
+            workload_kind_str(&vm.workload),
+        ));
+
         let ctx = build_context(
             &vm,
             vm_id,
-            snapshot_dir,
-            telemetry_path,
-            emit,
+            &paths.root,
+            sink.clone(),
             duration,
             stop_flag.clone(),
             lc_pattern,
@@ -393,7 +459,7 @@ fn run_full_drivers(
         handles.push((slot_id, vm_id, handle));
     }
 
-    // ── Step 5: wait for duration or early driver exit ──────────────
+    // ── Step 5: wait for duration or early driver exit ────────────
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
         if handles.iter().any(|(_, _, h)| h.is_finished()) {
@@ -402,7 +468,7 @@ fn run_full_drivers(
         thread::sleep(Duration::from_millis(50));
     }
 
-    // ── Step 6: raise stop flag, join drivers ───────────────────────
+    // ── Step 6: raise stop flag, join drivers ─────────────────────
     stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut driver_results: Vec<(String, Result<(), String>)> = Vec::with_capacity(handles.len());
     let mut booted_vm_ids: Vec<usize> = Vec::new();
@@ -412,12 +478,12 @@ fn run_full_drivers(
         }
         let res = handle
             .join()
-            .map_err(|payload| panic_payload_str(payload))
+            .map_err(panic_payload_str)
             .and_then(|inner| inner.map_err(|e| e.to_string()));
         driver_results.push((slot_id, res));
     }
 
-    // ── Step 7: destroy VMs, stop daemon ────────────────────────────
+    // ── Step 7: destroy VMs, stop daemon ──────────────────────────
     for vm_id in booted_vm_ids {
         let resp = daemon.send_cmd(&ApiCommand::Destroy { vm_id });
         if !resp.success {
@@ -430,7 +496,7 @@ fn run_full_drivers(
     let shutdown = daemon.stop();
     eprintln!("[scenarios] daemon stopped in {:?}", shutdown);
 
-    Ok(driver_results)
+    Ok((driver_results, vm_id_mappings))
 }
 
 /// Best-effort VM create + boot against the daemon. Returns the
@@ -441,7 +507,7 @@ fn maybe_create_and_boot(
     vm: &VmConfig,
     adapter: &dyn Workload,
 ) -> Result<Option<usize>, OrchestratorError> {
-    // Build the pre-boot context to query guest_elf. A fully-populated
+    // Build a probe context to query guest_elf. A fully-populated
     // context isn't needed here; the adapter only uses VmConfig-derived
     // fields to pick its binary.
     let probe_ctx = WorkloadContext {
@@ -451,7 +517,7 @@ fn maybe_create_and_boot(
         duration: Duration::from_secs(0),
         stop_flag: Arc::new(AtomicBool::new(false)),
         snapshot_dir: PathBuf::new(),
-        telemetry_path: None,
+        telemetry_sink: None,
         lc_pattern: LcPattern::A,
         actuation_mode: ActuationMode::Affinity,
     };
@@ -532,4 +598,51 @@ fn available_vm_cores() -> Vec<usize> {
         .into_iter()
         .filter(|core| *core != 0 && *core != 1)
         .collect()
+}
+
+/// Map a [`WorkloadKind`] variant onto its schema discriminator. Used
+/// when populating the manifest's `vm_ids[*].workload_kind`.
+fn workload_kind_str(wk: &WorkloadKind) -> &'static str {
+    match wk {
+        WorkloadKind::LcMicroservice { .. } => "lc_microservice",
+        WorkloadKind::TpchSelfloop { .. } => "tpch_selfloop",
+        WorkloadKind::AdversarialDonor { .. } => "adversarial_donor",
+    }
+}
+
+/// Sentinel guard that writes `raw/INCOMPLETE` on Drop unless
+/// explicitly disarmed. Arms at snapshot-creation time and disarms on
+/// successful `finalize_snapshot`. Covers both `?`-early-return and
+/// panic-unwind paths.
+struct IncompleteGuard {
+    snapshot_root: PathBuf,
+    completed: bool,
+}
+
+impl IncompleteGuard {
+    fn arm(root: &Path) -> Self {
+        Self {
+            snapshot_root: root.to_path_buf(),
+            completed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for IncompleteGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let reason = if std::thread::panicking() {
+                "runner panicked during scenario execution"
+            } else {
+                "runner exited before finalize_snapshot completed"
+            };
+            if let Err(e) = snapshot::mark_incomplete(&self.snapshot_root, reason) {
+                eprintln!("[scenarios] WARN: failed to write INCOMPLETE sentinel: {e}");
+            }
+        }
+    }
 }

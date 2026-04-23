@@ -45,6 +45,13 @@ pub struct HostTopology {
 }
 
 /// Full manifest written to <snapshot-dir>/manifest.json.
+///
+/// The last five fields (after `snapshot_tool_version`) are populated
+/// by [`finalize_manifest`] at the end of a scenario run. They are
+/// `Option` + `serde(skip_serializing_if = "Option::is_none")` so a
+/// freshly-seeded manifest with no runner-finalize pass still round-trips
+/// and existing `manifest.json` files on disk remain readable by newer
+/// `eval-snapshots` builds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema_version: u32,
@@ -58,6 +65,86 @@ pub struct Manifest {
     pub start_timestamp_iso8601: String,
     pub start_tsc: u64,
     pub snapshot_tool_version: String,
+    /// Runner-effective actuation mode (`"affinity"` | `"kflux"`), if
+    /// finalized. Distinct from any value inside `experiment_config`
+    /// because CLI flags (`--actuation`) override the scenario JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actuation_mode: Option<String>,
+    /// Runner-effective LC pattern (`"a"` | `"b"`), if finalized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lc_pattern: Option<String>,
+    /// Observed post-boot mapping from scenario VM id to the runtime
+    /// vm id assigned by the Fluxion daemon. Slots whose workload
+    /// adapter opted out of daemon boot (TPC-H Mode B, noop) get
+    /// `daemon_vm_id = null`. Populated by [`finalize_manifest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_ids: Option<Vec<VmIdMapping>>,
+    /// Wall-clock end timestamp of the run (UTC, ISO-8601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_timestamp_iso8601: Option<String>,
+    /// Aggregate counts of telemetry records, keyed by
+    /// `"<kind>:<target>"` (e.g. `"workload_metric:lc_a"`,
+    /// `"harvest_event"`). Duplicates the `raw/telemetry_summary.txt`
+    /// file in structured form for offline analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
+}
+
+/// Post-boot mapping from the scenario-level VM id to the daemon-assigned
+/// VM id. `daemon_vm_id` is `None` for slots that skipped daemon boot
+/// (TPC-H Mode B or a noop stub).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmIdMapping {
+    pub scenario_id: String,
+    pub daemon_vm_id: Option<usize>,
+    pub workload_kind: String,
+}
+
+/// Fields supplied by the scenario runner to [`finalize_manifest`].
+#[derive(Debug, Clone, Default)]
+pub struct FinalizeFields {
+    pub actuation_mode: Option<String>,
+    pub lc_pattern: Option<String>,
+    pub vm_ids: Option<Vec<VmIdMapping>>,
+    pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
+}
+
+/// Rewrite `<snapshot_dir>/manifest.json` with the runner-effective
+/// finalization fields filled in. Reads the existing manifest, merges
+/// the provided fields, stamps `end_timestamp_iso8601`, and writes the
+/// file back atomically-ish (write-then-rename via a `.tmp` sibling).
+///
+/// Idempotent: repeat calls overwrite the same fields. Missing
+/// `manifest.json` produces an `io::Error::NotFound`.
+pub fn finalize_manifest(
+    snapshot_dir: &Path,
+    fields: FinalizeFields,
+) -> io::Result<()> {
+    let manifest_path = snapshot_dir.join("manifest.json");
+    let bytes = fs::read(&manifest_path)?;
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    if fields.actuation_mode.is_some() {
+        manifest.actuation_mode = fields.actuation_mode;
+    }
+    if fields.lc_pattern.is_some() {
+        manifest.lc_pattern = fields.lc_pattern;
+    }
+    if fields.vm_ids.is_some() {
+        manifest.vm_ids = fields.vm_ids;
+    }
+    if fields.telemetry_summary.is_some() {
+        manifest.telemetry_summary = fields.telemetry_summary;
+    }
+    manifest.end_timestamp_iso8601 = Some(iso8601_utc_now());
+
+    let rendered = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let tmp = snapshot_dir.join("manifest.json.tmp");
+    fs::write(&tmp, rendered)?;
+    fs::rename(&tmp, &manifest_path)?;
+    Ok(())
 }
 
 /// Create a new snapshot directory under `results_root/<exp_name>/<timestamp>/`.
@@ -107,6 +194,12 @@ pub fn build_manifest(exp_config: serde_json::Value) -> io::Result<Manifest> {
         start_timestamp_iso8601: iso8601_utc_now(),
         start_tsc: rdtscp(),
         snapshot_tool_version: SNAPSHOT_TOOL_VERSION.to_string(),
+        // Populated later by `finalize_manifest`.
+        actuation_mode: None,
+        lc_pattern: None,
+        vm_ids: None,
+        end_timestamp_iso8601: None,
+        telemetry_summary: None,
     })
 }
 

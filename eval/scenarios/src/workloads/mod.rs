@@ -35,6 +35,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use hyperflux_common::telemetry::WorkloadMetricSink;
+
 use crate::config::{ActuationMode, LcPattern, VmConfig, VmRole};
 
 pub mod adversarial;
@@ -80,7 +82,14 @@ pub trait Workload: Send {
 /// orchestrator once the VM has been created + booted. Fields here are
 /// intentionally additive: new capabilities come as new fields, not as
 /// new trait methods.
-#[derive(Debug, Clone)]
+///
+/// Note: the legacy `telemetry_path: Option<PathBuf>` was
+/// replaced by `telemetry_sink: Option<Arc<dyn WorkloadMetricSink>>`
+/// so every adapter writes through the **same** `FileSink` instance
+/// the orchestrator wired into the Fluxion dataplane for harvest
+/// events. This keeps `workload_metric` and `harvest_event` records
+/// interleaved in a single `telemetry.jsonl`.
+#[derive(Clone)]
 pub struct WorkloadContext {
     /// Fluxion-assigned VM ID returned by `ApiCommand::Create`. `None`
     /// when the orchestrator skipped VM creation (e.g. noop stub, or a
@@ -102,11 +111,13 @@ pub struct WorkloadContext {
     /// Absolute path of the per-run snapshot directory
     /// (e.g. `results/colocation-canonical/20260423T143022Z/`).
     pub snapshot_dir: PathBuf,
-    /// Absolute path of `raw/<file_name>` for `WorkloadMetric`
-    /// emission. `None` when the scenario has
-    /// `telemetry.emit_workload_metrics == false` OR the adapter emits
-    /// no workload-side records (e.g. adversarial).
-    pub telemetry_path: Option<PathBuf>,
+    /// Shared `WorkloadMetricSink` the orchestrator created once at
+    /// snapshot-dir creation time and passed into every workload
+    /// adapter **and** the Fluxion dataplane (via `HarvestSink`). Emit
+    /// through `sink.emit_metric(rdtsc_at_emit, &metric)`. `None` when
+    /// the scenario has `telemetry.emit_workload_metrics == false` OR
+    /// the adapter emits no workload-side records (e.g. adversarial).
+    pub telemetry_sink: Option<Arc<dyn WorkloadMetricSink>>,
     /// LC-pattern discriminator. Only meaningful for the LC workload;
     /// other adapters should ignore.
     pub lc_pattern: LcPattern,
@@ -114,6 +125,25 @@ pub struct WorkloadContext {
     /// time. Adapters may use this to toggle behavior (e.g. LC driver
     /// chooses a different policy knob under kflux).
     pub actuation_mode: ActuationMode,
+}
+
+impl std::fmt::Debug for WorkloadContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkloadContext")
+            .field("vm_id", &self.vm_id)
+            .field("scenario_vm_id", &self.scenario_vm_id)
+            .field("role", &self.role)
+            .field("duration", &self.duration)
+            .field("stop_flag", &"<AtomicBool>")
+            .field("snapshot_dir", &self.snapshot_dir)
+            .field(
+                "telemetry_sink",
+                &self.telemetry_sink.as_ref().map(|_| "<dyn WorkloadMetricSink>"),
+            )
+            .field("lc_pattern", &self.lc_pattern)
+            .field("actuation_mode", &self.actuation_mode)
+            .finish()
+    }
 }
 
 /// Error surface for [`Workload::run`]. Intentionally lightweight —
