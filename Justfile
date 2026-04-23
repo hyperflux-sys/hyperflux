@@ -295,3 +295,20 @@ test-colocation-short:
     exit 1
   fi
   ./eval/scenarios/target/release/colocation-evaluate "$SNAPSHOT"
+
+# ---------- Colocation Full External-Daemon Gate ----------
+
+# Four-run colocation gate against a real fluxion + kflux stack.
+#
+# Wraps `scripts/run-colocation-gate.sh`. Default variant is `short`
+# (4 × 30 s ≈ 4 min). Use `just gate-colocation full` for the
+# full 4 × 120 s gate (~12 min). The script:
+#   1. ensures kflux is loaded (sudo only if not already loaded),
+#   2. starts a private `fluxion` daemon on a per-run socket,
+#   3. invokes colocation-runner --fluxion-socket for each of
+#      {affinity, kflux} × {a, b},
+#   4. aggregates verdict via `colocation-evaluate --aggregate`,
+#   5. tears down only what it started (preserves pre-existing
+#      kflux/fluxion state).
+gate-colocation variant="short":
+  {{ repo_root }}/scripts/run-colocation-gate.sh {{ variant }}

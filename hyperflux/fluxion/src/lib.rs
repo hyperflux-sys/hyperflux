@@ -3,6 +3,7 @@
 //! Exposes the dataplane, control, managed_vm, and topology modules for
 //! integration testing. The `main.rs` binary depends on this lib target.
 
+pub mod client;
 pub mod control;
 pub mod dataplane;
 pub mod managed_vm;

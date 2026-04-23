@@ -28,7 +28,8 @@ use std::sync::atomic::AtomicBool;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use fluxion::control::ApiCommand;
+use fluxion::client;
+use fluxion::control::{ApiCommand, ApiResponse};
 use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_common::telemetry::{HarvestSink, WorkloadMetricSink};
 use hyperflux_vmm::orchestrator::VmPriorityClass;
@@ -131,6 +132,12 @@ pub struct Orchestrator {
     lc_pattern: LcPattern,
     results_root: PathBuf,
     factory: Box<dyn WorkloadFactory>,
+    /// External fluxion daemon socket. When `Some`, the
+    /// orchestrator connects to an already-running fluxion process at
+    /// this socket path instead of spawning a daemon in-process.
+    /// `None` = legacy in-process spawn via [`FluxionDaemonHandle`]
+    /// (preserved verbatim for the CI regression).
+    external_daemon_socket: Option<PathBuf>,
 }
 
 impl Orchestrator {
@@ -148,8 +155,28 @@ impl Orchestrator {
             lc_pattern,
             results_root,
             factory: Box::new(DefaultFactory::with_lc_pattern(lc_pattern)),
+            external_daemon_socket: None,
         }
     }
+
+    /// Switch into external-daemon mode: instead of
+    /// spawning a Fluxion daemon in-process, the orchestrator
+    /// connects to an already-running daemon at `socket_path` and
+    /// issues `Create`/`Boot`/`Destroy` over the same JSON wire
+    /// protocol. Use this for the four-run colocation gate (real
+    /// processes; leave it unset for the CI short-variant regression,
+    /// which keeps the in-process path.
+    ///
+    /// Limitation: when external mode is active, the orchestrator
+    /// cannot wire its `HarvestSink` into the daemon's dataplane
+    /// (the dataplane lives in another process). Workload-metric
+    /// records still land in the snapshot's `telemetry.jsonl`;
+    /// harvest-event records are emitted by the daemon process and
+    /// are not currently captured into the same file. The colocation
+    /// evaluator gates on `attribution` for harvest events
+    /// emitted by the in-process path; external-mode runs surface
+    /// `attribution = 0/0` (vacuous) until the daemon gains a
+    /// `--telemetry-output <path>` flag.
 
     pub fn with_mode(mut self, mode: RunMode) -> Self {
         self.mode = mode;
@@ -188,6 +215,13 @@ impl Orchestrator {
 
     pub fn with_factory(mut self, factory: Box<dyn WorkloadFactory>) -> Self {
         self.factory = factory;
+        self
+    }
+
+    /// Set the external-daemon socket path. See struct field docs for
+    /// semantics + harvest-sink limitation.
+    pub fn with_external_daemon(mut self, socket_path: PathBuf) -> Self {
+        self.external_daemon_socket = Some(socket_path);
         self
     }
 
@@ -246,6 +280,7 @@ impl Orchestrator {
                 self.lc_pattern,
                 self.actuation_mode,
                 adapters,
+                self.external_daemon_socket.as_deref(),
             )?,
         };
 
@@ -374,16 +409,18 @@ fn run_noop_drivers(
         .collect()
 }
 
-/// Drive adapters in full mode: spawn a real Fluxion daemon (with the
-/// shared HarvestSink wired in), create + boot each VM that has a
-/// guest ELF, then run drivers. Returns driver results + observed
-/// vm_id mappings for manifest finalization.
+/// Drive adapters in full mode: connect to a Fluxion daemon (either
+/// in-process via [`FluxionDaemonHandle::spawn_with_harvest_sink`], or
+/// external via the supplied socket path), create + boot
+/// each VM that has a guest ELF, then run drivers. Returns driver
+/// results + observed vm_id mappings for manifest finalization.
 fn run_full_drivers(
     scenario: &Scenario,
     paths: &SnapshotPaths,
     lc_pattern: LcPattern,
     actuation_mode: ActuationMode,
     adapters: Vec<(String, Box<dyn Workload>)>,
+    external_daemon_socket: Option<&Path>,
 ) -> Result<
     (
         Vec<(String, Result<(), String>)>,
@@ -391,20 +428,58 @@ fn run_full_drivers(
     ),
     OrchestratorError,
 > {
-    // ── Step 3: spawn daemon with the shared HarvestSink ──────────
-    let vm_cores = available_vm_cores();
-    if vm_cores.is_empty() {
-        return Err(OrchestratorError::DaemonCreateFailed(
-            "no VM-safe cores available after reserving cores 0/1 for the daemon".to_string(),
-        ));
-    }
-    let daemon =
-        FluxionDaemonHandle::spawn_with_harvest_sink(vm_cores, harvest_sink(scenario, paths));
-    eprintln!(
-        "[scenarios] daemon spawned, socket={} harvest_sink={}",
-        daemon.socket_path().display(),
-        scenario.telemetry.emit_harvest_events
-    );
+    // ── Step 3: open the daemon transport ─────────────────────────
+    let daemon = match external_daemon_socket {
+        Some(socket_path) => {
+            // External: assume the daemon is already running. Probe it
+            // with an Info call so we fail fast on a wrong path rather
+            // than dying mid-Boot.
+            if !socket_path.exists() {
+                return Err(OrchestratorError::DaemonCreateFailed(format!(
+                    "external fluxion socket not found at {}",
+                    socket_path.display()
+                )));
+            }
+            let probe = client::send_command(socket_path, &ApiCommand::Info).map_err(|e| {
+                OrchestratorError::DaemonCreateFailed(format!(
+                    "external fluxion daemon probe (Info) failed at {}: {e}",
+                    socket_path.display()
+                ))
+            })?;
+            if !probe.success {
+                return Err(OrchestratorError::DaemonCreateFailed(format!(
+                    "external fluxion daemon probe (Info) returned failure: {:?}",
+                    probe.message
+                )));
+            }
+            eprintln!(
+                "[scenarios] external daemon connected, socket={} (harvest-sink wiring skipped — daemon owns its own emission path)",
+                socket_path.display()
+            );
+            DaemonTransport::External {
+                socket_path: socket_path.to_path_buf(),
+            }
+        }
+        None => {
+            let vm_cores = available_vm_cores();
+            if vm_cores.is_empty() {
+                return Err(OrchestratorError::DaemonCreateFailed(
+                    "no VM-safe cores available after reserving cores 0/1 for the daemon"
+                        .to_string(),
+                ));
+            }
+            let handle = FluxionDaemonHandle::spawn_with_harvest_sink(
+                vm_cores,
+                harvest_sink(scenario, paths),
+            );
+            eprintln!(
+                "[scenarios] daemon spawned (in-process), socket={} harvest_sink={}",
+                handle.socket_path().display(),
+                scenario.telemetry.emit_harvest_events
+            );
+            DaemonTransport::InProcess(handle)
+        }
+    };
 
     // ── Step 4: create + boot each VM; spawn driver threads ──────
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -482,8 +557,12 @@ fn run_full_drivers(
             );
         }
     }
-    let shutdown = daemon.stop();
-    eprintln!("[scenarios] daemon stopped in {:?}", shutdown);
+    match daemon.stop() {
+        Some(shutdown) => eprintln!("[scenarios] daemon stopped in {:?}", shutdown),
+        None => eprintln!(
+            "[scenarios] external daemon left running — managed by upstream script"
+        ),
+    }
 
     Ok((driver_results, vm_id_mappings))
 }
@@ -496,7 +575,7 @@ fn run_full_drivers(
 /// adapters can materialize host-side `attached_dirs` (e.g. TPC-H's
 /// `run.cfg` temp dir) sized to the scenario before Boot is sent.
 fn maybe_create_and_boot(
-    daemon: &FluxionDaemonHandle,
+    daemon: &DaemonTransport,
     vm: &VmConfig,
     adapter: &mut dyn Workload,
     duration: Duration,
@@ -574,6 +653,52 @@ fn maybe_create_and_boot(
         )));
     }
     Ok(Some(vm_id))
+}
+
+/// Pluggable Fluxion-daemon transport. Both arms speak the same JSON
+/// wire protocol — only the spawn/teardown lifecycle differs.
+///
+/// * [`DaemonTransport::InProcess`] — owns a [`FluxionDaemonHandle`]
+///   spawned via [`FluxionDaemonHandle::spawn_with_harvest_sink`].
+///   This is the legacy in-process path used by the CI regression
+///   (`just test-colocation-short`); the orchestrator can wire its
+///   shared `HarvestSink` into the daemon's dataplane.
+/// * [`DaemonTransport::External`] — connects to an already-running
+///   `fluxion` process at `socket_path`. Cannot wire a `HarvestSink`
+///   (the daemon owns its own dataplane in another process). Used by
+///   `scripts/run-colocation-gate.sh`.
+enum DaemonTransport {
+    InProcess(FluxionDaemonHandle),
+    External { socket_path: PathBuf },
+}
+
+impl DaemonTransport {
+    /// Issue one [`ApiCommand`] over the daemon's Unix socket and
+    /// return the parsed [`ApiResponse`]. Errors from the external
+    /// transport are mapped to `ApiResponse::error(...)` so callers
+    /// see a uniform shape regardless of mode.
+    fn send_cmd(&self, cmd: &ApiCommand) -> ApiResponse {
+        match self {
+            Self::InProcess(h) => h.send_cmd(cmd),
+            Self::External { socket_path } => match client::send_command(socket_path, cmd) {
+                Ok(resp) => resp,
+                Err(e) => ApiResponse::error(format!(
+                    "external daemon client error (socket={}): {e}",
+                    socket_path.display()
+                )),
+            },
+        }
+    }
+
+    /// Stop the daemon if owned, returning the shutdown elapsed.
+    /// External daemons are left running — the upstream script that
+    /// started them is responsible for teardown.
+    fn stop(self) -> Option<Duration> {
+        match self {
+            Self::InProcess(h) => Some(h.stop()),
+            Self::External { .. } => None,
+        }
+    }
 }
 
 /// Convert a `Box<dyn Any>` panic payload to a string (best-effort).

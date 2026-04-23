@@ -59,6 +59,22 @@ struct Cli {
     /// adapters land.
     #[arg(long)]
     workload_noop: bool,
+
+    /// Connect to an already-running `fluxion` daemon
+    /// at the given Unix-socket path instead of spawning a daemon
+    /// in-process. Used by `scripts/run-colocation-gate.sh` to drive the
+    /// four-run colocation gate against a real fluxion + kflux stack.
+    /// When omitted, the runner falls back to the in-process
+    /// `FluxionDaemonHandle::spawn(...)` path (the CI regression).
+    ///
+    /// Note: in external-daemon mode the runner cannot wire its
+    /// `HarvestSink` into the daemon's dataplane (the dataplane lives
+    /// in another process). Workload-metric records still land in
+    /// `telemetry.jsonl`; harvest-event records emitted by the
+    /// daemon process are not captured into the snapshot until the
+    /// daemon gains a `--telemetry-output <path>` flag.
+    #[arg(long, value_name = "PATH")]
+    fluxion_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -120,6 +136,13 @@ fn main() -> ExitCode {
     }
     if let Some(root) = cli.snapshot_root {
         orch = orch.with_results_root(root);
+    }
+    if let Some(socket) = cli.fluxion_socket {
+        eprintln!(
+            "[colocation-runner] external-daemon mode: socket={}",
+            socket.display()
+        );
+        orch = orch.with_external_daemon(socket);
     }
 
     match orch.run() {
