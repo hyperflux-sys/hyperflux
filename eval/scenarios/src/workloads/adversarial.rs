@@ -142,8 +142,12 @@ fn find_adversarial_elf(name: &str) -> Option<PathBuf> {
         );
     }
 
+    // Guest-apps are declared as `[[example]]` entries in
+    // `hyperflux-guest-apps/Cargo.toml`, so cargo emits their ELFs under
+    // `target/x86_64-unknown-none/release/examples/` — not directly in
+    // `release/`. Matches the path convention used by `lc.rs`.
     let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release")
+        .join("../../hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples")
         .join(name);
     if candidate.exists() {
         return Some(candidate);

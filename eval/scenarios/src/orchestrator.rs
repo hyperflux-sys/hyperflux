@@ -534,7 +534,15 @@ fn maybe_create_and_boot(
         priority,
         guaranteed_cores: 0,
         initial_cores: None,
-        autostart: false,
+        // `autostart: true` tells
+        // `normalize_scheduling_config` to synthesize
+        // `initial_cores = 1`, so the vCPU thread activates on Boot
+        // and the guest's main loop (LC listener, TPC-H query loop,
+        // adversarial busy loop) actually runs. Previously every VM
+        // booted dormant with 0 active cores, so guest code never
+        // ran and the 3-VM E2E produced empty telemetry. Fluxion's
+        // elastic policy grows VMs further as load appears.
+        autostart: true,
     });
     if !create_resp.success {
         return Err(OrchestratorError::DaemonCreateFailed(format!(
