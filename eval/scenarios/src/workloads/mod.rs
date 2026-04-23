@@ -1,0 +1,202 @@
+//! Workload adapter trait + types.
+//!
+//! Each per-VM workload (LC microservice, TPC-H self-loop, adversarial
+//! donor) implements the [`Workload`] trait so the orchestrator can
+//! drive them uniformly. The trait is intentionally minimal: the
+//! orchestrator owns daemon lifecycle, VM boot, and snapshot plumbing;
+//! adapters own the workload-specific driving loop + telemetry
+//! emission.
+//!
+//! ## Stability contract for workload adapters
+//!
+//! This trait shape is **locked**: the workload adapters
+//! (LC, TPC-H, adversarial) implement against it
+//! without renegotiation. If a missing capability surfaces, it goes
+//! onto [`WorkloadContext`] rather than changing [`Workload`].
+//!
+//! ## Lifecycle
+//!
+//! 1. Orchestrator calls `factory()` on each VM's [`WorkloadFactory`]
+//!    to get a boxed [`Workload`] trait object.
+//! 2. Orchestrator asks the adapter for a guest ELF via
+//!    [`Workload::guest_elf`]. If `Some`, the orchestrator issues
+//!    `ApiCommand::Create` + `ApiCommand::Boot` against the daemon. If
+//!    `None`, the orchestrator skips VM creation (used by the noop
+//!    stub in `--workload-noop` mode).
+//! 3. Orchestrator constructs a [`WorkloadContext`] and spawns a
+//!    dedicated `std::thread` running [`Workload::run`]. The run
+//!    method blocks until `ctx.duration` elapses or `ctx.stop_flag`
+//!    is observed.
+//! 4. After all drivers exit, orchestrator issues `ApiCommand::Destroy`
+//!    per VM and stops the daemon.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::config::{ActuationMode, LcPattern, VmConfig, VmRole};
+
+pub mod noop;
+
+/// Implemented by per-workload adapters under
+/// `eval/scenarios/src/workloads/`. Each adapter owns the
+/// workload-specific driving loop + telemetry emission.
+pub trait Workload: Send {
+    /// Workload discriminator for log messages + manifest metadata
+    /// (e.g. `"lc_microservice"`, `"tpch_selfloop"`, `"adversarial_donor"`,
+    /// `"noop"`). Must match one of the schema's `workload` enum values
+    /// or a known stub identifier.
+    fn kind(&self) -> &'static str;
+
+    /// Guest ELF binary to boot into this VM, if any. Called once by
+    /// the orchestrator before issuing `Boot`.
+    ///
+    /// Returning `None` tells the orchestrator **not** to create or
+    /// boot a VM for this workload slot — useful for stubs and for
+    /// drivers that run entirely host-side. `run` still executes in
+    /// that case; `ctx.vm_id` will be `None`.
+    fn guest_elf(&self, _ctx: &WorkloadContext) -> Option<PathBuf> {
+        None
+    }
+
+    /// Drive the workload. Runs inside a dedicated `std::thread`
+    /// spawned by the orchestrator. Implementations MUST:
+    ///
+    /// * Return after `ctx.duration` elapses, OR
+    /// * Return promptly (≤ ~2s) after observing
+    ///   `ctx.stop_flag.load(Ordering::Relaxed) == true`.
+    ///
+    /// Any returned error is surfaced in the orchestrator's
+    /// [`RunReport`](crate::orchestrator::RunReport) so operators can
+    /// triage post-mortem.
+    fn run(&mut self, ctx: &WorkloadContext) -> Result<(), WorkloadError>;
+}
+
+/// Per-thread context handed to [`Workload::run`]. Populated by the
+/// orchestrator once the VM has been created + booted. Fields here are
+/// intentionally additive: new capabilities come as new fields, not as
+/// new trait methods.
+#[derive(Debug, Clone)]
+pub struct WorkloadContext {
+    /// Fluxion-assigned VM ID returned by `ApiCommand::Create`. `None`
+    /// when the orchestrator skipped VM creation (e.g. noop stub, or a
+    /// driver that returned `None` from `guest_elf`).
+    pub vm_id: Option<usize>,
+    /// Scenario-level VM identifier from the JSON config
+    /// (e.g. `"lc"`, `"be"`, `"adv"`). Used as the `vm_id` field on
+    /// emitted `WorkloadMetric` / `HarvestEvent` records so downstream tools (the colocation
+    /// evaluator) can correlate across record kinds.
+    pub scenario_vm_id: String,
+    /// VM role from the scenario JSON.
+    pub role: VmRole,
+    /// Total workload duration. Drivers SHOULD return when elapsed
+    /// even if `stop_flag` is not yet raised.
+    pub duration: Duration,
+    /// Shared shutdown signal. Raised by the orchestrator when the
+    /// run phase ends. Drivers MUST poll it at sub-2s granularity.
+    pub stop_flag: Arc<AtomicBool>,
+    /// Absolute path of the per-run snapshot directory
+    /// (e.g. `results/colocation-canonical/20260423T143022Z/`).
+    pub snapshot_dir: PathBuf,
+    /// Absolute path of `raw/<file_name>` for `WorkloadMetric`
+    /// emission. `None` when the scenario has
+    /// `telemetry.emit_workload_metrics == false` OR the adapter emits
+    /// no workload-side records (e.g. adversarial).
+    pub telemetry_path: Option<PathBuf>,
+    /// LC-pattern discriminator. Only meaningful for the LC workload;
+    /// other adapters should ignore.
+    pub lc_pattern: LcPattern,
+    /// Daemon actuation mode (`affinity` | `kflux`) as set at spawn
+    /// time. Adapters may use this to toggle behavior (e.g. LC driver
+    /// chooses a different policy knob under kflux).
+    pub actuation_mode: ActuationMode,
+}
+
+/// Error surface for [`Workload::run`]. Intentionally lightweight —
+/// the orchestrator logs + propagates errors but does not branch on
+/// them.
+#[derive(Debug)]
+pub enum WorkloadError {
+    /// I/O failure while driving or emitting telemetry.
+    Io(std::io::Error),
+    /// The adapter is not yet implemented. Returned by the adapter stub
+    /// placeholders before those tasks land.
+    NotImplemented(&'static str),
+    /// A freeform workload-specific error captured at runtime.
+    Other(String),
+}
+
+impl std::fmt::Display for WorkloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "workload i/o error: {}", e),
+            Self::NotImplemented(tag) => {
+                write!(f, "workload '{}' adapter not implemented yet", tag)
+            }
+            Self::Other(msg) => write!(f, "workload error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for WorkloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for WorkloadError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Builds a boxed [`Workload`] for a given [`VmConfig`] slot. Kept as
+/// a separate trait (rather than folded into [`Workload`]) so adapter authors
+/// can wire their adapters in without touching the orchestrator.
+///
+/// [`StubFactory`] returns [`noop::NoopWorkload`] for
+/// every slot in `--workload-noop` mode. The default factory will be
+/// [`DefaultFactory`], which dispatches by [`crate::config::WorkloadKind`]
+/// and is wired up as the real adapters land.
+pub trait WorkloadFactory: Send + Sync {
+    fn build(&self, vm: &VmConfig) -> Result<Box<dyn Workload>, WorkloadError>;
+}
+
+/// Factory used when the runner is invoked with `--workload-noop`. It
+/// substitutes [`noop::NoopWorkload`] for every VM slot so the
+/// scenario runner can exercise its full daemon + snapshot plumbing
+/// end-to-end before the real workload adapters land.
+pub struct StubFactory;
+
+impl WorkloadFactory for StubFactory {
+    fn build(&self, vm: &VmConfig) -> Result<Box<dyn Workload>, WorkloadError> {
+        Ok(Box::new(noop::NoopWorkload::new(vm.id.clone())))
+    }
+}
+
+/// Production factory. Dispatches by [`crate::config::WorkloadKind`]
+/// to the LC / TPC-H / adversarial adapter. The LC arm comes first;
+/// the TPC-H + adversarial arms follow. Until then each arm
+/// returns `WorkloadError::NotImplemented`.
+pub struct DefaultFactory;
+
+impl WorkloadFactory for DefaultFactory {
+    fn build(&self, vm: &VmConfig) -> Result<Box<dyn Workload>, WorkloadError> {
+        use crate::config::WorkloadKind;
+        match &vm.workload {
+            WorkloadKind::LcMicroservice { .. } => Err(WorkloadError::NotImplemented(
+                "lc_microservice (adapter pending)",
+            )),
+            WorkloadKind::TpchSelfloop { .. } => Err(WorkloadError::NotImplemented(
+                "tpch_selfloop (adapter pending)",
+            )),
+            WorkloadKind::AdversarialDonor { .. } => Err(WorkloadError::NotImplemented(
+                "adversarial_donor (adapter pending)",
+            )),
+        }
+    }
+}

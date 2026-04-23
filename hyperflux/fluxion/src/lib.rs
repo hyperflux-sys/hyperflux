@@ -8,3 +8,9 @@ pub mod dataplane;
 pub mod managed_vm;
 pub mod topology;
 pub mod warm_pool;
+
+// Test-support surface. Gated on the `testing` feature so production
+// builds never pull the tempfile dep or expose the in-process daemon
+// handle. Consumers: `tests/daemon_e2e.rs` and `eval/scenarios/`.
+#[cfg(feature = "testing")]
+pub mod testing;

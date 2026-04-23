@@ -17,9 +17,11 @@ path = "src/lib.rs"
 [features]
 default = ["lazy-mem"]
 lazy-mem = ["hyperflux-vmm/lazy-mem"]
-# Enables test-only hooks, accessors, and stop flags in the library.
-# Used by integration tests in tests/. Never enabled in production builds.
-testing = []
+# Enables test-only hooks, accessors, stop flags, and the in-process
+# daemon handle (`fluxion::testing::FluxionDaemonHandle`). Used by
+# integration tests in tests/ and by the scenario runner in
+# `eval/scenarios/`. Never enabled in production builds.
+testing = ["dep:tempfile"]
 # Cooperative-only ablation. Disables forced-preempt IPI
 # scheduling in Fluxion while retaining the cooperative park path. Cascades
 # to hyperflux-vmm. See `docs/reference/cooperative-only-ablation.md` §3.
@@ -34,7 +36,10 @@ serde_json = "1"
 libc.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Only activated via the `testing` feature; required by
+# `src/testing.rs::FluxionDaemonHandle` which allocates a per-daemon
+# ephemeral Unix-socket directory.
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 signal-hook = "0.3"
-tempfile = "3"
