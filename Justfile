@@ -131,6 +131,7 @@ test-all-live:
   trap 'just kflux-teardown' EXIT
   just kflux-setup
   cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --features fluxion/testing -- --test-threads=1
+  just test-colocation-short
 
 # Backwards-compatible alias for the default lazy-mem live surface.
 test-all-lazy-mem-live:
@@ -255,3 +256,42 @@ test-full-matrix-live:
   echo ""
   echo "=== [2/2] eager (--no-default-features) + kFlux ==="
   cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test --workspace --all-targets --no-default-features --features fluxion/testing -- --test-threads=1
+
+# ---------- Colocation Short-Variant Smoke Regression ----------
+
+# Colocation short-variant smoke regression (30 s scenario, pattern A, affinity).
+#
+# Build-cascade prerequisite: Step 1 runs `cargo test --no-run` for hyperflux-vmm,
+# which triggers hyperflux-vmm/build.rs to cascade-compile the guest ELFs (LC
+# microservice, adversarial, TPC-H).  This MUST precede colocation-runner because
+# the runner boots real VMs that load those ELFs.  Requires kFlux to be loaded
+# (satisfied automatically when called from `just test-all-live`; for standalone
+# use run `just kflux-setup` first).
+#
+# Evaluator note: colocation-evaluate is invoked in single-snapshot (not --aggregate) mode.
+# In single-snapshot mode, zero harvest events produces a vacuous pass (exit 0) —
+# all four G sub-guarantees are vacuously true when no harvest events fired.  The
+# short variant is a pipeline smoke test; the gate is that colocation-runner completes
+# and writes a snapshot containing both lc_a and q1 telemetry, NOT that the
+# harvest policy triggered within the 30 s window.
+test-colocation-short:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  # Step 1: pre-build guest ELFs via hyperflux-vmm build.rs cascade.
+  cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --no-run --tests
+  # Step 2: build scenario release binaries.
+  cd {{ repo_root }} && cargo build --manifest-path eval/scenarios/Cargo.toml --release
+  # Step 3: run the short-variant colocation scenario (30 s, pattern A, affinity).
+  cd {{ repo_root }}
+  TPCH_DATASET_DIR=eval/tpch/dataset/sf-0.01 timeout 120 \
+    ./eval/scenarios/target/release/colocation-runner \
+      --config eval/scenarios/colocation-canonical-short.json \
+      --actuation affinity --lc-pattern a
+  # Step 4: evaluate most-recent snapshot.
+  # Single-snapshot mode: N_harvest == 0 is a vacuous pass — see evaluator note above.
+  SNAPSHOT=$(ls -td results/colocation-canonical-short/*/* 2>/dev/null | grep -E '[0-9]{8}T[0-9]{6}Z$' | head -1)
+  if [[ -z "$SNAPSHOT" ]]; then
+    echo "[test-colocation-short] ERROR: no snapshot found under results/colocation-canonical-short/" >&2
+    exit 1
+  fi
+  ./eval/scenarios/target/release/colocation-evaluate "$SNAPSHOT"
