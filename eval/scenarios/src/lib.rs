@@ -23,6 +23,7 @@
 //! CLI entry point for all scenario executions.
 
 pub mod config;
+pub mod evaluator;
 pub mod orchestrator;
 pub mod snapshot;
 pub mod workloads;
