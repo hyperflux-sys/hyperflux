@@ -115,8 +115,8 @@ impl Workload for AdversarialWorkload {
 /// Map an [`AdversarialVariant`] to the guest ELF binary name.
 fn variant_elf_name(variant: AdversarialVariant) -> &'static str {
     match variant {
-        AdversarialVariant::ComputeBound => "adversarial_compute_bound",
-        AdversarialVariant::LockHolding  => "adversarial_lock_holding",
+        AdversarialVariant::ComputeBound => "adversarial_donor_compute",
+        AdversarialVariant::LockHolding  => "adversarial_donor_lock_holding",
     }
 }
 

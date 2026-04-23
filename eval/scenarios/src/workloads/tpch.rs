@@ -35,6 +35,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -220,6 +221,15 @@ impl Workload for TpchWorkload {
                 })
                 .map_err(WorkloadError::Io)?;
 
+            // Bounded VM join timeout: 15 s after drain completes.  The VM
+            // exits naturally when its `duration_ms` elapses; 15 s gives it
+            // ample time even under core pressure.  No clean shutdown API
+            // exists in hyperflux_vmm — if the VM is still running after the
+            // timeout, the joiner thread is detached and the VM will exit on
+            // its own.  (See `bounded_vm_join` for the deviation note.)
+            let vm_join_timeout = Duration::from_secs(15);
+            let vm_label = format!("vm={} cycle={}", ctx.scenario_vm_id, cycle);
+
             // ── Wait for drain ────────────────────────────────────────────────
             let drain_result = match collector.join() {
                 Ok(Ok(r))   => r,
@@ -228,7 +238,7 @@ impl Workload for TpchWorkload {
                         "[tpch] vm={} cycle={} drain error: {}",
                         ctx.scenario_vm_id, cycle, msg
                     );
-                    let _ = vm_handle.join();
+                    bounded_vm_join(vm_handle, vm_join_timeout, &vm_label);
                     let _ = fs::remove_dir_all(&config_dir);
                     cycle += 1;
                     continue;
@@ -238,25 +248,15 @@ impl Workload for TpchWorkload {
                         "[tpch] vm={} cycle={} drain thread panicked",
                         ctx.scenario_vm_id, cycle
                     );
-                    let _ = vm_handle.join();
+                    bounded_vm_join(vm_handle, vm_join_timeout, &vm_label);
                     let _ = fs::remove_dir_all(&config_dir);
                     cycle += 1;
                     continue;
                 }
             };
 
-            // ── Wait for VM ───────────────────────────────────────────────────
-            match vm_handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!(
-                    "[tpch] vm={} cycle={} VM error: {}",
-                    ctx.scenario_vm_id, cycle, e
-                ),
-                Err(_) => eprintln!(
-                    "[tpch] vm={} cycle={} VM thread panicked",
-                    ctx.scenario_vm_id, cycle
-                ),
-            }
+            // ── Wait for VM (bounded) ─────────────────────────────────────────
+            bounded_vm_join(vm_handle, vm_join_timeout, &vm_label);
 
             // ── Emit WorkloadMetric records ───────────────────────────────────
             let n = drain_result.records.len() as u64;
@@ -338,6 +338,54 @@ fn make_cycle_config_dir(cycle: u32, duration_ms: u64) -> Result<PathBuf, Worklo
     let content = format!("queries={}\nduration_ms={}\n", MAX_QUERIES_PER_CYCLE, duration_ms);
     fs::write(dir.join("run.cfg"), &content)?;
     Ok(dir)
+}
+
+/// Join the VM thread with a bounded timeout.
+///
+/// `hyperflux_vmm::Vm` exposes no clean shutdown API — `Vm::run()` blocks
+/// until the guest halts naturally.  To prevent the cycle loop from blocking
+/// past `ctx.duration`, this function moves `vm_handle` into a dedicated
+/// joiner thread and waits on an [`mpsc`] channel with `recv_timeout`.
+///
+/// If the VM has not exited by `timeout`, the joiner thread is **detached**
+/// (allowed to run in the background).  The VM will exit on its own once the
+/// `duration_ms` written to `run.cfg` elapses — typically within the next
+/// `MAX_CYCLE_SECS` seconds.
+///
+/// **Design note**: a true "forcible abort" would
+/// require a `Vm::force_exit()` or similar.  No such API exists in
+/// `hyperflux_vmm`; detachment is the cleanest safe alternative.
+fn bounded_vm_join(
+    vm_handle: thread::JoinHandle<Result<(), String>>,
+    timeout: Duration,
+    label: &str,
+) {
+    let label_owned = label.to_string();
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    let _ = thread::Builder::new()
+        .name(format!("tpch-vm-joiner-{}", label))
+        .spawn(move || {
+            let result = match vm_handle.join() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(_)     => Err("VM thread panicked".to_string()),
+            };
+            let _ = tx.send(result);
+        });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[tpch] {} VM error: {}", label_owned, e),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "[tpch] {} VM join timed out after {:?}; joiner detached \
+                 (no hyperflux_vmm shutdown API — VM exits per duration_ms)",
+                label_owned, timeout
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("[tpch] {} VM joiner thread disconnected", label_owned);
+        }
+    }
 }
 
 /// Emit one `WorkloadMetric` per drain record through the orchestrator's
