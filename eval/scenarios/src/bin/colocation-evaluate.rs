@@ -131,14 +131,17 @@ fn main() -> ExitCode {
 
         let verdict = &agg.colocation_aggregate_verdict;
         let n = agg.snapshot_count;
-        let h = agg.harvest_events_total;
+        let real = agg.real_harvest_events_total;
+        let stranded = agg.stranded_wake_events_total;
 
         if let Some(reason) = &agg.fail_reason {
             println!(
-                "Colocation aggregate [{n} runs, {h} harvest events]: {verdict} — {reason}"
+                "Colocation aggregate [{n} runs, real_harvest_events={real} stranded_wake_events={stranded}]: {verdict} — {reason}"
             );
         } else {
-            println!("Colocation aggregate [{n} runs, {h} harvest events]: {verdict}");
+            println!(
+                "Colocation aggregate [{n} runs, real_harvest_events={real} stranded_wake_events={stranded}]: {verdict}"
+            );
         }
 
         if verdict == "pass" { ExitCode::SUCCESS } else { ExitCode::from(1) }
@@ -159,7 +162,8 @@ fn main() -> ExitCode {
         }
 
         let verdict = &result.colocation_verdict;
-        let h = result.harvest_events_total;
+        let real = result.real_harvest_events;
+        let stranded = result.stranded_wake_events;
         let stall_pass = if result.stall.pass { "✓" } else { "✗" };
         let throughput_pass = if result.throughput.pass { "✓" } else { "✗" };
         let recovery_pass = if result.recovery.pass { "✓" } else { "✗" };
@@ -190,7 +194,7 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "vacuous".into());
 
         println!(
-            "Colocation [{h} harvest events]: {verdict} | \
+            "Colocation [real_harvest_events={real} stranded_wake_events={stranded}]: {verdict} | \
              stranded{stall_pass}({stall_detail}) \
              donor_tput{throughput_pass}({throughput_detail}) \
              recovery{recovery_pass}({recovery_detail}) \
