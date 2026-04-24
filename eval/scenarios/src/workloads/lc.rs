@@ -3,15 +3,38 @@
 //!
 //! Implements the [`Workload`] trait by driving host-side load against
 //! the `lc_microservice_pattern_{a,b}` guest binaries booted by the
-//! orchestrator. Each request is sent over a fresh TCP connection (both
-//! patterns follow this closed-loop, one-in-flight convention — see
-//! `hyperflux/hyperflux-vmm/tests/lc_pattern_{a,b}_driver.rs` for the
-//! legacy smoke drivers this adapter generalizes).
+//! orchestrator.
+//!
+//! ## Persistent connections
+//!
+//! Prior design: each request opened a fresh TCP connection
+//! (`connect → write → read → close`). That meant N driver threads with
+//! M requests/s each contributed M × N `connect` syscalls per second and
+//! — critically — serialized on the guest-side TCP accept layer,
+//! preventing the FluxOS runqueue from observing concurrent uThreads.
+//! Observed `avg_queue_delay_ns` stayed at 0 even under a 8× burst, so
+//! the harvest policy never saw LC as a needer.
+//!
+//! Current design: each driver thread opens ONE persistent TCP
+//! connection for the duration of the scenario. The driver pipelines
+//! request/response over its connection in closed-loop fashion (one
+//! in-flight per thread). Aggregate concurrency = `driver_concurrency`
+//! long-lived host connections matched by `driver_concurrency`
+//! long-lived guest reader uThreads, which on 1 active vCPU produce a
+//! natural runqueue depth of `driver_concurrency - 1` under burst —
+//! the signal the harvest policy needs.
+//!
+//! The guest binaries (`lc_microservice_pattern_{a,b}.rs`) were refactored
+//! in the same change to spawn a long-lived connection-reader uThread
+//! per accepted connection. Legacy one-shot smoke drivers
+//! (`tests/lc_pattern_{a,b}_driver.rs`) still work against the new
+//! guest: each of their single-request connections triggers a reader
+//! uThread that processes the one request, then exits on EOF.
 //!
 //! ## Schema consistency
 //!
-//! Emitted `WorkloadMetric` records are byte-equivalent to those from
-//! the legacy smoke drivers. TSC field mapping:
+//! Emitted `WorkloadMetric` records remain byte-equivalent to the legacy
+//! smoke drivers' emission. TSC field mapping:
 //!
 //! * Pattern A: `submit_tsc` = host `rdtsc`; `exec_start_tsc` =
 //!   `accept_tsc`; `exec_end_tsc` = `compute_end_tsc`;
@@ -19,6 +42,12 @@
 //! * Pattern B: `submit_tsc` = `enqueue_tsc`; `exec_start_tsc` =
 //!   `dequeue_tsc`; `exec_end_tsc` = `compute_end_tsc`;
 //!   `reply_tsc` = `reply_done_tsc` (all four guest-domain).
+//!
+//! The guest's `accept_tsc` is now recorded per-request (when
+//! the reader receives the header) rather than once per connection.
+//! This is a strict improvement for downstream analysis — the
+//! `exec_start - submit` delta more tightly tracks scheduling latency —
+//! and the TSC domain rules (host vs guest) are unchanged.
 //!
 //! The downstream colocation evaluator keys on these semantics; drift here
 //! is a silent analysis hazard — do NOT modify without coordinating
@@ -28,16 +57,17 @@
 //!
 //! 1. [`LcWorkload::guest_elf`] resolves to the Pattern A / Pattern B
 //!    ELF based on `ctx.lc_pattern`. Returns `None` if the binary
-//!    isn't built, matching the legacy `load_guest_app_binary` opt-out
-//!    behavior in `tests/common/mod.rs`.
+//!    isn't built.
 //! 2. [`LcWorkload::run`] materializes the inter-arrival intervals
-//!    from the load shape, then loops:
-//!    * Sleep interval
-//!    * Open TCP, write request header, read reply
-//!    * Emit `WorkloadMetric` record (if telemetry enabled)
-//!    * Check deadline + stop flag
-//! 3. On scenario end, sends the shutdown sentinel (iterations=0) to
-//!    the guest so FluxOS tears down cleanly.
+//!    from the load shape, then spawns `driver_concurrency` threads
+//!    each holding a persistent TCP connection. Per thread:
+//!    * Open the connection (retry once on failure).
+//!    * For each interval: sleep → write header → read reply → emit
+//!      `WorkloadMetric` (if telemetry enabled).
+//!    * On connection error: try ONE reconnect, then propagate the
+//!      first error and exit the thread.
+//! 3. On scenario end, sends the shutdown sentinel on a separate
+//!    one-shot connection so the guest returns cleanly.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -90,10 +120,11 @@ pub struct LcWorkload {
     /// Iteration count encoded in every request header. Wired from the
     /// scenario's `compute_us` field (300 iterations/µs calibration).
     iterations_per_request: u32,
-    /// Number of host-side driver threads. Each runs the full schedule
-    /// at closed-loop one-in-flight; aggregate offered concurrency =
-    /// this value. Required to produce guest-side runqueue pressure
-    /// (single-thread closed-loop never accumulates
+    /// Number of host-side driver threads. Each owns ONE persistent TCP
+    /// connection to the guest and runs closed-loop over that
+    /// connection; aggregate offered concurrency = this value. Required
+    /// to produce guest-side runqueue pressure (per the tuning work in
+    /// the harvest policy — a single closed-loop connection never accumulates
     /// uThreads because it serializes naturally).
     driver_concurrency: u32,
 }
@@ -311,12 +342,15 @@ impl Workload for LcWorkload {
         let first_error: std::sync::Mutex<Option<String>> =
             std::sync::Mutex::new(None);
 
-        // Parallel closed-loop drivers. Each thread runs
-        // the full scheduled load at closed-loop one-in-flight; aggregate
-        // offered concurrency = n_drivers. Single-thread closed-loop
-        // cannot produce guest-side runqueue pressure (see
-        // the driver_concurrency field docs),
-        // so n_drivers >= 2 is what makes harvest signal possible.
+        // Each driver thread owns ONE persistent TCP
+        // connection for the duration of the scenario and pipelines
+        // closed-loop requests over it. Aggregate concurrency =
+        // `n_drivers` long-lived connections, which matches
+        // `n_drivers` long-lived connection-reader uThreads inside the
+        // guest — on 1 active vCPU that produces a runqueue depth of
+        // `n_drivers - 1` under burst, the signal the harvest policy
+        // needs. This design was introduced in
+        // the harvest-policy tuning work.
         std::thread::scope(|scope| {
             for t_idx in 0..n_drivers {
                 let ctx_t = ctx.clone();
@@ -325,11 +359,32 @@ impl Workload for LcWorkload {
                 let total_emitted = &total_emitted;
                 let first_error = &first_error;
                 scope.spawn(move || {
-                    let base_id: u32 = t_idx.saturating_mul(ids_per_thread).saturating_add(1);
+                    // Open the persistent connection up front. On failure
+                    // record the first error and exit this driver thread —
+                    // sibling threads keep running so the scenario produces
+                    // at least some metrics.
+                    let mut stream = match open_persistent_stream(ports) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let mut slot = first_error.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(format!(
+                                    "driver-{t_idx} initial connect: {e}"
+                                ));
+                            }
+                            return;
+                        }
+                    };
+                    let base_id: u32 =
+                        t_idx.saturating_mul(ids_per_thread).saturating_add(1);
                     let mut seed_base: u32 = base_id;
                     'outer: while !should_stop(&ctx_t, deadline) {
                         if intervals_t.is_empty() {
-                            sleep_with_flag(Duration::from_millis(50), &ctx_t, deadline);
+                            sleep_with_flag(
+                                Duration::from_millis(50),
+                                &ctx_t,
+                                deadline,
+                            );
                             continue;
                         }
                         for (i, gap) in intervals_t.iter().enumerate() {
@@ -340,43 +395,85 @@ impl Workload for LcWorkload {
                             if should_stop(&ctx_t, deadline) {
                                 break 'outer;
                             }
-                            let request_id = seed_base.wrapping_add(i as u32);
-                            let sample = match send_one_request(
+                            let request_id =
+                                seed_base.wrapping_add(i as u32);
+                            let sample = match send_request_on_stream(
                                 pattern,
-                                ports,
+                                &mut stream,
                                 iterations_per_request,
                                 request_id,
                                 driver_start,
                             ) {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    // Record the first error then exit
-                                    // quietly; sibling threads keep
-                                    // driving to preserve sink ordering.
-                                    let mut slot = first_error.lock().unwrap();
+                                    // The persistent connection dropped
+                                    // (guest restarted mid-scenario, TCP
+                                    // reset, …). Try ONE reconnect; if
+                                    // that also fails, record the first
+                                    // error and exit this driver. Sibling
+                                    // threads keep driving.
+                                    match open_persistent_stream(ports) {
+                                        Ok(s2) => {
+                                            stream = s2;
+                                        }
+                                        Err(e2) => {
+                                            let mut slot =
+                                                first_error.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(format!(
+                                                    "driver-{t_idx} lost connection req {request_id}: {e}; reconnect failed: {e2}"
+                                                ));
+                                            }
+                                            break 'outer;
+                                        }
+                                    }
+                                    match send_request_on_stream(
+                                        pattern,
+                                        &mut stream,
+                                        iterations_per_request,
+                                        request_id,
+                                        driver_start,
+                                    ) {
+                                        Ok(s) => s,
+                                        Err(e3) => {
+                                            let mut slot =
+                                                first_error.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(format!(
+                                                    "driver-{t_idx} req {request_id} after reconnect: {e3}"
+                                                ));
+                                            }
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                            };
+                            if let Some(sink) = sink_t.as_ref() {
+                                let metric =
+                                    build_workload_metric(pattern, &sample);
+                                if let Err(e) = sink.emit_metric(0, &metric) {
+                                    let mut slot =
+                                        first_error.lock().unwrap();
                                     if slot.is_none() {
                                         *slot = Some(format!(
-                                            "driver-{t_idx} request {request_id}: {e}"
+                                            "driver-{t_idx} sink emit: {e}"
                                         ));
                                     }
                                     break 'outer;
                                 }
-                            };
-                            if let Some(sink) = sink_t.as_ref() {
-                                let metric = build_workload_metric(pattern, &sample);
-                                if let Err(e) = sink.emit_metric(0, &metric) {
-                                    let mut slot = first_error.lock().unwrap();
-                                    if slot.is_none() {
-                                        *slot = Some(format!("driver-{t_idx} sink emit: {e}"));
-                                    }
-                                    break 'outer;
-                                }
-                                total_emitted
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                total_emitted.fetch_add(
+                                    1,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                             }
                         }
-                        seed_base = seed_base.wrapping_add(intervals_t.len() as u32);
+                        seed_base = seed_base
+                            .wrapping_add(intervals_t.len() as u32);
                     }
+                    // `stream` drops here → FIN is sent to the guest, and
+                    // the guest reader uThread for this connection observes
+                    // EOF and exits cleanly.
+                    drop(stream);
                 });
             }
         });
@@ -388,6 +485,10 @@ impl Workload for LcWorkload {
 
         // Best-effort shutdown sentinel. Failures are non-fatal — the
         // guest may have already exited if the scenario ran long enough.
+        // This uses its own one-shot connection (separate from the
+        // driver threads' persistent streams, which have already been
+        // dropped above) so the guest observes `iterations == 0` even
+        // if every driver managed to exit cleanly.
         let _ = send_shutdown_sentinel(ports);
 
         eprintln!(
@@ -437,23 +538,34 @@ fn connect_any_with_timeout(ports: &[u16], timeout: Duration) -> Result<TcpStrea
     }
 }
 
-/// Send a single request/reply exchange. Matches the framing from
-/// `lc_pattern_{a,b}_driver.rs::send_one_request*`.
-fn send_one_request(
-    pattern: LcPattern,
-    ports: &[u16],
-    iterations: u32,
-    request_id: u32,
-    driver_start: Instant,
-) -> Result<RequestSample, String> {
-    let mut stream = connect_any_with_timeout(ports, Duration::from_secs(10))?;
+/// Open a persistent TCP connection for a driver thread: connect to any
+/// bound port, then set generous read/write timeouts so the driver can
+/// detect a stalled guest without blocking the scope's shutdown forever.
+fn open_persistent_stream(ports: &[u16]) -> Result<TcpStream, String> {
+    let stream = connect_any_with_timeout(ports, Duration::from_secs(10))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("set_write_timeout: {e}"))?;
+    Ok(stream)
+}
 
+/// Send one request/reply exchange over an already-connected persistent
+/// stream. Wire framing is identical to the legacy
+/// `lc_pattern_{a,b}_driver.rs::send_one_request*` helpers (8-byte
+/// request header, 40-byte Pattern A reply or 56-byte Pattern B reply);
+/// the only difference is that `stream` is reused across calls and we
+/// do NOT drain a trailing FIN byte (the guest keeps the connection
+/// open for the next request).
+fn send_request_on_stream(
+    pattern: LcPattern,
+    stream: &mut TcpStream,
+    iterations: u32,
+    request_id: u32,
+    driver_start: Instant,
+) -> Result<RequestSample, String> {
     let mut header = [0u8; REQUEST_HEADER_LEN];
     header[0..4].copy_from_slice(&iterations.to_le_bytes());
     header[4..8].copy_from_slice(&request_id.to_le_bytes());
@@ -463,6 +575,8 @@ fn send_one_request(
     // Capture a short-lived Instant immediately before the TCP write so
     // rtt_ns measures only the wire round-trip in the host-wall-clock
     // domain. Must NOT be derived from TSC.
+    // Under persistent connections this is request-level RTT (excluding
+    // connect cost), which is the more useful measurement anyway.
     let rtt_start = Instant::now();
     stream
         .write_all(&header)
@@ -477,9 +591,6 @@ fn send_one_request(
                 .map_err(|e| format!("read reply: {e}"))?;
             let rtt_ns = rtt_start.elapsed().as_nanos() as u64;
             let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
-            // Drain trailing FIN byte if present.
-            let mut eof = [0u8; 1];
-            let _ = stream.read(&mut eof);
 
             let rid = u64::from_le_bytes(reply[0..8].try_into().unwrap()) as u32;
             let accept_tsc = u64::from_le_bytes(reply[8..16].try_into().unwrap());
@@ -506,8 +617,6 @@ fn send_one_request(
                 .map_err(|e| format!("read reply: {e}"))?;
             let rtt_ns = rtt_start.elapsed().as_nanos() as u64;
             let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
-            let mut eof = [0u8; 1];
-            let _ = stream.read(&mut eof);
 
             let rid = u64::from_le_bytes(reply[0..8].try_into().unwrap()) as u32;
             let _accept_tsc = u64::from_le_bytes(reply[8..16].try_into().unwrap());
@@ -548,8 +657,8 @@ fn send_one_request(
 /// (Pattern B); see the module-level doc for the full mapping table.
 ///
 /// `rtt_ns` is taken directly from `sample.rtt_ns` (host-wall-clock,
-/// measured in `send_one_request`). It is NOT re-derived here to ensure
-/// it stays in the host-wall-clock domain.
+/// measured in `send_request_on_stream`). It is NOT re-derived here to
+/// ensure it stays in the host-wall-clock domain.
 fn build_workload_metric(pattern: LcPattern, sample: &RequestSample) -> WorkloadMetric {
     match pattern {
         LcPattern::A => WorkloadMetric {
@@ -573,8 +682,8 @@ fn build_workload_metric(pattern: LcPattern, sample: &RequestSample) -> Workload
             //                                    sample.compute_start_tsc slot)
             // reply_tsc      = reply_done_tsc
             //
-            // The overloading in send_one_request (Pattern B arm) puts
-            // enqueue → accept_tsc and dequeue → compute_end_tsc, and
+            // The overloading in send_request_on_stream (Pattern B arm)
+            // puts enqueue → accept_tsc and dequeue → compute_end_tsc, and
             // the true compute_end_tsc into compute_start_tsc. The
             // mapping below unwinds that.
             submit_tsc: sample.accept_tsc,
@@ -601,8 +710,10 @@ fn read_host_tsc() -> u64 {
 }
 
 /// Send the shutdown sentinel (`iterations == 0`) so the guest accept
-/// loop breaks and FluxOS returns cleanly. Best-effort — the guest may
-/// have already exited if the scenario outran its MAX_REQUESTS cap.
+/// loop breaks and FluxOS returns cleanly. Uses its own one-shot TCP
+/// connection (separate from any driver-thread persistent stream).
+/// Best-effort — the guest may have already exited if the scenario
+/// outran its MAX_REQUESTS cap.
 fn send_shutdown_sentinel(ports: &[u16]) -> Result<(), String> {
     let mut stream = connect_any_with_timeout(ports, Duration::from_secs(2))?;
     stream
@@ -656,4 +767,3 @@ fn drain_idle(ctx: &WorkloadContext) -> Result<(), WorkloadError> {
     );
     Ok(())
 }
-
