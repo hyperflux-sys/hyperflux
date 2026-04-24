@@ -445,6 +445,7 @@ fn successful_transfer_decision() -> ReallocationDecision {
         recipient_vm: 1,
         recipient_vcpu: 0,
         core_id: 1,
+        from_pool: false,
     }
 }
 
@@ -1227,6 +1228,7 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
         recipient_vm: 1,
         recipient_vcpu: 1,
         core_id: cores[1],
+        from_pool: false,
     };
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -1361,6 +1363,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
         recipient_vm: 1,
         recipient_vcpu: 1,
         core_id: cores[1],
+        from_pool: false,
     };
     let slot_before = kflux.snapshot(decision.core_id);
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
@@ -1922,6 +1925,7 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
         recipient_vm: 1,
         recipient_vcpu: 1,
         core_id: cores[1],
+        from_pool: false,
     };
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -2052,6 +2056,7 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
         recipient_vm: 1,
         recipient_vcpu: 1,
         core_id: cores[1],
+        from_pool: false,
     };
     let slot_before = kflux.snapshot(decision.core_id);
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
@@ -2300,6 +2305,7 @@ fn test_actuate_restores_donor_when_affinity_unpin_fails() {
         recipient_vm: 1,
         recipient_vcpu: 0,
         core_id: 1,
+        from_pool: false,
     });
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
@@ -2350,6 +2356,7 @@ fn test_actuate_rolls_back_recipient_and_restores_donor_on_pin_failure() {
         recipient_vm: 1,
         recipient_vcpu: 0,
         core_id: 1,
+        from_pool: false,
     });
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
@@ -3163,6 +3170,7 @@ fn run_n_successful_harvests_with_sink(log_path: &Path, n: usize) {
             recipient_vm: recipient,
             recipient_vcpu: 0,
             core_id: 1,
+            from_pool: false,
         };
         dataplane.actuate(&decision);
     }
@@ -3650,6 +3658,7 @@ fn run_adversarial_donor_mocked(
         recipient_vm: 1,
         recipient_vcpu: 0,
         core_id: 1,
+        from_pool: false,
     };
 
     // Bounded guard: if any production-side change regresses the `cooperative-only` gate

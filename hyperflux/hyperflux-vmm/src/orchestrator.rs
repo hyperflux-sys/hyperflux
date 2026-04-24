@@ -331,7 +331,31 @@ impl VmMetrics {
     }
 }
 
+/// Sentinel value stamped into [`ReallocationDecision::donor_vm`] and
+/// [`ReallocationDecision::donor_vcpu`] when `from_pool = true`. Pool activations
+/// have no donor, so the two donor fields carry sentinels that must never be
+/// dereferenced as a real VM id; `actuate()` branches on `from_pool` BEFORE any
+/// donor-facing code runs. Exposed so callers / tests can pattern-match
+/// explicitly rather than guessing.
+pub const POOL_ACTIVATION_SENTINEL: usize = usize::MAX;
+
 /// A reallocation decision produced by the policy engine.
+///
+/// Two shapes share this struct:
+///
+/// * **Harvest** (`from_pool = false`): take a core from an active donor VM
+///   (`donor_vm`, `donor_vcpu`) and hand it to the recipient. This is the
+///   classic Caladan-style preemption path and is the only event kind that
+///   produces a `HarvestEvent` record.
+/// * **Pool activation** (`from_pool = true`): assign an unowned core from
+///   the orchestrator's free-core pool to the recipient. No donor is
+///   involved, no donor harm to attribute, and no `HarvestEvent` is emitted.
+///   `donor_vm` / `donor_vcpu` carry [`POOL_ACTIVATION_SENTINEL`] and MUST
+///   NOT be read as real VM ids — `actuate()` branches on `from_pool`
+///   before any donor-facing code runs. Mirrors Caladan's
+///   `ias_idle_cores` bitmap: an idle core is free for the taking with no
+///   donor-harm attribution (`deps/caladan/iokernel/ias.c:265-300`,
+///   `sched.c` `ias_idle_cores`).
 #[derive(Debug, Clone)]
 pub struct ReallocationDecision {
     pub donor_vm: usize,
@@ -339,6 +363,48 @@ pub struct ReallocationDecision {
     pub recipient_vm: usize,
     pub recipient_vcpu: usize,
     pub core_id: usize,
+    /// When `true`, this is a pool activation: the core came from the
+    /// orchestrator's free-core pool, and `donor_vm`/`donor_vcpu` are
+    /// [`POOL_ACTIVATION_SENTINEL`] placeholders. Defaults to `false` so
+    /// legacy harvest construction sites stay correct (see
+    /// `ReallocationDecision::harvest`).
+    pub from_pool: bool,
+}
+
+impl ReallocationDecision {
+    /// Construct a harvest decision (core taken from an active donor).
+    pub fn harvest(
+        donor_vm: usize,
+        donor_vcpu: usize,
+        recipient_vm: usize,
+        recipient_vcpu: usize,
+        core_id: usize,
+    ) -> Self {
+        Self {
+            donor_vm,
+            donor_vcpu,
+            recipient_vm,
+            recipient_vcpu,
+            core_id,
+            from_pool: false,
+        }
+    }
+
+    /// Construct a pool-activation decision (core from the free-core pool).
+    ///
+    /// No donor is involved; `donor_vm`/`donor_vcpu` are stamped with
+    /// [`POOL_ACTIVATION_SENTINEL`] to make accidental reads crash fast rather
+    /// than silently treating `usize::MAX` as a valid VM id.
+    pub fn pool_activation(recipient_vm: usize, recipient_vcpu: usize, core_id: usize) -> Self {
+        Self {
+            donor_vm: POOL_ACTIVATION_SENTINEL,
+            donor_vcpu: POOL_ACTIVATION_SENTINEL,
+            recipient_vm,
+            recipient_vcpu,
+            core_id,
+            from_pool: true,
+        }
+    }
 }
 
 /// A record of a core allocation, for hysteresis tracking.
@@ -368,6 +434,21 @@ pub struct Orchestrator {
     /// record and check cooldowns within its `&self` signature, matching the
     /// single-threaded dedicated-core model of the dataplane loop.
     pair_cooldowns: RefCell<HashMap<(usize, usize), Instant>>,
+    /// Physical cores that are currently unowned (free for the taking) — the
+    /// HyperFlux analogue of Caladan's `ias_idle_cores` bitmap
+    /// (`deps/caladan/iokernel/ias.c:20`, sched.c `ias_idle_cores`).
+    ///
+    /// The dataplane rebuilds this set each tick (via [`set_free_pool`]) from
+    /// the live VM state AFTER `wake_stranded_vms` has consumed any cores it
+    /// needs, so the pool only contains managed cores not pinned to any
+    /// Active/Parking vCPU at the start of a plan_reallocations call.
+    ///
+    /// `plan_reallocations` drains entries from this pool BEFORE running the
+    /// donor-hunt loop, producing [`ReallocationDecision::pool_activation`]
+    /// decisions that carry no donor (and therefore emit no `HarvestEvent`
+    /// record). `RefCell` matches the single-threaded dedicated-core model
+    /// used by `pair_cooldowns`.
+    free_core_pool: RefCell<Vec<usize>>,
 }
 
 impl Orchestrator {
@@ -377,6 +458,7 @@ impl Orchestrator {
             config,
             core_allocations: Vec::new(),
             pair_cooldowns: RefCell::new(HashMap::new()),
+            free_core_pool: RefCell::new(Vec::new()),
         }
     }
 
@@ -451,14 +533,71 @@ impl Orchestrator {
         })
     }
 
+    /// Push a physical core into the free-core pool.
+    ///
+    /// Called by the dataplane (or tests) when a core becomes unowned — for
+    /// example, after a voluntary park transitions a VM's
+    /// `active_core_count` to 0. Does NOT emit any harvest event: a pool
+    /// entry has no donor to attribute harm to. Idempotent with respect to
+    /// duplicates: the dataplane's per-tick [`set_free_pool`] rebuild is the
+    /// primary mechanism and clears the pool anyway; this method is exposed
+    /// for direct-pushes and unit-test scenarios.
+    pub fn return_core_to_pool(&self, core_id: usize) {
+        let mut pool = self.free_core_pool.borrow_mut();
+        if !pool.contains(&core_id) {
+            pool.push(core_id);
+        }
+    }
+
+    /// Pop a core from the free-core pool, if any are available.
+    ///
+    /// `plan_reallocations` uses this to satisfy needers pool-first, before
+    /// falling through to the donor-hunt loop. Returns `None` when the pool
+    /// is empty (i.e. every managed core is currently owned by some VM's
+    /// Active/Parking vCPU).
+    pub fn try_take_core_from_pool(&self) -> Option<usize> {
+        self.free_core_pool.borrow_mut().pop()
+    }
+
+    /// Replace the free-core pool with the given set of unowned cores.
+    ///
+    /// The dataplane calls this once per tick (after `wake_stranded_vms`
+    /// has consumed any cores it needed) so the pool reflects ground truth
+    /// going into `plan_reallocations`. Any entries left over from the
+    /// previous tick are discarded — they may no longer be free.
+    pub fn set_free_pool<I: IntoIterator<Item = usize>>(&self, cores: I) {
+        let mut pool = self.free_core_pool.borrow_mut();
+        pool.clear();
+        pool.extend(cores);
+        // Deduplicate in case the caller passed a set with repeats; cheap
+        // for the small managed-pool sizes HyperFlux targets.
+        pool.sort_unstable();
+        pool.dedup();
+    }
+
+    /// Current number of cores in the free-core pool. Test-facing observability.
+    pub fn free_core_pool_len(&self) -> usize {
+        self.free_core_pool.borrow().len()
+    }
+
     /// Run one iteration of the reallocation policy.
     ///
     /// Given metrics from multiple VMs, produces a list of reallocation
-    /// decisions (core movements from donors to needers).
+    /// decisions. Two decision kinds may appear in the returned vector:
     ///
-    /// Also records each emitted (donor_vm, recipient_vm) pair in the
-    /// `pair_cooldowns` map and prunes expired entries so the same pair
-    /// is suppressed for `config.cooldown_ms` after each transfer.
+    /// * **Pool activation** — a needer receives a core from the free-core
+    ///   pool (`from_pool = true`, no donor). The pool is drained first,
+    ///   before the donor-hunt loop runs, mirroring Caladan's treatment of
+    ///   an idle core as free-for-the-taking
+    ///   (`deps/caladan/iokernel/ias.c:265-300`).
+    /// * **Harvest** — a needer takes an active donor's core
+    ///   (`from_pool = false`). Classic preemption path; subject to
+    ///   priority, hysteresis, and pair-cooldown gates.
+    ///
+    /// Also records each emitted (donor_vm, recipient_vm) harvest pair in
+    /// the `pair_cooldowns` map and prunes expired entries. Pool activations
+    /// do NOT record into `pair_cooldowns` — there is no donor, so there is
+    /// no pair to suppress.
     pub fn plan_reallocations(&self, vm_metrics: &[VmMetrics]) -> Vec<ReallocationDecision> {
         let mut decisions = Vec::new();
         let now = Instant::now();
@@ -490,9 +629,50 @@ impl Orchestrator {
         });
         donors.sort_by(|a, b| self.donor_sort_order(a, b));
 
-        // Match donors to needers
+        // ── Phase 1: Drain the free-core pool (pool activations) ──
+        //
+        // An idle/unowned core is donor-harm-free: any needer can take it
+        // with no preemption and no attribution. Mirrors Caladan's
+        // `ias_can_preempt_core` early return when `cur == NULL`
+        // (`deps/caladan/iokernel/ias.c:270-272`).
+        //
+        // We iterate needers in priority order; for each needer with a
+        // dormant vCPU and headroom below its num_vcpus ceiling, pop one
+        // core from the pool. Needers that received a pool core are tagged
+        // in `satisfied_by_pool` so the donor-hunt loop below skips them.
+        let mut satisfied_by_pool: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for needer in &needers {
+            if self.free_core_pool.borrow().is_empty() {
+                break;
+            }
+            // Needer must have a dormant vCPU to activate and must not be
+            // at its num_vcpus ceiling. These mirror the same gates the
+            // harvest loop enforces below.
+            let Some(recipient_vcpu) = needer.pick_dormant_vcpu() else {
+                continue;
+            };
+            if !self.can_vm_receive_more(needer) {
+                continue;
+            }
+            let Some(core_id) = self.try_take_core_from_pool() else {
+                break;
+            };
+            decisions.push(ReallocationDecision::pool_activation(
+                needer.vm_id,
+                recipient_vcpu,
+                core_id,
+            ));
+            satisfied_by_pool.insert(needer.vm_id);
+        }
+
+        // ── Phase 2: Match donors to (remaining) needers ──
         let mut donor_idx = 0;
         for needer in &needers {
+            // Skip needers already satisfied by the pool on this tick.
+            if satisfied_by_pool.contains(&needer.vm_id) {
+                continue;
+            }
             if donor_idx >= donors.len() {
                 break;
             }
@@ -566,13 +746,13 @@ impl Orchestrator {
                 }
             }
 
-            decisions.push(ReallocationDecision {
-                donor_vm: donor.vm_id,
+            decisions.push(ReallocationDecision::harvest(
+                donor.vm_id,
                 donor_vcpu,
-                recipient_vm: needer.vm_id,
+                needer.vm_id,
                 recipient_vcpu,
                 core_id,
-            });
+            ));
 
             // Record the pair so subsequent calls within the cooldown window
             // are suppressed.

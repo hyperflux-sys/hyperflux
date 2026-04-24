@@ -447,6 +447,17 @@ impl Dataplane {
                 // aren't immediately donated away.
                 self.wake_stranded_vms(&metrics);
 
+                // 5b. Rebuild the orchestrator's free-core pool from live VM
+                // state. Running AFTER wake_stranded_vms ensures any core
+                // the stranded-wake fast-path just consumed is excluded.
+                // Any core not pinned to an Active/Parking vCPU of a running
+                // VM is fair game for pool activation; this captures the
+                // post-voluntary-park transitions without needing explicit
+                // entry-site instrumentation. Mirrors Caladan's
+                // `ias_idle_cores` bitmap maintenance
+                // (`deps/caladan/iokernel/ias.c:20`, sched.c).
+                self.rebuild_free_core_pool();
+
                 // Priority 2: Normal reallocation policy
                 let decisions = self.orchestrator.plan_reallocations(&metrics);
 
@@ -948,13 +959,13 @@ impl Dataplane {
                 continue;
             }
 
-            return Some(ReallocationDecision {
-                donor_vm: donor.vm_id,
+            return Some(ReallocationDecision::harvest(
+                donor.vm_id,
                 donor_vcpu,
-                recipient_vm: recipient_id,
+                recipient_id,
                 recipient_vcpu,
-                core_id: donor_core,
-            });
+                donor_core,
+            ));
         }
 
         None
@@ -1315,6 +1326,65 @@ impl Dataplane {
         }
     }
 
+    /// Actuate a pool-activation decision.
+    ///
+    /// Pool activations have no donor: the core came from the orchestrator's
+    /// free-core pool (an unowned core, freed by a voluntary park or simply
+    /// never allocated). There is no park protocol to run, no donor to
+    /// attribute harm to, and therefore no `HarvestEvent` to emit. This
+    /// mirrors Caladan's early-return branch in `ias_can_preempt_core` when
+    /// `cur == NULL` (`deps/caladan/iokernel/ias.c:270-272`).
+    ///
+    /// We still record the allocation for hysteresis — the newly assigned
+    /// core must be protected from immediate preemption on subsequent ticks,
+    /// same invariant as `wake_stranded_vms` and the harvest path.
+    #[doc(hidden)]
+    fn actuate_pool_activation(
+        &mut self,
+        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
+    ) {
+        debug!(
+            recipient_vm = decision.recipient_vm,
+            recipient_vcpu = decision.recipient_vcpu,
+            core_id = decision.core_id,
+            "Actuating pool activation"
+        );
+
+        let recipient_idx = match self
+            .vms
+            .iter()
+            .position(|vm| vm.id == decision.recipient_vm)
+        {
+            Some(i) => i,
+            None => return,
+        };
+
+        if self.vms[recipient_idx].status == VmStatus::Faulted
+            || self.vm_has_pending_restore(decision.recipient_vm)
+        {
+            return;
+        }
+
+        if self.wake_vcpu(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+            self.orchestrator.record_allocation(
+                decision.recipient_vm,
+                decision.recipient_vcpu,
+                decision.core_id,
+            );
+            debug!(
+                recipient_vm = decision.recipient_vm,
+                recipient_vcpu = decision.recipient_vcpu,
+                core_id = decision.core_id,
+                "Pool activation complete (no donor, no harvest event)"
+            );
+        }
+        // On wake failure, no harvest event to emit either — no donor was
+        // parked, so no recovery bookkeeping is needed. The core remains
+        // in whatever state `wake_vcpu` left it (rollback_staged_wake on
+        // the internal failure path) and will naturally re-enter the pool
+        // on the next `rebuild_free_core_pool` tick if still unassigned.
+    }
+
     /// Actuate a reallocation decision.
     ///
     /// Protocol: request donor park → wait for the reclaim-safe `ParkAck`
@@ -1327,8 +1397,21 @@ impl Dataplane {
     /// Fully lock-free — all ControlPlane methods use per-vCPU AtomicU64.
     ///
     /// On timeout, cancels the park request and skips this decision.
+    ///
+    /// Dispatches to [`actuate_pool_activation`] when `decision.from_pool`
+    /// is true — pool activations have no donor to park, just a recipient
+    /// vCPU to wake on a free core, and emit NO HarvestEvent record.
     #[doc(hidden)]
     pub fn actuate(&mut self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
+        // Pool-activation fast path: no donor, no park protocol, no harvest
+        // event. The core came from the free-core pool (voluntary park or
+        // never-allocated managed core); wake the recipient's dormant vCPU
+        // on it and record for hysteresis.
+        if decision.from_pool {
+            self.actuate_pool_activation(decision);
+            return;
+        }
+
         let started = std::time::Instant::now();
         debug!(
             donor_vm = decision.donor_vm,
@@ -1677,6 +1760,40 @@ impl Dataplane {
                 }
             }
         }
+    }
+
+    /// Rebuild the orchestrator's free-core pool from live VM state.
+    ///
+    /// Walks the managed `vm_cores` pool and pushes every core that is NOT
+    /// currently pinned to an Active/Parking vCPU of a running VM, minus any
+    /// cores reserved for pending donor restores. Called once per tick,
+    /// AFTER `wake_stranded_vms` has consumed any cores it needed, so the
+    /// pool excludes same-tick wakes. This replaces any leftover pool
+    /// entries from the previous tick (they may no longer be free).
+    ///
+    /// Mirrors the maintenance of Caladan's `ias_idle_cores` bitmap
+    /// (`deps/caladan/iokernel/ias.c:20`, sched.c) — but rebuilt from VM
+    /// state rather than tracked by per-event set/clear.
+    #[doc(hidden)]
+    pub fn rebuild_free_core_pool(&self) {
+        let reserved = self.reserved_restore_cores();
+        let assigned: HashSet<usize> = self
+            .vms
+            .iter()
+            .filter(|vm| vm.retains_assigned_cores())
+            .flat_map(|vm| {
+                (0..vm.control.num_vcpus())
+                    .filter_map(|i| vm.control.core_assignment(i))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let free = self
+            .vm_cores
+            .iter()
+            .copied()
+            .filter(|c| !assigned.contains(c) && !reserved.contains(c));
+        self.orchestrator.set_free_pool(free);
     }
 
     /// Find an unassigned core from the VM core pool.
