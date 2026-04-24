@@ -87,11 +87,15 @@ pub struct LcWorkload {
     pattern: LcPattern,
     /// Load shape (step_function or poisson) from the scenario JSON.
     load: LoadShape,
-    /// Iteration count encoded in every request header. Sourced from
-    /// `compute_us` later; fixed to
-    /// [`DEFAULT_ITERATIONS_PER_REQUEST`] for now so per-request
-    /// compute time matches the legacy smoke drivers.
+    /// Iteration count encoded in every request header. Wired from the
+    /// scenario's `compute_us` field (300 iterations/µs calibration).
     iterations_per_request: u32,
+    /// Number of host-side driver threads. Each runs the full schedule
+    /// at closed-loop one-in-flight; aggregate offered concurrency =
+    /// this value. Required to produce guest-side runqueue pressure
+    /// (single-thread closed-loop never accumulates
+    /// uThreads because it serializes naturally).
+    driver_concurrency: u32,
 }
 
 impl LcWorkload {
@@ -103,10 +107,13 @@ impl LcWorkload {
     /// variant so this path is unreachable in well-formed scenarios,
     /// but defended-in-depth keeps future factory edits honest.
     pub fn from_vm(vm: &VmConfig, pattern: LcPattern) -> Result<Self, WorkloadError> {
-        let (load, compute_us) = match &vm.workload {
+        let (load, compute_us, driver_concurrency) = match &vm.workload {
             WorkloadKind::LcMicroservice {
-                load, compute_us, ..
-            } => (load.clone(), *compute_us),
+                load,
+                compute_us,
+                driver_concurrency,
+                ..
+            } => (load.clone(), *compute_us, *driver_concurrency),
             _ => {
                 return Err(WorkloadError::Other(
                     "LcWorkload::from_vm: vm.workload is not lc_microservice".into(),
@@ -130,6 +137,7 @@ impl LcWorkload {
             pattern,
             load,
             iterations_per_request,
+            driver_concurrency: driver_concurrency.max(1),
         })
     }
 
@@ -277,6 +285,8 @@ impl Workload for LcWorkload {
         let deadline = Instant::now() + ctx.duration;
         let ports = self.ports();
         let pattern = self.pattern;
+        let iterations_per_request = self.iterations_per_request;
+        let n_drivers = self.driver_concurrency.max(1);
 
         // Use the orchestrator's shared sink rather than opening a
         // per-adapter FileSink. `None` when the scenario disables
@@ -293,53 +303,87 @@ impl Workload for LcWorkload {
         }
 
         let driver_start = Instant::now();
-        let mut seed_base: u32 = 1;
-        let mut emitted: u64 = 0;
+        // Each driver thread owns a disjoint slice of the request-id
+        // space to avoid query_id collisions in the shared sink. 1 B
+        // ids per thread is ample for any realistic scenario duration.
+        let ids_per_thread: u32 = u32::MAX / n_drivers.max(1);
+        let total_emitted = std::sync::atomic::AtomicU64::new(0);
+        let first_error: std::sync::Mutex<Option<String>> =
+            std::sync::Mutex::new(None);
 
-        // Outer loop: reuse the generated schedule if the scenario
-        // outlasts it. Short-variant configs generate more intervals
-        // than a 30 s run consumes; canonical 120 s runs may still
-        // exhaust an undersized schedule under rate estimation error.
-        'outer: while !should_stop(ctx, deadline) {
-            if intervals.is_empty() {
-                // Defensive — an empty schedule means the scenario
-                // duration would produce zero requests at the configured
-                // rate. Drain and exit cleanly.
-                sleep_with_flag(Duration::from_millis(50), ctx, deadline);
-                continue;
-            }
-            for (i, gap) in intervals.iter().enumerate() {
-                if should_stop(ctx, deadline) {
-                    break 'outer;
-                }
-                sleep_with_flag(*gap, ctx, deadline);
-                if should_stop(ctx, deadline) {
-                    break 'outer;
-                }
-                let request_id = seed_base.wrapping_add(i as u32);
-                let sample = match send_one_request(
-                    pattern,
-                    ports,
-                    self.iterations_per_request,
-                    request_id,
-                    driver_start,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!(
-                            "[lc] request {} failed: {}; stopping driver loop",
-                            request_id, e
-                        );
-                        break 'outer;
+        // Parallel closed-loop drivers. Each thread runs
+        // the full scheduled load at closed-loop one-in-flight; aggregate
+        // offered concurrency = n_drivers. Single-thread closed-loop
+        // cannot produce guest-side runqueue pressure (see
+        // the driver_concurrency field docs),
+        // so n_drivers >= 2 is what makes harvest signal possible.
+        std::thread::scope(|scope| {
+            for t_idx in 0..n_drivers {
+                let ctx_t = ctx.clone();
+                let intervals_t = intervals.clone();
+                let sink_t = sink.cloned();
+                let total_emitted = &total_emitted;
+                let first_error = &first_error;
+                scope.spawn(move || {
+                    let base_id: u32 = t_idx.saturating_mul(ids_per_thread).saturating_add(1);
+                    let mut seed_base: u32 = base_id;
+                    'outer: while !should_stop(&ctx_t, deadline) {
+                        if intervals_t.is_empty() {
+                            sleep_with_flag(Duration::from_millis(50), &ctx_t, deadline);
+                            continue;
+                        }
+                        for (i, gap) in intervals_t.iter().enumerate() {
+                            if should_stop(&ctx_t, deadline) {
+                                break 'outer;
+                            }
+                            sleep_with_flag(*gap, &ctx_t, deadline);
+                            if should_stop(&ctx_t, deadline) {
+                                break 'outer;
+                            }
+                            let request_id = seed_base.wrapping_add(i as u32);
+                            let sample = match send_one_request(
+                                pattern,
+                                ports,
+                                iterations_per_request,
+                                request_id,
+                                driver_start,
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    // Record the first error then exit
+                                    // quietly; sibling threads keep
+                                    // driving to preserve sink ordering.
+                                    let mut slot = first_error.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(format!(
+                                            "driver-{t_idx} request {request_id}: {e}"
+                                        ));
+                                    }
+                                    break 'outer;
+                                }
+                            };
+                            if let Some(sink) = sink_t.as_ref() {
+                                let metric = build_workload_metric(pattern, &sample);
+                                if let Err(e) = sink.emit_metric(0, &metric) {
+                                    let mut slot = first_error.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(format!("driver-{t_idx} sink emit: {e}"));
+                                    }
+                                    break 'outer;
+                                }
+                                total_emitted
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        seed_base = seed_base.wrapping_add(intervals_t.len() as u32);
                     }
-                };
-                if let Some(sink) = sink {
-                    let metric = build_workload_metric(pattern, &sample);
-                    sink.emit_metric(0, &metric).map_err(WorkloadError::Io)?;
-                    emitted = emitted.saturating_add(1);
-                }
+                });
             }
-            seed_base = seed_base.wrapping_add(intervals.len() as u32);
+        });
+
+        let emitted = total_emitted.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(msg) = first_error.into_inner().unwrap() {
+            eprintln!("[lc] {msg}; remaining drivers stopped at deadline");
         }
 
         // Best-effort shutdown sentinel. Failures are non-fatal — the

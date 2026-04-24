@@ -66,6 +66,15 @@ pub enum WorkloadKind {
         compute_us: u64,
         slo_p99_us: u64,
         load: LoadShape,
+        /// Number of host-side closed-loop driver threads. Each thread
+        /// runs the full scheduled load at closed-loop one-in-flight,
+        /// so aggregate offered concurrency = this value. Required to
+        /// produce guest-side queue depth under the policy-tuning
+        /// investigation — single-thread drivers never build runqueue
+        /// pressure (as observed during
+        /// harvest tuning). Optional; defaults to 8 when absent.
+        #[serde(default = "default_driver_concurrency")]
+        driver_concurrency: u32,
     },
     TpchSelfloop {
         queries: Vec<TpchQuery>,
@@ -75,6 +84,13 @@ pub enum WorkloadKind {
     AdversarialDonor {
         variant: AdversarialVariant,
     },
+}
+
+/// Serde default for `LcMicroservice::driver_concurrency` — see the field
+/// doc for why N = 8 is the baseline (matches the 8 vCPU guest ceiling
+/// so a fully-harvested LC can be exactly saturated by the driver).
+fn default_driver_concurrency() -> u32 {
+    8
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
