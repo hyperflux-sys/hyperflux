@@ -84,7 +84,13 @@ const LISTEN_BACKLOG: u32 = 8;
 /// Upper bound on accept-loop iterations. Termination is driven by the
 /// `iterations == 0` shutdown sentinel sent by the test harness; this cap
 /// is only a belt-and-suspenders guard against a runaway driver.
-const MAX_REQUESTS: u32 = 100_000;
+///
+/// Sized for the full colocation envelope: 120 s × 8 kQPS burst = ~960 k
+/// requests upper bound; 10× headroom keeps the guard loose enough that
+/// legitimate workloads never hit it, while still bounding runaway drivers.
+/// Raised after the prior
+/// 100k-cap incident.
+const MAX_REQUESTS: u32 = 10_000_000;
 
 /// Workers per active vCPU. Pool size = active_vcpus × WORKERS_PER_VCPU.
 const WORKERS_PER_VCPU: usize = 2;
