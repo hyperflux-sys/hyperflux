@@ -117,22 +117,6 @@ pub struct OrchestratorConfig {
     /// Default chosen to cover observed ~1 s boot pressure window with safety margin.
     pub needer_warmup_grace_ms: u64,
 
-    /// Donor retained-fraction bound. Per-harvest pre-commit guard in
-    /// `plan_reallocations`: a candidate (donor, needer) pair is rejected when
-    /// the harvest would reduce the donor's active cores below
-    /// `ceil(min_retained_fraction × donor.num_vcpus).max(1)`.
-    ///
-    /// This is the policy-level translation of the throughput bound in
-    /// the donor-harm throughput guarantee:
-    ///   `τ_during(W) ≥ ((N − C) / N) × τ_baseline(D) − ε`.
-    /// Holding `(N − C)/N ≥ min_retained_fraction` keeps the linear floor
-    /// the policy targets above the chosen fraction of baseline throughput.
-    /// Default `0.5` matches the conservative "donor keeps at least half"
-    /// choice. Lower values relax the
-    /// bound (an ablation can drive it to 0.25 to widen the harvest
-    /// envelope); higher values strangle harvest opportunities.
-    pub min_retained_fraction: f32,
-
     /// Pair-level cooldown after a completed harvest or reclaim.
     ///
     /// After a (donor_vm, recipient_vm) pair completes a core transfer,
@@ -160,12 +144,6 @@ impl Default for OrchestratorConfig {
             // Host-side auto-wake detects stranded 0-core VMs (Caladan pattern).
             active_core_limit: 16,
             needer_warmup_grace_ms: 2000,
-            // Default chosen to satisfy
-            // the donor-throughput bound: keeping
-            // the donor at ≥50% of its `num_vcpus` keeps the throughput-floor
-            // ratio (N−C)/N ≥ 0.5 in expectation. Lower values are reserved
-            // for ablations.
-            min_retained_fraction: 0.5,
             // 500 ms suppresses oscillation when the
             // needer's pressure dips briefly after a harvest and recovers on
             // the next tick.
@@ -575,36 +553,6 @@ impl Orchestrator {
             // Check max cores constraint for recipient
             if !self.can_vm_receive_more(needer) {
                 continue;
-            }
-
-            // Donor-throughput pre-commit bound:
-            // a candidate harvest on a *working* donor must leave it with at
-            // least `ceil(min_retained_fraction × num_vcpus).max(1)` active
-            // cores. Policy-level translation of the throughput floor
-            // `τ_during ≥ ((N − C)/N) × τ_baseline − ε`.
-            //
-            // **Idle-donor exception.** When `total_runqueue_depth == 0` the
-            // donor has no queued work, so `τ_baseline ≈ 0` and the formal
-            // bound is vacuously satisfied (`τ_during ≥ -ε`). Skipping the
-            // guard here preserves the design contract that an
-            // idle 1-vCPU VM can be drained to 0 cores — protocol-based
-            // safety (`bounded_wait_park_ack`, `cancel_park`, host-side
-            // auto-wake of stranded 0-core VMs) is what makes that drain
-            // safe, not a fixed core floor (see `min_cores_per_vm = 0` in
-            // the `Default` impl). The same `total_runqueue_depth == 0`
-            // signal is what `VmMetrics::needs_cores` uses to short-circuit
-            // "no work, no need", so the criteria stays symmetric across
-            // the policy. Working donors always run the guard.
-            if donor.total_runqueue_depth > 0 {
-                let donor_remaining_cores = donor.active_core_count.saturating_sub(1);
-                let min_retained = ((self.config.min_retained_fraction
-                    * donor.num_vcpus as f32)
-                    .ceil() as usize)
-                    .max(1);
-                if donor_remaining_cores < min_retained {
-                    donor_idx += 1;
-                    continue;
-                }
             }
 
             // Pair-level cooldown check: suppress the same (donor, recipient)

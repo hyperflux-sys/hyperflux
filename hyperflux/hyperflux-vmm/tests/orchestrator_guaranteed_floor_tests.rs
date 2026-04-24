@@ -1,25 +1,26 @@
-//! Donor retained-fraction bound regression tests.
+//! Regression tests: `guaranteed_cores` is the only policy floor.
 //!
-//! Asserts that the per-harvest pre-commit guard added to
-//! `Orchestrator::plan_reallocations` enforces the donor-throughput bound from
-//! the donor-harm model in BOTH directions:
-//! - At the **default `min_retained_fraction = 0.5`**, a 4-core donor harvests
-//!   down to the 2-core floor (two successful harvests across snapshots) and
-//!   then rejects a third candidate that would leave it at 1 core.
-//! - At a **relaxed `min_retained_fraction = 0.25`**, the same 4-core donor is
-//!   permitted down to a 1-core floor (`ceil(0.25 × 4) = 1`).
+//! An earlier change had introduced a second per-VM floor
+//! (`min_retained_fraction`) inside `Orchestrator::plan_reallocations`. Follow-up
+//! work reverts that addition. Per Caladan's `ias_can_preempt_core`
+//! (`deps/caladan/iokernel/ias.c:284-286`),
+//! the only policy-enforced floor
+//! is the per-VM `guaranteed_cores` contract:
 //!
-//! A unidirectional test would let bugs through where the bound is permanently
-//! stuck open (every harvest passes regardless of remaining cores) or
-//! permanently stuck closed (every harvest is rejected). Both shapes must be
-//! exercised.
+//!   *A donor can give up a core iff doing so keeps `active_core_count` at or
+//!   above `guaranteed_cores` (i.e. `active_core_count > guaranteed_cores`).*
 //!
-//! `plan_reallocations` is a single-tick decision: each call emits at most one
-//! decision per (donor_idx) advancement. We model "sequential harvests" by
-//! varying the donor's `active_core_count` across snapshots — exactly the
-//! state the dataplane would observe between policy ticks after each prior
-//! harvest landed.
+//! The donor-throughput bound `τ_during ≥ ((N − C)/N) × τ_baseline − ε`
+//! is a **measured** property of HyperFlux's policy, checked offline from
+//! telemetry. It is NOT a runtime guard the policy must enforce on every
+//! harvest decision.
 //!
+//! These tests pin the post-revert behavior: a BE VM with
+//! `guaranteed_cores = 0` is fully harvestable down to zero active cores, and
+//! a VM at its `guaranteed_cores` floor cannot donate.
+//!
+//! See: Caladan
+//! `deps/caladan/iokernel/ias.c:265-300`.
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -55,46 +56,45 @@ fn dormant(vcpu_id: usize) -> VcpuMetrics {
     }
 }
 
-/// Synthesize a 4-vCPU best-effort donor with `active_count` active vCPUs and
-/// `4 - active_count` dormant placeholders. `guaranteed_cores = 0` deliberately
-/// removes the per-VM floor in `can_donate`, isolating the retained-fraction pre-commit guard
-/// as the only mechanism that can reject the harvest. This matches the policy tests'
-/// "synthetic-VmMetrics regression" pattern.
+/// Build a BE donor with the given `guaranteed_cores` floor and an
+/// `active_count` of currently-active vCPUs (the rest dormant). Each active
+/// vCPU has a runqueue depth of 1 so `total_runqueue_depth > 0` — this would
+/// have triggered the now-removed fraction-based guard, ensuring the test
+/// would have failed under the prior code if the guard were still wired.
 ///
-/// `num_vcpus = 4` represents the donor's total elastic ceiling — the `N` in
-/// the `((N − C) / N) × τ_baseline` linear throughput bound.
-///
-/// Each active vCPU is given `runqueue_depth = 1` so `total_runqueue_depth > 0`
-/// — this defeats the orchestrator's idle-donor short-circuit (see
-/// `orchestrator.rs::plan_reallocations` retained-fraction block) so the test actually
-/// exercises the bound rather than the τ_baseline=0 vacuous-true path. The
 /// `queue_delay_ns = 100` (well below the 1 µs reclaim threshold) keeps
-/// `can_donate` returning true.
-fn donor_with_active(active_count: usize) -> VmMetrics {
-    assert!(active_count <= 4, "test fixture supports up to 4 active vCPUs");
-    let mut vcpus = Vec::with_capacity(4);
+/// `can_donate` returning true on the per-vCPU side; the
+/// `active_core_count > guaranteed_cores` check is the only remaining floor.
+fn donor(
+    vm_id: usize,
+    num_vcpus: usize,
+    guaranteed_cores: usize,
+    active_count: usize,
+) -> VmMetrics {
+    assert!(active_count <= num_vcpus);
+    let mut vcpus = Vec::with_capacity(num_vcpus);
     for i in 0..active_count {
         vcpus.push(active(i, i, 100, 1));
     }
-    for i in active_count..4 {
+    for i in active_count..num_vcpus {
         vcpus.push(dormant(i));
     }
     VmMetrics::from_vcpus_with_priority_and_scheduling(
-        2,
+        vm_id,
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
-            guaranteed_cores: 0,
-            initial_cores: 4,
+            guaranteed_cores,
+            initial_cores: num_vcpus,
         },
-        4,
+        num_vcpus,
         vcpus,
     )
 }
 
-/// Latency-critical needer with above-grant queue delay and a dormant vCPU
-/// available to receive the harvested core. Held constant across the case
-/// matrix so the only causally relevant variable is the donor's
-/// `active_core_count` and the configured `min_retained_fraction`.
+/// Latency-critical needer: above-grant queue delay, dormant vCPU available
+/// to receive the harvested core. Held constant across the case matrix so the
+/// only causally relevant variable is the donor's `(guaranteed_cores,
+/// active_core_count)` pair.
 fn lc_needer() -> VmMetrics {
     VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
@@ -108,90 +108,61 @@ fn lc_needer() -> VmMetrics {
     )
 }
 
-/// Case (i): default `min_retained_fraction = 0.5` on a 4-vCPU donor.
-/// `ceil(0.5 × 4) = 2`, so the donor must be permitted to drop from 4→3 and
-/// 3→2, but the 2→1 candidate must be rejected (would leave 1 < 2).
-///
-/// `cooldown_ms = 0` disables the pair-level cooldown so rapid successive
-/// calls on the same orchestrator isolate the retained-fraction bound as the only gate.
-/// These calls model different post-harvest snapshots (donor active-core count
-/// varies), not the same state at high frequency.
-#[test]
-fn default_half_floor_rejects_third_harvest() {
-    let cfg = OrchestratorConfig {
-        min_retained_fraction: 0.5,
+/// `cooldown_ms = 0` removes the pair-level cooldown so the
+/// `guaranteed_cores`-vs-`active_core_count` check is the only gate left.
+fn cfg_no_cooldown() -> OrchestratorConfig {
+    OrchestratorConfig {
         cooldown_ms: 0,
         ..Default::default()
-    };
-    let orch = Orchestrator::new(cfg);
+    }
+}
 
-    // 4 → 3: remaining = 3 ≥ floor 2, allowed.
-    let dec = orch.plan_reallocations(&[donor_with_active(4), lc_needer()]);
+/// BE donor with `guaranteed_cores = 0` and `active_core_count = 1` MUST be
+/// allowed to donate its only core. `1 > 0` satisfies the floor; this is the
+/// design's "fully drainable BE" property that the extra floor had broken and
+/// its removal restores. See
+/// `deps/caladan/iokernel/ias.c:284-286`.
+#[test]
+fn be_with_zero_guarantee_can_donate_its_last_core() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+    let dec = orch.plan_reallocations(&[donor(2, 1, 0, 1), lc_needer()]);
     assert_eq!(
         dec.len(),
         1,
-        "donor at 4 active cores must allow harvest under fraction=0.5 \
-         (would leave 3 ≥ ceil(0.5×4)=2); got {dec:?}"
+        "BE donor with guaranteed_cores=0, active=1 must be drainable to 0; got {dec:?}"
     );
+    assert_eq!(dec[0].donor_vm, 2);
+    assert_eq!(dec[0].recipient_vm, 0);
+}
 
-    // 3 → 2: remaining = 2 = floor 2, allowed (bound is `≥`, not `>`).
-    let dec = orch.plan_reallocations(&[donor_with_active(3), lc_needer()]);
-    assert_eq!(
-        dec.len(),
-        1,
-        "donor at 3 active cores must allow harvest under fraction=0.5 \
-         (would leave 2 = ceil(0.5×4)=2 floor); got {dec:?}"
-    );
-
-    // 2 → 1: remaining = 1 < floor 2, rejected.
-    let dec = orch.plan_reallocations(&[donor_with_active(2), lc_needer()]);
+/// Donor at its `guaranteed_cores` floor (`active_core_count == guaranteed`)
+/// cannot donate further. `can_donate` enforces strict inequality
+/// `active_core_count > guaranteed_cores`, mirroring Caladan's
+/// `threads_active - threads_guaranteed` check at
+/// `deps/caladan/iokernel/ias.c:284-286`.
+#[test]
+fn donor_at_guarantee_floor_cannot_donate() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+    // num_vcpus=4, guaranteed=1, active=1 → already at floor.
+    let dec = orch.plan_reallocations(&[donor(2, 4, 1, 1), lc_needer()]);
     assert!(
         dec.is_empty(),
-        "donor at 2 active cores must reject harvest under fraction=0.5 \
-         (would leave 1 < ceil(0.5×4)=2 floor); got {dec:?}"
+        "donor at guaranteed_cores floor must not donate (would drop below guarantee); got {dec:?}"
     );
 }
 
-/// Case (ii): relaxed `min_retained_fraction = 0.25` on a 4-vCPU donor.
-/// `ceil(0.25 × 4) = 1`, so the donor is permitted all the way down to 1
-/// active core; the 1→0 candidate must be rejected (would leave 0 < 1).
-///
-/// Guards against the bound being permanently stuck closed at the default.
-///
-/// `cooldown_ms = 0` disables the pair-level cooldown so rapid successive
-/// calls isolate the retained-fraction bound — same rationale as Case (i).
+/// Donor above its `guaranteed_cores` floor donates one core; the post-harvest
+/// state would be `active_core_count = guaranteed_cores`, which is at the
+/// floor but still satisfies the contract. `guaranteed=2, active=3` → harvest
+/// leaves the donor at exactly its guarantee.
 #[test]
-fn relaxed_quarter_floor_permits_down_to_one() {
-    let cfg = OrchestratorConfig {
-        min_retained_fraction: 0.25,
-        cooldown_ms: 0,
-        ..Default::default()
-    };
-    let orch = Orchestrator::new(cfg);
-
-    // 4 → 3: trivially allowed.
-    let dec = orch.plan_reallocations(&[donor_with_active(4), lc_needer()]);
+fn donor_above_floor_donates_down_to_guarantee() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+    let dec = orch.plan_reallocations(&[donor(2, 4, 2, 3), lc_needer()]);
     assert_eq!(
         dec.len(),
         1,
-        "donor at 4 active cores must allow harvest under fraction=0.25; got {dec:?}"
+        "donor with active=3, guaranteed=2 must allow one harvest down to its floor; got {dec:?}"
     );
-
-    // 2 → 1: remaining = 1 = floor 1, allowed.
-    let dec = orch.plan_reallocations(&[donor_with_active(2), lc_needer()]);
-    assert_eq!(
-        dec.len(),
-        1,
-        "donor at 2 active cores must allow harvest under fraction=0.25 \
-         (would leave 1 = ceil(0.25×4)=1 floor); got {dec:?}"
-    );
-
-    // 1 → 0: remaining = 0 < floor 1, rejected even though `can_donate`
-    // (with guaranteed_cores=0) would otherwise let the donor drop to zero.
-    let dec = orch.plan_reallocations(&[donor_with_active(1), lc_needer()]);
-    assert!(
-        dec.is_empty(),
-        "donor at 1 active core must reject harvest under fraction=0.25 \
-         (would leave 0 < ceil(0.25×4)=1 floor); got {dec:?}"
-    );
+    assert_eq!(dec[0].donor_vm, 2);
 }
