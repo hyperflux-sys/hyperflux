@@ -409,7 +409,15 @@ fn test_memory_zeroed_after_release() {
         control_block.abi_version,
         hyperflux_common::CONTROL_PLANE_ABI_VERSION
     );
-    assert_eq!(control_block.extension_bytes, [0u8; 28]);
+    // `VcpuControlBlock::new()` now seeds the `oldest_ready_tsc`
+    // sentinel `u64::MAX` into `extension_bytes[20..28]` to prevent the
+    // host from reading queue-delay=boot-uptime on a fresh vCPU. The rest
+    // of the 28-byte extension remains zero after reinit.
+    let mut expected_ext = [0u8; 28];
+    expected_ext[hyperflux_common::OLDEST_READY_TSC_EXT_OFFSET
+        ..hyperflux_common::OLDEST_READY_TSC_EXT_OFFSET + 8]
+        .copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(control_block.extension_bytes, expected_ext);
 
     // Metrics header must be reinitialized for the next tenant.
     let metrics_header =

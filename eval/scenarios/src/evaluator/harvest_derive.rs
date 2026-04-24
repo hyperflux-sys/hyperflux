@@ -479,12 +479,12 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
 /// Map a workload_kind to the `workload_metric.target` prefixes that VMs of
 /// that kind emit. See `eval/scenarios/src/workloads/*.rs` adapters:
 /// - `lc_microservice` emits `lc_a` / `lc_b` (Pattern A / B).
-/// - `tpch_selfloop` emits `q1`, `q6`, …
+/// - `tpch_continuous` emits `q1`, `q6`, …
 /// - `adversarial_donor` emits no workload metrics.
 fn workload_kind_target_prefixes(kind: &str) -> Vec<String> {
     match kind {
         "lc_microservice" => vec!["lc_".into()],
-        "tpch_selfloop" => vec!["q".into()],
+        "tpch_continuous" => vec!["q".into()],
         _ => Vec::new(),
     }
 }
@@ -667,7 +667,7 @@ mod tests {
             "host_topology": { "tsc_frequency_hz_if_known": tsc_freq },
             "vm_ids": [
                 { "scenario_id": "lc",  "daemon_vm_id": 0, "workload_kind": "lc_microservice" },
-                { "scenario_id": "be",  "daemon_vm_id": 1, "workload_kind": "tpch_selfloop" },
+                { "scenario_id": "be",  "daemon_vm_id": 1, "workload_kind": "tpch_continuous" },
                 { "scenario_id": "adv", "daemon_vm_id": 2, "workload_kind": "adversarial_donor" }
             ],
             "experiment_config": { "vms": [] }

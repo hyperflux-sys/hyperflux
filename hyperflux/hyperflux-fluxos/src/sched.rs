@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
-    METRICS_BASE, METRICS_BLOCK_SIZE, PAGE_SIZE, VcpuControlTiming,
+    METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE, VcpuControlTiming,
 };
 
 use crate::interrupts::init_interrupts;
@@ -224,6 +224,28 @@ impl RunQueue {
         let now_total = (now_tsc as u128).saturating_mul(self.total_len as u128);
         let wait_cycles = now_total.saturating_sub(self.runnable_tsc_sum) / self.total_len as u128;
         wait_cycles.min(u64::MAX as u128) as u64
+    }
+
+    /// Return the `runnable_tsc` of the thread at the dequeue-next position.
+    ///
+    /// O(1): peeks at `rq[rq_head]` first (the circular-buffer head); falls
+    /// back to `rq_overflow_head` when the ring is momentarily empty but
+    /// overflow still holds work (this transient state can exist between two
+    /// dequeues — the next dequeue's `refill_from_overflow` closes it). Zero
+    /// allocation, no queue walking.
+    ///
+    /// Returns `None` only when the queue is fully empty.
+    pub(crate) fn head_ready_tsc(&self) -> Option<u64> {
+        if self.rq_len > 0 {
+            let thread = self.rq[self.rq_head];
+            if !thread.is_null() {
+                return Some(unsafe { (*thread).runnable_tsc });
+            }
+        }
+        if !self.rq_overflow_head.is_null() {
+            return Some(unsafe { (*self.rq_overflow_head).runnable_tsc });
+        }
+        None
     }
 }
 
@@ -483,9 +505,10 @@ impl Scheduler {
             }
         }
 
-        let (depth, queue_delay_ns) = {
+        let (depth, queue_delay_ns, publish_oldest) = {
             let mut movable = self.movable_run_queue.lock();
             let mut pinned = self.pinned_run_queue.lock();
+            let depth_before = movable.len().saturating_add(pinned.len());
             let target = if Self::is_thread_pinned(thread) {
                 &mut pinned
             } else {
@@ -500,9 +523,28 @@ impl Scheduler {
                 target.enqueue_ready(thread, now_tsc);
             }
 
-            self.metric_snapshot(&movable, &pinned, now_tsc)
+            // When to republish oldest_ready_tsc:
+            //   - empty→non-empty OR push_front: recompute and publish.
+            //   - tail-enqueue into non-empty queue: NO-OP (head unchanged).
+            // Recomputing MIN (rather than using `thread.runnable_tsc`) is
+            // robust against the edge case where `enqueue_front` overflows
+            // into the overflow list while `rq[rq_head]` remains the true
+            // dequeue-next — we publish the actual head's tsc either way.
+            let publish_oldest = if push_front || depth_before == 0 {
+                let m = movable.head_ready_tsc().unwrap_or(u64::MAX);
+                let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
+                Some(m.min(p))
+            } else {
+                None
+            };
+
+            let (depth, queue_delay_ns) = self.metric_snapshot(&movable, &pinned, now_tsc);
+            (depth, queue_delay_ns, publish_oldest)
         };
         self.publish_metrics(depth, queue_delay_ns);
+        if let Some(tsc) = publish_oldest {
+            self.publish_oldest_ready_tsc(tsc);
+        }
     }
 
     pub(crate) fn enqueue(&mut self, thread: *mut Thread) {
@@ -522,7 +564,7 @@ impl Scheduler {
     }
 
     pub(crate) fn dequeue(&mut self) -> Option<*mut Thread> {
-        let (result, depth, queue_delay_ns) = {
+        let (result, depth, queue_delay_ns, oldest_ready_tsc) = {
             let now_tsc = read_tsc();
             let mut movable = self.movable_run_queue.lock();
             let mut pinned = self.pinned_run_queue.lock();
@@ -549,10 +591,18 @@ impl Scheduler {
                 }
             };
 
+            // Dequeue always recomputes oldest_ready_tsc. If both
+            // queues are now empty, MIN(u64::MAX, u64::MAX) == u64::MAX — the
+            // empty-queue sentinel — which is exactly what the host expects.
+            let m = movable.head_ready_tsc().unwrap_or(u64::MAX);
+            let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
+            let oldest_ready_tsc = m.min(p);
+
             let (depth, queue_delay_ns) = self.metric_snapshot(&movable, &pinned, now_tsc);
-            (result, depth, queue_delay_ns)
+            (result, depth, queue_delay_ns, oldest_ready_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
+        self.publish_oldest_ready_tsc(oldest_ready_tsc);
         result
     }
 
@@ -701,6 +751,35 @@ impl Scheduler {
             self.metric_snapshot(&movable, &pinned, now_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
+    }
+
+    /// Publish the raw guest-TSC of the oldest runnable thread on this vCPU
+    /// to the shared VcpuControlBlock.
+    ///
+    /// The host reads this via a single volatile u64 load at
+    /// `VcpuControlBlock::extension_bytes[OLDEST_READY_TSC_EXT_OFFSET..+8]`
+    /// (block offset 56, 8-byte aligned). `u64::MAX` is the empty-queue
+    /// sentinel.
+    ///
+    /// Relaxed ordering is sufficient because each vCPU is the sole writer of
+    /// its own block. Decoupled from `publish_metrics` on
+    /// purpose: the `event_seq` in-progress protocol guards `VcpuControlTiming`
+    /// words only, and coupling this field would force spurious seq bumps on
+    /// every enqueue/dequeue.
+    #[inline]
+    fn publish_oldest_ready_tsc(&self, tsc: u64) {
+        let block = self.control_block_ptr();
+        // SAFETY: `block` points into the cache-line-aligned MMIO shmem region;
+        // `extension_bytes + OLDEST_READY_TSC_EXT_OFFSET` lands at block offset
+        // 56, 8-byte aligned under `repr(C, align(64))`. A single aligned u64
+        // volatile store is atomic under x86-64 semantics (SDM Vol 3A §8.1.1).
+        let base = unsafe { ptr::addr_of_mut!((*block).extension_bytes).cast::<u8>() };
+        unsafe {
+            ptr::write_volatile(
+                base.add(OLDEST_READY_TSC_EXT_OFFSET).cast::<u64>(),
+                tsc,
+            );
+        }
     }
 
     /// Publish scheduler metrics to the shared VcpuControlBlock.
@@ -1570,6 +1649,146 @@ extern "C" fn closure_entry_wrapper() {
 
     loop {
         unsafe { asm!("hlt") }
+    }
+}
+
+/// Guest-side unit tests for the oldest_ready_tsc publisher.
+///
+/// These cover an 8-test matrix for the oldest-ready publisher. Note: the
+/// `hyperflux-fluxos` crate declares `test = false` in its `Cargo.toml`
+/// `[lib]` section because it targets `x86_64-unknown-none` (no_std kernel),
+/// so `cargo test -p hyperflux-fluxos` does not currently execute these.
+/// They are authored against the same semantics the runtime enforces and
+/// will compile unchanged when a host-target test harness is introduced
+/// (a planned follow-up).
+#[cfg(test)]
+mod sched_oldest_ready_tests {
+    use super::*;
+    use crate::thread::{
+        AsyncThreadContext, Thread, ThreadContext, ThreadPlacement, ThreadResumeKind, ThreadState,
+    };
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+
+    fn mk_thread(runnable_tsc: u64, placement: ThreadPlacement) -> *mut Thread {
+        let boxed = Box::new(Thread {
+            id: 0,
+            context: ThreadContext::new(),
+            async_context: AsyncThreadContext::new(),
+            resume_kind: ThreadResumeKind::Cooperative,
+            state: AtomicU8::new(ThreadState::Ready.as_u8()),
+            runnable_tsc,
+            stack_base: ptr::null_mut(),
+            stack_size: 0,
+            join_state: ptr::null_mut(),
+            park_permit: AtomicBool::new(false),
+            park_timed_out: AtomicBool::new(false),
+            wait_queue_waiting: AtomicBool::new(false),
+            cancel_waiting: AtomicBool::new(false),
+            parked_deadline_tsc: AtomicUsize::new(0),
+            task_class: AtomicU8::new(0),
+            parallelism_hint: AtomicUsize::new(0),
+            placement: AtomicU8::new(placement.as_u8()),
+            pinned_vcpu: AtomicUsize::new(0),
+            next: ptr::null_mut(),
+            cancel_next: ptr::null_mut(),
+            sleep_next: ptr::null_mut(),
+            home_vcpu_hint: AtomicUsize::new(0),
+        });
+        Box::leak(boxed) as *mut Thread
+    }
+
+    fn combined_oldest(movable: &RunQueue, pinned: &RunQueue) -> u64 {
+        let m = movable.head_ready_tsc().unwrap_or(u64::MAX);
+        let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
+        m.min(p)
+    }
+
+    #[test]
+    fn oldest_on_empty_to_one() {
+        let mut q = RunQueue::new();
+        assert_eq!(q.head_ready_tsc(), None);
+        let t = mk_thread(100, ThreadPlacement::Movable);
+        q.enqueue_preserving_timestamp(t);
+        assert_eq!(q.head_ready_tsc(), Some(100));
+    }
+
+    #[test]
+    fn oldest_on_append_noop() {
+        let mut q = RunQueue::new();
+        let a = mk_thread(100, ThreadPlacement::Movable);
+        let b = mk_thread(200, ThreadPlacement::Movable);
+        q.enqueue_preserving_timestamp(a);
+        q.enqueue_preserving_timestamp(b);
+        // Appending B at the tail must not change the head (A is still oldest).
+        assert_eq!(q.head_ready_tsc(), Some(100));
+    }
+
+    #[test]
+    fn oldest_on_dequeue_head() {
+        let mut q = RunQueue::new();
+        let a = mk_thread(100, ThreadPlacement::Movable);
+        let b = mk_thread(200, ThreadPlacement::Movable);
+        q.enqueue_preserving_timestamp(a);
+        q.enqueue_preserving_timestamp(b);
+        let popped = q.dequeue();
+        assert_eq!(popped, Some(a));
+        assert_eq!(q.head_ready_tsc(), Some(200));
+    }
+
+    #[test]
+    fn oldest_on_dequeue_to_empty() {
+        let mut q = RunQueue::new();
+        let a = mk_thread(100, ThreadPlacement::Movable);
+        q.enqueue_preserving_timestamp(a);
+        let _ = q.dequeue();
+        assert_eq!(q.head_ready_tsc(), None);
+    }
+
+    #[test]
+    fn oldest_on_front_enqueue() {
+        let mut q = RunQueue::new();
+        let a = mk_thread(100, ThreadPlacement::Movable);
+        let b = mk_thread(50, ThreadPlacement::Movable);
+        q.enqueue_preserving_timestamp(a);
+        // A preempted thread inserts at the front, becoming the new head.
+        q.enqueue_front_preserving_timestamp(b);
+        assert_eq!(q.head_ready_tsc(), Some(50));
+    }
+
+    #[test]
+    fn oldest_respects_movable_vs_pinned_min() {
+        let mut movable = RunQueue::new();
+        let mut pinned = RunQueue::new();
+        let m = mk_thread(150, ThreadPlacement::Movable);
+        let p = mk_thread(100, ThreadPlacement::Pinned);
+        movable.enqueue_preserving_timestamp(m);
+        pinned.enqueue_preserving_timestamp(p);
+        // Combined oldest is MIN across the two run queues.
+        assert_eq!(combined_oldest(&movable, &pinned), 100);
+    }
+
+    #[test]
+    fn oldest_respects_pinned_only() {
+        let movable = RunQueue::new();
+        let mut pinned = RunQueue::new();
+        let p = mk_thread(200, ThreadPlacement::Pinned);
+        pinned.enqueue_preserving_timestamp(p);
+        // Movable empty → pinned head wins.
+        assert_eq!(combined_oldest(&movable, &pinned), 200);
+    }
+
+    #[test]
+    fn oldest_sentinel_at_init() {
+        // Fresh VcpuControlBlock::new must initialize extension_bytes[20..28]
+        // to u64::MAX.to_le_bytes() so the host does not spoof queue pressure
+        // before the first enqueue.
+        let block = hyperflux_common::VcpuControlBlock::new(0);
+        let bytes = &block.extension_bytes
+            [OLDEST_READY_TSC_EXT_OFFSET..OLDEST_READY_TSC_EXT_OFFSET + 8];
+        assert_eq!(bytes, &u64::MAX.to_le_bytes());
+        // And the dedicated accessor returns the sentinel too.
+        assert_eq!(block.oldest_ready_tsc(), u64::MAX);
     }
 }
 

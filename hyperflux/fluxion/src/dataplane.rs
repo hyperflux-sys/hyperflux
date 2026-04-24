@@ -1034,6 +1034,8 @@ impl Dataplane {
                     vm.priority,
                     vm.scheduling(),
                     &vm.control,
+                    vm.vm.tsc_offsets(),
+                    self.host_tsc_khz,
                     is_warming_up,
                 );
                 all_metrics.push(metrics);
@@ -1218,6 +1220,8 @@ impl Dataplane {
                     vm.priority,
                     vm.scheduling(),
                     &vm.control,
+                    vm.vm.tsc_offsets(),
+                    self.host_tsc_khz,
                     is_warming_up,
                 ));
             }

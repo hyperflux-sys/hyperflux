@@ -76,7 +76,7 @@ pub enum WorkloadKind {
         #[serde(default = "default_driver_concurrency")]
         driver_concurrency: u32,
     },
-    TpchSelfloop {
+    TpchContinuous {
         queries: Vec<TpchQuery>,
         sf: f64,
         dataset_dir_override: Option<PathBuf>,
@@ -353,11 +353,11 @@ impl Scenario {
                         }
                     }
                 },
-                WorkloadKind::TpchSelfloop { queries, sf, .. } => {
+                WorkloadKind::TpchContinuous { queries, sf, .. } => {
                     if queries.is_empty() {
                         return Err(ScenarioError::Validation {
                             key: format!("vms[id={}].queries", vm.id),
-                            reason: "tpch_selfloop requires at least one query".into(),
+                            reason: "tpch_continuous requires at least one query".into(),
                         });
                     }
                     // Rule 8: sf ∈ {0.01, 0.1, 1.0} (pre-generated datasets).

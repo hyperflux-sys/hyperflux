@@ -587,6 +587,8 @@ fn wait_for_live_transfer_decision(
             VmPriorityClass::BestEffort,
             dataplane.vms[0].scheduling(),
             &dataplane.vms[0].control,
+            dataplane.vms[0].vm.tsc_offsets(),
+            dataplane.host_tsc_khz,
             false,
         );
         let recipient_metrics = dataplane.orchestrator.read_vm_metrics(
@@ -594,6 +596,8 @@ fn wait_for_live_transfer_decision(
             VmPriorityClass::LatencyCritical,
             dataplane.vms[1].scheduling(),
             &dataplane.vms[1].control,
+            dataplane.vms[1].vm.tsc_offsets(),
+            dataplane.host_tsc_khz,
             false,
         );
         let decisions = dataplane
@@ -1461,6 +1465,8 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].priority,
         dataplane.vms[0].scheduling(),
         &dataplane.vms[0].control,
+        dataplane.vms[0].vm.tsc_offsets(),
+        dataplane.host_tsc_khz,
         false,
     );
     assert!(
@@ -1611,6 +1617,8 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].priority,
         dataplane.vms[0].scheduling(),
         &dataplane.vms[0].control,
+        dataplane.vms[0].vm.tsc_offsets(),
+        dataplane.host_tsc_khz,
         false,
     );
     assert!(
@@ -2738,6 +2746,7 @@ fn test_wake_stranded_vms_prioritizes_latency_critical_vm_for_free_core() {
                     inactive_queue_delay_ns: 55_000,
                     yield_count: 0,
                     steal_count: 0,
+                    queue_delay_ns_oldest: 0,
                 },
                 VcpuMetrics {
                     vcpu_id: 1,
@@ -2760,6 +2769,7 @@ fn test_wake_stranded_vms_prioritizes_latency_critical_vm_for_free_core() {
                     inactive_queue_delay_ns: 15_000,
                     yield_count: 0,
                     steal_count: 0,
+                    queue_delay_ns_oldest: 0,
                 },
                 VcpuMetrics {
                     vcpu_id: 1,
@@ -2797,6 +2807,7 @@ fn test_wake_stranded_vms_can_wake_a_parked_vcpu_without_dormant_sibling() {
             inactive_queue_delay_ns: 40_000,
             yield_count: 0,
             steal_count: 0,
+            queue_delay_ns_oldest: 0,
         }],
     )];
 
@@ -2845,6 +2856,7 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
             inactive_queue_delay_ns: 0,
             yield_count: 0,
             steal_count: 0,
+            queue_delay_ns_oldest: 100,
         }],
     );
     let recipient_metrics = VmMetrics::from_vcpus_with_priority(
@@ -2859,6 +2871,7 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
             inactive_queue_delay_ns: 50_000,
             yield_count: 0,
             steal_count: 0,
+            queue_delay_ns_oldest: 0,
         }],
     );
 
@@ -3317,6 +3330,7 @@ fn test_stranded_wake_emits_sentinel_donor_vm_id() {
                 inactive_queue_delay_ns: 15_000,
                 yield_count: 0,
                 steal_count: 0,
+                queue_delay_ns_oldest: 0,
             },
             VcpuMetrics {
                 vcpu_id: 1,

@@ -102,8 +102,12 @@ pub fn group_index(rf: u8, ls: u8) -> usize {
 }
 
 /// Merge `src` into `dst` (additive reduction).
+///
+/// Public so that out-of-crate callers (e.g., the parallel continuous binary
+/// `tpch_q1_continuous`) can reuse the canonical reduction without copying
+/// the six-line body. Mirrors the public visibility of [`scan_chunk`].
 #[inline]
-fn merge_into(dst: &mut AggAccum, src: &AggAccum) {
+pub fn merge_into(dst: &mut AggAccum, src: &AggAccum) {
     dst.sum_qty        += src.sum_qty;
     dst.sum_base_price += src.sum_base_price;
     dst.sum_disc_price += src.sum_disc_price;
@@ -350,6 +354,127 @@ mod tests {
         // Groups 1 (N,F) and 2 (N,O): no qualifying rows
         assert_eq!(result[1].count, 0, "group N/F should be empty");
         assert_eq!(result[2].count, 0, "group N/O should be empty");
+    }
+
+    /// Build a deterministic synthetic lineitem dataset of `rows` records
+    /// covering all four Q1 groups.
+    ///
+    /// Uses a tiny linear-congruential generator (no external dep) so values
+    /// are reproducible and don't pull in the `rand` crate. All numeric
+    /// columns are kept comfortably within u64 range under the standard
+    /// Q1 sum bound for any `rows ≤ 100_000`.
+    fn make_synthetic_tpch_dataset(rows: usize) -> Dataset {
+        // 32-bit LCG (Numerical Recipes constants).
+        let mut state: u32 = 0x1234_5678;
+        let mut next = || -> u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+
+        let mut returnflag    = Vec::with_capacity(rows);
+        let mut linestatus    = Vec::with_capacity(rows);
+        let mut quantity      = Vec::with_capacity(rows);
+        let mut extendedprice = Vec::with_capacity(rows);
+        let mut discount      = Vec::with_capacity(rows);
+        let mut tax           = Vec::with_capacity(rows);
+        let mut shipdate      = Vec::with_capacity(rows);
+
+        for _ in 0..rows {
+            // Cycle through the 4 valid groups so each appears uniformly.
+            let g = (next() % N_GROUPS as u32) as usize;
+            let (rf, ls) = GROUP_KEYS[g];
+            returnflag.push(rf);
+            linestatus.push(ls);
+
+            // qty: 1..=50 (TPC-H DBGEN range), scaled ×100 → 100..=5000.
+            quantity.push((next() % 50 + 1) as u64 * 100);
+            // ep: 900..=104_949, scaled ×100 → 90_000..=10_494_900.
+            extendedprice.push(((next() % 104_050 + 900) as u64) * 100);
+            // disc: 0..=10 (×100 scale already in source units).
+            discount.push((next() % 11) as u64);
+            // tax: 0..=8.
+            tax.push((next() % 9) as u64);
+            // shipdate: split half above / half below cutoff so the predicate
+            // exercises both branches — required to confirm partitioning
+            // doesn't accidentally drop rows on the boundary.
+            let sd = if next() % 2 == 0 {
+                Q1_SHIPDATE_CUTOFF.saturating_sub(next() % 5_000)
+            } else {
+                Q1_SHIPDATE_CUTOFF + 1 + (next() % 5_000)
+            };
+            shipdate.push(sd);
+        }
+
+        Dataset {
+            rows,
+            returnflag,
+            linestatus,
+            quantity,
+            extendedprice,
+            discount,
+            tax,
+            shipdate,
+        }
+    }
+
+    /// Partition invariant: scanning the dataset in N disjoint partitions and
+    /// merging the per-partition partials must yield the same per-group
+    /// aggregate as a single full-dataset scan.
+    ///
+    /// This is the correctness witness that protects the new
+    /// `tpch_q1_continuous` binary's partition+merge fan-out from regressions:
+    /// if `merge_into` ever loses associativity for a field, or if
+    /// `scan_chunk` mishandles the `[start, end)` boundary, this test fails
+    /// before the binary even ships.
+    #[test]
+    fn partition_and_merge_equals_full_scan() {
+        let ds = make_synthetic_tpch_dataset(10_000);
+        let full = scan_chunk(&ds, 0, ds.rows);
+
+        for &n_workers in &[1usize, 2, 4, 8] {
+            let rows_per = ds.rows.div_ceil(n_workers);
+            let mut partials: Vec<[AggAccum; N_GROUPS]> =
+                vec![[AggAccum::default(); N_GROUPS]; n_workers];
+            for i in 0..n_workers {
+                let start = i * rows_per;
+                let end   = core::cmp::min(start + rows_per, ds.rows);
+                partials[i] = scan_chunk(&ds, start, end);
+            }
+
+            let mut merged = [AggAccum::default(); N_GROUPS];
+            for p in &partials {
+                for g in 0..N_GROUPS {
+                    merge_into(&mut merged[g], &p[g]);
+                }
+            }
+
+            for g in 0..N_GROUPS {
+                assert_eq!(
+                    merged[g].sum_qty, full[g].sum_qty,
+                    "n_workers={} group {} sum_qty mismatch", n_workers, g
+                );
+                assert_eq!(
+                    merged[g].sum_base_price, full[g].sum_base_price,
+                    "n_workers={} group {} sum_base_price mismatch", n_workers, g
+                );
+                assert_eq!(
+                    merged[g].sum_disc_price, full[g].sum_disc_price,
+                    "n_workers={} group {} sum_disc_price mismatch", n_workers, g
+                );
+                assert_eq!(
+                    merged[g].sum_charge, full[g].sum_charge,
+                    "n_workers={} group {} sum_charge mismatch", n_workers, g
+                );
+                assert_eq!(
+                    merged[g].sum_disc, full[g].sum_disc,
+                    "n_workers={} group {} sum_disc mismatch", n_workers, g
+                );
+                assert_eq!(
+                    merged[g].count, full[g].count,
+                    "n_workers={} group {} count mismatch", n_workers, g
+                );
+            }
+        }
     }
 
     /// Multiple rows in the same group accumulate independently.

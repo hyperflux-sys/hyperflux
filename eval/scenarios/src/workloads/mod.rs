@@ -50,7 +50,7 @@ pub mod tpch;
 /// workload-specific driving loop + telemetry emission.
 pub trait Workload: Send {
     /// Workload discriminator for log messages + manifest metadata
-    /// (e.g. `"lc_microservice"`, `"tpch_selfloop"`, `"adversarial_donor"`,
+    /// (e.g. `"lc_microservice"`, `"tpch_continuous"`, `"adversarial_donor"`,
     /// `"noop"`). Must match one of the schema's `workload` enum values
     /// or a known stub identifier.
     fn kind(&self) -> &'static str;
@@ -272,7 +272,7 @@ impl WorkloadFactory for DefaultFactory {
                 let adapter = lc::LcWorkload::from_vm(vm, self.lc_pattern)?;
                 Ok(Box::new(adapter))
             }
-            WorkloadKind::TpchSelfloop {
+            WorkloadKind::TpchContinuous {
                 queries,
                 sf,
                 dataset_dir_override,

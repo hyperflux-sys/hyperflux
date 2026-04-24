@@ -353,8 +353,11 @@ pub struct DrainResult {
 }
 
 // Internal constants — mirror `tpch_common` and `selfloop_driver.rs`.
+// Schema v2 adds a mandatory 1-byte host→guest `STOP_DRAIN_OPCODE`
+// prefix sent before the guest writes the DrainHeader. See
+// `tpch_common` on the guest side.
 const SELFLOOP_DRAIN_MAGIC: &[u8] = b"SELFLOOP";
-const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 1;
+const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 2;
 
 /// Connect to `127.0.0.1:port` by polling every 50 ms until connected or
 /// `timeout` elapses.
@@ -397,7 +400,10 @@ pub fn read_drain(stream: &mut std::net::TcpStream) -> Result<DrainResult, Strin
     }
     let schema_version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
     if schema_version != SELFLOOP_DRAIN_SCHEMA_VERSION {
-        return Err(format!("unsupported drain schema_version {}", schema_version));
+        return Err(format!(
+            "drain schema_version mismatch: expected {}, got {} (v1 guest binaries are not accepted by this host; rebuild the guest)",
+            SELFLOOP_DRAIN_SCHEMA_VERSION, schema_version
+        ));
     }
     let query_kind     = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
     let record_count   = u32::from_le_bytes(hdr[16..20].try_into().unwrap());

@@ -31,7 +31,7 @@
       "role": "best_effort",
       "vcpus_max": 4,
       "memory_mb": 512,
-      "workload": "tpch_selfloop",
+      "workload": "tpch_continuous",
       "queries": ["q1"],
       "sf": 0.01,
       "dataset_dir_override": null

@@ -110,6 +110,12 @@ cleanup() {
       sudo -n rmmod kflux 2>/dev/null || sudo rmmod kflux || true
     fi
   fi
+  if [[ "$exit_code" -ne 0 ]] && [[ -n "$SOCKET_DIR" ]] && [[ -d "$SOCKET_DIR" ]]; then
+    local preserve_dir="${REPO_ROOT}/results/fluxion-jsonl-$(date +%Y%m%dT%H%M%SZ)"
+    mkdir -p "$preserve_dir"
+    cp "$SOCKET_DIR"/*.jsonl "$preserve_dir"/ 2>/dev/null || true
+    echo "[run-colocation-gate] preserved failure telemetry: $preserve_dir" >&2
+  fi
   rm -rf "$SOCKET_DIR" 2>/dev/null || true
   exit "$exit_code"
 }

@@ -3,7 +3,8 @@
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, QueueDelaySignal, VcpuMetrics, VmMetrics, VmPriorityClass,
+    VmSchedulingConfig,
 };
 
 // ─── Helper constructors ────────────────────────────────────────────
@@ -18,6 +19,7 @@ fn active(id: usize, core: usize, delay_ns: u64, depth: u32) -> VcpuMetrics {
         inactive_queue_delay_ns: delay_ns,
         yield_count: 0,
         steal_count: 0,
+        queue_delay_ns_oldest: delay_ns,
     }
 }
 
@@ -341,7 +343,7 @@ fn test_vm_metrics_needs_both_delay_and_depth() {
     let vcpus = vec![active(0, 0, 50_000, 0)];
     let metrics = VmMetrics::from_vcpus(0, vcpus);
     assert!(
-        !metrics.needs_cores(10_000),
+        !metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax),
         "Should not request cores with empty runqueue even with high delay"
     );
 }
@@ -391,6 +393,7 @@ fn test_orchestrator_config_is_configurable() {
         active_core_limit: 8,
         needer_warmup_grace_ms: 2000,
         cooldown_ms: 500,
+        queue_delay_signal: QueueDelaySignal::OldestReadyMax,
     };
 
     let orch = Orchestrator::new(config);
@@ -411,7 +414,7 @@ fn test_vm_can_be_preempted_to_zero_cores_when_idle() {
 
     // VM 0: 1 active core, completely idle (low delay, no depth)
     let idle_vm = VmMetrics::from_vcpus(0, vec![active(0, 0, 100, 0)]);
-    assert!(idle_vm.can_donate(1_000)); // With floor 0, can donate its last core
+    assert!(idle_vm.can_donate(1_000, QueueDelaySignal::OldestReadyMax)); // floor 0 → can donate last core
 
     // VM 1: needs cores (high delay)
     let needy_vm = VmMetrics::from_vcpus(1, vec![active(0, 1, 50_000, 10), dormant(1)]);
@@ -432,7 +435,7 @@ fn test_vm_with_work_not_selected_as_donor_at_high_delay() {
 
     // VM 0: 1 core, HIGH delay → not a donor
     let busy_vm = VmMetrics::from_vcpus(0, vec![active(0, 0, 5_000, 8)]);
-    assert!(!busy_vm.can_donate(1_000)); // delay (5000) >= threshold (1000)
+    assert!(!busy_vm.can_donate(1_000, QueueDelaySignal::OldestReadyMax)); // delay 5000 >= 1000
 
     // VM 1: needs cores
     let needy_vm = VmMetrics::from_vcpus(1, vec![active(0, 1, 50_000, 10), dormant(1)]);
@@ -467,6 +470,7 @@ fn test_zero_core_vm_can_be_reactivated() {
                 inactive_queue_delay_ns: 60_000,
                 yield_count: 10,
                 steal_count: 2,
+                queue_delay_ns_oldest: 0,
             },
             dormant(1),
         ],
@@ -474,7 +478,7 @@ fn test_zero_core_vm_can_be_reactivated() {
 
     assert_eq!(zero_core.active_core_count, 0);
     assert!(
-        zero_core.needs_cores(10_000),
+        zero_core.needs_cores(10_000, QueueDelaySignal::OldestReadyMax),
         "0-core VM with stranded-work pressure should become a needer"
     );
 
@@ -527,6 +531,7 @@ fn test_zero_core_vm_stranded_signal_makes_it_a_needer() {
                 inactive_queue_delay_ns: 42_000,
                 yield_count: 10,
                 steal_count: 2,
+                queue_delay_ns_oldest: 0,
             },
             dormant(1),
         ],
@@ -537,7 +542,7 @@ fn test_zero_core_vm_stranded_signal_makes_it_a_needer() {
     assert_eq!(stranded.avg_queue_delay_ns, 0); // No active cores → 0 delay
 
     assert!(
-        stranded.needs_cores(10_000),
+        stranded.needs_cores(10_000, QueueDelaySignal::OldestReadyMax),
         "0-core VMs with stranded-work pressure should be visible to needs_cores"
     );
     assert!(
@@ -562,7 +567,7 @@ fn test_zero_core_vm_without_stranded_signal_stays_non_needy() {
         "0-core VM avg delay is 0 (no active vCPUs to report delay)"
     );
     assert!(
-        !metrics.needs_cores(10_000),
+        !metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax),
         "0-core VM cannot self-signal need — explicit wake mechanism required"
     );
     assert!(

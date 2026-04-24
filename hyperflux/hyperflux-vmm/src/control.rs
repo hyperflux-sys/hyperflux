@@ -683,6 +683,17 @@ impl ControlPlane {
         VcpuControlTiming::from_bytes(read_stable_timing_bytes(block))
     }
 
+    /// Volatile-read the guest-published `oldest_ready_tsc` (raw guest TSC of
+    /// the head-of-queue thread) for a vCPU.
+    ///
+    /// Returns `u64::MAX` sentinel when the vCPU's runqueue is empty. The
+    /// host translates this raw guest TSC into a nanosecond queue delay via
+    /// [`crate::metrics::vcpu_queue_delay_ns`].
+    pub fn read_oldest_ready_tsc(&self, vcpu_id: usize) -> u64 {
+        assert!(vcpu_id < self.num_vcpus);
+        self.get_block(vcpu_id).oldest_ready_tsc()
+    }
+
     pub fn read_runtime_capacity_snapshot(&self) -> RuntimeCapacitySnapshot {
         self.get_runtime_capacity_block().stable_snapshot()
     }

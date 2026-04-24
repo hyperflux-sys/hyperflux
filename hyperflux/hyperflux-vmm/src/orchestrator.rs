@@ -75,6 +75,36 @@ impl FromStr for VmPriorityClass {
     }
 }
 
+/// Selects which published queue-delay signal the policy engine consumes.
+///
+/// Introduced with the oldest-ready-TSC primitive (see
+/// `queue_delay_ns_oldest`). Both signals are
+/// published unconditionally by the guest and aggregated unconditionally on
+/// the host; this enum only toggles which one the policy entry points
+/// (`needs_cores`, `can_donate`, `grant_pressure_ns`) read.
+///
+/// `Avg` is the legacy `VmMetrics::avg_queue_delay_ns` derived from FluxOS
+/// `metric_snapshot`; it averages across runnable threads and dilutes
+/// single-worker head-of-queue pressure. `OldestReadyMax` is the new
+/// `VmMetrics::max_queue_delay_ns` derived from per-vCPU `oldest_ready_tsc`
+/// with MAX aggregation across active vCPUs. Default is `OldestReadyMax`;
+/// the `Avg` variant is kept as an A/B bridge and will be dropped at the
+/// next ABI bump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueDelaySignal {
+    /// Legacy averaged signal. Kept for A/B comparison only.
+    Avg,
+    /// New default: MAX across active vCPUs of per-vCPU oldest-ready TSC delay.
+    OldestReadyMax,
+}
+
+impl Default for QueueDelaySignal {
+    fn default() -> Self {
+        Self::OldestReadyMax
+    }
+}
+
 /// Host-side scheduling contract for a VM.
 ///
 /// This is not guest ABI. It is purely provider-controlled scheduling policy.
@@ -129,6 +159,11 @@ pub struct OrchestratorConfig {
     /// Default `500` ms. Setting `= 0`
     /// disables pair-level cooldown entirely.
     pub cooldown_ms: u64,
+
+    /// Which published queue-delay signal the policy engine consumes on the
+    /// active-vCPU branch of `needs_cores` / `can_donate` / `grant_pressure_ns`.
+    /// See [`QueueDelaySignal`]. Default is `OldestReadyMax`.
+    pub queue_delay_signal: QueueDelaySignal,
 }
 
 impl Default for OrchestratorConfig {
@@ -148,6 +183,7 @@ impl Default for OrchestratorConfig {
             // needer's pressure dips briefly after a harvest and recovers on
             // the next tick.
             cooldown_ms: 500,
+            queue_delay_signal: QueueDelaySignal::OldestReadyMax,
         }
     }
 }
@@ -163,6 +199,12 @@ pub struct VcpuMetrics {
     pub inactive_queue_delay_ns: u64,
     pub yield_count: u64,
     pub steal_count: u64,
+    /// Host-computed queue delay derived from the guest-published
+    /// `oldest_ready_tsc` (raw guest TSC of the head-of-queue thread) via
+    /// [`crate::metrics::vcpu_queue_delay_ns`]. Populated by
+    /// [`Orchestrator::read_vm_metrics`]. Distinct from the legacy averaged
+    /// `queue_delay_ns` so both signals can coexist during the A/B window.
+    pub queue_delay_ns_oldest: u64,
 }
 
 /// Snapshot of an entire VM's metrics.
@@ -177,6 +219,11 @@ pub struct VmMetrics {
     pub vcpus: Vec<VcpuMetrics>,
     pub active_core_count: usize,
     pub avg_queue_delay_ns: u64,
+    /// MAX across active vCPUs of per-vCPU `queue_delay_ns_oldest`; the
+    /// Caladan-style trigger fidelity signal (see
+    /// [`QueueDelaySignal`]). Exposed via serde
+    /// for observability in telemetry.
+    pub max_queue_delay_ns: u64,
     pub max_inactive_queue_delay_ns: u64,
     pub total_runqueue_depth: u32,
     pub total_yield_count: u64,
@@ -250,6 +297,18 @@ impl VmMetrics {
             active_delays.iter().sum::<u64>() / active_delays.len() as u64
         };
 
+        // MAX across active vCPUs of the oldest-ready-TSC-derived
+        // delay. Captures the worst-case head-of-queue wait so a single stuck
+        // worker is not diluted by idle siblings. Filters on Active(_) to
+        // ignore dormant / parked vCPUs whose `queue_delay_ns_oldest` is
+        // unmaintained by the guest publisher.
+        let max_queue_delay_ns = vcpus
+            .iter()
+            .filter(|v| matches!(v.state, VcpuState::Active(_)))
+            .map(|v| v.queue_delay_ns_oldest)
+            .max()
+            .unwrap_or(0);
+
         Self {
             vm_id,
             priority,
@@ -259,6 +318,7 @@ impl VmMetrics {
             vcpus,
             active_core_count,
             avg_queue_delay_ns,
+            max_queue_delay_ns,
             max_inactive_queue_delay_ns,
             total_runqueue_depth,
             total_yield_count,
@@ -267,8 +327,25 @@ impl VmMetrics {
         }
     }
 
+    /// Select the active-branch delay metric based on the caller's signal
+    /// choice. Centralised here so `needs_cores`, `can_donate`, and
+    /// `grant_pressure_ns` stay in lock-step on the A/B switchover.
+    #[inline]
+    fn active_branch_delay_ns(&self, signal: QueueDelaySignal) -> u64 {
+        match signal {
+            QueueDelaySignal::OldestReadyMax => self.max_queue_delay_ns,
+            QueueDelaySignal::Avg => self.avg_queue_delay_ns,
+        }
+    }
+
     /// Does this VM need more cores?
-    pub fn needs_cores(&self, threshold_ns: u64) -> bool {
+    ///
+    /// The stranded branch (`active_core_count == 0`) continues to consume
+    /// `max_inactive_queue_delay_ns` — that path is unchanged. The
+    /// active branch dispatches on `signal`: `OldestReadyMax`
+    /// reads the new `max_queue_delay_ns`, `Avg` preserves the legacy
+    /// `avg_queue_delay_ns` behaviour for one-release A/B comparison.
+    pub fn needs_cores(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
         if self.total_runqueue_depth == 0 {
             return false;
         }
@@ -276,7 +353,7 @@ impl VmMetrics {
         if self.active_core_count == 0 {
             self.max_inactive_queue_delay_ns > threshold_ns
         } else {
-            self.avg_queue_delay_ns > threshold_ns
+            self.active_branch_delay_ns(signal) > threshold_ns
         }
     }
 
@@ -286,11 +363,13 @@ impl VmMetrics {
             && self.max_inactive_queue_delay_ns > 0
     }
 
-    pub fn grant_pressure_ns(&self) -> u64 {
+    /// Pressure signal used for grant ordering. See `needs_cores` for the
+    /// stranded-vs-active branch semantics.
+    pub fn grant_pressure_ns(&self, signal: QueueDelaySignal) -> u64 {
         if self.active_core_count == 0 {
             self.max_inactive_queue_delay_ns
         } else {
-            self.avg_queue_delay_ns
+            self.active_branch_delay_ns(signal)
         }
     }
 
@@ -301,8 +380,13 @@ impl VmMetrics {
     /// the delay hasn't been measured yet, the VM may be incorrectly selected.
     /// The ACK-based protocol mitigates this: the guest won't ACK park if it
     /// has pending work, causing the host to timeout and skip the decision.
-    pub fn can_donate(&self, threshold_ns: u64) -> bool {
-        self.active_core_count > self.guaranteed_cores && self.avg_queue_delay_ns < threshold_ns
+    ///
+    /// The delay comparison uses the configured signal — `OldestReadyMax`
+    /// by default — so a single stuck worker on a donor-VM blocks donation
+    /// even when the average looks calm.
+    pub fn can_donate(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
+        self.active_core_count > self.guaranteed_cores
+            && self.active_branch_delay_ns(signal) < threshold_ns
     }
 
     /// Pick the best vCPU to park (lowest queue depth among active vCPUs).
@@ -471,18 +555,30 @@ impl Orchestrator {
     ///
     /// Following Caladan's iokernel pattern: reads metrics directly from the
     /// mmap'd shared VcpuControlBlock memory. The guest runtime publishes
-    /// runqueue_depth, queue_delay_ns, yield_count, and steal_count via
-    /// volatile writes; we read them back via volatile reads.
+    /// runqueue_depth, queue_delay_ns, yield_count, steal_count, and the
+    /// `oldest_ready_tsc` head-of-queue TSC via volatile writes; we read
+    /// them back via volatile reads.
+    ///
+    /// `tsc_offsets` and `host_tsc_khz` feed the host-side translation of
+    /// the raw guest TSC into nanoseconds (see
+    /// [`crate::metrics::vcpu_queue_delay_ns`]). `host_tsc_now()` is sampled
+    /// ONCE per call, outside the per-vCPU loop, to keep the TSC read cost
+    /// down.
     pub fn read_vm_metrics(
         &self,
         vm_id: usize,
         priority: VmPriorityClass,
         scheduling: VmSchedulingConfig,
         control: &ControlPlane,
+        tsc_offsets: &[i64],
+        host_tsc_khz: u64,
         is_warming_up: bool,
     ) -> VmMetrics {
         let num_vcpus = control.num_vcpus();
         let mut vcpus = Vec::with_capacity(num_vcpus);
+
+        // Sample host TSC once per tick, before the vCPU loop.
+        let host_now_tsc = crate::metrics::host_tsc_now();
 
         for i in 0..num_vcpus {
             let state = control.vcpu_state(i);
@@ -490,6 +586,14 @@ impl Orchestrator {
             let (runqueue_depth, queue_delay_ns, yield_count, steal_count) =
                 control.read_metrics(i);
             let timing = control.read_timing_snapshot(i);
+            let oldest_ready_tsc = control.read_oldest_ready_tsc(i);
+            let tsc_offset = tsc_offsets.get(i).copied().unwrap_or(0);
+            let queue_delay_ns_oldest = crate::metrics::vcpu_queue_delay_ns(
+                oldest_ready_tsc,
+                host_now_tsc,
+                tsc_offset,
+                host_tsc_khz,
+            );
 
             vcpus.push(VcpuMetrics {
                 vcpu_id: i,
@@ -500,6 +604,7 @@ impl Orchestrator {
                 inactive_queue_delay_ns: timing.inactive_queue_delay_ns,
                 yield_count,
                 steal_count,
+                queue_delay_ns_oldest,
             });
         }
 
@@ -511,7 +616,10 @@ impl Orchestrator {
     }
 
     pub fn can_vm_donate(&self, metrics: &VmMetrics) -> bool {
-        metrics.can_donate(self.config.queue_delay_reclaim_threshold_ns)
+        metrics.can_donate(
+            self.config.queue_delay_reclaim_threshold_ns,
+            self.config.queue_delay_signal,
+        )
     }
 
     pub fn can_vm_receive_more(&self, metrics: &VmMetrics) -> bool {
@@ -519,10 +627,14 @@ impl Orchestrator {
     }
 
     pub fn donor_sort_order(&self, a: &VmMetrics, b: &VmMetrics) -> Ordering {
+        let signal = self.config.queue_delay_signal;
         a.priority
             .donor_rank()
             .cmp(&b.priority.donor_rank())
-            .then_with(|| a.avg_queue_delay_ns.cmp(&b.avg_queue_delay_ns))
+            .then_with(|| {
+                a.grant_pressure_ns(signal)
+                    .cmp(&b.grant_pressure_ns(signal))
+            })
             .then_with(|| b.surplus_cores().cmp(&a.surplus_cores()))
     }
 
@@ -610,9 +722,13 @@ impl Orchestrator {
             .retain(|_, ts| now.duration_since(*ts) < pair_cooldown);
 
         // Identify needers and donors
+        let signal = self.config.queue_delay_signal;
         let mut needers: Vec<&VmMetrics> = vm_metrics
             .iter()
-            .filter(|m| !m.is_warming_up && m.needs_cores(self.config.queue_delay_grant_threshold_ns))
+            .filter(|m| {
+                !m.is_warming_up
+                    && m.needs_cores(self.config.queue_delay_grant_threshold_ns, signal)
+            })
             .collect();
 
         let mut donors: Vec<&VmMetrics> = vm_metrics
@@ -625,7 +741,7 @@ impl Orchestrator {
             b.priority
                 .grant_rank()
                 .cmp(&a.priority.grant_rank())
-                .then_with(|| b.grant_pressure_ns().cmp(&a.grant_pressure_ns()))
+                .then_with(|| b.grant_pressure_ns(signal).cmp(&a.grant_pressure_ns(signal)))
         });
         donors.sort_by(|a, b| self.donor_sort_order(a, b));
 
@@ -816,6 +932,10 @@ mod tests {
             inactive_queue_delay_ns: queue_delay,
             yield_count: 0,
             steal_count: 0,
+            // Seed the oldest-ready delay identically so older tests that
+            // encoded queue pressure through `queue_delay` continue to exercise
+            // the new default signal (`OldestReadyMax`).
+            queue_delay_ns_oldest: queue_delay,
         }
     }
 
@@ -829,6 +949,7 @@ mod tests {
             inactive_queue_delay_ns: 0,
             yield_count: 0,
             steal_count: 0,
+            queue_delay_ns_oldest: 0,
         }
     }
 
@@ -840,6 +961,7 @@ mod tests {
         assert_eq!(config.queue_delay_reclaim_threshold_ns, 1_000);
         assert_eq!(config.min_cores_per_vm, 0); // Protocol-based safety
         assert_eq!(config.active_core_limit, 16);
+        assert_eq!(config.queue_delay_signal, QueueDelaySignal::OldestReadyMax);
     }
 
     #[test]
@@ -862,7 +984,7 @@ mod tests {
             make_active_vcpu(0, 0, 20_000, 5), // 20μs delay
         ];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
-        assert!(metrics.needs_cores(10_000));
+        assert!(metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
     }
 
     #[test]
@@ -871,7 +993,7 @@ mod tests {
             make_active_vcpu(0, 0, 500, 1), // 0.5μs delay
         ];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
-        assert!(!metrics.needs_cores(10_000));
+        assert!(!metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
     }
 
     #[test]
@@ -885,7 +1007,7 @@ mod tests {
             guaranteed_cores: 1,
             ..metrics
         };
-        assert!(metrics.can_donate(1_000)); // 2 active, floor 1
+        assert!(metrics.can_donate(1_000, QueueDelaySignal::OldestReadyMax)); // 2 active, floor 1
     }
 
     #[test]
@@ -896,7 +1018,7 @@ mod tests {
             guaranteed_cores: 1,
             ..metrics
         };
-        assert!(!metrics.can_donate(1_000)); // 1 active = floor, can't donate
+        assert!(!metrics.can_donate(1_000, QueueDelaySignal::OldestReadyMax)); // 1 active = floor
     }
 
     #[test]
@@ -1089,5 +1211,202 @@ mod tests {
 
         assert_eq!(orch.allocations().len(), 1);
         assert_eq!(orch.allocations()[0].vm_id, 1);
+    }
+
+    // ───────────────────────────────────────────────────────────────
+    // MAX-aggregation host tests (oldest-ready-TSC primitive)
+    // ───────────────────────────────────────────────────────────────
+
+    /// Builds a VcpuMetrics whose oldest-ready delay is independent of the
+    /// legacy `queue_delay_ns`. Used by the oldest-ready tests to probe the MAX
+    /// aggregation without leaking the averaged-signal semantics.
+    fn make_active_vcpu_oldest(
+        id: usize,
+        core: usize,
+        queue_delay_ns_oldest: u64,
+        depth: u32,
+    ) -> VcpuMetrics {
+        VcpuMetrics {
+            vcpu_id: id,
+            state: VcpuState::Active(core),
+            core_id: Some(core),
+            runqueue_depth: depth,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            yield_count: 0,
+            steal_count: 0,
+            queue_delay_ns_oldest,
+        }
+    }
+
+    /// MAX picks the worst head-of-queue wait across active vCPUs
+    /// (not average, not the first vCPU, not a sum).
+    #[test]
+    fn test_max_queue_delay_across_active() {
+        let vcpus = vec![
+            make_active_vcpu_oldest(0, 0, 1_000, 1),
+            make_active_vcpu_oldest(1, 1, 5_000, 1),
+            make_active_vcpu_oldest(2, 2, 500, 1),
+        ];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        assert_eq!(metrics.max_queue_delay_ns, 5_000);
+    }
+
+    /// dormant / parked vCPUs must not pollute `max_queue_delay_ns`
+    /// — only Active(_) samples are aggregated.
+    #[test]
+    fn test_max_queue_delay_skips_dormant() {
+        let vcpus = vec![
+            make_active_vcpu_oldest(0, 0, 200, 1),
+            make_active_vcpu_oldest(1, 1, 300, 1),
+            VcpuMetrics {
+                vcpu_id: 2,
+                state: VcpuState::Dormant,
+                core_id: None,
+                runqueue_depth: 0,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                // Dormant vCPUs are not guaranteed to carry a sentinel here
+                // — this test asserts the host aggregation ignores them
+                // entirely, regardless of value.
+                queue_delay_ns_oldest: 9_999,
+            },
+        ];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        assert_eq!(metrics.max_queue_delay_ns, 300);
+    }
+
+    /// when every active vCPU publishes the empty-queue sentinel,
+    /// `vcpu_queue_delay_ns` returns 0 for each and the aggregate is 0.
+    #[test]
+    fn test_max_queue_delay_empty_sentinel() {
+        // Host-side test: the sentinel is surfaced by the helper producing 0;
+        // we model that here by setting queue_delay_ns_oldest to 0 for every
+        // active vCPU (equivalent to all heads being sentinel post-helper).
+        let vcpus = vec![
+            make_active_vcpu_oldest(0, 0, 0, 1),
+            make_active_vcpu_oldest(1, 1, 0, 1),
+        ];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        assert_eq!(metrics.max_queue_delay_ns, 0);
+    }
+
+    /// a single active vCPU with high MAX drives `needs_cores=true`
+    /// under the default `OldestReadyMax` signal, even though the averaged
+    /// signal on a one-vCPU VM collapses to the same value.
+    #[test]
+    fn test_needs_cores_triggers_on_max() {
+        let vcpus = vec![make_active_vcpu_oldest(0, 0, 20_000, 3)];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        assert!(metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+    }
+
+    /// uniformly low MAX across four active vCPUs must NOT fire the
+    /// grant threshold. Guards against a regression that flips the comparator.
+    #[test]
+    fn test_needs_cores_no_false_positive_when_max_low() {
+        let vcpus = vec![
+            make_active_vcpu_oldest(0, 0, 500, 1),
+            make_active_vcpu_oldest(1, 1, 500, 1),
+            make_active_vcpu_oldest(2, 2, 500, 1),
+            make_active_vcpu_oldest(3, 3, 500, 1),
+        ];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        assert!(!metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+    }
+
+    /// one bad worker at 20 µs blocks donation even when the VM's
+    /// other vCPUs are calm — this is the key regression the averaged signal
+    /// introduced (a stuck worker was invisible to `can_donate`).
+    #[test]
+    fn test_can_donate_blocked_by_high_max() {
+        let vcpus = vec![
+            make_active_vcpu_oldest(0, 0, 20_000, 5), // the stuck worker
+            make_active_vcpu_oldest(1, 1, 100, 0),
+            make_active_vcpu_oldest(2, 2, 100, 0),
+        ];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        let metrics = VmMetrics {
+            guaranteed_cores: 1,
+            ..metrics
+        };
+        assert!(!metrics.can_donate(10_000, QueueDelaySignal::OldestReadyMax));
+    }
+
+    /// the A/B fallback path — when the operator flips the config
+    /// to `Avg`, `needs_cores` must consume `avg_queue_delay_ns`, not
+    /// `max_queue_delay_ns`. This test isolates a single active vCPU whose
+    /// averaged signal (from `queue_delay_ns`) is high but whose MAX is 0,
+    /// so only the Avg branch can flip the outcome.
+    #[test]
+    fn test_ab_fallback_avg_signal_respected() {
+        // One active vCPU with a high averaged queue delay but zero oldest
+        // signal. Under `OldestReadyMax` it should look idle; under `Avg`
+        // it should look congested.
+        let vcpus = vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Active(0),
+            core_id: Some(0),
+            runqueue_depth: 3,
+            queue_delay_ns: 20_000,
+            inactive_queue_delay_ns: 0,
+            yield_count: 0,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+
+        assert!(!metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+        assert!(metrics.needs_cores(10_000, QueueDelaySignal::Avg));
+    }
+
+    /// Extra coverage: the stranded branch must ignore
+    /// the signal entirely — active_core_count == 0 always consults
+    /// `max_inactive_queue_delay_ns` regardless of OldestReadyMax vs Avg.
+    #[test]
+    fn test_stranded_branch_signal_independent() {
+        let vcpus = vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Parked,
+                core_id: None,
+                runqueue_depth: 4,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 50_000,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+            make_dormant_vcpu(1),
+        ];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        assert_eq!(metrics.active_core_count, 0);
+        // Both signals collapse to the same stranded path output.
+        assert!(metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+        assert!(metrics.needs_cores(10_000, QueueDelaySignal::Avg));
+    }
+
+    /// Guards single-worker backpressure under MAX aggregation: 4 active vCPUs,
+    /// one at 500 µs, the others at 0 — per-VM MAX must be 500 µs (proves
+    /// MAX not mean, so one slow vCPU is not diluted).
+    ///
+    /// Uses `make_active_vcpu` which seeds both the legacy `queue_delay_ns`
+    /// and the newer `queue_delay_ns_oldest` identically, so we can directly
+    /// compare MAX vs AVG on the same input set.
+    #[test]
+    fn test_max_agg_preserves_single_worker_backpressure() {
+        let vcpus = vec![
+            make_active_vcpu(0, 0, 500_000, 1), // 500 µs head-of-queue
+            make_active_vcpu(1, 1, 0, 0),
+            make_active_vcpu(2, 2, 0, 0),
+            make_active_vcpu(3, 3, 0, 0),
+        ];
+        let metrics = VmMetrics::from_vcpus(0, vcpus);
+        assert_eq!(metrics.max_queue_delay_ns, 500_000);
+        // The averaged signal dilutes to 125_000 ns on the same input —
+        // confirm MAX preserves the full 500 µs signal.
+        assert_eq!(metrics.avg_queue_delay_ns, 125_000);
     }
 }

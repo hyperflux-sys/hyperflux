@@ -12,8 +12,8 @@ path = "src/bin/tpch_q1.rs"
 test = false
 
 [[bin]]
-name = "tpch_q1_selfloop"
-path = "src/bin/tpch_q1_selfloop.rs"
+name = "tpch_q1_continuous"
+path = "src/bin/tpch_q1_continuous.rs"
 test = false
 
 [dependencies]

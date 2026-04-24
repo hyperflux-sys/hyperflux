@@ -738,7 +738,7 @@ fn available_vm_cores() -> Vec<usize> {
 fn workload_kind_str(wk: &WorkloadKind) -> &'static str {
     match wk {
         WorkloadKind::LcMicroservice { .. } => "lc_microservice",
-        WorkloadKind::TpchSelfloop { .. } => "tpch_selfloop",
+        WorkloadKind::TpchContinuous { .. } => "tpch_continuous",
         WorkloadKind::AdversarialDonor { .. } => "adversarial_donor",
     }
 }

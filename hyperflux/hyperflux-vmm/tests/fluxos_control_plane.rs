@@ -534,11 +534,17 @@ fn wait_for_transfer_decision(
 ) -> ReallocationDecision {
     let deadline = Instant::now() + timeout;
     let (last_donor_metrics, last_recipient_metrics) = loop {
+        // tsc_offsets and host_tsc_khz feed `vcpu_queue_delay_ns` for the
+        // oldest-ready signal; in this control-plane test no guest publisher
+        // is writing `oldest_ready_tsc` (blocks init to sentinel `u64::MAX`),
+        // so the computed delay is 0 regardless of the values passed here.
         let donor_metrics = orchestrator.read_vm_metrics(
             0,
             VmPriorityClass::BestEffort,
             VmSchedulingConfig::default(),
             &donor.control,
+            &[],
+            3_200_000,
             false,
         );
         let recipient_metrics = orchestrator.read_vm_metrics(
@@ -546,6 +552,8 @@ fn wait_for_transfer_decision(
             VmPriorityClass::LatencyCritical,
             VmSchedulingConfig::default(),
             &recipient.control,
+            &[],
+            3_200_000,
             false,
         );
         let decisions =

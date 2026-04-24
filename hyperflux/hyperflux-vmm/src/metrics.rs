@@ -106,6 +106,33 @@ pub struct CollectedMetrics {
     pub startup: Option<StartupPhaseReport>,
 }
 
+/// Convert a guest-published `oldest_ready_tsc` (raw guest TSC, as captured
+/// when the head-of-queue thread became runnable) into a host-side queue
+/// delay in nanoseconds.
+///
+/// Implements the host consumer of the guest's oldest-ready TSC:
+/// 1. Sentinel `u64::MAX` → empty queue, return 0.
+/// 2. Translate host TSC to the guest domain via the stored `tsc_offset`
+///    captured at VM bring-up by [`capture_tsc_offset`].
+/// 3. Saturating-subtract the head's guest-TSC from `guest_now_approx`; a
+///    tsc-offset drift or pause straddling the sample clamps to 0 (mirrors
+///    Caladan's `calc_delay_tsc` MIN-clamp at `iokernel/sched.c:462-465`).
+/// 4. Scale cycles to nanoseconds via the existing [`tsc_to_ns`] helper.
+#[inline]
+pub fn vcpu_queue_delay_ns(
+    oldest_ready_tsc: u64,
+    host_now_tsc: u64,
+    tsc_offset: i64,
+    host_tsc_khz: u64,
+) -> u64 {
+    if oldest_ready_tsc == u64::MAX {
+        return 0;
+    }
+    let guest_now_approx = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
+    let delay_cycles = guest_now_approx.saturating_sub(oldest_ready_tsc);
+    tsc_to_ns(delay_cycles, host_tsc_khz)
+}
+
 /// Read the current host TSC.
 #[inline]
 pub fn host_tsc_now() -> u64 {
@@ -392,6 +419,56 @@ mod tests {
             .copy_from_slice(&probe_id.to_le_bytes());
         mem[offset + MetricsProbe::TSC_OFFSET..offset + MetricsProbe::TSC_END]
             .copy_from_slice(&tsc.to_le_bytes());
+    }
+
+    #[test]
+    fn test_vcpu_queue_delay_ns_sentinel_is_empty() {
+        // Boundary: u64::MAX sentinel → empty queue → 0.
+        assert_eq!(
+            vcpu_queue_delay_ns(u64::MAX, 5_000_000, 1_000_000, 3_200_000),
+            0
+        );
+    }
+
+    #[test]
+    fn test_vcpu_queue_delay_ns_saturates_when_oldest_exceeds_now() {
+        // Boundary: guest_now_approx < oldest (drift / straddled pause)
+        // clamps to 0 rather than wrapping around.
+        let host_now_tsc: u64 = 10_000_000;
+        let tsc_offset: i64 = 1_000_000;
+        let guest_now_approx = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
+        let oldest = guest_now_approx + 500_000; // published slightly in the future
+        assert_eq!(
+            vcpu_queue_delay_ns(oldest, host_now_tsc, tsc_offset, 3_200_000),
+            0
+        );
+    }
+
+    #[test]
+    fn test_vcpu_queue_delay_ns_zero_when_oldest_equals_now() {
+        // Boundary: oldest == guest_now_approx → 0 cycles → 0 ns.
+        let host_now_tsc: u64 = 10_000_000;
+        let tsc_offset: i64 = 1_000_000;
+        let guest_now_approx = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
+        assert_eq!(
+            vcpu_queue_delay_ns(guest_now_approx, host_now_tsc, tsc_offset, 3_200_000),
+            0
+        );
+    }
+
+    #[test]
+    fn test_vcpu_queue_delay_ns_normal_path_matches_expected_delay() {
+        // Normal path: host_tsc_khz = 3_200_000, tsc_offset = +1_000_000,
+        // oldest = host_now - tsc_offset - 3_200_000 cycles → 1_000_000 ns (1 ms).
+        let host_now_tsc: u64 = 100_000_000;
+        let tsc_offset: i64 = 1_000_000;
+        let host_tsc_khz: u64 = 3_200_000;
+        let guest_now_approx = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
+        let oldest = guest_now_approx - 3_200_000; // exactly 1 ms of delay
+        assert_eq!(
+            vcpu_queue_delay_ns(oldest, host_now_tsc, tsc_offset, host_tsc_khz),
+            1_000_000
+        );
     }
 
     #[test]

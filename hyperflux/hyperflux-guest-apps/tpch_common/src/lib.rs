@@ -7,14 +7,18 @@
 //! - Wire-size constants [`Q1_REQUEST_LEN`], [`Q1_REPLY_LEN`], [`Q6_REQUEST_LEN`],
 //!   [`Q6_REPLY_LEN`] — byte sizes for sanity assertions and test coverage.
 //!
-//! ## Mode B drain protocol
+//! ## Mode B drain protocol (schema v2 — continuous BE)
 //!
 //! - [`Q1_SELFLOOP_DRAIN_PORT`] / [`Q6_SELFLOOP_DRAIN_PORT`]: drain listener ports.
 //! - [`QUERY_KIND_Q1`] / [`QUERY_KIND_Q6`]: `query_kind` discriminants in [`DrainHeader`].
 //! - [`SELFLOOP_DRAIN_MAGIC`] / [`SELFLOOP_DRAIN_SCHEMA_VERSION`]: header magic bytes.
+//! - [`STOP_DRAIN_OPCODE`]: 1-byte host→guest control opcode written *before* the
+//!   guest emits its `DrainHeader`. v2 protocol only — guests running v1 do not
+//!   consume any prefix byte.
 //! - [`PerQueryMetric`]: per-query timing record (32 bytes, `#[repr(C, packed)]`).
 //! - [`DrainHeader`]: drain packet header (32 bytes, `#[repr(C, packed)]`).
-//!   Wire layout: `DrainHeader` followed by `record_count × PerQueryMetric`.
+//!   Wire layout (v2): host sends 1-byte opcode → guest writes `DrainHeader`
+//!   followed by `record_count × PerQueryMetric` → guest closes stream.
 //!
 //! ## Run-config parser
 //!
@@ -80,7 +84,22 @@ pub const QUERY_KIND_Q6: u32 = 2;
 pub const SELFLOOP_DRAIN_MAGIC: [u8; 8] = *b"SELFLOOP";
 
 /// Schema version embedded in [`DrainHeader::schema_version`].
-pub const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 1;
+///
+/// **v2**: introduces the host→guest 1-byte opcode prefix
+/// ([`STOP_DRAIN_OPCODE`]) on the drain TCP stream. Guest binaries built
+/// against v2 read the opcode *before* writing the [`DrainHeader`].
+/// No backwards compatibility with v1 — the host parser must reject any
+/// header whose `schema_version != 2`.
+pub const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 2;
+
+/// Host→guest control opcode: stop workers and drain accumulated metrics.
+///
+/// Sent as a 1-byte prefix on the drain TCP stream (port
+/// [`Q1_SELFLOOP_DRAIN_PORT`] / [`Q6_SELFLOOP_DRAIN_PORT`]) by the host
+/// driver, consumed by the guest's listener uThread *before* the guest
+/// writes the [`DrainHeader`]. v2 protocol only
+/// (`SELFLOOP_DRAIN_SCHEMA_VERSION == 2`).
+pub const STOP_DRAIN_OPCODE: u8 = 0x01;
 
 // ── Mode B wire types ─────────────────────────────────────────────────────────
 
