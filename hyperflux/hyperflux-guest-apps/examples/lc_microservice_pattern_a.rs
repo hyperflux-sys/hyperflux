@@ -31,7 +31,12 @@ use hyperflux_fluxos::{serial_println, spawn_closure};
 hyperflux_fluxos::entry!(main);
 
 const LISTEN_PORTS: [u16; 4] = [32301, 32311, 32321, 32331];
-const LISTEN_BACKLOG: u32 = 8;
+/// Listener accept-queue depth per port. Bumped from 8 → 4096 after
+/// measurement showed the original value absorbed burst
+/// pressure at the TCP layer (preventing FluxOS runqueue from observing
+/// it). Per-port × 4 ports = 16 k total; well within memory budget, and
+/// lets a sustained 8 kQPS × 100 µs burst actually saturate the guest.
+const LISTEN_BACKLOG: u32 = 4096;
 
 /// Upper bound on accept-loop iterations. Termination is driven by the
 /// `iterations == 0` shutdown sentinel sent by the test harness; this cap
