@@ -103,18 +103,33 @@ impl LcWorkload {
     /// variant so this path is unreachable in well-formed scenarios,
     /// but defended-in-depth keeps future factory edits honest.
     pub fn from_vm(vm: &VmConfig, pattern: LcPattern) -> Result<Self, WorkloadError> {
-        let load = match &vm.workload {
-            WorkloadKind::LcMicroservice { load, .. } => load.clone(),
+        let (load, compute_us) = match &vm.workload {
+            WorkloadKind::LcMicroservice {
+                load, compute_us, ..
+            } => (load.clone(), *compute_us),
             _ => {
                 return Err(WorkloadError::Other(
                     "LcWorkload::from_vm: vm.workload is not lc_microservice".into(),
                 ));
             }
         };
+        // Wire scenario's `compute_us` to the per-request iteration count.
+        // Calibration (host-wall rtt measurement):
+        // 30_000 iterations ≈ 100 µs end-to-end rtt, so ~300 iterations/µs
+        // on the current host. Using 300 as the conversion makes the guest's
+        // synthetic_compute phase match the scenario's declared `compute_us`
+        // to within TCP round-trip noise. Zero compute_us falls back to the
+        // legacy default (100 µs-equivalent) so smoke-test fixtures keep
+        // behaving.
+        let iterations_per_request = if compute_us == 0 {
+            DEFAULT_ITERATIONS_PER_REQUEST
+        } else {
+            (compute_us.saturating_mul(300)).min(u32::MAX as u64) as u32
+        };
         Ok(Self {
             pattern,
             load,
-            iterations_per_request: DEFAULT_ITERATIONS_PER_REQUEST,
+            iterations_per_request,
         })
     }
 
