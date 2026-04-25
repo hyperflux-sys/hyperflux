@@ -40,7 +40,7 @@ use hyperflux_fluxos::sync::Mutex;
 #[cfg(not(test))]
 use hyperflux_fluxos::thread::JoinHandle;
 #[cfg(not(test))]
-use hyperflux_fluxos::{open_attached_dir, AttachedDirExt};
+use hyperflux_fluxos::{AttachedDirExt, open_attached_dir};
 #[cfg(not(test))]
 use hyperflux_fluxos::{serial_println, spawn_closure};
 
@@ -204,26 +204,19 @@ pub fn load_dataset() -> Option<Dataset> {
         }};
     }
 
-    let shipdate: Vec<u32> = read_col!(
-        "/l_shipdate.bin",
-        u32,
-        |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]])
-    );
-    let quantity: Vec<u64> = read_col!(
-        "/l_quantity.bin",
-        u64,
-        |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-    );
-    let extendedprice: Vec<u64> = read_col!(
-        "/l_extendedprice.bin",
-        u64,
-        |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-    );
-    let discount: Vec<u64> = read_col!(
-        "/l_discount.bin",
-        u64,
-        |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-    );
+    let shipdate: Vec<u32> = read_col!("/l_shipdate.bin", u32, |c: &[u8]| u32::from_le_bytes([
+        c[0], c[1], c[2], c[3]
+    ]));
+    let quantity: Vec<u64> = read_col!("/l_quantity.bin", u64, |c: &[u8]| u64::from_le_bytes([
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+    ]));
+    let extendedprice: Vec<u64> =
+        read_col!("/l_extendedprice.bin", u64, |c: &[u8]| u64::from_le_bytes(
+            [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]
+        ));
+    let discount: Vec<u64> = read_col!("/l_discount.bin", u64, |c: &[u8]| u64::from_le_bytes([
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+    ]));
 
     let row_count = shipdate.len();
     if quantity.len() != row_count
@@ -241,7 +234,13 @@ pub fn load_dataset() -> Option<Dataset> {
     }
 
     serial_println!("tpch_q6: dataset loaded: {} rows", row_count);
-    Some(Dataset { row_count, shipdate, quantity, extendedprice, discount })
+    Some(Dataset {
+        row_count,
+        shipdate,
+        quantity,
+        extendedprice,
+        discount,
+    })
 }
 
 // ── Fan-out query execution ───────────────────────────────────────────────────
@@ -260,8 +259,7 @@ pub fn execute_q6(dataset: &Arc<Dataset>) -> u128 {
     let rows_per_worker = (row_count + n_workers - 1) / n_workers;
 
     // Shared Vec for collecting partial sums from spawned workers.
-    let partial_sums: Arc<Mutex<Vec<u128>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(n_workers)));
+    let partial_sums: Arc<Mutex<Vec<u128>>> = Arc::new(Mutex::new(Vec::with_capacity(n_workers)));
 
     let mut handles: Vec<JoinHandle> = Vec::with_capacity(n_workers);
 
@@ -332,7 +330,7 @@ pub fn execute_q6(dataset: &Arc<Dataset>) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::{
-        q6_scan_range, DATE_HI, DATE_LO, DISCOUNT_HI, DISCOUNT_LO, QUANTITY_MAX, YIELD_EVERY,
+        DATE_HI, DATE_LO, DISCOUNT_HI, DISCOUNT_LO, QUANTITY_MAX, YIELD_EVERY, q6_scan_range,
     };
 
     /// Basic correctness: 100-row hand-crafted dataset.
@@ -420,8 +418,7 @@ mod tests {
         ];
 
         // Rows 1 and 2 pass.
-        let expected: u128 =
-            (5_000u128 * DISCOUNT_LO as u128) + (5_000u128 * DISCOUNT_HI as u128);
+        let expected: u128 = (5_000u128 * DISCOUNT_LO as u128) + (5_000u128 * DISCOUNT_HI as u128);
         let result = q6_scan_range(&shipdate, &quantity, &extendedprice, &discount, 0, 4);
         assert_eq!(result, expected, "Q6 discount boundary: result mismatch");
     }
@@ -469,8 +466,7 @@ mod tests {
     #[test]
     fn test_yield_every_value() {
         assert_eq!(
-            YIELD_EVERY,
-            4096,
+            YIELD_EVERY, 4096,
             "YIELD_EVERY must be exactly 4096"
         );
     }

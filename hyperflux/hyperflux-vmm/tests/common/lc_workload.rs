@@ -53,8 +53,8 @@ use std::path::PathBuf;
 // module.
 // -----------------------------------------------------------------------
 pub use eval_lc_common::{
-    assert_slo, next_unit, percentiles, poisson_intervals, step_function_intervals,
-    unix_ts_seconds, xorshift64, RequestSample,
+    RequestSample, assert_slo, next_unit, percentiles, poisson_intervals, step_function_intervals,
+    unix_ts_seconds, xorshift64,
 };
 
 // -----------------------------------------------------------------------

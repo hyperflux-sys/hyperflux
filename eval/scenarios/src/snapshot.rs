@@ -78,10 +78,7 @@ pub struct SnapshotPaths {
 /// manifest construction, then opens the shared telemetry sink the
 /// orchestrator passes into both the Fluxion dataplane and every
 /// workload adapter.
-pub fn create(
-    scenario: &Scenario,
-    results_root: &Path,
-) -> Result<SnapshotPaths, SnapshotError> {
+pub fn create(scenario: &Scenario, results_root: &Path) -> Result<SnapshotPaths, SnapshotError> {
     let exp_config =
         serde_json::to_value(scenario).map_err(SnapshotError::InvalidExperimentConfig)?;
     let root = create_snapshot(results_root, &scenario.name, exp_config)?;
@@ -121,7 +118,10 @@ pub fn finalize(
 
     // Step 2 + 3: count records + write raw/telemetry_summary.txt.
     let counts = count_records_by_kind_target(&paths.telemetry_path)?;
-    write_summary_file(&paths.root.join("raw").join("telemetry_summary.txt"), &counts)?;
+    write_summary_file(
+        &paths.root.join("raw").join("telemetry_summary.txt"),
+        &counts,
+    )?;
 
     // Step 4: rewrite manifest.json with runner-effective fields.
     finalize_manifest(
@@ -208,10 +208,7 @@ fn count_records_by_kind_target(
 
 /// Write the human-readable summary file. One line per bucket:
 /// `<key> count=<N>`. Stable ordering from the `BTreeMap`.
-fn write_summary_file(
-    path: &Path,
-    counts: &BTreeMap<String, u64>,
-) -> Result<(), SnapshotError> {
+fn write_summary_file(path: &Path, counts: &BTreeMap<String, u64>) -> Result<(), SnapshotError> {
     let mut body = String::new();
     body.push_str("# telemetry_summary — counts by (kind, target)\n");
     body.push_str("# format: <kind[:target]> count=<n>\n");

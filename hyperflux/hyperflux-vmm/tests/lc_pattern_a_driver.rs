@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,11 +18,11 @@ use hyperflux_vmm::VCpu;
 use tracing::info;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 use common::lc_workload::{
-    assert_slo, percentiles, poisson_intervals, step_function_intervals, unix_ts_seconds,
-    write_artifact, RequestSample,
+    RequestSample, assert_slo, percentiles, poisson_intervals, step_function_intervals,
+    unix_ts_seconds, write_artifact,
 };
+use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 
 // The Pattern A driver uses a distinct port block from the skeleton test
 // to keep parallel test runs (and slot-based retries) from colliding.
@@ -207,12 +207,7 @@ pub fn run_pattern_a_workload(
             thread::sleep(gap);
         }
         let request_id = seed_base.wrapping_add(i as u32);
-        let sample = send_one_request(
-            ports,
-            iterations_per_request,
-            request_id,
-            driver_start,
-        );
+        let sample = send_one_request(ports, iterations_per_request, request_id, driver_start);
         samples.push(sample);
     }
 
@@ -284,15 +279,16 @@ fn emit_pattern_a_workload_metrics(telemetry_path: &Path, samples: &[RequestSamp
     for sm in samples {
         let rtt_ns = sm.host_reply_recv_ns.saturating_sub(sm.host_submit_ns);
         let metric = WorkloadMetric {
-            target:         String::from("lc_a"),
-            query_id:       sm.request_id,
+            target: String::from("lc_a"),
+            query_id: sm.request_id,
             rtt_ns,
-            submit_tsc:     sm.host_submit_tsc,
+            submit_tsc: sm.host_submit_tsc,
             exec_start_tsc: sm.accept_tsc,
-            exec_end_tsc:   sm.compute_end_tsc,
-            reply_tsc:      sm.reply_done_tsc,
+            exec_end_tsc: sm.compute_end_tsc,
+            reply_tsc: sm.reply_done_tsc,
         };
-        sink.emit_metric(0, &metric).expect("emit lc_a workload_metric");
+        sink.emit_metric(0, &metric)
+            .expect("emit lc_a workload_metric");
     }
     sink.flush().expect("flush lc_a telemetry sink");
 }
@@ -536,8 +532,7 @@ fn lc_pattern_a_step_function_smoke() {
     const RATE_HIGH_HZ: f64 = 10000.0;
     const SEED: u64 = 7;
 
-    let intervals =
-        step_function_intervals(RATE_LOW_HZ, RATE_HIGH_HZ, LOW_COUNT, HIGH_COUNT, SEED);
+    let intervals = step_function_intervals(RATE_LOW_HZ, RATE_HIGH_HZ, LOW_COUNT, HIGH_COUNT, SEED);
     assert_eq!(intervals.len(), TOTAL);
 
     let test_start = Instant::now();
@@ -631,14 +626,8 @@ fn lc_pattern_a_step_function_smoke() {
         high_vals[2],
         SANITY_P99_UPPER_STEP
     );
-    assert!(
-        low_vals[3] >= low_vals[2],
-        "low p99.9 < p99"
-    );
-    assert!(
-        high_vals[3] >= high_vals[2],
-        "high p99.9 < p99"
-    );
+    assert!(low_vals[3] >= low_vals[2], "low p99.9 < p99");
+    assert!(high_vals[3] >= high_vals[2], "high p99.9 < p99");
 
     // Combined artifact (all 200 samples + per-phase percentiles).
     let tag = format!("{}_seed{}", unix_ts_seconds(), SEED);

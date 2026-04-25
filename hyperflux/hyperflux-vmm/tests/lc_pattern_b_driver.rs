@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,10 @@ use hyperflux_vmm::VCpu;
 use tracing::info;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 use common::lc_workload::{
     assert_slo, percentiles, poisson_intervals, step_function_intervals, unix_ts_seconds,
 };
+use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 
 // The Pattern B driver uses a distinct port block from the skeleton test
 // (3220x) and the Pattern A driver (3230x) to keep parallel test runs from colliding.
@@ -372,15 +372,16 @@ fn emit_pattern_b_workload_metrics(telemetry_path: &Path, samples: &[PatternBSam
     for sm in samples {
         let rtt_ns = sm.host_reply_recv_ns.saturating_sub(sm.host_submit_ns);
         let metric = WorkloadMetric {
-            target:         String::from("lc_b"),
-            query_id:       sm.request_id,
+            target: String::from("lc_b"),
+            query_id: sm.request_id,
             rtt_ns,
-            submit_tsc:     sm.enqueue_tsc,
+            submit_tsc: sm.enqueue_tsc,
             exec_start_tsc: sm.dequeue_tsc,
-            exec_end_tsc:   sm.compute_end_tsc,
-            reply_tsc:      sm.reply_done_tsc,
+            exec_end_tsc: sm.compute_end_tsc,
+            reply_tsc: sm.reply_done_tsc,
         };
-        sink.emit_metric(0, &metric).expect("emit lc_b workload_metric");
+        sink.emit_metric(0, &metric)
+            .expect("emit lc_b workload_metric");
     }
     sink.flush().expect("flush lc_b telemetry sink");
 }
@@ -401,9 +402,10 @@ fn read_lc_b_records(telemetry_path: &Path) -> Vec<String> {
 /// schema regression assertion.
 fn extract_u64_field(line: &str, key: &str) -> u64 {
     let needle = format!("\"{}\":", key);
-    let start = line.find(&needle).unwrap_or_else(|| {
-        panic!("key {:?} not found in line: {}", key, line)
-    }) + needle.len();
+    let start = line
+        .find(&needle)
+        .unwrap_or_else(|| panic!("key {:?} not found in line: {}", key, line))
+        + needle.len();
     let tail = &line[start..];
     let end = tail
         .find(|c: char| !c.is_ascii_digit())
@@ -492,8 +494,7 @@ fn lc_pattern_b_poisson_smoke() {
         // Brief pause so the guest has time to bind its listener before
         // the first connect attempt races.
         thread::sleep(Duration::from_millis(200));
-        let samples =
-            run_pattern_b_workload(LC_PATTERN_B_PORTS, &intervals, PATTERN_B_ITERATIONS, 1);
+        let samples = run_pattern_b_workload(LC_PATTERN_B_PORTS, &intervals, PATTERN_B_ITERATIONS, 1);
         send_shutdown_sentinel_pattern_b(LC_PATTERN_B_PORTS);
         samples
     });
@@ -671,16 +672,14 @@ fn lc_pattern_b_step_function_smoke() {
     const RATE_HIGH_HZ: f64 = 10000.0;
     const SEED: u64 = 7;
 
-    let intervals =
-        step_function_intervals(RATE_LOW_HZ, RATE_HIGH_HZ, LOW_COUNT, HIGH_COUNT, SEED);
+    let intervals = step_function_intervals(RATE_LOW_HZ, RATE_HIGH_HZ, LOW_COUNT, HIGH_COUNT, SEED);
     assert_eq!(intervals.len(), TOTAL);
 
     let test_start = Instant::now();
 
     let host_client = spawn_task(move || {
         thread::sleep(Duration::from_millis(200));
-        let samples =
-            run_pattern_b_workload(LC_PATTERN_B_PORTS, &intervals, PATTERN_B_ITERATIONS, 1);
+        let samples = run_pattern_b_workload(LC_PATTERN_B_PORTS, &intervals, PATTERN_B_ITERATIONS, 1);
         send_shutdown_sentinel_pattern_b(LC_PATTERN_B_PORTS);
         samples
     });

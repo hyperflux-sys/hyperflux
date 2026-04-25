@@ -267,11 +267,7 @@ fn main() {
                 // Fail loudly — telemetry is the whole reason the flag
                 // was passed. Exiting here avoids silently producing a
                 // "vacuous pass via zero events" snapshot downstream.
-                eprintln!(
-                    "fluxion: --telemetry-output {}: {}",
-                    path.display(),
-                    e
-                );
+                eprintln!("fluxion: --telemetry-output {}: {}", path.display(), e);
                 std::process::exit(1);
             }
         }

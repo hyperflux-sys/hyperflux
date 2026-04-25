@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 #[cfg(not(test))]
 use hyperflux_fluxos::fluxos::runtime;
 #[cfg(not(test))]
-use hyperflux_fluxos::{open_attached_dir, AttachedDirExt, AttachedFile};
+use hyperflux_fluxos::{AttachedDirExt, AttachedFile, open_attached_dir};
 #[cfg(not(test))]
 use hyperflux_fluxos::{serial_println, spawn_closure};
 
@@ -69,23 +69,19 @@ pub const N_GROUPS: usize = 4;
 ///   max charge term      = 10^9 × 108 ≈ 10^11 → Σ ≤ 6.5×10^17 ✓
 #[derive(Clone, Copy, Default)]
 pub struct AggAccum {
-    pub sum_qty:        u64,
+    pub sum_qty: u64,
     pub sum_base_price: u64,
     pub sum_disc_price: u64,
-    pub sum_charge:     u64,
-    pub sum_disc:       u64,
-    pub count:          u64,
+    pub sum_charge: u64,
+    pub sum_disc: u64,
+    pub count: u64,
 }
 
 // ── Group mapping ─────────────────────────────────────────────────────────────
 
 /// TPC-H Q1 group keys in the canonical ORDER BY order.
-pub const GROUP_KEYS: [(u8, u8); N_GROUPS] = [
-    (b'A', b'F'),
-    (b'N', b'F'),
-    (b'N', b'O'),
-    (b'R', b'F'),
-];
+pub const GROUP_KEYS: [(u8, u8); N_GROUPS] =
+    [(b'A', b'F'), (b'N', b'F'), (b'N', b'O'), (b'R', b'F')];
 
 /// Map `(returnflag, linestatus)` → slot index in `[AggAccum; N_GROUPS]`.
 /// Returns `N_GROUPS` (sentinel) for any row that doesn't match a known group;
@@ -97,7 +93,7 @@ pub fn group_index(rf: u8, ls: u8) -> usize {
         (b'N', b'F') => 1,
         (b'N', b'O') => 2,
         (b'R', b'F') => 3,
-        _            => N_GROUPS, // sentinel — skip
+        _ => N_GROUPS, // sentinel — skip
     }
 }
 
@@ -108,26 +104,26 @@ pub fn group_index(rf: u8, ls: u8) -> usize {
 /// the six-line body. Mirrors the public visibility of [`scan_chunk`].
 #[inline]
 pub fn merge_into(dst: &mut AggAccum, src: &AggAccum) {
-    dst.sum_qty        += src.sum_qty;
+    dst.sum_qty += src.sum_qty;
     dst.sum_base_price += src.sum_base_price;
     dst.sum_disc_price += src.sum_disc_price;
-    dst.sum_charge     += src.sum_charge;
-    dst.sum_disc       += src.sum_disc;
-    dst.count          += src.count;
+    dst.sum_charge += src.sum_charge;
+    dst.sum_disc += src.sum_disc;
+    dst.count += src.count;
 }
 
 // ── Dataset ───────────────────────────────────────────────────────────────────
 
 /// In-guest copy of the lineitem columns required by Q1 and Q6.
 pub struct Dataset {
-    pub rows:          usize,
-    pub returnflag:    Vec<u8>,  // ASCII: 'A'=65, 'N'=78, 'R'=82
-    pub linestatus:    Vec<u8>,  // ASCII: 'F'=70, 'O'=79
-    pub quantity:      Vec<u64>, // ×100 scaled
+    pub rows: usize,
+    pub returnflag: Vec<u8>,     // ASCII: 'A'=65, 'N'=78, 'R'=82
+    pub linestatus: Vec<u8>,     // ASCII: 'F'=70, 'O'=79
+    pub quantity: Vec<u64>,      // ×100 scaled
     pub extendedprice: Vec<u64>, // ×100 scaled
-    pub discount:      Vec<u64>, // ×100 scaled (0..10 → 0%..10%)
-    pub tax:           Vec<u64>, // ×100 scaled (0..8  → 0%..8%)
-    pub shipdate:      Vec<u32>, // days since Unix epoch 1970-01-01
+    pub discount: Vec<u64>,      // ×100 scaled (0..10 → 0%..10%)
+    pub tax: Vec<u64>,           // ×100 scaled (0..8  → 0%..8%)
+    pub shipdate: Vec<u32>,      // days since Unix epoch 1970-01-01
 }
 
 // ── Dataset loading (guest-runtime only) ──────────────────────────────────────
@@ -171,17 +167,30 @@ fn read_u32_col(f: &mut AttachedFile) -> Vec<u32> {
 pub fn load_dataset() -> Dataset {
     let dir = open_attached_dir("data").expect("open attached_dir 'data'");
 
-    let returnflag    = read_u8_col (&mut dir.open("/l_returnflag.bin")   .expect("l_returnflag.bin"));
-    let linestatus    = read_u8_col (&mut dir.open("/l_linestatus.bin")   .expect("l_linestatus.bin"));
-    let quantity      = read_u64_col(&mut dir.open("/l_quantity.bin")     .expect("l_quantity.bin"));
-    let extendedprice = read_u64_col(&mut dir.open("/l_extendedprice.bin").expect("l_extendedprice.bin"));
-    let discount      = read_u64_col(&mut dir.open("/l_discount.bin")     .expect("l_discount.bin"));
-    let tax           = read_u64_col(&mut dir.open("/l_tax.bin")          .expect("l_tax.bin"));
-    let shipdate      = read_u32_col(&mut dir.open("/l_shipdate.bin")     .expect("l_shipdate.bin"));
+    let returnflag = read_u8_col(&mut dir.open("/l_returnflag.bin").expect("l_returnflag.bin"));
+    let linestatus = read_u8_col(&mut dir.open("/l_linestatus.bin").expect("l_linestatus.bin"));
+    let quantity = read_u64_col(&mut dir.open("/l_quantity.bin").expect("l_quantity.bin"));
+    let extendedprice = read_u64_col(
+        &mut dir
+            .open("/l_extendedprice.bin")
+            .expect("l_extendedprice.bin"),
+    );
+    let discount = read_u64_col(&mut dir.open("/l_discount.bin").expect("l_discount.bin"));
+    let tax = read_u64_col(&mut dir.open("/l_tax.bin").expect("l_tax.bin"));
+    let shipdate = read_u32_col(&mut dir.open("/l_shipdate.bin").expect("l_shipdate.bin"));
 
     let rows = returnflag.len();
     serial_println!("tpch_q1: dataset loaded: {} rows", rows);
-    Dataset { rows, returnflag, linestatus, quantity, extendedprice, discount, tax, shipdate }
+    Dataset {
+        rows,
+        returnflag,
+        linestatus,
+        quantity,
+        extendedprice,
+        discount,
+        tax,
+        shipdate,
+    }
 }
 
 // ── Q1 scan ───────────────────────────────────────────────────────────────────
@@ -210,21 +219,21 @@ pub fn scan_chunk(ds: &Dataset, start: usize, end: usize) -> [AggAccum; N_GROUPS
         if ds.shipdate[row] <= Q1_SHIPDATE_CUTOFF {
             let g = group_index(ds.returnflag[row], ds.linestatus[row]);
             if g < N_GROUPS {
-                let ep   = ds.extendedprice[row];
-                let qty  = ds.quantity[row];
-                let disc = ds.discount[row];  // ×100; TPC-H range 0..10
-                let tax  = ds.tax[row];       // ×100; TPC-H range 0..8
+                let ep = ds.extendedprice[row];
+                let qty = ds.quantity[row];
+                let disc = ds.discount[row]; // ×100; TPC-H range 0..10
+                let tax = ds.tax[row]; // ×100; TPC-H range 0..8
 
                 // disc_factor = (100 − disc) is always ≥ 90 for valid TPC-H data.
                 let disc_factor = 100u64.wrapping_sub(disc);
-                let tax_factor  = 100u64.wrapping_add(tax);
+                let tax_factor = 100u64.wrapping_add(tax);
 
-                acc[g].sum_qty        += qty;
+                acc[g].sum_qty += qty;
                 acc[g].sum_base_price += ep;
                 acc[g].sum_disc_price += ep * disc_factor;
-                acc[g].sum_charge     += ep * disc_factor * tax_factor;
-                acc[g].sum_disc       += disc;
-                acc[g].count          += 1;
+                acc[g].sum_charge += ep * disc_factor * tax_factor;
+                acc[g].sum_disc += disc;
+                acc[g].count += 1;
             }
         }
 
@@ -246,22 +255,25 @@ pub fn execute_q1(ds: &Arc<Dataset>) -> [AggAccum; N_GROUPS] {
     let rows_per_worker = (ds.rows + n_workers - 1) / n_workers;
 
     // Allocate per-worker result slots on the heap.
-    let mut slots: Vec<[AggAccum; N_GROUPS]> =
-        (0..n_workers).map(|_| [AggAccum::default(); N_GROUPS]).collect();
+    let mut slots: Vec<[AggAccum; N_GROUPS]> = (0..n_workers)
+        .map(|_| [AggAccum::default(); N_GROUPS])
+        .collect();
 
     let mut handles: Vec<hyperflux_fluxos::JoinHandle> = Vec::with_capacity(n_workers);
 
     for i in 0..n_workers {
         let slot_ptr = &mut slots[i] as *mut [AggAccum; N_GROUPS] as usize;
         let start = i * rows_per_worker;
-        let end   = core::cmp::min(start + rows_per_worker, ds.rows);
+        let end = core::cmp::min(start + rows_per_worker, ds.rows);
         let ds_clone = Arc::clone(ds);
 
         let handle = spawn_closure(Box::new(move || {
             let partial = scan_chunk(&*ds_clone, start, end);
             // Safety: slot_ptr is exclusive to this closure; join() below is
             // the ordering barrier — no aliasing possible.
-            unsafe { *(slot_ptr as *mut [AggAccum; N_GROUPS]) = partial; }
+            unsafe {
+                *(slot_ptr as *mut [AggAccum; N_GROUPS]) = partial;
+            }
         }))
         .expect("spawn_closure failed");
 
@@ -297,20 +309,24 @@ mod tests {
     use super::*;
 
     fn make_dataset(
-        rf: &[u8], ls: &[u8],
-        qty: &[u64], ep: &[u64], disc: &[u64], tax: &[u64],
+        rf: &[u8],
+        ls: &[u8],
+        qty: &[u64],
+        ep: &[u64],
+        disc: &[u64],
+        tax: &[u64],
         sd: &[u32],
     ) -> Dataset {
         let rows = rf.len();
         Dataset {
             rows,
-            returnflag:    rf.to_vec(),
-            linestatus:    ls.to_vec(),
-            quantity:      qty.to_vec(),
+            returnflag: rf.to_vec(),
+            linestatus: ls.to_vec(),
+            quantity: qty.to_vec(),
             extendedprice: ep.to_vec(),
-            discount:      disc.to_vec(),
-            tax:           tax.to_vec(),
-            shipdate:      sd.to_vec(),
+            discount: disc.to_vec(),
+            tax: tax.to_vec(),
+            shipdate: sd.to_vec(),
         }
     }
 
@@ -335,21 +351,29 @@ mod tests {
 
         // Group 0 (A,F): only row 0
         let g0 = &result[0];
-        assert_eq!(g0.count,          1,     "group A/F count");
-        assert_eq!(g0.sum_qty,        100,   "group A/F sum_qty");
-        assert_eq!(g0.sum_base_price, 1000,  "group A/F sum_base");
-        assert_eq!(g0.sum_disc_price, 1000 * (100 - 5),           "group A/F disc_price");
-        assert_eq!(g0.sum_charge,     1000 * (100 - 5) * (100 + 4), "group A/F charge");
-        assert_eq!(g0.sum_disc,       5,     "group A/F sum_disc");
+        assert_eq!(g0.count, 1, "group A/F count");
+        assert_eq!(g0.sum_qty, 100, "group A/F sum_qty");
+        assert_eq!(g0.sum_base_price, 1000, "group A/F sum_base");
+        assert_eq!(g0.sum_disc_price, 1000 * (100 - 5), "group A/F disc_price");
+        assert_eq!(
+            g0.sum_charge,
+            1000 * (100 - 5) * (100 + 4),
+            "group A/F charge"
+        );
+        assert_eq!(g0.sum_disc, 5, "group A/F sum_disc");
 
         // Group 3 (R,F): only row 1
         let g3 = &result[3];
-        assert_eq!(g3.count,          1,     "group R/F count");
-        assert_eq!(g3.sum_qty,        200,   "group R/F sum_qty");
-        assert_eq!(g3.sum_base_price, 2000,  "group R/F sum_base");
-        assert_eq!(g3.sum_disc_price, 2000 * (100 - 10),           "group R/F disc_price");
-        assert_eq!(g3.sum_charge,     2000 * (100 - 10) * (100 + 6), "group R/F charge");
-        assert_eq!(g3.sum_disc,       10,    "group R/F sum_disc");
+        assert_eq!(g3.count, 1, "group R/F count");
+        assert_eq!(g3.sum_qty, 200, "group R/F sum_qty");
+        assert_eq!(g3.sum_base_price, 2000, "group R/F sum_base");
+        assert_eq!(g3.sum_disc_price, 2000 * (100 - 10), "group R/F disc_price");
+        assert_eq!(
+            g3.sum_charge,
+            2000 * (100 - 10) * (100 + 6),
+            "group R/F charge"
+        );
+        assert_eq!(g3.sum_disc, 10, "group R/F sum_disc");
 
         // Groups 1 (N,F) and 2 (N,O): no qualifying rows
         assert_eq!(result[1].count, 0, "group N/F should be empty");
@@ -371,13 +395,13 @@ mod tests {
             state
         };
 
-        let mut returnflag    = Vec::with_capacity(rows);
-        let mut linestatus    = Vec::with_capacity(rows);
-        let mut quantity      = Vec::with_capacity(rows);
+        let mut returnflag = Vec::with_capacity(rows);
+        let mut linestatus = Vec::with_capacity(rows);
+        let mut quantity = Vec::with_capacity(rows);
         let mut extendedprice = Vec::with_capacity(rows);
-        let mut discount      = Vec::with_capacity(rows);
-        let mut tax           = Vec::with_capacity(rows);
-        let mut shipdate      = Vec::with_capacity(rows);
+        let mut discount = Vec::with_capacity(rows);
+        let mut tax = Vec::with_capacity(rows);
+        let mut shipdate = Vec::with_capacity(rows);
 
         for _ in 0..rows {
             // Cycle through the 4 valid groups so each appears uniformly.
@@ -437,7 +461,7 @@ mod tests {
                 vec![[AggAccum::default(); N_GROUPS]; n_workers];
             for i in 0..n_workers {
                 let start = i * rows_per;
-                let end   = core::cmp::min(start + rows_per, ds.rows);
+                let end = core::cmp::min(start + rows_per, ds.rows);
                 partials[i] = scan_chunk(&ds, start, end);
             }
 
@@ -451,27 +475,33 @@ mod tests {
             for g in 0..N_GROUPS {
                 assert_eq!(
                     merged[g].sum_qty, full[g].sum_qty,
-                    "n_workers={} group {} sum_qty mismatch", n_workers, g
+                    "n_workers={} group {} sum_qty mismatch",
+                    n_workers, g
                 );
                 assert_eq!(
                     merged[g].sum_base_price, full[g].sum_base_price,
-                    "n_workers={} group {} sum_base_price mismatch", n_workers, g
+                    "n_workers={} group {} sum_base_price mismatch",
+                    n_workers, g
                 );
                 assert_eq!(
                     merged[g].sum_disc_price, full[g].sum_disc_price,
-                    "n_workers={} group {} sum_disc_price mismatch", n_workers, g
+                    "n_workers={} group {} sum_disc_price mismatch",
+                    n_workers, g
                 );
                 assert_eq!(
                     merged[g].sum_charge, full[g].sum_charge,
-                    "n_workers={} group {} sum_charge mismatch", n_workers, g
+                    "n_workers={} group {} sum_charge mismatch",
+                    n_workers, g
                 );
                 assert_eq!(
                     merged[g].sum_disc, full[g].sum_disc,
-                    "n_workers={} group {} sum_disc mismatch", n_workers, g
+                    "n_workers={} group {} sum_disc mismatch",
+                    n_workers, g
                 );
                 assert_eq!(
                     merged[g].count, full[g].count,
-                    "n_workers={} group {} count mismatch", n_workers, g
+                    "n_workers={} group {} count mismatch",
+                    n_workers, g
                 );
             }
         }
@@ -495,8 +525,8 @@ mod tests {
         let result = scan_chunk(&ds, 0, 2);
 
         let g = &result[2]; // (N,O) = index 2
-        assert_eq!(g.count,          2,   "count");
-        assert_eq!(g.sum_qty,        300, "sum_qty");
+        assert_eq!(g.count, 2, "count");
+        assert_eq!(g.sum_qty, 300, "sum_qty");
         assert_eq!(g.sum_base_price, 1300, "sum_base_price");
         assert_eq!(
             g.sum_disc_price,

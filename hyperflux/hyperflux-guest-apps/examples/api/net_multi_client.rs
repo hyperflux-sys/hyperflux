@@ -11,8 +11,7 @@ const STREAM_B_PORTS: [u16; 4] = [32052, 32062, 32072, 32082];
 
 fn connect_first(ports: &[u16]) -> TcpStream {
     for &port in ports {
-        if let Ok(stream) =
-            TcpStream::connect(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port))
+        if let Ok(stream) = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port))
         {
             return stream;
         }

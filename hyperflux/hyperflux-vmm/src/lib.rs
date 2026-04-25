@@ -15,6 +15,7 @@ pub use attached_dir::{
     AttachedDirConfigError, AttachedDirSpec, AttachedDirState, validate_attached_dirs,
 };
 pub use control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, VcpuState};
+pub use hyperflux_common::telemetry::HarvestMechanism;
 pub use kflux::{KfluxHandle, KfluxShmCore};
 pub use orchestrator::{Orchestrator, OrchestratorConfig};
 pub use vcpu::{ForcedPreemption, VCpu};

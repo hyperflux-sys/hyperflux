@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use hyperflux_common::attached_dir::{
     ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_BLOCK_BASE, ATTACHED_DIR_REQUEST_OFFSET,
-    ATTACHED_DIR_RESPONSE_OFFSET, AttachedDirError, AttachedDirRequest, MAX_CHUNK_SIZE,
-    OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
+    ATTACHED_DIR_RESPONSE_OFFSET, AttachedDirError, AttachedDirRequest, MAX_CHUNK_SIZE, OP_CLOSE,
+    OP_OPEN, OP_OPEN_DIR, OP_READ,
 };
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
 use hyperflux_vmm::{AttachedDirSpec, AttachedDirState};
@@ -55,12 +55,8 @@ impl TempDir {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "hf-ad-integ-{}-{}-{}",
-            tag,
-            std::process::id(),
-            ns
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hf-ad-integ-{}-{}-{}", tag, std::process::id(), ns));
         fs::create_dir_all(&path).expect("tmpdir create");
         Self(path)
     }
@@ -286,7 +282,10 @@ fn test_smoke_three_files() {
     let start = Instant::now();
     for &total_size in &sizes {
         let (_, fh, fsize) = open_file(&mut h, "data", &format!("/f{total_size}.bin"));
-        assert_eq!(fsize, total_size as u64, "file_size reported by OP_OPEN must match");
+        assert_eq!(
+            fsize, total_size as u64,
+            "file_size reported by OP_OPEN must match"
+        );
 
         let mut read_total = 0u64;
         while read_total < total_size as u64 {
@@ -300,7 +299,10 @@ fn test_smoke_three_files() {
             verify_pattern(h.guest_slice(gpa, got as usize), read_total);
             read_total += got;
         }
-        assert_eq!(read_total, total_size as u64, "total bytes read must equal file size");
+        assert_eq!(
+            read_total, total_size as u64,
+            "total bytes read must equal file size"
+        );
 
         // Confirm EOF
         let r_eof = h.issue(req_read(fh, read_total, 1, gpa));
@@ -340,7 +342,10 @@ fn test_smoke_seek_and_partial_read() {
 
     // Read from end of file (partial): offset 8000, 200 bytes
     let r3 = h.issue(req_read(fh, 8000, 200, gpa));
-    assert_eq!(r3.boh, 192, "only 192 bytes available from offset 8000 in an 8192-byte file");
+    assert_eq!(
+        r3.boh, 192,
+        "only 192 bytes available from offset 8000 in an 8192-byte file"
+    );
     verify_pattern(h.guest_slice(gpa, 192), 8000);
 
     h.issue(req_close(fh));
@@ -392,7 +397,7 @@ fn test_smoke_close_and_reopen() {
 #[test]
 fn test_smoke_230mb_byte_match() {
     const FILE_SIZE: usize = 230 * 1024 * 1024; // 241 172 480 bytes
-    const CHUNK: usize = MAX_CHUNK_SIZE;         // 16 MiB
+    const CHUNK: usize = MAX_CHUNK_SIZE; // 16 MiB
 
     let d = TempDir::new("230mb");
     let file_path = d.path().join("large.bin");
@@ -406,7 +411,11 @@ fn test_smoke_230mb_byte_match() {
     let mut h = Harness::with_dir("data", &d);
     let dir_h = h.issue(req_open_dir("data")).boh as u8;
     let r_open = h.issue(req_open(dir_h, "/large.bin"));
-    assert_eq!(r_open.error, AttachedDirError::Ok, "OP_OPEN large.bin failed");
+    assert_eq!(
+        r_open.error,
+        AttachedDirError::Ok,
+        "OP_OPEN large.bin failed"
+    );
     assert_eq!(r_open.file_size, FILE_SIZE as u64, "file_size must match");
     let fh = r_open.boh as u32;
 
@@ -435,7 +444,10 @@ fn test_smoke_230mb_byte_match() {
             r.error
         );
         let got = r.boh;
-        assert!(got > 0, "OP_READ at offset {file_offset} returned 0 bytes (EOF too early)");
+        assert!(
+            got > 0,
+            "OP_READ at offset {file_offset} returned 0 bytes (EOF too early)"
+        );
         assert!(got <= chunk, "pread returned more bytes than requested");
 
         // Byte-exact match against the deterministic pattern
@@ -443,11 +455,17 @@ fn test_smoke_230mb_byte_match() {
 
         file_offset += got;
     }
-    assert_eq!(file_offset, FILE_SIZE as u64, "total bytes read must equal 230 MiB");
+    assert_eq!(
+        file_offset, FILE_SIZE as u64,
+        "total bytes read must equal 230 MiB"
+    );
 
     // Confirm EOF
     let r_eof = h.issue(req_read(fh, FILE_SIZE as u64, 1, gpa));
-    assert_eq!(r_eof.boh, 0, "read past end of 230 MiB file should return 0 bytes");
+    assert_eq!(
+        r_eof.boh, 0,
+        "read past end of 230 MiB file should return 0 bytes"
+    );
 
     h.issue(req_close(fh));
 
@@ -459,7 +477,5 @@ fn test_smoke_230mb_byte_match() {
     );
 
     // Informational (visible in --nocapture mode)
-    eprintln!(
-        "[230MB smoke] write={write_time:?}  read+verify={read_time:?}  total={total:?}"
-    );
+    eprintln!("[230MB smoke] write={write_time:?}  read+verify={read_time:?}  total={total:?}");
 }

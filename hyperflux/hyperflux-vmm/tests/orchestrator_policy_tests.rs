@@ -15,8 +15,7 @@
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass,
-    VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 
 /// Build an active vCPU with the given queue delay and runqueue depth.
@@ -122,5 +121,8 @@ fn no_warmup_emits_exactly_one_decision() {
     let d = &decisions[0];
     assert_eq!(d.donor_vm, 2, "donor must be adv (vm_id=2)");
     assert_eq!(d.recipient_vm, 0, "recipient must be lc (vm_id=0)");
-    assert_eq!(d.recipient_vcpu, 1, "recipient vcpu must be the dormant one");
+    assert_eq!(
+        d.recipient_vcpu, 1,
+        "recipient vcpu must be the dormant one"
+    );
 }

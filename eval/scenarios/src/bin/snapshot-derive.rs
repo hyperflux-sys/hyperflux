@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use eval_scenarios::evaluator::harvest_derive::{
-    derive_enriched_events, write_enriched_events,
+    derive_enriched_events_with_tsc, write_enriched_events,
 };
 
 /// Offline deriver for harvest_event throughput + recovery fields.
@@ -37,6 +37,14 @@ struct Cli {
     /// Writes `derived/harvest-enriched.jsonl` into this directory on success.
     #[arg(required = true, value_name = "SNAPSHOT_DIR")]
     snapshot_dir: PathBuf,
+
+    /// Host TSC frequency in Hz, used for throughput windows and recovery
+    /// timestamps.
+    ///
+    /// If omitted, the deriver tries manifest.json's
+    /// host_topology.tsc_frequency_hz_if_known, then /proc/cpuinfo cpu MHz.
+    #[arg(long, value_name = "HZ")]
+    tsc_freq_hz: Option<u64>,
 }
 
 fn main() -> ExitCode {
@@ -50,7 +58,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let events = match derive_enriched_events(&cli.snapshot_dir) {
+    let events = match derive_enriched_events_with_tsc(&cli.snapshot_dir, cli.tsc_freq_hz) {
         Ok(e) => e,
         Err(e) => {
             eprintln!(

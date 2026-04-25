@@ -362,7 +362,8 @@ fn test_memory_zeroed_after_release() {
         NET_RX_QUEUE_OFFSET,
     ] {
         let queue = unsafe {
-            &mut *(mem_slice.as_ptr().add(net_control_offset + offset as usize) as *mut NetQueueHeader)
+            &mut *(mem_slice.as_ptr().add(net_control_offset + offset as usize)
+                as *mut NetQueueHeader)
         };
         *queue = NetQueueHeader {
             head: 11,
@@ -445,7 +446,8 @@ fn test_memory_zeroed_after_release() {
         NET_RX_QUEUE_OFFSET,
     ] {
         let queue = unsafe {
-            &*(mem_slice.as_ptr().add(net_control_offset + offset as usize) as *const NetQueueHeader)
+            &*(mem_slice.as_ptr().add(net_control_offset + offset as usize)
+                as *const NetQueueHeader)
         };
         assert_eq!(queue.head, 0);
         assert_eq!(queue.tail, 0);

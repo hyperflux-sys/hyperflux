@@ -34,10 +34,10 @@
 //! Telemetry may contain stranded-wake sentinel events emitted by
 //! `wake_stranded_vms` with `donor_vm_id == u32::MAX` (no real donor harvest).
 //! These are partitioned out via [`partition_events`]:
-//! - **Stranded work + attribution** receive the **full** event set (mechanism guarantee +
-//!   coverage must span all events, including sentinels).
-//! - **Throughput + recovery** receive **only real harvests** (throughput bound and recovery time
-//!   are undefined for stranded-wake events).
+//! - **Stranded work** receives the **full** event set (mechanism guarantee spans both
+//!   real harvests and stranded-wake sentinels).
+//! - **The other three checks** receive **only real harvests**. Throughput, recovery,
+//!   and donor attribution are undefined for stranded-wake events with no donor.
 
 pub mod stall;
 pub mod throughput;
@@ -83,13 +83,16 @@ pub struct HarvestEventRecord {
     /// `u32::MAX` = stranded-wake event with no donor.
     pub donor_vm_id: u32,
     pub recipient_vm_id: u32,
-    /// Pre-harvest donor throughput baseline.
+    /// Pre-harvest donor throughput baseline, filled by offline driver-metric
+    /// correlation when available. Raw Fluxion events may leave this at 0.
     pub donor_throughput_pre: u32,
-    /// Post-harvest donor throughput sample.
+    /// Post-harvest donor throughput sample, filled by offline driver-metric
+    /// correlation when available. Raw Fluxion events may leave this at 0.
     pub donor_throughput_post: u32,
     /// Stranded uThread count. Mechanism-guaranteed 0 under HyperFlux full.
     pub stall_count: u32,
-    /// 8 in-window throughput samples at ~125 µs cadence.
+    /// In-window throughput samples derived from driver metrics when available.
+    /// Raw Fluxion events may leave this as zero-filled placeholders.
     pub donor_throughput_during: Vec<u32>,
     /// Cores transferred; 0 = failure / diagnostic event.
     pub cores_transferred: u8,
@@ -165,16 +168,16 @@ pub fn evaluate_snapshot(snapshot_dir: &Path, tsc_freq_override: Option<u64>) ->
     let tsc_freq = ctx.tsc_freq_hz.or_else(recovery::tsc_freq_from_proc_cpuinfo);
 
     // Partition: real harvests vs stranded-wake sentinels (donor_vm_id == u32::MAX).
-    // Stranded-work and attribution checks see the full event set.
-    // Throughput + recovery checks see only real harvests (their metrics are
-    // undefined/misleading for stranded-wake events).
+    // The stranded-work check sees the full event set. The other checks see
+    // only real harvests: throughput, recovery, and donor attribution are
+    // undefined for stranded wakeups with no donor.
     let (real_refs, stranded_refs) = partition_events(&events);
     let real_events: Vec<HarvestEventRecord> = real_refs.iter().map(|e| (*e).clone()).collect();
 
     let stall = stall::evaluate(&events);
     let throughput = throughput::evaluate(&real_events, &ctx.vm_total_cores);
     let recovery = recovery::evaluate(&real_events, tsc_freq);
-    let attribution = attribution::evaluate(&events);
+    let attribution = attribution::evaluate(&real_events);
 
     let colocation_verdict = if stall.pass && throughput.pass && recovery.pass && attribution.pass {
         "pass".into()
@@ -235,11 +238,20 @@ pub fn evaluate_aggregate(
         if failed.is_empty() {
             None
         } else {
-            Some(format!("{} snapshot(s) failed: {}", failed.len(), failed.join(", ")))
+            Some(format!(
+                "{} snapshot(s) failed: {}",
+                failed.len(),
+                failed.join(", ")
+            ))
         }
     };
 
-    let colocation_aggregate_verdict = if fail_reason.is_some() { "fail" } else { "pass" }.into();
+    let colocation_aggregate_verdict = if fail_reason.is_some() {
+        "fail"
+    } else {
+        "pass"
+    }
+    .into();
 
     ColocationAggregateResult {
         colocation_aggregate_verdict,
@@ -376,7 +388,11 @@ fn load_harvest_events_from_file(path: &Path) -> Vec<HarvestEventRecord> {
     let file = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("[colocation-evaluate] ERROR: cannot open {}: {}", path.display(), e);
+            eprintln!(
+                "[colocation-evaluate] ERROR: cannot open {}: {}",
+                path.display(),
+                e
+            );
             return vec![];
         }
     };
@@ -387,7 +403,11 @@ fn load_harvest_events_from_file(path: &Path) -> Vec<HarvestEventRecord> {
         let line = match line {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[colocation-evaluate] WARN: unreadable line {}: {}", line_no + 1, e);
+                eprintln!(
+                    "[colocation-evaluate] WARN: unreadable line {}: {}",
+                    line_no + 1,
+                    e
+                );
                 continue;
             }
         };
@@ -428,8 +448,8 @@ fn load_harvest_events_from_file(path: &Path) -> Vec<HarvestEventRecord> {
 /// `wake_stranded_vms` and represent no real harvest.
 ///
 /// **Routing:**
-/// - Stranded-work and attribution checks consume the **full** event set.
-/// - Throughput and recovery checks consume **only** the returned `real_harvests`.
+/// - The stranded-work check consumes the **full** event set.
+/// - The other checks consume **only** the returned `real_harvests`.
 pub fn partition_events(
     events: &[HarvestEventRecord],
 ) -> (Vec<&HarvestEventRecord>, Vec<&HarvestEventRecord>) {
@@ -630,8 +650,7 @@ mod tests {
     /// Stranded-only snapshot: real=0, stranded=1, aggregate must fail.
     #[test]
     fn evaluate_snapshot_stranded_only_counts_correctly() {
-        let tmp =
-            std::env::temp_dir().join(format!("colocation-stranded-only-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("colocation-stranded-only-{}", std::process::id()));
         write_fixture(&tmp, STRANDED_ONLY_JSONL);
 
         let result = evaluate_snapshot(&tmp, None);
@@ -658,8 +677,7 @@ mod tests {
     /// with the real-zero reason (not the old "no harvest events" reason).
     #[test]
     fn evaluate_aggregate_stranded_only_is_fail() {
-        let base =
-            std::env::temp_dir().join(format!("colocation-agg-stranded-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("colocation-agg-stranded-{}", std::process::id()));
 
         let dirs: Vec<PathBuf> = (0..2)
             .map(|i| {
@@ -711,23 +729,33 @@ mod tests {
         assert_eq!(result.stranded_wake_events, 1);
 
         // Throughput check sees only 1 real harvest window.
-        assert_eq!(result.throughput.harvest_windows_analyzed, 1, "throughput check must count real only");
+        assert_eq!(
+            result.throughput.harvest_windows_analyzed, 1,
+            "throughput check must count real only"
+        );
 
         // Recovery check sees only 1 real harvest event.
-        assert_eq!(result.recovery.harvest_events_inspected, 1, "recovery check must count real only");
+        assert_eq!(
+            result.recovery.harvest_events_inspected, 1,
+            "recovery check must count real only"
+        );
         // The stranded event has PENDING recovery — must NOT propagate to the recovery check.
-        assert_eq!(result.recovery.non_recovery_events, 0, "stranded PENDING must not reach the recovery check");
+        assert_eq!(
+            result.recovery.non_recovery_events, 0,
+            "stranded PENDING must not reach the recovery check"
+        );
 
         // Stranded-work check sees both events; both have stall_count=0.
         assert_eq!(result.stall.harvest_events_inspected, 2, "stranded-work check sees full set");
         assert!(result.stall.pass);
 
-        // Attribution check sees both events; stranded event has cores_transferred=0 → skipped.
+        // Attribution check sees real harvests only; stranded wakeups have no donor
+        // attribution surface.
+        assert_eq!(result.attribution.failure_events_skipped, 0);
         assert_eq!(
-            result.attribution.failure_events_skipped, 1,
-            "stranded (cores_transferred=0) skipped in attribution check"
+            result.attribution.harvest_events_inspected, 1,
+            "attribution check inspects real only"
         );
-        assert_eq!(result.attribution.harvest_events_inspected, 1, "attribution check inspects real only");
 
         fs::remove_dir_all(&tmp).ok();
     }
@@ -735,8 +763,7 @@ mod tests {
     /// Real-only snapshot: regression guard — behaviour unchanged vs. baseline.
     #[test]
     fn evaluate_snapshot_real_only_regression_guard() {
-        let tmp =
-            std::env::temp_dir().join(format!("colocation-real-only-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("colocation-real-only-{}", std::process::id()));
         let manifest = serde_json::json!({
             "schema_version": 1,
             "host_topology": { "tsc_frequency_hz_if_known": 3_000_000_000u64 },
@@ -767,8 +794,7 @@ mod tests {
     /// preferred over `raw/telemetry.jsonl`.
     #[test]
     fn load_enriched_prefers_derived_file() {
-        let tmp =
-            std::env::temp_dir().join(format!("colocation-enriched-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("colocation-enriched-{}", std::process::id()));
 
         // Write raw/telemetry.jsonl with a stranded-only event.
         write_fixture(&tmp, STRANDED_ONLY_JSONL);
@@ -781,8 +807,14 @@ mod tests {
         let result = evaluate_snapshot(&tmp, None);
 
         // Must have loaded from the enriched file (1 real event), not raw (1 stranded).
-        assert_eq!(result.real_harvest_events, 1, "enriched file should be preferred");
-        assert_eq!(result.stranded_wake_events, 0, "stranded from raw must not appear");
+        assert_eq!(
+            result.real_harvest_events, 1,
+            "enriched file should be preferred"
+        );
+        assert_eq!(
+            result.stranded_wake_events, 0,
+            "stranded from raw must not appear"
+        );
         assert_eq!(result.harvest_events_total, 1);
 
         fs::remove_dir_all(&tmp).ok();
@@ -798,7 +830,10 @@ mod tests {
         write_fixture(&tmp, WITH_HARVEST_JSONL);
 
         let result = evaluate_snapshot(&tmp, None);
-        assert_eq!(result.real_harvest_events, 1, "fallback to raw must load real event");
+        assert_eq!(
+            result.real_harvest_events, 1,
+            "fallback to raw must load real event"
+        );
 
         fs::remove_dir_all(&tmp).ok();
     }

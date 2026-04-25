@@ -91,7 +91,10 @@ fn main() -> ExitCode {
     // Validate that all provided directories exist.
     for d in &cli.dirs {
         if !d.exists() {
-            eprintln!("[colocation-evaluate] error: snapshot dir does not exist: {}", d.display());
+            eprintln!(
+                "[colocation-evaluate] error: snapshot dir does not exist: {}",
+                d.display()
+            );
             return ExitCode::from(2);
         }
     }
@@ -106,13 +109,14 @@ fn main() -> ExitCode {
             println!("{json}");
         }
 
-        let default_out = cli.dirs[0].join("derived").join("colocation_aggregate_result.json");
+        let default_out = cli.dirs[0]
+            .join("derived")
+            .join("colocation_aggregate_result.json");
         let out_path = cli.aggregate_out.as_deref().unwrap_or(&default_out);
 
-        if let Err(e) = write_colocation_aggregate_result(
-            out_path.parent().unwrap_or(std::path::Path::new(".")),
-            &agg,
-        ) {
+        if let Err(e) =
+            write_colocation_aggregate_result(out_path.parent().unwrap_or(std::path::Path::new(".")), &agg)
+        {
             eprintln!("[colocation-evaluate] error writing aggregate result: {e}");
             return ExitCode::from(3);
         }
@@ -124,7 +128,10 @@ fn main() -> ExitCode {
             let json = serde_json::to_string_pretty(&agg)
                 .expect("ColocationAggregateResult serialization failed");
             if let Err(e) = std::fs::write(out_path, json + "\n") {
-                eprintln!("[colocation-evaluate] error writing to {}: {e}", out_path.display());
+                eprintln!(
+                    "[colocation-evaluate] error writing to {}: {e}",
+                    out_path.display()
+                );
                 return ExitCode::from(3);
             }
         }
@@ -144,7 +151,11 @@ fn main() -> ExitCode {
             );
         }
 
-        if verdict == "pass" { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        if verdict == "pass" {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
     } else {
         // ── Single-snapshot mode ────────────────────────────────────────────
         let snapshot_dir = &cli.dirs[0];
@@ -200,8 +211,15 @@ fn main() -> ExitCode {
              recovery{recovery_pass}({recovery_detail}) \
              attribution{attribution_pass}({attribution_detail})"
         );
-        println!("  written: {}/derived/colocation_result.json", snapshot_dir.display());
+        println!(
+            "  written: {}/derived/colocation_result.json",
+            snapshot_dir.display()
+        );
 
-        if verdict == "pass" { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        if verdict == "pass" {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
     }
 }

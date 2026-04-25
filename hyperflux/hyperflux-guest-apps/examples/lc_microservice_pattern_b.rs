@@ -91,8 +91,8 @@ use core::time::Duration;
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::sync::{mpsc, CancellationToken, Mutex};
-use hyperflux_fluxos::thread::{park_timeout, JoinHandle};
+use hyperflux_fluxos::sync::{CancellationToken, Mutex, mpsc};
+use hyperflux_fluxos::thread::{JoinHandle, park_timeout};
 use hyperflux_fluxos::{serial_println, spawn_closure};
 
 hyperflux_fluxos::entry!(main);
@@ -215,10 +215,7 @@ impl PoolState {
 
 /// Spawn one worker and register it in `pool`. Returns `true` on
 /// success, `false` if `spawn_closure` rejected us (ResourceExhausted).
-fn spawn_one_worker(
-    pool: &Arc<Mutex<PoolState>>,
-    receiver: &Arc<mpsc::Receiver<Request>>,
-) -> bool {
+fn spawn_one_worker(pool: &Arc<Mutex<PoolState>>, receiver: &Arc<mpsc::Receiver<Request>>) -> bool {
     let worker_id = {
         let mut state = pool.lock();
         let id = state.next_worker_id;
@@ -309,12 +306,18 @@ fn supervisor_loop(
         }
         generation = snap.generation;
 
-        let target = snap.active_vcpus.saturating_mul(WORKERS_PER_VCPU).max(MIN_POOL_SIZE);
+        let target = snap
+            .active_vcpus
+            .saturating_mul(WORKERS_PER_VCPU)
+            .max(MIN_POOL_SIZE);
         let current = pool.lock().len();
 
         serial_println!(
             "lc_microservice_pattern_b: resize event: active_vcpus={}, generation={}, current_pool={}, target_pool={}",
-            snap.active_vcpus, snap.generation, current, target
+            snap.active_vcpus,
+            snap.generation,
+            current,
+            target
         );
 
         if target > current {
@@ -415,10 +418,7 @@ fn connection_reader_loop(
                         received += n;
                     }
                     Err(e) => {
-                        serial_println!(
-                            "lc_microservice_pattern_b: reader recv failed: {:?}",
-                            e
-                        );
+                        serial_println!("lc_microservice_pattern_b: reader recv failed: {:?}", e);
                         exit = true;
                         break;
                     }
@@ -471,8 +471,10 @@ fn main() {
     serial_println!("lc_microservice_pattern_b: starting");
 
     let initial_capacity = runtime::capacity();
-    let pool_size = (initial_capacity.active_vcpus.saturating_mul(WORKERS_PER_VCPU))
-        .max(MIN_POOL_SIZE);
+    let pool_size = (initial_capacity
+        .active_vcpus
+        .saturating_mul(WORKERS_PER_VCPU))
+    .max(MIN_POOL_SIZE);
     serial_println!(
         "lc_microservice_pattern_b: active_vcpus={}, workers_per_vcpu={}, pool_size={}",
         initial_capacity.active_vcpus,
@@ -491,7 +493,8 @@ fn main() {
             Err(e) => {
                 serial_println!(
                     "lc_microservice_pattern_b: bind port {} failed: {:?}",
-                    port, e
+                    port,
+                    e
                 );
             }
         }
@@ -597,10 +600,7 @@ fn main() {
                 reader_handles.push(handle);
             }
             Err(e) => {
-                serial_println!(
-                    "lc_microservice_pattern_b: reader spawn failed: {:?}",
-                    e
-                );
+                serial_println!("lc_microservice_pattern_b: reader spawn failed: {:?}", e);
                 break;
             }
         }
@@ -662,11 +662,7 @@ fn main() {
 /// exit after its next `recv_timeout` returns (either with an item
 /// to process one last time if the queue is non-empty, or on the next
 /// timeout if the queue is empty).
-fn worker_loop(
-    receiver: Arc<mpsc::Receiver<Request>>,
-    worker_id: usize,
-    drain: CancellationToken,
-) {
+fn worker_loop(receiver: Arc<mpsc::Receiver<Request>>, worker_id: usize, drain: CancellationToken) {
     // IMPORTANT: we deliberately do NOT use `recv_cancelable` here. That
     // API parks via `sched::park_current`, which does not register the
     // thread on `send_ready`'s Condvar waiter queue — so `Sender::send`'s

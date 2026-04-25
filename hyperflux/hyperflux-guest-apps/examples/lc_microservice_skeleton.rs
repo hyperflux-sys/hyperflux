@@ -107,7 +107,8 @@ fn main() {
             Err(e) => {
                 serial_println!(
                     "lc_microservice_skeleton: bind port {} failed: {:?}",
-                    port, e
+                    port,
+                    e
                 );
             }
         }
@@ -138,10 +139,7 @@ fn main() {
                 handles.push(handle);
             }
             Err(e) => {
-                serial_println!(
-                    "lc_microservice_skeleton: spawn_closure failed: {:?}",
-                    e
-                );
+                serial_println!("lc_microservice_skeleton: spawn_closure failed: {:?}", e);
                 break;
             }
         }

@@ -13,6 +13,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
+use fixedbitset::FixedBitSet;
+use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, attached_dir::ATTACHED_DIR_PORT};
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::metrics::{
@@ -23,10 +25,19 @@ use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuResetState;
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vm::{Vm, VmConfig};
-use hyperflux_vmm::{ForcedPreemption, control::TransitionError};
+use hyperflux_vmm::{AttachedDirState, ForcedPreemption, control::TransitionError};
 use tracing::{debug, error, info, warn};
 
-use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT};
+/// Upper bound on the per-VM reserved-core bitmap width.
+///
+/// Mirrors Caladan's `NCPU` constant (`deps/caladan/iokernel/defs.h`) — the
+/// reservation bitmap is sized to accommodate any physical core id a host
+/// could plausibly expose. Callers that know `managed_host_cores` at attach
+/// time can (and should) populate a narrower set; this constant only fixes
+/// the *maximum* addressable bit. 256 is roomy for any dev/test/prod host
+/// HyperFlux currently targets and keeps the bitmap at a single cache line
+/// (4 × u64 = 32 B) — zero heap growth during hot-path intersections.
+pub const RESERVED_CORES_CAPACITY: usize = 256;
 
 /// Serial port for output.
 const SERIAL_PORT: u16 = 0x3F8;
@@ -230,6 +241,18 @@ pub struct ManagedVm {
     /// or a warm-pool shell that has been released). The orchestrator treats
     /// `None` as "still warming up" (safe default).
     pub(crate) running_since: Option<Instant>,
+    /// Physical cores reserved for this VM's `guaranteed_cores` floor.
+    ///
+    /// Populated at attach time by the dataplane via
+    /// `Orchestrator::acquire_reserved_cores`, which picks
+    /// `guaranteed_cores` bits from the orchestrator-global
+    /// `ias_reserved_cores` bitmap. Mirrors Caladan's
+    /// `sd->reserved_cores` (`deps/caladan/iokernel/ias.c:132-155`). A newly
+    /// constructed `ManagedVm` has an empty bitmap; the dataplane overwrites
+    /// it just before the VM is pushed onto `Dataplane::vms`. Sized to
+    /// [`RESERVED_CORES_CAPACITY`] so per-tick bitwise intersections against
+    /// `free_core_pool` are a constant-time AND over a single cache line.
+    pub(crate) reserved_cores: FixedBitSet,
 }
 
 impl ManagedVm {
@@ -285,6 +308,11 @@ impl ManagedVm {
             warm_reset_state: None,
             persistent_threads: Vec::new(),
             running_since: None,
+            // Empty bitmap by default; the dataplane overwrites this at
+            // attach time via `Orchestrator::acquire_reserved_cores`.
+            // Pre-sized to `RESERVED_CORES_CAPACITY` so the attach
+            // path can `insert` without a grow.
+            reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
         })
     }
 
@@ -350,6 +378,9 @@ impl ManagedVm {
             warm_reset_state: Some(reset_state),
             persistent_threads,
             running_since: None,
+            // Attach-time reservation is orchestrator-driven;
+            // warm reattaches start with an empty set just like cold ones.
+            reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
         })
     }
 
@@ -584,6 +615,7 @@ impl ManagedVm {
         let forced_preemption = self.forced_preemption.clone();
         let explicit_wake_trace = self.explicit_wake_trace.clone();
         let net = self.vm.net_backend();
+        let attached_dir = self.vm.attached_dir().clone();
         let vm_id = self.id;
 
         // Collect TIDs via a channel
@@ -597,6 +629,7 @@ impl ManagedVm {
             let forced_preemption = forced_preemption.clone();
             let explicit_wake_trace = explicit_wake_trace.clone();
             let net = net.clone();
+            let attached_dir = attached_dir.clone();
             let tid_tx = tid_tx.clone();
             let barrier = barrier.clone();
 
@@ -655,6 +688,7 @@ impl ManagedVm {
                         control,
                         serial_output,
                         net,
+                        attached_dir,
                         kflux,
                         forced_preemption,
                         explicit_wake_trace,
@@ -810,6 +844,7 @@ impl ManagedVm {
                 control: self.control.clone(),
                 serial_output: self.serial_output.clone(),
                 net: self.vm.net_backend(),
+                attached_dir: self.vm.attached_dir().clone(),
                 kflux: self.kflux.clone(),
                 forced_preemption: self.forced_preemption.clone(),
                 ready_tx: if participates_in_initial_boot {
@@ -1178,6 +1213,7 @@ impl ManagedVm {
         control: Arc<ControlPlane>,
         serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
         net: NetBackendHandle,
+        attached_dir: Arc<AttachedDirState>,
         kflux: Option<Arc<KfluxHandle>>,
         forced_preemption: Arc<ForcedPreemption>,
         explicit_wake_trace: ExplicitWakeTrace,
@@ -1271,6 +1307,8 @@ impl ManagedVm {
                                 &explicit_wake_trace,
                             );
                         }
+                    } else if port == ATTACHED_DIR_PORT {
+                        attached_dir.handle_doorbell();
                     } else if NetBackend::handles_port(port) {
                         net.lock().unwrap().handle_io_out(port, &data);
                     }

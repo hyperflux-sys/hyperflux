@@ -17,7 +17,7 @@ use hyperflux_common::{
     NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_REGION_SIZE, NET_RX_PACKET_BASE_IDX,
     NET_RX_QUEUE_OFFSET, NET_TX_QUEUE_OFFSET, NetCmdKind, NetCommand, NetCompletion,
     NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetError as GuestNetError,
-    NetQueueHeader, NetRegionHeader, layout::net_region_base, PKT_FLAG_FIN, PKT_FLAG_RST,
+    NetQueueHeader, NetRegionHeader, PKT_FLAG_FIN, PKT_FLAG_RST, layout::net_region_base,
 };
 
 /// Event mask used by the host poller for read-only interest.
@@ -259,7 +259,10 @@ impl NetReactorHandle {
         backend: NetBackendHandle,
         wake_cb: Option<NetWakeCallback>,
     ) {
-        backend.lock().unwrap().attach_reactor_kick(self.kick_callback());
+        backend
+            .lock()
+            .unwrap()
+            .attach_reactor_kick(self.kick_callback());
         let _ = self.tx.send(NetReactorCommand::Register {
             vm_id,
             backend,
@@ -325,18 +328,17 @@ pub fn spawn_net_reactor(
     Ok((handle, thread_handle))
 }
 
-fn run_net_reactor(mut poller: EpollPoller, rx: mpsc::Receiver<NetReactorCommand>, core_id: Option<usize>) {
+fn run_net_reactor(
+    mut poller: EpollPoller,
+    rx: mpsc::Receiver<NetReactorCommand>,
+    core_id: Option<usize>,
+) {
     if let Some(core_id) = core_id {
         unsafe {
             let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_ZERO(&mut cpuset);
             libc::CPU_SET(core_id, &mut cpuset);
-            if libc::sched_setaffinity(
-                0,
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &cpuset,
-            ) != 0
-            {
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset) != 0 {
                 warn!(
                     core_id,
                     error = %std::io::Error::last_os_error(),
@@ -654,7 +656,14 @@ impl NetBackend {
         }
     }
 
-    fn queue_completion(&mut self, seq: u32, kind: NetCmdKind, status: NetCompletionStatus, conn_id: u32, error: GuestNetError) {
+    fn queue_completion(
+        &mut self,
+        seq: u32,
+        kind: NetCmdKind,
+        status: NetCompletionStatus,
+        conn_id: u32,
+        error: GuestNetError,
+    ) {
         self.pending_completions.push_back(NetCompletion {
             seq,
             kind: kind as u8,
@@ -789,8 +798,15 @@ impl NetBackend {
                 let _ = stream.set_nonblocking(true);
                 match self.alloc_conn_id() {
                     Ok(conn_id) => {
-                        self.set_conn_entry(conn_id, NetConnState::Connected, stream.local_addr().ok().map(|a| a.port()).unwrap_or(0), cmd.remote_ip, cmd.remote_port);
-                        self.connections.insert(conn_id, HostConnection::new(stream));
+                        self.set_conn_entry(
+                            conn_id,
+                            NetConnState::Connected,
+                            stream.local_addr().ok().map(|a| a.port()).unwrap_or(0),
+                            cmd.remote_ip,
+                            cmd.remote_port,
+                        );
+                        self.connections
+                            .insert(conn_id, HostConnection::new(stream));
                         self.queue_completion(
                             cmd.seq,
                             NetCmdKind::Connect,
@@ -1209,8 +1225,7 @@ impl NetBackend {
 
         // Buffer is empty; if the connection was waiting for this
         // before closing, perform the shutdown now.
-        let close_now =
-            connection.pending_write.is_empty() && connection.close_after_flush;
+        let close_now = connection.pending_write.is_empty() && connection.close_after_flush;
         if close_now {
             let connection = self.connections.remove(&conn_id).unwrap();
             let _ = connection.stream.shutdown(net::Shutdown::Both);
@@ -1252,15 +1267,15 @@ impl NetBackend {
     }
 
     fn listener_id_by_fd(&self, fd: RawFd) -> Option<u32> {
-        self.listeners
-            .iter()
-            .find_map(|(conn_id, listener)| (listener.listener.as_raw_fd() == fd).then_some(*conn_id))
+        self.listeners.iter().find_map(|(conn_id, listener)| {
+            (listener.listener.as_raw_fd() == fd).then_some(*conn_id)
+        })
     }
 
     fn connection_id_by_fd(&self, fd: RawFd) -> Option<u32> {
-        self.connections
-            .iter()
-            .find_map(|(conn_id, connection)| (connection.stream.as_raw_fd() == fd).then_some(*conn_id))
+        self.connections.iter().find_map(|(conn_id, connection)| {
+            (connection.stream.as_raw_fd() == fd).then_some(*conn_id)
+        })
     }
 
     fn handle_listener_ready(&mut self, listener_id: u32) -> bool {
@@ -1296,11 +1311,16 @@ impl NetBackend {
             self.set_conn_entry(
                 conn_id,
                 NetConnState::Connected,
-                stream.local_addr().ok().map(|addr| addr.port()).unwrap_or(0),
+                stream
+                    .local_addr()
+                    .ok()
+                    .map(|addr| addr.port())
+                    .unwrap_or(0),
                 peer_ip,
                 peer.port(),
             );
-            self.connections.insert(conn_id, HostConnection::new(stream));
+            self.connections
+                .insert(conn_id, HostConnection::new(stream));
 
             if let Some(listener) = self.listeners.get_mut(&listener_id) {
                 if let Some(seq) = listener.pending_accept_seq.take() {
@@ -1391,10 +1411,8 @@ impl NetBackend {
             // EPOLLHUP / EPOLLERR / EPOLLRDHUP still trigger the read
             // path because they surface as read errors or EOF that
             // correctly drive teardown via `handle_connection_ready`.
-            const READ_READY_MASK: u32 = (libc::EPOLLIN
-                | libc::EPOLLHUP
-                | libc::EPOLLERR
-                | libc::EPOLLRDHUP) as u32;
+            const READ_READY_MASK: u32 =
+                (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLRDHUP) as u32;
             if events & READ_READY_MASK != 0 {
                 return self.handle_connection_ready(conn_id);
             }
@@ -1524,11 +1542,10 @@ mod tests {
                 as *mut NetQueueHeader)
         };
         let cmd_slot = unsafe {
-            &mut *(ptr
-                .add(
-                    (NET_REGION_BASE + NET_COMMAND_RING_OFFSET) as usize
-                        + core::mem::size_of::<NetQueueHeader>(),
-                ) as *mut NetCommand)
+            &mut *(ptr.add(
+                (NET_REGION_BASE + NET_COMMAND_RING_OFFSET) as usize
+                    + core::mem::size_of::<NetQueueHeader>(),
+            ) as *mut NetCommand)
         };
         *cmd_slot = NetCommand::new(NetCmdKind::Bind, 1);
         cmd_slot.local_port = 32099;
@@ -1541,11 +1558,10 @@ mod tests {
         };
         assert_eq!(completion_ring.head, 1);
         let completion = unsafe {
-            &*(ptr
-                .add(
-                    (NET_REGION_BASE + NET_COMPLETION_RING_OFFSET) as usize
-                        + core::mem::size_of::<NetQueueHeader>(),
-                ) as *const NetCompletion)
+            &*(ptr.add(
+                (NET_REGION_BASE + NET_COMPLETION_RING_OFFSET) as usize
+                    + core::mem::size_of::<NetQueueHeader>(),
+            ) as *const NetCompletion)
         };
         assert_eq!(completion.seq, 1);
         assert_eq!(completion.status(), NetCompletionStatus::Complete);
@@ -1587,11 +1603,10 @@ mod tests {
             &mut *(ptr.add((NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize) as *mut NetQueueHeader)
         };
         let slot = unsafe {
-            &mut *(ptr
-                .add(
-                    (NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize
-                        + core::mem::size_of::<NetQueueHeader>(),
-                ) as *mut NetDesc)
+            &mut *(ptr.add(
+                (NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize
+                    + core::mem::size_of::<NetQueueHeader>(),
+            ) as *mut NetDesc)
         };
         let payload = b"reactor tx";
         unsafe {
@@ -1651,15 +1666,18 @@ mod tests {
         };
         assert_eq!(rx_ring.head, 1);
         let desc = unsafe {
-            &*(ptr
-                .add(
-                    (NET_REGION_BASE + NET_RX_QUEUE_OFFSET) as usize
-                        + core::mem::size_of::<NetQueueHeader>(),
-                ) as *const NetDesc)
+            &*(ptr.add(
+                (NET_REGION_BASE + NET_RX_QUEUE_OFFSET) as usize
+                    + core::mem::size_of::<NetQueueHeader>(),
+            ) as *const NetDesc)
         };
         assert_eq!(desc.conn_id, conn_id);
-        let buf_ptr =
-            unsafe { ptr.add((NET_REGION_BASE + hyperflux_common::NET_PACKET_ARENA_OFFSET) as usize + (NET_RX_PACKET_BASE_IDX as usize * NET_PACKET_BUF_SIZE)) };
+        let buf_ptr = unsafe {
+            ptr.add(
+                (NET_REGION_BASE + hyperflux_common::NET_PACKET_ARENA_OFFSET) as usize
+                    + (NET_RX_PACKET_BASE_IDX as usize * NET_PACKET_BUF_SIZE),
+            )
+        };
         let data = unsafe { std::slice::from_raw_parts(buf_ptr, 5) };
         assert_eq!(data, b"hello");
     }
@@ -1763,7 +1781,12 @@ mod tests {
             backend.connections.contains_key(&conn_id),
             "connection removed on WouldBlock — bug regressed!"
         );
-        let pending_len = backend.connections.get(&conn_id).unwrap().pending_write.len();
+        let pending_len = backend
+            .connections
+            .get(&conn_id)
+            .unwrap()
+            .pending_write
+            .len();
         assert!(
             pending_len > 0,
             "no bytes buffered despite payload exceeding sndbuf; pending_len={}",
@@ -1775,7 +1798,12 @@ mod tests {
         );
 
         // Epoll mask must now advertise EPOLLOUT for this fd.
-        let fd = backend.connections.get(&conn_id).unwrap().stream.as_raw_fd();
+        let fd = backend
+            .connections
+            .get(&conn_id)
+            .unwrap()
+            .stream
+            .as_raw_fd();
         let reg = backend
             .registered_fds()
             .into_iter()
@@ -1921,11 +1949,10 @@ mod tests {
             &mut *(ptr.add((NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize) as *mut NetQueueHeader)
         };
         let slot = unsafe {
-            &mut *(ptr
-                .add(
-                    (NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize
-                        + core::mem::size_of::<NetQueueHeader>(),
-                ) as *mut NetDesc)
+            &mut *(ptr.add(
+                (NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize
+                    + core::mem::size_of::<NetQueueHeader>(),
+            ) as *mut NetDesc)
         };
         *slot = NetDesc {
             seq: 0,
@@ -1944,11 +1971,7 @@ mod tests {
             "FIN closed connection while pending_write still populated — bug!"
         );
         assert!(
-            backend
-                .connections
-                .get(&conn_id)
-                .unwrap()
-                .close_after_flush,
+            backend.connections.get(&conn_id).unwrap().close_after_flush,
             "close_after_flush flag not set"
         );
 
@@ -2039,7 +2062,9 @@ mod tests {
         let sndbuf = set_small_sndbuf(&backend.connections.get(&conn_id).unwrap().stream);
         assert!(sndbuf >= 1024, "kernel gave us sndbuf={}", sndbuf);
 
-        let big_payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        let big_payload: Vec<u8> = (0..(1024 * 1024))
+            .map(|i| ((i * 13) & 0xFF) as u8)
+            .collect();
         backend.write_or_buffer(conn_id, &big_payload);
         assert!(
             backend.connections.contains_key(&conn_id),
@@ -2053,7 +2078,12 @@ mod tests {
             .len();
         assert!(pending_before > 0, "expected buffered bytes");
 
-        let fd = backend.connections.get(&conn_id).unwrap().stream.as_raw_fd();
+        let fd = backend
+            .connections
+            .get(&conn_id)
+            .unwrap()
+            .stream
+            .as_raw_fd();
 
         // Drain peer in a background thread so the kernel gets
         // send-buffer headroom. Critically, the peer DOES NOT send

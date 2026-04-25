@@ -38,8 +38,8 @@ use alloc::sync::Arc;
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::net::TcpListener;
 use hyperflux_fluxos::serial_println;
-use tpch_common::{recv_exact, Q1_REPLY_LEN, SHUTDOWN_SENTINEL};
-use tpch_q1::{execute_q1, load_dataset, AggAccum, Dataset, GROUP_KEYS, N_GROUPS};
+use tpch_common::{Q1_REPLY_LEN, SHUTDOWN_SENTINEL, recv_exact};
+use tpch_q1::{AggAccum, Dataset, GROUP_KEYS, N_GROUPS, execute_q1, load_dataset};
 
 hyperflux_fluxos::entry!(main);
 
@@ -55,41 +55,47 @@ const LISTEN_BACKLOG: u32 = 4;
 ///
 /// See module-level wire-protocol doc for byte layout.
 fn build_reply(
-    buf:            &mut [u8; Q1_REPLY_LEN],
-    query_id:       u32,
-    submit_tsc:     u64,
+    buf: &mut [u8; Q1_REPLY_LEN],
+    query_id: u32,
+    submit_tsc: u64,
     exec_start_tsc: u64,
-    exec_end_tsc:   u64,
-    reply_tsc:      u64,
-    groups:         &[AggAccum; N_GROUPS],
+    exec_end_tsc: u64,
+    reply_tsc: u64,
+    groups: &[AggAccum; N_GROUPS],
 ) {
     let mut off = 0usize;
 
-    macro_rules! w32 { ($v:expr) => {
-        let v: u32 = $v;
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes()); off += 4;
-    }}
-    macro_rules! w64 { ($v:expr) => {
-        let v: u64 = $v;
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes()); off += 8;
-    }}
+    macro_rules! w32 {
+        ($v:expr) => {
+            let v: u32 = $v;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        };
+    }
+    macro_rules! w64 {
+        ($v:expr) => {
+            let v: u64 = $v;
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            off += 8;
+        };
+    }
 
-    w32!(query_id);        // 4  → off=4
-    w64!(submit_tsc);      // 8  → off=12
-    w64!(exec_start_tsc);  // 8  → off=20
-    w64!(exec_end_tsc);    // 8  → off=28
-    w64!(reply_tsc);       // 8  → off=36
+    w32!(query_id); // 4  → off=4
+    w64!(submit_tsc); // 8  → off=12
+    w64!(exec_start_tsc); // 8  → off=20
+    w64!(exec_end_tsc); // 8  → off=28
+    w64!(reply_tsc); // 8  → off=36
     w32!(N_GROUPS as u32); // 4  → off=40
 
     for g in 0..N_GROUPS {
         let a = &groups[g];
         let (rf, ls) = GROUP_KEYS[g];
-        buf[off]     = rf;
+        buf[off] = rf;
         buf[off + 1] = ls;
         buf[off + 2] = 0; // _pad
         buf[off + 3] = 0; // _pad
         off += 4;
-        w32!(0u32);              // _pad2 → off += 4
+        w32!(0u32); // _pad2 → off += 4
         w64!(a.sum_qty);
         w64!(a.sum_base_price);
         w64!(a.sum_disc_price);
@@ -105,15 +111,21 @@ fn build_reply(
 
 fn accept_loop(ds: &Arc<Dataset>) {
     let listener = match TcpListener::bind(Q1_PORT, LISTEN_BACKLOG) {
-        Ok(l)  => l,
-        Err(e) => { serial_println!("tpch_q1: bind({}) failed: {:?}", Q1_PORT, e); return; }
+        Ok(l) => l,
+        Err(e) => {
+            serial_println!("tpch_q1: bind({}) failed: {:?}", Q1_PORT, e);
+            return;
+        }
     };
     serial_println!("tpch_q1: listening on port {}", Q1_PORT);
 
     'accept: loop {
         let stream = match listener.accept() {
-            Ok(s)  => s,
-            Err(e) => { serial_println!("tpch_q1: accept failed: {:?}", e); break; }
+            Ok(s) => s,
+            Err(e) => {
+                serial_println!("tpch_q1: accept failed: {:?}", e);
+                break;
+            }
         };
 
         // Service all requests on this single accepted stream (persistent connection).
@@ -126,9 +138,10 @@ fn accept_loop(ds: &Arc<Dataset>) {
                 break;
             }
 
-            let query_id   = u32::from_le_bytes([req[0], req[1],  req[2],  req[3]]);
-            let submit_tsc = u64::from_le_bytes([req[4], req[5],  req[6],  req[7],
-                                                 req[8], req[9],  req[10], req[11]]);
+            let query_id = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+            let submit_tsc = u64::from_le_bytes([
+                req[4], req[5], req[6], req[7], req[8], req[9], req[10], req[11],
+            ]);
 
             if query_id == SHUTDOWN_SENTINEL {
                 serial_println!("tpch_q1: shutdown sentinel (query_id=0x{:x})", query_id);
@@ -136,9 +149,9 @@ fn accept_loop(ds: &Arc<Dataset>) {
             }
 
             let exec_start_tsc = read_tsc_serialized();
-            let groups         = execute_q1(ds);
-            let exec_end_tsc   = read_tsc_serialized();
-            let reply_tsc      = read_tsc_serialized();
+            let groups = execute_q1(ds);
+            let exec_end_tsc = read_tsc_serialized();
+            let reply_tsc = read_tsc_serialized();
 
             let mut reply_buf = [0u8; Q1_REPLY_LEN];
             build_reply(

@@ -29,11 +29,11 @@ use alloc::vec::Vec;
 
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::net::TcpListener;
-use hyperflux_fluxos::{open_attached_dir, serial_println, AttachedDirExt};
+use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println};
 
 use tpch_common::{
-    parse_run_cfg, DrainHeader, PerQueryMetric, Q6_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q6,
-    SELFLOOP_DRAIN_MAGIC, SELFLOOP_DRAIN_SCHEMA_VERSION,
+    DrainHeader, PerQueryMetric, Q6_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q6, SELFLOOP_DRAIN_MAGIC,
+    SELFLOOP_DRAIN_SCHEMA_VERSION, parse_run_cfg,
 };
 use tpch_q6::{execute_q6, load_dataset};
 
@@ -73,8 +73,7 @@ fn metric_to_bytes(m: &PerQueryMetric) -> [u8; 32] {
     // `read_unaligned` handles any misalignment from the packed layout.
     let seq: u32 = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(m.seq)) };
     let pad: u32 = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(m._pad)) };
-    let submit_tsc: u64 =
-        unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(m.submit_tsc)) };
+    let submit_tsc: u64 = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(m.submit_tsc)) };
     let exec_start_tsc: u64 =
         unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(m.exec_start_tsc)) };
     let exec_end_tsc: u64 =
@@ -117,11 +116,11 @@ fn send_drain(port: u16, query_kind: u32, log: &[PerQueryMetric], total_wall_tsc
 
     let record_count = log.len() as u32;
     let hdr = DrainHeader {
-        magic:          SELFLOOP_DRAIN_MAGIC,
+        magic: SELFLOOP_DRAIN_MAGIC,
         schema_version: SELFLOOP_DRAIN_SCHEMA_VERSION,
         query_kind,
         record_count,
-        _pad:           0,
+        _pad: 0,
         total_wall_tsc,
     };
 
@@ -149,9 +148,7 @@ fn send_drain(port: u16, query_kind: u32, log: &[PerQueryMetric], total_wall_tsc
 // ── Entry ─────────────────────────────────────────────────────────────────────
 
 fn main() {
-    serial_println!(
-        "tpch_q6_selfloop: booting, loading lineitem columns from attached_dir 'data'"
-    );
+    serial_println!("tpch_q6_selfloop: booting, loading lineitem columns from attached_dir 'data'");
 
     // ── Dataset ───────────────────────────────────────────────────────────────
     let dataset = match load_dataset() {
@@ -205,7 +202,7 @@ fn main() {
 
     // ── Self-loop ─────────────────────────────────────────────────────────────
     let mut log: Vec<PerQueryMetric> = Vec::with_capacity(cfg.queries as usize);
-    let start_wall   = read_tsc_serialized();
+    let start_wall = read_tsc_serialized();
     let deadline_tsc = start_wall.wrapping_add(ms_to_tsc(cfg.duration_ms));
 
     let mut seq: u32 = 0;
@@ -215,12 +212,12 @@ fn main() {
             break;
         }
         let exec_start_tsc = read_tsc_serialized();
-        let _result        = execute_q6(&dataset);
-        let exec_end_tsc   = read_tsc_serialized();
+        let _result = execute_q6(&dataset);
+        let exec_end_tsc = read_tsc_serialized();
 
         log.push(PerQueryMetric {
             seq,
-            _pad:           0,
+            _pad: 0,
             submit_tsc,
             exec_start_tsc,
             exec_end_tsc,
@@ -228,7 +225,7 @@ fn main() {
         seq += 1;
     }
 
-    let end_wall       = read_tsc_serialized();
+    let end_wall = read_tsc_serialized();
     let total_wall_tsc = end_wall.wrapping_sub(start_wall);
     serial_println!(
         "tpch_q6_selfloop: loop done — {} of {} queries, total_wall_tsc={}",

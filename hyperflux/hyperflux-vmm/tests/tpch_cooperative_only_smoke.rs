@@ -27,8 +27,8 @@
 
 mod common;
 use common::tpch_fixture::{
-    connect_with_timeout, load_tpch_binary, make_smoke_fixture, parse_q1_reply,
-    recv_exact, recv_task, send_q1_request, send_q1_shutdown, spawn_task,
+    connect_with_timeout, load_tpch_binary, make_smoke_fixture, parse_q1_reply, recv_exact,
+    recv_task, send_q1_request, send_q1_shutdown, spawn_task,
 };
 
 use hyperflux_vmm::{AttachedDirSpec, Vm, VmConfig};
@@ -60,7 +60,7 @@ fn tpch_cooperative_only_smoke() {
     // ── 1. Fixture ────────────────────────────────────────────────────────────
     // Deterministic 100k-row dataset matching eval/tpch dummy PRNG (fixed seed).
     // Keeps alive until the VM exits (dir deleted on drop).
-    let fixture      = make_smoke_fixture(FIXTURE_ROWS);
+    let fixture = make_smoke_fixture(FIXTURE_ROWS);
     let fixture_path = fixture.path().to_path_buf();
 
     // ── 2. Load binary ────────────────────────────────────────────────────────
@@ -85,7 +85,7 @@ fn tpch_cooperative_only_smoke() {
 
         let query_start = Instant::now();
         let mut exec_start_tscs: Vec<u64> = Vec::with_capacity(N_QUERIES);
-        let mut exec_end_tscs:   Vec<u64> = Vec::with_capacity(N_QUERIES);
+        let mut exec_end_tscs: Vec<u64> = Vec::with_capacity(N_QUERIES);
 
         for seq in 0..N_QUERIES {
             let mut stream = connect_with_timeout(Q1_PORT, Duration::from_secs(8));
@@ -113,14 +113,15 @@ fn tpch_cooperative_only_smoke() {
         let config = VmConfig {
             num_vcpus: 1,
             attached_dirs: vec![AttachedDirSpec {
-                label:     "data".into(),
+                label: "data".into(),
                 host_path: fixture_path,
             }],
             ..VmConfig::default()
         };
-        let mut vm     = Vm::new(config).expect("Vm::new failed");
-        let loaded     = vm.load_elf(&binary).expect("load_elf failed");
-        vm.setup_vcpus(loaded.entry_point).expect("setup_vcpus failed");
+        let mut vm = Vm::new(config).expect("Vm::new failed");
+        let loaded = vm.load_elf(&binary).expect("load_elf failed");
+        vm.setup_vcpus(loaded.entry_point)
+            .expect("setup_vcpus failed");
         vm.activate_on_core(0, 0);
         vm.run().expect("vm.run failed")
     });
@@ -129,8 +130,7 @@ fn tpch_cooperative_only_smoke() {
     // Allow 30 s outer timeout so CI infra overhead doesn't mask a genuine fail.
     let (exec_starts, exec_ends, query_elapsed) =
         recv_task("tpch_q1 driver", driver, Duration::from_secs(30));
-    let _vm_output =
-        recv_task("tpch_q1 vm",    vm_task, Duration::from_secs(10));
+    let _vm_output = recv_task("tpch_q1 vm", vm_task, Duration::from_secs(10));
 
     // ── 6. Cooperative-yield wall-clock gate ──────────────────────────────────
     //
@@ -152,15 +152,18 @@ fn tpch_cooperative_only_smoke() {
 
     // ── 7. Per-query sanity: exec timestamps ──────────────────────────────────
     assert_eq!(
-        exec_starts.len(), N_QUERIES,
-        "expected {N_QUERIES} Q1 replies, got {}", exec_starts.len()
+        exec_starts.len(),
+        N_QUERIES,
+        "expected {N_QUERIES} Q1 replies, got {}",
+        exec_starts.len()
     );
     for i in 0..N_QUERIES {
         assert!(
             exec_ends[i] > exec_starts[i],
             "query {i}: exec_end_tsc ({}) ≤ exec_start_tsc ({}) — \
              computation did not run or TSC went backwards",
-            exec_ends[i], exec_starts[i],
+            exec_ends[i],
+            exec_starts[i],
         );
     }
 

@@ -61,7 +61,7 @@ use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::thread::{park_timeout, JoinHandle};
+use hyperflux_fluxos::thread::{JoinHandle, park_timeout};
 use hyperflux_fluxos::{serial_println, spawn_closure};
 
 hyperflux_fluxos::entry!(main);
@@ -230,10 +230,7 @@ fn connection_reader_loop(
                         received += n;
                     }
                     Err(e) => {
-                        serial_println!(
-                            "lc_microservice_pattern_a: reader recv failed: {:?}",
-                            e
-                        );
+                        serial_println!("lc_microservice_pattern_a: reader recv failed: {:?}", e);
                         exit = true;
                         break;
                     }
@@ -332,7 +329,8 @@ fn main() {
             Err(e) => {
                 serial_println!(
                     "lc_microservice_pattern_a: bind port {} failed: {:?}",
-                    port, e
+                    port,
+                    e
                 );
             }
         }
@@ -399,10 +397,7 @@ fn main() {
                 handles.push(handle);
             }
             Err(e) => {
-                serial_println!(
-                    "lc_microservice_pattern_a: spawn_closure failed: {:?}",
-                    e
-                );
+                serial_println!("lc_microservice_pattern_a: spawn_closure failed: {:?}", e);
                 break;
             }
         }
@@ -432,9 +427,6 @@ fn main() {
     }
 
     listener.close();
-    serial_println!(
-        "lc_microservice_pattern_a: served {} connections",
-        served
-    );
+    serial_println!("lc_microservice_pattern_a: served {} connections", served);
     serial_println!("lc_microservice_pattern_a: success");
 }

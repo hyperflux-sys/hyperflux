@@ -31,9 +31,8 @@
 
 mod common;
 use common::tpch_fixture::{
-    connect_with_timeout, load_tpch_binary, make_config_dir, make_smoke_fixture,
-    read_drain_packet, recv_task, spawn_task,
-    Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1,
+    Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1, connect_with_timeout, load_tpch_binary, make_config_dir,
+    make_smoke_fixture, read_drain_packet, recv_task, spawn_task,
 };
 
 use hyperflux_vmm::{AttachedDirSpec, Vm, VmConfig};
@@ -63,12 +62,12 @@ const QUERY_BUDGET_MS: u64 = 2_000;
 #[test]
 fn tpch_selfloop_cooperative_only_smoke() {
     // ── 1. Fixture ────────────────────────────────────────────────────────────
-    let fixture      = make_smoke_fixture(FIXTURE_ROWS);
+    let fixture = make_smoke_fixture(FIXTURE_ROWS);
     let fixture_path = fixture.path().to_path_buf();
 
     // ── 2. Config dir ─────────────────────────────────────────────────────────
     let config_guard = make_config_dir(N_QUERIES, DURATION_MS);
-    let config_path  = config_guard.path().to_path_buf();
+    let config_path = config_guard.path().to_path_buf();
 
     // ── 3. Load binary ────────────────────────────────────────────────────────
     let binary = match load_tpch_binary("tpch_q1_selfloop") {
@@ -96,10 +95,16 @@ fn tpch_selfloop_cooperative_only_smoke() {
     // ── 5. VM task ────────────────────────────────────────────────────────────
     let vm_task = spawn_task(move || {
         let config = VmConfig {
-            num_vcpus:   1,
+            num_vcpus: 1,
             attached_dirs: vec![
-                AttachedDirSpec { label: "data".into(),   host_path: fixture_path },
-                AttachedDirSpec { label: "config".into(), host_path: config_path },
+                AttachedDirSpec {
+                    label: "data".into(),
+                    host_path: fixture_path,
+                },
+                AttachedDirSpec {
+                    label: "config".into(),
+                    host_path: config_path,
+                },
             ],
             ..VmConfig::default()
         };
@@ -111,8 +116,8 @@ fn tpch_selfloop_cooperative_only_smoke() {
     });
 
     // ── 6. Collect results ────────────────────────────────────────────────────
-    let packet     = recv_task("collector", collector, Duration::from_secs(30));
-    let _vm_output = recv_task("vm",        vm_task,   Duration::from_secs(10));
+    let packet = recv_task("collector", collector, Duration::from_secs(30));
+    let _vm_output = recv_task("vm", vm_task, Duration::from_secs(10));
 
     let query_elapsed = query_start.elapsed();
 
@@ -139,7 +144,8 @@ fn tpch_selfloop_cooperative_only_smoke() {
         packet.query_kind, QUERY_KIND_Q1
     );
     assert_eq!(
-        packet.records.len(), N_QUERIES as usize,
+        packet.records.len(),
+        N_QUERIES as usize,
         "cooperative_only_smoke: expected {N_QUERIES} drain records, got {}",
         packet.records.len()
     );
@@ -150,23 +156,27 @@ fn tpch_selfloop_cooperative_only_smoke() {
 
     // ── 9. Per-record timing sanity ───────────────────────────────────────────
     assert_eq!(
-        packet.records.len(), N_QUERIES as usize,
+        packet.records.len(),
+        N_QUERIES as usize,
         "expected {N_QUERIES} records"
     );
     for (i, rec) in packet.records.iter().enumerate() {
         assert_eq!(
             rec.seq, i as u32,
-            "cooperative_only_smoke: record {i}: seq={} ≠ {i}", rec.seq
+            "cooperative_only_smoke: record {i}: seq={} ≠ {i}",
+            rec.seq
         );
         assert!(
             rec.exec_start_tsc >= rec.submit_tsc,
             "cooperative_only_smoke: record {i}: exec_start_tsc ({}) < submit_tsc ({})",
-            rec.exec_start_tsc, rec.submit_tsc
+            rec.exec_start_tsc,
+            rec.submit_tsc
         );
         assert!(
             rec.exec_end_tsc > rec.exec_start_tsc,
             "cooperative_only_smoke: record {i}: exec_end_tsc ({}) ≤ exec_start_tsc ({})",
-            rec.exec_end_tsc, rec.exec_start_tsc
+            rec.exec_end_tsc,
+            rec.exec_start_tsc
         );
     }
 

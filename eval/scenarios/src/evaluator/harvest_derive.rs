@@ -11,19 +11,20 @@
 //! All window math here stays within a single TSC domain:
 //! - `harvest_start_tsc`, `harvest_end_tsc` — **host TSC**.
 //! - `workload_metric` timestamps: each LC pattern uses one per-record field
-//!   for window overlap (`submit_tsc` for A, `exec_end_tsc` for B,
-//!   `reply_tsc` otherwise). These are captured on one side of the host/guest
-//!   boundary per record; the deriver treats them as monotonic TSC for the
-//!   purposes of ordering against the harvest window. The within-record rule
-//!   (never subtract across records of different domains) is preserved — the
-//!   deriver only ever compares timestamps from one record against boundary
-//!   TSCs from one harvest record, never subtracts across record types.
+//!   for window overlap (`submit_tsc` for A, `exec_end_tsc` for B).
+//!   Continuous TPC-H supplies a driver-owned `rdtsc_at_emit` host-domain
+//!   completion estimate; when present, the deriver can model each query as a
+//!   host-domain execution interval by subtracting the within-guest execution
+//!   duration from that host completion estimate. The deriver never asks
+//!   Fluxion to sample application throughput.
 //!
 //! # Output
 //!
-//! Writes `derived/harvest-enriched.jsonl` with one JSON line per enriched event
-//! (same JSON shape as the raw `harvest_event` line, with derived fields filled).
-//! Stranded-wake events (`donor_vm_id == u32::MAX`) pass through unchanged.
+//! Writes `derived/harvest-enriched.jsonl` with one JSON line per enriched event.
+//! This is an offline analysis artifact: raw Fluxion harvest events remain
+//! control-plane-only, and any throughput values here come from workload-driver
+//! telemetry. Stranded-wake events (`donor_vm_id == u32::MAX`) pass through
+//! unchanged.
 //! A `recovery_not_detected_within_s` note field is appended when recovery was
 //! not detected within the configurable grace window.
 
@@ -35,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::evaluator::{recovery, HARVEST_RECOVERY_PENDING};
+use crate::evaluator::{HARVEST_RECOVERY_PENDING, recovery};
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -47,6 +48,11 @@ pub const PRE_POST_WINDOW_S: f64 = 1.0;
 /// Rolling-throughput window for post-harvest recovery detection (200 ms).
 pub const ROLLING_RECOVERY_WINDOW_S: f64 = 0.200;
 
+/// Recovery window used when driver metrics carry enough information to model
+/// work as execution intervals rather than point completions. The recovery bound
+/// is 1 ms, so interval-backed recovery can be tested at that resolution.
+pub const INTERVAL_RECOVERY_WINDOW_S: f64 = 0.001;
+
 /// Fraction of donor_throughput_pre required for recovery (95 %).
 pub const RECOVERY_THROUGHPUT_FRACTION: f64 = 0.95;
 
@@ -57,9 +63,10 @@ pub const DEFAULT_RECOVERY_GRACE_S: f64 = 3.0;
 /// `HARVEST_THROUGHPUT_SAMPLE_COUNT = 8`).
 pub const MAX_DURING_BUCKETS: usize = 8;
 
-/// Minimum bucket-width in cycles = ~125 µs at `tsc_freq` (tsc_freq / 8000).
-/// Used to collapse buckets when the `during` window is shorter than ~1 ms so
-/// we never produce zero-width buckets.
+/// Minimum point-sample bucket-width in cycles = ~125 µs at `tsc_freq`
+/// (`tsc_freq / 8000`). Interval-backed driver metrics use a wider 1 ms
+/// minimum in `derive_one`, matching the recovery resolution and avoiding
+/// sparse completion-sample artifacts.
 fn min_bucket_width_cycles(tsc_freq_hz: u64) -> u64 {
     (tsc_freq_hz / 8000).max(1)
 }
@@ -92,24 +99,56 @@ struct RawHarvestEvent {
 #[derive(Debug, Clone)]
 struct WorkloadMetricRecord {
     target: String,
+    rdtsc_at_emit: u64,
     submit_tsc: u64,
+    exec_start_tsc: u64,
     exec_end_tsc: u64,
     reply_tsc: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WorkInterval {
+    start_tsc: u64,
+    end_tsc: u64,
 }
 
 impl WorkloadMetricRecord {
     /// Return the per-record timestamp for window-overlap checks:
     /// - `submit_tsc` for Pattern A targets (`lc_a*`).
     /// - `exec_end_tsc` for Pattern B targets (`lc_b*`).
-    /// - `reply_tsc` otherwise (TPC-H `q*` or unknown prefix).
+    /// - `rdtsc_at_emit` otherwise when present (TPC-H continuous supplies an
+    ///   estimated host-domain completion TSC there), falling back to
+    ///   `reply_tsc` for legacy streams.
     fn window_ts(&self) -> u64 {
         if self.target.starts_with("lc_a") {
             self.submit_tsc
         } else if self.target.starts_with("lc_b") {
             self.exec_end_tsc
+        } else if self.rdtsc_at_emit != 0 {
+            self.rdtsc_at_emit
         } else {
             self.reply_tsc
         }
+    }
+
+    /// Convert driver-owned TPC-H per-query metrics into host-domain execution
+    /// intervals. `rdtsc_at_emit` is the driver's host-domain estimate of
+    /// `exec_end_tsc`; subtracting the guest execution duration gives an
+    /// interval suitable for throughput-overlap math. LC records intentionally
+    /// stay on the point-sample path because their TSC-domain mapping differs
+    /// by pattern.
+    fn host_interval(&self) -> Option<WorkInterval> {
+        if self.target.starts_with("lc_") || self.rdtsc_at_emit == 0 {
+            return None;
+        }
+        let duration = self.exec_end_tsc.checked_sub(self.exec_start_tsc)?;
+        if duration == 0 {
+            return None;
+        }
+        Some(WorkInterval {
+            start_tsc: self.rdtsc_at_emit.saturating_sub(duration),
+            end_tsc: self.rdtsc_at_emit,
+        })
     }
 }
 
@@ -168,6 +207,17 @@ impl EnrichedHarvestEvent {
 /// Empty telemetry (or a telemetry file consisting entirely of stranded
 /// wakes) is **not** an error: the deriver returns the stream it found.
 pub fn derive_enriched_events(snapshot_dir: &Path) -> io::Result<Vec<EnrichedHarvestEvent>> {
+    derive_enriched_events_with_tsc(snapshot_dir, None)
+}
+
+/// Like [`derive_enriched_events`], but an explicit TSC-frequency override wins
+/// over snapshot manifest and `/proc/cpuinfo` discovery. Colocation gate drivers use
+/// this to keep offline derivation and evaluation in the same TSC conversion
+/// domain when snapshots do not carry an invariant TSC frequency.
+pub fn derive_enriched_events_with_tsc(
+    snapshot_dir: &Path,
+    tsc_freq_override: Option<u64>,
+) -> io::Result<Vec<EnrichedHarvestEvent>> {
     let ctx = load_context(snapshot_dir);
     let telemetry_path = resolve_telemetry_path(snapshot_dir);
 
@@ -185,8 +235,8 @@ pub fn derive_enriched_events(snapshot_dir: &Path) -> io::Result<Vec<EnrichedHar
     // If every harvest is stranded (or there are none), we can skip the freq
     // requirement and just pass everything through.
     let has_real = raw_harvests.iter().any(|h| h.donor_vm_id != u32::MAX);
-    let tsc_freq = ctx
-        .tsc_freq_hz
+    let tsc_freq = tsc_freq_override
+        .or(ctx.tsc_freq_hz)
         .or_else(recovery::tsc_freq_from_proc_cpuinfo);
 
     if has_real && tsc_freq.is_none() {
@@ -276,7 +326,6 @@ fn derive_one(
     let pre_start = h.harvest_start_tsc.saturating_sub(one_s_cycles);
     let pre_end = h.harvest_start_tsc;
     let during_start = h.harvest_start_tsc;
-    let during_end = h.harvest_end_tsc.max(during_start);
     let post_start = h.harvest_end_tsc.saturating_add(1);
     let post_end = h.harvest_end_tsc.saturating_add(one_s_cycles);
 
@@ -287,17 +336,48 @@ fn derive_one(
         .collect();
     donor_ts.sort_unstable();
 
-    let pre_count = count_in_window(&donor_ts, pre_start, pre_end);
-    let post_count = count_in_window(&donor_ts, post_start, post_end);
-
     let pre_duration_s = cycles_to_seconds(pre_end.saturating_sub(pre_start), tsc_freq_hz);
     let post_duration_s = cycles_to_seconds(post_end.saturating_sub(post_start), tsc_freq_hz);
-    let donor_throughput_pre = throughput_round(pre_count, pre_duration_s);
-    let donor_throughput_post = throughput_round(post_count, post_duration_s);
+
+    let mut donor_intervals: Vec<WorkInterval> = donor_metric_idx
+        .iter()
+        .filter_map(|&i| all_metrics[i].host_interval())
+        .collect();
+    donor_intervals.sort_unstable_by_key(|iv| iv.start_tsc);
+
+    let use_intervals = !donor_intervals.is_empty();
+    let min_bw = if use_intervals {
+        (tsc_freq_hz / 1_000).max(1)
+    } else {
+        min_bucket_width_cycles(tsc_freq_hz)
+    };
+    let during_end = h.harvest_end_tsc.max(during_start.saturating_add(min_bw));
+
+    let donor_throughput_pre = if use_intervals {
+        throughput_round_f64(
+            interval_equivalent_count(&donor_intervals, pre_start, pre_end),
+            pre_duration_s,
+        )
+    } else {
+        throughput_round(
+            count_in_window(&donor_ts, pre_start, pre_end),
+            pre_duration_s,
+        )
+    };
+    let donor_throughput_post = if use_intervals {
+        throughput_round_f64(
+            interval_equivalent_count(&donor_intervals, post_start, post_end),
+            post_duration_s,
+        )
+    } else {
+        throughput_round(
+            count_in_window(&donor_ts, post_start, post_end),
+            post_duration_s,
+        )
+    };
 
     // 8-bucket histogram across [during_start, during_end].
     let during_cycles = during_end.saturating_sub(during_start);
-    let min_bw = min_bucket_width_cycles(tsc_freq_hz);
     let max_buckets_by_width = (during_cycles / min_bw).max(1) as usize;
     let n_buckets = max_buckets_by_width.min(MAX_DURING_BUCKETS).max(1);
     let bucket_width = during_cycles / n_buckets as u64;
@@ -309,14 +389,33 @@ fn derive_one(
         } else {
             during_start.saturating_add(bucket_width.saturating_mul((i + 1) as u64))
         };
-        let c = count_in_window(&donor_ts, bs, be);
         let d_s = cycles_to_seconds(be.saturating_sub(bs), tsc_freq_hz);
-        buckets.push(throughput_round(c, d_s));
+        let throughput = if use_intervals {
+            throughput_round_f64(interval_equivalent_count(&donor_intervals, bs, be), d_s)
+        } else {
+            throughput_round(count_in_window(&donor_ts, bs, be), d_s)
+        };
+        buckets.push(throughput);
     }
 
     // Recovery detection.
-    let (recovery_point_tsc, recovery_not_detected_within_s) =
-        detect_recovery(&donor_ts, h.harvest_end_tsc, donor_throughput_pre, tsc_freq_hz);
+    let (recovery_point_tsc, recovery_not_detected_within_s) = if use_intervals {
+        detect_recovery_intervals(
+            &donor_intervals,
+            &donor_ts,
+            h.harvest_end_tsc,
+            donor_throughput_pre,
+            h.cores_transferred,
+            tsc_freq_hz,
+        )
+    } else {
+        detect_recovery(
+            &donor_ts,
+            h.harvest_end_tsc,
+            donor_throughput_pre,
+            tsc_freq_hz,
+        )
+    };
 
     EnrichedHarvestEvent {
         kind: h.kind.clone(),
@@ -349,6 +448,35 @@ fn count_in_window(donor_ts: &[u64], start: u64, end: u64) -> usize {
     hi - lo
 }
 
+/// Estimate completed-work equivalents in `[start, end)` from execution
+/// intervals. A query that overlaps half the window contributes half a query.
+fn interval_equivalent_count(intervals: &[WorkInterval], start: u64, end: u64) -> f64 {
+    if end <= start {
+        return 0.0;
+    }
+
+    let mut total = 0.0;
+    for iv in intervals {
+        if iv.end_tsc <= start {
+            continue;
+        }
+        if iv.start_tsc >= end {
+            break;
+        }
+        let overlap_start = iv.start_tsc.max(start);
+        let overlap_end = iv.end_tsc.min(end);
+        if overlap_end <= overlap_start {
+            continue;
+        }
+        let interval_cycles = iv.end_tsc.saturating_sub(iv.start_tsc);
+        if interval_cycles == 0 {
+            continue;
+        }
+        total += (overlap_end - overlap_start) as f64 / interval_cycles as f64;
+    }
+    total
+}
+
 fn cycles_to_seconds(cycles: u64, tsc_freq_hz: u64) -> f64 {
     (cycles as f64) / (tsc_freq_hz as f64)
 }
@@ -358,6 +486,20 @@ fn throughput_round(count: usize, duration_s: f64) -> u32 {
         return 0;
     }
     let r = (count as f64 / duration_s).round();
+    if r <= 0.0 {
+        0
+    } else if r >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        r as u32
+    }
+}
+
+fn throughput_round_f64(equivalent_count: f64, duration_s: f64) -> u32 {
+    if duration_s <= 0.0 || equivalent_count <= 0.0 {
+        return 0;
+    }
+    let r = (equivalent_count / duration_s).round();
     if r <= 0.0 {
         0
     } else if r >= u32::MAX as f64 {
@@ -422,6 +564,46 @@ fn detect_recovery(
     }
 
     (HARVEST_RECOVERY_PENDING, Some(DEFAULT_RECOVERY_GRACE_S))
+}
+
+fn detect_recovery_intervals(
+    intervals: &[WorkInterval],
+    donor_ts: &[u64],
+    harvest_end_tsc: u64,
+    donor_throughput_pre: u32,
+    cores_transferred: u8,
+    tsc_freq_hz: u64,
+) -> (u64, Option<f64>) {
+    if donor_throughput_pre == 0 {
+        let offset = (tsc_freq_hz / 1_000).max(1);
+        return (harvest_end_tsc.saturating_add(offset), None);
+    }
+
+    let window_cycles = ((tsc_freq_hz as f64) * INTERVAL_RECOVERY_WINDOW_S) as u64;
+    let window_cycles = window_cycles.max(1);
+    let candidate_tsc = harvest_end_tsc.saturating_add(window_cycles);
+    let throughput = throughput_round_f64(
+        interval_equivalent_count(intervals, harvest_end_tsc, candidate_tsc),
+        INTERVAL_RECOVERY_WINDOW_S,
+    );
+    // During an active loan the donor is not expected to recover to full
+    // pre-harvest throughput within 1 ms; the throughput check owns the retained-capacity bound.
+    // Harvest events do not currently carry donor active-core count, so use the
+    // weakest active-core lower bound: a donor that transferred C cores had at
+    // least C+1 active cores if it remained runnable.
+    let retained_floor = if cores_transferred == 0 {
+        1.0
+    } else {
+        1.0 / (f64::from(cores_transferred) + 1.0)
+    };
+    let target = donor_throughput_pre as f64 * RECOVERY_THROUGHPUT_FRACTION * retained_floor;
+    if throughput as f64 >= target {
+        return (candidate_tsc, None);
+    }
+
+    // Fall back to point-completion recovery so sparse or non-overlapping
+    // interval streams still get the older grace-window behavior.
+    detect_recovery(donor_ts, harvest_end_tsc, donor_throughput_pre, tsc_freq_hz)
 }
 
 // ---------------------------------------------------------------------------
@@ -583,7 +765,9 @@ fn parse_raw_harvest(v: &Value) -> Option<RawHarvestEvent> {
 fn parse_workload_metric(v: &Value) -> Option<WorkloadMetricRecord> {
     Some(WorkloadMetricRecord {
         target: v.get("target")?.as_str()?.to_string(),
+        rdtsc_at_emit: v.get("rdtsc_at_emit").and_then(|v| v.as_u64()).unwrap_or(0),
         submit_tsc: v.get("submit_tsc")?.as_u64()?,
+        exec_start_tsc: v.get("exec_start_tsc")?.as_u64()?,
         exec_end_tsc: v.get("exec_end_tsc")?.as_u64()?,
         reply_tsc: v.get("reply_tsc")?.as_u64()?,
     })
@@ -709,11 +893,18 @@ mod tests {
         write_telemetry(&d, "");
 
         let events = derive_enriched_events(&d).expect("derive");
-        assert!(events.is_empty(), "expected 0 enriched events, got {}", events.len());
+        assert!(
+            events.is_empty(),
+            "expected 0 enriched events, got {}",
+            events.len()
+        );
 
         let path = write_enriched_events(&d, &events).expect("write");
         let contents = fs::read_to_string(&path).expect("read enriched file");
-        assert!(contents.is_empty(), "expected empty file, got: {contents:?}");
+        assert!(
+            contents.is_empty(),
+            "expected empty file, got: {contents:?}"
+        );
 
         let _ = fs::remove_dir_all(&d);
     }
@@ -744,11 +935,11 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Build a synthetic telemetry stream: one real harvest event from donor
-    /// VM 0 (lc_microservice → target prefix `lc_`), with known pre/during/post
-    /// metric counts. Throughput math is deterministic at 3 GHz.
+    /// Build a telemetry stream with driver-owned workload metrics plus one
+    /// real harvest event from donor VM 0 (lc_microservice → target prefix
+    /// `lc_`). Throughput math is deterministic at 3 GHz.
     #[test]
-    fn synthetic_harvest_throughputs_match() {
+    fn driver_metric_harvest_throughputs_match() {
         let d = fresh_dir("synth");
         write_manifest(&d, Some(TEST_TSC_FREQ));
 
@@ -808,6 +999,59 @@ mod tests {
         assert_ne!(
             ev.recovery_point_tsc, HARVEST_RECOVERY_PENDING,
             "expected recovery detected, got PENDING"
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tpch_interval_metrics_cover_sparse_microsecond_harvest_window() {
+        let d = fresh_dir("tpch-interval");
+        write_manifest(&d, Some(TEST_TSC_FREQ));
+
+        let harvest_start: u64 = 10_000_000_000;
+        let harvest_end: u64 = harvest_start + 10_000;
+        let period = TEST_TSC_FREQ / 1_000; // 1 ms, 1000 qps.
+        let first_host_start = harvest_start - TEST_TSC_FREQ;
+        let mut lines = String::new();
+
+        for i in 0..2_000u64 {
+            let exec_start = i * period;
+            let exec_end = exec_start + period;
+            let host_end = first_host_start + (i + 1) * period;
+            let _ = writeln!(
+                lines,
+                r#"{{"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":{host_end},"target":"q1","query_id":{i},"rtt_ns":0,"submit_tsc":{exec_start},"exec_start_tsc":{exec_start},"exec_end_tsc":{exec_end},"reply_tsc":{exec_end}}}"#,
+            );
+        }
+
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"harvest_event","schema_version":1,"rdtsc_at_emit":1,"harvest_id":1,"harvest_start_tsc":{hs},"harvest_end_tsc":{he},"recovery_point_tsc":18446744073709551615,"donor_vm_id":1,"recipient_vm_id":0,"donor_throughput_pre":0,"donor_throughput_post":0,"stall_count":0,"donor_throughput_during":[0,0,0,0,0,0,0,0],"cores_transferred":1}}"#,
+            hs = harvest_start,
+            he = harvest_end,
+        );
+        write_telemetry(&d, &lines);
+
+        let events = derive_enriched_events(&d).expect("derive");
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert!(
+            (ev.donor_throughput_pre as i64 - 1000).abs() <= 1,
+            "pre throughput {} !~= 1000",
+            ev.donor_throughput_pre,
+        );
+        assert!(
+            ev.donor_throughput_during
+                .iter()
+                .all(|sample| *sample >= 900),
+            "during samples too low: {:?}",
+            ev.donor_throughput_during,
+        );
+        assert!(
+            ev.recovery_point_tsc <= harvest_end + period,
+            "expected interval-backed recovery within 1 ms, got delta {}",
+            ev.recovery_point_tsc.saturating_sub(harvest_end),
         );
 
         let _ = fs::remove_dir_all(&d);
@@ -888,7 +1132,10 @@ mod tests {
             "expected PENDING preserved, got {}",
             ev.recovery_point_tsc,
         );
-        assert_eq!(ev.recovery_not_detected_within_s, Some(DEFAULT_RECOVERY_GRACE_S));
+        assert_eq!(
+            ev.recovery_not_detected_within_s,
+            Some(DEFAULT_RECOVERY_GRACE_S)
+        );
 
         // And the serialized line contains the note field.
         let path = write_enriched_events(&d, &events).expect("write");

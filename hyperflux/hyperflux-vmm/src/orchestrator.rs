@@ -12,10 +12,14 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
+
+use fixedbitset::FixedBitSet;
+
+use hyperflux_common::telemetry::HarvestMechanism;
 
 use crate::control::{ControlPlane, VcpuState};
 
@@ -50,6 +54,15 @@ impl VmPriorityClass {
 
     pub fn can_preempt(self, donor: Self) -> bool {
         !matches!((self, donor), (Self::BestEffort, Self::LatencyCritical))
+    }
+
+    /// Latency-critical class predicate. Mirrors Caladan's `sd->is_lc` flag
+    /// used by `ias_kthread_score` at `ias.c:500`. Centralised here so the
+    /// idle-distribution scoring term (`is_lc * NCPU * 2`) stays in lock-step
+    /// with other LC-vs-BE policy branches.
+    #[inline]
+    pub fn is_lc(self) -> bool {
+        matches!(self, Self::LatencyCritical)
     }
 }
 
@@ -164,6 +177,18 @@ pub struct OrchestratorConfig {
     /// active-vCPU branch of `needs_cores` / `can_donate` / `grant_pressure_ns`.
     /// See [`QueueDelaySignal`]. Default is `OldestReadyMax`.
     pub queue_delay_signal: QueueDelaySignal,
+
+    /// Donation/Preemption A/B switch. When
+    /// [`HarvestMechanism::Preemption`] (default), Phase 3 of
+    /// [`Orchestrator::plan_reallocations_with_reserved`] uses the new
+    /// `select_donor_for_needer` preempt path: donor eligibility is purely
+    /// structural (`donatable_cores > 0`) and the delay signal is a sort
+    /// tiebreaker only — NOT a gate. When [`HarvestMechanism::Donation`]
+    /// (feature-gated behind `harvest-mechanism-donation`, ablation only),
+    /// Phase 3 falls back to the legacy `can_donate` path which also
+    /// requires the donor's own queue-delay to be below
+    /// `queue_delay_reclaim_threshold_ns`.
+    pub harvest_mechanism: HarvestMechanism,
 }
 
 impl Default for OrchestratorConfig {
@@ -184,6 +209,9 @@ impl Default for OrchestratorConfig {
             // the next tick.
             cooldown_ms: 500,
             queue_delay_signal: QueueDelaySignal::OldestReadyMax,
+            // Default to the new preempt path. `HarvestMechanism`
+            // implements `Default = Preemption` in `hyperflux-common`.
+            harvest_mechanism: HarvestMechanism::default(),
         }
     }
 }
@@ -384,6 +412,14 @@ impl VmMetrics {
     /// The delay comparison uses the configured signal — `OldestReadyMax`
     /// by default — so a single stuck worker on a donor-VM blocks donation
     /// even when the average looks calm.
+    ///
+    /// Retired from the default build. The preempt-mode policy
+    /// uses [`Self::is_eligible_donor`] / [`Self::donatable_cores`]
+    /// and consults the delay signal only as a sort tiebreaker inside
+    /// [`Orchestrator::select_donor_for_needer`]. This method is compiled in
+    /// only under the `harvest-mechanism-donation` feature so the legacy
+    /// donation branch remains buildable for preemption vs donation comparisons.
+    #[cfg(feature = "harvest-mechanism-donation")]
     pub fn can_donate(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
         self.active_core_count > self.guaranteed_cores
             && self.active_branch_delay_ns(signal) < threshold_ns
@@ -412,6 +448,25 @@ impl VmMetrics {
 
     pub fn surplus_cores(&self) -> usize {
         self.active_core_count.saturating_sub(self.guaranteed_cores)
+    }
+
+    /// Number of cores this VM can donate WITHOUT dropping below its
+    /// `guaranteed_cores` floor. An alias of [`Self::surplus_cores`]
+    /// that expresses the "structural donor eligibility" intent — the preempt
+    /// path (`select_donor_for_needer`) reads only this, never the delay
+    /// signal. Mirrors Caladan's `sd->threads_active - sd->threads_guaranteed`
+    /// at `ias.c:285` / `ias.c:502`.
+    #[inline]
+    pub fn donatable_cores(&self) -> usize {
+        self.active_core_count.saturating_sub(self.guaranteed_cores)
+    }
+
+    /// Structural donor eligibility: has surplus cores above
+    /// the guaranteed floor, nothing else. The delay signal is consulted ONLY
+    /// as a sort tiebreaker inside `select_donor_for_needer`, never as a gate.
+    #[inline]
+    pub fn is_eligible_donor(&self) -> bool {
+        self.donatable_cores() > 0
     }
 }
 
@@ -491,6 +546,149 @@ impl ReallocationDecision {
     }
 }
 
+/// Does the given VM "want more" cores on the current tick?
+///
+/// The predicate mirrors Caladan's precondition for joining the congested
+/// list at `ias.c:517` (`if (!congested_procs_nr) return NULL`) but is
+/// deliberately more permissive — a VM that is below its elastic ceiling
+/// (`num_vcpus`) AND has any runqueue work qualifies, even if its queue-delay
+/// signal has not yet crossed the `needs_cores` threshold. This lets the
+/// idle-distribution pass (`distribute_idle_cores`) push free-pool
+/// cores to VMs that could use them before they become congested.
+///
+/// Priority-class split:
+///
+/// * **BE**: `active < num_vcpus AND runqueue > 0` — a BE VM only wants
+///   more if it has work sitting in a runqueue. An idle BE VM draws no
+///   pool cores, keeping them available for LC SLA floors.
+/// * **LC**: `active < num_vcpus AND (runqueue > 0 OR active < guaranteed)` —
+///   an LC VM additionally wants more when it is below its guaranteed-cores
+///   floor, even if momentarily idle. This lets LC VMs boot up to their
+///   SLA floor on the free-core pool ahead of traffic arriving, mirroring
+///   Caladan's bias toward keeping LC processes at `threads_guaranteed`.
+#[inline]
+pub fn wants_more(vm: &VmMetrics) -> bool {
+    wants_more_effective(vm, 0)
+}
+
+/// Generalised [`wants_more`] that lets callers account for pool-core grants
+/// already emitted earlier on the same tick. `extra_granted` is the number
+/// of pool-activation decisions the current plan has issued for `vm` so
+/// far; the effective active-core count is `vm.active_core_count + extra`.
+///
+/// Kept package-private because the only caller is the multi-core Phase 2
+/// loop in `plan_reallocations_with_reserved`: the outer
+/// `wants_more(vm)` wrapper is the stable API.
+#[inline]
+fn wants_more_effective(vm: &VmMetrics, extra_granted: usize) -> bool {
+    let effective_active = vm.active_core_count + extra_granted;
+    if effective_active >= vm.num_vcpus {
+        return false;
+    }
+    if vm.priority.is_lc() {
+        vm.total_runqueue_depth > 0 || effective_active < vm.guaranteed_cores
+    } else {
+        vm.total_runqueue_depth > 0
+    }
+}
+
+/// Pick the next dormant vCPU on `vm` whose `vcpu_id` is not in `excluded`.
+///
+/// Mirrors [`VmMetrics::pick_dormant_vcpu`] but skips vCPUs that have
+/// already been allocated pool cores earlier in the current tick (tracked
+/// in `excluded`). Used by the Phase 2 loop so a single VM can claim
+/// multiple pool cores without aliasing on the stale pre-tick snapshot —
+/// `VmMetrics::vcpus` is not mutated as decisions are emitted.
+#[inline]
+fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Option<usize> {
+    vm.vcpus
+        .iter()
+        .filter(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
+        .map(|v| v.vcpu_id)
+        .find(|id| !excluded.contains(id))
+}
+
+/// Score a candidate VM for receiving a specific idle core, mirroring
+/// Caladan's `ias_kthread_score` at `deps/caladan/iokernel/ias.c:496-510`.
+///
+/// Terms (all weighted by `n_cores = active_core_limit` so that a weaker
+/// term cannot outweigh a stronger one at the per-VM / per-tick scales we
+/// operate on):
+///
+/// * `has_resv * n_cores * 4` — this VM reserved `core` for its
+///   `guaranteed_cores` floor. Dominant term: if ANY
+///   candidate reserved the specific core under evaluation, that candidate
+///   wins regardless of priority or burst. Matches `ias.c:506`.
+/// * `is_lc  * n_cores * 2` — priority tiebreaker. LC beats BE at equal
+///   reservation. Matches `ias.c:509`.
+/// * `burst_score = n_cores - max(active - guaranteed, 0)` — within the
+///   same (reservation, priority) bucket, VMs furthest below their
+///   guaranteed floor score highest. A VM at its burst ceiling scores less
+///   than one holding only its floor, preserving fairness across BE VMs.
+///   Matches `ias.c:496-505`.
+///
+/// `reserved_cores` is passed by reference rather than lived on
+/// [`VmMetrics`] because the reservation lives on [`fluxion::ManagedVm`] and
+/// VmMetrics is a tick-time snapshot — copying the bitmap into every
+/// snapshot would add allocator traffic on the hot path. Callers that do
+/// not track reservations (most unit tests) can pass an empty bitmap; the
+/// scoring degrades gracefully to `is_lc * n_cores * 2 + burst_score`.
+///
+/// Returns an `i32`; at realistic `active_core_limit` values (≤ 1024 in
+/// practice) the sum cannot overflow. `core` is compared against the
+/// bitmap's capacity via [`FixedBitSet::contains`] which returns `false`
+/// out-of-range — no panic on cores past the bitmap's width.
+pub fn score_vm_for_core(
+    vm: &VmMetrics,
+    reserved_cores: &FixedBitSet,
+    core: usize,
+    n_cores: usize,
+) -> i32 {
+    let has_resv = (core < reserved_cores.len() && reserved_cores.contains(core)) as i32;
+    let is_lc = vm.priority.is_lc() as i32;
+    let burst = vm.active_core_count.saturating_sub(vm.guaranteed_cores) as i32;
+    let burst_score = (n_cores as i32) - burst.max(0);
+    has_resv * (n_cores as i32) * 4 + is_lc * (n_cores as i32) * 2 + burst_score
+}
+
+/// Failure modes for [`Orchestrator::acquire_reserved_cores`].
+///
+/// Mirrors the `-ENOENT` branch in Caladan's `ias_attach` at `ias.c:149-154`
+/// where the global `ias_reserved_cores` bitmap cannot satisfy the requested
+/// `sd->threads_guaranteed` count — the attach is rejected, and the
+/// (partial) per-process bitmap is rolled back via `bitmap_xor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservedCoresError {
+    /// Fewer than `requested` unreserved cores exist among the caller's
+    /// candidate set. `available` is the count the scan managed to find
+    /// before running out of candidates.
+    NotEnoughUnreserved { requested: usize, available: usize },
+}
+
+impl ReservedCoresError {
+    /// Default capacity for the per-VM reserved-core bitmap returned by
+    /// [`Orchestrator::acquire_reserved_cores`]. Matches
+    /// `fluxion::managed_vm::RESERVED_CORES_CAPACITY`; kept in sync at this
+    /// layer so `hyperflux-vmm` doesn't need a fluxion dep.
+    pub const CAPACITY: usize = 256;
+}
+
+impl fmt::Display for ReservedCoresError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotEnoughUnreserved {
+                requested,
+                available,
+            } => write!(
+                f,
+                "not enough unreserved cores: requested {requested}, available {available}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReservedCoresError {}
+
 /// A record of a core allocation, for hysteresis tracking.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -532,7 +730,29 @@ pub struct Orchestrator {
     /// decisions that carry no donor (and therefore emit no `HarvestEvent`
     /// record). `RefCell` matches the single-threaded dedicated-core model
     /// used by `pair_cooldowns`.
-    free_core_pool: RefCell<Vec<usize>>,
+    ///
+    /// Stored as a [`FixedBitSet`] rather than `Vec<usize>` so
+    /// membership tests and reserved-affinity intersections collapse to a
+    /// single bitwise AND instead of O(N) linear probes. The set grows on
+    /// demand as cores are inserted — the orchestrator does not know
+    /// `managed_host_cores` at construction time, so callers (or the
+    /// dataplane's per-tick rebuild) implicitly size the bitmap.
+    free_core_pool: RefCell<FixedBitSet>,
+    /// Union of every attached VM's `reserved_cores` — the HyperFlux analogue
+    /// of Caladan's global `ias_reserved_cores` bitmap (`ias.c:140`).
+    ///
+    /// Each bit set here means "some attached VM has reserved this core as
+    /// part of its `guaranteed_cores` floor". By
+    /// invariant, reserved sets are disjoint across VMs, so the bit count is
+    /// exactly `∑ guaranteed_cores` over currently-attached VMs.
+    ///
+    /// Mutated by [`Self::acquire_reserved_cores`] at attach and
+    /// [`Self::release_reserved_cores`] at detach. `RefCell` matches the
+    /// single-threaded dedicated-core model used by `free_core_pool` and
+    /// `pair_cooldowns`. The bitmap grows on demand via
+    /// `FixedBitSet::grow_and_insert`, so the orchestrator does not need to
+    /// know `managed_host_cores` at construction time.
+    ias_reserved_cores: RefCell<FixedBitSet>,
 }
 
 impl Orchestrator {
@@ -542,7 +762,16 @@ impl Orchestrator {
             config,
             core_allocations: Vec::new(),
             pair_cooldowns: RefCell::new(HashMap::new()),
-            free_core_pool: RefCell::new(Vec::new()),
+            // Start with a zero-width bitmap; grows on first insert via
+            // `FixedBitSet::grow_and_insert` in `return_core_to_pool` /
+            // `set_free_pool`. The dataplane's per-tick rebuild quickly
+            // saturates capacity to `managed_host_cores`.
+            free_core_pool: RefCell::new(FixedBitSet::new()),
+            // Start empty; grows on demand as VMs attach and reserve cores
+            // (see `acquire_reserved_cores`). Mirrors `free_core_pool`'s
+            // "orchestrator does not know managed_host_cores at construction
+            // time" model.
+            ias_reserved_cores: RefCell::new(FixedBitSet::new()),
         }
     }
 
@@ -615,6 +844,11 @@ impl Orchestrator {
         metrics
     }
 
+    /// Feature-gated alongside [`VmMetrics::can_donate`]. The only
+    /// caller is the `HarvestMechanism::Donation` legacy branch of
+    /// [`Self::plan_reallocations_with_reserved`], which is itself gated
+    /// behind `harvest-mechanism-donation`.
+    #[cfg(feature = "harvest-mechanism-donation")]
     pub fn can_vm_donate(&self, metrics: &VmMetrics) -> bool {
         metrics.can_donate(
             self.config.queue_delay_reclaim_threshold_ns,
@@ -645,20 +879,93 @@ impl Orchestrator {
         })
     }
 
+    /// Pick the least-disruptive donor for `needer` under the preempt
+    /// mechanism. Eligibility is purely structural: any VM with
+    /// `donatable_cores > 0` whose priority permits preemption and whose
+    /// directed pair with the needer is not in cooldown. The donor's own
+    /// queue-delay does NOT gate eligibility — that was the `can_donate`
+    /// conjunct that prevented BE from donating in the Donation era (task
+    /// history).
+    ///
+    /// Sort order: primary `grant_pressure_ns` ascending
+    /// (least-congested donor first — smaller disruption cost), tiebreak on
+    /// `donatable_cores` descending (donor with more surplus is preferred —
+    /// preserves more buffer). Mirrors Caladan's disruption-minimisation
+    /// posture inside an already-priority-filtered candidate set.
+    ///
+    /// `used_donors` carries the donor `vm_id`s already consumed on the
+    /// current tick so a single donor can contribute at most one core per
+    /// tick (matches the legacy `donor_idx += 1` semantics). The function
+    /// also enforces `min_hold_time` on the donor's selected core; a failed
+    /// hold-time check returns `None` rather than probing the next-best
+    /// donor — matches the legacy Phase 3 shape where the policy yields
+    /// this tick and retries next tick.
+    pub(crate) fn select_donor_for_needer<'a>(
+        &self,
+        needer: &VmMetrics,
+        vms: &'a [VmMetrics],
+        now: Instant,
+        used_donors: &HashSet<usize>,
+    ) -> Option<(&'a VmMetrics, usize, usize)> {
+        let pair_cooldown = Duration::from_millis(self.config.cooldown_ms);
+        let signal = self.config.queue_delay_signal;
+        let pair_cooldowns = self.pair_cooldowns.borrow();
+
+        let mut candidates: Vec<&'a VmMetrics> = vms
+            .iter()
+            .filter(|d| d.vm_id != needer.vm_id)
+            .filter(|d| !used_donors.contains(&d.vm_id))
+            .filter(|d| d.donatable_cores() > 0)
+            .filter(|d| needer.can_receive_preempted_core_from(d))
+            .filter(|d| {
+                let pair_key = (d.vm_id, needer.vm_id);
+                match pair_cooldowns.get(&pair_key) {
+                    Some(&ts) => now.duration_since(ts) >= pair_cooldown,
+                    None => true,
+                }
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Pressure-asc → surplus-desc tiebreak. The delay
+        // signal is an ORDERING input, not an ELIGIBILITY gate.
+        candidates.sort_by(|a, b| {
+            a.grant_pressure_ns(signal)
+                .cmp(&b.grant_pressure_ns(signal))
+                .then_with(|| b.donatable_cores().cmp(&a.donatable_cores()))
+        });
+
+        let donor = candidates[0];
+        let donor_vcpu = donor.pick_donor_vcpu()?;
+        let core_id = donor
+            .vcpus
+            .iter()
+            .find(|v| v.vcpu_id == donor_vcpu)
+            .and_then(|v| v.core_id)?;
+        if !self.core_meets_min_hold_time(core_id, now) {
+            return None;
+        }
+        Some((donor, donor_vcpu, core_id))
+    }
+
     /// Push a physical core into the free-core pool.
     ///
     /// Called by the dataplane (or tests) when a core becomes unowned — for
     /// example, after a voluntary park transitions a VM's
     /// `active_core_count` to 0. Does NOT emit any harvest event: a pool
     /// entry has no donor to attribute harm to. Idempotent with respect to
-    /// duplicates: the dataplane's per-tick [`set_free_pool`] rebuild is the
-    /// primary mechanism and clears the pool anyway; this method is exposed
-    /// for direct-pushes and unit-test scenarios.
+    /// duplicates: the bitmap repr makes re-insertion a no-op at the bit
+    /// level. The dataplane's per-tick [`set_free_pool`] rebuild is the
+    /// primary mechanism and clears the bitmap anyway; this method is
+    /// exposed for direct-pushes and unit-test scenarios.
     pub fn return_core_to_pool(&self, core_id: usize) {
         let mut pool = self.free_core_pool.borrow_mut();
-        if !pool.contains(&core_id) {
-            pool.push(core_id);
-        }
+        // Grow the bitmap on demand — `FixedBitSet::grow_and_insert` is the
+        // standard pattern for "set this bit, extending if needed".
+        pool.grow_and_insert(core_id);
     }
 
     /// Pop a core from the free-core pool, if any are available.
@@ -667,8 +974,16 @@ impl Orchestrator {
     /// falling through to the donor-hunt loop. Returns `None` when the pool
     /// is empty (i.e. every managed core is currently owned by some VM's
     /// Active/Parking vCPU).
+    ///
+    /// Returns the lowest set bit (deterministic core-id order). The old
+    /// `Vec::pop` LIFO behaviour is not observable externally — callers
+    /// treat the pool as a set, and the in-tree `orchestrator_free_pool_tests`
+    /// suite does not assume any particular draining order.
     pub fn try_take_core_from_pool(&self) -> Option<usize> {
-        self.free_core_pool.borrow_mut().pop()
+        let mut pool = self.free_core_pool.borrow_mut();
+        let first = pool.ones().next()?;
+        pool.remove(first);
+        Some(first)
     }
 
     /// Replace the free-core pool with the given set of unowned cores.
@@ -680,16 +995,113 @@ impl Orchestrator {
     pub fn set_free_pool<I: IntoIterator<Item = usize>>(&self, cores: I) {
         let mut pool = self.free_core_pool.borrow_mut();
         pool.clear();
-        pool.extend(cores);
-        // Deduplicate in case the caller passed a set with repeats; cheap
-        // for the small managed-pool sizes HyperFlux targets.
-        pool.sort_unstable();
-        pool.dedup();
+        for core in cores {
+            // `grow_and_insert` handles the "bit exceeds current capacity"
+            // case and deduplicates repeats implicitly (setting an already-
+            // set bit is a no-op).
+            pool.grow_and_insert(core);
+        }
     }
 
     /// Current number of cores in the free-core pool. Test-facing observability.
     pub fn free_core_pool_len(&self) -> usize {
-        self.free_core_pool.borrow().len()
+        self.free_core_pool.borrow().count_ones(..)
+    }
+
+    /// Reserve `count` physical cores from `candidate_cores` for a newly-
+    /// attaching VM, mirroring Caladan's `ias_attach` bitmap plumbing
+    /// (`deps/caladan/iokernel/ias.c:132-155`).
+    ///
+    /// Iterates `candidate_cores` in the order given, picking the first
+    /// `count` cores not yet set in [`Self::ias_reserved_cores`]. On success,
+    /// returns a [`FixedBitSet`] sized to [`ReservedCoresError::CAPACITY`]
+    /// (i.e. the caller's `RESERVED_CORES_CAPACITY`-wide ManagedVm field) with
+    /// exactly `count` bits set, AND marks those same bits in the orchestrator-
+    /// global bitmap so subsequent attaches cannot double-reserve.
+    ///
+    /// Fails with `Err(ReservedCoresError::NotEnoughUnreserved { .. })` when
+    /// fewer than `count` unreserved candidates exist; the global bitmap is
+    /// left untouched on failure (matches Caladan's `bitmap_xor`-rollback
+    /// shape at `ias.c:149-154`).
+    ///
+    /// `count == 0` is a no-op that returns an empty bitmap without growing
+    /// the global set.
+    pub fn acquire_reserved_cores(
+        &self,
+        count: usize,
+        candidate_cores: &[usize],
+    ) -> Result<FixedBitSet, ReservedCoresError> {
+        // Work on a scratch copy so the rollback semantics ("global untouched
+        // on failure") are automatic — we only commit at the end.
+        let mut global = self.ias_reserved_cores.borrow_mut();
+        let mut assigned = FixedBitSet::with_capacity(ReservedCoresError::CAPACITY);
+        if count == 0 {
+            return Ok(assigned);
+        }
+        let mut picks = Vec::with_capacity(count);
+        for &core in candidate_cores {
+            // `candidate_cores` may exceed `global`'s current width — grow
+            // before testing so `contains` does not trip the out-of-range
+            // branch.
+            if core >= global.len() {
+                global.grow(core + 1);
+            }
+            if !global.contains(core) && !picks.contains(&core) {
+                picks.push(core);
+                if picks.len() == count {
+                    break;
+                }
+            }
+        }
+        if picks.len() < count {
+            return Err(ReservedCoresError::NotEnoughUnreserved {
+                requested: count,
+                available: picks.len(),
+            });
+        }
+        for core in picks {
+            global.insert(core);
+            // Same capacity-grow logic for the per-VM bitmap: the caller
+            // allocates `RESERVED_CORES_CAPACITY` bits but a pathological
+            // `candidate_cores` value past that bound must still be
+            // representable.
+            if core >= assigned.len() {
+                assigned.grow(core + 1);
+            }
+            assigned.insert(core);
+        }
+        Ok(assigned)
+    }
+
+    /// Release a VM's reserved bits back to the orchestrator-global bitmap,
+    /// clearing each set bit of `vm_reserved` from
+    /// [`Self::ias_reserved_cores`]. Mirrors the `bitmap_xor(ias_reserved_cores,
+    /// ias_reserved_cores, sd->reserved_cores, NCPU)` line at Caladan
+    /// `ias.c:175-176`.
+    ///
+    /// Called on VM detach. Idempotent: clearing a bit that was never set is
+    /// a no-op.
+    pub fn release_reserved_cores(&self, vm_reserved: &FixedBitSet) {
+        let mut global = self.ias_reserved_cores.borrow_mut();
+        for core in vm_reserved.ones() {
+            if core < global.len() {
+                global.remove(core);
+            }
+        }
+    }
+
+    /// Number of cores currently marked in the orchestrator-global
+    /// `ias_reserved_cores`. Test-facing observability; mirrors
+    /// [`Self::free_core_pool_len`].
+    pub fn ias_reserved_cores_len(&self) -> usize {
+        self.ias_reserved_cores.borrow().count_ones(..)
+    }
+
+    /// Is the given core currently reserved by some attached VM? Test-facing
+    /// observability.
+    pub fn ias_reserved_contains(&self, core: usize) -> bool {
+        let bitmap = self.ias_reserved_cores.borrow();
+        core < bitmap.len() && bitmap.contains(core)
     }
 
     /// Run one iteration of the reallocation policy.
@@ -711,6 +1123,28 @@ impl Orchestrator {
     /// do NOT record into `pair_cooldowns` — there is no donor, so there is
     /// no pair to suppress.
     pub fn plan_reallocations(&self, vm_metrics: &[VmMetrics]) -> Vec<ReallocationDecision> {
+        // Thin wrapper that defers to `plan_reallocations_with_reserved` with
+        // an empty reservation map. Kept for tests and callers that do not
+        // thread per-VM `reserved_cores` bitmaps through; the scoring
+        // function degrades to `is_lc + burst_score` under an empty bitmap
+        // (see `score_vm_for_core`), so the distribute-idle pass still
+        // orders candidates correctly without reservation affinity.
+        self.plan_reallocations_with_reserved(vm_metrics, &HashMap::new())
+    }
+
+    /// Identical to [`Self::plan_reallocations`] but threads per-VM
+    /// `reserved_cores` bitmaps through to the idle-distribution scoring
+    /// function. `reserved_by_vm` maps `vm_id →
+    /// &reserved_cores`; VMs absent from the map are scored as if they have
+    /// an empty reservation. Called by the dataplane tick with the live
+    /// [`fluxion::ManagedVm::reserved_cores`] references; called with
+    /// `&HashMap::new()` by `plan_reallocations` for backward-compatible
+    /// callers.
+    pub fn plan_reallocations_with_reserved(
+        &self,
+        vm_metrics: &[VmMetrics],
+        reserved_by_vm: &HashMap<usize, &FixedBitSet>,
+    ) -> Vec<ReallocationDecision> {
         let mut decisions = Vec::new();
         let now = Instant::now();
         let pair_cooldown = Duration::from_millis(self.config.cooldown_ms);
@@ -731,6 +1165,13 @@ impl Orchestrator {
             })
             .collect();
 
+        // The `donors` Vec is ONLY consumed by the legacy donation
+        // branch (`harvest_mechanism == HarvestMechanism::Donation`, gated
+        // behind `harvest-mechanism-donation`). Under the default preempt-mode build
+        // the donor-hunt loop calls `select_donor_for_needer` which filters
+        // on `donatable_cores > 0` directly against `vm_metrics`, so we skip
+        // the allocation entirely.
+        #[cfg(feature = "harvest-mechanism-donation")]
         let mut donors: Vec<&VmMetrics> = vm_metrics
             .iter()
             .filter(|m| self.can_vm_donate(m))
@@ -741,8 +1182,12 @@ impl Orchestrator {
             b.priority
                 .grant_rank()
                 .cmp(&a.priority.grant_rank())
-                .then_with(|| b.grant_pressure_ns(signal).cmp(&a.grant_pressure_ns(signal)))
+                .then_with(|| {
+                    b.grant_pressure_ns(signal)
+                        .cmp(&a.grant_pressure_ns(signal))
+                })
         });
+        #[cfg(feature = "harvest-mechanism-donation")]
         donors.sort_by(|a, b| self.donor_sort_order(a, b));
 
         // ── Phase 1: Drain the free-core pool (pool activations) ──
@@ -756,10 +1201,9 @@ impl Orchestrator {
         // dormant vCPU and headroom below its num_vcpus ceiling, pop one
         // core from the pool. Needers that received a pool core are tagged
         // in `satisfied_by_pool` so the donor-hunt loop below skips them.
-        let mut satisfied_by_pool: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        let mut satisfied_by_pool: HashSet<usize> = HashSet::new();
         for needer in &needers {
-            if self.free_core_pool.borrow().is_empty() {
+            if self.free_core_pool.borrow().is_clear() {
                 break;
             }
             // Needer must have a dormant vCPU to activate and must not be
@@ -782,85 +1226,246 @@ impl Orchestrator {
             satisfied_by_pool.insert(needer.vm_id);
         }
 
-        // ── Phase 2: Match donors to (remaining) needers ──
-        let mut donor_idx = 0;
-        for needer in &needers {
-            // Skip needers already satisfied by the pool on this tick.
-            if satisfied_by_pool.contains(&needer.vm_id) {
-                continue;
+        // ── Phase 2: Distribute idle cores to "wants-more" VMs ──
+        //
+        // Whatever Phase 1 could not drain — either because no congested
+        // needer wanted it, or because every congested needer had no dormant
+        // vCPU / was at its ceiling — is now offered to VMs that `wants_more`
+        // (have dormant vCPUs and runqueue work, or LC below the guaranteed
+        // floor). For each remaining pool core we pick the highest-scoring
+        // VM per `score_vm_for_core`, mirroring Caladan's
+        // `ias_sched_poll:642-648` idle-distribution loop + `ias_kthread_score`
+        // at `ias.c:496-510`.
+        //
+        // Early-return on an empty pool — the
+        // per-tick-deterministic path when VMs have reached their natural
+        // active size. Warmup grace does not gate pool
+        // activations (no donor, no harvest), so we reuse the `needers`
+        // warmup filter only — VMs outside the needers set are still
+        // eligible for distribute. This pass runs strictly between
+        // Phase 1 and Phase 3 (preempt), so a wants-more candidate cannot
+        // cause a preemption this tick.
+        //
+        // Multi-core grant: a single VM may claim multiple pool cores on the
+        // same tick (Caladan's `ias_sched_poll` gives multiple idle cores to
+        // a congested LC in a single poll; the old one-per-VM gate was
+        // conservative). To avoid the `pick_dormant_vcpu` aliasing problem
+        // on the stale pre-tick snapshot (`VmMetrics::vcpus` is not mutated
+        // as decisions are emitted), we track the specific vCPU IDs
+        // consumed this tick per VM in `consumed_dormant`, and compute the
+        // effective active-core count as
+        // `vm.active_core_count + consumed_dormant[vm].len()` when
+        // re-evaluating `wants_more`, the num_vcpus ceiling, and
+        // `can_vm_receive_more`. `satisfied_by_pool` still gates Phase 3
+        // preemption: once any pool core has reached a VM on this tick, we
+        // do not also preempt donors on its behalf.
+        if !self.free_core_pool.borrow().is_clear() {
+            let n_cores = self.config.active_core_limit;
+            // Snapshot pool cores in deterministic (bitmap) order; we mutate
+            // the pool inside the loop as we allocate.
+            let pool_snapshot: Vec<usize> = self.free_core_pool.borrow().ones().collect();
+            let empty_reserved = FixedBitSet::new();
+            let empty_consumed: HashSet<usize> = HashSet::new();
+            let mut consumed_dormant: HashMap<usize, HashSet<usize>> = HashMap::new();
+            // Seed `consumed_dormant` from Phase 1 grants so a needer that
+            // already took a pool core can still claim additional cores in
+            // Phase 2 without aliasing on its first dormant vCPU.
+            for d in &decisions {
+                if d.from_pool {
+                    consumed_dormant
+                        .entry(d.recipient_vm)
+                        .or_default()
+                        .insert(d.recipient_vcpu);
+                }
             }
-            if donor_idx >= donors.len() {
-                break;
+            let active_limit = self.config.active_core_limit;
+            for core in pool_snapshot {
+                let best_vm = vm_metrics
+                    .iter()
+                    .filter(|vm| {
+                        let granted = consumed_dormant
+                            .get(&vm.vm_id)
+                            .map(|s| s.len())
+                            .unwrap_or(0);
+                        wants_more_effective(vm, granted)
+                    })
+                    .filter(|vm| {
+                        let granted = consumed_dormant
+                            .get(&vm.vm_id)
+                            .map(|s| s.len())
+                            .unwrap_or(0);
+                        vm.active_core_count + granted < vm.num_vcpus.min(active_limit)
+                    })
+                    .filter(|vm| {
+                        let consumed = consumed_dormant.get(&vm.vm_id).unwrap_or(&empty_consumed);
+                        pick_dormant_vcpu_excluding(vm, consumed).is_some()
+                    })
+                    .max_by_key(|vm| {
+                        let resv = reserved_by_vm
+                            .get(&vm.vm_id)
+                            .copied()
+                            .unwrap_or(&empty_reserved);
+                        score_vm_for_core(vm, resv, core, n_cores)
+                    });
+                let Some(best_vm) = best_vm else {
+                    // No candidate wants this core. Leave it in the pool for
+                    // the next tick; do NOT `break` because a later core (in
+                    // the deterministic iteration order) may still match a
+                    // candidate if, e.g., reserved affinity bits differ per
+                    // core.
+                    continue;
+                };
+                // Safe: `pick_dormant_vcpu_excluding().is_some()` verified above.
+                let consumed = consumed_dormant
+                    .get(&best_vm.vm_id)
+                    .unwrap_or(&empty_consumed);
+                let recipient_vcpu = pick_dormant_vcpu_excluding(best_vm, consumed)
+                    .expect("filter asserts dormant vCPU present");
+                let recipient_vm_id = best_vm.vm_id;
+                decisions.push(ReallocationDecision::pool_activation(
+                    recipient_vm_id,
+                    recipient_vcpu,
+                    core,
+                ));
+                consumed_dormant
+                    .entry(recipient_vm_id)
+                    .or_default()
+                    .insert(recipient_vcpu);
+                satisfied_by_pool.insert(recipient_vm_id);
+                self.free_core_pool.borrow_mut().remove(core);
             }
+        }
 
-            let donor = donors[donor_idx];
-
-            // Skip if donor and needer are the same VM
-            if donor.vm_id == needer.vm_id {
-                donor_idx += 1;
+        // ── Phase 3: Match donors to (remaining) needers ──
+        //
+        // The default build runs ONLY the preempt path.
+        // The legacy donation branch is feature-gated behind
+        // `harvest-mechanism-donation` and is reached only when the operator
+        // explicitly sets `harvest_mechanism = HarvestMechanism::Donation`
+        // under that feature — kept for preemption vs donation comparisons.
+        #[cfg(feature = "harvest-mechanism-donation")]
+        if matches!(self.config.harvest_mechanism, HarvestMechanism::Donation) {
+            // Legacy donation path. The original Phase 3: iterate over
+            // `can_donate`-filtered donors sorted by donor_sort_order and
+            // match them greedily to needers. Retained verbatim (modulo
+            // formatting) for A/B evaluation against the new preempt path.
+            let mut donor_idx = 0;
+            for needer in &needers {
+                // Skip needers already satisfied by the pool on this tick.
+                if satisfied_by_pool.contains(&needer.vm_id) {
+                    continue;
+                }
                 if donor_idx >= donors.len() {
                     break;
                 }
-                continue;
-            }
 
-            // Best-effort VMs must not preempt latency-critical donors.
-            if !needer.can_receive_preempted_core_from(donor) {
-                donor_idx += 1;
-                continue;
-            }
+                let donor = donors[donor_idx];
 
-            // Check hysteresis: don't preempt recently assigned cores
-            let donor_vcpu = match donor.pick_donor_vcpu() {
-                Some(v) => v,
-                None => {
+                // Skip if donor and needer are the same VM
+                if donor.vm_id == needer.vm_id {
+                    donor_idx += 1;
+                    if donor_idx >= donors.len() {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Best-effort VMs must not preempt latency-critical donors.
+                if !needer.can_receive_preempted_core_from(donor) {
                     donor_idx += 1;
                     continue;
                 }
-            };
 
-            // Safely find the vCPU by ID (vcpu_id may not equal Vec index)
-            let core_id = match donor.vcpus.iter().find(|v| v.vcpu_id == donor_vcpu) {
-                Some(v) => match v.core_id {
-                    Some(c) => c,
+                // Check hysteresis: don't preempt recently assigned cores
+                let donor_vcpu = match donor.pick_donor_vcpu() {
+                    Some(v) => v,
                     None => {
                         donor_idx += 1;
                         continue;
                     }
-                },
-                None => {
+                };
+
+                // Safely find the vCPU by ID (vcpu_id may not equal Vec index)
+                let core_id = match donor.vcpus.iter().find(|v| v.vcpu_id == donor_vcpu) {
+                    Some(v) => match v.core_id {
+                        Some(c) => c,
+                        None => {
+                            donor_idx += 1;
+                            continue;
+                        }
+                    },
+                    None => {
+                        donor_idx += 1;
+                        continue;
+                    }
+                };
+
+                // Check minimum hold time
+                if !self.core_meets_min_hold_time(core_id, now) {
                     donor_idx += 1;
                     continue;
                 }
-            };
 
-            // Check minimum hold time
-            if !self.core_meets_min_hold_time(core_id, now) {
+                // Check needer has a dormant vCPU to activate
+                let recipient_vcpu = match needer.pick_dormant_vcpu() {
+                    Some(v) => v,
+                    None => continue, // No available vCPU to activate
+                };
+
+                // Check max cores constraint for recipient
+                if !self.can_vm_receive_more(needer) {
+                    continue;
+                }
+
+                // Pair-level cooldown check: suppress the same (donor, recipient)
+                // directed pair for `cooldown_ms` after a completed transfer to
+                // prevent oscillation when needer pressure dips briefly and recovers.
+                let pair_key = (donor.vm_id, needer.vm_id);
+                if let Some(&cooldown_start) = self.pair_cooldowns.borrow().get(&pair_key) {
+                    if now.duration_since(cooldown_start) < pair_cooldown {
+                        donor_idx += 1;
+                        continue;
+                    }
+                }
+
+                decisions.push(ReallocationDecision::harvest(
+                    donor.vm_id,
+                    donor_vcpu,
+                    needer.vm_id,
+                    recipient_vcpu,
+                    core_id,
+                ));
+
+                // Record the pair so subsequent calls within the cooldown window
+                // are suppressed.
+                self.pair_cooldowns.borrow_mut().insert(pair_key, now);
+
                 donor_idx += 1;
-                continue;
             }
 
-            // Check needer has a dormant vCPU to activate
-            let recipient_vcpu = match needer.pick_dormant_vcpu() {
-                Some(v) => v,
-                None => continue, // No available vCPU to activate
-            };
+            return decisions;
+        }
 
-            // Check max cores constraint for recipient
+        // Preempt path (default): donor eligibility is purely structural
+        // (`donatable_cores > 0`); `select_donor_for_needer` orders candidates
+        // by ascending grant_pressure_ns and descending donatable_cores.
+        let mut used_donors: HashSet<usize> = HashSet::new();
+        for needer in &needers {
+            if satisfied_by_pool.contains(&needer.vm_id) {
+                continue;
+            }
+            // Needer must have a dormant vCPU and room below its ceiling.
+            let Some(recipient_vcpu) = needer.pick_dormant_vcpu() else {
+                continue;
+            };
             if !self.can_vm_receive_more(needer) {
                 continue;
             }
-
-            // Pair-level cooldown check: suppress the same (donor, recipient)
-            // directed pair for `cooldown_ms` after a completed transfer to
-            // prevent oscillation when needer pressure dips briefly and recovers.
-            let pair_key = (donor.vm_id, needer.vm_id);
-            if let Some(&cooldown_start) = self.pair_cooldowns.borrow().get(&pair_key) {
-                if now.duration_since(cooldown_start) < pair_cooldown {
-                    donor_idx += 1;
-                    continue;
-                }
-            }
+            let Some((donor, donor_vcpu, core_id)) =
+                self.select_donor_for_needer(needer, vm_metrics, now, &used_donors)
+            else {
+                continue;
+            };
 
             decisions.push(ReallocationDecision::harvest(
                 donor.vm_id,
@@ -869,12 +1474,10 @@ impl Orchestrator {
                 recipient_vcpu,
                 core_id,
             ));
-
-            // Record the pair so subsequent calls within the cooldown window
-            // are suppressed.
-            self.pair_cooldowns.borrow_mut().insert(pair_key, now);
-
-            donor_idx += 1;
+            self.pair_cooldowns
+                .borrow_mut()
+                .insert((donor.vm_id, needer.vm_id), now);
+            used_donors.insert(donor.vm_id);
         }
 
         decisions
@@ -996,6 +1599,9 @@ mod tests {
         assert!(!metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
     }
 
+    // `can_donate` is gated behind `harvest-mechanism-donation`.
+    // The two tests that exercise it directly are feature-gated alongside.
+    #[cfg(feature = "harvest-mechanism-donation")]
     #[test]
     fn test_can_donate_when_surplus_and_low_delay() {
         let vcpus = vec![
@@ -1010,6 +1616,7 @@ mod tests {
         assert!(metrics.can_donate(1_000, QueueDelaySignal::OldestReadyMax)); // 2 active, floor 1
     }
 
+    #[cfg(feature = "harvest-mechanism-donation")]
     #[test]
     fn test_cannot_donate_at_min_cores() {
         let vcpus = vec![make_active_vcpu(0, 0, 100, 0)];
@@ -1320,6 +1927,12 @@ mod tests {
     /// one bad worker at 20 µs blocks donation even when the VM's
     /// other vCPUs are calm — this is the key regression the averaged signal
     /// introduced (a stuck worker was invisible to `can_donate`).
+    ///
+    /// Gated with `can_donate`. The preempt path does not consult
+    /// the delay signal for eligibility, so this regression surface is moot
+    /// under the default mechanism and the test only runs when the legacy
+    /// donation surface is reintroduced via `harvest-mechanism-donation`.
+    #[cfg(feature = "harvest-mechanism-donation")]
     #[test]
     fn test_can_donate_blocked_by_high_max() {
         let vcpus = vec![
@@ -1408,5 +2021,587 @@ mod tests {
         // The averaged signal dilutes to 125_000 ns on the same input —
         // confirm MAX preserves the full 500 µs signal.
         assert_eq!(metrics.avg_queue_delay_ns, 125_000);
+    }
+
+    // ───────────────────────────────────────────────────────────────
+    // distribute_idle_cores + score_vm_for_core
+    //
+    // Pins Phase 2 of `plan_reallocations` (the NEW idle-distribution
+    // pass) against its contract. Each test
+    // exercises a distinct decision branch:
+    //
+    //   - LC beats BE when both want more (priority term)
+    //   - reserved affinity beats priority (reservation term)
+    //   - VM with runqueue=0 is excluded from candidates (wants_more)
+    //   - lower burst (closer to guaranteed floor) wins at tie
+    //   - empty pool ⇒ no-op (early return)
+    //
+    // The tests call `plan_reallocations_with_reserved` directly so the
+    // per-VM reservation map can be asserted against `score_vm_for_core`.
+    // ───────────────────────────────────────────────────────────────
+
+    /// Build a minimal VmMetrics with one active vCPU + one dormant vCPU,
+    /// configurable priority / guaranteed / runqueue. The active vCPU has
+    /// `queue_delay_ns = 0` so it does NOT trip `needs_cores` — this keeps
+    /// the VM out of Phase 1's `needers` set and forces the distribute
+    /// path to be the one under test.
+    fn c2_vm(
+        vm_id: usize,
+        priority: VmPriorityClass,
+        guaranteed_cores: usize,
+        active_core: usize,
+        runqueue: u32,
+    ) -> VmMetrics {
+        VmMetrics::from_vcpus_with_priority_and_scheduling(
+            vm_id,
+            priority,
+            VmSchedulingConfig {
+                guaranteed_cores,
+                initial_cores: 1,
+            },
+            2,
+            vec![
+                make_active_vcpu(0, active_core, 0, runqueue),
+                make_dormant_vcpu(1),
+            ],
+        )
+    }
+
+    /// Two wants-more VMs, equal reservation (none), differ only in
+    /// priority. LC must win the pool core via the `is_lc * n_cores * 2`
+    /// scoring term (Caladan `ias.c:509`).
+    #[test]
+    fn test_distribute_activates_highest_scoring_vm() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(42);
+
+        let be = c2_vm(0, VmPriorityClass::BestEffort, 0, 10, 3);
+        let lc = c2_vm(1, VmPriorityClass::LatencyCritical, 0, 11, 3);
+
+        let decisions = orch.plan_reallocations_with_reserved(&[be, lc], &HashMap::new());
+        assert_eq!(decisions.len(), 1, "expected 1 pool activation");
+        let d = &decisions[0];
+        assert!(d.from_pool, "distribute must emit a pool activation");
+        assert_eq!(d.recipient_vm, 1, "LC must win over BE when both want more");
+        assert_eq!(d.core_id, 42);
+        assert_eq!(orch.free_core_pool_len(), 0);
+    }
+
+    /// Two wants-more BE VMs, identical priority. One VM has the
+    /// pool core in its `reserved_cores` bitmap — the reservation-affinity
+    /// term dominates (`has_resv * n_cores * 4`), so that VM wins even
+    /// though priority is equal. Mirrors Caladan `ias.c:506`.
+    #[test]
+    fn test_distribute_prefers_reserved_affinity() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(7);
+
+        let vm_a = c2_vm(0, VmPriorityClass::BestEffort, 0, 20, 2);
+        let vm_b = c2_vm(1, VmPriorityClass::BestEffort, 0, 21, 2);
+
+        // VM 1 reserved core 7; VM 0 reserved nothing.
+        let mut reserved_b = FixedBitSet::with_capacity(64);
+        reserved_b.insert(7);
+        let reserved_a = FixedBitSet::with_capacity(64);
+        let mut map: HashMap<usize, &FixedBitSet> = HashMap::new();
+        map.insert(0, &reserved_a);
+        map.insert(1, &reserved_b);
+
+        let decisions = orch.plan_reallocations_with_reserved(&[vm_a, vm_b], &map);
+        assert_eq!(decisions.len(), 1);
+        let d = &decisions[0];
+        assert!(d.from_pool);
+        assert_eq!(
+            d.recipient_vm, 1,
+            "reserved-affinity VM must win regardless of priority tie"
+        );
+        assert_eq!(d.core_id, 7);
+    }
+
+    /// A VM that is below its ceiling but has `runqueue_depth == 0`
+    /// must NOT be a wants_more candidate. With no other candidate present,
+    /// the pool core stays parked.
+    #[test]
+    fn test_distribute_skips_vms_with_no_runqueue() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(3);
+
+        // Active vCPU with runqueue_depth=0 ⇒ wants_more is false even
+        // though active < num_vcpus.
+        let idle_vm = c2_vm(0, VmPriorityClass::LatencyCritical, 0, 5, 0);
+
+        let decisions = orch.plan_reallocations_with_reserved(&[idle_vm], &HashMap::new());
+        assert!(
+            decisions.is_empty(),
+            "idle VM must not receive a pool core via distribute"
+        );
+        assert_eq!(
+            orch.free_core_pool_len(),
+            1,
+            "pool core must survive when no VM wants it"
+        );
+    }
+
+    /// Two wants-more VMs of equal priority and no reservation. The
+    /// VM further below its `guaranteed_cores` floor scores higher via the
+    /// burst_score term (`n_cores - max(active - guaranteed, 0)`). Mirrors
+    /// the fairness branch at Caladan `ias.c:496-505`.
+    #[test]
+    fn test_distribute_respects_burst_score() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(55);
+
+        // Both BE, both active=1 runqueue=4. VM 0 has guaranteed=2 (room
+        // to grow toward floor → burst term = n_cores - max(1-2,0) =
+        // n_cores). VM 1 has guaranteed=0 (already 1 above floor → burst
+        // term = n_cores - 1). VM 0 should score higher by 1.
+        let below_floor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 2,
+                initial_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 10, 0, 4), make_dormant_vcpu(1)],
+        );
+        let above_floor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+                initial_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 11, 0, 4), make_dormant_vcpu(1)],
+        );
+
+        let decisions =
+            orch.plan_reallocations_with_reserved(&[below_floor, above_floor], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(
+            decisions[0].recipient_vm, 0,
+            "burst_score must favor the VM below its guaranteed floor"
+        );
+    }
+
+    /// The idle-distribution pass is a no-op when the free pool is
+    /// empty (it returns early to avoid the per-tick
+    /// candidate-scan cost under steady state).
+    #[test]
+    fn test_distribute_empty_pool_is_noop() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        assert_eq!(orch.free_core_pool_len(), 0);
+
+        // A wants-more VM is present, but the pool is empty and no donor
+        // exists either — so plan_reallocations must emit nothing and
+        // leave the pool untouched.
+        let vm = c2_vm(0, VmPriorityClass::LatencyCritical, 0, 5, 3);
+        let decisions = orch.plan_reallocations_with_reserved(&[vm], &HashMap::new());
+        assert!(
+            decisions.is_empty(),
+            "distribute must be a no-op on an empty pool"
+        );
+        assert_eq!(orch.free_core_pool_len(), 0);
+    }
+
+    // ───────────────────────────────────────────────────────────────
+    // wants_more LC-below-guaranteed branch +
+    //             multi-core-per-VM-per-tick pool distribution
+    // ───────────────────────────────────────────────────────────────
+
+    /// An LC VM below its `guaranteed_cores` floor with no runqueue
+    /// work still `wants_more` via the SLA-floor branch
+    /// (`active_core_count < guaranteed_cores`). Mirrors Caladan's bias
+    /// toward keeping LC processes at `threads_guaranteed` even when
+    /// momentarily idle. The distribute pass gives it a pool core.
+    #[test]
+    fn test_distribute_lc_below_guaranteed_gets_cores_without_runqueue() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(9);
+
+        // LC VM: active=1, guaranteed=2, runqueue=0. Under the original
+        // minimal form `wants_more` would return false (no runqueue);
+        // the LC floor branch flips it true because active < guaranteed.
+        let lc = c2_vm(0, VmPriorityClass::LatencyCritical, 2, 4, 0);
+        assert!(
+            wants_more(&lc),
+            "LC below guaranteed floor must want more even with empty runqueue"
+        );
+
+        let decisions = orch.plan_reallocations_with_reserved(&[lc], &HashMap::new());
+        assert_eq!(
+            decisions.len(),
+            1,
+            "expected 1 pool activation for LC floor fill"
+        );
+        let d = &decisions[0];
+        assert!(d.from_pool);
+        assert_eq!(d.recipient_vm, 0);
+        assert_eq!(d.core_id, 9);
+        assert_eq!(orch.free_core_pool_len(), 0);
+    }
+
+    /// A BE VM with `runqueue_depth == 0` never wants more cores —
+    /// being below its guaranteed floor does NOT trigger the LC-style
+    /// SLA-floor branch (BE has no SLA). The pool core survives.
+    /// Pins the priority-class split in the refined `wants_more`.
+    #[test]
+    fn test_distribute_be_idle_gets_nothing() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(4);
+
+        // BE VM: active=1, guaranteed=2 (below floor), runqueue=0. The
+        // LC-only branch must not fire; BE requires runqueue work.
+        let be = c2_vm(0, VmPriorityClass::BestEffort, 2, 6, 0);
+        assert!(
+            !wants_more(&be),
+            "BE with empty runqueue must not want more even below guaranteed"
+        );
+
+        let decisions = orch.plan_reallocations_with_reserved(&[be], &HashMap::new());
+        assert!(decisions.is_empty(), "idle BE must not receive a pool core");
+        assert_eq!(
+            orch.free_core_pool_len(),
+            1,
+            "pool core must survive when no VM wants it"
+        );
+    }
+
+    /// An LC VM with 4 dormant vCPUs and 4 free-pool cores receives
+    /// all 4 pool cores in a single tick. Verifies the relaxation of
+    /// the old one-pool-core-per-VM-per-tick gate — Caladan's
+    /// `ias_sched_poll` hands multiple idle cores to a congested LC in a
+    /// single poll, and the consumed-dormant tracking avoids the
+    /// `pick_dormant_vcpu` aliasing bug that motivated the conservative
+    /// shape.
+    #[test]
+    fn test_distribute_multiple_cores_to_same_lc_in_one_tick() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        // Seed 4 pool cores; deterministic iteration in bitmap order.
+        for core in [20, 21, 22, 23] {
+            orch.return_core_to_pool(core);
+        }
+        assert_eq!(orch.free_core_pool_len(), 4);
+
+        // LC VM: 1 active vCPU, 4 dormant vCPUs (num_vcpus=5), runqueue>0.
+        // guaranteed=0 so the branch under test is the standard
+        // `active < num_vcpus && runqueue > 0` path, not the SLA-floor
+        // branch. All 4 pool cores must go to this VM — different
+        // dormant vCPU IDs each time.
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+                initial_cores: 1,
+            },
+            5,
+            vec![
+                make_active_vcpu(0, 10, 0, 8),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+                make_dormant_vcpu(3),
+                make_dormant_vcpu(4),
+            ],
+        );
+
+        let decisions = orch.plan_reallocations_with_reserved(&[lc], &HashMap::new());
+        assert_eq!(
+            decisions.len(),
+            4,
+            "LC with 4 dormant vCPUs and 4 pool cores must receive all 4 this tick"
+        );
+
+        // Every decision must be a pool activation for VM 0.
+        for d in &decisions {
+            assert!(d.from_pool, "distribute emits pool activations");
+            assert_eq!(d.recipient_vm, 0);
+        }
+
+        // All 4 recipient_vcpu IDs must be distinct — the consumed-dormant
+        // tracking prevents aliasing on pick_dormant_vcpu's stale snapshot.
+        let mut vcpus: Vec<usize> = decisions.iter().map(|d| d.recipient_vcpu).collect();
+        vcpus.sort();
+        assert_eq!(
+            vcpus,
+            vec![1, 2, 3, 4],
+            "each dormant vCPU claimed exactly once"
+        );
+
+        // All 4 pool cores must be consumed.
+        let mut cores: Vec<usize> = decisions.iter().map(|d| d.core_id).collect();
+        cores.sort();
+        assert_eq!(cores, vec![20, 21, 22, 23]);
+        assert_eq!(orch.free_core_pool_len(), 0);
+    }
+
+    // ───────────────────────────────────────────────────────────────
+    // Preempt-style donor selection
+    //
+    // Pins `select_donor_for_needer`
+    // against the behavioural contract:
+    //
+    //   - congested donor with surplus is still eligible (the
+    //     `can_donate` self-congestion conjunct is gone)
+    //   - BE needer cannot preempt an LC donor (priority gate)
+    //   - disruption-cost order — lower `grant_pressure_ns` wins
+    //   - surplus-desc tiebreak at equal pressure
+    //   - returns None when no donor has `donatable_cores > 0`
+    //
+    // Each test exercises `Orchestrator::select_donor_for_needer`
+    // directly. Phase 3 wiring is covered separately by the broader
+    // `plan_reallocations` suite.
+    // ───────────────────────────────────────────────────────────────
+
+    /// Build a BE VM with `active` active vCPUs (cores `base..base+active`)
+    /// at the given `queue_delay_ns_oldest`, plus one trailing dormant
+    /// vCPU. `guaranteed_cores` is configurable so donatable_cores can be
+    /// steered independently of active count.
+    fn d1_donor(
+        vm_id: usize,
+        priority: VmPriorityClass,
+        guaranteed_cores: usize,
+        base_core: usize,
+        active: usize,
+        queue_delay: u64,
+    ) -> VmMetrics {
+        let mut vcpus = Vec::with_capacity(active + 1);
+        for i in 0..active {
+            vcpus.push(make_active_vcpu_oldest(i, base_core + i, queue_delay, 1));
+        }
+        vcpus.push(make_dormant_vcpu(active));
+        VmMetrics::from_vcpus_with_priority_and_scheduling(
+            vm_id,
+            priority,
+            VmSchedulingConfig {
+                guaranteed_cores,
+                initial_cores: active,
+            },
+            active + 1,
+            vcpus,
+        )
+    }
+
+    /// Build a needer VM with a single congested active vCPU + one
+    /// dormant vCPU; the needer is LC by default so it can preempt BE
+    /// donors.
+    fn d1_needer(vm_id: usize, priority: VmPriorityClass, core: usize) -> VmMetrics {
+        VmMetrics::from_vcpus_with_priority_and_scheduling(
+            vm_id,
+            priority,
+            VmSchedulingConfig::default(),
+            2,
+            vec![
+                make_active_vcpu_oldest(0, core, 50_000, 8),
+                make_dormant_vcpu(1),
+            ],
+        )
+    }
+
+    /// Under preemption, a donor with `active > guaranteed` is
+    /// eligible EVEN IF its own queue_delay exceeds
+    /// `queue_delay_reclaim_threshold_ns`. This is the whole point of
+    /// the preempt redesign: the old `can_donate` path would have rejected this donor
+    /// via its self-congestion conjunct; the new preempt path picks it
+    /// because donatable_cores > 0.
+    #[test]
+    fn test_preempt_selects_donor_with_surplus_regardless_of_own_queue_delay() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        // BE donor: active=4, guaranteed=0, own queue_delay=50_000 ns (way
+        // above reclaim threshold 1_000). Under Donation this would fail
+        // `can_donate`; under Preemption it still has donatable=4 > 0.
+        let donor = d1_donor(0, VmPriorityClass::BestEffort, 0, 10, 4, 50_000);
+        let needer = d1_needer(1, VmPriorityClass::LatencyCritical, 20);
+        let vms = [donor, needer];
+        let used: HashSet<usize> = HashSet::new();
+
+        let picked = orch.select_donor_for_needer(&vms[1], &vms, Instant::now(), &used);
+        assert!(
+            picked.is_some(),
+            "preempt path must select a donor with surplus despite high own queue_delay"
+        );
+        let (d, _, _) = picked.unwrap();
+        assert_eq!(d.vm_id, 0);
+    }
+
+    /// `can_receive_preempted_core_from` must block a BE needer
+    /// from taking cores off an LC donor — the priority gate is the only
+    /// eligibility check the preempt path preserves from the Donation
+    /// era. `LatencyCritical.can_preempt(BestEffort)` is true; the
+    /// reverse is false (see `VmPriorityClass::can_preempt` at
+    /// `orchestrator.rs:53–55`).
+    #[test]
+    fn test_preempt_respects_priority_gate() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        // LC donor with surplus — donatable=3 via active=3 > guaranteed=0.
+        // guaranteed=0 is intentional so the donatable check passes and
+        // ONLY the priority gate can cause rejection.
+        let donor = d1_donor(0, VmPriorityClass::LatencyCritical, 0, 10, 3, 100);
+        let needer = d1_needer(1, VmPriorityClass::BestEffort, 20);
+        let vms = [donor, needer];
+        let used: HashSet<usize> = HashSet::new();
+
+        let picked = orch.select_donor_for_needer(&vms[1], &vms, Instant::now(), &used);
+        assert!(
+            picked.is_none(),
+            "BE needer must not preempt an LC donor regardless of donatable_cores"
+        );
+    }
+
+    /// With two donors of equal donatable_cores but different
+    /// pressure signals, `select_donor_for_needer` picks the lower-
+    /// pressure donor — minimising disruption cost.
+    #[test]
+    fn test_preempt_picks_lowest_queue_delay_among_eligible_donors() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        // Both BE, active=2 guaranteed=0 → donatable=2 each.
+        // donor 0 has MAX queue_delay=30_000; donor 1 has MAX=500.
+        // Under pressure-asc sort, donor 1 wins.
+        let hot = d1_donor(0, VmPriorityClass::BestEffort, 0, 10, 2, 30_000);
+        let cool = d1_donor(1, VmPriorityClass::BestEffort, 0, 30, 2, 500);
+        let needer = d1_needer(2, VmPriorityClass::LatencyCritical, 50);
+        let vms = [hot, cool, needer];
+        let used: HashSet<usize> = HashSet::new();
+
+        let picked = orch.select_donor_for_needer(&vms[2], &vms, Instant::now(), &used);
+        let (d, _, _) = picked.expect("some donor must be eligible");
+        assert_eq!(
+            d.vm_id, 1,
+            "lower-pressure donor must win (disruption cost)"
+        );
+    }
+
+    /// At equal pressure, the donor with more `donatable_cores`
+    /// wins the tiebreak — more surplus = more buffer. The
+    /// secondary sort key is surplus-desc.
+    #[test]
+    fn test_preempt_breaks_ties_by_surplus_desc() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        // Both donors: MAX queue_delay=100 (equal pressure).
+        // donor 0: active=2, guaranteed=1 → donatable=1.
+        // donor 1: active=4, guaranteed=1 → donatable=3.
+        // donor 1 wins on surplus-desc.
+        let slim = d1_donor(0, VmPriorityClass::BestEffort, 1, 10, 2, 100);
+        let fat = d1_donor(1, VmPriorityClass::BestEffort, 1, 30, 4, 100);
+        let needer = d1_needer(2, VmPriorityClass::LatencyCritical, 50);
+        let vms = [slim, fat, needer];
+        let used: HashSet<usize> = HashSet::new();
+
+        let picked = orch.select_donor_for_needer(&vms[2], &vms, Instant::now(), &used);
+        let (d, _, _) = picked.expect("some donor must be eligible");
+        assert_eq!(
+            d.vm_id, 1,
+            "at equal pressure, donor with more donatable_cores must win"
+        );
+    }
+
+    /// Every candidate is at its floor (`donatable_cores = 0`),
+    /// so no eligible donor exists. The preempt path returns None
+    /// rather than forcing a donation below the guaranteed floor.
+    #[test]
+    fn test_preempt_returns_none_when_no_eligible_donor() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        // Both BE donors pinned at their floor: active == guaranteed ⇒
+        // donatable = 0.
+        let at_floor_a = d1_donor(0, VmPriorityClass::BestEffort, 2, 10, 2, 100);
+        let at_floor_b = d1_donor(1, VmPriorityClass::BestEffort, 3, 30, 3, 100);
+        let needer = d1_needer(2, VmPriorityClass::LatencyCritical, 50);
+        let vms = [at_floor_a, at_floor_b, needer];
+        let used: HashSet<usize> = HashSet::new();
+
+        let picked = orch.select_donor_for_needer(&vms[2], &vms, Instant::now(), &used);
+        assert!(
+            picked.is_none(),
+            "no donor may be selected when every candidate is at its guaranteed floor"
+        );
+    }
+
+    /// Targeted guard for `score_vm_for_core` shape: the reservation term
+    /// dominates priority, and priority dominates burst. Pins the weight
+    /// hierarchy at `has_resv * 4 > is_lc * 2 > burst_score`.
+    #[test]
+    fn test_score_vm_for_core_weight_hierarchy() {
+        let n_cores = 16;
+        let be = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+                initial_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 10, 0, 1), make_dormant_vcpu(1)],
+        );
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+                initial_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 11, 0, 1), make_dormant_vcpu(1)],
+        );
+        let empty = FixedBitSet::new();
+        let mut resv_be = FixedBitSet::with_capacity(8);
+        resv_be.insert(3);
+
+        // BE with reservation on core 3 MUST beat LC without reservation
+        // on core 3: `has_resv * 16 * 4` outweighs `is_lc * 16 * 2`.
+        let be_score = score_vm_for_core(&be, &resv_be, 3, n_cores);
+        let lc_score = score_vm_for_core(&lc, &empty, 3, n_cores);
+        assert!(
+            be_score > lc_score,
+            "reserved-BE (={be_score}) must outscore unreserved-LC (={lc_score})"
+        );
+
+        // On a different core, BE's reservation no longer applies; LC
+        // wins by the priority term alone.
+        let be_score_other = score_vm_for_core(&be, &resv_be, 4, n_cores);
+        let lc_score_other = score_vm_for_core(&lc, &empty, 4, n_cores);
+        assert!(
+            lc_score_other > be_score_other,
+            "unreserved-LC (={lc_score_other}) must outscore unreserved-BE (={be_score_other})"
+        );
     }
 }

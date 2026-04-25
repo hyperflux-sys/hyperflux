@@ -1,19 +1,19 @@
 //! Runs on a dedicated core, busy-polling VM metrics from shared memory
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
+use fixedbitset::FixedBitSet;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 use hyperflux_common::telemetry::{
-    HARVEST_RECOVERY_PENDING, HarvestEvent, HarvestSink, TELEMETRY_SCHEMA_VERSION,
+    HARVEST_RECOVERY_PENDING, HarvestEvent, HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
 };
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
 use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback};
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, ReallocationDecision, VmMetrics, VmPriorityClass,
-    VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -21,6 +21,21 @@ use tracing::{debug, error, info, warn};
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 use crate::managed_vm::{ManagedVm, VmFaultInfo, VmId, VmStatus};
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
+
+/// Mechanism stamped onto every emitted [`HarvestEvent`].
+/// The *actuator* — not the policy layer — owns this
+/// value, and the choice is fixed at compile time by the
+/// `harvest-mechanism-donation` Cargo feature on `hyperflux-vmm`:
+///
+/// - feature off (default): every harvest is driven by forced
+///   preemption, so we stamp [`HarvestMechanism::Preemption`].
+/// - feature on (legacy ablation): the donation surface is recompiled in,
+///   so we stamp [`HarvestMechanism::Donation`] for offline analysis to
+///   bucket the records correctly in preemption vs donation comparisons.
+#[cfg(feature = "harvest-mechanism-donation")]
+const HARVEST_MECHANISM: HarvestMechanism = HarvestMechanism::Donation;
+#[cfg(not(feature = "harvest-mechanism-donation"))]
+const HARVEST_MECHANISM: HarvestMechanism = HarvestMechanism::Preemption;
 
 /// Construct the discriminated `TransitionError` representing a park-ack
 /// timeout. Under the `cooperative-only` ablation build (surface
@@ -321,6 +336,7 @@ impl Dataplane {
         event.donor_vm_id = ctx.donor_vm_id;
         event.recipient_vm_id = ctx.recipient_vm_id;
         event.cores_transferred = cores_transferred;
+        event.mechanism = HARVEST_MECHANISM as u8;
         event.schema_version = TELEMETRY_SCHEMA_VERSION;
         // recovery_point_tsc stays at HARVEST_RECOVERY_PENDING sentinel;
         // offline analysis fills it from sampled donor_throughput_post.
@@ -351,6 +367,7 @@ impl Dataplane {
         event.donor_vm_id = ctx.donor_vm_id;
         event.recipient_vm_id = ctx.recipient_vm_id;
         event.cores_transferred = 0;
+        event.mechanism = HARVEST_MECHANISM as u8;
         event.schema_version = TELEMETRY_SCHEMA_VERSION;
         if let Err(err) = sink.emit(now, &event) {
             warn!(
@@ -360,7 +377,10 @@ impl Dataplane {
                 "failed to emit failure harvest event"
             );
         } else {
-            debug!(harvest_id = ctx.harvest_id, reason, "emitted failure harvest event");
+            debug!(
+                harvest_id = ctx.harvest_id,
+                reason, "emitted failure harvest event"
+            );
         }
     }
 
@@ -382,6 +402,7 @@ impl Dataplane {
         event.donor_vm_id = u32::MAX; // sentinel: no donor (stranded wake)
         event.recipient_vm_id = recipient_vm_id;
         event.cores_transferred = 1;
+        event.mechanism = HARVEST_MECHANISM as u8;
         event.schema_version = TELEMETRY_SCHEMA_VERSION;
         if let Err(err) = sink.emit(now, &event) {
             warn!(
@@ -458,8 +479,20 @@ impl Dataplane {
                 // (`deps/caladan/iokernel/ias.c:20`, sched.c).
                 self.rebuild_free_core_pool();
 
-                // Priority 2: Normal reallocation policy
-                let decisions = self.orchestrator.plan_reallocations(&metrics);
+                // Priority 2: Normal reallocation policy. Thread the
+                // per-VM `reserved_cores` bitmaps through so the
+                // idle-distribution pass (`score_vm_for_core`)
+                // can bias free-pool cores back to the VMs that reserved
+                // them — mirroring Caladan's `has_resv * NCPU * 4`
+                // dominant term at `ias.c:506`.
+                let reserved_by_vm: HashMap<usize, &FixedBitSet> = self
+                    .vms
+                    .iter()
+                    .map(|vm| (vm.id, &vm.reserved_cores))
+                    .collect();
+                let decisions = self
+                    .orchestrator
+                    .plan_reallocations_with_reserved(&metrics, &reserved_by_vm);
 
                 // 6. Actuate decisions
                 for decision in &decisions {
@@ -583,6 +616,25 @@ impl Dataplane {
 
         let vm_id = self.next_vm_id;
 
+        // Reserve `guaranteed_cores` physical cores from the
+        // orchestrator-global `ias_reserved_cores` bitmap before touching
+        // any VM-construction machinery. Mirrors Caladan's `ias_attach` at
+        // `ias.c:132-155` where the reservation happens up-front and an
+        // `-ENOENT` failure aborts attach with no side-effects. On VM
+        // construction failure we release these back to the pool (see the
+        // error branches below).
+        let reserved_cores = match self
+            .orchestrator
+            .acquire_reserved_cores(scheduling.guaranteed_cores, &self.vm_cores)
+        {
+            Ok(bits) => bits,
+            Err(e) => {
+                error!(error = %e, guaranteed_cores = scheduling.guaranteed_cores,
+                       "Failed to reserve cores for new VM");
+                return ApiResponse::error(format!("Failed to create VM: {e}"));
+            }
+        };
+
         if let Some(shell) = self.warm_pool.acquire(config.memory_size) {
             let warm_watermark_bytes = shell.warm_watermark;
             let warm_pool_hit_tier = if warm_watermark_bytes >= config.memory_size {
@@ -600,6 +652,12 @@ impl Dataplane {
                         warm_pool_hit_tier,
                         warm_watermark_bytes,
                     );
+                    // Publish the acquired reservation onto
+                    // the ManagedVm. Clone so the cold fallback can reuse
+                    // the same bits if this branch ever does not execute
+                    // (it always does on Ok, but `reserved_cores` is still
+                    // live for symmetry with the warm-error fall-through).
+                    vm.reserved_cores = reserved_cores.clone();
                     self.vms.push(vm);
                     self.next_vm_id += 1;
                     info!(
@@ -641,6 +699,10 @@ impl Dataplane {
                     WarmPoolHitTier::None,
                     0,
                 );
+                // Publish the reservation. This is the only
+                // consumer on the cold path; the warm branch above already
+                // handled its own clone+assign.
+                vm.reserved_cores = reserved_cores;
                 self.vms.push(vm);
                 self.next_vm_id += 1;
                 info!(
@@ -664,6 +726,10 @@ impl Dataplane {
                 )
             }
             Err(e) => {
+                // Cold construction failed after the reservation was taken;
+                // roll it back so the next attach can use these cores.
+                // Mirrors the `bitmap_xor` rollback in Caladan `ias.c:149-154`.
+                self.orchestrator.release_reserved_cores(&reserved_cores);
                 error!(error = %e, "Failed to create VM");
                 ApiResponse::error(format!("Failed to create VM: {e}"))
             }
@@ -680,7 +746,18 @@ impl Dataplane {
             return Err("VM must have at least one vCPU".to_string());
         }
 
-        let initial_cores = initial_cores.unwrap_or(if autostart { 1 } else { 0 });
+        // Default for `initial_cores`:
+        // when `initial_cores` is unspecified, synthesize
+        // `max(guaranteed_cores, 1 if autostart else 0)`. This preserves
+        // the earlier "guest code runs at boot" invariant (`autostart
+        // = true` still forces ≥ 1 active vCPU), while ensuring every
+        // guaranteed-core reservation is active at boot time for LC VMs
+        // with `guaranteed_cores > 0`. Callers that want strict control
+        // pass `Some(n)` explicitly.
+        let initial_cores = initial_cores.unwrap_or_else(|| {
+            let autostart_floor = if autostart { 1 } else { 0 };
+            guaranteed_cores.max(autostart_floor)
+        });
 
         if guaranteed_cores > initial_cores {
             return Err(format!(
@@ -764,25 +841,54 @@ impl Dataplane {
 
         // ── Phase 1: Compute boot-time core assignments BEFORE spawning threads ──
         //
-        // This eliminates the race where vCPU threads terminate before the
-        // host can pin them (ESRCH from sched_setaffinity).  We pin as
-        // many free cores as we can find; any guaranteed shortfall is
-        // resolved via donor reallocation in Phase 2.
-        let free_cores = self.find_n_free_cores(scheduling.initial_cores);
-
-        // Pair free cores with sequential vCPU IDs (0, 1, 2, ...)
-        let boot_pins: Vec<(usize, usize)> = free_cores
+        // Satisfy `initial_cores` vCPUs by picking cores
+        // (a) from this VM's own `reserved_cores` first (pre-acquired
+        // at cmd_create, guaranteed-disjoint from other VMs by I3), then
+        // (b) from free cores not reserved by other VMs and not already
+        // assigned. Fail the boot if neither path can produce enough —
+        // preemption at boot is deferred to later work, so the reservation
+        // acquired at attach IS the guaranteed-floor guarantee.
+        let other_reserved: HashSet<usize> = self
+            .vms
             .iter()
             .enumerate()
-            .map(|(vcpu_id, &core_id)| (vcpu_id, core_id))
+            .filter(|(idx, _)| *idx != vm_idx)
+            .flat_map(|(_, vm)| vm.reserved_cores.ones())
             .collect();
+        let assigned: HashSet<usize> = self
+            .vms
+            .iter()
+            .filter(|vm| vm.retains_assigned_cores())
+            .flat_map(|vm| {
+                (0..vm.control.num_vcpus())
+                    .filter_map(|i| vm.control.core_assignment(i))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let pending = self.reserved_restore_cores();
+
+        let boot_pins = match Self::select_boot_pins_for(
+            scheduling.initial_cores,
+            &self.vms[vm_idx].reserved_cores,
+            &other_reserved,
+            &assigned,
+            &pending,
+            &self.vm_cores,
+        ) {
+            Ok(pins) => pins,
+            Err(message) => {
+                error!(vm_id, %message, "Boot failed on insufficient cores");
+                return ApiResponse::error(format!("Failed to boot VM {vm_id}: {message}"));
+            }
+        };
 
         info!(
             vm_id,
             boot_pins = boot_pins.len(),
             guaranteed = scheduling.guaranteed_cores,
             initial_target = scheduling.initial_cores,
-            "Booting VM with pre-computed core assignments"
+            reserved_bits = self.vms[vm_idx].reserved_cores.count_ones(..),
+            "Booting VM with pre-computed core assignments (reserved-first)"
         );
 
         // Boot with pinned cores — threads are barrier-held until pinning
@@ -801,33 +907,12 @@ impl Dataplane {
             self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
         }
 
-        let mut booted_active_cores = boot_pins.len();
+        let booted_active_cores = boot_pins.len();
 
-        // ── Phase 2: Satisfy remaining guaranteed deficit via donor reallocation ──
-        //
-        // If free cores weren't enough for the guaranteed floor, the VM is
-        // now running (threads are alive) and we can safely use
-        // try_bootstrap_vm_to_target which may park donors to reclaim cores.
-        let guaranteed_deficit = scheduling
-            .guaranteed_cores
-            .saturating_sub(booted_active_cores);
-        if guaranteed_deficit > 0 {
-            match self.try_bootstrap_vm_to_target(vm_idx, guaranteed_deficit, true) {
-                Ok(reclaimed) => {
-                    booted_active_cores += reclaimed;
-                }
-                Err(message) => {
-                    error!(
-                        vm_id,
-                        guaranteed_cores = scheduling.guaranteed_cores,
-                        %message,
-                        "Boot guarantee satisfaction failed after donor reallocation"
-                    );
-                    self.vms[vm_idx].wait_shutdown();
-                    return ApiResponse::error(format!("Failed to boot VM {vm_id}: {message}"));
-                }
-            };
-        }
+        // Boot-time donor reallocation is removed. The reserved
+        // core pre-allocation at cmd_create already satisfies the
+        // guaranteed floor, and bursts past `initial_cores` are resolved by
+        // the post-boot tick via `plan_reallocations`.
 
         ApiResponse::ok_with_data(
             format!("VM {vm_id} booted"),
@@ -841,7 +926,8 @@ impl Dataplane {
     }
 
     /// Find up to `count` free cores from the managed VM core pool.
-    fn find_n_free_cores(&self, count: usize) -> Vec<usize> {
+    #[doc(hidden)]
+    pub fn find_n_free_cores(&self, count: usize) -> Vec<usize> {
         let reserved = self.reserved_restore_cores();
         let assigned: HashSet<usize> = self
             .vms
@@ -862,113 +948,96 @@ impl Dataplane {
             .collect()
     }
 
-    /// Attempt to bring a VM up to `target_count` active vCPUs using
-    /// free cores and, if necessary, donor reallocation.
+    /// Boot-time core-pin selection.
     ///
-    /// Used for dynamic post-boot reallocation. Boot-time core
-    /// assignment is handled by `boot_with_pinned_cores` instead.
-    fn try_bootstrap_vm_to_target(
-        &mut self,
-        vm_idx: usize,
-        target_count: usize,
-        require_full_target: bool,
-    ) -> Result<usize, String> {
-        let vm_id = self.vms[vm_idx].id;
-        let mut assigned = 0usize;
+    /// Returns `initial_cores` `(vcpu_id, core_id)` pairs drawn, in order:
+    /// 1. from the caller-VM's own `reserved_cores` bitmap (pre-acquired at
+    ///    attach in `cmd_create` via `Orchestrator::acquire_reserved_cores`),
+    ///    mirroring Caladan's treatment of `sd->reserved_cores` as the pool
+    ///    a VM pulls from first (`deps/caladan/iokernel/ias.c:188-214`);
+    /// 2. from `vm_cores` that are neither already assigned to another VM's
+    ///    vCPU nor reserved by another VM (I3 disjointness) nor pending a
+    ///    donor-restore.
+    ///
+    /// Fails with an `Err(String)` if fewer than `initial_cores` cores can
+    /// be assembled from (1)+(2). No preemption is attempted — boot-time
+    /// donor preemption is deferred to later work.
+    ///
+    /// A pure helper (no `&self`) so the boot-pin logic can be exercised
+    /// by unit tests without standing up KVM, ELFs, or thread-spawn
+    /// infrastructure.
+    #[doc(hidden)]
+    pub fn select_boot_pins_for(
+        initial_cores: usize,
+        reserved_cores: &FixedBitSet,
+        other_reserved: &HashSet<usize>,
+        assigned: &HashSet<usize>,
+        pending_restore: &HashSet<usize>,
+        vm_cores: &[usize],
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let mut boot_pins: Vec<(usize, usize)> = Vec::with_capacity(initial_cores);
+        let mut used: HashSet<usize> = HashSet::new();
 
-        while assigned < target_count {
-            if let Some(core_id) = self.find_free_core()
-                && let Some(vcpu_id) = self.next_inactive_vcpu(vm_idx)
-                && self.wake_vcpu(vm_idx, vcpu_id, core_id)
-            {
-                self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
-                assigned += 1;
-                continue;
-            }
-
-            let Some(decision) = self.plan_boot_reallocation(vm_idx) else {
-                if require_full_target {
-                    return Err(format!(
-                        "could not satisfy bootstrap target of {} core(s) without violating donor floors",
-                        target_count
-                    ));
-                }
+        // Step 1: consume this VM's own reserved cores first.
+        //
+        // I3 guarantees disjointness across VMs, so these cores cannot clash
+        // with any other VM's reservation. They may still be listed in
+        // `assigned` if some earlier tick migrated a vCPU onto a reserved
+        // core (shouldn't happen at boot, but the guard is cheap), so we
+        // still skip already-assigned entries.
+        for core in reserved_cores.ones() {
+            if boot_pins.len() >= initial_cores {
                 break;
-            };
-
-            let recipient_vcpu = decision.recipient_vcpu;
-            let expected_core = decision.core_id;
-            self.actuate(&decision);
-
-            if self.vms[vm_idx].control.vcpu_state(recipient_vcpu)
-                == VcpuState::Active(expected_core)
-            {
-                assigned += 1;
+            }
+            if assigned.contains(&core) || pending_restore.contains(&core) {
                 continue;
             }
-
-            if require_full_target {
-                return Err(format!(
-                    "failed to reclaim a safe donor core for VM {} bootstrap",
-                    vm_id
-                ));
-            }
-            break;
+            boot_pins.push((boot_pins.len(), core));
+            used.insert(core);
         }
 
-        Ok(assigned)
+        // Step 2: fill remainder from free cores, skipping any core another
+        // VM has reserved, is already using, or is pending a donor restore.
+        if boot_pins.len() < initial_cores {
+            for &core in vm_cores {
+                if boot_pins.len() == initial_cores {
+                    break;
+                }
+                if used.contains(&core)
+                    || assigned.contains(&core)
+                    || pending_restore.contains(&core)
+                    || other_reserved.contains(&core)
+                {
+                    continue;
+                }
+                boot_pins.push((boot_pins.len(), core));
+                used.insert(core);
+            }
+        }
+
+        if boot_pins.len() < initial_cores {
+            return Err(format!(
+                "initial_cores={initial_cores} requested, only {} core(s) available \
+                 ({} reserved for this VM + free pool exhausted)",
+                boot_pins.len(),
+                reserved_cores.count_ones(..),
+            ));
+        }
+
+        Ok(boot_pins)
     }
 
+    /// Return the lowest-indexed vCPU on this VM that is currently eligible
+    /// to be woken — either `Dormant` or in the explicit-wake state.
+    ///
+    /// Used by the net-reactor wake path (`process_pending_network_wakes`)
+    /// to find a quiescent vCPU to activate for an incoming packet.
     fn next_inactive_vcpu(&self, vm_idx: usize) -> Option<usize> {
         (0..self.vms[vm_idx].config.num_vcpus).find(|&vcpu_id| {
             let control = &self.vms[vm_idx].control;
             control.vcpu_state(vcpu_id) == VcpuState::Dormant
                 || control.needs_explicit_wake(vcpu_id)
         })
-    }
-
-    fn plan_boot_reallocation(&self, recipient_idx: usize) -> Option<ReallocationDecision> {
-        let recipient = &self.vms[recipient_idx];
-        let recipient_vcpu = self.next_inactive_vcpu(recipient_idx)?;
-        let recipient_id = recipient.id;
-        let recipient_priority = recipient.priority;
-        let now = std::time::Instant::now();
-
-        let mut donors = self.collect_metrics();
-        donors.retain(|metrics| {
-            metrics.vm_id != recipient_id
-                && self.orchestrator.can_vm_donate(metrics)
-                && recipient_priority.can_preempt(metrics.priority)
-        });
-        donors.sort_by(|a, b| self.orchestrator.donor_sort_order(a, b));
-
-        for donor in donors {
-            let Some(donor_vcpu) = donor.pick_donor_vcpu() else {
-                continue;
-            };
-            let Some(donor_core) = donor
-                .vcpus
-                .iter()
-                .find(|vcpu| vcpu.vcpu_id == donor_vcpu)
-                .and_then(|vcpu| vcpu.core_id)
-            else {
-                continue;
-            };
-
-            if !self.orchestrator.core_meets_min_hold_time(donor_core, now) {
-                continue;
-            }
-
-            return Some(ReallocationDecision::harvest(
-                donor.vm_id,
-                donor_vcpu,
-                recipient_id,
-                recipient_vcpu,
-                donor_core,
-            ));
-        }
-
-        None
     }
 
     fn cmd_destroy(&mut self, vm_id: VmId) -> ApiResponse {
@@ -1311,7 +1380,10 @@ impl Dataplane {
             if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
                 self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
                 self.pending_network_wakes.remove(&vm_id);
-                info!(vm_id, vcpu_id, core_id, "reactor woke VM for pending network work");
+                info!(
+                    vm_id,
+                    vcpu_id, core_id, "reactor woke VM for pending network work"
+                );
             }
         }
     }
@@ -2050,13 +2122,7 @@ impl Dataplane {
         }
 
         if self.can_retry_affinity_restore(vm_idx, vcpu_id) {
-            self.enqueue_pending_donor_restore(
-                vm_idx,
-                vcpu_id,
-                core_id,
-                reason,
-                harvest_ctx,
-            );
+            self.enqueue_pending_donor_restore(vm_idx, vcpu_id, core_id, reason, harvest_ctx);
             return;
         }
 

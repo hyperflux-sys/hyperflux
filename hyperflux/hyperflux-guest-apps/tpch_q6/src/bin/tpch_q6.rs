@@ -26,9 +26,9 @@ use alloc::sync::Arc;
 
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::net::TcpListener;
-use hyperflux_fluxos::{serial_println};
+use hyperflux_fluxos::serial_println;
 
-use tpch_common::{recv_exact, SHUTDOWN_SENTINEL};
+use tpch_common::{SHUTDOWN_SENTINEL, recv_exact};
 use tpch_q6::{execute_q6, load_dataset};
 
 hyperflux_fluxos::entry!(main);
@@ -51,7 +51,11 @@ fn main() {
     let listener = match TcpListener::bind(LISTEN_PORT, LISTEN_BACKLOG) {
         Ok(l) => l,
         Err(e) => {
-            serial_println!("tpch_q6: TcpListener::bind({}) failed: {:?}", LISTEN_PORT, e);
+            serial_println!(
+                "tpch_q6: TcpListener::bind({}) failed: {:?}",
+                LISTEN_PORT,
+                e
+            );
             return;
         }
     };

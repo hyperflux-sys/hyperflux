@@ -17,6 +17,15 @@ lazy-mem = []
 # bundled hyperflux-fluxos sub-build via build.rs (using
 # CARGO_FEATURE_COOPERATIVE_ONLY). See `docs/reference/cooperative-only-ablation.md` §3.
 cooperative-only = []
+# Resurrect the legacy donation-mechanism surface
+# (`VmMetrics::can_donate`, `Orchestrator::can_vm_donate`, and the
+# `harvest_mechanism == HarvestMechanism::Donation` dispatch branch in
+# `Orchestrator::plan_reallocations_with_reserved`). Default builds compile
+# these out entirely and run only the preempt-mode policy.
+# Enable this feature for A/B comparison against the earlier donation
+# mechanism or to keep the historical-contract audit tests in scope
+# (see `tests/fluxos_core_reallocation.rs :: test_vm_with_work_not_selected_as_donor_at_high_delay`).
+harvest-mechanism-donation = []
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }
@@ -27,6 +36,10 @@ libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde = { version = "1", features = ["derive"] }
+# `free_core_pool` bitmap. `FixedBitSet` gives O(1) bit
+# set/clear/test and constant-time `count_ones`/`is_clear`, and pairs with
+# fluxion's per-VM `reserved_cores` bitmap for cheap set-intersection.
+fixedbitset.workspace = true
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

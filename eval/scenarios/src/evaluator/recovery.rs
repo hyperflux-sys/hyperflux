@@ -10,9 +10,12 @@
 //!
 //! # TSC-domain safety
 //!
-//! Both `harvest_end_tsc` and `recovery_point_tsc` are captured by the Fluxion
-//! **host-side** dataplane; they are in the **same TSC domain** and it is safe
-//! to subtract them within the same `harvest_event` record.
+//! `harvest_end_tsc` is captured by Fluxion's **host-side** dataplane.
+//! `recovery_point_tsc` is either the raw Fluxion sentinel (`u64::MAX`) or an
+//! offline host-domain value derived from workload-driver telemetry by
+//! `snapshot-derive`. In both non-sentinel cases used here, the fields are in the
+//! same host TSC domain and it is safe to subtract them within the enriched
+//! `harvest_event` record.
 //!
 //! Guest TSC fields in `workload_metric` records (`exec_start_tsc`,
 //! `exec_end_tsc`, `reply_tsc`) live in the **guest TSC domain** and MUST NOT
@@ -36,7 +39,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::evaluator::{HarvestEventRecord, HARVEST_RECOVERY_PENDING};
+use crate::evaluator::{HARVEST_RECOVERY_PENDING, HarvestEventRecord};
 
 /// Recovery target: p99 recovery ≤ 1 ms expressed in µs.
 pub const RECOVERY_TARGET_P99_US: u64 = 1_000;
@@ -128,9 +131,10 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
     };
 
     let (p50_us, p99_us) = match (p50_cycles, p99_cycles, tsc_freq_hz) {
-        (Some(p50c), Some(p99c), Some(freq)) => {
-            (Some(cycles_to_us(p50c, freq)), Some(cycles_to_us(p99c, freq)))
-        }
+        (Some(p50c), Some(p99c), Some(freq)) => (
+            Some(cycles_to_us(p50c, freq)),
+            Some(cycles_to_us(p99c, freq)),
+        ),
         _ => (None, None),
     };
 
@@ -251,7 +255,10 @@ mod tests {
         let events = parse_harvest_events(RECOVERY_PASS_FIXTURE);
         let result = evaluate(&events, None);
         assert!(result.p99_recovery_us.is_none(), "no µs without freq");
-        assert!(result.p99_recovery_cycles.is_some(), "cycles always reported");
+        assert!(
+            result.p99_recovery_cycles.is_some(),
+            "cycles always reported"
+        );
         assert!(result.note.is_some(), "note expected when freq unknown");
     }
 

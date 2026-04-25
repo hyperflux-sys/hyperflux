@@ -36,12 +36,8 @@ impl TempDir {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "hf-tpch-{}-{}-{}",
-            tag,
-            std::process::id(),
-            ns
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hf-tpch-{}-{}-{}", tag, std::process::id(), ns));
         fs::create_dir_all(&path).expect("TempDir::new create_dir_all");
         Self(path)
     }
@@ -93,40 +89,39 @@ impl Xorshift64 {
 // ── Column generation — byte-identical to eval/tpch generate_dummy ────────────
 
 const RETURNFLAG: [u8; 3] = [65, 78, 82]; // 'A', 'N', 'R'
-const LINESTATUS: [u8; 2] = [70, 79];     // 'F', 'O'
+const LINESTATUS: [u8; 2] = [70, 79]; // 'F', 'O'
 const SHIPDATE_LO: u32 = 8036;
 const SHIPDATE_HI: u32 = 10561;
 
 struct Columns {
-    returnflag:    Vec<u8>,
-    linestatus:    Vec<u8>,
-    quantity:      Vec<u64>,
+    returnflag: Vec<u8>,
+    linestatus: Vec<u8>,
+    quantity: Vec<u64>,
     extendedprice: Vec<u64>,
-    discount:      Vec<u64>,
-    tax:           Vec<u64>,
-    shipdate:      Vec<u32>,
+    discount: Vec<u64>,
+    tax: Vec<u64>,
+    shipdate: Vec<u32>,
 }
 
 fn generate_dummy(rows: usize) -> Columns {
     let mut rng = Xorshift64::new();
     let mut cols = Columns {
-        returnflag:    Vec::with_capacity(rows),
-        linestatus:    Vec::with_capacity(rows),
-        quantity:      Vec::with_capacity(rows),
+        returnflag: Vec::with_capacity(rows),
+        linestatus: Vec::with_capacity(rows),
+        quantity: Vec::with_capacity(rows),
         extendedprice: Vec::with_capacity(rows),
-        discount:      Vec::with_capacity(rows),
-        tax:           Vec::with_capacity(rows),
-        shipdate:      Vec::with_capacity(rows),
+        discount: Vec::with_capacity(rows),
+        tax: Vec::with_capacity(rows),
+        shipdate: Vec::with_capacity(rows),
     };
     for _ in 0..rows {
-        let rf   = RETURNFLAG[(rng.next_u64() % 3) as usize];
-        let ls   = LINESTATUS[(rng.next_u64() % 2) as usize];
-        let qty  = rng.next_range(100, 5000);
-        let ep   = rng.next_range(100, 10_000_000);
+        let rf = RETURNFLAG[(rng.next_u64() % 3) as usize];
+        let ls = LINESTATUS[(rng.next_u64() % 2) as usize];
+        let qty = rng.next_range(100, 5000);
+        let ep = rng.next_range(100, 10_000_000);
         let disc = rng.next_range(0, 1000);
-        let tax  = rng.next_range(0, 800);
-        let sd   = SHIPDATE_LO
-            + (rng.next_u64() % (SHIPDATE_HI - SHIPDATE_LO + 1) as u64) as u32;
+        let tax = rng.next_range(0, 800);
+        let sd = SHIPDATE_LO + (rng.next_u64() % (SHIPDATE_HI - SHIPDATE_LO + 1) as u64) as u32;
         cols.returnflag.push(rf);
         cols.linestatus.push(ls);
         cols.quantity.push(qty);
@@ -164,11 +159,11 @@ fn write_u32_col(path: PathBuf, data: &[u32]) {
 fn write_q1_files(dir: &Path, cols: &Columns) {
     fs::write(dir.join("l_returnflag.bin"), &cols.returnflag).expect("write returnflag");
     fs::write(dir.join("l_linestatus.bin"), &cols.linestatus).expect("write linestatus");
-    write_u64_col(dir.join("l_quantity.bin"),      &cols.quantity);
+    write_u64_col(dir.join("l_quantity.bin"), &cols.quantity);
     write_u64_col(dir.join("l_extendedprice.bin"), &cols.extendedprice);
-    write_u64_col(dir.join("l_discount.bin"),      &cols.discount);
-    write_u64_col(dir.join("l_tax.bin"),           &cols.tax);
-    write_u32_col(dir.join("l_shipdate.bin"),      &cols.shipdate);
+    write_u64_col(dir.join("l_discount.bin"), &cols.discount);
+    write_u64_col(dir.join("l_tax.bin"), &cols.tax);
+    write_u32_col(dir.join("l_shipdate.bin"), &cols.shipdate);
 }
 
 // ── Public fixture generator ──────────────────────────────────────────────────
@@ -185,7 +180,7 @@ fn write_q1_files(dir: &Path, cols: &Columns) {
 /// Pass `fixture.path()` as `AttachedDirSpec { label: "data", host_path: ... }`.
 #[allow(dead_code)]
 pub fn make_smoke_fixture(rows: usize) -> TempDir {
-    let d    = TempDir::new("smoke");
+    let d = TempDir::new("smoke");
     let cols = generate_dummy(rows);
     write_q1_files(d.path(), &cols);
     d
@@ -223,14 +218,14 @@ pub fn load_tpch_binary(name: &str) -> Option<Vec<u8>> {
 /// All lineitem columns read from a fixture directory.
 #[allow(dead_code)]
 pub struct TpchColumns {
-    pub rows:          usize,
-    pub returnflag:    Vec<u8>,
-    pub linestatus:    Vec<u8>,
-    pub quantity:      Vec<u64>,
+    pub rows: usize,
+    pub returnflag: Vec<u8>,
+    pub linestatus: Vec<u8>,
+    pub quantity: Vec<u64>,
     pub extendedprice: Vec<u64>,
-    pub discount:      Vec<u64>,
-    pub tax:           Vec<u64>,
-    pub shipdate:      Vec<u32>,
+    pub discount: Vec<u64>,
+    pub tax: Vec<u64>,
+    pub shipdate: Vec<u32>,
 }
 
 /// Load all lineitem columns from the separate binary files in `dir`.
@@ -238,33 +233,33 @@ pub struct TpchColumns {
 pub fn load_columns(dir: &Path) -> std::io::Result<TpchColumns> {
     let returnflag = fs::read(dir.join("l_returnflag.bin"))?;
     let linestatus = fs::read(dir.join("l_linestatus.bin"))?;
-    let q_raw      = fs::read(dir.join("l_quantity.bin"))?;
-    let ep_raw     = fs::read(dir.join("l_extendedprice.bin"))?;
-    let disc_raw   = fs::read(dir.join("l_discount.bin"))?;
-    let tax_raw    = fs::read(dir.join("l_tax.bin"))?;
-    let sd_raw     = fs::read(dir.join("l_shipdate.bin"))?;
-    let rows       = returnflag.len();
+    let q_raw = fs::read(dir.join("l_quantity.bin"))?;
+    let ep_raw = fs::read(dir.join("l_extendedprice.bin"))?;
+    let disc_raw = fs::read(dir.join("l_discount.bin"))?;
+    let tax_raw = fs::read(dir.join("l_tax.bin"))?;
+    let sd_raw = fs::read(dir.join("l_shipdate.bin"))?;
+    let rows = returnflag.len();
 
     fn read_u64(raw: Vec<u8>) -> Vec<u64> {
         raw.chunks_exact(8)
-           .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-           .collect()
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     }
     fn read_u32(raw: Vec<u8>) -> Vec<u32> {
         raw.chunks_exact(4)
-           .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-           .collect()
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     }
 
     Ok(TpchColumns {
         rows,
         returnflag,
         linestatus,
-        quantity:      read_u64(q_raw),
+        quantity: read_u64(q_raw),
         extendedprice: read_u64(ep_raw),
-        discount:      read_u64(disc_raw),
-        tax:           read_u64(tax_raw),
-        shipdate:      read_u32(sd_raw),
+        discount: read_u64(disc_raw),
+        tax: read_u64(tax_raw),
+        shipdate: read_u32(sd_raw),
     })
 }
 
@@ -274,22 +269,17 @@ pub fn load_columns(dir: &Path) -> std::io::Result<TpchColumns> {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct AggAccum {
-    pub sum_qty:        u64,
+    pub sum_qty: u64,
     pub sum_base_price: u64,
     pub sum_disc_price: u64,
-    pub sum_charge:     u64,
-    pub sum_disc:       u64,
-    pub count:          u64,
+    pub sum_charge: u64,
+    pub sum_disc: u64,
+    pub count: u64,
 }
 
 /// Q1 group keys in canonical ORDER BY (returnflag, linestatus) order.
 #[allow(dead_code)]
-pub const GROUP_KEYS: [(u8, u8); 4] = [
-    (b'A', b'F'),
-    (b'N', b'F'),
-    (b'N', b'O'),
-    (b'R', b'F'),
-];
+pub const GROUP_KEYS: [(u8, u8); 4] = [(b'A', b'F'), (b'N', b'F'), (b'N', b'O'), (b'R', b'F')];
 
 fn q1_group_index(rf: u8, ls: u8) -> usize {
     match (rf, ls) {
@@ -297,7 +287,7 @@ fn q1_group_index(rf: u8, ls: u8) -> usize {
         (b'N', b'F') => 1,
         (b'N', b'O') => 2,
         (b'R', b'F') => 3,
-        _            => 4, // sentinel
+        _ => 4, // sentinel
     }
 }
 
@@ -315,22 +305,26 @@ pub fn q1_reference(cols: &TpchColumns) -> [AggAccum; 4] {
         if cols.shipdate[i] <= Q1_SHIPDATE_CUTOFF {
             let g = q1_group_index(cols.returnflag[i], cols.linestatus[i]);
             if g < 4 {
-                let ep   = cols.extendedprice[i];
-                let qty  = cols.quantity[i];
+                let ep = cols.extendedprice[i];
+                let qty = cols.quantity[i];
                 let disc = cols.discount[i];
-                let tax  = cols.tax[i];
+                let tax = cols.tax[i];
                 let disc_factor = 100u64.wrapping_sub(disc);
-                let tax_factor  = 100u64.wrapping_add(tax);
+                let tax_factor = 100u64.wrapping_add(tax);
                 // Use wrapping_add throughout: the dummy generator produces disc
                 // up to 1000 (well outside real TPC-H range), so disc_factor and
                 // subsequent products can exceed u64::MAX.  The guest (bare-metal
                 // no_std) wraps silently; the reference must match exactly.
-                acc[g].sum_qty        = acc[g].sum_qty.wrapping_add(qty);
+                acc[g].sum_qty = acc[g].sum_qty.wrapping_add(qty);
                 acc[g].sum_base_price = acc[g].sum_base_price.wrapping_add(ep);
-                acc[g].sum_disc_price = acc[g].sum_disc_price.wrapping_add(ep.wrapping_mul(disc_factor));
-                acc[g].sum_charge     = acc[g].sum_charge.wrapping_add(ep.wrapping_mul(disc_factor).wrapping_mul(tax_factor));
-                acc[g].sum_disc       = acc[g].sum_disc.wrapping_add(disc);
-                acc[g].count          = acc[g].count.wrapping_add(1);
+                acc[g].sum_disc_price = acc[g]
+                    .sum_disc_price
+                    .wrapping_add(ep.wrapping_mul(disc_factor));
+                acc[g].sum_charge = acc[g]
+                    .sum_charge
+                    .wrapping_add(ep.wrapping_mul(disc_factor).wrapping_mul(tax_factor));
+                acc[g].sum_disc = acc[g].sum_disc.wrapping_add(disc);
+                acc[g].count = acc[g].count.wrapping_add(1);
             }
         }
     }
@@ -339,10 +333,10 @@ pub fn q1_reference(cols: &TpchColumns) -> [AggAccum; 4] {
 
 // ── Q6 reference ─────────────────────────────────────────────────────────────
 
-const Q6_DATE_LO:      u32 = 8766; // 1994-01-01
-const Q6_DATE_HI:      u32 = 9131; // 1995-01-01 (exclusive)
-const Q6_DISCOUNT_LO:  u64 = 5;    // 0.05 × 100
-const Q6_DISCOUNT_HI:  u64 = 7;    // 0.07 × 100
+const Q6_DATE_LO: u32 = 8766; // 1994-01-01
+const Q6_DATE_HI: u32 = 9131; // 1995-01-01 (exclusive)
+const Q6_DISCOUNT_LO: u64 = 5; // 0.05 × 100
+const Q6_DISCOUNT_HI: u64 = 7; // 0.07 × 100
 const Q6_QUANTITY_MAX: u64 = 2400; // 24 × 100
 
 /// Host-side Q6 reference — mirrors guest `q6_scan_range` exactly.
@@ -353,15 +347,15 @@ const Q6_QUANTITY_MAX: u64 = 2400; // 24 × 100
 pub fn q6_reference(cols: &TpchColumns) -> u128 {
     let mut sum: u128 = 0;
     for i in 0..cols.rows {
-        let sd   = cols.shipdate[i];
-        let qty  = cols.quantity[i];
-        let ep   = cols.extendedprice[i];
+        let sd = cols.shipdate[i];
+        let qty = cols.quantity[i];
+        let ep = cols.extendedprice[i];
         let disc = cols.discount[i];
-        if sd  >= Q6_DATE_LO
-            && sd  <  Q6_DATE_HI
+        if sd >= Q6_DATE_LO
+            && sd < Q6_DATE_HI
             && disc >= Q6_DISCOUNT_LO
             && disc <= Q6_DISCOUNT_HI
-            && qty  <  Q6_QUANTITY_MAX
+            && qty < Q6_QUANTITY_MAX
         {
             sum += (ep as u128) * (disc as u128);
         }
@@ -377,14 +371,14 @@ pub fn q6_reference(cols: &TpchColumns) -> u128 {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct Q1Reply {
-    pub query_id:       u32,
-    pub submit_tsc:     u64,
+    pub query_id: u32,
+    pub submit_tsc: u64,
     pub exec_start_tsc: u64,
-    pub exec_end_tsc:   u64,
-    pub reply_tsc:      u64,
-    pub result_count:   u32,
-    pub groups:         [AggAccum; 4],
-    pub group_keys:     [(u8, u8); 4],
+    pub exec_end_tsc: u64,
+    pub reply_tsc: u64,
+    pub result_count: u32,
+    pub groups: [AggAccum; 4],
+    pub group_keys: [(u8, u8); 4],
 }
 
 /// Parse a 264-byte Q1 reply buffer.
@@ -394,39 +388,50 @@ pub struct Q1Reply {
 pub fn parse_q1_reply(buf: &[u8; 264]) -> Q1Reply {
     let mut off = 0usize;
 
-    macro_rules! r32 { () => {{
-        let v = u32::from_le_bytes(buf[off..off+4].try_into().unwrap());
-        off += 4; v
-    }}}
-    macro_rules! r64 { () => {{
-        let v = u64::from_le_bytes(buf[off..off+8].try_into().unwrap());
-        off += 8; v
-    }}}
+    macro_rules! r32 {
+        () => {{
+            let v = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            off += 4;
+            v
+        }};
+    }
+    macro_rules! r64 {
+        () => {{
+            let v = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            off += 8;
+            v
+        }};
+    }
 
-    let query_id       = r32!();
-    let submit_tsc     = r64!();
+    let query_id = r32!();
+    let submit_tsc = r64!();
     let exec_start_tsc = r64!();
-    let exec_end_tsc   = r64!();
-    let reply_tsc      = r64!();
-    let result_count   = r32!();
+    let exec_end_tsc = r64!();
+    let reply_tsc = r64!();
+    let result_count = r32!();
 
-    let mut groups    = [AggAccum::default(); 4];
+    let mut groups = [AggAccum::default(); 4];
     let mut group_keys = [(0u8, 0u8); 4];
 
     for g in 0..4 {
-        let rf   = buf[off];
-        let ls   = buf[off + 1];
+        let rf = buf[off];
+        let ls = buf[off + 1];
         off += 8; // returnflag(1) + linestatus(1) + _pad(2) + _pad2(4)
         group_keys[g] = (rf, ls);
 
-        let sum_qty        = r64!();
+        let sum_qty = r64!();
         let sum_base_price = r64!();
         let sum_disc_price = r64!();
-        let sum_charge     = r64!();
-        let sum_disc       = r64!();
-        let count          = r64!();
+        let sum_charge = r64!();
+        let sum_disc = r64!();
+        let count = r64!();
         groups[g] = AggAccum {
-            sum_qty, sum_base_price, sum_disc_price, sum_charge, sum_disc, count,
+            sum_qty,
+            sum_base_price,
+            sum_disc_price,
+            sum_charge,
+            sum_disc,
+            count,
         };
     }
 
@@ -448,22 +453,22 @@ pub fn parse_q1_reply(buf: &[u8; 264]) -> Q1Reply {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct Q6Reply {
-    pub submit_tsc:     u64,
+    pub submit_tsc: u64,
     pub exec_start_tsc: u64,
-    pub exec_end_tsc:   u64,
-    pub reply_tsc:      u64,
-    pub result:         u128,
+    pub exec_end_tsc: u64,
+    pub reply_tsc: u64,
+    pub result: u128,
 }
 
 /// Parse a 48-byte Q6 reply buffer.
 #[allow(dead_code)]
 pub fn parse_q6_reply(buf: &[u8; 48]) -> Q6Reply {
-    let submit_tsc     = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+    let submit_tsc = u64::from_le_bytes(buf[0..8].try_into().unwrap());
     let exec_start_tsc = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-    let exec_end_tsc   = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-    let reply_tsc      = u64::from_le_bytes(buf[24..32].try_into().unwrap());
-    let result_lo      = u64::from_le_bytes(buf[32..40].try_into().unwrap());
-    let result_hi      = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+    let exec_end_tsc = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let reply_tsc = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let result_lo = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+    let result_hi = u64::from_le_bytes(buf[40..48].try_into().unwrap());
     Q6Reply {
         submit_tsc,
         exec_start_tsc,
@@ -477,8 +482,8 @@ pub fn parse_q6_reply(buf: &[u8; 48]) -> Q6Reply {
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Connect to a guest TCP port, retrying until `timeout` expires.
 #[allow(dead_code)]
@@ -502,8 +507,8 @@ pub fn recv_exact(stream: &mut TcpStream, buf: &mut [u8]) {
     let mut received = 0;
     while received < buf.len() {
         match stream.read(&mut buf[received..]) {
-            Ok(0)  => panic!("unexpected EOF after {} bytes", received),
-            Ok(n)  => received += n,
+            Ok(0) => panic!("unexpected EOF after {} bytes", received),
+            Ok(n) => received += n,
             Err(e) => panic!("recv_exact error: {e}"),
         }
     }
@@ -580,10 +585,10 @@ pub const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct DrainRecord {
-    pub seq:            u32,
-    pub submit_tsc:     u64,
+    pub seq: u32,
+    pub submit_tsc: u64,
     pub exec_start_tsc: u64,
-    pub exec_end_tsc:   u64,
+    pub exec_end_tsc: u64,
 }
 
 /// Parsed drain packet returned by [`read_drain_packet`].
@@ -591,11 +596,11 @@ pub struct DrainRecord {
 #[allow(dead_code)]
 pub struct DrainPacket {
     /// `QUERY_KIND_Q1` or `QUERY_KIND_Q6`.
-    pub query_kind:     u32,
+    pub query_kind: u32,
     /// Total elapsed TSC ticks for the entire self-loop run.
     pub total_wall_tsc: u64,
     /// Per-query timing records in query-sequence order.
-    pub records:        Vec<DrainRecord>,
+    pub records: Vec<DrainRecord>,
 }
 
 /// Read and parse a binary drain packet from an open `TcpStream`.
@@ -610,16 +615,19 @@ pub fn read_drain_packet(stream: &mut TcpStream) -> DrainPacket {
     recv_exact(stream, &mut hdr);
 
     assert_eq!(
-        &hdr[0..8], SELFLOOP_DRAIN_MAGIC as &[u8],
-        "drain magic mismatch: {:?}", &hdr[0..8]
+        &hdr[0..8],
+        SELFLOOP_DRAIN_MAGIC as &[u8],
+        "drain magic mismatch: {:?}",
+        &hdr[0..8]
     );
     let schema_version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
     assert_eq!(
         schema_version, SELFLOOP_DRAIN_SCHEMA_VERSION,
-        "unsupported drain schema_version {}", schema_version
+        "unsupported drain schema_version {}",
+        schema_version
     );
-    let query_kind     = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-    let record_count   = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    let query_kind = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    let record_count = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
     // hdr[20..24] = _pad (ignored)
     let total_wall_tsc = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
 
@@ -628,15 +636,24 @@ pub fn read_drain_packet(stream: &mut TcpStream) -> DrainPacket {
     for _ in 0..record_count {
         let mut rec = [0u8; 32];
         recv_exact(stream, &mut rec);
-        let seq            = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let seq = u32::from_le_bytes(rec[0..4].try_into().unwrap());
         // rec[4..8] = _pad (ignored)
-        let submit_tsc     = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let submit_tsc = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let exec_start_tsc = u64::from_le_bytes(rec[16..24].try_into().unwrap());
-        let exec_end_tsc   = u64::from_le_bytes(rec[24..32].try_into().unwrap());
-        records.push(DrainRecord { seq, submit_tsc, exec_start_tsc, exec_end_tsc });
+        let exec_end_tsc = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+        records.push(DrainRecord {
+            seq,
+            submit_tsc,
+            exec_start_tsc,
+            exec_end_tsc,
+        });
     }
 
-    DrainPacket { query_kind, total_wall_tsc, records }
+    DrainPacket {
+        query_kind,
+        total_wall_tsc,
+        records,
+    }
 }
 
 /// Create a tempdir containing `run.cfg` with the given parameters.
@@ -664,12 +681,15 @@ where
 {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-            .map_err(|e| {
-                if let Some(s) = e.downcast_ref::<&str>() { s.to_string() }
-                else if let Some(s) = e.downcast_ref::<String>() { s.clone() }
-                else { "non-string panic".to_string() }
-            });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
+            if let Some(s) = e.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = e.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic".to_string()
+            }
+        });
         let _ = tx.send(result);
     });
     rx
@@ -679,8 +699,8 @@ where
 #[allow(dead_code)]
 pub fn recv_task<T>(label: &str, rx: mpsc::Receiver<Result<T, String>>, timeout: Duration) -> T {
     match rx.recv_timeout(timeout) {
-        Ok(Ok(v))    => v,
+        Ok(Ok(v)) => v,
         Ok(Err(msg)) => panic!("{label} panicked: {msg}"),
-        Err(e)       => panic!("{label} recv_timeout: {e}"),
+        Err(e) => panic!("{label} recv_timeout: {e}"),
     }
 }

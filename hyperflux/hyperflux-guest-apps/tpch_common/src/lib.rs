@@ -120,15 +120,15 @@ pub const STOP_DRAIN_OPCODE: u8 = 0x01;
 #[repr(C, packed)]
 pub struct PerQueryMetric {
     /// Sequential query index within the run (0-based).
-    pub seq:            u32,
+    pub seq: u32,
     /// Reserved padding — must be written as `0`.
-    pub _pad:           u32,
+    pub _pad: u32,
     /// TSC at the moment the guest submitted the query (before `execute_q*`).
-    pub submit_tsc:     u64,
+    pub submit_tsc: u64,
     /// TSC immediately before the scan begins inside `execute_q*`.
     pub exec_start_tsc: u64,
     /// TSC immediately after the scan returns from `execute_q*`.
-    pub exec_end_tsc:   u64,
+    pub exec_end_tsc: u64,
 }
 
 /// Drain packet header written by the self-loop guest after its run (32 bytes).
@@ -148,15 +148,15 @@ pub struct PerQueryMetric {
 #[repr(C, packed)]
 pub struct DrainHeader {
     /// Must equal [`SELFLOOP_DRAIN_MAGIC`] (`b"SELFLOOP"`).
-    pub magic:          [u8; 8],
+    pub magic: [u8; 8],
     /// Must equal [`SELFLOOP_DRAIN_SCHEMA_VERSION`] (`1`).
     pub schema_version: u32,
     /// [`QUERY_KIND_Q1`] or [`QUERY_KIND_Q6`].
-    pub query_kind:     u32,
+    pub query_kind: u32,
     /// Number of [`PerQueryMetric`] records that follow this header.
-    pub record_count:   u32,
+    pub record_count: u32,
     /// Reserved padding — must be written as `0`.
-    pub _pad:           u32,
+    pub _pad: u32,
     /// Elapsed TSC ticks from first `submit_tsc` to after the last `exec_end_tsc`.
     pub total_wall_tsc: u64,
 }
@@ -170,14 +170,17 @@ pub struct DrainHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunConfig {
     /// Maximum number of queries to execute (default: 1000).
-    pub queries:     u32,
+    pub queries: u32,
     /// Maximum wall-clock duration in milliseconds (default: 30 000).
     pub duration_ms: u64,
 }
 
 impl Default for RunConfig {
     fn default() -> Self {
-        Self { queries: 1_000, duration_ms: 30_000 }
+        Self {
+            queries: 1_000,
+            duration_ms: 30_000,
+        }
     }
 }
 
@@ -210,7 +213,7 @@ pub fn parse_run_cfg(bytes: &[u8]) -> Result<RunConfig, &'static str> {
         }
         let eq = match line.find('=') {
             Some(pos) => pos,
-            None      => continue, // no '=' on this line — malformed, skip
+            None => continue, // no '=' on this line — malformed, skip
         };
         let key = line[..eq].trim();
         let val = line[eq + 1..].trim();
@@ -244,7 +247,7 @@ pub fn recv_exact(stream: &hyperflux_fluxos::net::TcpStream, buf: &mut [u8]) -> 
     while received < buf.len() {
         match stream.recv(&mut buf[received..]) {
             Ok(0) | Err(_) => return false,
-            Ok(n)          => received += n,
+            Ok(n) => received += n,
         }
     }
     true
@@ -294,14 +297,15 @@ mod tests {
     ///   u64 × 6        = 48 → 56
     #[test]
     fn q1_reply_offset_assertions() {
-        const HEADER: usize    = 4 + 8 + 8 + 8 + 8 + 4; // 40
+        const HEADER: usize = 4 + 8 + 8 + 8 + 8 + 4; // 40
         const PER_GROUP: usize = 1 + 1 + 2 + 4 + 6 * 8; // 56
         assert_eq!(HEADER, 40, "Q1 reply header must be 40 bytes");
         assert_eq!(PER_GROUP, 56, "Q1 reply group must be 56 bytes");
         assert_eq!(
             HEADER + 4 * PER_GROUP,
             Q1_REPLY_LEN,
-            "Q1 reply total must be {} bytes", Q1_REPLY_LEN
+            "Q1 reply total must be {} bytes",
+            Q1_REPLY_LEN
         );
     }
 
@@ -324,7 +328,11 @@ mod tests {
     #[test]
     fn q6_reply_offset_assertions() {
         const FIELDS: usize = 6 * 8; // 6 × u64
-        assert_eq!(FIELDS, Q6_REPLY_LEN, "Q6 reply must be {} bytes", Q6_REPLY_LEN);
+        assert_eq!(
+            FIELDS, Q6_REPLY_LEN,
+            "Q6 reply must be {} bytes",
+            Q6_REPLY_LEN
+        );
     }
 
     // ── PerQueryMetric layout assertions ─────────────────────────────────────
@@ -332,18 +340,19 @@ mod tests {
     #[test]
     fn per_query_metric_size() {
         assert_eq!(
-            core::mem::size_of::<PerQueryMetric>(), 32,
+            core::mem::size_of::<PerQueryMetric>(),
+            32,
             "PerQueryMetric must be exactly 32 bytes"
         );
     }
 
     #[test]
     fn per_query_metric_offsets() {
-        assert_eq!(core::mem::offset_of!(PerQueryMetric, seq),            0);
-        assert_eq!(core::mem::offset_of!(PerQueryMetric, _pad),           4);
-        assert_eq!(core::mem::offset_of!(PerQueryMetric, submit_tsc),     8);
+        assert_eq!(core::mem::offset_of!(PerQueryMetric, seq), 0);
+        assert_eq!(core::mem::offset_of!(PerQueryMetric, _pad), 4);
+        assert_eq!(core::mem::offset_of!(PerQueryMetric, submit_tsc), 8);
         assert_eq!(core::mem::offset_of!(PerQueryMetric, exec_start_tsc), 16);
-        assert_eq!(core::mem::offset_of!(PerQueryMetric, exec_end_tsc),   24);
+        assert_eq!(core::mem::offset_of!(PerQueryMetric, exec_end_tsc), 24);
     }
 
     // ── DrainHeader layout assertions ─────────────────────────────────────────
@@ -351,18 +360,19 @@ mod tests {
     #[test]
     fn drain_header_size() {
         assert_eq!(
-            core::mem::size_of::<DrainHeader>(), 32,
+            core::mem::size_of::<DrainHeader>(),
+            32,
             "DrainHeader must be exactly 32 bytes"
         );
     }
 
     #[test]
     fn drain_header_offsets() {
-        assert_eq!(core::mem::offset_of!(DrainHeader, magic),          0);
+        assert_eq!(core::mem::offset_of!(DrainHeader, magic), 0);
         assert_eq!(core::mem::offset_of!(DrainHeader, schema_version), 8);
-        assert_eq!(core::mem::offset_of!(DrainHeader, query_kind),     12);
-        assert_eq!(core::mem::offset_of!(DrainHeader, record_count),   16);
-        assert_eq!(core::mem::offset_of!(DrainHeader, _pad),           20);
+        assert_eq!(core::mem::offset_of!(DrainHeader, query_kind), 12);
+        assert_eq!(core::mem::offset_of!(DrainHeader, record_count), 16);
+        assert_eq!(core::mem::offset_of!(DrainHeader, _pad), 20);
         assert_eq!(core::mem::offset_of!(DrainHeader, total_wall_tsc), 24);
     }
 

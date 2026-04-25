@@ -69,7 +69,10 @@ fn main() {
 
 fn worker() {
     let mut acc: u64 = 0xDEAD_BEEF_CAFE_BABE;
-    serial_println!("adversarial_donor_compute: worker active (seed={:#018x})", acc);
+    serial_println!(
+        "adversarial_donor_compute: worker active (seed={:#018x})",
+        acc
+    );
 
     loop {
         // ── HOT LOOP ────────────────────────────────────────────────────
@@ -87,7 +90,11 @@ fn worker() {
 
         let batch = BATCHES.fetch_add(1, Ordering::AcqRel) + 1;
         if batch <= 3 {
-            serial_println!("adversarial_donor_compute: batch {} (acc={:#018x})", batch, acc);
+            serial_println!(
+                "adversarial_donor_compute: batch {} (acc={:#018x})",
+                batch,
+                acc
+            );
         }
 
         if SHUTDOWN.load(Ordering::Acquire) {

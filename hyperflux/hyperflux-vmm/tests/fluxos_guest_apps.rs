@@ -380,7 +380,12 @@ fn lc_microservice_calibrate_smoke() {
         }
         match (iter, min, p50, max) {
             (Some(iter), Some(min), Some(p50), Some(max)) => {
-                entries.push(CalEntry { iter, min, p50, max });
+                entries.push(CalEntry {
+                    iter,
+                    min,
+                    p50,
+                    max,
+                });
             }
             _ => panic!(
                 "malformed CAL line: '{}' (output: '{}')",
@@ -454,7 +459,9 @@ fn lc_microservice_calibrate_smoke() {
         .ok()
         .and_then(|o| {
             if o.status.success() {
-                String::from_utf8(o.stdout).ok().map(|s| s.trim().to_string())
+                String::from_utf8(o.stdout)
+                    .ok()
+                    .map(|s| s.trim().to_string())
             } else {
                 None
             }
@@ -566,7 +573,14 @@ fn lc_spawn_cost_smoke() {
         }
         match (n_trivial, min, p50, p95, p99, max) {
             (Some(n_trivial), Some(min), Some(p50), Some(p95), Some(p99), Some(max)) => {
-                entries.push(SpawnCostEntry { n_trivial, min, p50, p95, p99, max });
+                entries.push(SpawnCostEntry {
+                    n_trivial,
+                    min,
+                    p50,
+                    p95,
+                    p99,
+                    max,
+                });
             }
             _ => panic!(
                 "malformed SPAWN_COST line: '{}' (output: '{}')",
@@ -599,9 +613,17 @@ fn lc_spawn_cost_smoke() {
         );
         // Monotonicity: min ≤ p50 ≤ p95 ≤ p99 ≤ max.
         assert!(
-            entry.min <= entry.p50 && entry.p50 <= entry.p95 && entry.p95 <= entry.p99 && entry.p99 <= entry.max,
+            entry.min <= entry.p50
+                && entry.p50 <= entry.p95
+                && entry.p95 <= entry.p99
+                && entry.p99 <= entry.max,
             "monotonicity gate failed for n_trivial={}: min={} p50={} p95={} p99={} max={}",
-            entry.n_trivial, entry.min, entry.p50, entry.p95, entry.p99, entry.max
+            entry.n_trivial,
+            entry.min,
+            entry.p50,
+            entry.p95,
+            entry.p99,
+            entry.max
         );
         // Sanity: something was measured (non-zero).
         assert!(
@@ -613,7 +635,8 @@ fn lc_spawn_cost_smoke() {
         assert!(
             entry.p99 < 1_000_000,
             "p99={} ≥ 1_000_000 cycles for n_trivial={} — implausibly slow",
-            entry.p99, entry.n_trivial
+            entry.p99,
+            entry.n_trivial
         );
     }
 
@@ -633,15 +656,18 @@ fn lc_spawn_cost_smoke() {
         "Realistic LC workload N_min = 500 μs; 10% threshold = 50 μs ≈ 120k cycles @ 2.4 GHz / 150k cycles @ 3 GHz. Observed p99 at n_trivial=0: {} cycles. Verdict: {} ({}).",
         p99_pure,
         verdict,
-        if p99_pure < 100_000 { "< 100k well under 10% of 500 μs at any freq in 2.4–3.0 GHz" }
-        else if p99_pure > 200_000 { "> 200k clearly above 10% at 3 GHz" }
-        else { "in 100k–200k band, frequency-sensitive — inconclusive" }
+        if p99_pure < 100_000 {
+            "< 100k well under 10% of 500 μs at any freq in 2.4–3.0 GHz"
+        } else if p99_pure > 200_000 {
+            "> 200k clearly above 10% at 3 GHz"
+        } else {
+            "in 100k–200k band, frequency-sensitive — inconclusive"
+        }
     );
 
     info!(
         p99_pure_cycles = p99_pure,
-        verdict,
-        "spawn-cost selection rule applied"
+        verdict, "spawn-cost selection rule applied"
     );
 
     // Resolve `eval/lc/spawn_cost.json` relative to the workspace root.
@@ -664,7 +690,9 @@ fn lc_spawn_cost_smoke() {
         .ok()
         .and_then(|o| {
             if o.status.success() {
-                String::from_utf8(o.stdout).ok().map(|s| s.trim().to_string())
+                String::from_utf8(o.stdout)
+                    .ok()
+                    .map(|s| s.trim().to_string())
             } else {
                 None
             }
@@ -691,7 +719,10 @@ fn lc_spawn_cost_smoke() {
     json.push_str("    \"source\": \"LC spawn-pattern selection rule\",\n");
     json.push_str("    \"rule_text\": \"Pattern A canonical if p99 spawn cost \u{2264} 10% of realistic LC workload N (N_min = 500 \u{03bc}s, N_max = 5 ms). At N_min, 10% = 50 \u{03bc}s \u{2248} 120k cycles @ 2.4 GHz / 150k cycles @ 3 GHz. Decision bands: p99 < 100k cycles \u{2192} Pattern A canonical; p99 > 200k \u{2192} Pattern B canonical; otherwise undecided-noise.\",\n");
     json.push_str(&format!("    \"verdict\": \"{}\",\n", verdict));
-    json.push_str(&format!("    \"rationale\": \"{}\"\n", rationale.replace('"', "\\\"")));
+    json.push_str(&format!(
+        "    \"rationale\": \"{}\"\n",
+        rationale.replace('"', "\\\"")
+    ));
     json.push_str("  },\n");
     json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the eval host. Convert to microseconds by dividing by the host TSC frequency (see eval/lc/calibration.json note). Selection-rule N range (500 \u{03bc}s\u{2013}5 ms) reflects realistic LC service times. Verdict bands (< 100k / > 200k cycles) are robust across 2.4\u{2013}3.0 GHz at N_min = 500 \u{03bc}s.\"\n");
     json.push_str("}\n");

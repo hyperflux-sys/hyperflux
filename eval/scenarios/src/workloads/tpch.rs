@@ -320,7 +320,16 @@ fn emit_metrics(
     drain: &DrainResult,
     target: &str,
 ) -> Result<(), WorkloadError> {
+    let host_anchor_tsc = read_host_tsc();
+    let guest_anchor_tsc = drain
+        .records
+        .last()
+        .map(|rec| rec.exec_end_tsc)
+        .unwrap_or(0);
+
     for rec in &drain.records {
+        let host_reply_tsc =
+            host_anchor_tsc.saturating_sub(guest_anchor_tsc.saturating_sub(rec.exec_end_tsc));
         let metric = CommonWorkloadMetric {
             target: target.to_string(),
             query_id: rec.seq,
@@ -330,9 +339,25 @@ fn emit_metrics(
             exec_end_tsc: rec.exec_end_tsc,
             reply_tsc: rec.exec_end_tsc, // no reply phase; proxy with exec_end
         };
-        sink.emit_metric(0, &metric).map_err(WorkloadError::Io)?;
+        sink.emit_metric(host_reply_tsc, &metric)
+            .map_err(WorkloadError::Io)?;
     }
     Ok(())
+}
+
+/// Best-effort read of the host TSC. For continuous TPC-H, query records are
+/// drained after the run, so `rdtsc_at_emit` is used as an estimated host-domain
+/// completion timestamp anchored at the final drained guest TSC.
+#[inline]
+fn read_host_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -365,11 +390,18 @@ mod tests {
         let mut client = TcpStream::connect(addr).expect("connect");
         // Mirror of the adapter's run() path: write exactly the 1-byte
         // opcode on the drain stream before any other traffic.
-        client.write_all(&[STOP_DRAIN_OPCODE]).expect("write opcode");
+        client
+            .write_all(&[STOP_DRAIN_OPCODE])
+            .expect("write opcode");
         drop(client);
 
-        let got = rx.recv_timeout(Duration::from_secs(2)).expect("recv opcode");
-        assert_eq!(got, 0x01, "first wire byte must be STOP_DRAIN_OPCODE (0x01)");
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("recv opcode");
+        assert_eq!(
+            got, 0x01,
+            "first wire byte must be STOP_DRAIN_OPCODE (0x01)"
+        );
 
         server.join().expect("server joined");
     }

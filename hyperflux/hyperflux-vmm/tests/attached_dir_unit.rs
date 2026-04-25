@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use hyperflux_common::attached_dir::{
     ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_BLOCK_BASE, ATTACHED_DIR_REQUEST_OFFSET,
-    ATTACHED_DIR_RESPONSE_OFFSET, AttachedDirError, AttachedDirRequest,
-    MAX_FILE_HANDLES_PER_VM, OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
+    ATTACHED_DIR_RESPONSE_OFFSET, AttachedDirError, AttachedDirRequest, MAX_FILE_HANDLES_PER_VM,
+    OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
 };
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
 use hyperflux_vmm::{AttachedDirSpec, AttachedDirState};
@@ -51,12 +51,8 @@ impl TempDir {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "hf-ad-unit-{}-{}-{}",
-            tag,
-            std::process::id(),
-            ns
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hf-ad-unit-{}-{}-{}", tag, std::process::id(), ns));
         fs::create_dir_all(&path).expect("tmpdir create");
         Self(path)
     }
@@ -76,7 +72,7 @@ impl Drop for TempDir {
 #[derive(Debug)]
 struct Resp {
     error: AttachedDirError,
-    boh: u64,       // bytes_read_or_handle
+    boh: u64, // bytes_read_or_handle
     file_size: u64,
 }
 
@@ -243,7 +239,12 @@ fn harness_with_dir(dir: &TempDir) -> Harness {
 fn open_file(h: &mut Harness, path: &str) -> u32 {
     let dir_h = h.issue(req_open_dir("data")).boh as u8;
     let r = h.issue(req_open(dir_h, path));
-    assert_eq!(r.error, AttachedDirError::Ok, "open_file({path:?}) failed: {:?}", r.error);
+    assert_eq!(
+        r.error,
+        AttachedDirError::Ok,
+        "open_file({path:?}) failed: {:?}",
+        r.error
+    );
     r.boh as u32
 }
 
@@ -270,7 +271,11 @@ fn test_op_open_happy_file_size() {
     let dir_h = h.issue(req_open_dir("data")).boh as u8;
     let r = h.issue(req_open(dir_h, "/f.txt"));
     assert_eq!(r.error, AttachedDirError::Ok);
-    assert_eq!(r.file_size, content.len() as u64, "file_size must match actual size");
+    assert_eq!(
+        r.file_size,
+        content.len() as u64,
+        "file_size must match actual size"
+    );
     h.issue(req_close(r.boh as u32));
 }
 
@@ -288,7 +293,11 @@ fn test_op_read_happy_byte_match() {
     let r = h.issue(req_read(fh, 0, 256, gpa));
     assert_eq!(r.error, AttachedDirError::Ok);
     assert_eq!(r.boh, 256, "should read all 256 bytes");
-    assert_eq!(h.guest_slice(gpa, 256), content.as_slice(), "byte-exact match");
+    assert_eq!(
+        h.guest_slice(gpa, 256),
+        content.as_slice(),
+        "byte-exact match"
+    );
 
     h.issue(req_close(fh));
 }
@@ -451,7 +460,11 @@ fn test_is_directory() {
 
     let dir_h = h.issue(req_open_dir("data")).boh as u8;
     let r = h.issue(req_open(dir_h, "/subdir"));
-    assert_eq!(r.error, AttachedDirError::IsDirectory, "OP_OPEN on a directory → IsDirectory");
+    assert_eq!(
+        r.error,
+        AttachedDirError::IsDirectory,
+        "OP_OPEN on a directory → IsDirectory"
+    );
 }
 
 #[test]
@@ -464,7 +477,11 @@ fn test_symlink_rejected() {
     let dir_h = h.issue(req_open_dir("data")).boh as u8;
 
     let r = h.issue(req_open(dir_h, "/link.bin"));
-    assert_eq!(r.error, AttachedDirError::SymlinkRejected, "symlink path → SymlinkRejected");
+    assert_eq!(
+        r.error,
+        AttachedDirError::SymlinkRejected,
+        "symlink path → SymlinkRejected"
+    );
 }
 
 // ── Handle-table capacity ────────────────────────────────────────────────────
@@ -523,14 +540,15 @@ fn test_close_frees_slot() {
 
     // Release one slot
     let released = handles.swap_remove(4);
-    assert_eq!(
-        h.issue(req_close(released)).error,
-        AttachedDirError::Ok
-    );
+    assert_eq!(h.issue(req_close(released)).error, AttachedDirError::Ok);
 
     // Now one more open must succeed
     let re = h.issue(req_open(dir_h, "/g.bin"));
-    assert_eq!(re.error, AttachedDirError::Ok, "re-open after free should succeed");
+    assert_eq!(
+        re.error,
+        AttachedDirError::Ok,
+        "re-open after free should succeed"
+    );
 
     // Clean up all remaining handles
     for fh in handles {
@@ -554,7 +572,11 @@ fn gpa_harness_with_file() -> (TempDir, Harness, u32) {
 fn test_gpa_at_zero_rejected() {
     let (_d, mut h, fh) = gpa_harness_with_file();
     let r = h.issue(req_read(fh, 0, 4, 0));
-    assert_eq!(r.error, AttachedDirError::InvalidGpa, "gpa=0 (control zone) → InvalidGpa");
+    assert_eq!(
+        r.error,
+        AttachedDirError::InvalidGpa,
+        "gpa=0 (control zone) → InvalidGpa"
+    );
     h.issue(req_close(fh));
 }
 
@@ -563,7 +585,11 @@ fn test_gpa_at_heap_end_rejected() {
     let (_d, mut h, fh) = gpa_harness_with_file();
     // heap_end is the first byte OUTSIDE the heap (= net_region_base)
     let r = h.issue(req_read(fh, 0, 1, heap_end()));
-    assert_eq!(r.error, AttachedDirError::InvalidGpa, "gpa=heap_end → InvalidGpa");
+    assert_eq!(
+        r.error,
+        AttachedDirError::InvalidGpa,
+        "gpa=heap_end → InvalidGpa"
+    );
     h.issue(req_close(fh));
 }
 
@@ -572,7 +598,11 @@ fn test_gpa_spanning_past_heap_end_rejected() {
     let (_d, mut h, fh) = gpa_harness_with_file();
     // gpa = heap_end - 1, len = 2 → gpa + len = heap_end + 1 → out of range
     let r = h.issue(req_read(fh, 0, 2, heap_end() - 1));
-    assert_eq!(r.error, AttachedDirError::InvalidGpa, "range spanning past heap_end → InvalidGpa");
+    assert_eq!(
+        r.error,
+        AttachedDirError::InvalidGpa,
+        "range spanning past heap_end → InvalidGpa"
+    );
     h.issue(req_close(fh));
 }
 
@@ -581,7 +611,11 @@ fn test_gpa_overflow_u64_rejected() {
     let (_d, mut h, fh) = gpa_harness_with_file();
     // gpa + len overflows u64
     let r = h.issue(req_read(fh, 0, 2, u64::MAX - 1));
-    assert_eq!(r.error, AttachedDirError::InvalidGpa, "u64 overflow → InvalidGpa");
+    assert_eq!(
+        r.error,
+        AttachedDirError::InvalidGpa,
+        "u64 overflow → InvalidGpa"
+    );
     h.issue(req_close(fh));
 }
 
@@ -596,7 +630,11 @@ fn test_gpa_at_heap_end_minus_1_len_1_accepted() {
 
     let gpa = heap_end() - 1;
     let r = h.issue(req_read(fh, 0, 1, gpa));
-    assert_eq!(r.error, AttachedDirError::Ok, "last heap byte is a valid GPA");
+    assert_eq!(
+        r.error,
+        AttachedDirError::Ok,
+        "last heap byte is a valid GPA"
+    );
     assert_eq!(h.guest_slice(gpa, 1), &[42u8]);
 
     h.issue(req_close(fh));

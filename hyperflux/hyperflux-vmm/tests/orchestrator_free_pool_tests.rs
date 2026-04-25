@@ -74,7 +74,12 @@ fn lc_needer(vm_id: usize) -> VmMetrics {
 
 /// BE donor above its `guaranteed_cores` floor — drainable under the current
 /// regime (`guaranteed_cores` is the only floor).
-fn be_donor(vm_id: usize, num_vcpus: usize, guaranteed_cores: usize, active_count: usize) -> VmMetrics {
+fn be_donor(
+    vm_id: usize,
+    num_vcpus: usize,
+    guaranteed_cores: usize,
+    active_count: usize,
+) -> VmMetrics {
     assert!(active_count <= num_vcpus);
     let mut vcpus = Vec::with_capacity(num_vcpus);
     for i in 0..active_count {
@@ -117,10 +122,17 @@ fn pool_first_satisfies_needer_without_donor() {
     let needer = lc_needer(0);
     let decisions = orch.plan_reallocations(&[needer]);
 
-    assert_eq!(decisions.len(), 1, "expected single pool-activation: {decisions:?}");
+    assert_eq!(
+        decisions.len(),
+        1,
+        "expected single pool-activation: {decisions:?}"
+    );
     let d = &decisions[0];
     assert!(d.from_pool, "decision must be a pool activation");
-    assert_eq!(d.donor_vm, POOL_ACTIVATION_SENTINEL, "pool activation must stamp the sentinel");
+    assert_eq!(
+        d.donor_vm, POOL_ACTIVATION_SENTINEL,
+        "pool activation must stamp the sentinel"
+    );
     assert_eq!(d.donor_vcpu, POOL_ACTIVATION_SENTINEL);
     assert_eq!(d.recipient_vm, 0);
     assert_eq!(d.recipient_vcpu, 1, "should pick the dormant vCPU (#1)");
@@ -140,7 +152,11 @@ fn empty_pool_falls_through_to_harvest() {
     let donor = be_donor(2, 4, 0, 2); // BE donor with surplus
     let decisions = orch.plan_reallocations(&[donor, needer]);
 
-    assert_eq!(decisions.len(), 1, "expected single harvest decision: {decisions:?}");
+    assert_eq!(
+        decisions.len(),
+        1,
+        "expected single harvest decision: {decisions:?}"
+    );
     let d = &decisions[0];
     assert!(!d.from_pool, "decision must NOT be a pool activation");
     assert_eq!(d.donor_vm, 2);
@@ -172,15 +188,26 @@ fn mixed_pool_and_harvest_on_same_tick() {
 
     let decisions = orch.plan_reallocations(&[needer_a, needer_b, donor]);
 
-    assert_eq!(decisions.len(), 2, "expected one pool + one harvest: {decisions:?}");
+    assert_eq!(
+        decisions.len(),
+        2,
+        "expected one pool + one harvest: {decisions:?}"
+    );
 
     let pool_decisions: Vec<_> = decisions.iter().filter(|d| d.from_pool).collect();
     let harvest_decisions: Vec<_> = decisions.iter().filter(|d| !d.from_pool).collect();
-    assert_eq!(pool_decisions.len(), 1, "exactly one pool activation expected");
+    assert_eq!(
+        pool_decisions.len(),
+        1,
+        "exactly one pool activation expected"
+    );
     assert_eq!(harvest_decisions.len(), 1, "exactly one harvest expected");
 
     let pool = pool_decisions[0];
-    assert_eq!(pool.core_id, 9, "pool activation must carry the pooled core");
+    assert_eq!(
+        pool.core_id, 9,
+        "pool activation must carry the pooled core"
+    );
     assert_eq!(pool.donor_vm, POOL_ACTIVATION_SENTINEL);
 
     let harv = harvest_decisions[0];
@@ -216,9 +243,17 @@ fn pool_activation_is_not_pair_cooldown_gated() {
     // be suppressed by pair cooldown for 500 ms; a pool activation must
     // proceed regardless since there is no donor to pair with.
     let d2 = orch.plan_reallocations(&[needer]);
-    assert_eq!(d2.len(), 1, "pool activation must not be pair-cooldown-gated");
+    assert_eq!(
+        d2.len(),
+        1,
+        "pool activation must not be pair-cooldown-gated"
+    );
     assert!(d2[0].from_pool);
-    assert_eq!(orch.free_core_pool_len(), 0, "both pool entries drained over two ticks");
+    assert_eq!(
+        orch.free_core_pool_len(),
+        0,
+        "both pool entries drained over two ticks"
+    );
 }
 
 /// Test 5: `set_free_pool` replaces pool contents (not appends). The
@@ -241,7 +276,11 @@ fn set_free_pool_replaces_contents() {
         drained.push(c);
     }
     drained.sort_unstable();
-    assert_eq!(drained, vec![10, 11, 12], "previous-tick entries must be gone");
+    assert_eq!(
+        drained,
+        vec![10, 11, 12],
+        "previous-tick entries must be gone"
+    );
 }
 
 /// Test 6: A needer at its `num_vcpus` ceiling cannot receive a pool core.
@@ -274,5 +313,72 @@ fn pool_activation_respects_num_vcpus_ceiling() {
     );
     // The pool entry was not consumed (plan_reallocations popped it only if
     // all gates passed; the ceiling gate triggers BEFORE the pop).
-    assert_eq!(orch.free_core_pool_len(), 1, "pool entry must be retained when ceiling blocks");
+    assert_eq!(
+        orch.free_core_pool_len(),
+        1,
+        "pool entry must be retained when ceiling blocks"
+    );
+}
+
+/// Test 7: round-trip the pool through the bitmap repr.
+/// Insert several cores via `return_core_to_pool`, drain them fully via
+/// `try_take_core_from_pool`, and verify every inserted bit came back out
+/// exactly once and the pool ends empty. Pins the BitSet upgrade's set/clear
+/// primitives and duplicate-insert idempotency.
+#[test]
+fn test_free_core_pool_bitset_roundtrip() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+    assert_eq!(orch.free_core_pool_len(), 0);
+
+    // Insert a handful of non-contiguous core ids, including a duplicate
+    // to exercise the BitSet's implicit dedup.
+    let inserted = [3usize, 17, 5, 42, 17];
+    for &c in &inserted {
+        orch.return_core_to_pool(c);
+    }
+    // 4 distinct bits set — duplicates collapse.
+    assert_eq!(orch.free_core_pool_len(), 4);
+
+    // Drain fully; collect the bits returned.
+    let mut drained = Vec::new();
+    while let Some(c) = orch.try_take_core_from_pool() {
+        drained.push(c);
+    }
+    drained.sort_unstable();
+    assert_eq!(drained, vec![3usize, 5, 17, 42]);
+    assert_eq!(orch.free_core_pool_len(), 0);
+    assert!(orch.try_take_core_from_pool().is_none());
+}
+
+/// Test 8: `free_core_pool_len` reflects `count_ones` on the
+/// underlying bitmap, i.e. it counts distinct cores rather than raw pushes.
+/// Guards the len accessor against an implementation that accidentally
+/// returned bitmap capacity or similar.
+#[test]
+fn test_free_core_pool_count_matches_len() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+
+    // Ramp up: each unique core adds 1 to the count.
+    orch.return_core_to_pool(0);
+    assert_eq!(orch.free_core_pool_len(), 1);
+    orch.return_core_to_pool(100);
+    assert_eq!(orch.free_core_pool_len(), 2);
+    // Re-inserting an existing bit is a no-op.
+    orch.return_core_to_pool(0);
+    assert_eq!(orch.free_core_pool_len(), 2);
+
+    // set_free_pool replaces — len tracks the new set, not a union.
+    orch.set_free_pool([7usize, 8, 9, 9]);
+    assert_eq!(
+        orch.free_core_pool_len(),
+        3,
+        "duplicates in input must collapse"
+    );
+
+    // Drain decrements len by exactly one per take.
+    let _ = orch.try_take_core_from_pool();
+    assert_eq!(orch.free_core_pool_len(), 2);
+    let _ = orch.try_take_core_from_pool();
+    let _ = orch.try_take_core_from_pool();
+    assert_eq!(orch.free_core_pool_len(), 0);
 }

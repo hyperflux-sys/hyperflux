@@ -602,10 +602,8 @@ mod tests {
     fn test_oldest_ready_tsc_offset() {
         let block = VcpuControlBlock::new(0);
         let block_base = &block as *const VcpuControlBlock as usize;
-        let ext_base =
-            core::ptr::addr_of!(block.extension_bytes) as *const u8 as usize;
-        let oldest_field_offset =
-            ext_base - block_base + OLDEST_READY_TSC_EXT_OFFSET;
+        let ext_base = core::ptr::addr_of!(block.extension_bytes) as *const u8 as usize;
+        let oldest_field_offset = ext_base - block_base + OLDEST_READY_TSC_EXT_OFFSET;
         assert_eq!(oldest_field_offset, 56);
     }
 

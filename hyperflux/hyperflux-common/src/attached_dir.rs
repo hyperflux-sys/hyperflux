@@ -222,31 +222,31 @@ pub struct AttachedDir {
 #[repr(C, packed)]
 pub struct AttachedDirRequest {
     /// ABI version; must equal `ATTACHED_DIR_ABI_VERSION` (= 1).
-    pub abi_version: u32,       // offset 0
+    pub abi_version: u32, // offset 0
     /// Operation: `OP_OPEN_DIR` (1), `OP_OPEN` (2), `OP_READ` (3), `OP_CLOSE` (4).
-    pub op_kind: u8,            // offset 4
+    pub op_kind: u8, // offset 4
     /// Alignment padding — must be zeroed.
-    pub _pad1: [u8; 3],         // offset 5–7
+    pub _pad1: [u8; 3], // offset 5–7
     /// Directory handle index (output of `OP_OPEN_DIR`; input to `OP_OPEN`).
-    pub dir_handle: u8,         // offset 8
+    pub dir_handle: u8, // offset 8
     /// Alignment padding — must be zeroed.
-    pub _pad2: [u8; 3],         // offset 9–11
+    pub _pad2: [u8; 3], // offset 9–11
     /// File handle (output of `OP_OPEN`; input to `OP_READ` and `OP_CLOSE`).
-    pub file_handle: u32,       // offset 12
+    pub file_handle: u32, // offset 12
     /// Byte offset within the file (`OP_READ` only).
-    pub offset: u64,            // offset 16
+    pub offset: u64, // offset 16
     /// Number of bytes to read (`OP_READ`; must be ≤ `MAX_CHUNK_SIZE`).
-    pub len: u64,               // offset 24
+    pub len: u64, // offset 24
     /// Guest-physical address of the destination buffer (`OP_READ` only).
-    pub guest_dst_gpa: u64,     // offset 32
+    pub guest_dst_gpa: u64, // offset 32
     /// Number of valid bytes in `path_bytes` (`OP_OPEN_DIR`, `OP_OPEN`).
-    pub path_len: u16,          // offset 40
+    pub path_len: u16, // offset 40
     /// Alignment padding — must be zeroed.
-    pub _pad3: [u8; 6],         // offset 42–47
+    pub _pad3: [u8; 6], // offset 42–47
     /// Label (`OP_OPEN_DIR`) or path (`OP_OPEN`); only `path_bytes[..path_len]` is valid.
-    pub path_bytes: [u8; 256],  // offset 48–303
+    pub path_bytes: [u8; 256], // offset 48–303
     /// Reserved for future opcodes. Must be zeroed by the writer; ignored by the reader.
-    pub _reserved: [u8; 1744],  // offset 304–2047
+    pub _reserved: [u8; 1744], // offset 304–2047
 }
 
 // ── Response struct ────────────────────────────────────────────────────
@@ -272,16 +272,16 @@ pub struct AttachedDirRequest {
 #[repr(C, packed)]
 pub struct AttachedDirResponse {
     /// ABI version echoed by the host; always `ATTACHED_DIR_ABI_VERSION`.
-    pub abi_version: u32,          // offset 0
+    pub abi_version: u32, // offset 0
     /// Error code; 0 = success. Cast via `AttachedDirError::from_u32`.
-    pub error: u32,                // offset 4
+    pub error: u32, // offset 4
     /// For `OP_READ`: bytes actually read (0 on EOF).
     /// For `OP_OPEN_DIR` / `OP_OPEN`: the allocated handle index.
     pub bytes_read_or_handle: u64, // offset 8
     /// For `OP_OPEN`: file size at open time. 0 for all other ops.
-    pub file_size: u64,            // offset 16
+    pub file_size: u64, // offset 16
     /// Reserved for future response extensions. Zeroed by the host; ignored by the guest.
-    pub _reserved: [u8; 2024],     // offset 24–2047
+    pub _reserved: [u8; 2024], // offset 24–2047
 }
 
 // ── Compile-time size guards ─────────────────────────────────────────────────

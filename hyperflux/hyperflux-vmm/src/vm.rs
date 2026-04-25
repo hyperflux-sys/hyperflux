@@ -345,7 +345,10 @@ impl Vm {
         }
 
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr, config.host_tsc_khz);
-        let net = Arc::new(Mutex::new(NetBackend::new(memory.host_addr, config.memory_size)));
+        let net = Arc::new(Mutex::new(NetBackend::new(
+            memory.host_addr,
+            config.memory_size,
+        )));
         let attached_dir =
             AttachedDirState::new(&config.attached_dirs, memory.host_addr, config.memory_size)
                 .map_err(|e| {
@@ -609,7 +612,6 @@ impl Vm {
                                 break;
                             }
                         }
-
                     }
                 });
             }

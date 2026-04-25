@@ -76,7 +76,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eval_lc_common::{poisson_intervals, step_function_intervals, RequestSample};
+use eval_lc_common::{RequestSample, poisson_intervals, step_function_intervals};
 use hyperflux_common::telemetry::WorkloadMetric;
 
 use crate::config::{LcPattern, LoadShape, VmConfig, WorkloadKind};
@@ -216,7 +216,11 @@ impl LcWorkload {
                 let cap = total.min(MAX_INTERVALS);
                 // Scale each phase proportionally if we hit the cap so
                 // relative mix stays stable.
-                let scale = if total == 0 { 1.0 } else { cap as f64 / total as f64 };
+                let scale = if total == 0 {
+                    1.0
+                } else {
+                    cap as f64 / total as f64
+                };
                 let pre_c = (pre as f64 * scale).round() as usize;
                 let burst_c = (burst as f64 * scale).round() as usize;
                 let post_c = (post as f64 * scale).round() as usize;
@@ -339,8 +343,7 @@ impl Workload for LcWorkload {
         // ids per thread is ample for any realistic scenario duration.
         let ids_per_thread: u32 = u32::MAX / n_drivers.max(1);
         let total_emitted = std::sync::atomic::AtomicU64::new(0);
-        let first_error: std::sync::Mutex<Option<String>> =
-            std::sync::Mutex::new(None);
+        let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
         // Each driver thread owns ONE persistent TCP
         // connection for the duration of the scenario and pipelines

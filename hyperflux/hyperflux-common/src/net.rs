@@ -449,7 +449,8 @@ pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
 );
 pub const NET_COMMAND_SLOTS_OFFSET: u64 = NET_COMMAND_RING_OFFSET + 64;
 pub const NET_COMPLETION_RING_OFFSET: u64 = align_up(
-    NET_COMMAND_SLOTS_OFFSET + (NET_CTRL_RING_LEN as u64) * core::mem::size_of::<NetCommand>() as u64,
+    NET_COMMAND_SLOTS_OFFSET
+        + (NET_CTRL_RING_LEN as u64) * core::mem::size_of::<NetCommand>() as u64,
     64,
 );
 pub const NET_COMPLETION_SLOTS_OFFSET: u64 = NET_COMPLETION_RING_OFFSET + 64;
@@ -549,11 +550,11 @@ const _: () = assert!(NET_DESC_RING_LEN > 0 && (NET_DESC_RING_LEN & (NET_DESC_RI
 const _: () = assert!(NET_CTRL_RING_LEN > 0 && (NET_CTRL_RING_LEN & (NET_CTRL_RING_LEN - 1)) == 0);
 const _: () = assert!(NET_PACKET_ARENA_OFFSET < NET_REGION_SIZE);
 const _: () = assert!(
-    NET_PACKET_ARENA_OFFSET
-        + (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64
+    NET_PACKET_ARENA_OFFSET + (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64
         <= NET_REGION_SIZE
 );
-const _: () = assert!(NET_PACKET_ARENA_SIZE >= (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64);
+const _: () =
+    assert!(NET_PACKET_ARENA_SIZE >= (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64);
 const _: () = assert!(NET_TX_PACKET_SLOTS >= NET_DESC_RING_LEN);
 const _: () = assert!(NET_RX_PACKET_SLOTS >= NET_DESC_RING_LEN);
 const _: () = assert!(NET_REGION_BASE + NET_REGION_SIZE <= 0x2000000);
@@ -590,7 +591,10 @@ mod tests {
     #[test]
     fn test_packet_buffer_addresses_are_aligned() {
         assert_eq!(packet_buf_addr(0) % 64, 0);
-        assert_eq!(packet_buf_addr(1) - packet_buf_addr(0), NET_PACKET_BUF_SIZE as u64);
+        assert_eq!(
+            packet_buf_addr(1) - packet_buf_addr(0),
+            NET_PACKET_BUF_SIZE as u64
+        );
     }
 
     #[test]
@@ -610,7 +614,10 @@ mod tests {
 
     #[test]
     fn test_command_and_completion_status_enums() {
-        assert_eq!(NetCmdKind::from(NetCmdKind::Accept as u8), NetCmdKind::Accept);
+        assert_eq!(
+            NetCmdKind::from(NetCmdKind::Accept as u8),
+            NetCmdKind::Accept
+        );
         assert_eq!(
             NetCompletionStatus::from(NetCompletionStatus::Complete as u8),
             NetCompletionStatus::Complete
@@ -619,7 +626,10 @@ mod tests {
 
     #[test]
     fn test_connection_state_decode() {
-        assert_eq!(NetConnState::from(NetConnState::Listening as u8), NetConnState::Listening);
+        assert_eq!(
+            NetConnState::from(NetConnState::Listening as u8),
+            NetConnState::Listening
+        );
         assert_eq!(NetConnState::from(0xFF), NetConnState::Free);
     }
 

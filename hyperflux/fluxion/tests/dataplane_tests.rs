@@ -2955,7 +2955,14 @@ fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
 }
 
 #[test]
-fn test_cmd_boot_autostart_can_fall_back_to_zero_when_capacity_is_unavailable() {
+fn test_cmd_boot_autostart_fails_when_capacity_is_unavailable() {
+    // `autostart=true, guaranteed_cores=0` synthesises
+    // `initial_cores=1` via `normalize_scheduling_config`, so the new VM
+    // demands one active vCPU at boot. When every managed core is already
+    // serving another VM's Active vCPU, boot-time preemption is NOT
+    // attempted, so the attach must fail loudly
+    // instead of silently booting 0 vCPUs. Mirrors Caladan's `ias_attach`
+    // `-ENOENT` shape (`ias.c:149-154`).
     let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
         eprintln!("skipping boot test: parking_recovery_probe guest app not built");
         return;
@@ -2977,16 +2984,23 @@ fn test_cmd_boot_autostart_can_fall_back_to_zero_when_capacity_is_unavailable() 
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
-    assert!(response.success, "cmd_boot failed: {:?}", response);
-    assert_eq!(
+    assert!(
+        !response.success,
+        "cmd_boot must fail when initial_cores=1 and no free cores are available: {:?}",
         response
-            .data
-            .as_ref()
-            .and_then(|data| data.get("booted_active_cores"))
-            .and_then(|value| value.as_u64()),
-        Some(0)
     );
-    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+    assert!(
+        response
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("initial_cores=1") && m.contains("free pool exhausted")),
+        "error must name the unsatisfied initial_cores budget; got {:?}",
+        response.message
+    );
+    // The new VM stays in `Created`; its control plane is still the empty
+    // placeholder installed by `ManagedVm::new` (`ControlPlane::empty`), so
+    // we check status — not `vcpu_state(0)` — to confirm boot never ran.
+    assert_eq!(dataplane.vms[1].status, VmStatus::Created);
 }
 
 #[test]
@@ -3023,7 +3037,18 @@ fn test_cmd_boot_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
 }
 
 #[test]
-fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
+fn test_cmd_boot_fails_when_reserved_core_is_still_busy() {
+    // Boot consumes the VM's own `reserved_cores` first,
+    // then falls back to free cores. It does NOT preempt other VMs at boot
+    // (preemption is left to the post-boot policy). The test pushes a donor VM that bypasses
+    // `acquire_reserved_cores` — its Active vCPU sits on core 7
+    // without registering in `ias_reserved_cores`. A subsequent LC attach
+    // calls `acquire_reserved_cores(1, [7])` and is handed core 7 as its
+    // reserved bit (since ias_reserved is empty), but at boot the selector
+    // finds core 7 already in `assigned` and there is no free alternative,
+    // so the attach must fail cleanly. Under I3-consistent state this
+    // scenario cannot arise — tests bypass `acquire_reserved_cores` to exercise the defensive
+    // `assigned`/`pending_restore` guards in `select_boot_pins_for`.
     let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
         eprintln!("skipping boot test: parking_recovery_probe guest app not built");
         return;
@@ -3048,17 +3073,26 @@ fn test_cmd_boot_guarantee_reclaims_surplus_when_free_pool_is_empty() {
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
-    assert!(response.success, "cmd_boot failed: {:?}", response);
-    assert_eq!(
+    assert!(
+        !response.success,
+        "cmd_boot must fail when the reserved core is already serving another VM: {:?}",
         response
-            .data
-            .as_ref()
-            .and_then(|data| data.get("booted_active_cores"))
-            .and_then(|value| value.as_u64()),
-        Some(1)
     );
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
-    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(7));
+    assert!(
+        response
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("initial_cores=1")),
+        "error must mention the unsatisfied initial_cores budget; got {:?}",
+        response.message
+    );
+    // Donor VM must remain running on core 7 — boot does NOT preempt.
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    // The newly-attached VM stays in `Created`; its control plane is still
+    // the empty placeholder because boot never reached
+    // `boot_with_pinned_cores`. Check status rather than `vcpu_state(0)`
+    // (which would index into an empty control region).
+    assert_eq!(dataplane.vms[1].status, VmStatus::Created);
 }
 
 #[test]
@@ -3125,7 +3159,9 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
 //       (no stranded work), which the
 //       cooperative-donor fixture is expected to satisfy trivially because
 //       no guest work is enqueued in the test harness.
-//   (c) Every record carries the pinned `schema_version:1` field.
+//   (c) Every record carries the pinned `schema_version:2` field
+//       (bumped from 1 to 2 when adding the
+//       `mechanism: u8` byte at offset 89).
 //   (d) Running the same test twice back-to-back yields the same shape.
 //
 // Scope note: this regression covers the success-path emission site
@@ -3219,10 +3255,19 @@ fn assert_harvest_event_regression_invariants(lines: &[String], expected_n: usiz
             line.contains("\"stall_count\":0"),
             "expected stall_count:0 in every harvest event. Offending line: {line}",
         );
-        // (c) schema_version pinned at 1.
+        // (c) schema_version pinned at 2 (bumped for
+        //     `HarvestEvent::mechanism: u8`).
         assert!(
-            line.contains("\"schema_version\":1"),
-            "expected schema_version:1 in every harvest event. Offending line: {line}",
+            line.contains("\"schema_version\":2"),
+            "expected schema_version:2 in every harvest event. Offending line: {line}",
+        );
+        // mechanism field present and matches the build's actuator: default
+        // builds emit "preemption", `harvest-mechanism-donation` builds emit
+        // "donation". Either string proves the actuator stamped the field.
+        assert!(
+            line.contains("\"mechanism\":\"preemption\"")
+                || line.contains("\"mechanism\":\"donation\""),
+            "expected `mechanism` field in every harvest event. Offending line: {line}",
         );
         // Every record must carry the key attribution fields. These are the
         // sanity-checks that would fail if the emit helper regressed.
@@ -3369,10 +3414,10 @@ fn test_stranded_wake_emits_sentinel_donor_vm_id() {
         "stranded-wake event must record recipient_vm_id. Got: {}",
         stranded_events[0],
     );
-    // Schema version pinned.
+    // Schema version pinned (bumped 1 → 2).
     assert!(
-        stranded_events[0].contains("\"schema_version\":1"),
-        "stranded-wake event must carry schema_version:1. Got: {}",
+        stranded_events[0].contains("\"schema_version\":2"),
+        "stranded-wake event must carry schema_version:2. Got: {}",
         stranded_events[0],
     );
     // cores_transferred = 1 for a successful wake.
@@ -3521,8 +3566,7 @@ fn test_harvest_event_recovery_queue_retry_exhaustion_then_fault_shares_harvest_
     //   [1..=MAX-1]          per-tick retry-failed records (cores_transferred:0)
     //   [MAX]                terminal fault record         (cores_transferred:0)
     // Total = MAX + 1 records, all sharing the same harvest_id.
-    let log_path =
-        harvest_event_coverage_temp_log_path("recovery-retry-exhaust-fault");
+    let log_path = harvest_event_coverage_temp_log_path("recovery-retry-exhaust-fault");
     let _ = std::fs::remove_file(&log_path);
 
     let donor = test_vm(0, 101);
@@ -3726,7 +3770,8 @@ fn test_adversarial_donor_compute_hyperflux_full() {
         "compute-bound × full must report stall_count:0 (stranded-work mechanism \
          guarantee). Got: {event}"
     );
-    assert!(event.contains("\"schema_version\":1"));
+    // schema_version bumped 1 → 2 for `mechanism: u8`.
+    assert!(event.contains("\"schema_version\":2"));
 }
 
 /// Cell C: lock-holding adversarial donor × HyperFlux full. In production, the
@@ -3760,7 +3805,8 @@ fn test_adversarial_donor_lock_holding_hyperflux_full() {
         "lock-holding × full must report stall_count:0 (ACK-boundary steal \
          preserves stall_count=0 even under lock contention). Got: {event}"
     );
-    assert!(event.contains("\"schema_version\":1"));
+    // schema_version bumped 1 → 2 for `mechanism: u8`.
+    assert!(event.contains("\"schema_version\":2"));
 }
 
 /// Cell B: compute-bound adversarial donor × cooperative-only ablation.
@@ -3802,7 +3848,8 @@ fn test_adversarial_donor_compute_cooperative_only() {
         "compute-bound × cooperative-only must stamp recovery_point_tsc \
          with the HARVEST_RECOVERY_PENDING sentinel. Got: {event}"
     );
-    assert!(event.contains("\"schema_version\":1"));
+    // schema_version bumped 1 → 2 for `mechanism: u8`.
+    assert!(event.contains("\"schema_version\":2"));
 }
 
 /// Cell D: lock-holding adversarial donor × cooperative-only ablation.
@@ -3842,5 +3889,6 @@ fn test_adversarial_donor_lock_holding_cooperative_only() {
         "lock-holding × cooperative-only must stamp recovery_point_tsc \
          with the HARVEST_RECOVERY_PENDING sentinel. Got: {event}"
     );
-    assert!(event.contains("\"schema_version\":1"));
+    // schema_version bumped 1 → 2 for `mechanism: u8`.
+    assert!(event.contains("\"schema_version\":2"));
 }

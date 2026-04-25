@@ -116,7 +116,7 @@ impl Workload for AdversarialWorkload {
 fn variant_elf_name(variant: AdversarialVariant) -> &'static str {
     match variant {
         AdversarialVariant::ComputeBound => "adversarial_donor_compute",
-        AdversarialVariant::LockHolding  => "adversarial_donor_lock_holding",
+        AdversarialVariant::LockHolding => "adversarial_donor_lock_holding",
     }
 }
 
@@ -127,10 +127,7 @@ fn variant_elf_name(variant: AdversarialVariant) -> &'static str {
 /// 2. Compile-time path relative to this crate's `CARGO_MANIFEST_DIR`:
 ///    `../../hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/<name>`.
 fn find_adversarial_elf(name: &str) -> Option<PathBuf> {
-    let env_key = format!(
-        "ADVERSARIAL_{}_PATH",
-        name.to_uppercase().replace('-', "_")
-    );
+    let env_key = format!("ADVERSARIAL_{}_PATH", name.to_uppercase().replace('-', "_"));
     if let Ok(p) = std::env::var(&env_key) {
         let pb = PathBuf::from(&p);
         if pb.exists() {

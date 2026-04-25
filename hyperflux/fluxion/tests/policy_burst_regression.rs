@@ -20,8 +20,8 @@
 //! ```
 
 use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, Instant};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use fluxion::control::ApiCommand;
 use fluxion::testing::FluxionDaemonHandle;
@@ -163,7 +163,10 @@ fn warmup_grace_blocks_boot_harvests() {
     thread::sleep(Duration::from_millis(2_500));
 
     let events = captured.lock().expect("CaptureSink mutex poisoned");
-    let real_in_boot_window: Vec<_> = events.iter().filter(|(_, ev)| is_real_harvest(ev)).collect();
+    let real_in_boot_window: Vec<_> = events
+        .iter()
+        .filter(|(_, ev)| is_real_harvest(ev))
+        .collect();
 
     assert_eq!(
         real_in_boot_window.len(),

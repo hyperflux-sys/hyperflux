@@ -559,9 +559,7 @@ fn run_full_drivers(
     }
     match daemon.stop() {
         Some(shutdown) => eprintln!("[scenarios] daemon stopped in {:?}", shutdown),
-        None => eprintln!(
-            "[scenarios] external daemon left running — managed by upstream script"
-        ),
+        None => eprintln!("[scenarios] external daemon left running — managed by upstream script"),
     }
 
     Ok((driver_results, vm_id_mappings))
@@ -607,18 +605,31 @@ fn maybe_create_and_boot(
         VmRole::LatencyCritical => VmPriorityClass::LatencyCritical,
         VmRole::BestEffort => VmPriorityClass::BestEffort,
     };
+    // Derive `guaranteed_cores` from the VmConfig override,
+    // falling back to priority-based defaults (LC → vcpus_max sized,
+    // BE → 0). Clamp to `[0, vcpus_max]` for defence in depth — the
+    // scenario validator already rejects `Some(n) > vcpus_max` via
+    // Rule 9, so the `min` here is only a guard for malformed callers.
+    let guaranteed_cores = vm
+        .guaranteed_cores
+        .unwrap_or(match vm.role {
+            VmRole::LatencyCritical => vm.vcpus_max,
+            VmRole::BestEffort => 0,
+        })
+        .min(vm.vcpus_max);
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
         max_cores: vm.vcpus_max,
         memory_mb: vm.memory_mb,
         priority,
-        guaranteed_cores: 0,
+        guaranteed_cores,
         initial_cores: None,
         // `autostart: true` tells
         // `normalize_scheduling_config` to synthesize
-        // `initial_cores = 1`, so the vCPU thread activates on Boot
-        // and the guest's main loop (LC listener, TPC-H query loop,
-        // adversarial busy loop) actually runs. Previously every VM
-        // booted dormant with 0 active cores, so guest code never
+        // `initial_cores = max(guaranteed_cores, 1)`, so the vCPU
+        // threads covering the guaranteed reservation activate on
+        // Boot and the guest's main loop (LC listener, TPC-H query
+        // loop, adversarial busy loop) actually runs. Previously every
+        // VM booted dormant with 0 active cores, so guest code never
         // ran and the 3-VM E2E produced empty telemetry. Fluxion's
         // elastic policy grows VMs further as load appears.
         autostart: true,

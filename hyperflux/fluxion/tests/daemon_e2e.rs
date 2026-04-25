@@ -295,7 +295,6 @@ fn connect_any_with_timeout(ports: &[u16], timeout: Duration) -> std::net::TcpSt
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Test 1 — VM lifecycle over socket (affinity path)
 // ---------------------------------------------------------------------------
@@ -703,17 +702,22 @@ fn test_daemon_e2e_net_listener_affinity() {
     );
 
     let host_client = thread::spawn(|| {
-        let mut stream = connect_any_with_timeout(&[32114, 32124, 32134, 32144], Duration::from_secs(10));
+        let mut stream =
+            connect_any_with_timeout(&[32114, 32124, 32134, 32144], Duration::from_secs(10));
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set_read_timeout for daemon listener client");
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .expect("set_write_timeout for daemon listener client");
-        stream.write_all(b"HELLO").expect("write HELLO to daemon guest");
+        stream
+            .write_all(b"HELLO")
+            .expect("write HELLO to daemon guest");
         stream.flush().expect("flush HELLO");
         let mut buf = [0u8; 5];
-        stream.read_exact(&mut buf).expect("read WORLD from daemon guest");
+        stream
+            .read_exact(&mut buf)
+            .expect("read WORLD from daemon guest");
         assert_eq!(&buf, b"WORLD");
     });
 
@@ -732,7 +736,6 @@ fn test_daemon_e2e_net_listener_affinity() {
 
     daemon.stop();
 }
-
 
 // ---------------------------------------------------------------------------
 // Test 4 — Wake command relay through socket (affinity path)

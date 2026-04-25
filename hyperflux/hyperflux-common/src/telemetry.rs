@@ -38,12 +38,60 @@ pub const HARVEST_THROUGHPUT_SAMPLE_COUNT: usize = 8;
 /// Bump this whenever any field is added, removed, or changes size.
 /// Downstream telemetry consumers MUST refuse to parse records whose
 /// `schema_version` differs from this constant.
-pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
+///
+/// History:
+/// - v1: original layout.
+/// - v2: added `HarvestEvent::mechanism: u8` at offset 89,
+///   shrunk `reserved` to 38 bytes. Layout total/alignment unchanged.
+pub const TELEMETRY_SCHEMA_VERSION: u32 = 2;
 
 /// Sentinel value used in [`HarvestEvent::recovery_point_tsc`] when donor
 /// throughput has not yet recovered to the recovery threshold at the time the
 /// event is emitted.
 pub const HARVEST_RECOVERY_PENDING: u64 = u64::MAX;
+
+/// Mechanism used by the harvest actuator to free cores from the donor VM.
+///
+/// Stamped onto every [`HarvestEvent`] so offline analysis
+/// can attribute donor harm to the specific reallocation pathway:
+///
+/// - `Preemption` (default): the actuator drives the donor vCPU off
+///   its core via an IPI-based forced preempt. Used by all production
+///   builds in this release.
+/// - `Donation` (legacy, ablation only): the actuator waits for the donor
+///   vCPU to cooperatively park itself before claiming the core. Retained
+///   behind the `harvest-mechanism-donation` Cargo feature on
+///   `hyperflux-vmm` for preemption vs donation comparisons.
+///
+/// The repr is `u8` so the discriminant matches the byte stored in
+/// [`HarvestEvent::mechanism`]. Adding a variant is a schema-breaking change
+/// and requires a [`TELEMETRY_SCHEMA_VERSION`] bump.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarvestMechanism {
+    /// Cooperative donation pathway (legacy / ablation).
+    Donation = 0,
+    /// Forced-preempt pathway (default).
+    Preemption = 1,
+}
+
+impl HarvestMechanism {
+    /// snake_case label used in the JSON-Lines emission. Matches the same
+    /// hand-rolled style as the rest of [`serialize_harvest_event_jsonl`]
+    /// (no serde dep on `hyperflux-common`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HarvestMechanism::Donation => "donation",
+            HarvestMechanism::Preemption => "preemption",
+        }
+    }
+}
+
+impl Default for HarvestMechanism {
+    fn default() -> Self {
+        Self::Preemption
+    }
+}
 
 /// Per-harvest telemetry record written by the Fluxion dataplane and read by
 /// offline telemetry consumers.
@@ -67,7 +115,8 @@ pub const HARVEST_RECOVERY_PENDING: u64 = u64::MAX;
 /// - Offset  52: `schema_version`          (u32)
 /// - Offset  56: `donor_throughput_during` ([u32; 8])
 /// - Offset  88: `cores_transferred`       (u8)
-/// - Offset  89: `reserved`                ([u8; 39])
+/// - Offset  89: `mechanism`               (u8)         — schema v2
+/// - Offset  90: `reserved`                ([u8; 38])
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HarvestEvent {
@@ -104,9 +153,15 @@ pub struct HarvestEvent {
 
     /// Number of cores transferred in this harvest event.
     pub cores_transferred: u8,
+    /// Mechanism used by the actuator to free this core from the donor.
+    /// Discriminant of [`HarvestMechanism`]: `0` = `Donation` (legacy
+    /// ablation), `1` = `Preemption` (default). Stamped by the
+    /// dataplane actuator at emission time
+    /// (the policy layer never sets this field).
+    pub mechanism: u8,
     /// Reserved padding; keeps the struct at 128 bytes and reserves extension
     /// budget for future fields without a schema bump-for-padding.
-    pub reserved: [u8; 39],
+    pub reserved: [u8; 38],
 }
 
 impl HarvestEvent {
@@ -130,7 +185,11 @@ impl HarvestEvent {
             schema_version: TELEMETRY_SCHEMA_VERSION,
             donor_throughput_during: [0u32; HARVEST_THROUGHPUT_SAMPLE_COUNT],
             cores_transferred: 0,
-            reserved: [0u8; 39],
+            // Default to the production mechanism (Preemption = 1). The dataplane
+            // actuator overrides this under the `harvest-mechanism-donation`
+            // ablation feature.
+            mechanism: HarvestMechanism::Preemption as u8,
+            reserved: [0u8; 38],
         }
     }
 }
@@ -145,7 +204,13 @@ impl Default for HarvestEvent {
 // cover the same invariants and additionally pin every field offset.
 const _: () = assert!(core::mem::size_of::<HarvestEvent>() == HarvestEvent::BYTE_LEN);
 const _: () = assert!(core::mem::align_of::<HarvestEvent>() == 64);
-const _: () = assert!(TELEMETRY_SCHEMA_VERSION == 1);
+const _: () = assert!(TELEMETRY_SCHEMA_VERSION == 2);
+// Pin the new field's offset so a careless reordering of `cores_transferred`
+// and `mechanism` (the only u8 fields) fails to compile rather than at the
+// runtime layout test.
+const _: () = assert!(core::mem::offset_of!(HarvestEvent, cores_transferred) == 88);
+const _: () = assert!(core::mem::offset_of!(HarvestEvent, mechanism) == 89);
+const _: () = assert!(core::mem::offset_of!(HarvestEvent, reserved) == 90);
 
 // ---------------------------------------------------------------------------
 // Unified-log emission.
@@ -208,14 +273,24 @@ pub fn serialize_harvest_event_jsonl(
         }
         let _ = write!(out, "{}", sample);
     }
+    // Map the on-wire u8 mechanism back to the snake_case label used by
+    // offline analysis. Unknown discriminants (forwards-compat from a later
+    // schema) round-trip as the literal "unknown" so consumers can flag the
+    // record without parsing failure.
+    let mechanism_str = match event.mechanism {
+        x if x == HarvestMechanism::Donation as u8 => HarvestMechanism::Donation.as_str(),
+        x if x == HarvestMechanism::Preemption as u8 => HarvestMechanism::Preemption.as_str(),
+        _ => "unknown",
+    };
     let _ = write!(
         out,
-        "],\"cores_transferred\":{ct}}}",
-        ct = event.cores_transferred
+        "],\"cores_transferred\":{ct},\"mechanism\":\"{mech}\"}}",
+        ct = event.cores_transferred,
+        mech = mechanism_str,
     );
-    // Intentionally NOT emitting `event.reserved` ([u8; 39]): that field is
+    // Intentionally NOT emitting `event.reserved` ([u8; 38]): that field is
     // cache-line padding (see `HarvestEvent` doc comment §Layout) and would
-    // otherwise leak 39 zero bytes into every record. Format doc §3.1 and §7
+    // otherwise leak 38 zero bytes into every record. Format doc §3.1 and §7
     // pin this decision.
 }
 
@@ -270,7 +345,10 @@ impl FileSink {
     /// `emit()` flushes per-record — but it is useful for teardown.
     pub fn flush(&self) -> std::io::Result<()> {
         use std::io::Write as _;
-        let mut guard = self.inner.lock().expect("telemetry FileSink mutex poisoned");
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("telemetry FileSink mutex poisoned");
         guard.flush()
     }
 }
@@ -282,7 +360,10 @@ impl HarvestSink for FileSink {
         let mut line = alloc::string::String::with_capacity(512);
         serialize_harvest_event_jsonl(event, rdtsc_at_emit, &mut line);
         line.push('\n');
-        let mut guard = self.inner.lock().expect("telemetry FileSink mutex poisoned");
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("telemetry FileSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
         guard.flush()
     }
@@ -352,15 +433,15 @@ pub fn serialize_workload_metric_jsonl(
          \"query_id\":{qid},\"rtt_ns\":{rtt},\
          \"submit_tsc\":{sub},\"exec_start_tsc\":{es},\
          \"exec_end_tsc\":{ee},\"reply_tsc\":{rep}}}",
-        sv     = WORKLOAD_METRIC_SCHEMA_VERSION,
-        rdtsc  = rdtsc_at_emit,
+        sv = WORKLOAD_METRIC_SCHEMA_VERSION,
+        rdtsc = rdtsc_at_emit,
         target = metric.target,
-        qid    = metric.query_id,
-        rtt    = metric.rtt_ns,
-        sub    = metric.submit_tsc,
-        es     = metric.exec_start_tsc,
-        ee     = metric.exec_end_tsc,
-        rep    = metric.reply_tsc,
+        qid = metric.query_id,
+        rtt = metric.rtt_ns,
+        sub = metric.submit_tsc,
+        es = metric.exec_start_tsc,
+        ee = metric.exec_end_tsc,
+        rep = metric.reply_tsc,
     );
 }
 
@@ -372,11 +453,7 @@ pub fn serialize_workload_metric_jsonl(
 pub trait WorkloadMetricSink: Send + Sync {
     /// Append one workload metric to the sink. `rdtsc_at_emit` is the host TSC
     /// (or monotonic proxy) sampled at the moment the caller decided to emit.
-    fn emit_metric(
-        &self,
-        rdtsc_at_emit: u64,
-        metric: &WorkloadMetric,
-    ) -> std::io::Result<()>;
+    fn emit_metric(&self, rdtsc_at_emit: u64, metric: &WorkloadMetric) -> std::io::Result<()>;
 }
 
 /// [`WorkloadMetricSink`] impl for [`FileSink`]: appends `workload_metric`
@@ -386,16 +463,15 @@ pub trait WorkloadMetricSink: Send + Sync {
 /// each line to its consumer.
 #[cfg(feature = "std")]
 impl WorkloadMetricSink for FileSink {
-    fn emit_metric(
-        &self,
-        rdtsc_at_emit: u64,
-        metric: &WorkloadMetric,
-    ) -> std::io::Result<()> {
+    fn emit_metric(&self, rdtsc_at_emit: u64, metric: &WorkloadMetric) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut line = alloc::string::String::with_capacity(256);
         serialize_workload_metric_jsonl(metric, rdtsc_at_emit, &mut line);
         line.push('\n');
-        let mut guard = self.inner.lock().expect("telemetry FileSink mutex poisoned");
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("telemetry FileSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
         guard.flush()
     }
@@ -457,10 +533,8 @@ mod emitter_tests {
     /// verify the key fields landed with the right values.
     #[test]
     fn file_sink_round_trip_one_harvest_event() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "hyperflux-telemetry-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hyperflux-telemetry-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let log_path = tmp_dir.join("telemetry.jsonl");
         // Remove any stale file from prior test runs.
@@ -478,8 +552,7 @@ mod emitter_tests {
         event.donor_throughput_pre = 12_800;
         event.donor_throughput_post = 12_540;
         event.stall_count = 0;
-        event.donor_throughput_during =
-            [9600, 9420, 9380, 9410, 9500, 9540, 9610, 9650];
+        event.donor_throughput_during = [9600, 9420, 9380, 9410, 9500, 9540, 9610, 9650];
         event.cores_transferred = 2;
 
         sink.emit(1_003_123, &event).expect("emit");
@@ -501,7 +574,7 @@ mod emitter_tests {
 
         // Discriminator + common fields.
         assert!(line.starts_with("{\"kind\":\"harvest_event\","));
-        assert!(line.contains("\"schema_version\":1"));
+        assert!(line.contains("\"schema_version\":2"));
         assert!(line.contains("\"rdtsc_at_emit\":1003123"));
 
         // HarvestEvent fields in §3.1 order.
@@ -514,10 +587,13 @@ mod emitter_tests {
         assert!(line.contains("\"donor_throughput_pre\":12800"));
         assert!(line.contains("\"donor_throughput_post\":12540"));
         assert!(line.contains("\"stall_count\":0"));
-        assert!(line.contains(
-            "\"donor_throughput_during\":[9600,9420,9380,9410,9500,9540,9610,9650]"
-        ));
+        assert!(
+            line.contains("\"donor_throughput_during\":[9600,9420,9380,9410,9500,9540,9610,9650]")
+        );
         assert!(line.contains("\"cores_transferred\":2"));
+        // schema v2: `HarvestEvent::default` (called by `new()`) stamps
+        // Preemption (1), so the snake_case label is "preemption".
+        assert!(line.contains("\"mechanism\":\"preemption\""));
 
         // `reserved` padding must NOT be serialized (format doc §3.1, §7).
         assert!(!line.contains("\"reserved\""));
@@ -546,10 +622,8 @@ mod emitter_tests {
     fn file_sink_round_trip_workload_metric() {
         use std::io::{BufRead, BufReader};
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "hyperflux-wm-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hyperflux-wm-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let log_path = tmp_dir.join("workload_metrics.jsonl");
         let _ = std::fs::remove_file(&log_path);
@@ -557,13 +631,13 @@ mod emitter_tests {
         let sink = FileSink::new(&log_path).expect("FileSink::new");
 
         let metric = WorkloadMetric {
-            target:         String::from("q1"),
-            query_id:       7,
-            rtt_ns:         125_000,
-            submit_tsc:     2_000_000,
+            target: String::from("q1"),
+            query_id: 7,
+            rtt_ns: 125_000,
+            submit_tsc: 2_000_000,
             exec_start_tsc: 2_010_000,
-            exec_end_tsc:   2_060_000,
-            reply_tsc:      2_065_000,
+            exec_end_tsc: 2_060_000,
+            reply_tsc: 2_065_000,
         };
         sink.emit_metric(9_999_999, &metric).expect("emit_metric");
         sink.flush().expect("flush");
@@ -609,10 +683,8 @@ mod emitter_tests {
     fn harvest_and_workload_metric_coexist_in_same_log() {
         use std::io::{BufRead, BufReader};
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "hyperflux-mixed-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hyperflux-mixed-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let log_path = tmp_dir.join("mixed.jsonl");
         let _ = std::fs::remove_file(&log_path);
@@ -627,13 +699,13 @@ mod emitter_tests {
 
         // Emit a WorkloadMetric second.
         let metric = WorkloadMetric {
-            target:         String::from("q6"),
-            query_id:       0,
-            rtt_ns:         80_000,
-            submit_tsc:     3_000_000,
+            target: String::from("q6"),
+            query_id: 0,
+            rtt_ns: 80_000,
+            submit_tsc: 3_000_000,
             exec_start_tsc: 3_005_000,
-            exec_end_tsc:   3_075_000,
-            reply_tsc:      3_080_000,
+            exec_end_tsc: 3_075_000,
+            reply_tsc: 3_080_000,
         };
         sink.emit_metric(200, &metric).expect("emit_metric");
         sink.flush().expect("flush");
@@ -644,12 +716,18 @@ mod emitter_tests {
         let lines: Vec<String> = reader.lines().map(|l| l.unwrap()).collect();
         assert_eq!(lines.len(), 2, "expected exactly 2 NDJSON lines");
 
-        assert!(lines[0].contains("\"kind\":\"harvest_event\""),
-            "line 0 should be harvest_event: {}", lines[0]);
+        assert!(
+            lines[0].contains("\"kind\":\"harvest_event\""),
+            "line 0 should be harvest_event: {}",
+            lines[0]
+        );
         assert!(lines[0].contains("\"harvest_id\":1"));
 
-        assert!(lines[1].contains("\"kind\":\"workload_metric\""),
-            "line 1 should be workload_metric: {}", lines[1]);
+        assert!(
+            lines[1].contains("\"kind\":\"workload_metric\""),
+            "line 1 should be workload_metric: {}",
+            lines[1]
+        );
         assert!(lines[1].contains("\"target\":\"q6\""));
 
         let _ = std::fs::remove_file(&log_path);

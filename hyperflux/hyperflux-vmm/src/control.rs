@@ -159,7 +159,10 @@ pub enum GuestStatusAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionError {
-    IllegalTransition { from: VcpuState, op: LifecycleOp },
+    IllegalTransition {
+        from: VcpuState,
+        op: LifecycleOp,
+    },
     /// The `cooperative-only` ablation build observed a park
     /// attempt whose success depends on forced-preempt: either no IPI would
     /// be injected (Fluxion side) or the park-ack timeout fired with

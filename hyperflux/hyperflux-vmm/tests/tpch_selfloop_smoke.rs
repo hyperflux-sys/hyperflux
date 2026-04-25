@@ -28,12 +28,9 @@
 
 mod common;
 use common::tpch_fixture::{
-    DrainPacket, TempDir,
-    connect_with_timeout, load_tpch_binary, make_config_dir, make_smoke_fixture,
-    q1_reference, q6_reference, load_columns,
-    read_drain_packet, recv_task, spawn_task,
-    Q1_SELFLOOP_DRAIN_PORT, Q6_SELFLOOP_DRAIN_PORT,
-    QUERY_KIND_Q1, QUERY_KIND_Q6,
+    DrainPacket, Q1_SELFLOOP_DRAIN_PORT, Q6_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1, QUERY_KIND_Q6,
+    TempDir, connect_with_timeout, load_columns, load_tpch_binary, make_config_dir,
+    make_smoke_fixture, q1_reference, q6_reference, read_drain_packet, recv_task, spawn_task,
 };
 
 use hyperflux_vmm::{AttachedDirSpec, Vm, VmConfig};
@@ -60,10 +57,10 @@ const BUDGET_SF1_MS: u64 = 30_000;
 
 /// Profile: timeouts scaled to dataset size.
 struct Profile {
-    memory_size:    u64,
-    drain_connect:  Duration,
-    driver_recv:    Duration,
-    vm_recv:        Duration,
+    memory_size: u64,
+    drain_connect: Duration,
+    driver_recv: Duration,
+    vm_recv: Duration,
     wall_budget_ms: u64,
 }
 
@@ -71,18 +68,18 @@ impl Profile {
     fn from_mode(external_dataset: bool) -> Self {
         if external_dataset {
             Self {
-                memory_size:    0x4000_0000, // 1 GB — guest heap must hold 228 MB for SF-1
-                drain_connect:  Duration::from_secs(180),
-                driver_recv:    Duration::from_secs(600),
-                vm_recv:        Duration::from_secs(30),
+                memory_size: 0x4000_0000, // 1 GB — guest heap must hold 228 MB for SF-1
+                drain_connect: Duration::from_secs(180),
+                driver_recv: Duration::from_secs(600),
+                vm_recv: Duration::from_secs(30),
                 wall_budget_ms: BUDGET_SF1_MS,
             }
         } else {
             Self {
-                memory_size:    0x2000000,   // 32 MB — sufficient for 100k rows
-                drain_connect:  Duration::from_secs(15),
-                driver_recv:    Duration::from_secs(120),
-                vm_recv:        Duration::from_secs(30),
+                memory_size: 0x2000000, // 32 MB — sufficient for 100k rows
+                drain_connect: Duration::from_secs(15),
+                driver_recv: Duration::from_secs(120),
+                vm_recv: Duration::from_secs(30),
                 wall_budget_ms: BUDGET_100K_MS,
             }
         }
@@ -96,14 +93,14 @@ impl Profile {
 /// Returns the [`DrainPacket`] collected from the guest, or panics with a
 /// context-rich message so CI logs are actionable.
 fn run_selfloop_subtest(
-    label:        &str,
-    binary:       Vec<u8>,
+    label: &str,
+    binary: Vec<u8>,
     fixture_path: PathBuf,
-    config_path:  PathBuf,
-    drain_port:   u16,
-    profile:      &Profile,
+    config_path: PathBuf,
+    drain_port: u16,
+    profile: &Profile,
 ) -> DrainPacket {
-    let vm_memory     = profile.memory_size;
+    let vm_memory = profile.memory_size;
     let drain_connect = profile.drain_connect;
 
     // ── Host drain-collector task ─────────────────────────────────────────────
@@ -117,11 +114,17 @@ fn run_selfloop_subtest(
     // ── VM task ───────────────────────────────────────────────────────────────
     let vm_task = spawn_task(move || {
         let config = VmConfig {
-            num_vcpus:  1,
+            num_vcpus: 1,
             memory_size: vm_memory,
             attached_dirs: vec![
-                AttachedDirSpec { label: "data".into(),   host_path: fixture_path },
-                AttachedDirSpec { label: "config".into(), host_path: config_path },
+                AttachedDirSpec {
+                    label: "data".into(),
+                    host_path: fixture_path,
+                },
+                AttachedDirSpec {
+                    label: "config".into(),
+                    host_path: config_path,
+                },
             ],
             ..VmConfig::default()
         };
@@ -132,8 +135,12 @@ fn run_selfloop_subtest(
         vm.run().expect("vm.run")
     });
 
-    let packet   = recv_task(&format!("{} collector", label), collector, profile.driver_recv);
-    let _output  = recv_task(&format!("{} vm",        label), vm_task,   profile.vm_recv);
+    let packet = recv_task(
+        &format!("{} collector", label),
+        collector,
+        profile.driver_recv,
+    );
+    let _output = recv_task(&format!("{} vm", label), vm_task, profile.vm_recv);
     packet
 }
 
@@ -150,7 +157,8 @@ fn assert_drain_invariants(label: &str, packet: &DrainPacket, expected_query_kin
 
     // Record count: must equal N_QUERIES (count limit fired first, not duration).
     assert_eq!(
-        packet.records.len(), N_QUERIES as usize,
+        packet.records.len(),
+        N_QUERIES as usize,
         "{label}: expected {N_QUERIES} drain records, got {}",
         packet.records.len()
     );
@@ -165,7 +173,8 @@ fn assert_drain_invariants(label: &str, packet: &DrainPacket, expected_query_kin
     for (i, rec) in packet.records.iter().enumerate() {
         assert_eq!(
             rec.seq, i as u32,
-            "{label}: record {i}: seq={} ≠ {i} (records out of order?)", rec.seq
+            "{label}: record {i}: seq={} ≠ {i} (records out of order?)",
+            rec.seq
         );
         assert!(
             rec.submit_tsc > 0,
@@ -174,14 +183,16 @@ fn assert_drain_invariants(label: &str, packet: &DrainPacket, expected_query_kin
         assert!(
             rec.exec_start_tsc >= rec.submit_tsc,
             "{label}: record {i}: exec_start_tsc ({}) < submit_tsc ({}) — TSC went backwards",
-            rec.exec_start_tsc, rec.submit_tsc
+            rec.exec_start_tsc,
+            rec.submit_tsc
         );
         assert!(
             rec.exec_end_tsc > rec.exec_start_tsc,
             "{label}: record {i}: exec_end_tsc ({}) ≤ exec_start_tsc ({}) — \
              scan returned instantly (yield or computation bug).\n\
              DO NOT relax this assertion.",
-            rec.exec_end_tsc, rec.exec_start_tsc
+            rec.exec_end_tsc,
+            rec.exec_start_tsc
         );
     }
 }
@@ -192,27 +203,33 @@ fn assert_drain_invariants(label: &str, packet: &DrainPacket, expected_query_kin
 fn tpch_selfloop_smoke() {
     // ── 1. Fixture ────────────────────────────────────────────────────────────
     let external_dataset = std::env::var("TPCH_DATASET_DIR").is_ok();
-    let (fixture_root, _fixture_guard): (PathBuf, Option<TempDir>) =
-        if external_dataset {
-            let path = std::env::var("TPCH_DATASET_DIR").unwrap();
-            let p    = PathBuf::from(&path);
-            assert!(p.is_dir(), "TPCH_DATASET_DIR={path} is not a directory");
-            eprintln!("tpch_selfloop_smoke: using external dataset from {}", p.display());
-            (p, None)
-        } else {
-            let fx = make_smoke_fixture(FIXTURE_ROWS);
-            let p  = fx.path().to_path_buf();
-            (p, Some(fx))
-        };
+    let (fixture_root, _fixture_guard): (PathBuf, Option<TempDir>) = if external_dataset {
+        let path = std::env::var("TPCH_DATASET_DIR").unwrap();
+        let p = PathBuf::from(&path);
+        assert!(p.is_dir(), "TPCH_DATASET_DIR={path} is not a directory");
+        eprintln!(
+            "tpch_selfloop_smoke: using external dataset from {}",
+            p.display()
+        );
+        (p, None)
+    } else {
+        let fx = make_smoke_fixture(FIXTURE_ROWS);
+        let p = fx.path().to_path_buf();
+        (p, Some(fx))
+    };
 
     let profile = Profile::from_mode(external_dataset);
     eprintln!(
         "tpch_selfloop_smoke: fixture {} rows, N_QUERIES={N_QUERIES}",
-        if external_dataset { "SF-1".to_string() } else { FIXTURE_ROWS.to_string() }
+        if external_dataset {
+            "SF-1".to_string()
+        } else {
+            FIXTURE_ROWS.to_string()
+        }
     );
 
     // Load host references for correctness context in error messages.
-    let cols   = load_columns(&fixture_root).expect("load_columns");
+    let cols = load_columns(&fixture_root).expect("load_columns");
     let ref_q1 = q1_reference(&cols);
     let ref_q6 = q6_reference(&cols);
     eprintln!(
@@ -246,7 +263,7 @@ fn tpch_selfloop_smoke() {
         };
 
         let config_guard = make_config_dir(N_QUERIES, DURATION_MS);
-        let config_path  = config_guard.path().to_path_buf();
+        let config_path = config_guard.path().to_path_buf();
 
         let packet = run_selfloop_subtest(
             "Q1",
@@ -267,7 +284,8 @@ fn tpch_selfloop_smoke() {
 
         eprintln!(
             "tpch_selfloop_smoke: Q1 PASS ({} records, total_wall_tsc={})",
-            packet.records.len(), packet.total_wall_tsc
+            packet.records.len(),
+            packet.total_wall_tsc
         );
     }
 
@@ -288,7 +306,7 @@ fn tpch_selfloop_smoke() {
         };
 
         let config_guard = make_config_dir(N_QUERIES, DURATION_MS);
-        let config_path  = config_guard.path().to_path_buf();
+        let config_path = config_guard.path().to_path_buf();
 
         let packet = run_selfloop_subtest(
             "Q6",
@@ -305,7 +323,8 @@ fn tpch_selfloop_smoke() {
 
         eprintln!(
             "tpch_selfloop_smoke: Q6 PASS ({} records, total_wall_tsc={})",
-            packet.records.len(), packet.total_wall_tsc
+            packet.records.len(),
+            packet.total_wall_tsc
         );
     }
 
@@ -316,7 +335,8 @@ fn tpch_selfloop_smoke() {
         wall_elapsed <= budget,
         "tpch_selfloop_smoke FAILED wall-clock budget: total elapsed {:?} > budget {:?}\n\
          Both Q1 + Q6 self-loop sub-tests must complete within the budget.",
-        wall_elapsed, budget
+        wall_elapsed,
+        budget
     );
 
     eprintln!(

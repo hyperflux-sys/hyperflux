@@ -27,11 +27,9 @@
 
 mod common;
 use common::tpch_fixture::{
-    AggAccum, GROUP_KEYS, TempDir,
-    connect_with_timeout, load_columns, load_tpch_binary, make_smoke_fixture,
-    parse_q1_reply, parse_q6_reply, q1_reference, q6_reference,
-    recv_exact, recv_task, send_q1_request,
-    send_q6_request, spawn_task,
+    AggAccum, GROUP_KEYS, TempDir, connect_with_timeout, load_columns, load_tpch_binary,
+    make_smoke_fixture, parse_q1_reply, parse_q6_reply, q1_reference, q6_reference, recv_exact,
+    recv_task, send_q1_request, send_q6_request, spawn_task,
 };
 
 use hyperflux_vmm::{AttachedDirSpec, Vm, VmConfig};
@@ -53,11 +51,11 @@ const FIXTURE_ROWS: usize = 100_000;
 /// several seconds to pump the data through the attached_dir hypercall before
 /// the TCP listener opens.
 struct Profile {
-    memory_size:     u64,
-    driver_warmup:   Duration,
-    connect:         Duration,
-    driver_recv:     Duration,
-    vm_recv:         Duration,
+    memory_size: u64,
+    driver_warmup: Duration,
+    connect: Duration,
+    driver_recv: Duration,
+    vm_recv: Duration,
 }
 
 impl Profile {
@@ -65,20 +63,20 @@ impl Profile {
         if external_dataset {
             // SF-1 / large external dataset.
             Self {
-                memory_size:     0x4000_0000, // 1 GB — guest heap must hold 228 MB
-                driver_warmup:   Duration::from_secs(5),
-                connect:         Duration::from_secs(120),
-                driver_recv:     Duration::from_secs(600),
-                vm_recv:         Duration::from_secs(30),
+                memory_size: 0x4000_0000, // 1 GB — guest heap must hold 228 MB
+                driver_warmup: Duration::from_secs(5),
+                connect: Duration::from_secs(120),
+                driver_recv: Duration::from_secs(600),
+                vm_recv: Duration::from_secs(30),
             }
         } else {
             // 100k-row synthetic — default memory is plenty.
             Self {
-                memory_size:     0x2000000,   // 32 MB (VmConfig::default)
-                driver_warmup:   Duration::from_millis(500),
-                connect:         Duration::from_secs(8),
-                driver_recv:     Duration::from_secs(120),
-                vm_recv:         Duration::from_secs(10),
+                memory_size: 0x2000000, // 32 MB (VmConfig::default)
+                driver_warmup: Duration::from_millis(500),
+                connect: Duration::from_secs(8),
+                driver_recv: Duration::from_secs(120),
+                vm_recv: Duration::from_secs(10),
             }
         }
     }
@@ -99,18 +97,20 @@ fn tpch_default_smoke() {
     // Override: set TPCH_DATASET_DIR to point at a pre-generated dataset
     // (e.g. `eval/tpch/dataset/sf-1`) to exercise the full SF-1 pipeline.
     let external_dataset = std::env::var("TPCH_DATASET_DIR").is_ok();
-    let (fixture_root, _fixture_guard): (PathBuf, Option<TempDir>) =
-        if external_dataset {
-            let path = std::env::var("TPCH_DATASET_DIR").unwrap();
-            let p    = PathBuf::from(&path);
-            assert!(p.is_dir(), "TPCH_DATASET_DIR={} is not a directory", path);
-            eprintln!("tpch_default_smoke: using external dataset from {}", p.display());
-            (p, None)
-        } else {
-            let fx = make_smoke_fixture(FIXTURE_ROWS);
-            let p  = fx.path().to_path_buf();
-            (p, Some(fx))
-        };
+    let (fixture_root, _fixture_guard): (PathBuf, Option<TempDir>) = if external_dataset {
+        let path = std::env::var("TPCH_DATASET_DIR").unwrap();
+        let p = PathBuf::from(&path);
+        assert!(p.is_dir(), "TPCH_DATASET_DIR={} is not a directory", path);
+        eprintln!(
+            "tpch_default_smoke: using external dataset from {}",
+            p.display()
+        );
+        (p, None)
+    } else {
+        let fx = make_smoke_fixture(FIXTURE_ROWS);
+        let p = fx.path().to_path_buf();
+        (p, Some(fx))
+    };
     let profile = Profile::from_mode(external_dataset);
     let cols = load_columns(&fixture_root).expect("load_columns");
     eprintln!(
@@ -119,7 +119,7 @@ fn tpch_default_smoke() {
     );
 
     let ref_q1: [AggAccum; 4] = q1_reference(&cols);
-    let ref_q6: u128           = q6_reference(&cols);
+    let ref_q6: u128 = q6_reference(&cols);
 
     // ── Q1 correctness sub-test ───────────────────────────────────────────────
     let skip_q1 = std::env::var("TPCH_SKIP_Q1").is_ok();
@@ -138,10 +138,10 @@ fn tpch_default_smoke() {
                 return;
             }
         };
-        let fixture_path   = fixture_root.clone();
-        let driver_warmup  = profile.driver_warmup;
-        let connect_to     = profile.connect;
-        let vm_memory      = profile.memory_size;
+        let fixture_path = fixture_root.clone();
+        let driver_warmup = profile.driver_warmup;
+        let connect_to = profile.connect;
+        let vm_memory = profile.memory_size;
 
         // Host driver: N queries over one persistent connection.
         let driver = spawn_task(move || {
@@ -171,7 +171,7 @@ fn tpch_default_smoke() {
                 num_vcpus: 1,
                 memory_size: vm_memory,
                 attached_dirs: vec![AttachedDirSpec {
-                    label:     "data".into(),
+                    label: "data".into(),
                     host_path: fixture_path,
                 }],
                 ..VmConfig::default()
@@ -184,12 +184,14 @@ fn tpch_default_smoke() {
         });
 
         let all_groups = recv_task("tpch_q1 driver", driver, profile.driver_recv);
-        let _output    = recv_task("tpch_q1 vm",    vm_task, profile.vm_recv);
+        let _output = recv_task("tpch_q1 vm", vm_task, profile.vm_recv);
 
         // Correctness: every reply must match the host reference, byte-exact.
         assert_eq!(
-            all_groups.len(), N_QUERIES,
-            "Q1: expected {N_QUERIES} replies, got {}", all_groups.len()
+            all_groups.len(),
+            N_QUERIES,
+            "Q1: expected {N_QUERIES} replies, got {}",
+            all_groups.len()
         );
         for (qi, groups) in all_groups.iter().enumerate() {
             for g in 0..4 {
@@ -220,10 +222,10 @@ fn tpch_default_smoke() {
                 return;
             }
         };
-        let fixture_path   = fixture_root.clone();
-        let driver_warmup  = profile.driver_warmup;
-        let connect_to     = profile.connect;
-        let vm_memory      = profile.memory_size;
+        let fixture_path = fixture_root.clone();
+        let driver_warmup = profile.driver_warmup;
+        let connect_to = profile.connect;
+        let vm_memory = profile.memory_size;
 
         // Host driver: N queries over one persistent connection.
         let driver = spawn_task(move || {
@@ -244,7 +246,8 @@ fn tpch_default_smoke() {
                 assert!(
                     reply.exec_end_tsc > reply.exec_start_tsc,
                     "Q6 query {seq}: exec_end_tsc={} <= exec_start_tsc={}",
-                    reply.exec_end_tsc, reply.exec_start_tsc,
+                    reply.exec_end_tsc,
+                    reply.exec_start_tsc,
                 );
 
                 results.push(reply.result);
@@ -261,7 +264,7 @@ fn tpch_default_smoke() {
                 num_vcpus: 1,
                 memory_size: vm_memory,
                 attached_dirs: vec![AttachedDirSpec {
-                    label:     "data".into(),
+                    label: "data".into(),
                     host_path: fixture_path,
                 }],
                 ..VmConfig::default()
@@ -274,12 +277,14 @@ fn tpch_default_smoke() {
         });
 
         let results = recv_task("tpch_q6 driver", driver, profile.driver_recv);
-        let _output = recv_task("tpch_q6 vm",    vm_task, profile.vm_recv);
+        let _output = recv_task("tpch_q6 vm", vm_task, profile.vm_recv);
 
         // Correctness: every reply must match the host reference, byte-exact.
         assert_eq!(
-            results.len(), N_QUERIES,
-            "Q6: expected {N_QUERIES} replies, got {}", results.len()
+            results.len(),
+            N_QUERIES,
+            "Q6: expected {N_QUERIES} replies, got {}",
+            results.len()
         );
         for (qi, &result) in results.iter().enumerate() {
             assert_eq!(

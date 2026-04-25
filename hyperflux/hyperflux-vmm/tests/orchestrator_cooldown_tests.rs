@@ -26,8 +26,7 @@ use std::time::Duration;
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass,
-    VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 
 /// Build an active vCPU with the given queue delay and runqueue depth.

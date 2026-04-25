@@ -20,6 +20,14 @@ use serde::{Deserialize, Serialize};
 /// additive-breaking event: old parsers reject new values.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
+/// Scenario-level sanity ceiling for the sum of `guaranteed_cores`
+/// across all VMs. Matches the default `active_core_limit` used by
+/// hyperflux-vmm's orchestrator.
+/// If `∑ guaranteed_cores` exceeds this, the daemon's first-start
+/// reservation would fail; surface the misconfiguration at schema
+/// validation time instead.
+pub const MANAGED_CORE_LIMIT_DEFAULT: usize = 16;
+
 /// Top-level scenario document (one `colocation-canonical*.json` file).
 ///
 /// Field-for-field mirror of the JSON schema. Unknown fields are
@@ -52,6 +60,17 @@ pub struct VmConfig {
     pub role: VmRole,
     pub vcpus_max: usize,
     pub memory_mb: usize,
+    /// Optional guaranteed-cores override. If `None`, the scenario
+    /// orchestrator applies priority-based defaults:
+    /// - LC (`VmRole::LatencyCritical`) → `guaranteed_cores = vcpus_max`
+    /// - BE (`VmRole::BestEffort`)      → `guaranteed_cores = 0`
+    ///
+    /// When `Some(n)`, `n` is clamped to `[0, vcpus_max]` at daemon
+    /// plumbing time but a value above
+    /// `vcpus_max` fails scenario validation so the misconfiguration
+    /// is surfaced early instead of silently clamped.
+    #[serde(default)]
+    pub guaranteed_cores: Option<usize>,
     #[serde(flatten)]
     pub workload: WorkloadKind,
 }
@@ -203,10 +222,20 @@ impl std::fmt::Display for ScenarioError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io { path, source } => {
-                write!(f, "failed to read scenario file {}: {}", path.display(), source)
+                write!(
+                    f,
+                    "failed to read scenario file {}: {}",
+                    path.display(),
+                    source
+                )
             }
             Self::Parse { path, source } => {
-                write!(f, "failed to parse scenario JSON {}: {}", path.display(), source)
+                write!(
+                    f,
+                    "failed to parse scenario JSON {}: {}",
+                    path.display(),
+                    source
+                )
             }
             Self::UnsupportedSchemaVersion { found, expected } => write!(
                 f,
@@ -236,10 +265,11 @@ impl Scenario {
             path: path.to_path_buf(),
             source,
         })?;
-        let scenario: Self = serde_json::from_slice(&bytes).map_err(|source| ScenarioError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let scenario: Self =
+            serde_json::from_slice(&bytes).map_err(|source| ScenarioError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
         scenario.validate()?;
         Ok(scenario)
     }
@@ -378,6 +408,49 @@ impl Scenario {
             }
         }
 
+        // Rule 9: per-VM `guaranteed_cores` ≤ `vcpus_max`.
+        // Only enforced when the field is explicit; `None` falls back to
+        // priority-based defaults which satisfy the bound by construction
+        // (LC: = vcpus_max; BE: = 0).
+        for vm in &self.vms {
+            if let Some(g) = vm.guaranteed_cores {
+                if g > vm.vcpus_max {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].guaranteed_cores", vm.id),
+                        reason: format!(
+                            "guaranteed_cores ({}) exceeds vcpus_max ({})",
+                            g, vm.vcpus_max
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Rule 10: ∑ effective guaranteed_cores ≤
+        // `MANAGED_CORE_LIMIT_DEFAULT`. The effective value mirrors the
+        // orchestrator plumbing: explicit `Some(n)` honored,
+        // otherwise LC → vcpus_max, BE → 0. Surfaces a misconfiguration
+        // that would otherwise fail at the daemon's first-start reserve.
+        let sum_guaranteed: usize = self
+            .vms
+            .iter()
+            .map(|vm| {
+                vm.guaranteed_cores.unwrap_or(match vm.role {
+                    VmRole::LatencyCritical => vm.vcpus_max,
+                    VmRole::BestEffort => 0,
+                })
+            })
+            .sum();
+        if sum_guaranteed > MANAGED_CORE_LIMIT_DEFAULT {
+            return Err(ScenarioError::Validation {
+                key: "vms[*].guaranteed_cores".into(),
+                reason: format!(
+                    "sum of guaranteed_cores ({}) exceeds managed-core limit ({})",
+                    sum_guaranteed, MANAGED_CORE_LIMIT_DEFAULT
+                ),
+            });
+        }
+
         Ok(())
     }
 }
@@ -445,6 +518,173 @@ mod tests {
         match err {
             ScenarioError::Validation { key, .. } => assert!(key.contains("id")),
             _ => panic!("expected Validation error"),
+        }
+    }
+
+    // Tests for `guaranteed_cores` field semantics.
+
+    /// The canonical-short scenario ships with explicit `guaranteed_cores`
+    /// — LC sized to `vcpus_max`, BE pinned to 0. The
+    /// orchestrator plumbing (`eval/scenarios/src/orchestrator.rs`)
+    /// still applies priority-based defaults when the field is omitted,
+    /// which is covered by the separate "omit" sub-case below.
+    #[test]
+    fn test_vmspec_guaranteed_cores_defaults() {
+        let s: Scenario = serde_json::from_str(SHORT).expect("short parses");
+        let lc = s
+            .vms
+            .iter()
+            .find(|v| v.role == VmRole::LatencyCritical)
+            .expect("short has an LC VM");
+        assert_eq!(
+            lc.guaranteed_cores,
+            Some(lc.vcpus_max),
+            "canonical-short LC is sized to vcpus_max"
+        );
+        for be in s.vms.iter().filter(|v| v.role == VmRole::BestEffort) {
+            assert_eq!(be.guaranteed_cores, Some(0), "BE VM {} pinned to 0", be.id);
+        }
+
+        // Omitting the field still parses; default synthesis occurs at
+        // the orchestrator plumbing boundary, not in the schema.
+        let omit_json = r#"{
+          "schema_version": 1,
+          "name": "omit",
+          "description": "",
+          "duration_s": 1,
+          "actuation_mode": "affinity",
+          "lc_pattern": "a",
+          "snapshot_root": "results/omit",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 4,
+              "memory_mb": 32,
+              "workload": "lc_microservice",
+              "compute_us": 100,
+              "slo_p99_us": 500,
+              "load": { "shape": "poisson", "mean_qps": 10.0, "seed": 1 }
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 2,
+              "memory_mb": 32,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": false,
+            "emit_harvest_events": false
+          }
+        }"#;
+        let s2: Scenario = serde_json::from_str(omit_json).expect("omit parses");
+        s2.validate().expect("omit validates");
+        assert_eq!(s2.vms[0].guaranteed_cores, None);
+        assert_eq!(s2.vms[1].guaranteed_cores, None);
+    }
+
+    /// Override smoke test: explicit value
+    /// honored end-to-end through JSON → VmConfig deserialization.
+    #[test]
+    fn test_vmspec_guaranteed_cores_override() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "override-smoke",
+          "description": "",
+          "duration_s": 1,
+          "actuation_mode": "affinity",
+          "lc_pattern": "a",
+          "snapshot_root": "results/override-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 8,
+              "memory_mb": 64,
+              "guaranteed_cores": 6,
+              "workload": "lc_microservice",
+              "compute_us": 1000,
+              "slo_p99_us": 5000,
+              "load": {
+                "shape": "poisson",
+                "mean_qps": 100.0,
+                "seed": 1
+              }
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 4,
+              "memory_mb": 32,
+              "guaranteed_cores": 0,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": false,
+            "emit_harvest_events": false
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("override scenario parses");
+        s.validate().expect("override scenario validates");
+        assert_eq!(s.vms[0].guaranteed_cores, Some(6));
+        assert_eq!(s.vms[1].guaranteed_cores, Some(0));
+    }
+
+    /// `guaranteed_cores > vcpus_max` → `ScenarioError::Validation`
+    /// (rule 9). Caught before the daemon's first-start reserve.
+    #[test]
+    fn test_vmspec_guaranteed_cores_validation_rejects_overflow() {
+        let mut s: Scenario = serde_json::from_str(SHORT).expect("short parses");
+        // LC has vcpus_max = 8 in canonical-short.
+        s.vms[0].guaranteed_cores = Some(9);
+        let err = s.validate().expect_err("9 > 8 must be rejected");
+        match err {
+            ScenarioError::Validation { key, reason } => {
+                assert!(key.contains("guaranteed_cores"), "key: {}", key);
+                assert!(reason.contains("exceeds vcpus_max"), "reason: {}", reason);
+            }
+            other => panic!("expected Validation, got {:?}", other),
+        }
+    }
+
+    /// Additional Rule 10 guard: ∑ guaranteed_cores > managed-core limit
+    /// is rejected. Uses explicit overrides to keep the trigger tight.
+    #[test]
+    fn test_vmspec_guaranteed_cores_validation_rejects_sum_overflow() {
+        let mut s: Scenario = serde_json::from_str(SHORT).expect("short parses");
+        // Set LC to its vcpus_max (8) and flip both BE VMs to LC-sized
+        // overrides so the sum blows past MANAGED_CORE_LIMIT_DEFAULT = 16.
+        s.vms[0].guaranteed_cores = Some(8);
+        s.vms[1].guaranteed_cores = Some(4);
+        s.vms[2].guaranteed_cores = Some(2);
+        // 8 + 4 + 2 = 14, under the limit → should still validate.
+        s.validate().expect("sum 14 ≤ 16 validates");
+        // Now push over the limit.
+        s.vms[1].guaranteed_cores = Some(4);
+        s.vms[0].guaranteed_cores = Some(8);
+        s.vms[2].guaranteed_cores = Some(2);
+        // Combined with a synthetic 4th LC-sized override surrogate: we
+        // instead just raise one VM past what vcpus_max allows to hit the
+        // per-VM rule first. The sum-rule fires when we expand vcpus_max.
+        s.vms[0].vcpus_max = 16;
+        s.vms[0].guaranteed_cores = Some(16);
+        s.vms[1].vcpus_max = 4;
+        s.vms[1].guaranteed_cores = Some(4);
+        s.vms[2].guaranteed_cores = Some(0);
+        let err = s.validate().expect_err("16 + 4 = 20 > 16 must be rejected");
+        match err {
+            ScenarioError::Validation { key, reason } => {
+                assert_eq!(key, "vms[*].guaranteed_cores");
+                assert!(reason.contains("sum"), "reason: {}", reason);
+            }
+            other => panic!("expected Validation, got {:?}", other),
         }
     }
 }

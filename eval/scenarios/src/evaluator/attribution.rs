@@ -1,8 +1,9 @@
 //! Per-Harvest Measurability (Instrumentation Guarantee).
 //!
-//! Checks that every harvest event has all required attribution fields
-//! populated with non-sentinel values. Any event lacking full attribution
-//! is a wiring bug in the Fluxion emitter.
+//! Checks that every real harvest event has the control-plane attribution
+//! fields Fluxion owns. Donor throughput is intentionally not part of this
+//! check: throughput belongs to workload drivers and offline correlation, not
+//! to Fluxion's harvest-event emitter.
 //!
 //! **Pass criterion:** 100 % of inspected events have full attribution
 //! (`attributed_fraction == 1.0`).
@@ -15,8 +16,9 @@
 //! | `recovery_point_tsc`| `u64::MAX`         | recovery pending at emit time  |
 //! | `cores_transferred` | `0`                | failure event (no transfer)    |
 //!
-//! `recovery_point_tsc == u64::MAX` is **explicitly defined** as a valid
-//! pending state, so it does NOT count as an attribution failure.
+//! `recovery_point_tsc == u64::MAX` and zero donor-throughput fields are
+//! **explicitly valid** in raw Fluxion harvest events. They do NOT count as
+//! attribution failures.
 //! Events with `cores_transferred == 0` are failure/diagnostic events and are
 //! counted separately; they are not attributed against the 100 % target.
 
@@ -93,16 +95,6 @@ pub fn evaluate(events: &[HarvestEventRecord]) -> AttributionResult {
         // recipient_vm_id: no sentinel defined; just check it differs from donor.
         // (A zero recipient is technically valid as VM-0, so we don't flag it.)
 
-        // donor_throughput_pre must be non-zero (zero would mean no baseline sample).
-        if ev.donor_throughput_pre == 0 {
-            missing.push("donor_throughput_pre (zero baseline)".into());
-        }
-
-        // At least one non-zero in-window sample must be present.
-        if ev.donor_throughput_during.iter().all(|&s| s == 0) {
-            missing.push("donor_throughput_during (all zero samples)".into());
-        }
-
         // cores_transferred already checked above (> 0 to reach here).
 
         let fully_attributed = missing.is_empty();
@@ -114,10 +106,8 @@ pub fn evaluate(events: &[HarvestEventRecord]) -> AttributionResult {
     }
 
     let inspected = checks.len();
-    let missing_events: Vec<AttributionEventCheck> = checks
-        .into_iter()
-        .filter(|c| !c.fully_attributed)
-        .collect();
+    let missing_events: Vec<AttributionEventCheck> =
+        checks.into_iter().filter(|c| !c.fully_attributed).collect();
 
     let attributed_fraction = if inspected == 0 {
         None
@@ -190,6 +180,18 @@ mod tests {
         assert!(!check.fully_attributed);
         assert!(!check.missing_fields.is_empty());
         assert!(!result.pass);
+    }
+
+    #[test]
+    fn attribution_does_not_require_driver_throughput_fields() {
+        let fixture = r#"
+{"kind":"harvest_event","schema_version":1,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":18446744073709551615,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":0,"donor_throughput_post":0,"stall_count":0,"donor_throughput_during":[0,0,0,0,0,0,0,0],"cores_transferred":1}
+"#;
+        let events = parse_harvest_events(fixture);
+        let result = evaluate(&events);
+        assert_eq!(result.harvest_events_inspected, 1);
+        assert!(result.missing_fields_events.is_empty());
+        assert!(result.pass);
     }
 
     #[test]

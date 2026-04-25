@@ -400,7 +400,9 @@ fn test_api_net_multi_client_demuxes_two_connections() {
     recv_task("multi server B", server_b, Duration::from_secs(10));
 
     assert!(
-        output.serial_output.contains("api_net_multi_client: success"),
+        output
+            .serial_output
+            .contains("api_net_multi_client: success"),
         "Expected multi-client success marker. Got: '{}'",
         output.serial_output
     );
@@ -425,10 +427,8 @@ fn lc_microservice_skeleton_smoke() {
     let host_client = spawn_task(move || {
         let mut cycle_samples = Vec::with_capacity(NUM_REQUESTS);
         for i in 0..NUM_REQUESTS {
-            let (mut stream, port) = connect_any_with_timeout(
-                LC_MICROSERVICE_SKELETON_PORTS,
-                Duration::from_secs(10),
-            );
+            let (mut stream, port) =
+                connect_any_with_timeout(LC_MICROSERVICE_SKELETON_PORTS, Duration::from_secs(10));
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("set_read_timeout for lc client");
@@ -442,9 +442,7 @@ fn lc_microservice_skeleton_smoke() {
             stream.flush().expect("flush iteration count");
 
             let mut reply = [0u8; 8];
-            stream
-                .read_exact(&mut reply)
-                .expect("read cycle reply");
+            stream.read_exact(&mut reply).expect("read cycle reply");
             let cycles = u64::from_le_bytes(reply);
 
             // Drain any trailing bytes (FIN from guest).
@@ -459,7 +457,11 @@ fn lc_microservice_skeleton_smoke() {
 
     let guest_vm = spawn_task(move || run_app_all_active(&binary, 1));
 
-    let samples = recv_task("lc_microservice host client", host_client, Duration::from_secs(30));
+    let samples = recv_task(
+        "lc_microservice host client",
+        host_client,
+        Duration::from_secs(30),
+    );
     let output = recv_task(
         "lc_microservice_skeleton guest VM",
         guest_vm,

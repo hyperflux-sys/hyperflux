@@ -135,9 +135,8 @@ impl FluxionDaemonHandle {
         // Dataplane ↔ control thread channel
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (net_wake_tx, net_wake_rx) = mpsc::channel();
-        let (net_reactor, net_thread) =
-            net_backend::spawn_net_reactor("test-net-reactor", None)
-                .expect("spawn test net reactor");
+        let (net_reactor, net_thread) = net_backend::spawn_net_reactor("test-net-reactor", None)
+            .expect("spawn test net reactor");
 
         // Build the dataplane
         let config = DataplaneConfig {
@@ -184,8 +183,7 @@ impl FluxionDaemonHandle {
             .spawn(move || {
                 use std::os::unix::fs::PermissionsExt;
 
-                let listener =
-                    UnixListener::bind(&ctrl_socket).expect("bind test control socket");
+                let listener = UnixListener::bind(&ctrl_socket).expect("bind test control socket");
                 listener.set_nonblocking(true).expect("set non-blocking");
                 let _ =
                     std::fs::set_permissions(&ctrl_socket, std::fs::Permissions::from_mode(0o666));

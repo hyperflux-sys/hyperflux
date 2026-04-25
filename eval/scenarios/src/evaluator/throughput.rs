@@ -125,7 +125,10 @@ pub fn evaluate(events: &[HarvestEventRecord], vm_total_cores: &HashMap<u32, u8>
         // Mean of the 8 in-window samples.
         let sample_count = ev.donor_throughput_during.len();
         let observed_mean = if sample_count > 0 {
-            ev.donor_throughput_during.iter().map(|&s| s as f64).sum::<f64>()
+            ev.donor_throughput_during
+                .iter()
+                .map(|&s| s as f64)
+                .sum::<f64>()
                 / sample_count as f64
         } else {
             baseline as f64
@@ -158,10 +161,7 @@ pub fn evaluate(events: &[HarvestEventRecord], vm_total_cores: &HashMap<u32, u8>
         .fold(f64::NEG_INFINITY, f64::max);
     let pass = within_bound_fraction >= THROUGHPUT_PASS_THRESHOLD;
 
-    let violations: Vec<ThroughputWindowResult> = windows
-        .into_iter()
-        .filter(|w| !w.within_bound)
-        .collect();
+    let violations: Vec<ThroughputWindowResult> = windows.into_iter().filter(|w| !w.within_bound).collect();
 
     let note = if total_cores_inferred {
         Some(

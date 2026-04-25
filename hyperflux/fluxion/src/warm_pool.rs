@@ -13,12 +13,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hyperflux_common::{GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MAX_SUPPORTED_VCPUS};
-use hyperflux_vmm::ForcedPreemption;
 use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::net_backend::NetBackendHandle;
 use hyperflux_vmm::vcpu::{VcpuResetState, VcpuRunResult};
 use hyperflux_vmm::vm::{Vm, VmConfig};
+use hyperflux_vmm::{AttachedDirState, ForcedPreemption};
 use tracing::{debug, info, warn};
 
 use crate::managed_vm::{ExplicitWakeTrace, ManagedVm};
@@ -86,6 +86,7 @@ pub struct SharedVcpuState {
     pub control: Arc<ControlPlane>,
     pub serial_output: Arc<Mutex<Vec<u8>>>,
     pub net: NetBackendHandle,
+    pub attached_dir: Arc<AttachedDirState>,
     pub kflux: Option<Arc<KfluxHandle>>,
     pub forced_preemption: Arc<ForcedPreemption>,
     pub ready_tx: std::sync::mpsc::Sender<usize>,
@@ -324,6 +325,7 @@ fn persistent_vcpu_loop(
                 control: s.control.clone(),
                 serial_output: s.serial_output.clone(),
                 net: s.net.clone(),
+                attached_dir: s.attached_dir.clone(),
                 kflux: s.kflux.clone(),
                 forced_preemption: s.forced_preemption.clone(),
                 ready_tx: s.ready_tx.clone(),
@@ -362,6 +364,7 @@ fn persistent_vcpu_loop(
                     state.control,
                     state.serial_output,
                     state.net,
+                    state.attached_dir,
                     state.kflux,
                     state.forced_preemption,
                     state.explicit_wake_trace,

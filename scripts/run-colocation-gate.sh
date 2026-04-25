@@ -79,6 +79,32 @@ DERIVE_BIN="eval/scenarios/target/release/snapshot-derive"
 # production daemon because we mint a fresh socket path here.
 SOCKET_DIR="$(mktemp -d -t fluxion-colocation-gate.XXXXXX)"
 
+# This is a contention gate: Fluxion must manage a bounded core pool so LC
+# pressure has to harvest BE/ADV surplus instead of draining an oversized
+# host-wide free pool. Default to 14 allowed logical CPUs; Fluxion reserves
+# three for control/dataplane/network, leaving 11 VM cores. That keeps one
+# spare beyond LC guaranteed 8 + BE initial 1 + ADV initial 1, avoiding
+# exact-fit boot failures while preserving contention. Operators can override
+# this for nonstandard hosts.
+FLUXION_ALLOWED_CORES="${FLUXION_COLOCATION_ALLOWED_CORES:-0-13}"
+
+infer_tsc_freq_hz() {
+  awk -F: '/^cpu MHz/ { gsub(/[[:space:]]/, "", $2); printf "%.0f\n", $2 * 1000000; exit }' /proc/cpuinfo 2>/dev/null || true
+}
+
+# Use one TSC frequency value for both snapshot-derive and colocation-evaluate. Some
+# snapshots cannot record invariant TSC frequency yet; independently reading
+# /proc/cpuinfo lets CPU MHz drift between tools and can turn an exact +1 ms
+# recovery edge case into a false recovery-check failure.
+COLOCATION_TSC_FREQ_HZ="${COLOCATION_TSC_FREQ_HZ:-$(infer_tsc_freq_hz)}"
+declare -a COLOCATION_TSC_ARGS=()
+if [[ -n "$COLOCATION_TSC_FREQ_HZ" ]]; then
+  COLOCATION_TSC_ARGS=(--tsc-freq-hz "$COLOCATION_TSC_FREQ_HZ")
+  echo "[run-colocation-gate] using COLOCATION_TSC_FREQ_HZ=$COLOCATION_TSC_FREQ_HZ for derive/evaluate"
+else
+  echo "[run-colocation-gate] WARN: could not infer TSC frequency; recovery µs bound may be unverifiable" >&2
+fi
+
 # Lifecycle bookkeeping — only tear down what we started. Fluxion is
 # now restarted per run, so FLUXION_PID is set/cleared inside
 # `run_one` and the cleanup handler just reaps whatever is currently
@@ -190,6 +216,7 @@ run_one() {
 
   echo "[run-colocation-gate] starting fluxion (socket=$socket_path telemetry=$fluxion_jsonl)"
   "$FLUXION_BIN" \
+    --allowed-cores "$FLUXION_ALLOWED_CORES" \
     --socket "$socket_path" \
     --telemetry-output "$fluxion_jsonl" \
     >"$fluxion_log" 2>&1 &
@@ -268,7 +295,7 @@ run_one() {
   # evaluator prefers derived/harvest-enriched.jsonl when present, so
   # this pre-pass must run before colocation-evaluate sees the snapshot.
   # Fluxion stays control-plane-only — derivation is offline by design.
-  if ! "$DERIVE_BIN" "${newest%/}"; then
+  if ! "$DERIVE_BIN" "${COLOCATION_TSC_ARGS[@]}" "${newest%/}"; then
     echo "[run-colocation-gate] ERROR: snapshot-derive failed for $label (snapshot ${newest%/})" >&2
     return 1
   fi
@@ -291,7 +318,7 @@ for i in "${!SNAPSHOT_DIRS[@]}"; do
 done
 
 # colocation-evaluate exit code drives the overall gate verdict.
-if "$EVAL_BIN" --aggregate "${SNAPSHOT_DIRS[@]}"; then
+if "$EVAL_BIN" "${COLOCATION_TSC_ARGS[@]}" --aggregate "${SNAPSHOT_DIRS[@]}"; then
   echo "[run-colocation-gate] COLOCATION GATE: PASS"
   exit 0
 else

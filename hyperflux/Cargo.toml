@@ -21,6 +21,12 @@ kvm-bindings = "0.10"
 libc = "0.2"
 thiserror = "2"
 tracing = "0.1.44"
+# BitSet-backed core-set representations (free_core_pool upgrade in
+# hyperflux-vmm; per-VM reserved_cores in fluxion::managed_vm). `fixedbitset`
+# is std-style (insert/remove/contains/count_ones/ones) and sits in a single
+# heap allocation sized to the managed host-core count. Version pinned at
+# 0.5 to match the ecosystem's MSRV stability.
+fixedbitset = "0.5"
 
 [profile.dev]
 panic = "abort"

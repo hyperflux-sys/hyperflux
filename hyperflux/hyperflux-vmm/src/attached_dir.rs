@@ -100,7 +100,9 @@ pub fn validate_attached_dirs(specs: &[AttachedDirSpec]) -> Result<(), AttachedD
     for i in 0..specs.len() {
         for j in (i + 1)..specs.len() {
             if specs[i].label == specs[j].label {
-                return Err(AttachedDirConfigError::DuplicateLabel(specs[i].label.clone()));
+                return Err(AttachedDirConfigError::DuplicateLabel(
+                    specs[i].label.clone(),
+                ));
             }
         }
     }
@@ -214,7 +216,8 @@ impl AttachedDirState {
 
     fn dispatch(&self, req: &AttachedDirRequest) -> AttachedDirResponse {
         // Step 2: ABI-version check — BEFORE op-kind dispatch.
-        let abi_version = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(req.abi_version)) };
+        let abi_version =
+            unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(req.abi_version)) };
         if abi_version != ATTACHED_DIR_ABI_VERSION {
             return make_response(AttachedDirError::InvalidArgument, 0, 0);
         }
