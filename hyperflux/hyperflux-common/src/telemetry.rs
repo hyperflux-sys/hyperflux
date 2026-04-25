@@ -309,6 +309,18 @@ pub trait HarvestSink: Send + Sync {
     /// Append one harvest event to the sink. `rdtsc_at_emit` is the host TSC
     /// sampled at the moment the caller decided to emit.
     fn emit(&self, rdtsc_at_emit: u64, event: &HarvestEvent) -> std::io::Result<()>;
+
+    /// Append one periodic allocation-residency snapshot. The default is a
+    /// no-op so test sinks that only care about harvest events do not need to
+    /// implement the newer observability surface.
+    fn emit_allocation_snapshot(
+        &self,
+        rdtsc_at_emit: u64,
+        snapshot: &AllocationSnapshot<'_>,
+    ) -> std::io::Result<()> {
+        let _ = (rdtsc_at_emit, snapshot);
+        Ok(())
+    }
 }
 
 /// Append-only JSON-Lines file sink.
@@ -367,6 +379,114 @@ impl HarvestSink for FileSink {
         guard.write_all(line.as_bytes())?;
         guard.flush()
     }
+
+    fn emit_allocation_snapshot(
+        &self,
+        rdtsc_at_emit: u64,
+        snapshot: &AllocationSnapshot<'_>,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut line = alloc::string::String::with_capacity(512);
+        serialize_allocation_snapshot_jsonl(snapshot, rdtsc_at_emit, &mut line);
+        line.push('\n');
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("telemetry FileSink mutex poisoned");
+        guard.write_all(line.as_bytes())?;
+        guard.flush()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AllocationSnapshot — periodic scheduler-owned core-residency telemetry.
+//
+// Harvest events answer "a core moved here"; allocation snapshots answer
+// "what allocation did the VM actually reside on over time". Keeping this as
+// an additive record kind avoids overloading harvest_event with workload or
+// residency semantics.
+// ---------------------------------------------------------------------------
+
+/// Schema version for [`AllocationSnapshot`] NDJSON records.
+///
+/// Bump whenever a field is renamed, removed, changes type, or changes
+/// meaning. New additive fields may stay on v1 per the unified-log rules.
+pub const ALLOCATION_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+/// Periodic host-side view of one VM's core residency and pressure signals.
+///
+/// This is not shared-memory ABI; it is an on-disk analysis record emitted by
+/// Fluxion's dataplane at a coarse cadence.
+pub struct AllocationSnapshot<'a> {
+    pub vm_id: usize,
+    pub priority: &'a str,
+    pub status: &'a str,
+    pub startup_pending: bool,
+    pub guaranteed_cores: usize,
+    pub num_vcpus: usize,
+    pub active_core_count: usize,
+    pub active_core_ids: &'a [usize],
+    pub dormant_vcpu_count: usize,
+    pub yielded_vcpu_count: usize,
+    pub parked_vcpu_count: usize,
+    pub parking_vcpu_count: usize,
+    pub total_runqueue_depth: u32,
+    pub avg_queue_delay_ns: u64,
+    pub max_queue_delay_ns: u64,
+    pub max_inactive_queue_delay_ns: u64,
+}
+
+/// Serialize an [`AllocationSnapshot`] to its NDJSON form (no trailing
+/// newline). Key order follows the existing hand-rolled telemetry emitters.
+pub fn serialize_allocation_snapshot_jsonl(
+    snapshot: &AllocationSnapshot<'_>,
+    rdtsc_at_emit: u64,
+    out: &mut alloc::string::String,
+) {
+    use core::fmt::Write as _;
+    let _ = write!(
+        out,
+        "{{\"kind\":\"allocation_snapshot\",\"schema_version\":{sv},\
+         \"rdtsc_at_emit\":{rdtsc},\"vm_id\":{vm_id},\"priority\":\"{priority}\",\
+         \"status\":\"{status}\",\"startup_pending\":{startup},\
+         \"guaranteed_cores\":{guaranteed},\"num_vcpus\":{num_vcpus},\
+         \"active_core_count\":{active_count},\"active_core_ids\":[",
+        sv = ALLOCATION_SNAPSHOT_SCHEMA_VERSION,
+        rdtsc = rdtsc_at_emit,
+        vm_id = snapshot.vm_id,
+        priority = snapshot.priority,
+        status = snapshot.status,
+        startup = if snapshot.startup_pending {
+            "true"
+        } else {
+            "false"
+        },
+        guaranteed = snapshot.guaranteed_cores,
+        num_vcpus = snapshot.num_vcpus,
+        active_count = snapshot.active_core_count,
+    );
+    for (idx, core_id) in snapshot.active_core_ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", core_id);
+    }
+    let _ = write!(
+        out,
+        "],\"dormant_vcpu_count\":{dormant},\"yielded_vcpu_count\":{yielded},\
+         \"parked_vcpu_count\":{parked},\"parking_vcpu_count\":{parking},\
+         \"total_runqueue_depth\":{runq},\"avg_queue_delay_ns\":{avg_qd},\
+         \"max_queue_delay_ns\":{max_qd},\
+         \"max_inactive_queue_delay_ns\":{max_inactive_qd}}}",
+        dormant = snapshot.dormant_vcpu_count,
+        yielded = snapshot.yielded_vcpu_count,
+        parked = snapshot.parked_vcpu_count,
+        parking = snapshot.parking_vcpu_count,
+        runq = snapshot.total_runqueue_depth,
+        avg_qd = snapshot.avg_queue_delay_ns,
+        max_qd = snapshot.max_queue_delay_ns,
+        max_inactive_qd = snapshot.max_inactive_queue_delay_ns,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +791,72 @@ mod emitter_tests {
 
         // `reserved` / internal fields must NOT appear.
         assert!(!line.contains("\"reserved\""));
+
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    /// Round-trip one allocation snapshot through the harvest sink trait
+    /// object. This guards the additive observability path used by Fluxion's
+    /// dataplane without changing harvest-event semantics.
+    #[test]
+    fn file_sink_round_trip_allocation_snapshot() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hyperflux-allocation-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp_dir.join("allocation.jsonl");
+        let _ = std::fs::remove_file(&log_path);
+
+        let sink = FileSink::new(&log_path).expect("FileSink::new");
+        let active_core_ids = [4usize, 7usize];
+        let snapshot = AllocationSnapshot {
+            vm_id: 2,
+            priority: "latency_critical",
+            status: "running",
+            startup_pending: false,
+            guaranteed_cores: 2,
+            num_vcpus: 4,
+            active_core_count: 2,
+            active_core_ids: &active_core_ids,
+            dormant_vcpu_count: 1,
+            yielded_vcpu_count: 0,
+            parked_vcpu_count: 1,
+            parking_vcpu_count: 0,
+            total_runqueue_depth: 9,
+            avg_queue_delay_ns: 10_000,
+            max_queue_delay_ns: 25_000,
+            max_inactive_queue_delay_ns: 40_000,
+        };
+
+        let sink_obj: &dyn HarvestSink = &sink;
+        sink_obj
+            .emit_allocation_snapshot(55_555, &snapshot)
+            .expect("emit_allocation_snapshot");
+        sink.flush().expect("flush");
+        drop(sink);
+
+        let file = std::fs::File::open(&log_path).unwrap();
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "expected one line in {}", log_path.display());
+        let mut next = String::new();
+        assert_eq!(reader.read_line(&mut next).unwrap(), 0);
+
+        let line = line.trim_end_matches('\n');
+        assert!(line.starts_with("{\"kind\":\"allocation_snapshot\","));
+        assert!(line.contains("\"schema_version\":1"));
+        assert!(line.contains("\"rdtsc_at_emit\":55555"));
+        assert!(line.contains("\"vm_id\":2"));
+        assert!(line.contains("\"priority\":\"latency_critical\""));
+        assert!(line.contains("\"status\":\"running\""));
+        assert!(line.contains("\"startup_pending\":false"));
+        assert!(line.contains("\"active_core_count\":2"));
+        assert!(line.contains("\"active_core_ids\":[4,7]"));
+        assert!(line.contains("\"dormant_vcpu_count\":1"));
+        assert!(line.contains("\"parked_vcpu_count\":1"));
+        assert!(line.contains("\"total_runqueue_depth\":9"));
+        assert!(line.contains("\"max_queue_delay_ns\":25000"));
 
         let _ = std::fs::remove_file(&log_path);
         let _ = std::fs::remove_dir(&tmp_dir);

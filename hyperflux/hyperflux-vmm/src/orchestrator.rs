@@ -1574,6 +1574,20 @@ mod tests {
         }
     }
 
+    fn make_yielded_vcpu(id: usize, inactive_delay: u64, depth: u32) -> VcpuMetrics {
+        VcpuMetrics {
+            vcpu_id: id,
+            state: VcpuState::Yielded,
+            core_id: None,
+            runqueue_depth: depth,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: inactive_delay,
+            yield_count: 1,
+            steal_count: 0,
+            queue_delay_ns_oldest: inactive_delay,
+        }
+    }
+
     #[test]
     fn test_default_config() {
         let config = OrchestratorConfig::default();
@@ -2442,6 +2456,45 @@ mod tests {
         cores.sort();
         assert_eq!(cores, vec![20, 21, 22, 23]);
         assert_eq!(orch.free_core_pool_len(), 0);
+    }
+
+    #[test]
+    fn test_distribute_pool_cores_to_yielded_lc_vcpus() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        for core in [20, 21, 22] {
+            orch.return_core_to_pool(core);
+        }
+
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 8,
+            },
+            11,
+            vec![
+                make_active_vcpu(0, 10, 5_000_000, 10),
+                make_yielded_vcpu(1, 3_000_000, 1),
+                make_yielded_vcpu(2, 3_000_000, 1),
+                make_yielded_vcpu(3, 3_000_000, 1),
+            ],
+        );
+
+        let decisions = orch.plan_reallocations_with_reserved(&[lc], &HashMap::new());
+        assert_eq!(
+            decisions.len(),
+            3,
+            "yielded vCPUs behind explicit wake boundaries must be eligible for idle-core distribution"
+        );
+        assert!(decisions.iter().all(|d| d.from_pool));
+        assert!(decisions.iter().all(|d| d.recipient_vm == 0));
+
+        let mut vcpus: Vec<usize> = decisions.iter().map(|d| d.recipient_vcpu).collect();
+        vcpus.sort_unstable();
+        assert_eq!(vcpus, vec![1, 2, 3]);
     }
 
     // ───────────────────────────────────────────────────────────────

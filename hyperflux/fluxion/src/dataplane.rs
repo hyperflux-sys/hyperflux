@@ -4,7 +4,8 @@
 use fixedbitset::FixedBitSet;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 use hyperflux_common::telemetry::{
-    HARVEST_RECOVERY_PENDING, HarvestEvent, HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
+    ALLOCATION_SNAPSHOT_SCHEMA_VERSION, AllocationSnapshot, HARVEST_RECOVERY_PENDING, HarvestEvent,
+    HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
 };
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
@@ -80,6 +81,7 @@ fn park_ack_failure_reason(err: &TransitionError, default_reason: &'static str) 
 #[doc(hidden)]
 pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
+const ALLOCATION_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
     std::time::Duration::from_millis(1);
@@ -197,6 +199,9 @@ pub struct Dataplane {
     /// Monotonic per-host harvest counter; increments once per `actuate()`
     /// call that proceeds past the donor+recipient lookup stage.
     pub next_harvest_id: u64,
+    /// Last periodic allocation-residency snapshot emission. Kept out of the
+    /// hot policy state so snapshots observe scheduling rather than drive it.
+    pub last_allocation_snapshot_emit: Option<std::time::Instant>,
 }
 
 /// Per-harvest context captured when `actuate()` begins and consumed by the
@@ -227,6 +232,16 @@ fn probe_id_to_name(probe_id: u16) -> &'static str {
         0x0103 => "WAKE_COMPLETE",
         0x8000..=0x8FFF => "APP_BASE",
         _ => "UNKNOWN",
+    }
+}
+
+fn vm_status_label(status: VmStatus) -> &'static str {
+    match status {
+        VmStatus::Created => "created",
+        VmStatus::BootPending => "boot_pending",
+        VmStatus::Running => "running",
+        VmStatus::Faulted => "faulted",
+        VmStatus::Stopped => "stopped",
     }
 }
 
@@ -293,6 +308,7 @@ impl Dataplane {
             warm_pool,
             harvest_sink: None,
             next_harvest_id: 0,
+            last_allocation_snapshot_emit: None,
         }
     }
 
@@ -414,6 +430,80 @@ impl Dataplane {
         }
     }
 
+    /// Emit coarse allocation-residency samples for each schedulable VM at a
+    /// bounded cadence. Harvest events tell us that a transfer occurred;
+    /// these snapshots tell us whether each VM actually resided on the cores
+    /// the allocator intended over the duration of the workload.
+    fn emit_allocation_snapshots_if_due(&mut self, metrics: &[VmMetrics]) {
+        let Some(sink) = self.harvest_sink.as_ref() else {
+            return;
+        };
+        if metrics.is_empty() {
+            return;
+        }
+
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_allocation_snapshot_emit
+            && now.duration_since(last) < ALLOCATION_SNAPSHOT_INTERVAL
+        {
+            return;
+        }
+        self.last_allocation_snapshot_emit = Some(now);
+
+        let rdtsc_at_emit = host_tsc_now_fence();
+        for metric in metrics {
+            let status = self
+                .vms
+                .iter()
+                .find(|vm| vm.id == metric.vm_id)
+                .map(|vm| vm_status_label(vm.status))
+                .unwrap_or("unknown");
+            let mut active_core_ids = Vec::with_capacity(metric.active_core_count);
+            let mut dormant = 0usize;
+            let mut yielded = 0usize;
+            let mut parked = 0usize;
+            let mut parking = 0usize;
+
+            for vcpu in &metric.vcpus {
+                match vcpu.state {
+                    VcpuState::Active(core_id) => active_core_ids.push(core_id),
+                    VcpuState::Parking(_) => parking += 1,
+                    VcpuState::Parked => parked += 1,
+                    VcpuState::Yielded => yielded += 1,
+                    VcpuState::Dormant => dormant += 1,
+                }
+            }
+
+            let priority = metric.priority.to_string();
+            let snapshot = AllocationSnapshot {
+                vm_id: metric.vm_id,
+                priority: priority.as_str(),
+                status,
+                startup_pending: metric.startup_pending,
+                guaranteed_cores: metric.guaranteed_cores,
+                num_vcpus: metric.num_vcpus,
+                active_core_count: metric.active_core_count,
+                active_core_ids: &active_core_ids,
+                dormant_vcpu_count: dormant,
+                yielded_vcpu_count: yielded,
+                parked_vcpu_count: parked,
+                parking_vcpu_count: parking,
+                total_runqueue_depth: metric.total_runqueue_depth,
+                avg_queue_delay_ns: metric.avg_queue_delay_ns,
+                max_queue_delay_ns: metric.max_queue_delay_ns,
+                max_inactive_queue_delay_ns: metric.max_inactive_queue_delay_ns,
+            };
+            if let Err(err) = sink.emit_allocation_snapshot(rdtsc_at_emit, &snapshot) {
+                warn!(
+                    vm_id = metric.vm_id,
+                    error = %err,
+                    schema_version = ALLOCATION_SNAPSHOT_SCHEMA_VERSION,
+                    "failed to emit allocation snapshot"
+                );
+            }
+        }
+    }
+
     /// The main polling loop. Runs forever on the dataplane core.
     ///
     /// # Production version (-> !)
@@ -459,6 +549,7 @@ impl Dataplane {
 
             // 4. Read metrics from all running VMs
             let metrics = self.collect_metrics();
+            self.emit_allocation_snapshots_if_due(&metrics);
 
             // 5. Run orchestrator policy (if we have running VMs)
             if !metrics.is_empty() {

@@ -122,7 +122,10 @@ fn parse_args() -> Args {
         std::process::exit(1);
     });
 
-    Args { scenario, telemetry_log }
+    Args {
+        scenario,
+        telemetry_log,
+    }
 }
 
 fn require_next(flag: &str, args: &[String], i: usize) {
@@ -243,15 +246,22 @@ fn run_target(cfg: &TargetConfig, host: &str, iters: u32, sink: &Arc<dyn Telemet
 
     // Send shutdown sentinel on the same stream so the guest accept loop exits.
     match cfg.query_type.as_str() {
-        "Q1" => { let _ = stream.write_all(&q1_request(0xFFFF, 0)); }
-        "Q6" => { let _ = stream.write_all(&q6_request(0xFFFF)); }
-        _    => {}
+        "Q1" => {
+            let _ = stream.write_all(&q1_request(0xFFFF, 0));
+        }
+        "Q6" => {
+            let _ = stream.write_all(&q6_request(0xFFFF));
+        }
+        _ => {}
     }
     drop(stream);
 
     // Print per-target summary.
     if hist.len() == 0 {
-        eprintln!("[{}] no successful replies — cannot print latency summary", cfg.name);
+        eprintln!(
+            "[{}] no successful replies — cannot print latency summary",
+            cfg.name
+        );
         return;
     }
     println!(

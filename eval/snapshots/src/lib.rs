@@ -116,10 +116,7 @@ pub struct FinalizeFields {
 ///
 /// Idempotent: repeat calls overwrite the same fields. Missing
 /// `manifest.json` produces an `io::Error::NotFound`.
-pub fn finalize_manifest(
-    snapshot_dir: &Path,
-    fields: FinalizeFields,
-) -> io::Result<()> {
+pub fn finalize_manifest(snapshot_dir: &Path, fields: FinalizeFields) -> io::Result<()> {
     let manifest_path = snapshot_dir.join("manifest.json");
     let bytes = fs::read(&manifest_path)?;
     let mut manifest: Manifest = serde_json::from_slice(&bytes)
@@ -209,7 +206,10 @@ pub fn build_manifest(exp_config: serde_json::Value) -> io::Result<Manifest> {
 
 fn validate_exp_name(exp_name: &str) -> io::Result<()> {
     if exp_name.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty exp_name"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty exp_name",
+        ));
     }
     if exp_name.contains('/') || exp_name.contains("..") {
         return Err(io::Error::new(
@@ -221,7 +221,9 @@ fn validate_exp_name(exp_name: &str) -> io::Result<()> {
 }
 
 fn compact_iso8601_utc_now() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("time pre-epoch");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time pre-epoch");
     let secs = now.as_secs();
     let (year, month, day, hour, minute, second) = epoch_to_utc_components(secs);
     format!(
@@ -231,7 +233,9 @@ fn compact_iso8601_utc_now() -> String {
 }
 
 fn iso8601_utc_now() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("time pre-epoch");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time pre-epoch");
     let secs = now.as_secs();
     let (year, month, day, hour, minute, second) = epoch_to_utc_components(secs);
     format!(
@@ -253,7 +257,11 @@ fn epoch_to_utc_components(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
     // Convert days since 1970-01-01 to (year, month, day) using a
     // well-known algorithm (Howard Hinnant's date math, adapted).
     let z = total_days as i64 + 719_468;
-    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 };
+    let era = if z >= 0 {
+        z / 146_097
+    } else {
+        (z - 146_096) / 146_097
+    };
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = (yoe as i64 + era * 400) as u32;
@@ -293,7 +301,10 @@ fn git_rev_parse_abbrev(rev: &str) -> io::Result<String> {
 }
 
 fn git_dirty_tree() -> io::Result<bool> {
-    let out = Command::new("git").arg("status").arg("--porcelain").output()?;
+    let out = Command::new("git")
+        .arg("status")
+        .arg("--porcelain")
+        .output()?;
     Ok(!out.stdout.is_empty())
 }
 
@@ -304,10 +315,7 @@ fn uname_r() -> io::Result<String> {
 
 fn kflux_version_or_unknown() -> String {
     // Look for a well-known kFlux version file. If absent, report "unknown".
-    let candidates = [
-        "hyperflux/kflux/VERSION",
-        "hyperflux/kflux/version",
-    ];
+    let candidates = ["hyperflux/kflux/VERSION", "hyperflux/kflux/version"];
     for c in candidates {
         if let Ok(s) = fs::read_to_string(c) {
             let s = s.trim();
@@ -338,11 +346,7 @@ fn count_numa_nodes() -> io::Result<usize> {
     let entries = fs::read_dir("/sys/devices/system/node")?;
     let n = entries
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("node")
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with("node"))
         .count();
     Ok(n.max(1))
 }
@@ -351,7 +355,10 @@ fn read_cpu_model() -> Option<String> {
     let contents = fs::read_to_string("/proc/cpuinfo").ok()?;
     for line in contents.lines() {
         if let Some(val) = line.strip_prefix("model name") {
-            return Some(val.trim_start_matches(|c: char| c == ':' || c.is_whitespace()).to_string());
+            return Some(
+                val.trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+                    .to_string(),
+            );
         }
     }
     None

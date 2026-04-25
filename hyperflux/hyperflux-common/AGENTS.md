@@ -180,6 +180,12 @@ Shared types for the v1 queue-group networking ABI between FluxOS (guest) and th
 - `PKT_FLAG_FIN`, `PKT_FLAG_RST`
 - `NET_QUEUE_FLAG_NEEDS_NOTIFY`
 
+### Telemetry (telemetry.rs)
+
+- `HarvestEvent`: per-transfer donor-harm record; keep its C layout pinned by tests.
+- `WorkloadMetric`: driver-owned LC/TPC-H request or query record.
+- `AllocationSnapshot`: additive host-side residency sample emitted by Fluxion to explain how many active cores each VM actually held over time; observability only, not shared-memory ABI.
+
 ## no_std Support
 
 Supports `no_std` via the `std` feature flag (enabled by default). Disable for guest builds: `default-features = false`.

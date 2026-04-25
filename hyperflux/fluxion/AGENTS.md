@@ -59,6 +59,7 @@ Caladan-style dataplane polling loop:
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
 - VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`
 - `cmd_bench_metrics()` reports the canonical cold/warm comparison interval as active create work + host boot-prep work + guest boot work, and includes warm-path provenance so non-canonical warm samples can be bucketed separately
+- Emits coarse `allocation_snapshot` telemetry through the same unified sink as harvest events so colocation analysis can correlate LC latency and BE throughput with actual per-VM active-core residency over time
 
 ### managed_vm.rs
 

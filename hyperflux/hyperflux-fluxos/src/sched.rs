@@ -184,23 +184,40 @@ impl RunQueue {
         Some(thread)
     }
 
-    fn steal_overflow_one(&mut self) -> Option<*mut Thread> {
-        if self.rq_overflow_head.is_null() {
+    fn steal_one(&mut self) -> Option<*mut Thread> {
+        if !self.rq_overflow_head.is_null() {
+            let thread = self.rq_overflow_head;
+            unsafe {
+                self.rq_overflow_head = (*thread).next;
+                if self.rq_overflow_head.is_null() {
+                    self.rq_overflow_tail = ptr::null_mut();
+                }
+                (*thread).next = ptr::null_mut();
+            }
+            self.runnable_tsc_sum = self
+                .runnable_tsc_sum
+                .saturating_sub(unsafe { (*thread).runnable_tsc as u128 });
+            self.total_len -= 1;
+            return Some(thread);
+        }
+
+        if self.rq_len == 0 {
             return None;
         }
 
-        let thread = self.rq_overflow_head;
-        unsafe {
-            self.rq_overflow_head = (*thread).next;
-            if self.rq_overflow_head.is_null() {
-                self.rq_overflow_tail = ptr::null_mut();
-            }
-            (*thread).next = ptr::null_mut();
-        }
+        // Normal active-vCPU stealing must not be limited to overflow.
+        // Most elastic workloads have fewer than RUN_QUEUE_CAPACITY runnable
+        // tasks per vCPU; stealing from the ring tail lets newly activated
+        // vCPUs drain that common case without disturbing the victim's next
+        // local dequeue at rq_head.
+        let idx = (self.rq_head + self.rq_len - 1) % RUN_QUEUE_CAPACITY;
+        let thread = self.rq[idx];
+        self.rq[idx] = ptr::null_mut();
+        self.rq_len -= 1;
+        self.total_len -= 1;
         self.runnable_tsc_sum = self
             .runnable_tsc_sum
             .saturating_sub(unsafe { (*thread).runnable_tsc as u128 });
-        self.total_len -= 1;
         Some(thread)
     }
 
@@ -922,7 +939,7 @@ impl Scheduler {
             .scheduler
             .movable_run_queue
             .lock()
-            .steal_overflow_one()
+            .steal_one()
     }
 
     fn try_steal_from_parked(&self, victim_id: usize) -> Option<*mut Thread> {

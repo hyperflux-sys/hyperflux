@@ -89,7 +89,10 @@ fn parse_args() -> Args {
                 i += 1;
                 require_next("--rows", &raw, i);
                 rows = raw[i].parse().unwrap_or_else(|_| {
-                    eprintln!("error: --rows requires a positive integer, got {:?}", raw[i]);
+                    eprintln!(
+                        "error: --rows requires a positive integer, got {:?}",
+                        raw[i]
+                    );
                     std::process::exit(1);
                 });
             }
@@ -133,7 +136,13 @@ fn parse_args() -> Args {
         std::process::exit(1);
     });
 
-    Args { mode, rows, sf, out, dbgen_path }
+    Args {
+        mode,
+        rows,
+        sf,
+        out,
+        dbgen_path,
+    }
 }
 
 fn require_next(flag: &str, args: &[String], i: usize) {
@@ -160,13 +169,41 @@ struct Manifest {
 
 fn column_metas() -> Vec<ColumnMeta> {
     vec![
-        ColumnMeta { name: "l_returnflag",    dtype: "u8",  file: "l_returnflag.bin"    },
-        ColumnMeta { name: "l_linestatus",    dtype: "u8",  file: "l_linestatus.bin"    },
-        ColumnMeta { name: "l_quantity",      dtype: "u64", file: "l_quantity.bin"      },
-        ColumnMeta { name: "l_extendedprice", dtype: "u64", file: "l_extendedprice.bin" },
-        ColumnMeta { name: "l_discount",      dtype: "u64", file: "l_discount.bin"      },
-        ColumnMeta { name: "l_tax",           dtype: "u64", file: "l_tax.bin"           },
-        ColumnMeta { name: "l_shipdate",      dtype: "u32", file: "l_shipdate.bin"      },
+        ColumnMeta {
+            name: "l_returnflag",
+            dtype: "u8",
+            file: "l_returnflag.bin",
+        },
+        ColumnMeta {
+            name: "l_linestatus",
+            dtype: "u8",
+            file: "l_linestatus.bin",
+        },
+        ColumnMeta {
+            name: "l_quantity",
+            dtype: "u64",
+            file: "l_quantity.bin",
+        },
+        ColumnMeta {
+            name: "l_extendedprice",
+            dtype: "u64",
+            file: "l_extendedprice.bin",
+        },
+        ColumnMeta {
+            name: "l_discount",
+            dtype: "u64",
+            file: "l_discount.bin",
+        },
+        ColumnMeta {
+            name: "l_tax",
+            dtype: "u64",
+            file: "l_tax.bin",
+        },
+        ColumnMeta {
+            name: "l_shipdate",
+            dtype: "u32",
+            file: "l_shipdate.bin",
+        },
     ]
 }
 
@@ -204,20 +241,20 @@ impl Xorshift64 {
 // ─── Column buffers ───────────────────────────────────────────────────────────
 
 struct Columns {
-    returnflag:    Vec<u8>,
-    linestatus:    Vec<u8>,
-    quantity:      Vec<u64>,
+    returnflag: Vec<u8>,
+    linestatus: Vec<u8>,
+    quantity: Vec<u64>,
     extendedprice: Vec<u64>,
-    discount:      Vec<u64>,
-    tax:           Vec<u64>,
-    shipdate:      Vec<u32>,
+    discount: Vec<u64>,
+    tax: Vec<u64>,
+    shipdate: Vec<u32>,
 }
 
 // ─── Dummy mode ───────────────────────────────────────────────────────────────
 
 // Encoded char bytes for valid TPC-H returnflag / linestatus values.
 const RETURNFLAG: [u8; 3] = [65, 78, 82]; // 'A', 'N', 'R'
-const LINESTATUS: [u8; 2] = [70, 79];     // 'F', 'O'
+const LINESTATUS: [u8; 2] = [70, 79]; // 'F', 'O'
 
 // TPC-H shipdate range: 1992-01-02 .. 1998-12-01 (days since epoch).
 // 1992-01-02 = 8036, 1998-12-01 = 10561  (calculated via gregorian_to_epoch_days).
@@ -229,29 +266,28 @@ fn generate_dummy(rows: u64) -> Columns {
     let mut rng = Xorshift64::new();
 
     let mut cols = Columns {
-        returnflag:    Vec::with_capacity(n),
-        linestatus:    Vec::with_capacity(n),
-        quantity:      Vec::with_capacity(n),
+        returnflag: Vec::with_capacity(n),
+        linestatus: Vec::with_capacity(n),
+        quantity: Vec::with_capacity(n),
         extendedprice: Vec::with_capacity(n),
-        discount:      Vec::with_capacity(n),
-        tax:           Vec::with_capacity(n),
-        shipdate:      Vec::with_capacity(n),
+        discount: Vec::with_capacity(n),
+        tax: Vec::with_capacity(n),
+        shipdate: Vec::with_capacity(n),
     };
 
     for _ in 0..n {
-        let rf  = RETURNFLAG[(rng.next_u64() % 3) as usize];
-        let ls  = LINESTATUS[(rng.next_u64() % 2) as usize];
+        let rf = RETURNFLAG[(rng.next_u64() % 3) as usize];
+        let ls = LINESTATUS[(rng.next_u64() % 2) as usize];
         // quantity: 1.00 .. 50.00 (TPC-H spec) → ×100 → 100..5000
         let qty = rng.next_range(100, 5000);
         // extendedprice: $1.00 .. $100_000.00 → ×100 → 100..10_000_000
-        let ep  = rng.next_range(100, 10_000_000);
+        let ep = rng.next_range(100, 10_000_000);
         // discount: 0.00 .. 0.10 (0%..10%) → ×100 → 0..10 — stored as percent×100 → 0..1000
         let disc = rng.next_range(0, 1000);
         // tax: 0.00 .. 0.08 → ×100 → 0..800
         let tax = rng.next_range(0, 800);
         // shipdate: days in [SHIPDATE_LO, SHIPDATE_HI]
-        let sd  = SHIPDATE_LO
-            + (rng.next_u64() % (SHIPDATE_HI - SHIPDATE_LO + 1) as u64) as u32;
+        let sd = SHIPDATE_LO + (rng.next_u64() % (SHIPDATE_HI - SHIPDATE_LO + 1) as u64) as u32;
 
         cols.returnflag.push(rf);
         cols.linestatus.push(ls);
@@ -271,17 +307,17 @@ fn write_columns(out: &Path, cols: &Columns) -> std::io::Result<()> {
     fs::create_dir_all(out)?;
 
     // u8 columns — one byte per row, no endian concern.
-    fs::write(out.join("l_returnflag.bin"),    &cols.returnflag)?;
-    fs::write(out.join("l_linestatus.bin"),    &cols.linestatus)?;
+    fs::write(out.join("l_returnflag.bin"), &cols.returnflag)?;
+    fs::write(out.join("l_linestatus.bin"), &cols.linestatus)?;
 
     // u64 columns — 8 bytes per row, little-endian.
-    write_u64_col(out.join("l_quantity.bin"),      &cols.quantity)?;
+    write_u64_col(out.join("l_quantity.bin"), &cols.quantity)?;
     write_u64_col(out.join("l_extendedprice.bin"), &cols.extendedprice)?;
-    write_u64_col(out.join("l_discount.bin"),      &cols.discount)?;
-    write_u64_col(out.join("l_tax.bin"),           &cols.tax)?;
+    write_u64_col(out.join("l_discount.bin"), &cols.discount)?;
+    write_u64_col(out.join("l_tax.bin"), &cols.tax)?;
 
     // u32 column — 4 bytes per row, little-endian.
-    write_u32_col(out.join("l_shipdate.bin"),      &cols.shipdate)?;
+    write_u32_col(out.join("l_shipdate.bin"), &cols.shipdate)?;
 
     Ok(())
 }
@@ -303,7 +339,10 @@ fn write_u32_col(path: PathBuf, data: &[u32]) -> std::io::Result<()> {
 }
 
 fn write_manifest(out: &Path, rows: u64) -> std::io::Result<()> {
-    let m = Manifest { rows, columns: column_metas() };
+    let m = Manifest {
+        rows,
+        columns: column_metas(),
+    };
     let json = serde_json::to_string_pretty(&m)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     fs::write(out.join("manifest.json"), json)
@@ -325,13 +364,13 @@ fn write_manifest(out: &Path, rows: u64) -> std::io::Result<()> {
 // 10  l_shipdate        → u32 days-since-epoch
 // 11..15  (skip)
 
-const IDX_QUANTITY:      usize = 4;
+const IDX_QUANTITY: usize = 4;
 const IDX_EXTENDEDPRICE: usize = 5;
-const IDX_DISCOUNT:      usize = 6;
-const IDX_TAX:           usize = 7;
-const IDX_RETURNFLAG:    usize = 8;
-const IDX_LINESTATUS:    usize = 9;
-const IDX_SHIPDATE:      usize = 10;
+const IDX_DISCOUNT: usize = 6;
+const IDX_TAX: usize = 7;
+const IDX_RETURNFLAG: usize = 8;
+const IDX_LINESTATUS: usize = 9;
+const IDX_SHIPDATE: usize = 10;
 
 /// Parse "YYYY-MM-DD" → days since Unix epoch (1970-01-01 = day 0).
 fn parse_date_to_epoch_days(s: &str) -> Option<u32> {
@@ -349,13 +388,7 @@ fn gregorian_to_epoch_days(y: i32, m: u32, d: u32) -> u32 {
     let a = (14i32 - m as i32) / 12;
     let y_ = y + 4800 - a;
     let m_ = m as i32 + 12 * a - 3;
-    let jdn = d as i32
-        + (153 * m_ + 2) / 5
-        + 365 * y_
-        + y_ / 4
-        - y_ / 100
-        + y_ / 400
-        - 32045;
+    let jdn = d as i32 + (153 * m_ + 2) / 5 + 365 * y_ + y_ / 4 - y_ / 100 + y_ / 400 - 32045;
     (jdn - 2_440_588) as u32
 }
 
@@ -383,8 +416,7 @@ fn run_dbgen_mode(dbgen_path: Option<&Path>, sf: f64, out: &Path) -> std::io::Re
         .unwrap_or_else(|| PathBuf::from("dbgen"));
 
     // Create a temp work directory so dbgen can write lineitem.tbl.
-    let tmpdir = std::env::temp_dir()
-        .join(format!("tpch-dbgen-{}", std::process::id()));
+    let tmpdir = std::env::temp_dir().join(format!("tpch-dbgen-{}", std::process::id()));
     fs::create_dir_all(&tmpdir)?;
 
     eprintln!("Running: {:?} -s {} -T L (cwd={:?})", dbgen_bin, sf, tmpdir);
@@ -439,13 +471,13 @@ fn parse_tbl_and_write(tbl: &Path, out: &Path) -> std::io::Result<()> {
     let f = fs::File::open(tbl)?;
     let reader = BufReader::new(f);
 
-    let mut returnflag:    Vec<u8>  = Vec::new();
-    let mut linestatus:    Vec<u8>  = Vec::new();
-    let mut quantity:      Vec<u64> = Vec::new();
+    let mut returnflag: Vec<u8> = Vec::new();
+    let mut linestatus: Vec<u8> = Vec::new();
+    let mut quantity: Vec<u64> = Vec::new();
     let mut extendedprice: Vec<u64> = Vec::new();
-    let mut discount:      Vec<u64> = Vec::new();
-    let mut tax:           Vec<u64> = Vec::new();
-    let mut shipdate:      Vec<u32> = Vec::new();
+    let mut discount: Vec<u64> = Vec::new();
+    let mut tax: Vec<u64> = Vec::new();
+    let mut shipdate: Vec<u32> = Vec::new();
 
     for (lineno, line) in reader.lines().enumerate() {
         let line = line?;
@@ -456,8 +488,11 @@ fn parse_tbl_and_write(tbl: &Path, out: &Path) -> std::io::Result<()> {
         // dbgen uses '|' as delimiter; trailing '|' is common — split gives an empty tail.
         let fields: Vec<&str> = line.split('|').collect();
         if fields.len() < 16 {
-            eprintln!("warning: line {}: expected ≥16 fields, got {}; skipping",
-                lineno + 1, fields.len());
+            eprintln!(
+                "warning: line {}: expected ≥16 fields, got {}; skipping",
+                lineno + 1,
+                fields.len()
+            );
             continue;
         }
 
@@ -470,19 +505,25 @@ fn parse_tbl_and_write(tbl: &Path, out: &Path) -> std::io::Result<()> {
             };
         }
 
-        let qty  = parse_decimal_scaled(fields[IDX_QUANTITY])
+        let qty = parse_decimal_scaled(fields[IDX_QUANTITY])
             .ok_or_else(|| field_err!("l_quantity", fields[IDX_QUANTITY]))?;
-        let ep   = parse_decimal_scaled(fields[IDX_EXTENDEDPRICE])
+        let ep = parse_decimal_scaled(fields[IDX_EXTENDEDPRICE])
             .ok_or_else(|| field_err!("l_extendedprice", fields[IDX_EXTENDEDPRICE]))?;
         let disc = parse_decimal_scaled(fields[IDX_DISCOUNT])
             .ok_or_else(|| field_err!("l_discount", fields[IDX_DISCOUNT]))?;
-        let tx   = parse_decimal_scaled(fields[IDX_TAX])
+        let tx = parse_decimal_scaled(fields[IDX_TAX])
             .ok_or_else(|| field_err!("l_tax", fields[IDX_TAX]))?;
-        let rf   = fields[IDX_RETURNFLAG].trim().bytes().next()
+        let rf = fields[IDX_RETURNFLAG]
+            .trim()
+            .bytes()
+            .next()
             .ok_or_else(|| field_err!("l_returnflag", fields[IDX_RETURNFLAG]))?;
-        let ls   = fields[IDX_LINESTATUS].trim().bytes().next()
+        let ls = fields[IDX_LINESTATUS]
+            .trim()
+            .bytes()
+            .next()
             .ok_or_else(|| field_err!("l_linestatus", fields[IDX_LINESTATUS]))?;
-        let sd   = parse_date_to_epoch_days(fields[IDX_SHIPDATE])
+        let sd = parse_date_to_epoch_days(fields[IDX_SHIPDATE])
             .ok_or_else(|| field_err!("l_shipdate", fields[IDX_SHIPDATE]))?;
 
         returnflag.push(rf);
@@ -497,7 +538,15 @@ fn parse_tbl_and_write(tbl: &Path, out: &Path) -> std::io::Result<()> {
     let rows = returnflag.len() as u64;
     eprintln!("Parsed {} rows from lineitem.tbl", rows);
 
-    let cols = Columns { returnflag, linestatus, quantity, extendedprice, discount, tax, shipdate };
+    let cols = Columns {
+        returnflag,
+        linestatus,
+        quantity,
+        extendedprice,
+        discount,
+        tax,
+        shipdate,
+    };
     write_columns(out, &cols)?;
     write_manifest(out, rows)?;
     Ok(())
@@ -509,7 +558,10 @@ fn main() {
     let args = parse_args();
 
     fs::create_dir_all(&args.out).unwrap_or_else(|e| {
-        eprintln!("error: cannot create output directory {:?}: {}", args.out, e);
+        eprintln!(
+            "error: cannot create output directory {:?}: {}",
+            args.out, e
+        );
         std::process::exit(1);
     });
 
@@ -529,11 +581,10 @@ fn main() {
         }
         Mode::Dbgen => {
             eprintln!("Generating TPC-H SF-{} via dbgen → {:?}", args.sf, args.out);
-            run_dbgen_mode(args.dbgen_path.as_deref(), args.sf, &args.out)
-                .unwrap_or_else(|e| {
-                    eprintln!("error: {}", e);
-                    std::process::exit(1);
-                });
+            run_dbgen_mode(args.dbgen_path.as_deref(), args.sf, &args.out).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            });
             eprintln!("Done. Output: {:?}", args.out);
         }
     }
@@ -567,13 +618,31 @@ mod tests {
 
         // exact byte counts
         let rows = 1000u64;
-        assert_eq!(fs::metadata(dir.join("l_returnflag.bin")).unwrap().len(),    rows * 1);
-        assert_eq!(fs::metadata(dir.join("l_linestatus.bin")).unwrap().len(),    rows * 1);
-        assert_eq!(fs::metadata(dir.join("l_quantity.bin")).unwrap().len(),      rows * 8);
-        assert_eq!(fs::metadata(dir.join("l_extendedprice.bin")).unwrap().len(), rows * 8);
-        assert_eq!(fs::metadata(dir.join("l_discount.bin")).unwrap().len(),      rows * 8);
-        assert_eq!(fs::metadata(dir.join("l_tax.bin")).unwrap().len(),           rows * 8);
-        assert_eq!(fs::metadata(dir.join("l_shipdate.bin")).unwrap().len(),      rows * 4);
+        assert_eq!(
+            fs::metadata(dir.join("l_returnflag.bin")).unwrap().len(),
+            rows * 1
+        );
+        assert_eq!(
+            fs::metadata(dir.join("l_linestatus.bin")).unwrap().len(),
+            rows * 1
+        );
+        assert_eq!(
+            fs::metadata(dir.join("l_quantity.bin")).unwrap().len(),
+            rows * 8
+        );
+        assert_eq!(
+            fs::metadata(dir.join("l_extendedprice.bin")).unwrap().len(),
+            rows * 8
+        );
+        assert_eq!(
+            fs::metadata(dir.join("l_discount.bin")).unwrap().len(),
+            rows * 8
+        );
+        assert_eq!(fs::metadata(dir.join("l_tax.bin")).unwrap().len(), rows * 8);
+        assert_eq!(
+            fs::metadata(dir.join("l_shipdate.bin")).unwrap().len(),
+            rows * 4
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -590,13 +659,27 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
 
         let columns = v["columns"].as_array().unwrap();
-        let names: Vec<&str> = columns.iter().map(|c| c["name"].as_str().unwrap()).collect();
-        let dtypes: Vec<&str> = columns.iter().map(|c| c["dtype"].as_str().unwrap()).collect();
+        let names: Vec<&str> = columns
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        let dtypes: Vec<&str> = columns
+            .iter()
+            .map(|c| c["dtype"].as_str().unwrap())
+            .collect();
 
-        assert_eq!(names, [
-            "l_returnflag", "l_linestatus", "l_quantity",
-            "l_extendedprice", "l_discount", "l_tax", "l_shipdate",
-        ]);
+        assert_eq!(
+            names,
+            [
+                "l_returnflag",
+                "l_linestatus",
+                "l_quantity",
+                "l_extendedprice",
+                "l_discount",
+                "l_tax",
+                "l_shipdate",
+            ]
+        );
         assert_eq!(dtypes, ["u8", "u8", "u64", "u64", "u64", "u64", "u32"]);
 
         let _ = fs::remove_dir_all(&dir);
@@ -618,11 +701,11 @@ mod tests {
     #[test]
     fn parse_decimal_scaled_cases() {
         assert_eq!(parse_decimal_scaled("12.34"), Some(1234));
-        assert_eq!(parse_decimal_scaled("0.01"),  Some(1));
+        assert_eq!(parse_decimal_scaled("0.01"), Some(1));
         assert_eq!(parse_decimal_scaled("100.00"), Some(10000));
-        assert_eq!(parse_decimal_scaled("5"),     Some(500));
-        assert_eq!(parse_decimal_scaled("0.1"),   Some(10));
-        assert_eq!(parse_decimal_scaled("0.10"),  Some(10));
+        assert_eq!(parse_decimal_scaled("5"), Some(500));
+        assert_eq!(parse_decimal_scaled("0.1"), Some(10));
+        assert_eq!(parse_decimal_scaled("0.10"), Some(10));
         assert_eq!(parse_decimal_scaled("23.456"), Some(2345)); // truncates at 2 decimals
     }
 
@@ -642,14 +725,12 @@ mod tests {
         for &b in &cols.returnflag {
             assert!(
                 b == b'A' || b == b'N' || b == b'R',
-                "unexpected returnflag byte: {}", b,
+                "unexpected returnflag byte: {}",
+                b,
             );
         }
         for &b in &cols.linestatus {
-            assert!(
-                b == b'F' || b == b'O',
-                "unexpected linestatus byte: {}", b,
-            );
+            assert!(b == b'F' || b == b'O', "unexpected linestatus byte: {}", b,);
         }
     }
 
@@ -657,8 +738,13 @@ mod tests {
     fn shipdate_in_valid_range() {
         let cols = generate_dummy(10_000);
         for &sd in &cols.shipdate {
-            assert!(sd >= SHIPDATE_LO && sd <= SHIPDATE_HI,
-                "shipdate {} out of range [{}, {}]", sd, SHIPDATE_LO, SHIPDATE_HI);
+            assert!(
+                sd >= SHIPDATE_LO && sd <= SHIPDATE_HI,
+                "shipdate {} out of range [{}, {}]",
+                sd,
+                SHIPDATE_LO,
+                SHIPDATE_HI
+            );
         }
     }
 }

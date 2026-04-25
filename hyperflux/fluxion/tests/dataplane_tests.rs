@@ -169,6 +169,7 @@ fn test_dataplane_with_optional_kflux(
         ),
         harvest_sink: None,
         next_harvest_id: 0,
+        last_allocation_snapshot_emit: None,
     }
 }
 

@@ -58,11 +58,12 @@
 //! 1. [`LcWorkload::guest_elf`] resolves to the Pattern A / Pattern B
 //!    ELF based on `ctx.lc_pattern`. Returns `None` if the binary
 //!    isn't built.
-//! 2. [`LcWorkload::run`] materializes the inter-arrival intervals
-//!    from the load shape, then spawns `driver_concurrency` threads
-//!    each holding a persistent TCP connection. Per thread:
+//! 2. [`LcWorkload::run`] materializes one absolute request schedule
+//!    from the load shape, partitions it across `driver_concurrency`
+//!    threads, then gives each thread one persistent TCP connection.
+//!    Per thread:
 //!    * Open the connection (retry once on failure).
-//!    * For each interval: sleep → write header → read reply → emit
+//!    * For each assigned timestamp: sleep → write header → read reply → emit
 //!      `WorkloadMetric` (if telemetry enabled).
 //!    * On connection error: try ONE reconnect, then propagate the
 //!      first error and exit the thread.
@@ -76,7 +77,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eval_lc_common::{RequestSample, poisson_intervals, step_function_intervals};
+use eval_lc_common::{RequestSample, poisson_intervals};
 use hyperflux_common::telemetry::WorkloadMetric;
 
 use crate::config::{LcPattern, LoadShape, VmConfig, WorkloadKind};
@@ -88,6 +89,15 @@ use crate::workloads::{Workload, WorkloadContext, WorkloadError};
 /// comparable across the three consumers (Pattern A smoke, Pattern B
 /// smoke, scenario adapter).
 const DEFAULT_ITERATIONS_PER_REQUEST: u32 = 30_000;
+
+/// Conservative fallback for hosts where `/proc/cpuinfo` is unavailable.
+///
+/// The current guest compute kernel is calibrated at roughly one TSC cycle
+/// per loop iteration (`eval/lc/calibration.json`), so iterations/µs should
+/// track host TSC MHz. The old 300 iterations/µs constant came from an
+/// early end-to-end RTT calibration and underdrove CPU demand by about 8x on
+/// this host.
+const DEFAULT_ITERATIONS_PER_US: u64 = 2_400;
 
 /// Port range the Pattern A guest binary attempts to bind on (first
 /// successful bind wins). Mirrors `LC_PATTERN_A_PORTS` in
@@ -118,14 +128,13 @@ pub struct LcWorkload {
     /// Load shape (step_function or poisson) from the scenario JSON.
     load: LoadShape,
     /// Iteration count encoded in every request header. Wired from the
-    /// scenario's `compute_us` field (300 iterations/µs calibration).
+    /// scenario's `compute_us` field using host TSC MHz calibration.
     iterations_per_request: u32,
     /// Number of host-side driver threads. Each owns ONE persistent TCP
-    /// connection to the guest and runs closed-loop over that
-    /// connection; aggregate offered concurrency = this value. Required
-    /// to produce guest-side runqueue pressure (per the tuning work in
-    /// the harvest policy — a single closed-loop connection never accumulates
-    /// uThreads because it serializes naturally).
+    /// connection to the guest and receives a disjoint shard of the
+    /// scenario-wide absolute request schedule. Aggregate offered
+    /// concurrency = this value, but configured QPS is total across all
+    /// drivers, not per-driver.
     driver_concurrency: u32,
 }
 
@@ -151,19 +160,8 @@ impl LcWorkload {
                 ));
             }
         };
-        // Wire scenario's `compute_us` to the per-request iteration count.
-        // Calibration (host-wall rtt measurement):
-        // 30_000 iterations ≈ 100 µs end-to-end rtt, so ~300 iterations/µs
-        // on the current host. Using 300 as the conversion makes the guest's
-        // synthetic_compute phase match the scenario's declared `compute_us`
-        // to within TCP round-trip noise. Zero compute_us falls back to the
-        // legacy default (100 µs-equivalent) so smoke-test fixtures keep
-        // behaving.
-        let iterations_per_request = if compute_us == 0 {
-            DEFAULT_ITERATIONS_PER_REQUEST
-        } else {
-            (compute_us.saturating_mul(300)).min(u32::MAX as u64) as u32
-        };
+        let iterations_per_request =
+            iterations_for_compute_us(compute_us, host_iterations_per_us());
         Ok(Self {
             pattern,
             load,
@@ -180,16 +178,18 @@ impl LcWorkload {
         }
     }
 
-    /// Materialize the inter-arrival interval schedule from the
-    /// scenario's load shape. Counts are sized so total emission
-    /// covers the scenario duration at the configured rates, with a
-    /// small safety cap to bound memory.
-    fn build_intervals(&self, duration: Duration) -> Vec<Duration> {
+    /// Materialize one scenario-wide absolute request schedule from the
+    /// configured load shape. Offsets are relative to the moment the LC
+    /// driver starts sending requests, and are later split across driver
+    /// threads. This keeps configured QPS as total offered load instead of
+    /// multiplying it by `driver_concurrency`.
+    fn build_request_schedule(&self, duration: Duration) -> Vec<Duration> {
         match &self.load {
             LoadShape::Poisson { mean_qps, seed } => {
                 let count = ((duration.as_secs_f64() * *mean_qps).ceil() as usize).max(1);
                 let count = count.min(MAX_INTERVALS);
-                poisson_intervals(*mean_qps, count, *seed)
+                let intervals = poisson_intervals(*mean_qps, count, *seed);
+                scaled_offsets_from_intervals(intervals, Duration::ZERO, duration)
             }
             LoadShape::StepFunction {
                 rate_low_qps,
@@ -200,76 +200,58 @@ impl LcWorkload {
                 t_tail_s,
                 seed,
             } => {
-                // Four-phase step function: pre(low) → burst(high) →
-                // post(low) → tail(low). Legacy two-phase tests in
-                // `lc_pattern_{a,b}_driver.rs` use
-                // `step_function_intervals(low, high, ...)` over two
-                // phases; we concatenate four generators and merge for
-                // the richer colocation scenario shape. Each phase uses a
-                // derived seed so different phase-count
-                // configurations stay reproducible.
+                // Four-phase step function: pre(low) -> burst(high) ->
+                // post(low) -> tail(low). Each phase uses a derived seed
+                // so different phase-count configurations stay
+                // reproducible. Offsets are bounded to their phase so a
+                // burst cannot smear scheduled sends into the post-burst
+                // low-load window.
                 let pre = (*t_low_pre_s as f64 * *rate_low_qps).ceil() as usize;
                 let burst = (*t_burst_s as f64 * *rate_high_qps).ceil() as usize;
                 let post = (*t_low_post_s as f64 * *rate_low_qps).ceil() as usize;
                 let tail = (*t_tail_s as f64 * *rate_low_qps).ceil() as usize;
-                let total = pre + burst + post + tail;
-                let cap = total.min(MAX_INTERVALS);
-                // Scale each phase proportionally if we hit the cap so
-                // relative mix stays stable.
-                let scale = if total == 0 {
-                    1.0
-                } else {
-                    cap as f64 / total as f64
-                };
-                let pre_c = (pre as f64 * scale).round() as usize;
-                let burst_c = (burst as f64 * scale).round() as usize;
-                let post_c = (post as f64 * scale).round() as usize;
-                let tail_c = cap
-                    .saturating_sub(pre_c)
-                    .saturating_sub(burst_c)
-                    .saturating_sub(post_c);
+                let [pre_c, burst_c, post_c, tail_c] =
+                    cap_phase_counts([pre, burst, post, tail], MAX_INTERVALS);
 
-                let mut out = Vec::with_capacity(cap);
-                // Phase 1: low pre
-                if pre_c > 0 {
-                    out.extend(step_function_intervals(
-                        *rate_low_qps,
-                        *rate_low_qps,
-                        pre_c,
-                        0,
-                        *seed,
-                    ));
-                }
-                // Phase 2: high burst
-                if burst_c > 0 {
-                    out.extend(step_function_intervals(
-                        *rate_high_qps,
-                        *rate_high_qps,
-                        burst_c,
-                        0,
-                        seed.wrapping_add(1),
-                    ));
-                }
-                // Phase 3: low post
-                if post_c > 0 {
-                    out.extend(step_function_intervals(
-                        *rate_low_qps,
-                        *rate_low_qps,
-                        post_c,
-                        0,
-                        seed.wrapping_add(2),
-                    ));
-                }
-                // Phase 4: low tail
-                if tail_c > 0 {
-                    out.extend(step_function_intervals(
-                        *rate_low_qps,
-                        *rate_low_qps,
-                        tail_c,
-                        0,
-                        seed.wrapping_add(3),
-                    ));
-                }
+                let mut out = Vec::with_capacity(pre_c + burst_c + post_c + tail_c);
+                let mut phase_start = Duration::ZERO;
+                append_phase_schedule(
+                    &mut out,
+                    phase_start,
+                    Duration::from_secs(*t_low_pre_s),
+                    *rate_low_qps,
+                    pre_c,
+                    *seed,
+                );
+                phase_start += Duration::from_secs(*t_low_pre_s);
+                append_phase_schedule(
+                    &mut out,
+                    phase_start,
+                    Duration::from_secs(*t_burst_s),
+                    *rate_high_qps,
+                    burst_c,
+                    seed.wrapping_add(1),
+                );
+                phase_start += Duration::from_secs(*t_burst_s);
+                append_phase_schedule(
+                    &mut out,
+                    phase_start,
+                    Duration::from_secs(*t_low_post_s),
+                    *rate_low_qps,
+                    post_c,
+                    seed.wrapping_add(2),
+                );
+                phase_start += Duration::from_secs(*t_low_post_s);
+                append_phase_schedule(
+                    &mut out,
+                    phase_start,
+                    Duration::from_secs(*t_tail_s),
+                    *rate_low_qps,
+                    tail_c,
+                    seed.wrapping_add(3),
+                );
+                out.retain(|offset| *offset < duration);
+                out.sort_unstable();
                 out
             }
         }
@@ -281,6 +263,163 @@ impl LcWorkload {
 /// the cap protects against pathological configs without biasing the
 /// canonical runs.
 const MAX_INTERVALS: usize = 1_000_000;
+
+/// Drop scheduled sends that are this far behind their absolute target time.
+/// This makes the driver an offered-load generator rather than an unbounded
+/// backlog replayer: when the guest cannot keep up during a burst, stale burst
+/// sends do not leak for seconds into the following low-load phase.
+const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(20);
+
+fn cap_phase_counts(counts: [usize; 4], cap: usize) -> [usize; 4] {
+    let total: usize = counts.iter().sum();
+    if total <= cap {
+        return counts;
+    }
+    if total == 0 || cap == 0 {
+        return [0; 4];
+    }
+
+    let scale = cap as f64 / total as f64;
+    let mut scaled = [0usize; 4];
+    let mut remainders = [(0usize, 0.0f64); 4];
+    let mut used = 0usize;
+    for (idx, count) in counts.iter().copied().enumerate() {
+        let raw = count as f64 * scale;
+        let floored = raw.floor() as usize;
+        scaled[idx] = floored;
+        remainders[idx] = (idx, raw - floored as f64);
+        used += floored;
+    }
+
+    remainders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    for (idx, _) in remainders {
+        if used >= cap {
+            break;
+        }
+        scaled[idx] += 1;
+        used += 1;
+    }
+    scaled
+}
+
+fn append_phase_schedule(
+    out: &mut Vec<Duration>,
+    phase_start: Duration,
+    phase_duration: Duration,
+    rate_qps: f64,
+    count: usize,
+    seed: u64,
+) {
+    if count == 0 || rate_qps <= 0.0 || phase_duration.is_zero() {
+        return;
+    }
+    let intervals = poisson_intervals(rate_qps, count, seed);
+    out.extend(scaled_offsets_from_intervals(
+        intervals,
+        phase_start,
+        phase_duration,
+    ));
+}
+
+fn scaled_offsets_from_intervals(
+    intervals: Vec<Duration>,
+    phase_start: Duration,
+    phase_duration: Duration,
+) -> Vec<Duration> {
+    if intervals.is_empty() || phase_duration.is_zero() {
+        return Vec::new();
+    }
+
+    let mut cumulative = Vec::with_capacity(intervals.len());
+    let mut total_ns = 0u128;
+    for gap in intervals {
+        total_ns = total_ns.saturating_add(gap.as_nanos());
+        cumulative.push(total_ns);
+    }
+    if total_ns == 0 {
+        return vec![phase_start; cumulative.len()];
+    }
+
+    let phase_ns = phase_duration.as_nanos();
+    let max_offset_ns = phase_ns.saturating_sub(1);
+    cumulative
+        .into_iter()
+        .map(|ns| {
+            let scaled = ns.saturating_mul(phase_ns) / total_ns;
+            phase_start + duration_from_nanos(scaled.min(max_offset_ns))
+        })
+        .collect()
+}
+
+fn duration_from_nanos(ns: u128) -> Duration {
+    Duration::from_nanos(ns.min(u64::MAX as u128) as u64)
+}
+
+fn iterations_for_compute_us(compute_us: u64, iterations_per_us: u64) -> u32 {
+    if compute_us == 0 {
+        DEFAULT_ITERATIONS_PER_REQUEST
+    } else {
+        compute_us
+            .saturating_mul(iterations_per_us.max(1))
+            .min(u32::MAX as u64) as u32
+    }
+}
+
+fn host_iterations_per_us() -> u64 {
+    if let Ok(raw) = std::env::var("HF_LC_ITERATIONS_PER_US") {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            if parsed > 0 {
+                return parsed;
+            }
+        }
+    }
+
+    if let Ok(raw) = std::env::var("COLOCATION_TSC_FREQ_HZ") {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            if let Some(iterations) = iterations_per_us_from_tsc_hz(parsed) {
+                return iterations;
+            }
+        }
+    }
+
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|cpuinfo| parse_cpuinfo_mhz(&cpuinfo))
+        .unwrap_or(DEFAULT_ITERATIONS_PER_US)
+}
+
+fn iterations_per_us_from_tsc_hz(tsc_hz: u64) -> Option<u64> {
+    if tsc_hz == 0 {
+        None
+    } else {
+        Some(((tsc_hz as f64) / 1_000_000.0).round().max(1.0) as u64)
+    }
+}
+
+fn parse_cpuinfo_mhz(cpuinfo: &str) -> Option<u64> {
+    cpuinfo.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() != "cpu MHz" {
+            return None;
+        }
+        let mhz = value.trim().parse::<f64>().ok()?;
+        if mhz.is_finite() && mhz > 0.0 {
+            Some(mhz.round().max(1.0) as u64)
+        } else {
+            None
+        }
+    })
+}
+
+fn partition_request_schedule(schedule: &[Duration], n_drivers: u32) -> Vec<Vec<(u32, Duration)>> {
+    let n = n_drivers.max(1) as usize;
+    let mut partitions = vec![Vec::new(); n];
+    for (idx, offset) in schedule.iter().copied().enumerate() {
+        let request_id = (idx as u32).wrapping_add(1);
+        partitions[idx % n].push((request_id, offset));
+    }
+    partitions
+}
 
 impl Workload for LcWorkload {
     fn kind(&self) -> &'static str {
@@ -316,12 +455,13 @@ impl Workload for LcWorkload {
             return drain_idle(ctx);
         }
 
-        let intervals = self.build_intervals(ctx.duration);
+        let schedule = self.build_request_schedule(ctx.duration);
         let deadline = Instant::now() + ctx.duration;
         let ports = self.ports();
         let pattern = self.pattern;
         let iterations_per_request = self.iterations_per_request;
         let n_drivers = self.driver_concurrency.max(1);
+        let mut partitions = partition_request_schedule(&schedule, n_drivers);
 
         // Use the orchestrator's shared sink rather than opening a
         // per-adapter FileSink. `None` when the scenario disables
@@ -338,17 +478,13 @@ impl Workload for LcWorkload {
         }
 
         let driver_start = Instant::now();
-        // Each driver thread owns a disjoint slice of the request-id
-        // space to avoid query_id collisions in the shared sink. 1 B
-        // ids per thread is ample for any realistic scenario duration.
-        let ids_per_thread: u32 = u32::MAX / n_drivers.max(1);
         let total_emitted = std::sync::atomic::AtomicU64::new(0);
+        let total_dropped_late = std::sync::atomic::AtomicU64::new(0);
         let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
         // Each driver thread owns ONE persistent TCP
-        // connection for the duration of the scenario and pipelines
-        // closed-loop requests over it. Aggregate concurrency =
-        // `n_drivers` long-lived connections, which matches
+        // connection for the duration of the scenario. Aggregate concurrency
+        // = `n_drivers` long-lived connections, which matches
         // `n_drivers` long-lived connection-reader uThreads inside the
         // guest — on 1 active vCPU that produces a runqueue depth of
         // `n_drivers - 1` under burst, the signal the harvest policy
@@ -357,9 +493,10 @@ impl Workload for LcWorkload {
         std::thread::scope(|scope| {
             for t_idx in 0..n_drivers {
                 let ctx_t = ctx.clone();
-                let intervals_t = intervals.clone();
+                let schedule_t = std::mem::take(&mut partitions[t_idx as usize]);
                 let sink_t = sink.cloned();
                 let total_emitted = &total_emitted;
+                let total_dropped_late = &total_dropped_late;
                 let first_error = &first_error;
                 scope.spawn(move || {
                     // Open the persistent connection up front. On failure
@@ -378,100 +515,101 @@ impl Workload for LcWorkload {
                             return;
                         }
                     };
-                    let base_id: u32 =
-                        t_idx.saturating_mul(ids_per_thread).saturating_add(1);
-                    let mut seed_base: u32 = base_id;
-                    'outer: while !should_stop(&ctx_t, deadline) {
-                        if intervals_t.is_empty() {
-                            sleep_with_flag(
-                                Duration::from_millis(50),
-                                &ctx_t,
-                                deadline,
-                            );
+                    if schedule_t.is_empty() {
+                        while !should_stop(&ctx_t, deadline) {
+                            sleep_with_flag(Duration::from_millis(50), &ctx_t, deadline);
+                        }
+                    }
+                    'outer: for (request_id, target_offset) in schedule_t {
+                        if should_stop(&ctx_t, deadline) {
+                            break 'outer;
+                        }
+                        let target = driver_start + target_offset;
+                        let now = Instant::now();
+                        if now < target {
+                            sleep_with_flag(target.duration_since(now), &ctx_t, deadline);
+                        } else if now.duration_since(target) > MAX_SCHEDULE_LAG {
+                            total_dropped_late
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
-                        for (i, gap) in intervals_t.iter().enumerate() {
-                            if should_stop(&ctx_t, deadline) {
-                                break 'outer;
-                            }
-                            sleep_with_flag(*gap, &ctx_t, deadline);
-                            if should_stop(&ctx_t, deadline) {
-                                break 'outer;
-                            }
-                            let request_id =
-                                seed_base.wrapping_add(i as u32);
-                            let sample = match send_request_on_stream(
-                                pattern,
-                                &mut stream,
-                                iterations_per_request,
-                                request_id,
-                                driver_start,
-                            ) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    // The persistent connection dropped
-                                    // (guest restarted mid-scenario, TCP
-                                    // reset, …). Try ONE reconnect; if
-                                    // that also fails, record the first
-                                    // error and exit this driver. Sibling
-                                    // threads keep driving.
-                                    match open_persistent_stream(ports) {
-                                        Ok(s2) => {
-                                            stream = s2;
-                                        }
-                                        Err(e2) => {
-                                            let mut slot =
-                                                first_error.lock().unwrap();
-                                            if slot.is_none() {
-                                                *slot = Some(format!(
-                                                    "driver-{t_idx} lost connection req {request_id}: {e}; reconnect failed: {e2}"
-                                                ));
-                                            }
-                                            break 'outer;
-                                        }
-                                    }
-                                    match send_request_on_stream(
-                                        pattern,
-                                        &mut stream,
-                                        iterations_per_request,
-                                        request_id,
-                                        driver_start,
-                                    ) {
-                                        Ok(s) => s,
-                                        Err(e3) => {
-                                            let mut slot =
-                                                first_error.lock().unwrap();
-                                            if slot.is_none() {
-                                                *slot = Some(format!(
-                                                    "driver-{t_idx} req {request_id} after reconnect: {e3}"
-                                                ));
-                                            }
-                                            break 'outer;
-                                        }
-                                    }
-                                }
-                            };
-                            if let Some(sink) = sink_t.as_ref() {
-                                let metric =
-                                    build_workload_metric(pattern, &sample);
-                                if let Err(e) = sink.emit_metric(0, &metric) {
-                                    let mut slot =
-                                        first_error.lock().unwrap();
-                                    if slot.is_none() {
-                                        *slot = Some(format!(
-                                            "driver-{t_idx} sink emit: {e}"
-                                        ));
-                                    }
-                                    break 'outer;
-                                }
-                                total_emitted.fetch_add(
-                                    1,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                            }
+                        if should_stop(&ctx_t, deadline) {
+                            break 'outer;
                         }
-                        seed_base = seed_base
-                            .wrapping_add(intervals_t.len() as u32);
+                        let sample = match send_request_on_stream(
+                            pattern,
+                            &mut stream,
+                            iterations_per_request,
+                            request_id,
+                            driver_start,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                // The persistent connection dropped
+                                // (guest restarted mid-scenario, TCP
+                                // reset, ...). Try ONE reconnect; if
+                                // that also fails, record the first
+                                // error and exit this driver. Sibling
+                                // threads keep driving.
+                                match open_persistent_stream(ports) {
+                                    Ok(s2) => {
+                                        stream = s2;
+                                    }
+                                    Err(e2) => {
+                                        let mut slot =
+                                            first_error.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(format!(
+                                                "driver-{t_idx} lost connection req {request_id}: {e}; reconnect failed: {e2}"
+                                            ));
+                                        }
+                                        break 'outer;
+                                    }
+                                }
+                                match send_request_on_stream(
+                                    pattern,
+                                    &mut stream,
+                                    iterations_per_request,
+                                    request_id,
+                                    driver_start,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(e3) => {
+                                        let mut slot =
+                                            first_error.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(format!(
+                                                "driver-{t_idx} req {request_id} after reconnect: {e3}"
+                                            ));
+                                        }
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(sink) = sink_t.as_ref() {
+                            let metric =
+                                build_workload_metric(pattern, &sample);
+                            // Use the host submit TSC as the record timestamp so
+                            // offline analysis bins latency by offered-load
+                            // phase. Pattern B's payload TSCs are guest-domain,
+                            // so `rdtsc_at_emit` is the only host-domain anchor
+                            // common to both LC patterns.
+                            if let Err(e) = sink.emit_metric(sample.host_submit_tsc, &metric) {
+                                let mut slot =
+                                    first_error.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(format!(
+                                        "driver-{t_idx} sink emit: {e}"
+                                    ));
+                                }
+                                break 'outer;
+                            }
+                            total_emitted.fetch_add(
+                                1,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
                     }
                     // `stream` drops here → FIN is sent to the guest, and
                     // the guest reader uThread for this connection observes
@@ -482,6 +620,7 @@ impl Workload for LcWorkload {
         });
 
         let emitted = total_emitted.load(std::sync::atomic::Ordering::Relaxed);
+        let dropped_late = total_dropped_late.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(msg) = first_error.into_inner().unwrap() {
             eprintln!("[lc] {msg}; remaining drivers stopped at deadline");
         }
@@ -495,8 +634,12 @@ impl Workload for LcWorkload {
         let _ = send_shutdown_sentinel(ports);
 
         eprintln!(
-            "[lc] driver exit: pattern={:?} vm={} emitted={} metrics",
-            pattern, ctx.scenario_vm_id, emitted
+            "[lc] driver exit: pattern={:?} vm={} scheduled={} emitted={} dropped_late={} metrics",
+            pattern,
+            ctx.scenario_vm_id,
+            schedule.len(),
+            emitted,
+            dropped_late
         );
         // No per-adapter flush — orchestrator owns the shared sink
         // and flushes during `finalize_snapshot`.
@@ -769,4 +912,116 @@ fn drain_idle(ctx: &WorkloadContext) -> Result<(), WorkloadError> {
         ctx.scenario_vm_id
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step_workload(driver_concurrency: u32) -> LcWorkload {
+        LcWorkload {
+            pattern: LcPattern::A,
+            load: LoadShape::StepFunction {
+                rate_low_qps: 10.0,
+                rate_high_qps: 40.0,
+                t_low_pre_s: 2,
+                t_burst_s: 1,
+                t_low_post_s: 2,
+                t_tail_s: 0,
+                seed: 7,
+            },
+            iterations_per_request: DEFAULT_ITERATIONS_PER_REQUEST,
+            driver_concurrency,
+        }
+    }
+
+    #[test]
+    fn step_schedule_counts_total_qps_once() {
+        let workload = step_workload(8);
+        let schedule = workload.build_request_schedule(Duration::from_secs(5));
+
+        assert_eq!(
+            schedule.len(),
+            80,
+            "schedule should be 2s*10 + 1s*40 + 2s*10 total requests, not multiplied by drivers"
+        );
+        assert_eq!(
+            schedule
+                .iter()
+                .filter(|t| **t < Duration::from_secs(2))
+                .count(),
+            20
+        );
+        assert_eq!(
+            schedule
+                .iter()
+                .filter(|t| **t >= Duration::from_secs(2) && **t < Duration::from_secs(3))
+                .count(),
+            40
+        );
+        assert_eq!(
+            schedule
+                .iter()
+                .filter(|t| **t >= Duration::from_secs(3) && **t < Duration::from_secs(5))
+                .count(),
+            20
+        );
+    }
+
+    #[test]
+    fn partition_schedule_covers_each_request_once() {
+        let schedule: Vec<Duration> = (0..17).map(Duration::from_millis).collect();
+        let partitions = partition_request_schedule(&schedule, 4);
+
+        assert_eq!(partitions.len(), 4);
+        let total: usize = partitions.iter().map(Vec::len).sum();
+        assert_eq!(total, schedule.len());
+
+        let mut request_ids: Vec<u32> = partitions
+            .iter()
+            .flat_map(|partition| partition.iter().map(|(id, _)| *id))
+            .collect();
+        request_ids.sort_unstable();
+        assert_eq!(request_ids, (1..=17).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn compute_us_uses_tsc_mhz_iteration_scale() {
+        assert_eq!(
+            iterations_for_compute_us(1_000, 2_384),
+            2_384_000,
+            "1000us should become about one millisecond of cycles, not the stale 300k iterations"
+        );
+        assert_eq!(
+            iterations_for_compute_us(0, 2_384),
+            DEFAULT_ITERATIONS_PER_REQUEST,
+            "compute_us=0 preserves legacy smoke-test behavior"
+        );
+    }
+
+    #[test]
+    fn parse_cpuinfo_mhz_reads_first_cpu_mhz_line() {
+        let cpuinfo = "processor : 0\ncpu MHz\t\t: 2384.191\nprocessor : 1\ncpu MHz\t\t: 999.000\n";
+        assert_eq!(parse_cpuinfo_mhz(cpuinfo), Some(2_384));
+        assert_eq!(parse_cpuinfo_mhz("processor : 0\n"), None);
+    }
+
+    #[test]
+    fn tsc_hz_maps_to_iterations_per_microsecond() {
+        assert_eq!(
+            iterations_per_us_from_tsc_hz(2_412_762_000),
+            Some(2_413)
+        );
+        assert_eq!(iterations_per_us_from_tsc_hz(0), None);
+    }
+
+    #[test]
+    fn cap_phase_counts_preserves_total_cap() {
+        let counts = cap_phase_counts([10, 30, 10, 0], 17);
+        assert_eq!(counts.iter().sum::<usize>(), 17);
+        assert!(
+            counts[1] > counts[0],
+            "high phase should retain dominant share"
+        );
+    }
 }

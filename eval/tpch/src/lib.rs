@@ -105,12 +105,12 @@ pub fn parse_q1_reply(buf: &[u8], target: &str, rtt: Duration) -> Option<QueryRe
         }};
     }
 
-    let query_id       = r32!(); // off=4
-    let submit_tsc     = r64!(); // off=12
+    let query_id = r32!(); // off=4
+    let submit_tsc = r64!(); // off=12
     let exec_start_tsc = r64!(); // off=20
-    let exec_end_tsc   = r64!(); // off=28
-    let reply_tsc      = r64!(); // off=36
-    let result_count   = r32!(); // off=40
+    let exec_end_tsc = r64!(); // off=28
+    let reply_tsc = r64!(); // off=36
+    let result_count = r32!(); // off=40
 
     let mut groups = Vec::with_capacity(result_count as usize);
     for _ in 0..result_count {
@@ -120,12 +120,12 @@ pub fn parse_q1_reply(buf: &[u8], target: &str, rtt: Duration) -> Option<QueryRe
         let linestatus = buf[off + 1];
         off += 4; // skip returnflag, linestatus, u16 _pad
         off += 4; // skip u32 _pad2
-        let sum_qty        = r64!();
+        let sum_qty = r64!();
         let sum_base_price = r64!();
         let sum_disc_price = r64!();
-        let sum_charge     = r64!();
-        let sum_disc       = r64!();
-        let count          = r64!();
+        let sum_charge = r64!();
+        let sum_disc = r64!();
+        let count = r64!();
         groups.push(Q1Group {
             returnflag,
             linestatus,
@@ -162,17 +162,15 @@ pub fn parse_q6_reply(buf: &[u8], target: &str, rtt: Duration) -> Option<QueryRe
         return None;
     }
 
-    let r64 = |o: usize| -> u64 {
-        u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())
-    };
+    let r64 = |o: usize| -> u64 { u64::from_le_bytes(buf[o..o + 8].try_into().unwrap()) };
 
-    let submit_tsc     = r64(0);
+    let submit_tsc = r64(0);
     let exec_start_tsc = r64(8);
-    let exec_end_tsc   = r64(16);
-    let reply_tsc      = r64(24);
-    let result_lo      = r64(32);
-    let result_hi      = r64(40);
-    let result         = ((result_hi as u128) << 64) | (result_lo as u128);
+    let exec_end_tsc = r64(16);
+    let reply_tsc = r64(24);
+    let result_lo = r64(32);
+    let result_hi = r64(40);
+    let result = ((result_hi as u128) << 64) | (result_lo as u128);
 
     Some(QueryReply {
         query_id: 0, // Q6 protocol does not echo query_id
@@ -256,16 +254,16 @@ impl WorkloadMetric {
     /// (0 is a valid placeholder when a host TSC primitive is unavailable).
     pub fn from_reply(reply: &QueryReply, rdtsc_at_emit: u64) -> Self {
         Self {
-            kind:           "workload_metric".to_string(),
+            kind: "workload_metric".to_string(),
             schema_version: WORKLOAD_METRIC_SCHEMA_VERSION,
             rdtsc_at_emit,
-            target:         reply.target.clone(),
-            query_id:       reply.query_id,
-            rtt_ns:         reply.rtt.as_nanos() as u64,
-            submit_tsc:     reply.submit_tsc,
+            target: reply.target.clone(),
+            query_id: reply.query_id,
+            rtt_ns: reply.rtt.as_nanos() as u64,
+            submit_tsc: reply.submit_tsc,
             exec_start_tsc: reply.exec_start_tsc,
-            exec_end_tsc:   reply.exec_end_tsc,
-            reply_tsc:      reply.reply_tsc,
+            exec_end_tsc: reply.exec_end_tsc,
+            reply_tsc: reply.reply_tsc,
         }
     }
 }
@@ -307,13 +305,19 @@ impl TelemetrySink for WorkloadMetricFileSink {
         // rdtsc_at_emit: 0 as a placeholder (no host TSC API in this crate).
         let metric = WorkloadMetric::from_reply(reply, 0);
         let line = match serde_json::to_string(&metric) {
-            Ok(mut s) => { s.push('\n'); s }
+            Ok(mut s) => {
+                s.push('\n');
+                s
+            }
             Err(e) => {
                 eprintln!("WorkloadMetricFileSink: serialization error: {}", e);
                 return;
             }
         };
-        let mut guard = self.inner.lock().expect("WorkloadMetricFileSink mutex poisoned");
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("WorkloadMetricFileSink mutex poisoned");
         let _ = guard.write_all(line.as_bytes());
         let _ = guard.flush();
     }
@@ -405,8 +409,8 @@ pub fn read_drain(stream: &mut std::net::TcpStream) -> Result<DrainResult, Strin
             SELFLOOP_DRAIN_SCHEMA_VERSION, schema_version
         ));
     }
-    let query_kind     = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-    let record_count   = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    let query_kind = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    let record_count = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
     // hdr[20..24] = _pad (ignored)
     let total_wall_tsc = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
 
@@ -416,15 +420,24 @@ pub fn read_drain(stream: &mut std::net::TcpStream) -> Result<DrainResult, Strin
         if !drain_read_exact(stream, &mut rec) {
             return Err("failed to read PerQueryMetric record".into());
         }
-        let seq            = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let seq = u32::from_le_bytes(rec[0..4].try_into().unwrap());
         // rec[4..8] = _pad (ignored)
-        let submit_tsc     = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let submit_tsc = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let exec_start_tsc = u64::from_le_bytes(rec[16..24].try_into().unwrap());
-        let exec_end_tsc   = u64::from_le_bytes(rec[24..32].try_into().unwrap());
-        records.push(DrainRecord { seq, submit_tsc, exec_start_tsc, exec_end_tsc });
+        let exec_end_tsc = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+        records.push(DrainRecord {
+            seq,
+            submit_tsc,
+            exec_start_tsc,
+            exec_end_tsc,
+        });
     }
 
-    Ok(DrainResult { query_kind, total_wall_tsc, records })
+    Ok(DrainResult {
+        query_kind,
+        total_wall_tsc,
+        records,
+    })
 }
 
 /// Read exactly `buf.len()` bytes from the stream. Returns `false` on EOF or error.
@@ -434,7 +447,7 @@ fn drain_read_exact(stream: &mut std::net::TcpStream, buf: &mut [u8]) -> bool {
     while got < buf.len() {
         match stream.read(&mut buf[got..]) {
             Ok(0) | Err(_) => return false,
-            Ok(n)          => got += n,
+            Ok(n) => got += n,
         }
     }
     true

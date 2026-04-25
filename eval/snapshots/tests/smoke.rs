@@ -3,7 +3,7 @@
 //! Every test writes to its own tempdir so repeated runs don't collide and
 //! leftover state doesn't leak into the `results/` tree.
 
-use eval_snapshots::{create_snapshot, Manifest, SCHEMA_VERSION};
+use eval_snapshots::{Manifest, SCHEMA_VERSION, create_snapshot};
 use std::fs;
 use std::path::PathBuf;
 

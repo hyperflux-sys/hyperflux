@@ -69,7 +69,11 @@ pub fn next_unit(state: &mut u64) -> f64 {
 /// Panics if `mean_rate_hz` is non-positive.
 pub fn poisson_intervals(mean_rate_hz: f64, count: usize, seed: u64) -> Vec<Duration> {
     assert!(mean_rate_hz > 0.0, "mean_rate_hz must be positive");
-    let mut state = if seed == 0 { 0xDEAD_BEEF_CAFE_F00D } else { seed };
+    let mut state = if seed == 0 {
+        0xDEAD_BEEF_CAFE_F00D
+    } else {
+        seed
+    };
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let u = next_unit(&mut state);
@@ -90,7 +94,11 @@ pub fn step_function_intervals(
     high_count: usize,
     seed: u64,
 ) -> Vec<Duration> {
-    let mut state = if seed == 0 { 0xF00D_BABE_1234_5678 } else { seed };
+    let mut state = if seed == 0 {
+        0xF00D_BABE_1234_5678
+    } else {
+        seed
+    };
     let mut out = Vec::with_capacity(low_count + high_count);
     for _ in 0..low_count {
         let u = next_unit(&mut state);

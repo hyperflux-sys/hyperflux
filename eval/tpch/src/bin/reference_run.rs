@@ -69,7 +69,14 @@ fn main() -> std::io::Result<()> {
     println!("Raw (×100-scaled integers — byte-exact guest reply payload):");
     println!(
         "{:<4} {:<4} {:>18} {:>22} {:>22} {:>22} {:>16} {:>12}",
-        "rf", "ls", "sum_qty", "sum_base_price", "sum_disc_price", "sum_charge", "sum_disc", "count"
+        "rf",
+        "ls",
+        "sum_qty",
+        "sum_base_price",
+        "sum_disc_price",
+        "sum_charge",
+        "sum_disc",
+        "count"
     );
     for (g, acc) in q1.iter().enumerate() {
         let (rf, ls) = GROUP_KEYS[g];
@@ -90,26 +97,43 @@ fn main() -> std::io::Result<()> {
     println!("Decimal (rescaled for eyeball comparison vs answers/q1.out):");
     println!(
         "{:<4} {:<4} {:>14} {:>18} {:>18} {:>18} {:>10} {:>12} {:>10} {:>10}",
-        "rf", "ls", "sum_qty", "sum_base_price", "sum_disc_price", "sum_charge",
-        "avg_qty", "avg_price", "avg_disc", "count"
+        "rf",
+        "ls",
+        "sum_qty",
+        "sum_base_price",
+        "sum_disc_price",
+        "sum_charge",
+        "avg_qty",
+        "avg_price",
+        "avg_disc",
+        "count"
     );
     for (g, acc) in q1.iter().enumerate() {
         let (rf, ls) = GROUP_KEYS[g];
-        if acc.count == 0 { continue; }
+        if acc.count == 0 {
+            continue;
+        }
         // Scaling: sum_qty & sum_base_price × 100; disc_price × 10_000; charge × 1_000_000.
-        let sum_qty        = acc.sum_qty        as f64 / 100.0;
+        let sum_qty = acc.sum_qty as f64 / 100.0;
         let sum_base_price = acc.sum_base_price as f64 / 100.0;
         let sum_disc_price = acc.sum_disc_price as f64 / 10_000.0;
-        let sum_charge     = acc.sum_charge     as f64 / 1_000_000.0;
-        let avg_qty        = sum_qty        / acc.count as f64;
-        let avg_price      = sum_base_price / acc.count as f64;
+        let sum_charge = acc.sum_charge as f64 / 1_000_000.0;
+        let avg_qty = sum_qty / acc.count as f64;
+        let avg_price = sum_base_price / acc.count as f64;
         // sum_disc is stored ×100 (each row contributes 0..100); avg = sum_disc / count / 100.
-        let avg_disc       = (acc.sum_disc as f64 / acc.count as f64) / 100.0;
+        let avg_disc = (acc.sum_disc as f64 / acc.count as f64) / 100.0;
         println!(
             "{:<4} {:<4} {:>14.2} {:>18.2} {:>18.2} {:>18.2} {:>10.2} {:>12.2} {:>10.2} {:>10}",
-            rf as char, ls as char,
-            sum_qty, sum_base_price, sum_disc_price, sum_charge,
-            avg_qty, avg_price, avg_disc, acc.count
+            rf as char,
+            ls as char,
+            sum_qty,
+            sum_base_price,
+            sum_disc_price,
+            sum_charge,
+            avg_qty,
+            avg_price,
+            avg_disc,
+            acc.count
         );
     }
     println!();

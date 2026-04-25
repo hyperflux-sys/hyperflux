@@ -300,11 +300,13 @@ run_one() {
   # writers already emit "\n"-terminated lines.
   local snapshot_telemetry="${newest}raw/telemetry.jsonl"
   local harvest_count=0
+  local allocation_count=0
   if [[ -s "$fluxion_jsonl" ]]; then
     harvest_count=$(grep -c '"kind":"harvest_event"' "$fluxion_jsonl" 2>/dev/null || echo 0)
+    allocation_count=$(grep -c '"kind":"allocation_snapshot"' "$fluxion_jsonl" 2>/dev/null || echo 0)
     cat "$fluxion_jsonl" >> "$snapshot_telemetry"
   fi
-  echo "[run-colocation-gate] $label: merged $harvest_count fluxion harvest_event records into $snapshot_telemetry"
+  echo "[run-colocation-gate] $label: merged $harvest_count harvest_event and $allocation_count allocation_snapshot records into $snapshot_telemetry"
 
   # Offline-derive donor_throughput_{pre,during,post} +
   # recovery_point_tsc from correlated workload_metric records. The

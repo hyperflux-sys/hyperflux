@@ -53,18 +53,18 @@ fn make_q1_reply(
 
     // 4 × 56-byte group records.
     for i in 0usize..4 {
-        buf[off]     = GROUP_RF[i];
+        buf[off] = GROUP_RF[i];
         buf[off + 1] = GROUP_LS[i];
         buf[off + 2] = 0; // _pad
         buf[off + 3] = 0; // _pad
         off += 4;
         w32!(0u32); // _pad2
         w64!(100u64 * (i as u64 + 1)); // sum_qty
-        w64!(50_000u64);               // sum_base_price
-        w64!(47_500u64);               // sum_disc_price
-        w64!(48_450u64);               // sum_charge
-        w64!(50u64);                   // sum_disc
-        w64!(1_000u64);                // count
+        w64!(50_000u64); // sum_base_price
+        w64!(47_500u64); // sum_disc_price
+        w64!(48_450u64); // sum_charge
+        w64!(50u64); // sum_disc
+        w64!(1_000u64); // count
     }
 
     assert_eq!(off, 264, "make_q1_reply: wrong byte count");
@@ -117,26 +117,19 @@ fn driver_smoke_q1_histogram_populated() {
             // Read the 12-byte Q1 request.
             let mut req = [0u8; 12];
             read_exact_tcp(&mut stream, &mut req);
-            let query_id   = u32::from_le_bytes(req[0..4].try_into().unwrap());
+            let query_id = u32::from_le_bytes(req[0..4].try_into().unwrap());
             let submit_tsc = u64::from_le_bytes(req[4..12].try_into().unwrap());
 
             // Write a synthetic reply echoing query_id and submit_tsc.
             let base = 1_000_000u64 + iter as u64 * 50_000;
-            let reply = make_q1_reply(
-                query_id,
-                submit_tsc,
-                base,
-                base + 40_000,
-                base + 45_000,
-            );
+            let reply = make_q1_reply(query_id, submit_tsc, base, base + 40_000, base + 45_000);
             stream.write_all(&reply).unwrap();
         }
         // Leave listener open so the shutdown sentinel connection from the
         // client can be accepted (or just let it close — the driver handles it).
     });
 
-    let mut hist: Histogram<u64> =
-        Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap();
+    let mut hist: Histogram<u64> = Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap();
 
     for i in 0..N {
         let query_id = (i as u32) + 1;
@@ -179,7 +172,12 @@ fn driver_smoke_q1_histogram_populated() {
     server.join().unwrap();
 
     // Histogram must contain all N iterations.
-    assert_eq!(hist.len(), N as u64, "histogram should contain {} entries", N);
+    assert_eq!(
+        hist.len(),
+        N as u64,
+        "histogram should contain {} entries",
+        N
+    );
 
     // P50 and P95 must be strictly > 0: we measured real wall-clock RTTs.
     assert!(
@@ -199,21 +197,21 @@ fn driver_smoke_q1_histogram_populated() {
 fn driver_smoke_q6_parse_fields() {
     let result: u128 = 0x_DEAD_BEEF_CAFE_BABE_0123_4567_89AB_CDEFu128;
     let buf = make_q6_reply(
-        100_000,  // submit_tsc
-        200_000,  // exec_start_tsc
-        250_000,  // exec_end_tsc
-        260_000,  // reply_tsc
+        100_000, // submit_tsc
+        200_000, // exec_start_tsc
+        250_000, // exec_end_tsc
+        260_000, // reply_tsc
         result,
     );
 
     let reply = parse_q6_reply(&buf, "q6", Duration::from_micros(500))
         .expect("parse_q6_reply should succeed");
 
-    assert_eq!(reply.query_id,       0,       "Q6 query_id should be 0 (not echoed)");
-    assert_eq!(reply.submit_tsc,     100_000, "submit_tsc mismatch");
+    assert_eq!(reply.query_id, 0, "Q6 query_id should be 0 (not echoed)");
+    assert_eq!(reply.submit_tsc, 100_000, "submit_tsc mismatch");
     assert_eq!(reply.exec_start_tsc, 200_000, "exec_start_tsc mismatch");
-    assert_eq!(reply.exec_end_tsc,   250_000, "exec_end_tsc mismatch");
-    assert_eq!(reply.reply_tsc,      260_000, "reply_tsc mismatch");
+    assert_eq!(reply.exec_end_tsc, 250_000, "exec_end_tsc mismatch");
+    assert_eq!(reply.reply_tsc, 260_000, "reply_tsc mismatch");
     assert_eq!(reply.rtt, Duration::from_micros(500), "rtt mismatch");
 
     match reply.payload {
