@@ -26,9 +26,9 @@
 //! guest stops:
 //!
 //! 1. [`TpchWorkload::attached_dirs`] exposes only the dataset dir.
-//!    The guest binary runs forever (no `run.cfg`), driving an N-worker
-//!    barrier loop from `t=0`; see
-//!    the `tpch_q1_continuous` guest binary.
+//!    The selected guest binary runs forever (no `run.cfg`). The default
+//!    `partition_scan` mode emits partition-scan metrics; `query_barrier`
+//!    preserves full-query partition+merge semantics.
 //! 2. Daemon boots the guest; the guest's listener binds 9093 at boot
 //!    and blocks on `accept()`.
 //! 3. [`TpchWorkload::run`] waits for the host-side stop signal
@@ -48,7 +48,7 @@ use hyperflux_vmm::AttachedDirSpec;
 use tpch_dataset_gen::{DrainResult, connect_drain, read_drain};
 
 use super::{Workload, WorkloadContext, WorkloadError};
-use crate::config::TpchQuery;
+use crate::config::{TpchContinuousMode, TpchQuery};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -75,8 +75,10 @@ const DRAIN_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// guest ELF + `attached_dirs`, then drives the drain TCP interface
 /// after boot.
 pub struct TpchWorkload {
-    /// Path to `tpch_q1_continuous` guest ELF. `None` → skip gracefully.
+    /// Path to selected continuous guest ELF. `None` → skip gracefully.
     elf_path: Option<PathBuf>,
+    /// Binary selected by scenario mode. Kept for diagnostics.
+    binary_name: &'static str,
     /// Path to the TPC-H dataset directory. `None` → skip gracefully.
     dataset_dir: Option<PathBuf>,
 }
@@ -87,7 +89,12 @@ impl TpchWorkload {
     /// Called by [`crate::workloads::DefaultFactory`].  The `sf` field
     /// is accepted but not validated here — callers may pass it for
     /// future use.
-    pub fn new(queries: &[TpchQuery], _sf: f64, dataset_dir_override: Option<PathBuf>) -> Self {
+    pub fn new(
+        queries: &[TpchQuery],
+        _sf: f64,
+        dataset_dir_override: Option<PathBuf>,
+        mode: TpchContinuousMode,
+    ) -> Self {
         // Q1 only. Warn if more queries are configured.
         if queries.len() > 1 {
             eprintln!(
@@ -97,13 +104,15 @@ impl TpchWorkload {
             );
         }
 
-        let elf_path = find_continuous_elf("tpch_q1_continuous");
+        let binary_name = continuous_binary_name(mode);
+        let elf_path = find_continuous_elf(binary_name);
         if elf_path.is_none() {
             eprintln!(
-                "[tpch] WARNING: tpch_q1_continuous ELF not found; \
+                "[tpch] WARNING: {} ELF not found; \
                  TPC-H workload will be skipped.\n\
-                 Build with: cargo build -p tpch_q1 --bin tpch_q1_continuous \
-                 --target x86_64-unknown-none --release"
+                 Build with: cargo build -p tpch_q1 --bin {} \
+                 --target x86_64-unknown-none --release",
+                binary_name, binary_name
             );
         }
 
@@ -119,6 +128,7 @@ impl TpchWorkload {
 
         Self {
             elf_path,
+            binary_name,
             dataset_dir,
         }
     }
@@ -133,6 +143,7 @@ impl Workload for TpchWorkload {
         // Skip boot unless BOTH the ELF and the dataset are present;
         // the guest can't run without either.
         if self.elf_path.is_some() && self.dataset_dir.is_some() {
+            eprintln!("[tpch] selected guest binary: {}", self.binary_name);
             self.elf_path.clone()
         } else {
             None
@@ -255,6 +266,13 @@ fn find_continuous_elf(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn continuous_binary_name(mode: TpchContinuousMode) -> &'static str {
+    match mode {
+        TpchContinuousMode::PartitionScan => "tpch_q1_continuous",
+        TpchContinuousMode::QueryBarrier => "tpch_q1_continuous_query",
+    }
+}
+
 /// Wait until the host decides to stop (either `stop_flag` rises or the
 /// scenario `duration` elapses), then connect to the drain port.
 ///
@@ -365,6 +383,18 @@ fn read_host_tsc() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tpch_mode_selects_expected_guest_binary() {
+        assert_eq!(
+            continuous_binary_name(TpchContinuousMode::PartitionScan),
+            "tpch_q1_continuous"
+        );
+        assert_eq!(
+            continuous_binary_name(TpchContinuousMode::QueryBarrier),
+            "tpch_q1_continuous_query"
+        );
+    }
 
     /// Host-side contract test: when the adapter "sends
     /// stop", the first byte on the wire is exactly `STOP_DRAIN_OPCODE`

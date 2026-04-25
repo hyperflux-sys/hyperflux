@@ -16,6 +16,11 @@ name = "tpch_q1_continuous"
 path = "src/bin/tpch_q1_continuous.rs"
 test = false
 
+[[bin]]
+name = "tpch_q1_continuous_query"
+path = "src/bin/tpch_q1_continuous_query.rs"
+test = false
+
 [dependencies]
 hyperflux-fluxos = { path = "../../hyperflux-fluxos" }
 hyperflux-common = { path = "../../hyperflux-common", default-features = false }

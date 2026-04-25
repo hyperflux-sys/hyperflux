@@ -96,6 +96,10 @@ pub enum WorkloadKind {
         driver_concurrency: u32,
     },
     TpchContinuous {
+        /// Continuous guest implementation. Optional in JSON; defaults to
+        /// `partition_scan`, the original continuous mode.
+        #[serde(default)]
+        mode: TpchContinuousMode,
         queries: Vec<TpchQuery>,
         sf: f64,
         dataset_dir_override: Option<PathBuf>,
@@ -157,6 +161,14 @@ impl TpchQuery {
             Self::Q6 => "q6",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TpchContinuousMode {
+    #[default]
+    PartitionScan,
+    QueryBarrier,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -464,6 +476,7 @@ mod tests {
 
     const CANONICAL: &str = include_str!("../colocation-canonical.json");
     const SHORT: &str = include_str!("../colocation-canonical-short.json");
+    const SHORT_QUERY: &str = include_str!("../colocation-canonical-short-query.json");
 
     #[test]
     fn canonical_parses() {
@@ -481,6 +494,33 @@ mod tests {
         s.validate().expect("short must validate");
         assert_eq!(s.duration_s, 30);
         assert_eq!(s.vms.len(), 3);
+    }
+
+    #[test]
+    fn short_query_parses() {
+        let s: Scenario = serde_json::from_str(SHORT_QUERY).expect("short-query JSON must parse");
+        s.validate().expect("short-query must validate");
+        assert_eq!(s.name, "colocation-canonical-short-query");
+        assert_eq!(s.duration_s, 30);
+        let be = s.vms.iter().find(|v| v.id == "be").expect("be VM");
+        match &be.workload {
+            WorkloadKind::TpchContinuous { mode, .. } => {
+                assert_eq!(*mode, TpchContinuousMode::QueryBarrier);
+            }
+            _ => panic!("be VM must be tpch_continuous"),
+        }
+    }
+
+    #[test]
+    fn tpch_continuous_mode_defaults_to_partition_scan() {
+        let s: Scenario = serde_json::from_str(SHORT).expect("short parses");
+        let be = s.vms.iter().find(|v| v.id == "be").expect("be VM");
+        match &be.workload {
+            WorkloadKind::TpchContinuous { mode, .. } => {
+                assert_eq!(*mode, TpchContinuousMode::PartitionScan);
+            }
+            _ => panic!("be VM must be tpch_continuous"),
+        }
     }
 
     #[test]

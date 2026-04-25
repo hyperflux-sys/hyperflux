@@ -276,8 +276,10 @@ impl WorkloadFactory for DefaultFactory {
                 queries,
                 sf,
                 dataset_dir_override,
+                mode,
             } => {
-                let adapter = tpch::TpchWorkload::new(queries, *sf, dataset_dir_override.clone());
+                let adapter =
+                    tpch::TpchWorkload::new(queries, *sf, dataset_dir_override.clone(), *mode);
                 Ok(Box::new(adapter))
             }
             WorkloadKind::AdversarialDonor { variant } => {

@@ -7,10 +7,12 @@
 # resulting snapshots through `colocation-evaluate --aggregate`.
 #
 # Usage:
-#   scripts/run-colocation-gate.sh [short|full]
+#   scripts/run-colocation-gate.sh [short|short-query|full]
 #
 #     short — runs eval/scenarios/colocation-canonical-short.json
 #             (4 × 30 s = ~3–4 min, used for smoke + acceptance)
+#     short-query — runs eval/scenarios/colocation-canonical-short-query.json
+#             (same duration, but BE uses tpch_q1_continuous_query)
 #     full  — runs eval/scenarios/colocation-canonical.json
 #             (4 × 120 s = ~10–12 min, used for the full gate)
 #
@@ -53,13 +55,23 @@ case "$VARIANT" in
   short)
     CONFIG="eval/scenarios/colocation-canonical-short.json"
     SCENARIO_NAME="colocation-canonical-short"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
+    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
+    ;;
+  short-query)
+    CONFIG="eval/scenarios/colocation-canonical-short-query.json"
+    SCENARIO_NAME="colocation-canonical-short-query"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    DEFAULT_FLUXION_ALLOWED_CORES="0-15"
     ;;
   full)
     CONFIG="eval/scenarios/colocation-canonical.json"
     SCENARIO_NAME="colocation-canonical"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
+    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
     ;;
   *)
-    echo "[run-colocation-gate] usage: $0 [short|full]" >&2
+    echo "[run-colocation-gate] usage: $0 [short|short-query|full]" >&2
     exit 2
     ;;
 esac
@@ -81,12 +93,13 @@ SOCKET_DIR="$(mktemp -d -t fluxion-colocation-gate.XXXXXX)"
 
 # This is a contention gate: Fluxion must manage a bounded core pool so LC
 # pressure has to harvest BE/ADV surplus instead of draining an oversized
-# host-wide free pool. Default to 14 allowed logical CPUs; Fluxion reserves
-# three for control/dataplane/network, leaving 11 VM cores. That keeps one
-# spare beyond LC guaranteed 8 + BE initial 1 + ADV initial 1, avoiding
-# exact-fit boot failures while preserving contention. Operators can override
-# this for nonstandard hosts.
-FLUXION_ALLOWED_CORES="${FLUXION_COLOCATION_ALLOWED_CORES:-0-13}"
+# host-wide free pool. The default short/full pool leaves 11 VM cores after
+# Fluxion's three control/dataplane/network reservations. The query-barrier
+# variant uses 13 VM cores because its BE workload can create pressure before
+# the ADV VM boots; this still preserves contention while preventing a boot
+# race from exhausting the pool. Operators can override this for nonstandard
+# hosts.
+FLUXION_ALLOWED_CORES="${FLUXION_COLOCATION_ALLOWED_CORES:-$DEFAULT_FLUXION_ALLOWED_CORES}"
 
 infer_tsc_freq_hz() {
   awk -F: '/^cpu MHz/ { gsub(/[[:space:]]/, "", $2); printf "%.0f\n", $2 * 1000000; exit }' /proc/cpuinfo 2>/dev/null || true
@@ -174,6 +187,10 @@ cargo build --manifest-path eval/scenarios/Cargo.toml --release >/dev/null
 
 echo "[run-colocation-gate] pre-building guest ELFs via hyperflux-vmm build.rs cascade..."
 ( cd hyperflux && cargo test -p hyperflux-vmm --no-run --tests ) >/dev/null
+
+echo "[run-colocation-gate] building selected TPC-H Q1 guest ELF ($TPCH_Q1_CONTINUOUS_BIN)..."
+( cd hyperflux/hyperflux-guest-apps && \
+  cargo build --release -p tpch_q1 --bin "$TPCH_Q1_CONTINUOUS_BIN" --target x86_64-unknown-none ) >/dev/null
 
 if [[ ! -x "$FLUXION_BIN" ]]; then
   echo "[run-colocation-gate] ERROR: fluxion binary missing at $FLUXION_BIN" >&2
