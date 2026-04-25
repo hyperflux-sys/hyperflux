@@ -10,9 +10,9 @@
     {
       "id": "lc",
       "role": "latency_critical",
-      "vcpus_max": 11,
+      "vcpus_max": 10,
       "memory_mb": 64,
-      "guaranteed_cores": 8,
+      "guaranteed_cores": 6,
       "workload": "lc_microservice",
       "compute_us": 1000,
       "slo_p99_us": 5000,

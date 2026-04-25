@@ -526,6 +526,20 @@ fn available_vm_cores(count: usize) -> Vec<usize> {
     affinity.into_iter().take(count).collect()
 }
 
+fn parse_batch_probe_counts(output: &str) -> Option<[usize; 4]> {
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("work_stealing_batch_probe: counts "))?;
+    let mut counts = [0; 4];
+    for (index, prefix) in ["v0=", "v1=", "v2=", "v3="].iter().enumerate() {
+        let value = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(prefix))?;
+        counts[index] = value.parse().ok()?;
+    }
+    Some(counts)
+}
+
 fn wait_for_transfer_decision(
     orchestrator: &Orchestrator,
     donor: &InteractiveVm,
@@ -1126,6 +1140,90 @@ fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake
     assert!(
         output.contains("parking_steal_pressure_probe: recovered"),
         "cross-vCPU steal-pressure probe should halt cleanly after parked-work drain. Output: '{}'",
+        output
+    );
+}
+
+#[test]
+fn test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("work_stealing_batch_probe") {
+        Some(b) => b,
+        None => {
+            info!("work_stealing_batch_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let cores = available_vm_cores(4);
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 4, &[(0, cores[0])]);
+
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture.control.read_metrics_snapshot(0).runqueue_depth > 32
+        }),
+        "batch-steal probe never built a ring-plus-overflow backlog on vCPU0. vCPU0 metrics: {:?}, serial: '{}'",
+        vm.control.read_metrics_snapshot(0),
+        vm.serial_text()
+    );
+
+    for (vcpu_id, core_id) in cores.iter().copied().enumerate().skip(1) {
+        vm.set_vcpu_affinity_to_core(vcpu_id, core_id)
+            .expect("pin cold vCPU before activation");
+        vm.control.activate_on_core(vcpu_id, core_id);
+        vm.interrupt_vcpu(vcpu_id);
+    }
+
+    assert!(
+        vm.wait_until(Duration::from_secs(10), |fixture| {
+            fixture
+                .serial_text()
+                .contains("work_stealing_batch_probe: complete")
+        }),
+        "batch-steal probe did not complete after activating cold vCPUs. States: {:?}; serial: '{}'",
+        (0..4)
+            .map(|vcpu_id| vm.control.vcpu_state(vcpu_id))
+            .collect::<Vec<_>>(),
+        vm.serial_text()
+    );
+
+    let output_before_finish = vm.serial_text();
+    let counts = parse_batch_probe_counts(&output_before_finish).unwrap_or_else(|| {
+        panic!(
+            "missing batch probe counts. Output: '{}'",
+            output_before_finish
+        )
+    });
+    let cold_vcpu_count: usize = counts[1..].iter().sum();
+    let total_steals: u64 = (0..4)
+        .map(|vcpu_id| vm.control.read_metrics_snapshot(vcpu_id).steal_count)
+        .sum();
+
+    assert_eq!(
+        counts.iter().sum::<usize>(),
+        96,
+        "batch probe should account for every worker. Counts: {:?}; output: '{}'",
+        counts,
+        output_before_finish
+    );
+    assert!(
+        cold_vcpu_count > 0,
+        "cold vCPUs should execute stolen movable work. Counts: {:?}; output: '{}'",
+        counts,
+        output_before_finish
+    );
+    assert!(
+        total_steals > 0,
+        "scheduler metrics should record stolen uThreads. Counts: {:?}; output: '{}'",
+        counts,
+        output_before_finish
+    );
+
+    let output = vm.finish();
+    assert!(
+        output.contains("work_stealing_batch_probe: complete"),
+        "batch-steal probe should finish cleanly. Output: '{}'",
         output
     );
 }

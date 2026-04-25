@@ -40,6 +40,10 @@ name = "work_stealing"
 path = "examples/work_stealing.rs"
 
 [[example]]
+name = "work_stealing_batch_probe"
+path = "examples/work_stealing_batch_probe.rs"
+
+[[example]]
 name = "runtime_capacity_change_probe"
 path = "examples/runtime_capacity_change_probe.rs"
 

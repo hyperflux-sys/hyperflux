@@ -22,11 +22,11 @@ use crate::stack_guard::set_page_not_present;
 use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::sync::SpinLock;
 use crate::tcache::{tcache_alloc, tcache_free};
-use crate::thread_alloc::make_thread_tcache;
 use crate::thread::{
     JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadPlacement,
     ThreadResumeKind, ThreadState, num_configured_vcpus,
 };
+use crate::thread_alloc::make_thread_tcache;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const RUN_QUEUE_CAPACITY: usize = 32;
@@ -58,6 +58,90 @@ pub fn emit_test_probe_event(event: TestProbeEvent) {
             in("ax") value,
             options(nostack, preserves_flags)
         );
+    }
+}
+
+struct ThreadBatch {
+    head: *mut Thread,
+    tail: *mut Thread,
+    len: u32,
+}
+
+impl ThreadBatch {
+    const fn new() -> Self {
+        Self {
+            head: ptr::null_mut(),
+            tail: ptr::null_mut(),
+            len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> u32 {
+        self.len
+    }
+
+    fn push_back(&mut self, thread: *mut Thread) {
+        debug_assert!(!thread.is_null());
+        unsafe {
+            (*thread).next = ptr::null_mut();
+        }
+
+        if self.tail.is_null() {
+            self.head = thread;
+            self.tail = thread;
+        } else {
+            unsafe {
+                (*self.tail).next = thread;
+            }
+            self.tail = thread;
+        }
+        self.len += 1;
+    }
+
+    fn pop_front(&mut self) -> Option<*mut Thread> {
+        if self.head.is_null() {
+            return None;
+        }
+
+        let thread = self.head;
+        unsafe {
+            self.head = (*thread).next;
+            if self.head.is_null() {
+                self.tail = ptr::null_mut();
+            }
+            (*thread).next = ptr::null_mut();
+        }
+        self.len -= 1;
+        Some(thread)
+    }
+
+    fn front_ready_tsc(&self) -> Option<u64> {
+        if self.head.is_null() {
+            None
+        } else {
+            Some(unsafe { (*self.head).runnable_tsc })
+        }
+    }
+
+    fn prepare_stolen(&self, target_vcpu: usize) {
+        let mut current = self.head;
+        while !current.is_null() {
+            unsafe {
+                debug_assert_eq!(
+                    (*current).placement(),
+                    ThreadPlacement::Movable,
+                    "pinned threads must never be enqueued via steal paths"
+                );
+                (*current)
+                    .home_vcpu_hint
+                    .store(target_vcpu, Ordering::Release);
+                current = (*current).next;
+            }
+        }
     }
 }
 
@@ -184,45 +268,49 @@ impl RunQueue {
         Some(thread)
     }
 
-    fn steal_one(&mut self) -> Option<*mut Thread> {
-        if !self.rq_overflow_head.is_null() {
-            let thread = self.rq_overflow_head;
-            unsafe {
-                self.rq_overflow_head = (*thread).next;
-                if self.rq_overflow_head.is_null() {
-                    self.rq_overflow_tail = ptr::null_mut();
-                }
-                (*thread).next = ptr::null_mut();
+    fn drain_front_to_batch(&mut self, max_count: usize) -> ThreadBatch {
+        let mut batch = ThreadBatch::new();
+        for _ in 0..max_count {
+            match self.dequeue() {
+                Some(thread) => batch.push_back(thread),
+                None => break,
             }
-            self.runnable_tsc_sum = self
-                .runnable_tsc_sum
-                .saturating_sub(unsafe { (*thread).runnable_tsc as u128 });
-            self.total_len -= 1;
-            return Some(thread);
         }
-
-        if self.rq_len == 0 {
-            return None;
-        }
-
-        // Normal active-vCPU stealing must not be limited to overflow.
-        // Most elastic workloads have fewer than RUN_QUEUE_CAPACITY runnable
-        // tasks per vCPU; stealing from the ring tail lets newly activated
-        // vCPUs drain that common case without disturbing the victim's next
-        // local dequeue at rq_head.
-        let idx = (self.rq_head + self.rq_len - 1) % RUN_QUEUE_CAPACITY;
-        let thread = self.rq[idx];
-        self.rq[idx] = ptr::null_mut();
-        self.rq_len -= 1;
-        self.total_len -= 1;
-        self.runnable_tsc_sum = self
-            .runnable_tsc_sum
-            .saturating_sub(unsafe { (*thread).runnable_tsc as u128 });
-        Some(thread)
+        batch
     }
 
-    fn steal_drainable_one(&mut self) -> Option<*mut Thread> {
-        self.dequeue()
+    fn drain_all_to_batch(&mut self) -> ThreadBatch {
+        self.drain_front_to_batch(self.total_len as usize)
+    }
+
+    fn merge_batch_by_ready_tsc(&mut self, mut incoming: ThreadBatch) {
+        if incoming.is_empty() {
+            return;
+        }
+
+        if self.is_empty() {
+            while let Some(thread) = incoming.pop_front() {
+                self.enqueue_preserving_timestamp(thread);
+            }
+            return;
+        }
+
+        let mut local = self.drain_all_to_batch();
+        while !local.is_empty() || !incoming.is_empty() {
+            let next = match (local.front_ready_tsc(), incoming.front_ready_tsc()) {
+                (Some(local_tsc), Some(incoming_tsc)) if local_tsc <= incoming_tsc => {
+                    local.pop_front()
+                }
+                (Some(_), Some(_)) => incoming.pop_front(),
+                (Some(_), None) => local.pop_front(),
+                (None, Some(_)) => incoming.pop_front(),
+                (None, None) => None,
+            };
+
+            if let Some(thread) = next {
+                self.enqueue_preserving_timestamp(thread);
+            }
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -363,6 +451,28 @@ fn write_timing_snapshot(
     );
 }
 
+struct SchedulerMetricsState {
+    queue_delay_ns: u64,
+    inactive_queue_delay_ns: u64,
+    last_park_latency_ns: u64,
+    yield_count: u64,
+    steal_count: u64,
+    event_seq: u32,
+}
+
+impl SchedulerMetricsState {
+    const fn new() -> Self {
+        Self {
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            last_park_latency_ns: 0,
+            yield_count: 0,
+            steal_count: 0,
+            event_seq: 0,
+        }
+    }
+}
+
 #[repr(C)]
 pub struct Scheduler {
     vcpu_id: usize,
@@ -379,13 +489,7 @@ pub struct Scheduler {
     boot_pending: bool,
     park_requested: bool,
     parked_draining: AtomicBool,
-    // --- Metrics counters (published to VcpuControlBlock) ---
-    queue_delay_ns: u64,
-    inactive_queue_delay_ns: u64,
-    last_park_latency_ns: u64,
-    yield_count: u64,
-    steal_count: u64,
-    event_seq: u32,
+    metrics: SpinLock<SchedulerMetricsState>,
     park_request_observed_tsc: u64,
     tsc_khz: u64,
 }
@@ -407,12 +511,7 @@ impl Scheduler {
             boot_pending: false,
             park_requested: false,
             parked_draining: AtomicBool::new(false),
-            queue_delay_ns: 0,
-            inactive_queue_delay_ns: 0,
-            last_park_latency_ns: 0,
-            yield_count: 0,
-            steal_count: 0,
-            event_seq: 0,
+            metrics: SpinLock::new(SchedulerMetricsState::new()),
             park_request_observed_tsc: 0,
             tsc_khz: 0,
         }
@@ -469,12 +568,7 @@ impl Scheduler {
         self.boot_pending = false;
         self.park_requested = false;
         self.parked_draining.store(false, Ordering::Release);
-        self.queue_delay_ns = 0;
-        self.inactive_queue_delay_ns = 0;
-        self.last_park_latency_ns = 0;
-        self.yield_count = 0;
-        self.steal_count = 0;
-        self.event_seq = 0;
+        self.metrics = SpinLock::new(SchedulerMetricsState::new());
         self.park_request_observed_tsc = 0;
 
         if !self.runtime_stack_base.is_null() {
@@ -502,6 +596,18 @@ impl Scheduler {
         (depth, queue_delay_ns)
     }
 
+    fn queue_snapshot(
+        &self,
+        movable: &RunQueue,
+        pinned: &RunQueue,
+        now_tsc: u64,
+    ) -> (u32, u64, u64) {
+        let (depth, queue_delay_ns) = self.metric_snapshot(movable, pinned, now_tsc);
+        let movable_oldest = movable.head_ready_tsc().unwrap_or(u64::MAX);
+        let pinned_oldest = pinned.head_ready_tsc().unwrap_or(u64::MAX);
+        (depth, queue_delay_ns, movable_oldest.min(pinned_oldest))
+    }
+
     fn is_thread_pinned(thread: *mut Thread) -> bool {
         unsafe { (*thread).placement() == ThreadPlacement::Pinned }
     }
@@ -522,10 +628,9 @@ impl Scheduler {
             }
         }
 
-        let (depth, queue_delay_ns, publish_oldest) = {
+        let (depth, queue_delay_ns, oldest_ready_tsc) = {
             let mut movable = self.movable_run_queue.lock();
             let mut pinned = self.pinned_run_queue.lock();
-            let depth_before = movable.len().saturating_add(pinned.len());
             let target = if Self::is_thread_pinned(thread) {
                 &mut pinned
             } else {
@@ -540,40 +645,31 @@ impl Scheduler {
                 target.enqueue_ready(thread, now_tsc);
             }
 
-            // When to republish oldest_ready_tsc:
-            //   - empty→non-empty OR push_front: recompute and publish.
-            //   - tail-enqueue into non-empty queue: NO-OP (head unchanged).
-            // Recomputing MIN (rather than using `thread.runnable_tsc`) is
-            // robust against the edge case where `enqueue_front` overflows
-            // into the overflow list while `rq[rq_head]` remains the true
-            // dequeue-next — we publish the actual head's tsc either way.
-            let publish_oldest = if push_front || depth_before == 0 {
-                let m = movable.head_ready_tsc().unwrap_or(u64::MAX);
-                let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
-                Some(m.min(p))
-            } else {
-                None
-            };
-
-            let (depth, queue_delay_ns) = self.metric_snapshot(&movable, &pinned, now_tsc);
-            (depth, queue_delay_ns, publish_oldest)
+            self.queue_snapshot(&movable, &pinned, now_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
-        if let Some(tsc) = publish_oldest {
-            self.publish_oldest_ready_tsc(tsc);
-        }
+        self.publish_oldest_ready_tsc(oldest_ready_tsc);
     }
 
     pub(crate) fn enqueue(&mut self, thread: *mut Thread) {
         self.enqueue_with_timestamp(thread, read_tsc(), false, false);
     }
 
-    fn enqueue_stolen(&mut self, thread: *mut Thread) {
-        debug_assert!(
-            !Self::is_thread_pinned(thread),
-            "pinned threads must never be enqueued via steal paths"
-        );
-        self.enqueue_with_timestamp(thread, read_tsc(), false, true);
+    fn enqueue_stolen_batch(&mut self, batch: ThreadBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        batch.prepare_stolen(self.vcpu_id);
+
+        let (depth, queue_delay_ns, oldest_ready_tsc) = {
+            let now_tsc = read_tsc();
+            let mut movable = self.movable_run_queue.lock();
+            let pinned = self.pinned_run_queue.lock();
+            movable.merge_batch_by_ready_tsc(batch);
+            self.queue_snapshot(&movable, &pinned, now_tsc)
+        };
+        self.publish_metrics(depth, queue_delay_ns);
+        self.publish_oldest_ready_tsc(oldest_ready_tsc);
     }
 
     pub(crate) fn enqueue_preempted(&mut self, thread: *mut Thread) {
@@ -615,7 +711,7 @@ impl Scheduler {
             let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
             let oldest_ready_tsc = m.min(p);
 
-            let (depth, queue_delay_ns) = self.metric_snapshot(&movable, &pinned, now_tsc);
+            let (depth, queue_delay_ns, _) = self.queue_snapshot(&movable, &pinned, now_tsc);
             (result, depth, queue_delay_ns, oldest_ready_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
@@ -760,14 +856,15 @@ impl Scheduler {
         }
     }
 
-    fn refresh_metrics(&mut self) {
-        let (depth, queue_delay_ns) = {
+    fn refresh_metrics(&self) {
+        let (depth, queue_delay_ns, oldest_ready_tsc) = {
             let now_tsc = read_tsc();
             let movable = self.movable_run_queue.lock();
             let pinned = self.pinned_run_queue.lock();
-            self.metric_snapshot(&movable, &pinned, now_tsc)
+            self.queue_snapshot(&movable, &pinned, now_tsc)
         };
         self.publish_metrics(depth, queue_delay_ns);
+        self.publish_oldest_ready_tsc(oldest_ready_tsc);
     }
 
     /// Publish the raw guest-TSC of the oldest runnable thread on this vCPU
@@ -778,11 +875,11 @@ impl Scheduler {
     /// (block offset 56, 8-byte aligned). `u64::MAX` is the empty-queue
     /// sentinel.
     ///
-    /// Relaxed ordering is sufficient because each vCPU is the sole writer of
-    /// its own block. Decoupled from `publish_metrics` on
-    /// purpose: the `event_seq` in-progress protocol guards `VcpuControlTiming`
-    /// words only, and coupling this field would force spurious seq bumps on
-    /// every enqueue/dequeue.
+    /// Relaxed ordering is sufficient because the owner vCPU, or a thief after
+    /// moving work under scheduler queue locks, publishes a complete snapshot.
+    /// Decoupled from `publish_metrics` on purpose: the `event_seq` in-progress
+    /// protocol guards `VcpuControlTiming` words only, and coupling this field
+    /// would force spurious seq bumps on every enqueue/dequeue.
     #[inline]
     fn publish_oldest_ready_tsc(&self, tsc: u64) {
         let block = self.control_block_ptr();
@@ -792,38 +889,53 @@ impl Scheduler {
         // volatile store is atomic under x86-64 semantics (SDM Vol 3A §8.1.1).
         let base = unsafe { ptr::addr_of_mut!((*block).extension_bytes).cast::<u8>() };
         unsafe {
-            ptr::write_volatile(
-                base.add(OLDEST_READY_TSC_EXT_OFFSET).cast::<u64>(),
-                tsc,
-            );
+            ptr::write_volatile(base.add(OLDEST_READY_TSC_EXT_OFFSET).cast::<u64>(), tsc);
         }
     }
 
     /// Publish scheduler metrics to the shared VcpuControlBlock.
     /// These are read by the host VMM (Fluxion) for core reallocation decisions.
-    fn publish_metrics(&mut self, depth: u32, queue_delay_ns: u64) {
+    fn publish_metrics(&self, depth: u32, queue_delay_ns: u64) {
         let block = self.control_block_ptr();
-        self.queue_delay_ns = if depth == 0 { 0 } else { queue_delay_ns };
+        let mut metrics = self.metrics.lock();
+        metrics.queue_delay_ns = if depth == 0 { 0 } else { queue_delay_ns };
 
-        let next_inactive_queue_delay_ns = if depth == 0 { 0 } else { self.queue_delay_ns };
-        if self.inactive_queue_delay_ns != next_inactive_queue_delay_ns {
-            self.inactive_queue_delay_ns = next_inactive_queue_delay_ns;
-            self.event_seq = self.event_seq.wrapping_add(1);
+        let next_inactive_queue_delay_ns = if depth == 0 {
+            0
+        } else {
+            metrics.queue_delay_ns
+        };
+        if metrics.inactive_queue_delay_ns != next_inactive_queue_delay_ns {
+            metrics.inactive_queue_delay_ns = next_inactive_queue_delay_ns;
+            metrics.event_seq = metrics.event_seq.wrapping_add(1);
         }
 
         let timing = VcpuControlTiming {
-            inactive_queue_delay_ns: self.inactive_queue_delay_ns,
-            last_park_latency_ns: self.last_park_latency_ns,
-            event_seq: self.event_seq,
+            inactive_queue_delay_ns: metrics.inactive_queue_delay_ns,
+            last_park_latency_ns: metrics.last_park_latency_ns,
+            event_seq: metrics.event_seq,
             reserved: [0u8; 8],
         };
         unsafe {
             ptr::write_volatile(&mut (*block).runqueue_depth, depth);
-            ptr::write_volatile(&mut (*block).queue_delay_ns, self.queue_delay_ns);
-            ptr::write_volatile(&mut (*block).yield_count, self.yield_count);
-            ptr::write_volatile(&mut (*block).steal_count, self.steal_count);
+            ptr::write_volatile(&mut (*block).queue_delay_ns, metrics.queue_delay_ns);
+            ptr::write_volatile(&mut (*block).yield_count, metrics.yield_count);
+            ptr::write_volatile(&mut (*block).steal_count, metrics.steal_count);
         }
         write_timing_snapshot(block, timing);
+    }
+
+    fn increment_yield_count(&self) {
+        let mut metrics = self.metrics.lock();
+        metrics.yield_count = metrics.yield_count.saturating_add(1);
+    }
+
+    fn add_steal_count(&self, stolen_threads: u32) {
+        if stolen_threads == 0 {
+            return;
+        }
+        let mut metrics = self.metrics.lock();
+        metrics.steal_count = metrics.steal_count.saturating_add(stolen_threads as u64);
     }
 
     pub fn check_idle(&self) -> bool {
@@ -834,7 +946,7 @@ impl Scheduler {
     }
 
     pub fn voluntary_yield(&mut self) {
-        self.yield_count += 1;
+        self.increment_yield_count();
         self.refresh_metrics();
         // This is a voluntary explicit-wake boundary, not a reclaim ack.
         self.write_status_notify(ControlStatus::Yield);
@@ -849,14 +961,8 @@ impl Scheduler {
     fn clear_pending_park_request(&mut self) {
         self.park_requested = false;
         self.park_request_observed_tsc = 0;
-        let (depth, queue_delay_ns) = {
-            let now_tsc = read_tsc();
-            let movable = self.movable_run_queue.lock();
-            let pinned = self.pinned_run_queue.lock();
-            self.parked_draining.store(false, Ordering::Release);
-            self.metric_snapshot(&movable, &pinned, now_tsc)
-        };
-        self.publish_metrics(depth, queue_delay_ns);
+        self.parked_draining.store(false, Ordering::Release);
+        self.refresh_metrics();
     }
 
     fn resume_after_activate(&mut self) {
@@ -867,11 +973,13 @@ impl Scheduler {
 
     pub fn enter_parking(&mut self) {
         if self.park_request_observed_tsc != 0 {
-            self.last_park_latency_ns = cycles_to_ns(
+            let last_park_latency_ns = cycles_to_ns(
                 read_tsc().saturating_sub(self.park_request_observed_tsc),
                 self.tsc_khz,
             );
-            self.event_seq = self.event_seq.wrapping_add(1);
+            let mut metrics = self.metrics.lock();
+            metrics.last_park_latency_ns = last_park_latency_ns;
+            metrics.event_seq = metrics.event_seq.wrapping_add(1);
         }
         self.park_request_observed_tsc = 0;
         self.parked_draining.store(true, Ordering::Release);
@@ -918,74 +1026,7 @@ impl Scheduler {
         }
     }
 
-    fn try_steal_from(&self, victim_id: usize) -> Option<*mut Thread> {
-        let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
-        if victim_ptr.is_null() {
-            return None;
-        }
-
-        if unsafe {
-            (*victim_ptr)
-                .scheduler
-                .parked_draining
-                .load(Ordering::Acquire)
-        } {
-            let victim = unsafe { &mut *victim_ptr };
-            return victim.scheduler.steal_parked_work();
-        }
-
-        let victim = unsafe { &*victim_ptr };
-        victim
-            .scheduler
-            .movable_run_queue
-            .lock()
-            .steal_one()
-    }
-
-    fn try_steal_from_parked(&self, victim_id: usize) -> Option<*mut Thread> {
-        let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
-        if victim_ptr.is_null() {
-            return None;
-        }
-
-        if unsafe {
-            (*victim_ptr)
-                .scheduler
-                .parked_draining
-                .load(Ordering::Acquire)
-        } {
-            let victim = unsafe { &mut *victim_ptr };
-            return victim.scheduler.steal_parked_work();
-        }
-
-        None
-    }
-
-    fn steal_parked_work(&mut self) -> Option<*mut Thread> {
-        let (result, depth, queue_delay_ns) = {
-            let now_tsc = read_tsc();
-            let mut movable = self.movable_run_queue.lock();
-            let pinned = self.pinned_run_queue.lock();
-            let result = if self.parked_draining.load(Ordering::Acquire) {
-                movable.steal_drainable_one()
-            } else {
-                None
-            };
-            let (depth, queue_delay_ns) = self.metric_snapshot(&movable, &pinned, now_tsc);
-            (result, depth, queue_delay_ns)
-        };
-        self.publish_metrics(depth, queue_delay_ns);
-        result
-    }
-
-    fn steal_one(&self) -> Option<*mut Thread> {
-        if MAX_SUPPORTED_VCPUS <= 1 {
-            return None;
-        }
-
-        let configured_vcpus = num_configured_vcpus();
-        let self_vcpu = this_vcpu_id();
-
+    fn randomized_vcpu_start(configured_vcpus: usize, self_vcpu: usize) -> usize {
         let lo: u32;
         let hi: u32;
         unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi) };
@@ -994,40 +1035,182 @@ impl Scheduler {
         if start == self_vcpu {
             start = (start + 1) % configured_vcpus;
         }
+        start
+    }
 
+    fn movable_queue_sample(&self) -> (u32, u64) {
+        let movable = self.movable_run_queue.lock();
+        (movable.len(), movable.head_ready_tsc().unwrap_or(u64::MAX))
+    }
+
+    fn better_steal_candidate(
+        current: Option<(usize, u32, u64)>,
+        candidate: (usize, u32, u64),
+    ) -> Option<(usize, u32, u64)> {
+        match current {
+            None => Some(candidate),
+            Some(best) if candidate.1 > best.1 => Some(candidate),
+            Some(best) if candidate.1 == best.1 && candidate.2 < best.2 => Some(candidate),
+            Some(best) => Some(best),
+        }
+    }
+
+    fn select_parked_steal_victim(
+        &self,
+        configured_vcpus: usize,
+        self_vcpu: usize,
+        start: usize,
+    ) -> Option<usize> {
+        let mut best = None;
         for offset in 0..(configured_vcpus - 1) {
             let victim_id = (start + offset) % configured_vcpus;
             if victim_id == self_vcpu {
                 continue;
             }
 
-            if let Some(thread) = self.try_steal_from(victim_id) {
-                return Some(thread);
+            let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
+            if victim_ptr.is_null() {
+                continue;
             }
+
+            let victim = unsafe { &*victim_ptr };
+            if !victim.scheduler.parked_draining.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let (len, oldest) = victim.scheduler.movable_queue_sample();
+            if len == 0 {
+                continue;
+            }
+            best = Self::better_steal_candidate(best, (victim_id, len, oldest));
         }
 
-        None
+        best.map(|(victim_id, _, _)| victim_id)
     }
 
-    fn steal_parked_one(&self) -> Option<*mut Thread> {
-        if MAX_SUPPORTED_VCPUS <= 1 {
-            return None;
-        }
-
-        let configured_vcpus = num_configured_vcpus();
-        let self_vcpu = this_vcpu_id();
-
-        for victim_id in 0..configured_vcpus {
+    fn select_active_steal_victim(
+        &self,
+        configured_vcpus: usize,
+        self_vcpu: usize,
+        start: usize,
+        local_movable_len: u32,
+    ) -> Option<usize> {
+        let mut best = None;
+        for offset in 0..(configured_vcpus - 1) {
+            let victim_id = (start + offset) % configured_vcpus;
             if victim_id == self_vcpu {
                 continue;
             }
 
-            if let Some(thread) = self.try_steal_from_parked(victim_id) {
-                return Some(thread);
+            let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
+            if victim_ptr.is_null() {
+                continue;
+            }
+
+            let victim = unsafe { &*victim_ptr };
+            if victim.scheduler.parked_draining.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let (len, oldest) = victim.scheduler.movable_queue_sample();
+            if len <= local_movable_len {
+                continue;
+            }
+            best = Self::better_steal_candidate(best, (victim_id, len, oldest));
+        }
+
+        best.map(|(victim_id, _, _)| victim_id)
+    }
+
+    fn try_steal_batch_from(
+        &self,
+        victim_id: usize,
+        local_movable_len: u32,
+        require_parked: bool,
+    ) -> ThreadBatch {
+        let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
+        if victim_ptr.is_null() {
+            return ThreadBatch::new();
+        }
+
+        let victim = unsafe { &*victim_ptr };
+        let victim_is_parked = victim.scheduler.parked_draining.load(Ordering::Acquire);
+        if require_parked && !victim_is_parked {
+            return ThreadBatch::new();
+        }
+
+        let batch = {
+            let mut movable = victim.scheduler.movable_run_queue.lock();
+            let victim_len = movable.len();
+            if victim_len == 0 {
+                return ThreadBatch::new();
+            }
+
+            let steal_count = if victim_is_parked {
+                victim_len.min(RUN_QUEUE_CAPACITY as u32)
+            } else {
+                if victim_len <= local_movable_len {
+                    return ThreadBatch::new();
+                }
+                let imbalance = victim_len - local_movable_len;
+                imbalance.div_ceil(2).min(RUN_QUEUE_CAPACITY as u32)
+            };
+
+            movable.drain_front_to_batch(steal_count as usize)
+        };
+        victim.scheduler.refresh_metrics();
+        batch
+    }
+
+    fn steal_parked_batch(&self) -> ThreadBatch {
+        if MAX_SUPPORTED_VCPUS <= 1 {
+            return ThreadBatch::new();
+        }
+
+        let configured_vcpus = num_configured_vcpus();
+        if configured_vcpus <= 1 {
+            return ThreadBatch::new();
+        }
+
+        let self_vcpu = this_vcpu_id();
+        let start = Self::randomized_vcpu_start(configured_vcpus, self_vcpu);
+        if let Some(victim_id) = self.select_parked_steal_victim(configured_vcpus, self_vcpu, start)
+        {
+            return self.try_steal_batch_from(victim_id, self.movable_queue_sample().0, true);
+        }
+
+        ThreadBatch::new()
+    }
+
+    fn steal_batch(&self) -> ThreadBatch {
+        if MAX_SUPPORTED_VCPUS <= 1 {
+            return ThreadBatch::new();
+        }
+
+        let configured_vcpus = num_configured_vcpus();
+        if configured_vcpus <= 1 {
+            return ThreadBatch::new();
+        }
+
+        let self_vcpu = this_vcpu_id();
+        let start = Self::randomized_vcpu_start(configured_vcpus, self_vcpu);
+        let local_movable_len = self.movable_queue_sample().0;
+
+        if let Some(victim_id) = self.select_parked_steal_victim(configured_vcpus, self_vcpu, start)
+        {
+            let batch = self.try_steal_batch_from(victim_id, local_movable_len, true);
+            if !batch.is_empty() {
+                return batch;
             }
         }
 
-        None
+        if let Some(victim_id) =
+            self.select_active_steal_victim(configured_vcpus, self_vcpu, start, local_movable_len)
+        {
+            return self.try_steal_batch_from(victim_id, local_movable_len, false);
+        }
+
+        ThreadBatch::new()
     }
 
     fn service_timeouts(&mut self) -> bool {
@@ -1194,17 +1377,21 @@ impl Scheduler {
                     }
                 }
 
-                if let Some(stolen) = self.steal_parked_one() {
-                    self.steal_count += 1;
-                    self.enqueue_stolen(stolen);
+                let parked_batch = self.steal_parked_batch();
+                if !parked_batch.is_empty() {
+                    let stolen_threads = parked_batch.len();
+                    self.add_steal_count(stolen_threads);
+                    self.enqueue_stolen_batch(parked_batch);
                 }
 
                 continue;
             }
 
-            if let Some(stolen) = self.steal_one() {
-                self.steal_count += 1;
-                self.enqueue_stolen(stolen);
+            let stolen_batch = self.steal_batch();
+            if !stolen_batch.is_empty() {
+                let stolen_threads = stolen_batch.len();
+                self.add_steal_count(stolen_threads);
+                self.enqueue_stolen_batch(stolen_batch);
                 continue;
             }
 
@@ -1801,8 +1988,8 @@ mod sched_oldest_ready_tests {
         // to u64::MAX.to_le_bytes() so the host does not spoof queue pressure
         // before the first enqueue.
         let block = hyperflux_common::VcpuControlBlock::new(0);
-        let bytes = &block.extension_bytes
-            [OLDEST_READY_TSC_EXT_OFFSET..OLDEST_READY_TSC_EXT_OFFSET + 8];
+        let bytes =
+            &block.extension_bytes[OLDEST_READY_TSC_EXT_OFFSET..OLDEST_READY_TSC_EXT_OFFSET + 8];
         assert_eq!(bytes, &u64::MAX.to_le_bytes());
         // And the dedicated accessor returns the sentinel too.
         assert_eq!(block.oldest_ready_tsc(), u64::MAX);
