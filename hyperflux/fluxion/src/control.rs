@@ -26,7 +26,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
 
 /// A command received from hf-ctl over the Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
+#[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApiCommand {
     /// Create a new VM with the given configuration.
     Create {
@@ -37,10 +37,6 @@ pub enum ApiCommand {
         priority: VmPriorityClass,
         #[serde(default)]
         guaranteed_cores: usize,
-        #[serde(default)]
-        initial_cores: Option<usize>,
-        #[serde(default)]
-        autostart: bool,
     },
     /// Load an ELF binary and boot a VM.
     ///
@@ -332,8 +328,8 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_create_command_with_bootstrap_fields() {
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"priority":"latency_critical","guaranteed_cores":1,"initial_cores":2,"autostart":true}"#;
+    fn test_parse_create_command_with_guaranteed_cores() {
+        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"priority":"latency_critical","guaranteed_cores":1}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
@@ -341,18 +337,31 @@ mod tests {
                 memory_mb,
                 priority,
                 guaranteed_cores,
-                initial_cores,
-                autostart,
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
                 assert_eq!(guaranteed_cores, 1);
-                assert_eq!(initial_cores, Some(2));
-                assert!(autostart);
             }
             _ => panic!("Expected Create command"),
         }
+    }
+
+    #[test]
+    fn test_parse_create_rejects_removed_boot_core_fields() {
+        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"initial_cores":2}"#;
+        let err = serde_json::from_str::<ApiCommand>(json).expect_err("field must be gone");
+        assert!(
+            err.to_string().contains("unknown field `initial_cores`"),
+            "unexpected error: {err}"
+        );
+
+        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"autostart":true}"#;
+        let err = serde_json::from_str::<ApiCommand>(json).expect_err("field must be gone");
+        assert!(
+            err.to_string().contains("unknown field `autostart`"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

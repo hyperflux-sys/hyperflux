@@ -63,7 +63,6 @@ fn build_adv_and_lc(lc_is_warming_up: bool) -> (VmMetrics, VmMetrics) {
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 2,
         },
         2,
         vec![active(0, 0, 100, 0), active(1, 1, 100, 0)],
@@ -75,7 +74,6 @@ fn build_adv_and_lc(lc_is_warming_up: bool) -> (VmMetrics, VmMetrics) {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 1,
         },
         2,
         vec![active(0, 2, 50_000, 10), dormant(1)],

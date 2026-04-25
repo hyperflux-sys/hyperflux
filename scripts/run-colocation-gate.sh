@@ -62,7 +62,7 @@ case "$VARIANT" in
     CONFIG="eval/scenarios/colocation-canonical-short-query.json"
     SCENARIO_NAME="colocation-canonical-short-query"
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
-    DEFAULT_FLUXION_ALLOWED_CORES="0-15"
+    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
     ;;
   full)
     CONFIG="eval/scenarios/colocation-canonical.json"
@@ -93,12 +93,11 @@ SOCKET_DIR="$(mktemp -d -t fluxion-colocation-gate.XXXXXX)"
 
 # This is a contention gate: Fluxion must manage a bounded core pool so LC
 # pressure has to harvest BE/ADV surplus instead of draining an oversized
-# host-wide free pool. The default short/full pool leaves 11 VM cores after
-# Fluxion's three control/dataplane/network reservations. The query-barrier
-# variant uses 13 VM cores because its BE workload can create pressure before
-# the ADV VM boots; this still preserves contention while preventing a boot
-# race from exhausting the pool. Operators can override this for nonstandard
-# hosts.
+# host-wide free pool. The default pool leaves 11 VM cores after Fluxion's
+# three control/dataplane/network reservations. Startup admission is now
+# scheduler-owned, so the query-barrier variant uses the same bounded pool
+# instead of needing extra boot cores. Operators can override this for
+# nonstandard hosts.
 FLUXION_ALLOWED_CORES="${FLUXION_COLOCATION_ALLOWED_CORES:-$DEFAULT_FLUXION_ALLOWED_CORES}"
 
 infer_tsc_freq_hz() {

@@ -126,7 +126,6 @@ impl Default for QueueDelaySignal {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VmSchedulingConfig {
     pub guaranteed_cores: usize,
-    pub initial_cores: usize,
 }
 
 /// Policy configuration for the orchestrator.
@@ -241,7 +240,9 @@ pub struct VmMetrics {
     pub vm_id: usize,
     pub priority: VmPriorityClass,
     pub guaranteed_cores: usize,
-    pub initial_cores: usize,
+    /// True while Fluxion has loaded the guest and armed vCPU threads, but the
+    /// core scheduler has not yet admitted the first vCPU.
+    pub startup_pending: bool,
     /// Total vCPU count — the elastic ceiling for this VM.
     pub num_vcpus: usize,
     pub vcpus: Vec<VcpuMetrics>,
@@ -341,7 +342,6 @@ impl VmMetrics {
             vm_id,
             priority,
             guaranteed_cores: scheduling.guaranteed_cores,
-            initial_cores: scheduling.initial_cores,
             num_vcpus,
             vcpus,
             active_core_count,
@@ -352,6 +352,7 @@ impl VmMetrics {
             total_yield_count,
             total_steal_count,
             is_warming_up: false,
+            startup_pending: false,
         }
     }
 
@@ -374,6 +375,10 @@ impl VmMetrics {
     /// reads the new `max_queue_delay_ns`, `Avg` preserves the legacy
     /// `avg_queue_delay_ns` behaviour for one-release A/B comparison.
     pub fn needs_cores(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
+        if self.startup_pending {
+            return self.active_core_count == 0;
+        }
+
         if self.total_runqueue_depth == 0 {
             return false;
         }
@@ -394,6 +399,10 @@ impl VmMetrics {
     /// Pressure signal used for grant ordering. See `needs_cores` for the
     /// stranded-vs-active branch semantics.
     pub fn grant_pressure_ns(&self, signal: QueueDelaySignal) -> u64 {
+        if self.startup_pending {
+            return u64::MAX;
+        }
+
         if self.active_core_count == 0 {
             self.max_inactive_queue_delay_ns
         } else {
@@ -583,6 +592,13 @@ pub fn wants_more(vm: &VmMetrics) -> bool {
 fn wants_more_effective(vm: &VmMetrics, extra_granted: usize) -> bool {
     let effective_active = vm.active_core_count + extra_granted;
     if effective_active >= vm.num_vcpus {
+        return false;
+    }
+    if vm.startup_pending {
+        return effective_active == 0;
+    }
+    let has_demand = vm.total_runqueue_depth > 0 || vm.has_stranded_work();
+    if !has_demand {
         return false;
     }
     if vm.priority.is_lc() {
@@ -802,6 +818,7 @@ impl Orchestrator {
         tsc_offsets: &[i64],
         host_tsc_khz: u64,
         is_warming_up: bool,
+        startup_pending: bool,
     ) -> VmMetrics {
         let num_vcpus = control.num_vcpus();
         let mut vcpus = Vec::with_capacity(num_vcpus);
@@ -841,6 +858,7 @@ impl Orchestrator {
             vm_id, priority, scheduling, num_vcpus, vcpus,
         );
         metrics.is_warming_up = is_warming_up;
+        metrics.startup_pending = startup_pending;
         metrics
     }
 
@@ -2055,10 +2073,7 @@ mod tests {
         VmMetrics::from_vcpus_with_priority_and_scheduling(
             vm_id,
             priority,
-            VmSchedulingConfig {
-                guaranteed_cores,
-                initial_cores: 1,
-            },
+            VmSchedulingConfig { guaranteed_cores },
             2,
             vec![
                 make_active_vcpu(0, active_core, 0, runqueue),
@@ -2172,7 +2187,6 @@ mod tests {
             VmPriorityClass::BestEffort,
             VmSchedulingConfig {
                 guaranteed_cores: 2,
-                initial_cores: 1,
             },
             2,
             vec![make_active_vcpu(0, 10, 0, 4), make_dormant_vcpu(1)],
@@ -2182,7 +2196,6 @@ mod tests {
             VmPriorityClass::BestEffort,
             VmSchedulingConfig {
                 guaranteed_cores: 0,
-                initial_cores: 1,
             },
             2,
             vec![make_active_vcpu(0, 11, 0, 4), make_dormant_vcpu(1)],
@@ -2226,43 +2239,36 @@ mod tests {
     // ───────────────────────────────────────────────────────────────
 
     /// An LC VM below its `guaranteed_cores` floor with no runqueue
-    /// work still `wants_more` via the SLA-floor branch
-    /// (`active_core_count < guaranteed_cores`). Mirrors Caladan's bias
-    /// toward keeping LC processes at `threads_guaranteed` even when
-    /// momentarily idle. The distribute pass gives it a pool core.
+    /// work does not consume pool cores. Guarantees are reservation/floor
+    /// policy, not eager activation.
     #[test]
-    fn test_distribute_lc_below_guaranteed_gets_cores_without_runqueue() {
+    fn test_distribute_lc_below_guaranteed_without_work_gets_nothing() {
         let orch = Orchestrator::new(OrchestratorConfig {
             cooldown_ms: 0,
             ..Default::default()
         });
         orch.return_core_to_pool(9);
 
-        // LC VM: active=1, guaranteed=2, runqueue=0. Under the original
-        // minimal form `wants_more` would return false (no runqueue);
-        // the LC floor branch flips it true because active < guaranteed.
+        // LC VM: active=1, guaranteed=2, runqueue=0. The guarantee remains a
+        // floor once there is demand; it is not an idle core sink.
         let lc = c2_vm(0, VmPriorityClass::LatencyCritical, 2, 4, 0);
         assert!(
-            wants_more(&lc),
-            "LC below guaranteed floor must want more even with empty runqueue"
+            !wants_more(&lc),
+            "idle LC below its guaranteed floor must not want more"
         );
 
         let decisions = orch.plan_reallocations_with_reserved(&[lc], &HashMap::new());
         assert_eq!(
             decisions.len(),
-            1,
-            "expected 1 pool activation for LC floor fill"
+            0,
+            "idle LC floor should not trigger pool activation"
         );
-        let d = &decisions[0];
-        assert!(d.from_pool);
-        assert_eq!(d.recipient_vm, 0);
-        assert_eq!(d.core_id, 9);
-        assert_eq!(orch.free_core_pool_len(), 0);
+        assert_eq!(orch.free_core_pool_len(), 1);
     }
 
     /// A BE VM with `runqueue_depth == 0` never wants more cores —
-    /// being below its guaranteed floor does NOT trigger the LC-style
-    /// SLA-floor branch (BE has no SLA). The pool core survives.
+    /// being below its guaranteed floor does not trigger allocation. The
+    /// pool core survives.
     /// Pins the priority-class split in the refined `wants_more`.
     #[test]
     fn test_distribute_be_idle_gets_nothing() {
@@ -2289,6 +2295,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_startup_pending_gets_exactly_one_pool_core() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(3);
+        orch.return_core_to_pool(4);
+
+        let mut startup = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig::default(),
+            4,
+            vec![
+                make_dormant_vcpu(0),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+                make_dormant_vcpu(3),
+            ],
+        );
+        startup.startup_pending = true;
+
+        assert!(startup.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+        assert!(wants_more(&startup));
+
+        let decisions = orch.plan_reallocations_with_reserved(&[startup], &HashMap::new());
+        assert_eq!(
+            decisions.len(),
+            1,
+            "startup admission should grant only the first vCPU"
+        );
+        assert!(decisions[0].from_pool);
+        assert_eq!(decisions[0].recipient_vm, 0);
+        assert_eq!(decisions[0].recipient_vcpu, 0);
+        assert_eq!(decisions[0].core_id, 3);
+        assert_eq!(
+            orch.free_core_pool_len(),
+            1,
+            "second pool core should remain available until guest publishes real demand"
+        );
+    }
+
+    #[test]
+    fn test_startup_pending_can_preempt_surplus_donor() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 7, 0, 0), make_active_vcpu(1, 8, 0, 0)],
+        );
+        let mut startup = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            1,
+            vec![make_dormant_vcpu(0)],
+        );
+        startup.startup_pending = true;
+
+        let decisions = orch.plan_reallocations_with_reserved(&[donor, startup], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        let d = &decisions[0];
+        assert!(!d.from_pool);
+        assert_eq!(d.donor_vm, 0);
+        assert_eq!(d.recipient_vm, 1);
+        assert_eq!(d.recipient_vcpu, 0);
+    }
+
     /// An LC VM with 4 dormant vCPUs and 4 free-pool cores receives
     /// all 4 pool cores in a single tick. Verifies the relaxation of
     /// the old one-pool-core-per-VM-per-tick gate — Caladan's
@@ -2310,15 +2396,13 @@ mod tests {
 
         // LC VM: 1 active vCPU, 4 dormant vCPUs (num_vcpus=5), runqueue>0.
         // guaranteed=0 so the branch under test is the standard
-        // `active < num_vcpus && runqueue > 0` path, not the SLA-floor
-        // branch. All 4 pool cores must go to this VM — different
-        // dormant vCPU IDs each time.
+        // `active < num_vcpus && runqueue > 0` path. All 4 pool cores
+        // must go to this VM — different dormant vCPU IDs each time.
         let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
             0,
             VmPriorityClass::LatencyCritical,
             VmSchedulingConfig {
                 guaranteed_cores: 0,
-                initial_cores: 1,
             },
             5,
             vec![
@@ -2398,10 +2482,7 @@ mod tests {
         VmMetrics::from_vcpus_with_priority_and_scheduling(
             vm_id,
             priority,
-            VmSchedulingConfig {
-                guaranteed_cores,
-                initial_cores: active,
-            },
+            VmSchedulingConfig { guaranteed_cores },
             active + 1,
             vcpus,
         )
@@ -2567,7 +2648,6 @@ mod tests {
             VmPriorityClass::BestEffort,
             VmSchedulingConfig {
                 guaranteed_cores: 0,
-                initial_cores: 1,
             },
             2,
             vec![make_active_vcpu(0, 10, 0, 1), make_dormant_vcpu(1)],
@@ -2577,7 +2657,6 @@ mod tests {
             VmPriorityClass::LatencyCritical,
             VmSchedulingConfig {
                 guaranteed_cores: 0,
-                initial_cores: 1,
             },
             2,
             vec![make_active_vcpu(0, 11, 0, 1), make_dormant_vcpu(1)],

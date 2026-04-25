@@ -72,7 +72,6 @@ fn build_scenario() -> (VmMetrics, VmMetrics) {
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 0,
-            initial_cores: 2,
         },
         2,
         vec![active(0, 0, 100, 1), active(1, 1, 100, 1)],
@@ -83,7 +82,6 @@ fn build_scenario() -> (VmMetrics, VmMetrics) {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 1,
         },
         2,
         vec![active(0, 2, 50_000, 10), dormant(1)],

@@ -83,10 +83,7 @@ fn donor(
     VmMetrics::from_vcpus_with_priority_and_scheduling(
         vm_id,
         VmPriorityClass::BestEffort,
-        VmSchedulingConfig {
-            guaranteed_cores,
-            initial_cores: num_vcpus,
-        },
+        VmSchedulingConfig { guaranteed_cores },
         num_vcpus,
         vcpus,
     )
@@ -102,7 +99,6 @@ fn lc_needer() -> VmMetrics {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 1,
         },
         2,
         vec![active(0, 8, 50_000, 10), dormant(1)],

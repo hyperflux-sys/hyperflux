@@ -16,6 +16,7 @@ fn default_priority() -> String {
 
 /// A single VM specification from a TOML config file.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VmSpec {
     pub max_cores: usize,
     pub memory: usize,
@@ -24,13 +25,11 @@ pub struct VmSpec {
     pub priority: String,
     #[serde(default)]
     pub guaranteed_cores: usize,
-    pub initial_cores: Option<usize>,
-    #[serde(default)]
-    pub autostart: bool,
 }
 
 /// Multi-VM config wrapper.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MultiVmConfig {
     vm: Vec<VmSpec>,
 }
@@ -87,8 +86,6 @@ pub fn merge_cli_overrides(
     elf: Option<&Path>,
     priority: Option<&str>,
     guaranteed_cores: Option<usize>,
-    initial_cores: Option<usize>,
-    autostart: bool,
 ) {
     if let Some(mc) = max_cores {
         spec.max_cores = mc;
@@ -105,12 +102,6 @@ pub fn merge_cli_overrides(
     if let Some(gc) = guaranteed_cores {
         spec.guaranteed_cores = gc;
     }
-    if let Some(ic) = initial_cores {
-        spec.initial_cores = Some(ic);
-    }
-    if autostart {
-        spec.autostart = true;
-    }
 }
 
 #[cfg(test)]
@@ -125,7 +116,6 @@ memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
-initial_cores = 2
 "#;
         let specs = parse_config(toml).expect("parse single VM");
         assert_eq!(specs.len(), 1);
@@ -133,8 +123,6 @@ initial_cores = 2
         assert_eq!(specs[0].memory, 256);
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
-        assert_eq!(specs[0].initial_cores, Some(2));
-        assert!(!specs[0].autostart);
     }
 
     #[test]
@@ -146,7 +134,6 @@ memory = 256
 elf = "app_a"
 priority = "latency-critical"
 guaranteed_cores = 1
-initial_cores = 2
 
 [[vm]]
 max_cores = 2
@@ -157,6 +144,7 @@ elf = "app_b"
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].priority, "latency_critical");
+        assert_eq!(specs[0].guaranteed_cores, 1);
         assert_eq!(specs[1].max_cores, 2);
         assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
@@ -172,8 +160,6 @@ elf = "app"
         let specs = parse_config(toml).expect("parse defaults");
         assert_eq!(specs[0].priority, "best_effort");
         assert_eq!(specs[0].guaranteed_cores, 0);
-        assert_eq!(specs[0].initial_cores, None);
-        assert!(!specs[0].autostart);
     }
 
     #[test]
@@ -184,8 +170,6 @@ elf = "app"
             elf: PathBuf::from("original"),
             priority: "best-effort".to_string(),
             guaranteed_cores: 0,
-            initial_cores: None,
-            autostart: false,
         };
 
         merge_cli_overrides(
@@ -194,17 +178,14 @@ elf = "app"
             None,
             Some(Path::new("override.elf")),
             Some("latency-critical"),
-            None,
-            Some(2),
-            true,
+            Some(1),
         );
 
         assert_eq!(spec.max_cores, 4);
         assert_eq!(spec.memory, 128); // unchanged
         assert_eq!(spec.elf, PathBuf::from("override.elf"));
         assert_eq!(spec.priority, "latency-critical"); // merge_cli_overrides passes through raw value
-        assert_eq!(spec.initial_cores, Some(2));
-        assert!(spec.autostart);
+        assert_eq!(spec.guaranteed_cores, 1);
     }
 
     #[test]
@@ -213,5 +194,29 @@ elf = "app"
 vm = []
 "#;
         assert!(parse_config(toml).is_err());
+    }
+
+    #[test]
+    fn test_parse_rejects_removed_boot_core_fields() {
+        let toml = r#"
+max_cores = 1
+memory = 64
+elf = "app"
+initial_cores = 1
+"#;
+        let err = parse_config(toml).expect_err("initial_cores must be rejected");
+        assert!(
+            err.contains("initial_cores"),
+            "unexpected error for initial_cores: {err}"
+        );
+
+        let toml = r#"
+max_cores = 1
+memory = 64
+elf = "app"
+autostart = true
+"#;
+        let err = parse_config(toml).expect_err("autostart must be rejected");
+        assert!(err.contains("autostart"), "unexpected error: {err}");
     }
 }

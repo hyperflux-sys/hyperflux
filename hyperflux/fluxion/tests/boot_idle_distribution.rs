@@ -5,7 +5,7 @@
 //! with different `guaranteed_cores` allocations; a few free-pool cores are
 //! pushed onto the orchestrator; one policy tick is run; the resulting
 //! `ReallocationDecision` list is asserted against the expected scoring and
-//! SLA-floor semantics.
+//! demand-gated guarantee semantics.
 //!
 //! **Three scenarios:**
 //!
@@ -15,11 +15,10 @@
 //!    cores to it. Mirrors Caladan's `ias_kthread_score` is_lc bias at
 //!    `ias.c:509`.
 //!
-//! 2. `test_e2e_lc_sla_floor_fills_before_be` — LC has `active < guaranteed`
-//!    and zero runqueue depth; `wants_more`'s SLA-floor branch
-//!    (`active < guaranteed`, even when idle) hands it exactly 1 core to reach
-//!    the guaranteed floor, after which LC is no longer eligible; the remaining
-//!    2 free cores flow to the BE VM.
+//! 2. `test_e2e_idle_lc_below_floor_does_not_preempt_be_demand` — LC has
+//!    `active < guaranteed` and zero runqueue depth; guarantees no longer
+//!    cause eager idle fill, so the BE VM with real runqueue demand receives
+//!    the free cores.
 //!
 //! 3. `test_e2e_mixed_priority_reserved_affinity` — LC and BE hold disjoint
 //!    `reserved_cores` bitmaps; one pool core falls in LC's reserved set, the
@@ -131,7 +130,6 @@ fn test_e2e_lc_wins_idle_distribution() {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 4,
-            initial_cores: 4,
         },
         8, // num_vcpus
         vec![
@@ -152,7 +150,6 @@ fn test_e2e_lc_wins_idle_distribution() {
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 0,
-            initial_cores: 1,
         },
         8, // num_vcpus
         vec![
@@ -246,40 +243,34 @@ fn test_e2e_lc_wins_idle_distribution() {
 
 // ── Idle distribution test 2 ──────────────────────────────────────────────────
 
-/// LC with `active < guaranteed` and zero runqueue gets
-/// exactly one core via `wants_more`'s SLA-floor branch; the remaining two
-/// cores flow to BE.
+/// LC with `active < guaranteed` and zero runqueue does
+/// not consume idle cores; the BE VM with real runqueue demand receives them.
 ///
 /// Setup (scenario 2):
 /// - LC (vm_id=0): `guaranteed=4`, `active=3`, `runqueue_depth=0`. Below its
-///   guaranteed floor → `wants_more` returns true (SLA-floor branch, even with
-///   no runqueue work).
+///   guaranteed floor but idle → `wants_more` returns false.
 /// - BE (vm_id=1): `guaranteed=0`, `active=1`, `runqueue_depth=8`. Wants more
 ///   via the normal runqueue branch.
 /// - Free pool = {4, 5, 6}.
 ///
 /// Phase 2 iteration:
-/// - Core 4: both want_more. LC scores higher (is_lc bonus). LC gets core 4;
-///   `consumed_dormant[0]` = {vcpu_id}. Effective active for LC = 4.
-/// - Core 5: `wants_more_effective(LC, 1)` → effective=4 ≥ guaranteed=4 AND
-///   runqueue=0 → **false**. Only BE wants_more → BE gets core 5.
-/// - Core 6: same; BE gets core 6.
+/// - Core 4/5/6: LC is idle and not a candidate; BE wants more and receives
+///   each pool core.
 ///
-/// Expected outcome: LC 3 → 4 Active (+1 SLA floor), BE 1 → 3 Active (+2).
+/// Expected outcome: LC stays at 3 Active, BE 1 → 4 Active (+3).
 #[test]
-fn test_e2e_lc_sla_floor_fills_before_be() {
+fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
     let orch = Orchestrator::new(cfg_no_cooldown());
     orch.set_free_pool([4usize, 5, 6]);
 
     // LC: 3 active vCPUs, all with runqueue_depth=0; 5 dormant.
     // queue_delay=1000 ns < threshold → needs_cores=false.
-    // active(3) < guaranteed(4) → wants_more=true (SLA-floor branch).
+    // active(3) < guaranteed(4), but runqueue=0 → wants_more=false.
     let lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 4,
-            initial_cores: 4,
         },
         8,
         vec![
@@ -300,7 +291,6 @@ fn test_e2e_lc_sla_floor_fills_before_be() {
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 0,
-            initial_cores: 1,
         },
         8,
         vec![
@@ -317,8 +307,8 @@ fn test_e2e_lc_sla_floor_fills_before_be() {
 
     // ── Pre-conditions ────────────────────────────────────────────────────────
     assert!(
-        wants_more(&lc_vm),
-        "LC must want_more via SLA-floor branch: active(3) < guaranteed(4), runqueue=0"
+        !wants_more(&lc_vm),
+        "idle LC must not want_more solely because active(3) < guaranteed(4)"
     );
     assert!(
         wants_more(&be_vm),
@@ -340,21 +330,15 @@ fn test_e2e_lc_sla_floor_fills_before_be() {
 
     assert_eq!(
         lc_decisions.len(),
-        1,
-        "LC must receive exactly 1 core — the SLA-floor grant that brings active to guaranteed(4); \
-         got {lc_decisions:?}"
+        0,
+        "LC must receive no core without demand; got {lc_decisions:?}"
     );
     assert_eq!(
         be_decisions.len(),
-        2,
-        "BE must receive the remaining 2 cores once LC is no longer eligible; \
-         got {be_decisions:?}"
+        3,
+        "BE must receive all 3 cores while LC is idle; got {be_decisions:?}"
     );
 
-    assert!(
-        lc_decisions[0].from_pool,
-        "LC's single grant must be a pool activation"
-    );
     for d in &be_decisions {
         assert!(d.from_pool, "BE's grants must be pool activations");
     }
@@ -403,7 +387,6 @@ fn test_e2e_mixed_priority_reserved_affinity() {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 2,
-            initial_cores: 1,
         },
         4, // num_vcpus
         vec![active(0, 0, 1_000, 3), dormant(1), dormant(2), dormant(3)],
@@ -415,7 +398,6 @@ fn test_e2e_mixed_priority_reserved_affinity() {
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 1,
         },
         4, // num_vcpus
         vec![active(0, 4, 1_000, 5), dormant(1), dormant(2), dormant(3)],

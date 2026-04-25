@@ -546,16 +546,7 @@ impl Dataplane {
                 memory_mb,
                 priority,
                 guaranteed_cores,
-                initial_cores,
-                autostart,
-            } => self.cmd_create(
-                max_cores,
-                memory_mb,
-                priority,
-                guaranteed_cores,
-                initial_cores,
-                autostart,
-            ),
+            } => self.cmd_create(max_cores, memory_mb, priority, guaranteed_cores),
             ApiCommand::Boot {
                 vm_id,
                 elf_path,
@@ -583,8 +574,6 @@ impl Dataplane {
         memory_mb: usize,
         priority: VmPriorityClass,
         guaranteed_cores: usize,
-        initial_cores: Option<usize>,
-        autostart: bool,
     ) -> ApiResponse {
         if num_vcpus > self.max_vcpus_per_vm {
             return ApiResponse::error(format!(
@@ -596,12 +585,7 @@ impl Dataplane {
             ));
         }
 
-        let scheduling = match Self::normalize_scheduling_config(
-            num_vcpus,
-            guaranteed_cores,
-            initial_cores,
-            autostart,
-        ) {
+        let scheduling = match Self::normalize_scheduling_config(num_vcpus, guaranteed_cores) {
             Ok(scheduling) => scheduling,
             Err(message) => return ApiResponse::error(message),
         };
@@ -666,7 +650,6 @@ impl Dataplane {
                         memory_mb,
                         priority = ?priority,
                         guaranteed_cores = scheduling.guaranteed_cores,
-                        initial_cores = scheduling.initial_cores,
                         warm = true,
                         "VM created from warm pool"
                     );
@@ -677,7 +660,6 @@ impl Dataplane {
                             "max_cores": num_vcpus,
                             "num_vcpus": num_vcpus,
                             "guaranteed_cores": scheduling.guaranteed_cores,
-                            "initial_cores": scheduling.initial_cores,
                             "warm": true,
                         }),
                     );
@@ -711,7 +693,6 @@ impl Dataplane {
                     memory_mb,
                     priority = ?priority,
                     guaranteed_cores = scheduling.guaranteed_cores,
-                    initial_cores = scheduling.initial_cores,
                     "VM created"
                 );
                 ApiResponse::ok_with_data(
@@ -721,7 +702,6 @@ impl Dataplane {
                         "max_cores": num_vcpus,
                         "num_vcpus": num_vcpus,
                         "guaranteed_cores": scheduling.guaranteed_cores,
-                        "initial_cores": scheduling.initial_cores,
                     }),
                 )
             }
@@ -739,42 +719,12 @@ impl Dataplane {
     fn normalize_scheduling_config(
         num_vcpus: usize,
         guaranteed_cores: usize,
-        initial_cores: Option<usize>,
-        autostart: bool,
     ) -> Result<VmSchedulingConfig, String> {
         if num_vcpus == 0 {
             return Err("VM must have at least one vCPU".to_string());
         }
 
-        // Default for `initial_cores`:
-        // when `initial_cores` is unspecified, synthesize
-        // `max(guaranteed_cores, 1 if autostart else 0)`. This preserves
-        // the earlier "guest code runs at boot" invariant (`autostart
-        // = true` still forces ≥ 1 active vCPU), while ensuring every
-        // guaranteed-core reservation is active at boot time for LC VMs
-        // with `guaranteed_cores > 0`. Callers that want strict control
-        // pass `Some(n)` explicitly.
-        let initial_cores = initial_cores.unwrap_or_else(|| {
-            let autostart_floor = if autostart { 1 } else { 0 };
-            guaranteed_cores.max(autostart_floor)
-        });
-
-        if guaranteed_cores > initial_cores {
-            return Err(format!(
-                "guaranteed_cores ({guaranteed_cores}) cannot exceed initial_cores ({initial_cores})"
-            ));
-        }
-
-        if initial_cores > num_vcpus {
-            return Err(format!(
-                "initial_cores ({initial_cores}) cannot exceed num_vcpus ({num_vcpus})"
-            ));
-        }
-
-        Ok(VmSchedulingConfig {
-            guaranteed_cores,
-            initial_cores,
-        })
+        Ok(VmSchedulingConfig { guaranteed_cores })
     }
 
     #[doc(hidden)]
@@ -824,103 +774,28 @@ impl Dataplane {
         }
 
         let scheduling = self.vms[vm_idx].scheduling();
-        let admitted_guarantees: usize = self
-            .vms
-            .iter()
-            .filter(|vm| vm.id != vm_id && vm.is_running())
-            .map(|vm| vm.scheduling.guaranteed_cores)
-            .sum();
-        if admitted_guarantees + scheduling.guaranteed_cores > self.vm_cores.len() {
-            return ApiResponse::error(format!(
-                "Cannot boot VM {vm_id}: guaranteed core budget would exceed managed core pool ({} + {} > {})",
-                admitted_guarantees,
-                scheduling.guaranteed_cores,
-                self.vm_cores.len()
-            ));
-        }
-
-        // ── Phase 1: Compute boot-time core assignments BEFORE spawning threads ──
-        //
-        // Satisfy `initial_cores` vCPUs by picking cores
-        // (a) from this VM's own `reserved_cores` first (pre-acquired
-        // at cmd_create, guaranteed-disjoint from other VMs by I3), then
-        // (b) from free cores not reserved by other VMs and not already
-        // assigned. Fail the boot if neither path can produce enough —
-        // preemption at boot is deferred to later work, so the reservation
-        // acquired at attach IS the guaranteed-floor guarantee.
-        let other_reserved: HashSet<usize> = self
-            .vms
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| *idx != vm_idx)
-            .flat_map(|(_, vm)| vm.reserved_cores.ones())
-            .collect();
-        let assigned: HashSet<usize> = self
-            .vms
-            .iter()
-            .filter(|vm| vm.retains_assigned_cores())
-            .flat_map(|vm| {
-                (0..vm.control.num_vcpus())
-                    .filter_map(|i| vm.control.core_assignment(i))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let pending = self.reserved_restore_cores();
-
-        let boot_pins = match Self::select_boot_pins_for(
-            scheduling.initial_cores,
-            &self.vms[vm_idx].reserved_cores,
-            &other_reserved,
-            &assigned,
-            &pending,
-            &self.vm_cores,
-        ) {
-            Ok(pins) => pins,
-            Err(message) => {
-                error!(vm_id, %message, "Boot failed on insufficient cores");
-                return ApiResponse::error(format!("Failed to boot VM {vm_id}: {message}"));
-            }
-        };
-
         info!(
             vm_id,
-            boot_pins = boot_pins.len(),
             guaranteed = scheduling.guaranteed_cores,
-            initial_target = scheduling.initial_cores,
             reserved_bits = self.vms[vm_idx].reserved_cores.count_ones(..),
-            "Booting VM with pre-computed core assignments (reserved-first)"
+            "Booting VM with scheduler-owned admission"
         );
 
-        // Boot with pinned cores — threads are barrier-held until pinning
-        // completes, so no race with fast-exiting guests.
-        if let Err(e) =
-            self.vms[vm_idx].boot_with_pinned_cores(path, self.kflux.clone(), &boot_pins)
-        {
+        // Boot with zero active cores. vCPU threads are armed, but first guest
+        // execution is admitted later by the normal scheduler via wake_vcpu().
+        if let Err(e) = self.vms[vm_idx].boot(path, self.kflux.clone()) {
             error!(vm_id, error = %e, "Failed to boot VM");
             return ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"));
         }
 
         self.register_vm_network(vm_idx);
 
-        // Record the boot-time allocations in the orchestrator.
-        for &(vcpu_id, core_id) in &boot_pins {
-            self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
-        }
-
-        let booted_active_cores = boot_pins.len();
-
-        // Boot-time donor reallocation is removed. The reserved
-        // core pre-allocation at cmd_create already satisfies the
-        // guaranteed floor, and bursts past `initial_cores` are resolved by
-        // the post-boot tick via `plan_reallocations`.
-
         ApiResponse::ok_with_data(
-            format!("VM {vm_id} booted"),
+            format!("VM {vm_id} boot armed"),
             serde_json::json!({
                 "vm_id": vm_id,
                 "guaranteed_cores": scheduling.guaranteed_cores,
-                "initial_cores_target": scheduling.initial_cores,
-                "booted_active_cores": booted_active_cores,
+                "status": self.vms[vm_idx].status,
             }),
         )
     }
@@ -946,85 +821,6 @@ impl Dataplane {
             .take(count)
             .copied()
             .collect()
-    }
-
-    /// Boot-time core-pin selection.
-    ///
-    /// Returns `initial_cores` `(vcpu_id, core_id)` pairs drawn, in order:
-    /// 1. from the caller-VM's own `reserved_cores` bitmap (pre-acquired at
-    ///    attach in `cmd_create` via `Orchestrator::acquire_reserved_cores`),
-    ///    mirroring Caladan's treatment of `sd->reserved_cores` as the pool
-    ///    a VM pulls from first (`deps/caladan/iokernel/ias.c:188-214`);
-    /// 2. from `vm_cores` that are neither already assigned to another VM's
-    ///    vCPU nor reserved by another VM (I3 disjointness) nor pending a
-    ///    donor-restore.
-    ///
-    /// Fails with an `Err(String)` if fewer than `initial_cores` cores can
-    /// be assembled from (1)+(2). No preemption is attempted — boot-time
-    /// donor preemption is deferred to later work.
-    ///
-    /// A pure helper (no `&self`) so the boot-pin logic can be exercised
-    /// by unit tests without standing up KVM, ELFs, or thread-spawn
-    /// infrastructure.
-    #[doc(hidden)]
-    pub fn select_boot_pins_for(
-        initial_cores: usize,
-        reserved_cores: &FixedBitSet,
-        other_reserved: &HashSet<usize>,
-        assigned: &HashSet<usize>,
-        pending_restore: &HashSet<usize>,
-        vm_cores: &[usize],
-    ) -> Result<Vec<(usize, usize)>, String> {
-        let mut boot_pins: Vec<(usize, usize)> = Vec::with_capacity(initial_cores);
-        let mut used: HashSet<usize> = HashSet::new();
-
-        // Step 1: consume this VM's own reserved cores first.
-        //
-        // I3 guarantees disjointness across VMs, so these cores cannot clash
-        // with any other VM's reservation. They may still be listed in
-        // `assigned` if some earlier tick migrated a vCPU onto a reserved
-        // core (shouldn't happen at boot, but the guard is cheap), so we
-        // still skip already-assigned entries.
-        for core in reserved_cores.ones() {
-            if boot_pins.len() >= initial_cores {
-                break;
-            }
-            if assigned.contains(&core) || pending_restore.contains(&core) {
-                continue;
-            }
-            boot_pins.push((boot_pins.len(), core));
-            used.insert(core);
-        }
-
-        // Step 2: fill remainder from free cores, skipping any core another
-        // VM has reserved, is already using, or is pending a donor restore.
-        if boot_pins.len() < initial_cores {
-            for &core in vm_cores {
-                if boot_pins.len() == initial_cores {
-                    break;
-                }
-                if used.contains(&core)
-                    || assigned.contains(&core)
-                    || pending_restore.contains(&core)
-                    || other_reserved.contains(&core)
-                {
-                    continue;
-                }
-                boot_pins.push((boot_pins.len(), core));
-                used.insert(core);
-            }
-        }
-
-        if boot_pins.len() < initial_cores {
-            return Err(format!(
-                "initial_cores={initial_cores} requested, only {} core(s) available \
-                 ({} reserved for this VM + free pool exhausted)",
-                boot_pins.len(),
-                reserved_cores.count_ones(..),
-            ));
-        }
-
-        Ok(boot_pins)
     }
 
     /// Return the lowest-indexed vCPU on this VM that is currently eligible
@@ -1089,15 +885,17 @@ impl Dataplane {
         let warmup_grace =
             std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm in target_vms {
-            if vm.status == VmStatus::Running {
+            if vm.is_schedulable() {
                 // VMs still inside the warmup grace
                 // window are tagged so plan_reallocations skips them as
                 // needers. `unwrap_or(true)` safely treats a VM with no
                 // running_since timestamp as warming up.
-                let is_warming_up = vm
-                    .running_since
-                    .map(|t| t.elapsed() < warmup_grace)
-                    .unwrap_or(true);
+                let startup_pending = vm.status == VmStatus::BootPending;
+                let is_warming_up = !startup_pending
+                    && vm
+                        .running_since
+                        .map(|t| t.elapsed() < warmup_grace)
+                        .unwrap_or(true);
                 let metrics = self.orchestrator.read_vm_metrics(
                     vm.id,
                     vm.priority,
@@ -1106,6 +904,7 @@ impl Dataplane {
                     vm.vm.tsc_offsets(),
                     self.host_tsc_khz,
                     is_warming_up,
+                    startup_pending,
                 );
                 all_metrics.push(metrics);
             }
@@ -1223,6 +1022,7 @@ impl Dataplane {
                 "vm_cores": self.vm_cores,
                 "num_vms": self.vms.len(),
                 "running_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Running).count(),
+                "boot_pending_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::BootPending).count(),
                 "faulted_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Faulted).count(),
                 "pending_donor_restores": self.pending_donor_restores.len(),
                 "donor_restore_retry_total": self.donor_restore_stats.retry_total,
@@ -1277,13 +1077,15 @@ impl Dataplane {
         let warmup_grace =
             std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm in &self.vms {
-            if vm.is_running() && !self.vm_has_pending_restore(vm.id) {
+            if vm.is_schedulable() && !self.vm_has_pending_restore(vm.id) {
                 // `unwrap_or(true)` safely treats a VM without a
                 // running_since timestamp as still warming up.
-                let is_warming_up = vm
-                    .running_since
-                    .map(|t| t.elapsed() < warmup_grace)
-                    .unwrap_or(true);
+                let startup_pending = vm.status == VmStatus::BootPending;
+                let is_warming_up = !startup_pending
+                    && vm
+                        .running_since
+                        .map(|t| t.elapsed() < warmup_grace)
+                        .unwrap_or(true);
                 metrics.push(self.orchestrator.read_vm_metrics(
                     vm.id,
                     vm.priority,
@@ -1292,6 +1094,7 @@ impl Dataplane {
                     vm.vm.tsc_offsets(),
                     self.host_tsc_khz,
                     is_warming_up,
+                    startup_pending,
                 ));
             }
         }
@@ -1899,23 +1702,23 @@ impl Dataplane {
     /// Handle Wake command: activate a dormant vCPU on a specific core.
     #[doc(hidden)]
     pub fn cmd_wake(&mut self, vm_id: VmId, vcpu_id: usize, core_id: usize) -> ApiResponse {
-        let vm = match self.vms.iter().find(|vm| vm.id == vm_id) {
-            Some(vm) => vm,
+        let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
+            Some(idx) => idx,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
 
-        if vm.status == VmStatus::Faulted {
+        if self.vms[vm_idx].status == VmStatus::Faulted {
             return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
         }
 
-        if !vm.is_running() {
-            return ApiResponse::error(format!("VM {vm_id} is not running"));
+        if !self.vms[vm_idx].is_schedulable() {
+            return ApiResponse::error(format!("VM {vm_id} is not schedulable"));
         }
 
-        if vcpu_id >= vm.config.num_vcpus {
+        if vcpu_id >= self.vms[vm_idx].config.num_vcpus {
             return ApiResponse::error(format!(
                 "vCPU {vcpu_id} does not exist (VM has {} vCPUs)",
-                vm.config.num_vcpus
+                self.vms[vm_idx].config.num_vcpus
             ));
         }
 
@@ -1928,19 +1731,10 @@ impl Dataplane {
             ));
         }
 
-        let vm_idx = match self
-            .vms
-            .iter()
-            .position(|managed_vm| managed_vm.id == vm_id)
-        {
-            Some(idx) => idx,
-            None => return ApiResponse::error(format!("VM {vm_id} not found")),
-        };
-
         if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
             ApiResponse::ok(format!("Woke VM {vm_id} vCPU {vcpu_id} on core {core_id}"))
         } else {
-            let state = vm.control.vcpu_state(vcpu_id);
+            let state = self.vms[vm_idx].control.vcpu_state(vcpu_id);
             ApiResponse::error(format!(
                 "Cannot wake VM {vm_id} vCPU {vcpu_id} from state {state:?} on core {core_id}"
             ))
@@ -2019,7 +1813,7 @@ impl Dataplane {
     }
 
     fn request_forced_park_with_yield_retry(
-        &self,
+        &mut self,
         vm_idx: usize,
         vcpu_id: usize,
         core_id: usize,
@@ -2084,7 +1878,7 @@ impl Dataplane {
     }
 
     #[doc(hidden)]
-    pub fn wake_vcpu(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+    pub fn wake_vcpu(&mut self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
         let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
             Some(previous) => previous,
             None => return false,
@@ -2095,6 +1889,7 @@ impl Dataplane {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
                 self.interrupt_vcpu(vm_idx, vcpu_id);
             }
+            self.vms[vm_idx].mark_scheduler_admitted();
             true
         } else {
             self.rollback_staged_wake(vm_idx, vcpu_id, core_id, previous);
@@ -2142,6 +1937,14 @@ impl Dataplane {
             && self.vms[vm_idx].has_persistent_thread(vcpu_id)
         {
             return self.vms[vm_idx].wake_dormant_persistent_vcpu(vcpu_id, core_id);
+        }
+        if matches!(_previous, VcpuState::Dormant)
+            && self.vms[vm_idx].has_pending_cold_admission_gate(vcpu_id)
+        {
+            if !self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id) {
+                return false;
+            }
+            return self.vms[vm_idx].admit_cold_affinity_vcpu(vcpu_id);
         }
 
         if let Some(kflux) = self.kflux.as_ref() {

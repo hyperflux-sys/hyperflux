@@ -93,7 +93,7 @@ for config in "${CONFIGS[@]}"; do
     echo "[bench] Running config: ${config}"
     PROBE="${REPO_ROOT}/hyperflux/hyperflux-guest-apps/uthread_spawn_probe_${config}/target/x86_64-unknown-none/release/uthread_spawn_probe_${config}"
 
-    raw_out=$("${HF_CTL}" --socket "${FLUXION_SOCKET}" create --max-cores "${VCPUS}" --memory "${MEMORY_MB}" --autostart 2>&1)
+    raw_out=$("${HF_CTL}" --socket "${FLUXION_SOCKET}" create --max-cores "${VCPUS}" --memory "${MEMORY_MB}" 2>&1)
     vm_id=$(echo "${raw_out}" | grep -oP '\d+' | head -1)
 
     "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot --vm "${vm_id}" --elf "${PROBE}" >/dev/null 2>&1

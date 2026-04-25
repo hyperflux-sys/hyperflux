@@ -489,6 +489,7 @@ fn run_full_drivers(
     let mut handles: Vec<(String, Option<usize>, JoinHandle<Result<(), WorkloadError>>)> =
         Vec::new();
     let mut vm_id_mappings: Vec<eval_snapshots::VmIdMapping> = Vec::new();
+    let mut booted_adapters: Vec<(String, VmConfig, Box<dyn Workload>, Option<usize>)> = Vec::new();
 
     for (slot_id, mut adapter) in adapters {
         let vm = scenario
@@ -504,7 +505,10 @@ fn run_full_drivers(
             vm_id,
             workload_kind_str(&vm.workload),
         ));
+        booted_adapters.push((slot_id, vm, adapter, vm_id));
+    }
 
+    for (slot_id, vm, mut adapter, vm_id) in booted_adapters {
         let ctx = build_context(
             &vm,
             vm_id,
@@ -622,17 +626,6 @@ fn maybe_create_and_boot(
         memory_mb: vm.memory_mb,
         priority,
         guaranteed_cores,
-        initial_cores: None,
-        // `autostart: true` tells
-        // `normalize_scheduling_config` to synthesize
-        // `initial_cores = max(guaranteed_cores, 1)`, so the vCPU
-        // threads covering the guaranteed reservation activate on
-        // Boot and the guest's main loop (LC listener, TPC-H query
-        // loop, adversarial busy loop) actually runs. Previously every
-        // VM booted dormant with 0 active cores, so guest code never
-        // ran and the 3-VM E2E produced empty telemetry. Fluxion's
-        // elastic policy grows VMs further as load appears.
-        autostart: true,
     });
     if !create_resp.success {
         return Err(OrchestratorError::DaemonCreateFailed(format!(

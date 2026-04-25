@@ -141,8 +141,7 @@ while [[ "${prime_iter}" -lt "${POOL_PRIME}" ]]; do
 
     vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
         --max-cores "${VCPUS}" \
-        --memory    "${MEMORY_MB}" \
-        --autostart 2>/dev/null)" || {
+        --memory    "${MEMORY_MB}" 2>/dev/null)" || {
         printf '[vm-warm-startup][error] pool prime %d: create failed\n' "${prime_iter}" >&2
         continue
     }
@@ -197,8 +196,7 @@ while [[ "${accepted}" -lt "${ITERATIONS}" ]]; do
 
     vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
         --max-cores "${VCPUS}" \
-        --memory    "${MEMORY_MB}" \
-        --autostart 2>/dev/null)" || {
+        --memory    "${MEMORY_MB}" 2>/dev/null)" || {
         printf '[vm-warm-startup][error] attempt %d: hf-ctl create failed\n' "${attempt}" >&2
         error_count=$(( error_count + 1 ))
         continue

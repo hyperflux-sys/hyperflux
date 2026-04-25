@@ -26,7 +26,7 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 # === Unified run command (recommended) ===
 
 # Run a single VM from CLI flags
-hf-ctl run --max-cores 4 --memory 256 --elf ./path/to/guest.elf --initial-cores 2
+hf-ctl run --max-cores 4 --memory 256 --elf ./path/to/guest.elf
 
 # Run from a single-VM TOML config file
 hf-ctl run --config vm.toml
@@ -35,7 +35,7 @@ hf-ctl run --config vm.toml
 hf-ctl run --config cluster.toml
 
 # Config file with CLI overrides (single-VM only)
-hf-ctl run --config vm.toml --max-cores 8 --initial-cores 4
+hf-ctl run --config vm.toml --max-cores 8
 
 # === Separate create + boot workflow ===
 
@@ -44,10 +44,7 @@ hf-ctl create --max-cores 4 --memory 64
 # Output: vm_id (e.g., "0")
 
 # Create with explicit scheduling policy
-hf-ctl create --max-cores 4 --memory 64 --guaranteed-cores 1 --initial-cores 2
-
-# Convenience sugar: autostart means "try to start with one core"
-hf-ctl create --max-cores 2 --memory 64 --autostart
+hf-ctl create --max-cores 4 --memory 64 --guaranteed-cores 1
 
 # Boot with a guest ELF binary
 hf-ctl boot --vm 0 --elf ./path/to/guest.elf
@@ -78,7 +75,6 @@ memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
-initial_cores = 2
 ```
 
 **Multi-VM** (`cluster.toml`):
@@ -89,7 +85,6 @@ memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
-initial_cores = 2
 
 [[vm]]
 max_cores = 2
@@ -104,14 +99,10 @@ Format auto-detection: tries multi-VM (`[[vm]]` array) first, falls back to sing
 
 `create` and `run` scheduling flags:
 - `--max-cores`: total number of vCPUs (elastic ceiling). This is the canonical VM width parameter.
-- `--guaranteed-cores`: hard floor preserved after boot
-- `--initial-cores`: best-effort bootstrap target
-- `--autostart`: shorthand for `--initial-cores 1` when `--initial-cores` is omitted
+- `--guaranteed-cores`: reservation/floor admitted at create time
 
-Precedence:
-- explicit `--initial-cores` overrides `--autostart`
-- boot must satisfy `guaranteed_cores` or fail
-- boot only tries to satisfy the portion of `initial_cores` above the guarantee opportunistically
+Startup is scheduler-owned: `boot` arms the VM, then Fluxion admits the first
+active vCPU through the normal allocator path.
 
 ## Protocol
 
@@ -135,7 +126,7 @@ Precedence:
 - `message`: human-readable status (printed with ✓/✗ prefix)
 - `data`: optional structured data (pretty-printed to stdout)
 - For `create` commands: outputs just the `vm_id` for scripting
-- `boot` responses now include the configured floor/target plus the actual number of active cores assigned at boot
+- `boot` responses report `BootPending`; active cores are assigned later by scheduler wake decisions
 
 ## Dependencies
 

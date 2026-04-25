@@ -31,9 +31,7 @@ Unix socket control server:
 - Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
 - `Create` now accepts host-side scheduling knobs:
-  - `guaranteed_cores`: hard post-boot floor
-  - `initial_cores`: best-effort bootstrap target
-  - `autostart`: sugar for `initial_cores = 1` when `initial_cores` is omitted
+  - `guaranteed_cores`: reservation/floor admitted at create time
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)
 - `InternalCommand`: wraps `ApiCommand` + oneshot response channel for async dispatch to dataplane
 - Thread-safe via `mpsc` channel (control → dataplane)
@@ -48,12 +46,11 @@ Caladan-style dataplane polling loop:
   3. Run orchestrator policy (`plan_reallocations`)
   4. Actuate decisions (kFlux fast path or `sched_setaffinity` fallback)
   5. Clean up stopped VMs
-- `cmd_boot()` now has explicit bootstrap semantics:
-  - admit the VM's guaranteed floor against the managed core pool
-  - boot the VM
-  - satisfy `guaranteed_cores` as a hard requirement
-  - then try to reach `initial_cores` opportunistically
-  - when kFlux is present, cold vCPU threads attach through `KFLUX_IOC_START` and the host waits for the parked waiter state before the first grant
+- `cmd_boot()` has scheduler-owned admission semantics:
+  - `cmd_create()` is the guarantee-budget admission point
+  - boot arms the VM with zero active cores and returns `BootPending`
+  - the normal dataplane scheduler grants the first vCPU from the pool or via preemption
+  - when kFlux is present, cold vCPU threads attach through `KFLUX_IOC_START` and wait for the scheduler's first grant
 - Dataplane policy should reason on control-plane semantics, not raw enum spellings:
   - voluntary idle / explicit-wake wait (`Yielded`) still needs a host wake but is not reclaim-safe
   - forced reclaim completion (`Parked` after guest `ParkAck`) is reclaim-safe for donor transfer
@@ -69,13 +66,13 @@ VM lifecycle wrapper for the dataplane:
 - `ManagedVm`: Wraps `Vm` + `ControlPlane` + vCPU thread management
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
 - Startup benchmarking keeps raw host-side create/boot markers plus warm-path provenance on the `ManagedVm`; sub-phase durations are derived later in the metrics/report path rather than being backdated into a synthetic start timestamp
-- `scheduling`: per-VM host policy (`guaranteed_cores`, `initial_cores`; elastic ceiling is derived from `num_vcpus`)
-- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and cold-boots through `KFLUX_IOC_START` before first `KVM_RUN`
+- `scheduling`: per-VM host policy (`guaranteed_cores`; elastic ceiling is derived from `num_vcpus`)
+- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and arms zero-core admission before first `KVM_RUN`
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with serial/control/net I/O handling and the shared `NetBackend`
 - `wait_shutdown()`: Aborts kFlux bootstrap waiters and parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)
 - `VmInfo`: Serializable snapshot for API responses
-- `VmStatus`: `Created` → `Running` → `Stopped`
+- `VmStatus`: `Created` → `BootPending` → `Running` → `Stopped`
 
 ### topology.rs
 
@@ -111,4 +108,4 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 2. **Caladan-inspired threading**: separate control, dataplane, and communication cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.
-5. **Bootstrap policy is distinct from protection**: `initial_cores` controls eager startup, `guaranteed_cores` controls the hard floor, and the elastic ceiling is always `num_vcpus` (= `max_cores`).
+5. **Scheduler-owned startup**: `guaranteed_cores` reserves the floor at create time, but the first active vCPU is assigned by the normal scheduler after boot reaches `BootPending`. There is no boot-core API.

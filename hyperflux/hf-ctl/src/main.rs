@@ -68,12 +68,6 @@ enum Command {
         /// Hard floor of cores preserved for this VM after boot.
         #[arg(long, default_value_t = 0)]
         guaranteed_cores: usize,
-        /// Bootstrap target for the number of active cores after boot.
-        #[arg(long)]
-        initial_cores: Option<usize>,
-        /// Convenience flag for `--initial-cores 1` when `--initial-cores` is omitted.
-        #[arg(long, default_value_t = false)]
-        autostart: bool,
     },
     /// Load an ELF binary and boot a VM.
     Boot {
@@ -153,12 +147,6 @@ enum Command {
         /// Guaranteed cores floor (overrides config).
         #[arg(long)]
         guaranteed_cores: Option<usize>,
-        /// Initial active cores at boot (overrides config).
-        #[arg(long)]
-        initial_cores: Option<usize>,
-        /// Auto-start with 1 core if initial_cores is unset.
-        #[arg(long, default_value_t = false)]
-        autostart: bool,
     },
 }
 
@@ -171,8 +159,6 @@ fn main() {
             memory,
             priority,
             guaranteed_cores,
-            initial_cores,
-            autostart,
         } => {
             json!({
                 "cmd": "create",
@@ -180,8 +166,6 @@ fn main() {
                 "memory_mb": memory,
                 "priority": priority,
                 "guaranteed_cores": guaranteed_cores,
-                "initial_cores": initial_cores,
-                "autostart": autostart,
             })
         }
         Command::Boot { vm, elf } => {
@@ -223,8 +207,6 @@ fn main() {
         elf,
         priority,
         guaranteed_cores,
-        initial_cores,
-        autostart,
     } = &cli.command
     {
         handle_run(
@@ -235,8 +217,6 @@ fn main() {
             elf.as_deref(),
             priority.as_ref(),
             *guaranteed_cores,
-            *initial_cores,
-            *autostart,
         );
         return;
     }
@@ -377,16 +357,12 @@ fn handle_run(
     elf: Option<&Path>,
     priority: Option<&PriorityArg>,
     guaranteed_cores: Option<usize>,
-    initial_cores: Option<usize>,
-    autostart: bool,
 ) {
     let has_cli_overrides = max_cores.is_some()
         || memory.is_some()
         || elf.is_some()
         || priority.is_some()
-        || guaranteed_cores.is_some()
-        || initial_cores.is_some()
-        || autostart;
+        || guaranteed_cores.is_some();
 
     let specs = if let Some(path) = config_path {
         let mut specs = match config::load_config(path) {
@@ -413,8 +389,6 @@ fn handle_run(
                 elf,
                 priority.map(|p| p.to_string()).as_deref(),
                 guaranteed_cores,
-                initial_cores,
-                autostart,
             );
         }
 
@@ -452,8 +426,6 @@ fn handle_run(
             elf: elf_path,
             priority: pri,
             guaranteed_cores: guaranteed_cores.unwrap_or(0),
-            initial_cores,
-            autostart,
         }]
     };
 
@@ -469,8 +441,6 @@ fn handle_run(
             "memory_mb": spec.memory,
             "priority": spec.priority,
             "guaranteed_cores": spec.guaranteed_cores,
-            "initial_cores": spec.initial_cores,
-            "autostart": spec.autostart,
         });
 
         let response = send_command(socket_path, &create_json);
@@ -607,9 +577,6 @@ mod tests {
             "64",
             "--guaranteed-cores",
             "1",
-            "--initial-cores",
-            "2",
-            "--autostart",
         ])
         .expect("parse create command with scheduling flags");
 
@@ -617,17 +584,53 @@ mod tests {
             Command::Create {
                 max_cores,
                 guaranteed_cores,
-                initial_cores,
-                autostart,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(guaranteed_cores, 1);
-                assert_eq!(initial_cores, Some(2));
-                assert!(autostart);
             }
             _ => panic!("expected create command"),
         }
+    }
+
+    #[test]
+    fn test_cli_rejects_removed_boot_core_flags() {
+        let err = match Cli::try_parse_from([
+            "hf-ctl",
+            "create",
+            "--max-cores",
+            "4",
+            "--memory",
+            "64",
+            "--initial-cores",
+            "1",
+        ]) {
+            Ok(_) => panic!("initial-cores flag should be removed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("unexpected argument '--initial-cores'"),
+            "unexpected error: {err}"
+        );
+
+        let err = match Cli::try_parse_from([
+            "hf-ctl",
+            "create",
+            "--max-cores",
+            "4",
+            "--memory",
+            "64",
+            "--autostart",
+        ]) {
+            Ok(_) => panic!("autostart flag should be removed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("unexpected argument '--autostart'"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

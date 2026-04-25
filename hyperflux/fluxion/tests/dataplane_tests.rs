@@ -590,6 +590,7 @@ fn wait_for_live_transfer_decision(
             dataplane.vms[0].vm.tsc_offsets(),
             dataplane.host_tsc_khz,
             false,
+            false,
         );
         let recipient_metrics = dataplane.orchestrator.read_vm_metrics(
             1,
@@ -598,6 +599,7 @@ fn wait_for_live_transfer_decision(
             &dataplane.vms[1].control,
             dataplane.vms[1].vm.tsc_offsets(),
             dataplane.host_tsc_khz,
+            false,
             false,
         );
         let decisions = dataplane
@@ -1468,6 +1470,7 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].vm.tsc_offsets(),
         dataplane.host_tsc_khz,
         false,
+        false,
     );
     assert!(
         metrics.has_stranded_work(),
@@ -1619,6 +1622,7 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
         &dataplane.vms[0].control,
         dataplane.vms[0].vm.tsc_offsets(),
         dataplane.host_tsc_khz,
+        false,
         false,
     );
     assert!(
@@ -2227,7 +2231,7 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
 
     let mut dataplane = test_dataplane_with_warm_pool(vec![0, 1], 32 * 1024 * 1024, 2);
 
-    let create = dataplane.cmd_create(2, 32, VmPriorityClass::BestEffort, 0, Some(1), false);
+    let create = dataplane.cmd_create(2, 32, VmPriorityClass::BestEffort, 0);
     assert!(create.success, "warm create failed: {:?}", create.message);
     assert_eq!(
         create.data.as_ref().and_then(|data| data["warm"].as_bool()),
@@ -2248,10 +2252,16 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
         Vec::new(),
     );
     assert!(boot.success, "warm boot failed: {:?}", boot.message);
+    assert_eq!(dataplane.vms[0].status, VmStatus::BootPending);
     assert_eq!(
         dataplane.vms[0].test_persistent_boot_barrier_present(0),
         Some(false),
-        "initial warm-boot barrier must be cleared after the first entry so later wakes do not deadlock"
+        "zero-core warm boot should arm persistent threads without an initial boot barrier"
+    );
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Dormant,
+        "vCPU 0 should wait for scheduler admission"
     );
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(1),
@@ -2262,11 +2272,19 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
         dataplane.vms[0].test_persistent_shared_state_ready(1),
         "warm boot should arm dormant persistent threads with the current VM state"
     );
+
+    let admit = dataplane.cmd_wake(vm_id, 0, 0);
+    assert!(
+        admit.success,
+        "scheduler admission wake failed: {:?}",
+        admit.message
+    );
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
     assert!(
         wait_until(Duration::from_secs(2), || {
             serial_text(&dataplane.vms[0]).contains("parking_recovery_probe: starting")
         }),
-        "parking_recovery_probe never started on warm boot. Serial: '{}'",
+        "parking_recovery_probe never started after scheduler admission. Serial: '{}'",
         serial_text(&dataplane.vms[0])
     );
     let wake_generation_before = dataplane.vms[0]
@@ -2497,10 +2515,10 @@ fn test_faulted_vm_retains_assigned_core_until_reaped() {
 }
 
 #[test]
-fn test_cmd_create_defaults_to_zero_guarantee_zero_initial() {
+fn test_cmd_create_defaults_to_zero_guarantee() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0, None, false);
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -2509,23 +2527,23 @@ fn test_cmd_create_defaults_to_zero_guarantee_zero_initial() {
     assert_eq!(vms.len(), 1);
     assert_eq!(vms[0]["priority"], "latency_critical");
     assert_eq!(vms[0]["guaranteed_cores"], 0);
-    assert_eq!(vms[0]["initial_cores"], 0);
     assert_eq!(vms[0]["max_cores"], 2);
 }
 
 #[test]
-fn test_cmd_create_autostart_normalizes_to_initial_one() {
+fn test_cmd_create_reports_guarantee_without_boot_core_fields() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 0, None, true);
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 1);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
     let data = listed.data.expect("list payload");
     let vms = data.as_array().expect("vm list");
     assert_eq!(vms.len(), 1);
-    assert_eq!(vms[0]["guaranteed_cores"], 0);
-    assert_eq!(vms[0]["initial_cores"], 1);
+    assert_eq!(vms[0]["guaranteed_cores"], 1);
+    assert_eq!(vms[0].get("initial_cores"), None);
+    assert_eq!(vms[0].get("autostart"), None);
     assert_eq!(vms[0]["max_cores"], 2);
 }
 
@@ -2534,7 +2552,7 @@ fn test_cmd_create_records_startup_create_timestamps() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
     let before = hyperflux_vmm::metrics::host_tsc_now_fence();
 
-    let response = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None, true);
+    let response = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let after = hyperflux_vmm::metrics::host_tsc_now_fence();
@@ -2632,52 +2650,13 @@ fn test_cmd_bench_metrics_includes_startup_breakdown_and_provenance() {
 }
 
 #[test]
-fn test_cmd_create_initial_cores_with_autostart() {
-    let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
+fn test_cmd_create_allows_guarantee_without_boot_core_contract() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(3, 8, VmPriorityClass::BestEffort, 0, Some(2), true);
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 2);
+
     assert!(response.success, "cmd_create failed: {:?}", response);
-
-    let listed = dataplane.cmd_list();
-    let data = listed.data.expect("list payload");
-    let vms = data.as_array().expect("vm list");
-    assert_eq!(vms[0]["guaranteed_cores"], 0);
-    assert_eq!(vms[0]["initial_cores"], 2);
-    assert_eq!(vms[0]["max_cores"], 3);
-}
-
-#[test]
-fn test_cmd_create_rejects_guaranteed_greater_than_initial() {
-    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
-
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 2, Some(1), false);
-
-    assert!(!response.success);
-    assert!(
-        response
-            .message
-            .as_deref()
-            .is_some_and(|message| message.contains("guaranteed_cores")),
-        "unexpected error: {:?}",
-        response
-    );
-}
-
-#[test]
-fn test_cmd_create_rejects_initial_greater_than_vcpus() {
-    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
-
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0, Some(3), false);
-
-    assert!(!response.success);
-    assert!(
-        response
-            .message
-            .as_deref()
-            .is_some_and(|message| message.contains("initial_cores")),
-        "unexpected error: {:?}",
-        response
-    );
+    assert_eq!(dataplane.vms[0].scheduling().guaranteed_cores, 2);
 }
 
 #[test]
@@ -2690,8 +2669,6 @@ fn test_cmd_create_rejects_invalid_memory_layout() {
         64,
         VmPriorityClass::LatencyCritical,
         0,
-        None,
-        false,
     );
 
     assert!(
@@ -2891,14 +2868,14 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
 }
 
 #[test]
-fn test_cmd_boot_default_zero_guarantee_zero_initial_starts_dormant() {
+fn test_cmd_boot_zero_guarantee_starts_boot_pending() {
     let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
         eprintln!("skipping boot test: parking_recovery_probe guest app not built");
         return;
     };
 
     let mut dataplane = test_dataplane(vec![7], Vec::new());
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None, false);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2910,19 +2887,17 @@ fn test_cmd_boot_default_zero_guarantee_zero_initial_starts_dormant() {
 
     let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(response.success, "cmd_boot failed: {:?}", response);
-    assert_eq!(
-        response
-            .data
-            .as_ref()
-            .and_then(|data| data.get("booted_active_cores"))
-            .and_then(|value| value.as_u64()),
-        Some(0)
-    );
+    let data = response.data.as_ref().expect("boot response data");
+    assert_eq!(data.get("booted_active_cores"), None);
+    assert_eq!(data.get("initial_cores_target"), None);
+    assert_eq!(dataplane.vms[0].status, VmStatus::BootPending);
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
 }
 
 #[test]
-fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
+fn test_cmd_boot_waits_for_scheduler_admission() {
+    install_sigusr1_handler();
+
     let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
         eprintln!("skipping boot test: parking_recovery_probe guest app not built");
         return;
@@ -2931,7 +2906,7 @@ fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
     let mut dataplane = test_dataplane(vec![7], Vec::new());
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None, true);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -2943,26 +2918,31 @@ fn test_cmd_boot_autostart_uses_one_core_when_capacity_exists() {
 
     let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(response.success, "cmd_boot failed: {:?}", response);
-    assert_eq!(
-        response
-            .data
-            .as_ref()
-            .and_then(|data| data.get("booted_active_cores"))
-            .and_then(|value| value.as_u64()),
-        Some(1)
-    );
+    let data = response.data.as_ref().expect("boot response data");
+    assert_eq!(data.get("booted_active_cores"), None);
+    assert_eq!(data.get("initial_cores_target"), None);
+    assert_eq!(dataplane.vms[0].status, VmStatus::BootPending);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+
+    let metrics = dataplane.cmd_metrics(Some(vm_id));
+    assert!(metrics.success, "cmd_metrics failed: {:?}", metrics);
+    let metrics_json = metrics
+        .data
+        .as_ref()
+        .and_then(|data| data.as_array())
+        .and_then(|items| items.first())
+        .expect("one metrics record");
+    assert_eq!(metrics_json["startup_pending"], true);
+
+    let wake = dataplane.cmd_wake(vm_id, 0, 7);
+    assert!(wake.success, "scheduler wake should admit VM: {:?}", wake);
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    dataplane.vms[0].wait_shutdown();
 }
 
 #[test]
-fn test_cmd_boot_autostart_fails_when_capacity_is_unavailable() {
-    // `autostart=true, guaranteed_cores=0` synthesises
-    // `initial_cores=1` via `normalize_scheduling_config`, so the new VM
-    // demands one active vCPU at boot. When every managed core is already
-    // serving another VM's Active vCPU, boot-time preemption is NOT
-    // attempted, so the attach must fail loudly
-    // instead of silently booting 0 vCPUs. Mirrors Caladan's `ias_attach`
-    // `-ENOENT` shape (`ias.c:149-154`).
+fn test_cmd_boot_succeeds_when_capacity_is_unavailable() {
     let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
         eprintln!("skipping boot test: parking_recovery_probe guest app not built");
         return;
@@ -2974,81 +2954,45 @@ fn test_cmd_boot_autostart_fails_when_capacity_is_unavailable() {
     donor.priority = VmPriorityClass::LatencyCritical;
     donor.scheduling = VmSchedulingConfig {
         guaranteed_cores: 1,
-        initial_cores: 1,
     };
 
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
     dataplane.next_vm_id = 1;
 
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None, true);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(
-        !response.success,
-        "cmd_boot must fail when initial_cores=1 and no free cores are available: {:?}",
+        response.success,
+        "cmd_boot should arm the VM even when no core is immediately free: {:?}",
         response
     );
-    assert!(
-        response
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("initial_cores=1") && m.contains("free pool exhausted")),
-        "error must name the unsatisfied initial_cores budget; got {:?}",
-        response.message
-    );
-    // The new VM stays in `Created`; its control plane is still the empty
-    // placeholder installed by `ManagedVm::new` (`ControlPlane::empty`), so
-    // we check status — not `vcpu_state(0)` — to confirm boot never ran.
-    assert_eq!(dataplane.vms[1].status, VmStatus::Created);
+    assert_eq!(dataplane.vms[1].status, VmStatus::BootPending);
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
 }
 
 #[test]
-fn test_cmd_boot_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
-    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
-        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
-        return;
-    };
+fn test_cmd_create_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
+    let mut dataplane = test_dataplane(vec![7], Vec::new());
 
-    let donor = test_vm(0, 101);
-    donor.vm.control.wake_on_core(0, 7).expect("activate donor");
-    let mut donor = donor.vm;
-    donor.scheduling = VmSchedulingConfig {
-        guaranteed_cores: 1,
-        initial_cores: 1,
-    };
+    let first = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1);
+    assert!(first.success, "first cmd_create failed: {:?}", first);
 
-    let mut dataplane = test_dataplane(vec![7], vec![donor]);
-    dataplane.next_vm_id = 1;
-
-    let create = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1, Some(1), false);
-    assert!(create.success, "cmd_create failed: {:?}", create);
-
-    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
+    let response = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1);
     assert!(!response.success);
     assert!(
         response
             .message
             .as_deref()
-            .is_some_and(|message| message.contains("guaranteed core budget")),
+            .is_some_and(|message| message.contains("not enough unreserved cores")),
         "unexpected error: {:?}",
         response
     );
 }
 
 #[test]
-fn test_cmd_boot_fails_when_reserved_core_is_still_busy() {
-    // Boot consumes the VM's own `reserved_cores` first,
-    // then falls back to free cores. It does NOT preempt other VMs at boot
-    // (preemption is left to the post-boot policy). The test pushes a donor VM that bypasses
-    // `acquire_reserved_cores` — its Active vCPU sits on core 7
-    // without registering in `ias_reserved_cores`. A subsequent LC attach
-    // calls `acquire_reserved_cores(1, [7])` and is handed core 7 as its
-    // reserved bit (since ias_reserved is empty), but at boot the selector
-    // finds core 7 already in `assigned` and there is no free alternative,
-    // so the attach must fail cleanly. Under I3-consistent state this
-    // scenario cannot arise — tests bypass `acquire_reserved_cores` to exercise the defensive
-    // `assigned`/`pending_restore` guards in `select_boot_pins_for`.
+fn test_cmd_boot_reserved_core_busy_becomes_startup_pending() {
     let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
         eprintln!("skipping boot test: parking_recovery_probe guest app not built");
         return;
@@ -3060,7 +3004,6 @@ fn test_cmd_boot_fails_when_reserved_core_is_still_busy() {
     donor.priority = VmPriorityClass::BestEffort;
     donor.scheduling = VmSchedulingConfig {
         guaranteed_cores: 0,
-        initial_cores: 1,
     };
 
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
@@ -3069,30 +3012,18 @@ fn test_cmd_boot_fails_when_reserved_core_is_still_busy() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::LatencyCritical, 1, Some(1), false);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::LatencyCritical, 1);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
     assert!(
-        !response.success,
-        "cmd_boot must fail when the reserved core is already serving another VM: {:?}",
+        response.success,
+        "cmd_boot should arm a startup-pending VM instead of failing on busy cores: {:?}",
         response
     );
-    assert!(
-        response
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("initial_cores=1")),
-        "error must mention the unsatisfied initial_cores budget; got {:?}",
-        response.message
-    );
-    // Donor VM must remain running on core 7 — boot does NOT preempt.
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
-    // The newly-attached VM stays in `Created`; its control plane is still
-    // the empty placeholder because boot never reached
-    // `boot_with_pinned_cores`. Check status rather than `vcpu_state(0)`
-    // (which would index into an empty control region).
-    assert_eq!(dataplane.vms[1].status, VmStatus::Created);
+    assert_eq!(dataplane.vms[1].status, VmStatus::BootPending);
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
 }
 
 #[test]
@@ -3100,7 +3031,7 @@ fn test_cmd_create_rejects_vcpus_exceeding_managed_cores() {
     // 4 managed cores — requesting 5 vCPUs must be rejected.
     let mut dataplane = test_dataplane(vec![2, 3, 4, 5], Vec::new());
 
-    let response = dataplane.cmd_create(5, 8, VmPriorityClass::BestEffort, 0, None, false);
+    let response = dataplane.cmd_create(5, 8, VmPriorityClass::BestEffort, 0);
 
     assert!(
         !response.success,
@@ -3123,14 +3054,7 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
     let supported_max = hyperflux_common::MAX_SUPPORTED_VCPUS;
     let mut dataplane = test_dataplane((0..supported_max + 16).collect(), Vec::new());
 
-    let response = dataplane.cmd_create(
-        supported_max + 1,
-        8,
-        VmPriorityClass::BestEffort,
-        0,
-        None,
-        false,
-    );
+    let response = dataplane.cmd_create(supported_max + 1, 8, VmPriorityClass::BestEffort, 0);
 
     assert!(
         !response.success,

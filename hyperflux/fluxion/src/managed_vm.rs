@@ -5,10 +5,10 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,9 @@ pub type VmId = usize;
 pub enum VmStatus {
     /// VM is created but not yet booted.
     Created,
+    /// VM has loaded its guest and armed vCPU threads, but no vCPU has been
+    /// admitted by the scheduler yet.
+    BootPending,
     /// VM is running (vCPU threads active).
     Running,
     /// VM hit a host-detected fault and has been quarantined.
@@ -87,13 +90,61 @@ pub struct VmInfo {
     pub status: VmStatus,
     pub priority: VmPriorityClass,
     pub guaranteed_cores: usize,
-    pub initial_cores: usize,
     pub max_cores: usize,
     pub num_vcpus: usize,
     pub memory_mb: usize,
     pub elf_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<VmFaultInfo>,
+}
+
+#[derive(Clone)]
+struct ColdAdmissionGate {
+    admitted: Arc<AtomicBool>,
+    wake_flag: Arc<AtomicBool>,
+    wake_condvar: Arc<(Mutex<()>, Condvar)>,
+}
+
+impl ColdAdmissionGate {
+    fn new(admitted: bool) -> Self {
+        Self {
+            admitted: Arc::new(AtomicBool::new(admitted)),
+            wake_flag: Arc::new(AtomicBool::new(admitted)),
+            wake_condvar: Arc::new((Mutex::new(()), Condvar::new())),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        !self.admitted.load(Ordering::Acquire)
+    }
+
+    fn wait_until_admitted(&self, shutdown: &AtomicBool) -> bool {
+        if self.admitted.load(Ordering::Acquire) {
+            return true;
+        }
+
+        let (lock, cvar) = &*self.wake_condvar;
+        let mut guard = lock.lock().unwrap();
+        while !self.wake_flag.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
+            guard = cvar.wait(guard).unwrap();
+        }
+        self.admitted.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire)
+    }
+
+    fn admit(&self) {
+        self.admitted.store(true, Ordering::Release);
+        self.wake_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake_condvar;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_one();
+    }
+
+    fn abort(&self) {
+        self.wake_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake_condvar;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_one();
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -234,6 +285,9 @@ pub struct ManagedVm {
     warm_reset_state: Option<VcpuResetState>,
     /// Persistent vCPU threads from warm pool (empty for cold-created VMs).
     persistent_threads: Vec<PersistentVcpuThread>,
+    /// Per-vCPU admission gates for cold affinity boots. These keep cold vCPU
+    /// threads parked until the scheduler assigns their first physical core.
+    cold_admission_gates: Vec<ColdAdmissionGate>,
     /// Host wall-clock instant at which this VM most recently transitioned to
     /// `VmStatus::Running`. Used by the orchestrator's needer-warmup grace
     /// filter to suppress boot-transient harvests.
@@ -307,6 +361,7 @@ impl ManagedVm {
             warm_origin: false,
             warm_reset_state: None,
             persistent_threads: Vec::new(),
+            cold_admission_gates: Vec::new(),
             running_since: None,
             // Empty bitmap by default; the dataplane overwrites this at
             // attach time via `Orchestrator::acquire_reserved_cores`.
@@ -377,6 +432,7 @@ impl ManagedVm {
             warm_origin: true,
             warm_reset_state: Some(reset_state),
             persistent_threads,
+            cold_admission_gates: Vec::new(),
             running_since: None,
             // Attach-time reservation is orchestrator-driven;
             // warm reattaches start with an empty set just like cold ones.
@@ -480,9 +536,9 @@ impl ManagedVm {
         ))
     }
 
-    /// Load an ELF binary and boot the VM without any initial core
-    /// assignments.  vCPU threads start on whichever core the OS
-    /// schedules them.
+    /// Load an ELF binary and arm the VM without any active cores. vCPU
+    /// threads do not enter guest execution until the dataplane scheduler
+    /// grants the first core through the normal wake path.
     pub fn boot(
         &mut self,
         elf_path: &Path,
@@ -550,7 +606,8 @@ impl ManagedVm {
 
         // Spawn vCPU threads. The cold kFlux path attaches each thread into
         // the kernel waiter state before the first KVM_RUN; the fallback path
-        // still uses the classic barrier + sched_setaffinity bootstrap.
+        // uses host-side admission gates so zero-core boot cannot run guest
+        // code before the scheduler's first grant.
         let guest_admit_tsc = {
             if !self.persistent_threads.is_empty() {
                 self.boot_warm(boot_pins)
@@ -567,13 +624,21 @@ impl ManagedVm {
         };
         self.startup_timestamps.guest_admit_tsc = guest_admit_tsc;
 
-        // Record the Running-transition wall-clock instant BEFORE flipping the
-        // status so that a reader observing `VmStatus::Running` never sees a
-        // stale/None `running_since`. Used by the orchestrator needer-warmup
-        // grace filter.
-        self.running_since = Some(Instant::now());
-        self.status = VmStatus::Running;
-        info!(vm_id = self.id, "VM booted successfully");
+        if guest_admit_tsc == 0 {
+            self.running_since = None;
+            self.status = VmStatus::BootPending;
+            info!(
+                vm_id = self.id,
+                "VM boot armed; waiting for scheduler admission"
+            );
+        } else {
+            // Record the Running-transition wall-clock instant BEFORE flipping
+            // the status so that a reader observing `VmStatus::Running` never
+            // sees a stale/None `running_since`.
+            self.running_since = Some(Instant::now());
+            self.status = VmStatus::Running;
+            info!(vm_id = self.id, "VM booted successfully");
+        }
 
         Ok(())
     }
@@ -601,10 +666,8 @@ impl ManagedVm {
         let mut vcpus = std::mem::take(&mut self.vm.vcpus);
         let num_vcpus = vcpus.len();
 
-        // Use a barrier when boot-time pinning is requested so that no
-        // thread enters KVM_RUN before the main thread has pinned it.
-        // When there are no pins the barrier is still used (N+1
-        // participants) to keep the code path uniform.
+        // Use a barrier so every cold thread has published its TID before
+        // the host either grants initial pins or arms zero-core admission.
         let barrier = Arc::new(std::sync::Barrier::new(num_vcpus + 1));
 
         // Shared state across all vCPU threads
@@ -617,11 +680,25 @@ impl ManagedVm {
         let net = self.vm.net_backend();
         let attached_dir = self.vm.attached_dir().clone();
         let vm_id = self.id;
+        let boot_admitted: Vec<bool> = (0..num_vcpus)
+            .map(|vcpu_id| boot_pins.iter().any(|(id, _)| *id == vcpu_id))
+            .collect();
+        self.cold_admission_gates = if self.kflux.is_none() {
+            boot_admitted
+                .iter()
+                .copied()
+                .map(ColdAdmissionGate::new)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let cold_admission_gates = self.cold_admission_gates.clone();
 
         // Collect TIDs via a channel
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
 
         for vcpu in vcpus.drain(..) {
+            let vcpu_id = vcpu.id();
             let shutdown = shutdown.clone();
             let control = control.clone();
             let serial_output = serial_output.clone();
@@ -632,9 +709,10 @@ impl ManagedVm {
             let attached_dir = attached_dir.clone();
             let tid_tx = tid_tx.clone();
             let barrier = barrier.clone();
+            let cold_admission_gate = cold_admission_gates.get(vcpu_id).cloned();
 
             let handle = std::thread::Builder::new()
-                .name(format!("vcpu-{}-{}", vm_id, vcpu.id()))
+                .name(format!("vcpu-{}-{}", vm_id, vcpu_id))
                 .spawn(move || {
                     let mut vcpu = vcpu;
                     let vcpu_id = vcpu.id();
@@ -643,9 +721,9 @@ impl ManagedVm {
                     let _ = tid_tx.send((vcpu_id, tid));
 
                     // Wait for the main thread to collect all TIDs and
-                    // either grant the initial kFlux cores or pin the
-                    // boot-assigned fallback cores. No guest code runs until
-                    // the barrier releases.
+                    // either grant explicit boot pins or arm zero-core
+                    // scheduler admission. No guest code runs before this
+                    // rendezvous.
                     barrier.wait();
 
                     if shutdown.load(Ordering::Acquire) {
@@ -678,6 +756,12 @@ impl ManagedVm {
 
                     if shutdown.load(Ordering::Acquire) {
                         return;
+                    }
+
+                    if let Some(gate) = cold_admission_gate.as_ref() {
+                        if !gate.wait_until_admitted(&shutdown) {
+                            return;
+                        }
                     }
 
                     // Cold path: park_signal is always false (never parks).
@@ -770,7 +854,7 @@ impl ManagedVm {
                         vcpu_id,
                         core_id,
                         tid,
-                        "boot-time pinning failed — vCPU will start unpinned"
+                        "explicit boot pinning failed; vCPU will start unpinned"
                     );
                 }
             }
@@ -786,7 +870,12 @@ impl ManagedVm {
         // ── Phase 3: release all vCPU threads to enter KVM_RUN ──
         barrier.wait();
 
-        Ok(host_tsc_now_fence())
+        let guest_admit_tsc = if boot_pins.is_empty() {
+            0
+        } else {
+            host_tsc_now_fence()
+        };
+        Ok(guest_admit_tsc)
     }
 
     /// Boot a warm-origin VM by waking its persistent vCPU threads.
@@ -795,28 +884,22 @@ impl ManagedVm {
     /// persistent threads read, resets vCPU registers, wakes threads via
     /// condvar, collects TIDs, and applies boot pins.
     fn boot_warm(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<u64> {
-        let wake_targets: Vec<(usize, Option<usize>)> =
-            if self.kflux.is_some() && boot_pins.is_empty() {
-                // A zero-core boot under kFlux should leave the VM fully armed but
-                // dormant. kFlux wakeups require a concrete core assignment, so
-                // there is no meaningful "wake everything unpinned" fallback here.
-                Vec::new()
-            } else if boot_pins.is_empty() {
-                (0..self.config.num_vcpus)
-                    .map(|vcpu_id| (vcpu_id, None))
-                    .collect()
-            } else {
-                boot_pins
-                    .iter()
-                    .map(|&(vcpu_id, core_id)| (vcpu_id, Some(core_id)))
-                    .collect()
-            };
+        let wake_targets: Vec<(usize, Option<usize>)> = if boot_pins.is_empty() {
+            // A zero-core boot leaves the VM fully armed but dormant. The
+            // scheduler admits the first vCPU later via the normal wake path.
+            Vec::new()
+        } else {
+            boot_pins
+                .iter()
+                .map(|&(vcpu_id, core_id)| (vcpu_id, Some(core_id)))
+                .collect()
+        };
         let num_vcpus = wake_targets.len();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<usize>();
         let (dormant_ready_tx, dormant_ready_rx) = std::sync::mpsc::channel::<usize>();
         drop(dormant_ready_rx);
 
-        let boot_barrier = if self.kflux.is_none() {
+        let boot_barrier = if self.kflux.is_none() && !wake_targets.is_empty() {
             Some(Arc::new(std::sync::Barrier::new(num_vcpus + 1)))
         } else {
             None
@@ -914,7 +997,7 @@ impl ManagedVm {
                                 core_id,
                                 tid,
                                 error = %std::io::Error::last_os_error(),
-                                "condvar boot-time sched_setaffinity failed"
+                                "condvar explicit boot sched_setaffinity failed"
                             );
                         }
                     }
@@ -952,6 +1035,31 @@ impl ManagedVm {
 
     pub(crate) fn has_persistent_thread(&self, vcpu_id: usize) -> bool {
         self.warm_origin && self.persistent_threads.get(vcpu_id).is_some()
+    }
+
+    pub(crate) fn has_pending_cold_admission_gate(&self, vcpu_id: usize) -> bool {
+        self.cold_admission_gates
+            .get(vcpu_id)
+            .is_some_and(ColdAdmissionGate::is_pending)
+    }
+
+    pub(crate) fn admit_cold_affinity_vcpu(&self, vcpu_id: usize) -> bool {
+        let Some(gate) = self.cold_admission_gates.get(vcpu_id) else {
+            return false;
+        };
+        gate.admit();
+        true
+    }
+
+    pub(crate) fn mark_scheduler_admitted(&mut self) {
+        if self.status != VmStatus::BootPending {
+            return;
+        }
+
+        self.startup_timestamps.guest_admit_tsc = host_tsc_now_fence();
+        self.running_since = Some(Instant::now());
+        self.status = VmStatus::Running;
+        info!(vm_id = self.id, "VM admitted by scheduler");
     }
 
     pub(crate) fn wake_dormant_persistent_vcpu(&self, vcpu_id: usize, core_id: usize) -> bool {
@@ -1192,7 +1300,7 @@ impl ManagedVm {
                 warn!(
                     tid, core_id,
                     error = %std::io::Error::last_os_error(),
-                    "boot-time sched_setaffinity failed"
+                    "explicit boot sched_setaffinity failed"
                 );
                 return false;
             }
@@ -1449,6 +1557,11 @@ impl ManagedVm {
         self.status == VmStatus::Running && !self.shutdown.load(Ordering::Acquire)
     }
 
+    pub fn is_schedulable(&self) -> bool {
+        matches!(self.status, VmStatus::BootPending | VmStatus::Running)
+            && !self.shutdown.load(Ordering::Acquire)
+    }
+
     pub fn net_backend(&self) -> NetBackendHandle {
         self.vm.net_backend()
     }
@@ -1572,6 +1685,9 @@ impl ManagedVm {
     /// Request shutdown of all vCPU threads.
     pub fn request_shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        for gate in &self.cold_admission_gates {
+            gate.abort();
+        }
     }
 
     fn join_vcpu_threads(&mut self) {
@@ -1689,6 +1805,8 @@ impl ManagedVm {
                 VmStatus::Faulted
             } else if self.is_running() {
                 VmStatus::Running
+            } else if self.status == VmStatus::BootPending {
+                VmStatus::BootPending
             } else if self.status == VmStatus::Created {
                 VmStatus::Created
             } else {
@@ -1696,7 +1814,6 @@ impl ManagedVm {
             },
             priority: self.priority,
             guaranteed_cores: self.scheduling.guaranteed_cores,
-            initial_cores: self.scheduling.initial_cores,
             max_cores: self.config.num_vcpus,
             num_vcpus: self.config.num_vcpus,
             memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,

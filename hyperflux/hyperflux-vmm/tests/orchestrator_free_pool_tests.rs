@@ -65,7 +65,6 @@ fn lc_needer(vm_id: usize) -> VmMetrics {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 1,
         },
         2,
         vec![active(0, 10, 50_000, 10), dormant(1)],
@@ -92,10 +91,7 @@ fn be_donor(
     VmMetrics::from_vcpus_with_priority_and_scheduling(
         vm_id,
         VmPriorityClass::BestEffort,
-        VmSchedulingConfig {
-            guaranteed_cores,
-            initial_cores: num_vcpus,
-        },
+        VmSchedulingConfig { guaranteed_cores },
         num_vcpus,
         vcpus,
     )
@@ -179,7 +175,6 @@ fn mixed_pool_and_harvest_on_same_tick() {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 1,
         },
         2,
         vec![active(0, 11, 30_000, 5), dormant(1)],
@@ -299,7 +294,6 @@ fn pool_activation_respects_num_vcpus_ceiling() {
             VmPriorityClass::LatencyCritical,
             VmSchedulingConfig {
                 guaranteed_cores: 1,
-                initial_cores: 1,
             },
             2, // vec has 2 entries but num_vcpus=1 overrides the ceiling
             vec![active(0, 4, 50_000, 10), dormant(1)],

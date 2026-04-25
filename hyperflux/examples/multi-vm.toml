@@ -12,11 +12,9 @@ memory = 64
 elf = "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 2
-initial_cores = 2
 
 [[vm]]
 max_cores = 2
 memory = 64
 elf = "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/many_threads"
 priority = "best-effort"
-initial_cores = 1

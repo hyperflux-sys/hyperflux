@@ -202,8 +202,6 @@ fn create_vm(daemon: &FluxionDaemonHandle, max_vcpus: usize, memory_mb: usize) -
         memory_mb,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
-        initial_cores: None,
-        autostart: false,
     });
     assert!(resp.success, "Create failed: {:?}", resp.message);
 
@@ -340,20 +338,23 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     });
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
 
-    // ── List (running) ──────────────────────────────────────────────────────
-    let list_resp2 = daemon.send_cmd(&ApiCommand::List);
-    assert!(list_resp2.success);
-    let vms2 = list_resp2
-        .data
-        .as_ref()
-        .and_then(|d| d.as_array())
-        .expect("list data after boot");
-    // Status may be "running" or "stopped" (simple_boot exits immediately)
-    let status2 = vms2[0]["status"].as_str().unwrap_or("");
-    assert!(
-        status2 == "running" || status2 == "stopped",
-        "unexpected status after boot: {status2}"
-    );
+    // ── List (scheduler admitted) ───────────────────────────────────────────
+    // Boot arms the VM as BootPending; the dataplane scheduler grants the
+    // first core asynchronously, after which simple_boot may run and exit.
+    let admitted = wait_until(Duration::from_secs(2), || {
+        let list_resp = daemon.send_cmd(&ApiCommand::List);
+        assert!(list_resp.success);
+        let status = list_resp
+            .data
+            .as_ref()
+            .and_then(|d| d.as_array())
+            .and_then(|vms| vms.first())
+            .and_then(|vm| vm.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        status == "running" || status == "stopped"
+    });
+    assert!(admitted, "VM remained boot-pending after boot");
 
     // ── Info ────────────────────────────────────────────────────────────────
     let info_resp = daemon.send_cmd(&ApiCommand::Info);
@@ -481,8 +482,6 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
-        initial_cores: Some(1),
-        autostart: false,
     });
     assert!(
         create_resp.success,
@@ -567,8 +566,6 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
-        initial_cores: None,
-        autostart: false,
     });
     assert!(vm0.success, "Create VM0 failed");
     let vm0_id = vm0.data.as_ref().and_then(|d| d["vm_id"].as_u64()).unwrap() as usize;
@@ -578,8 +575,6 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
-        initial_cores: None,
-        autostart: false,
     });
     assert!(vm1.success, "Create VM1 failed");
     let vm1_id = vm1.data.as_ref().and_then(|d| d["vm_id"].as_u64()).unwrap() as usize;
@@ -676,8 +671,6 @@ fn test_daemon_e2e_net_listener_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
-        initial_cores: Some(1),
-        autostart: false,
     });
     assert!(
         create_resp.success,
@@ -768,9 +761,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
         max_cores: 2,
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
-        guaranteed_cores: 0,
-        initial_cores: Some(1), // only 1 core initially
-        autostart: false,
+        guaranteed_cores: 0, // only 1 core initially
     });
     assert!(
         create_resp.success,
@@ -852,8 +843,6 @@ fn test_daemon_e2e_info_reflects_state() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
-        initial_cores: None,
-        autostart: false,
     });
     assert!(create_resp.success);
 

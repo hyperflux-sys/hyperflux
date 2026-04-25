@@ -162,8 +162,7 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
     # --- Create VM ---
     vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
         --max-cores "${VCPUS}" \
-        --memory    "${MEMORY_MB}" \
-        --autostart 2>/dev/null)" || {
+        --memory    "${MEMORY_MB}" 2>/dev/null)" || {
         printf '[vm-startup][error] iteration %d: hf-ctl create failed\n' "${iter}" >&2
         error_count=$(( error_count + 1 ))
         continue

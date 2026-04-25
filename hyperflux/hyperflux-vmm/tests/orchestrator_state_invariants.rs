@@ -79,7 +79,6 @@ fn lc_needer(vm_id: usize) -> VmMetrics {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 1,
         },
         2, // num_vcpus
         vec![active(0, 10, 50_000, 10), dormant(1)],
@@ -109,10 +108,7 @@ fn be_donor(
     VmMetrics::from_vcpus_with_priority_and_scheduling(
         vm_id,
         VmPriorityClass::BestEffort,
-        VmSchedulingConfig {
-            guaranteed_cores,
-            initial_cores: num_vcpus,
-        },
+        VmSchedulingConfig { guaranteed_cores },
         num_vcpus,
         vcpus,
     )
@@ -240,7 +236,6 @@ fn test_core_conservation_invariant() {
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 1,
-            initial_cores: 2,
         },
         3,
         vec![
@@ -254,7 +249,6 @@ fn test_core_conservation_invariant() {
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 0,
-            initial_cores: 3,
         },
         3,
         vec![
