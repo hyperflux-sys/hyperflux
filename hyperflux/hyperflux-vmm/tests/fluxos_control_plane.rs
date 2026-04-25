@@ -26,6 +26,9 @@ enum ProbeEventKind {
     Armed = 1,
     WakeObserved = 2,
     Completed = 3,
+    MovableProgress = 4,
+    PinnedClosure = 5,
+    PinnedAfterSleep = 6,
 }
 
 impl ProbeEventKind {
@@ -34,6 +37,9 @@ impl ProbeEventKind {
             1 => Some(Self::Armed),
             2 => Some(Self::WakeObserved),
             3 => Some(Self::Completed),
+            4 => Some(Self::MovableProgress),
+            5 => Some(Self::PinnedClosure),
+            6 => Some(Self::PinnedAfterSleep),
             _ => None,
         }
     }
@@ -1414,29 +1420,36 @@ fn test_pinned_tasks_stay_local_and_strand_until_explicit_wake() {
         vm.serial_text()
     );
     assert!(
-        vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.control.vcpu_state(1) == VcpuState::Yielded
+        vm.wait_for_probe_event(Duration::from_secs(2), |event| {
+            event.kind == ProbeEventKind::Armed
         }),
-        "pinned probe secondary vCPU never reached Yielded before the explicit wake. State: {:?}, serial: '{}'",
-        vm.control.vcpu_state(1),
+        "pinned probe did not emit structured armed event. Events: {:?}, serial: '{}'",
+        vm.probe_events(),
         vm.serial_text()
     );
-    vm.publish_wake(1, cores[1]);
+    assert!(
+        vm.wait_for_probe_event(Duration::from_secs(2), |event| {
+            event.kind == ProbeEventKind::PinnedClosure && event.vcpu_id == 0
+        }),
+        "pinned closure did not run on vCPU 0. Events: {:?}, serial: '{}'",
+        vm.probe_events(),
+        vm.serial_text()
+    );
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture
-                .serial_text()
-                .contains("pinned_task_probe: movable vcpu=1")
+            if fixture.control.vcpu_state(1) == VcpuState::Yielded {
+                fixture.publish_wake(1, cores[1]);
+            }
+            fixture.has_probe_event(|event| {
+                event.kind == ProbeEventKind::MovableProgress && event.vcpu_id == 1
+            })
         }),
-        "movable work never resumed on vCPU 1 after explicitly waking it. State: {:?}, serial: '{}'",
+        "movable work never ran on active sibling vCPU 1. State: {:?}, events: {:?}, serial: '{}'",
         vm.control.vcpu_state(1),
+        vm.probe_events(),
         vm.serial_text()
     );
 
-    let movable_markers_before_park = vm
-        .serial_text()
-        .matches("pinned_task_probe: movable vcpu=")
-        .count();
     vm.request_park_with_wake_retry(0, pinned_core, 32)
         .expect("request park on pinned worker vCPU");
     assert!(
@@ -1447,34 +1460,42 @@ fn test_pinned_tasks_stay_local_and_strand_until_explicit_wake() {
         vm.serial_text()
     );
 
+    let event_count_after_park = vm.probe_event_count();
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture
-                .serial_text()
-                .matches("pinned_task_probe: movable vcpu=")
-                .count()
-                > movable_markers_before_park
+            fixture.control.vcpu_state(0) == VcpuState::Parked
+                && fixture.has_probe_event_since(event_count_after_park, |event| {
+                    event.kind == ProbeEventKind::MovableProgress && event.vcpu_id == 1
+                })
         }),
-        "movable work did not continue draining while the pinned vCPU was parked. Serial: '{}'",
+        "movable work did not continue draining while the pinned vCPU was parked. Events: {:?}, serial: '{}'",
+        vm.probe_events(),
         vm.serial_text()
     );
+
+    std::thread::sleep(Duration::from_millis(2_100));
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Parked,
+        "pinned vCPU should remain parked until the explicit wake"
+    );
     assert!(
-        !vm.serial_text()
-            .contains("pinned_task_probe: pinned-after-sleep"),
-        "pinned task should not resume its delayed timer while its bound vCPU is parked. Serial: '{}'",
+        !vm.has_probe_event(|event| event.kind == ProbeEventKind::PinnedAfterSleep),
+        "pinned task should not resume its delayed timer while its bound vCPU is parked. Events: {:?}, serial: '{}'",
+        vm.probe_events(),
         vm.serial_text()
     );
 
     vm.publish_wake(0, pinned_core);
     assert!(
         vm.wait_until(Duration::from_secs(5), |fixture| {
-            fixture
-                .serial_text()
-                .contains("pinned_task_probe: pinned-after-sleep vcpu=0")
-                && fixture.serial_text().contains("pinned_task_probe: success")
+            fixture.has_probe_event(|event| {
+                event.kind == ProbeEventKind::PinnedAfterSleep && event.vcpu_id == 0
+            }) && fixture.serial_text().contains("pinned_task_probe: success")
         }),
-        "pinned task did not resume on its bound vCPU after explicit wake. State: {:?}, serial: '{}'",
+        "pinned task did not resume on its bound vCPU after explicit wake. State: {:?}, events: {:?}, serial: '{}'",
         vm.control.vcpu_state(0),
+        vm.probe_events(),
         vm.serial_text()
     );
 

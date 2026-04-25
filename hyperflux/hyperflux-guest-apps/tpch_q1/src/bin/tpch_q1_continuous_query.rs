@@ -104,20 +104,19 @@ fn metric_to_bytes(m: &PerQueryMetric) -> [u8; 32] {
     b
 }
 
-fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
-    serial_println!(
-        "tpch_q1_continuous_query: listener bound on :{}",
-        Q1_SELFLOOP_DRAIN_PORT
-    );
+fn poll_stop_listener(listener: &TcpListener, shared: &SharedState) {
+    if shared.stop_flag.load(Ordering::Acquire) {
+        return;
+    }
 
-    let stream = match listener.accept() {
-        Ok(s) => s,
+    let stream = match listener.try_accept() {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
         Err(e) => {
             serial_println!("tpch_q1_continuous_query: listener accept failed: {:?}", e);
             return;
         }
     };
-
     let mut buf = [0u8; 1];
     if !recv_exact(&stream, &mut buf) {
         serial_println!("tpch_q1_continuous_query: listener opcode recv failed");
@@ -139,13 +138,16 @@ fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
     *shared.pending_drain_stream.lock() = Some(stream);
 }
 
-fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
+fn worker_body(shared: Arc<SharedState>, worker_id: usize, listener: Option<TcpListener>) {
     let rows_per_worker = shared.ds.rows.div_ceil(shared.n_workers);
     let start_row = worker_id * rows_per_worker;
     let end_row = core::cmp::min(start_row + rows_per_worker, shared.ds.rows);
 
     loop {
         if worker_id == 0 {
+            if let Some(listener) = listener.as_ref() {
+                poll_stop_listener(listener, &shared);
+            }
             let should_stop = shared.stop_flag.load(Ordering::Acquire);
             shared.round_stop.store(should_stop, Ordering::Release);
             if !should_stop {
@@ -261,22 +263,21 @@ fn main() {
     };
 
     let shared = Arc::new(SharedState::new(ds, n_workers, start_tsc));
-    let shared_for_listener = Arc::clone(&shared);
-    let _listener_handle = spawn_closure(Box::new(move || {
-        listener_body(listener, shared_for_listener);
-    }))
-    .expect("spawn listener uThread");
+    serial_println!(
+        "tpch_q1_continuous_query: listener bound on :{}",
+        Q1_SELFLOOP_DRAIN_PORT
+    );
 
     let mut handles: Vec<JoinHandle> = Vec::with_capacity(n_workers - 1);
     for w in 1..n_workers {
         let shared_w = Arc::clone(&shared);
         handles.push(
-            spawn_closure(Box::new(move || worker_body(shared_w, w)))
+            spawn_closure(Box::new(move || worker_body(shared_w, w, None)))
                 .expect("spawn worker uThread"),
         );
     }
 
-    worker_body(Arc::clone(&shared), 0);
+    worker_body(Arc::clone(&shared), 0, Some(listener));
 
     for h in handles {
         h.join();

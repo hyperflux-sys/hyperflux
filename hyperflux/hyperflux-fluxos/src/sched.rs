@@ -38,6 +38,9 @@ pub enum TestProbeEvent {
     Armed = 1,
     WakeObserved = 2,
     Completed = 3,
+    MovableProgress = 4,
+    PinnedClosure = 5,
+    PinnedAfterSleep = 6,
 }
 
 pub fn configure_test_probe_port(port: u16) {
@@ -1407,6 +1410,10 @@ impl Scheduler {
 
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
                 self.write_status_fast(ControlStatus::Running);
+                if !self.sleep_head.is_null() {
+                    core::hint::spin_loop();
+                    continue;
+                }
                 unsafe { asm!("hlt") };
                 continue;
             }
@@ -1536,7 +1543,8 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
         (*thread).set_wait_queue_waiting(false);
     }
     let already_signaled = unsafe { (*thread).park_permit.swap(true, Ordering::AcqRel) };
-    if already_signaled {
+    let state = unsafe { (*thread).state() };
+    if already_signaled && state != ThreadState::Blocked {
         return false;
     }
 
@@ -1545,7 +1553,7 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
     }
 
-    if unsafe { (*thread).state() } == ThreadState::Blocked {
+    if state == ThreadState::Blocked {
         let blocked_owner = unsafe { (*thread).home_vcpu_hint.load(Ordering::Acquire) };
         if blocked_owner < MAX_SUPPORTED_VCPUS {
             let owner_ptr = SCHEDULERS[blocked_owner].load(Ordering::SeqCst);

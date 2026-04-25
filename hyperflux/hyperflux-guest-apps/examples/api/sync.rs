@@ -31,6 +31,8 @@ static CONDVAR_STALE: Condvar = Condvar::new();
 static CONDVAR_STALE_TIMEOUT_DONE: AtomicBool = AtomicBool::new(false);
 static CONDVAR_STALE_WAITER_READY: AtomicBool = AtomicBool::new(false);
 static CONDVAR_STALE_WOKE: AtomicBool = AtomicBool::new(false);
+static CONDVAR_PRE_SIGNALED_READY: Mutex<bool> = Mutex::new(false);
+static CONDVAR_PRE_SIGNALED: Condvar = Condvar::new();
 
 static TIMEOUT_SEMAPHORE: Semaphore = Semaphore::new(0);
 static ACQUIRE_SEMAPHORE: Semaphore = Semaphore::new(0);
@@ -98,6 +100,20 @@ fn condvar_stale_waiter_worker() {
         ready = CONDVAR_STALE.wait(ready);
     }
     CONDVAR_STALE_WOKE.store(true, Ordering::Release);
+}
+
+fn condvar_pre_signaled_worker() {
+    let handle = hyperflux_fluxos::thread::current().unpark_handle();
+    assert!(
+        handle.unpark(),
+        "self-unpark should install a park permit on a running thread"
+    );
+    let ready = CONDVAR_PRE_SIGNALED_READY.lock();
+    let (_ready, timed_out) = CONDVAR_PRE_SIGNALED.wait_timeout(ready, Duration::from_millis(20));
+    assert!(
+        !timed_out.timed_out(),
+        "Condvar::wait_timeout must treat a consumed park permit as a wake"
+    );
 }
 
 fn semaphore_releaser() {
@@ -247,6 +263,10 @@ fn main() {
     );
     condvar_stale_timeout.join();
     condvar_stale_waiter.join();
+
+    let condvar_pre_signaled =
+        spawn(condvar_pre_signaled_worker).expect("pre-signaled condvar worker should spawn");
+    condvar_pre_signaled.join();
 
     assert!(
         TIMEOUT_SEMAPHORE

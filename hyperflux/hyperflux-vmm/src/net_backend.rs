@@ -1334,6 +1334,7 @@ impl NetBackend {
                     delivered = true;
                 } else {
                     listener.accepted.push_back(conn_id);
+                    delivered = true;
                 }
             }
         }
@@ -2190,6 +2191,45 @@ mod tests {
         handle.unregister_vm(7);
         handle.shutdown();
         join.join().unwrap();
+    }
+
+    #[test]
+    fn test_listener_ready_reports_delivery_for_queued_accept() {
+        let mut mem = AlignedMem::new();
+        init_region(mem.as_mut_ptr());
+        let mut backend = NetBackend::new(mem.as_mut_ptr(), mem.len() as u64);
+
+        let mut bind = NetCommand::new(NetCmdKind::Bind, 1);
+        bind.local_port = 0;
+        backend.process_bind(bind);
+        let listener_id = *backend.listeners.keys().next().expect("listener id");
+        let port = backend
+            .listeners
+            .get(&listener_id)
+            .and_then(|listener| listener.listener.local_addr().ok())
+            .map(|addr| addr.port())
+            .expect("listener port");
+
+        let mut listen = NetCommand::new(NetCmdKind::Listen, 2);
+        listen.conn_id = listener_id;
+        backend.process_listen(listen);
+
+        let _client = TcpStream::connect(("127.0.0.1", port)).expect("connect to listener");
+        let delivered = backend.handle_listener_ready(listener_id);
+
+        assert!(
+            delivered,
+            "queued accepted connections must wake zero-core guests even without a pending accept"
+        );
+        assert_eq!(
+            backend
+                .listeners
+                .get(&listener_id)
+                .expect("listener")
+                .accepted
+                .len(),
+            1
+        );
     }
 
     #[test]

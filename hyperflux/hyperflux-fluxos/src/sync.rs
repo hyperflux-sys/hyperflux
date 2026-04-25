@@ -2,7 +2,7 @@ use core::cell::UnsafeCell;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use alloc::sync::Arc;
@@ -539,7 +539,8 @@ impl WaitQueue {
                 return false;
             }
             let registered = unsafe { (*waiter).take_wait_queue_waiting() };
-            if !registered {
+            let blocked = unsafe { (*waiter).state() == crate::thread::ThreadState::Blocked };
+            if !registered && !blocked {
                 continue;
             }
             if crate::sched::unpark_thread(waiter) {
@@ -681,20 +682,25 @@ impl Condvar {
         );
 
         let _guard = ManuallyDrop::new(guard);
-        {
+        let should_park = {
             let mut waiters = self.waiters.waiters.lock();
             mutex.unlock();
             unsafe {
-                if !(*current).consume_park_permit() {
+                if (*current).consume_park_permit() {
+                    false
+                } else {
                     (*current).set_wait_queue_waiting(true);
                     push_waiter(&mut waiters, current);
+                    true
                 }
             }
-        }
+        };
 
-        let _ = crate::sched::park_current(None);
-        unsafe {
-            (*current).set_wait_queue_waiting(false);
+        if should_park {
+            let _ = crate::sched::park_current(None);
+            unsafe {
+                (*current).set_wait_queue_waiting(false);
+            }
         }
         mutex.lock()
     }
@@ -712,21 +718,29 @@ impl Condvar {
         );
 
         let _guard = ManuallyDrop::new(guard);
-        {
+        let should_park = {
             let mut waiters = self.waiters.waiters.lock();
             mutex.unlock();
             unsafe {
-                if !(*current).consume_park_permit() {
+                if (*current).consume_park_permit() {
+                    false
+                } else {
                     (*current).set_wait_queue_waiting(true);
                     push_waiter(&mut waiters, current);
+                    true
                 }
             }
-        }
+        };
 
-        let timed_out = crate::sched::park_current(Some(timeout));
-        unsafe {
-            (*current).set_wait_queue_waiting(false);
-        }
+        let timed_out = if should_park {
+            let timed_out = crate::sched::park_current(Some(timeout));
+            unsafe {
+                (*current).set_wait_queue_waiting(false);
+            }
+            timed_out
+        } else {
+            false
+        };
         (mutex.lock(), WaitTimeoutResult { timed_out })
     }
 
@@ -743,21 +757,29 @@ impl Condvar {
         );
 
         let _guard = ManuallyDrop::new(guard);
-        {
+        let should_wait = {
             let mut waiters = self.waiters.waiters.lock();
             mutex.unlock();
             unsafe {
-                if !(*current).consume_park_permit() {
+                if (*current).consume_park_permit() {
+                    false
+                } else {
                     (*current).set_wait_queue_waiting(true);
                     push_waiter(&mut waiters, current);
+                    true
                 }
             }
-        }
+        };
 
-        let outcome = crate::thread::wait_with_cancel(None, Some(token));
-        unsafe {
-            (*current).set_wait_queue_waiting(false);
-        }
+        let outcome = if should_wait {
+            let outcome = crate::thread::wait_with_cancel(None, Some(token));
+            unsafe {
+                (*current).set_wait_queue_waiting(false);
+            }
+            outcome
+        } else {
+            crate::thread::WaitOutcome::Ready
+        };
         let mutex = mutex.lock();
         if matches!(outcome, crate::thread::WaitOutcome::Cancelled) {
             (mutex, Err(Cancelled))
@@ -780,21 +802,29 @@ impl Condvar {
         );
 
         let _guard = ManuallyDrop::new(guard);
-        {
+        let should_wait = {
             let mut waiters = self.waiters.waiters.lock();
             mutex.unlock();
             unsafe {
-                if !(*current).consume_park_permit() {
+                if (*current).consume_park_permit() {
+                    false
+                } else {
                     (*current).set_wait_queue_waiting(true);
                     push_waiter(&mut waiters, current);
+                    true
                 }
             }
-        }
+        };
 
-        let outcome = crate::thread::wait_with_cancel(Some(timeout), Some(token));
-        unsafe {
-            (*current).set_wait_queue_waiting(false);
-        }
+        let outcome = if should_wait {
+            let outcome = crate::thread::wait_with_cancel(Some(timeout), Some(token));
+            unsafe {
+                (*current).set_wait_queue_waiting(false);
+            }
+            outcome
+        } else {
+            crate::thread::WaitOutcome::Ready
+        };
         let mutex = mutex.lock();
         match outcome {
             crate::thread::WaitOutcome::Cancelled => (mutex, Err(Cancelled)),
@@ -888,11 +918,6 @@ impl Default for Notify {
     }
 }
 
-struct BarrierState {
-    arrived: usize,
-    generation: usize,
-}
-
 pub struct BarrierWaitResult {
     is_leader: bool,
 }
@@ -905,35 +930,30 @@ impl BarrierWaitResult {
 
 pub struct Barrier {
     target: usize,
-    state: Mutex<BarrierState>,
-    condvar: Condvar,
+    arrived: AtomicUsize,
+    generation: AtomicUsize,
 }
 
 impl Barrier {
     pub const fn new(target: usize) -> Self {
         Self {
             target,
-            state: Mutex::new(BarrierState {
-                arrived: 0,
-                generation: 0,
-            }),
-            condvar: Condvar::new(),
+            arrived: AtomicUsize::new(0),
+            generation: AtomicUsize::new(0),
         }
     }
 
     pub fn wait(&self) -> BarrierWaitResult {
-        let mut state = self.state.lock();
-        let generation = state.generation;
-        state.arrived += 1;
-        if state.arrived == self.target {
-            state.arrived = 0;
-            state.generation += 1;
-            self.condvar.notify_all();
+        let generation = self.generation.load(Ordering::Acquire);
+        let arrived = self.arrived.fetch_add(1, Ordering::AcqRel) + 1;
+        if arrived == self.target {
+            self.arrived.store(0, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
             return BarrierWaitResult { is_leader: true };
         }
 
-        while state.generation == generation {
-            state = self.condvar.wait(state);
+        while self.generation.load(Ordering::Acquire) == generation {
+            crate::thread::yield_now();
         }
         BarrierWaitResult { is_leader: false }
     }

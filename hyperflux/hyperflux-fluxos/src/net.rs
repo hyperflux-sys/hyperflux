@@ -7,7 +7,7 @@
 //! - one TX descriptor ring backed by fixed packet buffers
 //! - one RX descriptor ring backed by fixed packet buffers
 //!
-//! The guest keeps timeout-based waits in v1. Inbound RX descriptors are
+//! The guest keeps yield-based polling waits in v1. Inbound RX descriptors are
 //! demultiplexed into guest-local per-connection queues so multi-connection
 //! receive semantics do not depend on the shared RX tail belonging to the
 //! current stream.
@@ -19,14 +19,12 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{self, AtomicU64, Ordering};
-use core::time::Duration;
 
 use hyperflux_common::{
-    NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DESC_RING_LEN,
-    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_QUEUE_FLAG_NEEDS_NOTIFY,
-    NET_REGION_HEADER_OFFSET, NET_RX_PACKET_BASE_IDX, NetCmdKind, NetCommand, NetCompletion,
-    NetCompletionStatus, NetConnEntry, NetDesc, NetError, NetQueueHeader, NetRegionHeader,
-    layout::net_region_base,
+    NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DOORBELL_PORT,
+    NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_QUEUE_FLAG_NEEDS_NOTIFY, NET_REGION_HEADER_OFFSET,
+    NET_RX_PACKET_BASE_IDX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
+    NetConnEntry, NetDesc, NetError, NetQueueHeader, NetRegionHeader, layout::net_region_base,
 };
 
 use crate::sync::Mutex;
@@ -239,7 +237,7 @@ fn wait_for_completion(seq: u32) -> NetCompletion {
                 return completion;
             }
         }
-        let _ = crate::thread::park_timeout(Duration::from_micros(50));
+        crate::thread::yield_now();
     }
 }
 
@@ -290,7 +288,9 @@ fn pump_rx() {
     }
 }
 
-fn issue_command_blocking(setup: impl FnOnce(u32) -> NetCommand) -> Result<NetCompletion, NetError> {
+fn issue_command_blocking(
+    setup: impl FnOnce(u32) -> NetCommand,
+) -> Result<NetCompletion, NetError> {
     let _guard = CMD_LOCK.lock();
     let seq = {
         let mut state_guard = NET_STATE.lock();
@@ -306,7 +306,7 @@ fn issue_command_blocking(setup: impl FnOnce(u32) -> NetCommand) -> Result<NetCo
             break;
         }
         drain_completions();
-        let _ = crate::thread::park_timeout(Duration::from_micros(50));
+        crate::thread::yield_now();
     }
 
     Ok(wait_for_completion(seq))
@@ -474,7 +474,7 @@ impl TcpStream {
                         break;
                     }
                     None => {
-                        let _ = crate::thread::park_timeout(Duration::from_micros(50));
+                        crate::thread::yield_now();
                     }
                 }
             }
@@ -537,7 +537,7 @@ impl TcpStream {
             match self.try_recv(buf)? {
                 Some(read) => return Ok(read),
                 None => {
-                    let _ = crate::thread::park_timeout(Duration::from_micros(50));
+                    crate::thread::yield_now();
                 }
             }
         }
@@ -603,7 +603,7 @@ impl Drop for TcpStream {
                     port_out_u16(NET_DOORBELL_PORT, 0);
                     break;
                 }
-                let _ = crate::thread::park_timeout(Duration::from_micros(50));
+                crate::thread::yield_now();
             }
             let _ = issue_command_blocking(|seq| {
                 let mut cmd = NetCommand::new(NetCmdKind::Close, seq);
@@ -643,7 +643,7 @@ impl TcpListener {
             match self.try_accept()? {
                 Some(stream) => return Ok(stream),
                 None => {
-                    let _ = crate::thread::park_timeout(Duration::from_micros(50));
+                    crate::thread::yield_now();
                 }
             }
         }
@@ -690,8 +690,14 @@ pub fn init_net(memory_size: u64) {
             "host/guest net ABI mismatch"
         );
 
-        ptr::write_volatile(command_ring_header(), NetQueueHeader::new(NET_CTRL_RING_LEN));
-        ptr::write_volatile(completion_ring_header(), NetQueueHeader::new(NET_CTRL_RING_LEN));
+        ptr::write_volatile(
+            command_ring_header(),
+            NetQueueHeader::new(NET_CTRL_RING_LEN),
+        );
+        ptr::write_volatile(
+            completion_ring_header(),
+            NetQueueHeader::new(NET_CTRL_RING_LEN),
+        );
         ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
         ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
 
