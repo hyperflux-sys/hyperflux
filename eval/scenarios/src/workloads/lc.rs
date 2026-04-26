@@ -545,6 +545,9 @@ impl Workload for LcWorkload {
                         ) {
                             Ok(s) => s,
                             Err(e) => {
+                                if should_stop(&ctx_t, deadline) {
+                                    break 'outer;
+                                }
                                 // The persistent connection dropped
                                 // (guest restarted mid-scenario, TCP
                                 // reset, ...). Try ONE reconnect; if
@@ -575,6 +578,9 @@ impl Workload for LcWorkload {
                                 ) {
                                     Ok(s) => s,
                                     Err(e3) => {
+                                        if should_stop(&ctx_t, deadline) {
+                                            break 'outer;
+                                        }
                                         let mut slot =
                                             first_error.lock().unwrap();
                                         if slot.is_none() {
@@ -621,7 +627,8 @@ impl Workload for LcWorkload {
 
         let emitted = total_emitted.load(std::sync::atomic::Ordering::Relaxed);
         let dropped_late = total_dropped_late.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(msg) = first_error.into_inner().unwrap() {
+        let terminal_error = first_error.into_inner().unwrap();
+        if let Some(msg) = &terminal_error {
             eprintln!("[lc] {msg}; remaining drivers stopped at deadline");
         }
 
@@ -643,7 +650,11 @@ impl Workload for LcWorkload {
         );
         // No per-adapter flush — orchestrator owns the shared sink
         // and flushes during `finalize_snapshot`.
-        Ok(())
+        if let Some(msg) = terminal_error {
+            Err(WorkloadError::Other(msg))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -739,6 +750,7 @@ fn send_request_on_stream(
             let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
 
             let rid = u64::from_le_bytes(reply[0..8].try_into().unwrap()) as u32;
+            validate_reply_id(pattern, request_id, rid)?;
             let accept_tsc = u64::from_le_bytes(reply[8..16].try_into().unwrap());
             let compute_start_tsc = u64::from_le_bytes(reply[16..24].try_into().unwrap());
             let compute_end_tsc = u64::from_le_bytes(reply[24..32].try_into().unwrap());
@@ -765,28 +777,24 @@ fn send_request_on_stream(
             let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
 
             let rid = u64::from_le_bytes(reply[0..8].try_into().unwrap()) as u32;
+            validate_reply_id(pattern, request_id, rid)?;
             let _accept_tsc = u64::from_le_bytes(reply[8..16].try_into().unwrap());
             let enqueue_tsc = u64::from_le_bytes(reply[16..24].try_into().unwrap());
             let dequeue_tsc = u64::from_le_bytes(reply[24..32].try_into().unwrap());
-            let compute_start_tsc = u64::from_le_bytes(reply[32..40].try_into().unwrap());
-            // Compute-end TSC is emitted by the guest but unused here
-            // — the Pattern B `WorkloadMetric` derivation uses
-            // dequeue_tsc as exec_start and compute_start_tsc as
-            // exec_end (see `build_workload_metric` mapping notes).
-            let _compute_end_tsc = u64::from_le_bytes(reply[40..48].try_into().unwrap());
+            let _compute_start_tsc = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+            let compute_end_tsc = u64::from_le_bytes(reply[40..48].try_into().unwrap());
             let reply_done_tsc = u64::from_le_bytes(reply[48..56].try_into().unwrap());
 
             // For Pattern B, overload `RequestSample` to carry the
-            // 7-TSC guest-domain fields. `accept_tsc` is reused to
-            // store `enqueue_tsc` so `build_workload_metric` can map
-            // cleanly without adding a second sample struct (the
-            // 7-TSC reply's `accept_tsc` is unused by the canonical
-            // `WorkloadMetric`).
+            // WorkloadMetric fields: enqueue -> submit, dequeue ->
+            // exec_start, compute_end -> exec_end. The true
+            // compute_start_tsc is present in the wire reply but not
+            // representable in the v1 WorkloadMetric schema.
             RequestSample {
                 request_id: rid,
                 accept_tsc: enqueue_tsc,
-                compute_start_tsc,
-                compute_end_tsc: dequeue_tsc, // overloaded — see build_workload_metric
+                compute_start_tsc: dequeue_tsc,
+                compute_end_tsc,
                 reply_done_tsc,
                 host_submit_ns,
                 host_reply_recv_ns,
@@ -796,6 +804,17 @@ fn send_request_on_stream(
         }
     };
     Ok(sample)
+}
+
+fn validate_reply_id(pattern: LcPattern, expected: u32, actual: u32) -> Result<(), String> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(format!(
+            "reply id mismatch for {:?}: sent request_id={} but reply echoed {}",
+            pattern, expected, actual
+        ))
+    }
 }
 
 /// Build a `WorkloadMetric` from a sample. TSC field mapping is the
@@ -822,19 +841,12 @@ fn build_workload_metric(pattern: LcPattern, sample: &RequestSample) -> Workload
             rtt_ns: sample.rtt_ns,
             // Pattern-B mapping:
             // submit_tsc     = enqueue_tsc      (stored in sample.accept_tsc)
-            // exec_start_tsc = dequeue_tsc      (stored in sample.compute_end_tsc)
-            // exec_end_tsc   = compute_end_tsc  (not stored — reuse reply's
-            //                                    compute_end_tsc via
-            //                                    sample.compute_start_tsc slot)
+            // exec_start_tsc = dequeue_tsc      (stored in sample.compute_start_tsc)
+            // exec_end_tsc   = compute_end_tsc  (stored in sample.compute_end_tsc)
             // reply_tsc      = reply_done_tsc
-            //
-            // The overloading in send_request_on_stream (Pattern B arm)
-            // puts enqueue → accept_tsc and dequeue → compute_end_tsc, and
-            // the true compute_end_tsc into compute_start_tsc. The
-            // mapping below unwinds that.
             submit_tsc: sample.accept_tsc,
-            exec_start_tsc: sample.compute_end_tsc,
-            exec_end_tsc: sample.compute_start_tsc,
+            exec_start_tsc: sample.compute_start_tsc,
+            exec_end_tsc: sample.compute_end_tsc,
             reply_tsc: sample.reply_done_tsc,
         },
     }
@@ -1008,11 +1020,39 @@ mod tests {
 
     #[test]
     fn tsc_hz_maps_to_iterations_per_microsecond() {
-        assert_eq!(
-            iterations_per_us_from_tsc_hz(2_412_762_000),
-            Some(2_413)
-        );
+        assert_eq!(iterations_per_us_from_tsc_hz(2_412_762_000), Some(2_413));
         assert_eq!(iterations_per_us_from_tsc_hz(0), None);
+    }
+
+    #[test]
+    fn reply_id_validation_rejects_stale_replies() {
+        assert!(validate_reply_id(LcPattern::A, 42, 42).is_ok());
+        let err = validate_reply_id(LcPattern::B, 42, 41).unwrap_err();
+        assert!(
+            err.contains("sent request_id=42") && err.contains("echoed 41"),
+            "error should include both ids, got {err}"
+        );
+    }
+
+    #[test]
+    fn pattern_b_metric_uses_compute_end_not_compute_start() {
+        let sample = RequestSample {
+            request_id: 7,
+            accept_tsc: 100,        // enqueue_tsc
+            compute_start_tsc: 200, // dequeue_tsc
+            compute_end_tsc: 400,   // compute_end_tsc
+            reply_done_tsc: 500,
+            host_submit_ns: 0,
+            host_reply_recv_ns: 0,
+            host_submit_tsc: 0,
+            rtt_ns: 1234,
+        };
+
+        let metric = build_workload_metric(LcPattern::B, &sample);
+        assert_eq!(metric.submit_tsc, 100);
+        assert_eq!(metric.exec_start_tsc, 200);
+        assert_eq!(metric.exec_end_tsc, 400);
+        assert_eq!(metric.reply_tsc, 500);
     }
 
     #[test]

@@ -138,15 +138,6 @@ const WORKER_POLL_MS: u64 = 10;
 /// the main uThread doesn't starve readers or workers of vCPU time.
 const ACCEPT_POLL_US: u64 = 100;
 
-/// Per-recv poll cadence inside the connection-reader loop.
-const RECV_POLL_US: u64 = 50;
-
-/// Idle-window duration between a request and the next header. See
-/// the matching docstring in `lc_microservice_pattern_a.rs` for the
-/// sizing rationale — 50 ms is generous against 8× offered-load
-/// scenarios while keeping legacy-smoke FIN latency bounded.
-const IDLE_TIMEOUT_US: u64 = 50_000;
-
 /// Drain completed connection-reader handles when the pending vec reaches
 /// this size. Same rationale as Pattern A's `HANDLE_DRAIN_THRESHOLD`.
 const READER_DRAIN_THRESHOLD: usize = 64;
@@ -365,78 +356,32 @@ fn supervisor_loop(
 /// for downstream queue-wait analysis.
 fn connection_reader_loop(
     stream: Arc<TcpStream>,
-    connection_accept_tsc: u64,
     sender: mpsc::Sender<Request>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let recv_poll = Duration::from_micros(RECV_POLL_US);
-    let idle_poll_count: u64 = IDLE_TIMEOUT_US / RECV_POLL_US;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
         }
-        // Read next header with an idle-cutoff — see matching commentary
-        // in `lc_microservice_pattern_a.rs::connection_reader_loop`.
+        // Read exactly one request header. Persistent scenario drivers keep
+        // connections open between requests, so this must block instead of
+        // treating ordinary low-load gaps as connection teardown.
         let mut header = [0u8; 8];
         let mut received = 0;
-        let mut idle_polls: u64 = 0;
-        let mut exit = false;
         while received < header.len() {
-            if received == 0 {
-                match stream.try_recv(&mut header[..]) {
-                    Ok(Some(0)) => {
-                        exit = true;
-                        break;
-                    }
-                    Ok(Some(n)) => {
-                        received = n;
-                    }
-                    Ok(None) => {
-                        if idle_polls >= idle_poll_count {
-                            exit = true;
-                            break;
-                        }
-                        idle_polls = idle_polls.saturating_add(1);
-                        let _ = park_timeout(recv_poll);
-                    }
-                    Err(e) => {
-                        serial_println!(
-                            "lc_microservice_pattern_b: reader try_recv failed: {:?}",
-                            e
-                        );
-                        exit = true;
-                        break;
-                    }
+            match stream.recv(&mut header[received..]) {
+                Ok(0) => return,
+                Ok(n) => {
+                    received += n;
                 }
-            } else {
-                match stream.recv(&mut header[received..]) {
-                    Ok(0) => {
-                        exit = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        received += n;
-                    }
-                    Err(e) => {
-                        serial_println!("lc_microservice_pattern_b: reader recv failed: {:?}", e);
-                        exit = true;
-                        break;
-                    }
+                Err(e) => {
+                    serial_println!("lc_microservice_pattern_b: reader recv failed: {:?}", e);
+                    return;
                 }
             }
         }
-        if exit {
-            return;
-        }
 
-        // Use the connection-scoped accept_tsc captured in main (at
-        // `try_accept()` return) rather than a per-request TSC post
-        // header-read. Preserves the legacy Pattern-B smoke test
-        // semantics where `accept_tsc → reply_done_tsc` spans the
-        // header-read + enqueue + dequeue + compute + reply window
-        // — the SANITY_P50_LOWER = 30 k threshold depends on the
-        // header-read portion being included.
-        let accept_tsc = connection_accept_tsc;
+        let accept_tsc = read_tsc_serialized();
         let iterations = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
         let request_id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
 
@@ -580,21 +525,11 @@ fn main() {
             None => break,
         };
 
-        // Capture the connection's accept TSC here (at `try_accept()`
-        // return in the accept thread), not in the reader post-header-
-        // read. Keeps legacy Pattern-B smoke-test semantics intact —
-        // see commentary in `connection_reader_loop`.
-        let connection_accept_tsc = read_tsc_serialized();
         let stream = Arc::new(stream);
         let sender_for_reader = sender.clone();
         let shutdown_for_reader = shutdown.clone();
         match spawn_closure(Box::new(move || {
-            connection_reader_loop(
-                stream,
-                connection_accept_tsc,
-                sender_for_reader,
-                shutdown_for_reader,
-            );
+            connection_reader_loop(stream, sender_for_reader, shutdown_for_reader);
         })) {
             Ok(handle) => {
                 reader_handles.push(handle);

@@ -96,35 +96,6 @@ const HANDLE_DRAIN_THRESHOLD: usize = 64;
 /// the main uThread doesn't starve spawned readers of vCPU time.
 const ACCEPT_POLL_US: u64 = 100;
 
-/// Per-recv poll cadence inside the connection-reader loop. We use
-/// `try_recv` rather than the blocking `recv` so the reader can
-/// time-bound its idle wait between requests (see `IDLE_TIMEOUT_US`).
-const RECV_POLL_US: u64 = 50;
-
-/// Idle-window duration between a reply and the next request header.
-/// After every reply the reader tolerates up to this much idle time
-/// waiting for another header; if no byte arrives, the reader exits
-/// and `Drop` on the stream sends FIN to the peer.
-///
-/// This is the mechanism that keeps legacy one-shot drivers
-/// (`tests/lc_pattern_a_driver.rs`, which open-write-read-close one
-/// connection per request) green: without an idle cutoff, those
-/// drivers would sit on `stream.read(&mut eof)` for the full 30 s
-/// `read_timeout` waiting for a FIN that never comes, collapsing the
-/// whole smoke test to a handful of requests before hitting the
-/// 120 s host-client deadline.
-///
-/// Sized generously against the canonical scenario workload. Each
-/// driver thread at 1 kQPS (low phase) has a 1 ms inter-arrival; at
-/// 8× offered-over-served overload the effective per-connection gap
-/// can balloon to 5–10 ms. 50 ms gives a comfortable margin without
-/// bloating the legacy-smoke FIN latency (50 ms × 200 requests = 10 s,
-/// well within the 120 s host-client deadline). When this does fire
-/// — e.g., scenario tail after all drivers exit — the host-side
-/// reconnect-once path in `eval/scenarios/src/workloads/lc.rs`
-/// re-opens the connection transparently.
-const IDLE_TIMEOUT_US: u64 = 50_000;
-
 /// `synthetic_compute` is intentionally yield-free to match the
 /// skeleton and calibration binaries and to avoid amplifying the cooperative
 /// scheduler's per-yield cost on 1-vCPU legacy-smoke runs (which has
@@ -166,105 +137,33 @@ fn synthetic_compute(iterations: u32) -> u64 {
 /// this point captures. For legacy one-shot callers the distinction
 /// is microseconds (negligible against the smoke tests' generous
 /// sanity bounds of 5 M–10 M cycles).
-fn connection_reader_loop(
-    stream: TcpStream,
-    connection_accept_tsc: u64,
-    shutdown: Arc<AtomicBool>,
-) {
-    let recv_poll = Duration::from_micros(RECV_POLL_US);
-    let idle_poll_count: u64 = IDLE_TIMEOUT_US / RECV_POLL_US;
+fn connection_reader_loop(stream: TcpStream, shutdown: Arc<AtomicBool>) {
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
         }
-        // Read 8-byte request header with an idle-cutoff: if no byte
-        // has arrived within `IDLE_TIMEOUT_US` of the previous reply
-        // (received == 0) the reader exits and Drop sends FIN to the
-        // peer. This keeps legacy one-shot drivers green (their
-        // post-reply `stream.read(eof)` wakes on the FIN instead of
-        // hitting the 30 s read_timeout). Once the first header byte
-        // has arrived we drop back to a classic blocking recv for the
-        // remaining bytes — a partial header means the peer is
-        // committed to this request.
+        // Read exactly one request header. Persistent scenario drivers keep
+        // the stream open between requests, so timing out here would turn
+        // ordinary low-load gaps into reconnect churn and can leave stale
+        // headers behind if a connection id is reused. Legacy one-shot tests
+        // half-close their write side after sending the header, so the next
+        // loop observes EOF immediately after the reply.
         let mut header = [0u8; 8];
         let mut received = 0;
-        let mut idle_polls: u64 = 0;
-        let mut exit = false;
         while received < header.len() {
-            if received == 0 {
-                match stream.try_recv(&mut header[..]) {
-                    Ok(Some(0)) => {
-                        exit = true;
-                        break;
-                    }
-                    Ok(Some(n)) => {
-                        received = n;
-                    }
-                    Ok(None) => {
-                        if idle_polls >= idle_poll_count {
-                            // Idle cutoff expired with no new request
-                            // header. Exit the reader so Drop can FIN
-                            // the stream.
-                            exit = true;
-                            break;
-                        }
-                        idle_polls = idle_polls.saturating_add(1);
-                        let _ = park_timeout(recv_poll);
-                    }
-                    Err(e) => {
-                        serial_println!(
-                            "lc_microservice_pattern_a: reader try_recv failed: {:?}",
-                            e
-                        );
-                        exit = true;
-                        break;
-                    }
+            match stream.recv(&mut header[received..]) {
+                Ok(0) => return,
+                Ok(n) => {
+                    received += n;
                 }
-            } else {
-                match stream.recv(&mut header[received..]) {
-                    Ok(0) => {
-                        exit = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        received += n;
-                    }
-                    Err(e) => {
-                        serial_println!("lc_microservice_pattern_a: reader recv failed: {:?}", e);
-                        exit = true;
-                        break;
-                    }
+                Err(e) => {
+                    serial_println!("lc_microservice_pattern_a: reader recv failed: {:?}", e);
+                    return;
                 }
             }
         }
-        if exit {
-            // Subsume any partial-header bytes (received > 0 && < 8)
-            // under the same exit — if the peer committed to a header
-            // but never delivered it, treating the connection as done
-            // is safer than blocking indefinitely.
-            return;
-        }
 
-        // Use the connection-scoped accept_tsc captured at
-        // `listener.try_accept()` return in main. This preserves the
-        // original semantics for the legacy one-shot smoke tests (where
-        // each connection carries one request, so the connection-accept
-        // TSC IS the per-request "just-before-compute" TSC) and folds
-        // the header-read cost into the emitted `accept_tsc → reply`
-        // window. Under persistent connections, subsequent requests on
-        // the same connection share this TSC, which downstream tooling
-        // treats as "arrival at the listener" rather than
-        // "per-request service entry" — the original semantics
-        // for Pattern A's `exec_start_tsc`.
-        //
-        // Same-vCPU assumption applies as in the original spawn-per-
-        // request design: `rdtscp` is a per-CPU counter, so a reader
-        // uThread that migrates mid-closure (Movable placement) can
-        // observe underflow in `reply_done - accept`. For the compute
-        // ranges we use (30 k iterations ≈ 30 k cycles) migration is
-        // rare and the downstream sanity bounds catch pathological
-        // cases.
-        let accept_tsc = connection_accept_tsc;
+        let accept_tsc = read_tsc_serialized();
 
         let iterations = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
         let request_id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
@@ -382,16 +281,9 @@ fn main() {
             None => break,
         };
 
-        // Capture the connection's accept TSC here (at
-        // `try_accept()` return in the accept thread) rather than
-        // inside the reader uThread post-header-read. Keeps legacy
-        // smoke-test semantics intact: `accept_tsc → reply_done_tsc`
-        // spans the header-read + spawn + compute + reply window,
-        // matching the original SANITY_P50_LOWER = 30 k lower bound.
-        let connection_accept_tsc = read_tsc_serialized();
         let shutdown_for_reader = shutdown.clone();
         match spawn_closure(Box::new(move || {
-            connection_reader_loop(stream, connection_accept_tsc, shutdown_for_reader);
+            connection_reader_loop(stream, shutdown_for_reader);
         })) {
             Ok(handle) => {
                 handles.push(handle);

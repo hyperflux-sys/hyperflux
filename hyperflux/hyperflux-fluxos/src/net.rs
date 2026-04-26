@@ -45,6 +45,7 @@ static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
 struct QueuedPacket {
     data: Vec<u8>,
     flags: u16,
+    offset: usize,
 }
 
 struct NetState {
@@ -277,6 +278,7 @@ fn pump_rx() {
             state.rx_queues[index].push_back(QueuedPacket {
                 data,
                 flags: desc.flags,
+                offset: 0,
             });
         }
 
@@ -285,6 +287,45 @@ fn pump_rx() {
         unsafe {
             ptr::write_volatile(&mut (*ring).tail, next_tail);
         }
+    }
+}
+
+fn recv_from_packet_queue(queue: &mut VecDeque<QueuedPacket>, buf: &mut [u8]) -> Option<usize> {
+    loop {
+        let packet = queue.front_mut()?;
+
+        if packet.offset >= packet.data.len() {
+            let flags = packet.flags;
+            queue.pop_front();
+            if (flags & hyperflux_common::PKT_FLAG_FIN) != 0 {
+                return Some(0);
+            }
+            continue;
+        }
+
+        let available = packet.data.len() - packet.offset;
+        let copy_len = core::cmp::min(available, buf.len());
+        let start = packet.offset;
+        let end = start + copy_len;
+        buf[..copy_len].copy_from_slice(&packet.data[start..end]);
+        packet.offset = end;
+
+        if packet.offset >= packet.data.len()
+            && (packet.flags & hyperflux_common::PKT_FLAG_FIN) == 0
+        {
+            queue.pop_front();
+        }
+        return Some(copy_len);
+    }
+}
+
+fn clear_rx_queue(conn_id: u32) {
+    let Ok(index) = conn_index(conn_id) else {
+        return;
+    };
+    let mut state_guard = NET_STATE.lock();
+    if let Some(state) = state_guard.as_mut() {
+        state.rx_queues[index].clear();
     }
 }
 
@@ -554,15 +595,7 @@ impl TcpStream {
         let state = state_guard
             .as_mut()
             .expect("network state must be initialized before use");
-        if let Some(packet) = state.rx_queues[index].pop_front() {
-            let copy_len = core::cmp::min(packet.data.len(), buf.len());
-            buf[..copy_len].copy_from_slice(&packet.data[..copy_len]);
-            if (packet.flags & hyperflux_common::PKT_FLAG_FIN) != 0 && packet.data.is_empty() {
-                return Ok(Some(0));
-            }
-            return Ok(Some(copy_len));
-        }
-        Ok(None)
+        Ok(recv_from_packet_queue(&mut state.rx_queues[index], buf))
     }
 
     pub fn close(self) {
@@ -576,6 +609,7 @@ impl TcpStream {
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        clear_rx_queue(self.conn_id);
         let _ = (|| -> Result<(), NetError> {
             let _guard = TX_LOCK.lock();
             let ring = tx_ring_header();
@@ -708,4 +742,62 @@ pub fn init_net(memory_size: u64) {
 
     let mut state_guard = NET_STATE.lock();
     *state_guard = Some(NetState::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::VecDeque;
+    use alloc::vec;
+
+    #[test]
+    fn recv_preserves_unread_packet_bytes() {
+        let mut queue = VecDeque::new();
+        queue.push_back(QueuedPacket {
+            data: vec![1, 2, 3, 4, 5],
+            flags: 0,
+            offset: 0,
+        });
+
+        let mut first = [0u8; 2];
+        assert_eq!(recv_from_packet_queue(&mut queue, &mut first), Some(2));
+        assert_eq!(first, [1, 2]);
+        assert_eq!(queue.len(), 1);
+
+        let mut second = [0u8; 4];
+        assert_eq!(recv_from_packet_queue(&mut queue, &mut second), Some(3));
+        assert_eq!(&second[..3], &[3, 4, 5]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn recv_reports_fin_after_buffered_data_is_consumed() {
+        let mut queue = VecDeque::new();
+        queue.push_back(QueuedPacket {
+            data: vec![9, 8, 7],
+            flags: hyperflux_common::PKT_FLAG_FIN,
+            offset: 0,
+        });
+
+        let mut buf = [0u8; 8];
+        assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), Some(3));
+        assert_eq!(&buf[..3], &[9, 8, 7]);
+        assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), Some(0));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn clearing_rx_queue_drops_stale_connection_bytes() {
+        let mut queue = VecDeque::new();
+        queue.push_back(QueuedPacket {
+            data: vec![42],
+            flags: 0,
+            offset: 0,
+        });
+
+        queue.clear();
+
+        let mut buf = [0u8; 1];
+        assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), None);
+    }
 }

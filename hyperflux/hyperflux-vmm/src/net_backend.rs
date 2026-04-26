@@ -28,6 +28,11 @@ const POLL_READ_EVENTS: u32 =
 /// deferred-write buffer waiting on kernel send-buffer headroom.
 const POLL_READ_WRITE_EVENTS: u32 = POLL_READ_EVENTS | libc::EPOLLOUT as u32;
 
+/// Event mask used after the host peer has half-closed its write side.
+/// At that point there is no more inbound data to read, but buffered
+/// guest-to-host bytes may still need EPOLLOUT progress.
+const POLL_WRITE_EVENTS: u32 = (libc::EPOLLOUT | libc::EPOLLERR | libc::EPOLLHUP) as u32;
+
 pub type NetBackendHandle = Arc<Mutex<NetBackend>>;
 pub type NetWakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -447,6 +452,10 @@ struct HostConnection {
     /// as soon as `pending_write` drains. Set by `drain_tx` when a
     /// FIN descriptor arrives while a write is still pending.
     close_after_flush: bool,
+    /// Host socket read side has observed EOF from the peer. This is a
+    /// TCP half-close, not a full connection close: the guest may still
+    /// send a reply before it closes its own side.
+    read_closed: bool,
 }
 
 impl HostConnection {
@@ -455,6 +464,7 @@ impl HostConnection {
             stream,
             pending_write: VecDeque::new(),
             close_after_flush: false,
+            read_closed: false,
         }
     }
 }
@@ -478,7 +488,6 @@ pub struct NetBackend {
     pending_completions: VecDeque<NetCompletion>,
     pending_rx: VecDeque<PendingRx>,
     next_conn_id: u32,
-    free_conn_ids: Vec<u32>,
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
     net_region_base: u64,
@@ -501,7 +510,6 @@ impl NetBackend {
             pending_completions: VecDeque::new(),
             pending_rx: VecDeque::new(),
             next_conn_id: 1,
-            free_conn_ids: Vec::new(),
             guest_mem_base,
             guest_mem_size,
             net_region_base,
@@ -603,9 +611,6 @@ impl NetBackend {
     }
 
     fn alloc_conn_id(&mut self) -> Result<u32, GuestNetError> {
-        if let Some(id) = self.free_conn_ids.pop() {
-            return Ok(id);
-        }
         if self.next_conn_id > hyperflux_common::NET_MAX_CONNS {
             return Err(GuestNetError::TooManyConns);
         }
@@ -614,10 +619,11 @@ impl NetBackend {
         Ok(id)
     }
 
-    fn free_conn_id(&mut self, conn_id: u32) {
-        if conn_id != 0 {
-            self.free_conn_ids.push(conn_id);
-        }
+    fn free_conn_id(&mut self, _conn_id: u32) {
+        // Intentionally no-op. The net ABI identifies packets only by conn_id,
+        // with no generation/epoch. Reusing an id within one VM lifetime can
+        // route a late TX descriptor from an old guest TcpStream into a new
+        // host socket with the same id.
     }
 
     fn set_conn_entry(
@@ -1311,10 +1317,11 @@ impl NetBackend {
             // bytes need EPOLLOUT so the reactor wakes us when the kernel
             // has send-buffer headroom; the mask drops back to
             // read-only once the buffer drains (see `flush_pending_write`).
-            let events = if connection.pending_write.is_empty() {
-                POLL_READ_EVENTS
-            } else {
-                POLL_READ_WRITE_EVENTS
+            let events = match (connection.read_closed, connection.pending_write.is_empty()) {
+                (true, true) => continue,
+                (true, false) => POLL_WRITE_EVENTS,
+                (false, true) => POLL_READ_EVENTS,
+                (false, false) => POLL_READ_WRITE_EVENTS,
             };
             regs.push(NetPollRegistration {
                 fd: connection.stream.as_raw_fd(),
@@ -1411,6 +1418,9 @@ impl NetBackend {
                 let Some(connection) = self.connections.get_mut(&conn_id) else {
                     return delivered;
                 };
+                if connection.read_closed {
+                    return delivered;
+                }
                 connection.stream.read(&mut buf)
             };
 
@@ -1418,7 +1428,9 @@ impl NetBackend {
                 Ok(0) => {
                     self.queue_rx_packet(conn_id, PKT_FLAG_FIN, &[]);
                     delivered |= self.flush_pending_rx();
-                    should_remove = true;
+                    if let Some(connection) = self.connections.get_mut(&conn_id) {
+                        connection.read_closed = true;
+                    }
                     break;
                 }
                 Ok(n) => {
@@ -1739,6 +1751,135 @@ mod tests {
         };
         let data = unsafe { std::slice::from_raw_parts(buf_ptr, 5) };
         assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn test_peer_half_close_keeps_connection_for_guest_reply() {
+        use std::net::Shutdown;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        init_region(mem.as_mut_ptr());
+        let ptr = mem.as_mut_ptr();
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        backend.process_connect(NetCommand {
+            seq: 1,
+            kind: NetCmdKind::Connect as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: 0,
+            remote_ip: 0x7F00_0001,
+            remote_port: port,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        });
+        let (mut host_stream, _) = listener.accept().unwrap();
+        let conn_id = backend.connections.keys().copied().next().unwrap();
+
+        host_stream.write_all(b"request").unwrap();
+        host_stream.shutdown(Shutdown::Write).unwrap();
+
+        assert!(backend.handle_connection_ready(conn_id));
+        assert!(backend.handle_connection_ready(conn_id));
+        let connection = backend.connections.get(&conn_id).unwrap();
+        assert!(
+            connection.read_closed,
+            "peer write-half close should not remove the connection"
+        );
+
+        let tx_ring = unsafe {
+            &mut *(ptr.add((NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize) as *mut NetQueueHeader)
+        };
+        let slot = unsafe {
+            &mut *(ptr.add(
+                (NET_REGION_BASE + NET_TX_QUEUE_OFFSET) as usize
+                    + core::mem::size_of::<NetQueueHeader>(),
+            ) as *mut NetDesc)
+        };
+        let reply = b"reply";
+        unsafe {
+            ptr::copy_nonoverlapping(
+                reply.as_ptr(),
+                ptr.add((NET_REGION_BASE + hyperflux_common::NET_PACKET_ARENA_OFFSET) as usize),
+                reply.len(),
+            );
+        }
+        *slot = NetDesc {
+            seq: 0,
+            conn_id,
+            buf_idx: 0,
+            len: reply.len() as u16,
+            flags: 0,
+            _reserved: [0u8; 16],
+        };
+        tx_ring.head = 1;
+        backend.drain_tx();
+
+        let mut buf = [0u8; 5];
+        host_stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, reply);
+    }
+
+    #[test]
+    fn test_connection_ids_are_not_reused_after_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut mem = AlignedMem::new();
+        init_region(mem.as_mut_ptr());
+        let ptr = mem.as_mut_ptr();
+        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+
+        backend.process_connect(NetCommand {
+            seq: 1,
+            kind: NetCmdKind::Connect as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: 0,
+            remote_ip: 0x7F00_0001,
+            remote_port: port,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        });
+        let (_first_peer, _) = listener.accept().unwrap();
+        let first_id = backend.connections.keys().copied().next().unwrap();
+
+        backend.process_close(NetCommand {
+            seq: 2,
+            kind: NetCmdKind::Close as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: first_id,
+            remote_ip: 0,
+            remote_port: 0,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        });
+
+        backend.process_connect(NetCommand {
+            seq: 3,
+            kind: NetCmdKind::Connect as u8,
+            proto: 0,
+            backlog: 0,
+            shutdown_how: 0,
+            conn_id: 0,
+            remote_ip: 0x7F00_0001,
+            remote_port: port,
+            local_port: 0,
+            _reserved: [0u8; 12],
+        });
+        let (_second_peer, _) = listener.accept().unwrap();
+        let second_id = backend.connections.keys().copied().next().unwrap();
+
+        assert!(
+            second_id > first_id,
+            "conn_id should advance rather than reuse a stale id"
+        );
     }
 
     /// Shrink a stream's SO_SNDBUF to the smallest value the kernel

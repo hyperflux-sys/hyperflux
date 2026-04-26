@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
@@ -146,6 +146,9 @@ fn send_one_request_pattern_b(
     let host_submit_ns = driver_start.elapsed().as_nanos() as u64;
     stream.write_all(&header).expect("write request header");
     stream.flush().expect("flush request header");
+    stream
+        .shutdown(Shutdown::Write)
+        .expect("shutdown request write side");
 
     let mut reply = [0u8; 56];
     stream.read_exact(&mut reply).expect("read reply");
@@ -162,6 +165,47 @@ fn send_one_request_pattern_b(
     let compute_start_tsc = u64::from_le_bytes(reply[32..40].try_into().unwrap());
     let compute_end_tsc = u64::from_le_bytes(reply[40..48].try_into().unwrap());
     let reply_done_tsc = u64::from_le_bytes(reply[48..56].try_into().unwrap());
+    assert_eq!(rid, request_id, "Pattern B reply id mismatch");
+
+    PatternBSample {
+        request_id: rid,
+        accept_tsc,
+        enqueue_tsc,
+        dequeue_tsc,
+        compute_start_tsc,
+        compute_end_tsc,
+        reply_done_tsc,
+        host_submit_ns,
+        host_reply_recv_ns,
+    }
+}
+
+fn send_one_persistent_request_pattern_b(
+    stream: &mut TcpStream,
+    iterations: u32,
+    request_id: u32,
+    driver_start: Instant,
+) -> PatternBSample {
+    let mut header = [0u8; 8];
+    header[0..4].copy_from_slice(&iterations.to_le_bytes());
+    header[4..8].copy_from_slice(&request_id.to_le_bytes());
+
+    let host_submit_ns = driver_start.elapsed().as_nanos() as u64;
+    stream.write_all(&header).expect("write request header");
+    stream.flush().expect("flush request header");
+
+    let mut reply = [0u8; 56];
+    stream.read_exact(&mut reply).expect("read reply");
+    let host_reply_recv_ns = driver_start.elapsed().as_nanos() as u64;
+
+    let rid = u64::from_le_bytes(reply[0..8].try_into().unwrap()) as u32;
+    let accept_tsc = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+    let enqueue_tsc = u64::from_le_bytes(reply[16..24].try_into().unwrap());
+    let dequeue_tsc = u64::from_le_bytes(reply[24..32].try_into().unwrap());
+    let compute_start_tsc = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+    let compute_end_tsc = u64::from_le_bytes(reply[40..48].try_into().unwrap());
+    let reply_done_tsc = u64::from_le_bytes(reply[48..56].try_into().unwrap());
+    assert_eq!(rid, request_id, "Pattern B persistent reply id mismatch");
 
     PatternBSample {
         request_id: rid,
@@ -466,6 +510,91 @@ const SANITY_P99_UPPER_POISSON: u64 = 10_000_000;
 const SANITY_P99_UPPER_STEP: u64 = 15_000_000;
 const SANITY_QUEUE_WAIT_P50_UPPER: u64 = 500_000;
 const SANITY_QUEUE_WAIT_P99_UPPER: u64 = 5_000_000;
+
+#[test]
+fn lc_pattern_b_persistent_gap_smoke() {
+    let _test_lock = acquire_test_lock();
+    init_tracing();
+    normalize_host_affinity();
+
+    let binary = match load_guest_app_binary("lc_microservice_pattern_b") {
+        Some(b) => b,
+        None => {
+            info!("lc_microservice_pattern_b binary not found, skipping test");
+            return;
+        }
+    };
+
+    const COUNT: usize = 16;
+    const GAP: Duration = Duration::from_millis(75);
+
+    let host_client = spawn_task(move || {
+        thread::sleep(Duration::from_millis(200));
+        let (mut stream, _port) =
+            connect_any_with_timeout(LC_PATTERN_B_PORTS, Duration::from_secs(10));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("set_read_timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(30)))
+            .expect("set_write_timeout");
+
+        let driver_start = Instant::now();
+        let mut samples = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            if i > 0 {
+                thread::sleep(GAP);
+            }
+            samples.push(send_one_persistent_request_pattern_b(
+                &mut stream,
+                PATTERN_B_ITERATIONS,
+                20_000 + i as u32,
+                driver_start,
+            ));
+        }
+        drop(stream);
+        send_shutdown_sentinel_pattern_b(LC_PATTERN_B_PORTS);
+        samples
+    });
+
+    let guest_vm = spawn_task(move || run_app_all_active(&binary, 1));
+
+    let samples = recv_task(
+        "lc_pattern_b persistent-gap host client",
+        host_client,
+        Duration::from_secs(120),
+    );
+    let output = recv_task(
+        "lc_pattern_b persistent-gap guest VM",
+        guest_vm,
+        Duration::from_secs(120),
+    );
+
+    assert_eq!(samples.len(), COUNT);
+    for (idx, sample) in samples.iter().enumerate() {
+        assert_eq!(sample.request_id, 20_000 + idx as u32);
+        assert!(
+            sample.dequeue_tsc >= sample.enqueue_tsc,
+            "negative queue wait for request {}",
+            sample.request_id
+        );
+        assert!(
+            sample
+                .compute_end_tsc
+                .wrapping_sub(sample.compute_start_tsc)
+                > SANITY_P50_LOWER,
+            "compute window too small for request {}",
+            sample.request_id
+        );
+    }
+    assert!(
+        output
+            .serial_output
+            .contains("lc_microservice_pattern_b: success"),
+        "expected success marker. Guest output: '{}'",
+        output.serial_output
+    );
+}
 
 #[test]
 fn lc_pattern_b_poisson_smoke() {
