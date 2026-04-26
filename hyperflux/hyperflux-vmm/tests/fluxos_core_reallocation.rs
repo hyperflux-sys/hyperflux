@@ -393,6 +393,7 @@ fn test_orchestrator_config_is_configurable() {
         active_core_limit: 8,
         needer_warmup_grace_ms: 2000,
         cooldown_ms: 500,
+        lc_fast_reclaim_retry_cooldown_ms: 50,
         queue_delay_signal: QueueDelaySignal::OldestReadyMax,
         harvest_mechanism: HarvestMechanism::Preemption,
     };

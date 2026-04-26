@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use fluxion::dataplane::{
@@ -2200,13 +2200,23 @@ fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
     donor.vm.control.wake_on_core(0, 1).expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.force_kflux = true;
-    dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
+    let observed_activations = Arc::clone(&kflux_activations);
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
+        observed_activations.lock().unwrap().push((tid, core));
+        true
+    }));
     dataplane.test_hooks.park_wait_result = Some(false);
 
     dataplane.actuate(&successful_transfer_decision());
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(
+        *kflux_activations.lock().unwrap(),
+        vec![(202, 1), (101, 1)],
+        "timeout rollback must overwrite the staged recipient wake with a donor self-activate"
+    );
 }
 
 #[test]
@@ -2795,6 +2805,192 @@ fn test_wake_stranded_vms_can_wake_a_parked_vcpu_without_dormant_sibling() {
 }
 
 #[test]
+fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake() {
+    let lc = test_vm_with_vcpus(0, 101, 2);
+    lc.vm.control.wake_on_core(0, 8).expect("activate LC");
+    let be = test_vm_with_vcpus(1, 202, 1);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![lc.vm, be.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+
+    let lc_metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        0,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 1,
+        },
+        2,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Active(8),
+                core_id: Some(8),
+                runqueue_depth: 0,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+            VcpuMetrics {
+                vcpu_id: 1,
+                state: VcpuState::Yielded,
+                core_id: None,
+                runqueue_depth: 2,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 50_000,
+                yield_count: 1,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+        ],
+    );
+    let be_metrics = VmMetrics::from_vcpus_with_priority(
+        1,
+        VmPriorityClass::BestEffort,
+        vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Yielded,
+            core_id: None,
+            runqueue_depth: 8,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 100_000,
+            yield_count: 1,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }],
+    );
+
+    let decisions = dataplane
+        .orchestrator
+        .plan_reallocations(&[lc_metrics, be_metrics]);
+    assert_eq!(decisions.len(), 1);
+    assert!(decisions[0].from_pool);
+    assert_eq!(decisions[0].recipient_vm, 0);
+    assert_eq!(decisions[0].recipient_vcpu, 1);
+
+    dataplane.actuate(&decisions[0]);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(7));
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_scheduler_owned_admission_still_wakes_be_when_no_lc_pressure() {
+    let be = test_vm_with_vcpus(1, 202, 1);
+    let mut dataplane = test_dataplane(vec![7], vec![be.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+
+    let be_metrics = VmMetrics::from_vcpus_with_priority(
+        1,
+        VmPriorityClass::BestEffort,
+        vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Yielded,
+            core_id: None,
+            runqueue_depth: 8,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 100_000,
+            yield_count: 1,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }],
+    );
+
+    let decisions = dataplane.orchestrator.plan_reallocations(&[be_metrics]);
+    assert_eq!(decisions.len(), 1);
+    assert!(decisions[0].from_pool);
+    assert_eq!(decisions[0].recipient_vm, 1);
+
+    dataplane.actuate(&decisions[0]);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+}
+
+#[test]
+fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
+    let lc = test_vm_with_vcpus(0, 101, 2);
+    lc.vm.control.wake_on_core(0, 8).expect("activate LC");
+    let be = test_vm_with_vcpus(1, 202, 1);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![lc.vm, be.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    let (tx, rx) = mpsc::channel();
+    dataplane.net_wake_rx = Some(rx);
+    tx.send(1).expect("queue BE network wake");
+
+    dataplane.process_network_wake_events();
+    assert_eq!(
+        dataplane.vms[1].control.vcpu_state(0),
+        VcpuState::Dormant,
+        "network wake recording must not directly consume the free core"
+    );
+    assert!(dataplane.pending_network_wakes.contains(&1));
+
+    let lc_metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        0,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 1,
+        },
+        2,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Active(8),
+                core_id: Some(8),
+                runqueue_depth: 0,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+            VcpuMetrics {
+                vcpu_id: 1,
+                state: VcpuState::Yielded,
+                core_id: None,
+                runqueue_depth: 2,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 50_000,
+                yield_count: 1,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+        ],
+    );
+    let mut be_metrics = VmMetrics::from_vcpus_with_priority(
+        1,
+        VmPriorityClass::BestEffort,
+        vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Dormant,
+            core_id: None,
+            runqueue_depth: 0,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            yield_count: 0,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }],
+    );
+    be_metrics.external_wake_pending = true;
+
+    dataplane.rebuild_free_core_pool();
+    let decisions = dataplane
+        .orchestrator
+        .plan_reallocations(&[lc_metrics, be_metrics]);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].recipient_vm, 0);
+
+    dataplane.actuate(&decisions[0]);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(7));
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+    assert!(
+        dataplane.pending_network_wakes.contains(&1),
+        "BE network wake should remain pending until BE wins scheduler admission"
+    );
+}
+
+#[test]
 fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
@@ -3353,6 +3549,66 @@ fn test_stranded_wake_emits_sentinel_donor_vm_id() {
     );
 
     // Cleanup.
+    let _ = std::fs::remove_file(&log_path);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+#[test]
+fn test_zero_core_pool_admission_emits_stranded_wake_sentinel_donor_vm_id() {
+    let log_path = harvest_event_coverage_temp_log_path("stranded-pool");
+    let _ = std::fs::remove_file(&log_path);
+
+    let stranded = test_vm_with_vcpus(0, 101, 1);
+    let mut dataplane = test_dataplane(vec![7], vec![stranded.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+
+    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
+        .expect("open FileSink for stranded pool-admission regression");
+    dataplane.set_harvest_sink(Arc::new(sink));
+
+    let metrics = VmMetrics::from_vcpus_with_priority(
+        0,
+        VmPriorityClass::BestEffort,
+        vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Yielded,
+            core_id: None,
+            runqueue_depth: 3,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 15_000,
+            yield_count: 1,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }],
+    );
+
+    let decisions = dataplane.orchestrator.plan_reallocations(&[metrics]);
+    assert_eq!(decisions.len(), 1);
+    assert!(decisions[0].from_pool);
+    dataplane.actuate(&decisions[0]);
+
+    let lines = parse_telemetry_jsonl(&log_path);
+    let stranded_events: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
+        .collect();
+
+    assert_eq!(
+        stranded_events.len(),
+        1,
+        "expected exactly one stranded-wake harvest event; got {}. Lines:\n{}",
+        stranded_events.len(),
+        lines.join("\n"),
+    );
+    assert!(
+        stranded_events[0].contains("\"donor_vm_id\":4294967295"),
+        "stranded-wake event must use u32::MAX sentinel for donor_vm_id. Got: {}",
+        stranded_events[0],
+    );
+
     let _ = std::fs::remove_file(&log_path);
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::remove_dir(parent);

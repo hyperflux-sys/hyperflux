@@ -498,6 +498,10 @@ impl ControlPlane {
         false
     }
 
+    fn has_pending_cancel_or_parked_wake(&self, vcpu_id: usize) -> bool {
+        self.stale_park_status_budget[vcpu_id].load(Ordering::Acquire) > 0
+    }
+
     // --- Per-vCPU atomic state operations ---
 
     /// Request a vCPU to park. Transitions Active → Parking.
@@ -510,6 +514,16 @@ impl ControlPlane {
     pub fn try_request_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
         match self.vcpu_state(vcpu_id) {
             VcpuState::Active(core_id) => {
+                let pending_command = self.check_command(vcpu_id);
+                if pending_command == ControlCommand::ParkRequest
+                    || (pending_command == ControlCommand::Activate
+                        && self.has_pending_cancel_or_parked_wake(vcpu_id))
+                {
+                    return Err(Self::illegal_transition(
+                        VcpuState::Active(core_id),
+                        LifecycleOp::RequestPark,
+                    ));
+                }
                 self.set_state(vcpu_id, VcpuState::Parking(core_id));
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::ParkRequest);
@@ -522,13 +536,15 @@ impl ControlPlane {
     /// Cancel a pending park request, restoring the vCPU to Active state.
     ///
     /// Used when bounded_wait_park_ack times out because the guest didn't ACK.
-    /// Clears the command byte so the guest stops seeing ParkRequest.
+    /// Publishes an Activate command rather than simply clearing the command
+    /// byte so a guest that already consumed ParkRequest can clear its local
+    /// pending-park flag or leave a late park loop.
     pub fn cancel_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
         match self.vcpu_state(vcpu_id) {
             VcpuState::Parking(core_id) | VcpuState::Active(core_id) => {
                 self.set_state(vcpu_id, VcpuState::Active(core_id));
                 self.write_status(vcpu_id, ControlStatus::Idle);
-                self.write_command(vcpu_id, ControlCommand::None);
+                self.write_command(vcpu_id, ControlCommand::Activate);
                 self.allow_stale_park_statuses(vcpu_id);
                 self.complete_wake(vcpu_id);
                 Ok(())
@@ -1335,11 +1351,13 @@ mod tests {
     }
 
     #[test]
-    fn test_cancel_park_restores_active_core_and_clears_command() {
+    fn test_cancel_park_restores_active_core_and_publishes_activate() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 7);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
         cp.try_request_park(0).expect("park request");
         cp.cancel_park(0).expect("cancel park");
 
@@ -1347,8 +1365,29 @@ mod tests {
         assert_eq!(cp.core_assignment(0), Some(7));
         assert_eq!(
             cp.handle_mmio_read(CONTROL_PLANE_BASE),
-            vec![ControlCommand::None as u8]
+            vec![ControlCommand::Activate as u8]
         );
+    }
+
+    #[test]
+    fn test_request_park_rejects_pending_activate_after_cancel() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
+
+        cp.activate_on_core(0, 7);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
+        cp.try_request_park(0).expect("park request");
+        cp.cancel_park(0).expect("cancel park");
+
+        assert!(
+            cp.try_request_park(0).is_err(),
+            "a new park request must not overwrite the pending cancel Activate"
+        );
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes cancel activate");
+        cp.try_request_park(0)
+            .expect("park request after guest consumed Activate");
     }
 
     #[test]
@@ -1357,13 +1396,15 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
         cp.try_request_park(0).expect("park request");
 
         assert!(!cp.bounded_wait_park_ack(0, Duration::from_millis(0)));
         assert_eq!(cp.state(0), VcpuState::Active(3));
         assert_eq!(
             cp.handle_mmio_read(CONTROL_PLANE_BASE),
-            vec![ControlCommand::None as u8]
+            vec![ControlCommand::Activate as u8]
         );
     }
 
@@ -1383,7 +1424,7 @@ mod tests {
             assert_eq!(cp.core_assignment(0), Some(3));
             assert_eq!(
                 cp.handle_mmio_read(CONTROL_PLANE_BASE),
-                vec![ControlCommand::None as u8]
+                vec![ControlCommand::Activate as u8]
             );
         }
     }
@@ -1525,13 +1566,19 @@ mod tests {
     }
 
     #[test]
-    fn test_delayed_park_ack_after_reissue_confirms_current_park_request() {
+    fn test_delayed_park_ack_after_cancel_cannot_be_reissued_before_activate() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
 
         cp.activate_on_core(0, 4);
         cp.try_request_park(0).expect("first park request");
         cp.cancel_park(0).expect("cancel first park request");
+        assert!(
+            cp.try_request_park(0).is_err(),
+            "second park request must not overwrite the pending cancel Activate"
+        );
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes cancel Activate");
         cp.try_request_park(0).expect("second park request");
 
         cp.handle_guest_status(0, ControlStatus::ParkAck)

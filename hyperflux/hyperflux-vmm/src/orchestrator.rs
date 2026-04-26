@@ -172,6 +172,13 @@ pub struct OrchestratorConfig {
     /// disables pair-level cooldown entirely.
     pub cooldown_ms: u64,
 
+    /// Short retry guard used only when an actively congested LC bypasses
+    /// [`Self::cooldown_ms`] to reclaim surplus BE cores. This keeps LC
+    /// reacquisition from being visibly limited by the 500 ms anti-oscillation
+    /// window while avoiding one failed preemption attempt per poll tick when
+    /// the same donor cannot yet acknowledge a park request.
+    pub lc_fast_reclaim_retry_cooldown_ms: u64,
+
     /// Which published queue-delay signal the policy engine consumes on the
     /// active-vCPU branch of `needs_cores` / `can_donate` / `grant_pressure_ns`.
     /// See [`QueueDelaySignal`]. Default is `OldestReadyMax`.
@@ -207,6 +214,7 @@ impl Default for OrchestratorConfig {
             // needer's pressure dips briefly after a harvest and recovers on
             // the next tick.
             cooldown_ms: 500,
+            lc_fast_reclaim_retry_cooldown_ms: 50,
             queue_delay_signal: QueueDelaySignal::OldestReadyMax,
             // Default to the new preempt path. `HarvestMechanism`
             // implements `Default = Preemption` in `hyperflux-common`.
@@ -261,6 +269,11 @@ pub struct VmMetrics {
     /// `read_vm_metrics` based on the ManagedVm's Running-transition timestamp.
     /// Orchestrator uses this to skip the VM from the needers set only.
     pub is_warming_up: bool,
+    /// Host-side wake intent for work that is not visible in the guest
+    /// runqueue metrics yet, such as a net-reactor packet for a zero-core VM.
+    /// This is internal policy state, not control-plane or telemetry ABI.
+    #[serde(skip_serializing)]
+    pub external_wake_pending: bool,
 }
 
 impl VmMetrics {
@@ -353,6 +366,7 @@ impl VmMetrics {
             total_steal_count,
             is_warming_up: false,
             startup_pending: false,
+            external_wake_pending: false,
         }
     }
 
@@ -367,6 +381,39 @@ impl VmMetrics {
         }
     }
 
+    /// Maximum queued-work delay on vCPUs that cannot currently run. This is
+    /// the HyperFlux analogue of Caladan's `parked_thread_busy`: active VMs
+    /// can still be congested if work is stuck behind yielded/parked vCPUs.
+    #[inline]
+    pub fn inactive_runnable_pressure_ns(&self) -> u64 {
+        self.vcpus
+            .iter()
+            .filter(|v| !matches!(v.state, VcpuState::Active(_)))
+            .filter(|v| v.runqueue_depth > 0)
+            .map(|v| v.inactive_queue_delay_ns)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn has_inactive_runnable_pressure(&self, threshold_ns: u64) -> bool {
+        self.inactive_runnable_pressure_ns() > threshold_ns
+    }
+
+    #[inline]
+    pub fn is_lc_congested_for_fast_reclaim(
+        &self,
+        threshold_ns: u64,
+        signal: QueueDelaySignal,
+    ) -> bool {
+        self.priority.is_lc()
+            && !self.startup_pending
+            && self.active_core_count < self.num_vcpus
+            && self.total_runqueue_depth > 0
+            && (self.active_branch_delay_ns(signal) > threshold_ns
+                || self.has_inactive_runnable_pressure(threshold_ns))
+    }
+
     /// Does this VM need more cores?
     ///
     /// The stranded branch (`active_core_count == 0`) continues to consume
@@ -379,6 +426,10 @@ impl VmMetrics {
             return self.active_core_count == 0;
         }
 
+        if self.external_wake_pending {
+            return self.active_core_count == 0;
+        }
+
         if self.total_runqueue_depth == 0 {
             return false;
         }
@@ -387,6 +438,7 @@ impl VmMetrics {
             self.max_inactive_queue_delay_ns > threshold_ns
         } else {
             self.active_branch_delay_ns(signal) > threshold_ns
+                || self.has_inactive_runnable_pressure(threshold_ns)
         }
     }
 
@@ -403,10 +455,15 @@ impl VmMetrics {
             return u64::MAX;
         }
 
+        if self.external_wake_pending && self.active_core_count == 0 {
+            return u64::MAX - 1;
+        }
+
         if self.active_core_count == 0 {
             self.max_inactive_queue_delay_ns
         } else {
             self.active_branch_delay_ns(signal)
+                .max(self.inactive_runnable_pressure_ns())
         }
     }
 
@@ -570,11 +627,9 @@ impl ReallocationDecision {
 /// * **BE**: `active < num_vcpus AND runqueue > 0` — a BE VM only wants
 ///   more if it has work sitting in a runqueue. An idle BE VM draws no
 ///   pool cores, keeping them available for LC SLA floors.
-/// * **LC**: `active < num_vcpus AND (runqueue > 0 OR active < guaranteed)` —
-///   an LC VM additionally wants more when it is below its guaranteed-cores
-///   floor, even if momentarily idle. This lets LC VMs boot up to their
-///   SLA floor on the free-core pool ahead of traffic arriving, mirroring
-///   Caladan's bias toward keeping LC processes at `threads_guaranteed`.
+/// * **LC**: `active < num_vcpus AND runqueue > 0`, with stronger scoring
+///   when below the guaranteed floor. Guarantees are floors under demand,
+///   not eager idle-core claims.
 #[inline]
 pub fn wants_more(vm: &VmMetrics) -> bool {
     wants_more_effective(vm, 0)
@@ -595,6 +650,9 @@ fn wants_more_effective(vm: &VmMetrics, extra_granted: usize) -> bool {
         return false;
     }
     if vm.startup_pending {
+        return effective_active == 0;
+    }
+    if vm.external_wake_pending {
         return effective_active == 0;
     }
     let has_demand = vm.total_runqueue_depth > 0 || vm.has_stranded_work();
@@ -918,6 +976,12 @@ impl Orchestrator {
     /// hold-time check returns `None` rather than probing the next-best
     /// donor — matches the legacy Phase 3 shape where the policy yields
     /// this tick and retries next tick.
+    ///
+    /// Caladan-style LC protection: an actively congested LC recipient uses
+    /// the short LC fast-reclaim retry guard instead of the full directed
+    /// pair cooldown when reclaiming surplus BE cores. The structural donor
+    /// floor, priority gate, and min-hold check still apply; only the
+    /// anti-oscillation cooldown is relaxed.
     pub(crate) fn select_donor_for_needer<'a>(
         &self,
         needer: &VmMetrics,
@@ -926,6 +990,8 @@ impl Orchestrator {
         used_donors: &HashSet<usize>,
     ) -> Option<(&'a VmMetrics, usize, usize)> {
         let pair_cooldown = Duration::from_millis(self.config.cooldown_ms);
+        let lc_fast_reclaim_retry_cooldown =
+            Duration::from_millis(self.config.lc_fast_reclaim_retry_cooldown_ms);
         let signal = self.config.queue_delay_signal;
         let pair_cooldowns = self.pair_cooldowns.borrow();
 
@@ -936,8 +1002,15 @@ impl Orchestrator {
             .filter(|d| d.donatable_cores() > 0)
             .filter(|d| needer.can_receive_preempted_core_from(d))
             .filter(|d| {
+                let lc_fast_reclaim = needer.is_lc_congested_for_fast_reclaim(
+                    self.config.queue_delay_grant_threshold_ns,
+                    signal,
+                ) && !d.priority.is_lc();
                 let pair_key = (d.vm_id, needer.vm_id);
                 match pair_cooldowns.get(&pair_key) {
+                    Some(&ts) if lc_fast_reclaim => {
+                        now.duration_since(ts) >= lc_fast_reclaim_retry_cooldown
+                    }
                     Some(&ts) => now.duration_since(ts) >= pair_cooldown,
                     None => true,
                 }
@@ -1596,6 +1669,7 @@ mod tests {
         assert_eq!(config.queue_delay_reclaim_threshold_ns, 1_000);
         assert_eq!(config.min_cores_per_vm, 0); // Protocol-based safety
         assert_eq!(config.active_core_limit, 16);
+        assert_eq!(config.lc_fast_reclaim_retry_cooldown_ms, 50);
         assert_eq!(config.queue_delay_signal, QueueDelaySignal::OldestReadyMax);
     }
 
@@ -2495,6 +2569,228 @@ mod tests {
         let mut vcpus: Vec<usize> = decisions.iter().map(|d| d.recipient_vcpu).collect();
         vcpus.sort_unstable();
         assert_eq!(vcpus, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_active_lc_with_inactive_pressure_is_needer() {
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 0),
+                make_yielded_vcpu(1, 50_000, 2),
+                make_dormant_vcpu(2),
+            ],
+        );
+
+        assert!(lc.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+        assert_eq!(lc.inactive_runnable_pressure_ns(), 50_000);
+        assert_eq!(
+            lc.grant_pressure_ns(QueueDelaySignal::OldestReadyMax),
+            50_000
+        );
+    }
+
+    #[test]
+    fn test_lc_inactive_pressure_gets_pool_core_before_be_stranded_wake() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(30);
+
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 0),
+                make_yielded_vcpu(1, 15_000, 1),
+                make_dormant_vcpu(2),
+            ],
+        );
+        let be_stranded = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            1,
+            vec![make_yielded_vcpu(0, 100_000, 8)],
+        );
+
+        let decisions = orch.plan_reallocations_with_reserved(&[lc, be_stranded], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].from_pool);
+        assert_eq!(decisions[0].recipient_vm, 0);
+        assert_eq!(decisions[0].recipient_vcpu, 1);
+        assert_eq!(decisions[0].core_id, 30);
+    }
+
+    #[test]
+    fn test_lc_inactive_pressure_can_preempt_surplus_be_donor() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 20, 0, 0), make_active_vcpu(1, 21, 0, 0)],
+        );
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 0),
+                make_yielded_vcpu(1, 50_000, 2),
+                make_dormant_vcpu(2),
+            ],
+        );
+
+        let decisions = orch.plan_reallocations_with_reserved(&[donor, lc], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert!(!decisions[0].from_pool);
+        assert_eq!(decisions[0].donor_vm, 1);
+        assert_eq!(decisions[0].recipient_vm, 0);
+        assert_eq!(decisions[0].recipient_vcpu, 1);
+    }
+
+    #[test]
+    fn test_lc_inactive_pressure_bypasses_pair_cooldown_for_be_donor() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 60_000,
+            lc_fast_reclaim_retry_cooldown_ms: 0,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 20, 0, 0), make_active_vcpu(1, 21, 0, 0)],
+        );
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 0),
+                make_yielded_vcpu(1, 50_000, 2),
+                make_dormant_vcpu(2),
+            ],
+        );
+
+        let first =
+            orch.plan_reallocations_with_reserved(&[donor.clone(), lc.clone()], &HashMap::new());
+        assert_eq!(first.len(), 1);
+        let second = orch.plan_reallocations_with_reserved(&[donor, lc], &HashMap::new());
+        assert_eq!(
+            second.len(),
+            1,
+            "active LC congestion should not wait for the directed BE->LC cooldown"
+        );
+        assert_eq!(second[0].donor_vm, 1);
+        assert_eq!(second[0].recipient_vm, 0);
+    }
+
+    #[test]
+    fn test_lc_fast_reclaim_retry_guard_suppresses_immediate_failed_retry_storm() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 60_000,
+            lc_fast_reclaim_retry_cooldown_ms: 50,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 20, 0, 0), make_active_vcpu(1, 21, 0, 0)],
+        );
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 0),
+                make_yielded_vcpu(1, 50_000, 2),
+                make_dormant_vcpu(2),
+            ],
+        );
+
+        let first =
+            orch.plan_reallocations_with_reserved(&[donor.clone(), lc.clone()], &HashMap::new());
+        assert_eq!(first.len(), 1);
+        let second = orch.plan_reallocations_with_reserved(&[donor, lc], &HashMap::new());
+        assert!(
+            second.is_empty(),
+            "LC fast reclaim should not retry the same failed pair every policy tick"
+        );
+    }
+
+    #[test]
+    fn test_be_needer_still_respects_pair_cooldown() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 60_000,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 20, 0, 0), make_active_vcpu(1, 21, 0, 0)],
+        );
+        let needer = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 10, 50_000, 4), make_dormant_vcpu(1)],
+        );
+
+        let first = orch
+            .plan_reallocations_with_reserved(&[donor.clone(), needer.clone()], &HashMap::new());
+        assert_eq!(first.len(), 1);
+        let second = orch.plan_reallocations_with_reserved(&[donor, needer], &HashMap::new());
+        assert!(
+            second.is_empty(),
+            "non-LC needers must still observe directed pair cooldown"
+        );
     }
 
     // ───────────────────────────────────────────────────────────────

@@ -196,29 +196,32 @@ impl Workload for TpchWorkload {
                 // and per-query metrics.
                 use std::io::Write;
                 if let Err(e) = stream.write_all(&[STOP_DRAIN_OPCODE]) {
-                    eprintln!(
-                        "[tpch] vm={} failed to send STOP_DRAIN_OPCODE: {}",
+                    let msg = format!(
+                        "vm={} failed to send STOP_DRAIN_OPCODE: {}",
                         ctx.scenario_vm_id, e
                     );
-                    return Ok(());
+                    eprintln!("[tpch] {msg}");
+                    return Err(WorkloadError::Other(msg));
                 }
 
                 match read_drain(&mut stream) {
                     Ok(r) => r,
                     Err(e) => {
-                        eprintln!("[tpch] vm={} drain read error: {}", ctx.scenario_vm_id, e);
-                        return Ok(());
+                        let msg = format!("vm={} drain read error: {}", ctx.scenario_vm_id, e);
+                        eprintln!("[tpch] {msg}");
+                        return Err(WorkloadError::Other(msg));
                     }
                 }
             }
             None => {
-                eprintln!(
-                    "[tpch] vm={} drain connect timed out (stop_flag={}, elapsed≈{:?})",
+                let msg = format!(
+                    "vm={} drain connect timed out (stop_flag={}, elapsed≈{:?})",
                     ctx.scenario_vm_id,
                     ctx.stop_flag.load(Ordering::Relaxed),
                     ctx.duration
                 );
-                return Ok(());
+                eprintln!("[tpch] {msg}");
+                return Err(WorkloadError::Other(msg));
             }
         };
 

@@ -2,11 +2,11 @@
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
 use fixedbitset::FixedBitSet;
-use hyperflux_common::MAX_SUPPORTED_VCPUS;
 use hyperflux_common::telemetry::{
     ALLOCATION_SNAPSHOT_SCHEMA_VERSION, AllocationSnapshot, HARVEST_RECOVERY_PENDING, HarvestEvent,
     HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
 };
+use hyperflux_common::{ControlCommand, MAX_SUPPORTED_VCPUS};
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
@@ -538,7 +538,9 @@ impl Dataplane {
             // 1. Process control commands (non-blocking drain)
             self.process_control_commands();
 
-            // 1b. Convert any reactor wake requests into normal host wake actions.
+            // 1b. Record reactor wake requests. Admission is scheduler-owned:
+            // these requests become normal VmMetrics pressure below instead of
+            // grabbing a free core ahead of the allocator.
             self.process_network_wake_events();
 
             // 2. Clean up stopped VMs
@@ -553,15 +555,10 @@ impl Dataplane {
 
             // 5. Run orchestrator policy (if we have running VMs)
             if !metrics.is_empty() {
-                // Priority 1: Wake stranded 0-core VMs (fast-path).
-                // Mirrors Caladan's sched_detect_io_for_idle_runtime().
-                // Must run BEFORE plan_reallocations so newly woken VMs
-                // aren't immediately donated away.
-                self.wake_stranded_vms(&metrics);
-
-                // 5b. Rebuild the orchestrator's free-core pool from live VM
-                // state. Running AFTER wake_stranded_vms ensures any core
-                // the stranded-wake fast-path just consumed is excluded.
+                // Rebuild the orchestrator's free-core pool from live VM
+                // state before policy. Zero-core stranded VMs now compete
+                // inside plan_reallocations, matching Caladan's IAS path
+                // instead of bypassing LC congestion handling.
                 // Any core not pinned to an Active/Parking vCPU of a running
                 // VM is fair game for pool activation; this captures the
                 // post-voluntary-park transitions without needing explicit
@@ -917,8 +914,8 @@ impl Dataplane {
     /// Return the lowest-indexed vCPU on this VM that is currently eligible
     /// to be woken — either `Dormant` or in the explicit-wake state.
     ///
-    /// Used by the net-reactor wake path (`process_pending_network_wakes`)
-    /// to find a quiescent vCPU to activate for an incoming packet.
+    /// Used by scheduler-owned admission paths to find a quiescent vCPU to
+    /// activate for pending guest work.
     fn next_inactive_vcpu(&self, vm_idx: usize) -> Option<usize> {
         (0..self.vms[vm_idx].config.num_vcpus).find(|&vcpu_id| {
             let control = &self.vms[vm_idx].control;
@@ -987,7 +984,7 @@ impl Dataplane {
                         .running_since
                         .map(|t| t.elapsed() < warmup_grace)
                         .unwrap_or(true);
-                let metrics = self.orchestrator.read_vm_metrics(
+                let mut metrics = self.orchestrator.read_vm_metrics(
                     vm.id,
                     vm.priority,
                     vm.scheduling(),
@@ -997,6 +994,7 @@ impl Dataplane {
                     is_warming_up,
                     startup_pending,
                 );
+                metrics.external_wake_pending = self.pending_network_wakes.contains(&vm.id);
                 all_metrics.push(metrics);
             }
         }
@@ -1177,7 +1175,7 @@ impl Dataplane {
                         .running_since
                         .map(|t| t.elapsed() < warmup_grace)
                         .unwrap_or(true);
-                metrics.push(self.orchestrator.read_vm_metrics(
+                let mut metric = self.orchestrator.read_vm_metrics(
                     vm.id,
                     vm.priority,
                     vm.scheduling(),
@@ -1186,7 +1184,9 @@ impl Dataplane {
                     self.host_tsc_khz,
                     is_warming_up,
                     startup_pending,
-                ));
+                );
+                metric.external_wake_pending = self.pending_network_wakes.contains(&vm.id);
+                metrics.push(metric);
             }
         }
         metrics
@@ -1234,7 +1234,8 @@ impl Dataplane {
         self.pending_network_wakes.remove(&vm_id);
     }
 
-    fn process_network_wake_events(&mut self) {
+    #[doc(hidden)]
+    pub fn process_network_wake_events(&mut self) {
         if let Some(rx) = self.net_wake_rx.as_ref() {
             while let Ok(vm_id) = rx.try_recv() {
                 self.pending_network_wakes.insert(vm_id);
@@ -1264,20 +1265,8 @@ impl Dataplane {
                 continue;
             }
 
-            let Some(vcpu_id) = self.next_inactive_vcpu(vm_idx) else {
-                continue;
-            };
-            let Some(core_id) = self.find_free_core() else {
-                continue;
-            };
-
-            if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
-                self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+            if self.next_inactive_vcpu(vm_idx).is_none() {
                 self.pending_network_wakes.remove(&vm_id);
-                info!(
-                    vm_id,
-                    vcpu_id, core_id, "reactor woke VM for pending network work"
-                );
             }
         }
     }
@@ -1300,8 +1289,9 @@ impl Dataplane {
     ///
     /// Pool activations have no donor: the core came from the orchestrator's
     /// free-core pool (an unowned core, freed by a voluntary park or simply
-    /// never allocated). There is no park protocol to run, no donor to
-    /// attribute harm to, and therefore no `HarvestEvent` to emit. This
+    /// never allocated). There is no park protocol to run and no donor harm
+    /// to attribute. Zero-core non-boot admissions still emit the existing
+    /// stranded-wake sentinel event for observability. This
     /// mirrors Caladan's early-return branch in `ias_can_preempt_core` when
     /// `cur == NULL` (`deps/caladan/iokernel/ias.c:270-272`).
     ///
@@ -1335,20 +1325,32 @@ impl Dataplane {
             return;
         }
 
+        let was_boot_pending = self.vms[recipient_idx].status == VmStatus::BootPending;
+        let was_zero_core = !(0..self.vms[recipient_idx].control.num_vcpus()).any(|vcpu_id| {
+            matches!(
+                self.vms[recipient_idx].control.vcpu_state(vcpu_id),
+                VcpuState::Active(_) | VcpuState::Parking(_)
+            )
+        });
+
         if self.wake_vcpu(recipient_idx, decision.recipient_vcpu, decision.core_id) {
             self.orchestrator.record_allocation(
                 decision.recipient_vm,
                 decision.recipient_vcpu,
                 decision.core_id,
             );
+            self.pending_network_wakes.remove(&decision.recipient_vm);
+            if was_zero_core && !was_boot_pending {
+                self.emit_stranded_wake(decision.recipient_vm as u32);
+            }
             debug!(
                 recipient_vm = decision.recipient_vm,
                 recipient_vcpu = decision.recipient_vcpu,
                 core_id = decision.core_id,
-                "Pool activation complete (no donor, no harvest event)"
+                "Pool activation complete"
             );
         }
-        // On wake failure, no harvest event to emit either — no donor was
+        // On wake failure, no harvest event to emit — no donor was
         // parked, so no recovery bookkeeping is needed. The core remains
         // in whatever state `wake_vcpu` left it (rollback_staged_wake on
         // the internal failure path) and will naturally re-enter the pool
@@ -1370,13 +1372,13 @@ impl Dataplane {
     ///
     /// Dispatches to [`actuate_pool_activation`] when `decision.from_pool`
     /// is true — pool activations have no donor to park, just a recipient
-    /// vCPU to wake on a free core, and emit NO HarvestEvent record.
+    /// vCPU to wake on a free core.
     #[doc(hidden)]
     pub fn actuate(&mut self, decision: &hyperflux_vmm::orchestrator::ReallocationDecision) {
-        // Pool-activation fast path: no donor, no park protocol, no harvest
-        // event. The core came from the free-core pool (voluntary park or
-        // never-allocated managed core); wake the recipient's dormant vCPU
-        // on it and record for hysteresis.
+        // Pool-activation fast path: no donor and no park protocol. The core
+        // came from the free-core pool (voluntary park or never-allocated
+        // managed core); wake the recipient's dormant vCPU on it and record
+        // for hysteresis.
         if decision.from_pool {
             self.actuate_pool_activation(decision);
             return;
@@ -1479,6 +1481,7 @@ impl Dataplane {
                     "Park ACK timeout, skipping reallocation"
                 );
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+                self.interrupt_vcpu(donor_idx, decision.donor_vcpu);
                 self.rollback_staged_wake(
                     recipient_idx,
                     decision.recipient_vcpu,
@@ -1551,6 +1554,7 @@ impl Dataplane {
                     ?park_err,
                     "Park ACK timeout, skipping reallocation"
                 );
+                self.interrupt_vcpu(donor_idx, decision.donor_vcpu);
                 // Affinity path: park-ACK timeout. Under
                 // `cooperative-only`, `park_ack_failure_reason` remaps this
                 // to `cooperative_only_forced_preempt_disabled` so
@@ -1634,6 +1638,7 @@ impl Dataplane {
             decision.recipient_vcpu,
             decision.core_id,
         );
+        self.pending_network_wakes.remove(&decision.recipient_vm);
         self.maybe_warn_on_slow_reallocation(decision, started.elapsed());
 
         // Emit the completed harvest event. One core per
@@ -1668,11 +1673,10 @@ impl Dataplane {
 
     /// Detect 0-core VMs with stranded work and auto-wake an inactive vCPU.
     ///
-    /// Mirrors Caladan's `sched_detect_io_for_idle_runtime()`: the host
-    /// detects when a parked kthread/VM has pending runqueue work and
-    /// re-wakes it. This handles the free-core fast path; if no free core
-    /// exists, normal reallocation now sees explicit inactive pressure from
-    /// zero-core VMs through `inactive_queue_delay_ns`.
+    /// Legacy test/helper entry point. Production admission now routes
+    /// zero-core work through `plan_reallocations` so LC pressure is handled
+    /// before BE/ADV recovery. This helper remains for direct wake protocol
+    /// coverage.
     #[doc(hidden)]
     pub fn wake_stranded_vms(&mut self, metrics: &[VmMetrics]) {
         let mut stranded_vms: Vec<&VmMetrics> = metrics
@@ -1928,6 +1932,15 @@ impl Dataplane {
                     }
                     std::thread::yield_now();
                 }
+                Err(TransitionError::IllegalTransition {
+                    from: VcpuState::Active(_),
+                    op: LifecycleOp::RequestPark,
+                }) if self.vms[vm_idx].control.check_command(vcpu_id)
+                    == ControlCommand::Activate =>
+                {
+                    self.interrupt_vcpu(vm_idx, vcpu_id);
+                    std::thread::yield_now();
+                }
                 Err(error) => {
                     warn!(
                         vm_id = self.vms[vm_idx].id,
@@ -1956,7 +1969,24 @@ impl Dataplane {
             let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
                 return;
             };
-            let _ = kflux.activate(tid, core_id);
+
+            // Timeout recovery must overwrite the previously staged recipient
+            // command even when the donor has not entered PF_KFLUX_PARKED yet.
+            // If the donor later calls KFLUX_IOC_PARK on this core, the kernel
+            // self-dispatch fast path recognizes "activate my own tid" and
+            // returns without sleeping. Waiting for the parked marker here can
+            // leave a stale recipient wake in the core slot and strand the donor
+            // behind a host state that has already rolled back to Active.
+            if let Err(error) = kflux.activate(tid, core_id) {
+                warn!(
+                    vm_id = self.vms[vm_idx].id,
+                    vcpu_id,
+                    tid,
+                    core_id,
+                    %error,
+                    "failed to stage kFlux donor self-activate during timeout recovery"
+                );
+            }
             return;
         }
 

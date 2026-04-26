@@ -26,7 +26,7 @@ use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
 use hyperflux_fluxos::sync::{Barrier, Mutex};
-use hyperflux_fluxos::{JoinHandle, serial_println, spawn_closure};
+use hyperflux_fluxos::{JoinHandle, serial_println, spawn_closure, yield_now};
 
 use tpch_common::{
     DrainHeader, PerQueryMetric, Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1, SELFLOOP_DRAIN_MAGIC,
@@ -104,50 +104,46 @@ fn metric_to_bytes(m: &PerQueryMetric) -> [u8; 32] {
     b
 }
 
-fn poll_stop_listener(listener: &TcpListener, shared: &SharedState) {
-    if shared.stop_flag.load(Ordering::Acquire) {
-        return;
-    }
+fn stop_listener_body(listener: TcpListener, shared: Arc<SharedState>) {
+    loop {
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                serial_println!("tpch_q1_continuous_query: listener accept failed: {:?}", e);
+                continue;
+            }
+        };
 
-    let stream = match listener.try_accept() {
-        Ok(Some(s)) => s,
-        Ok(None) => return,
-        Err(e) => {
-            serial_println!("tpch_q1_continuous_query: listener accept failed: {:?}", e);
-            return;
+        let mut buf = [0u8; 1];
+        if !recv_exact(&stream, &mut buf) {
+            serial_println!("tpch_q1_continuous_query: listener opcode recv failed");
+            drop(stream);
+            continue;
         }
-    };
-    let mut buf = [0u8; 1];
-    if !recv_exact(&stream, &mut buf) {
-        serial_println!("tpch_q1_continuous_query: listener opcode recv failed");
-        drop(stream);
+
+        if buf[0] != STOP_DRAIN_OPCODE {
+            serial_println!(
+                "tpch_q1_continuous_query: listener rejected opcode {:#x}",
+                buf[0]
+            );
+            drop(stream);
+            continue;
+        }
+
+        serial_println!("tpch_q1_continuous_query: STOP opcode received");
+        *shared.pending_drain_stream.lock() = Some(stream);
+        shared.stop_flag.store(true, Ordering::Release);
         return;
     }
-
-    if buf[0] != STOP_DRAIN_OPCODE {
-        serial_println!(
-            "tpch_q1_continuous_query: listener rejected opcode {:#x}",
-            buf[0]
-        );
-        drop(stream);
-        return;
-    }
-
-    serial_println!("tpch_q1_continuous_query: STOP opcode received");
-    shared.stop_flag.store(true, Ordering::Release);
-    *shared.pending_drain_stream.lock() = Some(stream);
 }
 
-fn worker_body(shared: Arc<SharedState>, worker_id: usize, listener: Option<TcpListener>) {
+fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
     let rows_per_worker = shared.ds.rows.div_ceil(shared.n_workers);
     let start_row = worker_id * rows_per_worker;
     let end_row = core::cmp::min(start_row + rows_per_worker, shared.ds.rows);
 
     loop {
         if worker_id == 0 {
-            if let Some(listener) = listener.as_ref() {
-                poll_stop_listener(listener, &shared);
-            }
             let should_stop = shared.stop_flag.load(Ordering::Acquire);
             shared.round_stop.store(should_stop, Ordering::Release);
             if !should_stop {
@@ -193,6 +189,8 @@ fn worker_body(shared: Arc<SharedState>, worker_id: usize, listener: Option<TcpL
                 exec_end_tsc,
             });
         }
+
+        yield_now();
     }
 }
 
@@ -268,20 +266,25 @@ fn main() {
         Q1_SELFLOOP_DRAIN_PORT
     );
 
+    let listener_shared = Arc::clone(&shared);
+    let listener_handle = spawn_closure(Box::new(move || {
+        stop_listener_body(listener, listener_shared)
+    }))
+    .expect("spawn stop listener uThread");
+
     let mut handles: Vec<JoinHandle> = Vec::with_capacity(n_workers - 1);
     for w in 1..n_workers {
         let shared_w = Arc::clone(&shared);
-        handles.push(
-            spawn_closure(Box::new(move || worker_body(shared_w, w, None)))
-                .expect("spawn worker uThread"),
-        );
+        handles.push(spawn_closure(Box::new(move || worker_body(shared_w, w)))
+            .expect("spawn worker uThread"));
     }
 
-    worker_body(Arc::clone(&shared), 0, Some(listener));
+    worker_body(Arc::clone(&shared), 0);
 
     for h in handles {
         h.join();
     }
+    listener_handle.join();
 
     drain_to_host(&shared);
     serial_println!("tpch_q1_continuous_query: exiting");

@@ -548,6 +548,11 @@ fn run_full_drivers(
             .join()
             .map_err(panic_payload_str)
             .and_then(|inner| inner.map_err(|e| e.to_string()));
+        if res.is_err() {
+            if let Some(id) = vm_id {
+                dump_vm_serial_on_driver_error(&daemon, &slot_id, id);
+            }
+        }
         driver_results.push((slot_id, res));
     }
 
@@ -567,6 +572,28 @@ fn run_full_drivers(
     }
 
     Ok((driver_results, vm_id_mappings))
+}
+
+fn dump_vm_serial_on_driver_error(daemon: &DaemonTransport, slot_id: &str, vm_id: usize) {
+    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm_id });
+    if !resp.success {
+        eprintln!(
+            "[scenarios] WARN: SerialOutput vm_id={} slot={} failed: {:?}",
+            vm_id, slot_id, resp.message
+        );
+        return;
+    }
+
+    let output = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("output"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    eprintln!(
+        "[scenarios] serial vm_id={} slot={} after driver error:\n{}",
+        vm_id, slot_id, output
+    );
 }
 
 /// Best-effort VM create + boot against the daemon. Returns the

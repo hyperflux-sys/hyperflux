@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{self, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::ptr;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -838,8 +838,66 @@ impl NetBackend {
         }
     }
 
+    fn bind_loopback_listener(port: u16) -> std::io::Result<TcpListener> {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let yes: libc::c_int = 1;
+        let set_reuse = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &yes as *const _ as *const libc::c_void,
+                core::mem::size_of_val(&yes) as libc::socklen_t,
+            )
+        };
+        if set_reuse < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        let bind = unsafe {
+            libc::bind(
+                fd,
+                &addr as *const _ as *const libc::sockaddr,
+                core::mem::size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        if bind < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+
+        if unsafe { libc::listen(fd, 128) } < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+
+        Ok(unsafe { TcpListener::from_raw_fd(fd) })
+    }
+
     fn process_bind(&mut self, cmd: NetCommand) {
-        match TcpListener::bind(("127.0.0.1", cmd.local_port)) {
+        match Self::bind_loopback_listener(cmd.local_port) {
             Ok(listener) => {
                 let _ = listener.set_nonblocking(true);
                 match self.alloc_conn_id() {

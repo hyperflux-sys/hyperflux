@@ -990,17 +990,29 @@ impl Scheduler {
         self.write_status_notify(ControlStatus::ParkAck);
 
         loop {
-            unsafe { asm!("hlt") };
-
             let block = self.control_block_ptr();
             let cmd = ControlCommand::from(unsafe { ptr::read_volatile(&(*block).command) });
-            if cmd == ControlCommand::Activate {
-                unsafe {
-                    ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
+            match cmd {
+                ControlCommand::Activate => {
+                    unsafe {
+                        ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
+                    }
+                    self.resume_after_activate();
+                    return;
                 }
-                self.resume_after_activate();
-                return;
+                ControlCommand::ParkRequest => {
+                    // The host may retry a timed-out park while this vCPU is
+                    // already in the park loop. Re-ACK the fresh request so
+                    // repeated preemption attempts remain idempotent.
+                    unsafe {
+                        ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
+                    }
+                    self.write_status_notify(ControlStatus::ParkAck);
+                }
+                ControlCommand::None => {}
             }
+
+            unsafe { asm!("hlt") };
         }
     }
 
