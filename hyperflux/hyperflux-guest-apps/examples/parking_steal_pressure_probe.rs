@@ -97,6 +97,15 @@ fn seed_worker() {
             }
             yield_now();
         }
+        // Keep the post-park phase from completing on the donor vCPU before
+        // the host reclaim reaches the guest. The test expects this coordinator
+        // to move to an active sibling after vCPU 1 parks.
+        while current_vcpu_id() == 1 {
+            for _ in 0..SPIN_ITERS {
+                core::hint::spin_loop();
+            }
+            yield_now();
+        }
         for _ in 0..NUM_POST_PARK_CHILDREN {
             spawn(post_park_child).expect("failed to spawn post-park child");
         }
