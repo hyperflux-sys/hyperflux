@@ -55,7 +55,7 @@ Caladan-style dataplane polling loop:
   - voluntary idle / explicit-wake wait (`Yielded`) still needs a host wake but is not reclaim-safe
   - forced reclaim completion (`Parked` after guest `ParkAck`) is reclaim-safe for donor transfer
 - Dual-path actuation:
-  - `actuate_via_kflux()`: writes to shared memory, flushes, spins for completion
+  - kFlux path: stages generation-tagged grants through shared memory; `Activating(core)` reserves the physical core until `complete_gen` promotes the vCPU to `Active(core)`
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
 - VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`
 - `cmd_bench_metrics()` reports the canonical cold/warm comparison interval as active create work + host boot-prep work + guest boot work, and includes warm-path provenance so non-canonical warm samples can be bucketed separately

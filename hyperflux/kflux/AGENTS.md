@@ -32,7 +32,7 @@ Userspace (Fluxion)                    Kernel (kFlux)
 Defines the user-kernel ABI:
 
 - **Character device**: major 281, minor 0
-- **API version**: 2
+- **API version**: 3
 
 **Shared memory structure** (`struct kflux_shm_core`, 64-byte aligned):
 
@@ -40,11 +40,13 @@ Defines the user-kernel ABI:
 | ------------ | ------------- | ------------------------------------- |
 | `gen`        | User → Kernel | Generation counter (epoch)            |
 | `vcpu_tid`   | User → Kernel | TID of vCPU thread to manage          |
-| `action`     | User → Kernel | `IDLE`(0), `ACTIVATE`(1), `DEACTIVATE`(2) |
+| `action`     | User → Kernel | `IDLE`(0), `ACTIVATE`(1), `DEACTIVATE`(2), `CANCEL`(3) |
 | `mwait_hint` | User → Kernel | MWAIT hint for idle power state       |
 | `last_gen`   | Kernel → User | Last processed generation             |
 | `busy`       | Kernel → User | Core is busy processing               |
-| `status`     | Kernel → User | Result: `OK`(0), `BUSY`(1), `ERR_TID`(2), `ERR_CORE`(3), `ERR_PERM`(4) |
+| `status`     | Kernel → User | Result: `OK`(0), `BUSY`(1), `ERR_TID`(2), `ERR_CORE`(3), `ERR_PERM`(4), `PENDING_WAITER`(5), `CANCELLED`(6) |
+| `complete_gen` | Kernel → User | Last generation whose activation grant fully completed |
+| `pending_tid` | Kernel → User | TID for an accepted pending grant, or 0 |
 
 **IOCTL commands:**
 
@@ -62,6 +64,7 @@ Defines the user-kernel ABI:
 Core functions:
 
 - **`kflux_do_activate()`**: Pins a task to a core using direct kernel APIs (`set_cpus_allowed_ptr`, `wake_up_process`). Replaces the userspace `sched_setaffinity` syscall.
+- **Pending grants**: If `ACTIVATE` targets a managed vCPU that has not yet entered `KFLUX_IOC_START`/`KFLUX_IOC_PARK`, kFlux records a task-keyed pending grant, reports `PENDING_WAITER`, and completes `complete_gen` only when the vCPU reaches the waiter path.
 - **`kflux_do_deactivate()`**: Unpins a task, resets affinity to all online CPUs. Sends SIGUSR1 to trigger VMExit.
 - **`kflux_idle()`**: cpuidle handler that replaces the system idle handler. Runs ON each idle core using `this_cpu_ptr()` for per-CPU state. Busy-polls shared memory generation counter → processes commands without cross-core IPC.
 - **`kflux_mwait_on_addr()`**: Power-efficient wait using MONITOR/MWAIT instructions (falls back to `udelay` polling).
@@ -74,6 +77,7 @@ Core functions:
 **Per-CPU state** (`struct kflux_percpu`):
 - `running_task`: currently pinned task on this core
 - `last_gen`: last processed generation for this core
+- `pending_grant`: accepted grant that must complete locally on this target core
 
 ## Building
 
@@ -113,12 +117,13 @@ Production permissions now use a narrower Caladan-style split:
 
 ## Rust Userspace Bindings
 
-See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `start()`, `activate()`, `deactivate()`, `abort_park()`, `spin_wait_complete()`, `park()`.
+See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `start()`, `stage_activate()`, `grant_state()`, `cancel_pending_activate()`, `activate()`, `deactivate()`, `abort_park()`, `spin_wait_complete()`, `park()`.
 
 ## Safety Rules for AI Agents
 
 - **`kflux_shm_core` in `kflux.h` must exactly match `KfluxShmCore` in `kflux.rs`** — any field reordering or size change breaks the mmap interface
 - **Per-CPU state** is only safely accessed via `this_cpu_ptr()` from the local cpuidle handler — never access another core's per-CPU state directly
+- **Pending grants complete on the target core** — do not remotely mutate another core's `struct kflux_percpu`; use the target core's idle/dispatch path or an explicit target-core kick
 - **Generation counter ordering**: `smp_store_release` / `smp_load_acquire` — do NOT use plain reads/writes for the gen counter
 - **SIGUSR1**: Fluxion must install a no-op handler before spawning vCPU threads, otherwise SIGUSR1 from deactivation kills the process
 - **cpuidle hijack**: backup original state in `kflux_cpuidle_hijack()`, restore in `kflux_cpuidle_unhijack()` — failure to restore causes system instability on module unload

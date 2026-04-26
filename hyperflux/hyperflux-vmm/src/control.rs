@@ -27,6 +27,7 @@ const STATE_ACTIVE: u64 = 1;
 const STATE_PARKING: u64 = 2;
 const STATE_PARKED: u64 = 3;
 const STATE_YIELDED: u64 = 4;
+const STATE_ACTIVATING: u64 = 5;
 
 pub fn detect_host_tsc_khz() -> u64 {
     if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/tsc_freq_khz")
@@ -127,6 +128,8 @@ pub enum VcpuState {
     Dormant,
     /// vCPU is active and pinned to the given physical core.
     Active(usize),
+    /// A backend wake/grant has been staged for this core but not completed.
+    Activating(usize),
     /// vCPU has been asked to park but hasn't acknowledged yet.
     Parking(usize),
     /// vCPU has acknowledged park request and is safely stopped.
@@ -147,6 +150,7 @@ pub enum LifecycleOp {
     CancelPark,
     ConfirmPark,
     WakeOnCore(usize),
+    CompleteWake,
     Deactivate,
     GuestStatus(ControlStatus),
 }
@@ -186,6 +190,7 @@ impl VcpuState {
         match disc {
             STATE_DORMANT => VcpuState::Dormant,
             STATE_ACTIVE => VcpuState::Active(core_id),
+            STATE_ACTIVATING => VcpuState::Activating(core_id),
             STATE_PARKING => VcpuState::Parking(core_id),
             STATE_PARKED => VcpuState::Parked,
             STATE_YIELDED => VcpuState::Yielded,
@@ -198,6 +203,7 @@ impl VcpuState {
         match self {
             VcpuState::Dormant => pack_state(STATE_DORMANT, 0),
             VcpuState::Active(c) => pack_state(STATE_ACTIVE, c),
+            VcpuState::Activating(c) => pack_state(STATE_ACTIVATING, c),
             VcpuState::Parking(c) => pack_state(STATE_PARKING, c),
             VcpuState::Parked => pack_state(STATE_PARKED, 0),
             VcpuState::Yielded => pack_state(STATE_YIELDED, 0),
@@ -394,6 +400,7 @@ impl ControlPlane {
         for vcpu_id in 0..self.num_vcpus.min(64) {
             match self.vcpu_state(vcpu_id) {
                 VcpuState::Active(_) | VcpuState::Parking(_) => active_mask |= 1u64 << vcpu_id,
+                VcpuState::Activating(_) => {}
                 VcpuState::Parked | VcpuState::Yielded => quiesced_mask |= 1u64 << vcpu_id,
                 VcpuState::Dormant => {}
             }
@@ -589,7 +596,7 @@ impl ControlPlane {
 
     /// Stage a wake transition.
     ///
-    /// This moves the lifecycle state into `Active(core_id)` and writes the
+    /// This moves the lifecycle state into `Activating(core_id)` and writes the
     /// guest-visible activate command, but it does not publish wake completion.
     /// Callers that do not need a staged/actuated split should prefer
     /// `publish_wake_on_core()`.
@@ -601,7 +608,7 @@ impl ControlPlane {
         let previous = self.vcpu_state(vcpu_id);
         match previous {
             VcpuState::Dormant | VcpuState::Parked | VcpuState::Yielded => {
-                self.set_state(vcpu_id, VcpuState::Active(core_id));
+                self.set_state(vcpu_id, VcpuState::Activating(core_id));
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::Activate);
                 if previous == VcpuState::Parked {
@@ -630,7 +637,7 @@ impl ControlPlane {
 
     pub fn rollback_wake(&self, vcpu_id: usize, previous: VcpuState, core_id: usize) -> bool {
         let rolled_back =
-            self.compare_exchange_state(vcpu_id, VcpuState::Active(core_id), previous);
+            self.compare_exchange_state(vcpu_id, VcpuState::Activating(core_id), previous);
         if rolled_back {
             self.write_command(vcpu_id, ControlCommand::None);
         }
@@ -653,11 +660,11 @@ impl ControlPlane {
         }
     }
 
-    /// Get the physical core assigned to a vCPU, if active or parking.
+    /// Get the physical core assigned to a vCPU, if active, activating, or parking.
     pub fn core_assignment(&self, vcpu_id: usize) -> Option<usize> {
         let val = self.vcpu_states[vcpu_id].load(Ordering::Acquire);
         let (disc, core_id) = unpack_state(val);
-        if disc == STATE_ACTIVE || disc == STATE_PARKING {
+        if disc == STATE_ACTIVE || disc == STATE_ACTIVATING || disc == STATE_PARKING {
             Some(core_id)
         } else {
             None
@@ -796,10 +803,31 @@ impl ControlPlane {
     }
 
     pub fn complete_wake(&self, vcpu_id: usize) {
+        if let VcpuState::Activating(core_id) = self.vcpu_state(vcpu_id) {
+            self.set_state(vcpu_id, VcpuState::Active(core_id));
+        }
         self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
         if let Some(waiter) = self.wake_waiters.get(vcpu_id) {
             waiter.cvar.notify_all();
         }
+    }
+
+    pub fn complete_backend_wake(&self, vcpu_id: usize) -> bool {
+        let VcpuState::Activating(core_id) = self.vcpu_state(vcpu_id) else {
+            return false;
+        };
+        if self.compare_exchange_state(
+            vcpu_id,
+            VcpuState::Activating(core_id),
+            VcpuState::Active(core_id),
+        ) {
+            self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
+            if let Some(waiter) = self.wake_waiters.get(vcpu_id) {
+                waiter.cvar.notify_all();
+            }
+            return true;
+        }
+        false
     }
 
     /// Block the caller while this vCPU remains in the explicit wait-for-wake
@@ -877,6 +905,12 @@ impl ControlPlane {
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::Continue)
             }
+            (VcpuState::Activating(core_id), GuestSignal::Running) => {
+                self.set_state(vcpu_id, VcpuState::Active(core_id));
+                self.write_command(vcpu_id, ControlCommand::None);
+                self.complete_wake(vcpu_id);
+                Ok(GuestStatusAction::Continue)
+            }
             (VcpuState::Parking(_), GuestSignal::Running) => Ok(GuestStatusAction::Continue),
             (VcpuState::Active(_), GuestSignal::Running) => Ok(GuestStatusAction::Continue),
             // A ParkAck status that arrives after the host has already
@@ -894,12 +928,27 @@ impl ControlPlane {
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::WaitForWake)
             }
+            (VcpuState::Activating(_), GuestSignal::ReclaimAck) => {
+                self.set_state(vcpu_id, VcpuState::Parked);
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(GuestStatusAction::WaitForWake)
+            }
             // A late Yield from the pre-wake epoch must not override an
             // in-flight Activate command or the guest can miss the wake.
             (VcpuState::Active(_), GuestSignal::VoluntaryCede)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
                 Ok(GuestStatusAction::Continue)
+            }
+            (VcpuState::Activating(_), GuestSignal::VoluntaryCede)
+                if self.check_command(vcpu_id) == ControlCommand::Activate =>
+            {
+                Ok(GuestStatusAction::Continue)
+            }
+            (VcpuState::Activating(_), GuestSignal::VoluntaryCede) => {
+                self.set_state(vcpu_id, VcpuState::Yielded);
+                self.write_command(vcpu_id, ControlCommand::None);
+                Ok(GuestStatusAction::WaitForWake)
             }
             (VcpuState::Active(_), GuestSignal::VoluntaryCede) => {
                 self.set_state(vcpu_id, VcpuState::Yielded);
@@ -1073,11 +1122,44 @@ mod tests {
             RuntimeCapacitySnapshot {
                 active_mask: 0b1,
                 quiesced_mask: 0,
-                generation: 3,
+                generation: 4,
             }
         );
         cp.handle_guest_status(0, ControlStatus::Running)
             .expect("running status should clear the wake command");
+    }
+
+    #[test]
+    fn test_runtime_capacity_excludes_activation_until_backend_completion() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
+
+        cp.activate_on_core(0, 0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield status should succeed");
+
+        cp.wake_on_core(0, 0).expect("stage backend wake");
+        assert_eq!(cp.state(0), VcpuState::Activating(0));
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0,
+                quiesced_mask: 0,
+                generation: 3,
+            }
+        );
+
+        assert!(cp.complete_backend_wake(0));
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0b1,
+                quiesced_mask: 0,
+                generation: 4,
+            }
+        );
     }
 
     #[test]
@@ -1113,7 +1195,7 @@ mod tests {
             RuntimeCapacitySnapshot {
                 active_mask: 0b1,
                 quiesced_mask: 0,
-                generation: after_activate.generation + 2,
+                generation: after_activate.generation + 3,
             }
         );
         cp.handle_guest_status(0, ControlStatus::Running)
@@ -1126,7 +1208,7 @@ mod tests {
             RuntimeCapacitySnapshot {
                 active_mask: 0,
                 quiesced_mask: 0b1,
-                generation: after_activate.generation + 3,
+                generation: after_activate.generation + 4,
             }
         );
 
@@ -1136,7 +1218,7 @@ mod tests {
             RuntimeCapacitySnapshot {
                 active_mask: 0,
                 quiesced_mask: 0,
-                generation: after_activate.generation + 4,
+                generation: after_activate.generation + 5,
             }
         );
     }
@@ -1468,7 +1550,7 @@ mod tests {
             .expect("yield transition");
         cp.wake_on_core(0, 5).expect("wake yielded vcpu");
 
-        assert_eq!(cp.state(0), VcpuState::Active(5));
+        assert_eq!(cp.state(0), VcpuState::Activating(5));
         assert_eq!(cp.core_assignment(0), Some(5));
     }
 
@@ -1549,7 +1631,7 @@ mod tests {
             .expect("ignore stale yield after wake");
 
         assert_eq!(action, GuestStatusAction::Continue);
-        assert_eq!(cp.state(0), VcpuState::Active(5));
+        assert_eq!(cp.state(0), VcpuState::Activating(5));
         assert_eq!(cp.check_command(0), ControlCommand::Activate);
     }
 
@@ -1569,6 +1651,29 @@ mod tests {
 
         assert_eq!(cp.state(0), VcpuState::Active(4));
         assert!(cp.wake_completion_seq(0) > observed_seq);
+    }
+
+    #[test]
+    fn test_backend_wake_completion_promotes_exactly_once() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+        let observed_seq = cp.wake_completion_seq(0);
+        cp.wake_on_core(0, 4).expect("stage yielded wake");
+
+        assert!(cp.complete_backend_wake(0));
+        let completed_seq = cp.wake_completion_seq(0);
+        assert_eq!(cp.state(0), VcpuState::Active(4));
+        assert!(completed_seq > observed_seq);
+
+        assert!(!cp.complete_backend_wake(0));
+        assert_eq!(cp.wake_completion_seq(0), completed_seq);
+        assert_eq!(cp.state(0), VcpuState::Active(4));
     }
 
     #[test]

@@ -26,7 +26,7 @@ const KFLUX_DEVICE: &str = "/dev/kflux";
 const KFLUX_MAGIC: u32 = 0xF1;
 
 /// Expected API version of the loaded kFlux module.
-pub const KFLUX_API_VERSION: i32 = 2;
+pub const KFLUX_API_VERSION: i32 = 3;
 
 /// Maximum cores supported (must match KFLUX_MAX_CORES in kflux.h)
 const KFLUX_MAX_CORES: usize = 256;
@@ -39,6 +39,7 @@ const KFLUX_SHM_CORE_SIZE: usize = 64;
 const KFLUX_ACT_IDLE: u32 = 0;
 const KFLUX_ACT_ACTIVATE: u32 = 1;
 const KFLUX_ACT_DEACTIVATE: u32 = 2;
+const KFLUX_ACT_CANCEL: u32 = 3;
 
 // Status constants (must match kflux.h)
 /// Operation completed successfully
@@ -51,6 +52,10 @@ pub const KFLUX_STATUS_ERR_TID: u32 = 2;
 pub const KFLUX_STATUS_ERR_CORE: u32 = 3;
 /// Permission denied
 pub const KFLUX_STATUS_ERR_PERM: u32 = 4;
+/// Command accepted, but the target vCPU has not entered kFlux park yet
+pub const KFLUX_STATUS_PENDING_WAITER: u32 = 5;
+/// Pending grant was cancelled or superseded
+pub const KFLUX_STATUS_CANCELLED: u32 = 6;
 
 // IOCTL command numbers (using _IO encoding: type << 8 | nr)
 const KFLUX_IOC_START: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 1;
@@ -80,9 +85,11 @@ pub struct KfluxShmCore {
     pub last_gen: AtomicU32,
     pub busy: AtomicU32,
     pub status: AtomicU32,
+    pub complete_gen: AtomicU32,
+    pub pending_tid: AtomicI32,
 
-    // Reserved (4 bytes implicit padding + 4 × u64 = 36 bytes → 64 total)
-    pub _rsv: [u64; 4],
+    // Reserved (4 bytes implicit padding + 3 × u64 = 28 bytes → 64 total)
+    pub _rsv: [u64; 3],
 }
 
 /// Read-only snapshot of a kFlux core slot for tests and diagnostics.
@@ -90,8 +97,26 @@ pub struct KfluxShmCore {
 pub struct KfluxCoreSnapshot {
     pub generation: u32,
     pub last_gen: u32,
+    pub complete_gen: u32,
     pub busy: u32,
     pub status: u32,
+    pub pending_tid: i32,
+}
+
+/// Generation-tagged command written into a core slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KfluxCommand {
+    pub core_id: usize,
+    pub generation: u32,
+}
+
+/// Full activation-grant state for an accepted kFlux command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KfluxGrantState {
+    Pending,
+    Complete,
+    Cancelled,
+    Failed(u32),
 }
 
 /// Result of waiting inside `KFLUX_IOC_START` or `KFLUX_IOC_PARK`.
@@ -176,6 +201,20 @@ impl KfluxHandle {
                 ))
             })?;
 
+        let api_version = unsafe { libc::ioctl(dev_file.as_raw_fd(), KFLUX_IOC_GET_API_VER) };
+        if api_version < 0 {
+            return Err(Error::InvalidConfig(format!(
+                "KFLUX_IOC_GET_API_VER failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if api_version as i32 != KFLUX_API_VERSION {
+            return Err(Error::InvalidConfig(format!(
+                "kFlux API version mismatch: expected {}, loaded {}. Rebuild and reload kflux.ko.",
+                KFLUX_API_VERSION, api_version
+            )));
+        }
+
         let shm_size = KFLUX_MAX_CORES * KFLUX_SHM_CORE_SIZE;
 
         let shm_ptr = unsafe {
@@ -217,7 +256,7 @@ impl KfluxHandle {
     /// the gen change via MWAIT and dispatches immediately — no ioctl needed.
     ///
     /// This is the **fast path** — no syscall is needed for the command itself.
-    pub fn activate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+    pub fn stage_activate(&self, vcpu_tid: i32, core_id: usize) -> Result<KfluxCommand> {
         if core_id >= KFLUX_MAX_CORES {
             return Err(Error::InvalidConfig(format!(
                 "core_id {} exceeds maximum {}",
@@ -232,11 +271,20 @@ impl KfluxHandle {
         // Ordering is established by the generation counter's Release below.
         shm.vcpu_tid.store(vcpu_tid, Ordering::Relaxed);
         shm.action.store(KFLUX_ACT_ACTIVATE, Ordering::Relaxed);
+        shm.status.store(KFLUX_STATUS_BUSY, Ordering::Relaxed);
+        shm.pending_tid.store(vcpu_tid, Ordering::Relaxed);
 
         // Bump generation counter with release semantics (atomic fetch_add)
-        shm.generation.fetch_add(1, Ordering::Release);
+        let generation = shm.generation.fetch_add(1, Ordering::Release) + 1;
 
-        Ok(())
+        Ok(KfluxCommand {
+            core_id,
+            generation,
+        })
+    }
+
+    pub fn activate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+        self.stage_activate(vcpu_tid, core_id).map(|_| ())
     }
 
     /// Deactivate a vCPU thread (unpin from its core).
@@ -255,10 +303,33 @@ impl KfluxHandle {
 
         shm.vcpu_tid.store(vcpu_tid, Ordering::Relaxed);
         shm.action.store(KFLUX_ACT_DEACTIVATE, Ordering::Relaxed);
+        shm.status.store(KFLUX_STATUS_BUSY, Ordering::Relaxed);
 
         shm.generation.fetch_add(1, Ordering::Release);
 
         Ok(())
+    }
+
+    /// Cancel any pending activation grant for `vcpu_tid` on `core_id`.
+    pub fn cancel_pending_activate(&self, vcpu_tid: i32, core_id: usize) -> Result<KfluxCommand> {
+        if core_id >= KFLUX_MAX_CORES {
+            return Err(Error::InvalidConfig(format!(
+                "core_id {} exceeds maximum {}",
+                core_id,
+                KFLUX_MAX_CORES - 1
+            )));
+        }
+
+        let shm = self.core_shm(core_id);
+        shm.vcpu_tid.store(vcpu_tid, Ordering::Relaxed);
+        shm.action.store(KFLUX_ACT_CANCEL, Ordering::Relaxed);
+        shm.status.store(KFLUX_STATUS_BUSY, Ordering::Relaxed);
+
+        let generation = shm.generation.fetch_add(1, Ordering::Release) + 1;
+        Ok(KfluxCommand {
+            core_id,
+            generation,
+        })
     }
 
     /// Check if a command on a core has been processed by the kernel.
@@ -268,8 +339,43 @@ impl KfluxHandle {
     pub fn is_complete(&self, core_id: usize) -> bool {
         let shm = self.core_shm(core_id);
         let cur_gen = shm.generation.load(Ordering::Relaxed);
-        let last_gen = shm.last_gen.load(Ordering::Acquire);
-        cur_gen == last_gen
+        let complete_gen = shm.complete_gen.load(Ordering::Acquire);
+        cur_gen == complete_gen
+    }
+
+    pub fn is_command_accepted(&self, command: KfluxCommand) -> bool {
+        let shm = self.core_shm(command.core_id);
+        shm.last_gen.load(Ordering::Acquire) == command.generation
+    }
+
+    pub fn grant_state(&self, command: KfluxCommand) -> KfluxGrantState {
+        let shm = self.core_shm(command.core_id);
+        let status = shm.status.load(Ordering::Acquire);
+        let complete_gen = shm.complete_gen.load(Ordering::Acquire);
+        if complete_gen == command.generation {
+            return match status {
+                KFLUX_STATUS_OK => KfluxGrantState::Complete,
+                KFLUX_STATUS_CANCELLED => KfluxGrantState::Cancelled,
+                KFLUX_STATUS_BUSY | KFLUX_STATUS_PENDING_WAITER => KfluxGrantState::Pending,
+                other => KfluxGrantState::Failed(other),
+            };
+        }
+
+        if status == KFLUX_STATUS_CANCELLED {
+            return KfluxGrantState::Cancelled;
+        }
+        if self.is_command_accepted(command) && status == KFLUX_STATUS_PENDING_WAITER {
+            return KfluxGrantState::Pending;
+        }
+        if self.is_command_accepted(command)
+            && matches!(
+                status,
+                KFLUX_STATUS_ERR_TID | KFLUX_STATUS_ERR_CORE | KFLUX_STATUS_ERR_PERM
+            )
+        {
+            return KfluxGrantState::Failed(status);
+        }
+        KfluxGrantState::Pending
     }
 
     /// Get the status of the last operation on a core.
@@ -284,8 +390,10 @@ impl KfluxHandle {
         KfluxCoreSnapshot {
             generation: shm.generation.load(Ordering::Acquire),
             last_gen: shm.last_gen.load(Ordering::Acquire),
+            complete_gen: shm.complete_gen.load(Ordering::Acquire),
             busy: shm.busy.load(Ordering::Acquire),
             status: shm.status.load(Ordering::Acquire),
+            pending_tid: shm.pending_tid.load(Ordering::Acquire),
         }
     }
 
@@ -474,6 +582,28 @@ fn current_tid() -> i32 {
 mod tests {
     use super::*;
 
+    fn test_handle_with_mmap() -> KfluxHandle {
+        let shm_size = KFLUX_MAX_CORES * KFLUX_SHM_CORE_SIZE;
+        let shm_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                shm_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(shm_ptr, libc::MAP_FAILED, "anonymous mmap failed");
+
+        KfluxHandle {
+            dev_file: File::open("/dev/null").expect("open /dev/null"),
+            shm_ptr: shm_ptr as *mut KfluxShmCore,
+            shm_size,
+            pending_abort_tids: Mutex::new(HashSet::new()),
+        }
+    }
+
     #[test]
     fn test_shm_core_size_matches() {
         assert_eq!(
@@ -511,7 +641,7 @@ mod tests {
 
     #[test]
     fn test_api_version_constant() {
-        assert_eq!(KFLUX_API_VERSION, 2);
+        assert_eq!(KFLUX_API_VERSION, 3);
     }
 
     #[test]
@@ -524,14 +654,18 @@ mod tests {
             last_gen: AtomicU32::new(7),
             busy: AtomicU32::new(0),
             status: AtomicU32::new(KFLUX_STATUS_OK),
-            _rsv: [0; 4],
+            complete_gen: AtomicU32::new(7),
+            pending_tid: AtomicI32::new(0),
+            _rsv: [0; 3],
         };
 
         let snapshot = KfluxCoreSnapshot {
             generation: shm.generation.load(Ordering::Acquire),
             last_gen: shm.last_gen.load(Ordering::Acquire),
+            complete_gen: shm.complete_gen.load(Ordering::Acquire),
             busy: shm.busy.load(Ordering::Acquire),
             status: shm.status.load(Ordering::Acquire),
+            pending_tid: shm.pending_tid.load(Ordering::Acquire),
         };
 
         assert_eq!(
@@ -539,9 +673,88 @@ mod tests {
             KfluxCoreSnapshot {
                 generation: 7,
                 last_gen: 7,
+                complete_gen: 7,
                 busy: 0,
                 status: KFLUX_STATUS_OK,
+                pending_tid: 0,
             }
+        );
+    }
+
+    #[test]
+    fn test_stage_activate_reports_pending_until_complete_generation_advances() {
+        let handle = test_handle_with_mmap();
+        let command = handle.stage_activate(1234, 3).expect("stage activate");
+        let shm = handle.core_shm(3);
+
+        assert_eq!(
+            command,
+            KfluxCommand {
+                core_id: 3,
+                generation: 1
+            }
+        );
+        assert_eq!(shm.vcpu_tid.load(Ordering::Acquire), 1234);
+        assert_eq!(shm.action.load(Ordering::Acquire), KFLUX_ACT_ACTIVATE);
+        assert_eq!(shm.status.load(Ordering::Acquire), KFLUX_STATUS_BUSY);
+        assert_eq!(shm.pending_tid.load(Ordering::Acquire), 1234);
+        assert_eq!(handle.grant_state(command), KfluxGrantState::Pending);
+        assert!(!handle.is_complete(3));
+
+        shm.last_gen.store(command.generation, Ordering::Release);
+        shm.status
+            .store(KFLUX_STATUS_PENDING_WAITER, Ordering::Release);
+        assert!(handle.is_command_accepted(command));
+        assert_eq!(handle.grant_state(command), KfluxGrantState::Pending);
+        assert!(!handle.is_complete(3));
+
+        shm.pending_tid.store(0, Ordering::Release);
+        shm.status.store(KFLUX_STATUS_OK, Ordering::Release);
+        shm.complete_gen
+            .store(command.generation, Ordering::Release);
+        assert_eq!(handle.grant_state(command), KfluxGrantState::Complete);
+        assert!(handle.is_complete(3));
+    }
+
+    #[test]
+    fn test_cancelled_status_marks_original_pending_grant_cancelled() {
+        let handle = test_handle_with_mmap();
+        let original = handle.stage_activate(1234, 3).expect("stage activate");
+        let shm = handle.core_shm(3);
+        shm.last_gen.store(original.generation, Ordering::Release);
+        shm.status
+            .store(KFLUX_STATUS_PENDING_WAITER, Ordering::Release);
+
+        let cancel = handle
+            .cancel_pending_activate(1234, 3)
+            .expect("cancel pending activate");
+        assert_eq!(cancel.core_id, 3);
+        assert_eq!(cancel.generation, original.generation + 1);
+        assert_eq!(shm.action.load(Ordering::Acquire), KFLUX_ACT_CANCEL);
+
+        shm.last_gen.store(cancel.generation, Ordering::Release);
+        shm.pending_tid.store(0, Ordering::Release);
+        shm.status.store(KFLUX_STATUS_CANCELLED, Ordering::Release);
+        shm.complete_gen.store(cancel.generation, Ordering::Release);
+
+        assert_eq!(handle.grant_state(original), KfluxGrantState::Cancelled);
+        assert_eq!(handle.grant_state(cancel), KfluxGrantState::Cancelled);
+        assert!(handle.is_complete(3));
+    }
+
+    #[test]
+    fn test_grant_state_waits_for_kernel_acceptance_before_reporting_failure() {
+        let handle = test_handle_with_mmap();
+        let command = handle.stage_activate(1234, 3).expect("stage activate");
+        let shm = handle.core_shm(3);
+
+        shm.status.store(KFLUX_STATUS_ERR_TID, Ordering::Release);
+        assert_eq!(handle.grant_state(command), KfluxGrantState::Pending);
+
+        shm.last_gen.store(command.generation, Ordering::Release);
+        assert_eq!(
+            handle.grant_state(command),
+            KfluxGrantState::Failed(KFLUX_STATUS_ERR_TID)
         );
     }
 

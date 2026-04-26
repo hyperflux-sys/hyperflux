@@ -20,7 +20,7 @@
 #define KFLUX_MINOR 0
 
 /* API version — bump when the shared memory layout changes */
-#define KFLUX_API_VERSION 2
+#define KFLUX_API_VERSION 3
 
 /* Maximum number of cores kFlux can manage */
 #define KFLUX_MAX_CORES 256
@@ -31,6 +31,7 @@
 #define KFLUX_ACT_IDLE 0       /* No action pending */
 #define KFLUX_ACT_ACTIVATE 1   /* Pin tid to this core (slot index) and wake */
 #define KFLUX_ACT_DEACTIVATE 2 /* Unpin tid and mark core free */
+#define KFLUX_ACT_CANCEL 3     /* Cancel any pending grant for tid/core */
 
 /*
  * Status codes written by the kernel into kflux_shm_core.status
@@ -40,6 +41,8 @@
 #define KFLUX_STATUS_ERR_TID 2  /* TID not found */
 #define KFLUX_STATUS_ERR_CORE 3 /* Invalid core ID */
 #define KFLUX_STATUS_ERR_PERM 4 /* Permission denied */
+#define KFLUX_STATUS_PENDING_WAITER 5 /* Waiting for tid to enter kFlux park */
+#define KFLUX_STATUS_CANCELLED 6      /* Pending grant cancelled/superseded */
 
 /*
  * Per-core shared memory structure.
@@ -59,9 +62,11 @@ struct kflux_shm_core {
   unsigned int last_gen; /* Last processed generation */
   unsigned int busy;     /* Core is busy processing */
   unsigned int status;   /* Result: KFLUX_STATUS_* */
+  unsigned int complete_gen; /* Last fully completed generation */
+  __s32 pending_tid;         /* TID for an accepted-but-pending grant */
 
   /* Reserved for future extensions (cache-line padding) */
-  unsigned long rsv[4];
+  unsigned long rsv[3];
 } __attribute__((aligned(64)));
 
 /*

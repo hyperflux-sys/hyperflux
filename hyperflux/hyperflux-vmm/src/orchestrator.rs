@@ -315,7 +315,7 @@ impl VmMetrics {
     ) -> Self {
         let active_core_count = vcpus
             .iter()
-            .filter(|v| matches!(v.state, VcpuState::Active(_)))
+            .filter(|v| matches!(v.state, VcpuState::Active(_) | VcpuState::Activating(_)))
             .count();
 
         let total_runqueue_depth: u32 = vcpus.iter().map(|v| v.runqueue_depth).sum();
@@ -388,7 +388,7 @@ impl VmMetrics {
     pub fn inactive_runnable_pressure_ns(&self) -> u64 {
         self.vcpus
             .iter()
-            .filter(|v| !matches!(v.state, VcpuState::Active(_)))
+            .filter(|v| !matches!(v.state, VcpuState::Active(_) | VcpuState::Activating(_)))
             .filter(|v| v.runqueue_depth > 0)
             .map(|v| v.inactive_queue_delay_ns)
             .max()

@@ -26,7 +26,7 @@ Individual virtual CPU. Each vCPU can be run independently via `vcpu.run()` whic
 
 ### ControlPlane (hyperflux-vmm)
 
-Busy-poll shared-memory control plane for vCPU coordination. Manages vCPU state machine (`Dormant` → `Active(core_id)` → `Parking` → `Parked` / `Yielded`). Reads per-vCPU metrics (runqueue depth, queue delay, yield count, steal count) via volatile reads from mmap'd shared memory.
+Busy-poll shared-memory control plane for vCPU coordination. Manages vCPU state machine (`Dormant` → `Activating(core_id)` → `Active(core_id)` → `Parking` → `Parked` / `Yielded`). Reads per-vCPU metrics (runqueue depth, queue delay, yield count, steal count) via volatile reads from mmap'd shared memory.
 
 ### Orchestrator (hyperflux-vmm)
 
@@ -34,7 +34,7 @@ Multi-VM core reallocation policy engine. Reads metrics from all VMs, identifies
 
 ### KfluxHandle (hyperflux-vmm)
 
-Rust userspace bindings to the kFlux kernel module. Provides `activate()`, `deactivate()`, `flush()`, `park()`, `spin_wait_complete()` via shared memory and IOCTLs.
+Rust userspace bindings to the kFlux kernel module. Provides generation-tagged `stage_activate()`, `grant_state()`, `cancel_pending_activate()`, compatibility `activate()`, `deactivate()`, `park()`, and `spin_wait_complete()` via shared memory and IOCTLs.
 
 ### NetBackend (hyperflux-vmm)
 

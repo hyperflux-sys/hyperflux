@@ -16,7 +16,7 @@ use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, attached_dir::ATTACHED_DIR_PORT};
 use hyperflux_vmm::control::ControlPlane;
-use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
+use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState, KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::metrics::{
     StartupHostTimestamps, StartupMode, WarmPoolHitTier, host_tsc_now_fence,
 };
@@ -41,8 +41,6 @@ pub const RESERVED_CORES_CAPACITY: usize = 256;
 
 /// Serial port for output.
 const SERIAL_PORT: u16 = 0x3F8;
-const KFLUX_WAIT_READY_TIMEOUT: Duration = Duration::from_millis(10);
-const KFLUX_HOT_WAIT_READY_TIMEOUT: Duration = Duration::from_micros(50);
 // Production should surface any >1ms kFlux handoff as a performance issue,
 // but the failure watchdog still needs a small amount of slack above that.
 #[cfg(not(any(test, feature = "testing")))]
@@ -734,7 +732,10 @@ impl ManagedVm {
                     if let Some(kflux) = kflux.as_ref() {
                         loop {
                             match kflux.start() {
-                                Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(_)) => break,
+                                Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(_)) => {
+                                    let _ = control.complete_backend_wake(vcpu_id);
+                                    break;
+                                }
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::ShutdownAbort) => return,
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::InterruptedNoGrant) => {
                                     if shutdown.load(Ordering::Acquire) {
@@ -802,27 +803,20 @@ impl ManagedVm {
             }
         }
 
-        if let Some(kflux) = self.kflux.as_ref() {
-            // ── Phase 2: wait for every cold thread to enter the kernel waiter ──
+        if self.kflux.is_some() {
+            // ── Phase 2: release every cold thread into the kernel waiter ──
             //
-            // Every cold-created vCPU thread calls KFLUX_IOC_START after the
-            // bootstrap barrier. The host must not grant any core until the
-            // waiter marker is visible, otherwise kflux_do_activate() can race
-            // ahead of PF_KFLUX_PARKED and no-op.
+            // kFlux v3 accepts grants before the target has reached
+            // PF_KFLUX_PARKED and completes them when the thread enters
+            // KFLUX_IOC_START/KFLUX_IOC_PARK, so startup only needs the TID
+            // publication barrier. Core admission remains scheduler-owned.
             barrier.wait();
-
-            for vcpu_id in 0..num_vcpus {
-                self.wait_for_kflux_waiter_ready(vcpu_id, "cold kFlux bootstrap")?;
-            }
 
             // ── Phase 3: grant the boot-selected cores ──
             for &(vcpu_id, core_id) in boot_pins {
-                if vcpu_id == 0 {
-                    self.grant_kflux_waiter_on_core(vcpu_id, core_id, "cold kFlux bootstrap")?;
-                } else {
-                    let tid = self.vcpu_tids[vcpu_id];
-                    kflux.activate(tid, core_id)?;
-                }
+                let command =
+                    self.stage_kflux_activation(vcpu_id, core_id, "cold kFlux bootstrap")?;
+                self.wait_for_kflux_grant_complete(command, "cold kFlux bootstrap")?;
             }
 
             debug!(
@@ -1124,83 +1118,12 @@ impl ManagedVm {
         true
     }
 
-    pub(crate) fn wait_for_kflux_waiter_ready(
-        &self,
-        vcpu_id: usize,
-        context: &str,
-    ) -> hyperflux_vmm::Result<()> {
-        if self.wait_for_kflux_waiter_ready_for(vcpu_id, context, KFLUX_WAIT_READY_TIMEOUT)? {
-            return Ok(());
-        }
-
-        let tid = self.vcpu_tids.get(vcpu_id).copied().unwrap_or_default();
-        Err(hyperflux_vmm::Error::InvalidConfig(format!(
-            "{context}: timed out waiting for kFlux waiter tid {tid} to park"
-        )))
-    }
-
-    fn wait_for_kflux_waiter_ready_for(
-        &self,
-        vcpu_id: usize,
-        context: &str,
-        timeout: Duration,
-    ) -> hyperflux_vmm::Result<bool> {
-        let Some(kflux) = self.kflux.as_ref() else {
-            return Ok(true);
-        };
-        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
-            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                "{context}: missing vCPU tid for vCPU {vcpu_id}"
-            )));
-        };
-        if tid <= 0 {
-            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                "{context}: invalid vCPU tid {tid} for vCPU {vcpu_id}"
-            )));
-        }
-
-        let deadline = Instant::now() + timeout;
-        let mut spins = 0u32;
-
-        loop {
-            match kflux.is_parked_tid(tid) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(error) => {
-                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                        "{context}: failed to probe kFlux waiter readiness for tid {tid}: {error}"
-                    )));
-                }
-            }
-
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-
-            if spins < 128 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-            spins = spins.saturating_add(1);
-        }
-    }
-
-    fn wait_for_kflux_waiter_ready_hot(
-        &self,
-        vcpu_id: usize,
-        context: &str,
-    ) -> hyperflux_vmm::Result<bool> {
-        self.wait_for_kflux_waiter_ready_for(vcpu_id, context, KFLUX_HOT_WAIT_READY_TIMEOUT)
-    }
-
-    fn wait_for_kflux_grant_consumed(
+    pub(crate) fn stage_kflux_activation(
         &self,
         vcpu_id: usize,
         core_id: usize,
         context: &str,
-        require_waiter_ready: bool,
-    ) -> hyperflux_vmm::Result<()> {
+    ) -> hyperflux_vmm::Result<KfluxCommand> {
         let started = Instant::now();
         let Some(kflux) = self.kflux.as_ref() else {
             return Err(hyperflux_vmm::Error::InvalidConfig(format!(
@@ -1218,55 +1141,75 @@ impl ManagedVm {
             )));
         }
 
-        if require_waiter_ready {
-            self.wait_for_kflux_waiter_ready(vcpu_id, context)?;
-        } else {
-            match kflux.is_parked_tid(tid) {
-                Ok(false) => {
-                    Self::maybe_warn_on_slow_kflux_grant_consumption(
-                        context,
-                        vcpu_id,
-                        core_id,
-                        started.elapsed(),
-                    );
-                    return Ok(());
-                }
-                Ok(true) => {}
-                Err(error) => {
-                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                        "{context}: failed to probe kFlux waiter state for tid {tid}: {error}"
-                    )));
-                }
-            }
-        }
+        let command = kflux.stage_activate(tid, core_id)?;
+        Self::maybe_warn_on_slow_kflux_grant_consumption(
+            context,
+            vcpu_id,
+            core_id,
+            started.elapsed(),
+        );
+        Ok(command)
+    }
 
+    pub(crate) fn kflux_grant_state(&self, command: KfluxCommand) -> KfluxGrantState {
+        self.kflux
+            .as_ref()
+            .map(|kflux| kflux.grant_state(command))
+            .unwrap_or(KfluxGrantState::Failed(u32::MAX))
+    }
+
+    pub(crate) fn cancel_kflux_activation(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+        context: &str,
+    ) -> hyperflux_vmm::Result<()> {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return Ok(());
+        };
+        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
+            return Ok(());
+        };
+        if tid <= 0 {
+            return Ok(());
+        }
+        let _ = context;
+        kflux.cancel_pending_activate(tid, core_id)?;
+        Ok(())
+    }
+
+    pub(crate) fn wait_for_kflux_grant_complete(
+        &self,
+        command: KfluxCommand,
+        context: &str,
+    ) -> hyperflux_vmm::Result<()> {
         let deadline = Instant::now() + KFLUX_GRANT_CONSUME_TIMEOUT;
         let mut spins = 0u32;
 
         loop {
-            kflux.activate(tid, core_id)?;
-
-            match kflux.is_parked_tid(tid) {
-                Ok(false) => {
-                    Self::maybe_warn_on_slow_kflux_grant_consumption(
-                        context,
-                        vcpu_id,
-                        core_id,
-                        started.elapsed(),
-                    );
+            match self.kflux_grant_state(command) {
+                KfluxGrantState::Complete => {
                     return Ok(());
                 }
-                Ok(true) => {}
-                Err(error) => {
+                KfluxGrantState::Pending => {}
+                KfluxGrantState::Cancelled => {
                     return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                        "{context}: failed to probe kFlux waiter exit for tid {tid}: {error}"
+                        "{context}: kFlux grant for core {} generation {} was cancelled",
+                        command.core_id, command.generation
+                    )));
+                }
+                KfluxGrantState::Failed(status) => {
+                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "{context}: kFlux grant for core {} generation {} failed with status {}",
+                        command.core_id, command.generation, status
                     )));
                 }
             }
 
             if Instant::now() >= deadline {
                 return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                    "{context}: timed out waiting for tid {tid} to leave the kFlux waiter state on core {core_id}"
+                    "{context}: timed out waiting for kFlux grant generation {} on core {} to complete",
+                    command.generation, command.core_id
                 )));
             }
 
@@ -1301,25 +1244,14 @@ impl ManagedVm {
         }
     }
 
-    pub(crate) fn grant_kflux_waiter_on_core(
-        &self,
-        vcpu_id: usize,
-        core_id: usize,
-        context: &str,
-    ) -> hyperflux_vmm::Result<()> {
-        self.wait_for_kflux_grant_consumed(vcpu_id, core_id, context, true)
-    }
-
     pub(crate) fn try_grant_kflux_waiter_on_core(
         &self,
         vcpu_id: usize,
         core_id: usize,
         context: &str,
     ) -> hyperflux_vmm::Result<bool> {
-        if !self.wait_for_kflux_waiter_ready_hot(vcpu_id, context)? {
-            return Ok(false);
-        }
-        self.wait_for_kflux_grant_consumed(vcpu_id, core_id, context, true)?;
+        let command = self.stage_kflux_activation(vcpu_id, core_id, context)?;
+        self.wait_for_kflux_grant_complete(command, context)?;
         Ok(true)
     }
 
@@ -1328,36 +1260,17 @@ impl ManagedVm {
         vcpu_id: usize,
         core_id: usize,
         context: &str,
-    ) -> hyperflux_vmm::Result<bool> {
-        let Some(kflux) = self.kflux.as_ref() else {
-            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                "{context}: kFlux handle unavailable for vCPU {vcpu_id}"
-            )));
-        };
-        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
-            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                "{context}: missing vCPU tid for vCPU {vcpu_id}"
-            )));
-        };
-        if tid <= 0 {
-            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                "{context}: invalid vCPU tid {tid} for vCPU {vcpu_id}"
-            )));
-        }
-        if !self.wait_for_kflux_waiter_ready_hot(vcpu_id, context)? {
-            return Ok(false);
-        }
-        kflux.activate(tid, core_id)?;
-        Ok(true)
+    ) -> hyperflux_vmm::Result<Option<KfluxCommand>> {
+        self.stage_kflux_activation(vcpu_id, core_id, context)
+            .map(Some)
     }
 
     pub(crate) fn finalize_kflux_staged_wake_on_core(
         &self,
-        vcpu_id: usize,
-        core_id: usize,
+        command: KfluxCommand,
         context: &str,
     ) -> hyperflux_vmm::Result<()> {
-        self.wait_for_kflux_grant_consumed(vcpu_id, core_id, context, false)
+        self.wait_for_kflux_grant_complete(command, context)
     }
 
     /// Pin a thread to a physical core via `sched_setaffinity`.
@@ -1584,6 +1497,7 @@ impl ManagedVm {
 
                 match kflux.park() {
                     Ok(KfluxParkResult::CoreGranted(core)) => {
+                        let _ = control.complete_backend_wake(vcpu_id);
                         #[cfg(any(test, feature = "testing"))]
                         record_explicit_wake_outcome(
                             explicit_wake_trace,

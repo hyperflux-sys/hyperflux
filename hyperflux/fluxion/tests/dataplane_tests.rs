@@ -16,7 +16,9 @@ use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmS
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
-use hyperflux_vmm::kflux::{KFLUX_API_VERSION, KFLUX_STATUS_OK};
+use hyperflux_vmm::kflux::{
+    KFLUX_API_VERSION, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER, KfluxGrantState,
+};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VcpuMetrics, VmMetrics,
@@ -144,6 +146,7 @@ fn test_dataplane_with_optional_kflux(
         max_vcpus_per_vm,
         vm_cores,
         pending_donor_restores: Vec::new(),
+        pending_kflux_grants: Vec::new(),
         donor_restore_stats: DonorRestoreStats::default(),
         cmd_rx: rx,
         dp_core: 0,
@@ -1102,6 +1105,106 @@ fn test_live_kflux_zero_core_cold_boot_starts_dormant() {
     assert!(
         !serial_text(&vm).contains("FluxOS"),
         "zero-core live-kFlux boot should remain dormant. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    vm.wait_shutdown();
+    assert_eq!(vm.status, VmStatus::Stopped);
+}
+
+#[test]
+fn test_live_kflux_pending_grant_completes_when_waiter_enters_park() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(2) else {
+        return;
+    };
+    let Some(binary) = guest_app_path("parking_recovery_probe") else {
+        return;
+    };
+
+    let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
+    let config = VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+
+    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
+        .expect("create pending-grant vm");
+    vm.boot_with_active_vcpus(&binary, Some(kflux.clone()), &[(0, cores[0])])
+        .expect("boot pending-grant vm");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            serial_text(&vm).contains("parking_recovery_probe: starting")
+        }),
+        "parking recovery probe did not boot. Serial: '{}'",
+        serial_text(&vm)
+    );
+
+    let _gate = PreParkGateGuard::enable();
+    vm.request_forced_park(0).expect("request forced park");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, Duration::from_millis(250)),
+        "pending-grant VM should acknowledge forced park"
+    );
+    assert_wait_outcome(&vm, 0, ExplicitWakeOutcome::Pending, Duration::from_secs(2));
+    assert!(
+        ManagedVm::test_wait_for_pre_park_gate_entry(Duration::from_secs(2)),
+        "explicit-wake path never reached the pre-park gate. history={:?}, serial='{}'",
+        vm.test_wake_outcomes(0),
+        serial_text(&vm)
+    );
+
+    vm.control
+        .wake_on_core(0, cores[1])
+        .expect("stage host wake while waiter is gated before kFlux park");
+    let command = kflux
+        .stage_activate(vm.vcpu_tids[0], cores[1])
+        .expect("stage pending grant before waiter parks");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let snapshot = kflux.snapshot(cores[1]);
+            kflux.grant_state(command) == KfluxGrantState::Pending
+                && snapshot.last_gen == command.generation
+                && snapshot.complete_gen != command.generation
+                && snapshot.status == KFLUX_STATUS_PENDING_WAITER
+                && snapshot.pending_tid == vm.vcpu_tids[0]
+        }),
+        "kFlux did not report PENDING_WAITER before waiter parked. command={:?}, snapshot={:?}, state={:?}, history={:?}",
+        command,
+        kflux.snapshot(cores[1]),
+        vm.control.vcpu_state(0),
+        vm.test_wake_outcomes(0)
+    );
+
+    ManagedVm::test_release_pre_park_gate();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(command) == KfluxGrantState::Complete
+        }),
+        "pending kFlux grant did not complete after waiter entered park. command={:?}, snapshot={:?}, state={:?}, history={:?}",
+        command,
+        kflux.snapshot(cores[1]),
+        vm.control.vcpu_state(0),
+        vm.test_wake_outcomes(0)
+    );
+    assert_wait_outcome(
+        &vm,
+        0,
+        ExplicitWakeOutcome::KfluxCoreGranted(cores[1] as i32),
+        Duration::from_secs(2),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&vm).contains("parking_recovery_probe: recovered")
+        }),
+        "pending-grant wake did not let the guest recover. state={:?}, history={:?}, serial='{}'",
+        vm.control.vcpu_state(0),
+        vm.test_wake_outcomes(0),
         serial_text(&vm)
     );
 
@@ -2141,7 +2244,11 @@ fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
     for use_kflux in [false, true] {
         let donor = test_vm(0, 101);
         let recipient = test_vm(1, 202);
-        donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+        donor
+            .vm
+            .control
+            .publish_wake_on_core(0, 1)
+            .expect("activate donor");
         let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
         dataplane.test_hooks.park_wait_result = Some(true);
 
@@ -2173,7 +2280,11 @@ fn test_actuate_retries_yielded_donor_before_parking_for_affinity_and_kflux() {
     for use_kflux in [false, true] {
         let donor = test_vm(0, 101);
         let recipient = test_vm(1, 202);
-        donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+        donor
+            .vm
+            .control
+            .publish_wake_on_core(0, 1)
+            .expect("activate donor");
         donor
             .vm
             .control
@@ -2209,7 +2320,11 @@ fn test_actuate_retries_yielded_donor_before_parking_for_affinity_and_kflux() {
 fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.force_kflux = true;
     let kflux_activations = Arc::new(Mutex::new(Vec::new()));
@@ -2342,7 +2457,11 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
 fn test_actuate_restores_donor_when_affinity_unpin_fails() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
@@ -2365,7 +2484,11 @@ fn test_actuate_restores_donor_when_affinity_unpin_fails() {
 fn test_actuate_queues_pending_restore_when_affinity_unpin_failure_cannot_restore_donor() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
@@ -2393,7 +2516,11 @@ fn test_actuate_queues_pending_restore_when_affinity_unpin_failure_cannot_restor
 fn test_actuate_rolls_back_recipient_and_restores_donor_on_pin_failure() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
@@ -2416,7 +2543,11 @@ fn test_actuate_rolls_back_recipient_and_restores_donor_on_pin_failure() {
 fn test_actuate_faults_vm_when_recipient_pin_failure_cannot_restore_donor() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
@@ -2463,7 +2594,11 @@ fn test_actuate_faults_vm_when_recipient_pin_failure_cannot_restore_donor() {
 #[test]
 fn test_find_free_core_reserves_pending_restore_core() {
     let donor = test_vm(0, 101);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm]);
     dataplane.pending_donor_restores.push(PendingDonorRestore {
         vm_id: 0,
@@ -2506,7 +2641,7 @@ fn test_faulted_vm_retains_assigned_core_until_reaped() {
     fixture
         .vm
         .control
-        .wake_on_core(0, 1)
+        .publish_wake_on_core(0, 1)
         .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1], vec![fixture.vm]);
 
@@ -2819,7 +2954,10 @@ fn test_wake_stranded_vms_can_wake_a_parked_vcpu_without_dormant_sibling() {
 #[test]
 fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake() {
     let lc = test_vm_with_vcpus(0, 101, 2);
-    lc.vm.control.wake_on_core(0, 8).expect("activate LC");
+    lc.vm
+        .control
+        .publish_wake_on_core(0, 8)
+        .expect("activate LC");
     let be = test_vm_with_vcpus(1, 202, 1);
     let mut dataplane = test_dataplane(vec![7, 8], vec![lc.vm, be.vm]);
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
@@ -2921,7 +3059,10 @@ fn test_scheduler_owned_admission_still_wakes_be_when_no_lc_pressure() {
 #[test]
 fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
     let lc = test_vm_with_vcpus(0, 101, 2);
-    lc.vm.control.wake_on_core(0, 8).expect("activate LC");
+    lc.vm
+        .control
+        .publish_wake_on_core(0, 8)
+        .expect("activate LC");
     let be = test_vm_with_vcpus(1, 202, 1);
     let mut dataplane = test_dataplane(vec![7, 8], vec![lc.vm, be.vm]);
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
@@ -3006,7 +3147,11 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
 fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 7).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 7)
+        .expect("activate donor");
     recipient.vm.control.activate_on_core(0, 3);
     recipient
         .vm
@@ -3158,7 +3303,11 @@ fn test_cmd_boot_succeeds_when_capacity_is_unavailable() {
     };
 
     let donor = test_vm(0, 101);
-    donor.vm.control.wake_on_core(0, 7).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 7)
+        .expect("activate donor");
     let mut donor = donor.vm;
     donor.priority = VmPriorityClass::LatencyCritical;
     donor.scheduling = VmSchedulingConfig {
@@ -3208,7 +3357,11 @@ fn test_cmd_boot_reserved_core_busy_becomes_startup_pending() {
     };
 
     let donor = test_vm(0, 101);
-    donor.vm.control.wake_on_core(0, 7).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 7)
+        .expect("activate donor");
     let mut donor = donor.vm;
     donor.priority = VmPriorityClass::BestEffort;
     donor.scheduling = VmSchedulingConfig {
@@ -3325,7 +3478,7 @@ fn run_n_successful_harvests_with_sink(log_path: &Path, n: usize) {
     let vm1 = test_vm(1, 202);
     vm0.vm
         .control
-        .wake_on_core(0, 1)
+        .publish_wake_on_core(0, 1)
         .expect("activate VM 0 vcpu 0 on core 1");
 
     let mut dataplane = test_dataplane(vec![1, 2], vec![vm0.vm, vm1.vm]);
@@ -3673,7 +3826,11 @@ fn test_harvest_event_recovery_queue_retry_success_shares_harvest_id() {
 
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     // Force the affinity-unpin failure path; recovery's inline wake_vcpu
@@ -3764,7 +3921,11 @@ fn test_harvest_event_recovery_queue_retry_exhaustion_then_fault_shares_harvest_
 
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
-    donor.vm.control.wake_on_core(0, 1).expect("activate donor");
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
@@ -3885,7 +4046,7 @@ fn run_adversarial_donor_mocked(
     let vm1 = test_vm(1, 202);
     vm0.vm
         .control
-        .wake_on_core(0, 1)
+        .publish_wake_on_core(0, 1)
         .expect("activate VM 0 vcpu 0 on core 1");
 
     let mut dataplane = test_dataplane(vec![1, 2], vec![vm0.vm, vm1.vm]);

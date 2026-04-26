@@ -16,11 +16,12 @@ Main VM struct managing vCPUs and memory.
 - `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader. Re-validates per-vCPU stack bounds.
 - **`Vm::run()`** - Run all vCPUs in parallel until VM exits. Returns `Result<VmOutput>` containing serial output and shutdown reason. Spawns a local host reactor thread so guest networking progress does not depend on incidental scheduler/control VMExits.
 - `run_vcpu(id)` - Execute single vCPU until exit (pub(crate), for internal/unit testing only)
-- `vcpu_state(id)` - Query vCPU state (`Dormant`, `Active`, `Parking`, `Parked`, `Yielded`)
+- `vcpu_state(id)` - Query vCPU state (`Dormant`, `Activating`, `Active`, `Parking`, `Parked`, `Yielded`)
 - `needs_explicit_wake(id)` - True for any quiesced waiter behind the host-owned wake boundary
 - `is_reclaim_safe_for_transfer(id)` - True only after the guest has acknowledged host reclaim (`ParkAck` → host `Parked`)
 - `is_voluntary_idle(id)` - True for a voluntary idle/wait boundary (`Yielded`), which still requires explicit wake but is not reclaim-safe
-- `activate(id)` / `activate_on_core(id, core_id)` - Activate and optionally track core assignment
+- `activate(id)` / `activate_on_core(id, core_id)` - Synchronously activate for tests/fallback setup
+- `wake_on_core(id, core_id)` / `complete_backend_wake(id)` - Stage and complete scheduler-owned backend activation (`Activating(core)` → `Active(core)`)
 - `request_park(id)` - Request safe parking
 - `deactivate(id)` - Transition from Parked/Yielded to Dormant
 - `bounded_wait_park_ack(id, timeout)` - Wait for a guest `ParkAck` and then move the host lifecycle to `Parked`
@@ -44,6 +45,7 @@ Busy-poll shared-memory control plane for vCPU coordination.
 
 `ControlStatus::Running` is treated as guest acknowledgement that execution resumed. The host-owned lifecycle state remains authoritative, so a late `Running` status must not clear a newer `ParkRequest`.
 `ControlStatus::Yield` means the guest entered a voluntary idle/explicit-wake boundary; it is not reclaim-safe. Only `ParkAck` makes a donor reclaim-safe for transfer.
+`Activating(core)` reserves the physical core while kFlux/affinity admission is in flight, but it is not guest-visible active capacity until the backend completes the wake.
 
 ### Orchestrator (orchestrator.rs)
 Multi-VM core reallocation policy engine (Caladan-style).
@@ -67,7 +69,7 @@ Multi-VM core reallocation policy engine (Caladan-style).
 - `CoreAllocation`: hysteresis tracking record with timestamp
 
 ### KfluxHandle (kflux.rs)
-Safe Rust bindings to the kFlux kernel module. Provides `start()` for bootstrap attach, `activate()`, `deactivate()`, `abort_park()`, typed `park()` results, and `spin_wait_complete()` via shared memory and IOCTLs. See `kflux/AGENTS.md` for shared memory layout and safety rules.
+Safe Rust bindings to the kFlux kernel module. Provides `start()` for bootstrap attach, generation-tagged `stage_activate()`, `grant_state()`, `cancel_pending_activate()`, compatibility `activate()`, `deactivate()`, `abort_park()`, typed `park()` results, and `spin_wait_complete()` via shared memory and IOCTLs. See `kflux/AGENTS.md` for shared memory layout and safety rules.
 
 **Safety**: `KfluxShmCore` layout must exactly match `struct kflux_shm_core` in `kflux.h`.
 

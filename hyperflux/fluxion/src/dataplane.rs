@@ -9,6 +9,7 @@ use hyperflux_common::telemetry::{
 use hyperflux_common::{ControlCommand, MAX_SUPPORTED_VCPUS};
 use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
+use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
 use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback};
 use hyperflux_vmm::orchestrator::{
@@ -121,6 +122,17 @@ pub struct PendingDonorRestore {
     pub harvest_ctx: Option<HarvestContext>,
 }
 
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct PendingKfluxGrant {
+    pub vm_id: VmId,
+    pub vcpu_id: usize,
+    pub core_id: usize,
+    pub previous_state: VcpuState,
+    pub command: KfluxCommand,
+    pub deadline: std::time::Instant,
+}
+
 #[derive(Default)]
 #[doc(hidden)]
 pub struct DonorRestoreStats {
@@ -170,6 +182,8 @@ pub struct Dataplane {
     pub host_tsc_khz: u64,
     /// Host-owned recovery queue for donors that failed immediate restore.
     pub pending_donor_restores: Vec<PendingDonorRestore>,
+    /// Accepted kFlux grants whose target vCPU has not completed activation yet.
+    pub pending_kflux_grants: Vec<PendingKfluxGrant>,
     /// Aggregate observability for donor restore recovery/fault outcomes.
     pub donor_restore_stats: DonorRestoreStats,
     /// Channel to receive commands from the control thread.
@@ -309,6 +323,7 @@ impl Dataplane {
             max_vcpus_per_vm,
             host_tsc_khz,
             pending_donor_restores: Vec::new(),
+            pending_kflux_grants: Vec::new(),
             donor_restore_stats: DonorRestoreStats::default(),
             cmd_rx,
             dp_core,
@@ -480,10 +495,15 @@ impl Dataplane {
             let mut yielded = 0usize;
             let mut parked = 0usize;
             let mut parking = 0usize;
+            let mut activating = 0usize;
 
             for vcpu in &metric.vcpus {
                 match vcpu.state {
                     VcpuState::Active(core_id) => active_core_ids.push(core_id),
+                    VcpuState::Activating(core_id) => {
+                        active_core_ids.push(core_id);
+                        activating += 1;
+                    }
                     VcpuState::Parking(_) => parking += 1,
                     VcpuState::Parked => parked += 1,
                     VcpuState::Yielded => yielded += 1,
@@ -504,7 +524,7 @@ impl Dataplane {
                 dormant_vcpu_count: dormant,
                 yielded_vcpu_count: yielded,
                 parked_vcpu_count: parked,
-                parking_vcpu_count: parking,
+                parking_vcpu_count: parking + activating,
                 total_runqueue_depth: metric.total_runqueue_depth,
                 avg_queue_delay_ns: metric.avg_queue_delay_ns,
                 max_queue_delay_ns: metric.max_queue_delay_ns,
@@ -566,11 +586,14 @@ impl Dataplane {
             // 3. Retry any bounded donor restore recoveries before normal scheduling.
             self.retry_pending_donor_restores();
 
-            // 4. Read metrics from all running VMs
+            // 4. Complete or roll back asynchronous kFlux grants.
+            self.poll_pending_kflux_grants();
+
+            // 5. Read metrics from all running VMs
             let metrics = self.collect_metrics();
             self.emit_allocation_snapshots_if_due(&metrics);
 
-            // 5. Run orchestrator policy (if we have running VMs)
+            // 6. Run orchestrator policy (if we have running VMs)
             if !metrics.is_empty() {
                 // Rebuild the orchestrator's free-core pool from live VM
                 // state before policy. Zero-core stranded VMs now compete
@@ -599,7 +622,7 @@ impl Dataplane {
                     .orchestrator
                     .plan_reallocations_with_reserved(&metrics, &reserved_by_vm);
 
-                // 6. Actuate decisions
+                // 7. Actuate decisions
                 for decision in &decisions {
                     self.actuate(decision);
                 }
@@ -1274,7 +1297,7 @@ impl Dataplane {
             let has_active_vcpu = (0..self.vms[vm_idx].control.num_vcpus()).any(|vcpu_id| {
                 matches!(
                     self.vms[vm_idx].control.vcpu_state(vcpu_id),
-                    VcpuState::Active(_) | VcpuState::Parking(_)
+                    VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
                 )
             });
             if has_active_vcpu {
@@ -1346,7 +1369,7 @@ impl Dataplane {
         let was_zero_core = !(0..self.vms[recipient_idx].control.num_vcpus()).any(|vcpu_id| {
             matches!(
                 self.vms[recipient_idx].control.vcpu_state(vcpu_id),
-                VcpuState::Active(_) | VcpuState::Parking(_)
+                VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
             )
         });
 
@@ -1450,22 +1473,25 @@ impl Dataplane {
 
             // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
             //    No side effect until dispatched by kflux_park() or kflux_idle().
-            if !self.prestage_kflux_handoff_wake(
+            let staged_command = match self.prestage_kflux_handoff_wake(
                 recipient_idx,
                 decision.recipient_vcpu,
                 decision.core_id,
                 staged_previous,
             ) {
-                self.rollback_staged_wake(
-                    recipient_idx,
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    staged_previous,
-                );
-                // kFlux ACTIVATE pre-stage failed after stage_wake.
-                self.emit_harvest_failure(&harvest_ctx, "kflux_actuate_staged_wake_failed");
-                return;
-            }
+                Some(command) => command,
+                None => {
+                    self.rollback_staged_wake(
+                        recipient_idx,
+                        decision.recipient_vcpu,
+                        decision.core_id,
+                        staged_previous,
+                    );
+                    // kFlux ACTIVATE pre-stage failed after stage_wake.
+                    self.emit_harvest_failure(&harvest_ctx, "kflux_actuate_staged_wake_failed");
+                    return;
+                }
+            };
 
             // 3. Request the donor to park. Guest will ACK → park bridge fires
             //    → kflux_park() → self-dispatches the pre-staged ACTIVATE.
@@ -1475,6 +1501,11 @@ impl Dataplane {
                 decision.core_id,
             ) {
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+                let _ = self.vms[recipient_idx].cancel_kflux_activation(
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    "kFlux park request rejected",
+                );
                 self.rollback_staged_wake(
                     recipient_idx,
                     decision.recipient_vcpu,
@@ -1499,6 +1530,11 @@ impl Dataplane {
                 );
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
                 self.interrupt_vcpu(donor_idx, decision.donor_vcpu);
+                let _ = self.vms[recipient_idx].cancel_kflux_activation(
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    "kFlux park ACK timeout",
+                );
                 self.rollback_staged_wake(
                     recipient_idx,
                     decision.recipient_vcpu,
@@ -1523,11 +1559,8 @@ impl Dataplane {
             //    leave the parked state before we report the reallocation as
             //    complete.
             if self.kflux.is_some()
-                && let Err(error) = self.vms[recipient_idx].finalize_kflux_staged_wake_on_core(
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    "kFlux staged wake",
-                )
+                && let Err(error) = self.vms[recipient_idx]
+                    .finalize_kflux_staged_wake_on_core(staged_command, "kFlux staged wake")
             {
                 warn!(
                     recipient_vm = decision.recipient_vm,
@@ -1537,6 +1570,11 @@ impl Dataplane {
                     "kFlux staged wake did not complete after donor ParkAck"
                 );
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+                let _ = self.vms[recipient_idx].cancel_kflux_activation(
+                    decision.recipient_vcpu,
+                    decision.core_id,
+                    "kFlux staged wake incomplete",
+                );
                 self.rollback_staged_wake(
                     recipient_idx,
                     decision.recipient_vcpu,
@@ -1547,6 +1585,10 @@ impl Dataplane {
                 self.emit_harvest_failure(&harvest_ctx, "kflux_staged_wake_incomplete");
                 return;
             }
+            self.vms[recipient_idx]
+                .control
+                .complete_backend_wake(decision.recipient_vcpu);
+            self.vms[recipient_idx].mark_scheduler_admitted();
         } else {
             // ── Affinity fallback: no shm to pre-stage ──
             //
@@ -2023,11 +2065,11 @@ impl Dataplane {
         };
 
         if self.actuate_staged_wake(vm_idx, vcpu_id, core_id, previous) {
-            if !self.uses_kflux_path() {
+            if self.kflux.is_none() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
                 self.interrupt_vcpu(vm_idx, vcpu_id);
+                self.vms[vm_idx].mark_scheduler_admitted();
             }
-            self.vms[vm_idx].mark_scheduler_admitted();
             true
         } else {
             self.rollback_staged_wake(vm_idx, vcpu_id, core_id, previous);
@@ -2065,51 +2107,36 @@ impl Dataplane {
     }
 
     fn actuate_staged_wake(
-        &self,
+        &mut self,
         vm_idx: usize,
         vcpu_id: usize,
         core_id: usize,
-        _previous: VcpuState,
+        previous: VcpuState,
     ) -> bool {
-        if matches!(_previous, VcpuState::Dormant)
-            && self.vms[vm_idx].has_persistent_thread(vcpu_id)
+        if self.kflux.is_some() {
+            match self.vms[vm_idx].stage_kflux_activation(vcpu_id, core_id, "kFlux staged wake") {
+                Ok(command) => {
+                    self.push_pending_kflux_grant(vm_idx, vcpu_id, core_id, previous, command);
+                    return true;
+                }
+                Err(e) => {
+                    warn!(vm_id = self.vms[vm_idx].id, vcpu_id, core_id, error = %e, "kFlux activate failed");
+                    return false;
+                }
+            }
+        }
+
+        if matches!(previous, VcpuState::Dormant) && self.vms[vm_idx].has_persistent_thread(vcpu_id)
         {
             return self.vms[vm_idx].wake_dormant_persistent_vcpu(vcpu_id, core_id);
         }
-        if matches!(_previous, VcpuState::Dormant)
+        if matches!(previous, VcpuState::Dormant)
             && self.vms[vm_idx].has_pending_cold_admission_gate(vcpu_id)
         {
             if !self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id) {
                 return false;
             }
             return self.vms[vm_idx].admit_cold_affinity_vcpu(vcpu_id);
-        }
-
-        if self.kflux.is_some() {
-            if let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) {
-                match self.vms[vm_idx].try_stage_kflux_waiter_on_core(
-                    vcpu_id,
-                    core_id,
-                    "kFlux staged wake",
-                ) {
-                    Ok(true) => return true,
-                    Ok(false) => {
-                        debug!(
-                            vm_id = self.vms[vm_idx].id,
-                            vcpu_id,
-                            tid,
-                            core_id,
-                            "kFlux waiter not ready for hot-path staged wake yet"
-                        );
-                        return false;
-                    }
-                    Err(e) => {
-                        warn!(vm_id = self.vms[vm_idx].id, vcpu_id, core_id, error = %e, "kFlux activate failed");
-                        return false;
-                    }
-                }
-            }
-            return false;
         }
 
         #[cfg(any(test, feature = "testing"))]
@@ -2132,23 +2159,14 @@ impl Dataplane {
         vcpu_id: usize,
         core_id: usize,
         _previous: VcpuState,
-    ) -> bool {
+    ) -> Option<KfluxCommand> {
         if self.kflux.is_some() {
             match self.vms[vm_idx].try_stage_kflux_waiter_on_core(
                 vcpu_id,
                 core_id,
                 "kFlux staged wake",
             ) {
-                Ok(true) => return true,
-                Ok(false) => {
-                    debug!(
-                        vm_id = self.vms[vm_idx].id,
-                        vcpu_id,
-                        core_id,
-                        "kFlux waiter not ready for hot-path handoff pre-stage yet"
-                    );
-                    return false;
-                }
+                Ok(command) => return command,
                 Err(error) => {
                     warn!(
                         vm_id = self.vms[vm_idx].id,
@@ -2157,7 +2175,7 @@ impl Dataplane {
                         %error,
                         "kFlux handoff pre-stage failed"
                     );
-                    return false;
+                    return None;
                 }
             }
         }
@@ -2165,15 +2183,18 @@ impl Dataplane {
         #[cfg(any(test, feature = "testing"))]
         if self.test_hooks.force_kflux {
             let Some(hook) = &self.test_hooks.kflux_activate else {
-                return false;
+                return None;
             };
             let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
-                return false;
+                return None;
             };
-            return hook(tid, core_id);
+            return hook(tid, core_id).then_some(KfluxCommand {
+                core_id,
+                generation: 0,
+            });
         }
 
-        false
+        None
     }
 
     #[doc(hidden)]
@@ -2341,6 +2362,90 @@ impl Dataplane {
             last_error: reason.to_string(),
             harvest_ctx,
         });
+    }
+
+    fn push_pending_kflux_grant(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        previous_state: VcpuState,
+        command: KfluxCommand,
+    ) {
+        let vm_id = self.vms[vm_idx].id;
+        self.pending_kflux_grants
+            .retain(|grant| !(grant.vm_id == vm_id && grant.vcpu_id == vcpu_id));
+        self.pending_kflux_grants.push(PendingKfluxGrant {
+            vm_id,
+            vcpu_id,
+            core_id,
+            previous_state,
+            command,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(10),
+        });
+    }
+
+    fn poll_pending_kflux_grants(&mut self) {
+        let now = std::time::Instant::now();
+        let mut idx = 0;
+        while idx < self.pending_kflux_grants.len() {
+            let pending = self.pending_kflux_grants[idx];
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == pending.vm_id) else {
+                self.pending_kflux_grants.remove(idx);
+                continue;
+            };
+
+            match self.vms[vm_idx].kflux_grant_state(pending.command) {
+                KfluxGrantState::Complete => {
+                    self.vms[vm_idx]
+                        .control
+                        .complete_backend_wake(pending.vcpu_id);
+                    self.vms[vm_idx].mark_scheduler_admitted();
+                    self.pending_kflux_grants.remove(idx);
+                }
+                KfluxGrantState::Pending if now < pending.deadline => {
+                    idx += 1;
+                }
+                KfluxGrantState::Pending => {
+                    warn!(
+                        vm_id = pending.vm_id,
+                        vcpu_id = pending.vcpu_id,
+                        core_id = pending.core_id,
+                        generation = pending.command.generation,
+                        "kFlux grant timed out; cancelling staged wake"
+                    );
+                    let _ = self.vms[vm_idx].cancel_kflux_activation(
+                        pending.vcpu_id,
+                        pending.core_id,
+                        "pending kFlux grant timeout",
+                    );
+                    self.rollback_staged_wake(
+                        vm_idx,
+                        pending.vcpu_id,
+                        pending.core_id,
+                        pending.previous_state,
+                    );
+                    self.pending_kflux_grants.remove(idx);
+                }
+                KfluxGrantState::Cancelled | KfluxGrantState::Failed(_) => {
+                    warn!(
+                        vm_id = pending.vm_id,
+                        vcpu_id = pending.vcpu_id,
+                        core_id = pending.core_id,
+                        generation = pending.command.generation,
+                        state = ?self.vms[vm_idx].kflux_grant_state(pending.command),
+                        "kFlux grant failed; rolling back staged wake"
+                    );
+                    self.rollback_staged_wake(
+                        vm_idx,
+                        pending.vcpu_id,
+                        pending.core_id,
+                        pending.previous_state,
+                    );
+                    self.pending_kflux_grants.remove(idx);
+                }
+            }
+        }
     }
 
     #[doc(hidden)]

@@ -128,6 +128,9 @@ impl FluxionDaemonHandle {
         harvest_sink: Option<Arc<dyn HarvestSink>>,
         orchestrator_config: OrchestratorConfig,
     ) -> Self {
+        hyperflux_vmm::kflux::install_sigusr1_handler()
+            .expect("install SIGUSR1 handler for in-process Fluxion daemon");
+
         // Allocate a temporary directory for the socket
         let socket_dir = tempfile::tempdir().expect("create temp dir for daemon socket");
         let socket_path = socket_dir.path().join("fluxion-test.sock");

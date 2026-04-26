@@ -31,6 +31,7 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pid.h>
@@ -88,6 +89,8 @@ static bool try_mark_task_unparked(struct task_struct *tsk) {
 struct kflux_percpu {
   unsigned int last_gen;            /* Last generation we processed */
   struct task_struct *running_task; /* Task currently assigned (refcounted) */
+  struct kflux_pending_grant
+      *pending_grant; /* Local target-core pending completion */
 };
 
 DEFINE_PER_CPU(struct kflux_percpu, kp);
@@ -101,6 +104,20 @@ static bool has_mwait;
 /* cpuidle hijack state — backup so we can restore on module unload */
 static struct cpuidle_state backup_idle_state;
 static int backup_state_count;
+
+struct kflux_pending_grant {
+  struct list_head node;
+  struct task_struct *task;
+  pid_t tid;
+  unsigned int target_core;
+  unsigned int gen;
+  struct kflux_shm_core *shm;
+  bool armed;
+  bool cancelled;
+};
+
+static LIST_HEAD(kflux_pending_grants);
+static DEFINE_SPINLOCK(kflux_pending_lock);
 
 static bool kflux_has_admin_access(void) {
 #ifdef KFLUX_TEST_MODE
@@ -123,6 +140,150 @@ static struct task_struct *kflux_lookup_task(pid_t tid) {
   if (!pid)
     return NULL;
   return pid_task(pid, PIDTYPE_PID);
+}
+
+static void kflux_release_pending_grant(struct kflux_pending_grant *grant) {
+  if (!grant)
+    return;
+  put_task_struct(grant->task);
+  kfree(grant);
+}
+
+static void kflux_release_pending_list(struct list_head *release_list) {
+  struct kflux_pending_grant *grant, *tmp;
+
+  list_for_each_entry_safe(grant, tmp, release_list, node) {
+    list_del(&grant->node);
+    kflux_release_pending_grant(grant);
+  }
+}
+
+static void kflux_cancel_conflicts_locked(struct task_struct *task,
+                                          unsigned int target_core,
+                                          struct list_head *release_list) {
+  struct kflux_pending_grant *grant, *tmp;
+
+  list_for_each_entry_safe(grant, tmp, &kflux_pending_grants, node) {
+    if (grant->task != task && grant->target_core != target_core)
+      continue;
+
+    grant->cancelled = true;
+    WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
+    WRITE_ONCE(grant->shm->pending_tid, 0);
+    smp_store_release(&grant->shm->complete_gen, grant->gen);
+
+    if (!grant->armed) {
+      list_del(&grant->node);
+      list_add_tail(&grant->node, release_list);
+    }
+  }
+}
+
+static int kflux_queue_pending_activate(struct kflux_shm_core *shm,
+                                        struct task_struct *task, pid_t tid,
+                                        unsigned int core, unsigned int gen) {
+  struct kflux_pending_grant *grant;
+  LIST_HEAD(release_list);
+  unsigned long flags;
+
+  grant = kzalloc(sizeof(*grant), GFP_ATOMIC);
+  if (!grant) {
+    WRITE_ONCE(shm->status, KFLUX_STATUS_BUSY);
+    smp_store_release(&shm->complete_gen, gen);
+    return -ENOMEM;
+  }
+
+  get_task_struct(task);
+  INIT_LIST_HEAD(&grant->node);
+  grant->task = task;
+  grant->tid = tid;
+  grant->target_core = core;
+  grant->gen = gen;
+  grant->shm = shm;
+
+  spin_lock_irqsave(&kflux_pending_lock, flags);
+  kflux_cancel_conflicts_locked(task, core, &release_list);
+  list_add_tail(&grant->node, &kflux_pending_grants);
+  spin_unlock_irqrestore(&kflux_pending_lock, flags);
+
+  kflux_release_pending_list(&release_list);
+
+  WRITE_ONCE(shm->pending_tid, tid);
+  WRITE_ONCE(shm->status, KFLUX_STATUS_PENDING_WAITER);
+  return 0;
+}
+
+static struct kflux_pending_grant *
+kflux_take_pending_for_current(struct task_struct *task) {
+  struct kflux_pending_grant *grant;
+  unsigned long flags;
+
+  spin_lock_irqsave(&kflux_pending_lock, flags);
+  list_for_each_entry(grant, &kflux_pending_grants, node) {
+    if (grant->task != task)
+      continue;
+    if (grant->cancelled) {
+      spin_unlock_irqrestore(&kflux_pending_lock, flags);
+      return NULL;
+    }
+    grant->armed = true;
+    spin_unlock_irqrestore(&kflux_pending_lock, flags);
+    return grant;
+  }
+  spin_unlock_irqrestore(&kflux_pending_lock, flags);
+  return NULL;
+}
+
+static void kflux_remove_pending_grant(struct kflux_pending_grant *grant) {
+  unsigned long flags;
+  bool linked = false;
+
+  spin_lock_irqsave(&kflux_pending_lock, flags);
+  if (!list_empty(&grant->node)) {
+    list_del_init(&grant->node);
+    linked = true;
+  }
+  spin_unlock_irqrestore(&kflux_pending_lock, flags);
+
+  if (linked)
+    kflux_release_pending_grant(grant);
+}
+
+static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
+                                         unsigned int core, pid_t tid,
+                                         unsigned int cancel_gen) {
+  struct kflux_pending_grant *grant, *tmp;
+  LIST_HEAD(release_list);
+  unsigned long flags;
+  bool found = false;
+
+  spin_lock_irqsave(&kflux_pending_lock, flags);
+  list_for_each_entry_safe(grant, tmp, &kflux_pending_grants, node) {
+    if (grant->target_core != core)
+      continue;
+    if (tid > 0 && grant->tid != tid)
+      continue;
+
+    found = true;
+    grant->cancelled = true;
+    WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
+    WRITE_ONCE(grant->shm->pending_tid, 0);
+    smp_store_release(&grant->shm->complete_gen, grant->gen);
+
+    if (!grant->armed) {
+      list_del(&grant->node);
+      list_add_tail(&grant->node, &release_list);
+    }
+  }
+  spin_unlock_irqrestore(&kflux_pending_lock, flags);
+
+  kflux_release_pending_list(&release_list);
+
+  WRITE_ONCE(shm->status, KFLUX_STATUS_CANCELLED);
+  WRITE_ONCE(shm->pending_tid, 0);
+  smp_store_release(&shm->complete_gen, cancel_gen);
+
+  return found ? 0 : -ENOENT;
 }
 
 /*
@@ -158,24 +319,31 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
                              unsigned int core) {
   struct task_struct *t;
   pid_t tid = shm->vcpu_tid;
+  unsigned int gen = smp_load_acquire(&shm->gen);
   int ret;
 
   if (unlikely(core >= nr_cpu_ids || !cpu_online(core))) {
     shm->status = KFLUX_STATUS_ERR_CORE;
+    smp_store_release(&shm->complete_gen, gen);
     return -EINVAL;
   }
 
   /* Release previous task on this core (like Caladan's ksched_next_tid) */
   kflux_cleanup_core(p);
 
-  if (unlikely(tid == 0))
+  if (unlikely(tid == 0)) {
+    shm->status = KFLUX_STATUS_OK;
+    shm->pending_tid = 0;
+    smp_store_release(&shm->complete_gen, gen);
     return 0;
+  }
 
   rcu_read_lock();
   t = kflux_lookup_task(tid);
   if (unlikely(!t)) {
     rcu_read_unlock();
     shm->status = KFLUX_STATUS_ERR_TID;
+    smp_store_release(&shm->complete_gen, gen);
     return -ESRCH;
   }
 
@@ -193,9 +361,9 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
                       task_is_running(t) || !try_mark_task_unparked(t);
     raw_spin_unlock_irqrestore(&t->pi_lock, flags);
     if (unlikely(already_running)) {
+      ret = kflux_queue_pending_activate(shm, t, tid, core, gen);
       rcu_read_unlock();
-      shm->status = KFLUX_STATUS_OK;
-      return 0;
+      return ret;
     }
   }
 
@@ -209,6 +377,7 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
     mark_task_parked(t);
     rcu_read_unlock();
     shm->status = KFLUX_STATUS_ERR_PERM;
+    smp_store_release(&shm->complete_gen, gen);
     return ret;
   }
 
@@ -221,6 +390,8 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
   rcu_read_unlock();
 
   shm->status = KFLUX_STATUS_OK;
+  shm->pending_tid = 0;
+  smp_store_release(&shm->complete_gen, gen);
   return 0;
 }
 
@@ -239,12 +410,14 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
                                struct kflux_percpu *p) {
   struct task_struct *t;
   pid_t tid = shm->vcpu_tid;
+  unsigned int gen = smp_load_acquire(&shm->gen);
 
   rcu_read_lock();
   t = kflux_lookup_task(tid);
   if (!t) {
     rcu_read_unlock();
     shm->status = KFLUX_STATUS_ERR_TID;
+    smp_store_release(&shm->complete_gen, gen);
     return -ESRCH;
   }
 
@@ -266,6 +439,8 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
   }
 
   shm->status = KFLUX_STATUS_OK;
+  shm->pending_tid = 0;
+  smp_store_release(&shm->complete_gen, gen);
   return 0;
 }
 
@@ -332,6 +507,8 @@ static int kflux_is_parked(pid_t tid) {
  */
 static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
                                struct kflux_percpu *p, unsigned int core) {
+  unsigned int gen = smp_load_acquire(&shm->gen);
+
   switch (READ_ONCE(shm->action)) {
   case KFLUX_ACT_ACTIVATE:
     kflux_do_activate(shm, p, core);
@@ -339,11 +516,92 @@ static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
   case KFLUX_ACT_DEACTIVATE:
     kflux_do_deactivate(shm, p);
     break;
+  case KFLUX_ACT_CANCEL:
+    kflux_cancel_pending_for_slot(shm, core, READ_ONCE(shm->vcpu_tid), gen);
+    break;
   case KFLUX_ACT_IDLE:
   default:
     shm->status = KFLUX_STATUS_OK;
+    shm->pending_tid = 0;
+    smp_store_release(&shm->complete_gen, gen);
     break;
   }
+}
+
+static int kflux_complete_pending_grant_local(struct kflux_pending_grant *grant,
+                                              struct kflux_percpu *p,
+                                              unsigned int core) {
+  struct task_struct *t = grant->task;
+  struct kflux_shm_core *shm = grant->shm;
+  unsigned long flags;
+  bool already_running;
+  int ret = 0;
+
+  if (unlikely(READ_ONCE(grant->cancelled) || core != grant->target_core)) {
+    WRITE_ONCE(shm->status, KFLUX_STATUS_CANCELLED);
+    WRITE_ONCE(shm->pending_tid, 0);
+    smp_store_release(&shm->complete_gen, grant->gen);
+    kflux_remove_pending_grant(grant);
+    return -ECANCELED;
+  }
+
+  kflux_cleanup_core(p);
+
+  raw_spin_lock_irqsave(&t->pi_lock, flags);
+  already_running = t->on_cpu || t->__state == TASK_WAKING ||
+                    task_is_running(t) || !try_mark_task_unparked(t);
+  raw_spin_unlock_irqrestore(&t->pi_lock, flags);
+
+  if (unlikely(already_running)) {
+    WRITE_ONCE(shm->status, KFLUX_STATUS_PENDING_WAITER);
+    return -EAGAIN;
+  }
+
+  ret = set_cpus_allowed_ptr(t, cpumask_of(core));
+  if (unlikely(ret)) {
+    mark_task_parked(t);
+    WRITE_ONCE(shm->status, KFLUX_STATUS_ERR_PERM);
+    smp_store_release(&shm->complete_gen, grant->gen);
+    kflux_remove_pending_grant(grant);
+    return ret;
+  }
+
+  get_task_struct(t);
+  p->running_task = t;
+  wake_up_process(t);
+
+  WRITE_ONCE(shm->pending_tid, 0);
+  WRITE_ONCE(shm->status, KFLUX_STATUS_OK);
+  smp_store_release(&shm->complete_gen, grant->gen);
+  kflux_remove_pending_grant(grant);
+  return 0;
+}
+
+static bool kflux_run_pending_grant_local(struct kflux_percpu *p,
+                                          unsigned int core) {
+  struct kflux_pending_grant *grant = p->pending_grant;
+  int ret;
+
+  if (!grant)
+    return false;
+
+  ret = kflux_complete_pending_grant_local(grant, p, core);
+  if (ret == -EAGAIN)
+    return true;
+
+  p->pending_grant = NULL;
+  return true;
+}
+
+static void kflux_arm_pending_grant_on_target(void *info) {
+  struct kflux_pending_grant *grant = info;
+  struct kflux_percpu *p = this_cpu_ptr(&kp);
+
+  if (unlikely(p->pending_grant && p->pending_grant != grant)) {
+    WRITE_ONCE(grant->cancelled, true);
+    return;
+  }
+  p->pending_grant = grant;
 }
 
 /*
@@ -441,6 +699,12 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
     }
   }
 
+  if (kflux_run_pending_grant_local(p, cpu)) {
+    WRITE_ONCE(s->busy, p->running_task != NULL);
+    put_cpu();
+    return index;
+  }
+
   /* Mark the core as idle if a new request isn't already waiting */
   if (smp_load_acquire(&s->gen) == p->last_gen)
     WRITE_ONCE(s->busy, 0);
@@ -466,6 +730,8 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
      */
     if (!irqs_disabled())
       raw_local_irq_disable();
+  } else if (kflux_run_pending_grant_local(p, cpu)) {
+    WRITE_ONCE(s->busy, p->running_task != NULL);
   }
 
   put_cpu();
@@ -647,7 +913,9 @@ static long kflux_park(void) {
       READ_ONCE(s->vcpu_tid) == task_pid_nr(current)) {
     WRITE_ONCE(s->busy, 1);
     s->status = KFLUX_STATUS_OK;
+    s->pending_tid = 0;
     p->last_gen = gen;
+    smp_store_release(&s->complete_gen, gen);
     smp_store_release(&s->last_gen, gen);
     put_cpu();
     return cpu;
@@ -663,7 +931,55 @@ park:
   /* Sleep until woken by kflux_do_activate */
   __set_current_state(TASK_INTERRUPTIBLE);
   mark_task_parked(current);
-  put_cpu();
+  {
+    bool cpu_released = false;
+    struct kflux_pending_grant *grant = kflux_take_pending_for_current(current);
+
+    if (grant) {
+      if (grant->target_core == cpu) {
+        int ret = kflux_complete_pending_grant_local(grant, p, cpu);
+
+        if (ret == 0) {
+          __set_current_state(TASK_RUNNING);
+          put_cpu();
+          return cpu;
+        }
+
+        __set_current_state(TASK_RUNNING);
+        put_cpu();
+        return -EINTR;
+      }
+
+      if (grant->target_core >= nr_cpu_ids || !cpu_online(grant->target_core)) {
+        WRITE_ONCE(grant->cancelled, true);
+        WRITE_ONCE(grant->shm->status, KFLUX_STATUS_ERR_CORE);
+        WRITE_ONCE(grant->shm->pending_tid, 0);
+        smp_store_release(&grant->shm->complete_gen, grant->gen);
+        kflux_remove_pending_grant(grant);
+        __set_current_state(TASK_RUNNING);
+        put_cpu();
+        return -EINTR;
+      }
+
+      put_cpu();
+      cpu_released = true;
+      if (smp_call_function_single(grant->target_core,
+                                   kflux_arm_pending_grant_on_target, grant,
+                                   1) ||
+          READ_ONCE(grant->cancelled)) {
+        WRITE_ONCE(grant->cancelled, true);
+        WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
+        WRITE_ONCE(grant->shm->pending_tid, 0);
+        smp_store_release(&grant->shm->complete_gen, grant->gen);
+        kflux_remove_pending_grant(grant);
+        __set_current_state(TASK_RUNNING);
+        return -EINTR;
+      }
+    }
+
+    if (!cpu_released)
+      put_cpu();
+  }
 
   schedule();
   __set_current_state(TASK_RUNNING);
@@ -863,6 +1179,9 @@ err_cdev:
 static void __exit kflux_exit(void) {
   int cpu;
   struct kflux_percpu *p;
+  struct kflux_pending_grant *grant, *tmp;
+  LIST_HEAD(release_list);
+  unsigned long flags;
 
   kflux_initialized = false;
 
@@ -874,7 +1193,17 @@ static void __exit kflux_exit(void) {
     p = per_cpu_ptr(&kp, cpu);
     if (p->running_task)
       put_task_struct(p->running_task);
+    p->running_task = NULL;
+    p->pending_grant = NULL;
   }
+
+  spin_lock_irqsave(&kflux_pending_lock, flags);
+  list_for_each_entry_safe(grant, tmp, &kflux_pending_grants, node) {
+    list_del(&grant->node);
+    list_add_tail(&grant->node, &release_list);
+  }
+  spin_unlock_irqrestore(&kflux_pending_lock, flags);
+  kflux_release_pending_list(&release_list);
 
   if (kflux_shm) {
     vfree(kflux_shm);
