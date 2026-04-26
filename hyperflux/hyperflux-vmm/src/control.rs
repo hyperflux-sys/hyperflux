@@ -906,6 +906,7 @@ impl ControlPlane {
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::WaitForWake)
             }
+            (VcpuState::Yielded, GuestSignal::VoluntaryCede) => Ok(GuestStatusAction::WaitForWake),
             (state, _) => Err(Self::illegal_transition(
                 state,
                 LifecycleOp::GuestStatus(status),
@@ -1486,6 +1487,26 @@ mod tests {
 
         assert_eq!(action, GuestStatusAction::WaitForWake);
         assert_eq!(cp.state(0), VcpuState::Yielded);
+    }
+
+    #[test]
+    fn test_duplicate_yield_keeps_vcpu_behind_explicit_wake_boundary() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr(), 3_200_000);
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("initial yield transition");
+
+        let action = cp
+            .handle_guest_status(0, ControlStatus::Yield)
+            .expect("duplicate yield should still wait for explicit wake");
+
+        assert_eq!(action, GuestStatusAction::WaitForWake);
+        assert_eq!(cp.state(0), VcpuState::Yielded);
+        assert_eq!(cp.check_command(0), ControlCommand::None);
     }
 
     #[test]

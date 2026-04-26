@@ -10,7 +10,7 @@ use hyperflux_common::{
 
 use crate::sync::{CancellationToken, Cancelled};
 
-pub const THREAD_STACK_SIZE: usize = 64 * 1024;
+pub const THREAD_STACK_SIZE: usize = 128 * 1024;
 const CAPACITY_WAIT_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
 static RUNTIME_CONFIGURED_VCPUS: AtomicUsize = AtomicUsize::new(0);
@@ -605,6 +605,7 @@ pub(crate) struct Thread {
     pub async_context: AsyncThreadContext,
     pub resume_kind: ThreadResumeKind,
     pub(crate) state: AtomicU8,
+    pub(crate) handoff_busy: AtomicBool,
     pub runnable_tsc: u64,
     pub stack_base: *mut u8,
     pub stack_size: usize,
@@ -634,6 +635,22 @@ impl Thread {
 
     pub(crate) fn set_state(&self, state: ThreadState) {
         self.state.store(state.as_u8(), Ordering::Release);
+    }
+
+    pub(crate) fn compare_exchange_state(
+        &self,
+        current: ThreadState,
+        new: ThreadState,
+    ) -> Result<ThreadState, ThreadState> {
+        self.state
+            .compare_exchange(
+                current.as_u8(),
+                new.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(ThreadState::from)
+            .map_err(ThreadState::from)
     }
 
     pub(crate) fn consume_park_permit(&self) -> bool {

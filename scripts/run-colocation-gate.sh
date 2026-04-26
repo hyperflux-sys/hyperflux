@@ -42,8 +42,10 @@
 #   6. Tear down — unload kflux if WE loaded it
 #
 # Pre-existing kflux/fluxion state is preserved on exit (the script only
-# tears down what it started). All sudo calls are gated on a state probe
-# so a pre-loaded kflux means zero sudo prompts.
+# tears down what it started). A pre-loaded kflux needs no sudo when
+# /dev/kflux is already accessible; otherwise the script applies the same
+# device-node group/mode setup used by the live kFlux test harness and then
+# verifies that unprivileged mmap works before any kflux-labeled run starts.
 #
 # Exit code: 0 on aggregate colocation-evaluate pass, nonzero otherwise.
 
@@ -81,6 +83,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 KFLUX_KO="hyperflux/kflux/kflux.ko"
+KFLUX_DEVICE="/dev/kflux"
 FLUXION_BIN="hyperflux/target/release/fluxion"
 RUNNER_BIN="eval/scenarios/target/release/colocation-runner"
 EVAL_BIN="eval/scenarios/target/release/colocation-evaluate"
@@ -139,6 +142,72 @@ stop_fluxion() {
   FLUXION_PID=0
 }
 
+wait_for_kflux_device() {
+  local want_present="$1"
+  for _ in $(seq 1 20); do
+    if [[ "$want_present" == "1" ]] && [[ -e "$KFLUX_DEVICE" ]]; then
+      return 0
+    fi
+    if [[ "$want_present" != "1" ]] && [[ ! -e "$KFLUX_DEVICE" ]]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  if [[ "$want_present" == "1" ]]; then
+    echo "[run-colocation-gate] ERROR: $KFLUX_DEVICE did not appear after kflux load" >&2
+  else
+    echo "[run-colocation-gate] ERROR: $KFLUX_DEVICE did not disappear after kflux unload" >&2
+  fi
+  return 3
+}
+
+ensure_kflux_device_access() {
+  wait_for_kflux_device 1
+
+  if [[ ! -r "$KFLUX_DEVICE" || ! -w "$KFLUX_DEVICE" ]]; then
+    echo "[run-colocation-gate] granting current group access to $KFLUX_DEVICE"
+    sudo -n chgrp "$(id -g)" "$KFLUX_DEVICE" 2>/dev/null || sudo chgrp "$(id -g)" "$KFLUX_DEVICE"
+    sudo -n chmod 660 "$KFLUX_DEVICE" 2>/dev/null || sudo chmod 660 "$KFLUX_DEVICE"
+  fi
+
+  if [[ ! -r "$KFLUX_DEVICE" || ! -w "$KFLUX_DEVICE" ]]; then
+    echo "[run-colocation-gate] ERROR: $KFLUX_DEVICE is not readable/writable by $(id -un)" >&2
+    ls -l "$KFLUX_DEVICE" >&2 || true
+    return 3
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    KFLUX_DEVICE="$KFLUX_DEVICE" python3 - <<'PY'
+import mmap
+import os
+import sys
+
+path = os.environ["KFLUX_DEVICE"]
+fd = os.open(path, os.O_RDWR)
+try:
+    mapping = mmap.mmap(
+        fd,
+        256 * 64,
+        flags=mmap.MAP_SHARED,
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+    )
+    mapping.close()
+except OSError as exc:
+    sys.stderr.write(
+        f"[run-colocation-gate] ERROR: unprivileged mmap of {path} failed: {exc}\n"
+        "[run-colocation-gate]        kflux legs require TEST_MODE=1 kflux "
+        "or a Fluxion process with CAP_SYS_ADMIN.\n"
+    )
+    sys.exit(3)
+finally:
+    os.close(fd)
+PY
+  else
+    echo "[run-colocation-gate] WARN: python3 missing; skipping /dev/kflux mmap preflight" >&2
+  fi
+}
+
 cleanup() {
   local exit_code=$?
   stop_fluxion
@@ -152,6 +221,8 @@ cleanup() {
     local preserve_dir="${REPO_ROOT}/results/fluxion-jsonl-$(date +%Y%m%dT%H%M%SZ)"
     mkdir -p "$preserve_dir"
     cp "$SOCKET_DIR"/*.jsonl "$preserve_dir"/ 2>/dev/null || true
+    cp "$SOCKET_DIR"/*.log "$preserve_dir"/ 2>/dev/null || true
+    cp "$SOCKET_DIR"/*.pid "$preserve_dir"/ 2>/dev/null || true
     echo "[run-colocation-gate] preserved failure telemetry: $preserve_dir" >&2
   fi
   rm -rf "$SOCKET_DIR" 2>/dev/null || true
@@ -176,6 +247,7 @@ else
     exit 3
   fi
 fi
+ensure_kflux_device_access
 
 # ── 2. build host binaries + pre-build guest ELFs ─────────────────────
 echo "[run-colocation-gate] building fluxion daemon (release)..."
@@ -233,6 +305,7 @@ run_one() {
   echo "[run-colocation-gate] starting fluxion (socket=$socket_path telemetry=$fluxion_jsonl)"
   "$FLUXION_BIN" \
     --allowed-cores "$FLUXION_ALLOWED_CORES" \
+    --actuation-backend "$actuation" \
     --socket "$socket_path" \
     --telemetry-output "$fluxion_jsonl" \
     >"$fluxion_log" 2>&1 &

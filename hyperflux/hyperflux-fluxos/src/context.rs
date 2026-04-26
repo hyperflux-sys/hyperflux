@@ -30,6 +30,7 @@ pub unsafe extern "C" fn context_switch(_from: *mut ThreadContext, _to: *const T
         "mov r13, [rsi + {r13_offset}]",
         "mov r14, [rsi + {r14_offset}]",
         "mov r15, [rsi + {r15_offset}]",
+        "sti",
         "jmp [rsi + {rip_offset}]",
         "2:",
         "ret",
@@ -54,6 +55,7 @@ pub unsafe extern "C" fn context_switch_initial(_to: *const ThreadContext) -> ! 
         "mov r13, [rdi + {r13_offset}]",
         "mov r14, [rdi + {r14_offset}]",
         "mov r15, [rdi + {r15_offset}]",
+        "sti",
         "jmp [rdi + {rip_offset}]",
         rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
         rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
@@ -76,6 +78,7 @@ pub unsafe extern "C" fn context_switch_nosave(_to: *const ThreadContext) -> ! {
         "mov r13, [rdi + {r13_offset}]",
         "mov r14, [rdi + {r14_offset}]",
         "mov r15, [rdi + {r15_offset}]",
+        "sti",
         "jmp [rdi + {rip_offset}]",
         rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
         rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
@@ -94,6 +97,7 @@ pub unsafe extern "C" fn context_switch_to_async(
     _to: *const AsyncThreadContext,
 ) {
     core::arch::naked_asm!(
+        "cli",
         "mov [rdi + {rsp_offset}], rsp",
         "mov [rdi + {rbx_offset}], rbx",
         "mov [rdi + {rbp_offset}], rbp",
@@ -122,6 +126,7 @@ pub unsafe extern "C" fn context_switch_to_async(
 #[unsafe(naked)]
 pub unsafe extern "C" fn restore_async_context(_ctx: *const AsyncThreadContext) -> ! {
     core::arch::naked_asm!(
+        "cli",
         "fxrstor64 [rdi + {fxsave}]",
         "mov rsp, [rdi + {stack_ptr}]",
         "pop r15",

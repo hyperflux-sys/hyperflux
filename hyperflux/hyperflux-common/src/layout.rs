@@ -53,9 +53,9 @@
 //!                     │                                            │
 //!  binary_end_aligned ├────────────────────────────────────────────┤ ← BootInfo.stack_start
 //!                     │ Thread stack pool (FluxOS runtime)         │
-//!                     │  ┌─ 64 KB per thread ──────────────────┐   │
+//!                     │  ┌─ 128 KB per thread ─────────────────┐   │
 //!                     │  │ guard page (4 KB, unmapped at boot) │   │
-//!                     │  │ usable stack (60 KB)                │   │
+//!                     │  │ usable stack (124 KB)               │   │
 //!                     │  └─────────────────────────────────────┘   │
 //!                     │ Mapped with 4 KB PTEs (PD[B+1..K])         │
 //!   stack_pd_boundary ├────────────────────────────────────────────┤ ← heap_pool_start

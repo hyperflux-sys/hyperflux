@@ -28,7 +28,7 @@ use clap::Parser;
 use tracing::info;
 
 use control::ControlServer;
-use dataplane::{Dataplane, DataplaneConfig};
+use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
 use hyperflux_common::telemetry::{FileSink, HarvestSink};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
 use topology::{Topology, parse_cpu_list, pin_thread_to_core};
@@ -76,6 +76,30 @@ struct Cli {
     /// record on disk.
     #[arg(long, value_name = "PATH")]
     telemetry_output: Option<PathBuf>,
+
+    /// Select host-side vCPU actuation.
+    ///
+    /// `auto` preserves historical behavior. The colocation run script passes
+    /// `affinity` or `kflux` explicitly so run labels cannot hide fallback.
+    #[arg(long, value_enum, default_value_t = ActuationBackendArg::Auto)]
+    actuation_backend: ActuationBackendArg,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum ActuationBackendArg {
+    Auto,
+    Affinity,
+    Kflux,
+}
+
+impl From<ActuationBackendArg> for ActuationBackend {
+    fn from(value: ActuationBackendArg) -> Self {
+        match value {
+            ActuationBackendArg::Auto => ActuationBackend::Auto,
+            ActuationBackendArg::Affinity => ActuationBackend::Affinity,
+            ActuationBackendArg::Kflux => ActuationBackend::Kflux,
+        }
+    }
 }
 
 fn main() {
@@ -98,6 +122,16 @@ fn main() {
     // (KfluxHandle::open() also installs this, but we need it even when
     // kFlux is unavailable.)
     hyperflux_vmm::kflux::install_sigusr1_handler().expect("install SIGUSR1 handler");
+
+    if matches!(cli.actuation_backend, ActuationBackendArg::Kflux) {
+        match hyperflux_vmm::KfluxHandle::open() {
+            Ok(_) => info!("Explicit kFlux backend preflight succeeded"),
+            Err(e) => {
+                eprintln!("fluxion: --actuation-backend kflux unavailable: {e}");
+                std::process::exit(3);
+            }
+        }
+    }
 
     // 1. Scan CPU topology
     let topo = Topology::scan().expect("Failed to scan CPU topology");
@@ -241,6 +275,7 @@ fn main() {
     }
     let config = DataplaneConfig {
         orchestrator_config,
+        actuation_backend: cli.actuation_backend.into(),
         vm_cores,
         net_core,
         net_reactor: Some(net_reactor),

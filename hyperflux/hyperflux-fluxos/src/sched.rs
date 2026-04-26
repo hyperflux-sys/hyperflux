@@ -4,34 +4,51 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize, Ordering, compiler_fence};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicPtr, AtomicU16, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use hyperflux_common::{
-    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
-    METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE, VcpuControlTiming,
+    ControlCommand, ControlStatus, VcpuControlTiming, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE,
+    CONTROL_PORT, GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE,
+    OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
 };
 
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
-    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
-    take_forced_preempt, this_vcpu_id,
+    exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
+    take_forced_preempt, this_vcpu_id, PerVcpu,
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::set_page_not_present;
-use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
+use crate::stack_pool::{StackTcacheNode, STACK_ALLOCATOR};
 use crate::sync::SpinLock;
 use crate::tcache::{tcache_alloc, tcache_free};
 use crate::thread::{
-    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadPlacement,
-    ThreadResumeKind, ThreadState, num_configured_vcpus,
+    num_configured_vcpus, read_runtime_capacity_snapshot, JoinHandle, JoinState, SpawnError,
+    Thread, ThreadContext, ThreadPlacement, ThreadResumeKind, ThreadState, THREAD_STACK_SIZE,
 };
 use crate::thread_alloc::make_thread_tcache;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
+const ASYNC_SAVED_GPR_COUNT: u64 = 15;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
+
+struct SchedulerPreemptGuard;
+
+impl SchedulerPreemptGuard {
+    fn new() -> Self {
+        crate::percpu::preempt_disable();
+        Self
+    }
+}
+
+impl Drop for SchedulerPreemptGuard {
+    fn drop(&mut self) {
+        crate::percpu::preempt_enable();
+    }
+}
 
 #[repr(u8)]
 pub enum TestProbeEvent {
@@ -480,6 +497,9 @@ impl SchedulerMetricsState {
 pub struct Scheduler {
     vcpu_id: usize,
     pub(crate) current: *mut Thread,
+    // Thread that has switched away but must be processed after the scheduler
+    // context is live again. Keeps in-flight stacks out of remote wake/steal paths.
+    post_switch_current: *mut Thread,
     movable_run_queue: SpinLock<RunQueue>,
     pinned_run_queue: SpinLock<RunQueue>,
     prefer_pinned_next: bool,
@@ -502,6 +522,7 @@ impl Scheduler {
         Self {
             vcpu_id,
             current: ptr::null_mut(),
+            post_switch_current: ptr::null_mut(),
             movable_run_queue: SpinLock::new(RunQueue::new()),
             pinned_run_queue: SpinLock::new(RunQueue::new()),
             prefer_pinned_next: false,
@@ -562,6 +583,7 @@ impl Scheduler {
 
     fn reset_for_reentry(&mut self) {
         self.current = ptr::null_mut();
+        self.post_switch_current = ptr::null_mut();
         self.movable_run_queue = SpinLock::new(RunQueue::new());
         self.pinned_run_queue = SpinLock::new(RunQueue::new());
         self.prefer_pinned_next = false;
@@ -623,6 +645,10 @@ impl Scheduler {
         preserve_timestamp: bool,
     ) {
         unsafe {
+            assert!(
+                !(*thread).handoff_busy.load(Ordering::Acquire),
+                "attempted to enqueue a thread still in context handoff"
+            );
             (*thread)
                 .home_vcpu_hint
                 .store(self.vcpu_id, Ordering::Release);
@@ -668,6 +694,16 @@ impl Scheduler {
             let now_tsc = read_tsc();
             let mut movable = self.movable_run_queue.lock();
             let pinned = self.pinned_run_queue.lock();
+            let mut current = batch.head;
+            while !current.is_null() {
+                unsafe {
+                    assert!(
+                        !(*current).handoff_busy.load(Ordering::Acquire),
+                        "attempted to enqueue stolen thread still in context handoff"
+                    );
+                    current = (*current).next;
+                }
+            }
             movable.merge_batch_by_ready_tsc(batch);
             self.queue_snapshot(&movable, &pinned, now_tsc)
         };
@@ -793,6 +829,7 @@ impl Scheduler {
                     async_context: crate::thread::AsyncThreadContext::new(),
                     resume_kind: ThreadResumeKind::Cooperative,
                     state: core::sync::atomic::AtomicU8::new(ThreadState::Dead.as_u8()),
+                    handoff_busy: AtomicBool::new(false),
                     runnable_tsc: 0,
                     stack_base,
                     stack_size: THREAD_STACK_SIZE,
@@ -974,6 +1011,56 @@ impl Scheduler {
         emit_test_probe_event(TestProbeEvent::WakeObserved);
     }
 
+    fn make_movable_sleepers_stealable(&mut self) {
+        let mut remaining_head: *mut Thread = ptr::null_mut();
+        let mut remaining_tail: *mut Thread = ptr::null_mut();
+        let mut current = self.sleep_head;
+        self.sleep_head = ptr::null_mut();
+
+        while !current.is_null() {
+            let next = unsafe { (*current).sleep_next };
+            unsafe {
+                (*current).sleep_next = ptr::null_mut();
+            }
+
+            let made_ready = unsafe {
+                (*current).placement() == ThreadPlacement::Movable
+                    && (*current)
+                        .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
+                        .is_ok()
+            };
+
+            if made_ready {
+                unsafe {
+                    (*current).park_timed_out.store(false, Ordering::Release);
+                    (*current).parked_deadline_tsc.store(0, Ordering::Release);
+                }
+                self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
+                self.enqueue(current);
+            } else {
+                let still_sleeping = unsafe {
+                    (*current).state() == ThreadState::Blocked
+                        && (*current).parked_deadline_tsc.load(Ordering::Acquire) != 0
+                };
+                if still_sleeping {
+                    if remaining_tail.is_null() {
+                        remaining_head = current;
+                        remaining_tail = current;
+                    } else {
+                        unsafe {
+                            (*remaining_tail).sleep_next = current;
+                        }
+                        remaining_tail = current;
+                    }
+                }
+            }
+
+            current = next;
+        }
+
+        self.sleep_head = remaining_head;
+    }
+
     pub fn enter_parking(&mut self) {
         if self.park_request_observed_tsc != 0 {
             let last_park_latency_ns = cycles_to_ns(
@@ -985,6 +1072,7 @@ impl Scheduler {
             metrics.event_seq = metrics.event_seq.wrapping_add(1);
         }
         self.park_request_observed_tsc = 0;
+        self.make_movable_sleepers_stealable();
         self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
         self.write_status_notify(ControlStatus::ParkAck);
@@ -1056,6 +1144,130 @@ impl Scheduler {
     fn movable_queue_sample(&self) -> (u32, u64) {
         let movable = self.movable_run_queue.lock();
         (movable.len(), movable.head_ready_tsc().unwrap_or(u64::MAX))
+    }
+
+    fn this_vcpu_is_host_active() -> bool {
+        let vcpu_id = this_vcpu_id();
+        if vcpu_id >= u64::BITS as usize {
+            return false;
+        }
+        (read_runtime_capacity_snapshot().active_mask & (1u64 << vcpu_id)) != 0
+    }
+
+    fn stack_bounds(thread: *mut Thread) -> (u64, u64) {
+        unsafe {
+            let lo = ((*thread).stack_base as u64).saturating_add(PAGE_SIZE as u64);
+            let hi = ((*thread).stack_base as u64).saturating_add((*thread).stack_size as u64);
+            (lo, hi)
+        }
+    }
+
+    fn rsp_in_thread_stack(thread: *mut Thread, rsp: u64) -> bool {
+        let (lo, hi) = Self::stack_bounds(thread);
+        rsp >= lo && rsp <= hi
+    }
+
+    fn async_frame_in_thread_stack(thread: *mut Thread, rsp: u64) -> bool {
+        let (lo, hi) = Self::stack_bounds(thread);
+        let frame_end = rsp.saturating_add((ASYNC_SAVED_GPR_COUNT + 3) * 8);
+        rsp >= lo && frame_end <= hi
+    }
+
+    fn current_rsp() -> u64 {
+        let rsp: u64;
+        unsafe {
+            asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+        }
+        rsp
+    }
+
+    fn rsp_in_runtime_stack(&self, rsp: u64) -> bool {
+        if self.runtime_stack_base.is_null() {
+            return false;
+        }
+        let lo = self.runtime_stack_base as u64;
+        let hi = lo.saturating_add(RUNTIME_STACK_SIZE as u64);
+        rsp >= lo && rsp <= hi
+    }
+
+    fn assert_current_stack_matches_thread(&self, thread: *mut Thread, reason: &str) {
+        let rsp = Self::current_rsp();
+        if Self::rsp_in_thread_stack(thread, rsp) {
+            return;
+        }
+
+        let (stack_lo, stack_hi) = Self::stack_bounds(thread);
+        let runtime_lo = self.runtime_stack_base as u64;
+        let runtime_hi = runtime_lo.saturating_add(RUNTIME_STACK_SIZE as u64);
+        unsafe {
+            crate::serial_println!(
+                "FATAL: refusing to save non-thread stack into thread context reason={} vcpu={} thread={} rsp={:#x} thread_stack=[{:#x},{:#x}] runtime_stack=[{:#x},{:#x}] state={:?}",
+                reason,
+                self.vcpu_id,
+                (*thread).id,
+                rsp,
+                stack_lo,
+                stack_hi,
+                runtime_lo,
+                runtime_hi,
+                (*thread).state()
+            );
+        }
+        panic!("refusing to save invalid thread stack context");
+    }
+
+    fn current_stack_matches_thread(&self, thread: *mut Thread) -> bool {
+        Self::rsp_in_thread_stack(thread, Self::current_rsp())
+    }
+
+    fn validate_runnable_context(thread: *mut Thread, kind: ThreadResumeKind) {
+        unsafe {
+            let (rip, rsp) = match kind {
+                ThreadResumeKind::Cooperative => ((*thread).context.rip, (*thread).context.rsp),
+                ThreadResumeKind::AsyncInterrupt => {
+                    let rsp = (*thread).async_context.stack_ptr;
+                    if Self::async_frame_in_thread_stack(thread, rsp) {
+                        let rip_ptr = rsp.saturating_add(ASYNC_SAVED_GPR_COUNT * 8) as *const u64;
+                        (ptr::read(rip_ptr), rsp)
+                    } else {
+                        (0, rsp)
+                    }
+                }
+            };
+
+            if rip < GUEST_CODE_START || !Self::rsp_in_thread_stack(thread, rsp) {
+                let (stack_lo, stack_hi) = Self::stack_bounds(thread);
+                crate::serial_println!(
+                    "FATAL: invalid runnable context thread={} kind={:?} rip={:#x} rsp={:#x} stack=[{:#x},{:#x}] state={:?}",
+                    (*thread).id,
+                    kind,
+                    rip,
+                    rsp,
+                    stack_lo,
+                    stack_hi,
+                    (*thread).state()
+                );
+                panic!("invalid runnable thread context");
+            }
+        }
+    }
+
+    fn claim_thread_handoff(thread: *mut Thread) {
+        unsafe {
+            while (*thread)
+                .handoff_busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn finish_thread_handoff(thread: *mut Thread) {
+        unsafe {
+            (*thread).handoff_busy.store(false, Ordering::Release);
+        }
     }
 
     fn better_steal_candidate(
@@ -1181,6 +1393,9 @@ impl Scheduler {
         if MAX_SUPPORTED_VCPUS <= 1 {
             return ThreadBatch::new();
         }
+        if !Self::this_vcpu_is_host_active() {
+            return ThreadBatch::new();
+        }
 
         let configured_vcpus = num_configured_vcpus();
         if configured_vcpus <= 1 {
@@ -1199,6 +1414,9 @@ impl Scheduler {
 
     fn steal_batch(&self) -> ThreadBatch {
         if MAX_SUPPORTED_VCPUS <= 1 {
+            return ThreadBatch::new();
+        }
+        if !Self::this_vcpu_is_host_active() {
             return ThreadBatch::new();
         }
 
@@ -1260,10 +1478,16 @@ impl Scheduler {
 
                 if expired && state == ThreadState::Blocked {
                     unsafe {
+                        if (*current)
+                            .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
+                            .is_err()
+                        {
+                            current = next;
+                            continue;
+                        }
                         (*current).park_timed_out.store(true, Ordering::Release);
                         (*current).park_permit.store(false, Ordering::Release);
                         (*current).parked_deadline_tsc.store(0, Ordering::Release);
-                        (*current).set_state(ThreadState::Ready);
                     }
                     self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
                     self.enqueue(current);
@@ -1282,6 +1506,7 @@ impl Scheduler {
     }
 
     fn park_current_with_deadline(&mut self, deadline_tsc: Option<u64>) -> bool {
+        crate::interrupts::local_irq_disable();
         let current = self.current;
         assert!(
             !current.is_null(),
@@ -1290,6 +1515,7 @@ impl Scheduler {
 
         unsafe {
             if (*current).consume_park_permit() {
+                crate::interrupts::local_irq_enable();
                 return false;
             }
 
@@ -1308,9 +1534,11 @@ impl Scheduler {
             }
         }
 
+        self.post_switch_current = current;
         self.current = ptr::null_mut();
 
         unsafe {
+            self.assert_current_stack_matches_thread(current, "park_current");
             let from = &mut (*current).context as *mut ThreadContext;
             let to = &self.scheduler_context as *const ThreadContext;
             crate::context::context_switch(from, to);
@@ -1338,10 +1566,13 @@ impl Scheduler {
             }
 
             if let Some(next) = self.dequeue() {
+                crate::interrupts::local_irq_disable();
                 self.current = next;
                 self.write_status_fast(ControlStatus::Running);
 
                 unsafe {
+                    Self::validate_runnable_context(next, (*next).resume_kind);
+                    Self::claim_thread_handoff(next);
                     (*next).set_state(ThreadState::Running);
                     match (*next).resume_kind {
                         ThreadResumeKind::Cooperative => {
@@ -1359,35 +1590,72 @@ impl Scheduler {
                     }
                 }
 
-                if !self.current.is_null() {
+                let current = if !self.post_switch_current.is_null() {
+                    let current = self.post_switch_current;
+                    self.post_switch_current = ptr::null_mut();
+                    current
+                } else if !self.current.is_null() {
                     let current = self.current;
                     self.current = ptr::null_mut();
+                    current
+                } else {
+                    ptr::null_mut()
+                };
 
+                if !current.is_null() {
+                    Self::finish_thread_handoff(current);
                     unsafe {
-                        if (*current).state() == ThreadState::Dead {
-                            let percpu = get_percpu();
-                            percpu.thread_count = percpu.thread_count.saturating_sub(1);
+                        match (*current).state() {
+                            ThreadState::Dead => {
+                                let percpu = get_percpu();
+                                percpu.thread_count = percpu.thread_count.saturating_sub(1);
 
-                            if !(*current).join_state.is_null() {
-                                JoinState::release((*current).join_state);
-                                (*current).join_state = ptr::null_mut();
-                            }
+                                if !(*current).join_state.is_null() {
+                                    JoinState::release((*current).join_state);
+                                    (*current).join_state = ptr::null_mut();
+                                }
 
-                            let stack_base = (*current).stack_base;
-                            if !stack_base.is_null() {
+                                let stack_base = (*current).stack_base;
+                                if !stack_base.is_null() {
+                                    tcache_free(
+                                        &crate::stack_pool::make_stack_tcache(),
+                                        &mut percpu.stack_tcache_local,
+                                        stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
+                                    );
+                                    (*current).stack_base = ptr::null_mut();
+                                }
+
                                 tcache_free(
-                                    &crate::stack_pool::make_stack_tcache(),
-                                    &mut percpu.stack_tcache_local,
-                                    stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
+                                    &make_thread_tcache(),
+                                    &mut percpu.thread_tcache_local,
+                                    current,
                                 );
-                                (*current).stack_base = ptr::null_mut();
                             }
-
-                            tcache_free(
-                                &make_thread_tcache(),
-                                &mut percpu.thread_tcache_local,
-                                current,
-                            );
+                            ThreadState::Ready => {
+                                if (*current).resume_kind == ThreadResumeKind::AsyncInterrupt {
+                                    self.enqueue_preempted(current);
+                                } else {
+                                    self.enqueue(current);
+                                }
+                            }
+                            ThreadState::Blocked => {
+                                if (*current).consume_park_permit() {
+                                    if (*current)
+                                        .compare_exchange_state(
+                                            ThreadState::Blocked,
+                                            ThreadState::Ready,
+                                        )
+                                        .is_err()
+                                    {
+                                        continue;
+                                    }
+                                    (*current).park_timed_out.store(false, Ordering::Release);
+                                    (*current).parked_deadline_tsc.store(0, Ordering::Release);
+                                    self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
+                                    self.enqueue(current);
+                                }
+                            }
+                            ThreadState::Running => {}
                         }
                     }
                 }
@@ -1439,16 +1707,18 @@ impl Scheduler {
     }
 
     pub fn yield_current(&mut self) {
+        crate::interrupts::local_irq_disable();
         if !self.current.is_null() {
             let current = self.current;
 
             unsafe {
                 (*current).set_state(ThreadState::Ready);
             }
-            self.enqueue(current);
+            self.post_switch_current = current;
             self.current = ptr::null_mut();
 
             unsafe {
+                self.assert_current_stack_matches_thread(current, "yield_current");
                 let from = &mut (*current).context as *mut ThreadContext;
                 let to = &self.scheduler_context as *const ThreadContext;
                 crate::context::context_switch(from, to);
@@ -1529,19 +1799,24 @@ pub(crate) fn current_thread_ptr() -> *mut Thread {
 }
 
 pub fn yield_now() {
+    crate::interrupts::local_irq_disable();
     get_percpu().scheduler.yield_current();
 }
 
 pub(crate) fn park_current(timeout: Option<Duration>) -> bool {
-    let sched = &mut get_percpu().scheduler;
     match timeout {
         Some(duration) if duration.is_zero() => true,
         Some(duration) => {
+            crate::interrupts::local_irq_disable();
+            let sched = &mut get_percpu().scheduler;
             let deadline_tsc =
                 read_tsc().saturating_add(duration_to_cycles(duration, sched.tsc_khz));
             sched.park_current_with_deadline(Some(deadline_tsc))
         }
-        None => sched.park_current_with_deadline(None),
+        None => {
+            crate::interrupts::local_irq_disable();
+            get_percpu().scheduler.park_current_with_deadline(None)
+        }
     }
 }
 
@@ -1550,6 +1825,7 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
         return false;
     }
 
+    let _guard = SchedulerPreemptGuard::new();
     let percpu_ptr = rdgsbase();
     unsafe {
         (*thread).set_wait_queue_waiting(false);
@@ -1567,14 +1843,18 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
 
     if state == ThreadState::Blocked {
         let blocked_owner = unsafe { (*thread).home_vcpu_hint.load(Ordering::Acquire) };
+        let mut owner_ptr_for_count: *mut PerVcpu = ptr::null_mut();
         if blocked_owner < MAX_SUPPORTED_VCPUS {
             let owner_ptr = SCHEDULERS[blocked_owner].load(Ordering::SeqCst);
             if !owner_ptr.is_null() {
                 unsafe {
-                    (*owner_ptr)
-                        .scheduler
-                        .blocked_threads
-                        .fetch_sub(1, Ordering::AcqRel);
+                    if (*owner_ptr).scheduler.current == thread {
+                        return true;
+                    }
+                    if (*owner_ptr).scheduler.post_switch_current == thread {
+                        return true;
+                    }
+                    owner_ptr_for_count = owner_ptr;
                 }
             }
         }
@@ -1592,7 +1872,18 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
             let target_ptr = SCHEDULERS[target_vcpu].load(Ordering::SeqCst);
             if !target_ptr.is_null() {
                 unsafe {
-                    (*thread).set_state(ThreadState::Ready);
+                    if (*thread)
+                        .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    if !owner_ptr_for_count.is_null() {
+                        (*owner_ptr_for_count)
+                            .scheduler
+                            .blocked_threads
+                            .fetch_sub(1, Ordering::AcqRel);
+                    }
                     (*target_ptr).scheduler.enqueue(thread);
                 }
             }
@@ -1655,11 +1946,10 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
         (*thread).resume_kind = ThreadResumeKind::AsyncInterrupt;
         (*thread).set_state(ThreadState::Ready);
     }
-    sched.enqueue_preempted(thread);
+    sched.post_switch_current = thread;
     sched.current = ptr::null_mut();
     let _ = take_forced_preempt();
     exit_preempt_handler();
-    crate::interrupts::local_irq_enable();
     let to = &sched.scheduler_context as *const ThreadContext;
     unsafe {
         crate::context::context_switch_nosave(to);
@@ -1669,14 +1959,39 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
 }
 
 pub fn service_deferred_forced_preempt() {
+    crate::interrupts::local_irq_disable();
     let percpu = get_percpu();
     if percpu.preempt_count != 0 || !forced_preempt_pending() {
+        crate::interrupts::local_irq_enable();
         return;
     }
 
     if percpu.scheduler.current.is_null() {
         let _ = take_forced_preempt();
+        crate::interrupts::local_irq_enable();
         return;
+    }
+
+    let current = percpu.scheduler.current;
+    if !percpu.scheduler.current_stack_matches_thread(current) {
+        let rsp = Scheduler::current_rsp();
+        if percpu.scheduler.rsp_in_runtime_stack(rsp) {
+            let _ = take_forced_preempt();
+            unsafe {
+                crate::serial_println!(
+                    "WARN: ignored deferred forced-preempt on scheduler stack vcpu={} thread={} rsp={:#x}",
+                    percpu.vcpu_id,
+                    (*current).id,
+                    rsp
+                );
+            }
+            crate::interrupts::local_irq_enable();
+            return;
+        }
+
+        percpu
+            .scheduler
+            .assert_current_stack_matches_thread(current, "deferred_forced_preempt");
     }
 
     let _ = take_forced_preempt();
@@ -1718,6 +2033,7 @@ unsafe fn prepare_thread_context(
         };
         (*thread).async_context.stack_ptr = 0;
         (*thread).resume_kind = ThreadResumeKind::Cooperative;
+        (*thread).handoff_busy.store(false, Ordering::Release);
         (*thread).set_state(ThreadState::Ready);
         (*thread).park_permit.store(false, Ordering::Release);
         (*thread).park_timed_out.store(false, Ordering::Release);
@@ -1742,6 +2058,7 @@ fn spawn_with_placement(
     placement: ThreadPlacement,
     enqueue_front: bool,
 ) -> Result<JoinHandle, SpawnError> {
+    let _guard = SchedulerPreemptGuard::new();
     let vcpu_id = this_vcpu_id();
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
         return Err(SpawnError::ResourceExhausted);
@@ -1816,6 +2133,7 @@ fn spawn_closure_with_placement(
     f: Box<dyn FnOnce()>,
     placement: ThreadPlacement,
 ) -> Result<JoinHandle, SpawnError> {
+    let _guard = SchedulerPreemptGuard::new();
     let vcpu_id = this_vcpu_id();
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
         return Err(SpawnError::ResourceExhausted);
@@ -1901,6 +2219,7 @@ mod sched_oldest_ready_tests {
             async_context: AsyncThreadContext::new(),
             resume_kind: ThreadResumeKind::Cooperative,
             state: AtomicU8::new(ThreadState::Ready.as_u8()),
+            handoff_busy: AtomicBool::new(false),
             runnable_tsc,
             stack_base: ptr::null_mut(),
             stack_size: 0,
@@ -2017,15 +2336,19 @@ mod sched_oldest_ready_tests {
 }
 
 unsafe fn mark_current_thread_dead() {
+    crate::interrupts::local_irq_disable();
     let sched = &mut get_percpu().scheduler;
 
     if !sched.current.is_null() {
         let current = sched.current;
 
         unsafe {
+            sched.assert_current_stack_matches_thread(current, "thread_exit");
             JoinState::mark_done((*current).join_state);
             (*current).set_state(ThreadState::Dead);
         }
+        sched.post_switch_current = current;
+        sched.current = ptr::null_mut();
 
         unsafe {
             let to = &sched.scheduler_context as *const ThreadContext;
@@ -2033,6 +2356,7 @@ unsafe fn mark_current_thread_dead() {
         }
     }
 
+    crate::interrupts::local_irq_enable();
     loop {
         unsafe { asm!("hlt") }
     }

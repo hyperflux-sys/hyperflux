@@ -33,7 +33,7 @@
       "role": "best_effort",
       "vcpus_max": 4,
       "memory_mb": 512,
-      "guaranteed_cores": 0,
+      "guaranteed_cores": 1,
       "workload": "tpch_continuous",
       "mode": "query_barrier",
       "queries": ["q1"],

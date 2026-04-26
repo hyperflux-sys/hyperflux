@@ -2,7 +2,7 @@ use core::arch::asm;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use hyperflux_common::FORCED_PREEMPT_VECTOR;
+use hyperflux_common::{FORCED_PREEMPT_VECTOR, PAGE_SIZE};
 
 use crate::percpu::PerVcpu;
 use crate::sched::{Scheduler, complete_forced_preempt};
@@ -20,6 +20,9 @@ const THREAD_ASYNC_STACK_PTR_OFFSET: usize =
     offset_of!(Thread, async_context) + offset_of!(AsyncThreadContext, stack_ptr);
 const THREAD_ASYNC_FXSAVE_OFFSET: usize =
     offset_of!(Thread, async_context) + offset_of!(AsyncThreadContext, fxsave);
+const THREAD_STACK_BASE_OFFSET: usize = offset_of!(Thread, stack_base);
+const THREAD_STACK_SIZE_OFFSET: usize = offset_of!(Thread, stack_size);
+const ASYNC_INTERRUPT_FRAME_BYTES: usize = (15 + 3) * 8;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -167,6 +170,17 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         "jne 2f",
         "cmp dword ptr gs:[{preempt_count}], 0",
         "jne 2f",
+        "mov rbx, [rax + {stack_base}]",
+        "test rbx, rbx",
+        "jz 2f",
+        "mov rcx, [rax + {stack_size}]",
+        "add rcx, rbx",
+        "add rbx, {guard_size}",
+        "cmp rsp, rbx",
+        "jb 2f",
+        "lea rdx, [rsp + {async_frame_bytes}]",
+        "cmp rdx, rcx",
+        "ja 2f",
         "mov byte ptr gs:[{handler_active}], 1",
         "mov byte ptr gs:[{preempt_pending}], 0",
         "fxsave64 [rax + {fxsave}]",
@@ -198,6 +212,10 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         handler_active = const PREEMPT_HANDLER_ACTIVE_OFFSET,
         stack_ptr = const THREAD_ASYNC_STACK_PTR_OFFSET,
         fxsave = const THREAD_ASYNC_FXSAVE_OFFSET,
+        stack_base = const THREAD_STACK_BASE_OFFSET,
+        stack_size = const THREAD_STACK_SIZE_OFFSET,
+        guard_size = const PAGE_SIZE,
+        async_frame_bytes = const ASYNC_INTERRUPT_FRAME_BYTES,
         dispatch = sym complete_forced_preempt,
     )
 }

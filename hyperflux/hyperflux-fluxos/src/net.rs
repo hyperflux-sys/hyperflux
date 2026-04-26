@@ -38,6 +38,11 @@ static CMD_LOCK: Mutex<()> = Mutex::new(());
 /// Serialize TX descriptor publication.
 static TX_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serialize RX descriptor consumption. Multiple movable reader uThreads can
+/// call `try_recv` on different vCPUs after work stealing; the shared RX ring
+/// tail is single-consumer state and must be advanced by one pump at a time.
+static RX_LOCK: Mutex<()> = Mutex::new(());
+
 /// Guest-local networking state.
 static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
 
@@ -243,6 +248,7 @@ fn wait_for_completion(seq: u32) -> NetCompletion {
 }
 
 fn pump_rx() {
+    let _guard = RX_LOCK.lock();
     let ring = rx_ring_header();
 
     loop {

@@ -32,7 +32,7 @@ use hyperflux_vmm::net_backend::{self, NetReactorHandle};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
-use crate::dataplane::{Dataplane, DataplaneConfig};
+use crate::dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
 
 /// A running Fluxion daemon spawned in-process.
 ///
@@ -141,6 +141,7 @@ impl FluxionDaemonHandle {
         // Build the dataplane
         let config = DataplaneConfig {
             orchestrator_config,
+            actuation_backend: ActuationBackend::Affinity,
             vm_cores,
             net_core: 2,
             net_reactor: Some(net_reactor.clone()),

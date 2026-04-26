@@ -40,7 +40,7 @@ Uses constants from `hyperflux-common` (see `hyperflux-common/AGENTS.md` for exa
 - ELF at `GUEST_CODE_START` (0x200000), control plane at `CONTROL_PLANE_BASE` (0xF0000)
 - Stack pool: grows UP from `binary_end_aligned` toward `stack_pd_boundary` (25% of M)
 - Heap pool: starts at `stack_pd_boundary` (runtime from `BootInfo`), ends at `net_region_base` (grows UP with 2MB huge pages)
-- Thread stacks: 64KB each (including 4KB guard page) allocated from stack pool
+- Thread stacks: 128KB each (including 4KB guard page) allocated from stack pool
 
 ## API Surface
 
@@ -137,7 +137,7 @@ See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 
 - Up to `MAX_SUPPORTED_VCPUS` (64) vCPUs
 - Thread state: `Dead` → `Ready` → `Running` / `Blocked` → `Dead`
-- Dynamic thread allocation via `StackAllocator` (64KB stacks from stack pool)
+- Dynamic thread allocation via `StackAllocator` (128KB stacks from stack pool)
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state
 - Work-stealing enabled: vCPUs can steal threads from other vCPUs' run queues when idle
 - Cooperative scheduling for runnable work plus blocked-task wakeups, voluntary yield when no runnable work exists, and async forced preemption for host-driven donor reclaim

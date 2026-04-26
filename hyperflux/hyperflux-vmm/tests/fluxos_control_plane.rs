@@ -147,10 +147,10 @@ impl InteractiveVm {
         control.wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire))
     }
 
-    fn build_vm(binary: &[u8], num_vcpus: usize) -> Vm {
+    fn build_vm_with_memory(binary: &[u8], num_vcpus: usize, memory_size: u64) -> Vm {
         let config = VmConfig {
             num_vcpus,
-            memory_size: 0x2000000,
+            memory_size,
             ..VmConfig::default()
         };
         let mut vm = Vm::new(config).expect("Failed to create VM");
@@ -306,9 +306,18 @@ impl InteractiveVm {
         num_vcpus: usize,
         active_vcpus: &[(usize, usize)],
     ) -> Self {
+        Self::boot_with_active_vcpus_and_memory(binary, num_vcpus, active_vcpus, 0x2000000)
+    }
+
+    fn boot_with_active_vcpus_and_memory(
+        binary: &[u8],
+        num_vcpus: usize,
+        active_vcpus: &[(usize, usize)],
+        memory_size: u64,
+    ) -> Self {
         install_sigusr1_handler();
 
-        let mut vm = Self::build_vm(binary, num_vcpus);
+        let mut vm = Self::build_vm_with_memory(binary, num_vcpus, memory_size);
         let vcpus = std::mem::take(&mut vm.vcpus);
         let control = Arc::new(std::mem::replace(&mut vm.control, ControlPlane::empty()));
         for &(vcpu_id, core_id) in active_vcpus {
@@ -1163,7 +1172,8 @@ fn test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation() {
     };
 
     let cores = available_vm_cores(4);
-    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 4, &[(0, cores[0])]);
+    let vm =
+        InteractiveVm::boot_with_active_vcpus_and_memory(&binary, 4, &[(0, cores[0])], 0x4000000);
 
     assert!(
         vm.wait_until(Duration::from_secs(5), |fixture| {

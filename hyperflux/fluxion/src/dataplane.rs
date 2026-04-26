@@ -133,6 +133,8 @@ pub struct DonorRestoreStats {
 pub struct DataplaneConfig {
     /// Orchestrator configuration.
     pub orchestrator_config: OrchestratorConfig,
+    /// Host-side vCPU actuation backend.
+    pub actuation_backend: ActuationBackend,
     /// Cores available for VM vCPUs.
     pub vm_cores: Vec<usize>,
     /// Core used by the shared network reactor.
@@ -143,6 +145,13 @@ pub struct DataplaneConfig {
     pub net_wake_tx: Option<mpsc::Sender<VmId>>,
     /// Receiver drained by the dataplane to process pending network wake requests.
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActuationBackend {
+    Auto,
+    Affinity,
+    Kflux,
 }
 
 /// The dataplane: metrics polling + orchestration + actuation.
@@ -253,19 +262,27 @@ impl Dataplane {
         dp_core: usize,
         ctrl_core: usize,
     ) -> Self {
-        // Try to open kFlux; fall back gracefully if not available
-        let kflux = match KfluxHandle::open() {
-            Ok(handle) => {
-                info!("kFlux kernel module loaded — using kernel-accelerated actuation");
-                Some(Arc::new(handle))
-            }
-            Err(e) => {
-                info!(
-                    error = %e,
-                    "kFlux not available — falling back to sched_setaffinity"
-                );
+        let kflux = match config.actuation_backend {
+            ActuationBackend::Affinity => {
+                info!("kFlux disabled by actuation backend — using sched_setaffinity");
                 None
             }
+            ActuationBackend::Auto | ActuationBackend::Kflux => match KfluxHandle::open() {
+                Ok(handle) => {
+                    info!("kFlux kernel module loaded — using kernel-accelerated actuation");
+                    Some(Arc::new(handle))
+                }
+                Err(e) if config.actuation_backend == ActuationBackend::Kflux => {
+                    panic!("kFlux actuation required but unavailable: {e}");
+                }
+                Err(e) => {
+                    info!(
+                        error = %e,
+                        "kFlux not available — falling back to sched_setaffinity"
+                    );
+                    None
+                }
+            },
         };
 
         let host_tsc_khz = hyperflux_vmm::control::detect_host_tsc_khz();
@@ -1433,7 +1450,7 @@ impl Dataplane {
 
             // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
             //    No side effect until dispatched by kflux_park() or kflux_idle().
-            if !self.actuate_staged_wake(
+            if !self.prestage_kflux_handoff_wake(
                 recipient_idx,
                 decision.recipient_vcpu,
                 decision.core_id,
@@ -2068,25 +2085,29 @@ impl Dataplane {
             return self.vms[vm_idx].admit_cold_affinity_vcpu(vcpu_id);
         }
 
-        if let Some(kflux) = self.kflux.as_ref() {
+        if self.kflux.is_some() {
             if let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) {
-                if let Err(error) =
-                    self.vms[vm_idx].wait_for_kflux_waiter_ready(vcpu_id, "kFlux staged wake")
-                {
-                    warn!(
-                        vm_id = self.vms[vm_idx].id,
-                        vcpu_id,
-                        tid,
-                        %error,
-                        "kFlux waiter readiness probe failed"
-                    );
-                    return false;
+                match self.vms[vm_idx].try_stage_kflux_waiter_on_core(
+                    vcpu_id,
+                    core_id,
+                    "kFlux staged wake",
+                ) {
+                    Ok(true) => return true,
+                    Ok(false) => {
+                        debug!(
+                            vm_id = self.vms[vm_idx].id,
+                            vcpu_id,
+                            tid,
+                            core_id,
+                            "kFlux waiter not ready for hot-path staged wake yet"
+                        );
+                        return false;
+                    }
+                    Err(e) => {
+                        warn!(vm_id = self.vms[vm_idx].id, vcpu_id, core_id, error = %e, "kFlux activate failed");
+                        return false;
+                    }
                 }
-                if let Err(e) = kflux.activate(tid, core_id) {
-                    warn!(vm_id = self.vms[vm_idx].id, vcpu_id, core_id, error = %e, "kFlux activate failed");
-                    return false;
-                }
-                return true;
             }
             return false;
         }
@@ -2103,6 +2124,56 @@ impl Dataplane {
         }
 
         self.pin_vcpu_to_core(vm_idx, vcpu_id, core_id)
+    }
+
+    fn prestage_kflux_handoff_wake(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        _previous: VcpuState,
+    ) -> bool {
+        if self.kflux.is_some() {
+            match self.vms[vm_idx].try_stage_kflux_waiter_on_core(
+                vcpu_id,
+                core_id,
+                "kFlux staged wake",
+            ) {
+                Ok(true) => return true,
+                Ok(false) => {
+                    debug!(
+                        vm_id = self.vms[vm_idx].id,
+                        vcpu_id,
+                        core_id,
+                        "kFlux waiter not ready for hot-path handoff pre-stage yet"
+                    );
+                    return false;
+                }
+                Err(error) => {
+                    warn!(
+                        vm_id = self.vms[vm_idx].id,
+                        vcpu_id,
+                        core_id,
+                        %error,
+                        "kFlux handoff pre-stage failed"
+                    );
+                    return false;
+                }
+            }
+        }
+
+        #[cfg(any(test, feature = "testing"))]
+        if self.test_hooks.force_kflux {
+            let Some(hook) = &self.test_hooks.kflux_activate else {
+                return false;
+            };
+            let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+                return false;
+            };
+            return hook(tid, core_id);
+        }
+
+        false
     }
 
     #[doc(hidden)]

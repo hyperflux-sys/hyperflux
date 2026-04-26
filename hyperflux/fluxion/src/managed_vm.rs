@@ -42,6 +42,7 @@ pub const RESERVED_CORES_CAPACITY: usize = 256;
 /// Serial port for output.
 const SERIAL_PORT: u16 = 0x3F8;
 const KFLUX_WAIT_READY_TIMEOUT: Duration = Duration::from_millis(10);
+const KFLUX_HOT_WAIT_READY_TIMEOUT: Duration = Duration::from_micros(50);
 // Production should surface any >1ms kFlux handoff as a performance issue,
 // but the failure watchdog still needs a small amount of slack above that.
 #[cfg(not(any(test, feature = "testing")))]
@@ -767,6 +768,7 @@ impl ManagedVm {
                     // Cold path: park_signal is always false (never parks).
                     let park_signal = Arc::new(AtomicBool::new(false));
                     Self::vcpu_thread_main(
+                        vm_id,
                         &mut vcpu,
                         shutdown,
                         control,
@@ -923,6 +925,7 @@ impl ManagedVm {
                 .any(|(wake_vcpu_id, _)| *wake_vcpu_id == vcpu_id);
 
             *thread.shared_state.lock().unwrap() = Some(SharedVcpuState {
+                vm_id: self.id,
                 shutdown: self.shutdown.clone(),
                 control: self.control.clone(),
                 serial_output: self.serial_output.clone(),
@@ -1082,17 +1085,26 @@ impl ManagedVm {
         }
 
         if self.kflux.is_some() {
-            if let Err(error) = thread.wake(Some(core_id), "warm dormant wake") {
-                warn!(
-                    vm_id = self.id,
-                    vcpu_id,
-                    core_id,
-                    %error,
-                    "persistent kFlux wake failed"
-                );
-                return false;
+            match self.try_grant_kflux_waiter_on_core(vcpu_id, core_id, "warm dormant wake") {
+                Ok(true) => return true,
+                Ok(false) => {
+                    debug!(
+                        vm_id = self.id,
+                        vcpu_id, core_id, "persistent kFlux waiter not ready for hot-path wake yet"
+                    );
+                    return false;
+                }
+                Err(error) => {
+                    warn!(
+                        vm_id = self.id,
+                        vcpu_id,
+                        core_id,
+                        %error,
+                        "persistent kFlux wake failed"
+                    );
+                    return false;
+                }
             }
-            return true;
         }
 
         if !Self::pin_tid_to_core(thread.tid, core_id) {
@@ -1117,8 +1129,24 @@ impl ManagedVm {
         vcpu_id: usize,
         context: &str,
     ) -> hyperflux_vmm::Result<()> {
-        let Some(kflux) = self.kflux.as_ref() else {
+        if self.wait_for_kflux_waiter_ready_for(vcpu_id, context, KFLUX_WAIT_READY_TIMEOUT)? {
             return Ok(());
+        }
+
+        let tid = self.vcpu_tids.get(vcpu_id).copied().unwrap_or_default();
+        Err(hyperflux_vmm::Error::InvalidConfig(format!(
+            "{context}: timed out waiting for kFlux waiter tid {tid} to park"
+        )))
+    }
+
+    fn wait_for_kflux_waiter_ready_for(
+        &self,
+        vcpu_id: usize,
+        context: &str,
+        timeout: Duration,
+    ) -> hyperflux_vmm::Result<bool> {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return Ok(true);
         };
         let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
             return Err(hyperflux_vmm::Error::InvalidConfig(format!(
@@ -1131,12 +1159,12 @@ impl ManagedVm {
             )));
         }
 
-        let deadline = Instant::now() + KFLUX_WAIT_READY_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut spins = 0u32;
 
         loop {
             match kflux.is_parked_tid(tid) {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(error) => {
                     return Err(hyperflux_vmm::Error::InvalidConfig(format!(
@@ -1146,9 +1174,7 @@ impl ManagedVm {
             }
 
             if Instant::now() >= deadline {
-                return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                    "{context}: timed out waiting for kFlux waiter tid {tid} to park"
-                )));
+                return Ok(false);
             }
 
             if spins < 128 {
@@ -1158,6 +1184,14 @@ impl ManagedVm {
             }
             spins = spins.saturating_add(1);
         }
+    }
+
+    fn wait_for_kflux_waiter_ready_hot(
+        &self,
+        vcpu_id: usize,
+        context: &str,
+    ) -> hyperflux_vmm::Result<bool> {
+        self.wait_for_kflux_waiter_ready_for(vcpu_id, context, KFLUX_HOT_WAIT_READY_TIMEOUT)
     }
 
     fn wait_for_kflux_grant_consumed(
@@ -1276,6 +1310,47 @@ impl ManagedVm {
         self.wait_for_kflux_grant_consumed(vcpu_id, core_id, context, true)
     }
 
+    pub(crate) fn try_grant_kflux_waiter_on_core(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+        context: &str,
+    ) -> hyperflux_vmm::Result<bool> {
+        if !self.wait_for_kflux_waiter_ready_hot(vcpu_id, context)? {
+            return Ok(false);
+        }
+        self.wait_for_kflux_grant_consumed(vcpu_id, core_id, context, true)?;
+        Ok(true)
+    }
+
+    pub(crate) fn try_stage_kflux_waiter_on_core(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+        context: &str,
+    ) -> hyperflux_vmm::Result<bool> {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: kFlux handle unavailable for vCPU {vcpu_id}"
+            )));
+        };
+        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: missing vCPU tid for vCPU {vcpu_id}"
+            )));
+        };
+        if tid <= 0 {
+            return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                "{context}: invalid vCPU tid {tid} for vCPU {vcpu_id}"
+            )));
+        }
+        if !self.wait_for_kflux_waiter_ready_hot(vcpu_id, context)? {
+            return Ok(false);
+        }
+        kflux.activate(tid, core_id)?;
+        Ok(true)
+    }
+
     pub(crate) fn finalize_kflux_staged_wake_on_core(
         &self,
         vcpu_id: usize,
@@ -1316,6 +1391,7 @@ impl ManagedVm {
     /// The `control` parameter is `Arc<ControlPlane>` — all methods are `&self`,
     /// so no Mutex is needed for vCPU threads to report status changes.
     pub(crate) fn vcpu_thread_main(
+        vm_id: usize,
         vcpu: &mut hyperflux_vmm::vcpu::VCpu,
         shutdown: Arc<AtomicBool>,
         control: Arc<ControlPlane>,
@@ -1339,6 +1415,7 @@ impl ManagedVm {
                 if vcpu.interrupt_window_ready() {
                     if let Err(error) = vcpu.inject_forced_preempt_interrupt() {
                         error!(
+                            vm_id,
                             vcpu_id,
                             error = %error,
                             "failed to inject forced-preempt interrupt"
@@ -1433,6 +1510,22 @@ impl ManagedVm {
                     }
                 }
                 Ok(VcpuRunResult::Shutdown) => {
+                    match vcpu.get_regs() {
+                        Ok(regs) => warn!(
+                            vm_id,
+                            vcpu_id,
+                            rip = format_args!("{:#x}", regs.rip),
+                            rsp = format_args!("{:#x}", regs.rsp),
+                            rbp = format_args!("{:#x}", regs.rbp),
+                            "guest vCPU reported KVM shutdown; marking VM shutdown"
+                        ),
+                        Err(error) => warn!(
+                            vm_id,
+                            vcpu_id,
+                            %error,
+                            "guest vCPU reported KVM shutdown; failed to read registers"
+                        ),
+                    }
                     shutdown.store(true, Ordering::Release);
                     break;
                 }
@@ -1444,7 +1537,7 @@ impl ManagedVm {
                     | VcpuRunResult::Unknown(_),
                 ) => {}
                 Err(e) => {
-                    error!(vcpu_id, error = %e, "vCPU error");
+                    error!(vm_id, vcpu_id, error = %e, "vCPU error");
                     shutdown.store(true, Ordering::Release);
                     break;
                 }

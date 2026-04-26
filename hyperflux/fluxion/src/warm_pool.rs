@@ -82,6 +82,7 @@ where
 /// Shared mutable state that `boot_warm` populates before waking persistent
 /// threads. Each field is `None` until the first boot cycle.
 pub struct SharedVcpuState {
+    pub vm_id: usize,
     pub shutdown: Arc<AtomicBool>,
     pub control: Arc<ControlPlane>,
     pub serial_output: Arc<Mutex<Vec<u8>>>,
@@ -322,6 +323,7 @@ fn persistent_vcpu_loop(
             let guard = shared_state.lock().unwrap();
             guard.as_ref().map(|s| SharedVcpuState {
                 shutdown: s.shutdown.clone(),
+                vm_id: s.vm_id,
                 control: s.control.clone(),
                 serial_output: s.serial_output.clone(),
                 net: s.net.clone(),
@@ -359,6 +361,7 @@ fn persistent_vcpu_loop(
 
                 // RUN: enter KVM_RUN loop. Returns when park_signal or shutdown is set.
                 ManagedVm::vcpu_thread_main(
+                    state.vm_id,
                     &mut vcpu,
                     state.shutdown,
                     state.control,
