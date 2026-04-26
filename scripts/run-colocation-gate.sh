@@ -381,9 +381,10 @@ run_one() {
   fi
   echo "[run-colocation-gate] $label: merged $harvest_count harvest_event and $allocation_count allocation_snapshot records into $snapshot_telemetry"
 
-  # Offline-derive donor_throughput_{pre,during,post} +
-  # recovery_point_tsc from correlated workload_metric records. The
-  # evaluator prefers derived/harvest-enriched.jsonl when present, so
+  # Offline-derive donor_throughput_{pre,during,post},
+  # allocation-scaled retained fractions, and post-release recovery
+  # anchors from correlated workload_metric + allocation_snapshot records.
+  # The evaluator prefers derived/harvest-enriched.jsonl when present, so
   # this pre-pass must run before colocation-evaluate sees the snapshot.
   # Fluxion stays control-plane-only — derivation is offline by design.
   if ! "$DERIVE_BIN" "${COLOCATION_TSC_ARGS[@]}" "${newest%/}"; then

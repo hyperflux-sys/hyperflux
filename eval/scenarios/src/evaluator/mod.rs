@@ -13,7 +13,9 @@
 //! | `workload_metric`   | `rtt_ns`                                         | Host wall-clock nanoseconds (safe for latency) |
 //!
 //! **Rules enforced here:**
-//! - Recovery uses `recovery_point_tsc - harvest_end_tsc`: both host-domain, same record → **safe**.
+//! - The recovery check subtracts `recovery_point_tsc - recovery_start_tsc` when the
+//!   offline deriver has identified a post-release/core-return point. Legacy
+//!   snapshots fall back to `harvest_end_tsc`. Both fields are host-domain.
 //! - `rtt_ns` is used for workload end-to-end latency analysis → **safe**.
 //! - `exec_end_tsc - exec_start_tsc` may be used for within-guest compute phase analysis
 //!   (both guest-domain within one record) → **safe**.
@@ -26,7 +28,8 @@
 //! Sub-modules:
 //! - [`stall`] — no stranded work (mechanism guarantee; pass = total stall_count == 0)
 //! - [`throughput`] — throughput lower-bound during harvest (policy bound; pass ≥ 95 %)
-//! - [`recovery`] — bounded recovery time (p99 ≤ 1 ms; zero non-recovery events)
+//! - [`recovery`] — bounded post-release recovery time (p99 ≤ 1 ms; zero
+//!   post-return non-recovery events)
 //! - [`attribution`] — per-harvest measurability (100 % attribution coverage)
 //!
 //! # Stranded-wake filter
@@ -96,6 +99,13 @@ pub struct HarvestEventRecord {
     pub donor_throughput_during: Vec<u32>,
     /// Cores transferred; 0 = failure / diagnostic event.
     pub cores_transferred: u8,
+    /// Optional post-release recovery origin derived from allocation snapshots. When
+    /// absent, legacy evaluators fall back to `harvest_end_tsc`.
+    pub recovery_start_tsc: Option<u64>,
+    /// Optional reason this event is excluded from recovery scoring.
+    pub recovery_deferred_reason: Option<String>,
+    /// Optional allocation-scaled retained fraction for the throughput check.
+    pub donor_retained_fraction: Option<f64>,
 }
 
 /// Snapshot context derived from `manifest.json`.
@@ -485,6 +495,12 @@ fn parse_harvest_event_value(v: &Value) -> Option<HarvestEventRecord> {
             .filter_map(|s| s.as_u64().map(|n| n as u32))
             .collect(),
         cores_transferred: v.get("cores_transferred")?.as_u64()? as u8,
+        recovery_start_tsc: v.get("recovery_start_tsc").and_then(|v| v.as_u64()),
+        recovery_deferred_reason: v
+            .get("recovery_deferred_reason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        donor_retained_fraction: v.get("donor_retained_fraction").and_then(|v| v.as_f64()),
     })
 }
 

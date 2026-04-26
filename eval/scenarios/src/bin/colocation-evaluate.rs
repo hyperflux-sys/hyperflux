@@ -191,11 +191,14 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "vacuous".into());
 
         // Recovery p99 (or "vacuous" / "cycles-only").
-        let recovery_detail = match (result.recovery.p99_recovery_us, result.recovery.p99_recovery_cycles) {
+        let mut recovery_detail = match (result.recovery.p99_recovery_us, result.recovery.p99_recovery_cycles) {
             (Some(us), _) => format!("p99={us}µs"),
             (None, Some(cyc)) => format!("p99={cyc}cyc(freq_unknown)"),
             (None, None) => "vacuous".into(),
         };
+        if result.recovery.deferred_events > 0 {
+            recovery_detail.push_str(&format!(",deferred={}", result.recovery.deferred_events));
+        }
 
         // Attribution fraction (or "vacuous").
         let attribution_detail = result

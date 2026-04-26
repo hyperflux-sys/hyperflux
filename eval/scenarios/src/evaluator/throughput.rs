@@ -1,15 +1,15 @@
 //! Throughput Lower Bound During Harvest (Policy Bound).
 //!
-//! For each harvest window, checks that the donor's observed throughput
-//! during the window satisfies:
+//! For each active-loan window, checks that the donor's observed throughput
+//! during the window satisfies the allocation-scaled bound:
 //!
 //! ```text
-//! τ_during(W) ≥ ((N − C) / N) × τ_baseline(D) − ε
+//! τ_during(W) ≥ (A_retained / A_pre) × τ_baseline(D) − ε
 //! ```
 //!
 //! where:
-//! - `N` = total vCPUs of the donor (from `vm_total_cores` map or estimated)
-//! - `C` = `cores_transferred` from the harvest event
+//! - `A_pre` = donor baseline active-core count
+//! - `A_retained` = donor retained active-core count during the loan
 //! - `τ_baseline(D)` = `donor_throughput_pre`
 //! - `τ_during(W)` = mean of `donor_throughput_during[..]` samples
 //! - `ε` = empirical noise budget (default 10 % of baseline)
@@ -18,12 +18,10 @@
 //!
 //! # Total-cores source
 //!
-//! `N` is looked up from the `vm_total_cores` map (populated from
-//! `manifest.json` → `experiment_config.vms[].vcpus_max` via
-//! `vm_ids[].daemon_vm_id`). If `donor_vm_id` is absent from the map,
-//! we fall back to `cores_transferred + 1` (minimum assumption: donor
-//! retained at least one core). A note is added to the result whenever
-//! the fallback is used.
+//! New enriched snapshots may carry `donor_retained_fraction`, derived from
+//! allocation snapshots. When present, that value wins because it reflects the
+//! whole active loan state. Legacy snapshots fall back to the original
+//! `(N - C) / N` estimate from `cores_transferred`.
 
 use std::collections::HashMap;
 
@@ -112,12 +110,14 @@ pub fn evaluate(events: &[HarvestEventRecord], vm_total_cores: &HashMap<u32, u8>
             c.max(1) + 1
         };
 
-        let retained_fraction = if n > 0 && n > c {
-            (n - c) as f64 / n as f64
-        } else {
-            // Degenerate: all cores harvested.
-            0.0
-        };
+        let retained_fraction = ev.donor_retained_fraction.unwrap_or_else(|| {
+            if n > 0 && n > c {
+                (n - c) as f64 / n as f64
+            } else {
+                // Degenerate: all cores harvested.
+                0.0
+            }
+        });
 
         let theoretical_bound = retained_fraction * baseline as f64;
         let noise_budget = THROUGHPUT_NOISE_BUDGET * baseline as f64;
@@ -202,6 +202,13 @@ mod tests {
 {"kind":"harvest_event","schema_version":1,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":1002000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1000,"donor_throughput_post":200,"stall_count":0,"donor_throughput_during":[200,180,175,170,172,173,174,175],"cores_transferred":1}
 "#;
 
+    /// Enriched event where the donor is intentionally retained at 1/4 cores
+    /// during an active LC loan. The old event-local `(N-C)/N = 3/4` estimate
+    /// would fail; the allocation-derived retained fraction should pass.
+    const THROUGHPUT_ALLOCATION_SCALED_FIXTURE: &str = r#"
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":1002000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1000,"donor_throughput_post":300,"stall_count":0,"donor_throughput_during":[280,290,300,310,300,295,305,300],"cores_transferred":1,"donor_retained_fraction":0.25}
+"#;
+
     /// Build a vm_total_cores map: donor vm_id=2 has 8 total cores.
     fn cores_map() -> HashMap<u32, u8> {
         let mut m = HashMap::new();
@@ -247,5 +254,15 @@ mod tests {
         let events = parse_harvest_events(THROUGHPUT_PASS_FIXTURE);
         let result = evaluate(&events, &HashMap::new());
         assert!(result.total_cores_inferred, "should flag inferred cores");
+    }
+
+    #[test]
+    fn throughput_uses_allocation_retained_fraction_when_present() {
+        let events = parse_harvest_events(THROUGHPUT_ALLOCATION_SCALED_FIXTURE);
+        let result = evaluate(&events, &cores_map());
+        assert_eq!(result.violation_count, 0);
+        assert!(result.pass);
+        let within = result.within_bound_fraction.expect("fraction");
+        assert_eq!(within, 1.0);
     }
 }

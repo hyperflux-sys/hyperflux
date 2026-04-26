@@ -1,9 +1,10 @@
 //! `snapshot-derive` — offline harvest-event deriver for colocation snapshots.
 //!
 //! Reads a snapshot directory, loads `raw/telemetry.jsonl`, and writes
-//! `derived/harvest-enriched.jsonl` with the throughput + recovery fields that
-//! Fluxion's dataplane deliberately leaves at defaults. Run once per snapshot
-//! before `colocation-evaluate`.
+//! `derived/harvest-enriched.jsonl` with driver throughput fields and
+//! post-release recovery anchors that Fluxion's dataplane deliberately leaves
+//! out to stay small. Run once per snapshot before
+//! `colocation-evaluate`.
 //!
 //! # Usage
 //!

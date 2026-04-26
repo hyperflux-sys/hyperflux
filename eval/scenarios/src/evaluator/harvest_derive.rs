@@ -25,8 +25,14 @@
 //! control-plane-only, and any throughput values here come from workload-driver
 //! telemetry. Stranded-wake events (`donor_vm_id == u32::MAX`) pass through
 //! unchanged.
-//! A `recovery_not_detected_within_s` note field is appended when recovery was
-//! not detected within the configurable grace window.
+//! A `recovery_start_tsc` field is appended when allocation snapshots show
+//! that the donor reached its recovery-target core count again. That timestamp,
+//! not `harvest_end_tsc`, is where donor recovery is measured from. Events
+//! whose donor cores have not returned by the end of the snapshot are
+//! annotated with `recovery_deferred_reason` instead of counting as
+//! non-recovery.
+//! A `recovery_not_detected_within_s` note field is appended only when recovery
+//! was not detected after an observed core-return point.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -56,7 +62,7 @@ pub const INTERVAL_RECOVERY_WINDOW_S: f64 = 0.001;
 /// Fraction of donor_throughput_pre required for recovery (95 %).
 pub const RECOVERY_THROUGHPUT_FRACTION: f64 = 0.95;
 
-/// Grace-period for recovery detection after `harvest_end_tsc` (3 s).
+/// Grace-period for recovery detection after the recovery start (3 s).
 pub const DEFAULT_RECOVERY_GRACE_S: f64 = 3.0;
 
 /// Maximum number of donor_throughput_during buckets (matches the schema
@@ -104,6 +110,13 @@ struct WorkloadMetricRecord {
     exec_start_tsc: u64,
     exec_end_tsc: u64,
     reply_tsc: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AllocationSnapshotRecord {
+    vm_id: u32,
+    rdtsc_at_emit: u64,
+    active_core_count: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +172,15 @@ struct DeriverContext {
     /// Maps daemon `vm_id` → set of `workload_metric.target` prefixes that
     /// belong to that VM. Populated from manifest.vm_ids + experiment_config.vms.
     vm_target_prefixes: HashMap<u32, Vec<String>>,
+    /// Maps daemon `vm_id` → configured vCPU maximum. Used as the default
+    /// full-restoration target for post-release recovery.
+    vm_total_cores: HashMap<u32, u32>,
+    /// Daemon VM IDs for latency-critical recipients.
+    lc_vm_ids: Vec<u32>,
+    /// Snapshot start TSC from manifest.json.
+    experiment_start_tsc: Option<u64>,
+    /// Seconds from experiment start until LC step-function pressure releases.
+    lc_pressure_release_after_s: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +204,18 @@ pub struct EnrichedHarvestEvent {
     stall_count: u32,
     donor_throughput_during: Vec<u32>,
     cores_transferred: u8,
+    /// Recovery origin after donor cores return. Absent on legacy snapshots
+    /// and on events deferred because the active loan has not ended.
+    recovery_start_tsc: Option<u64>,
+    /// Reason this harvest is excluded from recovery scoring.
+    recovery_deferred_reason: Option<String>,
+    /// Diagnostic: donor active-core count around the post-transfer snapshot.
+    donor_active_cores_at_harvest: Option<u32>,
+    /// Diagnostic: active-core target that defines full donor restoration.
+    donor_recovery_target_cores: Option<u32>,
+    /// Allocation-scaled donor throughput retained fraction, derived from allocation
+    /// snapshots when available.
+    donor_retained_fraction: Option<f64>,
     /// Present only when recovery was not detected within the grace window.
     recovery_not_detected_within_s: Option<f64>,
     /// True for stranded-wake events (donor_vm_id == u32::MAX) — deriver leaves
@@ -221,14 +255,14 @@ pub fn derive_enriched_events_with_tsc(
     let ctx = load_context(snapshot_dir);
     let telemetry_path = resolve_telemetry_path(snapshot_dir);
 
-    let (raw_harvests, workload_metrics) = match telemetry_path {
+    let (raw_harvests, workload_metrics, allocation_snapshots) = match telemetry_path {
         Some(p) => load_telemetry_streams(&p)?,
         None => {
             eprintln!(
                 "[snapshot-derive] WARN: no telemetry.jsonl found under {}",
                 snapshot_dir.display()
             );
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         }
     };
 
@@ -253,6 +287,17 @@ pub fn derive_enriched_events_with_tsc(
 
     // Index workload metrics by vm_id (owning VM) via target-prefix match.
     let metrics_by_vm = index_metrics_by_vm(&workload_metrics, &ctx.vm_target_prefixes);
+    let allocations_by_vm = index_allocations_by_vm(&allocation_snapshots);
+    let lc_pressure_release_tsc = match (
+        ctx.experiment_start_tsc,
+        ctx.lc_pressure_release_after_s,
+        tsc_freq,
+    ) {
+        (Some(start), Some(after_s), Some(freq)) => {
+            Some(start.saturating_add((after_s * freq as f64) as u64))
+        }
+        _ => None,
+    };
 
     let mut enriched = Vec::with_capacity(raw_harvests.len());
     for h in raw_harvests.into_iter() {
@@ -273,6 +318,11 @@ pub fn derive_enriched_events_with_tsc(
                 stall_count: h.stall_count,
                 donor_throughput_during: h.donor_throughput_during,
                 cores_transferred: h.cores_transferred,
+                recovery_start_tsc: None,
+                recovery_deferred_reason: None,
+                donor_active_cores_at_harvest: None,
+                donor_recovery_target_cores: None,
+                donor_retained_fraction: None,
                 recovery_not_detected_within_s: None,
                 stranded: true,
             });
@@ -282,7 +332,22 @@ pub fn derive_enriched_events_with_tsc(
         let empty: Vec<usize> = Vec::new();
         let donor_idx = metrics_by_vm.get(&h.donor_vm_id).unwrap_or(&empty);
         let freq = tsc_freq.expect("has_real implies tsc_freq Some (checked above)");
-        enriched.push(derive_one(&h, donor_idx, &workload_metrics, freq));
+        let donor_allocations = allocations_by_vm.get(&h.donor_vm_id).map(Vec::as_slice);
+        let target_cores = ctx.vm_total_cores.get(&h.donor_vm_id).copied();
+        let recovery_floor_tsc = if ctx.lc_vm_ids.contains(&h.recipient_vm_id) {
+            lc_pressure_release_tsc
+        } else {
+            None
+        };
+        enriched.push(derive_one(
+            &h,
+            donor_idx,
+            &workload_metrics,
+            donor_allocations,
+            target_cores,
+            recovery_floor_tsc,
+            freq,
+        ));
     }
 
     Ok(enriched)
@@ -319,6 +384,9 @@ fn derive_one(
     h: &RawHarvestEvent,
     donor_metric_idx: &[usize],
     all_metrics: &[WorkloadMetricRecord],
+    donor_allocations: Option<&[AllocationSnapshotRecord]>,
+    target_cores: Option<u32>,
+    recovery_floor_tsc: Option<u64>,
     tsc_freq_hz: u64,
 ) -> EnrichedHarvestEvent {
     let one_s_cycles = tsc_freq_hz;
@@ -398,24 +466,37 @@ fn derive_one(
         buckets.push(throughput);
     }
 
-    // Recovery detection.
-    let (recovery_point_tsc, recovery_not_detected_within_s) = if use_intervals {
-        detect_recovery_intervals(
-            &donor_intervals,
-            &donor_ts,
-            h.harvest_end_tsc,
-            donor_throughput_pre,
-            h.cores_transferred,
-            tsc_freq_hz,
-        )
-    } else {
-        detect_recovery(
-            &donor_ts,
-            h.harvest_end_tsc,
-            donor_throughput_pre,
-            tsc_freq_hz,
-        )
-    };
+    let recovery_anchor = derive_recovery_anchor(
+        h,
+        donor_allocations,
+        target_cores,
+        recovery_floor_tsc,
+        donor_throughput_pre,
+    );
+    let recovery_start_tsc = recovery_anchor.recovery_start_tsc;
+
+    // Recovery detection starts at donor core return when allocation snapshots
+    // can identify it. Legacy snapshots without allocation records fall back to
+    // harvest_end_tsc.
+    let (recovery_point_tsc, recovery_not_detected_within_s) =
+        if recovery_anchor.deferred_reason.is_some() {
+            (HARVEST_RECOVERY_PENDING, None)
+        } else if use_intervals {
+            detect_recovery_intervals(
+                &donor_intervals,
+                &donor_ts,
+                recovery_start_tsc.unwrap_or(h.harvest_end_tsc),
+                donor_throughput_pre,
+                tsc_freq_hz,
+            )
+        } else {
+            detect_recovery(
+                &donor_ts,
+                recovery_start_tsc.unwrap_or(h.harvest_end_tsc),
+                donor_throughput_pre,
+                tsc_freq_hz,
+            )
+        };
 
     EnrichedHarvestEvent {
         kind: h.kind.clone(),
@@ -432,9 +513,123 @@ fn derive_one(
         stall_count: h.stall_count,
         donor_throughput_during: buckets,
         cores_transferred: h.cores_transferred,
+        recovery_start_tsc,
+        recovery_deferred_reason: recovery_anchor.deferred_reason,
+        donor_active_cores_at_harvest: recovery_anchor.active_cores_at_harvest,
+        donor_recovery_target_cores: recovery_anchor.target_cores,
+        donor_retained_fraction: recovery_anchor.retained_fraction,
         recovery_not_detected_within_s,
         stranded: false,
     }
+}
+
+#[derive(Debug, Default)]
+struct RecoveryAnchor {
+    recovery_start_tsc: Option<u64>,
+    deferred_reason: Option<String>,
+    active_cores_at_harvest: Option<u32>,
+    target_cores: Option<u32>,
+    retained_fraction: Option<f64>,
+}
+
+fn derive_recovery_anchor(
+    h: &RawHarvestEvent,
+    donor_allocations: Option<&[AllocationSnapshotRecord]>,
+    target_cores: Option<u32>,
+    recovery_floor_tsc: Option<u64>,
+    donor_throughput_pre: u32,
+) -> RecoveryAnchor {
+    let Some(allocations) = donor_allocations else {
+        return RecoveryAnchor {
+            recovery_start_tsc: Some(h.harvest_end_tsc),
+            ..Default::default()
+        };
+    };
+    if allocations.is_empty() {
+        return RecoveryAnchor {
+            recovery_start_tsc: Some(h.harvest_end_tsc),
+            ..Default::default()
+        };
+    }
+
+    let active_cores_at_harvest =
+        first_allocation_at_or_after(allocations, h.harvest_end_tsc).map(|s| s.active_core_count);
+    let target = target_cores.filter(|n| *n > 0).or_else(|| {
+        latest_allocation_at_or_before(allocations, h.harvest_start_tsc)
+            .map(|s| s.active_core_count)
+            .filter(|n| *n > 0)
+    });
+    let retained_fraction = match (active_cores_at_harvest, target) {
+        (Some(active), Some(target)) if target > 0 && active < target => {
+            Some((active.min(target) as f64 / target as f64).clamp(0.0, 1.0))
+        }
+        _ => None,
+    };
+
+    let Some(target) = target else {
+        return RecoveryAnchor {
+            recovery_start_tsc: Some(h.harvest_end_tsc),
+            active_cores_at_harvest,
+            retained_fraction,
+            ..Default::default()
+        };
+    };
+
+    if donor_throughput_pre == 0 {
+        return RecoveryAnchor {
+            recovery_start_tsc: None,
+            deferred_reason: Some("no_donor_workload_baseline".into()),
+            active_cores_at_harvest,
+            target_cores: Some(target),
+            retained_fraction,
+        };
+    }
+
+    let release_search_start = h
+        .harvest_end_tsc
+        .max(recovery_floor_tsc.unwrap_or(h.harvest_end_tsc));
+
+    let release = first_allocation_at_or_after(allocations, release_search_start)
+        .filter(|s| s.active_core_count >= target)
+        .or_else(|| {
+            allocations
+                .iter()
+                .find(|s| s.rdtsc_at_emit > release_search_start && s.active_core_count >= target)
+        });
+
+    match release {
+        Some(snapshot) => RecoveryAnchor {
+            recovery_start_tsc: Some(snapshot.rdtsc_at_emit),
+            active_cores_at_harvest,
+            target_cores: Some(target),
+            retained_fraction,
+            ..Default::default()
+        },
+        None => RecoveryAnchor {
+            recovery_start_tsc: None,
+            deferred_reason: Some("active_loan_core_return_not_observed".into()),
+            active_cores_at_harvest,
+            target_cores: Some(target),
+            retained_fraction,
+        },
+    }
+}
+
+fn latest_allocation_at_or_before(
+    allocations: &[AllocationSnapshotRecord],
+    tsc: u64,
+) -> Option<&AllocationSnapshotRecord> {
+    allocations
+        .partition_point(|s| s.rdtsc_at_emit <= tsc)
+        .checked_sub(1)
+        .and_then(|idx| allocations.get(idx))
+}
+
+fn first_allocation_at_or_after(
+    allocations: &[AllocationSnapshotRecord],
+    tsc: u64,
+) -> Option<&AllocationSnapshotRecord> {
+    allocations.get(allocations.partition_point(|s| s.rdtsc_at_emit < tsc))
 }
 
 /// Count timestamps in the inclusive `[start, end]` range. `donor_ts` must be
@@ -509,36 +704,36 @@ fn throughput_round_f64(equivalent_count: f64, duration_s: f64) -> u32 {
     }
 }
 
-/// Detect recovery.
+/// Detect recovery after the post-release/core-return recovery start.
 ///
 /// Returns `(recovery_point_tsc, recovery_not_detected_within_s)`:
 /// - if `donor_throughput_pre == 0`, recovery is trivially satisfied at
-///   `harvest_end_tsc + 1ms` (documented edge case).
-/// - else, scan post-harvest_end_tsc donor timestamps in chronological order;
+///   `recovery_start_tsc + 1ms` (documented edge case).
+/// - else, scan post-`recovery_start_tsc` donor timestamps in chronological order;
 ///   at each candidate `t`, compute throughput over the preceding
-///   `ROLLING_RECOVERY_WINDOW_S` window (clipped to `harvest_end_tsc`); first
+///   `ROLLING_RECOVERY_WINDOW_S` window; first
 ///   `t` where throughput ≥ 0.95 × pre → `recovery_point_tsc = t`.
-/// - if no such `t` within `DEFAULT_RECOVERY_GRACE_S` past `harvest_end_tsc`,
+/// - if no such `t` within `DEFAULT_RECOVERY_GRACE_S` past `recovery_start_tsc`,
 ///   returns `(HARVEST_RECOVERY_PENDING, Some(DEFAULT_RECOVERY_GRACE_S))`.
 fn detect_recovery(
     donor_ts: &[u64],
-    harvest_end_tsc: u64,
+    recovery_start_tsc: u64,
     donor_throughput_pre: u32,
     tsc_freq_hz: u64,
 ) -> (u64, Option<f64>) {
     if donor_throughput_pre == 0 {
-        // Trivially satisfied at harvest_end_tsc + 1ms.
+        // Trivially satisfied at recovery_start_tsc + 1ms.
         let offset = (tsc_freq_hz / 1_000).max(1);
-        return (harvest_end_tsc.saturating_add(offset), None);
+        return (recovery_start_tsc.saturating_add(offset), None);
     }
 
     let grace_cycles = (tsc_freq_hz as f64 * DEFAULT_RECOVERY_GRACE_S) as u64;
-    let grace_end_tsc = harvest_end_tsc.saturating_add(grace_cycles);
+    let grace_end_tsc = recovery_start_tsc.saturating_add(grace_cycles);
     let window_cycles = (tsc_freq_hz as f64 * ROLLING_RECOVERY_WINDOW_S) as u64;
     let target = donor_throughput_pre as f64 * RECOVERY_THROUGHPUT_FRACTION;
 
-    // Iterate post-harvest_end_tsc timestamps in ascending order.
-    let start_idx = donor_ts.partition_point(|t| *t <= harvest_end_tsc);
+    // Iterate post-recovery_start_tsc timestamps in ascending order.
+    let start_idx = donor_ts.partition_point(|t| *t <= recovery_start_tsc);
     for (offset, &t) in donor_ts[start_idx..].iter().enumerate() {
         if t > grace_end_tsc {
             break;
@@ -569,41 +764,35 @@ fn detect_recovery(
 fn detect_recovery_intervals(
     intervals: &[WorkInterval],
     donor_ts: &[u64],
-    harvest_end_tsc: u64,
+    recovery_start_tsc: u64,
     donor_throughput_pre: u32,
-    cores_transferred: u8,
     tsc_freq_hz: u64,
 ) -> (u64, Option<f64>) {
     if donor_throughput_pre == 0 {
         let offset = (tsc_freq_hz / 1_000).max(1);
-        return (harvest_end_tsc.saturating_add(offset), None);
+        return (recovery_start_tsc.saturating_add(offset), None);
     }
 
     let window_cycles = ((tsc_freq_hz as f64) * INTERVAL_RECOVERY_WINDOW_S) as u64;
     let window_cycles = window_cycles.max(1);
-    let candidate_tsc = harvest_end_tsc.saturating_add(window_cycles);
+    let candidate_tsc = recovery_start_tsc.saturating_add(window_cycles);
     let throughput = throughput_round_f64(
-        interval_equivalent_count(intervals, harvest_end_tsc, candidate_tsc),
+        interval_equivalent_count(intervals, recovery_start_tsc, candidate_tsc),
         INTERVAL_RECOVERY_WINDOW_S,
     );
-    // During an active loan the donor is not expected to recover to full
-    // pre-harvest throughput within 1 ms; the throughput check owns the retained-capacity bound.
-    // Harvest events do not currently carry donor active-core count, so use the
-    // weakest active-core lower bound: a donor that transferred C cores had at
-    // least C+1 active cores if it remained runnable.
-    let retained_floor = if cores_transferred == 0 {
-        1.0
-    } else {
-        1.0 / (f64::from(cores_transferred) + 1.0)
-    };
-    let target = donor_throughput_pre as f64 * RECOVERY_THROUGHPUT_FRACTION * retained_floor;
+    let target = donor_throughput_pre as f64 * RECOVERY_THROUGHPUT_FRACTION;
     if throughput as f64 >= target {
         return (candidate_tsc, None);
     }
 
     // Fall back to point-completion recovery so sparse or non-overlapping
     // interval streams still get the older grace-window behavior.
-    detect_recovery(donor_ts, harvest_end_tsc, donor_throughput_pre, tsc_freq_hz)
+    detect_recovery(
+        donor_ts,
+        recovery_start_tsc,
+        donor_throughput_pre,
+        tsc_freq_hz,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +826,7 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
     {
         ctx.tsc_freq_hz = Some(freq);
     }
+    ctx.experiment_start_tsc = manifest.get("start_tsc").and_then(|v| v.as_u64());
 
     // Build vm_id -> workload_kind via vm_ids[] (authoritative).
     let vm_ids_arr = manifest
@@ -644,6 +834,22 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+
+    let mut scenario_cores: HashMap<String, u32> = HashMap::new();
+    let vms_arr = manifest
+        .pointer("/experiment_config/vms")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for vm in &vms_arr {
+        if let (Some(id), Some(vcpus)) = (
+            vm.get("id").and_then(|v| v.as_str()),
+            vm.get("vcpus_max").and_then(|v| v.as_u64()),
+        ) {
+            scenario_cores.insert(id.to_string(), vcpus.min(u32::MAX as u64) as u32);
+        }
+    }
+
     for entry in &vm_ids_arr {
         let daemon_id = entry.get("daemon_vm_id").and_then(|v| v.as_u64());
         let workload_kind = entry.get("workload_kind").and_then(|v| v.as_str());
@@ -652,7 +858,41 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
             if !prefixes.is_empty() {
                 ctx.vm_target_prefixes.insert(id as u32, prefixes);
             }
+            if kind == "lc_microservice" {
+                ctx.lc_vm_ids.push(id as u32);
+            }
         }
+        if let (Some(id), Some(scenario_id)) =
+            (daemon_id, entry.get("scenario_id").and_then(|v| v.as_str()))
+        {
+            if let Some(&cores) = scenario_cores.get(scenario_id) {
+                ctx.vm_total_cores.insert(id as u32, cores);
+            }
+        }
+    }
+
+    for vm in &vms_arr {
+        let workload = vm.get("workload").and_then(|v| v.as_str());
+        if workload != Some("lc_microservice") {
+            continue;
+        }
+        let Some(load) = vm.get("load") else {
+            continue;
+        };
+        let shape = load.get("shape").and_then(|v| v.as_str());
+        if shape != Some("step_function") {
+            continue;
+        }
+        let pre = load
+            .get("t_low_pre_s")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let burst = load
+            .get("t_burst_s")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        ctx.lc_pressure_release_after_s = Some(pre + burst);
+        break;
     }
 
     ctx
@@ -686,15 +926,21 @@ fn resolve_telemetry_path(snapshot_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Stream-parse `telemetry.jsonl` into `(harvest_events, workload_metrics)`.
+/// Stream-parse `telemetry.jsonl` into
+/// `(harvest_events, workload_metrics, allocation_snapshots)`.
 fn load_telemetry_streams(
     path: &Path,
-) -> io::Result<(Vec<RawHarvestEvent>, Vec<WorkloadMetricRecord>)> {
+) -> io::Result<(
+    Vec<RawHarvestEvent>,
+    Vec<WorkloadMetricRecord>,
+    Vec<AllocationSnapshotRecord>,
+)> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
 
     let mut harvests: Vec<RawHarvestEvent> = Vec::new();
     let mut metrics: Vec<WorkloadMetricRecord> = Vec::new();
+    let mut allocations: Vec<AllocationSnapshotRecord> = Vec::new();
 
     for (line_no, line) in reader.lines().enumerate() {
         let line = line?;
@@ -731,11 +977,16 @@ fn load_telemetry_streams(
                     metrics.push(m);
                 }
             }
+            Some("allocation_snapshot") => {
+                if let Some(s) = parse_allocation_snapshot(&v) {
+                    allocations.push(s);
+                }
+            }
             _ => {}
         }
     }
 
-    Ok((harvests, metrics))
+    Ok((harvests, metrics, allocations))
 }
 
 fn parse_raw_harvest(v: &Value) -> Option<RawHarvestEvent> {
@@ -773,6 +1024,14 @@ fn parse_workload_metric(v: &Value) -> Option<WorkloadMetricRecord> {
     })
 }
 
+fn parse_allocation_snapshot(v: &Value) -> Option<AllocationSnapshotRecord> {
+    Some(AllocationSnapshotRecord {
+        vm_id: v.get("vm_id")?.as_u64()? as u32,
+        rdtsc_at_emit: v.get("rdtsc_at_emit")?.as_u64()?,
+        active_core_count: v.get("active_core_count")?.as_u64()? as u32,
+    })
+}
+
 /// Index workload metrics by owning `vm_id`. Returns `vm_id → Vec<idx>` where
 /// each index points into `metrics`. Metrics whose target doesn't match any
 /// known VM prefix are silently dropped from correlation (they still live in
@@ -789,6 +1048,21 @@ fn index_metrics_by_vm(
                 break;
             }
         }
+    }
+    out
+}
+
+fn index_allocations_by_vm(
+    snapshots: &[AllocationSnapshotRecord],
+) -> HashMap<u32, Vec<AllocationSnapshotRecord>> {
+    let mut out: HashMap<u32, Vec<AllocationSnapshotRecord>> = HashMap::new();
+    for snapshot in snapshots {
+        out.entry(snapshot.vm_id)
+            .or_default()
+            .push(snapshot.clone());
+    }
+    for records in out.values_mut() {
+        records.sort_unstable_by_key(|s| s.rdtsc_at_emit);
     }
     out
 }
@@ -828,6 +1102,21 @@ fn serialize_enriched_jsonl(ev: &EnrichedHarvestEvent, out: &mut String) {
         let _ = write!(out, "{s}");
     }
     let _ = write!(out, "],\"cores_transferred\":{}", ev.cores_transferred);
+    if let Some(start) = ev.recovery_start_tsc {
+        let _ = write!(out, ",\"recovery_start_tsc\":{start}");
+    }
+    if let Some(reason) = &ev.recovery_deferred_reason {
+        let _ = write!(out, ",\"recovery_deferred_reason\":\"{reason}\"");
+    }
+    if let Some(active) = ev.donor_active_cores_at_harvest {
+        let _ = write!(out, ",\"donor_active_cores_at_harvest\":{active}");
+    }
+    if let Some(target) = ev.donor_recovery_target_cores {
+        let _ = write!(out, ",\"donor_recovery_target_cores\":{target}");
+    }
+    if let Some(fraction) = ev.donor_retained_fraction {
+        let _ = write!(out, ",\"donor_retained_fraction\":{fraction:.6}");
+    }
     if let Some(g) = ev.recovery_not_detected_within_s {
         let _ = write!(out, ",\"recovery_not_detected_within_s\":{g}");
     }
@@ -854,7 +1143,11 @@ mod tests {
                 { "scenario_id": "be",  "daemon_vm_id": 1, "workload_kind": "tpch_continuous" },
                 { "scenario_id": "adv", "daemon_vm_id": 2, "workload_kind": "adversarial_donor" }
             ],
-            "experiment_config": { "vms": [] }
+            "experiment_config": { "vms": [
+                { "id": "lc", "vcpus_max": 10 },
+                { "id": "be", "vcpus_max": 4 },
+                { "id": "adv", "vcpus_max": 2 }
+            ] }
         });
         fs::create_dir_all(dir).unwrap();
         fs::write(
@@ -1052,6 +1345,157 @@ mod tests {
             ev.recovery_point_tsc <= harvest_end + period,
             "expected interval-backed recovery within 1 ms, got delta {}",
             ev.recovery_point_tsc.saturating_sub(harvest_end),
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn allocation_snapshots_move_recovery_start_to_core_return() {
+        let d = fresh_dir("post-return-recovery");
+        write_manifest(&d, Some(TEST_TSC_FREQ));
+
+        let harvest_start: u64 = 10_000_000_000;
+        let harvest_end: u64 = harvest_start + 10_000;
+        let release_tsc = harvest_end + TEST_TSC_FREQ / 10; // 100 ms later.
+        let period = TEST_TSC_FREQ / 1_000; // 1 ms, 1000 qps.
+        let first_host_start = harvest_start - TEST_TSC_FREQ;
+        let mut lines = String::new();
+
+        // Donor BE is full before harvest, then retained at one core until
+        // the release snapshot restores it to its vcpus_max target (4).
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"allocation_snapshot","schema_version":1,"rdtsc_at_emit":{},"vm_id":1,"priority":"best_effort","status":"running","startup_pending":false,"guaranteed_cores":1,"num_vcpus":4,"active_core_count":4,"active_core_ids":[4,5,6,7],"dormant_vcpu_count":0,"yielded_vcpu_count":0,"parked_vcpu_count":0,"parking_vcpu_count":0,"total_runqueue_depth":4,"avg_queue_delay_ns":0,"max_queue_delay_ns":0,"max_inactive_queue_delay_ns":0}}"#,
+            harvest_start - period
+        );
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"allocation_snapshot","schema_version":1,"rdtsc_at_emit":{},"vm_id":1,"priority":"best_effort","status":"running","startup_pending":false,"guaranteed_cores":1,"num_vcpus":4,"active_core_count":1,"active_core_ids":[4],"dormant_vcpu_count":0,"yielded_vcpu_count":0,"parked_vcpu_count":3,"parking_vcpu_count":0,"total_runqueue_depth":4,"avg_queue_delay_ns":0,"max_queue_delay_ns":0,"max_inactive_queue_delay_ns":0}}"#,
+            harvest_end + 1
+        );
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"allocation_snapshot","schema_version":1,"rdtsc_at_emit":{release_tsc},"vm_id":1,"priority":"best_effort","status":"running","startup_pending":false,"guaranteed_cores":1,"num_vcpus":4,"active_core_count":4,"active_core_ids":[4,5,6,7],"dormant_vcpu_count":0,"yielded_vcpu_count":0,"parked_vcpu_count":0,"parking_vcpu_count":0,"total_runqueue_depth":4,"avg_queue_delay_ns":0,"max_queue_delay_ns":0,"max_inactive_queue_delay_ns":0}}"#,
+        );
+
+        for i in 0..2_000u64 {
+            let exec_start = i * period;
+            let exec_end = exec_start + period;
+            let host_end = first_host_start + (i + 1) * period;
+            let _ = writeln!(
+                lines,
+                r#"{{"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":{host_end},"target":"q1","query_id":{i},"rtt_ns":0,"submit_tsc":{exec_start},"exec_start_tsc":{exec_start},"exec_end_tsc":{exec_end},"reply_tsc":{exec_end}}}"#,
+            );
+        }
+
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1,"harvest_id":1,"harvest_start_tsc":{hs},"harvest_end_tsc":{he},"recovery_point_tsc":18446744073709551615,"donor_vm_id":1,"recipient_vm_id":0,"donor_throughput_pre":0,"donor_throughput_post":0,"stall_count":0,"donor_throughput_during":[0,0,0,0,0,0,0,0],"cores_transferred":1,"mechanism":"preemption"}}"#,
+            hs = harvest_start,
+            he = harvest_end,
+        );
+        write_telemetry(&d, &lines);
+
+        let events = derive_enriched_events(&d).expect("derive");
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev.recovery_start_tsc, Some(release_tsc));
+        assert_eq!(ev.donor_recovery_target_cores, Some(4));
+        assert_eq!(ev.donor_active_cores_at_harvest, Some(1));
+        assert!(
+            (ev.donor_retained_fraction.unwrap() - 0.25).abs() < 0.001,
+            "retained fraction {:?}",
+            ev.donor_retained_fraction,
+        );
+        assert!(
+            ev.recovery_point_tsc <= release_tsc + period,
+            "expected recovery within 1 ms after core return, got delta {}",
+            ev.recovery_point_tsc.saturating_sub(release_tsc),
+        );
+
+        let path = write_enriched_events(&d, &events).expect("write");
+        let contents = fs::read_to_string(&path).expect("read");
+        assert!(contents.contains("\"recovery_start_tsc\":"));
+        assert!(contents.contains("\"donor_retained_fraction\":0.250000"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lc_pressure_release_floor_ignores_early_transient_core_return() {
+        let d = fresh_dir("pressure-floor");
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "start_tsc": 0u64,
+            "host_topology": { "tsc_frequency_hz_if_known": TEST_TSC_FREQ },
+            "vm_ids": [
+                { "scenario_id": "lc", "daemon_vm_id": 0, "workload_kind": "lc_microservice" },
+                { "scenario_id": "be", "daemon_vm_id": 1, "workload_kind": "tpch_continuous" }
+            ],
+            "experiment_config": { "vms": [
+                {
+                    "id": "lc",
+                    "vcpus_max": 10,
+                    "workload": "lc_microservice",
+                    "load": {
+                        "shape": "step_function",
+                        "t_low_pre_s": 1.0,
+                        "t_burst_s": 1.0
+                    }
+                },
+                { "id": "be", "vcpus_max": 4, "workload": "tpch_continuous" }
+            ] }
+        });
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let harvest_start = TEST_TSC_FREQ + TEST_TSC_FREQ / 2; // 1.5s.
+        let harvest_end = harvest_start + 10_000;
+        let early_return = harvest_start + TEST_TSC_FREQ / 10; // 1.6s, still burst.
+        let post_pressure_return = 2 * TEST_TSC_FREQ + TEST_TSC_FREQ / 10; // 2.1s.
+        let period = TEST_TSC_FREQ / 1_000;
+        let first_host_start = TEST_TSC_FREQ / 2;
+        let mut lines = String::new();
+
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"allocation_snapshot","schema_version":1,"rdtsc_at_emit":{},"vm_id":1,"priority":"best_effort","status":"running","startup_pending":false,"guaranteed_cores":1,"num_vcpus":4,"active_core_count":1,"active_core_ids":[4],"dormant_vcpu_count":0,"yielded_vcpu_count":0,"parked_vcpu_count":3,"parking_vcpu_count":0,"total_runqueue_depth":4,"avg_queue_delay_ns":0,"max_queue_delay_ns":0,"max_inactive_queue_delay_ns":0}}"#,
+            harvest_end + 1
+        );
+        for t in [early_return, post_pressure_return] {
+            let _ = writeln!(
+                lines,
+                r#"{{"kind":"allocation_snapshot","schema_version":1,"rdtsc_at_emit":{t},"vm_id":1,"priority":"best_effort","status":"running","startup_pending":false,"guaranteed_cores":1,"num_vcpus":4,"active_core_count":4,"active_core_ids":[4,5,6,7],"dormant_vcpu_count":0,"yielded_vcpu_count":0,"parked_vcpu_count":0,"parking_vcpu_count":0,"total_runqueue_depth":4,"avg_queue_delay_ns":0,"max_queue_delay_ns":0,"max_inactive_queue_delay_ns":0}}"#,
+            );
+        }
+        for i in 0..3_000u64 {
+            let exec_start = i * period;
+            let exec_end = exec_start + period;
+            let host_end = first_host_start + (i + 1) * period;
+            let _ = writeln!(
+                lines,
+                r#"{{"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":{host_end},"target":"q1","query_id":{i},"rtt_ns":0,"submit_tsc":{exec_start},"exec_start_tsc":{exec_start},"exec_end_tsc":{exec_end},"reply_tsc":{exec_end}}}"#,
+            );
+        }
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1,"harvest_id":1,"harvest_start_tsc":{hs},"harvest_end_tsc":{he},"recovery_point_tsc":18446744073709551615,"donor_vm_id":1,"recipient_vm_id":0,"donor_throughput_pre":0,"donor_throughput_post":0,"stall_count":0,"donor_throughput_during":[0,0,0,0,0,0,0,0],"cores_transferred":1,"mechanism":"preemption"}}"#,
+            hs = harvest_start,
+            he = harvest_end,
+        );
+        write_telemetry(&d, &lines);
+
+        let events = derive_enriched_events(&d).expect("derive");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].recovery_start_tsc,
+            Some(post_pressure_return),
+            "recovery must ignore the pre-pressure-release return"
         );
 
         let _ = fs::remove_dir_all(&d);

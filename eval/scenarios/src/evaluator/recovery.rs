@@ -1,12 +1,16 @@
-//! Bounded Recovery Time After Harvest (Mechanism + Empirical).
+//! Bounded Recovery Time After Core Return (Mechanism + Empirical).
 //!
-//! Measures the delay between the end of a harvest window and when the donor
-//! throughput recovers to ≥ 95 % of pre-harvest baseline for ≥ 3 consecutive
-//! samples.
+//! Measures the delay between the post-pressure/core-return point and when the
+//! donor throughput recovers to ≥ 95 % of pre-harvest baseline.
 //!
 //! ```text
-//! T_recover(W) = recovery_point_tsc − harvest_end_tsc   (both HOST TSC)
+//! T_recover(W) = recovery_point_tsc − recovery_start_tsc   (both HOST TSC)
 //! ```
+//!
+//! Legacy enriched snapshots that lack `recovery_start_tsc` fall back to
+//! `harvest_end_tsc`. New snapshots can mark active-loan events with
+//! `recovery_deferred_reason`; those events are reported as deferred, not as
+//! non-recovery.
 //!
 //! # TSC-domain safety
 //!
@@ -37,6 +41,8 @@
 //! **Pass criterion:** p99 recovery time ≤ 1 000 µs (1 ms), zero
 //! non-recovery events (`recovery_point_tsc == u64::MAX`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::evaluator::{HARVEST_RECOVERY_PENDING, HarvestEventRecord};
@@ -66,10 +72,17 @@ pub struct RecoveryResult {
     /// Recovery target: p99 recovery ≤ this value in µs.
     pub target_p99_us: u64,
     /// Number of harvest events where `recovery_point_tsc == u64::MAX`
-    /// (donor had not recovered by event emission time).
+    /// after an observed recovery start.
     pub non_recovery_events: usize,
     /// Number of harvest events examined.
     pub harvest_events_inspected: usize,
+    /// Number of events that contributed to recovery latency percentiles.
+    pub post_return_events_inspected: usize,
+    /// Number of events deferred because the recovery check was not applicable yet.
+    pub deferred_events: usize,
+    /// Deferred-event counts by reason.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred_reason_counts: BTreeMap<String, usize>,
     /// TSC frequency used for cycle→µs conversion (None = unknown).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tsc_freq_hz: Option<u64>,
@@ -94,6 +107,9 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
             target_p99_us: RECOVERY_TARGET_P99_US,
             non_recovery_events: 0,
             harvest_events_inspected: 0,
+            post_return_events_inspected: 0,
+            deferred_events: 0,
+            deferred_reason_counts: BTreeMap::new(),
             tsc_freq_hz,
             pass: true,
             note: Some("no harvest events in this run".into()),
@@ -101,16 +117,22 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
     }
 
     let mut non_recovery_events = 0usize;
+    let mut deferred_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut recovery_cycles: Vec<u64> = Vec::with_capacity(events.len());
 
     for ev in events {
+        if let Some(reason) = &ev.recovery_deferred_reason {
+            *deferred_reason_counts.entry(reason.clone()).or_default() += 1;
+            continue;
+        }
+        let recovery_start_tsc = ev.recovery_start_tsc.unwrap_or(ev.harvest_end_tsc);
         if ev.recovery_point_tsc == PENDING {
             non_recovery_events += 1;
             // Non-recovery events count against pass; excluded from percentile calc.
-        } else if ev.recovery_point_tsc > ev.harvest_end_tsc {
-            recovery_cycles.push(ev.recovery_point_tsc - ev.harvest_end_tsc);
+        } else if ev.recovery_point_tsc > recovery_start_tsc {
+            recovery_cycles.push(ev.recovery_point_tsc - recovery_start_tsc);
         } else {
-            // recovery_point_tsc <= harvest_end_tsc: instantaneous / zero recovery.
+            // recovery_point_tsc <= recovery_start_tsc: instantaneous / zero recovery.
             recovery_cycles.push(0);
         }
     }
@@ -148,7 +170,14 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
             }
         };
 
-    let note = if tsc_freq_hz.is_none() && !recovery_cycles.is_empty() {
+    let deferred_events: usize = deferred_reason_counts.values().sum();
+    let post_return_events_inspected = recovery_cycles.len() + non_recovery_events;
+
+    let note = if post_return_events_inspected == 0 && deferred_events > 0 {
+        Some(format!(
+            "all {deferred_events} real harvest event(s) were deferred from the recovery check because the post-release/core-return point was not observed or no donor workload baseline exists"
+        ))
+    } else if tsc_freq_hz.is_none() && !recovery_cycles.is_empty() {
         Some(
             "TSC frequency unknown; recovery times reported in cycles only. \
              Provide --tsc-freq-hz or ensure manifest.json contains \
@@ -167,6 +196,9 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
         target_p99_us: RECOVERY_TARGET_P99_US,
         non_recovery_events,
         harvest_events_inspected: events.len(),
+        post_return_events_inspected,
+        deferred_events,
+        deferred_reason_counts,
         tsc_freq_hz,
         pass,
         note,
@@ -208,7 +240,7 @@ mod tests {
     const TEST_TSC_FREQ: u64 = 3_000_000_000;
 
     /// Two harvest events with fast recovery (~500 ns each → well under 1 ms p99).
-    /// TSC delta = recovery_point_tsc - harvest_end_tsc.
+    /// Legacy TSC delta = recovery_point_tsc - harvest_end_tsc.
     /// Event 1: delta = 1001500 - 1001000 = 500 cycles → at 3 GHz ≈ 167 ns
     /// Event 2: delta = 2001800 - 2001000 = 800 cycles → at 3 GHz ≈ 267 ns
     const RECOVERY_PASS_FIXTURE: &str = r#"
@@ -221,12 +253,22 @@ mod tests {
 {"kind":"harvest_event","schema_version":1,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":18446744073709551615,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1200,"donor_throughput_post":800,"stall_count":0,"donor_throughput_during":[800,790,785,780,782,784,786,788],"cores_transferred":1}
 "#;
 
+    const RECOVERY_POST_RETURN_FIXTURE: &str = r#"
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":4300000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1200,"donor_throughput_post":1180,"stall_count":0,"donor_throughput_during":[400,390,385,380,382,384,386,388],"cores_transferred":1,"recovery_start_tsc":4000000}
+"#;
+
+    const RECOVERY_DEFERRED_FIXTURE: &str = r#"
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":18446744073709551615,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1200,"donor_throughput_post":800,"stall_count":0,"donor_throughput_during":[800,790,785,780,782,784,786,788],"cores_transferred":1,"recovery_deferred_reason":"active_loan_core_return_not_observed"}
+"#;
+
     #[test]
     fn recovery_pass_fast_recovery() {
         let events = parse_harvest_events(RECOVERY_PASS_FIXTURE);
         assert_eq!(events.len(), 2);
         let result = evaluate(&events, Some(TEST_TSC_FREQ));
         assert_eq!(result.non_recovery_events, 0);
+        assert_eq!(result.post_return_events_inspected, 2);
+        assert_eq!(result.deferred_events, 0);
         assert!(result.pass);
         // Both recovery cycles are tiny (<1000); p99 in µs should be << 1000
         let p99 = result.p99_recovery_us.unwrap();
@@ -239,13 +281,43 @@ mod tests {
         assert_eq!(events.len(), 1);
         let result = evaluate(&events, Some(TEST_TSC_FREQ));
         assert_eq!(result.non_recovery_events, 1);
+        assert_eq!(result.post_return_events_inspected, 1);
         assert!(!result.pass, "non-recovery event must fail the recovery check");
+    }
+
+    #[test]
+    fn recovery_uses_post_return_start_when_present() {
+        let events = parse_harvest_events(RECOVERY_POST_RETURN_FIXTURE);
+        let result = evaluate(&events, Some(TEST_TSC_FREQ));
+        assert_eq!(result.non_recovery_events, 0);
+        assert_eq!(result.post_return_events_inspected, 1);
+        assert_eq!(result.p99_recovery_cycles, Some(300_000));
+        assert_eq!(result.p99_recovery_us, Some(100));
+        assert!(result.pass);
+    }
+
+    #[test]
+    fn recovery_deferred_active_loan_is_not_non_recovery() {
+        let events = parse_harvest_events(RECOVERY_DEFERRED_FIXTURE);
+        let result = evaluate(&events, Some(TEST_TSC_FREQ));
+        assert_eq!(result.harvest_events_inspected, 1);
+        assert_eq!(result.post_return_events_inspected, 0);
+        assert_eq!(result.non_recovery_events, 0);
+        assert_eq!(result.deferred_events, 1);
+        assert!(result.pass);
+        assert_eq!(
+            result
+                .deferred_reason_counts
+                .get("active_loan_core_return_not_observed"),
+            Some(&1)
+        );
     }
 
     #[test]
     fn recovery_vacuous_no_events() {
         let result = evaluate(&[], Some(TEST_TSC_FREQ));
         assert_eq!(result.harvest_events_inspected, 0);
+        assert_eq!(result.post_return_events_inspected, 0);
         assert!(result.pass);
         assert!(result.note.as_deref() == Some("no harvest events in this run"));
     }
