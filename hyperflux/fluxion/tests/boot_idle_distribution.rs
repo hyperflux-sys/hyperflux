@@ -9,11 +9,11 @@
 //!
 //! **Three scenarios:**
 //!
-//! 1. `test_e2e_lc_wins_idle_distribution` — both VMs have runqueue work; the
-//!    LC VM has a lower active-core count relative to its elastic ceiling and
-//!    the is_lc scoring term (`n_cores * 2`) dominates, routing all three free
-//!    cores to it. Mirrors Caladan's `ias_kthread_score` is_lc bias at
-//!    `ias.c:509`.
+//! 1. `test_e2e_lc_wins_idle_distribution` — both VMs have queue-delay
+//!    pressure; the LC VM has a lower active-core count relative to its elastic
+//!    ceiling and the is_lc scoring term (`n_cores * 2`) dominates, routing all
+//!    three free cores to it. Mirrors Caladan's `ias_kthread_score` is_lc bias
+//!    at `ias.c:509`.
 //!
 //! 2. `test_e2e_idle_lc_below_floor_does_not_preempt_be_demand` — LC has
 //!    `active < guaranteed` and zero runqueue depth; guarantees no longer
@@ -37,8 +37,8 @@ use std::collections::HashMap;
 use fixedbitset::FixedBitSet;
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, POOL_ACTIVATION_SENTINEL, VcpuMetrics, VmMetrics,
-    VmPriorityClass, VmSchedulingConfig, score_vm_for_core, wants_more,
+    Orchestrator, OrchestratorConfig, POOL_ACTIVATION_SENTINEL, QueueDelaySignal, VcpuMetrics,
+    VmMetrics, VmPriorityClass, VmSchedulingConfig, score_vm_for_core, wants_more,
 };
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
@@ -47,6 +47,7 @@ use hyperflux_vmm::orchestrator::{
 /// `Orchestrator::acquire_reserved_cores` return-bitmap width. Keeps every
 /// synthetic reservation the same shape as the production attach path.
 const RESERVED_CAPACITY: usize = 256;
+const GRANT_THRESHOLD_NS: u64 = 10_000;
 
 /// Build a `FixedBitSet` with the given cores set.
 fn reserved(cores: &[usize]) -> FixedBitSet {
@@ -101,19 +102,20 @@ fn cfg_no_cooldown() -> OrchestratorConfig {
 
 // ── Idle distribution test 1 ──────────────────────────────────────────────────
 
-/// when both VMs have runqueue work and the same
-/// idle pool of 3 cores, the LC VM wins all three via the is_lc scoring term.
+/// when both VMs have queue-delay pressure and the
+/// same idle pool of 3 cores, the LC VM wins all three via priority plus the
+/// is_lc scoring term.
 ///
 /// Setup (scenario 1):
 /// - managed cores = 8; free pool = {4, 5, 6}.
 /// - LC (vm_id=0): `vcpus_max=8, guaranteed=4`, Active on cores {0-3} with
-///   queue_delay=1000 ns (below the 10 µs grant threshold → `needs_cores=false`
-///   so Phase 1 is skipped), `total_runqueue_depth=5`.
+///   queue_delay=50_000 ns (above the 10 µs grant threshold),
+///   `total_runqueue_depth=5`.
 /// - BE (vm_id=1): `vcpus_max=8, guaranteed=0`, Active on core 20 with
-///   queue_delay=1000 ns, `total_runqueue_depth=8`.
+///   queue_delay=50_000 ns, `total_runqueue_depth=8`.
 ///
-/// With neither VM satisfying `needs_cores`, Phase 1 issues no decisions.
-/// Phase 2 evaluates `score_vm_for_core` for each pool core:
+/// The synthetic VMs are marked warming so Phase 1 is skipped and Phase 2
+/// evaluates `score_vm_for_core` for each pool core:
 ///   LC score = `is_lc * n_cores * 2 + burst_score` = 32 + 16 = 48 (n_cores=16)
 ///   BE score = `burst_score` = 16 − 1 = 15
 /// LC wins every round. Expected outcome: LC Active 4 → 7, BE stays at 1.
@@ -123,9 +125,8 @@ fn test_e2e_lc_wins_idle_distribution() {
     orch.set_free_pool([4usize, 5, 6]);
 
     // LC: 4 active vCPUs on reserved cores {0-3}, 4 dormant vCPUs {4-7}.
-    // queue_delay=1 µs < 10 µs threshold → needs_cores=false; runqueue>0 →
-    // wants_more=true.
-    let lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    // queue_delay=50 µs > 10 µs threshold, so it has real admission pressure.
+    let mut lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
@@ -133,19 +134,20 @@ fn test_e2e_lc_wins_idle_distribution() {
         },
         8, // num_vcpus
         vec![
-            active(0, 0, 1_000, 2),
-            active(1, 1, 1_000, 1),
-            active(2, 2, 1_000, 1),
-            active(3, 3, 1_000, 1),
+            active(0, 0, 50_000, 2),
+            active(1, 1, 50_000, 1),
+            active(2, 2, 50_000, 1),
+            active(3, 3, 50_000, 1),
             dormant(4),
             dormant(5),
             dormant(6),
             dormant(7),
         ],
     );
+    lc_vm.is_warming_up = true;
 
     // BE: 1 active vCPU on core 20 (away from pool-core IDs), 7 dormant.
-    let be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    let mut be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
@@ -153,7 +155,7 @@ fn test_e2e_lc_wins_idle_distribution() {
         },
         8, // num_vcpus
         vec![
-            active(0, 20, 1_000, 8),
+            active(0, 20, 50_000, 8),
             dormant(1),
             dormant(2),
             dormant(3),
@@ -163,15 +165,16 @@ fn test_e2e_lc_wins_idle_distribution() {
             dormant(7),
         ],
     );
+    be_vm.is_warming_up = true;
 
     // ── Pre-conditions ────────────────────────────────────────────────────────
     assert!(
-        wants_more(&lc_vm),
-        "LC must want_more: active(4) < num_vcpus(8) AND runqueue(5) > 0"
+        wants_more(&lc_vm, GRANT_THRESHOLD_NS, QueueDelaySignal::OldestReadyMax),
+        "LC must want_more: active(4) < num_vcpus(8) and queue delay is above threshold"
     );
     assert!(
-        wants_more(&be_vm),
-        "BE must want_more: active(1) < num_vcpus(8) AND runqueue(8) > 0"
+        wants_more(&be_vm, GRANT_THRESHOLD_NS, QueueDelaySignal::OldestReadyMax),
+        "BE must want_more: active(1) < num_vcpus(8) and queue delay is above threshold"
     );
 
     // Score ordering: LC beats BE for every pool core.
@@ -244,13 +247,13 @@ fn test_e2e_lc_wins_idle_distribution() {
 // ── Idle distribution test 2 ──────────────────────────────────────────────────
 
 /// LC with `active < guaranteed` and zero runqueue does
-/// not consume idle cores; the BE VM with real runqueue demand receives them.
+/// not consume idle cores; the BE VM with real queue-delay pressure receives them.
 ///
 /// Setup (scenario 2):
 /// - LC (vm_id=0): `guaranteed=4`, `active=3`, `runqueue_depth=0`. Below its
 ///   guaranteed floor but idle → `wants_more` returns false.
-/// - BE (vm_id=1): `guaranteed=0`, `active=1`, `runqueue_depth=8`. Wants more
-///   via the normal runqueue branch.
+/// - BE (vm_id=1): `guaranteed=0`, `active=1`, `runqueue_depth=8`,
+///   queue_delay=50_000 ns. Wants more because it is actually pressured.
 /// - Free pool = {4, 5, 6}.
 ///
 /// Phase 2 iteration:
@@ -264,8 +267,8 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
     orch.set_free_pool([4usize, 5, 6]);
 
     // LC: 3 active vCPUs, all with runqueue_depth=0; 5 dormant.
-    // queue_delay=1000 ns < threshold → needs_cores=false.
-    // active(3) < guaranteed(4), but runqueue=0 → wants_more=false.
+    // queue_delay=1000 ns < threshold and runqueue=0.
+    // active(3) < guaranteed(4), but there is no pressure → wants_more=false.
     let lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
         VmPriorityClass::LatencyCritical,
@@ -285,7 +288,8 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
         ],
     );
 
-    // BE: 1 active vCPU with non-zero runqueue; 7 dormant.
+    // BE: 1 active vCPU with non-zero runqueue and pressure above threshold;
+    // 7 dormant.
     let be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
         VmPriorityClass::BestEffort,
@@ -294,7 +298,7 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
         },
         8,
         vec![
-            active(0, 20, 1_000, 8),
+            active(0, 20, 50_000, 8),
             dormant(1),
             dormant(2),
             dormant(3),
@@ -307,12 +311,12 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
 
     // ── Pre-conditions ────────────────────────────────────────────────────────
     assert!(
-        !wants_more(&lc_vm),
+        !wants_more(&lc_vm, GRANT_THRESHOLD_NS, QueueDelaySignal::OldestReadyMax),
         "idle LC must not want_more solely because active(3) < guaranteed(4)"
     );
     assert!(
-        wants_more(&be_vm),
-        "BE must want_more: runqueue(8) > 0 AND active(1) < num_vcpus(8)"
+        wants_more(&be_vm, GRANT_THRESHOLD_NS, QueueDelaySignal::OldestReadyMax),
+        "BE must want_more: queue delay is above threshold and active(1) < num_vcpus(8)"
     );
 
     // ── Policy tick (empty reserved map — no affinity bias) ───────────────────
@@ -360,9 +364,9 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
 ///
 /// Setup (optional scenario):
 /// - LC (vm_id=0): `reserved={0,1,2,3}`, `active=1` on core 0,
-///   `guaranteed=2`, `runqueue_depth=3`.
+///   `guaranteed=2`, `runqueue_depth=3`, queue_delay above threshold.
 /// - BE (vm_id=1): `reserved={4,5,6,7}`, `active=1` on core 4,
-///   `guaranteed=1`, `runqueue_depth=5`.
+///   `guaranteed=1`, `runqueue_depth=5`, queue_delay above threshold.
 /// - Free pool = {1, 5}  ← core 1 ∈ LC-reserved; core 5 ∈ BE-reserved.
 ///
 /// Score for core 1 (LC-reserved):
@@ -382,26 +386,28 @@ fn test_e2e_mixed_priority_reserved_affinity() {
     orch.set_free_pool([1usize, 5]);
 
     // LC: 1 active vCPU on its first reserved core (0), dormant vCPUs 1-3.
-    let lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    let mut lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 2,
         },
         4, // num_vcpus
-        vec![active(0, 0, 1_000, 3), dormant(1), dormant(2), dormant(3)],
+        vec![active(0, 0, 50_000, 3), dormant(1), dormant(2), dormant(3)],
     );
+    lc_vm.is_warming_up = true;
 
     // BE: 1 active vCPU on its first reserved core (4), dormant vCPUs 1-3.
-    let be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    let mut be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 1,
         },
         4, // num_vcpus
-        vec![active(0, 4, 1_000, 5), dormant(1), dormant(2), dormant(3)],
+        vec![active(0, 4, 50_000, 5), dormant(1), dormant(2), dormant(3)],
     );
+    be_vm.is_warming_up = true;
 
     let lc_reserved = reserved(&[0, 1, 2, 3]);
     let be_reserved = reserved(&[4, 5, 6, 7]);

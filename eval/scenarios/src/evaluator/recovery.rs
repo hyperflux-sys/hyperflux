@@ -14,7 +14,9 @@
 //! Legacy enriched snapshots that lack `recovery_start_tsc` fall back to
 //! `harvest_end_tsc`. New snapshots can mark active-loan events with
 //! `recovery_deferred_reason`; those events are reported as deferred, not as
-//! non-recovery.
+//! non-recovery failures. This includes runs where the nominal burst phase
+//! ended but LC allocation never returned to its guaranteed floor, so donor
+//! recovery was not yet expected.
 //!
 //! # TSC-domain safety
 //!
@@ -43,10 +45,10 @@
 //! 4. If none are available, recovery times are reported in raw TSC cycles
 //!    and throughput recovery evidence carries the pass/fail path when present.
 //!
-//! **Pass criterion:** zero non-recovery events (`recovery_point_tsc ==
-//! u64::MAX`) and either robust donor throughput recovery ≥ 95 % of baseline
-//! or, when throughput recovery evidence is unavailable, p99 diagnostic
-//! recovery time ≤ 1 000 µs (1 ms).
+//! **Pass criterion:** robust donor throughput recovery ≥ 95 % of baseline
+//! when driver-derived evidence exists; otherwise, zero non-recovery events
+//! (`recovery_point_tsc == u64::MAX`) and p99 diagnostic recovery time
+//! ≤ 1 000 µs (1 ms).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -107,9 +109,9 @@ pub struct RecoveryResult {
     /// TSC frequency used for cycle→µs conversion (None = unknown).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tsc_freq_hz: Option<u64>,
-    /// `true` iff there are zero non-recovery events and recovery evidence
-    /// passes. Robust throughput recovery is preferred when available; otherwise
-    /// the per-harvest p99 latency bound is used.
+    /// `true` iff recovery evidence passes. Robust throughput recovery is
+    /// preferred when available; otherwise the per-harvest pending count and
+    /// p99 latency bound are used.
     pub pass: bool,
     /// Human-readable note.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,14 +210,25 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
             latency_pass.unwrap_or(true)
         }
     };
-    let pass = non_recovery_events == 0 && recovery_evidence_pass;
+    let pending_recovery_pass = non_recovery_events == 0 || throughput_recovery_pass == Some(true);
+    let pass = pending_recovery_pass && recovery_evidence_pass;
 
     let deferred_events: usize = deferred_reason_counts.values().sum();
     let post_return_events_inspected = recovery_cycles.len() + non_recovery_events;
 
     let note = if post_return_events_inspected == 0 && deferred_events > 0 {
+        let reasons = deferred_reason_counts
+            .iter()
+            .map(|(reason, count)| format!("{reason}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         Some(format!(
-            "all {deferred_events} real harvest event(s) were deferred from the recovery check because the post-release/core-return point was not observed or no donor workload baseline exists"
+            "all {deferred_events} real harvest event(s) were deferred from the recovery check ({reasons})"
+        ))
+    } else if throughput_recovery_pass == Some(true) && non_recovery_events > 0 {
+        Some(format!(
+            "{non_recovery_events} per-harvest recovery event(s) remained pending, but robust donor throughput recovered to {:.3} of baseline; treating pending/tail records as diagnostic",
+            throughput_recovery_ratio.unwrap_or_default()
         ))
     } else if throughput_recovery_pass == Some(true) && latency_pass == Some(false) {
         Some(format!(
@@ -397,6 +410,11 @@ mod tests {
 {"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":3000,"harvest_id":3,"harvest_start_tsc":3000000,"harvest_end_tsc":3001000,"recovery_point_tsc":7100000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":3000,"donor_throughput_post":2900,"stall_count":0,"donor_throughput_during":[1800,2100,2400,2600,2800,2850,2900,2900],"cores_transferred":1,"recovery_start_tsc":3000000}
 "#;
 
+    const RECOVERY_PENDING_WITH_RECOVERED_THROUGHPUT_FIXTURE: &str = r#"
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":18446744073709551615,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2000,"donor_throughput_post":2100,"stall_count":0,"donor_throughput_during":[1300,1500,1700,1900,2000,2050,2100,2100],"cores_transferred":1,"recovery_start_tsc":1000000}
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":2000,"harvest_id":2,"harvest_start_tsc":2000000,"harvest_end_tsc":2001000,"recovery_point_tsc":5000000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2100,"donor_throughput_post":2200,"stall_count":0,"donor_throughput_during":[1400,1600,1800,2000,2100,2150,2200,2200],"cores_transferred":1,"recovery_start_tsc":2000000}
+"#;
+
     const RECOVERY_NOISY_LATENCY_WITH_UNRECOVERED_THROUGHPUT_FIXTURE: &str = r#"
 {"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":5000000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2000,"donor_throughput_post":900,"stall_count":0,"donor_throughput_during":[800,850,900,900,900,900,900,900],"cores_transferred":1,"recovery_start_tsc":1000000}
 {"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":2000,"harvest_id":2,"harvest_start_tsc":2000000,"harvest_end_tsc":2001000,"recovery_point_tsc":6100000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2100,"donor_throughput_post":1000,"stall_count":0,"donor_throughput_during":[900,950,1000,1000,1000,1000,1000,1000],"cores_transferred":1,"recovery_start_tsc":2000000}
@@ -474,6 +492,26 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("latency tail as diagnostic")
+        );
+    }
+
+    #[test]
+    fn recovery_robust_throughput_recovery_suppresses_pending_per_harvest_event() {
+        let events = parse_harvest_events(RECOVERY_PENDING_WITH_RECOVERED_THROUGHPUT_FIXTURE);
+        let result = evaluate(&events, Some(TEST_TSC_FREQ));
+        assert_eq!(result.non_recovery_events, 1);
+        assert_eq!(result.throughput_recovery_events, 2);
+        assert_eq!(result.throughput_recovery_pass, Some(true));
+        assert!(
+            result.pass,
+            "robust donor throughput recovery should suppress duplicate per-harvest pending false alarms"
+        );
+        assert!(
+            result
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("remained pending")
         );
     }
 

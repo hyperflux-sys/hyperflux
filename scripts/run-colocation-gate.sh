@@ -7,14 +7,20 @@
 # resulting snapshots through `colocation-evaluate --aggregate`.
 #
 # Usage:
-#   scripts/run-colocation-gate.sh [short|short-query|full]
+#   scripts/run-colocation-gate.sh [short|short-query|large-phase-query|full]
 #
 #     short — runs eval/scenarios/colocation-canonical-short.json
 #             (4 × 30 s = ~3–4 min, used for smoke + acceptance)
 #     short-query — runs eval/scenarios/colocation-canonical-short-query.json
 #             (same duration, but BE uses tpch_q1_continuous_query)
+#     large-phase-query — runs eval/scenarios/colocation-canonical-short-query_large_phase.json
+#             (same BE, with a warmup before the measured phases)
 #     full  — runs eval/scenarios/colocation-canonical.json
 #             (4 × 120 s = ~10–12 min, used for the full gate)
+#
+# Optional:
+#   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-gate.sh large-phase-query
+#             runs only one matrix cell. Accepted separator is ":" or "-".
 #
 # Default: short.
 #
@@ -66,6 +72,12 @@ case "$VARIANT" in
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
     DEFAULT_FLUXION_ALLOWED_CORES="0-13"
     ;;
+  large-phase-query)
+    CONFIG="eval/scenarios/colocation-canonical-short-query_large_phase.json"
+    SCENARIO_NAME="colocation-canonical-short-query"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
+    ;;
   full)
     CONFIG="eval/scenarios/colocation-canonical.json"
     SCENARIO_NAME="colocation-canonical"
@@ -73,7 +85,7 @@ case "$VARIANT" in
     DEFAULT_FLUXION_ALLOWED_CORES="0-13"
     ;;
   *)
-    echo "[run-colocation-gate] usage: $0 [short|short-query|full]" >&2
+    echo "[run-colocation-gate] usage: $0 [short|short-query|large-phase-query|full]" >&2
     exit 2
     ;;
 esac
@@ -323,9 +335,25 @@ if [[ ! -x "$DERIVE_BIN" ]]; then
   exit 3
 fi
 
-# ── 3. run the four canonical combinations ───────────────────────────
+# ── 3. run the selected canonical combinations ───────────────────────
 declare -a SNAPSHOT_DIRS=()
 declare -a RUN_LABELS=()
+declare -a COLOCATION_RUN_MATRIX=("affinity:a" "affinity:b" "kflux:a" "kflux:b")
+declare -a SELECTED_RUNS=()
+COLOCATION_RUN_FILTER_NORMALIZED="${COLOCATION_RUN_FILTER:-}"
+COLOCATION_RUN_FILTER_NORMALIZED="${COLOCATION_RUN_FILTER_NORMALIZED/:/-}"
+for entry in "${COLOCATION_RUN_MATRIX[@]}"; do
+  label="${entry/:/-}"
+  if [[ -z "$COLOCATION_RUN_FILTER_NORMALIZED" || "$label" == "$COLOCATION_RUN_FILTER_NORMALIZED" ]]; then
+    SELECTED_RUNS+=("$entry")
+  fi
+done
+if [[ "${#SELECTED_RUNS[@]}" -eq 0 ]]; then
+  echo "[run-colocation-gate] ERROR: COLOCATION_RUN_FILTER=${COLOCATION_RUN_FILTER:-} matched no matrix cell" >&2
+  echo "[run-colocation-gate]        valid cells: affinity:a affinity:b kflux:a kflux:b" >&2
+  exit 2
+fi
+TOTAL_RUNS="${#SELECTED_RUNS[@]}"
 
 # Each run gets its own fluxion instance + dedicated telemetry
 # output file. After the runner's snapshot is finalized we concatenate
@@ -336,7 +364,7 @@ run_one() {
   local idx="${#SNAPSHOT_DIRS[@]}"
   local label="${actuation}-${lc_pattern}"
   echo
-  echo "[run-colocation-gate] === run $idx of 4: actuation=$actuation lc_pattern=$lc_pattern ==="
+  echo "[run-colocation-gate] === run $((idx + 1)) of $TOTAL_RUNS: actuation=$actuation lc_pattern=$lc_pattern ==="
 
   local run_tag="run${idx}-${label}"
   local socket_path="$SOCKET_DIR/fluxion-${run_tag}.sock"
@@ -440,10 +468,10 @@ run_one() {
   echo "[run-colocation-gate] $label snapshot: ${newest%/}"
 }
 
-run_one affinity a
-run_one affinity b
-run_one kflux    a
-run_one kflux    b
+for entry in "${SELECTED_RUNS[@]}"; do
+  IFS=: read -r actuation lc_pattern <<<"$entry"
+  run_one "$actuation" "$lc_pattern"
+done
 
 # ── 5. aggregate verdict ──────────────────────────────────────────────
 echo

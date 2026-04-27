@@ -117,6 +117,7 @@ struct AllocationSnapshotRecord {
     vm_id: u32,
     rdtsc_at_emit: u64,
     active_core_count: u32,
+    guaranteed_cores: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -298,6 +299,19 @@ pub fn derive_enriched_events_with_tsc(
         }
         _ => None,
     };
+    let observed_lc_release_tsc = lc_pressure_release_tsc.and_then(|floor| {
+        observed_lc_pressure_release_tsc(&allocations_by_vm, &ctx.lc_vm_ids, floor)
+    });
+    let saw_lc_after_nominal_release = lc_pressure_release_tsc
+        .map(|floor| saw_lc_allocation_at_or_after(&allocations_by_vm, &ctx.lc_vm_ids, floor))
+        .unwrap_or(false);
+    let global_defer_reason =
+        if saw_lc_after_nominal_release && observed_lc_release_tsc.is_none() {
+            Some("lc_pressure_not_released")
+        } else {
+            None
+        };
+    let recovery_floor_tsc = observed_lc_release_tsc.or(lc_pressure_release_tsc);
 
     let mut enriched = Vec::with_capacity(raw_harvests.len());
     for h in raw_harvests.into_iter() {
@@ -334,11 +348,6 @@ pub fn derive_enriched_events_with_tsc(
         let freq = tsc_freq.expect("has_real implies tsc_freq Some (checked above)");
         let donor_allocations = allocations_by_vm.get(&h.donor_vm_id).map(Vec::as_slice);
         let target_cores = ctx.vm_total_cores.get(&h.donor_vm_id).copied();
-        let recovery_floor_tsc = if ctx.lc_vm_ids.contains(&h.recipient_vm_id) {
-            lc_pressure_release_tsc
-        } else {
-            None
-        };
         enriched.push(derive_one(
             &h,
             donor_idx,
@@ -346,6 +355,7 @@ pub fn derive_enriched_events_with_tsc(
             donor_allocations,
             target_cores,
             recovery_floor_tsc,
+            global_defer_reason,
             freq,
         ));
     }
@@ -387,6 +397,7 @@ fn derive_one(
     donor_allocations: Option<&[AllocationSnapshotRecord]>,
     target_cores: Option<u32>,
     recovery_floor_tsc: Option<u64>,
+    global_defer_reason: Option<&str>,
     tsc_freq_hz: u64,
 ) -> EnrichedHarvestEvent {
     let one_s_cycles = tsc_freq_hz;
@@ -466,13 +477,17 @@ fn derive_one(
         buckets.push(throughput);
     }
 
-    let recovery_anchor = derive_recovery_anchor(
+    let mut recovery_anchor = derive_recovery_anchor(
         h,
         donor_allocations,
         target_cores,
         recovery_floor_tsc,
         donor_throughput_pre,
     );
+    if let Some(reason) = global_defer_reason {
+        recovery_anchor.recovery_start_tsc = None;
+        recovery_anchor.deferred_reason = Some(reason.into());
+    }
     let recovery_start_tsc = recovery_anchor.recovery_start_tsc;
 
     // Recovery detection starts at donor core return when allocation snapshots
@@ -623,6 +638,33 @@ fn latest_allocation_at_or_before(
         .partition_point(|s| s.rdtsc_at_emit <= tsc)
         .checked_sub(1)
         .and_then(|idx| allocations.get(idx))
+}
+
+fn saw_lc_allocation_at_or_after(
+    allocations_by_vm: &HashMap<u32, Vec<AllocationSnapshotRecord>>,
+    lc_vm_ids: &[u32],
+    floor_tsc: u64,
+) -> bool {
+    lc_vm_ids.iter().any(|vm_id| {
+        allocations_by_vm
+            .get(vm_id)
+            .is_some_and(|snapshots| snapshots.iter().any(|s| s.rdtsc_at_emit >= floor_tsc))
+    })
+}
+
+fn observed_lc_pressure_release_tsc(
+    allocations_by_vm: &HashMap<u32, Vec<AllocationSnapshotRecord>>,
+    lc_vm_ids: &[u32],
+    floor_tsc: u64,
+) -> Option<u64> {
+    lc_vm_ids
+        .iter()
+        .filter_map(|vm_id| allocations_by_vm.get(vm_id))
+        .flat_map(|snapshots| snapshots.iter())
+        .filter(|s| s.rdtsc_at_emit >= floor_tsc)
+        .filter(|s| s.active_core_count <= s.guaranteed_cores)
+        .map(|s| s.rdtsc_at_emit)
+        .min()
 }
 
 fn first_allocation_at_or_after(
@@ -1029,6 +1071,10 @@ fn parse_allocation_snapshot(v: &Value) -> Option<AllocationSnapshotRecord> {
         vm_id: v.get("vm_id")?.as_u64()? as u32,
         rdtsc_at_emit: v.get("rdtsc_at_emit")?.as_u64()?,
         active_core_count: v.get("active_core_count")?.as_u64()? as u32,
+        guaranteed_cores: v
+            .get("guaranteed_cores")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32,
     })
 }
 
@@ -1496,6 +1542,86 @@ mod tests {
             events[0].recovery_start_tsc,
             Some(post_pressure_return),
             "recovery must ignore the pre-pressure-release return"
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recovery_defers_when_lc_pressure_never_observably_releases() {
+        let d = fresh_dir("pressure-not-released");
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "start_tsc": 0u64,
+            "host_topology": { "tsc_frequency_hz_if_known": TEST_TSC_FREQ },
+            "vm_ids": [
+                { "scenario_id": "lc", "daemon_vm_id": 0, "workload_kind": "lc_microservice" },
+                { "scenario_id": "be", "daemon_vm_id": 1, "workload_kind": "tpch_continuous" }
+            ],
+            "experiment_config": { "vms": [
+                {
+                    "id": "lc",
+                    "vcpus_max": 10,
+                    "workload": "lc_microservice",
+                    "load": {
+                        "shape": "step_function",
+                        "t_low_pre_s": 1.0,
+                        "t_burst_s": 1.0
+                    }
+                },
+                { "id": "be", "vcpus_max": 4, "workload": "tpch_continuous" }
+            ] }
+        });
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let harvest_start = TEST_TSC_FREQ + TEST_TSC_FREQ / 2; // 1.5s.
+        let harvest_end = harvest_start + 10_000;
+        let nominal_release = 2 * TEST_TSC_FREQ;
+        let period = TEST_TSC_FREQ / 1_000;
+        let first_host_start = TEST_TSC_FREQ / 2;
+        let mut lines = String::new();
+
+        // LC is still above its guarantee after nominal pressure release, so
+        // the deriver should not measure donor recovery as if the post-burst window were
+        // actually uncongested.
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"allocation_snapshot","schema_version":1,"rdtsc_at_emit":{},"vm_id":0,"priority":"latency_critical","status":"running","startup_pending":false,"guaranteed_cores":6,"num_vcpus":10,"active_core_count":9,"active_core_ids":[1,2,3,4,5,6,7,8,9],"dormant_vcpu_count":1,"yielded_vcpu_count":0,"parked_vcpu_count":0,"parking_vcpu_count":0,"total_runqueue_depth":5,"avg_queue_delay_ns":100000,"max_queue_delay_ns":150000,"max_inactive_queue_delay_ns":0}}"#,
+            nominal_release + TEST_TSC_FREQ / 10
+        );
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"allocation_snapshot","schema_version":1,"rdtsc_at_emit":{},"vm_id":1,"priority":"best_effort","status":"running","startup_pending":false,"guaranteed_cores":1,"num_vcpus":4,"active_core_count":4,"active_core_ids":[4,5,6,7],"dormant_vcpu_count":0,"yielded_vcpu_count":0,"parked_vcpu_count":0,"parking_vcpu_count":0,"total_runqueue_depth":4,"avg_queue_delay_ns":0,"max_queue_delay_ns":0,"max_inactive_queue_delay_ns":0}}"#,
+            nominal_release + TEST_TSC_FREQ / 10
+        );
+        for i in 0..3_000u64 {
+            let exec_start = i * period;
+            let exec_end = exec_start + period;
+            let host_end = first_host_start + (i + 1) * period;
+            let _ = writeln!(
+                lines,
+                r#"{{"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":{host_end},"target":"q1","query_id":{i},"rtt_ns":0,"submit_tsc":{exec_start},"exec_start_tsc":{exec_start},"exec_end_tsc":{exec_end},"reply_tsc":{exec_end}}}"#,
+            );
+        }
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1,"harvest_id":1,"harvest_start_tsc":{hs},"harvest_end_tsc":{he},"recovery_point_tsc":18446744073709551615,"donor_vm_id":1,"recipient_vm_id":0,"donor_throughput_pre":0,"donor_throughput_post":0,"stall_count":0,"donor_throughput_during":[0,0,0,0,0,0,0,0],"cores_transferred":1,"mechanism":"preemption"}}"#,
+            hs = harvest_start,
+            he = harvest_end,
+        );
+        write_telemetry(&d, &lines);
+
+        let events = derive_enriched_events(&d).expect("derive");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].recovery_start_tsc, None);
+        assert_eq!(
+            events[0].recovery_deferred_reason.as_deref(),
+            Some("lc_pressure_not_released")
         );
 
         let _ = fs::remove_dir_all(&d);

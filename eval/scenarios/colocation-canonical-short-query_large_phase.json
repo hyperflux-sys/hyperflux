@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "name": "colocation-canonical-short-query",
+  "description": "Short colocation variant using the semantic TPC-H Q1 continuous query-barrier donor. 30s total (10s baseline + 10s burst + 10s baseline), SF-0.01, Q1 only. This keeps the current partition-scan workload available while exercising movable barrier participants under configured_vcpus > initial active vCPUs.",
+  "duration_s": 30,
+  "actuation_mode": "affinity",
+  "lc_pattern": "a",
+  "snapshot_root": "results/colocation-canonical-short-query",
+  "vms": [
+    {
+      "id": "lc",
+      "role": "latency_critical",
+      "vcpus_max": 10,
+      "memory_mb": 64,
+      "guaranteed_cores": 6,
+      "workload": "lc_microservice",
+      "compute_us": 1000,
+      "slo_p99_us": 5000,
+      "driver_concurrency": 11,
+      "load": {
+        "shape": "step_function",
+        "rate_low_qps": 500,
+        "rate_high_qps": 10000,
+        "t_low_pre_s": 10,
+        "t_burst_s": 10,
+        "t_low_post_s": 10,
+        "t_tail_s": 0,
+        "seed": 42
+      }
+    },
+    {
+      "id": "be",
+      "role": "best_effort",
+      "vcpus_max": 4,
+      "memory_mb": 512,
+      "guaranteed_cores": 1,
+      "workload": "tpch_continuous",
+      "mode": "query_barrier",
+      "queries": ["q1"],
+      "sf": 0.01,
+      "dataset_dir_override": null
+    },
+    {
+      "id": "adv",
+      "role": "best_effort",
+      "vcpus_max": 2,
+      "memory_mb": 32,
+      "guaranteed_cores": 0,
+      "workload": "adversarial_donor",
+      "variant": "compute_bound"
+    }
+  ],
+  "telemetry": {
+    "file_name": "telemetry.jsonl",
+    "emit_workload_metrics": true,
+    "emit_harvest_events": true
+  }
+}
