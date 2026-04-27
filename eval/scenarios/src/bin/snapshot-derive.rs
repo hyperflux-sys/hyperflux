@@ -43,7 +43,7 @@ struct Cli {
     /// timestamps.
     ///
     /// If omitted, the deriver tries manifest.json's
-    /// host_topology.tsc_frequency_hz_if_known, then /proc/cpuinfo cpu MHz.
+    /// host_topology.tsc_frequency_hz_if_known, then measured TSC fallback.
     #[arg(long, value_name = "HZ")]
     tsc_freq_hz: Option<u64>,
 }

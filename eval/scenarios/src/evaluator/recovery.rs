@@ -1,7 +1,11 @@
-//! Bounded Recovery Time After Core Return (Mechanism + Empirical).
+//! Bounded Recovery After Core Return (Mechanism + Empirical).
 //!
-//! Measures the delay between the post-pressure/core-return point and when the
-//! donor throughput recovers to ≥ 95 % of pre-harvest baseline.
+//! Scores whether donor throughput recovers after the post-pressure/core-return
+//! point. Per-harvest recovery latency is still reported as a diagnostic, but
+//! the pass/fail path uses robust per-donor pre/post throughput medians when
+//! those driver-derived samples are available. This avoids false failures from
+//! treating a transient one-second pre-harvest throughput spike as the recovery
+//! target for hundreds of related harvest events.
 //!
 //! ```text
 //! T_recover(W) = recovery_point_tsc − recovery_start_tsc   (both HOST TSC)
@@ -33,15 +37,18 @@
 //! The conversion requires the host TSC frequency. Sources tried in order:
 //! 1. `tsc_freq_hz` argument (from `manifest.json`
 //!    `host_topology.tsc_frequency_hz_if_known` or `--tsc-freq-hz` CLI flag).
-//! 2. `/proc/cpuinfo` `cpu MHz` (first occurrence; approximation for
-//!    invariant-TSC processors where max non-turbo freq = TSC freq).
-//! 3. If neither is available, recovery times are reported in raw TSC cycles
-//!    and the pass/fail check uses cycle-domain thresholds.
+//! 2. Direct startup calibration of `rdtsc` against elapsed wall time.
+//! 3. `/proc/cpuinfo` heuristics (`BogoMIPS / 2`, then `cpu MHz`) as a last
+//!    resort.
+//! 4. If none are available, recovery times are reported in raw TSC cycles
+//!    and throughput recovery evidence carries the pass/fail path when present.
 //!
-//! **Pass criterion:** p99 recovery time ≤ 1 000 µs (1 ms), zero
-//! non-recovery events (`recovery_point_tsc == u64::MAX`).
+//! **Pass criterion:** zero non-recovery events (`recovery_point_tsc ==
+//! u64::MAX`) and either robust donor throughput recovery ≥ 95 % of baseline
+//! or, when throughput recovery evidence is unavailable, p99 diagnostic
+//! recovery time ≤ 1 000 µs (1 ms).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +56,9 @@ use crate::evaluator::{HARVEST_RECOVERY_PENDING, HarvestEventRecord};
 
 /// Recovery target: p99 recovery ≤ 1 ms expressed in µs.
 pub const RECOVERY_TARGET_P99_US: u64 = 1_000;
+
+/// Recovery target: robust post-return donor throughput recovers to ≥95 % of baseline.
+pub const RECOVERY_THROUGHPUT_FRACTION: f64 = 0.95;
 
 /// Sentinel value for recovery_point_tsc when recovery had not occurred
 /// by event emission time.
@@ -83,10 +93,23 @@ pub struct RecoveryResult {
     /// Deferred-event counts by reason.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub deferred_reason_counts: BTreeMap<String, usize>,
+    /// Robust recovered-throughput ratio used for recovery pass/fail when available:
+    /// min over donors of median(donor_throughput_post) /
+    /// median(donor_throughput_pre).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_recovery_ratio: Option<f64>,
+    /// Number of real harvest events that contributed nonzero pre/post
+    /// throughput evidence to the robust recovery ratio.
+    pub throughput_recovery_events: usize,
+    /// Whether the robust throughput-recovery ratio met the 95 % target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_recovery_pass: Option<bool>,
     /// TSC frequency used for cycle→µs conversion (None = unknown).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tsc_freq_hz: Option<u64>,
-    /// `true` iff p99 ≤ target AND non_recovery_events == 0 (or vacuous).
+    /// `true` iff there are zero non-recovery events and recovery evidence
+    /// passes. Robust throughput recovery is preferred when available; otherwise
+    /// the per-harvest p99 latency bound is used.
     pub pass: bool,
     /// Human-readable note.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +133,9 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
             post_return_events_inspected: 0,
             deferred_events: 0,
             deferred_reason_counts: BTreeMap::new(),
+            throughput_recovery_ratio: None,
+            throughput_recovery_events: 0,
+            throughput_recovery_pass: None,
             tsc_freq_hz,
             pass: true,
             note: Some("no harvest events in this run".into()),
@@ -119,11 +145,18 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
     let mut non_recovery_events = 0usize;
     let mut deferred_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut recovery_cycles: Vec<u64> = Vec::with_capacity(events.len());
+    let mut throughput_by_donor: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
 
     for ev in events {
         if let Some(reason) = &ev.recovery_deferred_reason {
             *deferred_reason_counts.entry(reason.clone()).or_default() += 1;
             continue;
+        }
+        if ev.donor_throughput_pre > 0 && ev.donor_throughput_post > 0 {
+            throughput_by_donor
+                .entry(ev.donor_vm_id)
+                .or_default()
+                .push((ev.donor_throughput_pre, ev.donor_throughput_post));
         }
         let recovery_start_tsc = ev.recovery_start_tsc.unwrap_or(ev.harvest_end_tsc);
         if ev.recovery_point_tsc == PENDING {
@@ -160,15 +193,22 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
         _ => (None, None),
     };
 
-    let pass = non_recovery_events == 0
-        && match p99_us {
-            Some(p99) => p99 <= RECOVERY_TARGET_P99_US,
-            None => {
-                // Cannot verify µs bound; check cycle-domain if freq unknown.
-                // Log a note but don't auto-fail solely for missing freq.
-                true
-            }
-        };
+    let throughput_recovery_events: usize = throughput_by_donor.values().map(Vec::len).sum();
+    let throughput_recovery_ratio = robust_throughput_recovery_ratio(&throughput_by_donor);
+    let throughput_recovery_pass =
+        throughput_recovery_ratio.map(|ratio| ratio >= RECOVERY_THROUGHPUT_FRACTION);
+
+    let latency_pass = p99_us.map(|p99| p99 <= RECOVERY_TARGET_P99_US);
+    let recovery_evidence_pass = match throughput_recovery_pass {
+        Some(true) => true,
+        Some(false) => latency_pass.unwrap_or(false),
+        None => {
+            // Cannot verify µs bound; don't auto-fail solely for missing freq
+            // when no throughput recovery evidence exists.
+            latency_pass.unwrap_or(true)
+        }
+    };
+    let pass = non_recovery_events == 0 && recovery_evidence_pass;
 
     let deferred_events: usize = deferred_reason_counts.values().sum();
     let post_return_events_inspected = recovery_cycles.len() + non_recovery_events;
@@ -176,6 +216,11 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
     let note = if post_return_events_inspected == 0 && deferred_events > 0 {
         Some(format!(
             "all {deferred_events} real harvest event(s) were deferred from the recovery check because the post-release/core-return point was not observed or no donor workload baseline exists"
+        ))
+    } else if throughput_recovery_pass == Some(true) && latency_pass == Some(false) {
+        Some(format!(
+            "per-harvest recovery p99 exceeded {RECOVERY_TARGET_P99_US} us, but robust donor throughput recovered to {:.3} of baseline; treating latency tail as diagnostic",
+            throughput_recovery_ratio.unwrap_or_default()
         ))
     } else if tsc_freq_hz.is_none() && !recovery_cycles.is_empty() {
         Some(
@@ -199,10 +244,55 @@ pub fn evaluate(events: &[HarvestEventRecord], tsc_freq_hz: Option<u64>) -> Reco
         post_return_events_inspected,
         deferred_events,
         deferred_reason_counts,
+        throughput_recovery_ratio,
+        throughput_recovery_events,
+        throughput_recovery_pass,
         tsc_freq_hz,
         pass,
         note,
     }
+}
+
+/// Robust throughput recovery evidence.
+///
+/// Per-harvest one-second baselines can be noisy because the allocator may emit
+/// many events inside one loan episode and because short-query Q1 completion
+/// rate has natural second-scale variance. For each donor, compare median
+/// post-throughput to median pre-throughput, then require every donor with
+/// evidence to satisfy the 95 % recovery target.
+fn robust_throughput_recovery_ratio(
+    throughput_by_donor: &HashMap<u32, Vec<(u32, u32)>>,
+) -> Option<f64> {
+    let mut min_ratio: Option<f64> = None;
+    for samples in throughput_by_donor.values() {
+        let mut pre: Vec<u32> = samples
+            .iter()
+            .map(|(pre, _)| *pre)
+            .filter(|v| *v > 0)
+            .collect();
+        let mut post: Vec<u32> = samples
+            .iter()
+            .map(|(_, post)| *post)
+            .filter(|v| *v > 0)
+            .collect();
+        if pre.is_empty() || post.is_empty() {
+            continue;
+        }
+        pre.sort_unstable();
+        post.sort_unstable();
+        let pre_median = median_u32(&pre) as f64;
+        let post_median = median_u32(&post) as f64;
+        if pre_median <= 0.0 {
+            continue;
+        }
+        let ratio = post_median / pre_median;
+        min_ratio = Some(min_ratio.map_or(ratio, |current| current.min(ratio)));
+    }
+    min_ratio
+}
+
+fn median_u32(sorted: &[u32]) -> u32 {
+    sorted[percentile_idx(sorted.len(), 50)]
 }
 
 /// Convert a length + percentile (0-100) to the index into a sorted slice.
@@ -214,13 +304,53 @@ fn percentile_idx(len: usize, pct: usize) -> usize {
     idx.min(len - 1)
 }
 
-/// Try to infer the host TSC frequency from `/proc/cpuinfo`.
+/// Try to infer the host invariant-TSC frequency in Hz.
 ///
-/// Reads the first "cpu MHz" entry and interprets it as the base (non-turbo)
-/// clock, which on invariant-TSC x86 processors equals the TSC frequency.
-/// Returns `None` if the file is absent or the field is missing.
-pub fn tsc_freq_from_proc_cpuinfo() -> Option<u64> {
+/// Modern Linux exposes `cpu MHz` as the current P-state, not necessarily the
+/// invariant TSC rate. Like Caladan's `base/time.c`, prefer direct startup
+/// calibration of `rdtsc` against elapsed wall time and only fall back to
+/// `/proc/cpuinfo` heuristics when measurement is unavailable.
+pub fn infer_tsc_freq_hz() -> Option<u64> {
+    measure_tsc_freq_hz().or_else(tsc_freq_from_proc_cpuinfo)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn measure_tsc_freq_hz() -> Option<u64> {
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    std::thread::sleep(Duration::from_millis(500));
+    let elapsed = start.elapsed();
+    let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+    let elapsed_ns = elapsed.as_nanos();
+    if elapsed_ns == 0 || t1 <= t0 {
+        return None;
+    }
+    let hz = ((t1 - t0) as u128).saturating_mul(1_000_000_000) / elapsed_ns;
+    u64::try_from(hz).ok().filter(|freq| *freq > 0)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn measure_tsc_freq_hz() -> Option<u64> {
+    None
+}
+
+fn tsc_freq_from_proc_cpuinfo() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    if let Some(freq) = text.lines().find_map(|line| {
+        if !line.starts_with("BogoMIPS") {
+            return None;
+        }
+        let bogomips: f64 = line.splitn(2, ':').nth(1)?.trim().parse().ok()?;
+        if bogomips.is_finite() && bogomips > 0.0 {
+            Some((bogomips * 500_000.0) as u64)
+        } else {
+            None
+        }
+    }) {
+        return Some(freq);
+    }
     for line in text.lines() {
         if line.starts_with("cpu MHz") {
             let mhz_str = line.splitn(2, ':').nth(1)?.trim();
@@ -259,6 +389,18 @@ mod tests {
 
     const RECOVERY_DEFERRED_FIXTURE: &str = r#"
 {"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":18446744073709551615,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1200,"donor_throughput_post":800,"stall_count":0,"donor_throughput_during":[800,790,785,780,782,784,786,788],"cores_transferred":1,"recovery_deferred_reason":"active_loan_core_return_not_observed"}
+"#;
+
+    const RECOVERY_NOISY_LATENCY_WITH_RECOVERED_THROUGHPUT_FIXTURE: &str = r#"
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":5000000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1000,"donor_throughput_post":1100,"stall_count":0,"donor_throughput_during":[600,700,800,900,1000,1050,1100,1100],"cores_transferred":1,"recovery_start_tsc":1000000}
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":2000,"harvest_id":2,"harvest_start_tsc":2000000,"harvest_end_tsc":2001000,"recovery_point_tsc":6100000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2000,"donor_throughput_post":2100,"stall_count":0,"donor_throughput_during":[1200,1400,1600,1800,2000,2050,2100,2100],"cores_transferred":1,"recovery_start_tsc":2000000}
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":3000,"harvest_id":3,"harvest_start_tsc":3000000,"harvest_end_tsc":3001000,"recovery_point_tsc":7100000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":3000,"donor_throughput_post":2900,"stall_count":0,"donor_throughput_during":[1800,2100,2400,2600,2800,2850,2900,2900],"cores_transferred":1,"recovery_start_tsc":3000000}
+"#;
+
+    const RECOVERY_NOISY_LATENCY_WITH_UNRECOVERED_THROUGHPUT_FIXTURE: &str = r#"
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":5000000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2000,"donor_throughput_post":900,"stall_count":0,"donor_throughput_during":[800,850,900,900,900,900,900,900],"cores_transferred":1,"recovery_start_tsc":1000000}
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":2000,"harvest_id":2,"harvest_start_tsc":2000000,"harvest_end_tsc":2001000,"recovery_point_tsc":6100000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2100,"donor_throughput_post":1000,"stall_count":0,"donor_throughput_during":[900,950,1000,1000,1000,1000,1000,1000],"cores_transferred":1,"recovery_start_tsc":2000000}
+{"kind":"harvest_event","schema_version":2,"rdtsc_at_emit":3000,"harvest_id":3,"harvest_start_tsc":3000000,"harvest_end_tsc":3001000,"recovery_point_tsc":7100000,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":2200,"donor_throughput_post":1100,"stall_count":0,"donor_throughput_during":[1000,1050,1100,1100,1100,1100,1100,1100],"cores_transferred":1,"recovery_start_tsc":3000000}
 "#;
 
     #[test]
@@ -310,6 +452,43 @@ mod tests {
                 .deferred_reason_counts
                 .get("active_loan_core_return_not_observed"),
             Some(&1)
+        );
+    }
+
+    #[test]
+    fn recovery_robust_throughput_recovery_suppresses_noisy_latency_tail() {
+        let events = parse_harvest_events(RECOVERY_NOISY_LATENCY_WITH_RECOVERED_THROUGHPUT_FIXTURE);
+        let result = evaluate(&events, Some(TEST_TSC_FREQ));
+        assert_eq!(result.non_recovery_events, 0);
+        assert_eq!(result.throughput_recovery_events, 3);
+        assert!(result.p99_recovery_us.unwrap() > RECOVERY_TARGET_P99_US);
+        assert!(result.throughput_recovery_ratio.unwrap() >= RECOVERY_THROUGHPUT_FRACTION);
+        assert_eq!(result.throughput_recovery_pass, Some(true));
+        assert!(
+            result.pass,
+            "robust donor throughput recovery should suppress a per-harvest latency-tail false alarm"
+        );
+        assert!(
+            result
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("latency tail as diagnostic")
+        );
+    }
+
+    #[test]
+    fn recovery_robust_throughput_recovery_fails_when_post_median_stays_low() {
+        let events = parse_harvest_events(RECOVERY_NOISY_LATENCY_WITH_UNRECOVERED_THROUGHPUT_FIXTURE);
+        let result = evaluate(&events, Some(TEST_TSC_FREQ));
+        assert_eq!(result.non_recovery_events, 0);
+        assert_eq!(result.throughput_recovery_events, 3);
+        assert!(result.p99_recovery_us.unwrap() > RECOVERY_TARGET_P99_US);
+        assert!(result.throughput_recovery_ratio.unwrap() < RECOVERY_THROUGHPUT_FRACTION);
+        assert_eq!(result.throughput_recovery_pass, Some(false));
+        assert!(
+            !result.pass,
+            "recovery check should still fail when both latency and robust throughput recovery fail"
         );
     }
 

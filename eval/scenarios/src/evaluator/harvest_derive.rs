@@ -60,7 +60,7 @@ pub const ROLLING_RECOVERY_WINDOW_S: f64 = 0.200;
 pub const INTERVAL_RECOVERY_WINDOW_S: f64 = 0.001;
 
 /// Fraction of donor_throughput_pre required for recovery (95 %).
-pub const RECOVERY_THROUGHPUT_FRACTION: f64 = 0.95;
+pub const RECOVERY_THROUGHPUT_FRACTION: f64 = recovery::RECOVERY_THROUGHPUT_FRACTION;
 
 /// Grace-period for recovery detection after the recovery start (3 s).
 pub const DEFAULT_RECOVERY_GRACE_S: f64 = 3.0;
@@ -271,7 +271,7 @@ pub fn derive_enriched_events_with_tsc(
     let has_real = raw_harvests.iter().any(|h| h.donor_vm_id != u32::MAX);
     let tsc_freq = tsc_freq_override
         .or(ctx.tsc_freq_hz)
-        .or_else(recovery::tsc_freq_from_proc_cpuinfo);
+        .or_else(recovery::infer_tsc_freq_hz);
 
     if has_real && tsc_freq.is_none() {
         return Err(io::Error::new(

@@ -28,8 +28,9 @@
 //! Sub-modules:
 //! - [`stall`] — no stranded work (mechanism guarantee; pass = total stall_count == 0)
 //! - [`throughput`] — throughput lower-bound during harvest (policy bound; pass ≥ 95 %)
-//! - [`recovery`] — bounded post-release recovery time (p99 ≤ 1 ms; zero
-//!   post-return non-recovery events)
+//! - [`recovery`] — bounded post-release recovery (zero post-return
+//!   non-recovery events, plus robust donor-throughput recovery when available
+//!   or p99 latency fallback)
 //! - [`attribution`] — per-harvest measurability (100 % attribution coverage)
 //!
 //! # Stranded-wake filter
@@ -175,7 +176,7 @@ pub fn evaluate_snapshot(snapshot_dir: &Path, tsc_freq_override: Option<u64>) ->
     let ctx = load_snapshot_context(snapshot_dir, tsc_freq_override);
     let events = load_enriched_harvest_events(snapshot_dir);
 
-    let tsc_freq = ctx.tsc_freq_hz.or_else(recovery::tsc_freq_from_proc_cpuinfo);
+    let tsc_freq = ctx.tsc_freq_hz.or_else(recovery::infer_tsc_freq_hz);
 
     // Partition: real harvests vs stranded-wake sentinels (donor_vm_id == u32::MAX).
     // The stranded-work check sees the full event set. The other checks see

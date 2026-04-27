@@ -64,9 +64,9 @@ struct Cli {
     /// Host TSC frequency in Hz, for converting recovery-time cycles to µs.
     ///
     /// If omitted, the evaluator tries manifest.json's
-    /// host_topology.tsc_frequency_hz_if_known, then /proc/cpuinfo cpu MHz.
-    /// If still unknown, the recovery check reports cycle counts only and passes vacuously
-    /// (the µs bound cannot be verified without frequency).
+    /// host_topology.tsc_frequency_hz_if_known, then measured TSC fallback.
+    /// If still unknown, the recovery check reports cycle counts only; throughput recovery
+    /// evidence still carries pass/fail when available.
     #[arg(long, value_name = "HZ")]
     tsc_freq_hz: Option<u64>,
 
@@ -198,6 +198,9 @@ fn main() -> ExitCode {
         };
         if result.recovery.deferred_events > 0 {
             recovery_detail.push_str(&format!(",deferred={}", result.recovery.deferred_events));
+        }
+        if let Some(ratio) = result.recovery.throughput_recovery_ratio {
+            recovery_detail.push_str(&format!(",tput_recovery={:.1}%", ratio * 100.0));
         }
 
         // Attribution fraction (or "vacuous").

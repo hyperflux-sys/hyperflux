@@ -104,18 +104,61 @@ SOCKET_DIR="$(mktemp -d -t fluxion-colocation-gate.XXXXXX)"
 FLUXION_ALLOWED_CORES="${FLUXION_COLOCATION_ALLOWED_CORES:-$DEFAULT_FLUXION_ALLOWED_CORES}"
 
 infer_tsc_freq_hz() {
-  awk -F: '/^cpu MHz/ { gsub(/[[:space:]]/, "", $2); printf "%.0f\n", $2 * 1000000; exit }' /proc/cpuinfo 2>/dev/null || true
+  if command -v cc >/dev/null 2>&1; then
+    local src bin
+    src="$(mktemp "$SOCKET_DIR/rdtsc-freq.XXXXXX.c")" || true
+    if [[ -n "${src:-}" ]]; then
+      bin="${src%.c}"
+      cat >"$src" <<'C'
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <x86intrin.h>
+
+int main(void) {
+  struct timespec before, after;
+  struct timespec req = { .tv_sec = 0, .tv_nsec = 500000000 };
+  unsigned int aux;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &before);
+  __asm__ volatile("xorl %%eax, %%eax\n\tcpuid" ::: "%rax", "%rbx", "%rcx", "%rdx");
+  unsigned long long t0 = __rdtsc();
+  nanosleep(&req, NULL);
+  clock_gettime(CLOCK_MONOTONIC_RAW, &after);
+  unsigned long long t1 = __rdtscp(&aux);
+  long double ns = (after.tv_sec - before.tv_sec) * 1000000000.0L
+                 + (after.tv_nsec - before.tv_nsec);
+  if (ns <= 0 || t1 <= t0) return 1;
+  printf("%.0Lf\n", ((long double)(t1 - t0) * 1000000000.0L) / ns);
+  return 0;
+}
+C
+      if cc -O2 "$src" -o "$bin" >/dev/null 2>&1; then
+        if "$bin" 2>/dev/null; then
+          rm -f "$src" "$bin"
+          return 0
+        fi
+      fi
+      rm -f "$src" "$bin"
+    fi
+  fi
+
+  # On invariant-TSC x86 systems, BogoMIPS is commonly 2x TSC MHz and is
+  # more stable than the dynamic per-core `cpu MHz` P-state field.
+  awk -F: '/^BogoMIPS/ { gsub(/[[:space:]]/, "", $2); printf "%.0f\n", $2 * 500000; exit }' /proc/cpuinfo 2>/dev/null \
+    || awk -F: '/^cpu MHz/ { gsub(/[[:space:]]/, "", $2); printf "%.0f\n", $2 * 1000000; exit }' /proc/cpuinfo 2>/dev/null \
+    || true
 }
 
-# Use one TSC frequency value for both snapshot-derive and colocation-evaluate. Some
-# snapshots cannot record invariant TSC frequency yet; independently reading
-# /proc/cpuinfo lets CPU MHz drift between tools and can turn an exact +1 ms
-# recovery edge case into a false recovery-check failure.
+# Use one measured TSC frequency value for the runner, snapshot-derive, and
+# colocation-evaluate. Some snapshots cannot record invariant TSC frequency yet;
+# independently inferring the value in each tool can make phase bins and recovery
+# windows disagree.
 COLOCATION_TSC_FREQ_HZ="${COLOCATION_TSC_FREQ_HZ:-$(infer_tsc_freq_hz)}"
 declare -a COLOCATION_TSC_ARGS=()
 if [[ -n "$COLOCATION_TSC_FREQ_HZ" ]]; then
+  export COLOCATION_TSC_FREQ_HZ
   COLOCATION_TSC_ARGS=(--tsc-freq-hz "$COLOCATION_TSC_FREQ_HZ")
-  echo "[run-colocation-gate] using COLOCATION_TSC_FREQ_HZ=$COLOCATION_TSC_FREQ_HZ for derive/evaluate"
+  echo "[run-colocation-gate] using COLOCATION_TSC_FREQ_HZ=$COLOCATION_TSC_FREQ_HZ for runner/derive/evaluate"
 else
   echo "[run-colocation-gate] WARN: could not infer TSC frequency; recovery µs bound may be unverifiable" >&2
 fi
