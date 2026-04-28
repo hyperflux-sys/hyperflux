@@ -29,6 +29,7 @@ use crate::config::{ActuationMode, LcPattern, Scenario};
 pub enum SnapshotError {
     Io(std::io::Error),
     InvalidExperimentConfig(serde_json::Error),
+    HostTsc(hyperflux_vmm::HostTscCalibrationError),
 }
 
 impl std::fmt::Display for SnapshotError {
@@ -36,6 +37,7 @@ impl std::fmt::Display for SnapshotError {
         match self {
             Self::Io(e) => write!(f, "snapshot i/o error: {}", e),
             Self::InvalidExperimentConfig(e) => write!(f, "invalid experiment config: {}", e),
+            Self::HostTsc(e) => write!(f, "host TSC calibration failed: {}", e),
         }
     }
 }
@@ -45,6 +47,7 @@ impl std::error::Error for SnapshotError {
         match self {
             Self::Io(e) => Some(e),
             Self::InvalidExperimentConfig(e) => Some(e),
+            Self::HostTsc(e) => Some(e),
         }
     }
 }
@@ -124,6 +127,12 @@ pub fn finalize(
     )?;
 
     // Step 4: rewrite manifest.json with runner-effective fields.
+    let host_tsc_hz = hyperflux_vmm::calibrated_host_tsc_khz()
+        .map_err(SnapshotError::HostTsc)?
+        .hz()
+        .ok_or(SnapshotError::HostTsc(
+            hyperflux_vmm::HostTscCalibrationError::Overflow,
+        ))?;
     finalize_manifest(
         &paths.root,
         FinalizeFields {
@@ -131,6 +140,7 @@ pub fn finalize(
             lc_pattern: Some(lc_pattern_str(lc_pattern).to_string()),
             vm_ids: Some(vm_ids),
             telemetry_summary: Some(counts.clone()),
+            tsc_frequency_hz_if_known: Some(host_tsc_hz),
         },
     )
     .map_err(SnapshotError::Io)?;

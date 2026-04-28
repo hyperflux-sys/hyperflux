@@ -18,7 +18,7 @@ use hyperflux_vmm::kflux::{KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::net_backend::NetBackendHandle;
 use hyperflux_vmm::vcpu::{VcpuResetState, VcpuRunResult};
 use hyperflux_vmm::vm::{Vm, VmConfig};
-use hyperflux_vmm::{AttachedDirState, ForcedPreemption};
+use hyperflux_vmm::{AttachedDirState, ForcedPreemption, HostTscKHz, HostTscSource};
 use tracing::{debug, info, warn};
 
 use crate::managed_vm::{ExplicitWakeTrace, ManagedVm};
@@ -565,20 +565,20 @@ pub struct WarmPool {
     /// Maximum vCPUs per shell (all shells have the same capacity).
     max_vcpus_per_shell: usize,
     /// Host TSC frequency for VmConfig creation.
-    host_tsc_khz: u64,
+    host_tsc_khz: HostTscKHz,
     kflux: Option<Arc<KfluxHandle>>,
     warmup_core: Option<usize>,
 }
 
 impl WarmPool {
     /// Create a new warm pool and pre-warm shells per config.
-    pub fn new(config: WarmPoolConfig, host_tsc_khz: u64) -> Self {
+    pub fn new(config: WarmPoolConfig, host_tsc_khz: HostTscKHz) -> Self {
         Self::new_with_kflux(config, host_tsc_khz, None, None)
     }
 
     pub fn new_with_kflux(
         config: WarmPoolConfig,
-        host_tsc_khz: u64,
+        host_tsc_khz: HostTscKHz,
         kflux: Option<Arc<KfluxHandle>>,
         warmup_core: Option<usize>,
     ) -> Self {
@@ -632,7 +632,7 @@ impl WarmPool {
         let config = VmConfig {
             num_vcpus: self.max_vcpus_per_shell,
             memory_size: MAX_SUPPORTED_MEMORY,
-            host_tsc_khz: self.host_tsc_khz,
+            host_tsc: HostTscSource::Fixed(self.host_tsc_khz),
             ..VmConfig::default()
         };
 
@@ -784,7 +784,7 @@ impl WarmPool {
                 .memory()
                 .memory_size
                 .min(hyperflux_common::MAX_SUPPORTED_MEMORY),
-            host_tsc_khz: self.host_tsc_khz,
+            host_tsc: HostTscSource::Fixed(self.host_tsc_khz),
             ..VmConfig::default()
         };
         if let Err(e) = shell.vm.reset(reset_config) {
@@ -938,13 +938,14 @@ mod tests {
     // ── Test helpers ──
 
     const MB: u64 = 1024 * 1024;
+    const TEST_TSC_KHZ: u64 = 1_000_000; // deterministic fixture frequency
 
     fn mock_shell(watermark: u64) -> WarmVmShell {
         // Create a minimal real VM for testing
         let config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x800000, // 8MB minimum
-            host_tsc_khz: 1000000,
+            host_tsc: HostTscSource::Fixed(HostTscKHz::new(TEST_TSC_KHZ).unwrap()),
             ..VmConfig::default()
         };
         let vm = Vm::new(config).expect("failed to create test VM");
@@ -965,7 +966,7 @@ mod tests {
             shells: Vec::new(),
             max_shells: 8,
             max_vcpus_per_shell: 1,
-            host_tsc_khz: 1000000,
+            host_tsc_khz: HostTscKHz::new(TEST_TSC_KHZ).unwrap(),
             kflux: None,
             warmup_core: None,
         };

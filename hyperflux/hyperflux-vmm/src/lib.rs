@@ -1,5 +1,6 @@
 pub mod attached_dir;
 pub mod control;
+pub mod host_tsc;
 pub mod kflux;
 pub mod kvm;
 pub mod loader;
@@ -15,6 +16,7 @@ pub use attached_dir::{
     AttachedDirConfigError, AttachedDirSpec, AttachedDirState, validate_attached_dirs,
 };
 pub use control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, VcpuState};
+pub use host_tsc::{HostTscCalibrationError, HostTscKHz, HostTscSource, calibrated_host_tsc_khz};
 pub use hyperflux_common::telemetry::HarvestMechanism;
 pub use kflux::{KfluxHandle, KfluxShmCore};
 pub use orchestrator::{Orchestrator, OrchestratorConfig};
@@ -46,6 +48,9 @@ pub enum Error {
 
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("Host TSC calibration failed: {0}")]
+    HostTscCalibration(#[from] crate::host_tsc::HostTscCalibrationError),
 
     #[error("Memory layout validation failed: {0}")]
     MemoryLayout(#[from] hyperflux_common::MemoryLayoutError),

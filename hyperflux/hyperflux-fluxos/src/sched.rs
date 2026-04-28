@@ -987,6 +987,11 @@ impl Scheduler {
 
     pub fn voluntary_yield(&mut self) {
         self.increment_yield_count();
+        // A yielded vCPU is inactive from the host's point of view. If movable
+        // work is later enqueued here, active sibling schedulers must drain it
+        // even when they are not locally idle; otherwise barrier-style movable
+        // workers can strand behind an explicit-wake boundary.
+        self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
         // This is a voluntary explicit-wake boundary, not a reclaim ack.
         self.write_status_notify(ControlStatus::Yield);

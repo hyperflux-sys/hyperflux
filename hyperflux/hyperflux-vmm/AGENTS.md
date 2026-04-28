@@ -47,6 +47,14 @@ Busy-poll shared-memory control plane for vCPU coordination.
 `ControlStatus::Yield` means the guest entered a voluntary idle/explicit-wake boundary; it is not reclaim-safe. Only `ParkAck` makes a donor reclaim-safe for transfer.
 `Activating(core)` reserves the physical core while kFlux/affinity admission is in flight, but it is not guest-visible active capacity until the backend completes the wake.
 
+### Host TSC (host_tsc.rs)
+Single runtime source of truth for host TSC timebase.
+- `HostTscKHz` wraps a nonzero calibrated kHz value.
+- `HostTscSource::{Auto, Fixed(HostTscKHz)}` makes VM configuration ownership explicit. `VmConfig::default()` uses `Auto` and must not perform calibration.
+- `calibrated_host_tsc_khz()` is Linux/x86_64-only, measures three 500 ms serialized TSC samples against `CLOCK_MONOTONIC_RAW`, uses the stable median, and caches both success and failure for the process lifetime.
+- Runtime code must fail closed on calibration failure. Do not add sysfs, CPUID frequency-leaf, `/proc/cpuinfo`, or hardcoded-frequency fallbacks.
+- `host_tsc_now()` and `host_tsc_now_fence()` live here; do not reintroduce split TSC read helpers in `metrics.rs` or `control.rs`.
+
 ### Orchestrator (orchestrator.rs)
 Multi-VM core reallocation policy engine (Caladan-style).
 - `Orchestrator::new(OrchestratorConfig)` - Create with configurable thresholds
@@ -122,6 +130,7 @@ ELF binary loader using the `goblin` crate.
 
 ### Startup metrics (metrics.rs)
 - Guest probes remain raw guest TSC values captured in FluxOS and normalized to the host timeline only in host collection
+- Host TSC conversion uses the resolved `HostTscKHz` from `host_tsc.rs`; `metrics.rs` only consumes the value for conversion and metrics-block publication.
 - `StartupHostTimestamps` stores host-owned raw create/boot markers plus warm-path provenance for benchmark reporting
 - `collect_metrics_with_startup()` combines guest probes with host raw markers to derive explicit startup sub-phases and the canonical benchmark latency
 - `MetricsBlockHeader` is no longer used to export named boot timing markers; host-owned startup state is the only boot-timing source of truth

@@ -30,6 +30,7 @@ Unix socket control server:
 - `ControlServer`: Listens on a Unix socket (default: `/var/run/fluxion.sock`)
 - Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
+- `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
 - `Create` now accepts host-side scheduling knobs:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)
@@ -40,6 +41,7 @@ Unix socket control server:
 
 Caladan-style dataplane polling loop:
 - `Dataplane`: Main struct holding managed VMs, orchestrator, kFlux handle, config
+- `Dataplane::new(...) -> hyperflux_vmm::Result<Self>` calibrates the host TSC once through `hyperflux-vmm::host_tsc::calibrated_host_tsc_khz()` and fails startup if calibration fails. The resolved `HostTscKHz` is threaded into `WarmPool` and all `VmConfig` values as `HostTscSource::Fixed`.
 - `run()`: Infinite busy-poll loop mirroring Caladan's `dataplane_loop()`:
   1. Process control commands (non-blocking `try_recv`)
   2. Collect metrics from all running VMs via shared memory
@@ -110,3 +112,4 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.
 5. **Scheduler-owned startup**: `guaranteed_cores` reserves the floor at create time, but the first active vCPU is assigned by the normal scheduler after boot reaches `BootPending`. There is no boot-core API.
+6. **Fail-closed timebase**: Fluxion never guesses host TSC frequency from `/proc/cpuinfo`, sysfs, CPUID nominal leaves, or constants. A host that cannot self-calibrate its TSC is invalid for runtime experiments.

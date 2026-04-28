@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use crate::attached_dir::{AttachedDirSpec, AttachedDirState, validate_attached_dirs};
 use crate::control::{ControlPlane, VcpuState};
+use crate::host_tsc::{
+    HostTscCalibrationError, HostTscKHz, HostTscSource, calibrated_host_tsc_khz,
+};
 use crate::kvm::{KvmContext, map_memory_region};
 use crate::loader::{ElfLoader, LoadedElf};
 use crate::memory::{MemoryRegion, finalize_binary_layout, setup_identity_page_tables};
@@ -32,7 +35,7 @@ const GDT_DATA64: u64 = 0x00cf_9300_0000_ffff;
 pub struct VmConfig {
     pub num_vcpus: usize,
     pub memory_size: u64,
-    pub host_tsc_khz: u64,
+    pub host_tsc: HostTscSource,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub config_blob: Vec<u8>,
@@ -47,7 +50,7 @@ impl Default for VmConfig {
         Self {
             num_vcpus: 1,
             memory_size: 0x2000000,
-            host_tsc_khz: crate::control::detect_host_tsc_khz(),
+            host_tsc: HostTscSource::Auto,
             args: Vec::new(),
             env: Vec::new(),
             config_blob: Vec::new(),
@@ -57,11 +60,30 @@ impl Default for VmConfig {
 }
 
 impl VmConfig {
+    pub fn with_host_tsc_khz(mut self, khz: HostTscKHz) -> Self {
+        self.host_tsc = HostTscSource::Fixed(khz);
+        self
+    }
+
+    pub fn resolved_host_tsc_khz(&self) -> Result<HostTscKHz> {
+        resolve_host_tsc_source_with(self.host_tsc, calibrated_host_tsc_khz)
+    }
+
     /// Enforce the `attached_dir` subsystem's VM-construction invariants
     /// (count ≤ 4, label grammar, reserved-word rejection, uniqueness).
     /// A misconfigured VM never starts.
     pub fn validate_attached_dirs(&self) -> Result<()> {
         validate_attached_dirs(&self.attached_dirs).map_err(|e| Error::InvalidConfig(e.to_string()))
+    }
+}
+
+fn resolve_host_tsc_source_with<F>(source: HostTscSource, calibrate: F) -> Result<HostTscKHz>
+where
+    F: FnOnce() -> std::result::Result<HostTscKHz, HostTscCalibrationError>,
+{
+    match source {
+        HostTscSource::Auto => Ok(calibrate()?),
+        HostTscSource::Fixed(khz) => Ok(khz),
     }
 }
 
@@ -260,6 +282,13 @@ impl Vm {
     }
 
     pub fn new(config: VmConfig) -> Result<Self> {
+        Self::new_with_tsc_resolver(config, calibrated_host_tsc_khz)
+    }
+
+    fn new_with_tsc_resolver<F>(config: VmConfig, calibrate_host_tsc: F) -> Result<Self>
+    where
+        F: FnOnce() -> std::result::Result<HostTscKHz, HostTscCalibrationError>,
+    {
         if config.memory_size > MAX_SUPPORTED_MEMORY {
             return Err(Error::InvalidConfig(format!(
                 "memory_size {:#x} exceeds MAX_SUPPORTED_MEMORY {:#x} (1 GB)",
@@ -269,6 +298,7 @@ impl Vm {
 
         // Reject malformed attachment sets before allocating anything.
         config.validate_attached_dirs()?;
+        let host_tsc_khz = resolve_host_tsc_source_with(config.host_tsc, calibrate_host_tsc)?.get();
 
         let layout =
             MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_BOOT_STACK_SIZE)?;
@@ -336,15 +366,10 @@ impl Vm {
                     0
                 });
             tsc_offsets.push(tsc_offset);
-            crate::metrics::init_metrics_block(
-                &mut memory,
-                i as u32,
-                tsc_offset,
-                config.host_tsc_khz,
-            )?;
+            crate::metrics::init_metrics_block(&mut memory, i as u32, tsc_offset, host_tsc_khz)?;
         }
 
-        let control = ControlPlane::new(config.num_vcpus, memory.host_addr, config.host_tsc_khz);
+        let control = ControlPlane::new(config.num_vcpus, memory.host_addr);
         let net = Arc::new(Mutex::new(NetBackend::new(
             memory.host_addr,
             config.memory_size,
@@ -645,6 +670,8 @@ impl Vm {
     /// `MADV_DONTNEED` for lazy mmap-backed memory, or zero-fill for eager
     /// allocation.
     pub fn reset(&mut self, new_config: VmConfig) -> Result<()> {
+        let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
+
         // Reset all guest-visible bytes from the prior VM run.
         self.memory.reset_region(0, self.memory.memory_size)?;
 
@@ -659,11 +686,7 @@ impl Vm {
         Self::install_boot_gdt(&mut self.memory)?;
 
         // Rebuild control plane and net backend for new vCPU count
-        self.control = ControlPlane::new(
-            new_config.num_vcpus,
-            self.memory.host_addr,
-            new_config.host_tsc_khz,
-        );
+        self.control = ControlPlane::new(new_config.num_vcpus, self.memory.host_addr);
         self.net = Arc::new(Mutex::new(NetBackend::new(
             self.memory.host_addr,
             new_config.memory_size,
@@ -682,7 +705,7 @@ impl Vm {
                 &mut self.memory,
                 i as u32,
                 self.tsc_offsets[i],
-                new_config.host_tsc_khz,
+                host_tsc_khz,
             )?;
         }
 
@@ -695,6 +718,8 @@ impl Vm {
     /// shell was already cleaned during pool release. This preserves
     /// warm EPT entries for fast boot regardless of allocation strategy.
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
+        let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
+
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         Self::write_boot_metadata(
             &mut self.memory,
@@ -704,11 +729,7 @@ impl Vm {
         )?;
         Self::install_boot_gdt(&mut self.memory)?;
 
-        self.control = ControlPlane::new(
-            new_config.num_vcpus,
-            self.memory.host_addr,
-            new_config.host_tsc_khz,
-        );
+        self.control = ControlPlane::new(new_config.num_vcpus, self.memory.host_addr);
         self.net = Arc::new(Mutex::new(NetBackend::new(
             self.memory.host_addr,
             new_config.memory_size,
@@ -726,7 +747,7 @@ impl Vm {
                 &mut self.memory,
                 i as u32,
                 self.tsc_offsets[i],
-                new_config.host_tsc_khz,
+                host_tsc_khz,
             )?;
         }
 
@@ -887,6 +908,56 @@ mod tests {
         vec![
             0xBA, 0x20, 0x05, 0x00, 0x00, 0x30, 0xC0, 0xEE, 0xF4, 0xEB, 0xFD,
         ]
+    }
+
+    #[test]
+    fn test_vm_config_default_defers_tsc_calibration() {
+        let config = VmConfig::default();
+        assert_eq!(config.host_tsc, HostTscSource::Auto);
+    }
+
+    #[test]
+    fn test_vm_config_auto_propagates_tsc_calibration_failure() {
+        let err = resolve_host_tsc_source_with(HostTscSource::Auto, || {
+            Err(HostTscCalibrationError::ClockGettime { errno: 22 })
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::HostTscCalibration(HostTscCalibrationError::ClockGettime { errno: 22 })
+        ));
+    }
+
+    #[test]
+    fn test_vm_new_auto_propagates_tsc_calibration_failure() {
+        let config = VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x800000,
+            ..VmConfig::default()
+        };
+        let err = match Vm::new_with_tsc_resolver(config, || {
+            Err(HostTscCalibrationError::ClockGettime { errno: 22 })
+        }) {
+            Ok(_) => panic!("Vm::new_with_tsc_resolver should fail on calibration error"),
+            Err(err) => err,
+        };
+
+        assert!(matches!(
+            err,
+            Error::HostTscCalibration(HostTscCalibrationError::ClockGettime { errno: 22 })
+        ));
+    }
+
+    #[test]
+    fn test_vm_config_fixed_skips_tsc_calibration() {
+        let khz = HostTscKHz::new(3_200_000).unwrap();
+        let resolved = resolve_host_tsc_source_with(HostTscSource::Fixed(khz), || {
+            Err(HostTscCalibrationError::ClockGettime { errno: 22 })
+        })
+        .unwrap();
+
+        assert_eq!(resolved, khz);
     }
 
     #[test]

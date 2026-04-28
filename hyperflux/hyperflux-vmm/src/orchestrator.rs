@@ -881,7 +881,7 @@ impl Orchestrator {
         let mut vcpus = Vec::with_capacity(num_vcpus);
 
         // Sample host TSC once per tick, before the vCPU loop.
-        let host_now_tsc = crate::metrics::host_tsc_now();
+        let host_now_tsc = crate::host_tsc::host_tsc_now();
 
         for i in 0..num_vcpus {
             let state = control.vcpu_state(i);

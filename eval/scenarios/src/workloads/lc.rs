@@ -90,13 +90,9 @@ use crate::workloads::{Workload, WorkloadContext, WorkloadError};
 /// smoke, scenario adapter).
 const DEFAULT_ITERATIONS_PER_REQUEST: u32 = 30_000;
 
-/// Conservative fallback for hosts where `/proc/cpuinfo` is unavailable.
-///
-/// The current guest compute kernel is calibrated at roughly one TSC cycle
-/// per loop iteration (`eval/lc/calibration.json`), so iterations/µs should
-/// track host TSC MHz. The old 300 iterations/µs constant came from an
-/// early end-to-end RTT calibration and underdrove CPU demand by about 8x on
-/// this host.
+/// Conservative fallback for ad hoc runs when no explicit workload
+/// calibration is exported. Colocation scenario runs should provide either
+/// `HF_LC_ITERATIONS_PER_US` or `COLOCATION_TSC_FREQ_HZ`.
 const DEFAULT_ITERATIONS_PER_US: u64 = 2_400;
 
 /// Port range the Pattern A guest binary attempts to bind on (first
@@ -382,10 +378,7 @@ fn host_iterations_per_us() -> u64 {
         }
     }
 
-    std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|cpuinfo| parse_cpuinfo_mhz(&cpuinfo))
-        .unwrap_or(DEFAULT_ITERATIONS_PER_US)
+    DEFAULT_ITERATIONS_PER_US
 }
 
 fn iterations_per_us_from_tsc_hz(tsc_hz: u64) -> Option<u64> {
@@ -394,21 +387,6 @@ fn iterations_per_us_from_tsc_hz(tsc_hz: u64) -> Option<u64> {
     } else {
         Some(((tsc_hz as f64) / 1_000_000.0).round().max(1.0) as u64)
     }
-}
-
-fn parse_cpuinfo_mhz(cpuinfo: &str) -> Option<u64> {
-    cpuinfo.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        if key.trim() != "cpu MHz" {
-            return None;
-        }
-        let mhz = value.trim().parse::<f64>().ok()?;
-        if mhz.is_finite() && mhz > 0.0 {
-            Some(mhz.round().max(1.0) as u64)
-        } else {
-            None
-        }
-    })
 }
 
 fn partition_request_schedule(schedule: &[Duration], n_drivers: u32) -> Vec<Vec<(u32, Duration)>> {
@@ -1009,13 +987,6 @@ mod tests {
             DEFAULT_ITERATIONS_PER_REQUEST,
             "compute_us=0 preserves legacy smoke-test behavior"
         );
-    }
-
-    #[test]
-    fn parse_cpuinfo_mhz_reads_first_cpu_mhz_line() {
-        let cpuinfo = "processor : 0\ncpu MHz\t\t: 2384.191\nprocessor : 1\ncpu MHz\t\t: 999.000\n";
-        assert_eq!(parse_cpuinfo_mhz(cpuinfo), Some(2_384));
-        assert_eq!(parse_cpuinfo_mhz("processor : 0\n"), None);
     }
 
     #[test]

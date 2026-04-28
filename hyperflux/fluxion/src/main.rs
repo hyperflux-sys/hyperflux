@@ -283,7 +283,10 @@ fn main() {
         net_wake_rx: Some(net_wake_rx),
     };
 
-    let mut dataplane = Dataplane::new(config, cmd_rx, dp_core, ctrl_core);
+    let mut dataplane = Dataplane::new(config, cmd_rx, dp_core, ctrl_core).unwrap_or_else(|e| {
+        eprintln!("fluxion: failed to initialize dataplane: {e}");
+        std::process::exit(4);
+    });
 
     // Wire an out-of-process harvest-event sink if the
     // operator requested one via `--telemetry-output`. Mirrors the

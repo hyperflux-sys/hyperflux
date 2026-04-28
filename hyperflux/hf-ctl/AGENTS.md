@@ -17,6 +17,7 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 | `list`    | List all managed VMs                 | (none)                           |
 | `metrics` | Show live orchestrator metrics       | `--vm ID` (optional)             |
 | `info`    | Show Fluxion daemon status           | (none)                           |
+| `tsc-freq` | Print calibrated host TSC frequency in Hz | (none)                      |
 | `park`    | Request safe parking of a vCPU       | `--vm ID --vcpu ID`              |
 | `wake`    | Force-activate a dormant vCPU        | `--vm ID --vcpu ID --core ID`    |
 
@@ -54,6 +55,7 @@ hf-ctl boot --vm 0 --elf ./path/to/guest.elf
 # Check status
 hf-ctl list
 hf-ctl info
+hf-ctl tsc-freq
 hf-ctl metrics
 
 # Park a specific vCPU
@@ -126,6 +128,7 @@ active vCPU through the normal allocator path.
 - `message`: human-readable status (printed with ✓/✗ prefix)
 - `data`: optional structured data (pretty-printed to stdout)
 - For `create` commands: outputs just the `vm_id` for scripting
+- For `tsc-freq`: outputs just the calibrated Hz value for scripting
 - `boot` responses report `BootPending`; active cores are assigned later by scheduler wake decisions
 
 ## Dependencies

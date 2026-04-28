@@ -36,14 +36,11 @@
 //!
 //! # TSC-to-µs conversion
 //!
-//! The conversion requires the host TSC frequency. Sources tried in order:
-//! 1. `tsc_freq_hz` argument (from `manifest.json`
-//!    `host_topology.tsc_frequency_hz_if_known` or `--tsc-freq-hz` CLI flag).
-//! 2. Direct startup calibration of `rdtsc` against elapsed wall time.
-//! 3. `/proc/cpuinfo` heuristics (`BogoMIPS / 2`, then `cpu MHz`) as a last
-//!    resort.
-//! 4. If none are available, recovery times are reported in raw TSC cycles
-//!    and throughput recovery evidence carries the pass/fail path when present.
+//! The conversion requires the host TSC frequency from either the
+//! `--tsc-freq-hz` CLI flag or `manifest.json`
+//! `host_topology.tsc_frequency_hz_if_known`. If neither source is available,
+//! recovery times are reported in raw TSC cycles and throughput recovery
+//! evidence carries the pass/fail path when present.
 //!
 //! **Pass criterion:** robust donor throughput recovery ≥ 95 % of baseline
 //! when driver-derived evidence exists; otherwise, zero non-recovery events
@@ -315,63 +312,6 @@ fn percentile_idx(len: usize, pct: usize) -> usize {
     }
     let idx = (pct * len).saturating_sub(1) / 100;
     idx.min(len - 1)
-}
-
-/// Try to infer the host invariant-TSC frequency in Hz.
-///
-/// Modern Linux exposes `cpu MHz` as the current P-state, not necessarily the
-/// invariant TSC rate. Like Caladan's `base/time.c`, prefer direct startup
-/// calibration of `rdtsc` against elapsed wall time and only fall back to
-/// `/proc/cpuinfo` heuristics when measurement is unavailable.
-pub fn infer_tsc_freq_hz() -> Option<u64> {
-    measure_tsc_freq_hz().or_else(tsc_freq_from_proc_cpuinfo)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn measure_tsc_freq_hz() -> Option<u64> {
-    use std::time::{Duration, Instant};
-
-    let start = Instant::now();
-    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-    std::thread::sleep(Duration::from_millis(500));
-    let elapsed = start.elapsed();
-    let t1 = unsafe { core::arch::x86_64::_rdtsc() };
-    let elapsed_ns = elapsed.as_nanos();
-    if elapsed_ns == 0 || t1 <= t0 {
-        return None;
-    }
-    let hz = ((t1 - t0) as u128).saturating_mul(1_000_000_000) / elapsed_ns;
-    u64::try_from(hz).ok().filter(|freq| *freq > 0)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn measure_tsc_freq_hz() -> Option<u64> {
-    None
-}
-
-fn tsc_freq_from_proc_cpuinfo() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-    if let Some(freq) = text.lines().find_map(|line| {
-        if !line.starts_with("BogoMIPS") {
-            return None;
-        }
-        let bogomips: f64 = line.splitn(2, ':').nth(1)?.trim().parse().ok()?;
-        if bogomips.is_finite() && bogomips > 0.0 {
-            Some((bogomips * 500_000.0) as u64)
-        } else {
-            None
-        }
-    }) {
-        return Some(freq);
-    }
-    for line in text.lines() {
-        if line.starts_with("cpu MHz") {
-            let mhz_str = line.splitn(2, ':').nth(1)?.trim();
-            let mhz: f64 = mhz_str.parse().ok()?;
-            return Some((mhz * 1_000_000.0) as u64);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

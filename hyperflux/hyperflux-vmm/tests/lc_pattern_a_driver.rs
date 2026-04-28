@@ -502,6 +502,91 @@ fn lc_pattern_a_persistent_gap_smoke() {
 }
 
 #[test]
+fn lc_pattern_a_multi_persistent_connections_smoke() {
+    let _test_lock = acquire_test_lock();
+    init_tracing();
+    normalize_host_affinity();
+
+    let binary = match load_guest_app_binary("lc_microservice_pattern_a") {
+        Some(b) => b,
+        None => {
+            info!("lc_microservice_pattern_a binary not found, skipping test");
+            return;
+        }
+    };
+
+    const CLIENTS: usize = 11;
+    const REQUESTS_PER_CLIENT: usize = 80;
+    const GAP: Duration = Duration::from_millis(22);
+
+    let host_client = spawn_task(move || {
+        thread::sleep(Duration::from_millis(200));
+        let driver_start = Instant::now();
+        let mut handles = Vec::with_capacity(CLIENTS);
+
+        for client_idx in 0..CLIENTS {
+            handles.push(thread::spawn(move || {
+                normalize_host_affinity();
+                let (mut stream, _port) =
+                    connect_any_with_timeout(LC_PATTERN_A_PORTS, Duration::from_secs(10));
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set_read_timeout");
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .expect("set_write_timeout");
+
+                let mut samples = Vec::with_capacity(REQUESTS_PER_CLIENT);
+                for request_idx in 0..REQUESTS_PER_CLIENT {
+                    if request_idx > 0 {
+                        thread::sleep(GAP);
+                    }
+                    let request_id =
+                        100_000 + (client_idx as u32) * 1_000 + request_idx as u32;
+                    samples.push(send_one_persistent_request(
+                        &mut stream,
+                        PATTERN_A_ITERATIONS,
+                        request_id,
+                        driver_start,
+                    ));
+                }
+                drop(stream);
+                samples
+            }));
+        }
+
+        let mut all = Vec::with_capacity(CLIENTS * REQUESTS_PER_CLIENT);
+        for handle in handles {
+            all.extend(handle.join().expect("persistent client thread panicked"));
+        }
+        send_shutdown_sentinel(LC_PATTERN_A_PORTS);
+        all
+    });
+
+    let guest_vm = spawn_task(move || run_app_all_active(&binary, 4));
+
+    let samples = recv_task(
+        "lc_pattern_a multi-persistent host client",
+        host_client,
+        Duration::from_secs(60),
+    );
+    let output = recv_task(
+        "lc_pattern_a multi-persistent guest VM",
+        guest_vm,
+        Duration::from_secs(60),
+    );
+
+    assert_eq!(samples.len(), CLIENTS * REQUESTS_PER_CLIENT);
+    assert!(
+        output
+            .serial_output
+            .contains("lc_microservice_pattern_a: success"),
+        "expected success marker. Guest output: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
 fn lc_pattern_a_poisson_smoke() {
     let _test_lock = acquire_test_lock();
     init_tracing();

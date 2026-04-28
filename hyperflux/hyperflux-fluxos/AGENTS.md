@@ -140,6 +140,7 @@ See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 - Dynamic thread allocation via `StackAllocator` (128KB stacks from stack pool)
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state
 - Work-stealing enabled: vCPUs can steal threads from other vCPUs' run queues when idle
+  or when an inactive sibling is parked/yielded and has movable work to drain
 - Cooperative scheduling for runnable work plus blocked-task wakeups, voluntary yield when no runnable work exists, and async forced preemption for host-driven donor reclaim
 
 ## vCPU ID Detection
@@ -174,6 +175,9 @@ FluxOS writes status:
 
 The host's `Parked` lifecycle state is derived after `ParkAck`; FluxOS does
 not publish a second parked status.
+Voluntary `YIELD` is also an inactive-drain boundary for movable guest work:
+if work is later enqueued on that yielded vCPU, active sibling schedulers must
+be able to steal it without explicitly waking the yielded vCPU.
 
 FluxOS also publishes guest-owned scheduler metrics into the shared control block:
 - `runqueue_depth`: runnable uThread count

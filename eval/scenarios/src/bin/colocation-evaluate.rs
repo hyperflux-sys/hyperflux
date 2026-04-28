@@ -63,10 +63,9 @@ struct Cli {
 
     /// Host TSC frequency in Hz, for converting recovery-time cycles to µs.
     ///
-    /// If omitted, the evaluator tries manifest.json's
-    /// host_topology.tsc_frequency_hz_if_known, then measured TSC fallback.
-    /// If still unknown, the recovery check reports cycle counts only; throughput recovery
-    /// evidence still carries pass/fail when available.
+    /// If omitted, the evaluator uses manifest.json's
+    /// host_topology.tsc_frequency_hz_if_known. It does not infer a host
+    /// frequency from cpuinfo or nominal CPU leaves.
     #[arg(long, value_name = "HZ")]
     tsc_freq_hz: Option<u64>,
 

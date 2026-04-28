@@ -25,10 +25,15 @@ use hyperflux_common::{
 };
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vm::VmConfig;
+use hyperflux_vmm::{HostTscKHz, HostTscSource};
 
 const MB: u64 = 1024 * 1024;
 const HOST_TSC_KHZ: u64 = 3_200_000;
 const TEST_MEMORY: u64 = 32 * MB;
+
+fn test_tsc() -> HostTscKHz {
+    HostTscKHz::new(HOST_TSC_KHZ).unwrap()
+}
 
 static SIGUSR1_INIT: Once = Once::new();
 
@@ -60,7 +65,7 @@ fn pool_with_one_shell(warm_size: u64) -> WarmPool {
             max_vcpus_per_shell: 1,
             max_shells: 4,
         },
-        HOST_TSC_KHZ,
+        test_tsc(),
     )
 }
 
@@ -69,7 +74,7 @@ fn test_vm_config() -> VmConfig {
     VmConfig {
         num_vcpus: 1,
         memory_size: TEST_MEMORY,
-        host_tsc_khz: HOST_TSC_KHZ,
+        host_tsc: HostTscSource::Fixed(test_tsc()),
         ..VmConfig::default()
     }
 }
@@ -650,7 +655,7 @@ fn test_warm_boot_multi_vcpu_pinning() {
             max_vcpus_per_shell: 2,
             max_shells: 4,
         },
-        HOST_TSC_KHZ,
+        test_tsc(),
     );
 
     let shell = pool.acquire(TEST_MEMORY).expect("acquire shell");
@@ -660,7 +665,7 @@ fn test_warm_boot_multi_vcpu_pinning() {
         VmConfig {
             num_vcpus: 2,
             memory_size: TEST_MEMORY,
-            host_tsc_khz: HOST_TSC_KHZ,
+            host_tsc: HostTscSource::Fixed(test_tsc()),
             ..VmConfig::default()
         },
         VmPriorityClass::BestEffort,

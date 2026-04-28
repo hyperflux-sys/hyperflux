@@ -16,10 +16,9 @@ use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, attached_dir::ATTACHED_DIR_PORT};
 use hyperflux_vmm::control::ControlPlane;
+use hyperflux_vmm::host_tsc::host_tsc_now_fence;
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState, KfluxHandle, KfluxParkResult};
-use hyperflux_vmm::metrics::{
-    StartupHostTimestamps, StartupMode, WarmPoolHitTier, host_tsc_now_fence,
-};
+use hyperflux_vmm::metrics::{StartupHostTimestamps, StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::net_backend::{NetBackend, NetBackendHandle};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuResetState;
@@ -517,7 +516,7 @@ impl ManagedVm {
         let dummy_config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x800000,
-            host_tsc_khz: self.config.host_tsc_khz,
+            host_tsc: self.config.host_tsc,
             ..VmConfig::default()
         };
         let dummy_vm = Vm::new(dummy_config).ok()?;

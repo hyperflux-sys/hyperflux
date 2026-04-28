@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::evaluator::{HARVEST_RECOVERY_PENDING, recovery};
+use crate::evaluator::HARVEST_RECOVERY_PENDING;
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -60,7 +60,7 @@ pub const ROLLING_RECOVERY_WINDOW_S: f64 = 0.200;
 pub const INTERVAL_RECOVERY_WINDOW_S: f64 = 0.001;
 
 /// Fraction of donor_throughput_pre required for recovery (95 %).
-pub const RECOVERY_THROUGHPUT_FRACTION: f64 = recovery::RECOVERY_THROUGHPUT_FRACTION;
+pub const RECOVERY_THROUGHPUT_FRACTION: f64 = crate::evaluator::recovery::RECOVERY_THROUGHPUT_FRACTION;
 
 /// Grace-period for recovery detection after the recovery start (3 s).
 pub const DEFAULT_RECOVERY_GRACE_S: f64 = 3.0;
@@ -246,9 +246,9 @@ pub fn derive_enriched_events(snapshot_dir: &Path) -> io::Result<Vec<EnrichedHar
 }
 
 /// Like [`derive_enriched_events`], but an explicit TSC-frequency override wins
-/// over snapshot manifest and `/proc/cpuinfo` discovery. Colocation gate drivers use
-/// this to keep offline derivation and evaluation in the same TSC conversion
-/// domain when snapshots do not carry an invariant TSC frequency.
+/// over the snapshot manifest. Colocation gate drivers use this to keep offline
+/// derivation and evaluation in the same TSC conversion domain when snapshots
+/// do not carry an invariant TSC frequency.
 pub fn derive_enriched_events_with_tsc(
     snapshot_dir: &Path,
     tsc_freq_override: Option<u64>,
@@ -270,9 +270,7 @@ pub fn derive_enriched_events_with_tsc(
     // If every harvest is stranded (or there are none), we can skip the freq
     // requirement and just pass everything through.
     let has_real = raw_harvests.iter().any(|h| h.donor_vm_id != u32::MAX);
-    let tsc_freq = tsc_freq_override
-        .or(ctx.tsc_freq_hz)
-        .or_else(recovery::infer_tsc_freq_hz);
+    let tsc_freq = tsc_freq_override.or(ctx.tsc_freq_hz);
 
     if has_real && tsc_freq.is_none() {
         return Err(io::Error::new(
@@ -280,7 +278,7 @@ pub fn derive_enriched_events_with_tsc(
             format!(
                 "snapshot {} contains real harvest events but TSC frequency \
                  is not available (manifest host_topology.tsc_frequency_hz_if_known \
-                 is missing and /proc/cpuinfo could not be parsed)",
+                 is missing and --tsc-freq-hz was not provided)",
                 snapshot_dir.display()
             ),
         ));

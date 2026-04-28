@@ -485,7 +485,7 @@ fn lc_microservice_calibrate_smoke() {
         ));
     }
     json.push_str("  ],\n");
-    json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the eval host. Convert to microseconds by dividing by the host TSC frequency (typically the nominal CPU MHz from /proc/cpuinfo, but TSC frequency can differ \\u2014 use dmesg 'Refined TSC clocksource calibration' or `lscpu` as authoritative.). Target: for an N-\\u03bcs compute budget on this host, pick iterations \\u2248 (N \\u00d7 TSC_MHz) / cycles_per_iter_p50.\"\n");
+    json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the eval host. Convert to microseconds by dividing by the calibrated host TSC frequency exported by HyperFlux (`COLOCATION_TSC_FREQ_HZ`) or recorded in the snapshot manifest. Target: for an N-\\u03bcs compute budget on this host, pick iterations \\u2248 (N \\u00d7 TSC_MHz) / cycles_per_iter_p50.\"\n");
     json.push_str("}\n");
 
     std::fs::write(&out_path, &json)

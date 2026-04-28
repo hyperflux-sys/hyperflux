@@ -151,7 +151,8 @@ impl FluxionDaemonHandle {
             net_wake_tx: Some(net_wake_tx),
             net_wake_rx: Some(net_wake_rx),
         };
-        let mut dataplane = Dataplane::new(config, cmd_rx, 0, 1);
+        let mut dataplane =
+            Dataplane::new(config, cmd_rx, 0, 1).expect("initialize test dataplane");
 
         // Wire the harvest sink BEFORE the dataplane moves into its
         // thread — `set_harvest_sink` takes `&mut self` and the

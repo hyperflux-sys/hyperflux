@@ -176,7 +176,7 @@ pub fn evaluate_snapshot(snapshot_dir: &Path, tsc_freq_override: Option<u64>) ->
     let ctx = load_snapshot_context(snapshot_dir, tsc_freq_override);
     let events = load_enriched_harvest_events(snapshot_dir);
 
-    let tsc_freq = ctx.tsc_freq_hz.or_else(recovery::infer_tsc_freq_hz);
+    let tsc_freq = ctx.tsc_freq_hz;
 
     // Partition: real harvests vs stranded-wake sentinels (donor_vm_id == u32::MAX).
     // The stranded-work check sees the full event set. The other checks see

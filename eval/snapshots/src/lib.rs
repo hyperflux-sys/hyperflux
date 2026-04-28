@@ -107,6 +107,7 @@ pub struct FinalizeFields {
     pub lc_pattern: Option<String>,
     pub vm_ids: Option<Vec<VmIdMapping>>,
     pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
+    pub tsc_frequency_hz_if_known: Option<u64>,
 }
 
 /// Rewrite `<snapshot_dir>/manifest.json` with the runner-effective
@@ -133,6 +134,9 @@ pub fn finalize_manifest(snapshot_dir: &Path, fields: FinalizeFields) -> io::Res
     }
     if fields.telemetry_summary.is_some() {
         manifest.telemetry_summary = fields.telemetry_summary;
+    }
+    if fields.tsc_frequency_hz_if_known.is_some() {
+        manifest.host_topology.tsc_frequency_hz_if_known = fields.tsc_frequency_hz_if_known;
     }
     manifest.end_timestamp_iso8601 = Some(iso8601_utc_now());
 

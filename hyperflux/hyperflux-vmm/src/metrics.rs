@@ -8,6 +8,7 @@
 use kvm_bindings::{Msrs, kvm_msr_entry};
 use kvm_ioctls::VcpuFd;
 
+use crate::host_tsc::host_tsc_now;
 use crate::memory::MemoryRegion;
 use hyperflux_common::layout::{
     MAX_PROBES_PER_BLOCK, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, METRICS_MAGIC, METRICS_VERSION,
@@ -133,32 +134,6 @@ pub fn vcpu_queue_delay_ns(
     tsc_to_ns(delay_cycles, host_tsc_khz)
 }
 
-/// Read the current host TSC.
-#[inline]
-pub fn host_tsc_now() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { core::arch::x86_64::_rdtsc() }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
-}
-
-#[inline]
-pub fn host_tsc_now_fence() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let mut aux: u32 = 0;
-        unsafe { core::arch::x86_64::__rdtscp(&mut aux) }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
-}
-
 /// Read the guest TSC from KVM via MSR and compute the host-guest offset.
 ///
 /// Returns `tsc_offset = host_tsc - guest_tsc` so that:
@@ -195,15 +170,7 @@ pub fn capture_tsc_offset(vcpu_fd: &VcpuFd) -> Result<i64, std::io::Error> {
     let guest_tsc = msrs.as_slice()[0].data;
 
     // Read host TSC immediately after to minimize drift.
-    let host_tsc: u64;
-    #[cfg(target_arch = "x86_64")]
-    {
-        host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        host_tsc = 0;
-    }
+    let host_tsc = host_tsc_now();
 
     Ok(host_tsc as i64 - guest_tsc as i64)
 }

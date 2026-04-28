@@ -94,6 +94,8 @@ enum Command {
     },
     /// Show Fluxion daemon status.
     Info,
+    /// Print Fluxion's calibrated host TSC frequency in Hz.
+    TscFreq,
     /// Request safe parking of a vCPU.
     Park {
         /// VM ID.
@@ -181,6 +183,7 @@ fn main() {
             json!({"cmd": "metrics", "vm_id": vm})
         }
         Command::Info => json!({"cmd": "info"}),
+        Command::TscFreq => json!({"cmd": "info"}),
         Command::Park { vm, vcpu } => {
             json!({"cmd": "park", "vm_id": vm, "vcpu_id": vcpu})
         }
@@ -228,6 +231,24 @@ fn main() {
         Ok(value) => {
             let success = value["success"].as_bool().unwrap_or(false);
 
+            if let Command::TscFreq = &cli.command {
+                if !success {
+                    let msg = value["message"]
+                        .as_str()
+                        .unwrap_or("Fluxion info request failed");
+                    eprintln!("✗ {msg}");
+                    process::exit(1);
+                }
+
+                if let Some(freq_hz) = extract_host_tsc_freq_hz(&value) {
+                    println!("{freq_hz}");
+                    return;
+                }
+
+                eprintln!("Error: Fluxion info response missing positive host_tsc_freq_hz");
+                process::exit(1);
+            }
+
             if let Some(msg) = value["message"].as_str() {
                 if success {
                     eprintln!("✓ {msg}");
@@ -263,6 +284,13 @@ fn main() {
             println!("{response}");
         }
     }
+}
+
+fn extract_host_tsc_freq_hz(value: &serde_json::Value) -> Option<u64> {
+    value
+        .pointer("/data/host_tsc_freq_hz")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|freq| *freq > 0)
 }
 
 /// Resolve an ELF path to an absolute path.
@@ -651,6 +679,38 @@ mod tests {
     fn test_info_command_json() {
         let cmd = json!({"cmd": "info"});
         assert_eq!(cmd["cmd"], "info");
+    }
+
+    #[test]
+    fn test_tsc_freq_command_uses_info_api() {
+        let cli = Cli::try_parse_from(["hf-ctl", "tsc-freq"]).expect("parse tsc-freq command");
+        assert!(matches!(cli.command, Command::TscFreq));
+
+        let cmd = json!({"cmd": "info"});
+        assert_eq!(cmd["cmd"], "info");
+    }
+
+    #[test]
+    fn test_extract_host_tsc_freq_hz_requires_positive_info_field() {
+        let response = json!({
+            "success": true,
+            "message": "Fluxion status",
+            "data": {
+                "host_tsc_freq_hz": 3_200_000_000u64
+            }
+        });
+        assert_eq!(extract_host_tsc_freq_hz(&response), Some(3_200_000_000));
+
+        let zero = json!({
+            "success": true,
+            "data": {
+                "host_tsc_freq_hz": 0
+            }
+        });
+        assert_eq!(extract_host_tsc_freq_hz(&zero), None);
+
+        let missing = json!({"success": true, "data": {}});
+        assert_eq!(extract_host_tsc_freq_hz(&missing), None);
     }
 
     #[test]

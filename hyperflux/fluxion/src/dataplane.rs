@@ -7,14 +7,15 @@ use hyperflux_common::telemetry::{
     HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
 };
 use hyperflux_common::{ControlCommand, MAX_SUPPORTED_VCPUS};
-use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
+use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState};
-use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, host_tsc_now_fence};
+use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
+use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -179,7 +180,7 @@ pub struct Dataplane {
     /// Cores available for VM vCPUs.
     pub vm_cores: Vec<usize>,
     /// TSC frequency calibrated once at startup (kHz).
-    pub host_tsc_khz: u64,
+    pub host_tsc_khz: HostTscKHz,
     /// Host-owned recovery queue for donors that failed immediate restore.
     pub pending_donor_restores: Vec<PendingDonorRestore>,
     /// Accepted kFlux grants whose target vCPU has not completed activation yet.
@@ -275,7 +276,7 @@ impl Dataplane {
         cmd_rx: mpsc::Receiver<InternalCommand>,
         dp_core: usize,
         ctrl_core: usize,
-    ) -> Self {
+    ) -> hyperflux_vmm::Result<Self> {
         let kflux = match config.actuation_backend {
             ActuationBackend::Affinity => {
                 info!("kFlux disabled by actuation backend — using sched_setaffinity");
@@ -299,8 +300,11 @@ impl Dataplane {
             },
         };
 
-        let host_tsc_khz = hyperflux_vmm::control::detect_host_tsc_khz();
-        tracing::info!(host_tsc_khz, "TSC frequency calibrated (one-time)");
+        let host_tsc_khz = calibrated_host_tsc_khz()?;
+        tracing::info!(
+            host_tsc_khz = host_tsc_khz.get(),
+            "TSC frequency calibrated (one-time)"
+        );
 
         let warm_pool = {
             let pool_config = if std::env::var_os("HF_DISABLE_WARM_POOL").is_some() {
@@ -314,7 +318,7 @@ impl Dataplane {
 
         let max_vcpus_per_vm = config.vm_cores.len().min(MAX_SUPPORTED_VCPUS);
 
-        Self {
+        Ok(Self {
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
             vms: Vec::new(),
@@ -341,7 +345,7 @@ impl Dataplane {
             harvest_sink: None,
             next_harvest_id: 0,
             last_allocation_snapshot_emit: None,
-        }
+        })
     }
 
     /// Attach a unified-log sink for `HarvestEvent` records.
@@ -721,7 +725,7 @@ impl Dataplane {
         let config = hyperflux_vmm::vm::VmConfig {
             num_vcpus,
             memory_size: (memory_mb as u64) * 1024 * 1024,
-            host_tsc_khz: self.host_tsc_khz,
+            host_tsc: HostTscSource::Fixed(self.host_tsc_khz),
             ..hyperflux_vmm::vm::VmConfig::default()
         };
         let create_started_tsc = host_tsc_now_fence();
@@ -1030,7 +1034,7 @@ impl Dataplane {
                     vm.scheduling(),
                     &vm.control,
                     vm.vm.tsc_offsets(),
-                    self.host_tsc_khz,
+                    self.host_tsc_khz.get(),
                     is_warming_up,
                     startup_pending,
                 );
@@ -1074,7 +1078,7 @@ impl Dataplane {
             let collected = hyperflux_vmm::metrics::collect_metrics_with_startup(
                 memory,
                 vcpu_id as u32,
-                self.host_tsc_khz,
+                self.host_tsc_khz.get(),
                 Some(vm.startup_timestamps()),
             );
 
@@ -1139,12 +1143,17 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cmd_info(&self) -> ApiResponse {
+        let host_tsc_khz = self.host_tsc_khz.get();
+        let host_tsc_freq_hz = self.host_tsc_khz.hz().unwrap_or(u64::MAX);
+
         ApiResponse::ok_with_data(
             "Fluxion status",
             serde_json::json!({
                 "dataplane_core": self.dp_core,
                 "control_core": self.ctrl_core,
                 "net_core": self.net_core,
+                "host_tsc_khz": host_tsc_khz,
+                "host_tsc_freq_hz": host_tsc_freq_hz,
                 "kflux_available": self.kflux.is_some(),
                 "warm_pool_enabled": self.warm_pool.is_enabled(),
                 "num_vm_cores": self.vm_cores.len(),
@@ -1221,7 +1230,7 @@ impl Dataplane {
                     vm.scheduling(),
                     &vm.control,
                     vm.vm.tsc_offsets(),
-                    self.host_tsc_khz,
+                    self.host_tsc_khz.get(),
                     is_warming_up,
                     startup_pending,
                 );

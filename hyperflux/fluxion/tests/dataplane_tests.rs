@@ -13,7 +13,6 @@ use fluxion::dataplane::{
     PendingDonorRestore,
 };
 use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmStatus};
-use hyperflux_vmm::KfluxHandle;
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{
@@ -25,11 +24,17 @@ use hyperflux_vmm::orchestrator::{
     VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::vm::VmConfig;
+use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
 
 static KFLUX_INTERRUPT_CLEANUP_INIT: Once = Once::new();
 static KFLUX_TEST_MODULE_ACTIVE: AtomicBool = AtomicBool::new(false);
 const KFLUX_MODULE_NAME: &str = "kflux";
 const KFLUX_DEVICE_PATH: &str = "/dev/kflux";
+const TEST_TSC_KHZ: u64 = 3_200_000;
+
+fn test_tsc() -> HostTscKHz {
+    HostTscKHz::new(TEST_TSC_KHZ).unwrap()
+}
 
 fn install_sigusr1_handler() {
     hyperflux_vmm::kflux::install_sigusr1_handler().expect("install SIGUSR1 handler");
@@ -98,16 +103,13 @@ fn test_vm_with_vcpus(id: VmId, tid: i32, num_vcpus: usize) -> TestVmFixture {
     let config = VmConfig {
         num_vcpus,
         memory_size: 0x20_00000,
+        host_tsc: HostTscSource::Fixed(test_tsc()),
         ..VmConfig::default()
     };
     let mut vm = ManagedVm::new(id, config.clone()).expect("create managed vm");
     let mut memory = AlignedMemory::new(0x10_0000);
 
-    vm.control = Arc::new(ControlPlane::new(
-        config.num_vcpus,
-        memory.as_mut_ptr(),
-        3_200_000,
-    ));
+    vm.control = Arc::new(ControlPlane::new(config.num_vcpus, memory.as_mut_ptr()));
     vm.status = VmStatus::Running;
     vm.vcpu_tids = vec![tid; config.num_vcpus];
 
@@ -161,14 +163,14 @@ fn test_dataplane_with_optional_kflux(
             ..DataplaneTestHooks::default()
         },
         stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        host_tsc_khz: 3_200_000,
+        host_tsc_khz: test_tsc(),
         warm_pool: fluxion::warm_pool::WarmPool::new(
             fluxion::warm_pool::WarmPoolConfig {
                 pre_warm_specs: vec![],
                 max_vcpus_per_shell: 1,
                 max_shells: 0,
             },
-            3_200_000,
+            test_tsc(),
         ),
         harvest_sink: None,
         next_harvest_id: 0,
@@ -188,7 +190,7 @@ fn test_dataplane_with_warm_pool(
             max_vcpus_per_shell,
             max_shells: 1,
         },
-        3_200_000,
+        test_tsc(),
     );
     dataplane
 }
@@ -592,7 +594,7 @@ fn wait_for_live_transfer_decision(
             dataplane.vms[0].scheduling(),
             &dataplane.vms[0].control,
             dataplane.vms[0].vm.tsc_offsets(),
-            dataplane.host_tsc_khz,
+            dataplane.host_tsc_khz.get(),
             false,
             false,
         );
@@ -602,7 +604,7 @@ fn wait_for_live_transfer_decision(
             dataplane.vms[1].scheduling(),
             &dataplane.vms[1].control,
             dataplane.vms[1].vm.tsc_offsets(),
-            dataplane.host_tsc_khz,
+            dataplane.host_tsc_khz.get(),
             false,
             false,
         );
@@ -1584,7 +1586,7 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].scheduling(),
         &dataplane.vms[0].control,
         dataplane.vms[0].vm.tsc_offsets(),
-        dataplane.host_tsc_khz,
+        dataplane.host_tsc_khz.get(),
         false,
         false,
     );
@@ -1737,7 +1739,7 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].scheduling(),
         &dataplane.vms[0].control,
         dataplane.vms[0].vm.tsc_offsets(),
-        dataplane.host_tsc_khz,
+        dataplane.host_tsc_khz.get(),
         false,
         false,
     );
@@ -2583,12 +2585,25 @@ fn test_actuate_faults_vm_when_recipient_pin_failure_cannot_restore_donor() {
     assert_eq!(info_data["faulted_vms"], 1);
     assert_eq!(info_data["donor_restore_fault_total"], 1);
     assert_eq!(info_data["warm_pool_enabled"], false);
+    assert_eq!(info_data["host_tsc_khz"], TEST_TSC_KHZ);
+    assert_eq!(info_data["host_tsc_freq_hz"], TEST_TSC_KHZ * 1_000);
 
     let metrics = dataplane.cmd_metrics(Some(0));
     assert!(
         !metrics.success,
         "faulted VMs should fail closed for metrics"
     );
+}
+
+#[test]
+fn test_cmd_info_reports_host_tsc_frequency() {
+    let dataplane = test_dataplane(vec![1, 2], Vec::new());
+
+    let info = dataplane.cmd_info();
+    let info_data = info.data.expect("info payload");
+
+    assert_eq!(info_data["host_tsc_khz"], TEST_TSC_KHZ);
+    assert_eq!(info_data["host_tsc_freq_hz"], TEST_TSC_KHZ * 1_000);
 }
 
 #[test]
@@ -2708,12 +2723,12 @@ fn test_cmd_create_reports_guarantee_without_boot_core_fields() {
 #[test]
 fn test_cmd_create_records_startup_create_timestamps() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
-    let before = hyperflux_vmm::metrics::host_tsc_now_fence();
+    let before = hyperflux_vmm::host_tsc::host_tsc_now_fence();
 
     let response = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
-    let after = hyperflux_vmm::metrics::host_tsc_now_fence();
+    let after = hyperflux_vmm::host_tsc::host_tsc_now_fence();
     let vm = dataplane.vms.first().expect("created VM");
     let startup = vm.test_startup_timestamps();
     assert!(
@@ -2754,7 +2769,7 @@ fn test_cmd_bench_metrics_includes_startup_breakdown_and_provenance() {
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 8 * 1024 * 1024,
-        host_tsc_khz: 3_200_000,
+        host_tsc: HostTscSource::Fixed(test_tsc()),
         ..VmConfig::default()
     };
     let mut vm = ManagedVm::new(0, config).expect("create managed vm");
