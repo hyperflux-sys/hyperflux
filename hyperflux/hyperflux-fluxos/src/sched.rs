@@ -1595,22 +1595,34 @@ impl Scheduler {
                     }
                 }
 
+                // Keep the handoff owner visible until local state accounting
+                // is complete. Remote unparks treat current/post-switch threads
+                // as owner-managed and leave a park permit for this path; they
+                // must not enqueue a still-handoff-busy thread remotely.
                 let current = if !self.post_switch_current.is_null() {
-                    let current = self.post_switch_current;
-                    self.post_switch_current = ptr::null_mut();
-                    current
+                    self.post_switch_current
                 } else if !self.current.is_null() {
-                    let current = self.current;
-                    self.current = ptr::null_mut();
-                    current
+                    self.current
                 } else {
                     ptr::null_mut()
                 };
 
                 if !current.is_null() {
                     Self::finish_thread_handoff(current);
+                    // Snapshot the self-published post-switch state while the
+                    // owner pointer is still visible, then clear ownership
+                    // before handling Blocked. Unparks that arrive after this
+                    // point may enqueue remotely instead of delegating a permit
+                    // to an owner path that already checked.
+                    let state = unsafe { (*current).state() };
+                    if self.post_switch_current == current {
+                        self.post_switch_current = ptr::null_mut();
+                    }
+                    if self.current == current {
+                        self.current = ptr::null_mut();
+                    }
                     unsafe {
-                        match (*current).state() {
+                        match state {
                             ThreadState::Dead => {
                                 let percpu = get_percpu();
                                 percpu.thread_count = percpu.thread_count.saturating_sub(1);
