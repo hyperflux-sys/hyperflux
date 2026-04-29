@@ -24,6 +24,8 @@ const HEADER_LEN: usize = 24;
 const CHUNK_MAX: usize = 16 * 1024;
 const CLIENT_SEED: u8 = 0x59;
 const SERVER_SEED: u8 = 0xc7;
+const BULK_UPLOAD_ACK: u8 = 0xa6;
+const BULK_DOWNLOAD_GO: u8 = 0x6a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Mode {
@@ -357,8 +359,12 @@ fn run_packet_same_host(
         .info_before
         .insert(mode.to_string(), before.clone());
 
-    let server_vm =
-        create_packet_vm_inproc(&daemon, ipv4(10, 77, 0, 20), [0x02, 0, 0, 0, 0x77, 0x20])?;
+    let server_vm = create_packet_vm_inproc_with_guarantee(
+        &daemon,
+        ipv4(10, 77, 0, 20),
+        [0x02, 0, 0, 0, 0x77, 0x20],
+        1,
+    )?;
     boot_vm_inproc(
         &daemon,
         server_vm,
@@ -376,8 +382,12 @@ fn run_packet_same_host(
         Duration::from_secs(20),
     )?;
 
-    let client_vm =
-        create_packet_vm_inproc(&daemon, ipv4(10, 77, 0, 21), [0x02, 0, 0, 0, 0x77, 0x21])?;
+    let client_vm = create_packet_vm_inproc_with_guarantee(
+        &daemon,
+        ipv4(10, 77, 0, 21),
+        [0x02, 0, 0, 0, 0x77, 0x21],
+        1,
+    )?;
     boot_vm_inproc(
         &daemon,
         client_vm,
@@ -518,10 +528,11 @@ fn run_packet_af_packet(
         format!("{HOST_PACKET_IP}:{BENCH_PORT}").parse()?,
         cfg.clone(),
     )?;
-    let guest_client = create_packet_vm_socket(
+    let guest_client = create_packet_vm_socket_with_guarantee(
         &socket_path,
         ipv4(10, 77, 0, 24),
         [0x02, 0, 0, 0, 0x77, 0x24],
+        1,
     )?;
     boot_vm_socket(
         &socket_path,
@@ -547,10 +558,11 @@ fn run_packet_af_packet(
         .extend(parse_guest_samples(mode, &client_serial)?);
     write_serial(out_dir, mode, guest_client, &client_serial)?;
 
-    let guest_server = create_packet_vm_socket(
+    let guest_server = create_packet_vm_socket_with_guarantee(
         &socket_path,
         ipv4(10, 77, 0, 25),
         [0x02, 0, 0, 0, 0x77, 0x25],
+        1,
     )?;
     boot_vm_socket(
         &socket_path,
@@ -613,10 +625,11 @@ fn run_packet_af_packet_guest_to_guest(
     artifacts: &mut RunArtifacts,
 ) -> Result<()> {
     let mode = Mode::PacketAfPacket.as_str();
-    let server_vm = create_packet_vm_socket(
+    let server_vm = create_packet_vm_socket_with_guarantee(
         socket_path,
         ipv4(10, 77, 0, 27),
         [0x02, 0, 0, 0, 0x77, 0x27],
+        1,
     )?;
     boot_vm_socket(
         socket_path,
@@ -635,10 +648,11 @@ fn run_packet_af_packet_guest_to_guest(
         Duration::from_secs(20),
     )?;
 
-    let client_vm = create_packet_vm_socket(
+    let client_vm = create_packet_vm_socket_with_guarantee(
         socket_path,
         ipv4(10, 77, 0, 28),
         [0x02, 0, 0, 0, 0x77, 0x28],
+        1,
     )?;
     boot_vm_socket(
         socket_path,
@@ -718,11 +732,20 @@ fn run_packet_af_packet_zero_core(
 }
 
 fn create_packet_vm_inproc(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> Result<usize> {
+    create_packet_vm_inproc_with_guarantee(daemon, ip, mac, 0)
+}
+
+fn create_packet_vm_inproc_with_guarantee(
+    daemon: &FluxionDaemonHandle,
+    ip: u32,
+    mac: [u8; 6],
+    guaranteed_cores: usize,
+) -> Result<usize> {
     let response = daemon.send_cmd(&ApiCommand::Create {
         max_cores: 1,
         memory_mb: 64,
         priority: VmPriorityClass::BestEffort,
-        guaranteed_cores: 0,
+        guaranteed_cores,
         net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
     });
     response_vm_id(response)
@@ -860,13 +883,22 @@ fn spawn_fluxion(fluxion_bin: &Path, socket_path: &Path, iface: &str) -> Result<
 }
 
 fn create_packet_vm_socket(socket: &Path, ip: u32, mac: [u8; 6]) -> Result<usize> {
+    create_packet_vm_socket_with_guarantee(socket, ip, mac, 0)
+}
+
+fn create_packet_vm_socket_with_guarantee(
+    socket: &Path,
+    ip: u32,
+    mac: [u8; 6],
+    guaranteed_cores: usize,
+) -> Result<usize> {
     let response = send_command_with_timeout(
         socket,
         &ApiCommand::Create {
             max_cores: 1,
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
-            guaranteed_cores: 0,
+            guaranteed_cores,
             net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
         },
         Duration::from_secs(30),
@@ -1067,6 +1099,12 @@ fn serve_host_protocol(stream: &mut TcpStream, cfg: &BenchConfig) -> Result<()> 
                 let client_seed = header[16];
                 let server_seed = header[17];
                 read_pattern_host(stream, total, chunk, client_seed)?;
+                stream.write_all(&[BULK_UPLOAD_ACK])?;
+                let mut go = [0u8; 1];
+                stream.read_exact(&mut go)?;
+                if go[0] != BULK_DOWNLOAD_GO {
+                    return Err("host benchmark server received invalid download go".into());
+                }
                 write_pattern_host(stream, total, chunk, server_seed)?;
             }
             b"DON1" => return Ok(()),
@@ -1159,6 +1197,12 @@ fn run_host_client(
         bytes: Some(cfg.bulk_bytes as u64),
         duration_ns: elapsed_ns(upload_start),
     });
+    let mut ack = [0u8; 1];
+    stream.read_exact(&mut ack)?;
+    if ack[0] != BULK_UPLOAD_ACK {
+        return Err("host benchmark client received invalid upload ack".into());
+    }
+    stream.write_all(&[BULK_DOWNLOAD_GO])?;
     let download_start = Instant::now();
     read_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, SERVER_SEED)?;
     samples.push(Sample {
@@ -1316,6 +1360,7 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "dropped_frames",
         "dropped_bytes",
         "wake_callbacks",
+        "tx_space_wake_callbacks",
     ];
     let mut map = serde_json::Map::new();
     for key in keys {

@@ -23,6 +23,8 @@ const CHUNK_MAX: usize = 16 * 1024;
 const DEFAULT_PAYLOADS: &[usize] = &[8, 64, 512, 1400];
 const CLIENT_SEED: u8 = 0x59;
 const SERVER_SEED: u8 = 0xc7;
+const BULK_UPLOAD_ACK: u8 = 0xa6;
+const BULK_DOWNLOAD_GO: u8 = 0x6a;
 
 #[derive(Clone, Copy)]
 struct RttSample {
@@ -191,6 +193,11 @@ fn run_bulk_phase(stream: &TcpStream, total: usize, chunk_size: usize) -> (u64, 
     let upload_start = time::Instant::now();
     send_pattern(stream, total, chunk_size, CLIENT_SEED);
     let upload_ns = duration_ns(upload_start.elapsed());
+
+    let mut ack = [0u8; 1];
+    recv_exact(stream, &mut ack);
+    assert_eq!(ack[0], BULK_UPLOAD_ACK);
+    send_all(stream, &[BULK_DOWNLOAD_GO]);
 
     let download_start = time::Instant::now();
     recv_pattern(stream, total, chunk_size, SERVER_SEED);

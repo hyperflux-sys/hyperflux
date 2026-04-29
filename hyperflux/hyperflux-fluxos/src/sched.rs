@@ -1741,6 +1741,9 @@ impl Scheduler {
 
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
                 crate::net::poll();
+                if !self.check_idle() {
+                    continue;
+                }
                 let blocked_threads = self.blocked_threads.load(Ordering::Acquire);
                 let external_io_blocked = self.external_io_blocked_threads.load(Ordering::Acquire);
                 if blocked_threads > 0
@@ -1761,6 +1764,9 @@ impl Scheduler {
             }
 
             crate::net::poll();
+            if !self.check_idle() {
+                continue;
+            }
             self.voluntary_yield();
         }
     }

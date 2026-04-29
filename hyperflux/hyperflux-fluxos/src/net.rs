@@ -28,7 +28,7 @@ use hyperflux_common::{
     NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceState, NetDeviceStatus,
     NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, layout::net_region_base,
 };
-use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
@@ -115,6 +115,19 @@ struct SharedMemDevice {
     mtu: u16,
 }
 
+/// A single smoltcp poll emits at most one egress packet per socket. Keep a
+/// bounded Caladan-style drain budget so bulk TCP progress batches without
+/// turning idle waits back into runnable spin.
+const PACKET_STACK_POLL_BUDGET: usize = 64;
+
+/// smoltcp uses this value to cap TCP advertised windows. Advertising one
+/// packet made bulk transfers run as one-MSS-per-wake despite a 256-slot ring.
+const PACKET_DEVICE_MAX_BURST: usize = (NET_DESC_RING_LEN as usize) / 2;
+
+/// Keep enough TCP data in flight to amortize zero-core wake and same-host
+/// switching latency. 16 KiB made bulk throughput sensitive to one wake cycle.
+const PACKET_TCP_BUFFER_BYTES: usize = 64 * 1024;
+
 struct SharedMemRxToken {
     data: Vec<u8>,
 }
@@ -149,7 +162,7 @@ impl Device for SharedMemDevice {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.max_transmission_unit = self.mtu as usize + 14;
-        caps.max_burst_size = Some(1);
+        caps.max_burst_size = Some(PACKET_DEVICE_MAX_BURST);
         caps.medium = Medium::Ethernet;
         caps
     }
@@ -318,12 +331,20 @@ impl PacketStack {
         }
     }
 
-    fn poll(&mut self) {
-        let _ = self
-            .iface
-            .poll(smol_now(), &mut self.device, &mut self.sockets);
+    fn poll(&mut self) -> bool {
+        let mut made_progress = false;
+        for _ in 0..PACKET_STACK_POLL_BUDGET {
+            match self
+                .iface
+                .poll(smol_now(), &mut self.device, &mut self.sockets)
+            {
+                PollResult::None => break,
+                PollResult::SocketStateChanged => made_progress = true,
+            }
+        }
         self.signal_readiness();
         self.publish_timer_deadline();
+        made_progress
     }
 
     fn publish_timer_deadline(&mut self) {
@@ -406,8 +427,8 @@ impl PacketStack {
     }
 
     fn add_tcp_socket(&mut self) -> SocketHandle {
-        let rx_buffer = tcp::SocketBuffer::new(vec![0u8; 16 * 1024]);
-        let tx_buffer = tcp::SocketBuffer::new(vec![0u8; 16 * 1024]);
+        let rx_buffer = tcp::SocketBuffer::new(vec![0u8; PACKET_TCP_BUFFER_BYTES]);
+        let tx_buffer = tcp::SocketBuffer::new(vec![0u8; PACKET_TCP_BUFFER_BYTES]);
         self.sockets.add(tcp::Socket::new(rx_buffer, tx_buffer))
     }
 
@@ -1579,14 +1600,11 @@ fn packet_config_from_boot_env() -> Option<PacketNetConfig> {
     })
 }
 
-pub fn poll() {
+pub fn poll() -> bool {
     if !packet_mode_active() {
-        return;
+        return false;
     }
-    let _ = with_packet_stack(|stack| {
-        stack.poll();
-        Ok(())
-    });
+    with_packet_stack(|stack| Ok(stack.poll())).unwrap_or(false)
 }
 
 pub(crate) fn has_due_timer() -> bool {
