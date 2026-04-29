@@ -28,7 +28,11 @@ pub struct PacketServiceStats {
     pub dropped_frames: u64,
     pub dropped_bytes: u64,
     pub wake_callbacks: u64,
+    pub rx_wake_callbacks: u64,
     pub tx_space_wake_callbacks: u64,
+    pub rx_wake_suppressed: u64,
+    pub tx_space_wake_suppressed: u64,
+    pub wake_interest_invalid_snapshots: u64,
     pub last_external_rx_dst_mac: Option<[u8; 6]>,
     pub last_external_rx_ethertype: Option<u16>,
     pub last_ignored_dst_mac: Option<[u8; 6]>,
@@ -94,15 +98,32 @@ impl PacketService {
     pub fn poll_once(&mut self, budget_per_vm: usize) {
         let vm_ids: Vec<_> = self.vms.keys().copied().collect();
         for vm_id in vm_ids {
-            let Some((frames, wake_callback)) = self.vms.get(&vm_id).map(|vm| {
-                let frames = vm.backend.lock().unwrap().drain_packet_tx(budget_per_vm);
-                let wake_callback = (!frames.is_empty())
-                    .then(|| vm.wake_callback.as_ref().cloned())
-                    .flatten();
-                (frames, wake_callback)
-            }) else {
+            let Some((frames, wake_callback, wake_snapshot_valid)) =
+                self.vms.get(&vm_id).map(|vm| {
+                    let mut backend = vm.backend.lock().unwrap();
+                    let frames = backend.drain_packet_tx(budget_per_vm);
+                    let wake_interest =
+                        (!frames.is_empty()).then(|| backend.wake_interest_snapshot());
+                    let wake_snapshot_valid =
+                        wake_interest.as_ref().map(|snapshot| snapshot.is_some());
+                    let wake_callback = wake_interest
+                        .flatten()
+                        .filter(|interest| interest.has_tx_interest())
+                        .and_then(|_| vm.wake_callback.as_ref().cloned());
+                    (frames, wake_callback, wake_snapshot_valid)
+                })
+            else {
                 continue;
             };
+            if let Some(snapshot_valid) = wake_snapshot_valid {
+                if !snapshot_valid {
+                    self.stats.wake_interest_invalid_snapshots =
+                        self.stats.wake_interest_invalid_snapshots.saturating_add(1);
+                } else if wake_callback.is_none() {
+                    self.stats.tx_space_wake_suppressed =
+                        self.stats.tx_space_wake_suppressed.saturating_add(1);
+                }
+            }
             if let Some(wake_callback) = wake_callback {
                 wake_callback();
                 self.stats.wake_callbacks = self.stats.wake_callbacks.saturating_add(1);
@@ -232,13 +253,29 @@ impl PacketService {
             self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
             return;
         };
-        let delivered = vm.backend.lock().unwrap().push_packet_rx(frame);
+        let (delivered, wake_callback, wake_snapshot_valid) = {
+            let mut backend = vm.backend.lock().unwrap();
+            let delivered = backend.push_packet_rx(frame);
+            let wake_interest = delivered.then(|| backend.wake_interest_snapshot());
+            let wake_snapshot_valid = wake_interest.as_ref().map(|snapshot| snapshot.is_some());
+            let wake_callback = wake_interest
+                .flatten()
+                .filter(|interest| interest.has_rx_interest())
+                .and_then(|_| vm.wake_callback.as_ref().cloned());
+            (delivered, wake_callback, wake_snapshot_valid)
+        };
         if delivered {
             self.stats.vm_rx_frames = self.stats.vm_rx_frames.saturating_add(1);
             self.stats.vm_rx_bytes = self.stats.vm_rx_bytes.saturating_add(frame.len() as u64);
-            if let Some(wake_callback) = vm.wake_callback.as_ref() {
+            if let Some(wake_callback) = wake_callback.as_ref() {
                 wake_callback();
                 self.stats.wake_callbacks = self.stats.wake_callbacks.saturating_add(1);
+                self.stats.rx_wake_callbacks = self.stats.rx_wake_callbacks.saturating_add(1);
+            } else if wake_snapshot_valid == Some(true) {
+                self.stats.rx_wake_suppressed = self.stats.rx_wake_suppressed.saturating_add(1);
+            } else if wake_snapshot_valid == Some(false) {
+                self.stats.wake_interest_invalid_snapshots =
+                    self.stats.wake_interest_invalid_snapshots.saturating_add(1);
             }
         } else {
             self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
@@ -337,6 +374,23 @@ mod tests {
         (mem, backend)
     }
 
+    fn set_wake_interest(mem: &mut AlignedMem, rx_waiters: u32, tx_waiters: u32) {
+        unsafe {
+            std::ptr::write_volatile(
+                mem.as_mut_ptr()
+                    .add(hyperflux_common::NET_WAKE_INTEREST_OFFSET as usize)
+                    .cast::<hyperflux_common::NetWakeInterest>(),
+                hyperflux_common::NetWakeInterest {
+                    generation: 2,
+                    rx_waiters,
+                    tx_waiters,
+                    arm_count: (rx_waiters + tx_waiters) as u64,
+                    ..hyperflux_common::NetWakeInterest::new()
+                },
+            );
+        }
+    }
+
     fn ethernet_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload_len: usize) -> Vec<u8> {
         let mut frame = Vec::with_capacity(14 + payload_len);
         frame.extend_from_slice(&dst);
@@ -380,7 +434,8 @@ mod tests {
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
         let (_mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
-        let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
+        let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
+        set_wake_interest(&mut mem_b, 1, 0);
         let wake_count = Arc::new(AtomicUsize::new(0));
         let wake_observer = Arc::clone(&wake_count);
         let wake_callback: NetWakeCallback = Arc::new(move || {
@@ -417,7 +472,49 @@ mod tests {
         assert_eq!(stats.external_tx_frames, 0);
         assert_eq!(stats.dropped_frames, 0);
         assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(stats.rx_wake_callbacks, 1);
         assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn same_host_unicast_suppresses_wake_without_rx_interest() {
+        let mut service = PacketService::default();
+        let mac_a = [2, 0, 0, 0, 0, 2];
+        let mac_b = [2, 0, 0, 0, 0, 3];
+        let (_mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
+        let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_observer = Arc::clone(&wake_count);
+        let wake_callback: NetWakeCallback = Arc::new(move || {
+            wake_observer.fetch_add(1, Ordering::SeqCst);
+        });
+
+        service
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .expect("register source VM");
+        service
+            .register_vm(
+                2,
+                packet_config(0x0a00_0003, mac_b),
+                backend_b,
+                Some(wake_callback),
+            )
+            .expect("register target VM");
+
+        service.route_from_vm(
+            1,
+            GuestPacketFrame {
+                data: ethernet_frame(mac_b, mac_a, 0x0800, 64),
+                flags: 0,
+                queue_id: 0,
+            },
+        );
+        let stats = service.stats();
+
+        assert_eq!(stats.vm_rx_frames, 1);
+        assert_eq!(stats.wake_callbacks, 0);
+        assert_eq!(stats.rx_wake_suppressed, 1);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -425,6 +522,7 @@ mod tests {
         let mut service = PacketService::default();
         let mac = [2, 0, 0, 0, 0, 2];
         let (mut mem, backend) = packet_backend(packet_config(0x0a00_0002, mac));
+        set_wake_interest(&mut mem, 0, 1);
         let wake_count = Arc::new(AtomicUsize::new(0));
         let wake_observer = Arc::clone(&wake_count);
         let wake_callback: NetWakeCallback = Arc::new(move || {

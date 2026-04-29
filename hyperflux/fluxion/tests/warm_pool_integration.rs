@@ -361,7 +361,7 @@ fn test_memory_zeroed_after_release() {
     dirty_header.packet_slot_count = 0x8182_8384;
     dirty_header.tx_packet_slots = 0x9192_9394;
     dirty_header.rx_packet_slots = 0xA1A2_A3A4;
-    dirty_header._reserved = [0x99; 4];
+    dirty_header.wake_interest_offset = 0xB1B2_B3B4;
     *net_header = dirty_header;
     for offset in [
         NET_COMMAND_RING_OFFSET,

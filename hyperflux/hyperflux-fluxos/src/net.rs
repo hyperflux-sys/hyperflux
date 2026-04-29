@@ -24,9 +24,11 @@ use core::sync::atomic::{self, AtomicU8, AtomicU64, Ordering};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
     NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_MAX_CONNS,
-    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NetCmdKind, NetCommand, NetCompletion,
+    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_WAKE_INTEREST_OFFSET,
+    NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion,
     NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceState, NetDeviceStatus,
-    NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, layout::net_region_base,
+    NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
+    layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -52,6 +54,9 @@ static TX_LOCK: Mutex<()> = Mutex::new(());
 /// call `try_recv` on different vCPUs after work stealing; the shared RX ring
 /// tail is single-consumer state and must be advanced by one pump at a time.
 static RX_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialize guest-owned wake-interest updates observed by Fluxion.
+static PACKET_WAKE_INTEREST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Guest-local networking state.
 static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
@@ -609,6 +614,65 @@ fn device_status_ptr() -> *mut NetDeviceStatus {
 }
 
 #[inline]
+fn wake_interest_ptr() -> *mut NetWakeInterest {
+    (net_base() + NET_WAKE_INTEREST_OFFSET) as *mut NetWakeInterest
+}
+
+fn update_packet_wake_interest(bits: u32, arm: bool) {
+    if !packet_mode_active() {
+        return;
+    }
+
+    let _guard = PACKET_WAKE_INTEREST_LOCK.lock();
+    unsafe {
+        let mut interest = ptr::read_volatile(wake_interest_ptr());
+        if interest.abi_version != NET_ABI_VERSION {
+            interest = NetWakeInterest::new();
+        }
+
+        if bits & NET_WAKE_INTEREST_RX != 0 {
+            interest.rx_waiters = if arm {
+                interest.rx_waiters.saturating_add(1)
+            } else {
+                interest.rx_waiters.saturating_sub(1)
+            };
+        }
+        if bits & NET_WAKE_INTEREST_TX != 0 {
+            interest.tx_waiters = if arm {
+                interest.tx_waiters.saturating_add(1)
+            } else {
+                interest.tx_waiters.saturating_sub(1)
+            };
+        }
+        if arm {
+            interest.arm_count = interest.arm_count.saturating_add(1);
+        } else {
+            interest.clear_count = interest.clear_count.saturating_add(1);
+        }
+        interest.generation = interest.generation.wrapping_add(1);
+        atomic::fence(Ordering::Release);
+        ptr::write_volatile(wake_interest_ptr(), interest);
+    }
+}
+
+struct PacketWakeInterestGuard {
+    bits: u32,
+}
+
+impl PacketWakeInterestGuard {
+    fn arm(bits: u32) -> Self {
+        update_packet_wake_interest(bits, true);
+        Self { bits }
+    }
+}
+
+impl Drop for PacketWakeInterestGuard {
+    fn drop(&mut self) {
+        update_packet_wake_interest(self.bits, false);
+    }
+}
+
+#[inline]
 fn command_ring_header() -> *mut NetQueueHeader {
     let offset = unsafe { ptr::read_volatile(&(*region_header()).command_ring_offset) as u64 };
     (net_base() + offset) as *mut NetQueueHeader
@@ -1034,6 +1098,24 @@ fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
     })?;
 
     loop {
+        let result = with_packet_stack(|stack| {
+            stack.poll();
+            let handle = stack.stream_handle(stream_id)?;
+            let socket = stack.sockets.get::<tcp::Socket>(handle);
+            if socket.state() == tcp::State::Established {
+                Ok(Some(()))
+            } else if !socket.is_active() {
+                Err(NetError::ConnectionRefused)
+            } else {
+                Ok(None)
+            }
+        })?;
+        if result.is_some() {
+            return Ok(TcpStream::packet(stream_id));
+        }
+
+        let _interest =
+            PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
         let observed = waiters.connect_ready.snapshot();
         let result = with_packet_stack(|stack| {
             stack.poll();
@@ -1064,14 +1146,25 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
     while !remaining.is_empty() {
         let chunk_len = core::cmp::min(remaining.len(), NET_PACKET_BUF_SIZE);
         loop {
-            let observed = waiters.tx_ready.snapshot();
             match packet_stream_try_send(stream_id, &remaining[..chunk_len])? {
                 Some(written) => {
                     sent += written;
                     remaining = &remaining[written..];
                     break;
                 }
-                None => waiters.tx_ready.wait_for_change(observed),
+                None => {
+                    let _interest =
+                        PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
+                    let observed = waiters.tx_ready.snapshot();
+                    match packet_stream_try_send(stream_id, &remaining[..chunk_len])? {
+                        Some(written) => {
+                            sent += written;
+                            remaining = &remaining[written..];
+                            break;
+                        }
+                        None => waiters.tx_ready.wait_for_change(observed),
+                    }
+                }
             }
         }
     }
@@ -1107,10 +1200,17 @@ fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError>
     }
     let waiters = packet_stream_waiters(stream_id)?;
     loop {
-        let observed = waiters.rx_ready.snapshot();
         match packet_stream_try_recv(stream_id, buf)? {
             Some(read) => return Ok(read),
-            None => waiters.rx_ready.wait_for_change(observed),
+            None => {
+                let _interest =
+                    PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
+                let observed = waiters.rx_ready.snapshot();
+                match packet_stream_try_recv(stream_id, buf)? {
+                    Some(read) => return Ok(read),
+                    None => waiters.rx_ready.wait_for_change(observed),
+                }
+            }
         }
     }
 }
@@ -1171,10 +1271,17 @@ fn packet_listener_try_accept(listener_id: u32) -> Result<Option<TcpStream>, Net
 fn packet_listener_accept(listener_id: u32) -> Result<TcpStream, NetError> {
     let waiters = packet_listener_waiters(listener_id)?;
     loop {
-        let observed = waiters.accept_ready.snapshot();
         match packet_listener_try_accept(listener_id)? {
             Some(stream) => return Ok(stream),
-            None => waiters.accept_ready.wait_for_change(observed),
+            None => {
+                let _interest =
+                    PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
+                let observed = waiters.accept_ready.snapshot();
+                match packet_listener_try_accept(listener_id)? {
+                    Some(stream) => return Ok(stream),
+                    None => waiters.accept_ready.wait_for_change(observed),
+                }
+            }
         }
     }
 }
@@ -1656,6 +1763,7 @@ pub fn init_net(memory_size: u64) {
                 NetDeviceStatus::new(NetDeviceState::Ready, NET_DEFAULT_MTU),
             );
         }
+        ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());
 
         ptr::write_volatile(
             command_ring_header(),

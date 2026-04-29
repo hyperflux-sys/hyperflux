@@ -13,13 +13,14 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use hyperflux_common::{
-    NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT, NET_CTRL_RING_LEN,
-    NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT,
-    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_REGION_SIZE, NET_RX_PACKET_BASE_IDX,
-    NET_RX_QUEUE_OFFSET, NET_TX_PACKET_SLOTS, NET_TX_QUEUE_OFFSET, NetCmdKind, NetCommand,
-    NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig,
-    NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode, NetPacketDesc,
-    NetQueueHeader, NetRegionHeader, PKT_FLAG_FIN, PKT_FLAG_RST, layout::net_region_base,
+    NET_ABI_VERSION, NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT,
+    NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET,
+    NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_REGION_SIZE,
+    NET_RX_PACKET_BASE_IDX, NET_RX_QUEUE_OFFSET, NET_TX_PACKET_SLOTS, NET_TX_QUEUE_OFFSET,
+    NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
+    NetConnEntry, NetConnState, NetDesc, NetDeviceConfig, NetDeviceState, NetDeviceStatus,
+    NetError as GuestNetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader,
+    NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST, layout::net_region_base,
 };
 
 use crate::vm::{VmNetConfig, VmNetMode};
@@ -568,6 +569,27 @@ impl NetBackend {
         Some(unsafe { ptr::read_volatile(self.device_status_ptr()) })
     }
 
+    pub fn wake_interest_snapshot(&self) -> Option<NetWakeInterest> {
+        if !self.enabled || self.mode != VmNetMode::Packet {
+            return None;
+        }
+
+        for _ in 0..3 {
+            let generation_before =
+                unsafe { ptr::read_volatile(&(*self.wake_interest_ptr()).generation) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let snapshot = unsafe { ptr::read_volatile(self.wake_interest_ptr()) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let generation_after =
+                unsafe { ptr::read_volatile(&(*self.wake_interest_ptr()).generation) };
+            if generation_before == generation_after && snapshot.abi_version == NET_ABI_VERSION {
+                return Some(snapshot);
+            }
+        }
+
+        None
+    }
+
     fn init_shared_region(&self) {
         if !self.enabled {
             return;
@@ -587,6 +609,7 @@ impl NetBackend {
                     self.device_config.mtu,
                 ),
             );
+            ptr::write_volatile(self.wake_interest_ptr(), NetWakeInterest::new());
             ptr::write_volatile(self.command_ring(), NetQueueHeader::new(NET_CTRL_RING_LEN));
             ptr::write_volatile(
                 self.completion_ring(),
@@ -634,6 +657,11 @@ impl NetBackend {
     #[inline]
     fn device_status_ptr(&self) -> *mut NetDeviceStatus {
         self.guest_ptr(self.net_region_base + NET_DEVICE_STATUS_OFFSET)
+    }
+
+    #[inline]
+    fn wake_interest_ptr(&self) -> *mut NetWakeInterest {
+        self.guest_ptr(self.net_region_base + NET_WAKE_INTEREST_OFFSET)
     }
 
     #[inline]
@@ -1852,6 +1880,10 @@ mod tests {
                 NetQueueHeader::new(NET_CTRL_RING_LEN),
             );
             ptr::write(
+                base.add(NET_WAKE_INTEREST_OFFSET as usize) as *mut NetWakeInterest,
+                NetWakeInterest::new(),
+            );
+            ptr::write(
                 base.add(NET_TX_QUEUE_OFFSET as usize) as *mut NetQueueHeader,
                 NetQueueHeader::new(NET_DESC_RING_LEN),
             );
@@ -1891,6 +1923,39 @@ mod tests {
         assert_eq!(config.mac, [2, 0, 0, 0, 0, 2]);
         assert_eq!(status.state(), NetDeviceState::LinkUp);
         assert_eq!(status.link_up, 1);
+        assert_eq!(
+            backend.wake_interest_snapshot(),
+            Some(NetWakeInterest::new())
+        );
+    }
+
+    #[test]
+    fn test_packet_backend_reads_guest_wake_interest() {
+        let mut mem = AlignedMem::new();
+        let backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+
+        unsafe {
+            ptr::write_volatile(
+                backend.wake_interest_ptr(),
+                NetWakeInterest {
+                    generation: 2,
+                    rx_waiters: 1,
+                    tx_waiters: 3,
+                    arm_count: 4,
+                    ..NetWakeInterest::new()
+                },
+            );
+        }
+
+        let snapshot = backend
+            .wake_interest_snapshot()
+            .expect("wake interest snapshot");
+        assert!(snapshot.has_rx_interest());
+        assert!(snapshot.has_tx_interest());
+        assert_eq!(snapshot.rx_waiters, 1);
+        assert_eq!(snapshot.tx_waiters, 3);
+        assert_eq!(snapshot.arm_count, 4);
     }
 
     #[test]

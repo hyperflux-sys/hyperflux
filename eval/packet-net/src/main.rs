@@ -1360,7 +1360,11 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "dropped_frames",
         "dropped_bytes",
         "wake_callbacks",
+        "rx_wake_callbacks",
         "tx_space_wake_callbacks",
+        "rx_wake_suppressed",
+        "tx_space_wake_suppressed",
+        "wake_interest_invalid_snapshots",
     ];
     let mut map = serde_json::Map::new();
     for key in keys {

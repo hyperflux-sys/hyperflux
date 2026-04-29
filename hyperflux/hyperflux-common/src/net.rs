@@ -10,6 +10,7 @@
 //! - one host-owned connection table
 //! - one packet-device config block
 //! - one packet-device status block
+//! - one guest-owned wake-interest block
 //! - one shared packet arena with fixed-size buffer slots
 //!
 //! `Packet` is the primary Caladan-style path: FluxOS owns TCP/IP state and
@@ -56,6 +57,12 @@ pub const NET_RX_PACKET_SLOTS: u32 = NET_DESC_RING_LEN;
 
 /// Total number of packet buffers in the shared arena.
 pub const NET_PACKET_SLOT_COUNT: u32 = NET_TX_PACKET_SLOTS + NET_RX_PACKET_SLOTS;
+
+/// Wake-interest bit for packet RX readiness.
+pub const NET_WAKE_INTEREST_RX: u32 = 1 << 0;
+
+/// Wake-interest bit for packet TX-space readiness.
+pub const NET_WAKE_INTEREST_TX: u32 = 1 << 1;
 
 const fn align_up(value: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
@@ -167,7 +174,7 @@ pub struct NetRegionHeader {
     pub packet_slot_count: u32,
     pub tx_packet_slots: u32,
     pub rx_packet_slots: u32,
-    pub _reserved: [u8; 4],
+    pub wake_interest_offset: u32,
 }
 
 impl NetRegionHeader {
@@ -193,7 +200,7 @@ impl NetRegionHeader {
             packet_slot_count: NET_PACKET_SLOT_COUNT,
             tx_packet_slots: NET_TX_PACKET_SLOTS,
             rx_packet_slots: NET_RX_PACKET_SLOTS,
-            _reserved: [0u8; 4],
+            wake_interest_offset: NET_WAKE_INTEREST_OFFSET as u32,
         }
     }
 
@@ -343,6 +350,52 @@ impl NetDeviceStatus {
 impl Default for NetDeviceStatus {
     fn default() -> Self {
         Self::new(NetDeviceState::Down, NET_DEFAULT_MTU)
+    }
+}
+
+/// Guest-published packet wake interest.
+///
+/// FluxOS increments the waiter counters only while a user thread is parked on
+/// packet I/O readiness. Fluxion reads this block before invoking the VM-level
+/// network wake path, avoiding wake traffic for packets an already-active guest
+/// can process without host intervention.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetWakeInterest {
+    pub abi_version: u32,
+    pub generation: u32,
+    pub rx_waiters: u32,
+    pub tx_waiters: u32,
+    pub arm_count: u64,
+    pub clear_count: u64,
+    pub _reserved: [u8; 32],
+}
+
+impl NetWakeInterest {
+    pub const fn new() -> Self {
+        Self {
+            abi_version: NET_ABI_VERSION,
+            generation: 0,
+            rx_waiters: 0,
+            tx_waiters: 0,
+            arm_count: 0,
+            clear_count: 0,
+            _reserved: [0u8; 32],
+        }
+    }
+
+    pub const fn has_rx_interest(&self) -> bool {
+        self.rx_waiters > 0
+    }
+
+    pub const fn has_tx_interest(&self) -> bool {
+        self.tx_waiters > 0
+    }
+}
+
+impl Default for NetWakeInterest {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -678,6 +731,10 @@ pub const NET_DEVICE_STATUS_OFFSET: u64 = align_up(
     64,
 );
 pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
+    NET_WAKE_INTEREST_OFFSET + core::mem::size_of::<NetWakeInterest>() as u64,
+    64,
+);
+pub const NET_WAKE_INTEREST_OFFSET: u64 = align_up(
     NET_DEVICE_STATUS_OFFSET + core::mem::size_of::<NetDeviceStatus>() as u64,
     64,
 );
@@ -719,6 +776,11 @@ pub const fn device_config_base() -> u64 {
 #[inline]
 pub const fn device_status_base() -> u64 {
     NET_REGION_BASE + NET_DEVICE_STATUS_OFFSET
+}
+
+#[inline]
+pub const fn wake_interest_base() -> u64 {
+    NET_REGION_BASE + NET_WAKE_INTEREST_OFFSET
 }
 
 #[inline]
@@ -786,6 +848,7 @@ pub const fn packet_buf_addr(buf_idx: u32) -> u64 {
 const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceConfig>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceStatus>() == 128);
+const _: () = assert!(core::mem::size_of::<NetWakeInterest>() == 64);
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);
@@ -834,6 +897,7 @@ mod tests {
         assert_ne!(header.flags & NET_REGION_FLAG_HAS_DEVICE_CONFIG, 0);
         assert_eq!(header.device_config_offset as u64, NET_DEVICE_CONFIG_OFFSET);
         assert_eq!(header.device_status_offset as u64, NET_DEVICE_STATUS_OFFSET);
+        assert_eq!(header.wake_interest_offset as u64, NET_WAKE_INTEREST_OFFSET);
     }
 
     #[test]
@@ -853,10 +917,22 @@ mod tests {
     }
 
     #[test]
+    fn test_wake_interest_defaults_to_no_waiters() {
+        let interest = NetWakeInterest::new();
+        assert_eq!(interest.abi_version, NET_ABI_VERSION);
+        assert_eq!(interest.generation, 0);
+        assert_eq!(interest.rx_waiters, 0);
+        assert_eq!(interest.tx_waiters, 0);
+        assert!(!interest.has_rx_interest());
+        assert!(!interest.has_tx_interest());
+    }
+
+    #[test]
     fn test_offsets_are_monotonic() {
         assert!(NET_REGION_HEADER_OFFSET < NET_DEVICE_CONFIG_OFFSET);
         assert!(NET_DEVICE_CONFIG_OFFSET < NET_DEVICE_STATUS_OFFSET);
-        assert!(NET_DEVICE_STATUS_OFFSET < NET_COMMAND_RING_OFFSET);
+        assert!(NET_DEVICE_STATUS_OFFSET < NET_WAKE_INTEREST_OFFSET);
+        assert!(NET_WAKE_INTEREST_OFFSET < NET_COMMAND_RING_OFFSET);
         assert!(NET_COMMAND_RING_OFFSET < NET_COMPLETION_RING_OFFSET);
         assert!(NET_COMPLETION_RING_OFFSET < NET_TX_QUEUE_OFFSET);
         assert!(NET_TX_QUEUE_OFFSET < NET_RX_QUEUE_OFFSET);
