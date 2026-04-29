@@ -229,6 +229,12 @@ pub struct Dataplane {
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
     /// VMs with pending network-driven wake requests.
     pub pending_network_wakes: HashSet<VmId>,
+    /// Due guest runtime deadlines observed by the dataplane.
+    pub runtime_timer_due_observations: u64,
+    /// Zero-core VM wake requests enqueued from due runtime deadlines.
+    pub runtime_timer_wake_enqueues: u64,
+    /// Runtime-deadline snapshots ignored because the guest ABI was invalid.
+    pub runtime_timer_invalid_snapshots: u64,
     /// Packet-mode local switch and external-backend queue.
     pub packet_service: PacketService,
     /// Optional DPDK packet backend for Packet external I/O.
@@ -365,6 +371,9 @@ impl Dataplane {
             net_wake_tx: config.net_wake_tx,
             net_wake_rx: config.net_wake_rx,
             pending_network_wakes: HashSet::new(),
+            runtime_timer_due_observations: 0,
+            runtime_timer_wake_enqueues: 0,
+            runtime_timer_invalid_snapshots: 0,
             packet_service: PacketService::default(),
             #[cfg(feature = "dpdk-net")]
             dpdk_backend: config.dpdk_backend,
@@ -615,6 +624,7 @@ impl Dataplane {
             // grabbing a free core ahead of the allocator.
             self.packet_service.poll_once(64);
             self.poll_packet_backend();
+            self.process_runtime_deadline_wakes();
             self.process_network_wake_events();
 
             // 2. Clean up stopped VMs
@@ -1317,6 +1327,11 @@ impl Dataplane {
             "last_dropped_dst_mac": packet_stats.last_dropped_dst_mac.map(format_mac),
             "last_dropped_ethertype": packet_stats.last_dropped_ethertype,
         });
+        let runtime_deadlines = serde_json::json!({
+            "due_observations": self.runtime_timer_due_observations,
+            "wake_enqueues": self.runtime_timer_wake_enqueues,
+            "invalid_snapshots": self.runtime_timer_invalid_snapshots,
+        });
 
         ApiResponse::ok_with_data(
             "Fluxion status",
@@ -1339,6 +1354,7 @@ impl Dataplane {
                 "donor_restore_recovered_total": self.donor_restore_stats.recovered_total,
                 "donor_restore_fault_total": self.donor_restore_stats.fault_total,
                 "packet_service": packet_service,
+                "runtime_deadlines": runtime_deadlines,
                 "packet_vms": packet_vms,
                 "dpdk": dpdk_stats,
             }),
@@ -1464,6 +1480,57 @@ impl Dataplane {
             reactor.unregister_vm(vm_id as u64);
         }
         self.pending_network_wakes.remove(&vm_id);
+    }
+
+    #[doc(hidden)]
+    pub fn process_runtime_deadline_wakes(&mut self) {
+        let host_now_tsc = host_tsc_now_fence();
+        for vm_idx in 0..self.vms.len() {
+            if self.vms[vm_idx].status != VmStatus::Running
+                || self.vms[vm_idx].config.net.mode != hyperflux_vmm::VmNetMode::Packet
+            {
+                continue;
+            }
+
+            let Some(snapshot) = self.vms[vm_idx]
+                .control
+                .try_read_runtime_deadline_snapshot()
+            else {
+                self.runtime_timer_invalid_snapshots =
+                    self.runtime_timer_invalid_snapshots.wrapping_add(1);
+                continue;
+            };
+            if snapshot.no_deadline() {
+                continue;
+            }
+
+            let tsc_offset = self.vms[vm_idx]
+                .vm
+                .tsc_offsets()
+                .first()
+                .copied()
+                .unwrap_or_default();
+            let guest_now = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
+            if snapshot.next_deadline_guest_tsc > guest_now {
+                continue;
+            }
+
+            self.runtime_timer_due_observations =
+                self.runtime_timer_due_observations.wrapping_add(1);
+            let has_active_vcpu = (0..self.vms[vm_idx].control.num_vcpus()).any(|vcpu_id| {
+                matches!(
+                    self.vms[vm_idx].control.vcpu_state(vcpu_id),
+                    VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
+                )
+            });
+            if has_active_vcpu {
+                continue;
+            }
+
+            if self.pending_network_wakes.insert(self.vms[vm_idx].id) {
+                self.runtime_timer_wake_enqueues = self.runtime_timer_wake_enqueues.wrapping_add(1);
+            }
+        }
     }
 
     #[doc(hidden)]

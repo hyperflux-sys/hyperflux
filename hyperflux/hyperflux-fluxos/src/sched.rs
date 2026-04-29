@@ -1746,7 +1746,7 @@ impl Scheduler {
                 if blocked_threads > 0
                     && blocked_threads == external_io_blocked
                     && self.sleep_head.is_null()
-                    && !crate::net::has_pending_timer()
+                    && !crate::net::has_due_timer()
                 {
                     self.voluntary_yield();
                     continue;

@@ -32,7 +32,7 @@ Unix socket control server:
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
 - `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
-- `Info.packet_service` and `Info.packet_vms` expose Packet counters, per-VM ring high-water marks, drops, invalid descriptors, RX and TX-space wake callbacks, and DPDK-facing byte counters for the packet-net harness.
+- `Info.packet_service`, `Info.packet_vms`, and `Info.runtime_deadlines` expose Packet counters, per-VM ring high-water marks, drops, invalid descriptors, RX/TX-space wake callbacks, runtime timer wake enqueues, and DPDK-facing byte counters for the packet-net harness.
 - `Create` now accepts host-side scheduling knobs:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)
@@ -64,6 +64,7 @@ Caladan-style dataplane polling loop:
 - VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`
 - `cmd_bench_metrics()` reports the canonical cold/warm comparison interval as active create work + host boot-prep work + guest boot work, and includes warm-path provenance so non-canonical warm samples can be bucketed separately
 - Emits coarse `allocation_snapshot` telemetry through the same unified sink as harvest events so colocation analysis can correlate LC latency and BE throughput with actual per-VM active-core residency over time
+- Scans Packet VMs' guest-owned `RuntimeDeadlineBlock` snapshots. A due deadline on a zero-core VM is converted into the same scheduler-owned external wake path as Packet RX; future deadlines do not keep a vCPU active.
 
 ### managed_vm.rs
 

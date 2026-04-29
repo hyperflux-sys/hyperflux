@@ -36,6 +36,7 @@ Busy-poll shared-memory control plane for vCPU coordination.
 - `request_park(id)` / `activate(id)` / `activate_on_core(id, core_id)` / `deactivate(id)` - State transitions
 - `needs_explicit_wake(id)` / `is_reclaim_safe_for_transfer(id)` / `is_voluntary_idle(id)` - Semantic helpers that keep policy logic from matching raw `Yielded` / `Parked` spellings directly
 - `read_metrics_snapshot(id)` - Read a named `VcpuControlMetrics` snapshot via volatile reads from shared `VcpuControlBlock`
+- `read_runtime_deadline_snapshot()` / `try_read_runtime_deadline_snapshot()` - Read the guest-owned runtime-deadline block used for Packet TCP timer wakes; the fallible form ignores ABI mismatches for dataplane polling.
 - `read_metrics(id)` - Compatibility helper returning `(runqueue_depth, queue_delay_ns, yield_count, steal_count)`
 - `bounded_wait_park_ack(id, timeout)` - Tight-loop poll for guest `ParkAck` with configurable timeout
 - `handle_io_status(vcpu_id, status_byte)` - Process guest I/O port writes (CONTROL_PORT)

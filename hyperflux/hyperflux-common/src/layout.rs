@@ -32,6 +32,9 @@
 //!         0x000D_0000 ├────────────────────────────────────────────┤ ← RUNTIME_CAPACITY_BASE
 //!                     │ Host-owned runtime-capacity block          │
 //!                     │ (stable live-capacity snapshot for guest)  │ 64 B
+//!         0x000D_0040 ├────────────────────────────────────────────┤ ← RUNTIME_DEADLINE_BASE
+//!                     │ Guest-owned runtime-deadline block         │
+//!                     │ (host-visible timer wake deadlines)        │ 64 B
 //!                     │                                            │
 //!         0x000D_1000 ├────────────────────────────────────────────┤ ← BOOT_CONFIG_BASE
 //!                     │ Boot config region (args/env/blob)         │ 16 KB
@@ -235,6 +238,15 @@ const _: () = assert!(METRICS_REGION_END == GDT_ADDR);
 const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= BOOT_CONFIG_BASE);
 const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE >= GDT_ADDR + GDT_SIZE as u64);
 const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE + PAGE_SIZE as u64 <= BOOT_CONFIG_BASE);
+const _: () = assert!(
+    crate::control::RUNTIME_DEADLINE_BASE
+        == crate::control::RUNTIME_CAPACITY_BASE
+            + crate::control::RUNTIME_CAPACITY_BLOCK_SIZE as u64
+);
+const _: () = assert!(
+    crate::control::RUNTIME_DEADLINE_BASE + crate::control::RUNTIME_DEADLINE_BLOCK_SIZE as u64
+        <= BOOT_CONFIG_BASE
+);
 const _: () =
     assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE);
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);

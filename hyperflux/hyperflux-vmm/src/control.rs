@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, ControlCommand,
     ControlStatus, GuestSignal, RUNTIME_CAPACITY_ABI_VERSION, RUNTIME_CAPACITY_BASE,
-    RuntimeCapacityBlock, RuntimeCapacitySnapshot, VcpuControlBlock, VcpuControlMetrics,
-    VcpuControlTiming,
+    RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RuntimeCapacityBlock,
+    RuntimeCapacitySnapshot, RuntimeDeadlineBlock, RuntimeDeadlineSnapshot, VcpuControlBlock,
+    VcpuControlMetrics, VcpuControlTiming,
 };
 use tracing::warn;
 
@@ -226,6 +227,8 @@ pub struct ControlPlane {
     control_region: *mut u8,
     /// Raw pointer to the host-owned runtime-capacity block in VM memory.
     runtime_capacity_region: *mut RuntimeCapacityBlock,
+    /// Raw pointer to the guest-owned runtime-deadline block in VM memory.
+    runtime_deadline_region: *mut RuntimeDeadlineBlock,
     /// Number of vCPUs managed.
     num_vcpus: usize,
 }
@@ -240,6 +243,8 @@ impl ControlPlane {
         let control_region = unsafe { memory_base.add(CONTROL_PLANE_BASE as usize) };
         let runtime_capacity_region =
             unsafe { memory_base.add(RUNTIME_CAPACITY_BASE as usize) as *mut RuntimeCapacityBlock };
+        let runtime_deadline_region =
+            unsafe { memory_base.add(RUNTIME_DEADLINE_BASE as usize) as *mut RuntimeDeadlineBlock };
 
         for i in 0..num_vcpus {
             let block = unsafe {
@@ -249,6 +254,7 @@ impl ControlPlane {
         }
         unsafe {
             *runtime_capacity_region = RuntimeCapacityBlock::new();
+            *runtime_deadline_region = RuntimeDeadlineBlock::new();
         }
 
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
@@ -271,6 +277,7 @@ impl ControlPlane {
             wake_waiters,
             control_region,
             runtime_capacity_region,
+            runtime_deadline_region,
             num_vcpus,
         }
     }
@@ -285,6 +292,7 @@ impl ControlPlane {
             wake_waiters: Vec::new(),
             control_region: std::ptr::null_mut(),
             runtime_capacity_region: std::ptr::null_mut(),
+            runtime_deadline_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
     }
@@ -306,6 +314,17 @@ impl ControlPlane {
             };
             *block = VcpuControlBlock::new(i as u8);
         }
+        if !self.runtime_capacity_region.is_null() {
+            unsafe {
+                *self.runtime_capacity_region = RuntimeCapacityBlock::new();
+            }
+        }
+        if !self.runtime_deadline_region.is_null() {
+            unsafe {
+                *self.runtime_deadline_region = RuntimeDeadlineBlock::new();
+            }
+        }
+        self.refresh_runtime_capacity();
     }
 
     // --- Shared memory access (volatile reads/writes) ---
@@ -331,6 +350,25 @@ impl ControlPlane {
             "runtime-capacity ABI version mismatch"
         );
         block
+    }
+
+    #[inline(always)]
+    fn get_runtime_deadline_block(&self) -> &RuntimeDeadlineBlock {
+        let block = unsafe { &*self.runtime_deadline_region };
+        assert_eq!(
+            block.abi_version, RUNTIME_DEADLINE_ABI_VERSION,
+            "runtime-deadline ABI version mismatch"
+        );
+        block
+    }
+
+    #[inline(always)]
+    fn try_get_runtime_deadline_block(&self) -> Option<&RuntimeDeadlineBlock> {
+        if self.runtime_deadline_region.is_null() {
+            return None;
+        }
+        let block = unsafe { &*self.runtime_deadline_region };
+        (block.abi_version == RUNTIME_DEADLINE_ABI_VERSION).then_some(block)
     }
 
     /// Write a command byte to a vCPU's control block in shared memory.
@@ -688,6 +726,15 @@ impl ControlPlane {
         self.get_runtime_capacity_block().stable_snapshot()
     }
 
+    pub fn read_runtime_deadline_snapshot(&self) -> RuntimeDeadlineSnapshot {
+        self.get_runtime_deadline_block().stable_snapshot()
+    }
+
+    pub fn try_read_runtime_deadline_snapshot(&self) -> Option<RuntimeDeadlineSnapshot> {
+        self.try_get_runtime_deadline_block()
+            .map(RuntimeDeadlineBlock::stable_snapshot)
+    }
+
     /// Get the number of vCPUs managed by this control plane.
     pub fn num_vcpus(&self) -> usize {
         self.num_vcpus
@@ -1018,6 +1065,10 @@ mod tests {
         cp.read_runtime_capacity_snapshot()
     }
 
+    fn runtime_deadline(cp: &ControlPlane) -> RuntimeDeadlineSnapshot {
+        cp.read_runtime_deadline_snapshot()
+    }
+
     struct AlignedMemory {
         ptr: *mut u8,
         layout: Layout,
@@ -1049,6 +1100,7 @@ mod tests {
         assert_eq!(cp.state(0), VcpuState::Dormant);
         assert_eq!(cp.state(1), VcpuState::Dormant);
         assert_eq!(runtime_capacity(&cp), RuntimeCapacitySnapshot::default());
+        assert_eq!(runtime_deadline(&cp), RuntimeDeadlineSnapshot::default());
     }
 
     #[test]
@@ -1124,6 +1176,75 @@ mod tests {
                 generation: 4,
             }
         );
+    }
+
+    #[test]
+    fn test_runtime_deadline_snapshot_reads_guest_publication() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let block = unsafe { &*cp.runtime_deadline_region };
+
+        block.raw_generation.store(
+            RuntimeDeadlineBlock::encode_generation(4, true),
+            Ordering::Release,
+        );
+        block
+            .next_deadline_guest_tsc
+            .store(55_000, Ordering::Relaxed);
+        block.source_mask.store(
+            hyperflux_common::RUNTIME_DEADLINE_SOURCE_PACKET_TCP,
+            Ordering::Relaxed,
+        );
+        block.armed_count.store(6, Ordering::Relaxed);
+        block.fired_count.store(2, Ordering::Relaxed);
+        block.cleared_count.store(1, Ordering::Relaxed);
+        block.raw_generation.store(
+            RuntimeDeadlineBlock::encode_generation(4, false),
+            Ordering::Release,
+        );
+
+        assert_eq!(
+            runtime_deadline(&cp),
+            RuntimeDeadlineSnapshot {
+                next_deadline_guest_tsc: 55_000,
+                source_mask: hyperflux_common::RUNTIME_DEADLINE_SOURCE_PACKET_TCP,
+                armed_count: 6,
+                fired_count: 2,
+                cleared_count: 1,
+                generation: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn test_runtime_deadline_try_read_ignores_version_mismatch() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        unsafe {
+            (*cp.runtime_deadline_region).abi_version = RUNTIME_DEADLINE_ABI_VERSION + 1;
+        }
+
+        assert_eq!(cp.try_read_runtime_deadline_snapshot(), None);
+    }
+
+    #[test]
+    fn test_reinit_blocks_resets_runtime_deadline() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let block = unsafe { &*cp.runtime_deadline_region };
+
+        block
+            .next_deadline_guest_tsc
+            .store(55_000, Ordering::Relaxed);
+        block.source_mask.store(
+            hyperflux_common::RUNTIME_DEADLINE_SOURCE_PACKET_TCP,
+            Ordering::Relaxed,
+        );
+
+        cp.reinit_blocks();
+
+        assert_eq!(runtime_capacity(&cp), RuntimeCapacitySnapshot::default());
+        assert_eq!(runtime_deadline(&cp), RuntimeDeadlineSnapshot::default());
     }
 
     #[test]

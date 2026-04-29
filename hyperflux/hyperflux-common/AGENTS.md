@@ -31,6 +31,9 @@ Provides common definitions for memory layout, page table structures, control pl
 - `RUNTIME_CAPACITY_BASE`: 0xD0000 - Base address for the host-owned runtime-capacity block
 - `RUNTIME_CAPACITY_BLOCK_SIZE`: 64 bytes (cache-line aligned)
 - `RUNTIME_CAPACITY_ABI_VERSION`: 1 - Shared ABI version for the runtime-capacity block
+- `RUNTIME_DEADLINE_BASE`: 0xD0040 - Base address for the guest-owned runtime-deadline block
+- `RUNTIME_DEADLINE_BLOCK_SIZE`: 64 bytes (cache-line aligned)
+- `RUNTIME_DEADLINE_ABI_VERSION`: 1 - Shared ABI version for runtime deadline publication
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
 - `DEFAULT_VM_MEMORY_SIZE`: 0x2000000 - Default VM memory size (32MB)
 - `STACK_FRACTION`: 4 - Fraction of memory reserved for stack PDs (25%)
@@ -99,7 +102,7 @@ Provides common definitions for memory layout, page table structures, control pl
 **Constants:**
 - `CONTROL_PLANE_BASE`: 0xF0000 - Base address for vCPU control blocks
 - `CONTROL_BLOCK_SIZE`: 64 bytes (cache-line aligned)
-- `CONTROL_PLANE_ABI_VERSION`: 3 - Shared ABI version for the control-block layout
+- `CONTROL_PLANE_ABI_VERSION`: 4 - Shared ABI version for the control-block layout
 - `VCPU_STACK_SIZE`: 0x4000 - Stack size per vCPU (16KB)
 - `CONTROL_PORT`: 0x510 - I/O port for guest → host signaling
 - `SHUTDOWN_PORT`: 0x520 - I/O port for explicit VM shutdown (guest writes when main() returns)
@@ -130,6 +133,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `control_block_addr(vcpu_id)` - Calculates address of a vCPU's control block
 - `metrics()` - Returns a named `VcpuControlMetrics` snapshot
 - `runtime_capacity_block_addr()` - Returns the fixed address of the host-owned runtime-capacity block
+- `runtime_deadline_block_addr()` - Returns the fixed address of the guest-owned runtime-deadline block
 - Boot config helpers: `BootConfigHeader`, `BootConfigArgEntry`, `BootConfigEnvEntry`
 
 **Ownership contract:**
@@ -139,6 +143,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `queue_delay_ns` is explicitly defined in nanoseconds but remains zero until live publication is wired
 - `extension_bytes` is a version-gated budget, not scratch space
 - `RuntimeCapacityBlock` is host-owned. The guest reads stable snapshots via the raw generation seqlock word and must not write this block.
+- `RuntimeDeadlineBlock` is guest-owned. The host reads stable snapshots via the raw generation seqlock word; `RUNTIME_DEADLINE_NONE` means no armed runtime timer, and source bit 0 is Packet TCP/smoltcp.
 
 **Metrics timing markers:**
 - Guest timing stays raw: `MetricsProbe.tsc` is guest-owned raw guest TSC captured at probe time

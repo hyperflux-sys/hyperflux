@@ -323,10 +323,19 @@ impl PacketStack {
             .iface
             .poll(smol_now(), &mut self.device, &mut self.sockets);
         self.signal_readiness();
+        self.publish_timer_deadline();
     }
 
-    fn has_pending_timer(&mut self) -> bool {
-        self.iface.poll_delay(smol_now(), &self.sockets).is_some()
+    fn publish_timer_deadline(&mut self) {
+        let now_tsc = crate::metrics::read_tsc_serialized();
+        let Some(delay) = self.iface.poll_delay(smol_now(), &self.sockets) else {
+            crate::runtime_deadline::clear_packet_tcp_deadline();
+            return;
+        };
+        let delay_cycles = delay
+            .total_millis()
+            .saturating_mul(crate::sched::current_tsc_khz().max(1));
+        crate::runtime_deadline::publish_packet_tcp_deadline(now_tsc.saturating_add(delay_cycles));
     }
 
     fn stream_ready(&self, handle: SocketHandle) -> PacketStreamReady {
@@ -1580,11 +1589,11 @@ pub fn poll() {
     });
 }
 
-pub fn has_pending_timer() -> bool {
+pub(crate) fn has_due_timer() -> bool {
     if !packet_mode_active() {
         return false;
     }
-    with_packet_stack(|stack| Ok(stack.has_pending_timer())).unwrap_or(false)
+    crate::runtime_deadline::has_due_deadline()
 }
 
 /// Initialize the guest networking region.
@@ -1650,6 +1659,9 @@ pub fn init_net(memory_size: u64) {
     *state_guard = None;
     let mut packet_guard = PACKET_STACK.lock();
     *packet_guard = packet_config.map(PacketStack::new);
+    if !packet_mode_active() {
+        crate::runtime_deadline::clear_packet_tcp_deadline();
+    }
 }
 
 #[cfg(test)]

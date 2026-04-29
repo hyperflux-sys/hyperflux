@@ -25,6 +25,21 @@ pub const RUNTIME_CAPACITY_BLOCK_SIZE: usize = 64;
 /// Shared ABI version for the runtime-capacity block layout.
 pub const RUNTIME_CAPACITY_ABI_VERSION: u32 = 1;
 
+/// Fixed base address for the guest-owned runtime-deadline block.
+pub const RUNTIME_DEADLINE_BASE: u64 = RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64;
+
+/// Size of the runtime-deadline block in bytes (cache-line aligned).
+pub const RUNTIME_DEADLINE_BLOCK_SIZE: usize = 64;
+
+/// Shared ABI version for the runtime-deadline block layout.
+pub const RUNTIME_DEADLINE_ABI_VERSION: u32 = 1;
+
+/// Sentinel published when the guest runtime has no host-visible deadline.
+pub const RUNTIME_DEADLINE_NONE: u64 = u64::MAX;
+
+/// Runtime deadline source bit for Packet/smoltcp TCP timers.
+pub const RUNTIME_DEADLINE_SOURCE_PACKET_TCP: u64 = 1 << 0;
+
 /// Shared ABI version for the control-plane block layout.
 ///
 /// Bump this when field ownership, units, or reserved-byte semantics change.
@@ -257,6 +272,41 @@ pub struct RuntimeCapacitySnapshot {
     pub generation: u64,
 }
 
+/// Guest-published runtime deadline snapshot.
+///
+/// `next_deadline_guest_tsc == RUNTIME_DEADLINE_NONE` means no deadline is
+/// currently armed. Otherwise the value is a raw guest TSC deadline in the
+/// same guest clock domain used by vCPU metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeDeadlineSnapshot {
+    pub next_deadline_guest_tsc: u64,
+    pub source_mask: u64,
+    pub armed_count: u64,
+    pub fired_count: u64,
+    pub cleared_count: u64,
+    pub generation: u64,
+}
+
+impl RuntimeDeadlineSnapshot {
+    #[inline]
+    pub const fn no_deadline(&self) -> bool {
+        self.next_deadline_guest_tsc == RUNTIME_DEADLINE_NONE || self.source_mask == 0
+    }
+}
+
+impl Default for RuntimeDeadlineSnapshot {
+    fn default() -> Self {
+        Self {
+            next_deadline_guest_tsc: RUNTIME_DEADLINE_NONE,
+            source_mask: 0,
+            armed_count: 0,
+            fired_count: 0,
+            cleared_count: 0,
+            generation: 0,
+        }
+    }
+}
+
 /// Host-owned runtime-capacity block shared with the guest.
 ///
 /// `raw_generation` implements a seqlock-style stable snapshot protocol:
@@ -324,6 +374,92 @@ impl RuntimeCapacityBlock {
 }
 
 impl Default for RuntimeCapacityBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Guest-owned runtime deadline block shared with the host.
+///
+/// `raw_generation` implements a seqlock-style stable snapshot protocol:
+/// even values are stable snapshots, odd values indicate an in-progress write.
+#[repr(C, align(64))]
+pub struct RuntimeDeadlineBlock {
+    pub raw_generation: AtomicU64,
+    pub next_deadline_guest_tsc: AtomicU64,
+    pub source_mask: AtomicU64,
+    pub armed_count: AtomicU64,
+    pub fired_count: AtomicU64,
+    pub cleared_count: AtomicU64,
+    pub abi_version: u32,
+    pub flags: u32,
+    pub reserved: [u8; 8],
+}
+
+impl RuntimeDeadlineBlock {
+    pub const fn new() -> Self {
+        Self {
+            raw_generation: AtomicU64::new(0),
+            next_deadline_guest_tsc: AtomicU64::new(RUNTIME_DEADLINE_NONE),
+            source_mask: AtomicU64::new(0),
+            armed_count: AtomicU64::new(0),
+            fired_count: AtomicU64::new(0),
+            cleared_count: AtomicU64::new(0),
+            abi_version: RUNTIME_DEADLINE_ABI_VERSION,
+            flags: 0,
+            reserved: [0u8; 8],
+        }
+    }
+
+    #[inline]
+    pub const fn encode_generation(generation: u64, in_progress: bool) -> u64 {
+        (generation << 1) | in_progress as u64
+    }
+
+    #[inline]
+    pub const fn decode_generation(raw_generation: u64) -> u64 {
+        raw_generation >> 1
+    }
+
+    #[inline]
+    pub const fn raw_generation_in_progress(raw_generation: u64) -> bool {
+        (raw_generation & 1) != 0
+    }
+
+    pub fn stable_snapshot(&self) -> RuntimeDeadlineSnapshot {
+        loop {
+            let raw_before = self.raw_generation.load(Ordering::Acquire);
+            if Self::raw_generation_in_progress(raw_before) {
+                core::hint::spin_loop();
+                continue;
+            }
+
+            compiler_fence(Ordering::Acquire);
+            let next_deadline_guest_tsc = self.next_deadline_guest_tsc.load(Ordering::Relaxed);
+            let source_mask = self.source_mask.load(Ordering::Relaxed);
+            let armed_count = self.armed_count.load(Ordering::Relaxed);
+            let fired_count = self.fired_count.load(Ordering::Relaxed);
+            let cleared_count = self.cleared_count.load(Ordering::Relaxed);
+            compiler_fence(Ordering::Acquire);
+
+            let raw_after = self.raw_generation.load(Ordering::Acquire);
+            if raw_before == raw_after && !Self::raw_generation_in_progress(raw_after) {
+                return RuntimeDeadlineSnapshot {
+                    next_deadline_guest_tsc,
+                    source_mask,
+                    armed_count,
+                    fired_count,
+                    cleared_count,
+                    generation: Self::decode_generation(raw_after),
+                };
+            }
+
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Default for RuntimeDeadlineBlock {
     fn default() -> Self {
         Self::new()
     }
@@ -499,6 +635,12 @@ pub const fn runtime_capacity_block_addr() -> u64 {
     RUNTIME_CAPACITY_BASE
 }
 
+/// Return the fixed address of the runtime-deadline block.
+#[inline]
+pub const fn runtime_deadline_block_addr() -> u64 {
+    RUNTIME_DEADLINE_BASE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +666,19 @@ mod tests {
     #[test]
     fn test_runtime_capacity_block_alignment() {
         assert_eq!(core::mem::align_of::<RuntimeCapacityBlock>(), 64);
+    }
+
+    #[test]
+    fn test_runtime_deadline_block_size() {
+        assert_eq!(
+            core::mem::size_of::<RuntimeDeadlineBlock>(),
+            RUNTIME_DEADLINE_BLOCK_SIZE
+        );
+    }
+
+    #[test]
+    fn test_runtime_deadline_block_alignment() {
+        assert_eq!(core::mem::align_of::<RuntimeDeadlineBlock>(), 64);
     }
 
     #[test]
@@ -567,6 +722,14 @@ mod tests {
     #[test]
     fn test_runtime_capacity_block_addr() {
         assert_eq!(runtime_capacity_block_addr(), RUNTIME_CAPACITY_BASE);
+    }
+
+    #[test]
+    fn test_runtime_deadline_block_addr() {
+        assert_eq!(
+            runtime_deadline_block_addr(),
+            RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64
+        );
     }
 
     #[test]
@@ -708,6 +871,61 @@ mod tests {
                 active_mask: 0b101,
                 quiesced_mask: 0b010,
                 generation: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn test_runtime_deadline_generation_encoding() {
+        let raw = RuntimeDeadlineBlock::encode_generation(11, true);
+        assert_eq!(RuntimeDeadlineBlock::decode_generation(raw), 11);
+        assert!(RuntimeDeadlineBlock::raw_generation_in_progress(raw));
+        assert!(!RuntimeDeadlineBlock::raw_generation_in_progress(
+            RuntimeDeadlineBlock::encode_generation(11, false)
+        ));
+    }
+
+    #[test]
+    fn test_runtime_deadline_block_defaults_to_no_deadline() {
+        let block = RuntimeDeadlineBlock::new();
+        let snapshot = block.stable_snapshot();
+
+        assert_eq!(block.abi_version, RUNTIME_DEADLINE_ABI_VERSION);
+        assert_eq!(snapshot, RuntimeDeadlineSnapshot::default());
+        assert!(snapshot.no_deadline());
+    }
+
+    #[test]
+    fn test_runtime_deadline_block_stable_snapshot_reads_published_state() {
+        let block = RuntimeDeadlineBlock::new();
+
+        block.raw_generation.store(
+            RuntimeDeadlineBlock::encode_generation(2, true),
+            Ordering::Release,
+        );
+        block
+            .next_deadline_guest_tsc
+            .store(123_456, Ordering::Relaxed);
+        block
+            .source_mask
+            .store(RUNTIME_DEADLINE_SOURCE_PACKET_TCP, Ordering::Relaxed);
+        block.armed_count.store(3, Ordering::Relaxed);
+        block.fired_count.store(1, Ordering::Relaxed);
+        block.cleared_count.store(2, Ordering::Relaxed);
+        block.raw_generation.store(
+            RuntimeDeadlineBlock::encode_generation(2, false),
+            Ordering::Release,
+        );
+
+        assert_eq!(
+            block.stable_snapshot(),
+            RuntimeDeadlineSnapshot {
+                next_deadline_guest_tsc: 123_456,
+                source_mask: RUNTIME_DEADLINE_SOURCE_PACKET_TCP,
+                armed_count: 3,
+                fired_count: 1,
+                cleared_count: 2,
+                generation: 2,
             }
         );
     }
