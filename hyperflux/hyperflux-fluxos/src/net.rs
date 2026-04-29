@@ -372,7 +372,7 @@ fn active_net_mode() -> NetMode {
 
 #[inline]
 fn packet_mode_active() -> bool {
-    active_net_mode() == NetMode::PacketV2
+    active_net_mode() == NetMode::Packet
 }
 
 #[inline]
@@ -786,7 +786,7 @@ fn parse_completion(completion: NetCompletion) -> Result<u32, NetError> {
 
 fn parse_accept_completion(completion: NetCompletion) -> Result<Option<TcpStream>, NetError> {
     match completion.status() {
-        NetCompletionStatus::Complete => Ok(Some(TcpStream::proxy(completion.conn_id))),
+        NetCompletionStatus::Complete => Ok(Some(TcpStream::host_socket(completion.conn_id))),
         NetCompletionStatus::Error | NetCompletionStatus::Pending => Err(completion.error()),
     }
 }
@@ -966,7 +966,7 @@ impl From<(u32, u16)> for SocketAddrV4 {
 
 #[derive(Clone, Copy)]
 enum TcpStreamInner {
-    Proxy { conn_id: u32 },
+    HostSocket { conn_id: u32 },
     Packet { stream_id: u32 },
 }
 
@@ -975,9 +975,9 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    fn proxy(conn_id: u32) -> Self {
+    fn host_socket(conn_id: u32) -> Self {
         Self {
-            inner: TcpStreamInner::Proxy { conn_id },
+            inner: TcpStreamInner::HostSocket { conn_id },
         }
     }
 
@@ -999,7 +999,7 @@ impl TcpStream {
             cmd
         })?;
         let conn_id = parse_completion(completion)?;
-        Ok(Self::proxy(conn_id))
+        Ok(Self::host_socket(conn_id))
     }
 
     pub fn connect_raw(ip: u32, port: u16) -> Result<Self, NetError> {
@@ -1038,7 +1038,7 @@ impl TcpStream {
         if data.is_empty() {
             return Ok(Some(0));
         }
-        let TcpStreamInner::Proxy { conn_id } = self.inner else {
+        let TcpStreamInner::HostSocket { conn_id } = self.inner else {
             return Err(NetError::BadConnId);
         };
 
@@ -1107,7 +1107,7 @@ impl TcpStream {
         }
 
         pump_rx();
-        let TcpStreamInner::Proxy { conn_id } = self.inner else {
+        let TcpStreamInner::HostSocket { conn_id } = self.inner else {
             return Err(NetError::BadConnId);
         };
         let index = conn_index(conn_id)?;
@@ -1122,7 +1122,7 @@ impl TcpStream {
 
     pub fn conn_id(&self) -> u32 {
         match self.inner {
-            TcpStreamInner::Proxy { conn_id } => conn_id,
+            TcpStreamInner::HostSocket { conn_id } => conn_id,
             TcpStreamInner::Packet { stream_id } => stream_id,
         }
     }
@@ -1134,7 +1134,7 @@ impl Drop for TcpStream {
             packet_stream_close(stream_id);
             return;
         }
-        let TcpStreamInner::Proxy { conn_id } = self.inner else {
+        let TcpStreamInner::HostSocket { conn_id } = self.inner else {
             return;
         };
         clear_rx_queue(conn_id);
@@ -1179,7 +1179,7 @@ impl Drop for TcpStream {
 
 #[derive(Clone, Copy)]
 enum TcpListenerInner {
-    Proxy { conn_id: u32 },
+    HostSocket { conn_id: u32 },
     Packet { listener_id: u32 },
 }
 
@@ -1207,7 +1207,7 @@ impl TcpListener {
         })?;
         let conn_id = parse_completion(listen_completion)?;
         Ok(Self {
-            inner: TcpListenerInner::Proxy { conn_id },
+            inner: TcpListenerInner::HostSocket { conn_id },
         })
     }
 
@@ -1224,7 +1224,7 @@ impl TcpListener {
 
     pub fn try_accept(&self) -> Result<Option<TcpStream>, NetError> {
         match self.inner {
-            TcpListenerInner::Proxy { conn_id } => issue_accept_nonblocking(conn_id),
+            TcpListenerInner::HostSocket { conn_id } => issue_accept_nonblocking(conn_id),
             TcpListenerInner::Packet { listener_id } => packet_listener_try_accept(listener_id),
         }
     }
@@ -1240,7 +1240,7 @@ impl Drop for TcpListener {
             packet_listener_close(listener_id);
             return;
         }
-        let TcpListenerInner::Proxy { conn_id } = self.inner else {
+        let TcpListenerInner::HostSocket { conn_id } = self.inner else {
             return;
         };
         let _ = issue_command_blocking(|seq| {
@@ -1279,32 +1279,30 @@ fn parse_mac(value: &str) -> Option<[u8; 6]> {
 }
 
 fn packet_config_from_boot_env() -> Option<PacketNetConfig> {
-    (crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MODE") == Some("packet_v2")).then(
-        || {
-            let ipv4 = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_IPV4")
-                .and_then(parse_ipv4)
-                .unwrap_or(0);
-            let netmask = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_NETMASK")
-                .and_then(parse_ipv4)
-                .unwrap_or(0xffff_ff00);
-            let gateway = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_GATEWAY")
-                .and_then(parse_ipv4)
-                .unwrap_or(0);
-            let mac = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MAC")
-                .and_then(parse_mac)
-                .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
-            let mtu = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MTU")
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or(NET_DEFAULT_MTU);
-            PacketNetConfig {
-                mac,
-                ipv4,
-                netmask,
-                gateway,
-                mtu,
-            }
-        },
-    )
+    (crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MODE") == Some("packet")).then(|| {
+        let ipv4 = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_IPV4")
+            .and_then(parse_ipv4)
+            .unwrap_or(0);
+        let netmask = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_NETMASK")
+            .and_then(parse_ipv4)
+            .unwrap_or(0xffff_ff00);
+        let gateway = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_GATEWAY")
+            .and_then(parse_ipv4)
+            .unwrap_or(0);
+        let mac = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MAC")
+            .and_then(parse_mac)
+            .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let mtu = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MTU")
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(NET_DEFAULT_MTU);
+        PacketNetConfig {
+            mac,
+            ipv4,
+            netmask,
+            gateway,
+            mtu,
+        }
+    })
 }
 
 pub fn poll() {
@@ -1323,9 +1321,9 @@ pub fn init_net(memory_size: u64) {
     NET_BASE.store(base, Ordering::Release);
     let packet_config = packet_config_from_boot_env();
     let mode = if packet_config.is_some() {
-        NetMode::PacketV2
+        NetMode::Packet
     } else {
-        NetMode::SocketProxyV1
+        NetMode::HostSocket
     };
     NET_MODE.store(mode as u8, Ordering::Release);
 
@@ -1340,7 +1338,7 @@ pub fn init_net(memory_size: u64) {
         if let Some(config) = packet_config {
             ptr::write_volatile(
                 device_config_ptr(),
-                NetDeviceConfig::packet_v2(
+                NetDeviceConfig::packet(
                     config.mac,
                     config.ipv4,
                     config.netmask,
@@ -1353,7 +1351,7 @@ pub fn init_net(memory_size: u64) {
                 NetDeviceStatus::new(NetDeviceState::LinkUp, config.mtu),
             );
         } else {
-            ptr::write_volatile(device_config_ptr(), NetDeviceConfig::socket_proxy());
+            ptr::write_volatile(device_config_ptr(), NetDeviceConfig::host_socket());
             ptr::write_volatile(
                 device_status_ptr(),
                 NetDeviceStatus::new(NetDeviceState::Ready, NET_DEFAULT_MTU),

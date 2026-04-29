@@ -11,7 +11,7 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 | Command   | Description                          | Arguments                        |
 | --------- | ------------------------------------ | -------------------------------- |
 | `create`  | Create a new VM                      | `--max-cores N --memory M` plus optional scheduling flags |
-| `boot`    | Load an ELF binary and boot a VM     | `--vm ID --elf PATH`             |
+| `boot`    | Load an ELF binary and boot a VM     | `--vm ID --elf PATH`, optional `--arg VALUE`, `--env KEY=VALUE` |
 | `run`     | Create, load, and boot VM(s) in one step | `--config FILE` or `--max-cores N --memory M --elf PATH` |
 | `destroy` | Destroy a running VM                 | `--vm ID`                        |
 | `list`    | List all managed VMs                 | (none)                           |
@@ -47,8 +47,8 @@ hf-ctl create --max-cores 4 --memory 64
 # Create with explicit scheduling policy
 hf-ctl create --max-cores 4 --memory 64 --guaranteed-cores 1
 
-# Boot with a guest ELF binary
-hf-ctl boot --vm 0 --elf ./path/to/guest.elf
+# Boot with a guest ELF binary and optional boot metadata
+hf-ctl boot --vm 0 --elf ./path/to/guest.elf --arg worker --env MODE=bench
 
 # === Management commands ===
 

@@ -1,21 +1,24 @@
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use hyperflux_fluxos::{serial_println, thread};
+use hyperflux_fluxos::net::{TcpListener, TcpStream};
+use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);
 
-const HOST_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 34001);
+const HOST_PORT: u16 = 34002;
+const VM_PORT: u16 = 34003;
 const BULK_LEN: usize = 32 * 1024;
 const CHUNK: usize = 512;
-const CLIENT_TO_HOST_SEED: u8 = 0x35;
-const HOST_TO_CLIENT_SEED: u8 = 0xa9;
+const HOST_TO_LISTENER_SEED: u8 = 0x41;
+const LISTENER_TO_HOST_SEED: u8 = 0xc1;
+const VM_TO_LISTENER_SEED: u8 = 0x52;
+const LISTENER_TO_VM_SEED: u8 = 0xd2;
 
 fn send_all(stream: &TcpStream, mut data: &[u8]) {
     while !data.is_empty() {
-        let written = stream.send(data).expect("packet_v2_host_client send");
-        assert!(written > 0, "packet_v2_host_client send made no progress");
+        let written = stream.send(data).expect("packet_listener send");
+        assert!(written > 0, "packet_listener send made no progress");
         data = &data[written..];
     }
 }
@@ -26,8 +29,8 @@ fn recv_exact(stream: &TcpStream, expected: &[u8]) {
     while offset < expected.len() {
         let n = stream
             .recv(&mut buf[offset..expected.len()])
-            .expect("packet_v2_host_client recv");
-        assert!(n > 0, "host closed before full reply");
+            .expect("packet_listener recv");
+        assert!(n > 0, "peer closed before full request");
         offset += n;
     }
     assert_eq!(&buf[..expected.len()], expected);
@@ -64,8 +67,8 @@ fn recv_pattern(stream: &TcpStream, total: usize, seed: u8) {
         while got < len {
             let n = stream
                 .recv(&mut buf[got..len])
-                .expect("packet_v2_host_client bulk recv");
-            assert!(n > 0, "host closed during bulk reply");
+                .expect("packet_listener bulk recv");
+            assert!(n > 0, "peer closed during bulk request");
             got += n;
         }
         fill_pattern(&mut expected[..len], offset, seed);
@@ -74,23 +77,42 @@ fn recv_pattern(stream: &TcpStream, total: usize, seed: u8) {
     }
 }
 
-fn connect_with_retries() -> TcpStream {
-    for _ in 0..200 {
-        match TcpStream::connect(HOST_ADDR) {
-            Ok(stream) => return stream,
-            Err(_) => thread::yield_now(),
-        }
-    }
-    panic!("packet_v2_host_client: connect failed");
+fn serve_one(
+    port: u16,
+    expected: &[u8],
+    reply: &[u8],
+    label: &str,
+    request_seed: u8,
+    reply_seed: u8,
+) {
+    let listener = TcpListener::bind(port, 1).expect("packet_listener bind");
+    serial_println!("packet_listener: listening {} port={}", label, port);
+    let stream = listener.accept().expect("packet_listener accept");
+    recv_exact(&stream, expected);
+    send_all(&stream, reply);
+    recv_pattern(&stream, BULK_LEN, request_seed);
+    send_pattern(&stream, BULK_LEN, reply_seed);
+    stream.close();
+    listener.close();
+    serial_println!("packet_listener: {} exchange done", label);
 }
 
 fn main() {
-    serial_println!("packet_v2_host_client: starting");
-    let stream = connect_with_retries();
-    send_all(&stream, b"PING");
-    recv_exact(&stream, b"PONG");
-    send_pattern(&stream, BULK_LEN, CLIENT_TO_HOST_SEED);
-    recv_pattern(&stream, BULK_LEN, HOST_TO_CLIENT_SEED);
-    stream.close();
-    serial_println!("packet_v2_host_client: success");
+    serve_one(
+        HOST_PORT,
+        b"HELLO",
+        b"WORLD",
+        "host",
+        HOST_TO_LISTENER_SEED,
+        LISTENER_TO_HOST_SEED,
+    );
+    serve_one(
+        VM_PORT,
+        b"VMHELLO",
+        b"VMWORLD",
+        "vm",
+        VM_TO_LISTENER_SEED,
+        LISTENER_TO_VM_SEED,
+    );
+    serial_println!("packet_listener: success");
 }

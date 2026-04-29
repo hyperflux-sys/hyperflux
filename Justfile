@@ -173,6 +173,22 @@ test-fluxion-live:
 test-fluxion-lazy-mem-live:
   @just test-fluxion-live
 
+# Run the privileged Packet AF_PACKET live validation helper.
+test-packet-live:
+  {{ workspace_dir }}/scripts/run-packet-af-packet-live.sh
+
+# Run a short non-root Packet networking benchmark over HostSocket + same-host Packet.
+bench-packet-smoke:
+  {{ repo_root }}/eval/run.sh packet-net smoke host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all --smoke
+
+# Run the full non-root Packet networking benchmark over HostSocket + same-host Packet.
+bench-packet:
+  {{ repo_root }}/eval/run.sh packet-net full host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all
+
+# Run a privileged Packet networking benchmark against DPDK AF_PACKET.
+bench-packet-live:
+  {{ repo_root }}/eval/run.sh packet-net live af-packet -- {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh
+
 # Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
 test-fluxion-eager-live:
   #!/usr/bin/env bash

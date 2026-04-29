@@ -344,7 +344,7 @@ fn test_memory_zeroed_after_release() {
     let net_control_offset = hyperflux_common::layout::net_region_base(TEST_MEMORY) as usize;
     let net_header =
         unsafe { &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetRegionHeader) };
-    let mut dirty_header = NetRegionHeader::new_with_mode(NetMode::PacketV2);
+    let mut dirty_header = NetRegionHeader::new_with_mode(NetMode::Packet);
     dirty_header.abi_version = 0xFFFF_FFFF;
     dirty_header.mode = 0xEE;
     dirty_header.queue_shards = 0xAAAA;

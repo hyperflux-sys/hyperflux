@@ -561,6 +561,13 @@ impl NetBackend {
         &self.device_config
     }
 
+    pub fn device_status_snapshot(&self) -> Option<NetDeviceStatus> {
+        if !self.enabled {
+            return None;
+        }
+        Some(unsafe { ptr::read_volatile(self.device_status_ptr()) })
+    }
+
     fn init_shared_region(&self) {
         if !self.enabled {
             return;
@@ -574,8 +581,8 @@ impl NetBackend {
                 self.device_status_ptr(),
                 NetDeviceStatus::new(
                     match self.mode {
-                        VmNetMode::SocketProxyV1 => NetDeviceState::Ready,
-                        VmNetMode::PacketV2 => NetDeviceState::LinkUp,
+                        VmNetMode::HostSocket => NetDeviceState::Ready,
+                        VmNetMode::Packet => NetDeviceState::LinkUp,
                     },
                     self.device_config.mtu,
                 ),
@@ -592,8 +599,8 @@ impl NetBackend {
 
     fn shared_device_config(&self) -> NetDeviceConfig {
         match self.mode {
-            VmNetMode::SocketProxyV1 => NetDeviceConfig::socket_proxy(),
-            VmNetMode::PacketV2 => NetDeviceConfig::packet_v2(
+            VmNetMode::HostSocket => NetDeviceConfig::host_socket(),
+            VmNetMode::Packet => NetDeviceConfig::packet(
                 self.device_config.mac,
                 self.device_config.ipv4,
                 self.device_config.netmask,
@@ -730,7 +737,7 @@ impl NetBackend {
     }
 
     pub fn drain_packet_tx(&mut self, budget: usize) -> Vec<GuestPacketFrame> {
-        if !self.enabled || self.mode != VmNetMode::PacketV2 || budget == 0 {
+        if !self.enabled || self.mode != VmNetMode::Packet || budget == 0 {
             return Vec::new();
         }
 
@@ -810,7 +817,7 @@ impl NetBackend {
     }
 
     pub fn push_packet_rx(&mut self, frame: &[u8]) -> bool {
-        if !self.enabled || self.mode != VmNetMode::PacketV2 {
+        if !self.enabled || self.mode != VmNetMode::Packet {
             return false;
         }
 
@@ -1355,7 +1362,7 @@ impl NetBackend {
     }
 
     pub fn process_command_ring(&mut self) {
-        if self.mode != VmNetMode::SocketProxyV1 {
+        if self.mode != VmNetMode::HostSocket {
             return;
         }
         while let Some(cmd) = self.pop_command() {
@@ -1376,7 +1383,7 @@ impl NetBackend {
         if !self.enabled {
             return;
         }
-        if self.mode != VmNetMode::SocketProxyV1 {
+        if self.mode != VmNetMode::HostSocket {
             return;
         }
 
@@ -1769,14 +1776,14 @@ impl NetBackend {
 
         match port {
             NET_DOORBELL_PORT => {
-                if self.mode == VmNetMode::SocketProxyV1 {
+                if self.mode == VmNetMode::HostSocket {
                     self.drain_tx();
                 }
                 self.notify_reactor();
                 true
             }
             NET_CTRL_PORT => {
-                if self.mode == VmNetMode::SocketProxyV1 {
+                if self.mode == VmNetMode::HostSocket {
                     self.process_command_ring();
                 }
                 self.notify_reactor();
@@ -1856,7 +1863,7 @@ mod tests {
     }
 
     fn packet_net_config() -> VmNetConfig {
-        VmNetConfig::packet_v2(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2])
+        VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2])
     }
 
     #[test]
@@ -1877,9 +1884,9 @@ mod tests {
         let config = unsafe { ptr::read_volatile(backend.device_config_ptr()) };
         let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
 
-        assert_eq!(backend.net_mode(), VmNetMode::PacketV2);
-        assert_eq!(header.mode(), NetMode::PacketV2);
-        assert_eq!(config.mode(), NetMode::PacketV2);
+        assert_eq!(backend.net_mode(), VmNetMode::Packet);
+        assert_eq!(header.mode(), NetMode::Packet);
+        assert_eq!(config.mode(), NetMode::Packet);
         assert_eq!(config.ipv4, 0x0a00_0002);
         assert_eq!(config.mac, [2, 0, 0, 0, 0, 2]);
         assert_eq!(status.state(), NetDeviceState::LinkUp);

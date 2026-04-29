@@ -178,7 +178,7 @@ pub struct DataplaneConfig {
     pub net_wake_tx: Option<mpsc::Sender<VmId>>,
     /// Receiver drained by the dataplane to process pending network wake requests.
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
-    /// Optional DPDK packet backend for PacketV2 external I/O.
+    /// Optional DPDK packet backend for Packet external I/O.
     #[cfg(feature = "dpdk-net")]
     pub dpdk_backend: Option<DpdkBackend>,
 }
@@ -231,7 +231,7 @@ pub struct Dataplane {
     pub pending_network_wakes: HashSet<VmId>,
     /// Packet-mode local switch and external-backend queue.
     pub packet_service: PacketService,
-    /// Optional DPDK packet backend for PacketV2 external I/O.
+    /// Optional DPDK packet backend for Packet external I/O.
     #[cfg(feature = "dpdk-net")]
     pub dpdk_backend: Option<DpdkBackend>,
     #[cfg(any(test, feature = "testing"))]
@@ -741,7 +741,9 @@ impl Dataplane {
                 vm_id,
                 elf_path,
                 attached_dirs,
-            } => self.cmd_boot(vm_id, &elf_path, attached_dirs),
+                args,
+                env,
+            } => self.cmd_boot(vm_id, &elf_path, attached_dirs, args, env),
             ApiCommand::Destroy { vm_id } => self.cmd_destroy(vm_id),
             ApiCommand::List => self.cmd_list(),
             ApiCommand::Metrics { vm_id } => self.cmd_metrics(vm_id),
@@ -925,25 +927,25 @@ impl Dataplane {
 
     fn validate_net_identity(&self, net: &hyperflux_vmm::VmNetConfig) -> Result<(), String> {
         net.validate().map_err(|e| e.to_string())?;
-        if net.mode != hyperflux_vmm::VmNetMode::PacketV2 {
+        if net.mode != hyperflux_vmm::VmNetMode::Packet {
             return Ok(());
         }
 
         for vm in &self.vms {
             let existing = &vm.config.net;
-            if existing.mode != hyperflux_vmm::VmNetMode::PacketV2 {
+            if existing.mode != hyperflux_vmm::VmNetMode::Packet {
                 continue;
             }
             if existing.ipv4 == net.ipv4 {
                 return Err(format!(
-                    "packet_v2 IPv4 address {} is already assigned to VM {}",
+                    "packet IPv4 address {} is already assigned to VM {}",
                     format_ipv4(net.ipv4),
                     vm.id
                 ));
             }
             if existing.mac == net.mac {
                 return Err(format!(
-                    "packet_v2 MAC address {} is already assigned to VM {}",
+                    "packet MAC address {} is already assigned to VM {}",
                     format_mac(net.mac),
                     vm.id
                 ));
@@ -958,6 +960,8 @@ impl Dataplane {
         vm_id: VmId,
         elf_path: &str,
         attached_dirs: Vec<hyperflux_vmm::AttachedDirSpec>,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
     ) -> ApiResponse {
         let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
             Some(idx) => idx,
@@ -994,6 +998,13 @@ impl Dataplane {
             if let Err(e) = self.vms[vm_idx].vm.set_attached_dirs(attached_dirs) {
                 return ApiResponse::error(format!(
                     "Failed to apply attached_dirs for VM {vm_id}: {e}"
+                ));
+            }
+        }
+        if !args.is_empty() || !env.is_empty() {
+            if let Err(e) = self.vms[vm_idx].set_boot_config(args, env) {
+                return ApiResponse::error(format!(
+                    "Failed to apply boot config for VM {vm_id}: {e}"
                 ));
             }
         }
@@ -1239,6 +1250,35 @@ impl Dataplane {
         let host_tsc_khz = self.host_tsc_khz.get();
         let host_tsc_freq_hz = self.host_tsc_khz.hz().unwrap_or(u64::MAX);
         let packet_stats = self.packet_service.stats();
+        let packet_vms: Vec<serde_json::Value> = self
+            .vms
+            .iter()
+            .filter(|vm| vm.config.net.mode == hyperflux_vmm::VmNetMode::Packet)
+            .filter_map(|vm| {
+                let backend = vm.net_backend();
+                let backend = backend.lock().ok()?;
+                let status = backend.device_status_snapshot()?;
+                Some(serde_json::json!({
+                    "vm_id": vm.id,
+                    "ipv4": format_ipv4(vm.config.net.ipv4),
+                    "mac": format_mac(vm.config.net.mac),
+                    "mtu": status.mtu,
+                    "state": format!("{:?}", status.state()),
+                    "link_up": status.link_up,
+                    "tx_packets": status.tx_packets,
+                    "rx_packets": status.rx_packets,
+                    "tx_bytes": status.tx_bytes,
+                    "rx_bytes": status.rx_bytes,
+                    "tx_drops": status.tx_drops,
+                    "rx_drops": status.rx_drops,
+                    "tx_invalid_desc": status.tx_invalid_desc,
+                    "rx_truncated": status.rx_truncated,
+                    "tx_ring_high_water": status.tx_ring_high_water,
+                    "rx_ring_high_water": status.rx_ring_high_water,
+                    "last_error": status.last_error,
+                }))
+            })
+            .collect();
         #[cfg(feature = "dpdk-net")]
         let dpdk_stats = self.dpdk_backend.as_ref().map(|dpdk| {
             let stats = dpdk.stats();
@@ -1249,6 +1289,33 @@ impl Dataplane {
         });
         #[cfg(not(feature = "dpdk-net"))]
         let dpdk_stats = serde_json::Value::Null;
+        let packet_service = serde_json::json!({
+            "vm_tx_frames": packet_stats.vm_tx_frames,
+            "vm_rx_frames": packet_stats.vm_rx_frames,
+            "vm_tx_bytes": packet_stats.vm_tx_bytes,
+            "vm_rx_bytes": packet_stats.vm_rx_bytes,
+            "local_switch_frames": packet_stats.local_switch_frames,
+            "local_switch_bytes": packet_stats.local_switch_bytes,
+            "external_rx_frames": packet_stats.external_rx_frames,
+            "external_rx_bytes": packet_stats.external_rx_bytes,
+            "external_rx_delivered_frames": packet_stats.external_rx_delivered_frames,
+            "external_rx_broadcast_frames": packet_stats.external_rx_broadcast_frames,
+            "external_rx_ignored_frames": packet_stats.external_rx_ignored_frames,
+            "external_rx_ignored_bytes": packet_stats.external_rx_ignored_bytes,
+            "external_rx_dropped_frames": packet_stats.external_rx_dropped_frames,
+            "external_tx_frames": packet_stats.external_tx_frames,
+            "external_tx_bytes": packet_stats.external_tx_bytes,
+            "external_tx_queue_high_water": packet_stats.external_tx_queue_high_water,
+            "dropped_frames": packet_stats.dropped_frames,
+            "dropped_bytes": packet_stats.dropped_bytes,
+            "wake_callbacks": packet_stats.wake_callbacks,
+            "last_external_rx_dst_mac": packet_stats.last_external_rx_dst_mac.map(format_mac),
+            "last_external_rx_ethertype": packet_stats.last_external_rx_ethertype,
+            "last_ignored_dst_mac": packet_stats.last_ignored_dst_mac.map(format_mac),
+            "last_ignored_ethertype": packet_stats.last_ignored_ethertype,
+            "last_dropped_dst_mac": packet_stats.last_dropped_dst_mac.map(format_mac),
+            "last_dropped_ethertype": packet_stats.last_dropped_ethertype,
+        });
 
         ApiResponse::ok_with_data(
             "Fluxion status",
@@ -1270,29 +1337,8 @@ impl Dataplane {
                 "donor_restore_retry_total": self.donor_restore_stats.retry_total,
                 "donor_restore_recovered_total": self.donor_restore_stats.recovered_total,
                 "donor_restore_fault_total": self.donor_restore_stats.fault_total,
-                "packet_service": {
-                    "vm_tx_frames": packet_stats.vm_tx_frames,
-                    "vm_rx_frames": packet_stats.vm_rx_frames,
-                    "vm_tx_bytes": packet_stats.vm_tx_bytes,
-                    "vm_rx_bytes": packet_stats.vm_rx_bytes,
-                    "local_switch_frames": packet_stats.local_switch_frames,
-                    "local_switch_bytes": packet_stats.local_switch_bytes,
-                    "external_rx_frames": packet_stats.external_rx_frames,
-                    "external_rx_bytes": packet_stats.external_rx_bytes,
-                    "external_rx_delivered_frames": packet_stats.external_rx_delivered_frames,
-                    "external_rx_broadcast_frames": packet_stats.external_rx_broadcast_frames,
-                    "external_rx_dropped_frames": packet_stats.external_rx_dropped_frames,
-                    "external_tx_frames": packet_stats.external_tx_frames,
-                    "external_tx_bytes": packet_stats.external_tx_bytes,
-                    "external_tx_queue_high_water": packet_stats.external_tx_queue_high_water,
-                    "dropped_frames": packet_stats.dropped_frames,
-                    "dropped_bytes": packet_stats.dropped_bytes,
-                    "wake_callbacks": packet_stats.wake_callbacks,
-                    "last_external_rx_dst_mac": packet_stats.last_external_rx_dst_mac.map(format_mac),
-                    "last_external_rx_ethertype": packet_stats.last_external_rx_ethertype,
-                    "last_dropped_dst_mac": packet_stats.last_dropped_dst_mac.map(format_mac),
-                    "last_dropped_ethertype": packet_stats.last_dropped_ethertype,
-                },
+                "packet_service": packet_service,
+                "packet_vms": packet_vms,
                 "dpdk": dpdk_stats,
             }),
         )

@@ -35,6 +35,7 @@ hyperflux-guest-apps/
     │   ├── channels.rs        # mpsc / oneshot coverage
     │   ├── net_client.rs      # Typed client-side networking coverage
     │   └── net_listener.rs    # Guest-listener networking coverage
+    ├── net_bench_*.rs      # Packet/HostSocket performance harness peers configured through boot env
     ├── many_threads.rs     # 40 threads in batches of 8
     ├── stack_guard.rs      # Stack overflow protection test
     ├── closure_spawn.rs    # Closure-based thread spawning

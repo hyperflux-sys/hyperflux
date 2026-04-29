@@ -11,6 +11,7 @@ Provides the host-side VMM library that creates and manages multi-vCPU virtual m
 ### Vm (vm.rs)
 Main VM struct managing vCPUs and memory.
 - `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 32MB / `0x2000000`). Validates memory layout via `MemoryLayout::validate()` to prevent stack/page-table overlap.
+- `set_boot_config(args, env, config_blob)` - Rewrite boot metadata for a created VM before vCPU threads start; `load_elf()` finalizes stack-derived metadata during boot.
 - `load_elf(&[u8]) -> Result<LoadedElf>` - Load guest ELF binary and set entry point
 - `load_code(&[u8]) -> Result<()>` - Write raw bytes to `GUEST_CODE_START`
 - `setup_vcpus()` - Initialize all vCPUs for long mode using entry point from loader. Re-validates per-vCPU stack bounds.
@@ -84,7 +85,7 @@ Safe Rust bindings to the kFlux kernel module. Provides `start()` for bootstrap 
 ### NetBackend (net_backend.rs)
 Passive shared-memory network backend for FluxOS VMs plus host reactor utilities.
 - `NetBackend::new(guest_mem_base, guest_mem_size)` - Create backend over guest physical memory
-- `NetBackend::new_with_config(..., VmNetConfig)` - Seed `SocketProxyV1` or `PacketV2` device metadata before guest boot
+- `NetBackend::new_with_config(..., VmNetConfig)` - Seed `HostSocket` or `Packet` device metadata before guest boot
 - `process_command_ring()` - Drain guest cold-path commands from the command ring
 - `drain_tx()` - Read guest TX descriptors and send via host TCP sockets
 - `drain_packet_tx()` / `push_packet_rx()` - Packet-mode Ethernet frame movement between guest rings and Fluxion's packet service
@@ -93,7 +94,7 @@ Passive shared-memory network backend for FluxOS VMs plus host reactor utilities
 - `handles_port(port)` / `handle_io_out(port, data)` - Handle guest doorbell/control kicks
 - `active_connections()` - Count active host TCP streams
 
-The shared ABI is queue-group based: command ring, completion ring, TX/RX descriptor rings, connection table, and fixed packet arena. `spawn_net_reactor()` provides an epoll-backed reactor thread for `SocketProxyV1`; `PacketV2` is registered with Fluxion's packet service instead of binding guest-requested host ports.
+The shared ABI is queue-group based: command ring, completion ring, TX/RX descriptor rings, connection table, and fixed packet arena. `spawn_net_reactor()` provides an epoll-backed reactor thread for `HostSocket`; `Packet` is registered with Fluxion's packet service instead of binding guest-requested host ports.
 
 ### VCpu (vcpu.rs)
 Individual vCPU wrapper.

@@ -59,6 +59,7 @@ if [[ -n "${label}" ]]; then
   run_name="${run_name}-${label}"
 fi
 run_dir="${results_root}/${exp_name}/${date_utc}/${run_name}"
+export EVAL_RUN_DIR="${run_dir}"
 
 mkdir -p "${run_dir}"
 

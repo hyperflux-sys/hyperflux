@@ -43,10 +43,9 @@ impl std::fmt::Display for PriorityArg {
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 enum NetModeArg {
     #[default]
-    #[value(alias = "proxy", alias = "socket-proxy")]
-    SocketProxyV1,
-    #[value(alias = "packet", alias = "packet-v2")]
-    PacketV2,
+    #[value(alias = "host-socket")]
+    HostSocket,
+    Packet,
 }
 
 fn parse_ipv4(value: &str) -> Option<u32> {
@@ -70,7 +69,7 @@ fn parse_mac(value: &str) -> Option<[u8; 6]> {
 
 fn require_ipv4(label: &str, value: Option<&str>) -> u32 {
     let Some(value) = value else {
-        eprintln!("Error: --{label} is required when --net-mode packet-v2 is used");
+        eprintln!("Error: --{label} is required when --net-mode packet is used");
         process::exit(2);
     };
     parse_ipv4(value).unwrap_or_else(|| {
@@ -81,7 +80,7 @@ fn require_ipv4(label: &str, value: Option<&str>) -> u32 {
 
 fn require_mac(label: &str, value: Option<&str>) -> [u8; 6] {
     let Some(value) = value else {
-        eprintln!("Error: --{label} is required when --net-mode packet-v2 is used");
+        eprintln!("Error: --{label} is required when --net-mode packet is used");
         process::exit(2);
     };
     parse_mac(value).unwrap_or_else(|| {
@@ -101,6 +100,18 @@ fn optional_ipv4(label: &str, value: Option<&str>) -> u32 {
         .unwrap_or(0)
 }
 
+fn parse_env_pair(value: &str) -> (String, String) {
+    let Some((key, value)) = value.split_once('=') else {
+        eprintln!("Error: --env must use KEY=VALUE syntax");
+        process::exit(2);
+    };
+    if key.is_empty() {
+        eprintln!("Error: --env key must not be empty");
+        process::exit(2);
+    }
+    (key.to_string(), value.to_string())
+}
+
 fn build_net_json(
     mode: NetModeArg,
     ipv4: Option<&str>,
@@ -110,9 +121,9 @@ fn build_net_json(
     mtu: u16,
 ) -> serde_json::Value {
     match mode {
-        NetModeArg::SocketProxyV1 => serde_json::Value::Null,
-        NetModeArg::PacketV2 => json!({
-            "mode": "packet_v2",
+        NetModeArg::HostSocket => serde_json::Value::Null,
+        NetModeArg::Packet => json!({
+            "mode": "packet",
             "ipv4": require_ipv4("net-ipv4", ipv4),
             "netmask": require_ipv4("net-netmask", netmask),
             "gateway": optional_ipv4("net-gateway", gateway),
@@ -151,21 +162,21 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         guaranteed_cores: usize,
         /// Guest networking mode.
-        #[arg(long, value_enum, default_value_t = NetModeArg::SocketProxyV1)]
+        #[arg(long, value_enum, default_value_t = NetModeArg::HostSocket)]
         net_mode: NetModeArg,
-        /// Static guest IPv4 address for packet-v2 mode, e.g. 10.10.0.2.
+        /// Static guest IPv4 address for packet mode, e.g. 10.10.0.2.
         #[arg(long)]
         net_ipv4: Option<String>,
-        /// Static guest IPv4 netmask for packet-v2 mode, e.g. 255.255.255.0.
+        /// Static guest IPv4 netmask for packet mode, e.g. 255.255.255.0.
         #[arg(long)]
         net_netmask: Option<String>,
-        /// Static guest default gateway for packet-v2 mode.
+        /// Static guest default gateway for packet mode.
         #[arg(long)]
         net_gateway: Option<String>,
-        /// Static guest MAC for packet-v2 mode, e.g. 02:00:00:00:00:02.
+        /// Static guest MAC for packet mode, e.g. 02:00:00:00:00:02.
         #[arg(long)]
         net_mac: Option<String>,
-        /// Guest IP MTU for packet-v2 mode.
+        /// Guest IP MTU for packet mode.
         #[arg(long, default_value_t = 1500)]
         net_mtu: u16,
     },
@@ -177,6 +188,12 @@ enum Command {
         /// Path to the compiled guest ELF binary (relative or absolute).
         #[arg(long)]
         elf: PathBuf,
+        /// Argument passed to the guest boot config. May be repeated.
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// Environment variable passed to the guest boot config as KEY=VALUE. May be repeated.
+        #[arg(long = "env")]
+        env: Vec<String>,
     },
     /// Destroy a VM.
     Destroy {
@@ -285,10 +302,18 @@ fn main() {
                 "net": net,
             })
         }
-        Command::Boot { vm, elf } => {
+        Command::Boot { vm, elf, args, env } => {
             // Resolve relative path to absolute path client-side
             let abs_path = canonicalize_elf_path(elf);
-            json!({"cmd": "boot", "vm_id": vm, "elf_path": abs_path})
+            let env: Vec<(String, String)> =
+                env.iter().map(|value| parse_env_pair(value)).collect();
+            json!({
+                "cmd": "boot",
+                "vm_id": vm,
+                "elf_path": abs_path,
+                "args": args,
+                "env": env,
+            })
         }
         Command::Destroy { vm } => {
             json!({"cmd": "destroy", "vm_id": vm})
@@ -782,6 +807,18 @@ mod tests {
         assert_eq!(cmd["cmd"], "boot");
         assert_eq!(cmd["vm_id"], 0);
         assert_eq!(cmd["elf_path"], "/abs/path/to/app");
+    }
+
+    #[test]
+    fn test_parse_env_pair() {
+        assert_eq!(
+            parse_env_pair("MODE=bench"),
+            ("MODE".to_string(), "bench".to_string())
+        );
+        assert_eq!(
+            parse_env_pair("EMPTY="),
+            ("EMPTY".to_string(), "".to_string())
+        );
     }
 
     #[test]

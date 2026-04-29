@@ -38,6 +38,6 @@ Rust userspace bindings to the kFlux kernel module. Provides generation-tagged `
 
 ### NetBackend (hyperflux-vmm)
 
-Shared-memory network backend. `SocketProxyV1` keeps the compatibility path where the host owns TCP sockets via `std::net`; `PacketV2` exposes Ethernet-frame TX/RX rings so FluxOS owns TCP/IP state and Fluxion can route frames through the packet service / DPDK backends.
+Shared-memory network backend. `HostSocket` is the host-owned TCP backend used by lightweight tests and local development; `Packet` exposes Ethernet-frame TX/RX rings so FluxOS owns TCP/IP state and Fluxion can route frames through the packet service / DPDK backends.
 
 See each crate's own `AGENTS.md` for detailed module breakdowns and API documentation.

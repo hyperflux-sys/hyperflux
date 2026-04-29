@@ -1,0 +1,285 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use hyperflux_fluxos::fluxos::runtime;
+use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use hyperflux_fluxos::{serial_println, thread, time};
+
+hyperflux_fluxos::entry!(main);
+
+const DEFAULT_PEER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
+const DEFAULT_PORT: u16 = 34100;
+const DEFAULT_RTT_WARMUP: usize = 1_000;
+const DEFAULT_RTT_ITERS: usize = 20_000;
+const DEFAULT_BULK_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
+const HEADER_LEN: usize = 24;
+const CHUNK_MAX: usize = 16 * 1024;
+const DEFAULT_PAYLOADS: &[usize] = &[8, 64, 512, 1400];
+const CLIENT_SEED: u8 = 0x59;
+const SERVER_SEED: u8 = 0xc7;
+
+#[derive(Clone, Copy)]
+struct RttSample {
+    payload_len: usize,
+    iteration: usize,
+    duration_ns: u64,
+}
+
+fn env_u16(key: &str, default: u16) -> u16 {
+    runtime::env_var(key)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(key: &str, default: usize) -> usize {
+    runtime::env_var(key)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    runtime::env_var(key)
+        .map(|value| matches!(value, "1" | "true" | "yes" | "on"))
+        .unwrap_or(default)
+}
+
+fn parse_ipv4(value: &str) -> Option<Ipv4Addr> {
+    let mut parts = value.split('.');
+    let a = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let c = parts.next()?.parse::<u8>().ok()?;
+    let d = parts.next()?.parse::<u8>().ok()?;
+    parts.next().is_none().then_some(Ipv4Addr::new(a, b, c, d))
+}
+
+fn peer_ip() -> Ipv4Addr {
+    runtime::env_var("HF_NET_BENCH_PEER")
+        .and_then(parse_ipv4)
+        .unwrap_or(DEFAULT_PEER)
+}
+
+fn duration_ns(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
+fn payload_sizes() -> Vec<usize> {
+    let Some(raw) = runtime::env_var("HF_NET_BENCH_PAYLOADS") else {
+        return DEFAULT_PAYLOADS.to_vec();
+    };
+    let mut out = Vec::new();
+    for value in raw.split(',') {
+        if let Ok(size) = value.parse::<usize>() {
+            if size > 0 && size <= CHUNK_MAX {
+                out.push(size);
+            }
+        }
+    }
+    if out.is_empty() {
+        DEFAULT_PAYLOADS.to_vec()
+    } else {
+        out
+    }
+}
+
+fn send_all(stream: &TcpStream, mut data: &[u8]) {
+    while !data.is_empty() {
+        let written = stream.send(data).expect("net_bench_client send");
+        assert!(written > 0, "net_bench_client send made no progress");
+        data = &data[written..];
+    }
+}
+
+fn recv_exact(stream: &TcpStream, mut data: &mut [u8]) {
+    while !data.is_empty() {
+        let read = stream.recv(data).expect("net_bench_client recv");
+        assert!(read > 0, "peer closed before expected data arrived");
+        let (_, rest) = data.split_at_mut(read);
+        data = rest;
+    }
+}
+
+fn header(magic: &[u8; 4]) -> [u8; HEADER_LEN] {
+    let mut header = [0u8; HEADER_LEN];
+    header[..4].copy_from_slice(magic);
+    header
+}
+
+fn pattern_byte(offset: usize, seed: u8) -> u8 {
+    seed ^ (offset as u8).wrapping_mul(37) ^ ((offset >> 8) as u8).wrapping_mul(13)
+}
+
+fn fill_pattern(buf: &mut [u8], offset: usize, seed: u8) {
+    for (idx, byte) in buf.iter_mut().enumerate() {
+        *byte = pattern_byte(offset + idx, seed);
+    }
+}
+
+fn run_rtt_phase(
+    stream: &TcpStream,
+    payloads: &[usize],
+    warmup: usize,
+    iterations: usize,
+) -> Vec<RttSample> {
+    let mut samples = Vec::new();
+    let mut tx = [0u8; CHUNK_MAX];
+    let mut rx = [0u8; CHUNK_MAX];
+    for &payload_len in payloads {
+        fill_pattern(&mut tx[..payload_len], 0, CLIENT_SEED);
+
+        let total = warmup + iterations;
+        let mut hdr = header(b"RTT1");
+        hdr[4..8].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+        send_all(stream, &hdr);
+
+        for iter in 0..total {
+            let start = time::Instant::now();
+            send_all(stream, &tx[..payload_len]);
+            recv_exact(stream, &mut rx[..payload_len]);
+            let elapsed = start.elapsed();
+            assert_eq!(&rx[..payload_len], &tx[..payload_len]);
+            if iter >= warmup {
+                samples.push(RttSample {
+                    payload_len,
+                    iteration: iter - warmup,
+                    duration_ns: duration_ns(elapsed),
+                });
+            }
+        }
+    }
+    samples
+}
+
+fn send_pattern(stream: &TcpStream, total: usize, chunk_size: usize, seed: u8) {
+    let mut offset = 0;
+    let mut buf = [0u8; CHUNK_MAX];
+    while offset < total {
+        let len = core::cmp::min(chunk_size, total - offset);
+        fill_pattern(&mut buf[..len], offset, seed);
+        send_all(stream, &buf[..len]);
+        offset += len;
+    }
+}
+
+fn recv_pattern(stream: &TcpStream, total: usize, chunk_size: usize, seed: u8) {
+    let mut offset = 0;
+    let mut buf = [0u8; CHUNK_MAX];
+    let mut expected = [0u8; CHUNK_MAX];
+    while offset < total {
+        let len = core::cmp::min(chunk_size, total - offset);
+        recv_exact(stream, &mut buf[..len]);
+        fill_pattern(&mut expected[..len], offset, seed);
+        assert_eq!(&buf[..len], &expected[..len]);
+        offset += len;
+    }
+}
+
+fn run_bulk_phase(stream: &TcpStream, total: usize, chunk_size: usize) -> (u64, u64) {
+    let mut hdr = header(b"BLK1");
+    hdr[4..12].copy_from_slice(&(total as u64).to_le_bytes());
+    hdr[12..16].copy_from_slice(&(chunk_size as u32).to_le_bytes());
+    hdr[16] = CLIENT_SEED;
+    hdr[17] = SERVER_SEED;
+    send_all(stream, &hdr);
+
+    let upload_start = time::Instant::now();
+    send_pattern(stream, total, chunk_size, CLIENT_SEED);
+    let upload_ns = duration_ns(upload_start.elapsed());
+
+    let download_start = time::Instant::now();
+    recv_pattern(stream, total, chunk_size, SERVER_SEED);
+    let download_ns = duration_ns(download_start.elapsed());
+    (upload_ns, download_ns)
+}
+
+fn run_zero_core_phase(stream: &TcpStream) -> u64 {
+    let payload = [0xa5u8];
+    let mut ack = [0u8; 1];
+    let start = time::Instant::now();
+    send_all(stream, &payload);
+    recv_exact(stream, &mut ack);
+    assert_eq!(ack[0], 0x5a);
+    duration_ns(start.elapsed())
+}
+
+fn connect_with_retries(addr: SocketAddrV4) -> TcpStream {
+    for _ in 0..1_000 {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return stream,
+            Err(_) => thread::yield_now(),
+        }
+    }
+    panic!("net_bench_client: connect failed");
+}
+
+fn print_rtt_samples(flow: &str, samples: &[RttSample]) {
+    for sample in samples {
+        serial_println!(
+            "BENCH_JSON {{\"kind\":\"rtt_sample\",\"flow\":\"{}\",\"payload_len\":{},\"iteration\":{},\"duration_ns\":{}}}",
+            flow,
+            sample.payload_len,
+            sample.iteration,
+            sample.duration_ns
+        );
+    }
+}
+
+fn main() {
+    let flow = runtime::env_var("HF_NET_BENCH_FLOW").unwrap_or("guest_to_peer");
+    let phases = runtime::env_var("HF_NET_BENCH_PHASES").unwrap_or("rtt,throughput");
+    let port = env_u16("HF_NET_BENCH_PORT", DEFAULT_PORT);
+    let peer = peer_ip();
+    let addr = SocketAddrV4::new(peer, port);
+    serial_println!("net_bench_client: starting");
+    let stream = connect_with_retries(addr);
+    serial_println!("net_bench_client: connected");
+
+    if phases.contains("zero_core") {
+        let latency_ns = run_zero_core_phase(&stream);
+        serial_println!(
+            "BENCH_JSON {{\"kind\":\"zero_core_sample\",\"flow\":\"{}\",\"duration_ns\":{}}}",
+            flow,
+            latency_ns
+        );
+    } else {
+        let payloads = payload_sizes();
+        let warmup = env_usize("HF_NET_BENCH_RTT_WARMUP", DEFAULT_RTT_WARMUP);
+        let iterations = env_usize("HF_NET_BENCH_RTT_ITERS", DEFAULT_RTT_ITERS);
+        let bulk_bytes = env_usize("HF_NET_BENCH_BULK_BYTES", DEFAULT_BULK_BYTES);
+        let chunk_size = env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE).min(CHUNK_MAX);
+
+        if phases.contains("rtt") {
+            let samples = run_rtt_phase(&stream, &payloads, warmup, iterations);
+            if env_bool("HF_NET_BENCH_PRINT_SAMPLES", true) {
+                print_rtt_samples(flow, &samples);
+            }
+        }
+
+        if phases.contains("throughput") {
+            let (upload_ns, download_ns) = run_bulk_phase(&stream, bulk_bytes, chunk_size);
+            serial_println!(
+                "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"upload\",\"bytes\":{},\"duration_ns\":{}}}",
+                flow,
+                bulk_bytes,
+                upload_ns
+            );
+            serial_println!(
+                "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"download\",\"bytes\":{},\"duration_ns\":{}}}",
+                flow,
+                bulk_bytes,
+                download_ns
+            );
+        }
+
+        send_all(&stream, &header(b"DON1"));
+    }
+
+    stream.close();
+    serial_println!("net_bench_client: success");
+}

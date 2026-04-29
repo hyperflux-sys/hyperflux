@@ -545,6 +545,16 @@ impl ManagedVm {
         self.boot_internal(elf_path, kflux, &[])
     }
 
+    pub fn set_boot_config(
+        &mut self,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    ) -> hyperflux_vmm::Result<()> {
+        self.config.args = args.clone();
+        self.config.env = env.clone();
+        self.vm.set_boot_config(args, env, Vec::new())
+    }
+
     /// Load an ELF binary, boot the VM, and pin the given vCPUs to
     /// physical cores **before** any guest code executes.
     ///

@@ -2392,6 +2392,8 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
         vm_id,
         elf_path.to_str().expect("transfer_recipient path utf8"),
         Vec::new(),
+        Vec::new(),
+        Vec::new(),
     );
     assert!(boot.success, "warm boot failed: {:?}", boot.message);
     assert_eq!(dataplane.vms[0].status, VmStatus::BootPending);
@@ -3257,7 +3259,13 @@ fn test_cmd_boot_zero_guarantee_starts_boot_pending() {
         .and_then(|value| value.as_u64())
         .expect("create response vm_id") as usize;
 
-    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"), Vec::new());
+    let response = dataplane.cmd_boot(
+        vm_id,
+        elf_path.to_str().expect("utf8 path"),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     assert!(response.success, "cmd_boot failed: {:?}", response);
     let data = response.data.as_ref().expect("boot response data");
     assert_eq!(data.get("booted_active_cores"), None);
@@ -3288,7 +3296,13 @@ fn test_cmd_boot_waits_for_scheduler_admission() {
         .and_then(|value| value.as_u64())
         .expect("create response vm_id") as usize;
 
-    let response = dataplane.cmd_boot(vm_id, elf_path.to_str().expect("utf8 path"), Vec::new());
+    let response = dataplane.cmd_boot(
+        vm_id,
+        elf_path.to_str().expect("utf8 path"),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     assert!(response.success, "cmd_boot failed: {:?}", response);
     let data = response.data.as_ref().expect("boot response data");
     assert_eq!(data.get("booted_active_cores"), None);
@@ -3338,7 +3352,13 @@ fn test_cmd_boot_succeeds_when_capacity_is_unavailable() {
     let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
-    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
+    let response = dataplane.cmd_boot(
+        1,
+        elf_path.to_str().expect("utf8 path"),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     assert!(
         response.success,
         "cmd_boot should arm the VM even when no core is immediately free: {:?}",
@@ -3395,7 +3415,13 @@ fn test_cmd_boot_reserved_core_busy_becomes_startup_pending() {
     let create = dataplane.cmd_create(1, 32, VmPriorityClass::LatencyCritical, 1, None);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
-    let response = dataplane.cmd_boot(1, elf_path.to_str().expect("utf8 path"), Vec::new());
+    let response = dataplane.cmd_boot(
+        1,
+        elf_path.to_str().expect("utf8 path"),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     assert!(
         response.success,
         "cmd_boot should arm a startup-pending VM instead of failing on busy cores: {:?}",

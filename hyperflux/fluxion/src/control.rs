@@ -38,8 +38,8 @@ pub enum ApiCommand {
         priority: VmPriorityClass,
         #[serde(default)]
         guaranteed_cores: usize,
-        /// Optional static guest network identity. Defaults to the legacy
-        /// host socket proxy; set `mode = "packet_v2"` for guest-owned TCP/IP.
+        /// Optional static guest network identity. Defaults to HostSocket;
+        /// set `mode = "packet"` for guest-owned TCP/IP.
         #[serde(default)]
         net: Option<VmNetConfig>,
     },
@@ -55,6 +55,10 @@ pub enum ApiCommand {
         elf_path: String,
         #[serde(default)]
         attached_dirs: Vec<AttachedDirSpec>,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
     },
     /// Destroy a running VM.
     Destroy { vm_id: usize },
@@ -361,12 +365,12 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_packet_net_config() {
-        let json = r#"{"cmd":"create","max_cores":2,"memory_mb":64,"net":{"mode":"packet_v2","ipv4":168427522,"netmask":4294967040,"gateway":168427521,"mac":[2,0,0,0,0,2],"mtu":1500}}"#;
+        let json = r#"{"cmd":"create","max_cores":2,"memory_mb":64,"net":{"mode":"packet","ipv4":168427522,"netmask":4294967040,"gateway":168427521,"mac":[2,0,0,0,0,2],"mtu":1500}}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create { net, .. } => {
                 let net = net.expect("packet net config");
-                assert_eq!(net.mode, VmNetMode::PacketV2);
+                assert_eq!(net.mode, VmNetMode::Packet);
                 assert_eq!(net.mac, [2, 0, 0, 0, 0, 2]);
             }
             _ => panic!("Expected Create command"),
@@ -399,6 +403,8 @@ mod tests {
                 vm_id,
                 elf_path,
                 attached_dirs,
+                args,
+                env,
             } => {
                 assert_eq!(vm_id, 0);
                 assert_eq!(elf_path, "/abs/path/to/app");
@@ -406,6 +412,8 @@ mod tests {
                     attached_dirs.is_empty(),
                     "legacy wire must default attached_dirs to empty"
                 );
+                assert!(args.is_empty(), "boot args should default to empty");
+                assert!(env.is_empty(), "boot env should default to empty");
             }
             _ => panic!("Expected Boot command"),
         }
@@ -428,12 +436,49 @@ mod tests {
                 vm_id,
                 elf_path,
                 attached_dirs,
+                args,
+                env,
             } => {
                 assert_eq!(vm_id, 3);
                 assert_eq!(elf_path, "/bin/guest");
                 assert_eq!(attached_dirs.len(), 2);
                 assert_eq!(attached_dirs[0].label, "data");
                 assert_eq!(attached_dirs[1].label, "config");
+                assert!(args.is_empty());
+                assert!(env.is_empty());
+            }
+            _ => panic!("Expected Boot command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_boot_command_with_args_and_env() {
+        let json = r#"{
+            "cmd":"boot",
+            "vm_id":4,
+            "elf_path":"/bin/bench",
+            "args":["--mode","bench"],
+            "env":[["MODE","bench"],["PORT","34100"]]
+        }"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Boot {
+                vm_id,
+                elf_path,
+                args,
+                env,
+                ..
+            } => {
+                assert_eq!(vm_id, 4);
+                assert_eq!(elf_path, "/bin/bench");
+                assert_eq!(args, vec!["--mode".to_string(), "bench".to_string()]);
+                assert_eq!(
+                    env,
+                    vec![
+                        ("MODE".to_string(), "bench".to_string()),
+                        ("PORT".to_string(), "34100".to_string())
+                    ]
+                );
             }
             _ => panic!("Expected Boot command"),
         }

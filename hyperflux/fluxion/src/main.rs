@@ -84,7 +84,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = ActuationBackendArg::Auto)]
     actuation_backend: ActuationBackendArg,
 
-    /// Enable PacketV2 external I/O through DPDK AF_PACKET on this Linux interface.
+    /// Enable Packet external I/O through DPDK AF_PACKET on this Linux interface.
     #[cfg(feature = "dpdk-net")]
     #[arg(long, value_name = "IFACE")]
     dpdk_af_packet_iface: Option<String>,

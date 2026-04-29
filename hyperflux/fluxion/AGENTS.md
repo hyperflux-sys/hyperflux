@@ -8,7 +8,7 @@ A long-running daemon modeled after Caladan's iokernel that manages VMs with mic
 
 - **Dataplane thread** (dedicated core): busy-polls VM metrics from shared memory and actuates core reallocation decisions via kFlux shm or `sched_setaffinity`.
 - **Control thread** (separate core): Unix socket server for VM lifecycle management via `hf-ctl`.
-- **Net reactor / packet service**: `SocketProxyV1` uses the epoll-based host-socket reactor; `PacketV2` uses a Fluxion-owned packet service for VM IP/MAC uniqueness, Ethernet demux, same-host VM switching, network wake requests, and optional DPDK AF_PACKET I/O (`dpdk-net` feature).
+- **Net reactor / packet service**: `HostSocket` uses the epoll-based host-socket reactor; `Packet` uses a Fluxion-owned packet service for VM IP/MAC uniqueness, Ethernet demux, same-host VM switching, network wake requests, and optional DPDK AF_PACKET I/O (`dpdk-net` feature).
 
 For the architecture diagram, see the root [AGENTS.md](../../AGENTS.md).
 
@@ -30,7 +30,9 @@ Unix socket control server:
 - `ControlServer`: Listens on a Unix socket (default: `/var/run/fluxion.sock`)
 - Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
+- `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
+- `Info.packet_service` and `Info.packet_vms` expose Packet counters, per-VM ring high-water marks, drops, invalid descriptors, and DPDK-facing byte counters for the packet-net harness.
 - `Create` now accepts host-side scheduling knobs:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)

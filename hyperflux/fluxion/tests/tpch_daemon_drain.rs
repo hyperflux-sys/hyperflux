@@ -139,6 +139,8 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
             label: "data".into(),
             host_path: fixture.path().to_path_buf(),
         }],
+        args: Vec::new(),
+        env: Vec::new(),
     });
     assert!(boot.success, "Boot failed: {:?}", boot.message);
 

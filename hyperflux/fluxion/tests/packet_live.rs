@@ -16,8 +16,12 @@ const HOST_IP: &str = "10.77.0.1";
 const LISTENER_IP_U32: u32 = 0x0a4d_0002;
 const HOST_CLIENT_IP_U32: u32 = 0x0a4d_0004;
 const GUEST_CLIENT_IP_U32: u32 = 0x0a4d_0005;
+const STRESS_SERVER_IP_U32: u32 = 0x0a4d_0006;
+const STRESS_CLIENT_IP_U32: u32 = 0x0a4d_0007;
 const NETMASK_U32: u32 = 0xffff_ff00;
 const BULK_LEN: usize = 32 * 1024;
+const STRESS_BULK_LEN: usize = 256 * 1024;
+const STRESS_CONNECTIONS: usize = 4;
 const CHUNK: usize = 512;
 const GUEST_TO_HOST_SEED: u8 = 0x35;
 const HOST_TO_GUEST_CLIENT_SEED: u8 = 0xa9;
@@ -46,10 +50,10 @@ impl TempDir {
             .unwrap_or_default()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hyperflux-packet-v2-live-{}-{now}",
+            "hyperflux-packet-live-{}-{now}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).expect("create packet-v2 temp dir");
+        fs::create_dir_all(&path).expect("create packet temp dir");
         Self { path }
     }
 }
@@ -84,22 +88,22 @@ fn spawn_fluxion(socket_path: &Path, iface: &str) -> FluxionChild {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    if let Ok(allowed) = std::env::var("HF_PACKET_V2_ALLOWED_CORES")
+    if let Ok(allowed) = std::env::var("HF_PACKET_ALLOWED_CORES")
         && !allowed.is_empty()
     {
         cmd.arg("--allowed-cores").arg(allowed);
     }
-    if let Ok(core) = std::env::var("HF_PACKET_V2_CONTROL_CORE")
+    if let Ok(core) = std::env::var("HF_PACKET_CONTROL_CORE")
         && !core.is_empty()
     {
         cmd.arg("--control-core").arg(core);
     }
-    if let Ok(core) = std::env::var("HF_PACKET_V2_DATAPLANE_CORE")
+    if let Ok(core) = std::env::var("HF_PACKET_DATAPLANE_CORE")
         && !core.is_empty()
     {
         cmd.arg("--dataplane-core").arg(core);
     }
-    if let Ok(core) = std::env::var("HF_PACKET_V2_NET_CORE")
+    if let Ok(core) = std::env::var("HF_PACKET_NET_CORE")
         && !core.is_empty()
     {
         cmd.arg("--net-core").arg(core);
@@ -141,9 +145,9 @@ fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
             guaranteed_cores: 0,
-            net: Some(VmNetConfig::packet_v2(ip, NETMASK_U32, 0, mac)),
+            net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
         },
-        "create packet-v2 VM",
+        "create packet VM",
     );
     data["vm_id"].as_u64().expect("create response vm_id") as usize
 }
@@ -156,6 +160,8 @@ fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
             vm_id,
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
+            args: Vec::new(),
+            env: Vec::new(),
         },
         &format!("boot {guest_name}"),
     );
@@ -256,21 +262,21 @@ fn packet_stat(stats: &serde_json::Value, key: &str) -> u64 {
 fn host_echo_server() -> std::thread::JoinHandle<()> {
     std::thread::spawn(|| {
         let listener = TcpListener::bind((HOST_IP, 34001))
-            .expect("bind host PacketV2 server on 10.77.0.1:34001");
+            .expect("bind host Packet server on 10.77.0.1:34001");
         listener
             .set_nonblocking(true)
-            .expect("set host PacketV2 server nonblocking");
+            .expect("set host Packet server nonblocking");
         let deadline = Instant::now() + Duration::from_secs(20);
         let (mut stream, _) = loop {
             match listener.accept() {
                 Ok(pair) => break pair,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        panic!("host PacketV2 server timed out waiting for guest client");
+                        panic!("host Packet server timed out waiting for guest client");
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(error) => panic!("host PacketV2 server accept failed: {error}"),
+                Err(error) => panic!("host Packet server accept failed: {error}"),
             }
         };
         let mut request = [0u8; 4];
@@ -295,20 +301,20 @@ fn host_echo_server() -> std::thread::JoinHandle<()> {
     })
 }
 
-/// Live PacketV2 AF_PACKET validation.
+/// Live Packet AF_PACKET validation.
 ///
 /// Prerequisites:
 /// - compile with `--features "dpdk-net testing"`
 /// - create a veth pair where Linux owns `10.77.0.1/24` on one side
-/// - pass the peer interface through `HF_PACKET_V2_AF_PACKET_IFACE`
+/// - pass the peer interface through `HF_PACKET_AF_PACKET_IFACE`
 ///
-/// The helper script `scripts/run-packet-v2-af-packet-live.sh` performs that
+/// The helper script `scripts/run-packet-af-packet-live.sh` performs that
 /// setup and runs this ignored test.
 #[test]
 #[ignore = "requires root/CAP_NET_ADMIN setup and a DPDK AF_PACKET interface"]
-fn packet_v2_af_packet_guest_host_and_guest_guest_live() {
-    let iface = std::env::var("HF_PACKET_V2_AF_PACKET_IFACE")
-        .expect("set HF_PACKET_V2_AF_PACKET_IFACE or run scripts/run-packet-v2-af-packet-live.sh");
+fn packet_af_packet_guest_host_and_guest_guest_live() {
+    let iface = std::env::var("HF_PACKET_AF_PACKET_IFACE")
+        .expect("set HF_PACKET_AF_PACKET_IFACE or run scripts/run-packet-af-packet-live.sh");
     let temp = TempDir::new();
     let socket_path = temp.path.join("fluxion.sock");
     let _fluxion = spawn_fluxion(&socket_path, &iface);
@@ -323,11 +329,11 @@ fn packet_v2_af_packet_guest_host_and_guest_guest_live() {
         LISTENER_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x02],
     );
-    boot_vm(&socket_path, listener_vm, "packet_v2_listener");
+    boot_vm(&socket_path, listener_vm, "packet_listener");
     wait_for_serial(
         &socket_path,
         listener_vm,
-        "packet_v2_listener: listening host",
+        "packet_listener: listening host",
         Duration::from_secs(20),
     );
 
@@ -337,16 +343,16 @@ fn packet_v2_af_packet_guest_host_and_guest_guest_live() {
         HOST_CLIENT_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x04],
     );
-    boot_vm(&socket_path, host_client_vm, "packet_v2_host_client");
+    boot_vm(&socket_path, host_client_vm, "packet_host_client");
     wait_for_serial(
         &socket_path,
         host_client_vm,
-        "packet_v2_host_client: success",
+        "packet_host_client: success",
         Duration::from_secs(20),
     );
     guest_client_server
         .join()
-        .expect("host PacketV2 echo server thread");
+        .expect("host Packet echo server thread");
 
     let mut stream =
         connect_with_timeout("10.77.0.2:34002".parse().unwrap(), Duration::from_secs(20));
@@ -373,7 +379,7 @@ fn packet_v2_af_packet_guest_host_and_guest_guest_live() {
     wait_for_serial(
         &socket_path,
         listener_vm,
-        "packet_v2_listener: listening vm",
+        "packet_listener: listening vm",
         Duration::from_secs(20),
     );
 
@@ -382,18 +388,50 @@ fn packet_v2_af_packet_guest_host_and_guest_guest_live() {
         GUEST_CLIENT_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x05],
     );
-    boot_vm(&socket_path, guest_client_vm, "packet_v2_guest_client");
+    boot_vm(&socket_path, guest_client_vm, "packet_guest_client");
     wait_for_serial(
         &socket_path,
         guest_client_vm,
-        "packet_v2_guest_client: success",
+        "packet_guest_client: success",
         Duration::from_secs(20),
     );
     wait_for_serial(
         &socket_path,
         listener_vm,
-        "packet_v2_listener: success",
+        "packet_listener: success",
         Duration::from_secs(20),
+    );
+
+    let stress_server_vm = create_packet_vm(
+        &socket_path,
+        STRESS_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x06],
+    );
+    boot_vm(&socket_path, stress_server_vm, "packet_stress_server");
+    wait_for_serial(
+        &socket_path,
+        stress_server_vm,
+        "packet_stress_server: listening",
+        Duration::from_secs(20),
+    );
+
+    let stress_client_vm = create_packet_vm(
+        &socket_path,
+        STRESS_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x07],
+    );
+    boot_vm(&socket_path, stress_client_vm, "packet_stress_client");
+    wait_for_serial(
+        &socket_path,
+        stress_client_vm,
+        "packet_stress_client: success",
+        Duration::from_secs(60),
+    );
+    wait_for_serial(
+        &socket_path,
+        stress_server_vm,
+        "packet_stress_server: success",
+        Duration::from_secs(60),
     );
 
     let info = info_json(&socket_path);
@@ -417,10 +455,25 @@ fn packet_v2_af_packet_guest_host_and_guest_guest_live() {
         "external RX byte counter too small: {packet_stats:#}"
     );
     assert!(
-        packet_stat(packet_stats, "local_switch_bytes") >= BULK_LEN as u64,
+        packet_stat(packet_stats, "local_switch_bytes")
+            >= (BULK_LEN + STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64,
         "local switch byte counter too small: {packet_stats:#}"
     );
 
+    let _ = send_command_with_timeout(
+        &socket_path,
+        &ApiCommand::Destroy {
+            vm_id: stress_client_vm,
+        },
+        Duration::from_secs(10),
+    );
+    let _ = send_command_with_timeout(
+        &socket_path,
+        &ApiCommand::Destroy {
+            vm_id: stress_server_vm,
+        },
+        Duration::from_secs(10),
+    );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {

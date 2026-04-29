@@ -12,9 +12,9 @@
 //! - one packet-device status block
 //! - one shared packet arena with fixed-size buffer slots
 //!
-//! `SocketProxyV1` preserves the compatibility path where the host owns TCP
-//! sockets. `PacketV2` reuses the same rings as an Ethernet frame device so
-//! FluxOS can own its TCP/IP stack.
+//! `Packet` is the primary Caladan-style path: FluxOS owns TCP/IP state and
+//! the host moves complete Ethernet frames. `HostSocket` remains as a small
+//! host-socket backend for fast local tests and development.
 
 // ── Memory region constants ──────────────────────────────────────────────
 
@@ -24,14 +24,8 @@ pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 /// Total size of the network region in bytes (2 MiB).
 pub const NET_REGION_SIZE: u64 = 0x20_0000;
 
-/// Compatibility ABI used by the legacy host socket proxy.
-pub const NET_SOCKET_PROXY_ABI_VERSION: u32 = 1;
-
-/// Packet-device ABI used by the Caladan-style guest-owned TCP/IP stack.
-pub const NET_PACKET_ABI_VERSION: u32 = 2;
-
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = NET_PACKET_ABI_VERSION;
+pub const NET_ABI_VERSION: u32 = 1;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -88,15 +82,15 @@ const _: () = assert!(NET_DOORBELL_PORT != NET_CTRL_PORT);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetMode {
     Disabled = 0,
-    SocketProxyV1 = 1,
-    PacketV2 = 2,
+    HostSocket = 1,
+    Packet = 2,
 }
 
 impl From<u8> for NetMode {
     fn from(value: u8) -> Self {
         match value {
-            1 => Self::SocketProxyV1,
-            2 => Self::PacketV2,
+            1 => Self::HostSocket,
+            2 => Self::Packet,
             _ => Self::Disabled,
         }
     }
@@ -182,7 +176,7 @@ impl NetRegionHeader {
             abi_version: NET_ABI_VERSION,
             queue_shards: NET_QUEUE_SHARDS as u16,
             flags: match mode {
-                NetMode::PacketV2 => NET_REGION_FLAG_HAS_DEVICE_CONFIG,
+                NetMode::Packet => NET_REGION_FLAG_HAS_DEVICE_CONFIG,
                 _ => 0,
             },
             mode: mode as u8,
@@ -204,7 +198,7 @@ impl NetRegionHeader {
     }
 
     pub const fn new() -> Self {
-        Self::new_with_mode(NetMode::SocketProxyV1)
+        Self::new_with_mode(NetMode::HostSocket)
     }
 
     pub fn mode(&self) -> NetMode {
@@ -258,9 +252,9 @@ pub struct NetDeviceConfig {
 }
 
 impl NetDeviceConfig {
-    pub const fn socket_proxy() -> Self {
+    pub const fn host_socket() -> Self {
         Self {
-            mode: NetMode::SocketProxyV1 as u8,
+            mode: NetMode::HostSocket as u8,
             mac: [0u8; 6],
             _pad0: 0,
             ipv4: 0,
@@ -272,9 +266,9 @@ impl NetDeviceConfig {
         }
     }
 
-    pub const fn packet_v2(mac: [u8; 6], ipv4: u32, netmask: u32, gateway: u32, mtu: u16) -> Self {
+    pub const fn packet(mac: [u8; 6], ipv4: u32, netmask: u32, gateway: u32, mtu: u16) -> Self {
         Self {
-            mode: NetMode::PacketV2 as u8,
+            mode: NetMode::Packet as u8,
             mac,
             _pad0: 0,
             ipv4,
@@ -293,7 +287,7 @@ impl NetDeviceConfig {
 
 impl Default for NetDeviceConfig {
     fn default() -> Self {
-        Self::socket_proxy()
+        Self::host_socket()
     }
 }
 
@@ -827,7 +821,7 @@ mod tests {
     fn test_region_header_defaults() {
         let header = NetRegionHeader::new();
         assert_eq!(header.abi_version, NET_ABI_VERSION);
-        assert_eq!(header.mode(), NetMode::SocketProxyV1);
+        assert_eq!(header.mode(), NetMode::HostSocket);
         assert_eq!(header.queue_shards as u32, NET_QUEUE_SHARDS);
         assert_eq!(header.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
         assert_eq!(header.packet_slot_count, NET_PACKET_SLOT_COUNT);
@@ -835,8 +829,8 @@ mod tests {
 
     #[test]
     fn test_packet_region_header_marks_device_config() {
-        let header = NetRegionHeader::new_with_mode(NetMode::PacketV2);
-        assert_eq!(header.mode(), NetMode::PacketV2);
+        let header = NetRegionHeader::new_with_mode(NetMode::Packet);
+        assert_eq!(header.mode(), NetMode::Packet);
         assert_ne!(header.flags & NET_REGION_FLAG_HAS_DEVICE_CONFIG, 0);
         assert_eq!(header.device_config_offset as u64, NET_DEVICE_CONFIG_OFFSET);
         assert_eq!(header.device_status_offset as u64, NET_DEVICE_STATUS_OFFSET);
@@ -888,9 +882,9 @@ mod tests {
     }
 
     #[test]
-    fn test_device_config_defaults_to_socket_proxy() {
+    fn test_device_config_defaults_to_host_socket() {
         let config = NetDeviceConfig::default();
-        assert_eq!(config.mode(), NetMode::SocketProxyV1);
+        assert_eq!(config.mode(), NetMode::HostSocket);
         assert_eq!(config.mtu, NET_DEFAULT_MTU);
     }
 

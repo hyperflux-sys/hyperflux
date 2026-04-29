@@ -19,6 +19,8 @@ pub struct PacketServiceStats {
     pub external_rx_bytes: u64,
     pub external_rx_delivered_frames: u64,
     pub external_rx_broadcast_frames: u64,
+    pub external_rx_ignored_frames: u64,
+    pub external_rx_ignored_bytes: u64,
     pub external_rx_dropped_frames: u64,
     pub external_tx_frames: u64,
     pub external_tx_bytes: u64,
@@ -28,6 +30,8 @@ pub struct PacketServiceStats {
     pub wake_callbacks: u64,
     pub last_external_rx_dst_mac: Option<[u8; 6]>,
     pub last_external_rx_ethertype: Option<u16>,
+    pub last_ignored_dst_mac: Option<[u8; 6]>,
+    pub last_ignored_ethertype: Option<u16>,
     pub last_dropped_dst_mac: Option<[u8; 6]>,
     pub last_dropped_ethertype: Option<u16>,
 }
@@ -55,7 +59,7 @@ impl PacketService {
         backend: NetBackendHandle,
         wake_callback: Option<NetWakeCallback>,
     ) -> Result<(), String> {
-        if config.mode != VmNetMode::PacketV2 {
+        if config.mode != VmNetMode::Packet {
             return Ok(());
         }
         config.validate().map_err(|e| e.to_string())?;
@@ -123,6 +127,15 @@ impl PacketService {
             self.stats.external_rx_broadcast_frames =
                 self.stats.external_rx_broadcast_frames.saturating_add(1);
             self.broadcast_to_vms(None, frame);
+        } else if is_multicast(dst_mac) {
+            self.stats.external_rx_ignored_frames =
+                self.stats.external_rx_ignored_frames.saturating_add(1);
+            self.stats.external_rx_ignored_bytes = self
+                .stats
+                .external_rx_ignored_bytes
+                .saturating_add(frame.len() as u64);
+            self.stats.last_ignored_dst_mac = dst_mac;
+            self.stats.last_ignored_ethertype = ethertype;
         } else {
             self.stats.external_rx_dropped_frames =
                 self.stats.external_rx_dropped_frames.saturating_add(1);
@@ -248,6 +261,10 @@ fn is_broadcast(dst_mac: Option<[u8; 6]>) -> bool {
     dst_mac == Some([0xff; 6])
 }
 
+fn is_multicast(dst_mac: Option<[u8; 6]>) -> bool {
+    dst_mac.is_some_and(|mac| mac[0] & 1 == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,7 +310,7 @@ mod tests {
     }
 
     fn packet_config(ip: u32, mac: [u8; 6]) -> VmNetConfig {
-        VmNetConfig::packet_v2(ip, 0xffff_ff00, 0, mac)
+        VmNetConfig::packet(ip, 0xffff_ff00, 0, mac)
     }
 
     fn packet_backend(config: VmNetConfig) -> (AlignedMem, NetBackendHandle) {
@@ -415,5 +432,30 @@ mod tests {
         assert_eq!(stats.external_tx_queue_high_water, MAX_EXTERNAL_TX_QUEUE);
         assert_eq!(stats.dropped_frames, 1);
         assert_eq!(stats.dropped_bytes, frame_len);
+    }
+
+    #[test]
+    fn unmatched_external_multicast_is_ignored_not_dropped() {
+        let mut service = PacketService::default();
+        let frame = ethernet_frame(
+            [0x33, 0x33, 0x00, 0x00, 0x00, 0x02],
+            [2, 0, 0, 0, 0, 1],
+            0x86dd,
+            56,
+        );
+
+        service.enqueue_external_rx(&frame);
+        let stats = service.stats();
+
+        assert_eq!(stats.external_rx_frames, 1);
+        assert_eq!(stats.external_rx_ignored_frames, 1);
+        assert_eq!(stats.external_rx_ignored_bytes, frame.len() as u64);
+        assert_eq!(stats.dropped_frames, 0);
+        assert_eq!(stats.external_rx_dropped_frames, 0);
+        assert_eq!(
+            stats.last_ignored_dst_mac,
+            Some([0x33, 0x33, 0x00, 0x00, 0x00, 0x02])
+        );
+        assert_eq!(stats.last_ignored_ethertype, Some(0x86dd));
     }
 }

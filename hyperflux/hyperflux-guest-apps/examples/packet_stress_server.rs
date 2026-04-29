@@ -6,31 +6,37 @@ use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);
 
-const HOST_PORT: u16 = 34002;
-const VM_PORT: u16 = 34003;
-const BULK_LEN: usize = 32 * 1024;
-const CHUNK: usize = 512;
-const HOST_TO_LISTENER_SEED: u8 = 0x41;
-const LISTENER_TO_HOST_SEED: u8 = 0xc1;
-const VM_TO_LISTENER_SEED: u8 = 0x52;
-const LISTENER_TO_VM_SEED: u8 = 0xd2;
+const PORT: u16 = 34004;
+const CONNECTIONS: usize = 4;
+const BULK_LEN: usize = 256 * 1024;
+const CHUNK: usize = 1024;
+const CLIENT_BASE_SEED: u8 = 0x63;
+const SERVER_BASE_SEED: u8 = 0xd7;
+
+fn client_seed(round: usize) -> u8 {
+    CLIENT_BASE_SEED.wrapping_add((round as u8).wrapping_mul(17))
+}
+
+fn server_seed(round: usize) -> u8 {
+    SERVER_BASE_SEED.wrapping_add((round as u8).wrapping_mul(19))
+}
 
 fn send_all(stream: &TcpStream, mut data: &[u8]) {
     while !data.is_empty() {
-        let written = stream.send(data).expect("packet_v2_listener send");
-        assert!(written > 0, "packet_v2_listener send made no progress");
+        let written = stream.send(data).expect("packet_stress_server send");
+        assert!(written > 0, "packet_stress_server send made no progress");
         data = &data[written..];
     }
 }
 
 fn recv_exact(stream: &TcpStream, expected: &[u8]) {
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 8];
     let mut offset = 0;
     while offset < expected.len() {
         let n = stream
             .recv(&mut buf[offset..expected.len()])
-            .expect("packet_v2_listener recv");
-        assert!(n > 0, "peer closed before full request");
+            .expect("packet_stress_server recv");
+        assert!(n > 0, "client closed before full request");
         offset += n;
     }
     assert_eq!(&buf[..expected.len()], expected);
@@ -67,8 +73,8 @@ fn recv_pattern(stream: &TcpStream, total: usize, seed: u8) {
         while got < len {
             let n = stream
                 .recv(&mut buf[got..len])
-                .expect("packet_v2_listener bulk recv");
-            assert!(n > 0, "peer closed during bulk request");
+                .expect("packet_stress_server bulk recv");
+            assert!(n > 0, "client closed during bulk request");
             got += n;
         }
         fill_pattern(&mut expected[..len], offset, seed);
@@ -77,42 +83,27 @@ fn recv_pattern(stream: &TcpStream, total: usize, seed: u8) {
     }
 }
 
-fn serve_one(
-    port: u16,
-    expected: &[u8],
-    reply: &[u8],
-    label: &str,
-    request_seed: u8,
-    reply_seed: u8,
-) {
-    let listener = TcpListener::bind(port, 1).expect("packet_v2_listener bind");
-    serial_println!("packet_v2_listener: listening {} port={}", label, port);
-    let stream = listener.accept().expect("packet_v2_listener accept");
-    recv_exact(&stream, expected);
-    send_all(&stream, reply);
-    recv_pattern(&stream, BULK_LEN, request_seed);
-    send_pattern(&stream, BULK_LEN, reply_seed);
-    stream.close();
-    listener.close();
-    serial_println!("packet_v2_listener: {} exchange done", label);
+fn serve_round(stream: &TcpStream, round: usize) {
+    let request = [b'S', round as u8];
+    let reply = [b'A', round as u8];
+    recv_exact(stream, &request);
+    send_all(stream, &reply);
+    recv_pattern(stream, BULK_LEN, client_seed(round));
+    send_pattern(stream, BULK_LEN, server_seed(round));
 }
 
 fn main() {
-    serve_one(
-        HOST_PORT,
-        b"HELLO",
-        b"WORLD",
-        "host",
-        HOST_TO_LISTENER_SEED,
-        LISTENER_TO_HOST_SEED,
-    );
-    serve_one(
-        VM_PORT,
-        b"VMHELLO",
-        b"VMWORLD",
-        "vm",
-        VM_TO_LISTENER_SEED,
-        LISTENER_TO_VM_SEED,
-    );
-    serial_println!("packet_v2_listener: success");
+    serial_println!("packet_stress_server: starting");
+    let listener = TcpListener::bind(PORT, 1).expect("packet_stress_server bind");
+    serial_println!("packet_stress_server: listening");
+
+    for round in 0..CONNECTIONS {
+        let stream = listener.accept().expect("packet_stress_server accept");
+        serve_round(&stream, round);
+        stream.close();
+        serial_println!("packet_stress_server: round {} done", round);
+    }
+
+    listener.close();
+    serial_println!("packet_stress_server: success");
 }

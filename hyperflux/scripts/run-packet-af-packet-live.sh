@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs the ignored PacketV2 live test against DPDK's AF_PACKET PMD.
+# Runs the ignored Packet live test against DPDK's AF_PACKET PMD.
 #
 # Topology:
 #   Linux TCP stack:  hf-pkt-host 10.77.0.1/24
@@ -12,35 +12,35 @@ set -euo pipefail
 # hf-pkt-dpdk arrive back at Linux through hf-pkt-host.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST_IFACE="${HF_PACKET_V2_HOST_IFACE:-hf-pkt-host}"
-DPDK_IFACE="${HF_PACKET_V2_DPDK_IFACE:-hf-pkt-dpdk}"
-HOST_CIDR="${HF_PACKET_V2_HOST_CIDR:-10.77.0.1/24}"
+HOST_IFACE="${HF_PACKET_HOST_IFACE:-hf-pkt-host}"
+DPDK_IFACE="${HF_PACKET_DPDK_IFACE:-hf-pkt-dpdk}"
+HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
 PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-/opt/mellanox/dpdk/lib/x86_64-linux-gnu/pkgconfig}"
 
 usage() {
   cat >&2 <<EOF
 Usage: $(basename "$0")
 
-Runs the ignored PacketV2 live test against DPDK's AF_PACKET PMD.
+Runs the ignored Packet live test against DPDK's AF_PACKET PMD.
 
 Environment:
-  HF_PACKET_V2_HOST_IFACE       Linux-side veth name (default: hf-pkt-host)
-  HF_PACKET_V2_DPDK_IFACE       DPDK-side veth name (default: hf-pkt-dpdk)
-  HF_PACKET_V2_HOST_CIDR        Host CIDR; must be 10.77.0.1/<prefix> for current guest fixtures
+  HF_PACKET_HOST_IFACE       Linux-side veth name (default: hf-pkt-host)
+  HF_PACKET_DPDK_IFACE       DPDK-side veth name (default: hf-pkt-dpdk)
+  HF_PACKET_HOST_CIDR        Host CIDR; must be 10.77.0.1/<prefix> for current guest fixtures
   PKG_CONFIG_PATH               Directory containing libdpdk.pc
-  HF_PACKET_V2_ALLOWED_CORES    Optional Fluxion --allowed-cores value
-  HF_PACKET_V2_CONTROL_CORE     Optional Fluxion --control-core value
-  HF_PACKET_V2_DATAPLANE_CORE   Optional Fluxion --dataplane-core value
-  HF_PACKET_V2_NET_CORE         Optional Fluxion --net-core value
+  HF_PACKET_ALLOWED_CORES    Optional Fluxion --allowed-cores value
+  HF_PACKET_CONTROL_CORE     Optional Fluxion --control-core value
+  HF_PACKET_DATAPLANE_CORE   Optional Fluxion --dataplane-core value
+  HF_PACKET_NET_CORE         Optional Fluxion --net-core value
 EOF
 }
 
 note() {
-  echo "[packet-v2-live] $*" >&2
+  echo "[packet-live] $*" >&2
 }
 
 die() {
-  echo "[packet-v2-live] error: $*" >&2
+  echo "[packet-live] error: $*" >&2
   exit 1
 }
 
@@ -77,11 +77,11 @@ require_cmd awk
 require_cmd pkg-config
 
 if [[ ! "${HOST_CIDR}" =~ ^10\.77\.0\.1/ ]]; then
-  die "HF_PACKET_V2_HOST_CIDR=${HOST_CIDR} is unsupported; guest fixtures currently target host IP 10.77.0.1"
+  die "HF_PACKET_HOST_CIDR=${HOST_CIDR} is unsupported; guest fixtures currently target host IP 10.77.0.1"
 fi
 
 if [[ ! -e /dev/kvm ]]; then
-  die "/dev/kvm is missing; PacketV2 live validation needs KVM"
+  die "/dev/kvm is missing; Packet live validation needs KVM"
 fi
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -100,7 +100,7 @@ fi
 trap cleanup EXIT
 cleanup
 if run_root ip link show "${DPDK_IFACE}" >/dev/null 2>&1; then
-  die "interface ${DPDK_IFACE} already exists after deleting ${HOST_IFACE}; choose another HF_PACKET_V2_DPDK_IFACE"
+  die "interface ${DPDK_IFACE} already exists after deleting ${HOST_IFACE}; choose another HF_PACKET_DPDK_IFACE"
 fi
 
 note "creating veth pair ${HOST_IFACE}<->${DPDK_IFACE} with ${HOST_CIDR}"
@@ -117,18 +117,18 @@ else
   note "ethtool not found; continuing without disabling offloads"
 fi
 
-export HF_PACKET_V2_AF_PACKET_IFACE="${DPDK_IFACE}"
+export HF_PACKET_AF_PACKET_IFACE="${DPDK_IFACE}"
 export PKG_CONFIG_PATH
 
 cd "${ROOT_DIR}"
-note "building packet_v2_live with dpdk-net/testing"
+note "building packet_live with dpdk-net/testing"
 cargo test -p fluxion \
   --features "dpdk-net testing" \
-  --test packet_v2_live \
+  --test packet_live \
   --no-run
 
 TEST_BIN="$(
-  find target/debug/deps -maxdepth 1 -type f -perm -111 -name 'packet_v2_live-*' \
+  find target/debug/deps -maxdepth 1 -type f -perm -111 -name 'packet_live-*' \
     -printf '%T@ %p\n' \
     | sort -n \
     | tail -n 1 \
@@ -136,15 +136,15 @@ TEST_BIN="$(
 )"
 
 if [[ -z "${TEST_BIN}" ]]; then
-  die "failed to locate compiled packet_v2_live test binary"
+  die "failed to locate compiled packet_live test binary"
 fi
 
-note "running ${TEST_BIN} under sudo with HF_PACKET_V2_AF_PACKET_IFACE=${DPDK_IFACE}"
+note "running ${TEST_BIN} under sudo with HF_PACKET_AF_PACKET_IFACE=${DPDK_IFACE}"
 run_root env \
-  "HF_PACKET_V2_AF_PACKET_IFACE=${HF_PACKET_V2_AF_PACKET_IFACE}" \
-  "HF_PACKET_V2_ALLOWED_CORES=${HF_PACKET_V2_ALLOWED_CORES:-}" \
-  "HF_PACKET_V2_CONTROL_CORE=${HF_PACKET_V2_CONTROL_CORE:-}" \
-  "HF_PACKET_V2_DATAPLANE_CORE=${HF_PACKET_V2_DATAPLANE_CORE:-}" \
-  "HF_PACKET_V2_NET_CORE=${HF_PACKET_V2_NET_CORE:-}" \
+  "HF_PACKET_AF_PACKET_IFACE=${HF_PACKET_AF_PACKET_IFACE}" \
+  "HF_PACKET_ALLOWED_CORES=${HF_PACKET_ALLOWED_CORES:-}" \
+  "HF_PACKET_CONTROL_CORE=${HF_PACKET_CONTROL_CORE:-}" \
+  "HF_PACKET_DATAPLANE_CORE=${HF_PACKET_DATAPLANE_CORE:-}" \
+  "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}" \
   "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" \
   "${TEST_BIN}" --ignored --nocapture --test-threads=1

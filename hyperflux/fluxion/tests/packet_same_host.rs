@@ -1,0 +1,438 @@
+#![cfg(feature = "testing")]
+
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fluxion::control::{ApiCommand, ApiResponse};
+use fluxion::testing::FluxionDaemonHandle;
+use hyperflux_vmm::VmNetConfig;
+use hyperflux_vmm::orchestrator::VmPriorityClass;
+
+const NETMASK_U32: u32 = 0xffff_ff00;
+const STRESS_SERVER_IP_U32: u32 = 0x0a4d_0006;
+const STRESS_CLIENT_IP_U32: u32 = 0x0a4d_0007;
+const TEARDOWN_SERVER_IP_U32: u32 = 0x0a4d_0008;
+const TEARDOWN_CLIENT_IP_U32: u32 = 0x0a4d_0009;
+const DUPLICATE_A_IP_U32: u32 = 0x0a4d_000a;
+const DUPLICATE_B_IP_U32: u32 = 0x0a4d_000b;
+const STRESS_BULK_LEN: usize = 256 * 1024;
+const STRESS_CONNECTIONS: usize = 4;
+const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
+
+fn guest_app_path(name: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(format!(
+            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{name}"
+        ));
+    assert!(
+        path.exists(),
+        "guest app {name:?} was not built at {}",
+        path.display()
+    );
+    path
+}
+
+fn available_cores() -> Vec<usize> {
+    let affinity = hyperflux_vmm::VCpu::get_current_affinity().unwrap_or_else(|_| vec![0]);
+    let reserved: Vec<usize> = affinity
+        .iter()
+        .copied()
+        .filter(|core| *core == 0 || *core == 1)
+        .collect();
+    if let Some(&core) = reserved.first() {
+        hyperflux_vmm::VCpu::pin_to_core(core)
+            .expect("pin packet same-host test thread away from VM cores");
+    }
+    affinity
+        .into_iter()
+        .filter(|core| *core != 0 && *core != 1)
+        .collect()
+}
+
+fn spawn_packet_daemon(min_cores: usize) -> Option<FluxionDaemonHandle> {
+    let cores = available_cores();
+    if cores.len() < min_cores {
+        eprintln!(
+            "SKIP: need at least {min_cores} VM-safe cores for Packet same-host test, got {}",
+            cores.len()
+        );
+        return None;
+    }
+    Some(FluxionDaemonHandle::spawn(cores))
+}
+
+fn send_ok(daemon: &FluxionDaemonHandle, cmd: ApiCommand, label: &str) -> serde_json::Value {
+    let response = daemon.send_cmd(&cmd);
+    assert!(
+        response.success,
+        "{label}: control request returned error: {:?}",
+        response.message
+    );
+    response.data.unwrap_or(serde_json::Value::Null)
+}
+
+fn try_create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> ApiResponse {
+    daemon.send_cmd(&ApiCommand::Create {
+        max_cores: 1,
+        memory_mb: 64,
+        priority: VmPriorityClass::BestEffort,
+        guaranteed_cores: 0,
+        net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
+    })
+}
+
+fn create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> usize {
+    let response = try_create_packet_vm(daemon, ip, mac);
+    assert!(
+        response.success,
+        "create packet VM failed: {:?}",
+        response.message
+    );
+    response
+        .data
+        .as_ref()
+        .and_then(|data| data.get("vm_id"))
+        .and_then(serde_json::Value::as_u64)
+        .expect("create response vm_id") as usize
+}
+
+fn boot_vm(daemon: &FluxionDaemonHandle, vm_id: usize, guest_name: &str) {
+    let elf_path = guest_app_path(guest_name);
+    send_ok(
+        daemon,
+        ApiCommand::Boot {
+            vm_id,
+            elf_path: elf_path.to_string_lossy().into_owned(),
+            attached_dirs: Vec::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+        },
+        &format!("boot {guest_name}"),
+    );
+}
+
+fn destroy_vm(daemon: &FluxionDaemonHandle, vm_id: usize) {
+    send_ok(
+        daemon,
+        ApiCommand::Destroy { vm_id },
+        &format!("destroy VM {vm_id}"),
+    );
+}
+
+fn wait_for_vm_count(daemon: &FluxionDaemonHandle, count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let data = send_ok(daemon, ApiCommand::List, "list VMs");
+        if data.as_array().is_some_and(|vms| vms.len() == count) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} VMs; last List response: {data:#}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn info_json(daemon: &FluxionDaemonHandle) -> serde_json::Value {
+    send_ok(daemon, ApiCommand::Info, "Fluxion info")
+}
+
+fn packet_stats(daemon: &FluxionDaemonHandle) -> serde_json::Value {
+    let info = info_json(daemon);
+    info.get("packet_service")
+        .unwrap_or_else(|| panic!("packet_service missing from Fluxion info: {info:#}"))
+        .clone()
+}
+
+fn packet_stat(stats: &serde_json::Value, key: &str) -> u64 {
+    stats
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("packet_service.{key} missing from Fluxion info: {stats:#}"))
+}
+
+fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
+    let data = send_ok(daemon, ApiCommand::SerialOutput { vm_id }, "serial output");
+    data.get("output")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn wait_for_serial(
+    daemon: &FluxionDaemonHandle,
+    vm_id: usize,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = serial_output(daemon, vm_id);
+        if output.contains(needle) {
+            return output;
+        }
+        if Instant::now() >= deadline {
+            let info = info_json(daemon);
+            panic!(
+                "timed out waiting for VM {vm_id} serial marker {needle:?}; output:\n{output}\nFluxion info:\n{info:#}"
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn vm_metrics(daemon: &FluxionDaemonHandle, vm_id: usize) -> Option<serde_json::Value> {
+    let response = daemon.send_cmd(&ApiCommand::Metrics { vm_id: Some(vm_id) });
+    if !response.success {
+        return None;
+    }
+    response
+        .data
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .and_then(|vms| vms.first())
+        .cloned()
+}
+
+fn active_core_count(daemon: &FluxionDaemonHandle, vm_id: usize) -> Option<u64> {
+    vm_metrics(daemon, vm_id)
+        .as_ref()
+        .and_then(|metrics| metrics.get("active_core_count"))
+        .and_then(serde_json::Value::as_u64)
+}
+
+fn wait_for_zero_active_vcpus(
+    daemon: &FluxionDaemonHandle,
+    vm_id: usize,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if active_core_count(daemon, vm_id) == Some(0) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return active_core_count(daemon, vm_id) == Some(0);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn ensure_zero_core_listener(daemon: &FluxionDaemonHandle, vm_id: usize) {
+    if wait_for_zero_active_vcpus(daemon, vm_id, Duration::from_secs(2)) {
+        return;
+    }
+
+    let response = daemon.send_cmd(&ApiCommand::Park { vm_id, vcpu_id: 0 });
+    assert!(
+        response.success,
+        "failed to park Packet listener VM {vm_id}: {:?}; metrics={:#?}",
+        response.message,
+        vm_metrics(daemon, vm_id)
+    );
+    assert!(
+        wait_for_zero_active_vcpus(daemon, vm_id, Duration::from_secs(5)),
+        "Packet listener VM {vm_id} did not reach zero active vCPUs after park; metrics={:#?}; serial='{}'",
+        vm_metrics(daemon, vm_id),
+        serial_output(daemon, vm_id)
+    );
+}
+
+fn assert_stress_stats(daemon: &FluxionDaemonHandle, wake_callbacks_before: u64) {
+    let stats = packet_stats(daemon);
+    assert!(
+        packet_stat(&stats, "vm_tx_bytes") >= STRESS_PAYLOAD_FLOOR,
+        "guest TX byte counter too small: {stats:#}"
+    );
+    assert!(
+        packet_stat(&stats, "vm_rx_bytes") >= STRESS_PAYLOAD_FLOOR,
+        "guest RX byte counter too small: {stats:#}"
+    );
+    assert!(
+        packet_stat(&stats, "local_switch_bytes") >= STRESS_PAYLOAD_FLOOR,
+        "local switch byte counter too small: {stats:#}"
+    );
+    assert!(
+        packet_stat(&stats, "wake_callbacks") > wake_callbacks_before,
+        "Packet RX should have invoked at least one VM wake callback: {stats:#}"
+    );
+}
+
+fn run_stress_pair(daemon: &FluxionDaemonHandle, require_zero_core_listener: bool) {
+    let server_vm = create_packet_vm(
+        daemon,
+        STRESS_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x06],
+    );
+    boot_vm(daemon, server_vm, "packet_stress_server");
+    wait_for_serial(
+        daemon,
+        server_vm,
+        "packet_stress_server: listening",
+        Duration::from_secs(20),
+    );
+
+    if require_zero_core_listener {
+        ensure_zero_core_listener(daemon, server_vm);
+    }
+
+    let wake_callbacks_before = packet_stat(&packet_stats(daemon), "wake_callbacks");
+    let client_vm = create_packet_vm(
+        daemon,
+        STRESS_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x07],
+    );
+    boot_vm(daemon, client_vm, "packet_stress_client");
+    wait_for_serial(
+        daemon,
+        client_vm,
+        "packet_stress_client: success",
+        Duration::from_secs(60),
+    );
+    wait_for_serial(
+        daemon,
+        server_vm,
+        "packet_stress_server: success",
+        Duration::from_secs(60),
+    );
+
+    assert_stress_stats(daemon, wake_callbacks_before);
+    destroy_vm(daemon, client_vm);
+    destroy_vm(daemon, server_vm);
+}
+
+#[test]
+fn packet_same_host_stress_guest_to_guest() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+
+    run_stress_pair(&daemon, true);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+#[test]
+fn packet_duplicate_ip_rejected() {
+    let Some(daemon) = spawn_packet_daemon(1) else {
+        return;
+    };
+
+    let vm_id = create_packet_vm(
+        &daemon,
+        DUPLICATE_A_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x0a],
+    );
+    let response = try_create_packet_vm(
+        &daemon,
+        DUPLICATE_A_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x0b],
+    );
+    assert!(
+        !response.success,
+        "duplicate Packet IPv4 create unexpectedly succeeded: {response:?}"
+    );
+    let message = response.message.unwrap_or_default();
+    assert!(
+        message.contains("IPv4") || message.contains("ipv4"),
+        "duplicate IPv4 rejection should name the address conflict, got: {message:?}"
+    );
+    destroy_vm(&daemon, vm_id);
+    daemon.stop();
+}
+
+#[test]
+fn packet_duplicate_mac_rejected() {
+    let Some(daemon) = spawn_packet_daemon(1) else {
+        return;
+    };
+
+    let duplicate_mac = [0x02, 0x00, 0x00, 0x00, 0x77, 0x0c];
+    let vm_id = create_packet_vm(&daemon, DUPLICATE_A_IP_U32, duplicate_mac);
+    let response = try_create_packet_vm(&daemon, DUPLICATE_B_IP_U32, duplicate_mac);
+    assert!(
+        !response.success,
+        "duplicate Packet MAC create unexpectedly succeeded: {response:?}"
+    );
+    let message = response.message.unwrap_or_default();
+    assert!(
+        message.contains("MAC") || message.contains("mac"),
+        "duplicate MAC rejection should name the address conflict, got: {message:?}"
+    );
+    destroy_vm(&daemon, vm_id);
+    daemon.stop();
+}
+
+#[test]
+fn packet_identity_released_after_destroy() {
+    let Some(daemon) = spawn_packet_daemon(1) else {
+        return;
+    };
+
+    let mac = [0x02, 0x00, 0x00, 0x00, 0x77, 0x0d];
+    let vm_id = create_packet_vm(&daemon, DUPLICATE_A_IP_U32, mac);
+    destroy_vm(&daemon, vm_id);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+
+    let replacement_vm = create_packet_vm(&daemon, DUPLICATE_A_IP_U32, mac);
+    destroy_vm(&daemon, replacement_vm);
+    daemon.stop();
+}
+
+#[test]
+fn packet_teardown_during_active_connection_keeps_daemon_healthy() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+
+    let server_vm = create_packet_vm(
+        &daemon,
+        TEARDOWN_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x08],
+    );
+    boot_vm(&daemon, server_vm, "packet_teardown_server");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_teardown_server: listening",
+        Duration::from_secs(20),
+    );
+
+    let client_vm = create_packet_vm(
+        &daemon,
+        TEARDOWN_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x09],
+    );
+    boot_vm(&daemon, client_vm, "packet_teardown_client");
+    wait_for_serial(
+        &daemon,
+        client_vm,
+        "packet_teardown_client: connected",
+        Duration::from_secs(20),
+    );
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_teardown_server: connected",
+        Duration::from_secs(20),
+    );
+
+    destroy_vm(&daemon, server_vm);
+    let info = info_json(&daemon);
+    assert!(
+        info.get("num_vms")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        "Fluxion Info should remain available after active Packet teardown: {info:#}"
+    );
+    destroy_vm(&daemon, client_vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+
+    run_stress_pair(&daemon, false);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}

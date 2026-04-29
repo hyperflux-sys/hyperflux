@@ -112,16 +112,44 @@ name = "api_net_multi_client"
 path = "examples/api/net_multi_client.rs"
 
 [[example]]
-name = "packet_v2_host_client"
-path = "examples/packet_v2_host_client.rs"
+name = "packet_host_client"
+path = "examples/packet_host_client.rs"
 
 [[example]]
-name = "packet_v2_listener"
-path = "examples/packet_v2_listener.rs"
+name = "packet_listener"
+path = "examples/packet_listener.rs"
 
 [[example]]
-name = "packet_v2_guest_client"
-path = "examples/packet_v2_guest_client.rs"
+name = "packet_guest_client"
+path = "examples/packet_guest_client.rs"
+
+[[example]]
+name = "packet_stress_server"
+path = "examples/packet_stress_server.rs"
+
+[[example]]
+name = "packet_stress_client"
+path = "examples/packet_stress_client.rs"
+
+[[example]]
+name = "packet_teardown_server"
+path = "examples/packet_teardown_server.rs"
+
+[[example]]
+name = "packet_teardown_client"
+path = "examples/packet_teardown_client.rs"
+
+[[example]]
+name = "net_bench_server"
+path = "examples/net_bench_server.rs"
+
+[[example]]
+name = "net_bench_client"
+path = "examples/net_bench_client.rs"
+
+[[example]]
+name = "net_bench_zero_core_server"
+path = "examples/net_bench_zero_core_server.rs"
 
 [[example]]
 name = "stack_reuse_test"

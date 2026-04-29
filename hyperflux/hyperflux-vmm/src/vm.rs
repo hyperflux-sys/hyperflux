@@ -104,14 +104,11 @@ fn mac_to_string(mac: [u8; 6]) -> String {
 fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
     let mut env = Vec::new();
     match config.net.mode {
-        VmNetMode::SocketProxyV1 => {
-            env.push((
-                "HYPERFLUX_NET_MODE".to_string(),
-                "socket_proxy_v1".to_string(),
-            ));
+        VmNetMode::HostSocket => {
+            env.push(("HYPERFLUX_NET_MODE".to_string(), "host_socket".to_string()));
         }
-        VmNetMode::PacketV2 => {
-            env.push(("HYPERFLUX_NET_MODE".to_string(), "packet_v2".to_string()));
+        VmNetMode::Packet => {
+            env.push(("HYPERFLUX_NET_MODE".to_string(), "packet".to_string()));
             env.push((
                 "HYPERFLUX_NET_IPV4".to_string(),
                 ipv4_to_string(config.net.ipv4),
@@ -138,21 +135,21 @@ fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmNetMode {
-    SocketProxyV1,
-    PacketV2,
+    HostSocket,
+    Packet,
 }
 
 impl Default for VmNetMode {
     fn default() -> Self {
-        Self::SocketProxyV1
+        Self::HostSocket
     }
 }
 
 impl From<VmNetMode> for hyperflux_common::net::NetMode {
     fn from(value: VmNetMode) -> Self {
         match value {
-            VmNetMode::SocketProxyV1 => Self::SocketProxyV1,
-            VmNetMode::PacketV2 => Self::PacketV2,
+            VmNetMode::HostSocket => Self::HostSocket,
+            VmNetMode::Packet => Self::Packet,
         }
     }
 }
@@ -180,7 +177,7 @@ const fn default_vm_net_mtu() -> u16 {
 impl Default for VmNetConfig {
     fn default() -> Self {
         Self {
-            mode: VmNetMode::SocketProxyV1,
+            mode: VmNetMode::HostSocket,
             ipv4: 0,
             netmask: 0,
             gateway: 0,
@@ -191,13 +188,13 @@ impl Default for VmNetConfig {
 }
 
 impl VmNetConfig {
-    pub fn socket_proxy() -> Self {
+    pub fn host_socket() -> Self {
         Self::default()
     }
 
-    pub fn packet_v2(ipv4: u32, netmask: u32, gateway: u32, mac: [u8; 6]) -> Self {
+    pub fn packet(ipv4: u32, netmask: u32, gateway: u32, mac: [u8; 6]) -> Self {
         Self {
-            mode: VmNetMode::PacketV2,
+            mode: VmNetMode::Packet,
             ipv4,
             netmask,
             gateway,
@@ -214,25 +211,25 @@ impl VmNetConfig {
             )));
         }
 
-        if self.mode == VmNetMode::PacketV2 {
+        if self.mode == VmNetMode::Packet {
             if self.ipv4 == 0 {
                 return Err(Error::InvalidConfig(
-                    "packet_v2 networking requires a non-zero IPv4 address".to_string(),
+                    "packet networking requires a non-zero IPv4 address".to_string(),
                 ));
             }
             if self.netmask == 0 {
                 return Err(Error::InvalidConfig(
-                    "packet_v2 networking requires a non-zero IPv4 netmask".to_string(),
+                    "packet networking requires a non-zero IPv4 netmask".to_string(),
                 ));
             }
             if self.mac == [0; 6] {
                 return Err(Error::InvalidConfig(
-                    "packet_v2 networking requires a non-zero MAC address".to_string(),
+                    "packet networking requires a non-zero MAC address".to_string(),
                 ));
             }
             if (self.mac[0] & 1) != 0 {
                 return Err(Error::InvalidConfig(
-                    "packet_v2 networking requires a unicast MAC address".to_string(),
+                    "packet networking requires a unicast MAC address".to_string(),
                 ));
             }
         }
@@ -588,6 +585,23 @@ impl Vm {
             &self.config,
             stack_pd_boundary,
             binary_end,
+        )
+    }
+
+    pub fn set_boot_config(
+        &mut self,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        config_blob: Vec<u8>,
+    ) -> Result<()> {
+        self.config.args = args;
+        self.config.env = env;
+        self.config.config_blob = config_blob;
+        Self::write_boot_metadata(
+            &mut self.memory,
+            &self.config,
+            stack_pd_boundary(self.config.memory_size),
+            STACK_TOP,
         )
     }
 
@@ -1284,10 +1298,7 @@ mod tests {
         assert_eq!(header.blob_len, 0);
         assert_eq!(
             boot_config_env(&payload, 0, &header, 0),
-            (
-                "HYPERFLUX_NET_MODE".to_string(),
-                "socket_proxy_v1".to_string()
-            )
+            ("HYPERFLUX_NET_MODE".to_string(), "host_socket".to_string())
         );
     }
 
@@ -1353,14 +1364,48 @@ mod tests {
 
         assert_eq!(
             boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 0),
-            (
-                "HYPERFLUX_NET_MODE".to_string(),
-                "socket_proxy_v1".to_string()
-            )
+            ("HYPERFLUX_NET_MODE".to_string(), "host_socket".to_string())
         );
         assert_eq!(
             boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 1),
             ("MODE".to_string(), "serve".to_string())
+        );
+    }
+
+    #[test]
+    fn test_set_boot_config_rewrites_boot_payload() {
+        let mut vm = Vm::new(VmConfig::default()).expect("vm should build");
+        vm.set_boot_config(
+            vec!["bench".to_string()],
+            vec![("MODE".to_string(), "packet".to_string())],
+            b"packet-bench".to_vec(),
+        )
+        .expect("set boot config");
+
+        let mem = vm.memory.as_slice();
+        let header = BootConfigHeader::from_bytes(
+            mem[BOOT_CONFIG_BASE as usize..BOOT_CONFIG_BASE as usize + BootConfigHeader::BYTE_LEN]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(header.argc, 1);
+        assert_eq!(header.envc, 2);
+        assert_eq!(header.blob_len, b"packet-bench".len() as u32);
+
+        let first_arg = BootConfigArgEntry::from_bytes(
+            mem[BOOT_CONFIG_BASE as usize + header.argv_offset as usize
+                ..BOOT_CONFIG_BASE as usize
+                    + header.argv_offset as usize
+                    + BootConfigArgEntry::BYTE_LEN]
+                .try_into()
+                .unwrap(),
+        );
+        let first_arg_bytes = &mem[BOOT_CONFIG_BASE as usize + first_arg.offset as usize
+            ..BOOT_CONFIG_BASE as usize + first_arg.offset as usize + first_arg.len as usize];
+        assert_eq!(core::str::from_utf8(first_arg_bytes).unwrap(), "bench");
+        assert_eq!(
+            boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 1),
+            ("MODE".to_string(), "packet".to_string())
         );
     }
 

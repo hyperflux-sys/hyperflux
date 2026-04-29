@@ -677,6 +677,8 @@ fn maybe_create_and_boot(
         vm_id,
         elf_path: elf_path.to_string_lossy().into_owned(),
         attached_dirs,
+        args: Vec::new(),
+        env: Vec::new(),
     });
     if !boot_resp.success {
         return Err(OrchestratorError::DaemonBootFailed(format!(
