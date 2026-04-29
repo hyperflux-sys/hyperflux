@@ -29,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fluxion::control::ApiCommand;
+use fluxion::dataplane::ActuationBackend;
 use fluxion::managed_vm::ManagedVm;
 use fluxion::testing::FluxionDaemonHandle;
 use libc;
@@ -417,7 +418,7 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
     };
 
     let cores = available_cores();
-    let daemon = FluxionDaemonHandle::spawn(cores);
+    let daemon = FluxionDaemonHandle::spawn_with_actuation_backend(cores, ActuationBackend::Kflux);
 
     let vm_id = create_vm(&daemon, 1, 32);
 

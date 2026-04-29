@@ -79,7 +79,30 @@ impl FluxionDaemonHandle {
     /// `available_cores()` helper used by daemon-e2e tests handles this
     /// by reserving cores 0 and 1 for the daemon.
     pub fn spawn(vm_cores: Vec<usize>) -> Self {
-        Self::spawn_inner(vm_cores, None, OrchestratorConfig::default())
+        Self::spawn_inner(
+            vm_cores,
+            None,
+            OrchestratorConfig::default(),
+            ActuationBackend::Affinity,
+        )
+    }
+
+    /// Like [`Self::spawn`] but selects the dataplane actuation backend.
+    ///
+    /// The default test helper intentionally uses affinity so ordinary
+    /// non-root integration tests do not depend on `/dev/kflux`. Live kFlux
+    /// tests can opt into `ActuationBackend::Kflux` after installing the test
+    /// kernel module.
+    pub fn spawn_with_actuation_backend(
+        vm_cores: Vec<usize>,
+        actuation_backend: ActuationBackend,
+    ) -> Self {
+        Self::spawn_inner(
+            vm_cores,
+            None,
+            OrchestratorConfig::default(),
+            actuation_backend,
+        )
     }
 
     /// Like [`Self::spawn`] but also wires an `Arc<dyn HarvestSink>`
@@ -94,7 +117,12 @@ impl FluxionDaemonHandle {
         vm_cores: Vec<usize>,
         harvest_sink: Option<Arc<dyn HarvestSink>>,
     ) -> Self {
-        Self::spawn_inner(vm_cores, harvest_sink, OrchestratorConfig::default())
+        Self::spawn_inner(
+            vm_cores,
+            harvest_sink,
+            OrchestratorConfig::default(),
+            ActuationBackend::Affinity,
+        )
     }
 
     /// Like [`Self::spawn`] but overrides the [`OrchestratorConfig`] used by
@@ -106,7 +134,12 @@ impl FluxionDaemonHandle {
         vm_cores: Vec<usize>,
         orchestrator_config: OrchestratorConfig,
     ) -> Self {
-        Self::spawn_inner(vm_cores, None, orchestrator_config)
+        Self::spawn_inner(
+            vm_cores,
+            None,
+            orchestrator_config,
+            ActuationBackend::Affinity,
+        )
     }
 
     /// Combines [`Self::spawn_with_harvest_sink`] and [`Self::spawn_with_config`]:
@@ -118,7 +151,12 @@ impl FluxionDaemonHandle {
         harvest_sink: Option<Arc<dyn HarvestSink>>,
         orchestrator_config: OrchestratorConfig,
     ) -> Self {
-        Self::spawn_inner(vm_cores, harvest_sink, orchestrator_config)
+        Self::spawn_inner(
+            vm_cores,
+            harvest_sink,
+            orchestrator_config,
+            ActuationBackend::Affinity,
+        )
     }
 
     /// Internal: the actual spawn body. Split out so all public entry points
@@ -127,6 +165,7 @@ impl FluxionDaemonHandle {
         vm_cores: Vec<usize>,
         harvest_sink: Option<Arc<dyn HarvestSink>>,
         orchestrator_config: OrchestratorConfig,
+        actuation_backend: ActuationBackend,
     ) -> Self {
         hyperflux_vmm::kflux::install_sigusr1_handler()
             .expect("install SIGUSR1 handler for in-process Fluxion daemon");
@@ -144,7 +183,7 @@ impl FluxionDaemonHandle {
         // Build the dataplane
         let config = DataplaneConfig {
             orchestrator_config,
-            actuation_backend: ActuationBackend::Affinity,
+            actuation_backend,
             vm_cores,
             net_core: 2,
             net_reactor: Some(net_reactor.clone()),

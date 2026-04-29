@@ -307,26 +307,35 @@ test-colocation-short:
   set -euo pipefail
   # Step 1: pre-build guest ELFs via hyperflux-vmm build.rs cascade.
   cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --no-run --tests
-  # Step 2: build scenario release binaries.
+  # Step 2: build TPC-H guest ELFs from their crate dir so .cargo/config.toml
+  # supplies the bare-metal linker script.
+  cd {{ guest_apps_dir }}/tpch_q1 && cargo build --bin tpch_q1_continuous --bin tpch_q1_continuous_query --target x86_64-unknown-none --release
+  # Step 3: build scenario release binaries.
   cd {{ repo_root }} && cargo build --manifest-path eval/scenarios/Cargo.toml --release
-  # Step 3: run the short-variant colocation scenario (30 s, pattern A, affinity).
+  # Step 4: run the short-variant colocation scenario (30 s, pattern A, affinity).
   cd {{ repo_root }}
   TPCH_DATASET_DIR=eval/tpch/dataset/sf-0.01 timeout 120 \
     ./eval/scenarios/target/release/colocation-runner \
       --config eval/scenarios/colocation-canonical-short.json \
       --actuation affinity --lc-pattern a
-  # Step 4: locate most-recent snapshot.
+  # Step 5: locate most-recent snapshot.
   # Single-snapshot mode: N_harvest == 0 is a vacuous pass — see evaluator note above.
-  SNAPSHOT=$(ls -td results/colocation-canonical-short/*/* 2>/dev/null | grep -E '[0-9]{8}T[0-9]{6}Z$' | head -1)
+  SNAPSHOT=""
+  while IFS= read -r candidate; do
+    [[ "$candidate" =~ /[0-9]{8}T[0-9]{6}Z$ ]] || continue
+    if [[ -z "$SNAPSHOT" || "$candidate" -nt "$SNAPSHOT" ]]; then
+      SNAPSHOT="$candidate"
+    fi
+  done < <(find results/colocation-canonical-short -mindepth 2 -maxdepth 2 -type d 2>/dev/null)
   if [[ -z "$SNAPSHOT" ]]; then
     echo "[test-colocation-short] ERROR: no snapshot found under results/colocation-canonical-short/" >&2
     exit 1
   fi
-  # Step 5: offline-derive donor_throughput + recovery_point.
+  # Step 6: offline-derive donor_throughput + recovery_point.
   # Must precede colocation-evaluate — the evaluator prefers derived/harvest-enriched.jsonl
   # when present. Harmless on zero-harvest snapshots (no-op with exit 0).
   ./eval/scenarios/target/release/snapshot-derive "$SNAPSHOT"
-  # Step 6: evaluate the (now enriched) snapshot.
+  # Step 7: evaluate the (now enriched) snapshot.
   ./eval/scenarios/target/release/colocation-evaluate "$SNAPSHOT"
 
 # ---------- Colocation Full External-Daemon Gate ----------
