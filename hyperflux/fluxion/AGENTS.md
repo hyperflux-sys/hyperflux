@@ -107,6 +107,18 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 
 **Note**: Root needed for kFlux access. Without kFlux, Fluxion falls back to `sched_setaffinity`.
 
+## DPDK Packet Backend
+
+`dpdk-net` is optional. Default Fluxion builds do not require DPDK. When the
+feature is enabled, `build.rs` resolves `libdpdk.pc` in this order:
+`HF_DPDK_PKG_CONFIG_PATH`, `PKG_CONFIG_PATH`, then the repo-local DPDK build at
+`hyperflux/deps/dpdk/build`.
+
+Use `just dpdk-build` to build the pinned DPDK submodule for the AF_PACKET live
+path. `just dpdk-check` verifies the local `libdpdk.pc`, and
+`just bench-packet-live` builds/uses the repo-local DPDK unless an override env
+var points at another install.
+
 ## Key Design Decisions
 
 1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/callback rather than mutating VM state directly.

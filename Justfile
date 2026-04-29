@@ -50,6 +50,18 @@ build-vmm:
 build-fluxion:
   cd {{ workspace_dir }} && cargo build -p fluxion
 
+# Verify the repo-local DPDK build used by Fluxion's optional dpdk-net feature.
+dpdk-check:
+  {{ workspace_dir }}/scripts/build-dpdk.sh --check
+
+# Build the repo-local DPDK submodule for Packet AF_PACKET live runs.
+dpdk-build:
+  {{ workspace_dir }}/scripts/build-dpdk.sh --build
+
+# Remove generated repo-local DPDK build artifacts.
+dpdk-clean:
+  {{ workspace_dir }}/scripts/build-dpdk.sh --clean
+
 # Build only the hf-ctl CLI.
 build-hf-ctl:
   cd {{ workspace_dir }} && cargo build -p hf-ctl

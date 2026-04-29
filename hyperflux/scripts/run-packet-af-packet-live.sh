@@ -12,10 +12,10 @@ set -euo pipefail
 # hf-pkt-dpdk arrive back at Linux through hf-pkt-host.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DPDK_BUILD_SCRIPT="${ROOT_DIR}/scripts/build-dpdk.sh"
 HOST_IFACE="${HF_PACKET_HOST_IFACE:-hf-pkt-host}"
 DPDK_IFACE="${HF_PACKET_DPDK_IFACE:-hf-pkt-dpdk}"
 HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
-PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-/opt/mellanox/dpdk/lib/x86_64-linux-gnu/pkgconfig}"
 
 usage() {
   cat >&2 <<EOF
@@ -27,7 +27,8 @@ Environment:
   HF_PACKET_HOST_IFACE       Linux-side veth name (default: hf-pkt-host)
   HF_PACKET_DPDK_IFACE       DPDK-side veth name (default: hf-pkt-dpdk)
   HF_PACKET_HOST_CIDR        Host CIDR; must be 10.77.0.1/<prefix> for current guest fixtures
-  PKG_CONFIG_PATH               Directory containing libdpdk.pc
+  HF_DPDK_PKG_CONFIG_PATH    Optional override directory containing libdpdk.pc
+  PKG_CONFIG_PATH            Optional pkg-config override; defaults to repo-local DPDK
   HF_PACKET_ALLOWED_CORES    Optional Fluxion --allowed-cores value
   HF_PACKET_CONTROL_CORE     Optional Fluxion --control-core value
   HF_PACKET_DATAPLANE_CORE   Optional Fluxion --dataplane-core value
@@ -58,6 +59,30 @@ cleanup() {
 
 require_cmd() {
   command -v "$1" >/dev/null || die "$1 is required"
+}
+
+resolve_dpdk_pkg_config_path() {
+  if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
+    if ! PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
+      die "pkg-config cannot find libdpdk (HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH})"
+    fi
+    printf '%s\n' "${HF_DPDK_PKG_CONFIG_PATH}"
+    return
+  fi
+
+  if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
+    if ! PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
+      die "pkg-config cannot find libdpdk (PKG_CONFIG_PATH=${PKG_CONFIG_PATH})"
+    fi
+    printf '%s\n' "${PKG_CONFIG_PATH}"
+    return
+  fi
+
+  if ! "${DPDK_BUILD_SCRIPT}" --check >/dev/null 2>&1; then
+    note "repo-local DPDK is missing; building it now"
+    "${DPDK_BUILD_SCRIPT}" --build
+  fi
+  "${DPDK_BUILD_SCRIPT}" --print-pkg-config-path
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -93,8 +118,11 @@ elif [[ -n "${SUDO_USER:-}" ]]; then
   note "running the whole script as root; Cargo artifacts may become root-owned. Prefer running this script as a normal user."
 fi
 
-if ! PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
-  die "pkg-config cannot find libdpdk (PKG_CONFIG_PATH=${PKG_CONFIG_PATH})"
+PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
+export PKG_CONFIG_PATH
+DPDK_LIB_DIR="$(PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --variable=libdir libdpdk || true)"
+if [[ -n "${DPDK_LIB_DIR}" ]]; then
+  export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
 
 trap cleanup EXIT
@@ -118,8 +146,6 @@ else
 fi
 
 export HF_PACKET_AF_PACKET_IFACE="${DPDK_IFACE}"
-export PKG_CONFIG_PATH
-
 cd "${ROOT_DIR}"
 note "building packet_live with dpdk-net/testing"
 cargo test -p fluxion \
@@ -147,4 +173,5 @@ run_root env \
   "HF_PACKET_DATAPLANE_CORE=${HF_PACKET_DATAPLANE_CORE:-}" \
   "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}" \
   "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" \
+  "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
   "${TEST_BIN}" --ignored --nocapture --test-threads=1

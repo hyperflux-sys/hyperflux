@@ -94,6 +94,10 @@ install_apt_baseline() {
     curl
     ca-certificates
     git
+    meson
+    ninja-build
+    python3-pyelftools
+    libnuma-dev
     "${headers_pkg}"
   )
 
@@ -156,6 +160,17 @@ check_kvm() {
 
 check_kvm_access() {
   [[ -r /dev/kvm && -w /dev/kvm ]]
+}
+
+check_dpdk_submodule() {
+  [[ -d "${WORKSPACE_DIR}/deps/dpdk/.git" || -f "${WORKSPACE_DIR}/deps/dpdk/.git" ]]
+}
+
+check_dpdk_build() {
+  local pc
+  pc="$(find "${WORKSPACE_DIR}/deps/dpdk/build" -path '*/pkgconfig/libdpdk.pc' -type f -print -quit 2>/dev/null || true)"
+  [[ -n "${pc}" ]] || return 1
+  PKG_CONFIG_PATH="$(dirname "${pc}")" pkg-config --exists libdpdk
 }
 
 check_rdtsc_passthrough() {
@@ -239,6 +254,20 @@ if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -q
   target_state="ok"
 fi
 
+dpdk_submodule_state="missing"
+if check_dpdk_submodule; then
+  dpdk_submodule_state="ok"
+else
+  warn "DPDK submodule is missing; run: git submodule update --init hyperflux/deps/dpdk"
+fi
+
+dpdk_build_state="missing"
+if check_dpdk_build; then
+  dpdk_build_state="ok"
+else
+  warn "Repo-local DPDK is not built; run: just dpdk-build"
+fi
+
 printf '\n'
 printf '%-24s %s\n' "cargo" "$(check_cmd cargo)"
 printf '%-24s %s\n' "rustup" "$(check_cmd rustup)"
@@ -246,15 +275,21 @@ printf '%-24s %s\n' "make" "$(check_cmd make)"
 printf '%-24s %s\n' "gcc" "$(check_cmd gcc)"
 printf '%-24s %s\n' "clang" "$(check_cmd clang)"
 printf '%-24s %s\n' "pkg-config" "$(check_cmd pkg-config)"
+printf '%-24s %s\n' "meson" "$(check_cmd meson)"
+printf '%-24s %s\n' "ninja" "$(check_cmd ninja)"
+printf '%-24s %s\n' "python3" "$(check_cmd python3)"
 printf '%-24s %s\n' "${TARGET_TRIPLE}" "${target_state}"
 printf '%-24s %s\n' "kernel headers" "${kernel_headers_state}"
 printf '%-24s %s\n' "/dev/kvm" "${kvm_state}"
 printf '%-24s %s\n' "kvm access" "${kvm_access_state}"
+printf '%-24s %s\n' "dpdk submodule" "${dpdk_submodule_state}"
+printf '%-24s %s\n' "dpdk build" "${dpdk_build_state}"
 
 printf '\n'
 log "Recommended next steps:"
 printf '  1. %s\n' "just bootstrap-install"
 printf '  2. %s\n' "just vmm-test"
 printf '  3. %s\n' "just kflux-build"
+printf '  4. %s\n' "just dpdk-build"
 
 verify_build

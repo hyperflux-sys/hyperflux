@@ -9,10 +9,10 @@ set -euo pipefail
 
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "${WORKSPACE_DIR}/.." && pwd)"
+DPDK_BUILD_SCRIPT="${WORKSPACE_DIR}/scripts/build-dpdk.sh"
 HOST_IFACE="${HF_PACKET_HOST_IFACE:-hf-pkt-host}"
 DPDK_IFACE="${HF_PACKET_DPDK_IFACE:-hf-pkt-dpdk}"
 HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
-PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-/opt/mellanox/dpdk/lib/x86_64-linux-gnu/pkgconfig}"
 
 note() {
   echo "[packet-net-live] $*" >&2
@@ -39,6 +39,30 @@ require_cmd() {
   command -v "$1" >/dev/null || die "$1 is required"
 }
 
+resolve_dpdk_pkg_config_path() {
+  if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
+    if ! PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
+      die "pkg-config cannot find libdpdk (HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH})"
+    fi
+    printf '%s\n' "${HF_DPDK_PKG_CONFIG_PATH}"
+    return
+  fi
+
+  if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
+    if ! PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
+      die "pkg-config cannot find libdpdk (PKG_CONFIG_PATH=${PKG_CONFIG_PATH})"
+    fi
+    printf '%s\n' "${PKG_CONFIG_PATH}"
+    return
+  fi
+
+  if ! "${DPDK_BUILD_SCRIPT}" --check >/dev/null 2>&1; then
+    note "repo-local DPDK is missing; building it now"
+    "${DPDK_BUILD_SCRIPT}" --build
+  fi
+  "${DPDK_BUILD_SCRIPT}" --print-pkg-config-path
+}
+
 require_cmd ip
 require_cmd cargo
 require_cmd pkg-config
@@ -58,8 +82,11 @@ if [[ "${EUID}" -ne 0 ]]; then
   fi
 fi
 
-if ! PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
-  die "pkg-config cannot find libdpdk (PKG_CONFIG_PATH=${PKG_CONFIG_PATH})"
+PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
+export PKG_CONFIG_PATH
+DPDK_LIB_DIR="$(PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --variable=libdir libdpdk || true)"
+if [[ -n "${DPDK_LIB_DIR}" ]]; then
+  export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
 
 trap cleanup EXIT
@@ -99,6 +126,7 @@ run_root env \
   "HF_PACKET_DATAPLANE_CORE=${HF_PACKET_DATAPLANE_CORE:-}" \
   "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}" \
   "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" \
+  "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
   "EVAL_RUN_DIR=${EVAL_RUN_DIR:-}" \
   "${BENCH_BIN}" --mode packet-af-packet --smoke \
     --af-packet-iface "${DPDK_IFACE}" \

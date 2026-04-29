@@ -4,3 +4,6 @@
 [submodule "deps/dandelion"]
 	path = deps/dandelion
 	url = https://github.com/eth-easl/dandelion.git
+[submodule "hyperflux/deps/dpdk"]
+	path = hyperflux/deps/dpdk
+	url = https://github.com/DPDK/dpdk

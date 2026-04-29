@@ -24,6 +24,9 @@ Each run writes:
 - `serial-<mode>-<vm_id>.log`: guest serial output captured during the run.
 
 The live AF_PACKET path requires `/dev/kvm`, passwordless or cached `sudo`, and
-`PKG_CONFIG_PATH` pointing at `libdpdk.pc` (default:
-`/opt/mellanox/dpdk/lib/x86_64-linux-gnu/pkgconfig`). It creates a temporary
-`hf-pkt-host`/`hf-pkt-dpdk` veth pair and removes it on exit.
+Fluxion built with the optional `dpdk-net` feature. By default the live helper
+uses the repo-local DPDK submodule at `hyperflux/deps/dpdk`; run
+`just dpdk-build` to build it explicitly, or let `just bench-packet-live` build
+it on demand. `HF_DPDK_PKG_CONFIG_PATH` and `PKG_CONFIG_PATH` remain available
+as overrides when testing a different DPDK install. The live helper creates a
+temporary `hf-pkt-host`/`hf-pkt-dpdk` veth pair and removes it on exit.

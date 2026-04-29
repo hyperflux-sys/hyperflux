@@ -1,14 +1,34 @@
+use std::env;
+use std::path::{Path, PathBuf};
+
 fn main() {
     println!("cargo:rerun-if-changed=src/dpdk_shim.c");
+    println!("cargo:rerun-if-env-changed=HF_DPDK_PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     if std::env::var_os("CARGO_FEATURE_DPDK_NET").is_none() {
         return;
     }
 
+    if let Some(pkg_config_path) = resolve_dpdk_pkg_config_path() {
+        // Build scripts run single-threaded before pkg-config is invoked.
+        unsafe {
+            env::set_var("PKG_CONFIG_PATH", &pkg_config_path);
+        }
+    }
+
     let dpdk = pkg_config::Config::new()
         .cargo_metadata(true)
         .probe("libdpdk")
-        .expect("dpdk-net feature requires libdpdk via pkg-config");
+        .unwrap_or_else(|err| {
+            panic!(
+                "dpdk-net feature requires libdpdk via pkg-config; run `just dpdk-build` \
+                 or set HF_DPDK_PKG_CONFIG_PATH/PKG_CONFIG_PATH. pkg-config error: {err}"
+            )
+        });
+
+    for link_path in &dpdk.link_paths {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", link_path.display());
+    }
 
     let mut build = cc::Build::new();
     build.file("src/dpdk_shim.c").warnings(false);
@@ -19,4 +39,47 @@ fn main() {
         build.include(include);
     }
     build.compile("hf_dpdk_shim");
+}
+
+fn resolve_dpdk_pkg_config_path() -> Option<PathBuf> {
+    if let Some(path) = non_empty_env_path("HF_DPDK_PKG_CONFIG_PATH") {
+        return Some(path);
+    }
+    if let Some(path) = non_empty_env_path("PKG_CONFIG_PATH") {
+        return Some(path);
+    }
+    find_repo_local_dpdk_pkg_config_path()
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn find_repo_local_dpdk_pkg_config_path() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")?);
+    let workspace_dir = manifest_dir.parent()?;
+    let dpdk_build_dir = workspace_dir.join("deps/dpdk/build");
+    println!("cargo:rerun-if-changed={}", dpdk_build_dir.display());
+    find_file(&dpdk_build_dir, "libdpdk.pc").and_then(|path| path.parent().map(Path::to_path_buf))
+}
+
+fn find_file(root: &Path, filename: &str) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|name| name == filename) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
