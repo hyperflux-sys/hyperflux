@@ -4,28 +4,28 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicPtr, AtomicU16, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize, Ordering, compiler_fence};
 use core::time::Duration;
 
 use hyperflux_common::{
-    ControlCommand, ControlStatus, VcpuControlTiming, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE,
-    CONTROL_PORT, GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE,
-    OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
+    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
+    GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
+    VcpuControlTiming,
 };
 
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
-    exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
-    take_forced_preempt, this_vcpu_id, PerVcpu,
+    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
+    take_forced_preempt, this_vcpu_id,
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::set_page_not_present;
-use crate::stack_pool::{StackTcacheNode, STACK_ALLOCATOR};
+use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::sync::SpinLock;
 use crate::tcache::{tcache_alloc, tcache_free};
 use crate::thread::{
-    num_configured_vcpus, read_runtime_capacity_snapshot, JoinHandle, JoinState, SpawnError,
-    Thread, ThreadContext, ThreadPlacement, ThreadResumeKind, ThreadState, THREAD_STACK_SIZE,
+    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadPlacement,
+    ThreadResumeKind, ThreadState, num_configured_vcpus, read_runtime_capacity_snapshot,
 };
 use crate::thread_alloc::make_thread_tcache;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
@@ -1706,6 +1706,7 @@ impl Scheduler {
             }
 
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
+                crate::net::poll();
                 self.write_status_fast(ControlStatus::Running);
                 if !self.sleep_head.is_null() {
                     core::hint::spin_loop();
@@ -1715,6 +1716,7 @@ impl Scheduler {
                 continue;
             }
 
+            crate::net::poll();
             self.voluntary_yield();
         }
     }

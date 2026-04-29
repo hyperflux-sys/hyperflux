@@ -122,6 +122,7 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
         memory_mb: 32,
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        net: None,
     });
     assert!(create.success, "Create failed: {:?}", create.message);
     let vm_id = create

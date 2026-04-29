@@ -1,0 +1,443 @@
+#![cfg(feature = "dpdk-net")]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fluxion::client::{send_command_with_timeout, wait_for_socket};
+use fluxion::control::ApiCommand;
+use hyperflux_vmm::VmNetConfig;
+use hyperflux_vmm::orchestrator::VmPriorityClass;
+
+const HOST_IP: &str = "10.77.0.1";
+const LISTENER_IP_U32: u32 = 0x0a4d_0002;
+const HOST_CLIENT_IP_U32: u32 = 0x0a4d_0004;
+const GUEST_CLIENT_IP_U32: u32 = 0x0a4d_0005;
+const NETMASK_U32: u32 = 0xffff_ff00;
+const BULK_LEN: usize = 32 * 1024;
+const CHUNK: usize = 512;
+const GUEST_TO_HOST_SEED: u8 = 0x35;
+const HOST_TO_GUEST_CLIENT_SEED: u8 = 0xa9;
+const HOST_TO_LISTENER_SEED: u8 = 0x41;
+const LISTENER_TO_HOST_SEED: u8 = 0xc1;
+
+struct FluxionChild {
+    child: Child,
+}
+
+impl Drop for FluxionChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hyperflux-packet-v2-live-{}-{now}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create packet-v2 temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn guest_app_path(name: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(format!(
+            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{name}"
+        ));
+    assert!(
+        path.exists(),
+        "guest app {name:?} was not built at {}",
+        path.display()
+    );
+    path
+}
+
+fn spawn_fluxion(socket_path: &Path, iface: &str) -> FluxionChild {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fluxion"));
+    cmd.arg("--socket")
+        .arg(socket_path)
+        .arg("--dpdk-af-packet-iface")
+        .arg(iface)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    if let Ok(allowed) = std::env::var("HF_PACKET_V2_ALLOWED_CORES")
+        && !allowed.is_empty()
+    {
+        cmd.arg("--allowed-cores").arg(allowed);
+    }
+    if let Ok(core) = std::env::var("HF_PACKET_V2_CONTROL_CORE")
+        && !core.is_empty()
+    {
+        cmd.arg("--control-core").arg(core);
+    }
+    if let Ok(core) = std::env::var("HF_PACKET_V2_DATAPLANE_CORE")
+        && !core.is_empty()
+    {
+        cmd.arg("--dataplane-core").arg(core);
+    }
+    if let Ok(core) = std::env::var("HF_PACKET_V2_NET_CORE")
+        && !core.is_empty()
+    {
+        cmd.arg("--net-core").arg(core);
+    }
+
+    FluxionChild {
+        child: cmd.spawn().expect("spawn fluxion with dpdk-net"),
+    }
+}
+
+fn send_ok(socket_path: &Path, cmd: ApiCommand, label: &str) -> serde_json::Value {
+    let response = send_command_with_timeout(socket_path, &cmd, Duration::from_secs(30))
+        .unwrap_or_else(|error| panic!("{label}: control request failed: {error}"));
+    assert!(
+        response.success,
+        "{label}: control request returned error: {:?}",
+        response.message
+    );
+    response.data.unwrap_or(serde_json::Value::Null)
+}
+
+fn info_json(socket_path: &Path) -> serde_json::Value {
+    match send_command_with_timeout(socket_path, &ApiCommand::Info, Duration::from_secs(5)) {
+        Ok(response) if response.success => response.data.unwrap_or(serde_json::Value::Null),
+        Ok(response) => serde_json::json!({
+            "info_error": response.message,
+        }),
+        Err(error) => serde_json::json!({
+            "info_error": error.to_string(),
+        }),
+    }
+}
+
+fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
+    let data = send_ok(
+        socket_path,
+        ApiCommand::Create {
+            max_cores: 1,
+            memory_mb: 64,
+            priority: VmPriorityClass::BestEffort,
+            guaranteed_cores: 0,
+            net: Some(VmNetConfig::packet_v2(ip, NETMASK_U32, 0, mac)),
+        },
+        "create packet-v2 VM",
+    );
+    data["vm_id"].as_u64().expect("create response vm_id") as usize
+}
+
+fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
+    let elf_path = guest_app_path(guest_name);
+    send_ok(
+        socket_path,
+        ApiCommand::Boot {
+            vm_id,
+            elf_path: elf_path.to_string_lossy().into_owned(),
+            attached_dirs: Vec::new(),
+        },
+        &format!("boot {guest_name}"),
+    );
+}
+
+fn serial_output(socket_path: &Path, vm_id: usize) -> String {
+    let data = send_ok(
+        socket_path,
+        ApiCommand::SerialOutput { vm_id },
+        "serial output",
+    );
+    data.get("output")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn wait_for_serial(socket_path: &Path, vm_id: usize, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = serial_output(socket_path, vm_id);
+        if output.contains(needle) {
+            return output;
+        }
+        if Instant::now() >= deadline {
+            let info = info_json(socket_path);
+            panic!(
+                "timed out waiting for VM {vm_id} serial marker {needle:?}; output:\n{output}\nFluxion info:\n{info:#}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn connect_with_timeout(addr: SocketAddr, timeout: Duration) -> TcpStream {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            Ok(stream) => return stream,
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    panic!("timed out connecting to {addr}: {error}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn pattern_byte(offset: usize, seed: u8) -> u8 {
+    seed ^ (offset as u8).wrapping_mul(37) ^ ((offset >> 8) as u8).wrapping_mul(13)
+}
+
+fn fill_pattern(buf: &mut [u8], offset: usize, seed: u8) {
+    for (idx, byte) in buf.iter_mut().enumerate() {
+        *byte = pattern_byte(offset + idx, seed);
+    }
+}
+
+fn write_pattern(stream: &mut TcpStream, total: usize, seed: u8, label: &str) {
+    let mut offset = 0;
+    let mut buf = [0u8; CHUNK];
+    while offset < total {
+        let len = std::cmp::min(CHUNK, total - offset);
+        fill_pattern(&mut buf[..len], offset, seed);
+        stream
+            .write_all(&buf[..len])
+            .unwrap_or_else(|error| panic!("{label}: write pattern failed: {error}"));
+        offset += len;
+    }
+    stream
+        .flush()
+        .unwrap_or_else(|error| panic!("{label}: flush pattern failed: {error}"));
+}
+
+fn read_pattern(stream: &mut TcpStream, total: usize, seed: u8, label: &str) {
+    let mut offset = 0;
+    let mut buf = [0u8; CHUNK];
+    let mut expected = [0u8; CHUNK];
+    while offset < total {
+        let len = std::cmp::min(CHUNK, total - offset);
+        stream
+            .read_exact(&mut buf[..len])
+            .unwrap_or_else(|error| panic!("{label}: read pattern failed: {error}"));
+        fill_pattern(&mut expected[..len], offset, seed);
+        assert_eq!(&buf[..len], &expected[..len], "{label}: pattern mismatch");
+        offset += len;
+    }
+}
+
+fn packet_stat(stats: &serde_json::Value, key: &str) -> u64 {
+    stats
+        .get(key)
+        .and_then(|value| value.as_u64())
+        .unwrap_or_else(|| panic!("packet_service.{key} missing from Fluxion info: {stats:#}"))
+}
+
+fn host_echo_server() -> std::thread::JoinHandle<()> {
+    std::thread::spawn(|| {
+        let listener = TcpListener::bind((HOST_IP, 34001))
+            .expect("bind host PacketV2 server on 10.77.0.1:34001");
+        listener
+            .set_nonblocking(true)
+            .expect("set host PacketV2 server nonblocking");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        panic!("host PacketV2 server timed out waiting for guest client");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("host PacketV2 server accept failed: {error}"),
+            }
+        };
+        let mut request = [0u8; 4];
+        stream
+            .read_exact(&mut request)
+            .expect("read PING from guest");
+        assert_eq!(&request, b"PING");
+        stream.write_all(b"PONG").expect("write PONG to guest");
+        stream.flush().expect("flush PONG to guest");
+        read_pattern(
+            &mut stream,
+            BULK_LEN,
+            GUEST_TO_HOST_SEED,
+            "host server bulk request",
+        );
+        write_pattern(
+            &mut stream,
+            BULK_LEN,
+            HOST_TO_GUEST_CLIENT_SEED,
+            "host server bulk reply",
+        );
+    })
+}
+
+/// Live PacketV2 AF_PACKET validation.
+///
+/// Prerequisites:
+/// - compile with `--features "dpdk-net testing"`
+/// - create a veth pair where Linux owns `10.77.0.1/24` on one side
+/// - pass the peer interface through `HF_PACKET_V2_AF_PACKET_IFACE`
+///
+/// The helper script `scripts/run-packet-v2-af-packet-live.sh` performs that
+/// setup and runs this ignored test.
+#[test]
+#[ignore = "requires root/CAP_NET_ADMIN setup and a DPDK AF_PACKET interface"]
+fn packet_v2_af_packet_guest_host_and_guest_guest_live() {
+    let iface = std::env::var("HF_PACKET_V2_AF_PACKET_IFACE")
+        .expect("set HF_PACKET_V2_AF_PACKET_IFACE or run scripts/run-packet-v2-af-packet-live.sh");
+    let temp = TempDir::new();
+    let socket_path = temp.path.join("fluxion.sock");
+    let _fluxion = spawn_fluxion(&socket_path, &iface);
+    assert!(
+        wait_for_socket(&socket_path, Duration::from_secs(10)),
+        "Fluxion socket did not appear at {}",
+        socket_path.display()
+    );
+
+    let listener_vm = create_packet_vm(
+        &socket_path,
+        LISTENER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x02],
+    );
+    boot_vm(&socket_path, listener_vm, "packet_v2_listener");
+    wait_for_serial(
+        &socket_path,
+        listener_vm,
+        "packet_v2_listener: listening host",
+        Duration::from_secs(20),
+    );
+
+    let guest_client_server = host_echo_server();
+    let host_client_vm = create_packet_vm(
+        &socket_path,
+        HOST_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x04],
+    );
+    boot_vm(&socket_path, host_client_vm, "packet_v2_host_client");
+    wait_for_serial(
+        &socket_path,
+        host_client_vm,
+        "packet_v2_host_client: success",
+        Duration::from_secs(20),
+    );
+    guest_client_server
+        .join()
+        .expect("host PacketV2 echo server thread");
+
+    let mut stream =
+        connect_with_timeout("10.77.0.2:34002".parse().unwrap(), Duration::from_secs(20));
+    stream.write_all(b"HELLO").expect("write HELLO to guest");
+    stream.flush().expect("flush HELLO to guest");
+    let mut reply = [0u8; 5];
+    stream
+        .read_exact(&mut reply)
+        .expect("read WORLD from guest");
+    assert_eq!(&reply, b"WORLD");
+    write_pattern(
+        &mut stream,
+        BULK_LEN,
+        HOST_TO_LISTENER_SEED,
+        "host client bulk request",
+    );
+    read_pattern(
+        &mut stream,
+        BULK_LEN,
+        LISTENER_TO_HOST_SEED,
+        "host client bulk reply",
+    );
+
+    wait_for_serial(
+        &socket_path,
+        listener_vm,
+        "packet_v2_listener: listening vm",
+        Duration::from_secs(20),
+    );
+
+    let guest_client_vm = create_packet_vm(
+        &socket_path,
+        GUEST_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x05],
+    );
+    boot_vm(&socket_path, guest_client_vm, "packet_v2_guest_client");
+    wait_for_serial(
+        &socket_path,
+        guest_client_vm,
+        "packet_v2_guest_client: success",
+        Duration::from_secs(20),
+    );
+    wait_for_serial(
+        &socket_path,
+        listener_vm,
+        "packet_v2_listener: success",
+        Duration::from_secs(20),
+    );
+
+    let info = info_json(&socket_path);
+    let packet_stats = info
+        .get("packet_service")
+        .unwrap_or_else(|| panic!("packet_service missing from Fluxion info: {info:#}"));
+    assert!(
+        packet_stat(packet_stats, "vm_tx_bytes") >= (BULK_LEN * 2) as u64,
+        "guest TX byte counter too small: {packet_stats:#}"
+    );
+    assert!(
+        packet_stat(packet_stats, "vm_rx_bytes") >= (BULK_LEN * 2) as u64,
+        "guest RX byte counter too small: {packet_stats:#}"
+    );
+    assert!(
+        packet_stat(packet_stats, "external_tx_bytes") >= BULK_LEN as u64,
+        "external TX byte counter too small: {packet_stats:#}"
+    );
+    assert!(
+        packet_stat(packet_stats, "external_rx_bytes") >= BULK_LEN as u64,
+        "external RX byte counter too small: {packet_stats:#}"
+    );
+    assert!(
+        packet_stat(packet_stats, "local_switch_bytes") >= BULK_LEN as u64,
+        "local switch byte counter too small: {packet_stats:#}"
+    );
+
+    let _ = send_command_with_timeout(
+        &socket_path,
+        &ApiCommand::Destroy {
+            vm_id: guest_client_vm,
+        },
+        Duration::from_secs(10),
+    );
+    let _ = send_command_with_timeout(
+        &socket_path,
+        &ApiCommand::Destroy {
+            vm_id: host_client_vm,
+        },
+        Duration::from_secs(10),
+    );
+    let _ = send_command_with_timeout(
+        &socket_path,
+        &ApiCommand::Destroy { vm_id: listener_vm },
+        Duration::from_secs(10),
+    );
+}

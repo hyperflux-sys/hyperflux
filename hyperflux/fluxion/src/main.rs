@@ -83,6 +83,11 @@ struct Cli {
     /// `affinity` or `kflux` explicitly so run labels cannot hide fallback.
     #[arg(long, value_enum, default_value_t = ActuationBackendArg::Auto)]
     actuation_backend: ActuationBackendArg,
+
+    /// Enable PacketV2 external I/O through DPDK AF_PACKET on this Linux interface.
+    #[cfg(feature = "dpdk-net")]
+    #[arg(long, value_name = "IFACE")]
+    dpdk_af_packet_iface: Option<String>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -196,6 +201,14 @@ fn main() {
         hyperflux_vmm::net_backend::spawn_net_reactor("fluxion-net", Some(net_core))
             .expect("Failed to spawn net reactor thread");
 
+    #[cfg(feature = "dpdk-net")]
+    let dpdk_backend = cli.dpdk_af_packet_iface.as_deref().map(|iface| {
+        fluxion::dpdk::DpdkBackend::init_af_packet(iface).unwrap_or_else(|error| {
+            eprintln!("fluxion: failed to initialize DPDK AF_PACKET on {iface}: {error}");
+            std::process::exit(5);
+        })
+    });
+
     // 6. Create the command channel (control → dataplane)
     let (cmd_tx, cmd_rx) = mpsc::channel();
 
@@ -281,6 +294,8 @@ fn main() {
         net_reactor: Some(net_reactor),
         net_wake_tx: Some(net_wake_tx),
         net_wake_rx: Some(net_wake_rx),
+        #[cfg(feature = "dpdk-net")]
+        dpdk_backend,
     };
 
     let mut dataplane = Dataplane::new(config, cmd_rx, dp_core, ctrl_core).unwrap_or_else(|e| {

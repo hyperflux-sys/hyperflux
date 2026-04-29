@@ -31,6 +31,8 @@ cooperative-only = ["hyperflux-vmm/cooperative-only"]
 # lives in hyperflux-vmm; the dataplane actuator only consumes the cfg flag
 # to stamp `HarvestEvent::mechanism` (`Donation` vs default `Preemption`).
 harvest-mechanism-donation = ["hyperflux-vmm/harvest-mechanism-donation"]
+# Optional DPDK packet backend. Default builds do not require DPDK.
+dpdk-net = []
 
 [dependencies]
 hyperflux-vmm = { path = "../hyperflux-vmm", default-features = false }
@@ -52,3 +54,7 @@ tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 signal-hook = "0.3"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

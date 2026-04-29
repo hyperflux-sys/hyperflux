@@ -112,6 +112,18 @@ name = "api_net_multi_client"
 path = "examples/api/net_multi_client.rs"
 
 [[example]]
+name = "packet_v2_host_client"
+path = "examples/packet_v2_host_client.rs"
+
+[[example]]
+name = "packet_v2_listener"
+path = "examples/packet_v2_listener.rs"
+
+[[example]]
+name = "packet_v2_guest_client"
+path = "examples/packet_v2_guest_client.rs"
+
+[[example]]
 name = "stack_reuse_test"
 path = "examples/tcache/stack_reuse_test.rs"
 

@@ -24,8 +24,9 @@ use hyperflux_common::{
     MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
-    net::NET_REGION_SIZE,
+    net::{NET_DEFAULT_MTU, NET_REGION_SIZE},
 };
+use serde::{Deserialize, Serialize};
 
 const GDT_NULL: u64 = 0x0000_0000_0000_0000;
 const GDT_CODE64: u64 = 0x00af_9b00_0000_ffff;
@@ -36,6 +37,7 @@ pub struct VmConfig {
     pub num_vcpus: usize,
     pub memory_size: u64,
     pub host_tsc: HostTscSource,
+    pub net: VmNetConfig,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub config_blob: Vec<u8>,
@@ -51,6 +53,7 @@ impl Default for VmConfig {
             num_vcpus: 1,
             memory_size: 0x2000000,
             host_tsc: HostTscSource::Auto,
+            net: VmNetConfig::default(),
             args: Vec::new(),
             env: Vec::new(),
             config_blob: Vec::new(),
@@ -74,6 +77,167 @@ impl VmConfig {
     /// A misconfigured VM never starts.
     pub fn validate_attached_dirs(&self) -> Result<()> {
         validate_attached_dirs(&self.attached_dirs).map_err(|e| Error::InvalidConfig(e.to_string()))
+    }
+
+    pub fn validate_net(&self) -> Result<()> {
+        self.net.validate()
+    }
+}
+
+fn ipv4_to_string(addr: u32) -> String {
+    format!(
+        "{}.{}.{}.{}",
+        (addr >> 24) & 0xff,
+        (addr >> 16) & 0xff,
+        (addr >> 8) & 0xff,
+        addr & 0xff
+    )
+}
+
+fn mac_to_string(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    match config.net.mode {
+        VmNetMode::SocketProxyV1 => {
+            env.push((
+                "HYPERFLUX_NET_MODE".to_string(),
+                "socket_proxy_v1".to_string(),
+            ));
+        }
+        VmNetMode::PacketV2 => {
+            env.push(("HYPERFLUX_NET_MODE".to_string(), "packet_v2".to_string()));
+            env.push((
+                "HYPERFLUX_NET_IPV4".to_string(),
+                ipv4_to_string(config.net.ipv4),
+            ));
+            env.push((
+                "HYPERFLUX_NET_NETMASK".to_string(),
+                ipv4_to_string(config.net.netmask),
+            ));
+            env.push((
+                "HYPERFLUX_NET_GATEWAY".to_string(),
+                ipv4_to_string(config.net.gateway),
+            ));
+            env.push((
+                "HYPERFLUX_NET_MAC".to_string(),
+                mac_to_string(config.net.mac),
+            ));
+            env.push(("HYPERFLUX_NET_MTU".to_string(), config.net.mtu.to_string()));
+        }
+    }
+    env.extend(config.env.iter().cloned());
+    env
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmNetMode {
+    SocketProxyV1,
+    PacketV2,
+}
+
+impl Default for VmNetMode {
+    fn default() -> Self {
+        Self::SocketProxyV1
+    }
+}
+
+impl From<VmNetMode> for hyperflux_common::net::NetMode {
+    fn from(value: VmNetMode) -> Self {
+        match value {
+            VmNetMode::SocketProxyV1 => Self::SocketProxyV1,
+            VmNetMode::PacketV2 => Self::PacketV2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmNetConfig {
+    #[serde(default)]
+    pub mode: VmNetMode,
+    #[serde(default)]
+    pub ipv4: u32,
+    #[serde(default)]
+    pub netmask: u32,
+    #[serde(default)]
+    pub gateway: u32,
+    #[serde(default)]
+    pub mac: [u8; 6],
+    #[serde(default = "default_vm_net_mtu")]
+    pub mtu: u16,
+}
+
+const fn default_vm_net_mtu() -> u16 {
+    NET_DEFAULT_MTU
+}
+
+impl Default for VmNetConfig {
+    fn default() -> Self {
+        Self {
+            mode: VmNetMode::SocketProxyV1,
+            ipv4: 0,
+            netmask: 0,
+            gateway: 0,
+            mac: [0; 6],
+            mtu: NET_DEFAULT_MTU,
+        }
+    }
+}
+
+impl VmNetConfig {
+    pub fn socket_proxy() -> Self {
+        Self::default()
+    }
+
+    pub fn packet_v2(ipv4: u32, netmask: u32, gateway: u32, mac: [u8; 6]) -> Self {
+        Self {
+            mode: VmNetMode::PacketV2,
+            ipv4,
+            netmask,
+            gateway,
+            mac,
+            mtu: NET_DEFAULT_MTU,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.mtu < 576 || self.mtu > 9216 {
+            return Err(Error::InvalidConfig(format!(
+                "net MTU {} is outside the supported IPv4 range 576..=9216",
+                self.mtu
+            )));
+        }
+
+        if self.mode == VmNetMode::PacketV2 {
+            if self.ipv4 == 0 {
+                return Err(Error::InvalidConfig(
+                    "packet_v2 networking requires a non-zero IPv4 address".to_string(),
+                ));
+            }
+            if self.netmask == 0 {
+                return Err(Error::InvalidConfig(
+                    "packet_v2 networking requires a non-zero IPv4 netmask".to_string(),
+                ));
+            }
+            if self.mac == [0; 6] {
+                return Err(Error::InvalidConfig(
+                    "packet_v2 networking requires a non-zero MAC address".to_string(),
+                ));
+            }
+            if (self.mac[0] & 1) != 0 {
+                return Err(Error::InvalidConfig(
+                    "packet_v2 networking requires a unicast MAC address".to_string(),
+                ));
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -151,10 +315,11 @@ pub struct Vm {
 impl Vm {
     fn encode_boot_config(config: &VmConfig) -> Result<(Vec<u8>, u32)> {
         let argc = config.args.len() as u32;
-        let envc = config.env.len() as u32;
+        let effective_env = effective_boot_env(config);
+        let envc = effective_env.len() as u32;
         let argv_offset = BootConfigHeader::BYTE_LEN;
         let env_offset = argv_offset + config.args.len() * BootConfigArgEntry::BYTE_LEN;
-        let string_pool_offset = env_offset + config.env.len() * BootConfigEnvEntry::BYTE_LEN;
+        let string_pool_offset = env_offset + effective_env.len() * BootConfigEnvEntry::BYTE_LEN;
         let mut payload = vec![0u8; BOOT_CONFIG_SIZE];
         let mut cursor = string_pool_offset;
         let mut arg_entries = Vec::with_capacity(config.args.len());
@@ -177,7 +342,7 @@ impl Vm {
             cursor = end;
         }
 
-        for (key, value) in &config.env {
+        for (key, value) in &effective_env {
             let key_bytes = key.as_bytes();
             let key_end = cursor + key_bytes.len();
             if key_end > BOOT_CONFIG_SIZE {
@@ -298,6 +463,7 @@ impl Vm {
 
         // Reject malformed attachment sets before allocating anything.
         config.validate_attached_dirs()?;
+        config.validate_net()?;
         let host_tsc_khz = resolve_host_tsc_source_with(config.host_tsc, calibrate_host_tsc)?.get();
 
         let layout =
@@ -370,9 +536,10 @@ impl Vm {
         }
 
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr);
-        let net = Arc::new(Mutex::new(NetBackend::new(
+        let net = Arc::new(Mutex::new(NetBackend::new_with_config(
             memory.host_addr,
             config.memory_size,
+            config.net.clone(),
         )));
         let attached_dir =
             AttachedDirState::new(&config.attached_dirs, memory.host_addr, config.memory_size)
@@ -671,6 +838,7 @@ impl Vm {
     /// allocation.
     pub fn reset(&mut self, new_config: VmConfig) -> Result<()> {
         let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
+        new_config.validate_net()?;
 
         // Reset all guest-visible bytes from the prior VM run.
         self.memory.reset_region(0, self.memory.memory_size)?;
@@ -687,9 +855,10 @@ impl Vm {
 
         // Rebuild control plane and net backend for new vCPU count
         self.control = ControlPlane::new(new_config.num_vcpus, self.memory.host_addr);
-        self.net = Arc::new(Mutex::new(NetBackend::new(
+        self.net = Arc::new(Mutex::new(NetBackend::new_with_config(
             self.memory.host_addr,
             new_config.memory_size,
+            new_config.net.clone(),
         )));
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new(
@@ -719,6 +888,7 @@ impl Vm {
     /// warm EPT entries for fast boot regardless of allocation strategy.
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
+        new_config.validate_net()?;
 
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         Self::write_boot_metadata(
@@ -730,9 +900,10 @@ impl Vm {
         Self::install_boot_gdt(&mut self.memory)?;
 
         self.control = ControlPlane::new(new_config.num_vcpus, self.memory.host_addr);
-        self.net = Arc::new(Mutex::new(NetBackend::new(
+        self.net = Arc::new(Mutex::new(NetBackend::new_with_config(
             self.memory.host_addr,
             new_config.memory_size,
+            new_config.net.clone(),
         )));
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new(
@@ -910,6 +1081,28 @@ mod tests {
         ]
     }
 
+    fn boot_config_env(
+        mem: &[u8],
+        base: usize,
+        header: &BootConfigHeader,
+        idx: usize,
+    ) -> (String, String) {
+        let entry_offset = base + header.env_offset as usize + idx * BootConfigEnvEntry::BYTE_LEN;
+        let entry = BootConfigEnvEntry::from_bytes(
+            mem[entry_offset..entry_offset + BootConfigEnvEntry::BYTE_LEN]
+                .try_into()
+                .unwrap(),
+        );
+        let key_bytes = &mem[base + entry.key_offset as usize
+            ..base + entry.key_offset as usize + entry.key_len as usize];
+        let value_bytes = &mem[base + entry.value_offset as usize
+            ..base + entry.value_offset as usize + entry.value_len as usize];
+        (
+            core::str::from_utf8(key_bytes).unwrap().to_string(),
+            core::str::from_utf8(value_bytes).unwrap().to_string(),
+        )
+    }
+
     #[test]
     fn test_vm_config_default_defers_tsc_calibration() {
         let config = VmConfig::default();
@@ -1076,19 +1269,26 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_boot_config_empty_payload_has_header_only() {
+    fn test_encode_boot_config_default_payload_includes_net_mode_env() {
         let (payload, used_len) =
-            Vm::encode_boot_config(&VmConfig::default()).expect("encode empty boot config");
+            Vm::encode_boot_config(&VmConfig::default()).expect("encode default boot config");
         let header = BootConfigHeader::from_bytes(
             payload[0..BootConfigHeader::BYTE_LEN].try_into().unwrap(),
         );
 
-        assert_eq!(used_len as usize, BootConfigHeader::BYTE_LEN);
+        assert!(used_len as usize > BootConfigHeader::BYTE_LEN);
         assert_eq!(header.magic, hyperflux_common::BOOT_CONFIG_MAGIC);
         assert_eq!(header.version, hyperflux_common::BOOT_CONFIG_VERSION);
         assert_eq!(header.argc, 0);
-        assert_eq!(header.envc, 0);
+        assert_eq!(header.envc, 1);
         assert_eq!(header.blob_len, 0);
+        assert_eq!(
+            boot_config_env(&payload, 0, &header, 0),
+            (
+                "HYPERFLUX_NET_MODE".to_string(),
+                "socket_proxy_v1".to_string()
+            )
+        );
     }
 
     #[test]
@@ -1136,7 +1336,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(header.argc, 3);
-        assert_eq!(header.envc, 1);
+        assert_eq!(header.envc, 2);
         assert_eq!(header.blob_len, config.config_blob.len() as u32);
 
         let first_arg = BootConfigArgEntry::from_bytes(
@@ -1151,24 +1351,17 @@ mod tests {
             ..BOOT_CONFIG_BASE as usize + first_arg.offset as usize + first_arg.len as usize];
         assert_eq!(core::str::from_utf8(first_arg_bytes).unwrap(), "guest-app");
 
-        let first_env = BootConfigEnvEntry::from_bytes(
-            mem[BOOT_CONFIG_BASE as usize + header.env_offset as usize
-                ..BOOT_CONFIG_BASE as usize
-                    + header.env_offset as usize
-                    + BootConfigEnvEntry::BYTE_LEN]
-                .try_into()
-                .unwrap(),
+        assert_eq!(
+            boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 0),
+            (
+                "HYPERFLUX_NET_MODE".to_string(),
+                "socket_proxy_v1".to_string()
+            )
         );
-        let key_bytes = &mem[BOOT_CONFIG_BASE as usize + first_env.key_offset as usize
-            ..BOOT_CONFIG_BASE as usize
-                + first_env.key_offset as usize
-                + first_env.key_len as usize];
-        let value_bytes = &mem[BOOT_CONFIG_BASE as usize + first_env.value_offset as usize
-            ..BOOT_CONFIG_BASE as usize
-                + first_env.value_offset as usize
-                + first_env.value_len as usize];
-        assert_eq!(core::str::from_utf8(key_bytes).unwrap(), "MODE");
-        assert_eq!(core::str::from_utf8(value_bytes).unwrap(), "serve");
+        assert_eq!(
+            boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 1),
+            ("MODE".to_string(), "serve".to_string())
+        );
     }
 
     #[test]

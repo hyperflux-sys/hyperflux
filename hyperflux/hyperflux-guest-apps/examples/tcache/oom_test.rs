@@ -24,6 +24,10 @@ fn main() {
         }
     }
 
+    for _ in 0..(MAX_SPAWN_ATTEMPTS * 2) {
+        yield_now();
+    }
+
     let probe = spawn(probe_worker).expect("failed to spawn probe worker");
     probe.join();
     serial_println!(

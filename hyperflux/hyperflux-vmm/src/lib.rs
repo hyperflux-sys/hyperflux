@@ -21,7 +21,7 @@ pub use hyperflux_common::telemetry::HarvestMechanism;
 pub use kflux::{KfluxHandle, KfluxShmCore};
 pub use orchestrator::{Orchestrator, OrchestratorConfig};
 pub use vcpu::{ForcedPreemption, VCpu};
-pub use vm::{ShutdownReason, Vm, VmConfig, VmExit, VmOutput};
+pub use vm::{ShutdownReason, Vm, VmConfig, VmExit, VmNetConfig, VmNetMode, VmOutput};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

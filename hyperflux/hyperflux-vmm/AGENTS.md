@@ -84,14 +84,16 @@ Safe Rust bindings to the kFlux kernel module. Provides `start()` for bootstrap 
 ### NetBackend (net_backend.rs)
 Passive shared-memory network backend for FluxOS VMs plus host reactor utilities.
 - `NetBackend::new(guest_mem_base, guest_mem_size)` - Create backend over guest physical memory
+- `NetBackend::new_with_config(..., VmNetConfig)` - Seed `SocketProxyV1` or `PacketV2` device metadata before guest boot
 - `process_command_ring()` - Drain guest cold-path commands from the command ring
 - `drain_tx()` - Read guest TX descriptors and send via host TCP sockets
+- `drain_packet_tx()` / `push_packet_rx()` - Packet-mode Ethernet frame movement between guest rings and Fluxion's packet service
 - `flush_reactor_housekeeping()` - Push pending RX data and completions into guest-visible rings
 - `registered_fds()` / `handle_ready_fd(fd, events)` - Expose readiness-driven host I/O to the reactor
 - `handles_port(port)` / `handle_io_out(port, data)` - Handle guest doorbell/control kicks
 - `active_connections()` - Count active host TCP streams
 
-The shared ABI is now queue-group based: command ring, completion ring, TX/RX descriptor rings, connection table, and fixed packet arena. `spawn_net_reactor()` provides an epoll-backed reactor thread used both by `Vm::run()` and Fluxion.
+The shared ABI is queue-group based: command ring, completion ring, TX/RX descriptor rings, connection table, and fixed packet arena. `spawn_net_reactor()` provides an epoll-backed reactor thread for `SocketProxyV1`; `PacketV2` is registered with Fluxion's packet service instead of binding guest-requested host ports.
 
 ### VCpu (vcpu.rs)
 Individual vCPU wrapper.

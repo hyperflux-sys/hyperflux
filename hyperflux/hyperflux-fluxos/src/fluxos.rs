@@ -39,6 +39,7 @@ pub mod runtime {
         config: &'a [u8],
         header: Option<BootConfigHeader>,
         index: u32,
+        include_internal: bool,
     }
 
     fn boot_config_slice() -> &'static [u8] {
@@ -96,6 +97,10 @@ pub mod runtime {
         let end = start + len as usize;
         let bytes = config.get(start..end)?;
         core::str::from_utf8(bytes).ok()
+    }
+
+    fn is_internal_env_key(key: &str) -> bool {
+        key.starts_with("HYPERFLUX_")
     }
 
     fn count_mask_bits(mask: u64, configured_vcpus: usize) -> usize {
@@ -156,11 +161,23 @@ pub mod runtime {
             config,
             header: boot_config_header(config),
             index: 0,
+            include_internal: false,
         }
     }
 
     pub fn env_var(key: &str) -> Option<&'static str> {
         env().find_map(|(candidate, value)| (candidate == key).then_some(value))
+    }
+
+    pub(crate) fn internal_env_var(key: &str) -> Option<&'static str> {
+        let config = boot_config_slice();
+        Env {
+            config,
+            header: boot_config_header(config),
+            index: 0,
+            include_internal: true,
+        }
+        .find_map(|(candidate, value)| (candidate == key).then_some(value))
     }
 
     pub fn config_blob() -> &'static [u8] {
@@ -196,13 +213,16 @@ pub mod runtime {
         type Item = (&'a str, &'a str);
 
         fn next(&mut self) -> Option<Self::Item> {
-            let header = self.header?;
-            let entry = env_entry(self.config, header, self.index)?;
-            self.index += 1;
-            Some((
-                slice_utf8(self.config, entry.key_offset, entry.key_len)?,
-                slice_utf8(self.config, entry.value_offset, entry.value_len)?,
-            ))
+            loop {
+                let header = self.header?;
+                let entry = env_entry(self.config, header, self.index)?;
+                self.index += 1;
+                let key = slice_utf8(self.config, entry.key_offset, entry.key_len)?;
+                let value = slice_utf8(self.config, entry.value_offset, entry.value_len)?;
+                if self.include_internal || !is_internal_env_key(key) {
+                    return Some((key, value));
+                }
+            }
         }
     }
 }
@@ -290,8 +310,8 @@ pub mod experimental {
     }
 
     pub mod runtime {
-        pub use crate::stack_pool::STACK_ALLOCATOR;
         pub use crate::percpu::{get_percpu, preempt_disable, preempt_enable};
         pub use crate::sched::init_scheduler;
+        pub use crate::stack_pool::STACK_ALLOCATOR;
     }
 }

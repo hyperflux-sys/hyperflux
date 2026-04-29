@@ -8,7 +8,7 @@ A long-running daemon modeled after Caladan's iokernel that manages VMs with mic
 
 - **Dataplane thread** (dedicated core): busy-polls VM metrics from shared memory and actuates core reallocation decisions via kFlux shm or `sched_setaffinity`.
 - **Control thread** (separate core): Unix socket server for VM lifecycle management via `hf-ctl`.
-- **Net reactor thread** (separate core): epoll-based host networking for all VMs; owns readiness polling and converts inbound traffic into shared-memory RX descriptors plus wake requests.
+- **Net reactor / packet service**: `SocketProxyV1` uses the epoll-based host-socket reactor; `PacketV2` uses a Fluxion-owned packet service for VM IP/MAC uniqueness, Ethernet demux, same-host VM switching, network wake requests, and optional DPDK AF_PACKET I/O (`dpdk-net` feature).
 
 For the architecture diagram, see the root [AGENTS.md](../../AGENTS.md).
 

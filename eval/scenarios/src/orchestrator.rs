@@ -653,6 +653,7 @@ fn maybe_create_and_boot(
         memory_mb: vm.memory_mb,
         priority,
         guaranteed_cores,
+        net: None,
     });
     if !create_resp.success {
         return Err(OrchestratorError::DaemonCreateFailed(format!(

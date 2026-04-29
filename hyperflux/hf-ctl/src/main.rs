@@ -40,6 +40,88 @@ impl std::fmt::Display for PriorityArg {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum NetModeArg {
+    #[default]
+    #[value(alias = "proxy", alias = "socket-proxy")]
+    SocketProxyV1,
+    #[value(alias = "packet", alias = "packet-v2")]
+    PacketV2,
+}
+
+fn parse_ipv4(value: &str) -> Option<u32> {
+    let mut parts = value.split('.');
+    let mut out = 0u32;
+    for _ in 0..4 {
+        let octet = parts.next()?.parse::<u8>().ok()? as u32;
+        out = (out << 8) | octet;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+fn parse_mac(value: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut parts = value.split(':');
+    for byte in &mut mac {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
+}
+
+fn require_ipv4(label: &str, value: Option<&str>) -> u32 {
+    let Some(value) = value else {
+        eprintln!("Error: --{label} is required when --net-mode packet-v2 is used");
+        process::exit(2);
+    };
+    parse_ipv4(value).unwrap_or_else(|| {
+        eprintln!("Error: --{label} must be a dotted IPv4 address");
+        process::exit(2);
+    })
+}
+
+fn require_mac(label: &str, value: Option<&str>) -> [u8; 6] {
+    let Some(value) = value else {
+        eprintln!("Error: --{label} is required when --net-mode packet-v2 is used");
+        process::exit(2);
+    };
+    parse_mac(value).unwrap_or_else(|| {
+        eprintln!("Error: --{label} must be a six-byte colon-separated MAC address");
+        process::exit(2);
+    })
+}
+
+fn optional_ipv4(label: &str, value: Option<&str>) -> u32 {
+    value
+        .map(|value| {
+            parse_ipv4(value).unwrap_or_else(|| {
+                eprintln!("Error: --{label} must be a dotted IPv4 address");
+                process::exit(2);
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn build_net_json(
+    mode: NetModeArg,
+    ipv4: Option<&str>,
+    netmask: Option<&str>,
+    gateway: Option<&str>,
+    mac: Option<&str>,
+    mtu: u16,
+) -> serde_json::Value {
+    match mode {
+        NetModeArg::SocketProxyV1 => serde_json::Value::Null,
+        NetModeArg::PacketV2 => json!({
+            "mode": "packet_v2",
+            "ipv4": require_ipv4("net-ipv4", ipv4),
+            "netmask": require_ipv4("net-netmask", netmask),
+            "gateway": optional_ipv4("net-gateway", gateway),
+            "mac": require_mac("net-mac", mac),
+            "mtu": mtu,
+        }),
+    }
+}
+
 /// hf-ctl: Manage VMs through the Fluxion daemon
 #[derive(Parser)]
 #[command(name = "hf-ctl", version, about)]
@@ -68,6 +150,24 @@ enum Command {
         /// Hard floor of cores preserved for this VM after boot.
         #[arg(long, default_value_t = 0)]
         guaranteed_cores: usize,
+        /// Guest networking mode.
+        #[arg(long, value_enum, default_value_t = NetModeArg::SocketProxyV1)]
+        net_mode: NetModeArg,
+        /// Static guest IPv4 address for packet-v2 mode, e.g. 10.10.0.2.
+        #[arg(long)]
+        net_ipv4: Option<String>,
+        /// Static guest IPv4 netmask for packet-v2 mode, e.g. 255.255.255.0.
+        #[arg(long)]
+        net_netmask: Option<String>,
+        /// Static guest default gateway for packet-v2 mode.
+        #[arg(long)]
+        net_gateway: Option<String>,
+        /// Static guest MAC for packet-v2 mode, e.g. 02:00:00:00:00:02.
+        #[arg(long)]
+        net_mac: Option<String>,
+        /// Guest IP MTU for packet-v2 mode.
+        #[arg(long, default_value_t = 1500)]
+        net_mtu: u16,
     },
     /// Load an ELF binary and boot a VM.
     Boot {
@@ -161,13 +261,28 @@ fn main() {
             memory,
             priority,
             guaranteed_cores,
+            net_mode,
+            net_ipv4,
+            net_netmask,
+            net_gateway,
+            net_mac,
+            net_mtu,
         } => {
+            let net = build_net_json(
+                *net_mode,
+                net_ipv4.as_deref(),
+                net_netmask.as_deref(),
+                net_gateway.as_deref(),
+                net_mac.as_deref(),
+                *net_mtu,
+            );
             json!({
                 "cmd": "create",
                 "max_cores": max_cores,
                 "memory_mb": memory,
                 "priority": priority,
                 "guaranteed_cores": guaranteed_cores,
+                "net": net,
             })
         }
         Command::Boot { vm, elf } => {

@@ -541,8 +541,7 @@ fn lc_pattern_a_multi_persistent_connections_smoke() {
                     if request_idx > 0 {
                         thread::sleep(GAP);
                     }
-                    let request_id =
-                        100_000 + (client_idx as u32) * 1_000 + request_idx as u32;
+                    let request_id = 100_000 + (client_idx as u32) * 1_000 + request_idx as u32;
                     samples.push(send_one_persistent_request(
                         &mut stream,
                         PATTERN_A_ITERATIONS,

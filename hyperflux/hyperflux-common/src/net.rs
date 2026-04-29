@@ -1,19 +1,20 @@
 //! Shared networking ABI for FluxOS <-> host communication.
 //!
-//! The first mature layout keeps a para-virtual shared-memory transport, but
-//! replaces the old single control block plus inline packet descriptors with a
-//! queue-group ABI:
+//! The layout keeps a para-virtual shared-memory transport with a queue-group
+//! ABI:
 //!
 //! - one command ring (guest -> host)
 //! - one completion ring (host -> guest)
 //! - one TX descriptor ring (guest -> host)
 //! - one RX descriptor ring (host -> guest)
 //! - one host-owned connection table
+//! - one packet-device config block
+//! - one packet-device status block
 //! - one shared packet arena with fixed-size buffer slots
 //!
-//! v1 intentionally instantiates only one queue shard per VM. The ABI shape is
-//! already queue-group friendly so the host can add more shards later without
-//! another transport redesign.
+//! `SocketProxyV1` preserves the compatibility path where the host owns TCP
+//! sockets. `PacketV2` reuses the same rings as an Ethernet frame device so
+//! FluxOS can own its TCP/IP stack.
 
 // ── Memory region constants ──────────────────────────────────────────────
 
@@ -23,8 +24,14 @@ pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 /// Total size of the network region in bytes (2 MiB).
 pub const NET_REGION_SIZE: u64 = 0x20_0000;
 
-/// Shared ABI version for the network layout.
-pub const NET_ABI_VERSION: u32 = 1;
+/// Compatibility ABI used by the legacy host socket proxy.
+pub const NET_SOCKET_PROXY_ABI_VERSION: u32 = 1;
+
+/// Packet-device ABI used by the Caladan-style guest-owned TCP/IP stack.
+pub const NET_PACKET_ABI_VERSION: u32 = 2;
+
+/// Shared ABI version for the current network layout.
+pub const NET_ABI_VERSION: u32 = NET_PACKET_ABI_VERSION;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -40,6 +47,12 @@ pub const NET_PACKET_BUF_SIZE: usize = 2048;
 
 /// Maximum host-visible connection or listener IDs.
 pub const NET_MAX_CONNS: u32 = 256;
+
+/// Default IPv4 MTU exposed by the packet-device ABI.
+pub const NET_DEFAULT_MTU: u16 = 1500;
+
+/// Ethernet frame length for the default MTU, excluding FCS.
+pub const NET_DEFAULT_ETH_FRAME_LEN: u16 = NET_DEFAULT_MTU + 14;
 
 /// Number of TX packet buffers reserved in the shared arena.
 pub const NET_TX_PACKET_SLOTS: u32 = NET_DESC_RING_LEN;
@@ -70,6 +83,27 @@ const _: () = assert!(NET_CTRL_PORT != crate::control::SHUTDOWN_PORT);
 const _: () = assert!(NET_DOORBELL_PORT != NET_CTRL_PORT);
 
 // ── Generic queue header ─────────────────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetMode {
+    Disabled = 0,
+    SocketProxyV1 = 1,
+    PacketV2 = 2,
+}
+
+impl From<u8> for NetMode {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => Self::SocketProxyV1,
+            2 => Self::PacketV2,
+            _ => Self::Disabled,
+        }
+    }
+}
+
+/// Region flag: `NetDeviceConfig` contains a valid static IPv4 identity.
+pub const NET_REGION_FLAG_HAS_DEVICE_CONFIG: u16 = 1 << 0;
 
 /// Shared ring header used by command, completion, TX, and RX queues.
 #[repr(C, align(64))]
@@ -125,6 +159,10 @@ pub struct NetRegionHeader {
     pub abi_version: u32,
     pub queue_shards: u16,
     pub flags: u16,
+    pub mode: u8,
+    pub _pad0: [u8; 3],
+    pub device_config_offset: u32,
+    pub device_status_offset: u32,
     pub command_ring_offset: u32,
     pub completion_ring_offset: u32,
     pub tx_queue_offset: u32,
@@ -135,15 +173,22 @@ pub struct NetRegionHeader {
     pub packet_slot_count: u32,
     pub tx_packet_slots: u32,
     pub rx_packet_slots: u32,
-    pub _reserved: [u8; 12],
+    pub _reserved: [u8; 4],
 }
 
 impl NetRegionHeader {
-    pub const fn new() -> Self {
+    pub const fn new_with_mode(mode: NetMode) -> Self {
         Self {
             abi_version: NET_ABI_VERSION,
             queue_shards: NET_QUEUE_SHARDS as u16,
-            flags: 0,
+            flags: match mode {
+                NetMode::PacketV2 => NET_REGION_FLAG_HAS_DEVICE_CONFIG,
+                _ => 0,
+            },
+            mode: mode as u8,
+            _pad0: [0u8; 3],
+            device_config_offset: NET_DEVICE_CONFIG_OFFSET as u32,
+            device_status_offset: NET_DEVICE_STATUS_OFFSET as u32,
             command_ring_offset: NET_COMMAND_RING_OFFSET as u32,
             completion_ring_offset: NET_COMPLETION_RING_OFFSET as u32,
             tx_queue_offset: NET_TX_QUEUE_OFFSET as u32,
@@ -154,14 +199,156 @@ impl NetRegionHeader {
             packet_slot_count: NET_PACKET_SLOT_COUNT,
             tx_packet_slots: NET_TX_PACKET_SLOTS,
             rx_packet_slots: NET_RX_PACKET_SLOTS,
-            _reserved: [0u8; 12],
+            _reserved: [0u8; 4],
         }
+    }
+
+    pub const fn new() -> Self {
+        Self::new_with_mode(NetMode::SocketProxyV1)
+    }
+
+    pub fn mode(&self) -> NetMode {
+        NetMode::from(self.mode)
     }
 }
 
 impl Default for NetRegionHeader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetDeviceState {
+    Down = 0,
+    Ready = 1,
+    LinkUp = 2,
+    Error = 3,
+}
+
+impl From<u8> for NetDeviceState {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => Self::Ready,
+            2 => Self::LinkUp,
+            3 => Self::Error,
+            _ => Self::Down,
+        }
+    }
+}
+
+/// Static packet-device configuration written before the guest starts.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetDeviceConfig {
+    pub mode: u8,
+    pub mac: [u8; 6],
+    pub _pad0: u8,
+    /// IPv4 address in network byte order.
+    pub ipv4: u32,
+    /// IPv4 netmask in network byte order.
+    pub netmask: u32,
+    /// IPv4 default gateway in network byte order. Zero means no default route.
+    pub gateway: u32,
+    /// IP MTU, excluding the Ethernet header.
+    pub mtu: u16,
+    pub flags: u16,
+    pub _reserved: [u8; 36],
+}
+
+impl NetDeviceConfig {
+    pub const fn socket_proxy() -> Self {
+        Self {
+            mode: NetMode::SocketProxyV1 as u8,
+            mac: [0u8; 6],
+            _pad0: 0,
+            ipv4: 0,
+            netmask: 0,
+            gateway: 0,
+            mtu: NET_DEFAULT_MTU,
+            flags: 0,
+            _reserved: [0u8; 36],
+        }
+    }
+
+    pub const fn packet_v2(mac: [u8; 6], ipv4: u32, netmask: u32, gateway: u32, mtu: u16) -> Self {
+        Self {
+            mode: NetMode::PacketV2 as u8,
+            mac,
+            _pad0: 0,
+            ipv4,
+            netmask,
+            gateway,
+            mtu,
+            flags: 0,
+            _reserved: [0u8; 36],
+        }
+    }
+
+    pub fn mode(&self) -> NetMode {
+        NetMode::from(self.mode)
+    }
+}
+
+impl Default for NetDeviceConfig {
+    fn default() -> Self {
+        Self::socket_proxy()
+    }
+}
+
+/// Guest-owned packet-device status and counters.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetDeviceStatus {
+    pub abi_version: u32,
+    pub state: u8,
+    pub link_up: u8,
+    pub mtu: u16,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_drops: u64,
+    pub rx_drops: u64,
+    pub tx_invalid_desc: u64,
+    pub rx_truncated: u64,
+    pub tx_ring_high_water: u32,
+    pub rx_ring_high_water: u32,
+    pub last_error: u32,
+    pub _reserved: [u8; 44],
+}
+
+impl NetDeviceStatus {
+    pub const fn new(state: NetDeviceState, mtu: u16) -> Self {
+        Self {
+            abi_version: NET_ABI_VERSION,
+            state: state as u8,
+            link_up: matches!(state, NetDeviceState::LinkUp) as u8,
+            mtu,
+            tx_packets: 0,
+            rx_packets: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_drops: 0,
+            rx_drops: 0,
+            tx_invalid_desc: 0,
+            rx_truncated: 0,
+            tx_ring_high_water: 0,
+            rx_ring_high_water: 0,
+            last_error: NetError::Success as u32,
+            _reserved: [0u8; 44],
+        }
+    }
+
+    pub fn state(&self) -> NetDeviceState {
+        NetDeviceState::from(self.state)
+    }
+}
+
+impl Default for NetDeviceStatus {
+    fn default() -> Self {
+        Self::new(NetDeviceState::Down, NET_DEFAULT_MTU)
     }
 }
 
@@ -328,6 +515,51 @@ pub const PKT_FLAG_FIN: u16 = 1 << 0;
 /// Packet flag: connection reset / abrupt close.
 pub const PKT_FLAG_RST: u16 = 1 << 1;
 
+/// Packet-mode descriptor. The ring slot size intentionally matches
+/// `NetDesc`, allowing the same queue offsets to serve both modes.
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetPacketDesc {
+    pub buf_idx: u32,
+    pub len: u16,
+    pub flags: u16,
+    pub checksum_start: u16,
+    pub checksum_offset: u16,
+    pub l2_len: u16,
+    pub l3_len: u16,
+    pub queue_id: u16,
+    pub _reserved0: u16,
+    pub _reserved1: [u8; 12],
+}
+
+impl NetPacketDesc {
+    pub const fn empty() -> Self {
+        Self {
+            buf_idx: 0,
+            len: 0,
+            flags: 0,
+            checksum_start: 0,
+            checksum_offset: 0,
+            l2_len: 0,
+            l3_len: 0,
+            queue_id: 0,
+            _reserved0: 0,
+            _reserved1: [0u8; 12],
+        }
+    }
+}
+
+impl Default for NetPacketDesc {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Packet descriptor flag: checksum fields are valid.
+pub const NET_PACKET_FLAG_CHECKSUM_PARTIAL: u16 = 1 << 0;
+/// Packet descriptor flag: frame was dropped/truncated by the producer.
+pub const NET_PACKET_FLAG_TRUNCATED: u16 = 1 << 1;
+
 // ── Connection table ─────────────────────────────────────────────────────
 
 #[repr(u8)]
@@ -443,8 +675,16 @@ impl core::fmt::Display for NetError {
 // ── Offsets and address helpers ──────────────────────────────────────────
 
 pub const NET_REGION_HEADER_OFFSET: u64 = 0;
-pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
+pub const NET_DEVICE_CONFIG_OFFSET: u64 = align_up(
     NET_REGION_HEADER_OFFSET + core::mem::size_of::<NetRegionHeader>() as u64,
+    64,
+);
+pub const NET_DEVICE_STATUS_OFFSET: u64 = align_up(
+    NET_DEVICE_CONFIG_OFFSET + core::mem::size_of::<NetDeviceConfig>() as u64,
+    64,
+);
+pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
+    NET_DEVICE_STATUS_OFFSET + core::mem::size_of::<NetDeviceStatus>() as u64,
     64,
 );
 pub const NET_COMMAND_SLOTS_OFFSET: u64 = NET_COMMAND_RING_OFFSET + 64;
@@ -476,6 +716,16 @@ pub const NET_PACKET_ARENA_OFFSET: u64 = align_up(
 pub const NET_PACKET_ARENA_SIZE: u64 = NET_REGION_SIZE - NET_PACKET_ARENA_OFFSET;
 
 pub const NET_RX_PACKET_BASE_IDX: u32 = NET_TX_PACKET_SLOTS;
+
+#[inline]
+pub const fn device_config_base() -> u64 {
+    NET_REGION_BASE + NET_DEVICE_CONFIG_OFFSET
+}
+
+#[inline]
+pub const fn device_status_base() -> u64 {
+    NET_REGION_BASE + NET_DEVICE_STATUS_OFFSET
+}
 
 #[inline]
 pub const fn command_ring_slots_base() -> u64 {
@@ -540,11 +790,14 @@ pub const fn packet_buf_addr(buf_idx: u32) -> u64 {
 // ── Compile-time validation ──────────────────────────────────────────────
 
 const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<NetDeviceConfig>() == 64);
+const _: () = assert!(core::mem::size_of::<NetDeviceStatus>() == 128);
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);
 const _: () = assert!(core::mem::size_of::<NetCompletion>() == 32);
 const _: () = assert!(core::mem::size_of::<NetDesc>() == 32);
+const _: () = assert!(core::mem::size_of::<NetPacketDesc>() == 32);
 const _: () = assert!(core::mem::size_of::<NetConnEntry>() == 32);
 const _: () = assert!(NET_DESC_RING_LEN > 0 && (NET_DESC_RING_LEN & (NET_DESC_RING_LEN - 1)) == 0);
 const _: () = assert!(NET_CTRL_RING_LEN > 0 && (NET_CTRL_RING_LEN & (NET_CTRL_RING_LEN - 1)) == 0);
@@ -574,18 +827,71 @@ mod tests {
     fn test_region_header_defaults() {
         let header = NetRegionHeader::new();
         assert_eq!(header.abi_version, NET_ABI_VERSION);
+        assert_eq!(header.mode(), NetMode::SocketProxyV1);
         assert_eq!(header.queue_shards as u32, NET_QUEUE_SHARDS);
         assert_eq!(header.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
         assert_eq!(header.packet_slot_count, NET_PACKET_SLOT_COUNT);
     }
 
     #[test]
+    fn test_packet_region_header_marks_device_config() {
+        let header = NetRegionHeader::new_with_mode(NetMode::PacketV2);
+        assert_eq!(header.mode(), NetMode::PacketV2);
+        assert_ne!(header.flags & NET_REGION_FLAG_HAS_DEVICE_CONFIG, 0);
+        assert_eq!(header.device_config_offset as u64, NET_DEVICE_CONFIG_OFFSET);
+        assert_eq!(header.device_status_offset as u64, NET_DEVICE_STATUS_OFFSET);
+    }
+
+    #[test]
+    fn test_device_status_defaults_to_empty_counters() {
+        let status = NetDeviceStatus::new(NetDeviceState::LinkUp, NET_DEFAULT_MTU);
+        assert_eq!(status.abi_version, NET_ABI_VERSION);
+        assert_eq!(status.state(), NetDeviceState::LinkUp);
+        assert_eq!(status.link_up, 1);
+        assert_eq!(status.tx_packets, 0);
+        assert_eq!(status.rx_packets, 0);
+        assert_eq!(status.tx_bytes, 0);
+        assert_eq!(status.rx_bytes, 0);
+        assert_eq!(status.tx_invalid_desc, 0);
+        assert_eq!(status.rx_truncated, 0);
+        assert_eq!(status.tx_ring_high_water, 0);
+        assert_eq!(status.rx_ring_high_water, 0);
+    }
+
+    #[test]
     fn test_offsets_are_monotonic() {
+        assert!(NET_REGION_HEADER_OFFSET < NET_DEVICE_CONFIG_OFFSET);
+        assert!(NET_DEVICE_CONFIG_OFFSET < NET_DEVICE_STATUS_OFFSET);
+        assert!(NET_DEVICE_STATUS_OFFSET < NET_COMMAND_RING_OFFSET);
         assert!(NET_COMMAND_RING_OFFSET < NET_COMPLETION_RING_OFFSET);
         assert!(NET_COMPLETION_RING_OFFSET < NET_TX_QUEUE_OFFSET);
         assert!(NET_TX_QUEUE_OFFSET < NET_RX_QUEUE_OFFSET);
         assert!(NET_RX_QUEUE_OFFSET < NET_CONN_TABLE_OFFSET);
         assert!(NET_CONN_TABLE_OFFSET < NET_PACKET_ARENA_OFFSET);
+    }
+
+    #[test]
+    fn test_packet_desc_reuses_stream_desc_slot_size() {
+        assert_eq!(
+            core::mem::size_of::<NetPacketDesc>(),
+            core::mem::size_of::<NetDesc>()
+        );
+        let desc = NetPacketDesc {
+            buf_idx: 7,
+            len: 128,
+            flags: NET_PACKET_FLAG_CHECKSUM_PARTIAL,
+            ..NetPacketDesc::empty()
+        };
+        assert_eq!(desc.buf_idx, 7);
+        assert_eq!(desc.len, 128);
+        assert_ne!(desc.flags & NET_PACKET_FLAG_CHECKSUM_PARTIAL, 0);
+    }
+
+    #[test]
+    fn test_device_config_defaults_to_socket_proxy() {
+        let config = NetDeviceConfig::default();
+        assert_eq!(config.mode(), NetMode::SocketProxyV1);
+        assert_eq!(config.mtu, NET_DEFAULT_MTU);
     }
 
     #[test]

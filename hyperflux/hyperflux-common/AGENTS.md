@@ -147,19 +147,20 @@ Provides common definitions for memory layout, page table structures, control pl
 
 ### Networking Protocol (net.rs)
 
-Shared types for the v1 queue-group networking ABI between FluxOS (guest) and the host reactor.
+Shared types for the queue-group networking ABI between FluxOS (guest) and the host reactor / packet service. `SocketProxyV1` is the compatibility mode where the host owns TCP sockets; `PacketV2` is the Ethernet-frame ABI where FluxOS owns IP, ARP, TCP state, retransmission, and socket buffers.
 
 **Memory layout** (within the 2MB net region):
 - `NetRegionHeader` at offset `0x0000`
+- `NetDeviceConfig` / `NetDeviceStatus` for mode, static IPv4/MAC/MTU, and packet counters
 - command ring (`NetQueueHeader` + `NetCommand[64]`)
 - completion ring (`NetQueueHeader` + `NetCompletion[64]`)
-- TX queue (`NetQueueHeader` + `NetDesc[256]`)
-- RX queue (`NetQueueHeader` + `NetDesc[256]`)
+- TX queue (`NetQueueHeader` + `NetDesc[256]` in `SocketProxyV1`, `NetPacketDesc[256]` in `PacketV2`)
+- RX queue (`NetQueueHeader` + `NetDesc[256]` in `SocketProxyV1`, `NetPacketDesc[256]` in `PacketV2`)
 - `NetConnEntry[256]` host-owned connection table
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
 
 **Constants:**
-- `NET_ABI_VERSION = 1`
+- `NET_SOCKET_PROXY_ABI_VERSION = 1`, `NET_PACKET_ABI_VERSION = 2`, `NET_ABI_VERSION = 2`
 - `NET_REGION_SIZE = 2MB`
 - `NET_QUEUE_SHARDS = 1` for the first cut
 - `NET_DESC_RING_LEN = 256`
@@ -170,6 +171,7 @@ Shared types for the v1 queue-group networking ABI between FluxOS (guest) and th
 
 **Structs:**
 - `NetRegionHeader` - ABI/version/offset metadata for the whole net region
+- `NetDeviceConfig` / `NetDeviceStatus` - packet-device config and guest/host counters
 - `NetQueueHeader` - generic ring header (`head`, `tail`, `size`, `flags`)
 - `NetCommand` - guest→host cold-path commands (`Connect`, `Bind`, `Listen`, `Accept`, `Close`, `Shutdown`)
 - `NetCompletion` - host→guest replies keyed by `seq`

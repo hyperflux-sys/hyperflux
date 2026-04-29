@@ -6,7 +6,10 @@
 pub mod client;
 pub mod control;
 pub mod dataplane;
+#[cfg(feature = "dpdk-net")]
+pub mod dpdk;
 pub mod managed_vm;
+pub mod packet_service;
 pub mod topology;
 pub mod warm_pool;
 

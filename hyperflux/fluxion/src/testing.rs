@@ -150,6 +150,8 @@ impl FluxionDaemonHandle {
             net_reactor: Some(net_reactor.clone()),
             net_wake_tx: Some(net_wake_tx),
             net_wake_rx: Some(net_wake_rx),
+            #[cfg(feature = "dpdk-net")]
+            dpdk_backend: None,
         };
         let mut dataplane =
             Dataplane::new(config, cmd_rx, 0, 1).expect("initialize test dataplane");

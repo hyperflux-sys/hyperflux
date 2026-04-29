@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use hyperflux_vmm::AttachedDirSpec;
+use hyperflux_vmm::VmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
@@ -37,6 +38,10 @@ pub enum ApiCommand {
         priority: VmPriorityClass,
         #[serde(default)]
         guaranteed_cores: usize,
+        /// Optional static guest network identity. Defaults to the legacy
+        /// host socket proxy; set `mode = "packet_v2"` for guest-owned TCP/IP.
+        #[serde(default)]
+        net: Option<VmNetConfig>,
     },
     /// Load an ELF binary and boot a VM.
     ///
@@ -288,6 +293,7 @@ fn set_socket_permissions(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyperflux_vmm::VmNetMode;
 
     #[test]
     fn test_parse_create_command() {
@@ -298,11 +304,13 @@ mod tests {
                 max_cores,
                 memory_mb,
                 priority,
+                net,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::BestEffort);
+                assert!(net.is_none());
             }
             _ => panic!("Expected Create command"),
         }
@@ -317,11 +325,13 @@ mod tests {
                 max_cores,
                 memory_mb,
                 priority,
+                net,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
+                assert!(net.is_none());
             }
             _ => panic!("Expected Create command"),
         }
@@ -337,11 +347,27 @@ mod tests {
                 memory_mb,
                 priority,
                 guaranteed_cores,
+                net,
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
                 assert_eq!(guaranteed_cores, 1);
+                assert!(net.is_none());
+            }
+            _ => panic!("Expected Create command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_create_command_with_packet_net_config() {
+        let json = r#"{"cmd":"create","max_cores":2,"memory_mb":64,"net":{"mode":"packet_v2","ipv4":168427522,"netmask":4294967040,"gateway":168427521,"mac":[2,0,0,0,0,2],"mtu":1500}}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Create { net, .. } => {
+                let net = net.expect("packet net config");
+                assert_eq!(net.mode, VmNetMode::PacketV2);
+                assert_eq!(net.mac, [2, 0, 0, 0, 0, 2]);
             }
             _ => panic!("Expected Create command"),
         }

@@ -197,20 +197,101 @@ pub fn make_smoke_fixture(rows: usize) -> TempDir {
 /// Returns `None` if the binary has not been built yet (test is skipped).
 #[allow(dead_code)]
 pub fn load_tpch_binary(name: &str) -> Option<Vec<u8>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let hyperflux_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("hyperflux-vmm parent dir")
-        .join("hyperflux-guest-apps")
+        .to_path_buf();
+    let guest_apps_dir = hyperflux_dir.join("hyperflux-guest-apps");
+    let path = guest_apps_dir
         .join("target")
         .join("x86_64-unknown-none")
         .join("release")
         .join(name);
 
-    if path.exists() {
-        fs::read(&path).ok()
-    } else {
-        None
+    if !path.exists() {
+        return None;
     }
+
+    let Some(package_dir) = tpch_package_dir(&guest_apps_dir, name) else {
+        eprintln!(
+            "load_tpch_binary: ignoring stale binary without a declared source: {}",
+            path.display()
+        );
+        return None;
+    };
+
+    if is_stale_guest_binary(&path, &hyperflux_dir, &guest_apps_dir, &package_dir) {
+        eprintln!(
+            "load_tpch_binary: ignoring stale guest binary {}; rebuild with:\n  \
+             cargo build -p {} --bin {} --target x86_64-unknown-none --release",
+            path.display(),
+            package_dir.file_name().unwrap().to_string_lossy(),
+            name
+        );
+        return None;
+    }
+
+    fs::read(&path).ok()
+}
+
+fn tpch_package_dir(guest_apps_dir: &Path, name: &str) -> Option<PathBuf> {
+    let package = match name {
+        "tpch_q1" | "tpch_q1_continuous" | "tpch_q1_continuous_query" => "tpch_q1",
+        "tpch_q6" | "tpch_q6_selfloop" => "tpch_q6",
+        _ => return None,
+    };
+    let package_dir = guest_apps_dir.join(package);
+    let source = package_dir
+        .join("src")
+        .join("bin")
+        .join(format!("{name}.rs"));
+    source.exists().then_some(package_dir)
+}
+
+fn is_stale_guest_binary(
+    binary_path: &Path,
+    hyperflux_dir: &Path,
+    guest_apps_dir: &Path,
+    package_dir: &Path,
+) -> bool {
+    let binary_mtime = match fs::metadata(binary_path).and_then(|meta| meta.modified()) {
+        Ok(mtime) => mtime,
+        Err(_) => return true,
+    };
+
+    [
+        package_dir.join("Cargo.toml"),
+        package_dir.join("src"),
+        guest_apps_dir.join("tpch_common").join("Cargo.toml"),
+        guest_apps_dir.join("tpch_common").join("src"),
+        hyperflux_dir.join("hyperflux-fluxos").join("Cargo.toml"),
+        hyperflux_dir.join("hyperflux-fluxos").join("src"),
+        hyperflux_dir.join("hyperflux-common").join("Cargo.toml"),
+        hyperflux_dir.join("hyperflux-common").join("src"),
+    ]
+    .iter()
+    .filter_map(|path| newest_mtime(path))
+    .any(|input_mtime| input_mtime > binary_mtime)
+}
+
+fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.is_file() {
+        return metadata.modified().ok();
+    }
+    if !metadata.is_dir() {
+        return None;
+    }
+
+    let mut newest = metadata.modified().ok();
+    for entry in fs::read_dir(path).ok()?.flatten() {
+        if let Some(mtime) = newest_mtime(&entry.path())
+            && newest.is_none_or(|current| mtime > current)
+        {
+            newest = Some(mtime);
+        }
+    }
+    newest
 }
 
 // ── Reference column loader ───────────────────────────────────────────────────

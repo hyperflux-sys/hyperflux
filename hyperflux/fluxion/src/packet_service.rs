@@ -1,0 +1,419 @@
+use std::collections::{HashMap, VecDeque};
+
+use hyperflux_vmm::net_backend::{GuestPacketFrame, NetBackendHandle, NetWakeCallback};
+use hyperflux_vmm::{VmNetConfig, VmNetMode};
+
+pub type VmId = usize;
+
+const MAX_EXTERNAL_TX_QUEUE: usize = 4096;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PacketServiceStats {
+    pub vm_tx_frames: u64,
+    pub vm_rx_frames: u64,
+    pub vm_tx_bytes: u64,
+    pub vm_rx_bytes: u64,
+    pub local_switch_frames: u64,
+    pub local_switch_bytes: u64,
+    pub external_rx_frames: u64,
+    pub external_rx_bytes: u64,
+    pub external_rx_delivered_frames: u64,
+    pub external_rx_broadcast_frames: u64,
+    pub external_rx_dropped_frames: u64,
+    pub external_tx_frames: u64,
+    pub external_tx_bytes: u64,
+    pub external_tx_queue_high_water: usize,
+    pub dropped_frames: u64,
+    pub dropped_bytes: u64,
+    pub wake_callbacks: u64,
+    pub last_external_rx_dst_mac: Option<[u8; 6]>,
+    pub last_external_rx_ethertype: Option<u16>,
+    pub last_dropped_dst_mac: Option<[u8; 6]>,
+    pub last_dropped_ethertype: Option<u16>,
+}
+
+struct PacketVm {
+    config: VmNetConfig,
+    backend: NetBackendHandle,
+    wake_callback: Option<NetWakeCallback>,
+}
+
+#[derive(Default)]
+pub struct PacketService {
+    vms: HashMap<VmId, PacketVm>,
+    ip_to_vm: HashMap<u32, VmId>,
+    mac_to_vm: HashMap<[u8; 6], VmId>,
+    external_tx: VecDeque<GuestPacketFrame>,
+    stats: PacketServiceStats,
+}
+
+impl PacketService {
+    pub fn register_vm(
+        &mut self,
+        vm_id: VmId,
+        config: VmNetConfig,
+        backend: NetBackendHandle,
+        wake_callback: Option<NetWakeCallback>,
+    ) -> Result<(), String> {
+        if config.mode != VmNetMode::PacketV2 {
+            return Ok(());
+        }
+        config.validate().map_err(|e| e.to_string())?;
+        if let Some(owner) = self.ip_to_vm.get(&config.ipv4) {
+            return Err(format!("IPv4 address already registered by VM {owner}"));
+        }
+        if let Some(owner) = self.mac_to_vm.get(&config.mac) {
+            return Err(format!("MAC address already registered by VM {owner}"));
+        }
+
+        self.ip_to_vm.insert(config.ipv4, vm_id);
+        self.mac_to_vm.insert(config.mac, vm_id);
+        self.vms.insert(
+            vm_id,
+            PacketVm {
+                config,
+                backend,
+                wake_callback,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn unregister_vm(&mut self, vm_id: VmId) {
+        if let Some(vm) = self.vms.remove(&vm_id) {
+            self.ip_to_vm.remove(&vm.config.ipv4);
+            self.mac_to_vm.remove(&vm.config.mac);
+        }
+    }
+
+    pub fn poll_once(&mut self, budget_per_vm: usize) {
+        let vm_ids: Vec<_> = self.vms.keys().copied().collect();
+        for vm_id in vm_ids {
+            let Some(vm) = self.vms.get(&vm_id) else {
+                continue;
+            };
+            let frames = vm.backend.lock().unwrap().drain_packet_tx(budget_per_vm);
+            for frame in frames {
+                self.stats.vm_tx_frames = self.stats.vm_tx_frames.saturating_add(1);
+                self.stats.vm_tx_bytes = self
+                    .stats
+                    .vm_tx_bytes
+                    .saturating_add(frame.data.len() as u64);
+                self.route_from_vm(vm_id, frame);
+            }
+        }
+    }
+
+    pub fn enqueue_external_rx(&mut self, frame: &[u8]) {
+        let dst_mac = ethernet_dst(frame);
+        let ethertype = ethernet_ethertype(frame);
+        self.stats.external_rx_frames = self.stats.external_rx_frames.saturating_add(1);
+        self.stats.external_rx_bytes = self
+            .stats
+            .external_rx_bytes
+            .saturating_add(frame.len() as u64);
+        self.stats.last_external_rx_dst_mac = dst_mac;
+        self.stats.last_external_rx_ethertype = ethertype;
+        let target = dst_mac.and_then(|mac| self.mac_to_vm.get(&mac).copied());
+        if let Some(vm_id) = target {
+            self.stats.external_rx_delivered_frames =
+                self.stats.external_rx_delivered_frames.saturating_add(1);
+            self.deliver_to_vm(vm_id, frame);
+        } else if is_broadcast(dst_mac) {
+            self.stats.external_rx_broadcast_frames =
+                self.stats.external_rx_broadcast_frames.saturating_add(1);
+            self.broadcast_to_vms(None, frame);
+        } else {
+            self.stats.external_rx_dropped_frames =
+                self.stats.external_rx_dropped_frames.saturating_add(1);
+            self.stats.last_dropped_dst_mac = dst_mac;
+            self.stats.last_dropped_ethertype = ethertype;
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
+        }
+    }
+
+    pub fn pop_external_tx(&mut self) -> Option<GuestPacketFrame> {
+        self.external_tx.pop_front()
+    }
+
+    pub fn drain_external_tx(&mut self, budget: usize) -> Vec<GuestPacketFrame> {
+        let mut frames = Vec::new();
+        while frames.len() < budget {
+            let Some(frame) = self.external_tx.pop_front() else {
+                break;
+            };
+            frames.push(frame);
+        }
+        frames
+    }
+
+    pub fn requeue_external_tx_front(&mut self, frames: Vec<GuestPacketFrame>) {
+        for frame in frames.into_iter().rev() {
+            self.external_tx.push_front(frame);
+        }
+    }
+
+    pub fn stats(&self) -> PacketServiceStats {
+        self.stats
+    }
+
+    fn route_from_vm(&mut self, source_vm: VmId, frame: GuestPacketFrame) {
+        let dst_mac = ethernet_dst(&frame.data);
+        if let Some(mac) = dst_mac
+            && let Some(target_vm) = self.mac_to_vm.get(&mac).copied()
+            && target_vm != source_vm
+        {
+            self.deliver_to_vm(target_vm, &frame.data);
+            self.stats.local_switch_frames = self.stats.local_switch_frames.saturating_add(1);
+            self.stats.local_switch_bytes = self
+                .stats
+                .local_switch_bytes
+                .saturating_add(frame.data.len() as u64);
+            return;
+        }
+
+        if is_broadcast(dst_mac) {
+            self.broadcast_to_vms(Some(source_vm), &frame.data);
+            self.enqueue_external_tx(frame);
+            return;
+        }
+
+        self.enqueue_external_tx(frame);
+    }
+
+    fn enqueue_external_tx(&mut self, frame: GuestPacketFrame) {
+        if self.external_tx.len() >= MAX_EXTERNAL_TX_QUEUE {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+            self.stats.dropped_bytes = self
+                .stats
+                .dropped_bytes
+                .saturating_add(frame.data.len() as u64);
+            return;
+        }
+        let len = frame.data.len() as u64;
+        self.external_tx.push_back(frame);
+        self.stats.external_tx_frames = self.stats.external_tx_frames.saturating_add(1);
+        self.stats.external_tx_bytes = self.stats.external_tx_bytes.saturating_add(len);
+        self.stats.external_tx_queue_high_water = self
+            .stats
+            .external_tx_queue_high_water
+            .max(self.external_tx.len());
+    }
+
+    fn deliver_to_vm(&mut self, vm_id: VmId, frame: &[u8]) {
+        let Some(vm) = self.vms.get(&vm_id) else {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
+            return;
+        };
+        let delivered = vm.backend.lock().unwrap().push_packet_rx(frame);
+        if delivered {
+            self.stats.vm_rx_frames = self.stats.vm_rx_frames.saturating_add(1);
+            self.stats.vm_rx_bytes = self.stats.vm_rx_bytes.saturating_add(frame.len() as u64);
+            if let Some(wake_callback) = vm.wake_callback.as_ref() {
+                wake_callback();
+                self.stats.wake_callbacks = self.stats.wake_callbacks.saturating_add(1);
+            }
+        } else {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
+        }
+    }
+
+    fn broadcast_to_vms(&mut self, source_vm: Option<VmId>, frame: &[u8]) {
+        let targets: Vec<_> = self
+            .vms
+            .keys()
+            .copied()
+            .filter(|vm_id| Some(*vm_id) != source_vm)
+            .collect();
+        for vm_id in targets {
+            self.deliver_to_vm(vm_id, frame);
+        }
+    }
+}
+
+fn ethernet_dst(frame: &[u8]) -> Option<[u8; 6]> {
+    let dst = frame.get(0..6)?;
+    Some([dst[0], dst[1], dst[2], dst[3], dst[4], dst[5]])
+}
+
+fn ethernet_ethertype(frame: &[u8]) -> Option<u16> {
+    let bytes = frame.get(12..14)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn is_broadcast(dst_mac: Option<[u8; 6]>) -> bool {
+    dst_mac == Some([0xff; 6])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperflux_vmm::VmNetConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct AlignedMem {
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+    }
+
+    impl AlignedMem {
+        fn new() -> Self {
+            let layout = std::alloc::Layout::from_size_align(
+                hyperflux_common::net::NET_REGION_SIZE as usize,
+                64,
+            )
+            .unwrap();
+            let ptr = unsafe {
+                let ptr = std::alloc::alloc_zeroed(layout);
+                assert!(!ptr.is_null());
+                ptr
+            };
+            Self { ptr, layout }
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.ptr
+        }
+
+        fn len(&self) -> usize {
+            self.layout.size()
+        }
+    }
+
+    impl Drop for AlignedMem {
+        fn drop(&mut self) {
+            unsafe {
+                std::alloc::dealloc(self.ptr, self.layout);
+            }
+        }
+    }
+
+    fn packet_config(ip: u32, mac: [u8; 6]) -> VmNetConfig {
+        VmNetConfig::packet_v2(ip, 0xffff_ff00, 0, mac)
+    }
+
+    fn packet_backend(config: VmNetConfig) -> (AlignedMem, NetBackendHandle) {
+        let mut mem = AlignedMem::new();
+        let backend = Arc::new(Mutex::new(
+            hyperflux_vmm::net_backend::NetBackend::new_with_config(
+                mem.as_mut_ptr(),
+                mem.len() as u64,
+                config,
+            ),
+        ));
+        (mem, backend)
+    }
+
+    fn ethernet_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload_len: usize) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(14 + payload_len);
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        for idx in 0..payload_len {
+            frame.push((idx as u8).wrapping_mul(17));
+        }
+        frame
+    }
+
+    #[test]
+    fn rejects_duplicate_identity() {
+        let mut service = PacketService::default();
+        let (_mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 2]));
+        let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 3]));
+
+        service
+            .register_vm(
+                1,
+                packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 2]),
+                backend_a,
+                None,
+            )
+            .expect("register first VM");
+        assert!(
+            service
+                .register_vm(
+                    2,
+                    packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 3]),
+                    backend_b,
+                    None,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn routes_same_host_unicast_and_tracks_stats() {
+        let mut service = PacketService::default();
+        let mac_a = [2, 0, 0, 0, 0, 2];
+        let mac_b = [2, 0, 0, 0, 0, 3];
+        let (_mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
+        let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_observer = Arc::clone(&wake_count);
+        let wake_callback: NetWakeCallback = Arc::new(move || {
+            wake_observer.fetch_add(1, Ordering::SeqCst);
+        });
+
+        service
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .expect("register source VM");
+        service
+            .register_vm(
+                2,
+                packet_config(0x0a00_0003, mac_b),
+                backend_b,
+                Some(wake_callback),
+            )
+            .expect("register target VM");
+
+        let frame = ethernet_frame(mac_b, mac_a, 0x0800, 64);
+        service.route_from_vm(
+            1,
+            GuestPacketFrame {
+                data: frame.clone(),
+                flags: 0,
+                queue_id: 0,
+            },
+        );
+        let stats = service.stats();
+
+        assert_eq!(stats.local_switch_frames, 1);
+        assert_eq!(stats.local_switch_bytes, frame.len() as u64);
+        assert_eq!(stats.vm_rx_frames, 1);
+        assert_eq!(stats.vm_rx_bytes, frame.len() as u64);
+        assert_eq!(stats.external_tx_frames, 0);
+        assert_eq!(stats.dropped_frames, 0);
+        assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn external_tx_queue_tracks_high_water_and_drops() {
+        let mut service = PacketService::default();
+        let frame = GuestPacketFrame {
+            data: ethernet_frame([9, 9, 9, 9, 9, 9], [2, 0, 0, 0, 0, 2], 0x0800, 46),
+            flags: 0,
+            queue_id: 0,
+        };
+        let frame_len = frame.data.len() as u64;
+
+        for _ in 0..MAX_EXTERNAL_TX_QUEUE {
+            service.enqueue_external_tx(frame.clone());
+        }
+        service.enqueue_external_tx(frame.clone());
+        let stats = service.stats();
+
+        assert_eq!(stats.external_tx_frames, MAX_EXTERNAL_TX_QUEUE as u64);
+        assert_eq!(
+            stats.external_tx_bytes,
+            frame_len * MAX_EXTERNAL_TX_QUEUE as u64
+        );
+        assert_eq!(stats.external_tx_queue_high_water, MAX_EXTERNAL_TX_QUEUE);
+        assert_eq!(stats.dropped_frames, 1);
+        assert_eq!(stats.dropped_bytes, frame_len);
+    }
+}

@@ -202,6 +202,7 @@ fn create_vm(daemon: &FluxionDaemonHandle, max_vcpus: usize, memory_mb: usize) -
         memory_mb,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        net: None,
     });
     assert!(resp.success, "Create failed: {:?}", resp.message);
 
@@ -482,6 +483,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        net: None,
     });
     assert!(
         create_resp.success,
@@ -566,6 +568,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        net: None,
     });
     assert!(vm0.success, "Create VM0 failed");
     let vm0_id = vm0.data.as_ref().and_then(|d| d["vm_id"].as_u64()).unwrap() as usize;
@@ -575,6 +578,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
+        net: None,
     });
     assert!(vm1.success, "Create VM1 failed");
     let vm1_id = vm1.data.as_ref().and_then(|d| d["vm_id"].as_u64()).unwrap() as usize;
@@ -671,6 +675,7 @@ fn test_daemon_e2e_net_listener_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        net: None,
     });
     assert!(
         create_resp.success,
@@ -762,6 +767,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0, // only 1 core initially
+        net: None,
     });
     assert!(
         create_resp.success,
@@ -843,6 +849,7 @@ fn test_daemon_e2e_info_reflects_state() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        net: None,
     });
     assert!(create_resp.success);
 

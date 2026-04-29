@@ -15,22 +15,32 @@
 extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{self, AtomicU64, Ordering};
+use core::sync::atomic::{self, AtomicU8, AtomicU64, Ordering};
 
 use hyperflux_common::{
-    NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DOORBELL_PORT,
-    NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_QUEUE_FLAG_NEEDS_NOTIFY, NET_REGION_HEADER_OFFSET,
-    NET_RX_PACKET_BASE_IDX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
-    NetConnEntry, NetDesc, NetError, NetQueueHeader, NetRegionHeader, layout::net_region_base,
+    NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
+    NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_MAX_CONNS,
+    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NetCmdKind, NetCommand, NetCompletion,
+    NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceState, NetDeviceStatus,
+    NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, layout::net_region_base,
 };
+use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
 use crate::sync::Mutex;
 
 /// Dynamic net region base address, set once during `init_net(memory_size)`.
 static NET_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Active networking mode, written by `init_net`.
+static NET_MODE: AtomicU8 = AtomicU8::new(NetMode::Disabled as u8);
 
 /// Serialize command submission and completion waits.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
@@ -45,6 +55,9 @@ static RX_LOCK: Mutex<()> = Mutex::new(());
 
 /// Guest-local networking state.
 static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
+
+/// Guest-owned packet-mode TCP/IP stack.
+static PACKET_STACK: Mutex<Option<PacketStack>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
 struct QueuedPacket {
@@ -82,14 +95,299 @@ impl NetState {
     }
 }
 
+fn ensure_net_state(state: &mut Option<NetState>) -> &mut NetState {
+    if state.is_none() {
+        *state = Some(NetState::new());
+    }
+    state.as_mut().unwrap()
+}
+
+#[derive(Clone, Copy)]
+struct PacketNetConfig {
+    mac: [u8; 6],
+    ipv4: u32,
+    netmask: u32,
+    gateway: u32,
+    mtu: u16,
+}
+
+struct SharedMemDevice {
+    mtu: u16,
+}
+
+struct SharedMemRxToken {
+    data: Vec<u8>,
+}
+
+struct SharedMemTxToken {
+    slot: u32,
+}
+
+impl Device for SharedMemDevice {
+    type RxToken<'a>
+        = SharedMemRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = SharedMemTxToken
+    where
+        Self: 'a;
+
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let rx = pop_packet_rx_frame()?;
+        let tx = reserve_packet_tx_slot()?;
+        Some((SharedMemRxToken { data: rx }, SharedMemTxToken { slot: tx }))
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        reserve_packet_tx_slot().map(|slot| SharedMemTxToken { slot })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.max_transmission_unit = self.mtu as usize + 14;
+        caps.max_burst_size = Some(1);
+        caps.medium = Medium::Ethernet;
+        caps
+    }
+}
+
+impl RxToken for SharedMemRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.data)
+    }
+}
+
+impl TxToken for SharedMemTxToken {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let tx_len = len.min(NET_PACKET_BUF_SIZE);
+        let mut buf = vec![0u8; tx_len];
+        let result = f(&mut buf);
+        publish_packet_tx_slot(self.slot, &buf);
+        result
+    }
+}
+
+struct PacketListener {
+    port: u16,
+    backlog: usize,
+    handles: Vec<SocketHandle>,
+}
+
+struct PacketStack {
+    device: SharedMemDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    streams: BTreeMap<u32, SocketHandle>,
+    listeners: BTreeMap<u32, PacketListener>,
+    next_stream_id: u32,
+    next_listener_id: u32,
+    next_ephemeral_port: u16,
+}
+
+impl PacketStack {
+    fn new(config: PacketNetConfig) -> Self {
+        let mut device = SharedMemDevice { mtu: config.mtu };
+        let mut smol_config =
+            SmolConfig::new(HardwareAddress::Ethernet(EthernetAddress(config.mac)));
+        smol_config.random_seed = crate::metrics::read_tsc_serialized();
+        let mut iface = Interface::new(smol_config, &mut device, smol_now());
+        let ipv4 = ipv4_from_u32(config.ipv4);
+        let netmask = ipv4_from_u32(config.netmask);
+        let cidr = smoltcp::wire::Ipv4Cidr::from_netmask(ipv4, netmask)
+            .map(IpCidr::Ipv4)
+            .unwrap_or_else(|_| IpCidr::new(IpAddress::Ipv4(ipv4), 24));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(cidr);
+        });
+        if config.gateway != 0 {
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(ipv4_from_u32(config.gateway));
+        }
+
+        Self {
+            device,
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            streams: BTreeMap::new(),
+            listeners: BTreeMap::new(),
+            next_stream_id: 1,
+            next_listener_id: 1,
+            next_ephemeral_port: 49152,
+        }
+    }
+
+    fn poll(&mut self) {
+        let _ = self
+            .iface
+            .poll(smol_now(), &mut self.device, &mut self.sockets);
+    }
+
+    fn add_tcp_socket(&mut self) -> SocketHandle {
+        let rx_buffer = tcp::SocketBuffer::new(vec![0u8; 16 * 1024]);
+        let tx_buffer = tcp::SocketBuffer::new(vec![0u8; 16 * 1024]);
+        self.sockets.add(tcp::Socket::new(rx_buffer, tx_buffer))
+    }
+
+    fn alloc_stream_id(&mut self, handle: SocketHandle) -> u32 {
+        let id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+        self.streams.insert(id, handle);
+        id
+    }
+
+    fn alloc_ephemeral_port(&mut self) -> u16 {
+        let port = self.next_ephemeral_port;
+        self.next_ephemeral_port = if self.next_ephemeral_port == 65535 {
+            49152
+        } else {
+            self.next_ephemeral_port + 1
+        };
+        port
+    }
+
+    fn connect(&mut self, addr: SocketAddrV4) -> Result<u32, NetError> {
+        let handle = self.add_tcp_socket();
+        let local_port = self.alloc_ephemeral_port();
+        let remote = IpEndpoint::new(
+            IpAddress::Ipv4(ipv4_from_u32(addr.ip().into_u32())),
+            addr.port(),
+        );
+        {
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            socket
+                .connect(self.iface.context(), remote, local_port)
+                .map_err(|_| NetError::NetworkUnreachable)?;
+        }
+        Ok(self.alloc_stream_id(handle))
+    }
+
+    fn add_listen_socket(&mut self, port: u16) -> Result<SocketHandle, NetError> {
+        let handle = self.add_tcp_socket();
+        self.sockets
+            .get_mut::<tcp::Socket>(handle)
+            .listen(port)
+            .map_err(|_| NetError::AddrInUse)?;
+        Ok(handle)
+    }
+
+    fn listen(&mut self, port: u16, backlog: usize) -> Result<u32, NetError> {
+        let backlog = backlog.max(1);
+        let listener_id = self.next_listener_id;
+        self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
+        let mut handles = Vec::with_capacity(backlog);
+        for _ in 0..backlog {
+            handles.push(self.add_listen_socket(port)?);
+        }
+        self.listeners.insert(
+            listener_id,
+            PacketListener {
+                port,
+                backlog,
+                handles,
+            },
+        );
+        Ok(listener_id)
+    }
+
+    fn try_accept(&mut self, listener_id: u32) -> Result<Option<u32>, NetError> {
+        self.poll();
+        let (handle, port, backlog) = {
+            let Some(listener) = self.listeners.get_mut(&listener_id) else {
+                return Err(NetError::BadConnId);
+            };
+            let Some(pos) = listener.handles.iter().position(|handle| {
+                self.sockets.get::<tcp::Socket>(*handle).state() == tcp::State::Established
+            }) else {
+                return Ok(None);
+            };
+            (
+                listener.handles.remove(pos),
+                listener.port,
+                listener.backlog,
+            )
+        };
+
+        loop {
+            let current_backlog = self
+                .listeners
+                .get(&listener_id)
+                .map(|listener| listener.handles.len())
+                .unwrap_or(backlog);
+            if current_backlog >= backlog {
+                break;
+            }
+            let new_handle = match self.add_listen_socket(port) {
+                Ok(handle) => handle,
+                Err(_) => break,
+            };
+            if let Some(listener) = self.listeners.get_mut(&listener_id) {
+                listener.handles.push(new_handle);
+            }
+        }
+        Ok(Some(self.alloc_stream_id(handle)))
+    }
+
+    fn stream_handle(&self, stream_id: u32) -> Result<SocketHandle, NetError> {
+        self.streams
+            .get(&stream_id)
+            .copied()
+            .ok_or(NetError::BadConnId)
+    }
+
+    fn close_stream(&mut self, stream_id: u32) {
+        if let Some(handle) = self.streams.remove(&stream_id) {
+            self.sockets.get_mut::<tcp::Socket>(handle).close();
+        }
+    }
+
+    fn close_listener(&mut self, listener_id: u32) {
+        if let Some(listener) = self.listeners.remove(&listener_id) {
+            for handle in listener.handles {
+                self.sockets.get_mut::<tcp::Socket>(handle).close();
+            }
+        }
+    }
+}
+
 #[inline]
 fn net_base() -> u64 {
     NET_BASE.load(Ordering::Acquire)
 }
 
 #[inline]
+fn active_net_mode() -> NetMode {
+    NetMode::from(NET_MODE.load(Ordering::Acquire))
+}
+
+#[inline]
+fn packet_mode_active() -> bool {
+    active_net_mode() == NetMode::PacketV2
+}
+
+#[inline]
 fn region_header() -> *mut NetRegionHeader {
     (net_base() + NET_REGION_HEADER_OFFSET) as *mut NetRegionHeader
+}
+
+#[inline]
+fn device_config_ptr() -> *mut NetDeviceConfig {
+    (net_base() + NET_DEVICE_CONFIG_OFFSET) as *mut NetDeviceConfig
+}
+
+#[inline]
+fn device_status_ptr() -> *mut NetDeviceStatus {
+    (net_base() + NET_DEVICE_STATUS_OFFSET) as *mut NetDeviceStatus
 }
 
 #[inline]
@@ -157,10 +455,20 @@ fn tx_desc_slot(index: u32) -> *mut NetDesc {
 }
 
 #[inline]
+fn tx_packet_desc_slot(index: u32) -> *mut NetPacketDesc {
+    tx_desc_slot(index).cast::<NetPacketDesc>()
+}
+
+#[inline]
 fn rx_desc_slot(index: u32) -> *mut NetDesc {
     let header = rx_ring_header();
     (ring_slots_base::<NetDesc>(header) + index as usize * core::mem::size_of::<NetDesc>())
         as *mut NetDesc
+}
+
+#[inline]
+fn rx_packet_desc_slot(index: u32) -> *mut NetPacketDesc {
+    rx_desc_slot(index).cast::<NetPacketDesc>()
 }
 
 #[inline]
@@ -173,6 +481,85 @@ fn port_out_u16(port: u16, value: u16) {
             options(nostack, preserves_flags)
         );
     }
+}
+
+fn smol_now() -> SmolInstant {
+    let khz = crate::sched::current_tsc_khz().max(1);
+    let millis = crate::metrics::read_tsc_serialized().saturating_div(khz);
+    SmolInstant::from_millis(millis as i64)
+}
+
+fn ipv4_from_u32(value: u32) -> Ipv4Address {
+    Ipv4Address::new(
+        ((value >> 24) & 0xff) as u8,
+        ((value >> 16) & 0xff) as u8,
+        ((value >> 8) & 0xff) as u8,
+        (value & 0xff) as u8,
+    )
+}
+
+fn pop_packet_rx_frame() -> Option<Vec<u8>> {
+    let ring = rx_ring_header();
+    let head = unsafe { ptr::read_volatile(&(*ring).head) };
+    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+    if head == tail {
+        return None;
+    }
+
+    atomic::fence(Ordering::Acquire);
+    let desc = unsafe { ptr::read_volatile(rx_packet_desc_slot(tail)) };
+    let len = (desc.len as usize).min(NET_PACKET_BUF_SIZE);
+    let mut data = vec![0u8; len];
+    if len > 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(packet_buf_ptr(desc.buf_idx), data.as_mut_ptr(), len);
+        }
+    }
+
+    let size = unsafe { ptr::read_volatile(&(*ring).size) };
+    let next_tail = (tail + 1) & (size - 1);
+    unsafe {
+        ptr::write_volatile(&mut (*ring).tail, next_tail);
+    }
+    Some(data)
+}
+
+fn reserve_packet_tx_slot() -> Option<u32> {
+    let ring = tx_ring_header();
+    let head = unsafe { ptr::read_volatile(&(*ring).head) };
+    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+    let size = unsafe { ptr::read_volatile(&(*ring).size) };
+    let next_head = (head + 1) & (size - 1);
+    if next_head == tail {
+        return None;
+    }
+    Some(head)
+}
+
+fn publish_packet_tx_slot(slot: u32, frame: &[u8]) {
+    let ring = tx_ring_header();
+    let size = unsafe { ptr::read_volatile(&(*ring).size) };
+    let buf_idx = slot;
+    let len = frame.len().min(NET_PACKET_BUF_SIZE);
+    if len > 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), packet_buf_ptr(buf_idx), len);
+        }
+    }
+
+    unsafe {
+        ptr::write_volatile(
+            tx_packet_desc_slot(slot),
+            NetPacketDesc {
+                buf_idx,
+                len: len as u16,
+                ..NetPacketDesc::empty()
+            },
+        );
+        atomic::fence(Ordering::Release);
+        ptr::write_volatile(&mut (*ring).head, (slot + 1) & (size - 1));
+    }
+    port_out_u16(NET_DOORBELL_PORT, 0);
 }
 
 fn conn_index(conn_id: u32) -> Result<usize, NetError> {
@@ -207,9 +594,7 @@ fn push_command(cmd: NetCommand) -> Result<bool, NetError> {
 fn drain_completions() {
     let ring = completion_ring_header();
     let mut state_guard = NET_STATE.lock();
-    let state = state_guard
-        .as_mut()
-        .expect("network state must be initialized before use");
+    let state = ensure_net_state(&mut state_guard);
 
     loop {
         let head = unsafe { ptr::read_volatile(&(*ring).head) };
@@ -236,9 +621,7 @@ fn wait_for_completion(seq: u32) -> NetCompletion {
         drain_completions();
         {
             let mut state_guard = NET_STATE.lock();
-            let state = state_guard
-                .as_mut()
-                .expect("network state must be initialized before use");
+            let state = ensure_net_state(&mut state_guard);
             if let Some(completion) = state.completed.remove(&seq) {
                 return completion;
             }
@@ -278,9 +661,7 @@ fn pump_rx() {
             }
 
             let mut state_guard = NET_STATE.lock();
-            let state = state_guard
-                .as_mut()
-                .expect("network state must be initialized before use");
+            let state = ensure_net_state(&mut state_guard);
             state.rx_queues[index].push_back(QueuedPacket {
                 data,
                 flags: desc.flags,
@@ -341,9 +722,7 @@ fn issue_command_blocking(
     let _guard = CMD_LOCK.lock();
     let seq = {
         let mut state_guard = NET_STATE.lock();
-        let state = state_guard
-            .as_mut()
-            .expect("network state must be initialized before use");
+        let state = ensure_net_state(&mut state_guard);
         state.alloc_seq()
     };
 
@@ -365,9 +744,7 @@ fn issue_accept_nonblocking(listener_id: u32) -> Result<Option<TcpStream>, NetEr
 
     {
         let mut state_guard = NET_STATE.lock();
-        let state = state_guard
-            .as_mut()
-            .expect("network state must be initialized before use");
+        let state = ensure_net_state(&mut state_guard);
         if let Some(seq) = state.pending_accept.get(&listener_id).copied() {
             if let Some(completion) = state.completed.remove(&seq) {
                 state.pending_accept.remove(&listener_id);
@@ -379,9 +756,7 @@ fn issue_accept_nonblocking(listener_id: u32) -> Result<Option<TcpStream>, NetEr
 
     let seq = {
         let mut state_guard = NET_STATE.lock();
-        let state = state_guard
-            .as_mut()
-            .expect("network state must be initialized before use");
+        let state = ensure_net_state(&mut state_guard);
         state.alloc_seq()
     };
 
@@ -393,9 +768,7 @@ fn issue_accept_nonblocking(listener_id: u32) -> Result<Option<TcpStream>, NetEr
 
     drain_completions();
     let mut state_guard = NET_STATE.lock();
-    let state = state_guard
-        .as_mut()
-        .expect("network state must be initialized before use");
+    let state = ensure_net_state(&mut state_guard);
     if let Some(completion) = state.completed.remove(&seq) {
         parse_accept_completion(completion)
     } else {
@@ -413,11 +786,119 @@ fn parse_completion(completion: NetCompletion) -> Result<u32, NetError> {
 
 fn parse_accept_completion(completion: NetCompletion) -> Result<Option<TcpStream>, NetError> {
     match completion.status() {
-        NetCompletionStatus::Complete => Ok(Some(TcpStream {
-            conn_id: completion.conn_id,
-        })),
+        NetCompletionStatus::Complete => Ok(Some(TcpStream::proxy(completion.conn_id))),
         NetCompletionStatus::Error | NetCompletionStatus::Pending => Err(completion.error()),
     }
+}
+
+fn with_packet_stack<R>(
+    f: impl FnOnce(&mut PacketStack) -> Result<R, NetError>,
+) -> Result<R, NetError> {
+    let mut guard = PACKET_STACK.lock();
+    let stack = guard.as_mut().ok_or(NetError::NetworkUnreachable)?;
+    f(stack)
+}
+
+fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
+    let stream_id = with_packet_stack(|stack| {
+        let stream_id = stack.connect(addr)?;
+        stack.poll();
+        Ok(stream_id)
+    })?;
+
+    loop {
+        let result = with_packet_stack(|stack| {
+            stack.poll();
+            let handle = stack.stream_handle(stream_id)?;
+            let socket = stack.sockets.get::<tcp::Socket>(handle);
+            if socket.state() == tcp::State::Established {
+                Ok(Some(()))
+            } else if !socket.is_active() {
+                Err(NetError::ConnectionRefused)
+            } else {
+                Ok(None)
+            }
+        })?;
+        if result.is_some() {
+            return Ok(TcpStream::packet(stream_id));
+        }
+        crate::thread::yield_now();
+    }
+}
+
+fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, NetError> {
+    if data.is_empty() {
+        return Ok(Some(0));
+    }
+    with_packet_stack(|stack| {
+        stack.poll();
+        let handle = stack.stream_handle(stream_id)?;
+        let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
+        if !socket.can_send() {
+            return Ok(None);
+        }
+        let written = socket
+            .send_slice(data)
+            .map_err(|_| NetError::ConnectionRefused)?;
+        stack.poll();
+        Ok((written > 0).then_some(written))
+    })
+}
+
+fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
+    if buf.is_empty() {
+        return Ok(Some(0));
+    }
+    with_packet_stack(|stack| {
+        stack.poll();
+        let handle = stack.stream_handle(stream_id)?;
+        let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
+        if socket.can_recv() {
+            return socket
+                .recv_slice(buf)
+                .map(Some)
+                .map_err(|_| NetError::ConnectionRefused);
+        }
+        if !socket.is_active() {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    })
+}
+
+fn packet_stream_close(stream_id: u32) {
+    let _ = with_packet_stack(|stack| {
+        stack.close_stream(stream_id);
+        stack.poll();
+        Ok(())
+    });
+}
+
+fn packet_listener_bind(port: u16, backlog: u32) -> Result<TcpListener, NetError> {
+    let listener_id = with_packet_stack(|stack| {
+        let listener_id = stack.listen(port, backlog as usize)?;
+        stack.poll();
+        Ok(listener_id)
+    })?;
+    Ok(TcpListener {
+        inner: TcpListenerInner::Packet { listener_id },
+    })
+}
+
+fn packet_listener_try_accept(listener_id: u32) -> Result<Option<TcpStream>, NetError> {
+    with_packet_stack(|stack| {
+        stack
+            .try_accept(listener_id)
+            .map(|stream_id| stream_id.map(TcpStream::packet))
+    })
+}
+
+fn packet_listener_close(listener_id: u32) {
+    let _ = with_packet_stack(|stack| {
+        stack.close_listener(listener_id);
+        stack.poll();
+        Ok(())
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,13 +964,34 @@ impl From<(u32, u16)> for SocketAddrV4 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TcpStreamInner {
+    Proxy { conn_id: u32 },
+    Packet { stream_id: u32 },
+}
+
 pub struct TcpStream {
-    conn_id: u32,
+    inner: TcpStreamInner,
 }
 
 impl TcpStream {
+    fn proxy(conn_id: u32) -> Self {
+        Self {
+            inner: TcpStreamInner::Proxy { conn_id },
+        }
+    }
+
+    fn packet(stream_id: u32) -> Self {
+        Self {
+            inner: TcpStreamInner::Packet { stream_id },
+        }
+    }
+
     pub fn connect(addr: impl Into<SocketAddrV4>) -> Result<Self, NetError> {
         let addr = addr.into();
+        if packet_mode_active() {
+            return packet_connect(addr);
+        }
         let completion = issue_command_blocking(|seq| {
             let mut cmd = NetCommand::new(NetCmdKind::Connect, seq);
             cmd.remote_ip = addr.ip().into_u32();
@@ -497,7 +999,7 @@ impl TcpStream {
             cmd
         })?;
         let conn_id = parse_completion(completion)?;
-        Ok(Self { conn_id })
+        Ok(Self::proxy(conn_id))
     }
 
     pub fn connect_raw(ip: u32, port: u16) -> Result<Self, NetError> {
@@ -530,9 +1032,15 @@ impl TcpStream {
     }
 
     pub fn try_send(&self, data: &[u8]) -> Result<Option<usize>, NetError> {
+        if let TcpStreamInner::Packet { stream_id } = self.inner {
+            return packet_stream_try_send(stream_id, data);
+        }
         if data.is_empty() {
             return Ok(Some(0));
         }
+        let TcpStreamInner::Proxy { conn_id } = self.inner else {
+            return Err(NetError::BadConnId);
+        };
 
         let _guard = TX_LOCK.lock();
         let ring = tx_ring_header();
@@ -553,7 +1061,7 @@ impl TcpStream {
         let slot = tx_desc_slot(head);
         let desc = NetDesc {
             seq: 0,
-            conn_id: self.conn_id,
+            conn_id,
             buf_idx,
             len: chunk_len as u16,
             flags: 0,
@@ -591,16 +1099,20 @@ impl TcpStream {
     }
 
     pub fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
+        if let TcpStreamInner::Packet { stream_id } = self.inner {
+            return packet_stream_try_recv(stream_id, buf);
+        }
         if buf.is_empty() {
             return Ok(Some(0));
         }
 
         pump_rx();
-        let index = conn_index(self.conn_id)?;
+        let TcpStreamInner::Proxy { conn_id } = self.inner else {
+            return Err(NetError::BadConnId);
+        };
+        let index = conn_index(conn_id)?;
         let mut state_guard = NET_STATE.lock();
-        let state = state_guard
-            .as_mut()
-            .expect("network state must be initialized before use");
+        let state = ensure_net_state(&mut state_guard);
         Ok(recv_from_packet_queue(&mut state.rx_queues[index], buf))
     }
 
@@ -609,13 +1121,23 @@ impl TcpStream {
     }
 
     pub fn conn_id(&self) -> u32 {
-        self.conn_id
+        match self.inner {
+            TcpStreamInner::Proxy { conn_id } => conn_id,
+            TcpStreamInner::Packet { stream_id } => stream_id,
+        }
     }
 }
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
-        clear_rx_queue(self.conn_id);
+        if let TcpStreamInner::Packet { stream_id } = self.inner {
+            packet_stream_close(stream_id);
+            return;
+        }
+        let TcpStreamInner::Proxy { conn_id } = self.inner else {
+            return;
+        };
+        clear_rx_queue(conn_id);
         let _ = (|| -> Result<(), NetError> {
             let _guard = TX_LOCK.lock();
             let ring = tx_ring_header();
@@ -627,7 +1149,7 @@ impl Drop for TcpStream {
                 if next_head != tail {
                     let desc = NetDesc {
                         seq: 0,
-                        conn_id: self.conn_id,
+                        conn_id,
                         buf_idx: head,
                         len: 0,
                         flags: hyperflux_common::PKT_FLAG_FIN,
@@ -647,7 +1169,7 @@ impl Drop for TcpStream {
             }
             let _ = issue_command_blocking(|seq| {
                 let mut cmd = NetCommand::new(NetCmdKind::Close, seq);
-                cmd.conn_id = self.conn_id;
+                cmd.conn_id = conn_id;
                 cmd
             })?;
             Ok(())
@@ -655,12 +1177,21 @@ impl Drop for TcpStream {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TcpListenerInner {
+    Proxy { conn_id: u32 },
+    Packet { listener_id: u32 },
+}
+
 pub struct TcpListener {
-    conn_id: u32,
+    inner: TcpListenerInner,
 }
 
 impl TcpListener {
     pub fn bind(port: u16, backlog: u32) -> Result<Self, NetError> {
+        if packet_mode_active() {
+            return packet_listener_bind(port, backlog);
+        }
         let bind_completion = issue_command_blocking(|seq| {
             let mut cmd = NetCommand::new(NetCmdKind::Bind, seq);
             cmd.local_port = port;
@@ -675,7 +1206,9 @@ impl TcpListener {
             cmd
         })?;
         let conn_id = parse_completion(listen_completion)?;
-        Ok(Self { conn_id })
+        Ok(Self {
+            inner: TcpListenerInner::Proxy { conn_id },
+        })
     }
 
     pub fn accept(&self) -> Result<TcpStream, NetError> {
@@ -690,7 +1223,10 @@ impl TcpListener {
     }
 
     pub fn try_accept(&self) -> Result<Option<TcpStream>, NetError> {
-        issue_accept_nonblocking(self.conn_id)
+        match self.inner {
+            TcpListenerInner::Proxy { conn_id } => issue_accept_nonblocking(conn_id),
+            TcpListenerInner::Packet { listener_id } => packet_listener_try_accept(listener_id),
+        }
     }
 
     pub fn close(self) {
@@ -700,9 +1236,16 @@ impl TcpListener {
 
 impl Drop for TcpListener {
     fn drop(&mut self) {
+        if let TcpListenerInner::Packet { listener_id } = self.inner {
+            packet_listener_close(listener_id);
+            return;
+        }
+        let TcpListenerInner::Proxy { conn_id } = self.inner else {
+            return;
+        };
         let _ = issue_command_blocking(|seq| {
             let mut cmd = NetCommand::new(NetCmdKind::Close, seq);
-            cmd.conn_id = self.conn_id;
+            cmd.conn_id = conn_id;
             cmd
         });
     }
@@ -716,19 +1259,106 @@ pub fn tcp_listen(port: u16, backlog: u32) -> Result<TcpListener, NetError> {
     TcpListener::bind(port, backlog)
 }
 
+fn parse_ipv4(value: &str) -> Option<u32> {
+    let mut parts = value.split('.');
+    let mut out = 0u32;
+    for _ in 0..4 {
+        let octet = parts.next()?.parse::<u8>().ok()? as u32;
+        out = (out << 8) | octet;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+fn parse_mac(value: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut parts = value.split(':');
+    for byte in &mut mac {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
+}
+
+fn packet_config_from_boot_env() -> Option<PacketNetConfig> {
+    (crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MODE") == Some("packet_v2")).then(
+        || {
+            let ipv4 = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_IPV4")
+                .and_then(parse_ipv4)
+                .unwrap_or(0);
+            let netmask = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_NETMASK")
+                .and_then(parse_ipv4)
+                .unwrap_or(0xffff_ff00);
+            let gateway = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_GATEWAY")
+                .and_then(parse_ipv4)
+                .unwrap_or(0);
+            let mac = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MAC")
+                .and_then(parse_mac)
+                .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            let mtu = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MTU")
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(NET_DEFAULT_MTU);
+            PacketNetConfig {
+                mac,
+                ipv4,
+                netmask,
+                gateway,
+                mtu,
+            }
+        },
+    )
+}
+
+pub fn poll() {
+    if !packet_mode_active() {
+        return;
+    }
+    let _ = with_packet_stack(|stack| {
+        stack.poll();
+        Ok(())
+    });
+}
+
 /// Initialize the guest networking region.
 pub fn init_net(memory_size: u64) {
     let base = net_region_base(memory_size);
     NET_BASE.store(base, Ordering::Release);
+    let packet_config = packet_config_from_boot_env();
+    let mode = if packet_config.is_some() {
+        NetMode::PacketV2
+    } else {
+        NetMode::SocketProxyV1
+    };
+    NET_MODE.store(mode as u8, Ordering::Release);
 
     unsafe {
         let header = region_header();
-        ptr::write_volatile(header, NetRegionHeader::new());
+        ptr::write_volatile(header, NetRegionHeader::new_with_mode(mode));
         assert_eq!(
             ptr::read_volatile(&(*header).abi_version),
             NET_ABI_VERSION,
             "host/guest net ABI mismatch"
         );
+        if let Some(config) = packet_config {
+            ptr::write_volatile(
+                device_config_ptr(),
+                NetDeviceConfig::packet_v2(
+                    config.mac,
+                    config.ipv4,
+                    config.netmask,
+                    config.gateway,
+                    config.mtu,
+                ),
+            );
+            ptr::write_volatile(
+                device_status_ptr(),
+                NetDeviceStatus::new(NetDeviceState::LinkUp, config.mtu),
+            );
+        } else {
+            ptr::write_volatile(device_config_ptr(), NetDeviceConfig::socket_proxy());
+            ptr::write_volatile(
+                device_status_ptr(),
+                NetDeviceStatus::new(NetDeviceState::Ready, NET_DEFAULT_MTU),
+            );
+        }
 
         ptr::write_volatile(
             command_ring_header(),
@@ -747,7 +1377,9 @@ pub fn init_net(memory_size: u64) {
     }
 
     let mut state_guard = NET_STATE.lock();
-    *state_guard = Some(NetState::new());
+    *state_guard = None;
+    let mut packet_guard = PACKET_STACK.lock();
+    *packet_guard = packet_config.map(PacketStack::new);
 }
 
 #[cfg(test)]

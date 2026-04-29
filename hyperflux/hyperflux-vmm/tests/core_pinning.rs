@@ -575,7 +575,9 @@ fn test_activate_after_yield_path() {
     vm.control.handle_io_status(0, ControlStatus::Yield as u8);
     assert_eq!(vm.vcpu_state(0), VcpuState::Yielded);
 
-    vm.control.wake_on_core(0, 4).expect("wake yielded vcpu");
+    vm.control
+        .publish_wake_on_core(0, 4)
+        .expect("wake yielded vcpu");
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(4));
     assert_eq!(vm.core_assignment(0), Some(4));
 }
@@ -608,7 +610,9 @@ fn test_wake_on_core_from_parked_tracks_new_core() {
     vm.control.handle_io_status(0, ControlStatus::ParkAck as u8);
     assert_eq!(vm.vcpu_state(0), VcpuState::Parked);
 
-    vm.control.wake_on_core(0, 6).expect("wake parked vcpu");
+    vm.control
+        .publish_wake_on_core(0, 6)
+        .expect("wake parked vcpu");
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(6));
     assert_eq!(vm.core_assignment(0), Some(6));
 }

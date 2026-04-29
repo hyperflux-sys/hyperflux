@@ -20,7 +20,7 @@ use hyperflux_common::{
     metrics_block_addr,
     net::{
         NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_RX_QUEUE_OFFSET,
-        NET_TX_QUEUE_OFFSET, NetQueueHeader, NetRegionHeader,
+        NET_TX_QUEUE_OFFSET, NetMode, NetQueueHeader, NetRegionHeader,
     },
 };
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
@@ -344,22 +344,25 @@ fn test_memory_zeroed_after_release() {
     let net_control_offset = hyperflux_common::layout::net_region_base(TEST_MEMORY) as usize;
     let net_header =
         unsafe { &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetRegionHeader) };
-    *net_header = NetRegionHeader {
-        abi_version: 0xFFFF_FFFF,
-        queue_shards: 0xAAAA,
-        flags: 0x5555,
-        command_ring_offset: 0x0102_0304,
-        completion_ring_offset: 0x1112_1314,
-        tx_queue_offset: 0x2122_2324,
-        rx_queue_offset: 0x3132_3334,
-        conn_table_offset: 0x4142_4344,
-        packet_arena_offset: 0x5152_5354,
-        packet_buf_size: 0x6162_6364,
-        packet_slot_count: 0x7172_7374,
-        tx_packet_slots: 0x8182_8384,
-        rx_packet_slots: 0x9192_9394,
-        _reserved: [0x99; 12],
-    };
+    let mut dirty_header = NetRegionHeader::new_with_mode(NetMode::PacketV2);
+    dirty_header.abi_version = 0xFFFF_FFFF;
+    dirty_header.mode = 0xEE;
+    dirty_header.queue_shards = 0xAAAA;
+    dirty_header.flags = 0x5555;
+    dirty_header.device_config_offset = 0x0102_0304;
+    dirty_header.device_status_offset = 0x0506_0708;
+    dirty_header.command_ring_offset = 0x1112_1314;
+    dirty_header.completion_ring_offset = 0x2122_2324;
+    dirty_header.tx_queue_offset = 0x3132_3334;
+    dirty_header.rx_queue_offset = 0x4142_4344;
+    dirty_header.conn_table_offset = 0x5152_5354;
+    dirty_header.packet_arena_offset = 0x6162_6364;
+    dirty_header.packet_buf_size = 0x7172_7374;
+    dirty_header.packet_slot_count = 0x8182_8384;
+    dirty_header.tx_packet_slots = 0x9192_9394;
+    dirty_header.rx_packet_slots = 0xA1A2_A3A4;
+    dirty_header._reserved = [0x99; 4];
+    *net_header = dirty_header;
     for offset in [
         NET_COMMAND_RING_OFFSET,
         NET_COMPLETION_RING_OFFSET,

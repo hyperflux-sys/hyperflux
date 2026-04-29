@@ -13,12 +13,16 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use hyperflux_common::{
-    NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT, NET_DOORBELL_PORT,
+    NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT, NET_CTRL_RING_LEN,
+    NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT,
     NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_REGION_SIZE, NET_RX_PACKET_BASE_IDX,
-    NET_RX_QUEUE_OFFSET, NET_TX_QUEUE_OFFSET, NetCmdKind, NetCommand, NetCompletion,
-    NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetError as GuestNetError,
+    NET_RX_QUEUE_OFFSET, NET_TX_PACKET_SLOTS, NET_TX_QUEUE_OFFSET, NetCmdKind, NetCommand,
+    NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig,
+    NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode, NetPacketDesc,
     NetQueueHeader, NetRegionHeader, PKT_FLAG_FIN, PKT_FLAG_RST, layout::net_region_base,
 };
+
+use crate::vm::{VmNetConfig, VmNetMode};
 
 /// Event mask used by the host poller for read-only interest.
 const POLL_READ_EVENTS: u32 =
@@ -481,8 +485,17 @@ struct PendingRx {
     data: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct GuestPacketFrame {
+    pub data: Vec<u8>,
+    pub flags: u16,
+    pub queue_id: u16,
+}
+
 /// Passive per-VM net-region view plus host socket state.
 pub struct NetBackend {
+    mode: VmNetMode,
+    device_config: VmNetConfig,
     connections: HashMap<u32, HostConnection>,
     listeners: HashMap<u32, HostListener>,
     pending_completions: VecDeque<NetCompletion>,
@@ -499,12 +512,22 @@ unsafe impl Send for NetBackend {}
 
 impl NetBackend {
     pub fn new(guest_mem_base: *mut u8, guest_mem_size: u64) -> Self {
+        Self::new_with_config(guest_mem_base, guest_mem_size, VmNetConfig::default())
+    }
+
+    pub fn new_with_config(
+        guest_mem_base: *mut u8,
+        guest_mem_size: u64,
+        device_config: VmNetConfig,
+    ) -> Self {
         let net_region_base = if guest_mem_size >= NET_REGION_SIZE {
             net_region_base(guest_mem_size)
         } else {
             0
         };
-        Self {
+        let backend = Self {
+            mode: device_config.mode,
+            device_config,
             connections: HashMap::new(),
             listeners: HashMap::new(),
             pending_completions: VecDeque::new(),
@@ -515,7 +538,9 @@ impl NetBackend {
             net_region_base,
             enabled: guest_mem_size >= NET_REGION_SIZE,
             reactor_kick: None,
-        }
+        };
+        backend.init_shared_region();
+        backend
     }
 
     pub fn attach_reactor_kick(&mut self, kick: Arc<dyn Fn() + Send + Sync>) {
@@ -525,6 +550,56 @@ impl NetBackend {
     fn notify_reactor(&self) {
         if let Some(kick) = &self.reactor_kick {
             kick();
+        }
+    }
+
+    pub fn net_mode(&self) -> VmNetMode {
+        self.mode
+    }
+
+    pub fn device_config(&self) -> &VmNetConfig {
+        &self.device_config
+    }
+
+    fn init_shared_region(&self) {
+        if !self.enabled {
+            return;
+        }
+
+        let mode: NetMode = self.mode.into();
+        unsafe {
+            ptr::write_volatile(self.region_header(), NetRegionHeader::new_with_mode(mode));
+            ptr::write_volatile(self.device_config_ptr(), self.shared_device_config());
+            ptr::write_volatile(
+                self.device_status_ptr(),
+                NetDeviceStatus::new(
+                    match self.mode {
+                        VmNetMode::SocketProxyV1 => NetDeviceState::Ready,
+                        VmNetMode::PacketV2 => NetDeviceState::LinkUp,
+                    },
+                    self.device_config.mtu,
+                ),
+            );
+            ptr::write_volatile(self.command_ring(), NetQueueHeader::new(NET_CTRL_RING_LEN));
+            ptr::write_volatile(
+                self.completion_ring(),
+                NetQueueHeader::new(NET_CTRL_RING_LEN),
+            );
+            ptr::write_volatile(self.tx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
+            ptr::write_volatile(self.rx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
+        }
+    }
+
+    fn shared_device_config(&self) -> NetDeviceConfig {
+        match self.mode {
+            VmNetMode::SocketProxyV1 => NetDeviceConfig::socket_proxy(),
+            VmNetMode::PacketV2 => NetDeviceConfig::packet_v2(
+                self.device_config.mac,
+                self.device_config.ipv4,
+                self.device_config.netmask,
+                self.device_config.gateway,
+                self.device_config.mtu,
+            ),
         }
     }
 
@@ -542,6 +617,16 @@ impl NetBackend {
     #[inline]
     fn region_header(&self) -> *mut NetRegionHeader {
         self.guest_ptr(self.net_region_base + NET_REGION_HEADER_OFFSET)
+    }
+
+    #[inline]
+    fn device_config_ptr(&self) -> *mut NetDeviceConfig {
+        self.guest_ptr(self.net_region_base + NET_DEVICE_CONFIG_OFFSET)
+    }
+
+    #[inline]
+    fn device_status_ptr(&self) -> *mut NetDeviceStatus {
+        self.guest_ptr(self.net_region_base + NET_DEVICE_STATUS_OFFSET)
     }
 
     #[inline]
@@ -589,11 +674,21 @@ impl NetBackend {
     }
 
     #[inline]
+    fn tx_packet_desc_slot(&self, index: u32) -> *mut NetPacketDesc {
+        self.tx_desc_slot(index).cast::<NetPacketDesc>()
+    }
+
+    #[inline]
     fn rx_desc_slot(&self, index: u32) -> *mut NetDesc {
         let base = self.net_region_base
             + NET_RX_QUEUE_OFFSET
             + core::mem::size_of::<NetQueueHeader>() as u64;
         self.guest_ptr(base + (index as u64) * core::mem::size_of::<NetDesc>() as u64)
+    }
+
+    #[inline]
+    fn rx_packet_desc_slot(&self, index: u32) -> *mut NetPacketDesc {
+        self.rx_desc_slot(index).cast::<NetPacketDesc>()
     }
 
     #[inline]
@@ -608,6 +703,170 @@ impl NetBackend {
         let header = unsafe { ptr::read_volatile(self.region_header()) };
         let base = self.net_region_base + header.packet_arena_offset as u64;
         self.guest_ptr::<u8>(base + buf_idx as u64 * header.packet_buf_size as u64)
+    }
+
+    fn increment_status_counter(&self, update: impl FnOnce(&mut NetDeviceStatus)) {
+        if !self.enabled {
+            return;
+        }
+        unsafe {
+            let mut status = ptr::read_volatile(self.device_status_ptr());
+            update(&mut status);
+            ptr::write_volatile(self.device_status_ptr(), status);
+        }
+    }
+
+    #[inline]
+    fn ring_occupancy(head: u32, tail: u32, size: u32) -> u32 {
+        if size == 0 || !size.is_power_of_two() {
+            return 0;
+        }
+        head.wrapping_sub(tail) & (size - 1)
+    }
+
+    #[inline]
+    fn packet_ring_size_is_valid(size: u32) -> bool {
+        size > 0 && size <= NET_DESC_RING_LEN && size.is_power_of_two()
+    }
+
+    pub fn drain_packet_tx(&mut self, budget: usize) -> Vec<GuestPacketFrame> {
+        if !self.enabled || self.mode != VmNetMode::PacketV2 || budget == 0 {
+            return Vec::new();
+        }
+
+        let ring = self.tx_ring();
+        let mut frames = Vec::new();
+        let mut tx_bytes = 0u64;
+        let mut tx_invalid_desc = 0u64;
+        let mut tx_drops = 0u64;
+        let mut tx_ring_high_water = 0u32;
+        let mut processed = 0usize;
+        while processed < budget {
+            let head = unsafe { ptr::read_volatile(&(*ring).head) };
+            let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+            let size = unsafe { ptr::read_volatile(&(*ring).size) };
+            if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+                tx_invalid_desc = tx_invalid_desc.saturating_add(1);
+                tx_drops = tx_drops.saturating_add(1);
+                break;
+            }
+            tx_ring_high_water = tx_ring_high_water.max(Self::ring_occupancy(head, tail, size));
+            if head == tail {
+                break;
+            }
+
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let desc = unsafe { ptr::read_volatile(self.tx_packet_desc_slot(tail)) };
+            let len = desc.len as usize;
+            if desc.buf_idx >= NET_TX_PACKET_SLOTS || len > NET_PACKET_BUF_SIZE {
+                tx_invalid_desc = tx_invalid_desc.saturating_add(1);
+                tx_drops = tx_drops.saturating_add(1);
+                processed += 1;
+                let next_tail = (tail + 1) & (size - 1);
+                unsafe {
+                    ptr::write_volatile(&mut (*ring).tail, next_tail);
+                }
+                continue;
+            }
+
+            let mut data = vec![0u8; len];
+            if len > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.packet_buf(desc.buf_idx),
+                        data.as_mut_ptr(),
+                        len,
+                    );
+                }
+            }
+            tx_bytes = tx_bytes.saturating_add(len as u64);
+            frames.push(GuestPacketFrame {
+                data,
+                flags: desc.flags,
+                queue_id: desc.queue_id,
+            });
+            processed += 1;
+
+            let next_tail = (tail + 1) & (size - 1);
+            unsafe {
+                ptr::write_volatile(&mut (*ring).tail, next_tail);
+            }
+        }
+
+        if !frames.is_empty() || tx_invalid_desc > 0 || tx_ring_high_water > 0 {
+            let count = frames.len() as u64;
+            self.increment_status_counter(|status| {
+                status.tx_packets = status.tx_packets.saturating_add(count);
+                status.tx_bytes = status.tx_bytes.saturating_add(tx_bytes);
+                status.tx_drops = status.tx_drops.saturating_add(tx_drops);
+                status.tx_invalid_desc = status.tx_invalid_desc.saturating_add(tx_invalid_desc);
+                status.tx_ring_high_water = status.tx_ring_high_water.max(tx_ring_high_water);
+                if tx_invalid_desc > 0 {
+                    status.last_error = GuestNetError::InvalidArg as u32;
+                }
+            });
+        }
+        frames
+    }
+
+    pub fn push_packet_rx(&mut self, frame: &[u8]) -> bool {
+        if !self.enabled || self.mode != VmNetMode::PacketV2 {
+            return false;
+        }
+
+        let ring = self.rx_ring();
+        let head = unsafe { ptr::read_volatile(&(*ring).head) };
+        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+        let size = unsafe { ptr::read_volatile(&(*ring).size) };
+        if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+            self.increment_status_counter(|status| {
+                status.rx_drops = status.rx_drops.saturating_add(1);
+                status.last_error = GuestNetError::InvalidArg as u32;
+            });
+            return false;
+        }
+        if frame.len() > NET_PACKET_BUF_SIZE {
+            self.increment_status_counter(|status| {
+                status.rx_drops = status.rx_drops.saturating_add(1);
+                status.rx_truncated = status.rx_truncated.saturating_add(1);
+                status.last_error = GuestNetError::InvalidArg as u32;
+            });
+            return false;
+        }
+
+        let next_head = (head + 1) & (size - 1);
+        if next_head == tail {
+            self.increment_status_counter(|status| {
+                status.rx_drops = status.rx_drops.saturating_add(1);
+                status.rx_ring_high_water = status.rx_ring_high_water.max(size.saturating_sub(1));
+            });
+            return false;
+        }
+
+        let len = frame.len();
+        let buf_idx = NET_RX_PACKET_BASE_IDX + head;
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), self.packet_buf(buf_idx), len);
+            ptr::write_volatile(
+                self.rx_packet_desc_slot(head),
+                NetPacketDesc {
+                    buf_idx,
+                    len: len as u16,
+                    ..NetPacketDesc::empty()
+                },
+            );
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            ptr::write_volatile(&mut (*ring).head, next_head);
+        }
+
+        self.increment_status_counter(|status| {
+            status.rx_packets = status.rx_packets.saturating_add(1);
+            status.rx_bytes = status.rx_bytes.saturating_add(len as u64);
+            status.rx_ring_high_water = status
+                .rx_ring_high_water
+                .max(Self::ring_occupancy(next_head, tail, size));
+        });
+        true
     }
 
     fn alloc_conn_id(&mut self) -> Result<u32, GuestNetError> {
@@ -1096,6 +1355,9 @@ impl NetBackend {
     }
 
     pub fn process_command_ring(&mut self) {
+        if self.mode != VmNetMode::SocketProxyV1 {
+            return;
+        }
         while let Some(cmd) = self.pop_command() {
             match cmd.kind() {
                 NetCmdKind::Connect => self.process_connect(cmd),
@@ -1112,6 +1374,9 @@ impl NetBackend {
 
     pub fn drain_tx(&mut self) {
         if !self.enabled {
+            return;
+        }
+        if self.mode != VmNetMode::SocketProxyV1 {
             return;
         }
 
@@ -1504,12 +1769,16 @@ impl NetBackend {
 
         match port {
             NET_DOORBELL_PORT => {
-                self.drain_tx();
+                if self.mode == VmNetMode::SocketProxyV1 {
+                    self.drain_tx();
+                }
                 self.notify_reactor();
                 true
             }
             NET_CTRL_PORT => {
-                self.process_command_ring();
+                if self.mode == VmNetMode::SocketProxyV1 {
+                    self.process_command_ring();
+                }
                 self.notify_reactor();
                 true
             }
@@ -1586,12 +1855,156 @@ mod tests {
         }
     }
 
+    fn packet_net_config() -> VmNetConfig {
+        VmNetConfig::packet_v2(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2])
+    }
+
     #[test]
     fn test_backend_creation() {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let backend = NetBackend::new(mem.as_mut_ptr(), mem.len() as u64);
         assert_eq!(backend.active_connections(), 0);
+    }
+
+    #[test]
+    fn test_packet_backend_initializes_device_config() {
+        let mut mem = AlignedMem::new();
+        let backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+
+        let header = unsafe { ptr::read_volatile(backend.region_header()) };
+        let config = unsafe { ptr::read_volatile(backend.device_config_ptr()) };
+        let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
+
+        assert_eq!(backend.net_mode(), VmNetMode::PacketV2);
+        assert_eq!(header.mode(), NetMode::PacketV2);
+        assert_eq!(config.mode(), NetMode::PacketV2);
+        assert_eq!(config.ipv4, 0x0a00_0002);
+        assert_eq!(config.mac, [2, 0, 0, 0, 0, 2]);
+        assert_eq!(status.state(), NetDeviceState::LinkUp);
+        assert_eq!(status.link_up, 1);
+    }
+
+    #[test]
+    fn test_packet_backend_drains_guest_tx_frames() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 1, 2, 3, 4];
+
+        unsafe {
+            ptr::copy_nonoverlapping(payload.as_ptr(), backend.packet_buf(0), payload.len());
+            ptr::write_volatile(
+                backend.tx_packet_desc_slot(0),
+                NetPacketDesc {
+                    buf_idx: 0,
+                    len: payload.len() as u16,
+                    flags: 0x40,
+                    queue_id: 3,
+                    ..NetPacketDesc::empty()
+                },
+            );
+            ptr::write_volatile(&mut (*backend.tx_ring()).head, 1);
+        }
+
+        let frames = backend.drain_packet_tx(8);
+        let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, payload);
+        assert_eq!(frames[0].flags, 0x40);
+        assert_eq!(frames[0].queue_id, 3);
+        assert_eq!(unsafe { (*backend.tx_ring()).tail }, 1);
+        assert_eq!(status.tx_packets, 1);
+        assert_eq!(status.tx_bytes, payload.len() as u64);
+        assert_eq!(status.tx_ring_high_water, 1);
+    }
+
+    #[test]
+    fn test_packet_backend_drops_invalid_guest_tx_descriptor() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+
+        unsafe {
+            ptr::write_volatile(
+                backend.tx_packet_desc_slot(0),
+                NetPacketDesc {
+                    buf_idx: NET_TX_PACKET_SLOTS,
+                    len: 64,
+                    ..NetPacketDesc::empty()
+                },
+            );
+            ptr::write_volatile(&mut (*backend.tx_ring()).head, 1);
+        }
+
+        let frames = backend.drain_packet_tx(8);
+        let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
+
+        assert!(frames.is_empty());
+        assert_eq!(unsafe { (*backend.tx_ring()).tail }, 1);
+        assert_eq!(status.tx_packets, 0);
+        assert_eq!(status.tx_drops, 1);
+        assert_eq!(status.tx_invalid_desc, 1);
+        assert_eq!(status.last_error, GuestNetError::InvalidArg as u32);
+    }
+
+    #[test]
+    fn test_packet_backend_pushes_host_rx_frames() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let payload = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 2, 0x08, 0x06,
+        ];
+
+        assert!(backend.push_packet_rx(&payload));
+
+        let desc = unsafe { ptr::read_volatile(backend.rx_packet_desc_slot(0)) };
+        let data = unsafe {
+            std::slice::from_raw_parts(backend.packet_buf(desc.buf_idx), desc.len as usize)
+        };
+        let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
+
+        assert_eq!(unsafe { (*backend.rx_ring()).head }, 1);
+        assert_eq!(desc.buf_idx, NET_RX_PACKET_BASE_IDX);
+        assert_eq!(data, payload);
+        assert_eq!(status.rx_packets, 1);
+        assert_eq!(status.rx_bytes, payload.len() as u64);
+        assert_eq!(status.rx_ring_high_water, 1);
+    }
+
+    #[test]
+    fn test_packet_backend_drops_rx_when_ring_full() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+
+        unsafe {
+            ptr::write_volatile(&mut (*backend.rx_ring()).head, 0);
+            ptr::write_volatile(&mut (*backend.rx_ring()).tail, 1);
+        }
+
+        assert!(!backend.push_packet_rx(&[1, 2, 3, 4]));
+        let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
+        assert_eq!(status.rx_drops, 1);
+        assert_eq!(status.rx_ring_high_water, NET_DESC_RING_LEN - 1);
+    }
+
+    #[test]
+    fn test_packet_backend_drops_oversized_host_rx_frame() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let payload = vec![0u8; NET_PACKET_BUF_SIZE + 1];
+
+        assert!(!backend.push_packet_rx(&payload));
+        let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
+        assert_eq!(unsafe { (*backend.rx_ring()).head }, 0);
+        assert_eq!(status.rx_drops, 1);
+        assert_eq!(status.rx_truncated, 1);
+        assert_eq!(status.last_error, GuestNetError::InvalidArg as u32);
     }
 
     #[test]

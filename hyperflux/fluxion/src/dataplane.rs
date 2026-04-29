@@ -22,8 +22,28 @@ use std::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
+#[cfg(feature = "dpdk-net")]
+use crate::dpdk::{DPDK_BURST, DpdkBackend};
 use crate::managed_vm::{ManagedVm, VmFaultInfo, VmId, VmStatus};
+use crate::packet_service::PacketService;
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
+
+fn format_ipv4(addr: u32) -> String {
+    format!(
+        "{}.{}.{}.{}",
+        (addr >> 24) & 0xff,
+        (addr >> 16) & 0xff,
+        (addr >> 8) & 0xff,
+        addr & 0xff
+    )
+}
+
+fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
 
 /// Mechanism stamped onto every emitted [`HarvestEvent`].
 /// The *actuator* — not the policy layer — owns this
@@ -158,6 +178,9 @@ pub struct DataplaneConfig {
     pub net_wake_tx: Option<mpsc::Sender<VmId>>,
     /// Receiver drained by the dataplane to process pending network wake requests.
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
+    /// Optional DPDK packet backend for PacketV2 external I/O.
+    #[cfg(feature = "dpdk-net")]
+    pub dpdk_backend: Option<DpdkBackend>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +229,11 @@ pub struct Dataplane {
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
     /// VMs with pending network-driven wake requests.
     pub pending_network_wakes: HashSet<VmId>,
+    /// Packet-mode local switch and external-backend queue.
+    pub packet_service: PacketService,
+    /// Optional DPDK packet backend for PacketV2 external I/O.
+    #[cfg(feature = "dpdk-net")]
+    pub dpdk_backend: Option<DpdkBackend>,
     #[cfg(any(test, feature = "testing"))]
     pub test_hooks: DataplaneTestHooks,
     /// Test-only stop flag. Set to `true` to break out of `run()`.
@@ -337,6 +365,9 @@ impl Dataplane {
             net_wake_tx: config.net_wake_tx,
             net_wake_rx: config.net_wake_rx,
             pending_network_wakes: HashSet::new(),
+            packet_service: PacketService::default(),
+            #[cfg(feature = "dpdk-net")]
+            dpdk_backend: config.dpdk_backend,
             #[cfg(any(test, feature = "testing"))]
             test_hooks: DataplaneTestHooks::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -582,6 +613,8 @@ impl Dataplane {
             // 1b. Record reactor wake requests. Admission is scheduler-owned:
             // these requests become normal VmMetrics pressure below instead of
             // grabbing a free core ahead of the allocator.
+            self.packet_service.poll_once(64);
+            self.poll_packet_backend();
             self.process_network_wake_events();
 
             // 2. Clean up stopped VMs
@@ -650,6 +683,30 @@ impl Dataplane {
         self.shutdown_all_vms_for_teardown();
     }
 
+    #[cfg(feature = "dpdk-net")]
+    fn poll_packet_backend(&mut self) {
+        let Some(dpdk) = self.dpdk_backend.as_mut() else {
+            return;
+        };
+
+        for frame in dpdk.rx_burst() {
+            self.packet_service.enqueue_external_rx(&frame);
+        }
+
+        let tx_frames = self.packet_service.drain_external_tx(DPDK_BURST);
+        if tx_frames.is_empty() {
+            return;
+        }
+        let sent = dpdk.tx_burst(&tx_frames);
+        if sent < tx_frames.len() {
+            self.packet_service
+                .requeue_external_tx_front(tx_frames.into_iter().skip(sent).collect());
+        }
+    }
+
+    #[cfg(not(feature = "dpdk-net"))]
+    fn poll_packet_backend(&mut self) {}
+
     /// Test-only accessor: run a read-only callback against a specific VM.
     /// Called on the dataplane thread via a channel-based introspection request.
     #[cfg(any(test, feature = "testing"))]
@@ -678,7 +735,8 @@ impl Dataplane {
                 memory_mb,
                 priority,
                 guaranteed_cores,
-            } => self.cmd_create(max_cores, memory_mb, priority, guaranteed_cores),
+                net,
+            } => self.cmd_create(max_cores, memory_mb, priority, guaranteed_cores, net),
             ApiCommand::Boot {
                 vm_id,
                 elf_path,
@@ -706,6 +764,7 @@ impl Dataplane {
         memory_mb: usize,
         priority: VmPriorityClass,
         guaranteed_cores: usize,
+        net: Option<hyperflux_vmm::VmNetConfig>,
     ) -> ApiResponse {
         if num_vcpus > self.max_vcpus_per_vm {
             return ApiResponse::error(format!(
@@ -721,11 +780,16 @@ impl Dataplane {
             Ok(scheduling) => scheduling,
             Err(message) => return ApiResponse::error(message),
         };
+        let net = net.unwrap_or_default();
+        if let Err(message) = self.validate_net_identity(&net) {
+            return ApiResponse::error(message);
+        }
 
         let config = hyperflux_vmm::vm::VmConfig {
             num_vcpus,
             memory_size: (memory_mb as u64) * 1024 * 1024,
             host_tsc: HostTscSource::Fixed(self.host_tsc_khz),
+            net,
             ..hyperflux_vmm::vm::VmConfig::default()
         };
         let create_started_tsc = host_tsc_now_fence();
@@ -857,6 +921,35 @@ impl Dataplane {
         }
 
         Ok(VmSchedulingConfig { guaranteed_cores })
+    }
+
+    fn validate_net_identity(&self, net: &hyperflux_vmm::VmNetConfig) -> Result<(), String> {
+        net.validate().map_err(|e| e.to_string())?;
+        if net.mode != hyperflux_vmm::VmNetMode::PacketV2 {
+            return Ok(());
+        }
+
+        for vm in &self.vms {
+            let existing = &vm.config.net;
+            if existing.mode != hyperflux_vmm::VmNetMode::PacketV2 {
+                continue;
+            }
+            if existing.ipv4 == net.ipv4 {
+                return Err(format!(
+                    "packet_v2 IPv4 address {} is already assigned to VM {}",
+                    format_ipv4(net.ipv4),
+                    vm.id
+                ));
+            }
+            if existing.mac == net.mac {
+                return Err(format!(
+                    "packet_v2 MAC address {} is already assigned to VM {}",
+                    format_mac(net.mac),
+                    vm.id
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -1145,6 +1238,17 @@ impl Dataplane {
     pub fn cmd_info(&self) -> ApiResponse {
         let host_tsc_khz = self.host_tsc_khz.get();
         let host_tsc_freq_hz = self.host_tsc_khz.hz().unwrap_or(u64::MAX);
+        let packet_stats = self.packet_service.stats();
+        #[cfg(feature = "dpdk-net")]
+        let dpdk_stats = self.dpdk_backend.as_ref().map(|dpdk| {
+            let stats = dpdk.stats();
+            serde_json::json!({
+                "rx_frames": stats.rx_frames,
+                "tx_frames": stats.tx_frames,
+            })
+        });
+        #[cfg(not(feature = "dpdk-net"))]
+        let dpdk_stats = serde_json::Value::Null;
 
         ApiResponse::ok_with_data(
             "Fluxion status",
@@ -1166,6 +1270,30 @@ impl Dataplane {
                 "donor_restore_retry_total": self.donor_restore_stats.retry_total,
                 "donor_restore_recovered_total": self.donor_restore_stats.recovered_total,
                 "donor_restore_fault_total": self.donor_restore_stats.fault_total,
+                "packet_service": {
+                    "vm_tx_frames": packet_stats.vm_tx_frames,
+                    "vm_rx_frames": packet_stats.vm_rx_frames,
+                    "vm_tx_bytes": packet_stats.vm_tx_bytes,
+                    "vm_rx_bytes": packet_stats.vm_rx_bytes,
+                    "local_switch_frames": packet_stats.local_switch_frames,
+                    "local_switch_bytes": packet_stats.local_switch_bytes,
+                    "external_rx_frames": packet_stats.external_rx_frames,
+                    "external_rx_bytes": packet_stats.external_rx_bytes,
+                    "external_rx_delivered_frames": packet_stats.external_rx_delivered_frames,
+                    "external_rx_broadcast_frames": packet_stats.external_rx_broadcast_frames,
+                    "external_rx_dropped_frames": packet_stats.external_rx_dropped_frames,
+                    "external_tx_frames": packet_stats.external_tx_frames,
+                    "external_tx_bytes": packet_stats.external_tx_bytes,
+                    "external_tx_queue_high_water": packet_stats.external_tx_queue_high_water,
+                    "dropped_frames": packet_stats.dropped_frames,
+                    "dropped_bytes": packet_stats.dropped_bytes,
+                    "wake_callbacks": packet_stats.wake_callbacks,
+                    "last_external_rx_dst_mac": packet_stats.last_external_rx_dst_mac.map(format_mac),
+                    "last_external_rx_ethertype": packet_stats.last_external_rx_ethertype,
+                    "last_dropped_dst_mac": packet_stats.last_dropped_dst_mac.map(format_mac),
+                    "last_dropped_ethertype": packet_stats.last_dropped_ethertype,
+                },
+                "dpdk": dpdk_stats,
             }),
         )
     }
@@ -1262,21 +1390,29 @@ impl Dataplane {
     }
 
     fn register_vm_network(&mut self, vm_idx: usize) {
-        let Some(reactor) = self.net_reactor.clone() else {
-            return;
-        };
         let vm_id = self.vms[vm_idx].id;
         let backend = self.vms[vm_idx].net_backend();
+        let net_config = self.vms[vm_idx].config.net.clone();
         let wake_cb: Option<NetWakeCallback> = self.net_wake_tx.as_ref().map(|tx| {
             let tx = tx.clone();
             Arc::new(move || {
                 let _ = tx.send(vm_id);
             }) as NetWakeCallback
         });
+        if let Err(error) =
+            self.packet_service
+                .register_vm(vm_id, net_config, backend.clone(), wake_cb.clone())
+        {
+            warn!(vm_id, error = %error, "failed to register VM with packet service");
+        }
+        let Some(reactor) = self.net_reactor.clone() else {
+            return;
+        };
         reactor.register_vm(vm_id as u64, backend, wake_cb);
     }
 
     fn unregister_vm_network(&mut self, vm_id: VmId) {
+        self.packet_service.unregister_vm(vm_id);
         if let Some(reactor) = self.net_reactor.as_ref() {
             reactor.unregister_vm(vm_id as u64);
         }
