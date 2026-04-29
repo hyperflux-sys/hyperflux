@@ -140,6 +140,14 @@ name = "packet_teardown_client"
 path = "examples/packet_teardown_client.rs"
 
 [[example]]
+name = "packet_wait_pressure_server"
+path = "examples/packet_wait_pressure_server.rs"
+
+[[example]]
+name = "packet_wait_pressure_client"
+path = "examples/packet_wait_pressure_client.rs"
+
+[[example]]
 name = "net_bench_server"
 path = "examples/net_bench_server.rs"
 

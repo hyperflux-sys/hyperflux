@@ -598,6 +598,28 @@ pub fn available_parallelism() -> usize {
     num_configured_vcpus()
 }
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadBlockReason {
+    Generic = 0,
+    ExternalIo = 1,
+}
+
+impl ThreadBlockReason {
+    pub(crate) const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl From<u8> for ThreadBlockReason {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => Self::ExternalIo,
+            _ => Self::Generic,
+        }
+    }
+}
+
 #[repr(C)]
 pub(crate) struct Thread {
     pub id: usize,
@@ -614,6 +636,7 @@ pub(crate) struct Thread {
     pub park_timed_out: AtomicBool,
     pub wait_queue_waiting: AtomicBool,
     pub cancel_waiting: AtomicBool,
+    pub block_reason: AtomicU8,
     pub parked_deadline_tsc: AtomicUsize,
     pub task_class: AtomicU8,
     pub parallelism_hint: AtomicUsize,
@@ -671,6 +694,14 @@ impl Thread {
 
     pub(crate) fn take_cancel_waiting(&self) -> bool {
         self.cancel_waiting.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn block_reason(&self) -> ThreadBlockReason {
+        ThreadBlockReason::from(self.block_reason.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_block_reason(&self, reason: ThreadBlockReason) {
+        self.block_reason.store(reason.as_u8(), Ordering::Release);
     }
 
     pub(crate) fn placement(&self) -> ThreadPlacement {

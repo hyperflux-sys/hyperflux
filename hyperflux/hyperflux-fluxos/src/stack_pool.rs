@@ -2,8 +2,8 @@ use core::alloc::Layout;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use hyperflux_common::tcache::TcacheOps;
 use hyperflux_common::PAGE_SIZE;
+use hyperflux_common::tcache::TcacheOps;
 
 use crate::sync::SpinLock;
 use crate::tcache::{Tcache, TcacheShared};

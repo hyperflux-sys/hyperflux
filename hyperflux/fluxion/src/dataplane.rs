@@ -1309,6 +1309,7 @@ impl Dataplane {
             "dropped_frames": packet_stats.dropped_frames,
             "dropped_bytes": packet_stats.dropped_bytes,
             "wake_callbacks": packet_stats.wake_callbacks,
+            "tx_space_wake_callbacks": packet_stats.tx_space_wake_callbacks,
             "last_external_rx_dst_mac": packet_stats.last_external_rx_dst_mac.map(format_mac),
             "last_external_rx_ethertype": packet_stats.last_external_rx_ethertype,
             "last_ignored_dst_mac": packet_stats.last_ignored_dst_mac.map(format_mac),

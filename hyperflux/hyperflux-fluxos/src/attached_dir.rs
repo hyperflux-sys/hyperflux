@@ -22,8 +22,8 @@ use core::ptr;
 
 use hyperflux_common::attached_dir::{
     ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_BLOCK_BASE, ATTACHED_DIR_PORT,
-    ATTACHED_DIR_REQUEST_OFFSET, ATTACHED_DIR_RESPONSE_OFFSET, MAX_CHUNK_SIZE,
-    OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
+    ATTACHED_DIR_REQUEST_OFFSET, ATTACHED_DIR_RESPONSE_OFFSET, MAX_CHUNK_SIZE, OP_CLOSE, OP_OPEN,
+    OP_OPEN_DIR, OP_READ,
 };
 use hyperflux_common::attached_dir::{AttachedDirRequest, AttachedDirResponse};
 
@@ -107,15 +107,9 @@ unsafe fn write_request_block(
         ptr::write_unaligned(core::ptr::addr_of_mut!((*req).file_handle), file_handle);
         ptr::write_unaligned(core::ptr::addr_of_mut!((*req).offset), offset);
         ptr::write_unaligned(core::ptr::addr_of_mut!((*req).len), len);
-        ptr::write_unaligned(
-            core::ptr::addr_of_mut!((*req).guest_dst_gpa),
-            guest_dst_gpa,
-        );
+        ptr::write_unaligned(core::ptr::addr_of_mut!((*req).guest_dst_gpa), guest_dst_gpa);
         if !path.is_empty() {
-            ptr::write_unaligned(
-                core::ptr::addr_of_mut!((*req).path_len),
-                path.len() as u16,
-            );
+            ptr::write_unaligned(core::ptr::addr_of_mut!((*req).path_len), path.len() as u16);
             ptr::copy_nonoverlapping(
                 path.as_ptr(),
                 core::ptr::addr_of_mut!((*req).path_bytes) as *mut u8,
@@ -137,8 +131,7 @@ unsafe fn read_response_block() -> (u32, u64, u64) {
     let resp = response_ptr();
     unsafe {
         let error: u32 = ptr::read_unaligned(core::ptr::addr_of!((*resp).error));
-        let val: u64 =
-            ptr::read_unaligned(core::ptr::addr_of!((*resp).bytes_read_or_handle));
+        let val: u64 = ptr::read_unaligned(core::ptr::addr_of!((*resp).bytes_read_or_handle));
         let file_size: u64 = ptr::read_unaligned(core::ptr::addr_of!((*resp).file_size));
         (error, val, file_size)
     }
@@ -275,7 +268,15 @@ impl AttachedFile {
         let gpa = buf.as_mut_ptr() as u64;
         let _guard = ATTACHED_DIR_LOCK.lock();
         unsafe {
-            write_request_block(OP_READ, 0, self.handle, self.pos, buf.len() as u64, gpa, &[]);
+            write_request_block(
+                OP_READ,
+                0,
+                self.handle,
+                self.pos,
+                buf.len() as u64,
+                gpa,
+                &[],
+            );
             doorbell();
             let (error, bytes_read, _file_size) = read_response_block();
             if error != 0 {

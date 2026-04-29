@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize, Ordering, compiler_fence};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicUsize, Ordering, compiler_fence,
+};
 use core::time::Duration;
 
 use hyperflux_common::{
@@ -24,8 +26,9 @@ use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::sync::SpinLock;
 use crate::tcache::{tcache_alloc, tcache_free};
 use crate::thread::{
-    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadContext, ThreadPlacement,
-    ThreadResumeKind, ThreadState, num_configured_vcpus, read_runtime_capacity_snapshot,
+    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadBlockReason, ThreadContext,
+    ThreadPlacement, ThreadResumeKind, ThreadState, num_configured_vcpus,
+    read_runtime_capacity_snapshot,
 };
 use crate::thread_alloc::make_thread_tcache;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
@@ -505,6 +508,7 @@ pub struct Scheduler {
     prefer_pinned_next: bool,
     sleep_head: *mut Thread,
     blocked_threads: AtomicUsize,
+    external_io_blocked_threads: AtomicUsize,
     next_thread_id: usize,
     scheduler_context: ThreadContext,
     runtime_stack_base: *mut u8,
@@ -528,6 +532,7 @@ impl Scheduler {
             prefer_pinned_next: false,
             sleep_head: ptr::null_mut(),
             blocked_threads: AtomicUsize::new(0),
+            external_io_blocked_threads: AtomicUsize::new(0),
             next_thread_id: 0,
             scheduler_context: ThreadContext::new(),
             runtime_stack_base: ptr::null_mut(),
@@ -589,6 +594,7 @@ impl Scheduler {
         self.prefer_pinned_next = false;
         self.sleep_head = ptr::null_mut();
         self.blocked_threads.store(0, Ordering::Release);
+        self.external_io_blocked_threads.store(0, Ordering::Release);
         self.boot_context = ThreadContext::new();
         self.boot_pending = false;
         self.park_requested = false;
@@ -598,6 +604,29 @@ impl Scheduler {
 
         if !self.runtime_stack_base.is_null() {
             self.init_runtime_stack_context(self.runtime_stack_base);
+        }
+    }
+
+    fn note_thread_blocked(&self, thread: *mut Thread, reason: ThreadBlockReason) {
+        unsafe {
+            (*thread).set_block_reason(reason);
+        }
+        self.blocked_threads.fetch_add(1, Ordering::AcqRel);
+        if reason == ThreadBlockReason::ExternalIo {
+            self.external_io_blocked_threads
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn note_thread_unblocked(&self, thread: *mut Thread) {
+        let reason = unsafe { (*thread).block_reason() };
+        unsafe {
+            (*thread).set_block_reason(ThreadBlockReason::Generic);
+        }
+        self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
+        if reason == ThreadBlockReason::ExternalIo {
+            self.external_io_blocked_threads
+                .fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -838,6 +867,7 @@ impl Scheduler {
                     park_timed_out: AtomicBool::new(false),
                     wait_queue_waiting: AtomicBool::new(false),
                     cancel_waiting: AtomicBool::new(false),
+                    block_reason: AtomicU8::new(ThreadBlockReason::Generic.as_u8()),
                     parked_deadline_tsc: core::sync::atomic::AtomicUsize::new(0),
                     task_class: core::sync::atomic::AtomicU8::new(
                         crate::thread::TaskClass::Default.as_u8(),
@@ -1040,7 +1070,7 @@ impl Scheduler {
                     (*current).park_timed_out.store(false, Ordering::Release);
                     (*current).parked_deadline_tsc.store(0, Ordering::Release);
                 }
-                self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
+                self.note_thread_unblocked(current);
                 self.enqueue(current);
             } else {
                 let still_sleeping = unsafe {
@@ -1494,7 +1524,7 @@ impl Scheduler {
                         (*current).park_permit.store(false, Ordering::Release);
                         (*current).parked_deadline_tsc.store(0, Ordering::Release);
                     }
-                    self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
+                    self.note_thread_unblocked(current);
                     self.enqueue(current);
                     woke_any = true;
                 }
@@ -1510,7 +1540,11 @@ impl Scheduler {
         woke_any
     }
 
-    fn park_current_with_deadline(&mut self, deadline_tsc: Option<u64>) -> bool {
+    fn park_current_with_deadline(
+        &mut self,
+        deadline_tsc: Option<u64>,
+        reason: ThreadBlockReason,
+    ) -> bool {
         crate::interrupts::local_irq_disable();
         let current = self.current;
         assert!(
@@ -1529,7 +1563,7 @@ impl Scheduler {
                 .parked_deadline_tsc
                 .store(deadline_tsc.unwrap_or(0) as usize, Ordering::Release);
             (*current).set_state(ThreadState::Blocked);
-            self.blocked_threads.fetch_add(1, Ordering::AcqRel);
+            self.note_thread_blocked(current, reason);
 
             if deadline_tsc.is_some() {
                 (*current).sleep_next = self.sleep_head;
@@ -1668,7 +1702,7 @@ impl Scheduler {
                                     }
                                     (*current).park_timed_out.store(false, Ordering::Release);
                                     (*current).parked_deadline_tsc.store(0, Ordering::Release);
-                                    self.blocked_threads.fetch_sub(1, Ordering::AcqRel);
+                                    self.note_thread_unblocked(current);
                                     self.enqueue(current);
                                 }
                             }
@@ -1707,6 +1741,16 @@ impl Scheduler {
 
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
                 crate::net::poll();
+                let blocked_threads = self.blocked_threads.load(Ordering::Acquire);
+                let external_io_blocked = self.external_io_blocked_threads.load(Ordering::Acquire);
+                if blocked_threads > 0
+                    && blocked_threads == external_io_blocked
+                    && self.sleep_head.is_null()
+                    && !crate::net::has_pending_timer()
+                {
+                    self.voluntary_yield();
+                    continue;
+                }
                 self.write_status_fast(ControlStatus::Running);
                 if !self.sleep_head.is_null() {
                     core::hint::spin_loop();
@@ -1823,6 +1867,14 @@ pub fn yield_now() {
 }
 
 pub(crate) fn park_current(timeout: Option<Duration>) -> bool {
+    park_current_with_reason(timeout, ThreadBlockReason::Generic)
+}
+
+pub(crate) fn park_current_external_io(timeout: Option<Duration>) -> bool {
+    park_current_with_reason(timeout, ThreadBlockReason::ExternalIo)
+}
+
+fn park_current_with_reason(timeout: Option<Duration>, reason: ThreadBlockReason) -> bool {
     match timeout {
         Some(duration) if duration.is_zero() => true,
         Some(duration) => {
@@ -1830,11 +1882,13 @@ pub(crate) fn park_current(timeout: Option<Duration>) -> bool {
             let sched = &mut get_percpu().scheduler;
             let deadline_tsc =
                 read_tsc().saturating_add(duration_to_cycles(duration, sched.tsc_khz));
-            sched.park_current_with_deadline(Some(deadline_tsc))
+            sched.park_current_with_deadline(Some(deadline_tsc), reason)
         }
         None => {
             crate::interrupts::local_irq_disable();
-            get_percpu().scheduler.park_current_with_deadline(None)
+            get_percpu()
+                .scheduler
+                .park_current_with_deadline(None, reason)
         }
     }
 }
@@ -1900,8 +1954,7 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
                     if !owner_ptr_for_count.is_null() {
                         (*owner_ptr_for_count)
                             .scheduler
-                            .blocked_threads
-                            .fetch_sub(1, Ordering::AcqRel);
+                            .note_thread_unblocked(thread);
                     }
                     (*target_ptr).scheduler.enqueue(thread);
                 }
@@ -2058,6 +2111,7 @@ unsafe fn prepare_thread_context(
         (*thread).park_timed_out.store(false, Ordering::Release);
         (*thread).wait_queue_waiting.store(false, Ordering::Release);
         (*thread).cancel_waiting.store(false, Ordering::Release);
+        (*thread).set_block_reason(ThreadBlockReason::Generic);
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
         (*thread)
             .placement
@@ -2226,7 +2280,8 @@ extern "C" fn closure_entry_wrapper() {
 mod sched_oldest_ready_tests {
     use super::*;
     use crate::thread::{
-        AsyncThreadContext, Thread, ThreadContext, ThreadPlacement, ThreadResumeKind, ThreadState,
+        AsyncThreadContext, Thread, ThreadBlockReason, ThreadContext, ThreadPlacement,
+        ThreadResumeKind, ThreadState,
     };
     use alloc::boxed::Box;
     use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
@@ -2247,6 +2302,7 @@ mod sched_oldest_ready_tests {
             park_timed_out: AtomicBool::new(false),
             wait_queue_waiting: AtomicBool::new(false),
             cancel_waiting: AtomicBool::new(false),
+            block_reason: AtomicU8::new(ThreadBlockReason::Generic.as_u8()),
             parked_deadline_tsc: AtomicUsize::new(0),
             task_class: AtomicU8::new(0),
             parallelism_hint: AtomicUsize::new(0),

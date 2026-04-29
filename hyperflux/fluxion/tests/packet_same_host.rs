@@ -16,6 +16,8 @@ const TEARDOWN_SERVER_IP_U32: u32 = 0x0a4d_0008;
 const TEARDOWN_CLIENT_IP_U32: u32 = 0x0a4d_0009;
 const DUPLICATE_A_IP_U32: u32 = 0x0a4d_000a;
 const DUPLICATE_B_IP_U32: u32 = 0x0a4d_000b;
+const WAIT_PRESSURE_SERVER_IP_U32: u32 = 0x0a4d_0014;
+const WAIT_PRESSURE_CLIENT_IP_U32: u32 = 0x0a4d_0015;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
@@ -205,6 +207,43 @@ fn active_core_count(daemon: &FluxionDaemonHandle, vm_id: usize) -> Option<u64> 
         .and_then(serde_json::Value::as_u64)
 }
 
+fn metric_u64(metrics: &serde_json::Value, key: &str) -> u64 {
+    metrics
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("metrics.{key} missing from response: {metrics:#}"))
+}
+
+fn wait_for_no_guest_queue_pressure(
+    daemon: &FluxionDaemonHandle,
+    vm_id: usize,
+    timeout: Duration,
+) -> serde_json::Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(metrics) = vm_metrics(daemon, vm_id) {
+            let total_runqueue_depth = metric_u64(&metrics, "total_runqueue_depth");
+            let avg_queue_delay_ns = metric_u64(&metrics, "avg_queue_delay_ns");
+            let max_queue_delay_ns = metric_u64(&metrics, "max_queue_delay_ns");
+            let active_core_count = metric_u64(&metrics, "active_core_count");
+            if total_runqueue_depth == 0
+                && avg_queue_delay_ns == 0
+                && max_queue_delay_ns == 0
+                && active_core_count == 0
+            {
+                return metrics;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "VM {vm_id} did not settle into zero-pressure Packet wait; metrics={:#?}; serial='{}'",
+            vm_metrics(daemon, vm_id),
+            serial_output(daemon, vm_id)
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn wait_for_zero_active_vcpus(
     daemon: &FluxionDaemonHandle,
     vm_id: usize,
@@ -260,6 +299,10 @@ fn assert_stress_stats(daemon: &FluxionDaemonHandle, wake_callbacks_before: u64)
         packet_stat(&stats, "wake_callbacks") > wake_callbacks_before,
         "Packet RX should have invoked at least one VM wake callback: {stats:#}"
     );
+    assert!(
+        packet_stat(&stats, "tx_space_wake_callbacks") > 0,
+        "Packet TX drain should have invoked at least one TX-space wake callback: {stats:#}"
+    );
 }
 
 fn run_stress_pair(daemon: &FluxionDaemonHandle, require_zero_core_listener: bool) {
@@ -312,6 +355,58 @@ fn packet_same_host_stress_guest_to_guest() {
     };
 
     run_stress_pair(&daemon, true);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+#[test]
+fn packet_blocked_accept_does_not_publish_guest_queue_pressure() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+
+    let server_vm = create_packet_vm(
+        &daemon,
+        WAIT_PRESSURE_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x14],
+    );
+    boot_vm(&daemon, server_vm, "packet_wait_pressure_server");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_wait_pressure_server: listening",
+        Duration::from_secs(20),
+    );
+    let metrics = wait_for_no_guest_queue_pressure(&daemon, server_vm, Duration::from_secs(5));
+    assert_eq!(metric_u64(&metrics, "total_runqueue_depth"), 0);
+
+    let wake_callbacks_before = packet_stat(&packet_stats(&daemon), "wake_callbacks");
+    let client_vm = create_packet_vm(
+        &daemon,
+        WAIT_PRESSURE_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x15],
+    );
+    boot_vm(&daemon, client_vm, "packet_wait_pressure_client");
+    wait_for_serial(
+        &daemon,
+        client_vm,
+        "packet_wait_pressure_client: success",
+        Duration::from_secs(20),
+    );
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_wait_pressure_server: success",
+        Duration::from_secs(20),
+    );
+    let stats = packet_stats(&daemon);
+    assert!(
+        packet_stat(&stats, "wake_callbacks") > wake_callbacks_before,
+        "Packet traffic should wake the parked listener VM: {stats:#}"
+    );
+
+    destroy_vm(&daemon, client_vm);
+    destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
     daemon.stop();
 }

@@ -705,6 +705,38 @@ impl Condvar {
         mutex.lock()
     }
 
+    pub(crate) fn wait_external_io<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+        let mutex = guard.mutex;
+        let current = crate::sched::current_thread_ptr();
+        assert!(
+            !current.is_null(),
+            "Condvar::wait_external_io() requires a running guest thread"
+        );
+
+        let _guard = ManuallyDrop::new(guard);
+        let should_park = {
+            let mut waiters = self.waiters.waiters.lock();
+            mutex.unlock();
+            unsafe {
+                if (*current).consume_park_permit() {
+                    false
+                } else {
+                    (*current).set_wait_queue_waiting(true);
+                    push_waiter(&mut waiters, current);
+                    true
+                }
+            }
+        };
+
+        if should_park {
+            let _ = crate::sched::park_current_external_io(None);
+            unsafe {
+                (*current).set_wait_queue_waiting(false);
+            }
+        }
+        mutex.lock()
+    }
+
     pub fn wait_timeout<'a, T>(
         &self,
         guard: MutexGuard<'a, T>,

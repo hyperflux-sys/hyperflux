@@ -82,8 +82,7 @@ fn current_percpu_ptr() -> *mut PerVcpu {
 
     let addr = percpu as usize;
     let heap_end = crate::page_pool::PAGE_ALLOCATOR.heap_pool_end();
-    if addr < crate::page_pool::PAGE_ALLOCATOR.heap_base()
-        || addr + size_of::<PerVcpu>() > heap_end
+    if addr < crate::page_pool::PAGE_ALLOCATOR.heap_base() || addr + size_of::<PerVcpu>() > heap_end
     {
         return core::ptr::null_mut();
     }

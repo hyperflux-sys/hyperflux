@@ -32,7 +32,7 @@ Unix socket control server:
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
 - `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
-- `Info.packet_service` and `Info.packet_vms` expose Packet counters, per-VM ring high-water marks, drops, invalid descriptors, and DPDK-facing byte counters for the packet-net harness.
+- `Info.packet_service` and `Info.packet_vms` expose Packet counters, per-VM ring high-water marks, drops, invalid descriptors, RX and TX-space wake callbacks, and DPDK-facing byte counters for the packet-net harness.
 - `Create` now accepts host-side scheduling knobs:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)

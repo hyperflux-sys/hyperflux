@@ -28,6 +28,7 @@ pub struct PacketServiceStats {
     pub dropped_frames: u64,
     pub dropped_bytes: u64,
     pub wake_callbacks: u64,
+    pub tx_space_wake_callbacks: u64,
     pub last_external_rx_dst_mac: Option<[u8; 6]>,
     pub last_external_rx_ethertype: Option<u16>,
     pub last_ignored_dst_mac: Option<[u8; 6]>,
@@ -93,10 +94,21 @@ impl PacketService {
     pub fn poll_once(&mut self, budget_per_vm: usize) {
         let vm_ids: Vec<_> = self.vms.keys().copied().collect();
         for vm_id in vm_ids {
-            let Some(vm) = self.vms.get(&vm_id) else {
+            let Some((frames, wake_callback)) = self.vms.get(&vm_id).map(|vm| {
+                let frames = vm.backend.lock().unwrap().drain_packet_tx(budget_per_vm);
+                let wake_callback = (!frames.is_empty())
+                    .then(|| vm.wake_callback.as_ref().cloned())
+                    .flatten();
+                (frames, wake_callback)
+            }) else {
                 continue;
             };
-            let frames = vm.backend.lock().unwrap().drain_packet_tx(budget_per_vm);
+            if let Some(wake_callback) = wake_callback {
+                wake_callback();
+                self.stats.wake_callbacks = self.stats.wake_callbacks.saturating_add(1);
+                self.stats.tx_space_wake_callbacks =
+                    self.stats.tx_space_wake_callbacks.saturating_add(1);
+            }
             for frame in frames {
                 self.stats.vm_tx_frames = self.stats.vm_tx_frames.saturating_add(1);
                 self.stats.vm_tx_bytes = self
@@ -404,6 +416,60 @@ mod tests {
         assert_eq!(stats.vm_rx_bytes, frame.len() as u64);
         assert_eq!(stats.external_tx_frames, 0);
         assert_eq!(stats.dropped_frames, 0);
+        assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn draining_guest_tx_invokes_tx_space_wake_callback() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 2];
+        let (mut mem, backend) = packet_backend(packet_config(0x0a00_0002, mac));
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_observer = Arc::clone(&wake_count);
+        let wake_callback: NetWakeCallback = Arc::new(move || {
+            wake_observer.fetch_add(1, Ordering::SeqCst);
+        });
+
+        service
+            .register_vm(
+                1,
+                packet_config(0x0a00_0002, mac),
+                backend,
+                Some(wake_callback),
+            )
+            .expect("register VM");
+
+        let frame = ethernet_frame([9, 9, 9, 9, 9, 9], mac, 0x0800, 46);
+        unsafe {
+            let base = mem.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(
+                frame.as_ptr(),
+                base.add(hyperflux_common::NET_PACKET_ARENA_OFFSET as usize),
+                frame.len(),
+            );
+            let desc = base
+                .add(hyperflux_common::NET_TX_DESC_SLOTS_OFFSET as usize)
+                .cast::<hyperflux_common::NetPacketDesc>();
+            std::ptr::write(
+                desc,
+                hyperflux_common::NetPacketDesc {
+                    buf_idx: 0,
+                    len: frame.len() as u16,
+                    ..hyperflux_common::NetPacketDesc::empty()
+                },
+            );
+            let ring = base
+                .add(hyperflux_common::NET_TX_QUEUE_OFFSET as usize)
+                .cast::<hyperflux_common::NetQueueHeader>();
+            (*ring).head = 1;
+        }
+
+        service.poll_once(8);
+        let stats = service.stats();
+
+        assert_eq!(stats.vm_tx_frames, 1);
+        assert_eq!(stats.tx_space_wake_callbacks, 1);
         assert_eq!(stats.wake_callbacks, 1);
         assert_eq!(wake_count.load(Ordering::SeqCst), 1);
     }

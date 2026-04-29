@@ -131,7 +131,7 @@ Guest-side TCP via the queue-group shared-memory ABI:
 - `TcpStream`: `connect(SocketAddrV4)`, `connect_raw(ip, port)`, `send`, `recv`, `try_send`, `try_recv`, `close`
 - `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`
 
-`HostSocket` is the host-owned socket implementation. `Packet` uses `smoltcp` inside FluxOS, with a shared-memory Ethernet device and static IPv4/MAC/MTU provided in `NetDeviceConfig`; scheduler idle/park paths call `net::poll()` so TCP timers and retransmits advance even when applications are not entering net APIs.
+`HostSocket` is the host-owned socket implementation. `Packet` uses `smoltcp` inside FluxOS, with a shared-memory Ethernet device and static IPv4/MAC/MTU provided in `NetDeviceConfig`; blocking Packet connect/send/recv/accept park on per-socket readiness events instead of yield-looping, and scheduler idle/park paths call `net::poll()` so TCP timers and retransmits advance even when applications are not entering net APIs.
 
 See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 

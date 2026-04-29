@@ -23,11 +23,13 @@ mod slab;
 mod stack_guard;
 pub mod sync;
 mod tcache;
-mod thread_alloc;
 pub mod thread;
+mod thread_alloc;
 pub mod time;
 
-pub use attached_dir::{AttachedDir, AttachedDirError, AttachedDirExt, AttachedFile, open_attached_dir};
+pub use attached_dir::{
+    AttachedDir, AttachedDirError, AttachedDirExt, AttachedFile, open_attached_dir,
+};
 pub use sched::init_scheduler;
 pub use thread::{
     JoinHandle, JoinTimeoutError, JoinWaitError, TryJoinError, available_parallelism, current,

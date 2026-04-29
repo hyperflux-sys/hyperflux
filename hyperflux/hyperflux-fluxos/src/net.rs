@@ -7,14 +7,14 @@
 //! - one TX descriptor ring backed by fixed packet buffers
 //! - one RX descriptor ring backed by fixed packet buffers
 //!
-//! The guest keeps yield-based polling waits in v1. Inbound RX descriptors are
-//! demultiplexed into guest-local per-connection queues so multi-connection
-//! receive semantics do not depend on the shared RX tail belonging to the
-//! current stream.
+//! Packet mode uses smoltcp plus Caladan-style readiness waits: blocking TCP
+//! operations park guest uThreads on per-socket events, while `try_*` calls poll
+//! once and return without parking. HostSocket remains the legacy proxy path.
 
 extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -34,7 +34,7 @@ use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
-use crate::sync::Mutex;
+use crate::sync::{Condvar, Mutex};
 
 /// Dynamic net region base address, set once during `init_net(memory_size)`.
 static NET_BASE: AtomicU64 = AtomicU64::new(0);
@@ -177,17 +177,108 @@ impl TxToken for SharedMemTxToken {
     }
 }
 
+struct PacketWaitEvent {
+    generation: Mutex<u64>,
+    condvar: Condvar,
+}
+
+impl PacketWaitEvent {
+    const fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn snapshot(&self) -> u64 {
+        *self.generation.lock()
+    }
+
+    fn signal(&self) {
+        let mut generation = self.generation.lock();
+        *generation = generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    fn wait_for_change(&self, observed: u64) {
+        let mut generation = self.generation.lock();
+        while *generation == observed {
+            generation = self.condvar.wait_external_io(generation);
+        }
+    }
+}
+
+struct PacketStreamWaiters {
+    rx_ready: PacketWaitEvent,
+    tx_ready: PacketWaitEvent,
+    connect_ready: PacketWaitEvent,
+    closed: PacketWaitEvent,
+}
+
+impl PacketStreamWaiters {
+    const fn new() -> Self {
+        Self {
+            rx_ready: PacketWaitEvent::new(),
+            tx_ready: PacketWaitEvent::new(),
+            connect_ready: PacketWaitEvent::new(),
+            closed: PacketWaitEvent::new(),
+        }
+    }
+
+    fn signal_all(&self) {
+        self.rx_ready.signal();
+        self.tx_ready.signal();
+        self.connect_ready.signal();
+        self.closed.signal();
+    }
+}
+
+struct PacketListenerWaiters {
+    accept_ready: PacketWaitEvent,
+    closed: PacketWaitEvent,
+}
+
+impl PacketListenerWaiters {
+    const fn new() -> Self {
+        Self {
+            accept_ready: PacketWaitEvent::new(),
+            closed: PacketWaitEvent::new(),
+        }
+    }
+
+    fn signal_all(&self) {
+        self.accept_ready.signal();
+        self.closed.signal();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PacketStreamReady {
+    rx: bool,
+    tx: bool,
+    connect: bool,
+    closed: bool,
+}
+
+struct PacketStreamState {
+    handle: SocketHandle,
+    waiters: Arc<PacketStreamWaiters>,
+    ready: PacketStreamReady,
+}
+
 struct PacketListener {
     port: u16,
     backlog: usize,
     handles: Vec<SocketHandle>,
+    waiters: Arc<PacketListenerWaiters>,
+    accept_ready: bool,
 }
 
 struct PacketStack {
     device: SharedMemDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
-    streams: BTreeMap<u32, SocketHandle>,
+    streams: BTreeMap<u32, PacketStreamState>,
     listeners: BTreeMap<u32, PacketListener>,
     next_stream_id: u32,
     next_listener_id: u32,
@@ -231,6 +322,78 @@ impl PacketStack {
         let _ = self
             .iface
             .poll(smol_now(), &mut self.device, &mut self.sockets);
+        self.signal_readiness();
+    }
+
+    fn has_pending_timer(&mut self) -> bool {
+        self.iface.poll_delay(smol_now(), &self.sockets).is_some()
+    }
+
+    fn stream_ready(&self, handle: SocketHandle) -> PacketStreamReady {
+        let socket = self.sockets.get::<tcp::Socket>(handle);
+        let active = socket.is_active();
+        PacketStreamReady {
+            rx: socket.can_recv() || !active,
+            tx: socket.can_send() && active,
+            connect: socket.state() == tcp::State::Established || !active,
+            closed: !active,
+        }
+    }
+
+    fn listener_accept_ready(&self, listener: &PacketListener) -> bool {
+        listener.handles.iter().any(|handle| {
+            self.sockets.get::<tcp::Socket>(*handle).state() == tcp::State::Established
+        })
+    }
+
+    fn signal_readiness(&mut self) {
+        let stream_ids: Vec<_> = self.streams.keys().copied().collect();
+        for stream_id in stream_ids {
+            let Some((handle, previous, waiters)) = self
+                .streams
+                .get(&stream_id)
+                .map(|stream| (stream.handle, stream.ready, Arc::clone(&stream.waiters)))
+            else {
+                continue;
+            };
+            let ready = self.stream_ready(handle);
+            if let Some(stream) = self.streams.get_mut(&stream_id) {
+                stream.ready = ready;
+            }
+            if ready.rx && !previous.rx {
+                waiters.rx_ready.signal();
+            }
+            if ready.tx && !previous.tx {
+                waiters.tx_ready.signal();
+            }
+            if ready.connect && !previous.connect {
+                waiters.connect_ready.signal();
+            }
+            if ready.closed && !previous.closed {
+                waiters.signal_all();
+            }
+        }
+
+        let listener_ids: Vec<_> = self.listeners.keys().copied().collect();
+        for listener_id in listener_ids {
+            let Some((previous, ready, waiters)) =
+                self.listeners.get(&listener_id).map(|listener| {
+                    (
+                        listener.accept_ready,
+                        self.listener_accept_ready(listener),
+                        Arc::clone(&listener.waiters),
+                    )
+                })
+            else {
+                continue;
+            };
+            if let Some(listener) = self.listeners.get_mut(&listener_id) {
+                listener.accept_ready = ready;
+            }
+            if ready && !previous {
+                waiters.accept_ready.signal();
+            }
+        }
     }
 
     fn add_tcp_socket(&mut self) -> SocketHandle {
@@ -242,7 +405,14 @@ impl PacketStack {
     fn alloc_stream_id(&mut self, handle: SocketHandle) -> u32 {
         let id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
-        self.streams.insert(id, handle);
+        self.streams.insert(
+            id,
+            PacketStreamState {
+                handle,
+                waiters: Arc::new(PacketStreamWaiters::new()),
+                ready: PacketStreamReady::default(),
+            },
+        );
         id
     }
 
@@ -295,6 +465,8 @@ impl PacketStack {
                 port,
                 backlog,
                 handles,
+                waiters: Arc::new(PacketListenerWaiters::new()),
+                accept_ready: false,
             },
         );
         Ok(listener_id)
@@ -341,13 +513,28 @@ impl PacketStack {
     fn stream_handle(&self, stream_id: u32) -> Result<SocketHandle, NetError> {
         self.streams
             .get(&stream_id)
-            .copied()
+            .map(|stream| stream.handle)
+            .ok_or(NetError::BadConnId)
+    }
+
+    fn stream_waiters(&self, stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
+        self.streams
+            .get(&stream_id)
+            .map(|stream| Arc::clone(&stream.waiters))
+            .ok_or(NetError::BadConnId)
+    }
+
+    fn listener_waiters(&self, listener_id: u32) -> Result<Arc<PacketListenerWaiters>, NetError> {
+        self.listeners
+            .get(&listener_id)
+            .map(|listener| Arc::clone(&listener.waiters))
             .ok_or(NetError::BadConnId)
     }
 
     fn close_stream(&mut self, stream_id: u32) {
-        if let Some(handle) = self.streams.remove(&stream_id) {
-            self.sockets.get_mut::<tcp::Socket>(handle).close();
+        if let Some(stream) = self.streams.remove(&stream_id) {
+            self.sockets.get_mut::<tcp::Socket>(stream.handle).close();
+            stream.waiters.signal_all();
         }
     }
 
@@ -356,6 +543,7 @@ impl PacketStack {
             for handle in listener.handles {
                 self.sockets.get_mut::<tcp::Socket>(handle).close();
             }
+            listener.waiters.signal_all();
         }
     }
 }
@@ -799,14 +987,24 @@ fn with_packet_stack<R>(
     f(stack)
 }
 
+fn packet_stream_waiters(stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
+    with_packet_stack(|stack| stack.stream_waiters(stream_id))
+}
+
+fn packet_listener_waiters(listener_id: u32) -> Result<Arc<PacketListenerWaiters>, NetError> {
+    with_packet_stack(|stack| stack.listener_waiters(listener_id))
+}
+
 fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
-    let stream_id = with_packet_stack(|stack| {
+    let (stream_id, waiters) = with_packet_stack(|stack| {
         let stream_id = stack.connect(addr)?;
         stack.poll();
-        Ok(stream_id)
+        let waiters = stack.stream_waiters(stream_id)?;
+        Ok((stream_id, waiters))
     })?;
 
     loop {
+        let observed = waiters.connect_ready.snapshot();
         let result = with_packet_stack(|stack| {
             stack.poll();
             let handle = stack.stream_handle(stream_id)?;
@@ -822,8 +1020,32 @@ fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
         if result.is_some() {
             return Ok(TcpStream::packet(stream_id));
         }
-        crate::thread::yield_now();
+        waiters.connect_ready.wait_for_change(observed);
     }
+}
+
+fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let waiters = packet_stream_waiters(stream_id)?;
+    let mut sent = 0;
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let chunk_len = core::cmp::min(remaining.len(), NET_PACKET_BUF_SIZE);
+        loop {
+            let observed = waiters.tx_ready.snapshot();
+            match packet_stream_try_send(stream_id, &remaining[..chunk_len])? {
+                Some(written) => {
+                    sent += written;
+                    remaining = &remaining[written..];
+                    break;
+                }
+                None => waiters.tx_ready.wait_for_change(observed),
+            }
+        }
+    }
+    Ok(sent)
 }
 
 fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, NetError> {
@@ -833,6 +1055,7 @@ fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, 
     with_packet_stack(|stack| {
         stack.poll();
         let handle = stack.stream_handle(stream_id)?;
+        let waiters = stack.stream_waiters(stream_id)?;
         let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
         if !socket.can_send() {
             return Ok(None);
@@ -841,8 +1064,25 @@ fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, 
             .send_slice(data)
             .map_err(|_| NetError::ConnectionRefused)?;
         stack.poll();
+        if stack.sockets.get::<tcp::Socket>(handle).can_send() {
+            waiters.tx_ready.signal();
+        }
         Ok((written > 0).then_some(written))
     })
+}
+
+fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let waiters = packet_stream_waiters(stream_id)?;
+    loop {
+        let observed = waiters.rx_ready.snapshot();
+        match packet_stream_try_recv(stream_id, buf)? {
+            Some(read) => return Ok(read),
+            None => waiters.rx_ready.wait_for_change(observed),
+        }
+    }
 }
 
 fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
@@ -852,12 +1092,17 @@ fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize
     with_packet_stack(|stack| {
         stack.poll();
         let handle = stack.stream_handle(stream_id)?;
+        let waiters = stack.stream_waiters(stream_id)?;
         let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
         if socket.can_recv() {
-            return socket
+            let read = socket
                 .recv_slice(buf)
-                .map(Some)
-                .map_err(|_| NetError::ConnectionRefused);
+                .map_err(|_| NetError::ConnectionRefused)?;
+            stack.poll();
+            if stack.sockets.get::<tcp::Socket>(handle).can_recv() {
+                waiters.rx_ready.signal();
+            }
+            return Ok(Some(read));
         }
         if !socket.is_active() {
             return Ok(Some(0));
@@ -891,6 +1136,17 @@ fn packet_listener_try_accept(listener_id: u32) -> Result<Option<TcpStream>, Net
             .try_accept(listener_id)
             .map(|stream_id| stream_id.map(TcpStream::packet))
     })
+}
+
+fn packet_listener_accept(listener_id: u32) -> Result<TcpStream, NetError> {
+    let waiters = packet_listener_waiters(listener_id)?;
+    loop {
+        let observed = waiters.accept_ready.snapshot();
+        match packet_listener_try_accept(listener_id)? {
+            Some(stream) => return Ok(stream),
+            None => waiters.accept_ready.wait_for_change(observed),
+        }
+    }
 }
 
 fn packet_listener_close(listener_id: u32) {
@@ -1007,6 +1263,9 @@ impl TcpStream {
     }
 
     pub fn send(&self, data: &[u8]) -> Result<usize, NetError> {
+        if let TcpStreamInner::Packet { stream_id } = self.inner {
+            return packet_stream_send(stream_id, data);
+        }
         if data.is_empty() {
             return Ok(0);
         }
@@ -1084,6 +1343,9 @@ impl TcpStream {
     }
 
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError> {
+        if let TcpStreamInner::Packet { stream_id } = self.inner {
+            return packet_stream_recv(stream_id, buf);
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -1212,6 +1474,9 @@ impl TcpListener {
     }
 
     pub fn accept(&self) -> Result<TcpStream, NetError> {
+        if let TcpListenerInner::Packet { listener_id } = self.inner {
+            return packet_listener_accept(listener_id);
+        }
         loop {
             match self.try_accept()? {
                 Some(stream) => return Ok(stream),
@@ -1313,6 +1578,13 @@ pub fn poll() {
         stack.poll();
         Ok(())
     });
+}
+
+pub fn has_pending_timer() -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+    with_packet_stack(|stack| Ok(stack.has_pending_timer())).unwrap_or(false)
 }
 
 /// Initialize the guest networking region.
