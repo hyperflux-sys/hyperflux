@@ -91,9 +91,9 @@ use core::time::Duration;
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::sync::{CancellationToken, Mutex, mpsc};
-use hyperflux_fluxos::thread::{JoinHandle, park_timeout};
-use hyperflux_fluxos::{serial_println, spawn_closure};
+use hyperflux_fluxos::sync::{mpsc, CancellationToken, Mutex};
+use hyperflux_fluxos::thread::JoinHandle;
+use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 
 hyperflux_fluxos::entry!(main);
 
@@ -133,10 +133,11 @@ const SUPERVISOR_POLL_MS: u64 = 50;
 /// shutdown latency, not request-dispatch latency.
 const WORKER_POLL_MS: u64 = 10;
 
-/// Accept-loop poll cadence while waiting for a new connection. Short
-/// enough to keep shutdown latency sub-millisecond, long enough that
-/// the main uThread doesn't starve readers or workers of vCPU time.
-const ACCEPT_POLL_US: u64 = 100;
+/// Per-accepted-connection scheduler handoffs. Accept is now a real blocking
+/// Packet wait, so these handoffs only let freshly spawned readers park on
+/// their streams and let the shutdown sentinel set `shutdown` before the main
+/// thread blocks in the next accept.
+const READER_HANDOFF_YIELDS: usize = 4;
 
 /// Drain completed connection-reader handles when the pending vec reaches
 /// this size. Same rationale as Pattern A's `HANDLE_DRAIN_THRESHOLD`.
@@ -468,6 +469,10 @@ fn main() {
             break;
         }
     }
+    // Hand off once so the freshly spawned workers can park on the channel
+    // before Packet traffic arrives. This is per-worker-pool setup work, not
+    // per-request yielding, so it does not dilute the LC queue-pressure signal.
+    yield_now();
 
     // Supervisor gets its own cancellation token so the main uThread
     // can shut it down cleanly. It shares `pool` and `receiver` so it
@@ -494,35 +499,23 @@ fn main() {
     };
 
     // Shared shutdown flag: set by any reader that observes the
-    // `iterations == 0` sentinel. Main accept loop polls this on each
-    // `try_accept` pass.
+    // `iterations == 0` sentinel. The accept loop yields to spawned readers
+    // before checking it again, so a sentinel connection can shut the app down
+    // without a HostSocket-era polling loop.
     let shutdown: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
     // Accept loop on main uThread (vCPU 0). Spawns one long-lived
     // `connection_reader_loop` per accepted connection.
     let mut served: u32 = 0;
     let mut reader_handles: Vec<JoinHandle> = Vec::new();
-    let poll_timeout = Duration::from_micros(ACCEPT_POLL_US);
 
     while served < MAX_REQUESTS && !shutdown.load(Ordering::Relaxed) {
-        let stream = loop {
-            if shutdown.load(Ordering::Relaxed) {
-                break None;
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                serial_println!("lc_microservice_pattern_b: accept failed: {:?}", e);
+                break;
             }
-            match listener.try_accept() {
-                Ok(Some(s)) => break Some(s),
-                Ok(None) => {
-                    let _ = park_timeout(poll_timeout);
-                }
-                Err(e) => {
-                    serial_println!("lc_microservice_pattern_b: accept failed: {:?}", e);
-                    break None;
-                }
-            }
-        };
-        let stream = match stream {
-            Some(s) => s,
-            None => break,
         };
 
         let stream = Arc::new(stream);
@@ -533,6 +526,15 @@ fn main() {
         })) {
             Ok(handle) => {
                 reader_handles.push(handle);
+                // Packet networking parks readers on real RX readiness. Give
+                // accepted readers a chance to register that wait before the
+                // accept loop continues draining new connections.
+                for _ in 0..READER_HANDOFF_YIELDS {
+                    if shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    yield_now();
+                }
             }
             Err(e) => {
                 serial_println!("lc_microservice_pattern_b: reader spawn failed: {:?}", e);

@@ -301,6 +301,16 @@ pub struct Dataplane {
     pub runtime_progress_packet_timer_publications: u64,
     /// Runtime-progress snapshots/publishes skipped because the ABI was invalid.
     pub runtime_progress_invalid_snapshots: u64,
+    /// Last due runtime-deadline generation published for each VM.
+    ///
+    /// Runtime deadlines are guest-owned publications. Treat each generation as
+    /// a single host-visible event; repeated dataplane scans of the same due
+    /// generation must not manufacture an unbounded Packet timer wake stream
+    /// while a zero-core VM is still waiting to run and republish the deadline.
+    pub runtime_timer_last_due_generation: HashMap<VmId, u64>,
+    /// Due runtime-deadline scans suppressed because the same VM generation was
+    /// already published.
+    pub runtime_timer_duplicate_due_suppressed: u64,
     /// Packet-mode local switch and external-backend queue.
     pub packet_service: PacketService,
     /// Optional DPDK packet backend for Packet external I/O.
@@ -448,6 +458,8 @@ impl Dataplane {
             runtime_progress_packet_tx_space_publications: 0,
             runtime_progress_packet_timer_publications: 0,
             runtime_progress_invalid_snapshots: 0,
+            runtime_timer_last_due_generation: HashMap::new(),
+            runtime_timer_duplicate_due_suppressed: 0,
             packet_service: PacketService::default(),
             #[cfg(feature = "dpdk-net")]
             dpdk_backend: config.dpdk_backend,
@@ -1525,6 +1537,7 @@ impl Dataplane {
             "due_observations": self.runtime_timer_due_observations,
             "wake_enqueues": self.runtime_timer_wake_enqueues,
             "invalid_snapshots": self.runtime_timer_invalid_snapshots,
+            "duplicate_due_suppressed": self.runtime_timer_duplicate_due_suppressed,
         });
         let runtime_progress = serde_json::json!({
             "publications": self.runtime_progress_publications,
@@ -1682,6 +1695,7 @@ impl Dataplane {
             reactor.unregister_vm(vm_id as u64);
         }
         self.pending_network_wakes.remove(&vm_id);
+        self.runtime_timer_last_due_generation.remove(&vm_id);
     }
 
     fn update_packet_wake_activity(&mut self) {
@@ -1720,6 +1734,8 @@ impl Dataplane {
                 continue;
             };
             if snapshot.no_deadline() {
+                self.runtime_timer_last_due_generation
+                    .remove(&self.vms[vm_idx].id);
                 continue;
             }
 
@@ -1733,6 +1749,17 @@ impl Dataplane {
             if snapshot.next_deadline_guest_tsc > guest_now {
                 continue;
             }
+
+            let vm_id = self.vms[vm_idx].id;
+            if self.runtime_timer_last_due_generation.get(&vm_id).copied()
+                == Some(snapshot.generation)
+            {
+                self.runtime_timer_duplicate_due_suppressed =
+                    self.runtime_timer_duplicate_due_suppressed.wrapping_add(1);
+                continue;
+            }
+            self.runtime_timer_last_due_generation
+                .insert(vm_id, snapshot.generation);
 
             self.runtime_timer_due_observations =
                 self.runtime_timer_due_observations.wrapping_add(1);

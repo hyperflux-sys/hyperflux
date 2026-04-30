@@ -266,6 +266,12 @@ const MAX_INTERVALS: usize = 1_000_000;
 /// sends do not leak for seconds into the following low-load phase.
 const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(20);
 
+/// Packet VMs need a little more post-boot slack than the legacy HostSocket
+/// path before host-side SYNs arrive. The request schedule starts after this
+/// grace, so offered-load phase timing remains relative to the actual driver
+/// start rather than to VM boot.
+const PACKET_STARTUP_GRACE: Duration = Duration::from_secs(1);
+
 fn cap_phase_counts(counts: [usize; 4], cap: usize) -> [usize; 4] {
     let total: usize = counts.iter().sum();
     if total <= cap {
@@ -445,18 +451,24 @@ impl Workload for LcWorkload {
         // per-adapter FileSink. `None` when the scenario disables
         // workload-metric emission.
         let sink = ctx.telemetry_sink.as_ref();
+        let target_host = ctx.network_target_host.clone();
 
         // Brief pause so the guest has time to bind its listener before
-        // the first connect attempt races (same 200ms budget as the
-        // legacy smoke tests). Honors stop_flag so shutdown stays
-        // prompt.
-        sleep_with_flag(Duration::from_millis(200), ctx, deadline);
+        // the first connect attempt races. Packet mode initializes a real
+        // guest TCP/IP stack and may boot alongside other Packet VMs, so it
+        // gets a slightly wider readiness grace than the legacy HostSocket
+        // smoke path. Honors stop_flag so shutdown stays prompt.
+        let startup_grace = if target_host == "127.0.0.1" {
+            Duration::from_millis(200)
+        } else {
+            PACKET_STARTUP_GRACE
+        };
+        sleep_with_flag(startup_grace, ctx, deadline);
         if should_stop(ctx, deadline) {
             return Ok(());
         }
 
         let driver_start = Instant::now();
-        let target_host = ctx.network_target_host.clone();
         let total_emitted = std::sync::atomic::AtomicU64::new(0);
         let total_dropped_late = std::sync::atomic::AtomicU64::new(0);
         let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -632,6 +644,11 @@ impl Workload for LcWorkload {
         // and flushes during `finalize_snapshot`.
         if let Some(msg) = terminal_error {
             Err(WorkloadError::Other(msg))
+        } else if !schedule.is_empty() && emitted == 0 {
+            Err(WorkloadError::Other(format!(
+                "vm={} emitted zero LC metrics for non-empty schedule",
+                ctx.scenario_vm_id
+            )))
         } else {
             Ok(())
         }

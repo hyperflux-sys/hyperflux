@@ -48,11 +48,11 @@
 //!                     │ Per-vCPU control blocks (N × 64 B)         │
 //!                     │ (MMIO-based guest <-> host signaling)      │
 //!                     ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  ┤
-//!                     │ vCPU boot stacks (N × 4 KB, grow ↓)        │
-//!                     │ ┌── vCPU 3 ──┐ 0x1FC000 ─ 0x1FD000         │
-//!                     │ ┌── vCPU 2 ──┐ 0x1FD000 ─ 0x1FE000         │
-//!                     │ ┌── vCPU 1 ──┐ 0x1FE000 ─ 0x1FF000         │
-//!                     │ ┌── vCPU 0 ──┐ 0x1FF000 ─ 0x20_0000        │ 4 KB each
+//!                     │ vCPU boot stacks (N × 16 KB, grow ↓)       │
+//!                     │ ┌── vCPU 3 ──┐ 0x1F0000 ─ 0x1F4000         │
+//!                     │ ┌── vCPU 2 ──┐ 0x1F4000 ─ 0x1F8000         │
+//!                     │ ┌── vCPU 1 ──┐ 0x1F8000 ─ 0x1FC000         │
+//!                     │ ┌── vCPU 0 ──┐ 0x1FC000 ─ 0x20_0000        │ 16 KB each
 //!         0x0020_0000 ├════════════════════════════════════════════╡ ← STACK_TOP = GUEST_CODE_START
 //!                     │ FluxOS kernel + app binary (entrypoint)    │
 //!                     │ Mapped with 2 MB huge pages (PD[1..B])     │

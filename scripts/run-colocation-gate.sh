@@ -6,6 +6,11 @@
 # fluxion daemon + kflux kernel module, then aggregates the four
 # resulting snapshots through `colocation-evaluate --aggregate`.
 #
+# The default workload network mode is Packet over DPDK AF_PACKET so the
+# benchmarked LC/TPC-H guest apps use the same guest-owned TCP/IP path as the
+# Packet networking harness. Set COLOCATION_NET_MODE=host-socket to run the legacy
+# host socket proxy for explicit compatibility comparisons.
+#
 # Usage:
 #   scripts/run-colocation-gate.sh [short|short-query|large-phase-query|full]
 #
@@ -21,6 +26,9 @@
 # Optional:
 #   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-gate.sh large-phase-query
 #             runs only one matrix cell. Accepted separator is ":" or "-".
+#
+#   COLOCATION_NET_MODE=host-socket scripts/run-colocation-gate.sh large-phase-query
+#             runs the legacy HostSocket backend instead of Packet.
 #
 # Default: short.
 #
@@ -95,6 +103,7 @@ esac
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+DPDK_BUILD_SCRIPT="hyperflux/scripts/build-dpdk.sh"
 KFLUX_KO="hyperflux/kflux/kflux.ko"
 KFLUX_DEVICE="/dev/kflux"
 FLUXION_BIN="hyperflux/target/release/fluxion"
@@ -116,6 +125,102 @@ SOCKET_DIR="$(mktemp -d -t fluxion-colocation-gate.XXXXXX)"
 # instead of needing extra boot cores. Operators can override this for
 # nonstandard hosts.
 FLUXION_ALLOWED_CORES="${FLUXION_COLOCATION_ALLOWED_CORES:-$DEFAULT_FLUXION_ALLOWED_CORES}"
+
+COLOCATION_NET_MODE="${COLOCATION_NET_MODE:-packet}"
+case "$COLOCATION_NET_MODE" in
+  packet|host-socket|host_socket) ;;
+  *)
+    echo "[run-colocation-gate] ERROR: COLOCATION_NET_MODE must be 'packet' or 'host-socket', got '$COLOCATION_NET_MODE'" >&2
+    exit 2
+    ;;
+esac
+if [[ "$COLOCATION_NET_MODE" == "host_socket" ]]; then
+  COLOCATION_NET_MODE="host-socket"
+fi
+
+COLOCATION_PACKET_HOST_IFACE="${COLOCATION_PACKET_HOST_IFACE:-hf-coloc-host}"
+COLOCATION_PACKET_DPDK_IFACE="${COLOCATION_PACKET_DPDK_IFACE:-hf-coloc-dpdk}"
+COLOCATION_PACKET_HOST_CIDR="${COLOCATION_PACKET_HOST_CIDR:-10.77.0.1/24}"
+COLOCATION_PACKET_BASE_OCTET="${COLOCATION_PACKET_BASE_OCTET:-40}"
+
+PKG_CONFIG_PATH_FOR_DPDK=""
+DPDK_LIB_DIR=""
+
+run_root() {
+  if [[ "${EUID}" -eq 0 ]]; then
+    "$@"
+  else
+    sudo -n "$@"
+  fi
+}
+
+resolve_dpdk_pkg_config_path() {
+  if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
+    PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
+      || {
+        echo "[run-colocation-gate] ERROR: pkg-config cannot find libdpdk via HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH}" >&2
+        exit 3
+      }
+    printf '%s\n' "${HF_DPDK_PKG_CONFIG_PATH}"
+    return
+  fi
+
+  if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
+    PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
+      || {
+        echo "[run-colocation-gate] ERROR: pkg-config cannot find libdpdk via PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >&2
+        exit 3
+      }
+    printf '%s\n' "${PKG_CONFIG_PATH}"
+    return
+  fi
+
+  if ! "$DPDK_BUILD_SCRIPT" --check >/dev/null 2>&1; then
+    echo "[run-colocation-gate] repo-local DPDK is missing; building it now"
+    "$DPDK_BUILD_SCRIPT" --build
+  fi
+  "$DPDK_BUILD_SCRIPT" --print-pkg-config-path
+}
+
+setup_packet_links() {
+  if [[ "$COLOCATION_PACKET_HOST_CIDR" != 10.77.0.1/* ]]; then
+    echo "[run-colocation-gate] ERROR: COLOCATION_PACKET_HOST_CIDR=${COLOCATION_PACKET_HOST_CIDR} is unsupported; workload fixtures expect host 10.77.0.1" >&2
+    exit 2
+  fi
+
+  if ! command -v ip >/dev/null; then
+    echo "[run-colocation-gate] ERROR: ip command is required for Packet AF_PACKET setup" >&2
+    exit 3
+  fi
+  if ! command -v pkg-config >/dev/null; then
+    echo "[run-colocation-gate] ERROR: pkg-config is required for Packet AF_PACKET setup" >&2
+    exit 3
+  fi
+  if [[ "${EUID}" -ne 0 ]]; then
+    sudo -n ip link show >/dev/null 2>&1 \
+      || {
+        echo "[run-colocation-gate] ERROR: passwordless sudo is required for Packet veth setup" >&2
+        exit 3
+      }
+  fi
+
+  run_root ip link del "$COLOCATION_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
+  if run_root ip link show "$COLOCATION_PACKET_DPDK_IFACE" >/dev/null 2>&1; then
+    echo "[run-colocation-gate] ERROR: interface $COLOCATION_PACKET_DPDK_IFACE already exists after deleting $COLOCATION_PACKET_HOST_IFACE" >&2
+    exit 3
+  fi
+
+  echo "[run-colocation-gate] creating Packet veth pair $COLOCATION_PACKET_HOST_IFACE<->$COLOCATION_PACKET_DPDK_IFACE with $COLOCATION_PACKET_HOST_CIDR"
+  run_root ip link add "$COLOCATION_PACKET_HOST_IFACE" type veth peer name "$COLOCATION_PACKET_DPDK_IFACE"
+  run_root ip addr add "$COLOCATION_PACKET_HOST_CIDR" dev "$COLOCATION_PACKET_HOST_IFACE"
+  run_root ip link set "$COLOCATION_PACKET_HOST_IFACE" mtu 1500 up
+  run_root ip link set "$COLOCATION_PACKET_DPDK_IFACE" mtu 1500 up
+
+  if command -v ethtool >/dev/null; then
+    run_root ethtool -K "$COLOCATION_PACKET_HOST_IFACE" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
+    run_root ethtool -K "$COLOCATION_PACKET_DPDK_IFACE" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
+  fi
+}
 
 declare -a COLOCATION_TSC_ARGS=()
 
@@ -157,20 +262,72 @@ ensure_colocation_tsc_freq_from_fluxion() {
 # alive.
 WE_LOADED_KFLUX=0
 FLUXION_PID=0
+FLUXION_SOCKET_PATH=""
+
+pid_exists() {
+  local pid="$1"
+  kill -0 "$pid" 2>/dev/null || run_root kill -0 "$pid" 2>/dev/null
+}
+
+terminate_pid() {
+  local pid="$1"
+  kill -TERM "$pid" 2>/dev/null || run_root kill -TERM "$pid" 2>/dev/null || true
+}
+
+kill_pid() {
+  local pid="$1"
+  kill -KILL "$pid" 2>/dev/null || run_root kill -KILL "$pid" 2>/dev/null || true
+}
+
+fluxion_pids_for_socket() {
+  local socket_path="$1"
+  [[ -n "$socket_path" ]] || return 0
+  local candidate
+  for candidate in $(pgrep -f "$FLUXION_BIN" 2>/dev/null || true); do
+    local cmdline
+    cmdline="$(tr '\0' ' ' <"/proc/${candidate}/cmdline" 2>/dev/null || true)"
+    if [[ "$cmdline" == *"$socket_path"* ]]; then
+      printf '%s\n' "$candidate"
+    fi
+  done
+}
+
+stop_fluxion_socket_processes() {
+  local socket_path="$1"
+  [[ -n "$socket_path" ]] || return 0
+  local pids pid
+  pids="$(fluxion_pids_for_socket "$socket_path")"
+  [[ -n "$pids" ]] || return 0
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    terminate_pid "$pid"
+  done <<<"$pids"
+  for _ in 1 2 3 4 5 6; do
+    sleep 0.5
+    pids="$(fluxion_pids_for_socket "$socket_path")"
+    [[ -z "$pids" ]] && return 0
+  done
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    kill_pid "$pid"
+  done <<<"$pids"
+}
 
 stop_fluxion() {
   local pid="${1:-$FLUXION_PID}"
-  if [[ "$pid" -gt 0 ]] && kill -0 "$pid" 2>/dev/null; then
-    kill -TERM "$pid" 2>/dev/null || true
+  if [[ "$pid" -gt 0 ]] && pid_exists "$pid"; then
+    terminate_pid "$pid"
     # Give it 3 s to drain; SIGKILL if it lingers.
     for _ in 1 2 3 4 5 6; do
       sleep 0.5
-      if ! kill -0 "$pid" 2>/dev/null; then break; fi
+      if ! pid_exists "$pid"; then break; fi
     done
-    kill -KILL "$pid" 2>/dev/null || true
+    kill_pid "$pid"
     wait "$pid" 2>/dev/null || true
   fi
+  stop_fluxion_socket_processes "$FLUXION_SOCKET_PATH"
   FLUXION_PID=0
+  FLUXION_SOCKET_PATH=""
 }
 
 wait_for_kflux_device() {
@@ -242,6 +399,9 @@ PY
 cleanup() {
   local exit_code=$?
   stop_fluxion
+  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
+    run_root ip link del "$COLOCATION_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
+  fi
   if [[ "$WE_LOADED_KFLUX" == "1" ]]; then
     if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
       echo "[run-colocation-gate] unloading kflux (we loaded it)"
@@ -282,7 +442,19 @@ ensure_kflux_device_access
 
 # ── 2. build host binaries + pre-build guest ELFs ─────────────────────
 echo "[run-colocation-gate] building fluxion daemon + hf-ctl (release)..."
-( cd hyperflux && cargo build --release -p fluxion -p hf-ctl ) >/dev/null
+if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
+  PKG_CONFIG_PATH_FOR_DPDK="$(resolve_dpdk_pkg_config_path)"
+  export PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_DPDK"
+  DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
+  if [[ -n "$DPDK_LIB_DIR" ]]; then
+    export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  fi
+  setup_packet_links
+  ( cd hyperflux && PKG_CONFIG_PATH="$PKG_CONFIG_PATH" cargo build --release -p fluxion --features dpdk-net ) >/dev/null
+  ( cd hyperflux && cargo build --release -p hf-ctl ) >/dev/null
+else
+  ( cd hyperflux && cargo build --release -p fluxion -p hf-ctl ) >/dev/null
+fi
 
 echo "[run-colocation-gate] building colocation-runner + colocation-evaluate (release)..."
 cargo build --manifest-path eval/scenarios/Cargo.toml --release >/dev/null
@@ -352,14 +524,31 @@ run_one() {
   # Fluxion writes its harvest_event records here; we merge into the
   # snapshot's raw/telemetry.jsonl once the runner exits.
   local fluxion_jsonl="$SOCKET_DIR/fluxion-${run_tag}.jsonl"
+  FLUXION_SOCKET_PATH="$socket_path"
 
   echo "[run-colocation-gate] starting fluxion (socket=$socket_path telemetry=$fluxion_jsonl)"
-  "$FLUXION_BIN" \
+  local -a fluxion_cmd=(
+    "$FLUXION_BIN"
     --allowed-cores "$FLUXION_ALLOWED_CORES" \
     --actuation-backend "$actuation" \
     --socket "$socket_path" \
-    --telemetry-output "$fluxion_jsonl" \
-    >"$fluxion_log" 2>&1 &
+    --telemetry-output "$fluxion_jsonl"
+  )
+  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
+    fluxion_cmd+=(--dpdk-af-packet-iface "$COLOCATION_PACKET_DPDK_IFACE")
+  fi
+  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
+    local -a packet_env=(
+      "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}"
+      "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
+    )
+    if [[ -n "${HF_DISABLE_WARM_POOL:-}" ]]; then
+      packet_env+=("HF_DISABLE_WARM_POOL=${HF_DISABLE_WARM_POOL}")
+    fi
+    run_root env "${packet_env[@]}" "${fluxion_cmd[@]}" >"$fluxion_log" 2>&1 &
+  else
+    "${fluxion_cmd[@]}" >"$fluxion_log" 2>&1 &
+  fi
   FLUXION_PID=$!
 
   # Wait for the socket to appear (10 s budget).
@@ -385,12 +574,18 @@ run_one() {
   local before
   before=$(ls -td "results/$SCENARIO_NAME/$SCENARIO_NAME"/*/ 2>/dev/null | head -1 || true)
   local runner_rc=0
+  local -a runner_cmd=(
+    "$RUNNER_BIN"
+    --config "$CONFIG"
+    --actuation "$actuation"
+    --lc-pattern "$lc_pattern"
+    --fluxion-socket "$socket_path"
+  )
+  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
+    runner_cmd+=(--packet-net-profile --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
+  fi
   TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
-    "$RUNNER_BIN" \
-      --config "$CONFIG" \
-      --actuation "$actuation" \
-      --lc-pattern "$lc_pattern" \
-      --fluxion-socket "$socket_path" \
+    "${runner_cmd[@]}" \
     || runner_rc=$?
 
   # Stop fluxion BEFORE the merge so its FileSink flushes + closes

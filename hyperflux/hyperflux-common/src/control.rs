@@ -72,8 +72,8 @@ pub const CONTROL_PLANE_ABI_VERSION: u32 = 4;
 /// The sentinel value `u64::MAX` indicates the vCPU has no runnable work.
 pub const OLDEST_READY_TSC_EXT_OFFSET: usize = 20;
 
-/// Boot stack size per vCPU (4KB)
-pub const VCPU_BOOT_STACK_SIZE: u64 = 0x1000;
+/// Boot stack size per vCPU (16KB)
+pub const VCPU_BOOT_STACK_SIZE: u64 = 0x4000;
 
 /// I/O port for control plane signaling (guest -> host)
 pub const CONTROL_PORT: u16 = 0x510;

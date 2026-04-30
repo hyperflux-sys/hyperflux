@@ -633,6 +633,9 @@ fn run_full_drivers(
     let info_after = daemon.send_cmd(&ApiCommand::Info);
     write_daemon_info(paths, "packet-info-after.json", &info_after);
     if packet_net.is_some() {
+        write_vm_serial_logs(paths, &daemon, &booted_vm_ids);
+    }
+    if packet_net.is_some() {
         write_packet_workload_verdict(paths, &info_before, &info_after);
     }
 
@@ -857,6 +860,37 @@ fn write_daemon_info(paths: &SnapshotPaths, filename: &str, response: &ApiRespon
     }
 }
 
+fn write_vm_serial_logs(paths: &SnapshotPaths, daemon: &DaemonTransport, vm_ids: &[usize]) {
+    let raw_dir = paths.root.join("raw");
+    if let Err(error) = fs::create_dir_all(&raw_dir) {
+        eprintln!("[scenarios] WARN: failed to create raw snapshot dir for serial logs: {error}");
+        return;
+    }
+    for &vm_id in vm_ids {
+        let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm_id });
+        if !resp.success {
+            eprintln!(
+                "[scenarios] WARN: SerialOutput vm_id={} failed while writing serial log: {:?}",
+                vm_id, resp.message
+            );
+            continue;
+        }
+        let output = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("output"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let path = raw_dir.join(format!("serial-{vm_id}.log"));
+        if let Err(error) = fs::write(&path, output.as_bytes()) {
+            eprintln!(
+                "[scenarios] WARN: failed to write serial log {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 fn write_packet_workload_verdict(paths: &SnapshotPaths, before: &ApiResponse, after: &ApiResponse) {
     let before = before.data.as_ref().unwrap_or(&serde_json::Value::Null);
     let after = after.data.as_ref().unwrap_or(&serde_json::Value::Null);
@@ -1042,6 +1076,15 @@ enum DaemonTransport {
 }
 
 impl DaemonTransport {
+    fn command_timeout(cmd: &ApiCommand) -> Duration {
+        match cmd {
+            ApiCommand::Boot { .. } | ApiCommand::Destroy { .. } | ApiCommand::Shutdown => {
+                Duration::from_secs(30)
+            }
+            _ => Duration::from_secs(5),
+        }
+    }
+
     /// Issue one [`ApiCommand`] over the daemon's Unix socket and
     /// return the parsed [`ApiResponse`]. Errors from the external
     /// transport are mapped to `ApiResponse::error(...)` so callers
@@ -1049,7 +1092,11 @@ impl DaemonTransport {
     fn send_cmd(&self, cmd: &ApiCommand) -> ApiResponse {
         match self {
             Self::InProcess(h) => h.send_cmd(cmd),
-            Self::External { socket_path } => match client::send_command(socket_path, cmd) {
+            Self::External { socket_path } => match client::send_command_with_timeout(
+                socket_path,
+                cmd,
+                Self::command_timeout(cmd),
+            ) {
                 Ok(resp) => resp,
                 Err(e) => ApiResponse::error(format!(
                     "external daemon client error (socket={}): {e}",

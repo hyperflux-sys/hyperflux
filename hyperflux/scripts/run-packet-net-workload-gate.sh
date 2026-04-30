@@ -13,10 +13,12 @@ DPDK_BUILD_SCRIPT="${WORKSPACE_DIR}/scripts/build-dpdk.sh"
 HOST_IFACE="${HF_PACKET_HOST_IFACE:-hf-pkt-host}"
 DPDK_IFACE="${HF_PACKET_DPDK_IFACE:-hf-pkt-dpdk}"
 HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
-SCENARIO_CONFIG="${HF_PACKET_WORKLOAD_SCENARIO:-eval/scenarios/colocation-canonical-short.json}"
-SCENARIO_NAME="${HF_PACKET_WORKLOAD_SCENARIO_NAME:-colocation-canonical-short}"
+SCENARIO_CONFIG="${HF_PACKET_WORKLOAD_SCENARIO:-eval/scenarios/colocation-canonical-short-query_large_phase.json}"
+SCENARIO_NAME="${HF_PACKET_WORKLOAD_SCENARIO_NAME:-colocation-canonical-short-query}"
 PACKET_BASE_OCTET="${HF_PACKET_WORKLOAD_BASE_OCTET:-40}"
 BUILD_PROFILE="${HF_PACKET_WORKLOAD_PROFILE:-release}"
+WORKLOAD_ACTUATION="${HF_PACKET_WORKLOAD_ACTUATION:-affinity}"
+WORKLOAD_LC_PATTERN="${HF_PACKET_WORKLOAD_LC_PATTERN:-a}"
 
 note() {
   echo "[packet-workload-gate] $*" >&2
@@ -256,6 +258,8 @@ mkdir -p "${OUT_ROOT}"
 cat >"${OUT_ROOT}/metadata.env" <<EOF
 scenario_config=${SCENARIO_CONFIG}
 scenario_name=${SCENARIO_NAME}
+actuation=${WORKLOAD_ACTUATION}
+lc_pattern=${WORKLOAD_LC_PATTERN}
 host_iface=${HOST_IFACE}
 dpdk_iface=${DPDK_IFACE}
 host_cidr=${HOST_CIDR}
@@ -351,8 +355,8 @@ TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
 timeout "${HF_PACKET_WORKLOAD_TIMEOUT:-150}" \
   "${RUNNER_BIN}" \
     --config "${SCENARIO_CONFIG}" \
-    --actuation affinity \
-    --lc-pattern a \
+    --actuation "${WORKLOAD_ACTUATION}" \
+    --lc-pattern "${WORKLOAD_LC_PATTERN}" \
     --snapshot-root "${OUT_ROOT}" \
     --fluxion-socket "${SOCKET_PATH}" \
     --packet-net-profile \

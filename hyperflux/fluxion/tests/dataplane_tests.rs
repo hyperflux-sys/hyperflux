@@ -149,10 +149,13 @@ fn runtime_deadline_block(fixture: &mut TestVmFixture) -> &RuntimeDeadlineBlock 
     unsafe { &*runtime_deadline_block_ptr(fixture) }
 }
 
-fn publish_packet_deadline(fixture: &mut TestVmFixture, deadline_guest_tsc: u64) {
-    let block = runtime_deadline_block(fixture);
+fn publish_packet_deadline_to_block(
+    block: &RuntimeDeadlineBlock,
+    deadline_guest_tsc: u64,
+    generation: u64,
+) {
     block.raw_generation.store(
-        RuntimeDeadlineBlock::encode_generation(1, true),
+        RuntimeDeadlineBlock::encode_generation(generation, true),
         Ordering::Release,
     );
     block
@@ -161,11 +164,15 @@ fn publish_packet_deadline(fixture: &mut TestVmFixture, deadline_guest_tsc: u64)
     block
         .source_mask
         .store(RUNTIME_DEADLINE_SOURCE_PACKET_TCP, Ordering::Relaxed);
-    block.armed_count.store(1, Ordering::Relaxed);
+    block.armed_count.store(generation, Ordering::Relaxed);
     block.raw_generation.store(
-        RuntimeDeadlineBlock::encode_generation(1, false),
+        RuntimeDeadlineBlock::encode_generation(generation, false),
         Ordering::Release,
     );
+}
+
+fn publish_packet_deadline(fixture: &mut TestVmFixture, deadline_guest_tsc: u64) {
+    publish_packet_deadline_to_block(runtime_deadline_block(fixture), deadline_guest_tsc, 1);
 }
 
 fn runtime_progress_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeProgressBlock {
@@ -226,6 +233,8 @@ fn test_dataplane_with_optional_kflux(
         runtime_progress_packet_tx_space_publications: 0,
         runtime_progress_packet_timer_publications: 0,
         runtime_progress_invalid_snapshots: 0,
+        runtime_timer_last_due_generation: std::collections::HashMap::new(),
+        runtime_timer_duplicate_due_suppressed: 0,
         test_hooks: DataplaneTestHooks {
             park_wait_timeout,
             ..DataplaneTestHooks::default()
@@ -3251,6 +3260,37 @@ fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
             .packet_timer_seq,
         1
     );
+}
+
+#[test]
+fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
+    let mut packet = test_packet_vm(1, 202);
+    publish_packet_deadline(&mut packet, 0);
+    let deadline_block = runtime_deadline_block_ptr(&mut packet);
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+
+    dataplane.process_runtime_deadline_wakes();
+    dataplane.pending_network_wakes.clear();
+    dataplane.process_runtime_deadline_wakes();
+
+    assert_eq!(dataplane.runtime_timer_due_observations, 1);
+    assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
+    assert_eq!(dataplane.runtime_progress_packet_timer_publications, 1);
+    assert_eq!(dataplane.runtime_timer_duplicate_due_suppressed, 1);
+    assert!(
+        !dataplane.pending_network_wakes.contains(&1),
+        "same deadline generation should not enqueue a second zero-core wake"
+    );
+
+    unsafe {
+        publish_packet_deadline_to_block(&*deadline_block, 0, 2);
+    }
+    dataplane.process_runtime_deadline_wakes();
+
+    assert!(dataplane.pending_network_wakes.contains(&1));
+    assert_eq!(dataplane.runtime_timer_due_observations, 2);
+    assert_eq!(dataplane.runtime_timer_wake_enqueues, 2);
+    assert_eq!(dataplane.runtime_progress_packet_timer_publications, 2);
 }
 
 #[test]

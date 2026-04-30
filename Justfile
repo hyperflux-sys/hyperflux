@@ -369,6 +369,8 @@ test-colocation-short:
 # ---------- Colocation Full External-Daemon Gate ----------
 
 # Four-run colocation gate against a real fluxion + kflux stack.
+# Defaults to Packet networking over AF_PACKET for workload VMs; set
+# COLOCATION_NET_MODE=host-socket for the legacy proxy path.
 #
 # Wraps `scripts/run-colocation-gate.sh`. Default variant is `short`
 # (4 × 30 s ≈ 4 min). Use `just gate-colocation full` for the
@@ -382,3 +384,7 @@ test-colocation-short:
 #      kflux/fluxion state).
 gate-colocation variant="short":
   {{ repo_root }}/scripts/run-colocation-gate.sh {{ variant }}
+
+# Run the colocation gate through the legacy HostSocket proxy for explicit ablations.
+gate-colocation-host-socket variant="short":
+  COLOCATION_NET_MODE=host-socket {{ repo_root }}/scripts/run-colocation-gate.sh {{ variant }}

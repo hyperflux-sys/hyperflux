@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
 use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, attached_dir::ATTACHED_DIR_PORT};
-use hyperflux_vmm::control::ControlPlane;
+use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::host_tsc::host_tsc_now_fence;
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState, KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::metrics::{StartupHostTimestamps, StartupMode, WarmPoolHitTier};
@@ -741,9 +741,22 @@ impl ManagedVm {
                     if let Some(kflux) = kflux.as_ref() {
                         loop {
                             match kflux.start() {
-                                Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(_)) => {
-                                    let _ = control.complete_backend_wake(vcpu_id);
-                                    break;
+                                Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(core)) => {
+                                    if control.complete_backend_wake(vcpu_id)
+                                        || matches!(
+                                            control.vcpu_state(vcpu_id),
+                                            VcpuState::Active(_)
+                                        )
+                                    {
+                                        break;
+                                    }
+                                    warn!(
+                                        vm_id,
+                                        vcpu_id,
+                                        core,
+                                        state = ?control.vcpu_state(vcpu_id),
+                                        "cold kFlux grant arrived for a vCPU without host admission; continuing to wait"
+                                    );
                                 }
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::ShutdownAbort) => return,
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::InterruptedNoGrant) => {
@@ -1506,7 +1519,17 @@ impl ManagedVm {
 
                 match kflux.park() {
                     Ok(KfluxParkResult::CoreGranted(core)) => {
-                        let _ = control.complete_backend_wake(vcpu_id);
+                        if !control.complete_backend_wake(vcpu_id)
+                            && !matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_))
+                        {
+                            warn!(
+                                vcpu_id,
+                                core,
+                                state = ?control.vcpu_state(vcpu_id),
+                                "kFlux park grant arrived for a vCPU without host admission; continuing to wait"
+                            );
+                            continue;
+                        }
                         #[cfg(any(test, feature = "testing"))]
                         record_explicit_wake_outcome(
                             explicit_wake_trace,
