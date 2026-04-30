@@ -81,6 +81,8 @@ pub enum ApiCommand {
     SerialOutput { vm_id: usize },
     /// Get benchmark probe metrics from guest metrics region.
     BenchMetrics { vm_id: usize },
+    /// Gracefully stop the daemon after all prior control work is applied.
+    Shutdown,
 }
 
 /// Response sent back to hf-ctl.
@@ -506,6 +508,13 @@ mod tests {
         let json = r#"{"cmd":"info"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         assert!(matches!(cmd, ApiCommand::Info));
+    }
+
+    #[test]
+    fn test_parse_shutdown_command() {
+        let json = r#"{"cmd":"shutdown"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        assert!(matches!(cmd, ApiCommand::Shutdown));
     }
 
     #[test]

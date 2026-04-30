@@ -168,12 +168,50 @@ type Result<T> = std::result::Result<T, DynError>;
 
 struct FluxionChild {
     child: Child,
+    socket_path: PathBuf,
 }
 
 impl Drop for FluxionChild {
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+
+        let _ = send_command_with_timeout(
+            &self.socket_path,
+            &ApiCommand::Shutdown,
+            Duration::from_secs(5),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+struct TempPathGuard {
+    path: PathBuf,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -285,6 +323,10 @@ fn default_out_dir(repo_root: &Path, mode: Mode) -> Result<PathBuf> {
     Ok(repo_root
         .join("results/packet-net/manual")
         .join(format!("{}-{}", now, mode.as_str())))
+}
+
+fn current_unix_nanos() -> Result<u128> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())
 }
 
 fn guest_app_path(repo_root: &Path, name: &str) -> PathBuf {
@@ -580,10 +622,13 @@ fn run_packet_af_packet(
     fluxion_bin: &Path,
 ) -> Result<()> {
     let mode = Mode::PacketAfPacket.as_str();
-    let temp_dir =
-        std::env::temp_dir().join(format!("hyperflux-packet-net-bench-{}", std::process::id()));
-    fs::create_dir_all(&temp_dir)?;
-    let socket_path = temp_dir.join("fluxion.sock");
+    let temp_dir = TempPathGuard::new(std::env::temp_dir().join(format!(
+        "hyperflux-packet-net-bench-{}-{}",
+        std::process::id(),
+        current_unix_nanos()?
+    )));
+    fs::create_dir_all(temp_dir.path())?;
+    let socket_path = temp_dir.path().join("fluxion.sock");
     let fluxion = spawn_fluxion(fluxion_bin, &socket_path, iface)?;
     if !wait_for_socket(&socket_path, Duration::from_secs(10)) {
         return Err(format!("Fluxion socket did not appear at {}", socket_path.display()).into());
@@ -702,7 +747,6 @@ fn run_packet_af_packet(
         .packet_deltas
         .insert(mode.to_string(), packet_delta(&before, &after));
     drop(fluxion);
-    let _ = fs::remove_dir_all(temp_dir);
     Ok(())
 }
 
@@ -988,6 +1032,7 @@ fn spawn_fluxion(fluxion_bin: &Path, socket_path: &Path, iface: &str) -> Result<
     }
     Ok(FluxionChild {
         child: cmd.spawn()?,
+        socket_path: socket_path.to_path_buf(),
     })
 }
 
@@ -1491,6 +1536,13 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "rx_wake_suppressed",
         "tx_space_wake_suppressed",
         "wake_interest_invalid_snapshots",
+        "borrowed_local_frames",
+        "borrowed_local_bytes",
+        "rx_batch_calls",
+        "rx_batch_frames",
+        "rx_batch_max",
+        "external_copied_frames",
+        "external_copied_bytes",
     ];
     let mut map = serde_json::Map::new();
     for key in keys {
@@ -1607,6 +1659,13 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "wake_callbacks_coalesced",
     "rx_wake_suppressed",
     "tx_space_wake_suppressed",
+    "borrowed_local_frames",
+    "borrowed_local_bytes",
+    "rx_batch_calls",
+    "rx_batch_frames",
+    "rx_batch_max",
+    "external_copied_frames",
+    "external_copied_bytes",
 ];
 
 const REPEAT_DPDK_KEYS: &[&str] = &[
@@ -1898,6 +1957,10 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "tx_space_wake_callbacks"
                     | "wake_callbacks_coalesced"
                     | "local_switch_bytes"
+                    | "borrowed_local_frames"
+                    | "borrowed_local_bytes"
+                    | "rx_batch_max"
+                    | "external_copied_frames"
                     | "external_tx_bytes"
                     | "external_rx_bytes"
                     | "dropped_frames"
@@ -1931,6 +1994,10 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "tx_space_wake_callbacks"
                         | "wake_callbacks_coalesced"
                         | "local_switch_bytes"
+                        | "borrowed_local_frames"
+                        | "borrowed_local_bytes"
+                        | "rx_batch_max"
+                        | "external_copied_frames"
                         | "external_tx_bytes"
                         | "external_rx_bytes"
                         | "dropped_frames"

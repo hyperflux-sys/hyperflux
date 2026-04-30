@@ -1,6 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
-use hyperflux_vmm::net_backend::{GuestPacketFrame, NetBackendHandle, NetWakeCallback};
+use hyperflux_vmm::net_backend::{
+    GuestPacketFrame, GuestPacketRef, NetBackendHandle, NetWakeCallback, PacketRxBatchStats,
+};
 use hyperflux_vmm::{VmNetConfig, VmNetMode};
 
 pub type VmId = usize;
@@ -44,6 +46,13 @@ pub struct PacketServiceStats {
     pub rx_wake_suppressed: u64,
     pub tx_space_wake_suppressed: u64,
     pub wake_interest_invalid_snapshots: u64,
+    pub borrowed_local_frames: u64,
+    pub borrowed_local_bytes: u64,
+    pub rx_batch_calls: u64,
+    pub rx_batch_frames: u64,
+    pub rx_batch_max: u64,
+    pub external_copied_frames: u64,
+    pub external_copied_bytes: u64,
     pub last_external_rx_dst_mac: Option<[u8; 6]>,
     pub last_external_rx_ethertype: Option<u16>,
     pub last_ignored_dst_mac: Option<[u8; 6]>,
@@ -104,27 +113,28 @@ impl PacketService {
         self.stats.poll_calls = self.stats.poll_calls.saturating_add(1);
         let vm_ids: Vec<_> = self.vms.keys().copied().collect();
         for vm_id in vm_ids {
-            let Some((frames, has_tx_interest, wake_snapshot_valid)) =
-                self.vms.get(&vm_id).map(|vm| {
-                    let mut backend = vm.backend.lock().unwrap();
-                    let frames = backend.drain_packet_tx(budget_per_vm);
-                    let wake_interest =
-                        (!frames.is_empty()).then(|| backend.wake_interest_snapshot());
-                    let wake_snapshot_valid =
-                        wake_interest.as_ref().map(|snapshot| snapshot.is_some());
-                    let has_tx_interest = wake_interest
-                        .flatten()
-                        .is_some_and(|interest| interest.has_tx_interest());
-                    (frames, has_tx_interest, wake_snapshot_valid)
-                })
-            else {
+            let Some(backend_handle) = self.vms.get(&vm_id).map(|vm| vm.backend.clone()) else {
                 continue;
+            };
+            let (drain_stats, has_tx_interest, wake_snapshot_valid) = {
+                let mut backend = backend_handle.lock().unwrap();
+                let drain_stats = backend.drain_packet_tx_borrowed(budget_per_vm, |frames| {
+                    self.route_borrowed_batch(vm_id, frames);
+                });
+                let wake_interest =
+                    (drain_stats.frames > 0).then(|| backend.wake_interest_snapshot());
+                let wake_snapshot_valid = wake_interest.as_ref().map(|snapshot| snapshot.is_some());
+                let has_tx_interest = wake_interest
+                    .flatten()
+                    .is_some_and(|interest| interest.has_tx_interest());
+                (drain_stats, has_tx_interest, wake_snapshot_valid)
             };
             if let Some(snapshot_valid) = wake_snapshot_valid {
                 self.stats.vm_tx_drain_nonempty_calls =
                     self.stats.vm_tx_drain_nonempty_calls.saturating_add(1);
-                self.stats.vm_tx_max_burst = self.stats.vm_tx_max_burst.max(frames.len() as u64);
-                if frames.len() == budget_per_vm {
+                self.stats.vm_tx_max_burst =
+                    self.stats.vm_tx_max_burst.max(drain_stats.frames as u64);
+                if drain_stats.frames == budget_per_vm {
                     self.stats.vm_tx_budget_exhausted =
                         self.stats.vm_tx_budget_exhausted.saturating_add(1);
                 }
@@ -138,14 +148,6 @@ impl PacketService {
             }
             if has_tx_interest {
                 self.request_wake(vm_id, WAKE_REASON_TX_SPACE);
-            }
-            for frame in frames {
-                self.stats.vm_tx_frames = self.stats.vm_tx_frames.saturating_add(1);
-                self.stats.vm_tx_bytes = self
-                    .stats
-                    .vm_tx_bytes
-                    .saturating_add(frame.data.len() as u64);
-                self.route_from_vm(vm_id, frame);
             }
         }
     }
@@ -251,6 +253,7 @@ impl PacketService {
         }
     }
 
+    #[cfg(test)]
     fn route_from_vm(&mut self, source_vm: VmId, frame: GuestPacketFrame) {
         let dst_mac = ethernet_dst(&frame.data);
         if let Some(mac) = dst_mac
@@ -273,6 +276,122 @@ impl PacketService {
         }
 
         self.enqueue_external_tx(frame);
+    }
+
+    fn route_borrowed_batch(&mut self, source_vm: VmId, frames: &[GuestPacketRef<'_>]) {
+        if frames.is_empty() {
+            return;
+        }
+        let tx_bytes = frames.iter().fold(0u64, |acc, frame| {
+            acc.saturating_add(frame.data.len() as u64)
+        });
+        self.stats.vm_tx_frames = self.stats.vm_tx_frames.saturating_add(frames.len() as u64);
+        self.stats.vm_tx_bytes = self.stats.vm_tx_bytes.saturating_add(tx_bytes);
+
+        let mut local_targets = Vec::new();
+        for frame in frames {
+            let dst_mac = ethernet_dst(frame.data);
+            if let Some(target_vm) = self.local_unicast_target(source_vm, dst_mac) {
+                push_unique(&mut local_targets, target_vm);
+                self.stats.local_switch_frames = self.stats.local_switch_frames.saturating_add(1);
+                self.stats.local_switch_bytes = self
+                    .stats
+                    .local_switch_bytes
+                    .saturating_add(frame.data.len() as u64);
+                continue;
+            }
+
+            if is_broadcast(dst_mac) {
+                let targets: Vec<_> = self
+                    .vms
+                    .keys()
+                    .copied()
+                    .filter(|vm_id| *vm_id != source_vm)
+                    .collect();
+                for target in targets {
+                    push_unique(&mut local_targets, target);
+                }
+                self.enqueue_external_tx_borrowed(*frame);
+                continue;
+            }
+
+            self.enqueue_external_tx_borrowed(*frame);
+        }
+
+        for target_vm in local_targets {
+            self.deliver_borrowed_batch_to_vm(source_vm, target_vm, frames);
+        }
+    }
+
+    fn local_unicast_target(&self, source_vm: VmId, dst_mac: Option<[u8; 6]>) -> Option<VmId> {
+        let target_vm = self.mac_to_vm.get(&dst_mac?)?;
+        (*target_vm != source_vm).then_some(*target_vm)
+    }
+
+    fn frame_targets_vm(
+        &self,
+        source_vm: VmId,
+        target_vm: VmId,
+        frame: GuestPacketRef<'_>,
+    ) -> bool {
+        let dst_mac = ethernet_dst(frame.data);
+        self.local_unicast_target(source_vm, dst_mac) == Some(target_vm)
+            || (is_broadcast(dst_mac) && target_vm != source_vm)
+    }
+
+    fn deliver_borrowed_batch_to_vm(
+        &mut self,
+        source_vm: VmId,
+        target_vm: VmId,
+        frames: &[GuestPacketRef<'_>],
+    ) {
+        let selected: Vec<_> = frames
+            .iter()
+            .copied()
+            .filter(|frame| self.frame_targets_vm(source_vm, target_vm, *frame))
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+
+        let Some(vm) = self.vms.get(&target_vm) else {
+            let dropped_bytes = selected.iter().fold(0u64, |acc, frame| {
+                acc.saturating_add(frame.data.len() as u64)
+            });
+            self.stats.dropped_frames = self
+                .stats
+                .dropped_frames
+                .saturating_add(selected.len() as u64);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
+            return;
+        };
+        let (result, has_rx_interest, wake_snapshot_valid) = {
+            let mut backend = vm.backend.lock().unwrap();
+            let result = backend.push_packet_rx_batch(selected.iter().map(|frame| frame.data));
+            let wake_interest =
+                (result.delivered_frames > 0).then(|| backend.wake_interest_snapshot());
+            let wake_snapshot_valid = wake_interest.as_ref().map(|snapshot| snapshot.is_some());
+            let has_rx_interest = wake_interest
+                .flatten()
+                .is_some_and(|interest| interest.has_rx_interest());
+            (result, has_rx_interest, wake_snapshot_valid)
+        };
+        self.finish_rx_delivery(
+            target_vm,
+            result,
+            has_rx_interest,
+            wake_snapshot_valid,
+            true,
+        );
+    }
+
+    fn enqueue_external_tx_borrowed(&mut self, frame: GuestPacketRef<'_>) {
+        self.stats.external_copied_frames = self.stats.external_copied_frames.saturating_add(1);
+        self.stats.external_copied_bytes = self
+            .stats
+            .external_copied_bytes
+            .saturating_add(frame.data.len() as u64);
+        self.enqueue_external_tx(GuestPacketFrame::from_ref(frame));
     }
 
     fn enqueue_external_tx(&mut self, frame: GuestPacketFrame) {
@@ -300,19 +419,53 @@ impl PacketService {
             self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
             return;
         };
-        let (delivered, has_rx_interest, wake_snapshot_valid) = {
+        let (result, has_rx_interest, wake_snapshot_valid) = {
             let mut backend = vm.backend.lock().unwrap();
-            let delivered = backend.push_packet_rx(frame);
-            let wake_interest = delivered.then(|| backend.wake_interest_snapshot());
+            let result = backend.push_packet_rx_batch(core::iter::once(frame));
+            let wake_interest =
+                (result.delivered_frames > 0).then(|| backend.wake_interest_snapshot());
             let wake_snapshot_valid = wake_interest.as_ref().map(|snapshot| snapshot.is_some());
             let has_rx_interest = wake_interest
                 .flatten()
                 .is_some_and(|interest| interest.has_rx_interest());
-            (delivered, has_rx_interest, wake_snapshot_valid)
+            (result, has_rx_interest, wake_snapshot_valid)
         };
-        if delivered {
-            self.stats.vm_rx_frames = self.stats.vm_rx_frames.saturating_add(1);
-            self.stats.vm_rx_bytes = self.stats.vm_rx_bytes.saturating_add(frame.len() as u64);
+        self.finish_rx_delivery(vm_id, result, has_rx_interest, wake_snapshot_valid, false);
+    }
+
+    fn finish_rx_delivery(
+        &mut self,
+        vm_id: VmId,
+        result: PacketRxBatchStats,
+        has_rx_interest: bool,
+        wake_snapshot_valid: Option<bool>,
+        count_borrowed_local: bool,
+    ) {
+        if result.delivered_frames > 0 {
+            self.stats.rx_batch_calls = self.stats.rx_batch_calls.saturating_add(1);
+            self.stats.rx_batch_frames = self
+                .stats
+                .rx_batch_frames
+                .saturating_add(result.delivered_frames as u64);
+            self.stats.rx_batch_max = self.stats.rx_batch_max.max(result.delivered_frames as u64);
+            self.stats.vm_rx_frames = self
+                .stats
+                .vm_rx_frames
+                .saturating_add(result.delivered_frames as u64);
+            self.stats.vm_rx_bytes = self
+                .stats
+                .vm_rx_bytes
+                .saturating_add(result.delivered_bytes);
+            if count_borrowed_local {
+                self.stats.borrowed_local_frames = self
+                    .stats
+                    .borrowed_local_frames
+                    .saturating_add(result.delivered_frames as u64);
+                self.stats.borrowed_local_bytes = self
+                    .stats
+                    .borrowed_local_bytes
+                    .saturating_add(result.delivered_bytes);
+            }
             if has_rx_interest {
                 self.request_wake(vm_id, WAKE_REASON_RX);
             } else if wake_snapshot_valid == Some(true) {
@@ -321,9 +474,16 @@ impl PacketService {
                 self.stats.wake_interest_invalid_snapshots =
                     self.stats.wake_interest_invalid_snapshots.saturating_add(1);
             }
-        } else {
-            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
-            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
+        }
+        if result.dropped_frames > 0 {
+            self.stats.dropped_frames = self
+                .stats
+                .dropped_frames
+                .saturating_add(result.dropped_frames);
+            self.stats.dropped_bytes = self
+                .stats
+                .dropped_bytes
+                .saturating_add(result.dropped_bytes);
         }
     }
 
@@ -343,6 +503,12 @@ impl PacketService {
 fn ethernet_dst(frame: &[u8]) -> Option<[u8; 6]> {
     let dst = frame.get(0..6)?;
     Some([dst[0], dst[1], dst[2], dst[3], dst[4], dst[5]])
+}
+
+fn push_unique(targets: &mut Vec<VmId>, vm_id: VmId) {
+    if !targets.contains(&vm_id) {
+        targets.push(vm_id);
+    }
 }
 
 fn ethernet_ethertype(frame: &[u8]) -> Option<u16> {
@@ -591,6 +757,77 @@ mod tests {
         assert_eq!(stats.wake_callbacks, 1);
         assert_eq!(stats.wake_callbacks_coalesced, 0);
         assert_eq!(sorted_wake_requests(&mut service), vec![1]);
+    }
+
+    #[test]
+    fn polling_guest_tx_uses_borrowed_local_batch() {
+        let mut service = PacketService::default();
+        let mac_a = [2, 0, 0, 0, 0, 2];
+        let mac_b = [2, 0, 0, 0, 0, 3];
+        let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
+        let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
+        set_wake_interest(&mut mem_b, 1, 0);
+
+        service
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .expect("register source VM");
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .expect("register target VM");
+
+        let first = ethernet_frame(mac_b, mac_a, 0x0800, 46);
+        let second = ethernet_frame(mac_b, mac_a, 0x0800, 64);
+        unsafe {
+            let base = mem_a.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(
+                first.as_ptr(),
+                base.add(hyperflux_common::NET_PACKET_ARENA_OFFSET as usize),
+                first.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                second.as_ptr(),
+                base.add(
+                    hyperflux_common::NET_PACKET_ARENA_OFFSET as usize
+                        + hyperflux_common::NET_PACKET_BUF_SIZE,
+                ),
+                second.len(),
+            );
+            let desc = base
+                .add(hyperflux_common::NET_TX_DESC_SLOTS_OFFSET as usize)
+                .cast::<hyperflux_common::NetPacketDesc>();
+            std::ptr::write(
+                desc,
+                hyperflux_common::NetPacketDesc {
+                    buf_idx: 0,
+                    len: first.len() as u16,
+                    ..hyperflux_common::NetPacketDesc::empty()
+                },
+            );
+            std::ptr::write(
+                desc.add(1),
+                hyperflux_common::NetPacketDesc {
+                    buf_idx: 1,
+                    len: second.len() as u16,
+                    ..hyperflux_common::NetPacketDesc::empty()
+                },
+            );
+            let ring = base
+                .add(hyperflux_common::NET_TX_QUEUE_OFFSET as usize)
+                .cast::<hyperflux_common::NetQueueHeader>();
+            (*ring).head = 2;
+        }
+
+        service.poll_once(8);
+        let stats = service.stats();
+
+        assert_eq!(stats.vm_tx_frames, 2);
+        assert_eq!(stats.local_switch_frames, 2);
+        assert_eq!(stats.borrowed_local_frames, 2);
+        assert_eq!(stats.rx_batch_calls, 1);
+        assert_eq!(stats.rx_batch_max, 2);
+        assert_eq!(stats.external_copied_frames, 0);
+        assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(sorted_wake_requests(&mut service), vec![2]);
     }
 
     #[test]

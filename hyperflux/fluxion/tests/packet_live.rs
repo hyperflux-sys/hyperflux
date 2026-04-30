@@ -30,10 +30,28 @@ const LISTENER_TO_HOST_SEED: u8 = 0xc1;
 
 struct FluxionChild {
     child: Child,
+    socket_path: PathBuf,
 }
 
 impl Drop for FluxionChild {
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+
+        let _ = send_command_with_timeout(
+            &self.socket_path,
+            &ApiCommand::Shutdown,
+            Duration::from_secs(5),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -111,6 +129,7 @@ fn spawn_fluxion(socket_path: &Path, iface: &str) -> FluxionChild {
 
     FluxionChild {
         child: cmd.spawn().expect("spawn fluxion with dpdk-net"),
+        socket_path: socket_path.to_path_buf(),
     }
 }
 

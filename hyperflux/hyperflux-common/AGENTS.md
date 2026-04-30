@@ -165,7 +165,7 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
 
 **Constants:**
-- `NET_ABI_VERSION = 1`
+- `NET_ABI_VERSION = 2`
 - `NET_REGION_SIZE = 2MB`
 - `NET_QUEUE_SHARDS = 1` for the first cut
 - `NET_DESC_RING_LEN = 256`
@@ -176,7 +176,7 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 
 **Structs:**
 - `NetRegionHeader` - ABI/version/offset metadata for the whole net region
-- `NetDeviceConfig` / `NetDeviceStatus` - packet-device config and guest/host counters
+- `NetDeviceConfig` / `NetDeviceStatus` - packet-device config, ring counters, and Packet TX doorbell/suppression counters
 - `NetQueueHeader` - generic ring header (`head`, `tail`, `size`, `flags`)
 - `NetCommand` - guest→host cold-path commands (`Connect`, `Bind`, `Listen`, `Accept`, `Close`, `Shutdown`)
 - `NetCompletion` - host→guest replies keyed by `seq`

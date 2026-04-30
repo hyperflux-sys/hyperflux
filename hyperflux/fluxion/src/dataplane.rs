@@ -240,6 +240,9 @@ pub struct Dataplane {
     /// Optional DPDK packet backend for Packet external I/O.
     #[cfg(feature = "dpdk-net")]
     pub dpdk_backend: Option<DpdkBackend>,
+    /// Set by the control-plane Shutdown command so production daemons can
+    /// unwind owned resources instead of being killed by orchestration scripts.
+    pub shutdown_requested: bool,
     #[cfg(any(test, feature = "testing"))]
     pub test_hooks: DataplaneTestHooks,
     /// Test-only stop flag. Set to `true` to break out of `run()`.
@@ -377,6 +380,7 @@ impl Dataplane {
             packet_service: PacketService::default(),
             #[cfg(feature = "dpdk-net")]
             dpdk_backend: config.dpdk_backend,
+            shutdown_requested: false,
             #[cfg(any(test, feature = "testing"))]
             test_hooks: DataplaneTestHooks::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -585,18 +589,16 @@ impl Dataplane {
         }
     }
 
-    /// The main polling loop. Runs forever on the dataplane core.
-    ///
-    /// # Production version (-> !)
+    /// The main polling loop. Runs on the dataplane core until a Shutdown
+    /// command is received.
     ///
     /// 1. Process control commands (non-blocking)
     /// 2. Read metrics from all VMs (volatile reads from shm)
     /// 3. Run orchestrator policy
     /// 4. Actuate decisions
     #[cfg(not(any(test, feature = "testing")))]
-    pub fn run(&mut self) -> ! {
+    pub fn run(&mut self) {
         self.run_loop();
-        unreachable!("dataplane run_loop returned in production build")
     }
 
     /// Test version of `run()`: returns `()` so test threads can join cleanly.
@@ -618,6 +620,9 @@ impl Dataplane {
         loop {
             // 1. Process control commands (non-blocking drain)
             self.process_control_commands();
+            if self.shutdown_requested {
+                break;
+            }
 
             // 1b. Record reactor wake requests. Admission is scheduler-owned:
             // these requests become normal VmMetrics pressure below instead of
@@ -690,7 +695,6 @@ impl Dataplane {
             }
         }
 
-        #[cfg(any(test, feature = "testing"))]
         self.shutdown_all_vms_for_teardown();
     }
 
@@ -767,7 +771,13 @@ impl Dataplane {
             } => self.cmd_wake(vm_id, vcpu_id, core_id),
             ApiCommand::SerialOutput { vm_id } => self.cmd_serial_output(vm_id),
             ApiCommand::BenchMetrics { vm_id } => self.cmd_bench_metrics(vm_id),
+            ApiCommand::Shutdown => self.cmd_shutdown(),
         }
+    }
+
+    fn cmd_shutdown(&mut self) -> ApiResponse {
+        self.shutdown_requested = true;
+        ApiResponse::ok("shutdown requested")
     }
 
     #[doc(hidden)]
@@ -1287,6 +1297,8 @@ impl Dataplane {
                     "tx_ring_high_water": status.tx_ring_high_water,
                     "rx_ring_high_water": status.rx_ring_high_water,
                     "last_error": status.last_error,
+                    "tx_doorbells_suppressed": status.tx_doorbells_suppressed,
+                    "tx_doorbells": status.tx_doorbells,
                 }))
             })
             .collect();
@@ -1313,7 +1325,7 @@ impl Dataplane {
         });
         #[cfg(not(feature = "dpdk-net"))]
         let dpdk_stats = serde_json::Value::Null;
-        let packet_service = serde_json::json!({
+        let mut packet_service = serde_json::json!({
             "poll_calls": packet_stats.poll_calls,
             "vm_tx_drain_nonempty_calls": packet_stats.vm_tx_drain_nonempty_calls,
             "vm_tx_budget_exhausted": packet_stats.vm_tx_budget_exhausted,
@@ -1354,6 +1366,36 @@ impl Dataplane {
             "last_dropped_dst_mac": packet_stats.last_dropped_dst_mac.map(format_mac),
             "last_dropped_ethertype": packet_stats.last_dropped_ethertype,
         });
+        if let Some(object) = packet_service.as_object_mut() {
+            object.insert(
+                "borrowed_local_frames".to_string(),
+                serde_json::json!(packet_stats.borrowed_local_frames),
+            );
+            object.insert(
+                "borrowed_local_bytes".to_string(),
+                serde_json::json!(packet_stats.borrowed_local_bytes),
+            );
+            object.insert(
+                "rx_batch_calls".to_string(),
+                serde_json::json!(packet_stats.rx_batch_calls),
+            );
+            object.insert(
+                "rx_batch_frames".to_string(),
+                serde_json::json!(packet_stats.rx_batch_frames),
+            );
+            object.insert(
+                "rx_batch_max".to_string(),
+                serde_json::json!(packet_stats.rx_batch_max),
+            );
+            object.insert(
+                "external_copied_frames".to_string(),
+                serde_json::json!(packet_stats.external_copied_frames),
+            );
+            object.insert(
+                "external_copied_bytes".to_string(),
+                serde_json::json!(packet_stats.external_copied_bytes),
+            );
+        }
         let runtime_deadlines = serde_json::json!({
             "due_observations": self.runtime_timer_due_observations,
             "wake_enqueues": self.runtime_timer_wake_enqueues,
@@ -1603,7 +1645,6 @@ impl Dataplane {
         }
     }
 
-    #[cfg(any(test, feature = "testing"))]
     fn shutdown_all_vms_for_teardown(&mut self) {
         let mut drained = Vec::new();
         std::mem::swap(&mut drained, &mut self.vms);

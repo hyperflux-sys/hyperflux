@@ -19,6 +19,9 @@ just bench-packet-live-repeat
 just bench-packet-live-throughput-repeat
 ```
 
+Throughput-oriented wrappers run release host binaries by default. Smoke
+wrappers keep the faster debug build path for quick development checks.
+
 Each run writes:
 
 - `raw_samples.jsonl`: one RTT, throughput, or zero-core sample per line.

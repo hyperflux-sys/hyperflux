@@ -13,6 +13,7 @@ DPDK_BUILD_SCRIPT="${WORKSPACE_DIR}/scripts/build-dpdk.sh"
 HOST_IFACE="${HF_PACKET_HOST_IFACE:-hf-pkt-host}"
 DPDK_IFACE="${HF_PACKET_DPDK_IFACE:-hf-pkt-dpdk}"
 HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
+BUILD_PROFILE="${HF_PACKET_BENCH_PROFILE:-release}"
 
 note() {
   echo "[packet-net-live] $*" >&2
@@ -107,16 +108,27 @@ if command -v ethtool >/dev/null; then
   run_root ethtool -K "${DPDK_IFACE}" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
 fi
 
-note "building fluxion with dpdk-net"
+if [[ "${BUILD_PROFILE}" != "release" && "${BUILD_PROFILE}" != "debug" ]]; then
+  die "HF_PACKET_BENCH_PROFILE must be 'release' or 'debug'"
+fi
+
+PROFILE_ARGS=()
+PROFILE_DIR="debug"
+if [[ "${BUILD_PROFILE}" == "release" ]]; then
+  PROFILE_ARGS+=(--release)
+  PROFILE_DIR="release"
+fi
+
+note "building fluxion with dpdk-net (${BUILD_PROFILE})"
 cd "${WORKSPACE_DIR}"
-PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" cargo build -p fluxion --features dpdk-net
+PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" cargo build -p fluxion --features dpdk-net "${PROFILE_ARGS[@]}"
 
-note "building packet-net benchmark driver"
+note "building packet-net benchmark driver (${BUILD_PROFILE})"
 cd "${REPO_ROOT}"
-cargo build --manifest-path eval/packet-net/Cargo.toml
+cargo build --manifest-path eval/packet-net/Cargo.toml "${PROFILE_ARGS[@]}"
 
-BENCH_BIN="${REPO_ROOT}/eval/packet-net/target/debug/packet-net-bench"
-FLUXION_BIN="${WORKSPACE_DIR}/target/debug/fluxion"
+BENCH_BIN="${REPO_ROOT}/eval/packet-net/target/${PROFILE_DIR}/packet-net-bench"
+FLUXION_BIN="${WORKSPACE_DIR}/target/${PROFILE_DIR}/fluxion"
 BENCH_SMOKE_ARGS=()
 if [[ "${HF_PACKET_BENCH_SMOKE:-1}" != "0" ]]; then
   BENCH_SMOKE_ARGS+=(--smoke)

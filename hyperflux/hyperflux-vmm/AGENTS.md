@@ -89,7 +89,7 @@ Passive shared-memory network backend for FluxOS VMs plus host reactor utilities
 - `NetBackend::new_with_config(..., VmNetConfig)` - Seed `HostSocket` or `Packet` device metadata before guest boot
 - `process_command_ring()` - Drain guest cold-path commands from the command ring
 - `drain_tx()` - Read guest TX descriptors and send via host TCP sockets
-- `drain_packet_tx()` / `push_packet_rx()` - Packet-mode Ethernet frame movement between guest rings and Fluxion's packet service
+- `drain_packet_tx_borrowed()` / `push_packet_rx_batch()` - hot Packet-mode Ethernet frame movement; local switching borrows source VM packet slots and batches the single isolation-boundary copy into target RX rings. `drain_packet_tx()` / `push_packet_rx()` remain convenience wrappers for tests and compatibility.
 - `flush_reactor_housekeeping()` - Push pending RX data and completions into guest-visible rings
 - `registered_fds()` / `handle_ready_fd(fd, events)` - Expose readiness-driven host I/O to the reactor
 - `handles_port(port)` / `handle_io_out(port, data)` - Handle guest doorbell/control kicks

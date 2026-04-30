@@ -24,10 +24,11 @@ use core::sync::atomic::{self, AtomicU8, AtomicU64, Ordering};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
     NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_MAX_CONNS,
-    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX,
-    NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry,
-    NetDesc, NetDeviceConfig, NetDeviceState, NetDeviceStatus, NetError, NetMode, NetPacketDesc,
-    NetQueueHeader, NetRegionHeader, NetWakeInterest, layout::net_region_base,
+    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_RX_PACKET_BASE_IDX, NET_RX_PACKET_SLOTS,
+    NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand,
+    NetCompletion, NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceState,
+    NetDeviceStatus, NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader,
+    NetWakeInterest, layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -136,14 +137,22 @@ const PACKET_DEVICE_MAX_BURST: usize = (NET_DESC_RING_LEN as usize) / 2;
 
 /// Keep enough TCP data in flight to amortize zero-core wake and same-host
 /// switching latency. 16 KiB made bulk throughput sensitive to one wake cycle.
-const PACKET_TCP_BUFFER_BYTES: usize = 64 * 1024;
+const PACKET_TCP_BUFFER_BYTES: usize = 256 * 1024;
 
 struct SharedMemRxToken {
-    data: Vec<u8>,
+    ring: *mut NetQueueHeader,
+    tail: u32,
+    size: u32,
+    data: *const u8,
+    len: usize,
+    released: bool,
 }
 
 struct SharedMemTxToken {
+    ring: *mut NetQueueHeader,
     slot: u32,
+    size: u32,
+    data: *mut u8,
 }
 
 impl Device for SharedMemDevice {
@@ -160,13 +169,13 @@ impl Device for SharedMemDevice {
         &mut self,
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let rx = pop_packet_rx_frame()?;
-        let tx = reserve_packet_tx_slot()?;
-        Some((SharedMemRxToken { data: rx }, SharedMemTxToken { slot: tx }))
+        let rx = reserve_packet_rx_token()?;
+        let tx = reserve_packet_tx_token()?;
+        Some((rx, tx))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        reserve_packet_tx_slot().map(|slot| SharedMemTxToken { slot })
+        reserve_packet_tx_token()
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -179,11 +188,14 @@ impl Device for SharedMemDevice {
 }
 
 impl RxToken for SharedMemRxToken {
-    fn consume<R, F>(self, f: F) -> R
+    fn consume<R, F>(mut self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.data)
+        let data = unsafe { core::slice::from_raw_parts(self.data, self.len) };
+        let result = f(data);
+        self.release();
+        result
     }
 }
 
@@ -193,10 +205,30 @@ impl TxToken for SharedMemTxToken {
         F: FnOnce(&mut [u8]) -> R,
     {
         let tx_len = len.min(NET_PACKET_BUF_SIZE);
-        let mut buf = vec![0u8; tx_len];
-        let result = f(&mut buf);
-        publish_packet_tx_slot(self.slot, &buf);
+        let buf = unsafe { core::slice::from_raw_parts_mut(self.data, tx_len) };
+        let result = f(buf);
+        publish_packet_tx_slot(self.ring, self.slot, self.size, tx_len);
         result
+    }
+}
+
+impl SharedMemRxToken {
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        let next_tail = (self.tail + 1) & (self.size - 1);
+        atomic::fence(Ordering::Release);
+        unsafe {
+            ptr::write_volatile(&mut (*self.ring).tail, next_tail);
+        }
+        self.released = true;
+    }
+}
+
+impl Drop for SharedMemRxToken {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -618,6 +650,14 @@ fn device_status_ptr() -> *mut NetDeviceStatus {
     (net_base() + NET_DEVICE_STATUS_OFFSET) as *mut NetDeviceStatus
 }
 
+fn increment_device_status(update: impl FnOnce(&mut NetDeviceStatus)) {
+    unsafe {
+        let mut status = ptr::read_volatile(device_status_ptr());
+        update(&mut status);
+        ptr::write_volatile(device_status_ptr(), status);
+    }
+}
+
 #[inline]
 fn wake_interest_ptr() -> *mut NetWakeInterest {
     (net_base() + NET_WAKE_INTEREST_OFFSET) as *mut NetWakeInterest
@@ -797,10 +837,14 @@ fn ipv4_from_u32(value: u32) -> Ipv4Address {
     )
 }
 
-fn pop_packet_rx_frame() -> Option<Vec<u8>> {
+fn reserve_packet_rx_token() -> Option<SharedMemRxToken> {
     let ring = rx_ring_header();
     let head = unsafe { ptr::read_volatile(&(*ring).head) };
     let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+    let size = unsafe { ptr::read_volatile(&(*ring).size) };
+    if size == 0 || !size.is_power_of_two() || head >= size || tail >= size {
+        return None;
+    }
     if head == tail {
         return None;
     }
@@ -808,44 +852,52 @@ fn pop_packet_rx_frame() -> Option<Vec<u8>> {
     atomic::fence(Ordering::Acquire);
     let desc = unsafe { ptr::read_volatile(rx_packet_desc_slot(tail)) };
     let len = (desc.len as usize).min(NET_PACKET_BUF_SIZE);
-    let mut data = vec![0u8; len];
-    if len > 0 {
+    if desc.buf_idx < NET_RX_PACKET_BASE_IDX
+        || desc.buf_idx >= NET_RX_PACKET_BASE_IDX + NET_RX_PACKET_SLOTS
+        || desc.len as usize > NET_PACKET_BUF_SIZE
+    {
+        let next_tail = (tail + 1) & (size - 1);
         unsafe {
-            core::ptr::copy_nonoverlapping(packet_buf_ptr(desc.buf_idx), data.as_mut_ptr(), len);
+            ptr::write_volatile(&mut (*ring).tail, next_tail);
         }
+        increment_device_status(|status| {
+            status.rx_drops = status.rx_drops.saturating_add(1);
+            status.last_error = NetError::InvalidArg as u32;
+        });
+        return None;
     }
-
-    let size = unsafe { ptr::read_volatile(&(*ring).size) };
-    let next_tail = (tail + 1) & (size - 1);
-    unsafe {
-        ptr::write_volatile(&mut (*ring).tail, next_tail);
-    }
-    Some(data)
+    Some(SharedMemRxToken {
+        ring,
+        tail,
+        size,
+        data: packet_buf_ptr(desc.buf_idx),
+        len,
+        released: false,
+    })
 }
 
-fn reserve_packet_tx_slot() -> Option<u32> {
+fn reserve_packet_tx_token() -> Option<SharedMemTxToken> {
     let ring = tx_ring_header();
     let head = unsafe { ptr::read_volatile(&(*ring).head) };
     let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
     let size = unsafe { ptr::read_volatile(&(*ring).size) };
+    if size == 0 || !size.is_power_of_two() || head >= size || tail >= size {
+        return None;
+    }
     let next_head = (head + 1) & (size - 1);
     if next_head == tail {
         return None;
     }
-    Some(head)
+    Some(SharedMemTxToken {
+        ring,
+        slot: head,
+        size,
+        data: packet_buf_ptr(head),
+    })
 }
 
-fn publish_packet_tx_slot(slot: u32, frame: &[u8]) {
-    let ring = tx_ring_header();
-    let size = unsafe { ptr::read_volatile(&(*ring).size) };
+fn publish_packet_tx_slot(ring: *mut NetQueueHeader, slot: u32, size: u32, len: usize) {
     let buf_idx = slot;
-    let len = frame.len().min(NET_PACKET_BUF_SIZE);
-    if len > 0 {
-        unsafe {
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), packet_buf_ptr(buf_idx), len);
-        }
-    }
-
     unsafe {
         ptr::write_volatile(
             tx_packet_desc_slot(slot),
@@ -858,7 +910,9 @@ fn publish_packet_tx_slot(slot: u32, frame: &[u8]) {
         atomic::fence(Ordering::Release);
         ptr::write_volatile(&mut (*ring).head, (slot + 1) & (size - 1));
     }
-    port_out_u16(NET_DOORBELL_PORT, 0);
+    increment_device_status(|status| {
+        status.tx_doorbells_suppressed = status.tx_doorbells_suppressed.saturating_add(1);
+    });
 }
 
 fn conn_index(conn_id: u32) -> Result<usize, NetError> {
@@ -1730,11 +1784,24 @@ pub fn poll() -> bool {
     with_packet_stack(|stack| Ok(stack.poll())).unwrap_or(false)
 }
 
-pub(crate) fn active_poll_for_waiters(tsc_khz: u64) -> bool {
-    if !packet_waiter_interest_active() {
+fn packet_rx_pending() -> bool {
+    if !packet_mode_active() {
         return false;
     }
+    let ring = rx_ring_header();
+    let head = unsafe { ptr::read_volatile(&(*ring).head) };
+    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+    head != tail
+}
 
+fn packet_progress_interest_active() -> bool {
+    packet_waiter_interest_active() || packet_rx_pending() || has_due_timer()
+}
+
+pub(crate) fn active_poll_for_progress(tsc_khz: u64) -> bool {
+    if !packet_progress_interest_active() {
+        return false;
+    }
     let budget_cycles = PACKET_ACTIVE_POLL_US
         .saturating_mul(tsc_khz)
         .saturating_div(1_000)
@@ -1743,7 +1810,7 @@ pub(crate) fn active_poll_for_waiters(tsc_khz: u64) -> bool {
     let mut made_progress = false;
     loop {
         made_progress |= poll();
-        if !packet_waiter_interest_active() || has_due_timer() {
+        if !packet_progress_interest_active() {
             break;
         }
         if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {

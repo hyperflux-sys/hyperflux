@@ -26,7 +26,7 @@ pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 pub const NET_REGION_SIZE: u64 = 0x20_0000;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 1;
+pub const NET_ABI_VERSION: u32 = 2;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -317,7 +317,12 @@ pub struct NetDeviceStatus {
     pub tx_ring_high_water: u32,
     pub rx_ring_high_water: u32,
     pub last_error: u32,
-    pub _reserved: [u8; 44],
+    /// Packet-mode TX frames published without an I/O-port doorbell.
+    pub tx_doorbells_suppressed: u64,
+    /// Packet-mode TX doorbells observed by the host. Should stay zero on the
+    /// polled Packet path; HostSocket still uses the doorbell port.
+    pub tx_doorbells: u64,
+    pub _reserved: [u8; 24],
 }
 
 impl NetDeviceStatus {
@@ -338,7 +343,9 @@ impl NetDeviceStatus {
             tx_ring_high_water: 0,
             rx_ring_high_water: 0,
             last_error: NetError::Success as u32,
-            _reserved: [0u8; 44],
+            tx_doorbells_suppressed: 0,
+            tx_doorbells: 0,
+            _reserved: [0u8; 24],
         }
     }
 

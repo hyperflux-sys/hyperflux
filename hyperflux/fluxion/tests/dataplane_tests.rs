@@ -215,6 +215,7 @@ fn test_dataplane_with_optional_kflux(
             park_wait_timeout,
             ..DataplaneTestHooks::default()
         },
+        shutdown_requested: false,
         stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         host_tsc_khz: test_tsc(),
         warm_pool: fluxion::warm_pool::WarmPool::new(

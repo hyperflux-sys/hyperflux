@@ -1751,7 +1751,7 @@ impl Scheduler {
                     && self.sleep_head.is_null()
                     && !crate::net::has_due_timer()
                 {
-                    crate::net::active_poll_for_waiters(self.tsc_khz);
+                    crate::net::active_poll_for_progress(self.tsc_khz);
                     if !self.check_idle() || crate::net::has_due_timer() {
                         continue;
                     }

@@ -246,7 +246,9 @@ fn main() {
         info!(core = dp_core, "Dataplane thread pinned");
     }
 
-    // 9. Enter the dataplane loop (never returns)
+    // 9. Enter the dataplane loop. This normally runs until the process is
+    // terminated, but benchmark/live harnesses can request graceful shutdown
+    // so owned resources such as DPDK ports are dropped cleanly.
     //
     // Three tunables can be overridden via environment variables for the
     // policy sweep (`eval/scenarios/scripts/sweep-policy.sh`).

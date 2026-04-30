@@ -199,11 +199,11 @@ bench-packet-repeat repeat="3":
 
 # Run the full non-root Packet networking benchmark over HostSocket + same-host Packet.
 bench-packet:
-  {{ repo_root }}/eval/run.sh packet-net full host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all
+  {{ repo_root }}/eval/run.sh packet-net full host-packet -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode all
 
 # Run repeated throughput-focused same-host Packet benchmarks with RTT disabled.
 bench-packet-throughput-repeat repeat="3" bulk="8388608":
-  {{ repo_root }}/eval/run.sh packet-net throughput-repeat packet-same-host -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
+  {{ repo_root }}/eval/run.sh packet-net throughput-repeat packet-same-host -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
 
 # Run a privileged Packet networking benchmark against DPDK AF_PACKET.
 bench-packet-live:
