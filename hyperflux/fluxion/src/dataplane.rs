@@ -624,6 +624,7 @@ impl Dataplane {
             // grabbing a free core ahead of the allocator.
             self.packet_service.poll_once(64);
             self.poll_packet_backend();
+            self.process_packet_service_wake_requests();
             self.process_runtime_deadline_wakes();
             self.process_network_wake_events();
 
@@ -1294,12 +1295,29 @@ impl Dataplane {
             let stats = dpdk.stats();
             serde_json::json!({
                 "rx_frames": stats.rx_frames,
+                "rx_bytes": stats.rx_bytes,
+                "rx_bursts": stats.rx_bursts,
+                "rx_empty_bursts": stats.rx_empty_bursts,
+                "rx_full_bursts": stats.rx_full_bursts,
+                "rx_max_burst": stats.rx_max_burst,
+                "tx_attempted_frames": stats.tx_attempted_frames,
+                "tx_attempted_bytes": stats.tx_attempted_bytes,
                 "tx_frames": stats.tx_frames,
+                "tx_bytes": stats.tx_bytes,
+                "tx_bursts": stats.tx_bursts,
+                "tx_partial_bursts": stats.tx_partial_bursts,
+                "tx_full_bursts": stats.tx_full_bursts,
+                "tx_unsent_frames": stats.tx_unsent_frames,
+                "tx_max_burst": stats.tx_max_burst,
             })
         });
         #[cfg(not(feature = "dpdk-net"))]
         let dpdk_stats = serde_json::Value::Null;
         let packet_service = serde_json::json!({
+            "poll_calls": packet_stats.poll_calls,
+            "vm_tx_drain_nonempty_calls": packet_stats.vm_tx_drain_nonempty_calls,
+            "vm_tx_budget_exhausted": packet_stats.vm_tx_budget_exhausted,
+            "vm_tx_max_burst": packet_stats.vm_tx_max_burst,
             "vm_tx_frames": packet_stats.vm_tx_frames,
             "vm_rx_frames": packet_stats.vm_rx_frames,
             "vm_tx_bytes": packet_stats.vm_tx_bytes,
@@ -1316,11 +1334,16 @@ impl Dataplane {
             "external_tx_frames": packet_stats.external_tx_frames,
             "external_tx_bytes": packet_stats.external_tx_bytes,
             "external_tx_queue_high_water": packet_stats.external_tx_queue_high_water,
+            "external_tx_drain_calls": packet_stats.external_tx_drain_calls,
+            "external_tx_drain_nonempty_calls": packet_stats.external_tx_drain_nonempty_calls,
+            "external_tx_budget_exhausted": packet_stats.external_tx_budget_exhausted,
+            "external_tx_max_burst": packet_stats.external_tx_max_burst,
             "dropped_frames": packet_stats.dropped_frames,
             "dropped_bytes": packet_stats.dropped_bytes,
             "wake_callbacks": packet_stats.wake_callbacks,
             "rx_wake_callbacks": packet_stats.rx_wake_callbacks,
             "tx_space_wake_callbacks": packet_stats.tx_space_wake_callbacks,
+            "wake_callbacks_coalesced": packet_stats.wake_callbacks_coalesced,
             "rx_wake_suppressed": packet_stats.rx_wake_suppressed,
             "tx_space_wake_suppressed": packet_stats.tx_space_wake_suppressed,
             "wake_interest_invalid_snapshots": packet_stats.wake_interest_invalid_snapshots,
@@ -1534,6 +1557,12 @@ impl Dataplane {
             if self.pending_network_wakes.insert(self.vms[vm_idx].id) {
                 self.runtime_timer_wake_enqueues = self.runtime_timer_wake_enqueues.wrapping_add(1);
             }
+        }
+    }
+
+    fn process_packet_service_wake_requests(&mut self) {
+        for vm_id in self.packet_service.take_wake_requests() {
+            self.pending_network_wakes.insert(vm_id);
         }
     }
 

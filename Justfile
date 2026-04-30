@@ -193,13 +193,29 @@ test-packet-live:
 bench-packet-smoke:
   {{ repo_root }}/eval/run.sh packet-net smoke host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all --smoke
 
+# Run repeated short non-root Packet networking benchmarks and aggregate variance.
+bench-packet-repeat repeat="3":
+  {{ repo_root }}/eval/run.sh packet-net smoke-repeat host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all --smoke --repeat {{ repeat }}
+
 # Run the full non-root Packet networking benchmark over HostSocket + same-host Packet.
 bench-packet:
   {{ repo_root }}/eval/run.sh packet-net full host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all
 
+# Run repeated throughput-focused same-host Packet benchmarks with RTT disabled.
+bench-packet-throughput-repeat repeat="3" bulk="8388608":
+  {{ repo_root }}/eval/run.sh packet-net throughput-repeat packet-same-host -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
+
 # Run a privileged Packet networking benchmark against DPDK AF_PACKET.
 bench-packet-live:
   {{ repo_root }}/eval/run.sh packet-net live af-packet -- {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh
+
+# Run repeated privileged Packet networking benchmarks against DPDK AF_PACKET.
+bench-packet-live-repeat repeat="3":
+  {{ repo_root }}/eval/run.sh packet-net live-repeat af-packet -- {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }}
+
+# Run repeated throughput-focused AF_PACKET benchmarks with RTT disabled.
+bench-packet-live-throughput-repeat repeat="3" bulk="8388608":
+  {{ repo_root }}/eval/run.sh packet-net live-throughput-repeat af-packet -- env HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
 
 # Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
 test-fluxion-eager-live:

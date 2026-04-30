@@ -117,6 +117,10 @@ cargo build --manifest-path eval/packet-net/Cargo.toml
 
 BENCH_BIN="${REPO_ROOT}/eval/packet-net/target/debug/packet-net-bench"
 FLUXION_BIN="${WORKSPACE_DIR}/target/debug/fluxion"
+BENCH_SMOKE_ARGS=()
+if [[ "${HF_PACKET_BENCH_SMOKE:-1}" != "0" ]]; then
+  BENCH_SMOKE_ARGS+=(--smoke)
+fi
 
 note "running Packet AF_PACKET benchmark on ${DPDK_IFACE}"
 run_root env \
@@ -128,7 +132,7 @@ run_root env \
   "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" \
   "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
   "EVAL_RUN_DIR=${EVAL_RUN_DIR:-}" \
-  "${BENCH_BIN}" --mode packet-af-packet --smoke \
+  "${BENCH_BIN}" --mode packet-af-packet "${BENCH_SMOKE_ARGS[@]}" \
     --af-packet-iface "${DPDK_IFACE}" \
     --fluxion-bin "${FLUXION_BIN}" \
     "$@"

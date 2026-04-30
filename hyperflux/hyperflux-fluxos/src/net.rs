@@ -24,11 +24,10 @@ use core::sync::atomic::{self, AtomicU8, AtomicU64, Ordering};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
     NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_MAX_CONNS,
-    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_WAKE_INTEREST_OFFSET,
-    NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion,
-    NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceState, NetDeviceStatus,
-    NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
-    layout::net_region_base,
+    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX,
+    NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry,
+    NetDesc, NetDeviceConfig, NetDeviceState, NetDeviceStatus, NetError, NetMode, NetPacketDesc,
+    NetQueueHeader, NetRegionHeader, NetWakeInterest, layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -124,6 +123,12 @@ struct SharedMemDevice {
 /// bounded Caladan-style drain budget so bulk TCP progress batches without
 /// turning idle waits back into runnable spin.
 const PACKET_STACK_POLL_BUDGET: usize = 64;
+
+/// Caladan keeps a runtime core active for a tiny polling window before
+/// parking so I/O bursts can complete without one host wake per packet. Keep
+/// the same shape here, but gate it on explicit Packet waiter interest so idle
+/// VMs still cede promptly.
+const PACKET_ACTIVE_POLL_US: u64 = 2;
 
 /// smoltcp uses this value to cap TCP advertised windows. Advertising one
 /// packet made bulk transfers run as one-MSS-per-wake despite a 256-slot ring.
@@ -655,6 +660,18 @@ fn update_packet_wake_interest(bits: u32, arm: bool) {
     }
 }
 
+fn packet_waiter_interest_active() -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+
+    unsafe {
+        let interest = ptr::read_volatile(wake_interest_ptr());
+        interest.abi_version == NET_ABI_VERSION
+            && (interest.rx_waiters > 0 || interest.tx_waiters > 0)
+    }
+}
+
 struct PacketWakeInterestGuard {
     bits: u32,
 }
@@ -1114,8 +1131,7 @@ fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
             return Ok(TcpStream::packet(stream_id));
         }
 
-        let _interest =
-            PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
+        let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
         let observed = waiters.connect_ready.snapshot();
         let result = with_packet_stack(|stack| {
             stack.poll();
@@ -1144,9 +1160,11 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
     let mut sent = 0;
     let mut remaining = data;
     while !remaining.is_empty() {
-        let chunk_len = core::cmp::min(remaining.len(), NET_PACKET_BUF_SIZE);
+        // Let smoltcp's TCP segmenter batch the byte stream into MSS-sized
+        // frames. The shared packet-buffer size only constrains emitted
+        // Ethernet frames, not the amount of application data accepted here.
         loop {
-            match packet_stream_try_send(stream_id, &remaining[..chunk_len])? {
+            match packet_stream_try_send(stream_id, remaining)? {
                 Some(written) => {
                     sent += written;
                     remaining = &remaining[written..];
@@ -1156,7 +1174,7 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
                     let _interest =
                         PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
                     let observed = waiters.tx_ready.snapshot();
-                    match packet_stream_try_send(stream_id, &remaining[..chunk_len])? {
+                    match packet_stream_try_send(stream_id, remaining)? {
                         Some(written) => {
                             sent += written;
                             remaining = &remaining[written..];
@@ -1203,8 +1221,7 @@ fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError>
         match packet_stream_try_recv(stream_id, buf)? {
             Some(read) => return Ok(read),
             None => {
-                let _interest =
-                    PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
+                let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX);
                 let observed = waiters.rx_ready.snapshot();
                 match packet_stream_try_recv(stream_id, buf)? {
                     Some(read) => return Ok(read),
@@ -1274,8 +1291,7 @@ fn packet_listener_accept(listener_id: u32) -> Result<TcpStream, NetError> {
         match packet_listener_try_accept(listener_id)? {
             Some(stream) => return Ok(stream),
             None => {
-                let _interest =
-                    PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
+                let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX);
                 let observed = waiters.accept_ready.snapshot();
                 match packet_listener_try_accept(listener_id)? {
                     Some(stream) => return Ok(stream),
@@ -1712,6 +1728,30 @@ pub fn poll() -> bool {
         return false;
     }
     with_packet_stack(|stack| Ok(stack.poll())).unwrap_or(false)
+}
+
+pub(crate) fn active_poll_for_waiters(tsc_khz: u64) -> bool {
+    if !packet_waiter_interest_active() {
+        return false;
+    }
+
+    let budget_cycles = PACKET_ACTIVE_POLL_US
+        .saturating_mul(tsc_khz)
+        .saturating_div(1_000)
+        .max(1);
+    let start = crate::metrics::read_tsc_serialized();
+    let mut made_progress = false;
+    loop {
+        made_progress |= poll();
+        if !packet_waiter_interest_active() || has_due_timer() {
+            break;
+        }
+        if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    made_progress
 }
 
 pub(crate) fn has_due_timer() -> bool {

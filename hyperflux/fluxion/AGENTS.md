@@ -32,7 +32,7 @@ Unix socket control server:
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
 - `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
-- `Info.packet_service`, `Info.packet_vms`, and `Info.runtime_deadlines` expose Packet counters, per-VM ring high-water marks, drops, invalid descriptors, RX/TX-space wake callbacks, runtime timer wake enqueues, and DPDK-facing byte counters for the packet-net harness.
+- `Info.packet_service`, `Info.packet_vms`, and `Info.runtime_deadlines` expose Packet counters, per-VM ring high-water marks, drops, invalid descriptors, coalesced RX/TX-space wake requests, runtime timer wake enqueues, and DPDK-facing byte counters for the packet-net harness.
 - `Create` now accepts host-side scheduling knobs:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)
@@ -122,7 +122,7 @@ var points at another install.
 
 ## Key Design Decisions
 
-1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/callback rather than mutating VM state directly.
+1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/request publication rather than mutating VM state directly. Packet wake publication is scheduler-owned: PacketService coalesces RX/TX-space wake demand per VM, and the dataplane admits those requests through the normal external-wake path.
 2. **Caladan-inspired threading**: separate control, dataplane, and communication cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.

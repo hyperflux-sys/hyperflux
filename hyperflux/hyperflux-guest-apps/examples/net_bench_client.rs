@@ -192,11 +192,11 @@ fn run_bulk_phase(stream: &TcpStream, total: usize, chunk_size: usize) -> (u64, 
 
     let upload_start = time::Instant::now();
     send_pattern(stream, total, chunk_size, CLIENT_SEED);
-    let upload_ns = duration_ns(upload_start.elapsed());
 
     let mut ack = [0u8; 1];
     recv_exact(stream, &mut ack);
     assert_eq!(ack[0], BULK_UPLOAD_ACK);
+    let upload_ns = duration_ns(upload_start.elapsed());
     send_all(stream, &[BULK_DOWNLOAD_GO]);
 
     let download_start = time::Instant::now();

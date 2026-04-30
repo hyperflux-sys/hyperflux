@@ -34,7 +34,20 @@ unsafe extern "C" {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DpdkStats {
     pub rx_frames: u64,
+    pub rx_bytes: u64,
+    pub rx_bursts: u64,
+    pub rx_empty_bursts: u64,
+    pub rx_full_bursts: u64,
+    pub rx_max_burst: u64,
+    pub tx_attempted_frames: u64,
+    pub tx_attempted_bytes: u64,
     pub tx_frames: u64,
+    pub tx_bytes: u64,
+    pub tx_bursts: u64,
+    pub tx_partial_bursts: u64,
+    pub tx_full_bursts: u64,
+    pub tx_unsent_frames: u64,
+    pub tx_max_burst: u64,
 }
 
 pub struct DpdkBackend {
@@ -64,6 +77,20 @@ impl DpdkBackend {
         let mut frames = vec![DpdkFrame::default(); DPDK_BURST];
         let n = unsafe { hf_dpdk_rx_burst(frames.as_mut_ptr(), frames.len() as u16) } as usize;
         self.stats.rx_frames = self.stats.rx_frames.saturating_add(n as u64);
+        self.stats.rx_bursts = self.stats.rx_bursts.saturating_add(1);
+        self.stats.rx_max_burst = self.stats.rx_max_burst.max(n as u64);
+        if n == 0 {
+            self.stats.rx_empty_bursts = self.stats.rx_empty_bursts.saturating_add(1);
+        }
+        if n == DPDK_BURST {
+            self.stats.rx_full_bursts = self.stats.rx_full_bursts.saturating_add(1);
+        }
+        let rx_bytes = frames
+            .iter()
+            .take(n)
+            .map(|frame| frame.len as u64)
+            .sum::<u64>();
+        self.stats.rx_bytes = self.stats.rx_bytes.saturating_add(rx_bytes);
         frames
             .into_iter()
             .take(n)
@@ -81,7 +108,40 @@ impl DpdkBackend {
         }
         let sent =
             unsafe { hf_dpdk_tx_burst(dpdk_frames.as_ptr(), dpdk_frames.len() as u16) as usize };
+        let attempted = dpdk_frames.len();
+        let attempted_bytes = dpdk_frames
+            .iter()
+            .map(|frame| frame.len as u64)
+            .sum::<u64>();
+        let tx_bytes = dpdk_frames
+            .iter()
+            .take(sent)
+            .map(|frame| frame.len as u64)
+            .sum::<u64>();
+        if attempted > 0 {
+            self.stats.tx_bursts = self.stats.tx_bursts.saturating_add(1);
+            self.stats.tx_max_burst = self.stats.tx_max_burst.max(attempted as u64);
+            if attempted == DPDK_BURST {
+                self.stats.tx_full_bursts = self.stats.tx_full_bursts.saturating_add(1);
+            }
+            if sent < attempted {
+                self.stats.tx_partial_bursts = self.stats.tx_partial_bursts.saturating_add(1);
+            }
+        }
+        self.stats.tx_attempted_frames = self
+            .stats
+            .tx_attempted_frames
+            .saturating_add(attempted as u64);
+        self.stats.tx_attempted_bytes = self
+            .stats
+            .tx_attempted_bytes
+            .saturating_add(attempted_bytes);
         self.stats.tx_frames = self.stats.tx_frames.saturating_add(sent as u64);
+        self.stats.tx_bytes = self.stats.tx_bytes.saturating_add(tx_bytes);
+        self.stats.tx_unsent_frames = self
+            .stats
+            .tx_unsent_frames
+            .saturating_add(attempted.saturating_sub(sent) as u64);
         sent
     }
 

@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,7 +47,7 @@ impl Mode {
     }
 }
 
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(name = "packet-net-bench")]
 struct Args {
     #[arg(long, value_enum, default_value_t = Mode::All)]
@@ -55,6 +56,8 @@ struct Args {
     out: Option<PathBuf>,
     #[arg(long)]
     smoke: bool,
+    #[arg(long, default_value_t = 1)]
+    repeat: usize,
     #[arg(long, value_delimiter = ',', default_value = "8,64,512,1400")]
     payloads: Vec<usize>,
     #[arg(long, default_value_t = 1_000)]
@@ -157,6 +160,7 @@ struct RunArtifacts {
     info_before: BTreeMap<String, Value>,
     info_after: BTreeMap<String, Value>,
     packet_deltas: BTreeMap<String, Value>,
+    phase_deltas: Vec<Value>,
 }
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
@@ -175,7 +179,14 @@ impl Drop for FluxionChild {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let cfg = BenchConfig::from_args(&args);
+    if args.repeat > 1 {
+        return run_repeated(&args);
+    }
+    run_single(&args)
+}
+
+fn run_single(args: &Args) -> Result<()> {
+    let cfg = BenchConfig::from_args(args);
     let repo_root = repo_root()?;
     let out_dir = resolve_out_dir(&repo_root, args.out.as_deref(), args.mode)?;
     fs::create_dir_all(&out_dir)?;
@@ -187,10 +198,12 @@ fn main() -> Result<()> {
         Mode::PacketAfPacket => {
             let iface = args
                 .af_packet_iface
+                .clone()
                 .or_else(|| std::env::var("HF_PACKET_AF_PACKET_IFACE").ok())
                 .ok_or("set --af-packet-iface or HF_PACKET_AF_PACKET_IFACE")?;
             let fluxion_bin = args
                 .fluxion_bin
+                .clone()
                 .unwrap_or_else(|| repo_root.join("hyperflux/target/debug/fluxion"));
             run_packet_af_packet(
                 &repo_root,
@@ -208,6 +221,40 @@ fn main() -> Result<()> {
     }
 
     write_outputs(&out_dir, &artifacts)?;
+    Ok(())
+}
+
+fn run_repeated(args: &Args) -> Result<()> {
+    let repo_root = repo_root()?;
+    let out_dir = resolve_out_dir(&repo_root, args.out.as_deref(), args.mode)?;
+    fs::create_dir_all(&out_dir)?;
+
+    let mut runs = Vec::new();
+    for iteration in 1..=args.repeat {
+        let run_dir = out_dir.join(format!("repeat-{iteration:02}"));
+        let mut run_args = args.clone();
+        run_args.repeat = 1;
+        run_args.out = Some(run_dir.clone());
+        run_single(&run_args)?;
+
+        let summary_path = run_dir.join("summary.json");
+        let summary: Value = serde_json::from_slice(&fs::read(&summary_path)?)?;
+        runs.push(json!({
+            "iteration": iteration,
+            "dir": run_dir.strip_prefix(&out_dir).unwrap_or(&run_dir).display().to_string(),
+            "summary": summary,
+        }));
+    }
+
+    let summary = summarize_repeats(&runs);
+    fs::write(
+        out_dir.join("repeat-summary.json"),
+        serde_json::to_vec_pretty(&summary)?,
+    )?;
+    fs::write(
+        out_dir.join("repeat-summary.md"),
+        repeat_summary_markdown(&summary),
+    )?;
     Ok(())
 }
 
@@ -323,7 +370,10 @@ fn run_host_socket(
 }
 
 fn available_cores() -> Vec<usize> {
-    let affinity = VCpu::get_current_affinity().unwrap_or_else(|_| vec![0]);
+    static ORIGINAL_AFFINITY: OnceLock<Vec<usize>> = OnceLock::new();
+    let affinity = ORIGINAL_AFFINITY
+        .get_or_init(|| VCpu::get_current_affinity().unwrap_or_else(|_| vec![0]))
+        .clone();
     let reserved: Vec<usize> = affinity
         .iter()
         .copied()
@@ -381,6 +431,7 @@ fn run_packet_same_host(
         "net_bench_server: listening",
         Duration::from_secs(20),
     )?;
+    let phase_before = info_json_inproc(&daemon)?;
 
     let client_vm = create_packet_vm_inproc_with_guarantee(
         &daemon,
@@ -410,6 +461,15 @@ fn run_packet_same_host(
     artifacts
         .samples
         .extend(parse_guest_samples(mode, &client_serial)?);
+    let phase_after = info_json_inproc(&daemon)?;
+    record_phase_delta(
+        artifacts,
+        mode,
+        "guest_to_guest",
+        "rtt_throughput",
+        &phase_before,
+        &phase_after,
+    );
     write_serial(out_dir, mode, client_vm, &client_serial)?;
     write_serial(out_dir, mode, server_vm, &server_serial)?;
 
@@ -447,7 +507,8 @@ fn run_packet_zero_core_inproc(
         "net_bench_zero_core_server: listening",
         Duration::from_secs(20),
     )?;
-    let before_wake = packet_stat(&info_json_inproc(daemon)?, "wake_callbacks");
+    let phase_before = info_json_inproc(daemon)?;
+    let before_wake = packet_stat(&phase_before, "wake_callbacks");
     ensure_zero_core_inproc(daemon, server_vm)?;
 
     let client_vm =
@@ -481,6 +542,14 @@ fn run_packet_zero_core_inproc(
     if after_wake <= before_wake {
         return Err("zero-core packet benchmark did not increase wake_callbacks".into());
     }
+    record_phase_delta(
+        artifacts,
+        Mode::PacketSameHost.as_str(),
+        "guest_to_guest_zero_core",
+        "zero_core",
+        &phase_before,
+        &after_info,
+    );
     artifacts.samples.extend(parse_guest_samples(
         Mode::PacketSameHost.as_str(),
         &client_serial,
@@ -524,6 +593,7 @@ fn run_packet_af_packet(
         .info_before
         .insert(mode.to_string(), before.clone());
 
+    let phase_before = info_json_socket(&socket_path)?;
     let host_server = spawn_host_bench_server(
         format!("{HOST_PACKET_IP}:{BENCH_PORT}").parse()?,
         cfg.clone(),
@@ -556,6 +626,15 @@ fn run_packet_af_packet(
     artifacts
         .samples
         .extend(parse_guest_samples(mode, &client_serial)?);
+    let phase_after = info_json_socket(&socket_path)?;
+    record_phase_delta(
+        artifacts,
+        mode,
+        "guest_to_host_af_packet",
+        "rtt_throughput",
+        &phase_before,
+        &phase_after,
+    );
     write_serial(out_dir, mode, guest_client, &client_serial)?;
 
     let guest_server = create_packet_vm_socket_with_guarantee(
@@ -580,6 +659,7 @@ fn run_packet_af_packet(
         "net_bench_server: listening",
         Duration::from_secs(20),
     )?;
+    let phase_before = info_json_socket(&socket_path)?;
     let mut host_samples = run_host_client(
         mode,
         "host_to_guest_af_packet",
@@ -594,6 +674,15 @@ fn run_packet_af_packet(
         "net_bench_server: success",
         Duration::from_secs(120),
     )?;
+    let phase_after = info_json_socket(&socket_path)?;
+    record_phase_delta(
+        artifacts,
+        mode,
+        "host_to_guest_af_packet",
+        "rtt_throughput",
+        &phase_before,
+        &phase_after,
+    );
     write_serial(out_dir, mode, guest_server, &server_serial)?;
 
     run_packet_af_packet_guest_to_guest(&socket_path, repo_root, out_dir, cfg, artifacts)?;
@@ -647,6 +736,7 @@ fn run_packet_af_packet_guest_to_guest(
         "net_bench_server: listening",
         Duration::from_secs(20),
     )?;
+    let phase_before = info_json_socket(socket_path)?;
 
     let client_vm = create_packet_vm_socket_with_guarantee(
         socket_path,
@@ -681,6 +771,15 @@ fn run_packet_af_packet_guest_to_guest(
     artifacts
         .samples
         .extend(parse_guest_samples(mode, &client_serial)?);
+    let phase_after = info_json_socket(socket_path)?;
+    record_phase_delta(
+        artifacts,
+        mode,
+        "guest_to_guest_af_packet",
+        "rtt_throughput",
+        &phase_before,
+        &phase_after,
+    );
     write_serial(out_dir, mode, client_vm, &client_serial)?;
     write_serial(out_dir, mode, server_vm, &server_serial)?;
     Ok(())
@@ -712,6 +811,7 @@ fn run_packet_af_packet_zero_core(
         "net_bench_zero_core_server: listening",
         Duration::from_secs(20),
     )?;
+    let phase_before = info_json_socket(socket_path)?;
     ensure_zero_core_socket(socket_path, zero_server)?;
     let mut zero_samples = run_host_client(
         mode,
@@ -727,6 +827,15 @@ fn run_packet_af_packet_zero_core(
         "net_bench_zero_core_server: success",
         Duration::from_secs(60),
     )?;
+    let phase_after = info_json_socket(socket_path)?;
+    record_phase_delta(
+        artifacts,
+        mode,
+        "host_to_guest_zero_core_af_packet",
+        "zero_core",
+        &phase_before,
+        &phase_after,
+    );
     write_serial(out_dir, mode, zero_server, &zero_serial)?;
     Ok(())
 }
@@ -1187,6 +1296,11 @@ fn run_host_client(
     stream.write_all(&header)?;
     let upload_start = Instant::now();
     write_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, CLIENT_SEED)?;
+    let mut ack = [0u8; 1];
+    stream.read_exact(&mut ack)?;
+    if ack[0] != BULK_UPLOAD_ACK {
+        return Err("host benchmark client received invalid upload ack".into());
+    }
     samples.push(Sample {
         mode: mode.to_string(),
         flow: flow.to_string(),
@@ -1197,11 +1311,6 @@ fn run_host_client(
         bytes: Some(cfg.bulk_bytes as u64),
         duration_ns: elapsed_ns(upload_start),
     });
-    let mut ack = [0u8; 1];
-    stream.read_exact(&mut ack)?;
-    if ack[0] != BULK_UPLOAD_ACK {
-        return Err("host benchmark client received invalid upload ack".into());
-    }
     stream.write_all(&[BULK_DOWNLOAD_GO])?;
     let download_start = Instant::now();
     read_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, SERVER_SEED)?;
@@ -1333,7 +1442,15 @@ fn parse_guest_samples(mode: &str, serial: &str) -> Result<Vec<Sample>> {
 }
 
 fn packet_stat(info: &Value, key: &str) -> u64 {
-    info.get("packet_service")
+    stat_from_section(info, "packet_service", key)
+}
+
+fn dpdk_stat(info: &Value, key: &str) -> u64 {
+    stat_from_section(info, "dpdk", key)
+}
+
+fn stat_from_section(info: &Value, section: &str, key: &str) -> u64 {
+    info.get(section)
         .and_then(|stats| stats.get(key))
         .and_then(Value::as_u64)
         .unwrap_or(0)
@@ -1341,6 +1458,10 @@ fn packet_stat(info: &Value, key: &str) -> u64 {
 
 fn packet_delta(before: &Value, after: &Value) -> Value {
     let keys = [
+        "poll_calls",
+        "vm_tx_drain_nonempty_calls",
+        "vm_tx_budget_exhausted",
+        "vm_tx_max_burst",
         "vm_tx_frames",
         "vm_rx_frames",
         "vm_tx_bytes",
@@ -1357,11 +1478,16 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "external_tx_frames",
         "external_tx_bytes",
         "external_tx_queue_high_water",
+        "external_tx_drain_calls",
+        "external_tx_drain_nonempty_calls",
+        "external_tx_budget_exhausted",
+        "external_tx_max_burst",
         "dropped_frames",
         "dropped_bytes",
         "wake_callbacks",
         "rx_wake_callbacks",
         "tx_space_wake_callbacks",
+        "wake_callbacks_coalesced",
         "rx_wake_suppressed",
         "tx_space_wake_suppressed",
         "wake_interest_invalid_snapshots",
@@ -1378,6 +1504,57 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         after.get("packet_vms").cloned().unwrap_or(Value::Null),
     );
     Value::Object(map)
+}
+
+fn dpdk_delta(before: &Value, after: &Value) -> Value {
+    let keys = [
+        "rx_frames",
+        "rx_bytes",
+        "rx_bursts",
+        "rx_empty_bursts",
+        "rx_full_bursts",
+        "rx_max_burst",
+        "tx_attempted_frames",
+        "tx_attempted_bytes",
+        "tx_frames",
+        "tx_bytes",
+        "tx_bursts",
+        "tx_partial_bursts",
+        "tx_full_bursts",
+        "tx_unsent_frames",
+        "tx_max_burst",
+    ];
+    let mut map = serde_json::Map::new();
+    for key in keys {
+        map.insert(
+            key.to_string(),
+            json!(dpdk_stat(after, key).saturating_sub(dpdk_stat(before, key))),
+        );
+    }
+    Value::Object(map)
+}
+
+fn info_delta(before: &Value, after: &Value) -> Value {
+    json!({
+        "packet_service": packet_delta(before, after),
+        "dpdk": dpdk_delta(before, after),
+    })
+}
+
+fn record_phase_delta(
+    artifacts: &mut RunArtifacts,
+    mode: &str,
+    flow: &str,
+    phase: &str,
+    before: &Value,
+    after: &Value,
+) {
+    artifacts.phase_deltas.push(json!({
+        "mode": mode,
+        "flow": flow,
+        "phase": phase,
+        "delta": info_delta(before, after),
+    }));
 }
 
 fn write_serial(out_dir: &Path, mode: &str, vm_id: usize, serial: &str) -> Result<()> {
@@ -1408,6 +1585,385 @@ fn write_outputs(out_dir: &Path, artifacts: &RunArtifacts) -> Result<()> {
     )?;
     fs::write(out_dir.join("summary.md"), summary_markdown(&summary))?;
     Ok(())
+}
+
+const REPEAT_PACKET_KEYS: &[&str] = &[
+    "poll_calls",
+    "vm_tx_drain_nonempty_calls",
+    "vm_tx_budget_exhausted",
+    "vm_tx_max_burst",
+    "vm_tx_bytes",
+    "vm_rx_bytes",
+    "local_switch_bytes",
+    "external_rx_bytes",
+    "external_tx_bytes",
+    "external_tx_drain_nonempty_calls",
+    "external_tx_budget_exhausted",
+    "external_tx_max_burst",
+    "dropped_frames",
+    "wake_callbacks",
+    "rx_wake_callbacks",
+    "tx_space_wake_callbacks",
+    "wake_callbacks_coalesced",
+    "rx_wake_suppressed",
+    "tx_space_wake_suppressed",
+];
+
+const REPEAT_DPDK_KEYS: &[&str] = &[
+    "rx_frames",
+    "rx_bytes",
+    "rx_bursts",
+    "rx_empty_bursts",
+    "rx_full_bursts",
+    "rx_max_burst",
+    "tx_attempted_frames",
+    "tx_attempted_bytes",
+    "tx_frames",
+    "tx_bytes",
+    "tx_bursts",
+    "tx_partial_bursts",
+    "tx_full_bursts",
+    "tx_unsent_frames",
+    "tx_max_burst",
+];
+
+fn u64_distribution(values: &mut [u64]) -> Value {
+    let stats = percentile_stats(values);
+    json!({
+        "min": stats.min,
+        "p50": stats.p50,
+        "p90": stats.p90,
+        "p99": stats.p99,
+        "max": stats.max,
+    })
+}
+
+fn f64_distribution(values: &mut [f64]) -> Value {
+    if values.is_empty() {
+        return json!({
+            "min": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "max": 0.0,
+        });
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let idx = |pct: u64| -> usize {
+        let len = values.len();
+        (((len - 1) as u128 * pct as u128) / 100) as usize
+    };
+    json!({
+        "min": values[0],
+        "p50": values[idx(50)],
+        "p90": values[idx(90)],
+        "p99": values[idx(99)],
+        "max": values[values.len() - 1],
+    })
+}
+
+fn summarize_repeats(runs: &[Value]) -> Value {
+    let mut rtt_groups: BTreeMap<(String, String, u64, String), Vec<u64>> = BTreeMap::new();
+    let mut throughput_groups: BTreeMap<(String, String, String), Vec<f64>> = BTreeMap::new();
+    let mut zero_groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
+    let mut packet_groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
+    let mut phase_packet_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
+        BTreeMap::new();
+    let mut phase_dpdk_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
+        BTreeMap::new();
+
+    for run in runs {
+        let summary = &run["summary"];
+        if let Some(rows) = summary.get("rtt").and_then(Value::as_array) {
+            for row in rows {
+                let mode = row["mode"].as_str().unwrap_or("").to_string();
+                let flow = row["flow"].as_str().unwrap_or("").to_string();
+                let payload_len = row["payload_len"].as_u64().unwrap_or(0);
+                for metric in ["p50_ns", "p90_ns", "p99_ns", "max_ns"] {
+                    if let Some(value) = row[metric].as_u64() {
+                        rtt_groups
+                            .entry((mode.clone(), flow.clone(), payload_len, metric.to_string()))
+                            .or_default()
+                            .push(value);
+                    }
+                }
+            }
+        }
+        if let Some(rows) = summary.get("throughput").and_then(Value::as_array) {
+            for row in rows {
+                let mode = row["mode"].as_str().unwrap_or("").to_string();
+                let flow = row["flow"].as_str().unwrap_or("").to_string();
+                let direction = row["direction"].as_str().unwrap_or("").to_string();
+                if let Some(value) = row["mibps"].as_f64() {
+                    throughput_groups
+                        .entry((mode, flow, direction))
+                        .or_default()
+                        .push(value);
+                }
+            }
+        }
+        if let Some(rows) = summary.get("zero_core").and_then(Value::as_array) {
+            for row in rows {
+                let mode = row["mode"].as_str().unwrap_or("").to_string();
+                let flow = row["flow"].as_str().unwrap_or("").to_string();
+                if let Some(value) = row["zero_core_wake_to_read_upper_bound_ns"].as_u64() {
+                    zero_groups.entry((mode, flow)).or_default().push(value);
+                }
+            }
+        }
+        if let Some(modes) = summary.get("packet_deltas").and_then(Value::as_object) {
+            for (mode, delta) in modes {
+                for key in REPEAT_PACKET_KEYS {
+                    if let Some(value) = delta.get(*key).and_then(Value::as_u64) {
+                        packet_groups
+                            .entry((mode.clone(), (*key).to_string()))
+                            .or_default()
+                            .push(value);
+                    }
+                }
+            }
+        }
+        if let Some(rows) = summary.get("phase_deltas").and_then(Value::as_array) {
+            for row in rows {
+                let mode = row["mode"].as_str().unwrap_or("").to_string();
+                let flow = row["flow"].as_str().unwrap_or("").to_string();
+                let phase = row["phase"].as_str().unwrap_or("").to_string();
+                let packet = &row["delta"]["packet_service"];
+                for key in REPEAT_PACKET_KEYS {
+                    if let Some(value) = packet.get(*key).and_then(Value::as_u64) {
+                        phase_packet_groups
+                            .entry((
+                                mode.clone(),
+                                flow.clone(),
+                                phase.clone(),
+                                (*key).to_string(),
+                            ))
+                            .or_default()
+                            .push(value);
+                    }
+                }
+                let dpdk = &row["delta"]["dpdk"];
+                for key in REPEAT_DPDK_KEYS {
+                    if let Some(value) = dpdk.get(*key).and_then(Value::as_u64) {
+                        phase_dpdk_groups
+                            .entry((
+                                mode.clone(),
+                                flow.clone(),
+                                phase.clone(),
+                                (*key).to_string(),
+                            ))
+                            .or_default()
+                            .push(value);
+                    }
+                }
+            }
+        }
+    }
+
+    let rtt = rtt_groups
+        .into_iter()
+        .map(|((mode, flow, payload_len, metric), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "payload_len": payload_len,
+                "metric": metric,
+                "runs": values.len(),
+                "stats": u64_distribution(&mut values),
+            })
+        })
+        .collect::<Vec<_>>();
+    let throughput = throughput_groups
+        .into_iter()
+        .map(|((mode, flow, direction), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "direction": direction,
+                "runs": values.len(),
+                "stats_mibps": f64_distribution(&mut values),
+            })
+        })
+        .collect::<Vec<_>>();
+    let zero_core = zero_groups
+        .into_iter()
+        .map(|((mode, flow), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "runs": values.len(),
+                "stats_ns": u64_distribution(&mut values),
+            })
+        })
+        .collect::<Vec<_>>();
+    let packet_deltas = packet_groups
+        .into_iter()
+        .map(|((mode, key), mut values)| {
+            json!({
+                "mode": mode,
+                "key": key,
+                "runs": values.len(),
+                "stats": u64_distribution(&mut values),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut phase_deltas = phase_packet_groups
+        .into_iter()
+        .map(|((mode, flow, phase, key), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "phase": phase,
+                "section": "packet_service",
+                "key": key,
+                "runs": values.len(),
+                "stats": u64_distribution(&mut values),
+            })
+        })
+        .collect::<Vec<_>>();
+    phase_deltas.extend(phase_dpdk_groups.into_iter().map(
+        |((mode, flow, phase, key), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "phase": phase,
+                "section": "dpdk",
+                "key": key,
+                "runs": values.len(),
+                "stats": u64_distribution(&mut values),
+            })
+        },
+    ));
+
+    json!({
+        "run_count": runs.len(),
+        "runs": runs,
+        "rtt": rtt,
+        "throughput": throughput,
+        "zero_core": zero_core,
+        "packet_deltas": packet_deltas,
+        "phase_deltas": phase_deltas,
+    })
+}
+
+fn repeat_summary_markdown(summary: &Value) -> String {
+    let mut out = String::from("# Packet Net Repeated Benchmark Summary\n\n");
+    out.push_str(&format!(
+        "- runs: {}\n",
+        summary
+            .get("run_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    out.push_str("\n## Throughput\n\n");
+    if let Some(rows) = summary.get("throughput").and_then(Value::as_array) {
+        for row in rows {
+            let stats = &row["stats_mibps"];
+            out.push_str(&format!(
+                "- {} {} {}: min={:.2} p50={:.2} p90={:.2} max={:.2} MiB/s runs={}\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                row["direction"].as_str().unwrap_or(""),
+                stats["min"].as_f64().unwrap_or(0.0),
+                stats["p50"].as_f64().unwrap_or(0.0),
+                stats["p90"].as_f64().unwrap_or(0.0),
+                stats["max"].as_f64().unwrap_or(0.0),
+                row["runs"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    out.push_str("\n## Zero Core\n\n");
+    if let Some(rows) = summary.get("zero_core").and_then(Value::as_array) {
+        for row in rows {
+            let stats = &row["stats_ns"];
+            out.push_str(&format!(
+                "- {} {}: p50={}ns p90={}ns max={}ns runs={}\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                stats["p50"].as_u64().unwrap_or(0),
+                stats["p90"].as_u64().unwrap_or(0),
+                stats["max"].as_u64().unwrap_or(0),
+                row["runs"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    out.push_str("\n## Packet Whole-Run Deltas\n\n");
+    if let Some(rows) = summary.get("packet_deltas").and_then(Value::as_array) {
+        for row in rows {
+            let key = row["key"].as_str().unwrap_or("");
+            if !matches!(
+                key,
+                "wake_callbacks"
+                    | "rx_wake_callbacks"
+                    | "tx_space_wake_callbacks"
+                    | "wake_callbacks_coalesced"
+                    | "local_switch_bytes"
+                    | "external_tx_bytes"
+                    | "external_rx_bytes"
+                    | "dropped_frames"
+                    | "vm_tx_budget_exhausted"
+                    | "external_tx_budget_exhausted"
+            ) {
+                continue;
+            }
+            let stats = &row["stats"];
+            out.push_str(&format!(
+                "- {} {}: min={} p50={} p90={} max={}\n",
+                row["mode"].as_str().unwrap_or(""),
+                key,
+                stats["min"].as_u64().unwrap_or(0),
+                stats["p50"].as_u64().unwrap_or(0),
+                stats["p90"].as_u64().unwrap_or(0),
+                stats["max"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    out.push_str("\n## Phase Diagnostics\n\n");
+    if let Some(rows) = summary.get("phase_deltas").and_then(Value::as_array) {
+        for row in rows {
+            let section = row["section"].as_str().unwrap_or("");
+            let key = row["key"].as_str().unwrap_or("");
+            let interesting = match section {
+                "packet_service" => matches!(
+                    key,
+                    "wake_callbacks"
+                        | "rx_wake_callbacks"
+                        | "tx_space_wake_callbacks"
+                        | "wake_callbacks_coalesced"
+                        | "local_switch_bytes"
+                        | "external_tx_bytes"
+                        | "external_rx_bytes"
+                        | "dropped_frames"
+                        | "external_tx_budget_exhausted"
+                ),
+                "dpdk" => matches!(
+                    key,
+                    "rx_frames"
+                        | "tx_frames"
+                        | "tx_partial_bursts"
+                        | "tx_unsent_frames"
+                        | "rx_empty_bursts"
+                ),
+                _ => false,
+            };
+            if !interesting {
+                continue;
+            }
+            let stats = &row["stats"];
+            out.push_str(&format!(
+                "- {} {} {} {}.{}: p50={} p90={} max={}\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                row["phase"].as_str().unwrap_or(""),
+                section,
+                key,
+                stats["p50"].as_u64().unwrap_or(0),
+                stats["p90"].as_u64().unwrap_or(0),
+                stats["max"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    out
 }
 
 fn summarize(artifacts: &RunArtifacts) -> Value {
@@ -1474,6 +2030,7 @@ fn summarize(artifacts: &RunArtifacts) -> Value {
         "throughput": throughput,
         "zero_core": zero_core,
         "packet_deltas": artifacts.packet_deltas,
+        "phase_deltas": artifacts.phase_deltas,
     })
 }
 
@@ -1522,6 +2079,30 @@ fn summary_markdown(summary: &Value) -> String {
                 row["zero_core_wake_to_read_upper_bound_ns"]
                     .as_u64()
                     .unwrap_or(0),
+            ));
+        }
+    }
+    out.push_str("\n## Packet Phase Deltas\n\n");
+    if let Some(rows) = summary.get("phase_deltas").and_then(Value::as_array) {
+        for row in rows {
+            let packet = &row["delta"]["packet_service"];
+            let dpdk = &row["delta"]["dpdk"];
+            out.push_str(&format!(
+                "- {} {} {}: wakes={} rx_wakes={} tx_wakes={} coalesced={} drops={} local_bytes={} external_tx_bytes={} external_rx_bytes={} dpdk_rx={} dpdk_tx={} dpdk_partial_tx={}\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                row["phase"].as_str().unwrap_or(""),
+                packet["wake_callbacks"].as_u64().unwrap_or(0),
+                packet["rx_wake_callbacks"].as_u64().unwrap_or(0),
+                packet["tx_space_wake_callbacks"].as_u64().unwrap_or(0),
+                packet["wake_callbacks_coalesced"].as_u64().unwrap_or(0),
+                packet["dropped_frames"].as_u64().unwrap_or(0),
+                packet["local_switch_bytes"].as_u64().unwrap_or(0),
+                packet["external_tx_bytes"].as_u64().unwrap_or(0),
+                packet["external_rx_bytes"].as_u64().unwrap_or(0),
+                dpdk["rx_frames"].as_u64().unwrap_or(0),
+                dpdk["tx_frames"].as_u64().unwrap_or(0),
+                dpdk["tx_partial_bursts"].as_u64().unwrap_or(0),
             ));
         }
     }
@@ -1581,5 +2162,75 @@ mod tests {
         assert_eq!(samples[0].mode, "packet-same-host");
         assert_eq!(samples[0].payload_len, Some(8));
         assert_eq!(samples[0].duration_ns, 42);
+    }
+
+    #[test]
+    fn repeated_summary_aggregates_throughput_and_phase_diagnostics() {
+        let runs = vec![
+            json!({
+                "iteration": 1,
+                "dir": "repeat-01",
+                "summary": {
+                    "throughput": [{
+                        "mode": "packet-af-packet",
+                        "flow": "guest_to_guest_af_packet",
+                        "direction": "upload",
+                        "mibps": 10.0
+                    }],
+                    "phase_deltas": [{
+                        "mode": "packet-af-packet",
+                        "flow": "guest_to_guest_af_packet",
+                        "phase": "rtt_throughput",
+                        "delta": {
+                            "packet_service": {"wake_callbacks": 5},
+                            "dpdk": {"tx_partial_bursts": 2}
+                        }
+                    }]
+                }
+            }),
+            json!({
+                "iteration": 2,
+                "dir": "repeat-02",
+                "summary": {
+                    "throughput": [{
+                        "mode": "packet-af-packet",
+                        "flow": "guest_to_guest_af_packet",
+                        "direction": "upload",
+                        "mibps": 30.0
+                    }],
+                    "phase_deltas": [{
+                        "mode": "packet-af-packet",
+                        "flow": "guest_to_guest_af_packet",
+                        "phase": "rtt_throughput",
+                        "delta": {
+                            "packet_service": {"wake_callbacks": 7},
+                            "dpdk": {"tx_partial_bursts": 4}
+                        }
+                    }]
+                }
+            }),
+        ];
+
+        let summary = summarize_repeats(&runs);
+        assert_eq!(summary["run_count"].as_u64(), Some(2));
+        assert_eq!(
+            summary["throughput"][0]["stats_mibps"]["min"].as_f64(),
+            Some(10.0)
+        );
+        assert_eq!(
+            summary["throughput"][0]["stats_mibps"]["max"].as_f64(),
+            Some(30.0)
+        );
+        let phase_rows = summary["phase_deltas"].as_array().unwrap();
+        assert!(phase_rows.iter().any(|row| {
+            row["section"] == "packet_service"
+                && row["key"] == "wake_callbacks"
+                && row["stats"]["max"].as_u64() == Some(7)
+        }));
+        assert!(phase_rows.iter().any(|row| {
+            row["section"] == "dpdk"
+                && row["key"] == "tx_partial_bursts"
+                && row["stats"]["max"].as_u64() == Some(4)
+        }));
     }
 }

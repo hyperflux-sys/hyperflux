@@ -135,6 +135,8 @@ Guest-side TCP via the queue-group shared-memory ABI:
 
 Packet timer progress is Caladan-style: `net::poll()` publishes smoltcp's next TCP timer as a guest-owned `RuntimeDeadlineBlock` deadline. If no uThreads are runnable and only a future Packet timer remains, the scheduler can voluntarily yield the vCPU; Fluxion wakes the VM when the deadline becomes due. Immediate timers keep the vCPU active long enough for local polling.
 
+Before a Packet VM voluntarily yields with only external I/O waiters, FluxOS runs a tiny Caladan-style active-poll window gated by explicit RX/TX waiter interest. This lets small packet bursts complete without converting every packet into a host wake, while idle VMs still cede promptly.
+
 See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 
 ## Threading Model
