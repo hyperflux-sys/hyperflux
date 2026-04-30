@@ -19,6 +19,7 @@ pub mod net;
 mod page_pool;
 mod percpu;
 mod runtime_deadline;
+mod runtime_progress;
 mod sched;
 mod slab;
 mod stack_guard;

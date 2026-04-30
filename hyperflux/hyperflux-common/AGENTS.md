@@ -134,6 +134,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `metrics()` - Returns a named `VcpuControlMetrics` snapshot
 - `runtime_capacity_block_addr()` - Returns the fixed address of the host-owned runtime-capacity block
 - `runtime_deadline_block_addr()` - Returns the fixed address of the guest-owned runtime-deadline block
+- `runtime_progress_block_addr()` - Returns the fixed address of the host-owned runtime-progress block
 - Boot config helpers: `BootConfigHeader`, `BootConfigArgEntry`, `BootConfigEnvEntry`
 
 **Ownership contract:**
@@ -144,6 +145,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `extension_bytes` is a version-gated budget, not scratch space
 - `RuntimeCapacityBlock` is host-owned. The guest reads stable snapshots via the raw generation seqlock word and must not write this block.
 - `RuntimeDeadlineBlock` is guest-owned. The host reads stable snapshots via the raw generation seqlock word; `RUNTIME_DEADLINE_NONE` means no armed runtime timer, and source bit 0 is Packet TCP/smoltcp.
+- `RuntimeProgressBlock` is host-owned. Fluxion publishes source-specific sequence counters for Packet RX, TX-space, and timer progress; FluxOS consumes them as scheduler-owned runtime work, not runnable app work.
 
 **Metrics timing markers:**
 - Guest timing stays raw: `MetricsProbe.tsc` is guest-owned raw guest TSC captured at probe time
@@ -166,7 +168,7 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
 
 **Constants:**
-- `NET_ABI_VERSION = 3`
+- `NET_ABI_VERSION = 4`
 - `NET_REGION_SIZE = 2MB`
 - `NET_QUEUE_SHARDS = 1` for the first cut
 - `NET_DESC_RING_LEN = 256`

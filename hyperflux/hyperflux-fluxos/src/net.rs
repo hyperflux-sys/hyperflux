@@ -29,6 +29,8 @@ use hyperflux_common::{
     NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
     NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
     NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
+    RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
     layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
@@ -67,6 +69,14 @@ static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
 
 /// Guest-owned packet-mode TCP/IP stack.
 static PACKET_STACK: Mutex<Option<PacketStack>> = Mutex::new(None);
+
+/// Single-owner guard for scheduler-owned Packet softirq progress.
+static PACKET_SOFTIRQ_OWNER: AtomicU8 = AtomicU8::new(0);
+
+/// Last host-published progress sequences observed by FluxOS.
+static PACKET_PROGRESS_RX_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
+static PACKET_PROGRESS_TX_SPACE_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
+static PACKET_PROGRESS_TIMER_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 struct QueuedPacket {
@@ -134,6 +144,11 @@ const PACKET_STACK_POLL_BUDGET: usize = 64;
 /// the same shape here, but gate it on explicit Packet waiter interest so idle
 /// VMs still cede promptly.
 const PACKET_ACTIVE_POLL_US: u64 = 2;
+
+/// Keep Packet softirq progress bounded in the scheduler. A call into
+/// `PacketStack::poll()` already contains `PACKET_STACK_POLL_BUDGET`
+/// smoltcp iterations, so this limit is deliberately small.
+const PACKET_SOFTIRQ_POLL_CALL_BUDGET: u64 = 8;
 
 /// smoltcp uses this value to cap TCP advertised windows. Advertising one
 /// packet made bulk transfers run as one-MSS-per-wake despite a 256-slot ring.
@@ -264,6 +279,9 @@ impl PacketWaitEvent {
         let mut generation = self.generation.lock();
         *generation = generation.wrapping_add(1);
         self.condvar.notify_all();
+        increment_device_profile(|profile| {
+            profile.readiness_wake_signals = profile.readiness_wake_signals.saturating_add(1);
+        });
     }
 
     fn wait_for_change(&self, observed: u64) {
@@ -340,6 +358,13 @@ struct PacketListener {
     accept_ready: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PacketPollOutcome {
+    made_progress: bool,
+    iterations: u64,
+    budget_exhausted: bool,
+}
+
 struct PacketStack {
     device: SharedMemDevice,
     iface: Interface,
@@ -384,7 +409,7 @@ impl PacketStack {
         }
     }
 
-    fn poll(&mut self) -> bool {
+    fn poll_outcome(&mut self) -> PacketPollOutcome {
         let mut made_progress = false;
         let mut iterations = 0u64;
         let mut budget_exhausted = true;
@@ -413,7 +438,15 @@ impl PacketStack {
         });
         self.signal_readiness();
         self.publish_timer_deadline();
-        made_progress
+        PacketPollOutcome {
+            made_progress,
+            iterations,
+            budget_exhausted,
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        self.poll_outcome().made_progress
     }
 
     fn publish_timer_deadline(&mut self) {
@@ -768,18 +801,6 @@ fn update_packet_wake_interest(bits: u32, arm: bool) {
         interest.generation = interest.generation.wrapping_add(1);
         atomic::fence(Ordering::Release);
         ptr::write_volatile(wake_interest_ptr(), interest);
-    }
-}
-
-fn packet_waiter_interest_active() -> bool {
-    if !packet_mode_active() {
-        return false;
-    }
-
-    unsafe {
-        let interest = ptr::read_volatile(wake_interest_ptr());
-        interest.abi_version == NET_ABI_VERSION
-            && (interest.rx_waiters > 0 || interest.tx_waiters > 0)
     }
 }
 
@@ -1922,6 +1943,13 @@ pub fn poll() -> bool {
     with_packet_stack(|stack| Ok(stack.poll())).unwrap_or(false)
 }
 
+fn packet_poll_outcome() -> Option<PacketPollOutcome> {
+    if !packet_mode_active() {
+        return None;
+    }
+    with_packet_stack(|stack| Ok(stack.poll_outcome())).ok()
+}
+
 fn packet_rx_pending() -> bool {
     if !packet_mode_active() {
         return false;
@@ -1932,59 +1960,147 @@ fn packet_rx_pending() -> bool {
     head != tail
 }
 
-fn packet_progress_interest_active() -> bool {
-    packet_waiter_interest_active() || packet_rx_pending() || has_due_timer()
+fn packet_progress_snapshot_changed() -> bool {
+    let Some(snapshot) = crate::runtime_progress::snapshot() else {
+        return false;
+    };
+
+    snapshot.packet_rx_seq != PACKET_PROGRESS_RX_SEQ_SEEN.load(Ordering::Acquire)
+        || snapshot.packet_tx_space_seq
+            != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire)
+        || snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire)
 }
 
-pub(crate) fn scheduler_poll_needed() -> bool {
-    packet_rx_pending()
+fn observe_packet_progress() -> u64 {
+    let Some(snapshot) = crate::runtime_progress::snapshot() else {
+        return 0;
+    };
+
+    let mut observed_mask = 0u64;
+    if snapshot.packet_rx_seq != PACKET_PROGRESS_RX_SEQ_SEEN.load(Ordering::Acquire) {
+        PACKET_PROGRESS_RX_SEQ_SEEN.store(snapshot.packet_rx_seq, Ordering::Release);
+        observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
+    }
+    if snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire) {
+        PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.store(snapshot.packet_tx_space_seq, Ordering::Release);
+        observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+    }
+    if snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire) {
+        PACKET_PROGRESS_TIMER_SEQ_SEEN.store(snapshot.packet_timer_seq, Ordering::Release);
+        observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+    }
+
+    if observed_mask != 0 {
+        increment_device_profile(|profile| {
+            profile.softirq_progress_calls = profile.softirq_progress_calls.saturating_add(1);
+            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+                profile.softirq_progress_rx = profile.softirq_progress_rx.saturating_add(1);
+            }
+            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+                profile.softirq_progress_tx_space =
+                    profile.softirq_progress_tx_space.saturating_add(1);
+            }
+            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+                profile.softirq_progress_timer =
+                    profile.softirq_progress_timer.saturating_add(1);
+            }
+        });
+    }
+
+    observed_mask
 }
 
-pub(crate) fn active_poll_for_progress(tsc_khz: u64) -> bool {
-    if !packet_progress_interest_active() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PacketSoftirqReason {
+    BeforeDequeue,
+    ExternalIoBlocked,
+    BeforeYield,
+    Idle,
+}
+
+pub(crate) fn packet_softirq_needed() -> bool {
+    if !packet_mode_active() {
         return false;
     }
     increment_device_profile(|profile| {
-        profile.active_poll_calls = profile.active_poll_calls.saturating_add(1);
+        profile.softirq_needed_checks = profile.softirq_needed_checks.saturating_add(1);
     });
+    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed()
+}
+
+pub(crate) fn packet_softirq_due_before_yield() -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed()
+}
+
+pub(crate) fn run_packet_softirq(_reason: PacketSoftirqReason, tsc_khz: u64) -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+    if PACKET_SOFTIRQ_OWNER
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        increment_device_profile(|profile| {
+            profile.softirq_owner_contention =
+                profile.softirq_owner_contention.saturating_add(1);
+        });
+        return false;
+    }
+
+    increment_device_profile(|profile| {
+        profile.softirq_runs = profile.softirq_runs.saturating_add(1);
+    });
+
     let budget_cycles = PACKET_ACTIVE_POLL_US
         .saturating_mul(tsc_khz)
         .saturating_div(1_000)
         .max(1);
     let start = crate::metrics::read_tsc_serialized();
     let mut made_progress = false;
-    let mut iterations = 0u64;
+    let mut poll_calls = 0u64;
+    let mut smoltcp_iterations = 0u64;
     let mut budget_exhausted = false;
-    let mut interest_cleared = false;
+    let mut force_poll = observe_packet_progress() != 0;
+
     loop {
-        iterations = iterations.saturating_add(1);
-        made_progress |= poll();
-        if !packet_progress_interest_active() {
-            interest_cleared = true;
+        if !force_poll && !packet_softirq_due_before_yield() {
             break;
         }
-        if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {
+        force_poll = false;
+        if poll_calls >= PACKET_SOFTIRQ_POLL_CALL_BUDGET {
             budget_exhausted = true;
             break;
         }
-        core::hint::spin_loop();
+
+        poll_calls = poll_calls.saturating_add(1);
+        if let Some(outcome) = packet_poll_outcome() {
+            made_progress |= outcome.made_progress;
+            smoltcp_iterations = smoltcp_iterations.saturating_add(outcome.iterations);
+            budget_exhausted |= outcome.budget_exhausted;
+        }
+        observe_packet_progress();
+
+        if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {
+            if packet_softirq_due_before_yield() {
+                budget_exhausted = true;
+            }
+            break;
+        }
     }
+
     increment_device_profile(|profile| {
-        profile.active_poll_iterations =
-            profile.active_poll_iterations.saturating_add(iterations);
-        if made_progress {
-            profile.active_poll_progress_calls =
-                profile.active_poll_progress_calls.saturating_add(1);
-        }
+        profile.softirq_poll_iterations =
+            profile.softirq_poll_iterations.saturating_add(smoltcp_iterations);
         if budget_exhausted {
-            profile.active_poll_budget_exhausted =
-                profile.active_poll_budget_exhausted.saturating_add(1);
-        }
-        if interest_cleared {
-            profile.active_poll_interest_cleared =
-                profile.active_poll_interest_cleared.saturating_add(1);
+            profile.softirq_budget_exhausted =
+                profile.softirq_budget_exhausted.saturating_add(1);
         }
     });
+
+    PACKET_SOFTIRQ_OWNER.store(0, Ordering::Release);
     made_progress
 }
 

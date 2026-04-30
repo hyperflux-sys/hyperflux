@@ -35,6 +35,9 @@
 //!         0x000D_0040 ├────────────────────────────────────────────┤ ← RUNTIME_DEADLINE_BASE
 //!                     │ Guest-owned runtime-deadline block         │
 //!                     │ (host-visible timer wake deadlines)        │ 64 B
+//!         0x000D_0080 ├────────────────────────────────────────────┤ ← RUNTIME_PROGRESS_BASE
+//!                     │ Host-owned runtime-progress block          │
+//!                     │ (guest-visible runtime work sequences)     │ 64 B
 //!                     │                                            │
 //!         0x000D_1000 ├────────────────────────────────────────────┤ ← BOOT_CONFIG_BASE
 //!                     │ Boot config region (args/env/blob)         │ 16 KB
@@ -245,6 +248,10 @@ const _: () = assert!(
 );
 const _: () = assert!(
     crate::control::RUNTIME_DEADLINE_BASE + crate::control::RUNTIME_DEADLINE_BLOCK_SIZE as u64
+        == crate::control::RUNTIME_PROGRESS_BASE
+);
+const _: () = assert!(
+    crate::control::RUNTIME_PROGRESS_BASE + crate::control::RUNTIME_PROGRESS_BLOCK_SIZE as u64
         <= BOOT_CONFIG_BASE
 );
 const _: () =

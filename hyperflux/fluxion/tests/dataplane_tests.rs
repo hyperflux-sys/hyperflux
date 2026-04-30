@@ -16,7 +16,7 @@ use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmS
 use fluxion::packet_service::PacketService;
 use hyperflux_common::{
     RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RUNTIME_DEADLINE_SOURCE_PACKET_TCP,
-    RuntimeDeadlineBlock,
+    RUNTIME_PROGRESS_BASE, RuntimeDeadlineBlock, RuntimeProgressBlock,
 };
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
@@ -168,6 +168,16 @@ fn publish_packet_deadline(fixture: &mut TestVmFixture, deadline_guest_tsc: u64)
     );
 }
 
+fn runtime_progress_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeProgressBlock {
+    unsafe {
+        fixture
+            ._memory
+            .as_mut_ptr()
+            .add(RUNTIME_PROGRESS_BASE as usize)
+            .cast::<RuntimeProgressBlock>()
+    }
+}
+
 fn test_dataplane(vm_cores: Vec<usize>, vms: Vec<ManagedVm>) -> Dataplane {
     test_dataplane_with_optional_kflux(vm_cores, vms, None)
 }
@@ -211,6 +221,11 @@ fn test_dataplane_with_optional_kflux(
         runtime_timer_due_observations: 0,
         runtime_timer_wake_enqueues: 0,
         runtime_timer_invalid_snapshots: 0,
+        runtime_progress_publications: 0,
+        runtime_progress_packet_rx_publications: 0,
+        runtime_progress_packet_tx_space_publications: 0,
+        runtime_progress_packet_timer_publications: 0,
+        runtime_progress_invalid_snapshots: 0,
         test_hooks: DataplaneTestHooks {
             park_wait_timeout,
             ..DataplaneTestHooks::default()
@@ -3227,6 +3242,15 @@ fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
     assert_eq!(dataplane.runtime_timer_invalid_snapshots, 0);
+    assert_eq!(dataplane.runtime_progress_publications, 1);
+    assert_eq!(dataplane.runtime_progress_packet_timer_publications, 1);
+    assert_eq!(
+        dataplane.vms[0]
+            .control
+            .read_runtime_progress_snapshot()
+            .packet_timer_seq,
+        1
+    );
 }
 
 #[test]
@@ -3240,6 +3264,7 @@ fn test_future_runtime_deadline_does_not_wake_zero_core_packet_vm() {
     assert!(!dataplane.pending_network_wakes.contains(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
+    assert_eq!(dataplane.runtime_progress_publications, 0);
 }
 
 #[test]
@@ -3258,6 +3283,8 @@ fn test_due_runtime_deadline_does_not_duplicate_wake_for_active_vm() {
     assert!(!dataplane.pending_network_wakes.contains(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
+    assert_eq!(dataplane.runtime_progress_publications, 1);
+    assert_eq!(dataplane.runtime_progress_packet_timer_publications, 1);
 }
 
 #[test]
@@ -3274,6 +3301,25 @@ fn test_invalid_runtime_deadline_snapshot_is_ignored() {
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
     assert_eq!(dataplane.runtime_timer_invalid_snapshots, 1);
+}
+
+#[test]
+fn test_due_runtime_deadline_with_invalid_progress_abi_still_enqueues_core_wake() {
+    let mut packet = test_packet_vm(1, 202);
+    publish_packet_deadline(&mut packet, 0);
+    unsafe {
+        (*runtime_progress_block_ptr(&mut packet)).abi_version =
+            hyperflux_common::RUNTIME_PROGRESS_ABI_VERSION + 1;
+    }
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+
+    dataplane.process_runtime_deadline_wakes();
+
+    assert!(dataplane.pending_network_wakes.contains(&1));
+    assert_eq!(dataplane.runtime_timer_due_observations, 1);
+    assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
+    assert_eq!(dataplane.runtime_progress_publications, 0);
+    assert_eq!(dataplane.runtime_progress_invalid_snapshots, 1);
 }
 
 #[test]

@@ -64,7 +64,7 @@ Caladan-style dataplane polling loop:
 - VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`
 - `cmd_bench_metrics()` reports the canonical cold/warm comparison interval as active create work + host boot-prep work + guest boot work, and includes warm-path provenance so non-canonical warm samples can be bucketed separately
 - Emits coarse `allocation_snapshot` telemetry through the same unified sink as harvest events so colocation analysis can correlate LC latency and BE throughput with actual per-VM active-core residency over time
-- Scans Packet VMs' guest-owned `RuntimeDeadlineBlock` snapshots. A due deadline on a zero-core VM is converted into the same scheduler-owned external wake path as Packet RX; future deadlines do not keep a vCPU active.
+- Scans Packet VMs' guest-owned `RuntimeDeadlineBlock` snapshots. A due deadline publishes `RuntimeProgressBlock` Packet timer progress; zero-core VMs are additionally converted into the same scheduler-owned external wake path as Packet RX. Future deadlines do not keep a vCPU active.
 
 ### managed_vm.rs
 

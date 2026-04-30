@@ -83,7 +83,7 @@ Guest (FluxOS net.rs)                    Host (reactor / PacketService)
 2. `Packet` runs smoltcp in FluxOS. RX/TX tokens borrow fixed shared packet buffers directly, with no temporary packet `Vec` in the normal token path.
 3. Packet TX is host-polled: FluxOS publishes Ethernet-frame descriptors and does not ring the per-frame `NET_DOORBELL_PORT`.
 4. Fluxion's PacketService drains VM TX rings, performs same-host local switching, or forwards owned copies to the optional DPDK backend.
-5. Packet blocking APIs park on readiness events; runtime TCP timers are published through `RuntimeDeadlineBlock` instead of keeping runnable fake pressure.
+5. Packet blocking APIs park on readiness events; runtime TCP timers are published through `RuntimeDeadlineBlock`, and host RX/TX/timer progress is consumed through scheduler-owned Packet softirq work instead of runnable fake pressure.
 
 **Control path:**
 - `Connect`, `Bind`, `Listen`, `Accept`, `Close`, and `Shutdown` are sequence-numbered `NetCommand`s on the command ring.
@@ -132,9 +132,9 @@ Guest-side TCP via the queue-group shared-memory ABI:
 
 `HostSocket` is the host-owned socket implementation. `Packet` uses `smoltcp` inside FluxOS, with a shared-memory Ethernet device and static IPv4/MAC/MTU provided in `NetDeviceConfig`; blocking Packet connect/send/recv/accept park on per-socket readiness events instead of yield-looping.
 
-Packet mode is host-polled: FluxOS publishes TX descriptors without ringing the per-packet network doorbell, and smoltcp RX/TX tokens borrow the fixed shared packet arena directly instead of allocating temporary packet `Vec`s. Packet timer progress is Caladan-style: `net::poll()` publishes smoltcp's next TCP timer as a guest-owned `RuntimeDeadlineBlock` deadline. If no uThreads are runnable and only a future Packet timer remains, the scheduler can voluntarily yield the vCPU; Fluxion wakes the VM when the deadline becomes due. Immediate timers keep the vCPU active long enough for local polling.
+Packet mode is host-polled: FluxOS publishes TX descriptors without ringing the per-packet network doorbell, and smoltcp RX/TX tokens borrow the fixed shared packet arena directly instead of allocating temporary packet `Vec`s. Packet progress is Caladan-style: `net::poll()` publishes smoltcp's next TCP timer as a guest-owned `RuntimeDeadlineBlock` deadline, while Fluxion publishes Packet RX/TX-space/timer progress sequences through `RuntimeProgressBlock`. The scheduler runs a bounded single-owner Packet softirq before app dequeue and before voluntary yield, so smoltcp progress is runtime work rather than app runqueue pressure. If no uThreads are runnable and only a future Packet timer remains, the scheduler can voluntarily yield the vCPU; Fluxion wakes the VM when the deadline becomes due.
 
-Before a Packet VM voluntarily yields with only external I/O waiters, FluxOS runs a tiny Caladan-style active-poll window gated by explicit RX/TX waiter interest. This lets small packet bursts complete without converting every packet into a host wake, while idle VMs still cede promptly.
+Before a Packet VM voluntarily yields with only external I/O waiters, FluxOS runs the same tiny bounded Packet softirq budget. This lets small packet bursts complete without converting every packet into a host wake, while idle VMs still cede promptly.
 
 See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 

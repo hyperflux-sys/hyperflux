@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, ControlCommand,
     ControlStatus, GuestSignal, RUNTIME_CAPACITY_ABI_VERSION, RUNTIME_CAPACITY_BASE,
-    RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RuntimeCapacityBlock,
-    RuntimeCapacitySnapshot, RuntimeDeadlineBlock, RuntimeDeadlineSnapshot, VcpuControlBlock,
-    VcpuControlMetrics, VcpuControlTiming,
+    RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RUNTIME_PROGRESS_ABI_VERSION,
+    RUNTIME_PROGRESS_BASE, RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, RuntimeCapacityBlock, RuntimeCapacitySnapshot,
+    RuntimeDeadlineBlock, RuntimeDeadlineSnapshot, RuntimeProgressBlock, RuntimeProgressSnapshot,
+    VcpuControlBlock, VcpuControlMetrics, VcpuControlTiming,
 };
 use tracing::warn;
 
@@ -229,6 +231,8 @@ pub struct ControlPlane {
     runtime_capacity_region: *mut RuntimeCapacityBlock,
     /// Raw pointer to the guest-owned runtime-deadline block in VM memory.
     runtime_deadline_region: *mut RuntimeDeadlineBlock,
+    /// Raw pointer to the host-owned runtime-progress block in VM memory.
+    runtime_progress_region: *mut RuntimeProgressBlock,
     /// Number of vCPUs managed.
     num_vcpus: usize,
 }
@@ -245,6 +249,8 @@ impl ControlPlane {
             unsafe { memory_base.add(RUNTIME_CAPACITY_BASE as usize) as *mut RuntimeCapacityBlock };
         let runtime_deadline_region =
             unsafe { memory_base.add(RUNTIME_DEADLINE_BASE as usize) as *mut RuntimeDeadlineBlock };
+        let runtime_progress_region =
+            unsafe { memory_base.add(RUNTIME_PROGRESS_BASE as usize) as *mut RuntimeProgressBlock };
 
         for i in 0..num_vcpus {
             let block = unsafe {
@@ -255,6 +261,7 @@ impl ControlPlane {
         unsafe {
             *runtime_capacity_region = RuntimeCapacityBlock::new();
             *runtime_deadline_region = RuntimeDeadlineBlock::new();
+            *runtime_progress_region = RuntimeProgressBlock::new();
         }
 
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
@@ -278,6 +285,7 @@ impl ControlPlane {
             control_region,
             runtime_capacity_region,
             runtime_deadline_region,
+            runtime_progress_region,
             num_vcpus,
         }
     }
@@ -293,6 +301,7 @@ impl ControlPlane {
             control_region: std::ptr::null_mut(),
             runtime_capacity_region: std::ptr::null_mut(),
             runtime_deadline_region: std::ptr::null_mut(),
+            runtime_progress_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
     }
@@ -322,6 +331,11 @@ impl ControlPlane {
         if !self.runtime_deadline_region.is_null() {
             unsafe {
                 *self.runtime_deadline_region = RuntimeDeadlineBlock::new();
+            }
+        }
+        if !self.runtime_progress_region.is_null() {
+            unsafe {
+                *self.runtime_progress_region = RuntimeProgressBlock::new();
             }
         }
         self.refresh_runtime_capacity();
@@ -369,6 +383,25 @@ impl ControlPlane {
         }
         let block = unsafe { &*self.runtime_deadline_region };
         (block.abi_version == RUNTIME_DEADLINE_ABI_VERSION).then_some(block)
+    }
+
+    #[inline(always)]
+    fn get_runtime_progress_block(&self) -> &RuntimeProgressBlock {
+        let block = unsafe { &*self.runtime_progress_region };
+        assert_eq!(
+            block.abi_version, RUNTIME_PROGRESS_ABI_VERSION,
+            "runtime-progress ABI version mismatch"
+        );
+        block
+    }
+
+    #[inline(always)]
+    fn try_get_runtime_progress_block(&self) -> Option<&RuntimeProgressBlock> {
+        if self.runtime_progress_region.is_null() {
+            return None;
+        }
+        let block = unsafe { &*self.runtime_progress_region };
+        (block.abi_version == RUNTIME_PROGRESS_ABI_VERSION).then_some(block)
     }
 
     /// Write a command byte to a vCPU's control block in shared memory.
@@ -450,6 +483,53 @@ impl ControlPlane {
                             .raw_generation
                             .store(raw_generation, Ordering::Release);
                     }
+                    return;
+                }
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    fn publish_runtime_progress_locked(block: &RuntimeProgressBlock, source_mask: u64) {
+        if source_mask == 0 {
+            return;
+        }
+
+        loop {
+            let raw_generation = block.raw_generation.load(Ordering::Acquire);
+            if RuntimeProgressBlock::raw_generation_in_progress(raw_generation) {
+                std::hint::spin_loop();
+                continue;
+            }
+
+            let locked_generation = raw_generation.wrapping_add(1);
+            match block.raw_generation.compare_exchange(
+                raw_generation,
+                locked_generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let previous_mask = block.source_mask.load(Ordering::Relaxed);
+                    let next_mask = previous_mask | source_mask;
+
+                    compiler_fence(Ordering::Release);
+                    block.source_mask.store(next_mask, Ordering::Relaxed);
+                    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+                        block.packet_rx_seq.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+                        block.packet_tx_space_seq.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+                        block.packet_timer_seq.fetch_add(1, Ordering::Relaxed);
+                    }
+                    block.publish_count.fetch_add(1, Ordering::Relaxed);
+                    compiler_fence(Ordering::Release);
+
+                    block
+                        .raw_generation
+                        .store(raw_generation.wrapping_add(2), Ordering::Release);
                     return;
                 }
                 Err(_) => std::hint::spin_loop(),
@@ -733,6 +813,22 @@ impl ControlPlane {
     pub fn try_read_runtime_deadline_snapshot(&self) -> Option<RuntimeDeadlineSnapshot> {
         self.try_get_runtime_deadline_block()
             .map(RuntimeDeadlineBlock::stable_snapshot)
+    }
+
+    pub fn read_runtime_progress_snapshot(&self) -> RuntimeProgressSnapshot {
+        self.get_runtime_progress_block().stable_snapshot()
+    }
+
+    pub fn try_read_runtime_progress_snapshot(&self) -> Option<RuntimeProgressSnapshot> {
+        self.try_get_runtime_progress_block()
+            .map(RuntimeProgressBlock::stable_snapshot)
+    }
+
+    pub fn publish_runtime_progress(&self, source_mask: u64) {
+        if self.runtime_progress_region.is_null() || source_mask == 0 {
+            return;
+        }
+        Self::publish_runtime_progress_locked(self.get_runtime_progress_block(), source_mask);
     }
 
     /// Get the number of vCPUs managed by this control plane.
@@ -1069,6 +1165,10 @@ mod tests {
         cp.read_runtime_deadline_snapshot()
     }
 
+    fn runtime_progress(cp: &ControlPlane) -> RuntimeProgressSnapshot {
+        cp.read_runtime_progress_snapshot()
+    }
+
     struct AlignedMemory {
         ptr: *mut u8,
         layout: Layout,
@@ -1101,6 +1201,7 @@ mod tests {
         assert_eq!(cp.state(1), VcpuState::Dormant);
         assert_eq!(runtime_capacity(&cp), RuntimeCapacitySnapshot::default());
         assert_eq!(runtime_deadline(&cp), RuntimeDeadlineSnapshot::default());
+        assert_eq!(runtime_progress(&cp), RuntimeProgressSnapshot::default());
     }
 
     #[test]
@@ -1228,6 +1329,44 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_progress_publish_updates_source_sequences() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.publish_runtime_progress(
+            hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_RX
+                | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+        );
+        cp.publish_runtime_progress(hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE);
+        cp.publish_runtime_progress(0);
+
+        assert_eq!(
+            runtime_progress(&cp),
+            RuntimeProgressSnapshot {
+                source_mask: hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_RX
+                    | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE
+                    | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+                packet_rx_seq: 1,
+                packet_tx_space_seq: 1,
+                packet_timer_seq: 1,
+                publish_count: 2,
+                generation: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_runtime_progress_try_read_ignores_version_mismatch() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        unsafe {
+            (*cp.runtime_progress_region).abi_version = RUNTIME_PROGRESS_ABI_VERSION + 1;
+        }
+
+        assert_eq!(cp.try_read_runtime_progress_snapshot(), None);
+    }
+
+    #[test]
     fn test_reinit_blocks_resets_runtime_deadline() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -1245,6 +1384,19 @@ mod tests {
 
         assert_eq!(runtime_capacity(&cp), RuntimeCapacitySnapshot::default());
         assert_eq!(runtime_deadline(&cp), RuntimeDeadlineSnapshot::default());
+    }
+
+    #[test]
+    fn test_reinit_blocks_resets_runtime_progress() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.publish_runtime_progress(hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_RX);
+        assert_ne!(runtime_progress(&cp), RuntimeProgressSnapshot::default());
+
+        cp.reinit_blocks();
+
+        assert_eq!(runtime_progress(&cp), RuntimeProgressSnapshot::default());
     }
 
     #[test]

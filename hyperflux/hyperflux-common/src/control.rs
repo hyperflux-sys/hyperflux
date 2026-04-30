@@ -40,6 +40,24 @@ pub const RUNTIME_DEADLINE_NONE: u64 = u64::MAX;
 /// Runtime deadline source bit for Packet/smoltcp TCP timers.
 pub const RUNTIME_DEADLINE_SOURCE_PACKET_TCP: u64 = 1 << 0;
 
+/// Fixed base address for the host-owned runtime-progress block.
+pub const RUNTIME_PROGRESS_BASE: u64 = RUNTIME_DEADLINE_BASE + RUNTIME_DEADLINE_BLOCK_SIZE as u64;
+
+/// Size of the runtime-progress block in bytes (cache-line aligned).
+pub const RUNTIME_PROGRESS_BLOCK_SIZE: usize = 64;
+
+/// Shared ABI version for the runtime-progress block layout.
+pub const RUNTIME_PROGRESS_ABI_VERSION: u32 = 1;
+
+/// Runtime progress source bit for Packet RX delivery.
+pub const RUNTIME_PROGRESS_SOURCE_PACKET_RX: u64 = 1 << 0;
+
+/// Runtime progress source bit for Packet TX ring-space availability.
+pub const RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE: u64 = 1 << 1;
+
+/// Runtime progress source bit for Packet/smoltcp TCP timer expiry.
+pub const RUNTIME_PROGRESS_SOURCE_PACKET_TIMER: u64 = 1 << 2;
+
 /// Shared ABI version for the control-plane block layout.
 ///
 /// Bump this when field ownership, units, or reserved-byte semantics change.
@@ -307,6 +325,21 @@ impl Default for RuntimeDeadlineSnapshot {
     }
 }
 
+/// Host-published runtime progress snapshot.
+///
+/// The host publishes source-specific sequence counters whenever a runtime
+/// subsystem has work that should be serviced by scheduler-owned guest runtime
+/// progress rather than normal app-thread runqueue work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeProgressSnapshot {
+    pub source_mask: u64,
+    pub packet_rx_seq: u64,
+    pub packet_tx_space_seq: u64,
+    pub packet_timer_seq: u64,
+    pub publish_count: u64,
+    pub generation: u64,
+}
+
 /// Host-owned runtime-capacity block shared with the guest.
 ///
 /// `raw_generation` implements a seqlock-style stable snapshot protocol:
@@ -460,6 +493,92 @@ impl RuntimeDeadlineBlock {
 }
 
 impl Default for RuntimeDeadlineBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Host-owned runtime progress block shared with the guest.
+///
+/// `raw_generation` implements a seqlock-style stable snapshot protocol:
+/// even values are stable snapshots, odd values indicate an in-progress write.
+#[repr(C, align(64))]
+pub struct RuntimeProgressBlock {
+    pub raw_generation: AtomicU64,
+    pub source_mask: AtomicU64,
+    pub packet_rx_seq: AtomicU64,
+    pub packet_tx_space_seq: AtomicU64,
+    pub packet_timer_seq: AtomicU64,
+    pub publish_count: AtomicU64,
+    pub abi_version: u32,
+    pub flags: u32,
+    pub reserved: [u8; 8],
+}
+
+impl RuntimeProgressBlock {
+    pub const fn new() -> Self {
+        Self {
+            raw_generation: AtomicU64::new(0),
+            source_mask: AtomicU64::new(0),
+            packet_rx_seq: AtomicU64::new(0),
+            packet_tx_space_seq: AtomicU64::new(0),
+            packet_timer_seq: AtomicU64::new(0),
+            publish_count: AtomicU64::new(0),
+            abi_version: RUNTIME_PROGRESS_ABI_VERSION,
+            flags: 0,
+            reserved: [0u8; 8],
+        }
+    }
+
+    #[inline]
+    pub const fn encode_generation(generation: u64, in_progress: bool) -> u64 {
+        (generation << 1) | in_progress as u64
+    }
+
+    #[inline]
+    pub const fn decode_generation(raw_generation: u64) -> u64 {
+        raw_generation >> 1
+    }
+
+    #[inline]
+    pub const fn raw_generation_in_progress(raw_generation: u64) -> bool {
+        (raw_generation & 1) != 0
+    }
+
+    pub fn stable_snapshot(&self) -> RuntimeProgressSnapshot {
+        loop {
+            let raw_before = self.raw_generation.load(Ordering::Acquire);
+            if Self::raw_generation_in_progress(raw_before) {
+                core::hint::spin_loop();
+                continue;
+            }
+
+            compiler_fence(Ordering::Acquire);
+            let source_mask = self.source_mask.load(Ordering::Relaxed);
+            let packet_rx_seq = self.packet_rx_seq.load(Ordering::Relaxed);
+            let packet_tx_space_seq = self.packet_tx_space_seq.load(Ordering::Relaxed);
+            let packet_timer_seq = self.packet_timer_seq.load(Ordering::Relaxed);
+            let publish_count = self.publish_count.load(Ordering::Relaxed);
+            compiler_fence(Ordering::Acquire);
+
+            let raw_after = self.raw_generation.load(Ordering::Acquire);
+            if raw_before == raw_after && !Self::raw_generation_in_progress(raw_after) {
+                return RuntimeProgressSnapshot {
+                    source_mask,
+                    packet_rx_seq,
+                    packet_tx_space_seq,
+                    packet_timer_seq,
+                    publish_count,
+                    generation: Self::decode_generation(raw_after),
+                };
+            }
+
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Default for RuntimeProgressBlock {
     fn default() -> Self {
         Self::new()
     }
@@ -641,6 +760,12 @@ pub const fn runtime_deadline_block_addr() -> u64 {
     RUNTIME_DEADLINE_BASE
 }
 
+/// Return the fixed address of the runtime-progress block.
+#[inline]
+pub const fn runtime_progress_block_addr() -> u64 {
+    RUNTIME_PROGRESS_BASE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +804,19 @@ mod tests {
     #[test]
     fn test_runtime_deadline_block_alignment() {
         assert_eq!(core::mem::align_of::<RuntimeDeadlineBlock>(), 64);
+    }
+
+    #[test]
+    fn test_runtime_progress_block_size() {
+        assert_eq!(
+            core::mem::size_of::<RuntimeProgressBlock>(),
+            RUNTIME_PROGRESS_BLOCK_SIZE
+        );
+    }
+
+    #[test]
+    fn test_runtime_progress_block_alignment() {
+        assert_eq!(core::mem::align_of::<RuntimeProgressBlock>(), 64);
     }
 
     #[test]
@@ -729,6 +867,14 @@ mod tests {
         assert_eq!(
             runtime_deadline_block_addr(),
             RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn test_runtime_progress_block_addr() {
+        assert_eq!(
+            runtime_progress_block_addr(),
+            RUNTIME_DEADLINE_BASE + RUNTIME_DEADLINE_BLOCK_SIZE as u64
         );
     }
 
@@ -926,6 +1072,57 @@ mod tests {
                 fired_count: 1,
                 cleared_count: 2,
                 generation: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_runtime_progress_generation_encoding() {
+        let raw = RuntimeProgressBlock::encode_generation(13, true);
+        assert_eq!(RuntimeProgressBlock::decode_generation(raw), 13);
+        assert!(RuntimeProgressBlock::raw_generation_in_progress(raw));
+        assert!(!RuntimeProgressBlock::raw_generation_in_progress(
+            RuntimeProgressBlock::encode_generation(13, false)
+        ));
+    }
+
+    #[test]
+    fn test_runtime_progress_block_defaults_to_zeroed_snapshot() {
+        let block = RuntimeProgressBlock::new();
+
+        assert_eq!(block.abi_version, RUNTIME_PROGRESS_ABI_VERSION);
+        assert_eq!(block.stable_snapshot(), RuntimeProgressSnapshot::default());
+    }
+
+    #[test]
+    fn test_runtime_progress_block_stable_snapshot_reads_published_state() {
+        let block = RuntimeProgressBlock::new();
+        let source_mask =
+            RUNTIME_PROGRESS_SOURCE_PACKET_RX | RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+
+        block.raw_generation.store(
+            RuntimeProgressBlock::encode_generation(5, true),
+            Ordering::Release,
+        );
+        block.source_mask.store(source_mask, Ordering::Relaxed);
+        block.packet_rx_seq.store(7, Ordering::Relaxed);
+        block.packet_tx_space_seq.store(11, Ordering::Relaxed);
+        block.packet_timer_seq.store(13, Ordering::Relaxed);
+        block.publish_count.store(17, Ordering::Relaxed);
+        block.raw_generation.store(
+            RuntimeProgressBlock::encode_generation(5, false),
+            Ordering::Release,
+        );
+
+        assert_eq!(
+            block.stable_snapshot(),
+            RuntimeProgressSnapshot {
+                source_mask,
+                packet_rx_seq: 7,
+                packet_tx_space_seq: 11,
+                packet_timer_seq: 13,
+                publish_count: 17,
+                generation: 5,
             }
         );
     }

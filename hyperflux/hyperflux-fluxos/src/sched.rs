@@ -1598,8 +1598,11 @@ impl Scheduler {
         loop {
             self.handle_control_plane();
             let _ = self.service_timeouts();
-            if crate::net::scheduler_poll_needed() {
-                crate::net::poll();
+            if crate::net::packet_softirq_needed() {
+                crate::net::run_packet_softirq(
+                    crate::net::PacketSoftirqReason::BeforeDequeue,
+                    self.tsc_khz,
+                );
             }
 
             if self.park_requested {
@@ -1743,7 +1746,10 @@ impl Scheduler {
             }
 
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
-                crate::net::poll();
+                crate::net::run_packet_softirq(
+                    crate::net::PacketSoftirqReason::ExternalIoBlocked,
+                    self.tsc_khz,
+                );
                 if !self.check_idle() {
                     continue;
                 }
@@ -1752,10 +1758,13 @@ impl Scheduler {
                 if blocked_threads > 0
                     && blocked_threads == external_io_blocked
                     && self.sleep_head.is_null()
-                    && !crate::net::has_due_timer()
+                    && !crate::net::packet_softirq_due_before_yield()
                 {
-                    crate::net::active_poll_for_progress(self.tsc_khz);
-                    if !self.check_idle() || crate::net::has_due_timer() {
+                    crate::net::run_packet_softirq(
+                        crate::net::PacketSoftirqReason::BeforeYield,
+                        self.tsc_khz,
+                    );
+                    if !self.check_idle() || crate::net::packet_softirq_due_before_yield() {
                         continue;
                     }
                     self.voluntary_yield();
@@ -1770,7 +1779,7 @@ impl Scheduler {
                 continue;
             }
 
-            crate::net::poll();
+            crate::net::run_packet_softirq(crate::net::PacketSoftirqReason::Idle, self.tsc_khz);
             if !self.check_idle() {
                 continue;
             }

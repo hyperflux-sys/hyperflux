@@ -1756,6 +1756,10 @@ fn dpdk_stat(info: &Value, key: &str) -> u64 {
     stat_from_section(info, "dpdk", key)
 }
 
+fn runtime_progress_stat(info: &Value, key: &str) -> u64 {
+    stat_from_section(info, "runtime_progress", key)
+}
+
 fn stat_from_section(info: &Value, section: &str, key: &str) -> u64 {
     info.get(section)
         .and_then(|stats| stats.get(key))
@@ -1792,6 +1796,16 @@ const PACKET_VM_PROFILE_KEYS: &[&str] = &[
     "try_recv_bytes",
     "try_recv_would_block",
     "recv_waits",
+    "softirq_needed_checks",
+    "softirq_runs",
+    "softirq_poll_iterations",
+    "softirq_progress_calls",
+    "softirq_budget_exhausted",
+    "softirq_owner_contention",
+    "softirq_progress_rx",
+    "softirq_progress_tx_space",
+    "softirq_progress_timer",
+    "readiness_wake_signals",
 ];
 
 fn packet_vm_profile_stat(info: &Value, key: &str) -> u64 {
@@ -1845,6 +1859,10 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "rx_wake_zero_core",
         "tx_space_wake_zero_core",
         "wake_interest_invalid_snapshots",
+        "progress_requests",
+        "progress_rx_requests",
+        "progress_tx_space_requests",
+        "progress_requests_coalesced",
         "borrowed_local_frames",
         "borrowed_local_bytes",
         "rx_batch_calls",
@@ -1889,6 +1907,27 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
     Value::Object(map)
 }
 
+fn runtime_progress_delta(before: &Value, after: &Value) -> Value {
+    let keys = [
+        "publications",
+        "packet_rx_publications",
+        "packet_tx_space_publications",
+        "packet_timer_publications",
+        "invalid_snapshots",
+    ];
+    let mut map = serde_json::Map::new();
+    for key in keys {
+        map.insert(
+            key.to_string(),
+            json!(
+                runtime_progress_stat(after, key)
+                    .saturating_sub(runtime_progress_stat(before, key))
+            ),
+        );
+    }
+    Value::Object(map)
+}
+
 fn dpdk_delta(before: &Value, after: &Value) -> Value {
     let keys = [
         "rx_frames",
@@ -1923,6 +1962,7 @@ fn dpdk_delta(before: &Value, after: &Value) -> Value {
 fn info_delta(before: &Value, after: &Value) -> Value {
     json!({
         "packet_service": packet_delta(before, after),
+        "runtime_progress": runtime_progress_delta(before, after),
         "dpdk": dpdk_delta(before, after),
     })
 }
@@ -1997,6 +2037,10 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "tx_space_wake_active_suppressed",
     "rx_wake_zero_core",
     "tx_space_wake_zero_core",
+    "progress_requests",
+    "progress_rx_requests",
+    "progress_tx_space_requests",
+    "progress_requests_coalesced",
     "borrowed_local_frames",
     "borrowed_local_bytes",
     "rx_batch_calls",
@@ -2036,6 +2080,24 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "guest_try_recv_bytes",
     "guest_try_recv_would_block",
     "guest_recv_waits",
+    "guest_softirq_needed_checks",
+    "guest_softirq_runs",
+    "guest_softirq_poll_iterations",
+    "guest_softirq_progress_calls",
+    "guest_softirq_budget_exhausted",
+    "guest_softirq_owner_contention",
+    "guest_softirq_progress_rx",
+    "guest_softirq_progress_tx_space",
+    "guest_softirq_progress_timer",
+    "guest_readiness_wake_signals",
+];
+
+const REPEAT_RUNTIME_PROGRESS_KEYS: &[&str] = &[
+    "publications",
+    "packet_rx_publications",
+    "packet_tx_space_publications",
+    "packet_timer_publications",
+    "invalid_snapshots",
 ];
 
 const REPEAT_DPDK_KEYS: &[&str] = &[
@@ -2098,6 +2160,8 @@ fn summarize_repeats(runs: &[Value]) -> Value {
     let mut zero_groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     let mut packet_groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     let mut phase_packet_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
+        BTreeMap::new();
+    let mut phase_runtime_progress_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
         BTreeMap::new();
     let mut phase_dpdk_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
         BTreeMap::new();
@@ -2175,6 +2239,20 @@ fn summarize_repeats(runs: &[Value]) -> Value {
                 for key in REPEAT_PACKET_KEYS {
                     if let Some(value) = packet.get(*key).and_then(Value::as_u64) {
                         phase_packet_groups
+                            .entry((
+                                mode.clone(),
+                                flow.clone(),
+                                phase.clone(),
+                                (*key).to_string(),
+                            ))
+                            .or_default()
+                            .push(value);
+                    }
+                }
+                let runtime_progress = &row["delta"]["runtime_progress"];
+                for key in REPEAT_RUNTIME_PROGRESS_KEYS {
+                    if let Some(value) = runtime_progress.get(*key).and_then(Value::as_u64) {
+                        phase_runtime_progress_groups
                             .entry((
                                 mode.clone(),
                                 flow.clone(),
@@ -2283,6 +2361,19 @@ fn summarize_repeats(runs: &[Value]) -> Value {
                 "flow": flow,
                 "phase": phase,
                 "section": "dpdk",
+                "key": key,
+                "runs": values.len(),
+                "stats": u64_distribution(&mut values),
+            })
+        },
+    ));
+    phase_deltas.extend(phase_runtime_progress_groups.into_iter().map(
+        |((mode, flow, phase, key), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "phase": phase,
+                "section": "runtime_progress",
                 "key": key,
                 "runs": values.len(),
                 "stats": u64_distribution(&mut values),
@@ -2413,6 +2504,13 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "guest_try_recv_bytes"
                     | "guest_try_recv_would_block"
                     | "guest_recv_waits"
+                    | "guest_softirq_runs"
+                    | "guest_softirq_poll_iterations"
+                    | "guest_softirq_budget_exhausted"
+                    | "guest_softirq_owner_contention"
+                    | "guest_softirq_progress_rx"
+                    | "guest_softirq_progress_tx_space"
+                    | "guest_softirq_progress_timer"
             ) {
                 continue;
             }
@@ -2440,6 +2538,10 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "rx_wake_callbacks"
                         | "tx_space_wake_callbacks"
                         | "wake_callbacks_coalesced"
+                        | "progress_requests"
+                        | "progress_rx_requests"
+                        | "progress_tx_space_requests"
+                        | "progress_requests_coalesced"
                         | "local_switch_bytes"
                         | "borrowed_local_frames"
                         | "borrowed_local_bytes"
@@ -2473,6 +2575,21 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "guest_try_recv_bytes"
                         | "guest_try_recv_would_block"
                         | "guest_recv_waits"
+                        | "guest_softirq_runs"
+                        | "guest_softirq_poll_iterations"
+                        | "guest_softirq_budget_exhausted"
+                        | "guest_softirq_owner_contention"
+                        | "guest_softirq_progress_rx"
+                        | "guest_softirq_progress_tx_space"
+                        | "guest_softirq_progress_timer"
+                ),
+                "runtime_progress" => matches!(
+                    key,
+                    "publications"
+                        | "packet_rx_publications"
+                        | "packet_tx_space_publications"
+                        | "packet_timer_publications"
+                        | "invalid_snapshots"
                 ),
                 "dpdk" => matches!(
                     key,
@@ -2515,10 +2632,15 @@ fn bottleneck_verdict(summary: &Value) -> Value {
     let dpdk_partial_tx = single_phase_counter(summary, "dpdk", "tx_partial_bursts");
     let dpdk_unsent_tx = single_phase_counter(summary, "dpdk", "tx_unsent_frames");
     let dpdk_full_tx = single_phase_counter(summary, "dpdk", "tx_full_bursts");
-    let guest_budget_exhausted =
-        single_packet_counter(summary, "guest_poll_budget_exhausted").saturating_add(
-            single_packet_counter(summary, "guest_active_poll_budget_exhausted"),
-        );
+    let guest_budget_exhausted = single_packet_counter(summary, "guest_poll_budget_exhausted")
+        .saturating_add(single_packet_counter(
+            summary,
+            "guest_active_poll_budget_exhausted",
+        ))
+        .saturating_add(single_packet_counter(
+            summary,
+            "guest_softirq_budget_exhausted",
+        ));
     let guest_waits = single_packet_counter(summary, "guest_recv_waits")
         .saturating_add(single_packet_counter(summary, "guest_send_waits"));
     let packet_mibps_for_classification = min_single_throughput(summary, true);
@@ -2545,10 +2667,15 @@ fn repeat_bottleneck_verdict(summary: &Value) -> Value {
     let dpdk_partial_tx = repeat_phase_counter(summary, "dpdk", "tx_partial_bursts");
     let dpdk_unsent_tx = repeat_phase_counter(summary, "dpdk", "tx_unsent_frames");
     let dpdk_full_tx = repeat_phase_counter(summary, "dpdk", "tx_full_bursts");
-    let guest_budget_exhausted =
-        repeat_packet_counter(summary, "guest_poll_budget_exhausted").saturating_add(
-            repeat_packet_counter(summary, "guest_active_poll_budget_exhausted"),
-        );
+    let guest_budget_exhausted = repeat_packet_counter(summary, "guest_poll_budget_exhausted")
+        .saturating_add(repeat_packet_counter(
+            summary,
+            "guest_active_poll_budget_exhausted",
+        ))
+        .saturating_add(repeat_packet_counter(
+            summary,
+            "guest_softirq_budget_exhausted",
+        ));
     let guest_waits = repeat_packet_counter(summary, "guest_recv_waits")
         .saturating_add(repeat_packet_counter(summary, "guest_send_waits"));
     let packet_mibps_for_classification = min_repeat_throughput_p50(summary, true);
@@ -2978,9 +3105,10 @@ fn summary_markdown(summary: &Value) -> String {
     if let Some(rows) = summary.get("phase_deltas").and_then(Value::as_array) {
         for row in rows {
             let packet = &row["delta"]["packet_service"];
+            let runtime_progress = &row["delta"]["runtime_progress"];
             let dpdk = &row["delta"]["dpdk"];
             out.push_str(&format!(
-                "- {} {} {}: wakes={} rx_wakes={} tx_wakes={} coalesced={} drops={} local_bytes={} external_tx_bytes={} external_rx_bytes={} dpdk_rx={} dpdk_tx={} dpdk_partial_tx={}\n",
+                "- {} {} {}: wakes={} rx_wakes={} tx_wakes={} coalesced={} progress={} drops={} local_bytes={} external_tx_bytes={} external_rx_bytes={} dpdk_rx={} dpdk_tx={} dpdk_partial_tx={}\n",
                 row["mode"].as_str().unwrap_or(""),
                 row["flow"].as_str().unwrap_or(""),
                 row["phase"].as_str().unwrap_or(""),
@@ -2988,6 +3116,7 @@ fn summary_markdown(summary: &Value) -> String {
                 packet["rx_wake_callbacks"].as_u64().unwrap_or(0),
                 packet["tx_space_wake_callbacks"].as_u64().unwrap_or(0),
                 packet["wake_callbacks_coalesced"].as_u64().unwrap_or(0),
+                runtime_progress["publications"].as_u64().unwrap_or(0),
                 packet["dropped_frames"].as_u64().unwrap_or(0),
                 packet["local_switch_bytes"].as_u64().unwrap_or(0),
                 packet["external_tx_bytes"].as_u64().unwrap_or(0),
@@ -2997,12 +3126,17 @@ fn summary_markdown(summary: &Value) -> String {
                 dpdk["tx_partial_bursts"].as_u64().unwrap_or(0),
             ));
             out.push_str(&format!(
-                "  coalesce_defers={} deadline_flushes={} occupancy_flushes={} rx_batch_calls={} rx_batch_max={}\n",
+                "  coalesce_defers={} deadline_flushes={} occupancy_flushes={} rx_batch_calls={} rx_batch_max={} softirq_runs={} softirq_budget={} readiness_wakes={}\n",
                 packet["vm_tx_coalesce_deferrals"].as_u64().unwrap_or(0),
                 packet["vm_tx_coalesce_deadline_flushes"].as_u64().unwrap_or(0),
                 packet["vm_tx_coalesce_occupancy_flushes"].as_u64().unwrap_or(0),
                 packet["rx_batch_calls"].as_u64().unwrap_or(0),
                 packet["rx_batch_max"].as_u64().unwrap_or(0),
+                packet["guest_softirq_runs"].as_u64().unwrap_or(0),
+                packet["guest_softirq_budget_exhausted"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_readiness_wake_signals"].as_u64().unwrap_or(0),
             ));
         }
     }

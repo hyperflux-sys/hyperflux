@@ -7,7 +7,10 @@ use hyperflux_common::telemetry::{
     ALLOCATION_SNAPSHOT_SCHEMA_VERSION, AllocationSnapshot, HARVEST_RECOVERY_PENDING, HarvestEvent,
     HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
 };
-use hyperflux_common::{ControlCommand, MAX_SUPPORTED_VCPUS};
+use hyperflux_common::{
+    ControlCommand, MAX_SUPPORTED_VCPUS, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+};
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState};
@@ -85,6 +88,16 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
     field!(try_recv_bytes);
     field!(try_recv_would_block);
     field!(recv_waits);
+    field!(softirq_needed_checks);
+    field!(softirq_runs);
+    field!(softirq_poll_iterations);
+    field!(softirq_progress_calls);
+    field!(softirq_budget_exhausted);
+    field!(softirq_owner_contention);
+    field!(softirq_progress_rx);
+    field!(softirq_progress_tx_space);
+    field!(softirq_progress_timer);
+    field!(readiness_wake_signals);
     serde_json::Value::Object(map)
 }
 
@@ -278,6 +291,16 @@ pub struct Dataplane {
     pub runtime_timer_wake_enqueues: u64,
     /// Runtime-deadline snapshots ignored because the guest ABI was invalid.
     pub runtime_timer_invalid_snapshots: u64,
+    /// Host-to-guest runtime progress publications.
+    pub runtime_progress_publications: u64,
+    /// Runtime progress publications for Packet RX.
+    pub runtime_progress_packet_rx_publications: u64,
+    /// Runtime progress publications for Packet TX-space.
+    pub runtime_progress_packet_tx_space_publications: u64,
+    /// Runtime progress publications for Packet TCP timers.
+    pub runtime_progress_packet_timer_publications: u64,
+    /// Runtime-progress snapshots/publishes skipped because the ABI was invalid.
+    pub runtime_progress_invalid_snapshots: u64,
     /// Packet-mode local switch and external-backend queue.
     pub packet_service: PacketService,
     /// Optional DPDK packet backend for Packet external I/O.
@@ -420,6 +443,11 @@ impl Dataplane {
             runtime_timer_due_observations: 0,
             runtime_timer_wake_enqueues: 0,
             runtime_timer_invalid_snapshots: 0,
+            runtime_progress_publications: 0,
+            runtime_progress_packet_rx_publications: 0,
+            runtime_progress_packet_tx_space_publications: 0,
+            runtime_progress_packet_timer_publications: 0,
+            runtime_progress_invalid_snapshots: 0,
             packet_service: PacketService::default(),
             #[cfg(feature = "dpdk-net")]
             dpdk_backend: config.dpdk_backend,
@@ -673,6 +701,7 @@ impl Dataplane {
             self.update_packet_wake_activity();
             self.packet_service.poll_once(64);
             self.poll_packet_backend();
+            self.process_packet_service_progress_requests();
             self.process_packet_service_wake_requests();
             self.process_runtime_deadline_wakes();
             self.process_network_wake_events();
@@ -1475,11 +1504,34 @@ impl Dataplane {
                 "tx_space_wake_zero_core".to_string(),
                 serde_json::json!(packet_stats.tx_space_wake_zero_core),
             );
+            object.insert(
+                "progress_requests".to_string(),
+                serde_json::json!(packet_stats.progress_requests),
+            );
+            object.insert(
+                "progress_rx_requests".to_string(),
+                serde_json::json!(packet_stats.progress_rx_requests),
+            );
+            object.insert(
+                "progress_tx_space_requests".to_string(),
+                serde_json::json!(packet_stats.progress_tx_space_requests),
+            );
+            object.insert(
+                "progress_requests_coalesced".to_string(),
+                serde_json::json!(packet_stats.progress_requests_coalesced),
+            );
         }
         let runtime_deadlines = serde_json::json!({
             "due_observations": self.runtime_timer_due_observations,
             "wake_enqueues": self.runtime_timer_wake_enqueues,
             "invalid_snapshots": self.runtime_timer_invalid_snapshots,
+        });
+        let runtime_progress = serde_json::json!({
+            "publications": self.runtime_progress_publications,
+            "packet_rx_publications": self.runtime_progress_packet_rx_publications,
+            "packet_tx_space_publications": self.runtime_progress_packet_tx_space_publications,
+            "packet_timer_publications": self.runtime_progress_packet_timer_publications,
+            "invalid_snapshots": self.runtime_progress_invalid_snapshots,
         });
 
         ApiResponse::ok_with_data(
@@ -1504,6 +1556,7 @@ impl Dataplane {
                 "donor_restore_fault_total": self.donor_restore_stats.fault_total,
                 "packet_service": packet_service,
                 "runtime_deadlines": runtime_deadlines,
+                "runtime_progress": runtime_progress,
                 "packet_vms": packet_vms,
                 "dpdk": dpdk_stats,
             }),
@@ -1683,6 +1736,7 @@ impl Dataplane {
 
             self.runtime_timer_due_observations =
                 self.runtime_timer_due_observations.wrapping_add(1);
+            self.publish_runtime_progress_for_vm_idx(vm_idx, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER);
             let has_active_vcpu = (0..self.vms[vm_idx].control.num_vcpus()).any(|vcpu_id| {
                 matches!(
                     self.vms[vm_idx].control.vcpu_state(vcpu_id),
@@ -1696,6 +1750,56 @@ impl Dataplane {
             if self.pending_network_wakes.insert(self.vms[vm_idx].id) {
                 self.runtime_timer_wake_enqueues = self.runtime_timer_wake_enqueues.wrapping_add(1);
             }
+        }
+    }
+
+    fn publish_runtime_progress_for_vm_idx(&mut self, vm_idx: usize, source_mask: u64) {
+        if source_mask == 0 {
+            return;
+        }
+        if self.vms[vm_idx]
+            .control
+            .try_read_runtime_progress_snapshot()
+            .is_none()
+        {
+            self.runtime_progress_invalid_snapshots =
+                self.runtime_progress_invalid_snapshots.wrapping_add(1);
+            return;
+        }
+
+        self.vms[vm_idx]
+            .control
+            .publish_runtime_progress(source_mask);
+        self.runtime_progress_publications = self.runtime_progress_publications.wrapping_add(1);
+        if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+            self.runtime_progress_packet_rx_publications =
+                self.runtime_progress_packet_rx_publications.wrapping_add(1);
+        }
+        if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+            self.runtime_progress_packet_tx_space_publications = self
+                .runtime_progress_packet_tx_space_publications
+                .wrapping_add(1);
+        }
+        if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+            self.runtime_progress_packet_timer_publications = self
+                .runtime_progress_packet_timer_publications
+                .wrapping_add(1);
+        }
+    }
+
+    fn publish_runtime_progress_for_vm_id(&mut self, vm_id: VmId, source_mask: u64) {
+        let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
+            return;
+        };
+        if self.vms[vm_idx].status != VmStatus::Running {
+            return;
+        }
+        self.publish_runtime_progress_for_vm_idx(vm_idx, source_mask);
+    }
+
+    fn process_packet_service_progress_requests(&mut self) {
+        for (vm_id, source_mask) in self.packet_service.take_progress_requests() {
+            self.publish_runtime_progress_for_vm_id(vm_id, source_mask);
         }
     }
 

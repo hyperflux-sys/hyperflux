@@ -1,5 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use hyperflux_common::{
+    RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+};
 use hyperflux_vmm::net_backend::{
     GuestPacketFrame, GuestPacketRef, NetBackendHandle, NetWakeCallback, PacketRxBatchStats,
 };
@@ -53,6 +56,10 @@ pub struct PacketServiceStats {
     pub rx_wake_zero_core: u64,
     pub tx_space_wake_zero_core: u64,
     pub wake_interest_invalid_snapshots: u64,
+    pub progress_requests: u64,
+    pub progress_rx_requests: u64,
+    pub progress_tx_space_requests: u64,
+    pub progress_requests_coalesced: u64,
     pub borrowed_local_frames: u64,
     pub borrowed_local_bytes: u64,
     pub rx_batch_calls: u64,
@@ -85,6 +92,7 @@ pub struct PacketService {
     mac_to_vm: HashMap<[u8; 6], VmId>,
     external_tx: VecDeque<GuestPacketFrame>,
     pending_wakes: HashMap<VmId, u32>,
+    pending_progress: HashMap<VmId, u64>,
     active_wake_suppression: HashSet<VmId>,
     stats: PacketServiceStats,
 }
@@ -127,6 +135,7 @@ impl PacketService {
             self.mac_to_vm.remove(&vm.config.mac);
         }
         self.pending_wakes.remove(&vm_id);
+        self.pending_progress.remove(&vm_id);
         self.active_wake_suppression.remove(&vm_id);
     }
 
@@ -192,6 +201,7 @@ impl PacketService {
                     }
                     _ => {}
                 }
+                self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE);
                 if has_tx_interest {
                     self.request_wake(vm_id, WAKE_REASON_TX_SPACE);
                 }
@@ -376,6 +386,34 @@ impl PacketService {
 
     pub fn take_wake_requests(&mut self) -> Vec<VmId> {
         self.pending_wakes.drain().map(|(vm_id, _)| vm_id).collect()
+    }
+
+    pub fn take_progress_requests(&mut self) -> Vec<(VmId, u64)> {
+        self.pending_progress.drain().collect()
+    }
+
+    fn request_progress(&mut self, vm_id: VmId, source_mask: u64) {
+        if source_mask == 0 {
+            return;
+        }
+        let entry = self.pending_progress.entry(vm_id).or_insert(0);
+        let previous = *entry;
+        let new_sources = source_mask & !previous;
+        *entry |= source_mask;
+
+        if previous == 0 {
+            self.stats.progress_requests = self.stats.progress_requests.saturating_add(1);
+        } else {
+            self.stats.progress_requests_coalesced =
+                self.stats.progress_requests_coalesced.saturating_add(1);
+        }
+        if new_sources & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+            self.stats.progress_rx_requests = self.stats.progress_rx_requests.saturating_add(1);
+        }
+        if new_sources & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+            self.stats.progress_tx_space_requests =
+                self.stats.progress_tx_space_requests.saturating_add(1);
+        }
     }
 
     fn request_wake(&mut self, vm_id: VmId, reason: u32) {
@@ -638,6 +676,7 @@ impl PacketService {
                     .borrowed_local_bytes
                     .saturating_add(result.delivered_bytes);
             }
+            self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX);
             if has_rx_interest {
                 self.request_wake(vm_id, WAKE_REASON_RX);
             } else if wake_snapshot_valid == Some(true) {
@@ -779,6 +818,12 @@ mod tests {
         requests
     }
 
+    fn sorted_progress_requests(service: &mut PacketService) -> Vec<(VmId, u64)> {
+        let mut requests = service.take_progress_requests();
+        requests.sort_unstable_by_key(|(vm_id, _)| *vm_id);
+        requests
+    }
+
     fn ethernet_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload_len: usize) -> Vec<u8> {
         let mut frame = Vec::with_capacity(14 + payload_len);
         frame.extend_from_slice(&dst);
@@ -896,6 +941,10 @@ mod tests {
         assert_eq!(stats.rx_wake_zero_core, 1);
         assert_eq!(stats.wake_callbacks_coalesced, 0);
         assert_eq!(sorted_wake_requests(&mut service), vec![2]);
+        assert_eq!(
+            sorted_progress_requests(&mut service),
+            vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
+        );
     }
 
     #[test]
@@ -927,6 +976,10 @@ mod tests {
         assert_eq!(stats.wake_callbacks, 0);
         assert_eq!(stats.rx_wake_suppressed, 1);
         assert!(sorted_wake_requests(&mut service).is_empty());
+        assert_eq!(
+            sorted_progress_requests(&mut service),
+            vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
+        );
     }
 
     #[test]
@@ -962,6 +1015,10 @@ mod tests {
         assert_eq!(stats.rx_wake_active_suppressed, 1);
         assert_eq!(stats.rx_wake_zero_core, 0);
         assert!(sorted_wake_requests(&mut service).is_empty());
+        assert_eq!(
+            sorted_progress_requests(&mut service),
+            vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
+        );
     }
 
     #[test]
@@ -1009,6 +1066,10 @@ mod tests {
         assert_eq!(stats.wake_callbacks, 1);
         assert_eq!(stats.wake_callbacks_coalesced, 0);
         assert_eq!(sorted_wake_requests(&mut service), vec![1]);
+        assert_eq!(
+            sorted_progress_requests(&mut service),
+            vec![(1, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE)]
+        );
     }
 
     #[test]
