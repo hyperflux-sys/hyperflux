@@ -13,6 +13,9 @@ const CHUNK_MAX: usize = 16 * 1024;
 const DEFAULT_SESSIONS: usize = 1;
 const BULK_UPLOAD_ACK: u8 = 0xa6;
 const BULK_DOWNLOAD_GO: u8 = 0x6a;
+const THROUGHPUT_UPLOAD: u8 = 0x1;
+const THROUGHPUT_DOWNLOAD: u8 = 0x2;
+const THROUGHPUT_BOTH: u8 = THROUGHPUT_UPLOAD | THROUGHPUT_DOWNLOAD;
 
 fn env_u16(key: &str, default: u16) -> u16 {
     runtime::env_var(key)
@@ -61,6 +64,13 @@ fn pattern_byte(offset: usize, seed: u8) -> u8 {
 fn fill_pattern(buf: &mut [u8], offset: usize, seed: u8) {
     for (idx, byte) in buf.iter_mut().enumerate() {
         *byte = pattern_byte(offset + idx, seed);
+    }
+}
+
+fn decode_throughput_flags(raw: u8) -> u8 {
+    match raw & THROUGHPUT_BOTH {
+        0 => THROUGHPUT_BOTH,
+        flags => flags,
     }
 }
 
@@ -114,17 +124,22 @@ fn serve_bulk(stream: &TcpStream, header: &[u8; HEADER_LEN]) {
     let chunk_size = read_u32(&header[12..16]) as usize;
     let client_seed = header[16];
     let server_seed = header[17];
+    let directions = decode_throughput_flags(header[18]);
     assert!(chunk_size > 0 && chunk_size <= CHUNK_MAX);
 
-    recv_pattern(stream, total, chunk_size, client_seed);
-    send_all(stream, &[BULK_UPLOAD_ACK]);
-    let mut go = [0u8; 1];
-    assert!(
-        recv_exact(stream, &mut go),
-        "client closed before download go"
-    );
-    assert_eq!(go[0], BULK_DOWNLOAD_GO);
-    send_pattern(stream, total, chunk_size, server_seed);
+    if directions & THROUGHPUT_UPLOAD != 0 {
+        recv_pattern(stream, total, chunk_size, client_seed);
+        send_all(stream, &[BULK_UPLOAD_ACK]);
+    }
+    if directions & THROUGHPUT_DOWNLOAD != 0 {
+        let mut go = [0u8; 1];
+        assert!(
+            recv_exact(stream, &mut go),
+            "client closed before download go"
+        );
+        assert_eq!(go[0], BULK_DOWNLOAD_GO);
+        send_pattern(stream, total, chunk_size, server_seed);
+    }
 }
 
 fn serve_connection(stream: &TcpStream) {

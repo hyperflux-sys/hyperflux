@@ -157,6 +157,7 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 **Memory layout** (within the 2MB net region):
 - `NetRegionHeader` at offset `0x0000`
 - `NetDeviceConfig` / `NetDeviceStatus` for mode, static IPv4/MAC/MTU, and packet counters
+- `NetWakeInterest` and `NetDeviceProfile` for Packet wait interest and opt-in guest progress profiling
 - command ring (`NetQueueHeader` + `NetCommand[64]`)
 - completion ring (`NetQueueHeader` + `NetCompletion[64]`)
 - TX queue (`NetQueueHeader` + `NetDesc[256]` in `HostSocket`, `NetPacketDesc[256]` in `Packet`)
@@ -165,7 +166,7 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
 
 **Constants:**
-- `NET_ABI_VERSION = 2`
+- `NET_ABI_VERSION = 3`
 - `NET_REGION_SIZE = 2MB`
 - `NET_QUEUE_SHARDS = 1` for the first cut
 - `NET_DESC_RING_LEN = 256`
@@ -177,6 +178,8 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 **Structs:**
 - `NetRegionHeader` - ABI/version/offset metadata for the whole net region
 - `NetDeviceConfig` / `NetDeviceStatus` - packet-device config, ring counters, and Packet TX doorbell/suppression counters
+- `NetWakeInterest` - guest-owned Packet RX/TX waiter interest used to gate active polling and wake suppression
+- `NetDeviceProfile` - guest-owned, opt-in diagnostic counters for Packet poll cadence, active-poll budget hits, RX/TX token activity, and ring high-water marks
 - `NetQueueHeader` - generic ring header (`head`, `tail`, `size`, `flags`)
 - `NetCommand` - guest→host cold-path commands (`Connect`, `Bind`, `Listen`, `Accept`, `Close`, `Shutdown`)
 - `NetCompletion` - host→guest replies keyed by `seq`

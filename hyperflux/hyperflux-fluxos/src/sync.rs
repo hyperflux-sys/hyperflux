@@ -595,10 +595,14 @@ impl<T> Mutex<T> {
             }
 
             let current = crate::sched::current_thread_ptr();
-            assert!(
-                !current.is_null(),
-                "Mutex::lock() requires a running guest thread"
-            );
+            if current.is_null() {
+                // Some runtime-adjacent paths can briefly contend while no
+                // uThread is installed as the current scheduler owner. There
+                // is nowhere safe to park from that context, so fall back to a
+                // bounded-by-owner spin and retry the lock acquisition.
+                core::hint::spin_loop();
+                continue;
+            }
             {
                 let mut waiters = self.waiters.waiters.lock();
                 if self

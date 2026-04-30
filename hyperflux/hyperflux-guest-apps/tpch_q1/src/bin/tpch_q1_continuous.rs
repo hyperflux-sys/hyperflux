@@ -4,8 +4,9 @@
 //! with a *run-forever* design: N long-lived movable worker uThreads partition
 //! the in-memory lineitem dataset and scan independently. Each completed
 //! partition scan emits one [`PerQueryMetric`]. The loop only stops when the
-//! host sends [`STOP_DRAIN_OPCODE`] on the drain port; on stop, worker_0
-//! writes the v2 [`DrainHeader`] + metric log and `main()` returns (VM halts).
+//! host sends [`STOP_DRAIN_OPCODE`] on the drain port; on stop, the listener
+//! writes the v2 [`DrainHeader`] + metric log, then workers finish their local
+//! exit path and `main()` returns (VM halts).
 //!
 //! The binary runs long-lived workers that scan disjoint partitions,
 //! with a boot-grace period and a drain v2 wire contract.
@@ -29,9 +30,9 @@
 //!   bind 9093 (listener uThread, t=0)
 //!   connect(9093) ───────────▶ accept() returns stream
 //!   send [STOP_DRAIN_OPCODE] ▶ recv_exact(1B), set stop_flag
-//!                              listener stashes stream, exits
+//!                              listener snapshots + drains metrics
 //!                              workers break out after current partition
-//!                              worker_0 joins peers, then drains
+//!                              worker_0 joins peers
 //!   ◀── DrainHeader (32B) ─── (schema_version = 2)
 //!   ◀── PerQueryMetric × R ── (32B each)
 //!   close ◀── stream drop ─── main returns; VM halts
@@ -86,6 +87,11 @@ struct SharedState {
     /// sends the stop opcode. `None` until then.
     pending_drain_stream: Mutex<Option<TcpStream>>,
 
+    /// Set after any uThread successfully writes the drain packet. The
+    /// listener is the primary drainer so host observability does not depend
+    /// on worker_0 being scheduled after STOP under elastic parking.
+    drain_sent: AtomicBool,
+
     /// Wall-clock TSC at start of `main()`, used to fill
     /// `DrainHeader.total_wall_tsc` accurately.
     start_tsc: u64,
@@ -102,6 +108,7 @@ impl SharedState {
             stop_flag: AtomicBool::new(false),
             seq_counter: AtomicU32::new(0),
             pending_drain_stream: Mutex::new(None),
+            drain_sent: AtomicBool::new(false),
             start_tsc,
         }
     }
@@ -144,15 +151,59 @@ fn metric_to_bytes(m: &PerQueryMetric) -> [u8; 32] {
     b
 }
 
+fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> bool {
+    let log = shared.metric_log.lock();
+    let record_count = log.len() as u32;
+    let total_wall_tsc = read_tsc_serialized().wrapping_sub(shared.start_tsc);
+
+    let hdr = DrainHeader {
+        magic: SELFLOOP_DRAIN_MAGIC,
+        schema_version: SELFLOOP_DRAIN_SCHEMA_VERSION,
+        query_kind: QUERY_KIND_Q1,
+        record_count,
+        _pad: 0,
+        total_wall_tsc,
+    };
+
+    if let Err(e) = stream.send(&header_to_bytes(&hdr)) {
+        serial_println!(
+            "tpch_q1_continuous: drain send header failed from {}: {:?}",
+            origin,
+            e
+        );
+        return false;
+    }
+
+    for metric in log.iter() {
+        if let Err(e) = stream.send(&metric_to_bytes(metric)) {
+            serial_println!(
+                "tpch_q1_continuous: drain send metric failed from {}: {:?}",
+                origin,
+                e
+            );
+            return false;
+        }
+    }
+
+    shared.drain_sent.store(true, Ordering::Release);
+    serial_println!(
+        "tpch_q1_continuous: drain complete from {} — {} records sent",
+        origin,
+        record_count
+    );
+    true
+}
+
 // ── Listener uThread ──────────────────────────────────────────────────────────
 
 /// Listener uThread body. Lifecycle:
 ///
 /// 1. `accept()` — blocks until host connects.
 /// 2. `recv_exact(1)` — reads the 1-byte opcode.
-/// 3. If opcode == [`STOP_DRAIN_OPCODE`], set `stop_flag` and stash the
-///    open stream into `pending_drain_stream`. Otherwise close + exit.
-/// 4. Exit. Worker_0 will pick up the stream after all workers join.
+/// 3. If opcode == [`STOP_DRAIN_OPCODE`], set `stop_flag` and write a bounded
+///    snapshot of completed metrics. Otherwise close + exit.
+/// 4. Exit. Worker_0 still joins peer workers before guest shutdown, but host
+///    drain observability no longer depends on that scheduling path.
 fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
     serial_println!(
         "tpch_q1_continuous: listener bound on :{} — awaiting host connect",
@@ -186,8 +237,14 @@ fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
     // workers' Acquire load at the next partition boundary.
     shared.stop_flag.store(true, Ordering::Release);
 
-    // Hand the still-open stream off to worker_0.
-    *shared.pending_drain_stream.lock() = Some(stream);
+    // Waiting for worker_0 to re-run after STOP is fragile under zero-core
+    // elastic parking: Packet RX can wake the VM just enough to accept the
+    // control byte, then local worker joins may be delayed by the allocator.
+    // Snapshotting here gives the host a deterministic drain packet while
+    // workers still exit cleanly.
+    if !send_drain_packet(&shared, &stream, "listener") {
+        *shared.pending_drain_stream.lock() = Some(stream);
+    }
     // Listener exits — its job is done.
 }
 
@@ -235,6 +292,11 @@ fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
 /// the listener stashed. No-op if the listener never received a stop opcode
 /// (defensive — should not happen in normal scenarios).
 fn drain_to_host(shared: &SharedState) {
+    if shared.drain_sent.load(Ordering::Acquire) {
+        serial_println!("tpch_q1_continuous: drain already completed by listener");
+        return;
+    }
+
     let stream = match shared.pending_drain_stream.lock().take() {
         Some(s) => s,
         None => {
@@ -245,35 +307,7 @@ fn drain_to_host(shared: &SharedState) {
         }
     };
 
-    let log = shared.metric_log.lock();
-    let record_count = log.len() as u32;
-    let total_wall_tsc = read_tsc_serialized().wrapping_sub(shared.start_tsc);
-
-    let hdr = DrainHeader {
-        magic: SELFLOOP_DRAIN_MAGIC,
-        schema_version: SELFLOOP_DRAIN_SCHEMA_VERSION,
-        query_kind: QUERY_KIND_Q1,
-        record_count,
-        _pad: 0,
-        total_wall_tsc,
-    };
-
-    if let Err(e) = stream.send(&header_to_bytes(&hdr)) {
-        serial_println!("tpch_q1_continuous: drain send header failed: {:?}", e);
-        return;
-    }
-
-    for metric in log.iter() {
-        if let Err(e) = stream.send(&metric_to_bytes(metric)) {
-            serial_println!("tpch_q1_continuous: drain send metric failed: {:?}", e);
-            return;
-        }
-    }
-
-    serial_println!(
-        "tpch_q1_continuous: drain complete — {} records sent",
-        record_count
-    );
+    send_drain_packet(shared, &stream, "worker_0");
     drop(stream); // explicit, for clarity
 }
 

@@ -40,6 +40,86 @@ require_cmd() {
   command -v "$1" >/dev/null || die "$1 is required"
 }
 
+expand_cpu_list() {
+  local list="$1"
+  local part start end cpu
+  IFS=',' read -ra parts <<<"${list}"
+  for part in "${parts[@]}"; do
+    if [[ "${part}" == *-* ]]; then
+      start="${part%-*}"
+      end="${part#*-}"
+      for ((cpu = start; cpu <= end; cpu++)); do
+        printf '%s\n' "${cpu}"
+      done
+    elif [[ -n "${part}" ]]; then
+      printf '%s\n' "${part}"
+    fi
+  done
+}
+
+cpu_siblings() {
+  local cpu="$1"
+  local path="/sys/devices/system/cpu/cpu${cpu}/topology/thread_siblings_list"
+  if [[ -r "${path}" ]]; then
+    expand_cpu_list "$(cat "${path}")"
+  else
+    printf '%s\n' "${cpu}"
+  fi
+}
+
+choose_host_core() {
+  local online="$1"
+  local selected=""
+  local cpu
+  while read -r cpu; do
+    [[ -z "${cpu}" ]] && continue
+    case "${cpu}" in
+      0|1|32) continue ;;
+    esac
+    selected="${cpu}"
+  done < <(expand_cpu_list "${online}")
+  printf '%s\n' "${selected}"
+}
+
+reserve_host_peer_core() {
+  local online
+  online="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
+
+  if [[ -z "${HF_PACKET_HOST_CORE:-}" ]]; then
+    HF_PACKET_HOST_CORE="$(choose_host_core "${online}")"
+    export HF_PACKET_HOST_CORE
+  fi
+  if [[ -z "${HF_PACKET_HOST_CORE}" ]]; then
+    return
+  fi
+
+  if [[ -z "${HF_PACKET_ALLOWED_CORES:-}" ]]; then
+    local reserve
+    reserve="$(cpu_siblings "${HF_PACKET_HOST_CORE}" | tr '\n' ',' | sed 's/,$//')"
+    local allowed=()
+    local cpu skip sibling
+    while read -r cpu; do
+      [[ -z "${cpu}" ]] && continue
+      skip=0
+      IFS=',' read -ra siblings <<<"${reserve}"
+      for sibling in "${siblings[@]}"; do
+        if [[ "${cpu}" == "${sibling}" ]]; then
+          skip=1
+          break
+        fi
+      done
+      if [[ "${skip}" -eq 0 ]]; then
+        allowed+=("${cpu}")
+      fi
+    done < <(expand_cpu_list "${online}")
+    HF_PACKET_ALLOWED_CORES="$(IFS=','; echo "${allowed[*]}")"
+    export HF_PACKET_ALLOWED_CORES
+    note "reserving host benchmark core ${HF_PACKET_HOST_CORE} (siblings ${reserve}); Fluxion allowed cores=${HF_PACKET_ALLOWED_CORES}"
+  else
+    note "pinning host benchmark peers to core ${HF_PACKET_HOST_CORE}; using caller-provided Fluxion allowed cores=${HF_PACKET_ALLOWED_CORES}"
+  fi
+}
+
 resolve_dpdk_pkg_config_path() {
   if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
     if ! PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
@@ -67,6 +147,7 @@ resolve_dpdk_pkg_config_path() {
 require_cmd ip
 require_cmd cargo
 require_cmd pkg-config
+reserve_host_peer_core
 
 if [[ ! "${HOST_CIDR}" =~ ^10\.77\.0\.1/ ]]; then
   die "HF_PACKET_HOST_CIDR=${HOST_CIDR} is unsupported; guest fixtures target 10.77.0.1"
@@ -141,6 +222,7 @@ run_root env \
   "HF_PACKET_CONTROL_CORE=${HF_PACKET_CONTROL_CORE:-}" \
   "HF_PACKET_DATAPLANE_CORE=${HF_PACKET_DATAPLANE_CORE:-}" \
   "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}" \
+  "HF_PACKET_HOST_CORE=${HF_PACKET_HOST_CORE:-}" \
   "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" \
   "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
   "EVAL_RUN_DIR=${EVAL_RUN_DIR:-}" \

@@ -75,6 +75,18 @@ struct Cli {
     /// daemon gains a `--telemetry-output <path>` flag.
     #[arg(long, value_name = "PATH")]
     fluxion_socket: Option<PathBuf>,
+
+    /// Boot workload VMs with Packet networking and enable guest Packet
+    /// profiling counters. Requires `--fluxion-socket` pointed at an
+    /// external Fluxion daemon started with an AF_PACKET backend.
+    #[arg(long)]
+    packet_net_profile: bool,
+
+    /// Last-octet base for Packet workload VM IPs. VM slots receive
+    /// `10.77.0.<base + slot_index>` and matching locally-administered
+    /// MAC addresses.
+    #[arg(long, default_value_t = 40)]
+    packet_net_base_octet: u8,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -143,6 +155,13 @@ fn main() -> ExitCode {
             socket.display()
         );
         orch = orch.with_external_daemon(socket);
+    }
+    if cli.packet_net_profile {
+        eprintln!(
+            "[colocation-runner] packet workload profile mode: base_ip=10.77.0.{}",
+            cli.packet_net_base_octet
+        );
+        orch = orch.with_packet_net_profile(cli.packet_net_base_octet);
     }
 
     match orch.run() {

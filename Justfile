@@ -205,6 +205,10 @@ bench-packet:
 bench-packet-throughput-repeat repeat="3" bulk="8388608":
   {{ repo_root }}/eval/run.sh packet-net throughput-repeat packet-same-host -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
 
+# Run repeated same-host Packet throughput with guest-side progress profiling enabled.
+bench-packet-profile-repeat repeat="5" bulk="67108864":
+  {{ repo_root }}/eval/run.sh packet-net profile-repeat packet-same-host -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --profile --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
+
 # Run a privileged Packet networking benchmark against DPDK AF_PACKET.
 bench-packet-live:
   {{ repo_root }}/eval/run.sh packet-net live af-packet -- {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh
@@ -216,6 +220,14 @@ bench-packet-live-repeat repeat="3":
 # Run repeated throughput-focused AF_PACKET benchmarks with RTT disabled.
 bench-packet-live-throughput-repeat repeat="3" bulk="8388608":
   {{ repo_root }}/eval/run.sh packet-net live-throughput-repeat af-packet -- env HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
+
+# Run repeated AF_PACKET throughput with guest-side progress profiling enabled.
+bench-packet-live-profile-repeat repeat="5" bulk="67108864":
+  {{ repo_root }}/eval/run.sh packet-net live-profile-repeat af-packet -- env HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
+
+# Run the workload-facing Packet networking gate over AF_PACKET.
+gate-packet-workload:
+  {{ repo_root }}/eval/run.sh packet-net-workload gate af-packet -- {{ workspace_dir }}/scripts/run-packet-net-workload-gate.sh
 
 # Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
 test-fluxion-eager-live:

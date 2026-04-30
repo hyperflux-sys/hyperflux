@@ -25,6 +25,9 @@ const CLIENT_SEED: u8 = 0x59;
 const SERVER_SEED: u8 = 0xc7;
 const BULK_UPLOAD_ACK: u8 = 0xa6;
 const BULK_DOWNLOAD_GO: u8 = 0x6a;
+const THROUGHPUT_UPLOAD: u8 = 0x1;
+const THROUGHPUT_DOWNLOAD: u8 = 0x2;
+const THROUGHPUT_BOTH: u8 = THROUGHPUT_UPLOAD | THROUGHPUT_DOWNLOAD;
 
 #[derive(Clone, Copy)]
 struct RttSample {
@@ -87,6 +90,21 @@ fn payload_sizes() -> Vec<usize> {
     } else {
         out
     }
+}
+
+fn throughput_directions() -> u8 {
+    let Some(raw) = runtime::env_var("HF_NET_BENCH_THROUGHPUT_DIRECTIONS") else {
+        return THROUGHPUT_BOTH;
+    };
+    let mut flags = 0;
+    for value in raw.split(',') {
+        match value {
+            "upload" => flags |= THROUGHPUT_UPLOAD,
+            "download" => flags |= THROUGHPUT_DOWNLOAD,
+            _ => {}
+        }
+    }
+    if flags == 0 { THROUGHPUT_BOTH } else { flags }
 }
 
 fn send_all(stream: &TcpStream, mut data: &[u8]) {
@@ -182,26 +200,39 @@ fn recv_pattern(stream: &TcpStream, total: usize, chunk_size: usize, seed: u8) {
     }
 }
 
-fn run_bulk_phase(stream: &TcpStream, total: usize, chunk_size: usize) -> (u64, u64) {
+fn run_bulk_phase(
+    stream: &TcpStream,
+    total: usize,
+    chunk_size: usize,
+    directions: u8,
+) -> (Option<u64>, Option<u64>) {
     let mut hdr = header(b"BLK1");
     hdr[4..12].copy_from_slice(&(total as u64).to_le_bytes());
     hdr[12..16].copy_from_slice(&(chunk_size as u32).to_le_bytes());
     hdr[16] = CLIENT_SEED;
     hdr[17] = SERVER_SEED;
+    hdr[18] = directions;
     send_all(stream, &hdr);
 
-    let upload_start = time::Instant::now();
-    send_pattern(stream, total, chunk_size, CLIENT_SEED);
+    let upload_ns = if directions & THROUGHPUT_UPLOAD != 0 {
+        let upload_start = time::Instant::now();
+        send_pattern(stream, total, chunk_size, CLIENT_SEED);
+        let mut ack = [0u8; 1];
+        recv_exact(stream, &mut ack);
+        assert_eq!(ack[0], BULK_UPLOAD_ACK);
+        Some(duration_ns(upload_start.elapsed()))
+    } else {
+        None
+    };
 
-    let mut ack = [0u8; 1];
-    recv_exact(stream, &mut ack);
-    assert_eq!(ack[0], BULK_UPLOAD_ACK);
-    let upload_ns = duration_ns(upload_start.elapsed());
-    send_all(stream, &[BULK_DOWNLOAD_GO]);
-
-    let download_start = time::Instant::now();
-    recv_pattern(stream, total, chunk_size, SERVER_SEED);
-    let download_ns = duration_ns(download_start.elapsed());
+    let download_ns = if directions & THROUGHPUT_DOWNLOAD != 0 {
+        send_all(stream, &[BULK_DOWNLOAD_GO]);
+        let download_start = time::Instant::now();
+        recv_pattern(stream, total, chunk_size, SERVER_SEED);
+        Some(duration_ns(download_start.elapsed()))
+    } else {
+        None
+    };
     (upload_ns, download_ns)
 }
 
@@ -260,6 +291,7 @@ fn main() {
         let iterations = env_usize("HF_NET_BENCH_RTT_ITERS", DEFAULT_RTT_ITERS);
         let bulk_bytes = env_usize("HF_NET_BENCH_BULK_BYTES", DEFAULT_BULK_BYTES);
         let chunk_size = env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE).min(CHUNK_MAX);
+        let directions = throughput_directions();
 
         if phases.contains("rtt") {
             let samples = run_rtt_phase(&stream, &payloads, warmup, iterations);
@@ -269,19 +301,24 @@ fn main() {
         }
 
         if phases.contains("throughput") {
-            let (upload_ns, download_ns) = run_bulk_phase(&stream, bulk_bytes, chunk_size);
-            serial_println!(
-                "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"upload\",\"bytes\":{},\"duration_ns\":{}}}",
-                flow,
-                bulk_bytes,
-                upload_ns
-            );
-            serial_println!(
-                "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"download\",\"bytes\":{},\"duration_ns\":{}}}",
-                flow,
-                bulk_bytes,
-                download_ns
-            );
+            let (upload_ns, download_ns) =
+                run_bulk_phase(&stream, bulk_bytes, chunk_size, directions);
+            if let Some(upload_ns) = upload_ns {
+                serial_println!(
+                    "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"upload\",\"bytes\":{},\"duration_ns\":{}}}",
+                    flow,
+                    bulk_bytes,
+                    upload_ns
+                );
+            }
+            if let Some(download_ns) = download_ns {
+                serial_println!(
+                    "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"download\",\"bytes\":{},\"duration_ns\":{}}}",
+                    flow,
+                    bulk_bytes,
+                    download_ns
+                );
+            }
         }
 
         send_all(&stream, &header(b"DON1"));

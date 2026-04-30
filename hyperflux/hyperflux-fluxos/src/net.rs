@@ -23,12 +23,13 @@ use core::sync::atomic::{self, AtomicU8, AtomicU64, Ordering};
 
 use hyperflux_common::{
     NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
-    NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_MAX_CONNS,
-    NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET, NET_RX_PACKET_BASE_IDX, NET_RX_PACKET_SLOTS,
-    NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand,
-    NetCompletion, NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceState,
-    NetDeviceStatus, NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader,
-    NetWakeInterest, layout::net_region_base,
+    NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET,
+    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET,
+    NET_RX_PACKET_BASE_IDX, NET_RX_PACKET_SLOTS, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX,
+    NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
+    NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
+    NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
+    layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -43,6 +44,9 @@ static NET_BASE: AtomicU64 = AtomicU64::new(0);
 
 /// Active networking mode, written by `init_net`.
 static NET_MODE: AtomicU8 = AtomicU8::new(NetMode::Disabled as u8);
+
+/// Packet profiling is opt-in because these counters sit on hot RX/TX paths.
+static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 /// Serialize command submission and completion waits.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
@@ -138,6 +142,13 @@ const PACKET_DEVICE_MAX_BURST: usize = (NET_DESC_RING_LEN as usize) / 2;
 /// Keep enough TCP data in flight to amortize zero-core wake and same-host
 /// switching latency. 16 KiB made bulk throughput sensitive to one wake cycle.
 const PACKET_TCP_BUFFER_BYTES: usize = 256 * 1024;
+
+/// smoltcp exposes listening via TCP sockets; allocating one 256 KiB RX/TX pair
+/// for every guest-requested backlog entry would let application-level backlog
+/// hints consume gigabytes inside small VMs. Keep the Packet listener's actual
+/// socket pool bounded and let host/client retries absorb larger admission
+/// bursts until we add a lighter-weight SYN backlog.
+const PACKET_LISTEN_BACKLOG_CAP: usize = 64;
 
 struct SharedMemRxToken {
     ring: *mut NetQueueHeader,
@@ -375,15 +386,31 @@ impl PacketStack {
 
     fn poll(&mut self) -> bool {
         let mut made_progress = false;
+        let mut iterations = 0u64;
+        let mut budget_exhausted = true;
         for _ in 0..PACKET_STACK_POLL_BUDGET {
+            iterations = iterations.saturating_add(1);
             match self
                 .iface
                 .poll(smol_now(), &mut self.device, &mut self.sockets)
             {
-                PollResult::None => break,
+                PollResult::None => {
+                    budget_exhausted = false;
+                    break;
+                }
                 PollResult::SocketStateChanged => made_progress = true,
             }
         }
+        increment_device_profile(|profile| {
+            profile.poll_calls = profile.poll_calls.saturating_add(1);
+            profile.poll_iterations = profile.poll_iterations.saturating_add(iterations);
+            if made_progress {
+                profile.poll_progress_calls = profile.poll_progress_calls.saturating_add(1);
+            }
+            if budget_exhausted {
+                profile.poll_budget_exhausted = profile.poll_budget_exhausted.saturating_add(1);
+            }
+        });
         self.signal_readiness();
         self.publish_timer_deadline();
         made_progress
@@ -393,12 +420,24 @@ impl PacketStack {
         let now_tsc = crate::metrics::read_tsc_serialized();
         let Some(delay) = self.iface.poll_delay(smol_now(), &self.sockets) else {
             crate::runtime_deadline::clear_packet_tcp_deadline();
+            increment_device_profile(|profile| {
+                profile.timer_deadline_clears = profile.timer_deadline_clears.saturating_add(1);
+            });
             return;
         };
+        let delay_ms = delay.total_millis();
         let delay_cycles = delay
             .total_millis()
             .saturating_mul(crate::sched::current_tsc_khz().max(1));
         crate::runtime_deadline::publish_packet_tcp_deadline(now_tsc.saturating_add(delay_cycles));
+        increment_device_profile(|profile| {
+            if delay_ms == 0 {
+                profile.timer_immediate_deadlines =
+                    profile.timer_immediate_deadlines.saturating_add(1);
+            } else {
+                profile.timer_future_deadlines = profile.timer_future_deadlines.saturating_add(1);
+            }
+        });
     }
 
     fn stream_ready(&self, handle: SocketHandle) -> PacketStreamReady {
@@ -471,7 +510,14 @@ impl PacketStack {
     fn add_tcp_socket(&mut self) -> SocketHandle {
         let rx_buffer = tcp::SocketBuffer::new(vec![0u8; PACKET_TCP_BUFFER_BYTES]);
         let tx_buffer = tcp::SocketBuffer::new(vec![0u8; PACKET_TCP_BUFFER_BYTES]);
-        self.sockets.add(tcp::Socket::new(rx_buffer, tx_buffer))
+        let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
+        // HyperFlux Packet is a low-latency shared-memory/DPDK path. smoltcp's
+        // default 10ms delayed ACK and Nagle settings are reasonable for tiny
+        // embedded links, but they badly distort Linux-host TCP pacing in the
+        // AF_PACKET path.
+        socket.set_ack_delay(None);
+        socket.set_nagle_enabled(false);
+        self.sockets.add(socket)
     }
 
     fn alloc_stream_id(&mut self, handle: SocketHandle) -> u32 {
@@ -524,7 +570,7 @@ impl PacketStack {
     }
 
     fn listen(&mut self, port: u16, backlog: usize) -> Result<u32, NetError> {
-        let backlog = backlog.max(1);
+        let backlog = backlog.max(1).min(PACKET_LISTEN_BACKLOG_CAP);
         let listener_id = self.next_listener_id;
         self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
         let mut handles = Vec::with_capacity(backlog);
@@ -650,11 +696,36 @@ fn device_status_ptr() -> *mut NetDeviceStatus {
     (net_base() + NET_DEVICE_STATUS_OFFSET) as *mut NetDeviceStatus
 }
 
+#[inline]
+fn device_profile_ptr() -> *mut NetDeviceProfile {
+    (net_base() + NET_DEVICE_PROFILE_OFFSET) as *mut NetDeviceProfile
+}
+
 fn increment_device_status(update: impl FnOnce(&mut NetDeviceStatus)) {
     unsafe {
         let mut status = ptr::read_volatile(device_status_ptr());
         update(&mut status);
         ptr::write_volatile(device_status_ptr(), status);
+    }
+}
+
+#[inline]
+fn packet_profile_enabled() -> bool {
+    PACKET_PROFILE_ENABLED.load(Ordering::Relaxed) != 0
+}
+
+fn increment_device_profile(update: impl FnOnce(&mut NetDeviceProfile)) {
+    if !packet_profile_enabled() {
+        return;
+    }
+
+    unsafe {
+        let mut profile = ptr::read_volatile(device_profile_ptr());
+        if profile.abi_version != NET_ABI_VERSION {
+            profile = NetDeviceProfile::new();
+        }
+        update(&mut profile);
+        ptr::write_volatile(device_profile_ptr(), profile);
     }
 }
 
@@ -846,8 +917,16 @@ fn reserve_packet_rx_token() -> Option<SharedMemRxToken> {
         return None;
     }
     if head == tail {
+        increment_device_profile(|profile| {
+            profile.rx_token_empty = profile.rx_token_empty.saturating_add(1);
+        });
         return None;
     }
+    increment_device_profile(|profile| {
+        let occupancy = head.wrapping_sub(tail) & (size - 1);
+        profile.rx_ring_high_water_guest =
+            profile.rx_ring_high_water_guest.max(occupancy as u64);
+    });
 
     atomic::fence(Ordering::Acquire);
     let desc = unsafe { ptr::read_volatile(rx_packet_desc_slot(tail)) };
@@ -864,8 +943,14 @@ fn reserve_packet_rx_token() -> Option<SharedMemRxToken> {
             status.rx_drops = status.rx_drops.saturating_add(1);
             status.last_error = NetError::InvalidArg as u32;
         });
+        increment_device_profile(|profile| {
+            profile.rx_token_invalid_desc = profile.rx_token_invalid_desc.saturating_add(1);
+        });
         return None;
     }
+    increment_device_profile(|profile| {
+        profile.rx_frames_consumed = profile.rx_frames_consumed.saturating_add(1);
+    });
     Some(SharedMemRxToken {
         ring,
         tail,
@@ -882,12 +967,24 @@ fn reserve_packet_tx_token() -> Option<SharedMemTxToken> {
     let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
     let size = unsafe { ptr::read_volatile(&(*ring).size) };
     if size == 0 || !size.is_power_of_two() || head >= size || tail >= size {
+        increment_device_profile(|profile| {
+            profile.tx_token_invalid_ring = profile.tx_token_invalid_ring.saturating_add(1);
+        });
         return None;
     }
     let next_head = (head + 1) & (size - 1);
     if next_head == tail {
+        increment_device_profile(|profile| {
+            profile.tx_token_ring_full = profile.tx_token_ring_full.saturating_add(1);
+            profile.tx_ring_high_water_guest = profile.tx_ring_high_water_guest.max(size as u64 - 1);
+        });
         return None;
     }
+    increment_device_profile(|profile| {
+        let occupancy = head.wrapping_sub(tail) & (size - 1);
+        profile.tx_ring_high_water_guest =
+            profile.tx_ring_high_water_guest.max(occupancy as u64);
+    });
     Some(SharedMemTxToken {
         ring,
         slot: head,
@@ -912,6 +1009,9 @@ fn publish_packet_tx_slot(ring: *mut NetQueueHeader, slot: u32, size: u32, len: 
     }
     increment_device_status(|status| {
         status.tx_doorbells_suppressed = status.tx_doorbells_suppressed.saturating_add(1);
+    });
+    increment_device_profile(|profile| {
+        profile.tx_frames_published = profile.tx_frames_published.saturating_add(1);
     });
 }
 
@@ -1234,7 +1334,12 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
                             remaining = &remaining[written..];
                             break;
                         }
-                        None => waiters.tx_ready.wait_for_change(observed),
+                        None => {
+                            increment_device_profile(|profile| {
+                                profile.send_waits = profile.send_waits.saturating_add(1);
+                            });
+                            waiters.tx_ready.wait_for_change(observed);
+                        }
                     }
                 }
             }
@@ -1247,17 +1352,28 @@ fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, 
     if data.is_empty() {
         return Ok(Some(0));
     }
+    increment_device_profile(|profile| {
+        profile.try_send_calls = profile.try_send_calls.saturating_add(1);
+    });
     with_packet_stack(|stack| {
         stack.poll();
         let handle = stack.stream_handle(stream_id)?;
         let waiters = stack.stream_waiters(stream_id)?;
         let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
         if !socket.can_send() {
+            increment_device_profile(|profile| {
+                profile.try_send_would_block = profile.try_send_would_block.saturating_add(1);
+            });
             return Ok(None);
         }
         let written = socket
             .send_slice(data)
             .map_err(|_| NetError::ConnectionRefused)?;
+        if written > 0 {
+            increment_device_profile(|profile| {
+                profile.try_send_bytes = profile.try_send_bytes.saturating_add(written as u64);
+            });
+        }
         stack.poll();
         if stack.sockets.get::<tcp::Socket>(handle).can_send() {
             waiters.tx_ready.signal();
@@ -1279,7 +1395,12 @@ fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError>
                 let observed = waiters.rx_ready.snapshot();
                 match packet_stream_try_recv(stream_id, buf)? {
                     Some(read) => return Ok(read),
-                    None => waiters.rx_ready.wait_for_change(observed),
+                    None => {
+                        increment_device_profile(|profile| {
+                            profile.recv_waits = profile.recv_waits.saturating_add(1);
+                        });
+                        waiters.rx_ready.wait_for_change(observed);
+                    }
                 }
             }
         }
@@ -1290,6 +1411,9 @@ fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize
     if buf.is_empty() {
         return Ok(Some(0));
     }
+    increment_device_profile(|profile| {
+        profile.try_recv_calls = profile.try_recv_calls.saturating_add(1);
+    });
     with_packet_stack(|stack| {
         stack.poll();
         let handle = stack.stream_handle(stream_id)?;
@@ -1299,6 +1423,11 @@ fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize
             let read = socket
                 .recv_slice(buf)
                 .map_err(|_| NetError::ConnectionRefused)?;
+            if read > 0 {
+                increment_device_profile(|profile| {
+                    profile.try_recv_bytes = profile.try_recv_bytes.saturating_add(read as u64);
+                });
+            }
             stack.poll();
             if stack.sockets.get::<tcp::Socket>(handle).can_recv() {
                 waiters.rx_ready.signal();
@@ -1308,6 +1437,9 @@ fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize
         if !socket.is_active() {
             return Ok(Some(0));
         }
+        increment_device_profile(|profile| {
+            profile.try_recv_would_block = profile.try_recv_would_block.saturating_add(1);
+        });
         Ok(None)
     })
 }
@@ -1777,6 +1909,12 @@ fn packet_config_from_boot_env() -> Option<PacketNetConfig> {
     })
 }
 
+fn packet_profile_from_boot_env() -> bool {
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_PROFILE")
+        .map(|value| matches!(value, "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
+        .unwrap_or(false)
+}
+
 pub fn poll() -> bool {
     if !packet_mode_active() {
         return false;
@@ -1798,26 +1936,55 @@ fn packet_progress_interest_active() -> bool {
     packet_waiter_interest_active() || packet_rx_pending() || has_due_timer()
 }
 
+pub(crate) fn scheduler_poll_needed() -> bool {
+    packet_rx_pending()
+}
+
 pub(crate) fn active_poll_for_progress(tsc_khz: u64) -> bool {
     if !packet_progress_interest_active() {
         return false;
     }
+    increment_device_profile(|profile| {
+        profile.active_poll_calls = profile.active_poll_calls.saturating_add(1);
+    });
     let budget_cycles = PACKET_ACTIVE_POLL_US
         .saturating_mul(tsc_khz)
         .saturating_div(1_000)
         .max(1);
     let start = crate::metrics::read_tsc_serialized();
     let mut made_progress = false;
+    let mut iterations = 0u64;
+    let mut budget_exhausted = false;
+    let mut interest_cleared = false;
     loop {
+        iterations = iterations.saturating_add(1);
         made_progress |= poll();
         if !packet_progress_interest_active() {
+            interest_cleared = true;
             break;
         }
         if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {
+            budget_exhausted = true;
             break;
         }
         core::hint::spin_loop();
     }
+    increment_device_profile(|profile| {
+        profile.active_poll_iterations =
+            profile.active_poll_iterations.saturating_add(iterations);
+        if made_progress {
+            profile.active_poll_progress_calls =
+                profile.active_poll_progress_calls.saturating_add(1);
+        }
+        if budget_exhausted {
+            profile.active_poll_budget_exhausted =
+                profile.active_poll_budget_exhausted.saturating_add(1);
+        }
+        if interest_cleared {
+            profile.active_poll_interest_cleared =
+                profile.active_poll_interest_cleared.saturating_add(1);
+        }
+    });
     made_progress
 }
 
@@ -1833,6 +2000,7 @@ pub fn init_net(memory_size: u64) {
     let base = net_region_base(memory_size);
     NET_BASE.store(base, Ordering::Release);
     let packet_config = packet_config_from_boot_env();
+    PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
     let mode = if packet_config.is_some() {
         NetMode::Packet
     } else {
@@ -1871,6 +2039,7 @@ pub fn init_net(memory_size: u64) {
             );
         }
         ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());
+        ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
 
         ptr::write_volatile(
             command_ring_header(),

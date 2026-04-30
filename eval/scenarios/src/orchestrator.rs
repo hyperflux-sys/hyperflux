@@ -22,6 +22,7 @@
 //! `raw/INCOMPLETE` sentinel so downstream tooling can tell the
 //! snapshot is unusable.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -32,6 +33,7 @@ use fluxion::client;
 use fluxion::control::{ApiCommand, ApiResponse};
 use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_common::telemetry::{HarvestSink, WorkloadMetricSink};
+use hyperflux_vmm::VmNetConfig as HostVmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::vcpu::VCpu;
 
@@ -138,7 +140,28 @@ pub struct Orchestrator {
     /// `None` = legacy in-process spawn via [`FluxionDaemonHandle`]
     /// (preserved verbatim for the CI regression).
     external_daemon_socket: Option<PathBuf>,
+    /// Optional Packet-network workload gate configuration. When set,
+    /// scenario VMs are created with Packet identities and host-side
+    /// workload drivers connect to the configured guest IPs.
+    packet_net: Option<PacketNetRunConfig>,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct PacketNetRunConfig {
+    pub base_octet: u8,
+    pub profile: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PacketVmAssignment {
+    ip_u32: u32,
+    ip_string: String,
+    mac: [u8; 6],
+}
+
+const PACKET_WORKLOAD_NETMASK: u32 = 0xffff_ff00;
+const PACKET_WORKLOAD_GATEWAY: u32 = 0;
+const PACKET_WORKLOAD_MIN_MEMORY_MB: usize = 128;
 
 impl Orchestrator {
     /// Build an orchestrator for the given scenario. CLI overrides for
@@ -156,6 +179,7 @@ impl Orchestrator {
             results_root,
             factory: Box::new(DefaultFactory::with_lc_pattern(lc_pattern)),
             external_daemon_socket: None,
+            packet_net: None,
         }
     }
 
@@ -225,6 +249,21 @@ impl Orchestrator {
         self
     }
 
+    /// Enable Packet networking for workload-gate scenarios.
+    ///
+    /// This mode is intentionally external-daemon oriented: LC/TPC-H
+    /// drivers are host processes that need AF_PACKET external I/O to
+    /// reach guest-owned Packet IPs. In-process Fluxion has no DPDK
+    /// backend, so [`run`] rejects this mode unless `with_external_daemon`
+    /// was also supplied.
+    pub fn with_packet_net_profile(mut self, base_octet: u8) -> Self {
+        self.packet_net = Some(PacketNetRunConfig {
+            base_octet,
+            profile: true,
+        });
+        self
+    }
+
     /// Execute the scenario end-to-end. Returns a [`RunReport`] on
     /// every control-flow-normal exit (clean or driver-error) so the
     /// CLI can decide exit-code policy. Infra-level failures
@@ -281,6 +320,7 @@ impl Orchestrator {
                 self.actuation_mode,
                 adapters,
                 self.external_daemon_socket.as_deref(),
+                self.packet_net,
             )?,
         };
 
@@ -315,6 +355,7 @@ fn build_context(
     stop_flag: Arc<AtomicBool>,
     lc_pattern: LcPattern,
     actuation_mode: ActuationMode,
+    network_target_host: String,
 ) -> WorkloadContext {
     WorkloadContext {
         vm_id,
@@ -326,6 +367,7 @@ fn build_context(
         telemetry_sink,
         lc_pattern,
         actuation_mode,
+        network_target_host,
     }
 }
 
@@ -378,6 +420,7 @@ fn run_noop_drivers(
             stop_flag.clone(),
             lc_pattern,
             actuation_mode,
+            "127.0.0.1".to_string(),
         );
         let handle = thread::Builder::new()
             .name(format!("driver-{}", slot_id))
@@ -421,6 +464,7 @@ fn run_full_drivers(
     actuation_mode: ActuationMode,
     adapters: Vec<(String, Box<dyn Workload>)>,
     external_daemon_socket: Option<&Path>,
+    packet_net: Option<PacketNetRunConfig>,
 ) -> Result<
     (
         Vec<(String, Result<(), String>)>,
@@ -428,6 +472,13 @@ fn run_full_drivers(
     ),
     OrchestratorError,
 > {
+    if packet_net.is_some() && external_daemon_socket.is_none() {
+        return Err(OrchestratorError::DaemonCreateFailed(
+            "Packet workload profiling requires --fluxion-socket connected to a fluxion built with dpdk-net"
+                .to_string(),
+        ));
+    }
+
     // ── Step 3: open the daemon transport ─────────────────────────
     let daemon = match external_daemon_socket {
         Some(socket_path) => {
@@ -489,9 +540,18 @@ fn run_full_drivers(
     let mut handles: Vec<(String, Option<usize>, JoinHandle<Result<(), WorkloadError>>)> =
         Vec::new();
     let mut vm_id_mappings: Vec<eval_snapshots::VmIdMapping> = Vec::new();
-    let mut booted_adapters: Vec<(String, VmConfig, Box<dyn Workload>, Option<usize>)> = Vec::new();
+    let mut booted_adapters: Vec<(
+        String,
+        VmConfig,
+        Box<dyn Workload>,
+        Option<usize>,
+        Option<PacketVmAssignment>,
+    )> = Vec::new();
 
-    for (slot_id, mut adapter) in adapters {
+    let info_before = daemon.send_cmd(&ApiCommand::Info);
+    write_daemon_info(paths, "packet-info-before.json", &info_before);
+
+    for (slot_idx, (slot_id, mut adapter)) in adapters.into_iter().enumerate() {
         let vm = scenario
             .vms
             .iter()
@@ -499,16 +559,26 @@ fn run_full_drivers(
             .expect("adapter vm id always matches scenario vms")
             .clone();
 
-        let vm_id = maybe_create_and_boot(&daemon, &vm, adapter.as_mut(), duration)?;
+        let packet_assignment = packet_net
+            .map(|cfg| packet_assignment_for_slot(cfg.base_octet, slot_idx))
+            .transpose()?;
+        let vm_id = maybe_create_and_boot(
+            &daemon,
+            &vm,
+            adapter.as_mut(),
+            duration,
+            packet_assignment.as_ref(),
+            packet_net.is_some_and(|cfg| cfg.profile),
+        )?;
         vm_id_mappings.push(snapshot::vm_id_mapping(
             vm.id.clone(),
             vm_id,
             workload_kind_str(&vm.workload),
         ));
-        booted_adapters.push((slot_id, vm, adapter, vm_id));
+        booted_adapters.push((slot_id, vm, adapter, vm_id, packet_assignment));
     }
 
-    for (slot_id, vm, mut adapter, vm_id) in booted_adapters {
+    for (slot_id, vm, mut adapter, vm_id, packet_assignment) in booted_adapters {
         let ctx = build_context(
             &vm,
             vm_id,
@@ -518,6 +588,10 @@ fn run_full_drivers(
             stop_flag.clone(),
             lc_pattern,
             actuation_mode,
+            packet_assignment
+                .as_ref()
+                .map(|assignment| assignment.ip_string.clone())
+                .unwrap_or_else(|| "127.0.0.1".to_string()),
         );
         let slot_label = slot_id.clone();
         let handle = thread::Builder::new()
@@ -554,6 +628,12 @@ fn run_full_drivers(
             }
         }
         driver_results.push((slot_id, res));
+    }
+
+    let info_after = daemon.send_cmd(&ApiCommand::Info);
+    write_daemon_info(paths, "packet-info-after.json", &info_after);
+    if packet_net.is_some() {
+        write_packet_workload_verdict(paths, &info_before, &info_after);
     }
 
     // ── Step 7: destroy VMs, stop daemon ──────────────────────────
@@ -608,6 +688,8 @@ fn maybe_create_and_boot(
     vm: &VmConfig,
     adapter: &mut dyn Workload,
     duration: Duration,
+    packet_assignment: Option<&PacketVmAssignment>,
+    packet_profile: bool,
 ) -> Result<Option<usize>, OrchestratorError> {
     // Build a probe context carrying the scenario duration. Adapters
     // that need to size a `run.cfg` to the scenario (TPC-H) key on
@@ -622,6 +704,9 @@ fn maybe_create_and_boot(
         telemetry_sink: None,
         lc_pattern: LcPattern::A,
         actuation_mode: ActuationMode::Affinity,
+        network_target_host: packet_assignment
+            .map(|assignment| assignment.ip_string.clone())
+            .unwrap_or_else(|| "127.0.0.1".to_string()),
     };
     let Some(elf_path) = adapter.guest_elf(&probe_ctx) else {
         return Ok(None);
@@ -648,12 +733,30 @@ fn maybe_create_and_boot(
             VmRole::BestEffort => 0,
         })
         .min(vm.vcpus_max);
+    let memory_mb = if packet_assignment.is_some() {
+        vm.memory_mb.max(PACKET_WORKLOAD_MIN_MEMORY_MB)
+    } else {
+        vm.memory_mb
+    };
+    if memory_mb != vm.memory_mb {
+        eprintln!(
+            "[scenarios] Packet workload VM '{}' memory floor: {} MiB -> {} MiB",
+            vm.id, vm.memory_mb, memory_mb
+        );
+    }
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
         max_cores: vm.vcpus_max,
-        memory_mb: vm.memory_mb,
+        memory_mb,
         priority,
         guaranteed_cores,
-        net: None,
+        net: packet_assignment.map(|assignment| {
+            HostVmNetConfig::packet(
+                assignment.ip_u32,
+                PACKET_WORKLOAD_NETMASK,
+                PACKET_WORKLOAD_GATEWAY,
+                assignment.mac,
+            )
+        }),
     });
     if !create_resp.success {
         return Err(OrchestratorError::DaemonCreateFailed(format!(
@@ -673,12 +776,23 @@ fn maybe_create_and_boot(
             ))
         })? as usize;
 
+    let mut env = Vec::new();
+    if packet_profile {
+        env.push(("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()));
+    }
+    if let Some(assignment) = packet_assignment {
+        env.push((
+            "HF_PACKET_WORKLOAD_GUEST_IP".to_string(),
+            assignment.ip_string.clone(),
+        ));
+    }
+
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
         elf_path: elf_path.to_string_lossy().into_owned(),
         attached_dirs,
         args: Vec::new(),
-        env: Vec::new(),
+        env,
     });
     if !boot_resp.success {
         return Err(OrchestratorError::DaemonBootFailed(format!(
@@ -687,6 +801,227 @@ fn maybe_create_and_boot(
         )));
     }
     Ok(Some(vm_id))
+}
+
+fn packet_assignment_for_slot(
+    base_octet: u8,
+    slot_idx: usize,
+) -> Result<PacketVmAssignment, OrchestratorError> {
+    let idx = u16::try_from(slot_idx).map_err(|_| {
+        OrchestratorError::DaemonCreateFailed(format!(
+            "too many Packet workload VMs for base octet {base_octet}"
+        ))
+    })?;
+    let octet = u16::from(base_octet).saturating_add(idx);
+    if !(2..=254).contains(&octet) {
+        return Err(OrchestratorError::DaemonCreateFailed(format!(
+            "Packet workload VM octet {octet} is outside 10.77.0.2-254"
+        )));
+    }
+    let octet = octet as u8;
+    Ok(PacketVmAssignment {
+        ip_u32: ipv4_u32(10, 77, 0, octet),
+        ip_string: format!("10.77.0.{octet}"),
+        mac: [0x02, 0x00, 0x00, 0x00, 0x77, octet],
+    })
+}
+
+fn ipv4_u32(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | d as u32
+}
+
+fn write_daemon_info(paths: &SnapshotPaths, filename: &str, response: &ApiResponse) {
+    let raw_dir = paths.root.join("raw");
+    if let Err(error) = fs::create_dir_all(&raw_dir) {
+        eprintln!("[scenarios] WARN: failed to create raw snapshot dir for daemon info: {error}");
+        return;
+    }
+    let value = if response.success {
+        response.data.clone().unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::json!({
+            "success": false,
+            "message": response.message,
+        })
+    };
+    match serde_json::to_vec_pretty(&value) {
+        Ok(bytes) => {
+            if let Err(error) = fs::write(raw_dir.join(filename), bytes) {
+                eprintln!(
+                    "[scenarios] WARN: failed to write {}: {error}",
+                    raw_dir.join(filename).display()
+                );
+            }
+        }
+        Err(error) => eprintln!("[scenarios] WARN: failed to encode daemon info: {error}"),
+    }
+}
+
+fn write_packet_workload_verdict(paths: &SnapshotPaths, before: &ApiResponse, after: &ApiResponse) {
+    let before = before.data.as_ref().unwrap_or(&serde_json::Value::Null);
+    let after = after.data.as_ref().unwrap_or(&serde_json::Value::Null);
+    let delta = packet_workload_delta(before, after);
+    let classification = classify_packet_workload_delta(&delta);
+    let value = serde_json::json!({
+        "classification": classification,
+        "clean": classification == "clean",
+        "stop_signal": if classification == "clean" {
+            "workload Packet counters are clean; no tuning matrix required for this run"
+        } else {
+            "run the bounded Packet tuning matrix before considering architecture changes"
+        },
+        "delta": delta,
+        "notes": [
+            "This verdict is counter-based. It does not judge workload latency or throughput.",
+            "network-limited means Packet drops, guest TX-ring-full, or DPDK partial/unsent TX was observed.",
+            "guest-runtime-limited means clean host/DPDK counters but guest Packet progress budget exhaustion was observed."
+        ],
+    });
+
+    let derived_dir = paths.root.join("derived");
+    if let Err(error) = fs::create_dir_all(&derived_dir) {
+        eprintln!(
+            "[scenarios] WARN: failed to create derived snapshot dir for Packet verdict: {error}"
+        );
+        return;
+    }
+    match serde_json::to_vec_pretty(&value) {
+        Ok(bytes) => {
+            if let Err(error) =
+                fs::write(derived_dir.join("packet-net-workload-verdict.json"), bytes)
+            {
+                eprintln!("[scenarios] WARN: failed to write Packet verdict: {error}");
+            }
+        }
+        Err(error) => eprintln!("[scenarios] WARN: failed to encode Packet verdict: {error}"),
+    }
+}
+
+fn packet_workload_delta(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> serde_json::Value {
+    let packet_keys = [
+        "vm_tx_bytes",
+        "vm_rx_bytes",
+        "local_switch_bytes",
+        "external_rx_bytes",
+        "external_tx_bytes",
+        "dropped_frames",
+        "external_rx_dropped_frames",
+        "wake_callbacks",
+        "rx_wake_callbacks",
+        "tx_space_wake_callbacks",
+        "wake_callbacks_coalesced",
+        "external_tx_budget_exhausted",
+    ];
+    let dpdk_keys = [
+        "rx_frames",
+        "rx_bytes",
+        "tx_frames",
+        "tx_bytes",
+        "tx_partial_bursts",
+        "tx_unsent_frames",
+        "tx_full_bursts",
+    ];
+    let profile_keys = [
+        "poll_iterations",
+        "poll_budget_exhausted",
+        "active_poll_iterations",
+        "active_poll_budget_exhausted",
+        "rx_frames_consumed",
+        "tx_frames_published",
+        "tx_token_ring_full",
+        "recv_waits",
+        "send_waits",
+        "try_recv_would_block",
+        "try_send_would_block",
+    ];
+
+    let packet = packet_keys
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                serde_json::json!(
+                    info_stat(after, "packet_service", key).saturating_sub(info_stat(
+                        before,
+                        "packet_service",
+                        key
+                    ))
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let dpdk = dpdk_keys
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                serde_json::json!(
+                    info_stat(after, "dpdk", key).saturating_sub(info_stat(before, "dpdk", key))
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let guest_profile = profile_keys
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                serde_json::json!(
+                    packet_vm_profile_stat(after, key)
+                        .saturating_sub(packet_vm_profile_stat(before, key))
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+
+    serde_json::json!({
+        "packet_service": packet,
+        "dpdk": dpdk,
+        "guest_profile": guest_profile,
+        "packet_vms_after": after.get("packet_vms").cloned().unwrap_or(serde_json::Value::Null),
+    })
+}
+
+fn classify_packet_workload_delta(delta: &serde_json::Value) -> &'static str {
+    let packet = &delta["packet_service"];
+    let dpdk = &delta["dpdk"];
+    let guest = &delta["guest_profile"];
+    if packet["dropped_frames"].as_u64().unwrap_or(0) > 0
+        || packet["external_rx_dropped_frames"].as_u64().unwrap_or(0) > 0
+        || guest["tx_token_ring_full"].as_u64().unwrap_or(0) > 0
+        || dpdk["tx_partial_bursts"].as_u64().unwrap_or(0) > 0
+        || dpdk["tx_unsent_frames"].as_u64().unwrap_or(0) > 0
+    {
+        "network-limited"
+    } else if guest["poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
+        || guest["active_poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
+    {
+        "guest-runtime-limited"
+    } else {
+        "clean"
+    }
+}
+
+fn info_stat(info: &serde_json::Value, section: &str, key: &str) -> u64 {
+    info.get(section)
+        .and_then(|section| section.get(key))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn packet_vm_profile_stat(info: &serde_json::Value, key: &str) -> u64 {
+    info.get("packet_vms")
+        .and_then(serde_json::Value::as_array)
+        .map(|vms| {
+            vms.iter()
+                .filter_map(|vm| vm.get("profile").and_then(|profile| profile.get(key)))
+                .filter_map(serde_json::Value::as_u64)
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
 }
 
 /// Pluggable Fluxion-daemon transport. Both arms speak the same JSON

@@ -70,26 +70,25 @@ FluxHeapAllocator (#[global_allocator])
 ### Networking Architecture (net.rs)
 
 ```
-Guest (FluxOS net.rs)                    Host (reactor + NetBackend)
-┌────────────────────────┐              ┌────────────────────────────┐
-│ TcpStream.send()       │──TX desc───> │ drain_tx() → host TCP      │
-│ TcpStream.recv()       │<─RX desc──── │ epoll reactor ← host TCP   │
-│ TcpStream.connect()    │──cmd ring──> │ process_command_ring()     │
-│ TcpListener.accept()   │<─completion─ │ completion ring + wake cb  │
-└────────────────────────┘              └────────────────────────────┘
+Guest (FluxOS net.rs)                    Host (reactor / PacketService)
+┌────────────────────────┐              ┌──────────────────────────────┐
+│ HostSocket API path    │──cmd/desc──> │ host TCP reactor             │
+│ Packet smoltcp stack   │──frames────> │ PacketService local/DPDK I/O │
+│ readiness wait events  │<─wake/deadline│ scheduler-owned wake path    │
+└────────────────────────┘              └──────────────────────────────┘
 ```
 
 **Data path:**
-1. Guest copies payload bytes into a fixed packet buffer in the shared arena.
-2. Guest publishes a TX `NetDesc` and rings `NET_DOORBELL_PORT`.
-3. The host backend drains TX descriptors and writes to host TCP sockets.
-4. The host reactor writes inbound data into RX packet buffers and publishes RX `NetDesc`s.
-5. FluxOS drains RX descriptors into guest-local per-connection queues so multi-connection receive does not depend on the shared RX tail matching the current stream.
+1. `HostSocket` remains the host-owned socket implementation for legacy tests and development.
+2. `Packet` runs smoltcp in FluxOS. RX/TX tokens borrow fixed shared packet buffers directly, with no temporary packet `Vec` in the normal token path.
+3. Packet TX is host-polled: FluxOS publishes Ethernet-frame descriptors and does not ring the per-frame `NET_DOORBELL_PORT`.
+4. Fluxion's PacketService drains VM TX rings, performs same-host local switching, or forwards owned copies to the optional DPDK backend.
+5. Packet blocking APIs park on readiness events; runtime TCP timers are published through `RuntimeDeadlineBlock` instead of keeping runnable fake pressure.
 
 **Control path:**
 - `Connect`, `Bind`, `Listen`, `Accept`, `Close`, and `Shutdown` are sequence-numbered `NetCommand`s on the command ring.
 - Host replies arrive on the completion ring as `NetCompletion`s.
-- The first cut keeps timeout-based waits (`park_timeout`) and does not use a host-to-guest network interrupt.
+- Packet guest progress profiling is off by default. Set `HYPERFLUX_NET_PROFILE=1` in the VM boot env to publish `NetDeviceProfile` counters through Fluxion `Info.packet_vms[*].profile`.
 
 ## Guest Application Entry Point
 

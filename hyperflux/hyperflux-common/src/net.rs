@@ -26,7 +26,7 @@ pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 pub const NET_REGION_SIZE: u64 = 0x20_0000;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 2;
+pub const NET_ABI_VERSION: u32 = 3;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -406,6 +406,91 @@ impl Default for NetWakeInterest {
     }
 }
 
+/// Guest-owned Packet progress profile counters.
+///
+/// These counters are intentionally separate from `NetDeviceStatus`: status is
+/// always-on device health, while this block is benchmark/profiling-oriented.
+/// FluxOS only increments these when packet profiling is enabled by boot env.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetDeviceProfile {
+    pub abi_version: u32,
+    pub _pad0: u32,
+    pub poll_calls: u64,
+    pub poll_iterations: u64,
+    pub poll_progress_calls: u64,
+    pub poll_budget_exhausted: u64,
+    pub timer_immediate_deadlines: u64,
+    pub timer_future_deadlines: u64,
+    pub timer_deadline_clears: u64,
+    pub active_poll_calls: u64,
+    pub active_poll_iterations: u64,
+    pub active_poll_progress_calls: u64,
+    pub active_poll_budget_exhausted: u64,
+    pub active_poll_interest_cleared: u64,
+    pub rx_token_empty: u64,
+    pub rx_token_invalid_desc: u64,
+    pub rx_frames_consumed: u64,
+    pub tx_token_ring_full: u64,
+    pub tx_token_invalid_ring: u64,
+    pub tx_frames_published: u64,
+    pub tx_ring_high_water_guest: u64,
+    pub rx_ring_high_water_guest: u64,
+    pub try_send_calls: u64,
+    pub try_send_bytes: u64,
+    pub try_send_would_block: u64,
+    pub send_waits: u64,
+    pub try_recv_calls: u64,
+    pub try_recv_bytes: u64,
+    pub try_recv_would_block: u64,
+    pub recv_waits: u64,
+    pub _reserved: [u8; 24],
+}
+
+impl NetDeviceProfile {
+    pub const fn new() -> Self {
+        Self {
+            abi_version: NET_ABI_VERSION,
+            _pad0: 0,
+            poll_calls: 0,
+            poll_iterations: 0,
+            poll_progress_calls: 0,
+            poll_budget_exhausted: 0,
+            timer_immediate_deadlines: 0,
+            timer_future_deadlines: 0,
+            timer_deadline_clears: 0,
+            active_poll_calls: 0,
+            active_poll_iterations: 0,
+            active_poll_progress_calls: 0,
+            active_poll_budget_exhausted: 0,
+            active_poll_interest_cleared: 0,
+            rx_token_empty: 0,
+            rx_token_invalid_desc: 0,
+            rx_frames_consumed: 0,
+            tx_token_ring_full: 0,
+            tx_token_invalid_ring: 0,
+            tx_frames_published: 0,
+            tx_ring_high_water_guest: 0,
+            rx_ring_high_water_guest: 0,
+            try_send_calls: 0,
+            try_send_bytes: 0,
+            try_send_would_block: 0,
+            send_waits: 0,
+            try_recv_calls: 0,
+            try_recv_bytes: 0,
+            try_recv_would_block: 0,
+            recv_waits: 0,
+            _reserved: [0u8; 24],
+        }
+    }
+}
+
+impl Default for NetDeviceProfile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ── Control path ─────────────────────────────────────────────────────────
 
 #[repr(u8)]
@@ -737,12 +822,16 @@ pub const NET_DEVICE_STATUS_OFFSET: u64 = align_up(
     NET_DEVICE_CONFIG_OFFSET + core::mem::size_of::<NetDeviceConfig>() as u64,
     64,
 );
-pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
+pub const NET_WAKE_INTEREST_OFFSET: u64 = align_up(
+    NET_DEVICE_STATUS_OFFSET + core::mem::size_of::<NetDeviceStatus>() as u64,
+    64,
+);
+pub const NET_DEVICE_PROFILE_OFFSET: u64 = align_up(
     NET_WAKE_INTEREST_OFFSET + core::mem::size_of::<NetWakeInterest>() as u64,
     64,
 );
-pub const NET_WAKE_INTEREST_OFFSET: u64 = align_up(
-    NET_DEVICE_STATUS_OFFSET + core::mem::size_of::<NetDeviceStatus>() as u64,
+pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
+    NET_DEVICE_PROFILE_OFFSET + core::mem::size_of::<NetDeviceProfile>() as u64,
     64,
 );
 pub const NET_COMMAND_SLOTS_OFFSET: u64 = NET_COMMAND_RING_OFFSET + 64;
@@ -788,6 +877,11 @@ pub const fn device_status_base() -> u64 {
 #[inline]
 pub const fn wake_interest_base() -> u64 {
     NET_REGION_BASE + NET_WAKE_INTEREST_OFFSET
+}
+
+#[inline]
+pub const fn device_profile_base() -> u64 {
+    NET_REGION_BASE + NET_DEVICE_PROFILE_OFFSET
 }
 
 #[inline]
@@ -856,6 +950,7 @@ const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceConfig>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceStatus>() == 128);
 const _: () = assert!(core::mem::size_of::<NetWakeInterest>() == 64);
+const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 256);
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);
@@ -935,11 +1030,26 @@ mod tests {
     }
 
     #[test]
+    fn test_device_profile_defaults_to_empty_counters() {
+        let profile = NetDeviceProfile::new();
+        assert_eq!(profile.abi_version, NET_ABI_VERSION);
+        assert_eq!(profile.poll_calls, 0);
+        assert_eq!(profile.poll_iterations, 0);
+        assert_eq!(profile.active_poll_calls, 0);
+        assert_eq!(profile.tx_frames_published, 0);
+        assert_eq!(profile.try_send_calls, 0);
+        assert_eq!(profile.try_recv_calls, 0);
+        assert_eq!(profile.send_waits, 0);
+        assert_eq!(profile.recv_waits, 0);
+    }
+
+    #[test]
     fn test_offsets_are_monotonic() {
         assert!(NET_REGION_HEADER_OFFSET < NET_DEVICE_CONFIG_OFFSET);
         assert!(NET_DEVICE_CONFIG_OFFSET < NET_DEVICE_STATUS_OFFSET);
         assert!(NET_DEVICE_STATUS_OFFSET < NET_WAKE_INTEREST_OFFSET);
-        assert!(NET_WAKE_INTEREST_OFFSET < NET_COMMAND_RING_OFFSET);
+        assert!(NET_WAKE_INTEREST_OFFSET < NET_DEVICE_PROFILE_OFFSET);
+        assert!(NET_DEVICE_PROFILE_OFFSET < NET_COMMAND_RING_OFFSET);
         assert!(NET_COMMAND_RING_OFFSET < NET_COMPLETION_RING_OFFSET);
         assert!(NET_COMPLETION_RING_OFFSET < NET_TX_QUEUE_OFFSET);
         assert!(NET_TX_QUEUE_OFFSET < NET_RX_QUEUE_OFFSET);

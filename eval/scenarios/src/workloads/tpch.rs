@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use hyperflux_common::telemetry::{WorkloadMetric as CommonWorkloadMetric, WorkloadMetricSink};
 use hyperflux_vmm::AttachedDirSpec;
-use tpch_dataset_gen::{DrainResult, connect_drain, read_drain};
+use tpch_dataset_gen::{DrainResult, read_drain};
 
 use super::{Workload, WorkloadContext, WorkloadError};
 use crate::config::{TpchContinuousMode, TpchQuery};
@@ -185,7 +185,12 @@ impl Workload for TpchWorkload {
         let connect_budget = ctx.duration + stop_grace;
         let deadline = Instant::now() + ctx.duration + Duration::from_secs(45);
 
-        let drain_result = match connect_when_stop(&ctx.stop_flag, ctx.duration, connect_budget) {
+        let drain_result = match connect_when_stop(
+            &ctx.stop_flag,
+            ctx.duration,
+            connect_budget,
+            &ctx.network_target_host,
+        ) {
             Some(mut stream) => {
                 stream.set_read_timeout(Some(DRAIN_READ_TIMEOUT)).ok();
 
@@ -286,6 +291,7 @@ fn connect_when_stop(
     stop_flag: &std::sync::atomic::AtomicBool,
     duration: Duration,
     connect_budget: Duration,
+    host: &str,
 ) -> Option<std::net::TcpStream> {
     let start = Instant::now();
     let duration_deadline = start + duration;
@@ -311,9 +317,25 @@ fn connect_when_stop(
         if now >= budget_deadline {
             return None;
         }
-        if let Some(stream) = connect_drain(Q1_DRAIN_PORT, connect_tick) {
+        if let Some(stream) = connect_drain_to(host, Q1_DRAIN_PORT, connect_tick) {
             return Some(stream);
         }
+    }
+}
+
+fn connect_drain_to(host: &str, port: u16, timeout: Duration) -> Option<std::net::TcpStream> {
+    use std::net::SocketAddr;
+
+    let addr: SocketAddr = format!("{host}:{port}").parse().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+            return Some(stream);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

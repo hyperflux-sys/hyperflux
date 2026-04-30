@@ -27,6 +27,11 @@ const CLIENT_SEED: u8 = 0x59;
 const SERVER_SEED: u8 = 0xc7;
 const BULK_UPLOAD_ACK: u8 = 0xa6;
 const BULK_DOWNLOAD_GO: u8 = 0x6a;
+const THROUGHPUT_UPLOAD: u8 = 0x1;
+const THROUGHPUT_DOWNLOAD: u8 = 0x2;
+const THROUGHPUT_BOTH: u8 = THROUGHPUT_UPLOAD | THROUGHPUT_DOWNLOAD;
+
+static HOST_PEER_CORE: OnceLock<Option<usize>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Mode {
@@ -72,6 +77,22 @@ struct Args {
     af_packet_iface: Option<String>,
     #[arg(long)]
     fluxion_bin: Option<PathBuf>,
+    /// Enable guest-side Packet progress profiling counters.
+    #[arg(long)]
+    profile: bool,
+    /// Run throughput upload and download as separate benchmark sessions.
+    ///
+    /// This gives phase-level Packet/DPDK/guest counter deltas for each
+    /// direction instead of one combined upload+download transaction.
+    #[arg(long)]
+    split_throughput: bool,
+    /// Pin Linux host-side benchmark peers to this CPU.
+    ///
+    /// This is mainly for AF_PACKET live runs, where the host peer is a
+    /// regular Linux TCP thread and should not contend with Fluxion or VM
+    /// vCPU threads.
+    #[arg(long)]
+    host_core: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -81,6 +102,9 @@ struct BenchConfig {
     rtt_iters: usize,
     bulk_bytes: usize,
     chunk_size: usize,
+    profile: bool,
+    throughput_flags: u8,
+    split_throughput: bool,
 }
 
 impl BenchConfig {
@@ -92,6 +116,9 @@ impl BenchConfig {
                 rtt_iters: 20,
                 bulk_bytes: 256 * 1024,
                 chunk_size: 4096,
+                profile: args.profile,
+                throughput_flags: THROUGHPUT_BOTH,
+                split_throughput: args.split_throughput,
             }
         } else {
             Self {
@@ -100,12 +127,21 @@ impl BenchConfig {
                 rtt_iters: args.rtt_iters,
                 bulk_bytes: args.bulk_bytes,
                 chunk_size: args.chunk_size.min(CHUNK_MAX).max(1),
+                profile: args.profile,
+                throughput_flags: THROUGHPUT_BOTH,
+                split_throughput: args.split_throughput,
             }
         }
     }
 
+    fn with_throughput_flags(&self, throughput_flags: u8) -> Self {
+        let mut cfg = self.clone();
+        cfg.throughput_flags = throughput_flags;
+        cfg
+    }
+
     fn env(&self, peer: &str, port: u16, flow: &str, phases: &str) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             ("HF_NET_BENCH_PEER".to_string(), peer.to_string()),
             ("HF_NET_BENCH_PORT".to_string(), port.to_string()),
             ("HF_NET_BENCH_FLOW".to_string(), flow.to_string()),
@@ -134,7 +170,42 @@ impl BenchConfig {
                 "HF_NET_BENCH_CHUNK_SIZE".to_string(),
                 self.chunk_size.to_string(),
             ),
-        ]
+            (
+                "HF_NET_BENCH_THROUGHPUT_DIRECTIONS".to_string(),
+                throughput_flags_env(self.throughput_flags).to_string(),
+            ),
+        ];
+        self.add_profile_env(&mut env);
+        env
+    }
+
+    fn server_env(&self, port: u16, sessions: u32) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("HF_NET_BENCH_PORT".to_string(), port.to_string()),
+            ("HF_NET_BENCH_SESSIONS".to_string(), sessions.to_string()),
+        ];
+        self.add_profile_env(&mut env);
+        env
+    }
+
+    fn zero_core_server_env(&self, port: u16) -> Vec<(String, String)> {
+        let mut env = vec![("HF_NET_BENCH_PORT".to_string(), port.to_string())];
+        self.add_profile_env(&mut env);
+        env
+    }
+
+    fn add_profile_env(&self, env: &mut Vec<(String, String)>) {
+        if self.profile {
+            env.push(("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()));
+        }
+    }
+}
+
+fn throughput_flags_env(flags: u8) -> &'static str {
+    match flags & THROUGHPUT_BOTH {
+        THROUGHPUT_UPLOAD => "upload",
+        THROUGHPUT_DOWNLOAD => "download",
+        _ => "upload,download",
     }
 }
 
@@ -225,6 +296,7 @@ fn main() -> Result<()> {
 
 fn run_single(args: &Args) -> Result<()> {
     let cfg = BenchConfig::from_args(args);
+    init_host_peer_core(args.host_core);
     let repo_root = repo_root()?;
     let out_dir = resolve_out_dir(&repo_root, args.out.as_deref(), args.mode)?;
     fs::create_dir_all(&out_dir)?;
@@ -329,6 +401,33 @@ fn current_unix_nanos() -> Result<u128> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())
 }
 
+fn init_host_peer_core(cli_core: Option<usize>) {
+    let _ = HOST_PEER_CORE.set(cli_core.or_else(|| {
+        std::env::var("HF_PACKET_HOST_CORE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<usize>().ok())
+    }));
+}
+
+fn host_peer_core() -> Option<usize> {
+    *HOST_PEER_CORE.get_or_init(|| {
+        std::env::var("HF_PACKET_HOST_CORE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<usize>().ok())
+    })
+}
+
+fn pin_host_peer(role: &str) -> Result<()> {
+    let Some(core) = host_peer_core() else {
+        return Ok(());
+    };
+    VCpu::pin_to_core(core)
+        .map_err(|error| format!("failed to pin host benchmark {role} to core {core}: {error}"))?;
+    Ok(())
+}
+
 fn guest_app_path(repo_root: &Path, name: &str) -> PathBuf {
     repo_root.join(format!(
         "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{name}"
@@ -371,22 +470,24 @@ fn run_host_socket(
     artifacts: &mut RunArtifacts,
 ) -> Result<()> {
     let mode = Mode::HostSocket.as_str();
-    let server = spawn_host_bench_server(format!("127.0.0.1:{BENCH_PORT}").parse()?, cfg.clone())?;
+    let server = spawn_host_bench_server(
+        format!("127.0.0.1:{BENCH_PORT}").parse()?,
+        cfg.clone(),
+        mode,
+        "guest_to_host",
+    )?;
     let serial = run_vm(
         repo_root,
         "net_bench_client",
         host_socket_vm_config(cfg.env("127.0.0.1", BENCH_PORT, "guest_to_host", "rtt,throughput")),
     )?;
-    join_host_thread(server)?;
+    artifacts.samples.extend(join_host_thread(server)?);
     write_serial(out_dir, mode, 0, &serial)?;
     artifacts
         .samples
         .extend(parse_guest_samples(mode, &serial)?);
 
-    let server_env = vec![
-        ("HF_NET_BENCH_PORT".to_string(), BENCH_PORT.to_string()),
-        ("HF_NET_BENCH_SESSIONS".to_string(), "1".to_string()),
-    ];
+    let server_env = cfg.server_env(BENCH_PORT, 1);
     let server_repo = repo_root.to_path_buf();
     let server_handle = thread::spawn(move || {
         run_vm(
@@ -396,7 +497,7 @@ fn run_host_socket(
         )
     });
     thread::sleep(Duration::from_millis(100));
-    let mut host_samples = run_host_client(
+    let mut host_samples = spawn_host_bench_client(
         mode,
         "host_to_guest",
         "127.0.0.1:34100".parse()?,
@@ -462,10 +563,7 @@ fn run_packet_same_host(
         server_vm,
         repo_root,
         "net_bench_server",
-        vec![
-            ("HF_NET_BENCH_PORT".to_string(), BENCH_PORT.to_string()),
-            ("HF_NET_BENCH_SESSIONS".to_string(), "1".to_string()),
-        ],
+        cfg.server_env(BENCH_PORT, 1),
     )?;
     wait_for_serial_inproc(
         &daemon,
@@ -541,7 +639,7 @@ fn run_packet_zero_core_inproc(
         server_vm,
         repo_root,
         "net_bench_zero_core_server",
-        vec![("HF_NET_BENCH_PORT".to_string(), ZERO_PORT.to_string())],
+        cfg.zero_core_server_env(ZERO_PORT),
     )?;
     wait_for_serial_inproc(
         daemon,
@@ -638,97 +736,38 @@ fn run_packet_af_packet(
         .info_before
         .insert(mode.to_string(), before.clone());
 
-    let phase_before = info_json_socket(&socket_path)?;
-    let host_server = spawn_host_bench_server(
-        format!("{HOST_PACKET_IP}:{BENCH_PORT}").parse()?,
-        cfg.clone(),
-    )?;
-    let guest_client = create_packet_vm_socket_with_guarantee(
-        &socket_path,
-        ipv4(10, 77, 0, 24),
-        [0x02, 0, 0, 0, 0x77, 0x24],
-        1,
-    )?;
-    boot_vm_socket(
-        &socket_path,
-        guest_client,
-        repo_root,
-        "net_bench_client",
-        cfg.env(
-            HOST_PACKET_IP,
-            BENCH_PORT,
-            "guest_to_host_af_packet",
-            "rtt,throughput",
-        ),
-    )?;
-    let client_serial = wait_for_serial_socket(
-        &socket_path,
-        guest_client,
-        "net_bench_client: success",
-        Duration::from_secs(120),
-    )?;
-    join_host_thread(host_server)?;
-    artifacts
-        .samples
-        .extend(parse_guest_samples(mode, &client_serial)?);
-    let phase_after = info_json_socket(&socket_path)?;
-    record_phase_delta(
-        artifacts,
-        mode,
-        "guest_to_host_af_packet",
-        "rtt_throughput",
-        &phase_before,
-        &phase_after,
-    );
-    write_serial(out_dir, mode, guest_client, &client_serial)?;
+    if cfg.split_throughput {
+        run_packet_af_packet_guest_to_host_direction(
+            &socket_path,
+            repo_root,
+            out_dir,
+            cfg,
+            artifacts,
+            THROUGHPUT_UPLOAD,
+            24,
+        )?;
+        run_packet_af_packet_guest_to_host_direction(
+            &socket_path,
+            repo_root,
+            out_dir,
+            cfg,
+            artifacts,
+            THROUGHPUT_DOWNLOAD,
+            34,
+        )?;
+    } else {
+        run_packet_af_packet_guest_to_host_direction(
+            &socket_path,
+            repo_root,
+            out_dir,
+            cfg,
+            artifacts,
+            THROUGHPUT_BOTH,
+            24,
+        )?;
+    }
 
-    let guest_server = create_packet_vm_socket_with_guarantee(
-        &socket_path,
-        ipv4(10, 77, 0, 25),
-        [0x02, 0, 0, 0, 0x77, 0x25],
-        1,
-    )?;
-    boot_vm_socket(
-        &socket_path,
-        guest_server,
-        repo_root,
-        "net_bench_server",
-        vec![
-            ("HF_NET_BENCH_PORT".to_string(), BENCH_PORT.to_string()),
-            ("HF_NET_BENCH_SESSIONS".to_string(), "1".to_string()),
-        ],
-    )?;
-    wait_for_serial_socket(
-        &socket_path,
-        guest_server,
-        "net_bench_server: listening",
-        Duration::from_secs(20),
-    )?;
-    let phase_before = info_json_socket(&socket_path)?;
-    let mut host_samples = run_host_client(
-        mode,
-        "host_to_guest_af_packet",
-        "10.77.0.25:34100".parse()?,
-        cfg,
-        false,
-    )?;
-    artifacts.samples.append(&mut host_samples);
-    let server_serial = wait_for_serial_socket(
-        &socket_path,
-        guest_server,
-        "net_bench_server: success",
-        Duration::from_secs(120),
-    )?;
-    let phase_after = info_json_socket(&socket_path)?;
-    record_phase_delta(
-        artifacts,
-        mode,
-        "host_to_guest_af_packet",
-        "rtt_throughput",
-        &phase_before,
-        &phase_after,
-    );
-    write_serial(out_dir, mode, guest_server, &server_serial)?;
+    run_packet_af_packet_host_to_guest(&socket_path, repo_root, out_dir, cfg, artifacts)?;
 
     run_packet_af_packet_guest_to_guest(&socket_path, repo_root, out_dir, cfg, artifacts)?;
 
@@ -750,6 +789,144 @@ fn run_packet_af_packet(
     Ok(())
 }
 
+fn throughput_phase_name(flags: u8) -> &'static str {
+    match flags & THROUGHPUT_BOTH {
+        THROUGHPUT_UPLOAD => "throughput_upload",
+        THROUGHPUT_DOWNLOAD => "throughput_download",
+        _ => "rtt_throughput",
+    }
+}
+
+fn run_packet_af_packet_guest_to_host_direction(
+    socket_path: &Path,
+    repo_root: &Path,
+    out_dir: &Path,
+    cfg: &BenchConfig,
+    artifacts: &mut RunArtifacts,
+    flags: u8,
+    host_octet: u8,
+) -> Result<()> {
+    let mode = Mode::PacketAfPacket.as_str();
+    let phase_before = info_json_socket(socket_path)?;
+    let host_server = spawn_host_bench_server(
+        format!("{HOST_PACKET_IP}:{BENCH_PORT}").parse()?,
+        cfg.clone(),
+        mode,
+        "guest_to_host_af_packet",
+    )?;
+    let guest_client = create_packet_vm_socket_with_guarantee(
+        socket_path,
+        ipv4(10, 77, 0, host_octet),
+        [0x02, 0, 0, 0, 0x77, host_octet],
+        1,
+    )?;
+    let client_cfg = cfg.with_throughput_flags(flags);
+    let phases = if flags == THROUGHPUT_BOTH {
+        "rtt,throughput"
+    } else {
+        "throughput"
+    };
+    boot_vm_socket(
+        socket_path,
+        guest_client,
+        repo_root,
+        "net_bench_client",
+        client_cfg.env(
+            HOST_PACKET_IP,
+            BENCH_PORT,
+            "guest_to_host_af_packet",
+            phases,
+        ),
+    )?;
+    let client_serial = wait_for_serial_socket(
+        socket_path,
+        guest_client,
+        "net_bench_client: success",
+        Duration::from_secs(120),
+    )?;
+    artifacts.samples.extend(join_host_thread(host_server)?);
+    artifacts
+        .samples
+        .extend(parse_guest_samples(mode, &client_serial)?);
+    let phase_after = info_json_socket(socket_path)?;
+    record_phase_delta(
+        artifacts,
+        mode,
+        "guest_to_host_af_packet",
+        throughput_phase_name(flags),
+        &phase_before,
+        &phase_after,
+    );
+    write_serial(out_dir, mode, guest_client, &client_serial)?;
+    Ok(())
+}
+
+fn run_packet_af_packet_host_to_guest(
+    socket_path: &Path,
+    repo_root: &Path,
+    out_dir: &Path,
+    cfg: &BenchConfig,
+    artifacts: &mut RunArtifacts,
+) -> Result<()> {
+    let mode = Mode::PacketAfPacket.as_str();
+    let guest_server = create_packet_vm_socket_with_guarantee(
+        socket_path,
+        ipv4(10, 77, 0, 25),
+        [0x02, 0, 0, 0, 0x77, 0x25],
+        1,
+    )?;
+    let sessions = if cfg.split_throughput { 2 } else { 1 };
+    boot_vm_socket(
+        socket_path,
+        guest_server,
+        repo_root,
+        "net_bench_server",
+        cfg.server_env(BENCH_PORT, sessions),
+    )?;
+    wait_for_serial_socket(
+        socket_path,
+        guest_server,
+        "net_bench_server: listening",
+        Duration::from_secs(20),
+    )?;
+
+    let directions: &[u8] = if cfg.split_throughput {
+        &[THROUGHPUT_UPLOAD, THROUGHPUT_DOWNLOAD]
+    } else {
+        &[THROUGHPUT_BOTH]
+    };
+    for &flags in directions {
+        let phase_before = info_json_socket(socket_path)?;
+        let client_cfg = cfg.with_throughput_flags(flags);
+        let mut host_samples = spawn_host_bench_client(
+            mode,
+            "host_to_guest_af_packet",
+            "10.77.0.25:34100".parse()?,
+            &client_cfg,
+            false,
+        )?;
+        artifacts.samples.append(&mut host_samples);
+        let phase_after = info_json_socket(socket_path)?;
+        record_phase_delta(
+            artifacts,
+            mode,
+            "host_to_guest_af_packet",
+            throughput_phase_name(flags),
+            &phase_before,
+            &phase_after,
+        );
+    }
+
+    let server_serial = wait_for_serial_socket(
+        socket_path,
+        guest_server,
+        "net_bench_server: success",
+        Duration::from_secs(120),
+    )?;
+    write_serial(out_dir, mode, guest_server, &server_serial)?;
+    Ok(())
+}
+
 fn run_packet_af_packet_guest_to_guest(
     socket_path: &Path,
     repo_root: &Path,
@@ -764,15 +941,13 @@ fn run_packet_af_packet_guest_to_guest(
         [0x02, 0, 0, 0, 0x77, 0x27],
         1,
     )?;
+    let sessions = if cfg.split_throughput { 2 } else { 1 };
     boot_vm_socket(
         socket_path,
         server_vm,
         repo_root,
         "net_bench_server",
-        vec![
-            ("HF_NET_BENCH_PORT".to_string(), BENCH_PORT.to_string()),
-            ("HF_NET_BENCH_SESSIONS".to_string(), "1".to_string()),
-        ],
+        cfg.server_env(BENCH_PORT, sessions),
     )?;
     wait_for_serial_socket(
         socket_path,
@@ -780,51 +955,59 @@ fn run_packet_af_packet_guest_to_guest(
         "net_bench_server: listening",
         Duration::from_secs(20),
     )?;
-    let phase_before = info_json_socket(socket_path)?;
-
-    let client_vm = create_packet_vm_socket_with_guarantee(
-        socket_path,
-        ipv4(10, 77, 0, 28),
-        [0x02, 0, 0, 0, 0x77, 0x28],
-        1,
-    )?;
-    boot_vm_socket(
-        socket_path,
-        client_vm,
-        repo_root,
-        "net_bench_client",
-        cfg.env(
-            "10.77.0.27",
-            BENCH_PORT,
+    let directions: &[u8] = if cfg.split_throughput {
+        &[THROUGHPUT_UPLOAD, THROUGHPUT_DOWNLOAD]
+    } else {
+        &[THROUGHPUT_BOTH]
+    };
+    for (idx, &flags) in directions.iter().enumerate() {
+        let phase_before = info_json_socket(socket_path)?;
+        let client_octet = 28 + idx as u8;
+        let client_vm = create_packet_vm_socket_with_guarantee(
+            socket_path,
+            ipv4(10, 77, 0, client_octet),
+            [0x02, 0, 0, 0, 0x77, client_octet],
+            1,
+        )?;
+        let client_cfg = cfg.with_throughput_flags(flags);
+        let phases = if flags == THROUGHPUT_BOTH {
+            "rtt,throughput"
+        } else {
+            "throughput"
+        };
+        boot_vm_socket(
+            socket_path,
+            client_vm,
+            repo_root,
+            "net_bench_client",
+            client_cfg.env("10.77.0.27", BENCH_PORT, "guest_to_guest_af_packet", phases),
+        )?;
+        let client_serial = wait_for_serial_socket(
+            socket_path,
+            client_vm,
+            "net_bench_client: success",
+            Duration::from_secs(120),
+        )?;
+        artifacts
+            .samples
+            .extend(parse_guest_samples(mode, &client_serial)?);
+        let phase_after = info_json_socket(socket_path)?;
+        record_phase_delta(
+            artifacts,
+            mode,
             "guest_to_guest_af_packet",
-            "rtt,throughput",
-        ),
-    )?;
-    let client_serial = wait_for_serial_socket(
-        socket_path,
-        client_vm,
-        "net_bench_client: success",
-        Duration::from_secs(120),
-    )?;
+            throughput_phase_name(flags),
+            &phase_before,
+            &phase_after,
+        );
+        write_serial(out_dir, mode, client_vm, &client_serial)?;
+    }
     let server_serial = wait_for_serial_socket(
         socket_path,
         server_vm,
         "net_bench_server: success",
         Duration::from_secs(120),
     )?;
-    artifacts
-        .samples
-        .extend(parse_guest_samples(mode, &client_serial)?);
-    let phase_after = info_json_socket(socket_path)?;
-    record_phase_delta(
-        artifacts,
-        mode,
-        "guest_to_guest_af_packet",
-        "rtt_throughput",
-        &phase_before,
-        &phase_after,
-    );
-    write_serial(out_dir, mode, client_vm, &client_serial)?;
     write_serial(out_dir, mode, server_vm, &server_serial)?;
     Ok(())
 }
@@ -847,7 +1030,7 @@ fn run_packet_af_packet_zero_core(
         zero_server,
         repo_root,
         "net_bench_zero_core_server",
-        vec![("HF_NET_BENCH_PORT".to_string(), ZERO_PORT.to_string())],
+        cfg.zero_core_server_env(ZERO_PORT),
     )?;
     wait_for_serial_socket(
         socket_path,
@@ -857,7 +1040,7 @@ fn run_packet_af_packet_zero_core(
     )?;
     let phase_before = info_json_socket(socket_path)?;
     ensure_zero_core_socket(socket_path, zero_server)?;
-    let mut zero_samples = run_host_client(
+    let mut zero_samples = spawn_host_bench_client(
         mode,
         "host_to_guest_zero_core_af_packet",
         "10.77.0.26:34101".parse()?,
@@ -1203,10 +1386,15 @@ fn response_vm_id(response: ApiResponse) -> Result<usize> {
 fn spawn_host_bench_server(
     addr: SocketAddr,
     cfg: BenchConfig,
-) -> Result<thread::JoinHandle<Result<()>>> {
+    mode: &str,
+    flow: &str,
+) -> Result<thread::JoinHandle<Result<Vec<Sample>>>> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
+    let mode = mode.to_string();
+    let flow = flow.to_string();
     Ok(thread::spawn(move || {
+        pin_host_peer("server")?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let (mut stream, _) = loop {
             match listener.accept() {
@@ -1220,22 +1408,54 @@ fn spawn_host_bench_server(
                 Err(error) => return Err(error.into()),
             }
         };
-        serve_host_protocol(&mut stream, &cfg)
+        serve_host_protocol(&mut stream, &cfg, &mode, &flow)
     }))
 }
 
-fn join_host_thread(handle: thread::JoinHandle<Result<()>>) -> Result<()> {
-    handle
+fn join_host_thread(handle: thread::JoinHandle<Result<Vec<Sample>>>) -> Result<Vec<Sample>> {
+    let samples = handle
         .join()
         .map_err(|_| "host benchmark thread panicked")??;
-    Ok(())
+    Ok(samples)
 }
 
-fn serve_host_protocol(stream: &mut TcpStream, cfg: &BenchConfig) -> Result<()> {
+fn decode_throughput_flags(raw: u8) -> u8 {
+    match raw & THROUGHPUT_BOTH {
+        0 => THROUGHPUT_BOTH,
+        flags => flags,
+    }
+}
+
+fn host_io_sample(
+    mode: &str,
+    flow: &str,
+    direction: &str,
+    bytes: usize,
+    duration_ns: u64,
+) -> Sample {
+    Sample {
+        mode: mode.to_string(),
+        flow: flow.to_string(),
+        kind: "host_io_sample".to_string(),
+        payload_len: None,
+        iteration: None,
+        direction: Some(direction.to_string()),
+        bytes: Some(bytes as u64),
+        duration_ns,
+    }
+}
+
+fn serve_host_protocol(
+    stream: &mut TcpStream,
+    cfg: &BenchConfig,
+    mode: &str,
+    flow: &str,
+) -> Result<Vec<Sample>> {
+    let mut samples = Vec::new();
     loop {
         let mut header = [0u8; HEADER_LEN];
         if !read_exact_or_eof(stream, &mut header)? {
-            return Ok(());
+            return Ok(samples);
         }
         match &header[..4] {
             b"RTT1" => {
@@ -1252,22 +1472,58 @@ fn serve_host_protocol(stream: &mut TcpStream, cfg: &BenchConfig) -> Result<()> 
                 let chunk = u32::from_le_bytes(header[12..16].try_into()?) as usize;
                 let client_seed = header[16];
                 let server_seed = header[17];
-                read_pattern_host(stream, total, chunk, client_seed)?;
-                stream.write_all(&[BULK_UPLOAD_ACK])?;
-                let mut go = [0u8; 1];
-                stream.read_exact(&mut go)?;
-                if go[0] != BULK_DOWNLOAD_GO {
-                    return Err("host benchmark server received invalid download go".into());
+                let directions = decode_throughput_flags(header[18]);
+                if directions & THROUGHPUT_UPLOAD != 0 {
+                    let start = Instant::now();
+                    read_pattern_host(stream, total, chunk, client_seed)?;
+                    samples.push(host_io_sample(
+                        mode,
+                        flow,
+                        "server_recv_upload",
+                        total,
+                        elapsed_ns(start),
+                    ));
+                    stream.write_all(&[BULK_UPLOAD_ACK])?;
                 }
-                write_pattern_host(stream, total, chunk, server_seed)?;
+                if directions & THROUGHPUT_DOWNLOAD != 0 {
+                    let mut go = [0u8; 1];
+                    stream.read_exact(&mut go)?;
+                    if go[0] != BULK_DOWNLOAD_GO {
+                        return Err("host benchmark server received invalid download go".into());
+                    }
+                    let start = Instant::now();
+                    write_pattern_host(stream, total, chunk, server_seed)?;
+                    samples.push(host_io_sample(
+                        mode,
+                        flow,
+                        "server_send_download",
+                        total,
+                        elapsed_ns(start),
+                    ));
+                }
             }
-            b"DON1" => return Ok(()),
+            b"DON1" => return Ok(samples),
             _ => return Err("host benchmark server received unknown command".into()),
         }
         if cfg.bulk_bytes == 0 {
-            return Ok(());
+            return Ok(samples);
         }
     }
+}
+
+fn spawn_host_bench_client(
+    mode: &str,
+    flow: &str,
+    addr: SocketAddr,
+    cfg: &BenchConfig,
+    zero_core: bool,
+) -> Result<Vec<Sample>> {
+    let mode = mode.to_string();
+    let flow = flow.to_string();
+    let cfg = cfg.clone();
+    thread::spawn(move || run_host_client(&mode, &flow, addr, &cfg, zero_core))
+        .join()
+        .map_err(|_| "host benchmark client thread panicked")?
 }
 
 fn run_host_client(
@@ -1277,6 +1533,7 @@ fn run_host_client(
     cfg: &BenchConfig,
     zero_core: bool,
 ) -> Result<Vec<Sample>> {
+    pin_host_peer("client")?;
     let mut stream = connect_with_timeout(addr, Duration::from_secs(30))?;
     if zero_core {
         let start = Instant::now();
@@ -1338,37 +1595,42 @@ fn run_host_client(
     header[12..16].copy_from_slice(&(cfg.chunk_size as u32).to_le_bytes());
     header[16] = CLIENT_SEED;
     header[17] = SERVER_SEED;
+    header[18] = cfg.throughput_flags;
     stream.write_all(&header)?;
-    let upload_start = Instant::now();
-    write_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, CLIENT_SEED)?;
-    let mut ack = [0u8; 1];
-    stream.read_exact(&mut ack)?;
-    if ack[0] != BULK_UPLOAD_ACK {
-        return Err("host benchmark client received invalid upload ack".into());
+    if cfg.throughput_flags & THROUGHPUT_UPLOAD != 0 {
+        let upload_start = Instant::now();
+        write_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, CLIENT_SEED)?;
+        let mut ack = [0u8; 1];
+        stream.read_exact(&mut ack)?;
+        if ack[0] != BULK_UPLOAD_ACK {
+            return Err("host benchmark client received invalid upload ack".into());
+        }
+        samples.push(Sample {
+            mode: mode.to_string(),
+            flow: flow.to_string(),
+            kind: "throughput_sample".to_string(),
+            payload_len: None,
+            iteration: None,
+            direction: Some("upload".to_string()),
+            bytes: Some(cfg.bulk_bytes as u64),
+            duration_ns: elapsed_ns(upload_start),
+        });
     }
-    samples.push(Sample {
-        mode: mode.to_string(),
-        flow: flow.to_string(),
-        kind: "throughput_sample".to_string(),
-        payload_len: None,
-        iteration: None,
-        direction: Some("upload".to_string()),
-        bytes: Some(cfg.bulk_bytes as u64),
-        duration_ns: elapsed_ns(upload_start),
-    });
-    stream.write_all(&[BULK_DOWNLOAD_GO])?;
-    let download_start = Instant::now();
-    read_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, SERVER_SEED)?;
-    samples.push(Sample {
-        mode: mode.to_string(),
-        flow: flow.to_string(),
-        kind: "throughput_sample".to_string(),
-        payload_len: None,
-        iteration: None,
-        direction: Some("download".to_string()),
-        bytes: Some(cfg.bulk_bytes as u64),
-        duration_ns: elapsed_ns(download_start),
-    });
+    if cfg.throughput_flags & THROUGHPUT_DOWNLOAD != 0 {
+        stream.write_all(&[BULK_DOWNLOAD_GO])?;
+        let download_start = Instant::now();
+        read_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, SERVER_SEED)?;
+        samples.push(Sample {
+            mode: mode.to_string(),
+            flow: flow.to_string(),
+            kind: "throughput_sample".to_string(),
+            payload_len: None,
+            iteration: None,
+            direction: Some("download".to_string()),
+            bytes: Some(cfg.bulk_bytes as u64),
+            duration_ns: elapsed_ns(download_start),
+        });
+    }
     let mut done = [0u8; HEADER_LEN];
     done[..4].copy_from_slice(b"DON1");
     stream.write_all(&done)?;
@@ -1501,6 +1763,49 @@ fn stat_from_section(info: &Value, section: &str, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+const PACKET_VM_PROFILE_KEYS: &[&str] = &[
+    "poll_calls",
+    "poll_iterations",
+    "poll_progress_calls",
+    "poll_budget_exhausted",
+    "timer_immediate_deadlines",
+    "timer_future_deadlines",
+    "timer_deadline_clears",
+    "active_poll_calls",
+    "active_poll_iterations",
+    "active_poll_progress_calls",
+    "active_poll_budget_exhausted",
+    "active_poll_interest_cleared",
+    "rx_token_empty",
+    "rx_token_invalid_desc",
+    "rx_frames_consumed",
+    "tx_token_ring_full",
+    "tx_token_invalid_ring",
+    "tx_frames_published",
+    "tx_ring_high_water_guest",
+    "rx_ring_high_water_guest",
+    "try_send_calls",
+    "try_send_bytes",
+    "try_send_would_block",
+    "send_waits",
+    "try_recv_calls",
+    "try_recv_bytes",
+    "try_recv_would_block",
+    "recv_waits",
+];
+
+fn packet_vm_profile_stat(info: &Value, key: &str) -> u64 {
+    info.get("packet_vms")
+        .and_then(Value::as_array)
+        .map(|vms| {
+            vms.iter()
+                .filter_map(|vm| vm.get("profile").and_then(|profile| profile.get(key)))
+                .filter_map(Value::as_u64)
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
+}
+
 fn packet_delta(before: &Value, after: &Value) -> Value {
     let keys = [
         "poll_calls",
@@ -1535,6 +1840,10 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "wake_callbacks_coalesced",
         "rx_wake_suppressed",
         "tx_space_wake_suppressed",
+        "rx_wake_active_suppressed",
+        "tx_space_wake_active_suppressed",
+        "rx_wake_zero_core",
+        "tx_space_wake_zero_core",
         "wake_interest_invalid_snapshots",
         "borrowed_local_frames",
         "borrowed_local_bytes",
@@ -1543,12 +1852,34 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "rx_batch_max",
         "external_copied_frames",
         "external_copied_bytes",
+        "vm_tx_coalesce_deferrals",
+        "vm_tx_coalesce_deadline_flushes",
+        "vm_tx_coalesce_occupancy_flushes",
+        "vm_tx_coalesce_max_polls",
+    ];
+    let absolute_keys = [
+        "vm_tx_max_burst",
+        "external_tx_queue_high_water",
+        "external_tx_max_burst",
+        "rx_batch_max",
+        "vm_tx_coalesce_max_polls",
     ];
     let mut map = serde_json::Map::new();
     for key in keys {
+        let value = if absolute_keys.contains(&key) {
+            packet_stat(after, key)
+        } else {
+            packet_stat(after, key).saturating_sub(packet_stat(before, key))
+        };
+        map.insert(key.to_string(), json!(value));
+    }
+    for key in PACKET_VM_PROFILE_KEYS {
         map.insert(
-            key.to_string(),
-            json!(packet_stat(after, key).saturating_sub(packet_stat(before, key))),
+            format!("guest_{key}"),
+            json!(
+                packet_vm_profile_stat(after, key)
+                    .saturating_sub(packet_vm_profile_stat(before, key))
+            ),
         );
     }
     map.insert(
@@ -1576,12 +1907,15 @@ fn dpdk_delta(before: &Value, after: &Value) -> Value {
         "tx_unsent_frames",
         "tx_max_burst",
     ];
+    let absolute_keys = ["rx_max_burst", "tx_max_burst"];
     let mut map = serde_json::Map::new();
     for key in keys {
-        map.insert(
-            key.to_string(),
-            json!(dpdk_stat(after, key).saturating_sub(dpdk_stat(before, key))),
-        );
+        let value = if absolute_keys.contains(&key) {
+            dpdk_stat(after, key)
+        } else {
+            dpdk_stat(after, key).saturating_sub(dpdk_stat(before, key))
+        };
+        map.insert(key.to_string(), json!(value));
     }
     Value::Object(map)
 }
@@ -1659,6 +1993,10 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "wake_callbacks_coalesced",
     "rx_wake_suppressed",
     "tx_space_wake_suppressed",
+    "rx_wake_active_suppressed",
+    "tx_space_wake_active_suppressed",
+    "rx_wake_zero_core",
+    "tx_space_wake_zero_core",
     "borrowed_local_frames",
     "borrowed_local_bytes",
     "rx_batch_calls",
@@ -1666,6 +2004,38 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "rx_batch_max",
     "external_copied_frames",
     "external_copied_bytes",
+    "vm_tx_coalesce_deferrals",
+    "vm_tx_coalesce_deadline_flushes",
+    "vm_tx_coalesce_occupancy_flushes",
+    "vm_tx_coalesce_max_polls",
+    "guest_poll_calls",
+    "guest_poll_iterations",
+    "guest_poll_progress_calls",
+    "guest_poll_budget_exhausted",
+    "guest_timer_immediate_deadlines",
+    "guest_timer_future_deadlines",
+    "guest_timer_deadline_clears",
+    "guest_active_poll_calls",
+    "guest_active_poll_iterations",
+    "guest_active_poll_progress_calls",
+    "guest_active_poll_budget_exhausted",
+    "guest_active_poll_interest_cleared",
+    "guest_rx_token_empty",
+    "guest_rx_token_invalid_desc",
+    "guest_rx_frames_consumed",
+    "guest_tx_token_ring_full",
+    "guest_tx_token_invalid_ring",
+    "guest_tx_frames_published",
+    "guest_tx_ring_high_water_guest",
+    "guest_rx_ring_high_water_guest",
+    "guest_try_send_calls",
+    "guest_try_send_bytes",
+    "guest_try_send_would_block",
+    "guest_send_waits",
+    "guest_try_recv_calls",
+    "guest_try_recv_bytes",
+    "guest_try_recv_would_block",
+    "guest_recv_waits",
 ];
 
 const REPEAT_DPDK_KEYS: &[&str] = &[
@@ -1724,6 +2094,7 @@ fn f64_distribution(values: &mut [f64]) -> Value {
 fn summarize_repeats(runs: &[Value]) -> Value {
     let mut rtt_groups: BTreeMap<(String, String, u64, String), Vec<u64>> = BTreeMap::new();
     let mut throughput_groups: BTreeMap<(String, String, String), Vec<f64>> = BTreeMap::new();
+    let mut host_io_groups: BTreeMap<(String, String, String), Vec<f64>> = BTreeMap::new();
     let mut zero_groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     let mut packet_groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     let mut phase_packet_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
@@ -1755,6 +2126,19 @@ fn summarize_repeats(runs: &[Value]) -> Value {
                 let direction = row["direction"].as_str().unwrap_or("").to_string();
                 if let Some(value) = row["mibps"].as_f64() {
                     throughput_groups
+                        .entry((mode, flow, direction))
+                        .or_default()
+                        .push(value);
+                }
+            }
+        }
+        if let Some(rows) = summary.get("host_io").and_then(Value::as_array) {
+            for row in rows {
+                let mode = row["mode"].as_str().unwrap_or("").to_string();
+                let flow = row["flow"].as_str().unwrap_or("").to_string();
+                let direction = row["direction"].as_str().unwrap_or("").to_string();
+                if let Some(value) = row["mibps"].as_f64() {
+                    host_io_groups
                         .entry((mode, flow, direction))
                         .or_default()
                         .push(value);
@@ -1844,6 +2228,18 @@ fn summarize_repeats(runs: &[Value]) -> Value {
             })
         })
         .collect::<Vec<_>>();
+    let host_io = host_io_groups
+        .into_iter()
+        .map(|((mode, flow, direction), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "direction": direction,
+                "runs": values.len(),
+                "stats_mibps": f64_distribution(&mut values),
+            })
+        })
+        .collect::<Vec<_>>();
     let zero_core = zero_groups
         .into_iter()
         .map(|((mode, flow), mut values)| {
@@ -1894,15 +2290,19 @@ fn summarize_repeats(runs: &[Value]) -> Value {
         },
     ));
 
-    json!({
+    let mut summary = json!({
         "run_count": runs.len(),
         "runs": runs,
         "rtt": rtt,
         "throughput": throughput,
+        "host_io": host_io,
         "zero_core": zero_core,
         "packet_deltas": packet_deltas,
         "phase_deltas": phase_deltas,
-    })
+    });
+    let verdict = repeat_bottleneck_verdict(&summary);
+    summary["bottleneck_verdict"] = verdict;
+    summary
 }
 
 fn repeat_summary_markdown(summary: &Value) -> String {
@@ -1914,8 +2314,27 @@ fn repeat_summary_markdown(summary: &Value) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     ));
+    out.push_str("\n## Bottleneck Verdict\n\n");
+    append_bottleneck_markdown(&mut out, &summary["bottleneck_verdict"]);
     out.push_str("\n## Throughput\n\n");
     if let Some(rows) = summary.get("throughput").and_then(Value::as_array) {
+        for row in rows {
+            let stats = &row["stats_mibps"];
+            out.push_str(&format!(
+                "- {} {} {}: min={:.2} p50={:.2} p90={:.2} max={:.2} MiB/s runs={}\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                row["direction"].as_str().unwrap_or(""),
+                stats["min"].as_f64().unwrap_or(0.0),
+                stats["p50"].as_f64().unwrap_or(0.0),
+                stats["p90"].as_f64().unwrap_or(0.0),
+                stats["max"].as_f64().unwrap_or(0.0),
+                row["runs"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    out.push_str("\n## Host I/O\n\n");
+    if let Some(rows) = summary.get("host_io").and_then(Value::as_array) {
         for row in rows {
             let stats = &row["stats_mibps"];
             out.push_str(&format!(
@@ -1956,16 +2375,44 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "rx_wake_callbacks"
                     | "tx_space_wake_callbacks"
                     | "wake_callbacks_coalesced"
+                    | "rx_wake_active_suppressed"
+                    | "tx_space_wake_active_suppressed"
+                    | "rx_wake_zero_core"
+                    | "tx_space_wake_zero_core"
                     | "local_switch_bytes"
                     | "borrowed_local_frames"
                     | "borrowed_local_bytes"
+                    | "rx_batch_calls"
+                    | "rx_batch_frames"
                     | "rx_batch_max"
                     | "external_copied_frames"
+                    | "vm_tx_coalesce_deferrals"
+                    | "vm_tx_coalesce_deadline_flushes"
+                    | "vm_tx_coalesce_occupancy_flushes"
+                    | "vm_tx_coalesce_max_polls"
                     | "external_tx_bytes"
                     | "external_rx_bytes"
                     | "dropped_frames"
                     | "vm_tx_budget_exhausted"
                     | "external_tx_budget_exhausted"
+                    | "guest_poll_calls"
+                    | "guest_poll_iterations"
+                    | "guest_poll_progress_calls"
+                    | "guest_poll_budget_exhausted"
+                    | "guest_active_poll_calls"
+                    | "guest_active_poll_iterations"
+                    | "guest_active_poll_budget_exhausted"
+                    | "guest_rx_frames_consumed"
+                    | "guest_tx_frames_published"
+                    | "guest_tx_token_ring_full"
+                    | "guest_try_send_calls"
+                    | "guest_try_send_bytes"
+                    | "guest_try_send_would_block"
+                    | "guest_send_waits"
+                    | "guest_try_recv_calls"
+                    | "guest_try_recv_bytes"
+                    | "guest_try_recv_would_block"
+                    | "guest_recv_waits"
             ) {
                 continue;
             }
@@ -1996,12 +2443,36 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "local_switch_bytes"
                         | "borrowed_local_frames"
                         | "borrowed_local_bytes"
+                        | "rx_batch_calls"
+                        | "rx_batch_frames"
                         | "rx_batch_max"
                         | "external_copied_frames"
+                        | "vm_tx_coalesce_deferrals"
+                        | "vm_tx_coalesce_deadline_flushes"
+                        | "vm_tx_coalesce_occupancy_flushes"
+                        | "vm_tx_coalesce_max_polls"
                         | "external_tx_bytes"
                         | "external_rx_bytes"
                         | "dropped_frames"
                         | "external_tx_budget_exhausted"
+                        | "guest_poll_calls"
+                        | "guest_poll_iterations"
+                        | "guest_poll_progress_calls"
+                        | "guest_poll_budget_exhausted"
+                        | "guest_active_poll_calls"
+                        | "guest_active_poll_iterations"
+                        | "guest_active_poll_budget_exhausted"
+                        | "guest_rx_frames_consumed"
+                        | "guest_tx_frames_published"
+                        | "guest_tx_token_ring_full"
+                        | "guest_try_send_calls"
+                        | "guest_try_send_bytes"
+                        | "guest_try_send_would_block"
+                        | "guest_send_waits"
+                        | "guest_try_recv_calls"
+                        | "guest_try_recv_bytes"
+                        | "guest_try_recv_would_block"
+                        | "guest_recv_waits"
                 ),
                 "dpdk" => matches!(
                     key,
@@ -2010,6 +2481,8 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "tx_partial_bursts"
                         | "tx_unsent_frames"
                         | "rx_empty_bursts"
+                        | "rx_max_burst"
+                        | "tx_max_burst"
                 ),
                 _ => false,
             };
@@ -2033,9 +2506,326 @@ fn repeat_summary_markdown(summary: &Value) -> String {
     out
 }
 
+const SYNTHETIC_THROUGHPUT_WARN_MIBPS: f64 = 150.0;
+
+fn bottleneck_verdict(summary: &Value) -> Value {
+    let packet_drops = single_packet_counter(summary, "dropped_frames")
+        .saturating_add(single_packet_counter(summary, "external_rx_dropped_frames"));
+    let guest_tx_ring_full = single_packet_counter(summary, "guest_tx_token_ring_full");
+    let dpdk_partial_tx = single_phase_counter(summary, "dpdk", "tx_partial_bursts");
+    let dpdk_unsent_tx = single_phase_counter(summary, "dpdk", "tx_unsent_frames");
+    let dpdk_full_tx = single_phase_counter(summary, "dpdk", "tx_full_bursts");
+    let guest_budget_exhausted =
+        single_packet_counter(summary, "guest_poll_budget_exhausted").saturating_add(
+            single_packet_counter(summary, "guest_active_poll_budget_exhausted"),
+        );
+    let guest_waits = single_packet_counter(summary, "guest_recv_waits")
+        .saturating_add(single_packet_counter(summary, "guest_send_waits"));
+    let packet_mibps_for_classification = min_single_throughput(summary, true);
+    let host_io_mibps_for_classification = min_single_host_io(summary);
+
+    build_bottleneck_verdict(BottleneckInputs {
+        packet_counters_present: packet_counters_present(summary),
+        packet_drops,
+        guest_tx_ring_full,
+        dpdk_partial_tx,
+        dpdk_unsent_tx,
+        dpdk_full_tx,
+        guest_budget_exhausted,
+        guest_waits,
+        packet_mibps_for_classification,
+        host_io_mibps_for_classification,
+    })
+}
+
+fn repeat_bottleneck_verdict(summary: &Value) -> Value {
+    let packet_drops = repeat_packet_counter(summary, "dropped_frames")
+        .saturating_add(repeat_packet_counter(summary, "external_rx_dropped_frames"));
+    let guest_tx_ring_full = repeat_packet_counter(summary, "guest_tx_token_ring_full");
+    let dpdk_partial_tx = repeat_phase_counter(summary, "dpdk", "tx_partial_bursts");
+    let dpdk_unsent_tx = repeat_phase_counter(summary, "dpdk", "tx_unsent_frames");
+    let dpdk_full_tx = repeat_phase_counter(summary, "dpdk", "tx_full_bursts");
+    let guest_budget_exhausted =
+        repeat_packet_counter(summary, "guest_poll_budget_exhausted").saturating_add(
+            repeat_packet_counter(summary, "guest_active_poll_budget_exhausted"),
+        );
+    let guest_waits = repeat_packet_counter(summary, "guest_recv_waits")
+        .saturating_add(repeat_packet_counter(summary, "guest_send_waits"));
+    let packet_mibps_for_classification = min_repeat_throughput_p50(summary, true);
+    let host_io_mibps_for_classification = min_repeat_host_io_p50(summary);
+
+    build_bottleneck_verdict(BottleneckInputs {
+        packet_counters_present: repeat_packet_counters_present(summary),
+        packet_drops,
+        guest_tx_ring_full,
+        dpdk_partial_tx,
+        dpdk_unsent_tx,
+        dpdk_full_tx,
+        guest_budget_exhausted,
+        guest_waits,
+        packet_mibps_for_classification,
+        host_io_mibps_for_classification,
+    })
+}
+
+struct BottleneckInputs {
+    packet_counters_present: bool,
+    packet_drops: u64,
+    guest_tx_ring_full: u64,
+    dpdk_partial_tx: u64,
+    dpdk_unsent_tx: u64,
+    dpdk_full_tx: u64,
+    guest_budget_exhausted: u64,
+    guest_waits: u64,
+    packet_mibps_for_classification: Option<f64>,
+    host_io_mibps_for_classification: Option<f64>,
+}
+
+fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
+    let mut reasons = Vec::new();
+    let classification = if !inputs.packet_counters_present {
+        reasons.push("no packet-mode counters were present in this run".to_string());
+        "clean"
+    } else if inputs.packet_drops > 0
+        || inputs.guest_tx_ring_full > 0
+        || inputs.dpdk_partial_tx > 0
+        || inputs.dpdk_unsent_tx > 0
+    {
+        if inputs.packet_drops > 0 {
+            reasons.push(format!("packet drops observed: {}", inputs.packet_drops));
+        }
+        if inputs.guest_tx_ring_full > 0 {
+            reasons.push(format!(
+                "guest TX ring full events observed: {}",
+                inputs.guest_tx_ring_full
+            ));
+        }
+        if inputs.dpdk_partial_tx > 0 || inputs.dpdk_unsent_tx > 0 {
+            reasons.push(format!(
+                "DPDK TX pressure observed: partial_bursts={} unsent_frames={}",
+                inputs.dpdk_partial_tx, inputs.dpdk_unsent_tx
+            ));
+        }
+        "network-limited"
+    } else if inputs
+        .host_io_mibps_for_classification
+        .is_some_and(|mibps| mibps < SYNTHETIC_THROUGHPUT_WARN_MIBPS)
+        && inputs.guest_budget_exhausted == 0
+    {
+        reasons.push(format!(
+            "host-side peer I/O below synthetic warning floor: {:.2} MiB/s",
+            inputs.host_io_mibps_for_classification.unwrap_or(0.0)
+        ));
+        "host-limited"
+    } else if inputs
+        .packet_mibps_for_classification
+        .is_some_and(|mibps| mibps < SYNTHETIC_THROUGHPUT_WARN_MIBPS)
+        && (inputs.guest_budget_exhausted > 0 || inputs.guest_waits > 0)
+    {
+        reasons.push(format!(
+            "packet throughput below synthetic warning floor: {:.2} MiB/s",
+            inputs.packet_mibps_for_classification.unwrap_or(0.0)
+        ));
+        reasons.push(format!(
+            "guest runtime wait/progress counters: budget_exhausted={} waits={}",
+            inputs.guest_budget_exhausted, inputs.guest_waits
+        ));
+        "guest-runtime-limited"
+    } else {
+        reasons.push("packet guardrails were clean".to_string());
+        "clean"
+    };
+
+    json!({
+        "classification": classification,
+        "clean": classification == "clean",
+        "stop_signal": if classification == "clean" {
+            "synthetic guardrails clean; use workload gate to decide whether to stop"
+        } else {
+            "run the bounded tuning matrix before making another architecture change"
+        },
+        "synthetic_throughput_warning_mibps": SYNTHETIC_THROUGHPUT_WARN_MIBPS,
+        "guardrails": {
+            "zero_packet_drops": inputs.packet_drops == 0,
+            "zero_guest_tx_ring_full": inputs.guest_tx_ring_full == 0,
+            "zero_dpdk_partial_or_unsent_tx": inputs.dpdk_partial_tx == 0
+                && inputs.dpdk_unsent_tx == 0,
+        },
+        "evidence": {
+            "packet_drops": inputs.packet_drops,
+            "guest_tx_ring_full": inputs.guest_tx_ring_full,
+            "dpdk_tx_partial_bursts": inputs.dpdk_partial_tx,
+            "dpdk_tx_unsent_frames": inputs.dpdk_unsent_tx,
+            "dpdk_tx_full_bursts": inputs.dpdk_full_tx,
+            "guest_budget_exhausted": inputs.guest_budget_exhausted,
+            "guest_waits": inputs.guest_waits,
+            "packet_mibps_for_classification": inputs.packet_mibps_for_classification,
+            "host_io_mibps_for_classification": inputs.host_io_mibps_for_classification,
+        },
+        "reasons": reasons,
+    })
+}
+
+fn packet_counters_present(summary: &Value) -> bool {
+    summary
+        .get("packet_deltas")
+        .and_then(Value::as_object)
+        .is_some_and(|modes| !modes.is_empty())
+        || summary
+            .get("phase_deltas")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+}
+
+fn repeat_packet_counters_present(summary: &Value) -> bool {
+    summary
+        .get("packet_deltas")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+        || summary
+            .get("phase_deltas")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+}
+
+fn single_packet_counter(summary: &Value, key: &str) -> u64 {
+    let whole_run = summary
+        .get("packet_deltas")
+        .and_then(Value::as_object)
+        .map(|modes| {
+            modes
+                .values()
+                .filter_map(|delta| delta.get(key).and_then(Value::as_u64))
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0);
+    whole_run.saturating_add(single_phase_counter(summary, "packet_service", key))
+}
+
+fn single_phase_counter(summary: &Value, section: &str, key: &str) -> u64 {
+    summary
+        .get("phase_deltas")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["delta"][section][key].as_u64())
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
+}
+
+fn repeat_packet_counter(summary: &Value, key: &str) -> u64 {
+    let whole_run = summary
+        .get("packet_deltas")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row["key"].as_str() == Some(key))
+                .filter_map(|row| row["stats"]["max"].as_u64())
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0);
+    whole_run.saturating_add(repeat_phase_counter(summary, "packet_service", key))
+}
+
+fn repeat_phase_counter(summary: &Value, section: &str, key: &str) -> u64 {
+    summary
+        .get("phase_deltas")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    row["section"].as_str() == Some(section) && row["key"].as_str() == Some(key)
+                })
+                .filter_map(|row| row["stats"]["max"].as_u64())
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
+}
+
+fn min_single_throughput(summary: &Value, packet_only: bool) -> Option<f64> {
+    summary
+        .get("throughput")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            !packet_only
+                || row["mode"]
+                    .as_str()
+                    .is_some_and(|mode| mode.starts_with("packet-"))
+        })
+        .filter_map(|row| row["mibps"].as_f64())
+        .min_by(|a, b| a.total_cmp(b))
+}
+
+fn min_repeat_throughput_p50(summary: &Value, packet_only: bool) -> Option<f64> {
+    summary
+        .get("throughput")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            !packet_only
+                || row["mode"]
+                    .as_str()
+                    .is_some_and(|mode| mode.starts_with("packet-"))
+        })
+        .filter_map(|row| row["stats_mibps"]["p50"].as_f64())
+        .min_by(|a, b| a.total_cmp(b))
+}
+
+fn min_single_host_io(summary: &Value) -> Option<f64> {
+    summary
+        .get("host_io")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["mibps"].as_f64())
+        .min_by(|a, b| a.total_cmp(b))
+}
+
+fn min_repeat_host_io_p50(summary: &Value) -> Option<f64> {
+    summary
+        .get("host_io")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["stats_mibps"]["p50"].as_f64())
+        .min_by(|a, b| a.total_cmp(b))
+}
+
+fn append_bottleneck_markdown(out: &mut String, verdict: &Value) {
+    out.push_str(&format!(
+        "- classification: {}\n",
+        verdict["classification"].as_str().unwrap_or("unknown")
+    ));
+    out.push_str(&format!(
+        "- stop_signal: {}\n",
+        verdict["stop_signal"].as_str().unwrap_or("")
+    ));
+    let guardrails = &verdict["guardrails"];
+    out.push_str(&format!(
+        "- guardrails: packet_drops={} guest_tx_ring_full={} dpdk_tx={}\n",
+        guardrails["zero_packet_drops"].as_bool().unwrap_or(false),
+        guardrails["zero_guest_tx_ring_full"]
+            .as_bool()
+            .unwrap_or(false),
+        guardrails["zero_dpdk_partial_or_unsent_tx"]
+            .as_bool()
+            .unwrap_or(false),
+    ));
+    if let Some(reasons) = verdict["reasons"].as_array() {
+        for reason in reasons {
+            out.push_str(&format!("- reason: {}\n", reason.as_str().unwrap_or("")));
+        }
+    }
+}
+
 fn summarize(artifacts: &RunArtifacts) -> Value {
     let mut rtt_groups: BTreeMap<(String, String, usize), Vec<u64>> = BTreeMap::new();
     let mut throughput = Vec::new();
+    let mut host_io = Vec::new();
     let mut zero_core = Vec::new();
     for sample in &artifacts.samples {
         match sample.kind.as_str() {
@@ -2069,6 +2859,23 @@ fn summarize(artifacts: &RunArtifacts) -> Value {
                 "flow": sample.flow,
                 "zero_core_wake_to_read_upper_bound_ns": sample.duration_ns,
             })),
+            "host_io_sample" => {
+                let mibps = sample.bytes.map(|bytes| {
+                    if sample.duration_ns == 0 {
+                        0.0
+                    } else {
+                        (bytes as f64 / (1024.0 * 1024.0)) / (sample.duration_ns as f64 / 1e9)
+                    }
+                });
+                host_io.push(json!({
+                    "mode": sample.mode,
+                    "flow": sample.flow,
+                    "direction": sample.direction,
+                    "bytes": sample.bytes,
+                    "duration_ns": sample.duration_ns,
+                    "mibps": mibps,
+                }));
+            }
             _ => {}
         }
     }
@@ -2091,14 +2898,18 @@ fn summarize(artifacts: &RunArtifacts) -> Value {
         })
         .collect();
 
-    json!({
+    let mut summary = json!({
         "sample_count": artifacts.samples.len(),
         "rtt": rtt,
         "throughput": throughput,
+        "host_io": host_io,
         "zero_core": zero_core,
         "packet_deltas": artifacts.packet_deltas,
         "phase_deltas": artifacts.phase_deltas,
-    })
+    });
+    let verdict = bottleneck_verdict(&summary);
+    summary["bottleneck_verdict"] = verdict;
+    summary
 }
 
 fn summary_markdown(summary: &Value) -> String {
@@ -2110,6 +2921,8 @@ fn summary_markdown(summary: &Value) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     ));
+    out.push_str("\n## Bottleneck Verdict\n\n");
+    append_bottleneck_markdown(&mut out, &summary["bottleneck_verdict"]);
     out.push_str("\n## RTT\n\n");
     if let Some(rows) = summary.get("rtt").and_then(Value::as_array) {
         for row in rows {
@@ -2126,6 +2939,18 @@ fn summary_markdown(summary: &Value) -> String {
     }
     out.push_str("\n## Throughput\n\n");
     if let Some(rows) = summary.get("throughput").and_then(Value::as_array) {
+        for row in rows {
+            out.push_str(&format!(
+                "- {} {} {:?}: {:.2} MiB/s\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                row["direction"].as_str().unwrap_or(""),
+                row["mibps"].as_f64().unwrap_or(0.0),
+            ));
+        }
+    }
+    out.push_str("\n## Host I/O\n\n");
+    if let Some(rows) = summary.get("host_io").and_then(Value::as_array) {
         for row in rows {
             out.push_str(&format!(
                 "- {} {} {:?}: {:.2} MiB/s\n",
@@ -2170,6 +2995,14 @@ fn summary_markdown(summary: &Value) -> String {
                 dpdk["rx_frames"].as_u64().unwrap_or(0),
                 dpdk["tx_frames"].as_u64().unwrap_or(0),
                 dpdk["tx_partial_bursts"].as_u64().unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  coalesce_defers={} deadline_flushes={} occupancy_flushes={} rx_batch_calls={} rx_batch_max={}\n",
+                packet["vm_tx_coalesce_deferrals"].as_u64().unwrap_or(0),
+                packet["vm_tx_coalesce_deadline_flushes"].as_u64().unwrap_or(0),
+                packet["vm_tx_coalesce_occupancy_flushes"].as_u64().unwrap_or(0),
+                packet["rx_batch_calls"].as_u64().unwrap_or(0),
+                packet["rx_batch_max"].as_u64().unwrap_or(0),
             ));
         }
     }
@@ -2229,6 +3062,42 @@ mod tests {
         assert_eq!(samples[0].mode, "packet-same-host");
         assert_eq!(samples[0].payload_len, Some(8));
         assert_eq!(samples[0].duration_ns, 42);
+    }
+
+    #[test]
+    fn deltas_keep_high_water_counters_absolute() {
+        let before = json!({
+            "packet_service": {
+                "wake_callbacks": 10,
+                "rx_batch_max": 32,
+                "external_tx_queue_high_water": 16
+            },
+            "dpdk": {
+                "rx_frames": 100,
+                "rx_max_burst": 8
+            }
+        });
+        let after = json!({
+            "packet_service": {
+                "wake_callbacks": 15,
+                "rx_batch_max": 32,
+                "external_tx_queue_high_water": 64
+            },
+            "dpdk": {
+                "rx_frames": 130,
+                "rx_max_burst": 16
+            }
+        });
+
+        let delta = info_delta(&before, &after);
+        assert_eq!(delta["packet_service"]["wake_callbacks"].as_u64(), Some(5));
+        assert_eq!(delta["packet_service"]["rx_batch_max"].as_u64(), Some(32));
+        assert_eq!(
+            delta["packet_service"]["external_tx_queue_high_water"].as_u64(),
+            Some(64)
+        );
+        assert_eq!(delta["dpdk"]["rx_frames"].as_u64(), Some(30));
+        assert_eq!(delta["dpdk"]["rx_max_burst"].as_u64(), Some(16));
     }
 
     #[test]

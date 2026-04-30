@@ -456,6 +456,7 @@ impl Workload for LcWorkload {
         }
 
         let driver_start = Instant::now();
+        let target_host = ctx.network_target_host.clone();
         let total_emitted = std::sync::atomic::AtomicU64::new(0);
         let total_dropped_late = std::sync::atomic::AtomicU64::new(0);
         let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -476,12 +477,13 @@ impl Workload for LcWorkload {
                 let total_emitted = &total_emitted;
                 let total_dropped_late = &total_dropped_late;
                 let first_error = &first_error;
+                let target_host_t = target_host.clone();
                 scope.spawn(move || {
                     // Open the persistent connection up front. On failure
                     // record the first error and exit this driver thread —
                     // sibling threads keep running so the scenario produces
                     // at least some metrics.
-                    let mut stream = match open_persistent_stream(ports) {
+                    let mut stream = match open_persistent_stream(&target_host_t, ports) {
                         Ok(s) => s,
                         Err(e) => {
                             let mut slot = first_error.lock().unwrap();
@@ -532,7 +534,7 @@ impl Workload for LcWorkload {
                                 // that also fails, record the first
                                 // error and exit this driver. Sibling
                                 // threads keep driving.
-                                match open_persistent_stream(ports) {
+                                match open_persistent_stream(&target_host_t, ports) {
                                     Ok(s2) => {
                                         stream = s2;
                                     }
@@ -616,7 +618,7 @@ impl Workload for LcWorkload {
         // driver threads' persistent streams, which have already been
         // dropped above) so the guest observes `iterations == 0` even
         // if every driver managed to exit cleanly.
-        let _ = send_shutdown_sentinel(ports);
+        let _ = send_shutdown_sentinel(&ctx.network_target_host, ports);
 
         eprintln!(
             "[lc] driver exit: pattern={:?} vm={} scheduled={} emitted={} dropped_late={} metrics",
@@ -655,19 +657,26 @@ fn guest_app_binary_path(name: &str) -> PathBuf {
 /// Blocking connect against any port in the block, with a bounded
 /// retry budget. Matches the legacy `connect_any_with_timeout` in
 /// `lc_pattern_a_driver.rs`.
-fn connect_any_with_timeout(ports: &[u16], timeout: Duration) -> Result<TcpStream, String> {
+fn connect_any_with_timeout(
+    host: &str,
+    ports: &[u16],
+    timeout: Duration,
+) -> Result<TcpStream, String> {
     let deadline = Instant::now() + timeout;
     loop {
         for &port in ports {
-            let addr: SocketAddr = format!("127.0.0.1:{port}")
+            let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
-                .expect("loopback socket address should parse");
+                .map_err(|e| format!("invalid workload target {host}:{port}: {e}"))?;
             if let Ok(stream) = TcpStream::connect(addr) {
                 return Ok(stream);
             }
         }
         if Instant::now() > deadline {
-            return Err(format!("timeout connecting to any port in {:?}", ports));
+            return Err(format!(
+                "timeout connecting to {host} on any port in {:?}",
+                ports
+            ));
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -676,8 +685,8 @@ fn connect_any_with_timeout(ports: &[u16], timeout: Duration) -> Result<TcpStrea
 /// Open a persistent TCP connection for a driver thread: connect to any
 /// bound port, then set generous read/write timeouts so the driver can
 /// detect a stalled guest without blocking the scope's shutdown forever.
-fn open_persistent_stream(ports: &[u16]) -> Result<TcpStream, String> {
-    let stream = connect_any_with_timeout(ports, Duration::from_secs(10))?;
+fn open_persistent_stream(host: &str, ports: &[u16]) -> Result<TcpStream, String> {
+    let stream = connect_any_with_timeout(host, ports, Duration::from_secs(10))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -850,8 +859,8 @@ fn read_host_tsc() -> u64 {
 /// connection (separate from any driver-thread persistent stream).
 /// Best-effort — the guest may have already exited if the scenario
 /// outran its MAX_REQUESTS cap.
-fn send_shutdown_sentinel(ports: &[u16]) -> Result<(), String> {
-    let mut stream = connect_any_with_timeout(ports, Duration::from_secs(2))?;
+fn send_shutdown_sentinel(host: &str, ports: &[u16]) -> Result<(), String> {
+    let mut stream = connect_any_with_timeout(host, ports, Duration::from_secs(2))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| format!("set_write_timeout: {e}"))?;

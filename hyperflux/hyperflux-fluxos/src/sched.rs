@@ -1598,6 +1598,9 @@ impl Scheduler {
         loop {
             self.handle_control_plane();
             let _ = self.service_timeouts();
+            if crate::net::scheduler_poll_needed() {
+                crate::net::poll();
+            }
 
             if self.park_requested {
                 self.enter_parking();

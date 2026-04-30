@@ -2,6 +2,7 @@
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
 use fixedbitset::FixedBitSet;
+use hyperflux_common::net::NetDeviceProfile;
 use hyperflux_common::telemetry::{
     ALLOCATION_SNAPSHOT_SCHEMA_VERSION, AllocationSnapshot, HARVEST_RECOVERY_PENDING, HarvestEvent,
     HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
@@ -43,6 +44,48 @@ fn format_mac(mac: [u8; 6]) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     )
+}
+
+fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    macro_rules! field {
+        ($name:ident) => {
+            map.insert(
+                stringify!($name).to_string(),
+                serde_json::Value::from(profile.$name),
+            );
+        };
+    }
+
+    field!(poll_calls);
+    field!(poll_iterations);
+    field!(poll_progress_calls);
+    field!(poll_budget_exhausted);
+    field!(timer_immediate_deadlines);
+    field!(timer_future_deadlines);
+    field!(timer_deadline_clears);
+    field!(active_poll_calls);
+    field!(active_poll_iterations);
+    field!(active_poll_progress_calls);
+    field!(active_poll_budget_exhausted);
+    field!(active_poll_interest_cleared);
+    field!(rx_token_empty);
+    field!(rx_token_invalid_desc);
+    field!(rx_frames_consumed);
+    field!(tx_token_ring_full);
+    field!(tx_token_invalid_ring);
+    field!(tx_frames_published);
+    field!(tx_ring_high_water_guest);
+    field!(rx_ring_high_water_guest);
+    field!(try_send_calls);
+    field!(try_send_bytes);
+    field!(try_send_would_block);
+    field!(send_waits);
+    field!(try_recv_calls);
+    field!(try_recv_bytes);
+    field!(try_recv_would_block);
+    field!(recv_waits);
+    serde_json::Value::Object(map)
 }
 
 /// Mechanism stamped onto every emitted [`HarvestEvent`].
@@ -627,6 +670,7 @@ impl Dataplane {
             // 1b. Record reactor wake requests. Admission is scheduler-owned:
             // these requests become normal VmMetrics pressure below instead of
             // grabbing a free core ahead of the allocator.
+            self.update_packet_wake_activity();
             self.packet_service.poll_once(64);
             self.poll_packet_backend();
             self.process_packet_service_wake_requests();
@@ -704,8 +748,10 @@ impl Dataplane {
             return;
         };
 
-        for frame in dpdk.rx_burst() {
-            self.packet_service.enqueue_external_rx(&frame);
+        let rx_frames = dpdk.rx_burst();
+        if !rx_frames.is_empty() {
+            self.packet_service
+                .enqueue_external_rx_batch(rx_frames.iter().map(Vec::as_slice));
         }
 
         let tx_frames = self.packet_service.drain_external_tx(DPDK_BURST);
@@ -1279,6 +1325,7 @@ impl Dataplane {
                 let backend = vm.net_backend();
                 let backend = backend.lock().ok()?;
                 let status = backend.device_status_snapshot()?;
+                let profile = backend.device_profile_snapshot();
                 Some(serde_json::json!({
                     "vm_id": vm.id,
                     "ipv4": format_ipv4(vm.config.net.ipv4),
@@ -1299,6 +1346,7 @@ impl Dataplane {
                     "last_error": status.last_error,
                     "tx_doorbells_suppressed": status.tx_doorbells_suppressed,
                     "tx_doorbells": status.tx_doorbells,
+                    "profile": profile.map(packet_profile_json),
                 }))
             })
             .collect();
@@ -1394,6 +1442,38 @@ impl Dataplane {
             object.insert(
                 "external_copied_bytes".to_string(),
                 serde_json::json!(packet_stats.external_copied_bytes),
+            );
+            object.insert(
+                "vm_tx_coalesce_deferrals".to_string(),
+                serde_json::json!(packet_stats.vm_tx_coalesce_deferrals),
+            );
+            object.insert(
+                "vm_tx_coalesce_deadline_flushes".to_string(),
+                serde_json::json!(packet_stats.vm_tx_coalesce_deadline_flushes),
+            );
+            object.insert(
+                "vm_tx_coalesce_occupancy_flushes".to_string(),
+                serde_json::json!(packet_stats.vm_tx_coalesce_occupancy_flushes),
+            );
+            object.insert(
+                "vm_tx_coalesce_max_polls".to_string(),
+                serde_json::json!(packet_stats.vm_tx_coalesce_max_polls),
+            );
+            object.insert(
+                "rx_wake_active_suppressed".to_string(),
+                serde_json::json!(packet_stats.rx_wake_active_suppressed),
+            );
+            object.insert(
+                "tx_space_wake_active_suppressed".to_string(),
+                serde_json::json!(packet_stats.tx_space_wake_active_suppressed),
+            );
+            object.insert(
+                "rx_wake_zero_core".to_string(),
+                serde_json::json!(packet_stats.rx_wake_zero_core),
+            );
+            object.insert(
+                "tx_space_wake_zero_core".to_string(),
+                serde_json::json!(packet_stats.tx_space_wake_zero_core),
             );
         }
         let runtime_deadlines = serde_json::json!({
@@ -1549,6 +1629,23 @@ impl Dataplane {
             reactor.unregister_vm(vm_id as u64);
         }
         self.pending_network_wakes.remove(&vm_id);
+    }
+
+    fn update_packet_wake_activity(&mut self) {
+        for vm in &self.vms {
+            if vm.config.net.mode != hyperflux_vmm::VmNetMode::Packet {
+                continue;
+            }
+            let active_for_wake = vm.status == VmStatus::Running
+                && (0..vm.control.num_vcpus()).any(|vcpu_id| {
+                    matches!(
+                        vm.control.vcpu_state(vcpu_id),
+                        VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
+                    )
+                });
+            self.packet_service
+                .set_vm_active_for_wake(vm.id, active_for_wake);
+        }
     }
 
     #[doc(hidden)]
