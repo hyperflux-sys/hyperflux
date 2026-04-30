@@ -223,17 +223,26 @@ fn send_one_persistent_request_pattern_b(
 /// Send the shutdown sentinel (`iterations = 0`). Guest accept loop
 /// breaks, drops sender, workers exit as queue drains, main returns.
 fn send_shutdown_sentinel_pattern_b(ports: &[u16]) {
-    let (mut stream, _port) = connect_any_with_timeout(ports, Duration::from_secs(10));
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set_write_timeout");
-    let mut header = [0u8; 8];
-    // iterations = 0, request_id = 0xFFFF_FFFF for visibility in logs.
-    header[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    let _ = stream.write_all(&header);
-    let _ = stream.flush();
-    // Best-effort: don't require the guest to respond.
-    drop(stream);
+    fn send_one(ports: &[u16], timeout: Duration) {
+        let (mut stream, _port) = connect_any_with_timeout(ports, timeout);
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set_write_timeout");
+        let mut header = [0u8; 8];
+        // iterations = 0, request_id = 0xFFFF_FFFF for visibility in logs.
+        header[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let _ = stream.write_all(&header);
+        let _ = stream.flush();
+        // Best-effort: don't require the guest to respond.
+        drop(stream);
+    }
+
+    send_one(ports, Duration::from_secs(10));
+    // The first sentinel sets the guest shutdown flag in a reader uThread.
+    // A second best-effort connection wakes the accept loop if it re-entered
+    // accept after that flag became visible.
+    thread::sleep(Duration::from_millis(20));
+    let _ = std::panic::catch_unwind(|| send_one(ports, Duration::from_millis(250)));
 }
 
 /// Core Pattern-B workload driver. Sequential (closed-loop) submission
@@ -505,7 +514,10 @@ const PATTERN_B_ITERATIONS: u32 = 30_000;
 // Sanity bounds, cycles-valued. End-to-end is wider than Pattern A
 // because of the extra channel dispatch hop and worker wake-up; queue
 // wait should be small under no contention (closed-loop, one in-flight).
-const SANITY_P50_LOWER: u64 = 30_000; // compute alone ~30k cycles
+// Conservative elision guard. Live kFlux runs can execute this small
+// Fibonacci kernel around 25k cycles, while an actually elided kernel is
+// orders of magnitude lower.
+const SANITY_P50_LOWER: u64 = 20_000;
 const SANITY_P99_UPPER_POISSON: u64 = 10_000_000;
 const SANITY_P99_UPPER_STEP: u64 = 15_000_000;
 const SANITY_QUEUE_WAIT_P50_UPPER: u64 = 500_000;

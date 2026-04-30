@@ -470,8 +470,9 @@ fn run_host_socket(
     artifacts: &mut RunArtifacts,
 ) -> Result<()> {
     let mode = Mode::HostSocket.as_str();
+    let guest_to_host_port = allocate_loopback_port()?;
     let server = spawn_host_bench_server(
-        format!("127.0.0.1:{BENCH_PORT}").parse()?,
+        format!("127.0.0.1:{guest_to_host_port}").parse()?,
         cfg.clone(),
         mode,
         "guest_to_host",
@@ -479,7 +480,12 @@ fn run_host_socket(
     let serial = run_vm(
         repo_root,
         "net_bench_client",
-        host_socket_vm_config(cfg.env("127.0.0.1", BENCH_PORT, "guest_to_host", "rtt,throughput")),
+        host_socket_vm_config(cfg.env(
+            "127.0.0.1",
+            guest_to_host_port,
+            "guest_to_host",
+            "rtt,throughput",
+        )),
     )?;
     artifacts.samples.extend(join_host_thread(server)?);
     write_serial(out_dir, mode, 0, &serial)?;
@@ -487,7 +493,8 @@ fn run_host_socket(
         .samples
         .extend(parse_guest_samples(mode, &serial)?);
 
-    let server_env = cfg.server_env(BENCH_PORT, 1);
+    let host_to_guest_port = allocate_loopback_port()?;
+    let server_env = cfg.server_env(host_to_guest_port, 1);
     let server_repo = repo_root.to_path_buf();
     let server_handle = thread::spawn(move || {
         run_vm(
@@ -500,7 +507,7 @@ fn run_host_socket(
     let mut host_samples = spawn_host_bench_client(
         mode,
         "host_to_guest",
-        "127.0.0.1:34100".parse()?,
+        format!("127.0.0.1:{host_to_guest_port}").parse()?,
         cfg,
         false,
     )?;
@@ -510,6 +517,11 @@ fn run_host_socket(
         .map_err(|_| "host-socket guest server thread panicked")??;
     write_serial(out_dir, mode, 1, &server_serial)?;
     Ok(())
+}
+
+fn allocate_loopback_port() -> Result<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
 }
 
 fn available_cores() -> Vec<usize> {

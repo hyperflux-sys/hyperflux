@@ -91,7 +91,7 @@ use core::time::Duration;
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::sync::{mpsc, CancellationToken, Mutex};
+use hyperflux_fluxos::sync::{CancellationToken, Mutex, mpsc};
 use hyperflux_fluxos::thread::JoinHandle;
 use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 
@@ -140,8 +140,20 @@ const WORKER_POLL_MS: u64 = 10;
 const READER_HANDOFF_YIELDS: usize = 4;
 
 /// Drain completed connection-reader handles when the pending vec reaches
-/// this size. Same rationale as Pattern A's `HANDLE_DRAIN_THRESHOLD`.
+/// this size. Draining must be nonblocking because the legacy HostSocket
+/// path can deliver EOF after the reader has already sent its final reply.
 const READER_DRAIN_THRESHOLD: usize = 64;
+
+fn drain_finished_reader_handles(handles: &mut Vec<JoinHandle>) {
+    let mut idx = 0;
+    while idx < handles.len() {
+        if handles[idx].try_join().is_ok() {
+            handles.swap_remove(idx).join();
+        } else {
+            idx += 1;
+        }
+    }
+}
 
 /// `synthetic_compute` is intentionally yield-free. See the matching
 /// rationale in `lc_microservice_pattern_a.rs`.
@@ -544,19 +556,23 @@ fn main() {
         served += 1;
 
         if reader_handles.len() >= READER_DRAIN_THRESHOLD {
-            let drained = core::mem::take(&mut reader_handles);
-            for handle in drained {
-                handle.join();
-            }
+            drain_finished_reader_handles(&mut reader_handles);
         }
     }
 
-    // Join remaining reader handles so they stop pushing into the
-    // channel before we close the sender. Readers exit either via EOF
-    // on their streams (peer closed) or via the shutdown flag they
-    // observe at the top of their loop.
-    for handle in reader_handles {
-        handle.join();
+    if shutdown.load(Ordering::Relaxed) {
+        // The shutdown sentinel is sent only after host drivers have read all
+        // expected replies. Detach idle readers still waiting for EOF so
+        // HostSocket close latency cannot strand VM teardown.
+        for handle in reader_handles {
+            handle.detach();
+        }
+    } else {
+        // Non-sentinel exits still wait for readers so in-flight requests stop
+        // pushing into the channel before the sender is closed.
+        for handle in reader_handles {
+            handle.join();
+        }
     }
 
     // Cancel the supervisor first so it stops competing for the pool

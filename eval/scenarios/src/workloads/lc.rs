@@ -877,16 +877,26 @@ fn read_host_tsc() -> u64 {
 /// Best-effort — the guest may have already exited if the scenario
 /// outran its MAX_REQUESTS cap.
 fn send_shutdown_sentinel(host: &str, ports: &[u16]) -> Result<(), String> {
-    let mut stream = connect_any_with_timeout(host, ports, Duration::from_secs(2))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| format!("set_write_timeout: {e}"))?;
-    let mut header = [0u8; REQUEST_HEADER_LEN];
-    // iterations = 0, request_id sentinel for visibility in guest logs.
-    header[4..8].copy_from_slice(&SHUTDOWN_REQUEST_ID.to_le_bytes());
-    let _ = stream.write_all(&header);
-    let _ = stream.flush();
-    drop(stream);
+    fn send_one(host: &str, ports: &[u16], timeout: Duration) -> Result<(), String> {
+        let mut stream = connect_any_with_timeout(host, ports, timeout)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| format!("set_write_timeout: {e}"))?;
+        let mut header = [0u8; REQUEST_HEADER_LEN];
+        // iterations = 0, request_id sentinel for visibility in guest logs.
+        header[4..8].copy_from_slice(&SHUTDOWN_REQUEST_ID.to_le_bytes());
+        let _ = stream.write_all(&header);
+        let _ = stream.flush();
+        drop(stream);
+        Ok(())
+    }
+
+    send_one(host, ports, Duration::from_secs(2))?;
+    // The first sentinel sets the guest shutdown flag in a reader uThread.
+    // A second best-effort connection wakes the accept loop if it re-entered
+    // accept after that flag became visible.
+    thread::sleep(Duration::from_millis(20));
+    let _ = send_one(host, ports, Duration::from_millis(250));
     Ok(())
 }
 

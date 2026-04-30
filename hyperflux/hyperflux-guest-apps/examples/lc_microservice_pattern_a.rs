@@ -84,10 +84,8 @@ const LISTEN_BACKLOG: u32 = 4096;
 const MAX_REQUESTS: u32 = 10_000_000;
 
 /// Drain completed connection-reader handles when the pending vec reaches
-/// this size. For persistent-connection callers (scenario adapter) the
-/// active handle count stays at `driver_concurrency` and this threshold
-/// is never reached. For legacy one-shot callers (smoke drivers) readers
-/// exit after a single request so join() is cheap when drained.
+/// this size. Draining must be nonblocking because the legacy HostSocket
+/// path can deliver EOF after the reader has already sent its final reply.
 const HANDLE_DRAIN_THRESHOLD: usize = 64;
 
 /// Per-accepted-connection scheduler handoffs. Accept is now a real blocking
@@ -95,6 +93,17 @@ const HANDLE_DRAIN_THRESHOLD: usize = 64;
 /// their streams and let the shutdown sentinel set `shutdown` before the main
 /// thread blocks in the next accept.
 const READER_HANDOFF_YIELDS: usize = 4;
+
+fn drain_finished_handles(handles: &mut Vec<JoinHandle>) {
+    let mut idx = 0;
+    while idx < handles.len() {
+        if handles[idx].try_join().is_ok() {
+            handles.swap_remove(idx).join();
+        } else {
+            idx += 1;
+        }
+    }
+}
 
 /// `synthetic_compute` is intentionally yield-free to match the
 /// skeleton and calibration binaries and to avoid amplifying the cooperative
@@ -283,27 +292,27 @@ fn main() {
         }
         served += 1;
 
-        // Bound memory by draining completed handles periodically.
-        // join() blocks until the target thread exits. For
-        // persistent-connection callers `handles.len()` stays at
-        // `driver_concurrency` (≤ 8 in canonical configs) so this
-        // branch is never entered; for legacy one-shot callers older
-        // readers have long since exited by the time we hit 64 so
-        // join() is effectively free.
+        // Bound memory by draining completed handles periodically without
+        // blocking the accept loop. A blocked reader must not prevent the
+        // shutdown sentinel from being accepted.
         if handles.len() >= HANDLE_DRAIN_THRESHOLD {
-            let drained = core::mem::take(&mut handles);
-            for handle in drained {
-                handle.join();
-            }
+            drain_finished_handles(&mut handles);
         }
     }
 
-    // Wait for all in-flight readers so their replies drain before guest
-    // shutdown; otherwise Drop FINs may race VM teardown. Readers exit
-    // either because they saw EOF on their stream (peer closed) or
-    // because they observed the shutdown flag at the top of their loop.
-    for handle in handles {
-        handle.join();
+    if shutdown.load(Ordering::Relaxed) {
+        // The shutdown sentinel is sent only after the host driver has read
+        // all expected replies. Detach any idle reader still waiting for EOF
+        // so HostSocket close latency cannot strand VM teardown.
+        for handle in handles {
+            handle.detach();
+        }
+    } else {
+        // Non-sentinel exits still wait for readers so in-flight replies drain
+        // before the listener is closed.
+        for handle in handles {
+            handle.join();
+        }
     }
 
     listener.close();
