@@ -5,22 +5,24 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+pub use hyperflux_common::bench_stats::{compute_percentiles, Percentiles};
 use hyperflux_common::metrics::{
     PROBE_SPAWN_BASELINE_OVERHEAD, PROBE_SPAWN_CALL_MAX, PROBE_SPAWN_CALL_MIN,
-    PROBE_SPAWN_CALL_P50, PROBE_SPAWN_CALL_P90, PROBE_SPAWN_CALL_P99,
-    PROBE_SPAWN_JOIN_RT_MAX, PROBE_SPAWN_JOIN_RT_MIN, PROBE_SPAWN_JOIN_RT_P50,
-    PROBE_SPAWN_JOIN_RT_P90, PROBE_SPAWN_JOIN_RT_P99, PROBE_SPAWN_NO_RDTSCP,
-    PROBE_SPAWN_TCACHE_STATE_FAIL, PROBE_SPAWN_TO_ENTRY_MAX, PROBE_SPAWN_TO_ENTRY_MIN,
-    PROBE_SPAWN_TO_ENTRY_P50, PROBE_SPAWN_TO_ENTRY_P90, PROBE_SPAWN_TO_ENTRY_P99,
+    PROBE_SPAWN_CALL_P50, PROBE_SPAWN_CALL_P90, PROBE_SPAWN_CALL_P99, PROBE_SPAWN_JOIN_RT_MAX,
+    PROBE_SPAWN_JOIN_RT_MIN, PROBE_SPAWN_JOIN_RT_P50, PROBE_SPAWN_JOIN_RT_P90,
+    PROBE_SPAWN_JOIN_RT_P99, PROBE_SPAWN_NO_RDTSCP, PROBE_SPAWN_TCACHE_STATE_FAIL,
+    PROBE_SPAWN_TO_ENTRY_MAX, PROBE_SPAWN_TO_ENTRY_MIN, PROBE_SPAWN_TO_ENTRY_P50,
+    PROBE_SPAWN_TO_ENTRY_P90, PROBE_SPAWN_TO_ENTRY_P99,
 };
-pub use hyperflux_common::bench_stats::{compute_percentiles, Percentiles};
 
-use hyperflux_fluxos::fluxos::experimental::{
-    MetricsWriter, cpuid_has_rdtscp, read_tsc_serialized,
+use hyperflux_fluxos::fluxos::experimental::runtime::{
+    preempt_disable, preempt_enable, spawn_tcache_state,
 };
-use hyperflux_fluxos::fluxos::experimental::runtime::{get_percpu, preempt_disable, preempt_enable};
-use hyperflux_fluxos::spawn;
+use hyperflux_fluxos::fluxos::experimental::{
+    cpuid_has_rdtscp, read_tsc_serialized, MetricsWriter,
+};
 use hyperflux_fluxos::serial_println;
+use hyperflux_fluxos::spawn;
 
 pub const MEASUREMENT_COUNT: usize = 1000;
 pub const WARMUP_COUNT: usize = 30;
@@ -53,9 +55,7 @@ fn drain_preempt_pending() {
 }
 
 fn assert_tcache_state_for(config: ConfigKind) -> bool {
-    let percpu = get_percpu();
-    let thread_local = &percpu.thread_tcache_local;
-    let stack_local = &percpu.stack_tcache_local;
+    let state = spawn_tcache_state();
 
     match config {
         // Cold = "natural post-boot state". The probe cannot forcibly drain
@@ -64,14 +64,12 @@ fn assert_tcache_state_for(config: ConfigKind) -> bool {
         // magazine state exists after FluxOS boot, with no probe warmup.
         ConfigKind::Cold => true,
         ConfigKind::WarmFast => {
-            thread_local.has_loaded()
-                && thread_local.rounds() > 0
-                && stack_local.has_loaded()
-                && stack_local.rounds() > 0
+            state.thread_has_loaded
+                && state.thread_rounds > 0
+                && state.stack_has_loaded
+                && state.stack_rounds > 0
         }
-        ConfigKind::WarmSlow => {
-            thread_local.has_previous() && stack_local.has_previous()
-        }
+        ConfigKind::WarmSlow => state.thread_has_previous && state.stack_has_previous,
     }
 }
 

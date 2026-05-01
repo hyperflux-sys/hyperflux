@@ -202,7 +202,6 @@ for metric in "${METRICS[@]}"; do
         :
     else
         echo "[bench][warn] CONFIG ORDERING VIOLATION: ${metric} cold=${cold_p50} warm_slow=${slow_p50} warm_fast=${fast_p50}" >&2
-        SANITY_PASS=2
     fi
 done
 

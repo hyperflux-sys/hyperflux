@@ -19,21 +19,17 @@ if [[ "${HF_SIMULATE_TRAP:-0}" == "1" ]]; then
 fi
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-    if [[ ! -x "${PROBE}" ]]; then
-        echo "[check-rdtsc] Building rdtsc_trap_probe..." >&2
-        (cd "${REPO_ROOT}/hyperflux/hyperflux-guest-apps/rdtsc_trap_probe" && cargo build --release 2>&1) || {
-            echo "[check-rdtsc][error] Failed to build rdtsc_trap_probe" >&2
-            exit 2
-        }
-    fi
+    echo "[check-rdtsc] Building rdtsc_trap_probe..." >&2
+    (cd "${REPO_ROOT}/hyperflux/hyperflux-guest-apps/rdtsc_trap_probe" && cargo build --release 2>&1) || {
+        echo "[check-rdtsc][error] Failed to build rdtsc_trap_probe" >&2
+        exit 2
+    }
 
-    if [[ ! -x "${RUNNER}" ]]; then
-        echo "[check-rdtsc] Building bench_elf_runner..." >&2
-        (cd "${REPO_ROOT}/hyperflux" && cargo build --release --example bench_elf_runner -p hyperflux-vmm 2>&1) || {
-            echo "[check-rdtsc][error] Failed to build bench_elf_runner" >&2
-            exit 2
-        }
-    fi
+    echo "[check-rdtsc] Building bench_elf_runner..." >&2
+    (cd "${REPO_ROOT}/hyperflux" && cargo build --release --example bench_elf_runner -p hyperflux-vmm 2>&1) || {
+        echo "[check-rdtsc][error] Failed to build bench_elf_runner" >&2
+        exit 2
+    }
 fi
 
 if [[ ! -x "${PROBE}" ]]; then
@@ -46,7 +42,17 @@ if [[ ! -x "${RUNNER}" ]]; then
     exit 2
 fi
 
-OUTPUT="$(${RUNNER} ${PROBE} 2>&1)" || true
+RDTSC_CHECK_TIMEOUT="${RDTSC_CHECK_TIMEOUT:-15s}"
+set +e
+OUTPUT="$(timeout "${RDTSC_CHECK_TIMEOUT}" "${RUNNER}" "${PROBE}" 2>&1)"
+RUNNER_STATUS=$?
+set -e
+
+if [[ "${RUNNER_STATUS}" -eq 124 ]]; then
+    echo "[check-rdtsc][error] probe timed out after ${RDTSC_CHECK_TIMEOUT}" >&2
+    echo "[check-rdtsc][error] probe output was: ${OUTPUT}" >&2
+    exit 2
+fi
 
 if grep -q "RDTSC_PASSTHROUGH_OK" <<<"${OUTPUT}"; then
     DELTA="$(grep "RDTSC_DELTA_CYCLES=" <<<"${OUTPUT}" | sed 's/RDTSC_DELTA_CYCLES=//' | tr -d '[:space:]' || true)"
