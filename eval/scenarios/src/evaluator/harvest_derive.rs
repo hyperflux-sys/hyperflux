@@ -11,7 +11,7 @@
 //! All window math here stays within a single TSC domain:
 //! - `harvest_start_tsc`, `harvest_end_tsc` — **host TSC**.
 //! - `workload_metric` timestamps: each LC pattern uses one per-record field
-//!   for window overlap (`submit_tsc` for A, `exec_end_tsc` for B).
+//!   for window overlap (`submit_tsc` for A/C, `exec_end_tsc` for B).
 //!   Continuous TPC-H supplies a driver-owned `rdtsc_at_emit` host-domain
 //!   completion estimate; when present, the deriver can model each query as a
 //!   host-domain execution interval by subtracting the within-guest execution
@@ -144,13 +144,13 @@ fn in_measured_windows(tsc: u64, windows: &[TscWindow]) -> bool {
 
 impl WorkloadMetricRecord {
     /// Return the per-record timestamp for window-overlap checks:
-    /// - `submit_tsc` for Pattern A targets (`lc_a*`).
+    /// - `submit_tsc` for Pattern A/C targets (`lc_a*`, `lc_c*`).
     /// - `exec_end_tsc` for Pattern B targets (`lc_b*`).
     /// - `rdtsc_at_emit` otherwise when present (TPC-H continuous supplies an
     ///   estimated host-domain completion TSC there), falling back to
     ///   `reply_tsc` for legacy streams.
     fn window_ts(&self) -> u64 {
-        if self.target.starts_with("lc_a") {
+        if self.target.starts_with("lc_a") || self.target.starts_with("lc_c") {
             self.submit_tsc
         } else if self.target.starts_with("lc_b") {
             self.exec_end_tsc
@@ -1013,7 +1013,7 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
 
 /// Map a workload_kind to the `workload_metric.target` prefixes that VMs of
 /// that kind emit. See `eval/scenarios/src/workloads/*.rs` adapters:
-/// - `lc_microservice` emits `lc_a` / `lc_b` (Pattern A / B).
+/// - `lc_microservice` emits `lc_a` / `lc_b` / `lc_c` (Pattern A / B / C).
 /// - `tpch_continuous` emits `q1`, `q6`, …
 /// - `adversarial_donor` emits no workload metrics.
 fn workload_kind_target_prefixes(kind: &str) -> Vec<String> {

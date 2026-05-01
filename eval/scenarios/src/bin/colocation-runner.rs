@@ -108,6 +108,7 @@ impl From<ActuationModeArg> for ActuationMode {
 enum LcPatternArg {
     A,
     B,
+    C,
 }
 
 impl From<LcPatternArg> for LcPattern {
@@ -115,6 +116,7 @@ impl From<LcPatternArg> for LcPattern {
         match a {
             LcPatternArg::A => LcPattern::A,
             LcPatternArg::B => LcPattern::B,
+            LcPatternArg::C => LcPattern::C,
         }
     }
 }

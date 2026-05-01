@@ -15,8 +15,8 @@ pub mod runtime {
     use super::{FLUXOS_BOOT_CONFIG_BASE, FLUXOS_BOOT_CONFIG_LEN};
     use crate::sync::CancellationToken;
     use hyperflux_common::{
-        BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader, BOOT_CONFIG_MAGIC,
-        BOOT_CONFIG_VERSION,
+        BOOT_CONFIG_MAGIC, BOOT_CONFIG_VERSION, BootConfigArgEntry, BootConfigEnvEntry,
+        BootConfigHeader,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,8 +296,8 @@ pub mod advisory {
 }
 
 pub mod experimental {
-    pub use crate::metrics::{cpuid_has_rdtscp, read_tsc_serialized, record_probe, MetricsWriter};
-    pub use crate::sched::{configure_test_probe_port, emit_test_probe_event, TestProbeEvent};
+    pub use crate::metrics::{MetricsWriter, cpuid_has_rdtscp, read_tsc_serialized, record_probe};
+    pub use crate::sched::{TestProbeEvent, configure_test_probe_port, emit_test_probe_event};
 
     pub fn current_vcpu_id() -> usize {
         crate::sched::get_vcpu_id()

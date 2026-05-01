@@ -296,6 +296,10 @@ name = "lc_microservice_pattern_b"
 path = "examples/lc_microservice_pattern_b.rs"
 
 [[example]]
+name = "lc_microservice_pattern_c"
+path = "examples/lc_microservice_pattern_c.rs"
+
+[[example]]
 name = "adversarial_donor_compute"
 path = "examples/adversarial_donor_compute.rs"
 

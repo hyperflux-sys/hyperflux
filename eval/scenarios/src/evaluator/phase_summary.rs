@@ -276,7 +276,7 @@ fn bin_harvest_event(
 }
 
 fn workload_metric_tsc(value: &Value, target: &str) -> u64 {
-    if target.starts_with("lc_a") {
+    if target.starts_with("lc_a") || target.starts_with("lc_c") {
         value
             .get("submit_tsc")
             .and_then(|v| v.as_u64())

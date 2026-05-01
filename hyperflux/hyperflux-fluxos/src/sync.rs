@@ -362,7 +362,7 @@ unsafe impl Send for WaitQueueState {}
 
 fn push_waiter(state: &mut WaitQueueState, thread: *mut crate::thread::Thread) {
     unsafe {
-        (*thread).next = core::ptr::null_mut();
+        (*thread).wait_next = core::ptr::null_mut();
     }
     if state.tail.is_null() {
         state.head = thread;
@@ -371,7 +371,7 @@ fn push_waiter(state: &mut WaitQueueState, thread: *mut crate::thread::Thread) {
     }
 
     unsafe {
-        (*state.tail).next = thread;
+        (*state.tail).wait_next = thread;
     }
     state.tail = thread;
 }
@@ -383,13 +383,42 @@ fn pop_waiter(state: &mut WaitQueueState) -> *mut crate::thread::Thread {
 
     let thread = state.head;
     unsafe {
-        state.head = (*thread).next;
+        state.head = (*thread).wait_next;
         if state.head.is_null() {
             state.tail = core::ptr::null_mut();
         }
-        (*thread).next = core::ptr::null_mut();
+        (*thread).wait_next = core::ptr::null_mut();
     }
     thread
+}
+
+fn remove_waiter(state: &mut WaitQueueState, thread: *mut crate::thread::Thread) -> bool {
+    let mut prev: *mut crate::thread::Thread = ptr::null_mut();
+    let mut current = state.head;
+
+    while !current.is_null() {
+        let next = unsafe { (*current).wait_next };
+        if current == thread {
+            if prev.is_null() {
+                state.head = next;
+            } else {
+                unsafe {
+                    (*prev).wait_next = next;
+                }
+            }
+            if state.tail == current {
+                state.tail = prev;
+            }
+            unsafe {
+                (*current).wait_next = ptr::null_mut();
+            }
+            return true;
+        }
+        prev = current;
+        current = next;
+    }
+
+    false
 }
 
 pub struct WaitTimeoutResult {
@@ -416,6 +445,14 @@ impl WaitQueue {
         }
     }
 
+    fn unlink_waiter(&self, thread: *mut crate::thread::Thread) {
+        // A timeout, cancellation, or owner-window park permit can return from
+        // park without `wake_one` popping the waiter. Remove the stale entry
+        // before the thread can be reused or linked into a scheduler queue.
+        let mut waiters = self.waiters.lock();
+        let _ = remove_waiter(&mut waiters, thread);
+    }
+
     pub fn wait(&self) {
         let current = crate::sched::current_thread_ptr();
         assert!(
@@ -435,6 +472,7 @@ impl WaitQueue {
         }
 
         let _ = crate::sched::park_current(None);
+        self.unlink_waiter(current);
         unsafe {
             (*current).set_wait_queue_waiting(false);
         }
@@ -461,6 +499,7 @@ impl WaitQueue {
         let result = WaitTimeoutResult {
             timed_out: crate::sched::park_current(Some(timeout)),
         };
+        self.unlink_waiter(current);
         unsafe {
             (*current).set_wait_queue_waiting(false);
         }
@@ -486,6 +525,7 @@ impl WaitQueue {
         }
 
         let outcome = crate::thread::wait_with_cancel(None, Some(token));
+        self.unlink_waiter(current);
         unsafe {
             (*current).set_wait_queue_waiting(false);
         }
@@ -519,6 +559,7 @@ impl WaitQueue {
         }
 
         let outcome = crate::thread::wait_with_cancel(Some(timeout), Some(token));
+        self.unlink_waiter(current);
         unsafe {
             (*current).set_wait_queue_waiting(false);
         }
@@ -623,6 +664,7 @@ impl<T> Mutex<T> {
             }
 
             let _ = crate::sched::park_current(None);
+            self.waiters.unlink_waiter(current);
             unsafe {
                 (*current).set_wait_queue_waiting(false);
             }
@@ -702,6 +744,7 @@ impl Condvar {
 
         if should_park {
             let _ = crate::sched::park_current(None);
+            self.waiters.unlink_waiter(current);
             unsafe {
                 (*current).set_wait_queue_waiting(false);
             }
@@ -734,6 +777,7 @@ impl Condvar {
 
         if should_park {
             let _ = crate::sched::park_current_external_io(None);
+            self.waiters.unlink_waiter(current);
             unsafe {
                 (*current).set_wait_queue_waiting(false);
             }
@@ -770,6 +814,7 @@ impl Condvar {
 
         let timed_out = if should_park {
             let timed_out = crate::sched::park_current(Some(timeout));
+            self.waiters.unlink_waiter(current);
             unsafe {
                 (*current).set_wait_queue_waiting(false);
             }
@@ -809,6 +854,7 @@ impl Condvar {
 
         let outcome = if should_wait {
             let outcome = crate::thread::wait_with_cancel(None, Some(token));
+            self.waiters.unlink_waiter(current);
             unsafe {
                 (*current).set_wait_queue_waiting(false);
             }
@@ -854,6 +900,7 @@ impl Condvar {
 
         let outcome = if should_wait {
             let outcome = crate::thread::wait_with_cancel(Some(timeout), Some(token));
+            self.waiters.unlink_waiter(current);
             unsafe {
                 (*current).set_wait_queue_waiting(false);
             }

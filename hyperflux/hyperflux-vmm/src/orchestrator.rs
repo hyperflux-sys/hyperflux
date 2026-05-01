@@ -428,8 +428,8 @@ impl VmMetrics {
             return self.active_core_count == 0;
         }
 
-        if self.external_wake_pending {
-            return self.active_core_count == 0;
+        if self.external_wake_pending && self.active_core_count == 0 {
+            return true;
         }
 
         if self.total_runqueue_depth == 0 {
@@ -649,7 +649,7 @@ fn wants_more_effective(
     if vm.startup_pending {
         return effective_active == 0;
     }
-    if vm.external_wake_pending {
+    if vm.external_wake_pending && effective_active == 0 {
         return effective_active == 0;
     }
     let has_demand = vm.total_runqueue_depth > 0 || vm.has_stranded_work();
@@ -2517,6 +2517,40 @@ mod tests {
         assert_eq!(decisions[0].recipient_vcpu, 0);
         assert_eq!(decisions[0].core_id, 3);
         assert_eq!(orch.free_core_pool_len(), 1);
+    }
+
+    #[test]
+    fn test_external_wake_pending_does_not_mask_active_pressure() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(4);
+
+        let mut wake = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig::default(),
+            4,
+            vec![make_active_vcpu(0, 3, 50_000, 4), make_dormant_vcpu(1)],
+        );
+        wake.external_wake_pending = true;
+
+        assert!(wake.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+        assert_eq!(
+            wake.grant_pressure_ns(QueueDelaySignal::OldestReadyMax),
+            50_000
+        );
+        let decisions = orch.plan_reallocations_with_reserved(&[wake], &HashMap::new());
+        assert_eq!(
+            decisions.len(),
+            1,
+            "active VM pressure must still be eligible while a stale external wake is pending"
+        );
+        assert!(decisions[0].from_pool);
+        assert_eq!(decisions[0].recipient_vm, 0);
+        assert_eq!(decisions[0].recipient_vcpu, 1);
+        assert_eq!(decisions[0].core_id, 4);
     }
 
     #[test]

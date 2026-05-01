@@ -247,10 +247,6 @@ fi
 
 PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
 export PKG_CONFIG_PATH
-DPDK_LIB_DIR="$(PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --variable=libdir libdpdk || true)"
-if [[ -n "${DPDK_LIB_DIR}" ]]; then
-  export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-fi
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_ROOT="${EVAL_RUN_DIR:-${REPO_ROOT}/results/packet-net-workload/manual/${timestamp}}"
@@ -333,10 +329,7 @@ if [[ -n "${HF_PACKET_NET_CORE:-}" ]]; then
 fi
 
 note "starting Fluxion AF_PACKET daemon"
-run_root env \
-  "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" \
-  "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
-  "${FLUXION_BIN}" "${FLUXION_ARGS[@]}" >"${FLUXION_LOG}" 2>&1 &
+run_root "${FLUXION_BIN}" "${FLUXION_ARGS[@]}" >"${FLUXION_LOG}" 2>&1 &
 FLUXION_PID=$!
 
 if ! wait_for_socket "${SOCKET_PATH}"; then

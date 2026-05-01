@@ -166,10 +166,6 @@ fi
 
 PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
 export PKG_CONFIG_PATH
-DPDK_LIB_DIR="$(PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --variable=libdir libdpdk || true)"
-if [[ -n "${DPDK_LIB_DIR}" ]]; then
-  export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-fi
 
 trap cleanup EXIT
 cleanup
@@ -223,8 +219,6 @@ run_root env \
   "HF_PACKET_DATAPLANE_CORE=${HF_PACKET_DATAPLANE_CORE:-}" \
   "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}" \
   "HF_PACKET_HOST_CORE=${HF_PACKET_HOST_CORE:-}" \
-  "PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" \
-  "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
   "EVAL_RUN_DIR=${EVAL_RUN_DIR:-}" \
   "${BENCH_BIN}" --mode packet-af-packet "${BENCH_SMOKE_ARGS[@]}" \
     --af-packet-iface "${DPDK_IFACE}" \

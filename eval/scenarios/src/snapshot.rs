@@ -245,6 +245,7 @@ fn lc_pattern_str(pattern: LcPattern) -> &'static str {
     match pattern {
         LcPattern::A => "a",
         LcPattern::B => "b",
+        LcPattern::C => "c",
     }
 }
 

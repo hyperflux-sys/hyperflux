@@ -26,12 +26,11 @@ use hyperflux_common::{
     NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET,
     NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET,
     NET_RX_PACKET_BASE_IDX, NET_RX_PACKET_SLOTS, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX,
-    NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
-    NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
-    NetError, NetMode, NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
+    NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry,
+    NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError, NetMode,
+    NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
     RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
-    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
-    layout::net_region_base,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -945,8 +944,7 @@ fn reserve_packet_rx_token() -> Option<SharedMemRxToken> {
     }
     increment_device_profile(|profile| {
         let occupancy = head.wrapping_sub(tail) & (size - 1);
-        profile.rx_ring_high_water_guest =
-            profile.rx_ring_high_water_guest.max(occupancy as u64);
+        profile.rx_ring_high_water_guest = profile.rx_ring_high_water_guest.max(occupancy as u64);
     });
 
     atomic::fence(Ordering::Acquire);
@@ -997,14 +995,14 @@ fn reserve_packet_tx_token() -> Option<SharedMemTxToken> {
     if next_head == tail {
         increment_device_profile(|profile| {
             profile.tx_token_ring_full = profile.tx_token_ring_full.saturating_add(1);
-            profile.tx_ring_high_water_guest = profile.tx_ring_high_water_guest.max(size as u64 - 1);
+            profile.tx_ring_high_water_guest =
+                profile.tx_ring_high_water_guest.max(size as u64 - 1);
         });
         return None;
     }
     increment_device_profile(|profile| {
         let occupancy = head.wrapping_sub(tail) & (size - 1);
-        profile.tx_ring_high_water_guest =
-            profile.tx_ring_high_water_guest.max(occupancy as u64);
+        profile.tx_ring_high_water_guest = profile.tx_ring_high_water_guest.max(occupancy as u64);
     });
     Some(SharedMemTxToken {
         ring,
@@ -1966,8 +1964,7 @@ fn packet_progress_snapshot_changed() -> bool {
     };
 
     snapshot.packet_rx_seq != PACKET_PROGRESS_RX_SEQ_SEEN.load(Ordering::Acquire)
-        || snapshot.packet_tx_space_seq
-            != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire)
+        || snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire)
         || snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire)
 }
 
@@ -2001,8 +1998,7 @@ fn observe_packet_progress() -> u64 {
                     profile.softirq_progress_tx_space.saturating_add(1);
             }
             if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
-                profile.softirq_progress_timer =
-                    profile.softirq_progress_timer.saturating_add(1);
+                profile.softirq_progress_timer = profile.softirq_progress_timer.saturating_add(1);
             }
         });
     }
@@ -2044,8 +2040,7 @@ pub(crate) fn run_packet_softirq(_reason: PacketSoftirqReason, tsc_khz: u64) -> 
         .is_err()
     {
         increment_device_profile(|profile| {
-            profile.softirq_owner_contention =
-                profile.softirq_owner_contention.saturating_add(1);
+            profile.softirq_owner_contention = profile.softirq_owner_contention.saturating_add(1);
         });
         return false;
     }
@@ -2092,11 +2087,11 @@ pub(crate) fn run_packet_softirq(_reason: PacketSoftirqReason, tsc_khz: u64) -> 
     }
 
     increment_device_profile(|profile| {
-        profile.softirq_poll_iterations =
-            profile.softirq_poll_iterations.saturating_add(smoltcp_iterations);
+        profile.softirq_poll_iterations = profile
+            .softirq_poll_iterations
+            .saturating_add(smoltcp_iterations);
         if budget_exhausted {
-            profile.softirq_budget_exhausted =
-                profile.softirq_budget_exhausted.saturating_add(1);
+            profile.softirq_budget_exhausted = profile.softirq_budget_exhausted.saturating_add(1);
         }
     });
 

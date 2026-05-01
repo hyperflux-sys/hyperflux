@@ -8,7 +8,7 @@
 //! | Record kind         | Field(s)                                         | Domain           |
 //! |---------------------|--------------------------------------------------|------------------|
 //! | `harvest_event`     | `harvest_start_tsc`, `harvest_end_tsc`, `recovery_point_tsc`, `rdtsc_at_emit` | **Host TSC** (Fluxion dataplane rdtscp) |
-//! | `workload_metric`   | `submit_tsc` (Pattern A only)                    | **Host TSC** (driver-side rdtscp at submission) |
+//! | `workload_metric`   | `submit_tsc` (Pattern A/C only)                  | **Host TSC** (driver-side rdtscp at submission) |
 //! | `workload_metric`   | `exec_start_tsc`, `exec_end_tsc`, `reply_tsc`    | **Guest TSC** (echoed from guest) |
 //! | `workload_metric`   | `rtt_ns`                                         | Host wall-clock nanoseconds (safe for latency) |
 //!

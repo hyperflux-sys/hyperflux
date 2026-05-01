@@ -27,6 +27,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "lc_spawn_cost_probe",
     "lc_microservice_pattern_a",
     "lc_microservice_pattern_b",
+    "lc_microservice_pattern_c",
     "adversarial_donor_compute",
     "adversarial_donor_lock_holding",
     "many_threads",

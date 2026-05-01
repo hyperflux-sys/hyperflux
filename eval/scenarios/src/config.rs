@@ -95,6 +95,12 @@ pub enum WorkloadKind {
         /// harvest tuning). Optional; defaults to 8 when absent.
         #[serde(default = "default_driver_concurrency")]
         driver_concurrency: u32,
+        /// Pattern C only: maximum outstanding requests per persistent
+        /// connection. Ignored by Patterns A/B. Defaults to 16 so the
+        /// four-connection Pattern C benchmark can expose up to 64
+        /// spawn-per-request uThreads without requiring per-scenario tuning.
+        #[serde(default = "default_pipeline_window_per_connection")]
+        pipeline_window_per_connection: u32,
     },
     TpchContinuous {
         /// Continuous guest implementation. Optional in JSON; defaults to
@@ -117,6 +123,10 @@ fn default_driver_concurrency() -> u32 {
     8
 }
 
+fn default_pipeline_window_per_connection() -> u32 {
+    16
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VmRole {
@@ -136,6 +146,7 @@ pub enum ActuationMode {
 pub enum LcPattern {
     A,
     B,
+    C,
 }
 
 impl LcPattern {
@@ -144,6 +155,7 @@ impl LcPattern {
         match self {
             Self::A => "lc_a",
             Self::B => "lc_b",
+            Self::C => "lc_c",
         }
     }
 }
@@ -757,6 +769,8 @@ mod tests {
     const SHORT_QUERY: &str = include_str!("../colocation-canonical-short-query.json");
     const LARGE_PHASE_QUERY: &str =
         include_str!("../colocation-canonical-short-query_large_phase.json");
+    const LARGE_PHASE_PATTERN_C: &str =
+        include_str!("../colocation-canonical-short-query_large_phase_pattern_c.json");
 
     #[test]
     fn canonical_parses() {
@@ -807,6 +821,31 @@ mod tests {
         assert_eq!(plan.phases[4].name, "burst");
         assert!(plan.phases[4].lc_pressure);
         assert_eq!(plan.phases[5].end_offset_ns, 42_000_000_000);
+    }
+
+    #[test]
+    fn large_phase_pattern_c_parses_with_pipeline_defaults() {
+        let s: Scenario =
+            serde_json::from_str(LARGE_PHASE_PATTERN_C).expect("pattern-c JSON must parse");
+        s.validate().expect("pattern-c large phase must validate");
+        assert_eq!(s.lc_pattern, LcPattern::C);
+        let lc = s.vms.iter().find(|v| v.id == "lc").expect("lc VM");
+        match &lc.workload {
+            WorkloadKind::LcMicroservice {
+                driver_concurrency,
+                pipeline_window_per_connection,
+                ..
+            } => {
+                assert_eq!(*driver_concurrency, 4);
+                assert_eq!(*pipeline_window_per_connection, 16);
+            }
+            _ => panic!("lc VM must be lc_microservice"),
+        }
+    }
+
+    #[test]
+    fn lc_pattern_c_targets_lc_c() {
+        assert_eq!(LcPattern::C.target(), "lc_c");
     }
 
     #[test]

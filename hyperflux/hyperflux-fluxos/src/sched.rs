@@ -36,7 +36,14 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
 const ASYNC_SAVED_GPR_COUNT: u64 = 15;
+const THREAD_REGISTRY_CAPACITY: usize = 8192;
+const DEAD_THREAD_QUARANTINE_LEN: usize = 8;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
+// Fatal-path stack ownership diagnostics. This is intentionally maintained in
+// normal builds because scheduler corruption often only appears under live
+// kFlux/adversarial pressure where debug builds change timing too much.
+static THREAD_REGISTRY: [AtomicPtr<Thread>; THREAD_REGISTRY_CAPACITY] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; THREAD_REGISTRY_CAPACITY];
 
 struct SchedulerPreemptGuard;
 
@@ -255,6 +262,24 @@ impl RunQueue {
         self.total_len += 1;
     }
 
+    fn try_mark_queued(thread: *mut Thread) -> bool {
+        unsafe {
+            if (*thread)
+                .queued
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+            crate::serial_println!(
+                "WARN: skipped duplicate batch queue entry thread={} state={:?}",
+                (*thread).id,
+                (*thread).state()
+            );
+        }
+        false
+    }
+
     fn refill_from_overflow(&mut self) {
         while self.rq_len < RUN_QUEUE_CAPACITY && !self.rq_overflow_head.is_null() {
             let thread = self.rq_overflow_head;
@@ -288,6 +313,9 @@ impl RunQueue {
         self.rq_head = (self.rq_head + 1) % RUN_QUEUE_CAPACITY;
         self.rq_len -= 1;
         self.total_len -= 1;
+        unsafe {
+            (*thread).queued.store(false, Ordering::Release);
+        }
         Some(thread)
     }
 
@@ -313,6 +341,9 @@ impl RunQueue {
 
         if self.is_empty() {
             while let Some(thread) = incoming.pop_front() {
+                if !Self::try_mark_queued(thread) {
+                    continue;
+                }
                 self.enqueue_preserving_timestamp(thread);
             }
             return;
@@ -331,6 +362,9 @@ impl RunQueue {
             };
 
             if let Some(thread) = next {
+                if !Self::try_mark_queued(thread) {
+                    continue;
+                }
                 self.enqueue_preserving_timestamp(thread);
             }
         }
@@ -496,6 +530,19 @@ impl SchedulerMetricsState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DeadThreadQuarantineEntry {
+    thread: *mut Thread,
+}
+
+impl DeadThreadQuarantineEntry {
+    const fn empty() -> Self {
+        Self {
+            thread: ptr::null_mut(),
+        }
+    }
+}
+
 #[repr(C)]
 pub struct Scheduler {
     vcpu_id: usize,
@@ -519,6 +566,9 @@ pub struct Scheduler {
     metrics: SpinLock<SchedulerMetricsState>,
     park_request_observed_tsc: u64,
     tsc_khz: u64,
+    dead_quarantine: [DeadThreadQuarantineEntry; DEAD_THREAD_QUARANTINE_LEN],
+    dead_quarantine_next: usize,
+    dead_quarantine_len: usize,
 }
 
 impl Scheduler {
@@ -543,6 +593,9 @@ impl Scheduler {
             metrics: SpinLock::new(SchedulerMetricsState::new()),
             park_request_observed_tsc: 0,
             tsc_khz: 0,
+            dead_quarantine: [DeadThreadQuarantineEntry::empty(); DEAD_THREAD_QUARANTINE_LEN],
+            dead_quarantine_next: 0,
+            dead_quarantine_len: 0,
         }
     }
 
@@ -587,6 +640,7 @@ impl Scheduler {
     }
 
     fn reset_for_reentry(&mut self) {
+        self.release_dead_quarantine();
         self.current = ptr::null_mut();
         self.post_switch_current = ptr::null_mut();
         self.movable_run_queue = SpinLock::new(RunQueue::new());
@@ -674,10 +728,26 @@ impl Scheduler {
         preserve_timestamp: bool,
     ) {
         unsafe {
-            assert!(
-                !(*thread).handoff_busy.load(Ordering::Acquire),
-                "attempted to enqueue a thread still in context handoff"
-            );
+            if (*thread).handoff_busy.load(Ordering::Acquire) {
+                crate::serial_println!(
+                    "WARN: suppressed enqueue of handoff-busy thread={} state={:?}",
+                    (*thread).id,
+                    (*thread).state()
+                );
+                return;
+            }
+            if (*thread)
+                .queued
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                crate::serial_println!(
+                    "WARN: suppressed duplicate enqueue of thread={} state={:?}",
+                    (*thread).id,
+                    (*thread).state()
+                );
+                return;
+            }
             (*thread)
                 .home_vcpu_hint
                 .store(self.vcpu_id, Ordering::Release);
@@ -859,6 +929,7 @@ impl Scheduler {
                     resume_kind: ThreadResumeKind::Cooperative,
                     state: core::sync::atomic::AtomicU8::new(ThreadState::Dead.as_u8()),
                     handoff_busy: AtomicBool::new(false),
+                    queued: AtomicBool::new(false),
                     runnable_tsc: 0,
                     stack_base,
                     stack_size: THREAD_STACK_SIZE,
@@ -876,12 +947,14 @@ impl Scheduler {
                     placement: core::sync::atomic::AtomicU8::new(ThreadPlacement::Movable.as_u8()),
                     pinned_vcpu: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                     next: ptr::null_mut(),
+                    wait_next: ptr::null_mut(),
                     cancel_next: ptr::null_mut(),
                     sleep_next: ptr::null_mut(),
                     home_vcpu_hint: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                 },
             );
         }
+        Self::register_thread_allocation(thread);
 
         self.next_thread_id += 1;
         if !percpu_ptr.is_null() {
@@ -1202,6 +1275,127 @@ impl Scheduler {
         rsp >= lo && rsp <= hi
     }
 
+    fn register_thread_allocation(thread: *mut Thread) {
+        for slot in THREAD_REGISTRY.iter() {
+            let current = slot.load(Ordering::Acquire);
+            if current == thread {
+                return;
+            }
+            if current.is_null()
+                && slot
+                    .compare_exchange(ptr::null_mut(), thread, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+
+        crate::serial_println!(
+            "WARN: thread registry full; stack-owner diagnostics may be incomplete"
+        );
+    }
+
+    fn unregister_thread_allocation(thread: *mut Thread) {
+        for slot in THREAD_REGISTRY.iter() {
+            if slot.load(Ordering::Acquire) == thread {
+                let _ = slot.compare_exchange(
+                    thread,
+                    ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return;
+            }
+        }
+    }
+
+    fn release_dead_thread(&mut self, thread: *mut Thread) {
+        if thread.is_null() {
+            return;
+        }
+
+        let percpu = get_percpu();
+        unsafe {
+            let stack_base = (*thread).stack_base;
+            if !stack_base.is_null() {
+                tcache_free(
+                    &crate::stack_pool::make_stack_tcache(),
+                    &mut percpu.stack_tcache_local,
+                    stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
+                );
+                (*thread).stack_base = ptr::null_mut();
+            }
+
+            Self::unregister_thread_allocation(thread);
+            tcache_free(
+                &make_thread_tcache(),
+                &mut percpu.thread_tcache_local,
+                thread,
+            );
+        }
+    }
+
+    fn quarantine_dead_thread(&mut self, thread: *mut Thread) {
+        if thread.is_null() {
+            return;
+        }
+
+        let slot = self.dead_quarantine_next;
+        if self.dead_quarantine_len == DEAD_THREAD_QUARANTINE_LEN {
+            self.release_dead_thread(self.dead_quarantine[slot].thread);
+        } else {
+            self.dead_quarantine_len += 1;
+        }
+
+        self.dead_quarantine[slot] = DeadThreadQuarantineEntry { thread };
+        self.dead_quarantine_next = (slot + 1) % DEAD_THREAD_QUARANTINE_LEN;
+    }
+
+    fn release_dead_quarantine(&mut self) {
+        for idx in 0..DEAD_THREAD_QUARANTINE_LEN {
+            let thread = self.dead_quarantine[idx].thread;
+            self.dead_quarantine[idx] = DeadThreadQuarantineEntry::empty();
+            self.release_dead_thread(thread);
+        }
+        self.dead_quarantine_next = 0;
+        self.dead_quarantine_len = 0;
+    }
+
+    fn registered_thread_for_rsp(rsp: u64) -> *mut Thread {
+        for slot in THREAD_REGISTRY.iter() {
+            let thread = slot.load(Ordering::Acquire);
+            if !thread.is_null() && Self::rsp_in_thread_stack(thread, rsp) {
+                return thread;
+            }
+        }
+        ptr::null_mut()
+    }
+
+    fn print_thread_runtime_owners(thread: *mut Thread) {
+        for vcpu_id in 0..num_configured_vcpus().min(MAX_SUPPORTED_VCPUS) {
+            let percpu = SCHEDULERS[vcpu_id].load(Ordering::SeqCst);
+            if percpu.is_null() {
+                continue;
+            }
+
+            unsafe {
+                let scheduler = &(*percpu).scheduler;
+                if scheduler.current == thread {
+                    crate::serial_println!(
+                        "FATAL: stack owner is scheduler.current on vcpu={}",
+                        vcpu_id
+                    );
+                }
+                if scheduler.post_switch_current == thread {
+                    crate::serial_println!(
+                        "FATAL: stack owner is scheduler.post_switch_current on vcpu={}",
+                        vcpu_id
+                    );
+                }
+            }
+        }
+    }
+
     fn async_frame_in_thread_stack(thread: *mut Thread, rsp: u64) -> bool {
         let (lo, hi) = Self::stack_bounds(thread);
         let frame_end = rsp.saturating_add((ASYNC_SAVED_GPR_COUNT + 3) * 8);
@@ -1248,6 +1442,27 @@ impl Scheduler {
                 (*thread).state()
             );
         }
+        let owner = Self::registered_thread_for_rsp(rsp);
+        if !owner.is_null() {
+            let (owner_lo, owner_hi) = Self::stack_bounds(owner);
+            unsafe {
+                crate::serial_println!(
+                    "FATAL: rsp belongs to registered thread={} ptr={:#x} stack=[{:#x},{:#x}] state={:?} resume={:?} home_vcpu={} placement={:?} handoff_busy={}",
+                    (*owner).id,
+                    owner as usize,
+                    owner_lo,
+                    owner_hi,
+                    (*owner).state(),
+                    (*owner).resume_kind,
+                    (*owner).home_vcpu_hint.load(Ordering::Acquire),
+                    (*owner).placement(),
+                    (*owner).handoff_busy.load(Ordering::Acquire)
+                );
+            }
+            Self::print_thread_runtime_owners(owner);
+        } else {
+            crate::serial_println!("FATAL: rsp does not belong to any registered thread stack");
+        }
         panic!("refusing to save invalid thread stack context");
     }
 
@@ -1287,15 +1502,12 @@ impl Scheduler {
         }
     }
 
-    fn claim_thread_handoff(thread: *mut Thread) {
+    fn try_claim_thread_handoff(thread: *mut Thread) -> bool {
         unsafe {
-            while (*thread)
+            (*thread)
                 .handoff_busy
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                core::hint::spin_loop();
-            }
+                .is_ok()
         }
     }
 
@@ -1612,13 +1824,39 @@ impl Scheduler {
 
             if let Some(next) = self.dequeue() {
                 crate::interrupts::local_irq_disable();
+                if !Self::try_claim_thread_handoff(next) {
+                    unsafe {
+                        crate::serial_println!(
+                            "WARN: skipped handoff-busy dequeued thread={} state={:?}",
+                            (*next).id,
+                            (*next).state()
+                        );
+                    }
+                    crate::interrupts::local_irq_enable();
+                    continue;
+                }
+                if unsafe {
+                    (*next)
+                        .compare_exchange_state(ThreadState::Ready, ThreadState::Running)
+                        .is_err()
+                } {
+                    unsafe {
+                        crate::serial_println!(
+                            "WARN: skipped non-ready dequeued thread={} state={:?}",
+                            (*next).id,
+                            (*next).state()
+                        );
+                    }
+                    Self::finish_thread_handoff(next);
+                    crate::interrupts::local_irq_enable();
+                    continue;
+                }
+
                 self.current = next;
                 self.write_status_fast(ControlStatus::Running);
 
                 unsafe {
                     Self::validate_runnable_context(next, (*next).resume_kind);
-                    Self::claim_thread_handoff(next);
-                    (*next).set_state(ThreadState::Running);
                     match (*next).resume_kind {
                         ThreadResumeKind::Cooperative => {
                             let from = &mut self.scheduler_context as *mut ThreadContext;
@@ -1666,27 +1904,18 @@ impl Scheduler {
                             ThreadState::Dead => {
                                 let percpu = get_percpu();
                                 percpu.thread_count = percpu.thread_count.saturating_sub(1);
+                                (*current).queued.store(false, Ordering::Release);
+                                (*current).next = ptr::null_mut();
+                                (*current).wait_next = ptr::null_mut();
+                                (*current).cancel_next = ptr::null_mut();
+                                (*current).sleep_next = ptr::null_mut();
 
                                 if !(*current).join_state.is_null() {
                                     JoinState::release((*current).join_state);
                                     (*current).join_state = ptr::null_mut();
                                 }
 
-                                let stack_base = (*current).stack_base;
-                                if !stack_base.is_null() {
-                                    tcache_free(
-                                        &crate::stack_pool::make_stack_tcache(),
-                                        &mut percpu.stack_tcache_local,
-                                        stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
-                                    );
-                                    (*current).stack_base = ptr::null_mut();
-                                }
-
-                                tcache_free(
-                                    &make_thread_tcache(),
-                                    &mut percpu.thread_tcache_local,
-                                    current,
-                                );
+                                self.quarantine_dead_thread(current);
                             }
                             ThreadState::Ready => {
                                 if (*current).resume_kind == ThreadResumeKind::AsyncInterrupt {
@@ -2128,6 +2357,7 @@ unsafe fn prepare_thread_context(
         (*thread).async_context.stack_ptr = 0;
         (*thread).resume_kind = ThreadResumeKind::Cooperative;
         (*thread).handoff_busy.store(false, Ordering::Release);
+        (*thread).queued.store(false, Ordering::Release);
         (*thread).set_state(ThreadState::Ready);
         (*thread).park_permit.store(false, Ordering::Release);
         (*thread).park_timed_out.store(false, Ordering::Release);
@@ -2140,6 +2370,7 @@ unsafe fn prepare_thread_context(
             .store(placement.as_u8(), Ordering::Release);
         (*thread).pinned_vcpu.store(bound_vcpu, Ordering::Release);
         (*thread).next = ptr::null_mut();
+        (*thread).wait_next = ptr::null_mut();
         (*thread).cancel_next = ptr::null_mut();
         (*thread).sleep_next = ptr::null_mut();
         (*thread)
@@ -2316,6 +2547,7 @@ mod sched_oldest_ready_tests {
             resume_kind: ThreadResumeKind::Cooperative,
             state: AtomicU8::new(ThreadState::Ready.as_u8()),
             handoff_busy: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
             runnable_tsc,
             stack_base: ptr::null_mut(),
             stack_size: 0,
@@ -2331,6 +2563,7 @@ mod sched_oldest_ready_tests {
             placement: AtomicU8::new(placement.as_u8()),
             pinned_vcpu: AtomicUsize::new(0),
             next: ptr::null_mut(),
+            wait_next: ptr::null_mut(),
             cancel_next: ptr::null_mut(),
             sleep_next: ptr::null_mut(),
             home_vcpu_hint: AtomicUsize::new(0),

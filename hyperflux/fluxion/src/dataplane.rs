@@ -1863,12 +1863,23 @@ impl Dataplane {
                 )
             });
             if has_active_vcpu {
-                self.pending_network_wakes.remove(&vm_id);
                 continue;
             }
 
-            if self.next_inactive_vcpu(vm_idx).is_none() {
+            let Some(inactive_vcpu) = self.next_inactive_vcpu(vm_idx) else {
                 self.pending_network_wakes.remove(&vm_id);
+                continue;
+            };
+
+            let Some(core) = self.find_free_core() else {
+                continue;
+            };
+
+            if self.wake_vcpu(vm_idx, inactive_vcpu, core) {
+                self.orchestrator
+                    .record_allocation(vm_id, inactive_vcpu, core);
+                self.pending_network_wakes.remove(&vm_id);
+                self.emit_stranded_wake(vm_id as u32);
             }
         }
     }

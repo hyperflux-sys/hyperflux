@@ -1,8 +1,8 @@
-//! LC-microservice workload adapter (Pattern A + Pattern B) for the
+//! LC-microservice workload adapter (Patterns A, B, and C) for the
 //! scenario runner.
 //!
 //! Implements the [`Workload`] trait by driving host-side load against
-//! the `lc_microservice_pattern_{a,b}` guest binaries booted by the
+//! the `lc_microservice_pattern_{a,b,c}` guest binaries booted by the
 //! orchestrator.
 //!
 //! ## Persistent connections
@@ -16,20 +16,19 @@
 //! the harvest policy never saw LC as a needer.
 //!
 //! Current design: each driver thread opens ONE persistent TCP
-//! connection for the duration of the scenario. The driver pipelines
-//! request/response over its connection in closed-loop fashion (one
-//! in-flight per thread). Aggregate concurrency = `driver_concurrency`
+//! connection for the duration of the scenario. The Pattern A/B driver
+//! pipelines request/response over its connection in closed-loop fashion
+//! (one in-flight per thread). Aggregate concurrency = `driver_concurrency`
 //! long-lived host connections matched by `driver_concurrency`
 //! long-lived guest reader uThreads, which on 1 active vCPU produce a
 //! natural runqueue depth of `driver_concurrency - 1` under burst —
 //! the signal the harvest policy needs.
 //!
-//! The guest binaries (`lc_microservice_pattern_{a,b}.rs`) were refactored
-//! in the same change to spawn a long-lived connection-reader uThread
-//! per accepted connection. Legacy one-shot smoke drivers
-//! (`tests/lc_pattern_{a,b}_driver.rs`) still work against the new
-//! guest: each of their single-request connections triggers a reader
-//! uThread that processes the one request, then exits on EOF.
+//! The Pattern A/B guest binaries were refactored in the same change
+//! to spawn a long-lived connection-reader uThread per accepted
+//! connection. Pattern C is a later benchmark variant with exactly four
+//! persistent connections, per-connection pipelining, and one short-lived
+//! worker uThread per request.
 //!
 //! ## Schema consistency
 //!
@@ -42,6 +41,9 @@
 //! * Pattern B: `submit_tsc` = `enqueue_tsc`; `exec_start_tsc` =
 //!   `dequeue_tsc`; `exec_end_tsc` = `compute_end_tsc`;
 //!   `reply_tsc` = `reply_done_tsc` (all four guest-domain).
+//! * Pattern C: `submit_tsc` = host `rdtsc`; `exec_start_tsc` =
+//!   worker-start TSC; `exec_end_tsc` = `compute_end_tsc`;
+//!   `reply_tsc` = `reply_done_tsc`.
 //!
 //! The guest's `accept_tsc` is now recorded per-request (when
 //! the reader receives the header) rather than once per connection.
@@ -55,33 +57,38 @@
 //!
 //! ## Lifecycle
 //!
-//! 1. [`LcWorkload::guest_elf`] resolves to the Pattern A / Pattern B
+//! 1. [`LcWorkload::guest_elf`] resolves to the Pattern A/B/C
 //!    ELF based on `ctx.lc_pattern`. Returns `None` if the binary
 //!    isn't built.
 //! 2. [`LcWorkload::run`] materializes one absolute request schedule
 //!    from the load shape, partitions it across `driver_concurrency`
 //!    threads, then gives each thread one persistent TCP connection.
+//!    Pattern C overrides this to exactly four connections with
+//!    `pipeline_window_per_connection` outstanding requests each.
 //!    Per thread:
 //!    * Open the connection (retry once on failure).
 //!    * For each assigned timestamp: sleep → write header → read reply → emit
 //!      `WorkloadMetric` (if telemetry enabled).
 //!    * On connection error: try ONE reconnect, then propagate the
 //!      first error and exit the thread.
-//! 3. On scenario end, sends the shutdown sentinel on a separate
-//!    one-shot connection so the guest returns cleanly.
+//! 3. On scenario end, Pattern A/B send the shutdown sentinel on a
+//!    separate one-shot connection so the guest returns cleanly. Pattern C
+//!    drains and closes its four persistent streams instead; a per-connection
+//!    sentinel would flip a guest-global shutdown flag while other Pattern C
+//!    streams may still have in-flight requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eval_lc_common::{RequestSample, poisson_intervals};
-use hyperflux_common::telemetry::WorkloadMetric;
+use hyperflux_common::telemetry::{WorkloadMetric, WorkloadMetricSink};
 
 use crate::config::{EffectivePhasePlan, LcPattern, LoadShape, VmConfig, WorkloadKind};
 use crate::workloads::{Workload, WorkloadContext, WorkloadError};
@@ -106,12 +113,17 @@ const LC_PATTERN_A_PORTS: &[u16] = &[32301, 32311, 32321, 32331];
 /// Port range for Pattern B. Mirrors `LC_PATTERN_B_PORTS` in
 /// `lc_pattern_b_driver.rs`.
 const LC_PATTERN_B_PORTS: &[u16] = &[32401, 32411, 32421, 32431];
+/// Port range for Pattern C: four fixed persistent connections,
+/// spawn-per-request workers.
+const LC_PATTERN_C_PORTS: &[u16] = &[32501, 32511, 32521, 32531];
 
 /// Wire-framing constants for each pattern (see guest source under
 /// `hyperflux/hyperflux-guest-apps/examples/lc_microservice_pattern_{a,b}.rs`).
 const REQUEST_HEADER_LEN: usize = 8;
 const PATTERN_A_REPLY_LEN: usize = 40;
 const PATTERN_B_REPLY_LEN: usize = 56;
+const PATTERN_C_REPLY_LEN: usize = 48;
+const PATTERN_C_CONNECTIONS: u32 = 4;
 
 /// Sentinel request id used by the shutdown header (`iterations == 0`).
 const SHUTDOWN_REQUEST_ID: u32 = 0xFFFF_FFFF;
@@ -135,6 +147,9 @@ pub struct LcWorkload {
     /// concurrency = this value, but configured QPS is total across all
     /// drivers, not per-driver.
     driver_concurrency: u32,
+    /// Pattern C only: maximum outstanding requests per persistent
+    /// connection. Ignored by Patterns A/B.
+    pipeline_window_per_connection: u32,
 }
 
 impl LcWorkload {
@@ -146,19 +161,26 @@ impl LcWorkload {
     /// variant so this path is unreachable in well-formed scenarios,
     /// but defended-in-depth keeps future factory edits honest.
     pub fn from_vm(vm: &VmConfig, pattern: LcPattern) -> Result<Self, WorkloadError> {
-        let (load, compute_us, driver_concurrency) = match &vm.workload {
-            WorkloadKind::LcMicroservice {
-                load,
-                compute_us,
-                driver_concurrency,
-                ..
-            } => (load.clone(), *compute_us, *driver_concurrency),
-            _ => {
-                return Err(WorkloadError::Other(
-                    "LcWorkload::from_vm: vm.workload is not lc_microservice".into(),
-                ));
-            }
-        };
+        let (load, compute_us, driver_concurrency, pipeline_window_per_connection) =
+            match &vm.workload {
+                WorkloadKind::LcMicroservice {
+                    load,
+                    compute_us,
+                    driver_concurrency,
+                    pipeline_window_per_connection,
+                    ..
+                } => (
+                    load.clone(),
+                    *compute_us,
+                    *driver_concurrency,
+                    *pipeline_window_per_connection,
+                ),
+                _ => {
+                    return Err(WorkloadError::Other(
+                        "LcWorkload::from_vm: vm.workload is not lc_microservice".into(),
+                    ));
+                }
+            };
         let iterations_per_request =
             iterations_for_compute_us(compute_us, host_iterations_per_us());
         Ok(Self {
@@ -166,6 +188,7 @@ impl LcWorkload {
             load,
             iterations_per_request,
             driver_concurrency: driver_concurrency.max(1),
+            pipeline_window_per_connection: pipeline_window_per_connection.max(1),
         })
     }
 
@@ -174,6 +197,7 @@ impl LcWorkload {
         match self.pattern {
             LcPattern::A => LC_PATTERN_A_PORTS,
             LcPattern::B => LC_PATTERN_B_PORTS,
+            LcPattern::C => LC_PATTERN_C_PORTS,
         }
     }
 
@@ -224,6 +248,135 @@ impl LcWorkload {
         out.sort_unstable();
         out
     }
+
+    fn run_pattern_c(
+        &self,
+        ctx: &WorkloadContext,
+        schedule: &[Duration],
+        mut partitions: Vec<Vec<(u32, Duration)>>,
+        ports: &'static [u16],
+        iterations_per_request: u32,
+        sink: Option<Arc<dyn WorkloadMetricSink>>,
+        target_host: String,
+    ) -> Result<(), WorkloadError> {
+        let streams = preconnect_fixed_port_streams(&target_host, ports)?;
+        ctx.mark_ready();
+        let Some(anchor) = ctx.wait_for_phase_start() else {
+            return Ok(());
+        };
+        let driver_start = anchor.instant;
+        let deadline = driver_start + ctx.duration;
+        let window = self.pipeline_window_per_connection.max(1) as usize;
+        let total_emitted = std::sync::atomic::AtomicU64::new(0);
+        let total_dropped_late = std::sync::atomic::AtomicU64::new(0);
+        let late_drops_by_phase: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+        let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (sample_tx, sample_rx) = mpsc::channel::<RequestSample>();
+
+        std::thread::scope(|scope| {
+            for (conn_idx, stream) in streams.into_iter().enumerate() {
+                let writer_stream = match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let mut slot = first_error.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(format!("pattern-c conn-{conn_idx} clone failed: {e}"));
+                        }
+                        continue;
+                    }
+                };
+                let reader_stream = stream;
+                let shared = Arc::new((Mutex::new(PatternCConnState::new()), Condvar::new()));
+                let schedule_t = std::mem::take(&mut partitions[conn_idx]);
+
+                let ctx_t = ctx.clone();
+                let shared_t = Arc::clone(&shared);
+                let first_error_t = Arc::clone(&first_error);
+                let late_drops_by_phase_t = &late_drops_by_phase;
+                let total_dropped_late_t = &total_dropped_late;
+                scope.spawn(move || {
+                    pattern_c_writer(
+                        conn_idx,
+                        writer_stream,
+                        schedule_t,
+                        &ctx_t,
+                        driver_start,
+                        deadline,
+                        window,
+                        iterations_per_request,
+                        shared_t,
+                        total_dropped_late_t,
+                        late_drops_by_phase_t,
+                        first_error_t,
+                    );
+                });
+
+                let shared_t = Arc::clone(&shared);
+                let first_error_t = Arc::clone(&first_error);
+                let sink_t = sink.clone();
+                let sample_tx_t = sample_tx.clone();
+                let total_emitted_t = &total_emitted;
+                scope.spawn(move || {
+                    pattern_c_reader(
+                        conn_idx,
+                        reader_stream,
+                        shared_t,
+                        sink_t,
+                        sample_tx_t,
+                        total_emitted_t,
+                        driver_start,
+                        first_error_t,
+                    );
+                });
+            }
+        });
+
+        drop(sample_tx);
+        let mut samples: Vec<RequestSample> = sample_rx.try_iter().collect();
+        samples.sort_by_key(|sample| sample.request_id);
+
+        let emitted = total_emitted.load(std::sync::atomic::Ordering::Relaxed);
+        let dropped_late = total_dropped_late.load(std::sync::atomic::Ordering::Relaxed);
+        let late_dropped_by_phase = late_drops_by_phase.into_inner().unwrap();
+        let terminal_error = Arc::try_unwrap(first_error)
+            .ok()
+            .and_then(|mutex| mutex.into_inner().ok())
+            .flatten();
+        if let Some(msg) = &terminal_error {
+            eprintln!("[lc] {msg}; pattern-c drivers stopped at deadline");
+        }
+        if let Err(error) = write_lc_driver_summary(
+            ctx,
+            LcPattern::C,
+            schedule.len(),
+            emitted,
+            dropped_late,
+            &late_dropped_by_phase,
+        ) {
+            eprintln!("[lc] WARN: failed to write LC driver summary: {error}");
+        }
+        eprintln!(
+            "[lc] driver exit: pattern={:?} vm={} scheduled={} emitted={} dropped_late={} metrics pipeline_window_per_connection={} samples_collected={}",
+            LcPattern::C,
+            ctx.scenario_vm_id,
+            schedule.len(),
+            emitted,
+            dropped_late,
+            window,
+            samples.len()
+        );
+
+        if let Some(msg) = terminal_error {
+            Err(WorkloadError::Other(msg))
+        } else if !schedule.is_empty() && emitted == 0 {
+            Err(WorkloadError::Other(format!(
+                "vm={} emitted zero Pattern C LC metrics for non-empty schedule",
+                ctx.scenario_vm_id
+            )))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Memory cap on the pre-generated interval schedule. At 8_000 qps over
@@ -239,6 +392,39 @@ const MAX_INTERVALS: usize = 1_000_000;
 const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(20);
 const PERSISTENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(200);
+const PATTERN_C_REPLY_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct PatternCSubmit {
+    host_submit_ns: u64,
+    host_submit_tsc: u64,
+    rtt_start: Instant,
+}
+
+struct PatternCConnState {
+    in_flight: usize,
+    writer_done: bool,
+    submits: HashMap<u32, PatternCSubmit>,
+}
+
+impl PatternCConnState {
+    fn new() -> Self {
+        Self {
+            in_flight: 0,
+            writer_done: false,
+            submits: HashMap::new(),
+        }
+    }
+}
+
+type PatternCConnShared = Arc<(Mutex<PatternCConnState>, Condvar)>;
+
+fn record_pattern_c_error(first_error: &Arc<Mutex<Option<String>>>, msg: String) {
+    let mut slot = first_error.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(msg);
+    }
+}
 
 fn cap_phase_counts(counts: &[usize], cap: usize) -> Vec<usize> {
     let total: usize = counts.iter().sum();
@@ -382,6 +568,7 @@ impl Workload for LcWorkload {
         let bin = match self.pattern {
             LcPattern::A => "lc_microservice_pattern_a",
             LcPattern::B => "lc_microservice_pattern_b",
+            LcPattern::C => "lc_microservice_pattern_c",
         };
         let path = guest_app_binary_path(bin);
         if path.exists() {
@@ -412,7 +599,11 @@ impl Workload for LcWorkload {
         let ports = self.ports();
         let pattern = self.pattern;
         let iterations_per_request = self.iterations_per_request;
-        let n_drivers = self.driver_concurrency.max(1);
+        let n_drivers = if matches!(pattern, LcPattern::C) {
+            PATTERN_C_CONNECTIONS
+        } else {
+            self.driver_concurrency.max(1)
+        };
         let mut partitions = partition_request_schedule(&schedule, n_drivers);
 
         // Use the orchestrator's shared sink rather than opening a
@@ -420,6 +611,18 @@ impl Workload for LcWorkload {
         // workload-metric emission.
         let sink = ctx.telemetry_sink.as_ref();
         let target_host = ctx.network_target_host.clone();
+
+        if matches!(pattern, LcPattern::C) {
+            return self.run_pattern_c(
+                ctx,
+                &schedule,
+                partitions,
+                ports,
+                iterations_per_request,
+                sink.cloned(),
+                target_host,
+            );
+        }
 
         let streams = preconnect_persistent_streams(&target_host, ports, n_drivers)?;
         ctx.mark_ready();
@@ -684,6 +887,51 @@ fn open_persistent_stream(host: &str, ports: &[u16]) -> Result<TcpStream, String
     Ok(stream)
 }
 
+fn open_persistent_stream_on_port(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| format!("invalid workload target {host}:{port}: {e}"))?;
+    let stream = TcpStream::connect_timeout(&addr, PERSISTENT_CONNECT_TIMEOUT)
+        .map_err(|e| format!("timeout connecting to {host}:{port}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+    Ok(stream)
+}
+
+fn preconnect_fixed_port_streams(
+    host: &str,
+    ports: &[u16],
+) -> Result<Vec<TcpStream>, WorkloadError> {
+    let mut streams = Vec::with_capacity(ports.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ports.len());
+        for (conn_idx, &port) in ports.iter().enumerate() {
+            handles.push(
+                scope.spawn(move || (conn_idx, port, open_persistent_stream_on_port(host, port))),
+            );
+        }
+        for handle in handles {
+            let (conn_idx, port, result) = handle
+                .join()
+                .map_err(|_| WorkloadError::Other("LC preconnect thread panicked".into()))?;
+            match result {
+                Ok(stream) => streams.push(stream),
+                Err(error) => {
+                    return Err(WorkloadError::Other(format!(
+                        "pattern-c conn-{conn_idx} port {port} initial connect: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(streams)
+}
+
 fn preconnect_persistent_streams(
     host: &str,
     ports: &[u16],
@@ -711,6 +959,240 @@ fn preconnect_persistent_streams(
         Ok(())
     })?;
     Ok(streams)
+}
+
+fn pattern_c_writer(
+    conn_idx: usize,
+    mut stream: TcpStream,
+    schedule: Vec<(u32, Duration)>,
+    ctx: &WorkloadContext,
+    driver_start: Instant,
+    deadline: Instant,
+    window: usize,
+    iterations: u32,
+    shared: PatternCConnShared,
+    total_dropped_late: &std::sync::atomic::AtomicU64,
+    late_drops_by_phase: &Mutex<BTreeMap<String, u64>>,
+    first_error: Arc<Mutex<Option<String>>>,
+) {
+    let (state_lock, state_cv) = &*shared;
+    let mut requests = schedule.into_iter();
+
+    'requests: while let Some((request_id, target_offset)) = requests.next() {
+        if should_stop(ctx, deadline) {
+            record_pattern_c_late_drop(ctx, target_offset, total_dropped_late, late_drops_by_phase);
+            for (_, remaining_offset) in requests {
+                record_pattern_c_late_drop(
+                    ctx,
+                    remaining_offset,
+                    total_dropped_late,
+                    late_drops_by_phase,
+                );
+            }
+            break 'requests;
+        }
+        let target = driver_start + target_offset;
+        let now = Instant::now();
+        if now < target {
+            sleep_with_flag(target.duration_since(now), ctx, deadline);
+        }
+
+        loop {
+            if should_stop(ctx, deadline) {
+                record_pattern_c_late_drop(
+                    ctx,
+                    target_offset,
+                    total_dropped_late,
+                    late_drops_by_phase,
+                );
+                for (_, remaining_offset) in requests {
+                    record_pattern_c_late_drop(
+                        ctx,
+                        remaining_offset,
+                        total_dropped_late,
+                        late_drops_by_phase,
+                    );
+                }
+                break 'requests;
+            }
+            let now = Instant::now();
+            if now > target && now.duration_since(target) > MAX_SCHEDULE_LAG {
+                record_pattern_c_late_drop(
+                    ctx,
+                    target_offset,
+                    total_dropped_late,
+                    late_drops_by_phase,
+                );
+                continue 'requests;
+            }
+
+            let state = state_lock.lock().unwrap();
+            if state.in_flight < window {
+                break;
+            }
+            let (_state, _) = state_cv
+                .wait_timeout(state, Duration::from_millis(1))
+                .unwrap();
+        }
+
+        let host_submit_ns = driver_start.elapsed().as_nanos() as u64;
+        let host_submit_tsc = read_host_tsc();
+        let submit = PatternCSubmit {
+            host_submit_ns,
+            host_submit_tsc,
+            rtt_start: Instant::now(),
+        };
+
+        {
+            let mut state = state_lock.lock().unwrap();
+            state.submits.insert(request_id, submit);
+            state.in_flight += 1;
+            state_cv.notify_all();
+        }
+
+        let mut header = [0u8; REQUEST_HEADER_LEN];
+        header[0..4].copy_from_slice(&iterations.to_le_bytes());
+        header[4..8].copy_from_slice(&request_id.to_le_bytes());
+        if let Err(error) = stream.write_all(&header).and_then(|_| stream.flush()) {
+            let mut state = state_lock.lock().unwrap();
+            state.submits.remove(&request_id);
+            state.in_flight = state.in_flight.saturating_sub(1);
+            state.writer_done = true;
+            state_cv.notify_all();
+            drop(state);
+            record_pattern_c_error(
+                &first_error,
+                format!("pattern-c conn-{conn_idx} request {request_id} send failed: {error}"),
+            );
+            return;
+        }
+    }
+
+    let drain_deadline = Instant::now() + PATTERN_C_REPLY_DRAIN_GRACE;
+    loop {
+        let state = state_lock.lock().unwrap();
+        if state.in_flight == 0 {
+            break;
+        }
+        let now = Instant::now();
+        if now >= drain_deadline {
+            let pending = state.in_flight;
+            drop(state);
+            record_pattern_c_error(
+                &first_error,
+                format!("pattern-c conn-{conn_idx} timed out draining {pending} in-flight replies"),
+            );
+            break;
+        }
+        let wait = drain_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(10));
+        let (_state, _) = state_cv.wait_timeout(state, wait).unwrap();
+    }
+
+    // Normal Pattern C shutdown is connection-local EOF, not the global
+    // sentinel. A sentinel on one connection flips the guest-wide shutdown
+    // flag and can stop other connection readers before their last in-flight
+    // request has spawned/replied.
+    let _ = stream.shutdown(Shutdown::Write);
+
+    let mut state = state_lock.lock().unwrap();
+    state.writer_done = true;
+    state_cv.notify_all();
+}
+
+fn record_pattern_c_late_drop(
+    ctx: &WorkloadContext,
+    target_offset: Duration,
+    total_dropped_late: &std::sync::atomic::AtomicU64,
+    late_drops_by_phase: &Mutex<BTreeMap<String, u64>>,
+) {
+    total_dropped_late.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let phase_name = phase_name_for_offset(&ctx.phase_plan, target_offset);
+    *late_drops_by_phase
+        .lock()
+        .unwrap()
+        .entry(phase_name)
+        .or_insert(0) += 1;
+}
+
+fn pattern_c_reader(
+    conn_idx: usize,
+    mut stream: TcpStream,
+    shared: PatternCConnShared,
+    sink: Option<Arc<dyn WorkloadMetricSink>>,
+    sample_tx: mpsc::Sender<RequestSample>,
+    total_emitted: &std::sync::atomic::AtomicU64,
+    driver_start: Instant,
+    first_error: Arc<Mutex<Option<String>>>,
+) {
+    let (state_lock, state_cv) = &*shared;
+
+    loop {
+        let mut reply = [0u8; PATTERN_C_REPLY_LEN];
+        match stream.read_exact(&mut reply) {
+            Ok(()) => {}
+            Err(error) => {
+                let state = state_lock.lock().unwrap();
+                let clean_shutdown = state.writer_done && state.in_flight == 0;
+                drop(state);
+                if !clean_shutdown {
+                    record_pattern_c_error(
+                        &first_error,
+                        format!("pattern-c conn-{conn_idx} read reply failed: {error}"),
+                    );
+                }
+                break;
+            }
+        }
+
+        let rid = u64::from_le_bytes(reply[0..8].try_into().unwrap()) as u32;
+        let _recv_tsc = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+        let worker_start_tsc = u64::from_le_bytes(reply[16..24].try_into().unwrap());
+        let compute_start_tsc = u64::from_le_bytes(reply[24..32].try_into().unwrap());
+        let compute_end_tsc = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+        let reply_done_tsc = u64::from_le_bytes(reply[40..48].try_into().unwrap());
+
+        let submit = {
+            let mut state = state_lock.lock().unwrap();
+            let submit = state.submits.remove(&rid);
+            state.in_flight = state.in_flight.saturating_sub(1);
+            state_cv.notify_all();
+            submit
+        };
+        let Some(submit) = submit else {
+            record_pattern_c_error(
+                &first_error,
+                format!("pattern-c conn-{conn_idx} unexpected reply id {rid}"),
+            );
+            continue;
+        };
+
+        let sample = RequestSample {
+            request_id: rid,
+            accept_tsc: worker_start_tsc,
+            compute_start_tsc,
+            compute_end_tsc,
+            reply_done_tsc,
+            host_submit_ns: submit.host_submit_ns,
+            host_reply_recv_ns: driver_start.elapsed().as_nanos() as u64,
+            host_submit_tsc: submit.host_submit_tsc,
+            rtt_ns: submit.rtt_start.elapsed().as_nanos() as u64,
+        };
+
+        if let Some(sink) = sink.as_ref() {
+            let metric = build_workload_metric(LcPattern::C, &sample);
+            if let Err(error) = sink.emit_metric(sample.host_submit_tsc, &metric) {
+                record_pattern_c_error(
+                    &first_error,
+                    format!("pattern-c conn-{conn_idx} sink emit failed: {error}"),
+                );
+                break;
+            }
+            total_emitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = sample_tx.send(sample);
+    }
 }
 
 /// Send one request/reply exchange over an already-connected persistent
@@ -806,6 +1288,9 @@ fn send_request_on_stream(
                 rtt_ns,
             }
         }
+        LcPattern::C => {
+            return Err("Pattern C uses the pipelined driver path".to_string());
+        }
     };
     Ok(sample)
 }
@@ -850,6 +1335,15 @@ fn build_workload_metric(pattern: LcPattern, sample: &RequestSample) -> Workload
             // reply_tsc      = reply_done_tsc
             submit_tsc: sample.accept_tsc,
             exec_start_tsc: sample.compute_start_tsc,
+            exec_end_tsc: sample.compute_end_tsc,
+            reply_tsc: sample.reply_done_tsc,
+        },
+        LcPattern::C => WorkloadMetric {
+            target: String::from("lc_c"),
+            query_id: sample.request_id,
+            rtt_ns: sample.rtt_ns,
+            submit_tsc: sample.host_submit_tsc,
+            exec_start_tsc: sample.accept_tsc,
             exec_end_tsc: sample.compute_end_tsc,
             reply_tsc: sample.reply_done_tsc,
         },
@@ -970,6 +1464,7 @@ fn write_lc_driver_summary(
         "pattern": match pattern {
             LcPattern::A => "a",
             LcPattern::B => "b",
+            LcPattern::C => "c",
         },
         "scheduled": scheduled,
         "emitted": emitted,
@@ -999,6 +1494,7 @@ mod tests {
             },
             iterations_per_request: DEFAULT_ITERATIONS_PER_REQUEST,
             driver_concurrency,
+            pipeline_window_per_connection: 16,
         }
     }
 
@@ -1061,6 +1557,7 @@ mod tests {
             },
             iterations_per_request: DEFAULT_ITERATIONS_PER_REQUEST,
             driver_concurrency: 2,
+            pipeline_window_per_connection: 16,
         };
         let plan = workload.load.effective_phase_plan(3);
         let schedule = workload.build_request_schedule(&plan, Duration::from_secs(3));
@@ -1148,6 +1645,28 @@ mod tests {
         assert_eq!(metric.exec_start_tsc, 200);
         assert_eq!(metric.exec_end_tsc, 400);
         assert_eq!(metric.reply_tsc, 500);
+    }
+
+    #[test]
+    fn pattern_c_metric_uses_host_submit_and_worker_start() {
+        let sample = RequestSample {
+            request_id: 9,
+            accept_tsc: 120,
+            compute_start_tsc: 130,
+            compute_end_tsc: 260,
+            reply_done_tsc: 300,
+            host_submit_ns: 0,
+            host_reply_recv_ns: 0,
+            host_submit_tsc: 77,
+            rtt_ns: 4567,
+        };
+
+        let metric = build_workload_metric(LcPattern::C, &sample);
+        assert_eq!(metric.target, "lc_c");
+        assert_eq!(metric.submit_tsc, 77);
+        assert_eq!(metric.exec_start_tsc, 120);
+        assert_eq!(metric.exec_end_tsc, 260);
+        assert_eq!(metric.reply_tsc, 300);
     }
 
     #[test]

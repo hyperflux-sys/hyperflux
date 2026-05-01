@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "name": "colocation-canonical-short-query-pattern-c",
+  "description": "Short colocation variant using LC Pattern C: four persistent pipelined connections with spawn-per-request guest workers. 12s warmup + 30s measured (10s baseline + 10s burst + 10s baseline), SF-0.01, Q1 only.",
+  "duration_s": 42,
+  "actuation_mode": "affinity",
+  "lc_pattern": "c",
+  "snapshot_root": "results/colocation-canonical-short-query-pattern-c",
+  "vms": [
+    {
+      "id": "lc",
+      "role": "latency_critical",
+      "vcpus_max": 10,
+      "memory_mb": 128,
+      "guaranteed_cores": 6,
+      "workload": "lc_microservice",
+      "compute_us": 100,
+      "slo_p99_us": 5000,
+      "driver_concurrency": 4,
+      "pipeline_window_per_connection": 16,
+      "load": {
+        "shape": "phased_step_function",
+        "seed": 42,
+        "phases": [
+          {
+            "name": "warmup_low",
+            "duration_s": 5,
+            "rate_qps": 500,
+            "measured": false,
+            "lc_pressure": false
+          },
+          {
+            "name": "warmup_high",
+            "duration_s": 5,
+            "rate_qps": 10000,
+            "measured": false,
+            "lc_pressure": false
+          },
+          {
+            "name": "settle_low",
+            "duration_s": 2,
+            "rate_qps": 500,
+            "measured": false,
+            "lc_pressure": false
+          },
+          {
+            "name": "pre",
+            "duration_s": 10,
+            "rate_qps": 500,
+            "measured": true,
+            "lc_pressure": false
+          },
+          {
+            "name": "burst",
+            "duration_s": 10,
+            "rate_qps": 10000,
+            "measured": true,
+            "lc_pressure": true
+          },
+          {
+            "name": "post",
+            "duration_s": 10,
+            "rate_qps": 500,
+            "measured": true,
+            "lc_pressure": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "be",
+      "role": "best_effort",
+      "vcpus_max": 4,
+      "memory_mb": 512,
+      "guaranteed_cores": 1,
+      "workload": "tpch_continuous",
+      "mode": "query_barrier",
+      "queries": ["q1"],
+      "sf": 0.01,
+      "dataset_dir_override": null
+    },
+    {
+      "id": "adv",
+      "role": "best_effort",
+      "vcpus_max": 2,
+      "memory_mb": 32,
+      "guaranteed_cores": 0,
+      "workload": "adversarial_donor",
+      "variant": "compute_bound"
+    }
+  ],
+  "telemetry": {
+    "file_name": "telemetry.jsonl",
+    "emit_workload_metrics": true,
+    "emit_harvest_events": true
+  }
+}

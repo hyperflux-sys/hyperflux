@@ -628,6 +628,7 @@ pub(crate) struct Thread {
     pub resume_kind: ThreadResumeKind,
     pub(crate) state: AtomicU8,
     pub(crate) handoff_busy: AtomicBool,
+    pub(crate) queued: AtomicBool,
     pub runnable_tsc: u64,
     pub stack_base: *mut u8,
     pub stack_size: usize,
@@ -643,6 +644,10 @@ pub(crate) struct Thread {
     pub placement: AtomicU8,
     pub pinned_vcpu: AtomicUsize,
     pub next: *mut Thread,
+    // Separate wait-queue linkage from run-queue linkage. Wait queues can
+    // retain stale entries across timeout/cancel races, so sharing `next`
+    // with scheduler run queues can corrupt runnable lists.
+    pub wait_next: *mut Thread,
     pub cancel_next: *mut Thread,
     pub sleep_next: *mut Thread,
     pub home_vcpu_hint: AtomicUsize,

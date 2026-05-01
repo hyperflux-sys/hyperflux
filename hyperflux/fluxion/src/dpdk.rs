@@ -57,10 +57,12 @@ pub struct DpdkBackend {
 impl DpdkBackend {
     pub fn init_af_packet(iface: &str) -> Result<Self, String> {
         let vdev = format!("--vdev=eth_af_packet0,iface={iface},framesz=2048,qpairs=1");
+        let file_prefix = format!("--file-prefix=hyperflux-{}", std::process::id());
         let args = [
             CString::new("fluxion-dpdk").unwrap(),
             CString::new("--no-pci").unwrap(),
             CString::new("--no-huge").unwrap(),
+            CString::new(file_prefix).unwrap(),
             CString::new(vdev).map_err(|e| e.to_string())?,
         ];
         let mut argv: Vec<*mut i8> = args.iter().map(|arg| arg.as_ptr() as *mut i8).collect();
