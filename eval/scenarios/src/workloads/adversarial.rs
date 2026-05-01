@@ -88,6 +88,7 @@ impl Workload for AdversarialWorkload {
     /// has nothing to drive.  Termination is handled by the orchestrator
     /// via `ApiCommand::Destroy` after this method returns.
     fn run(&mut self, ctx: &WorkloadContext) -> Result<(), WorkloadError> {
+        ctx.mark_ready();
         if self.elf_path.is_none() {
             eprintln!(
                 "[adversarial] vm={} skipping — ELF not available",
@@ -96,7 +97,10 @@ impl Workload for AdversarialWorkload {
             return Ok(());
         }
 
-        let deadline = Instant::now() + ctx.duration;
+        let Some(anchor) = ctx.wait_for_phase_start() else {
+            return Ok(());
+        };
+        let deadline = anchor.instant + ctx.duration;
         // Poll at 100 ms granularity — well under the ≤ 2 s shutdown budget.
         while Instant::now() < deadline && !ctx.stop_flag.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(100));

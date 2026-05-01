@@ -88,6 +88,11 @@ pub struct Manifest {
     /// file in structured form for offline analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
+    /// Runner-effective phase windows in host-TSC time. Warmup phases are
+    /// retained here and in raw artifacts, while evaluators use `measured`
+    /// to choose headline windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_windows: Option<Vec<PhaseWindow>>,
 }
 
 /// Post-boot mapping from the scenario-level VM id to the daemon-assigned
@@ -100,6 +105,18 @@ pub struct VmIdMapping {
     pub workload_kind: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseWindow {
+    pub name: String,
+    pub measured: bool,
+    pub lc_pressure: bool,
+    pub lc_rate_qps: Option<f64>,
+    pub start_offset_ns: u64,
+    pub end_offset_ns: u64,
+    pub start_tsc: u64,
+    pub end_tsc: u64,
+}
+
 /// Fields supplied by the scenario runner to [`finalize_manifest`].
 #[derive(Debug, Clone, Default)]
 pub struct FinalizeFields {
@@ -108,6 +125,7 @@ pub struct FinalizeFields {
     pub vm_ids: Option<Vec<VmIdMapping>>,
     pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
     pub tsc_frequency_hz_if_known: Option<u64>,
+    pub phase_windows: Option<Vec<PhaseWindow>>,
 }
 
 /// Rewrite `<snapshot_dir>/manifest.json` with the runner-effective
@@ -134,6 +152,9 @@ pub fn finalize_manifest(snapshot_dir: &Path, fields: FinalizeFields) -> io::Res
     }
     if fields.telemetry_summary.is_some() {
         manifest.telemetry_summary = fields.telemetry_summary;
+    }
+    if fields.phase_windows.is_some() {
+        manifest.phase_windows = fields.phase_windows;
     }
     if fields.tsc_frequency_hz_if_known.is_some() {
         manifest.host_topology.tsc_frequency_hz_if_known = fields.tsc_frequency_hz_if_known;
@@ -201,6 +222,7 @@ pub fn build_manifest(exp_config: serde_json::Value) -> io::Result<Manifest> {
         vm_ids: None,
         end_timestamp_iso8601: None,
         telemetry_summary: None,
+        phase_windows: None,
     })
 }
 

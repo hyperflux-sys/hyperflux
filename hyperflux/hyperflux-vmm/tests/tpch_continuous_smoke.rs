@@ -120,7 +120,8 @@ fn tpch_q1_continuous_drains_with_oversubscribed_workers() {
     assert_eq!(packet.query_kind, QUERY_KIND_Q1);
     assert!(
         !packet.records.is_empty(),
-        "continuous mode must emit at least one workload metric"
+        "continuous mode must emit at least one workload metric; serial:\n{}",
+        output.serial_output
     );
     assert!(packet.total_wall_tsc > 0);
 

@@ -24,8 +24,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -37,10 +37,13 @@ use hyperflux_vmm::VmNetConfig as HostVmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::vcpu::VCpu;
 
-use crate::config::{ActuationMode, LcPattern, Scenario, VmConfig, VmRole, WorkloadKind};
+use crate::config::{
+    ActuationMode, EffectivePhasePlan, LcPattern, Scenario, VmConfig, VmRole, WorkloadKind,
+};
 use crate::snapshot::{self, SnapshotError, SnapshotPaths};
 use crate::workloads::{
-    DefaultFactory, StubFactory, Workload, WorkloadContext, WorkloadError, WorkloadFactory,
+    DefaultFactory, PhaseStart, StubFactory, Workload, WorkloadContext, WorkloadError,
+    WorkloadFactory, WorkloadReadyNotifier,
 };
 
 /// Controls the top-level orchestration mode.
@@ -162,6 +165,15 @@ struct PacketVmAssignment {
 const PACKET_WORKLOAD_NETMASK: u32 = 0xffff_ff00;
 const PACKET_WORKLOAD_GATEWAY: u32 = 0;
 const PACKET_WORKLOAD_MIN_MEMORY_MB: usize = 128;
+const SCENARIO_PHASE_ZERO_DELAY: Duration = Duration::from_secs(1);
+const WORKLOAD_READY_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+struct PhaseClock {
+    zero_instant: Instant,
+    zero_tsc: u64,
+    windows: Vec<eval_snapshots::PhaseWindow>,
+}
 
 impl Orchestrator {
     /// Build an orchestrator for the given scenario. CLI overrides for
@@ -292,15 +304,15 @@ impl Orchestrator {
 
         // Noop mode: skip daemon + VMs entirely, still run drivers.
         // Full mode: daemon + per-VM create/boot/drive/destroy.
-        let (driver_results, vm_id_mappings) = match self.mode {
+        let (driver_results, vm_id_mappings, phase_windows) = match self.mode {
             RunMode::Noop => {
-                let results = run_noop_drivers(
+                let (results, phase_windows) = run_noop_drivers(
                     &self.scenario,
                     &paths,
                     self.lc_pattern,
                     self.actuation_mode,
                     adapters,
-                );
+                )?;
                 // In noop mode no VMs are booted — mappings reflect
                 // that so downstream evaluation can distinguish run modes.
                 let mappings = self
@@ -311,7 +323,7 @@ impl Orchestrator {
                         snapshot::vm_id_mapping(v.id.clone(), None, workload_kind_str(&v.workload))
                     })
                     .collect();
-                (results, mappings)
+                (results, mappings, phase_windows)
             }
             RunMode::Full => run_full_drivers(
                 &self.scenario,
@@ -325,8 +337,13 @@ impl Orchestrator {
         };
 
         // ── Step 8: finalize (flush, summary, manifest rewrite) ────
-        let counts =
-            snapshot::finalize(&paths, self.actuation_mode, self.lc_pattern, vm_id_mappings)?;
+        let counts = snapshot::finalize(
+            &paths,
+            self.actuation_mode,
+            self.lc_pattern,
+            vm_id_mappings,
+            Some(phase_windows),
+        )?;
         guard.disarm();
 
         let elapsed = started.elapsed();
@@ -352,6 +369,11 @@ fn build_context(
     snapshot_dir: &Path,
     telemetry_sink: Option<Arc<dyn WorkloadMetricSink>>,
     duration: Duration,
+    phase_plan: EffectivePhasePlan,
+    phase_zero_instant: Instant,
+    phase_zero_tsc: u64,
+    phase_start: PhaseStart,
+    ready_notifier: Option<WorkloadReadyNotifier>,
     stop_flag: Arc<AtomicBool>,
     lc_pattern: LcPattern,
     actuation_mode: ActuationMode,
@@ -362,12 +384,160 @@ fn build_context(
         scenario_vm_id: vm.id.clone(),
         role: vm.role,
         duration,
+        phase_plan,
+        phase_zero_instant,
+        phase_zero_tsc,
+        phase_start,
+        ready_notifier,
         stop_flag,
         snapshot_dir: snapshot_dir.to_path_buf(),
         telemetry_sink,
         lc_pattern,
         actuation_mode,
         network_target_host,
+    }
+}
+
+fn build_phase_clock_from_plan(plan: EffectivePhasePlan) -> Result<PhaseClock, OrchestratorError> {
+    let tsc_hz = calibrated_host_tsc_hz()?;
+    let anchor_instant = Instant::now();
+    let anchor_tsc = read_host_tsc();
+    let zero_instant = anchor_instant + SCENARIO_PHASE_ZERO_DELAY;
+    let zero_tsc = anchor_tsc.saturating_add(duration_to_cycles(SCENARIO_PHASE_ZERO_DELAY, tsc_hz));
+    let windows = phase_windows_from_plan(&plan, zero_tsc, tsc_hz);
+    Ok(PhaseClock {
+        zero_instant,
+        zero_tsc,
+        windows,
+    })
+}
+
+fn calibrated_host_tsc_hz() -> Result<u64, OrchestratorError> {
+    hyperflux_vmm::calibrated_host_tsc_khz()
+        .map_err(|e| OrchestratorError::Snapshot(SnapshotError::HostTsc(e)))?
+        .hz()
+        .ok_or_else(|| {
+            OrchestratorError::Snapshot(SnapshotError::HostTsc(
+                hyperflux_vmm::HostTscCalibrationError::Overflow,
+            ))
+        })
+}
+
+fn phase_windows_from_plan(
+    plan: &EffectivePhasePlan,
+    phase_zero_tsc: u64,
+    tsc_hz: u64,
+) -> Vec<eval_snapshots::PhaseWindow> {
+    plan.phases
+        .iter()
+        .map(|phase| eval_snapshots::PhaseWindow {
+            name: phase.name.clone(),
+            measured: phase.measured,
+            lc_pressure: phase.lc_pressure,
+            lc_rate_qps: phase.lc_rate_qps,
+            start_offset_ns: phase.start_offset_ns,
+            end_offset_ns: phase.end_offset_ns,
+            start_tsc: phase_zero_tsc
+                .saturating_add(nanos_to_cycles(phase.start_offset_ns, tsc_hz)),
+            end_tsc: phase_zero_tsc.saturating_add(nanos_to_cycles(phase.end_offset_ns, tsc_hz)),
+        })
+        .collect()
+}
+
+fn probe_phase_plan(duration: Duration) -> EffectivePhasePlan {
+    EffectivePhasePlan {
+        total_duration_s: duration.as_secs(),
+        phases: Vec::new(),
+    }
+}
+
+fn write_phase_windows(
+    paths: &SnapshotPaths,
+    phase_zero_tsc: u64,
+    windows: &[eval_snapshots::PhaseWindow],
+) -> Result<(), OrchestratorError> {
+    let raw_dir = paths.root.join("raw");
+    fs::create_dir_all(&raw_dir)?;
+    let value = serde_json::json!({
+        "schema_version": 1,
+        "phase_zero_tsc": phase_zero_tsc,
+        "phases": windows,
+    });
+    let bytes = serde_json::to_vec_pretty(&value)
+        .map_err(|e| OrchestratorError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+    fs::write(raw_dir.join("phase_windows.json"), bytes)?;
+    Ok(())
+}
+
+fn wait_for_workload_readiness(
+    slot_ids: &[String],
+    mut any_finished: impl FnMut() -> bool,
+    ready_rx: &mpsc::Receiver<String>,
+) -> Result<(), OrchestratorError> {
+    let expected = slot_ids.len();
+    let deadline = Instant::now() + WORKLOAD_READY_TIMEOUT;
+    let mut ready = std::collections::BTreeSet::new();
+    while ready.len() < expected {
+        if any_finished() {
+            return Err(OrchestratorError::Workload(WorkloadError::Other(
+                "workload driver exited before phase-zero readiness".to_string(),
+            )));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let missing: Vec<_> = slot_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|slot| !ready.contains(*slot))
+                .collect();
+            return Err(OrchestratorError::Workload(WorkloadError::Other(format!(
+                "timed out waiting for workload readiness before phase zero; missing={missing:?}"
+            ))));
+        }
+        let timeout = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        match ready_rx.recv_timeout(timeout) {
+            Ok(slot) => {
+                ready.insert(slot);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(OrchestratorError::Workload(WorkloadError::Other(
+                    "workload readiness channel disconnected before phase zero".to_string(),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn duration_to_cycles(duration: Duration, tsc_hz: u64) -> u64 {
+    let cycles = duration
+        .as_nanos()
+        .saturating_mul(tsc_hz as u128)
+        .checked_div(1_000_000_000)
+        .unwrap_or(0);
+    cycles.min(u64::MAX as u128) as u64
+}
+
+fn nanos_to_cycles(ns: u64, tsc_hz: u64) -> u64 {
+    let cycles = (ns as u128)
+        .saturating_mul(tsc_hz as u128)
+        .checked_div(1_000_000_000)
+        .unwrap_or(0);
+    cycles.min(u64::MAX as u128) as u64
+}
+
+#[inline]
+fn read_host_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
     }
 }
 
@@ -399,9 +569,18 @@ fn run_noop_drivers(
     lc_pattern: LcPattern,
     actuation_mode: ActuationMode,
     adapters: Vec<(String, Box<dyn Workload>)>,
-) -> Vec<(String, Result<(), String>)> {
+) -> Result<
+    (
+        Vec<(String, Result<(), String>)>,
+        Vec<eval_snapshots::PhaseWindow>,
+    ),
+    OrchestratorError,
+> {
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let duration = Duration::from_secs(scenario.duration_s);
+    let phase_plan = scenario.effective_phase_plan();
+    let duration = Duration::from_secs(phase_plan.total_duration_s);
+    let phase_start = PhaseStart::pending();
+    let (ready_tx, ready_rx) = mpsc::channel();
     let sink = adapter_sink(scenario, paths);
 
     let mut handles: Vec<(String, JoinHandle<Result<(), WorkloadError>>)> = Vec::new();
@@ -417,6 +596,14 @@ fn run_noop_drivers(
             &paths.root,
             sink.clone(),
             duration,
+            phase_plan.clone(),
+            Instant::now(),
+            read_host_tsc(),
+            phase_start.clone(),
+            Some(WorkloadReadyNotifier::new(
+                slot_id.clone(),
+                ready_tx.clone(),
+            )),
             stop_flag.clone(),
             lc_pattern,
             actuation_mode,
@@ -428,9 +615,20 @@ fn run_noop_drivers(
             .expect("spawn driver thread");
         handles.push((slot_id, handle));
     }
+    drop(ready_tx);
+
+    let slot_ids: Vec<String> = handles.iter().map(|(slot, _)| slot.clone()).collect();
+    wait_for_workload_readiness(
+        &slot_ids,
+        || handles.iter().any(|(_, handle)| handle.is_finished()),
+        &ready_rx,
+    )?;
+    let phase_clock = build_phase_clock_from_plan(phase_plan)?;
+    write_phase_windows(paths, phase_clock.zero_tsc, &phase_clock.windows)?;
+    phase_start.release(phase_clock.zero_instant, phase_clock.zero_tsc);
 
     // Wait for the scenario duration OR for any driver to error out.
-    let deadline = Instant::now() + duration;
+    let deadline = phase_clock.zero_instant + duration;
     while Instant::now() < deadline {
         if handles.iter().any(|(_, h)| h.is_finished()) {
             break;
@@ -440,7 +638,7 @@ fn run_noop_drivers(
     // Raise shutdown so any stragglers exit promptly.
     stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
 
-    handles
+    let results = handles
         .into_iter()
         .map(|(id, h)| {
             let res = h
@@ -449,7 +647,8 @@ fn run_noop_drivers(
                 .and_then(|inner| inner.map_err(|e| e.to_string()));
             (id, res)
         })
-        .collect()
+        .collect();
+    Ok((results, phase_clock.windows))
 }
 
 /// Drive adapters in full mode: connect to a Fluxion daemon (either
@@ -469,6 +668,7 @@ fn run_full_drivers(
     (
         Vec<(String, Result<(), String>)>,
         Vec<eval_snapshots::VmIdMapping>,
+        Vec<eval_snapshots::PhaseWindow>,
     ),
     OrchestratorError,
 > {
@@ -534,8 +734,11 @@ fn run_full_drivers(
 
     // ── Step 4: create + boot each VM; spawn driver threads ──────
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let duration = Duration::from_secs(scenario.duration_s);
     let sink = adapter_sink(scenario, paths);
+    let phase_plan = scenario.effective_phase_plan();
+    let duration = Duration::from_secs(phase_plan.total_duration_s);
+    let phase_start = PhaseStart::pending();
+    let (ready_tx, ready_rx) = mpsc::channel();
 
     let mut handles: Vec<(String, Option<usize>, JoinHandle<Result<(), WorkloadError>>)> =
         Vec::new();
@@ -585,6 +788,14 @@ fn run_full_drivers(
             &paths.root,
             sink.clone(),
             duration,
+            phase_plan.clone(),
+            Instant::now(),
+            read_host_tsc(),
+            phase_start.clone(),
+            Some(WorkloadReadyNotifier::new(
+                slot_id.clone(),
+                ready_tx.clone(),
+            )),
             stop_flag.clone(),
             lc_pattern,
             actuation_mode,
@@ -600,9 +811,20 @@ fn run_full_drivers(
             .expect("spawn driver thread");
         handles.push((slot_id, vm_id, handle));
     }
+    drop(ready_tx);
+
+    let slot_ids: Vec<String> = handles.iter().map(|(slot, _, _)| slot.clone()).collect();
+    wait_for_workload_readiness(
+        &slot_ids,
+        || handles.iter().any(|(_, _, handle)| handle.is_finished()),
+        &ready_rx,
+    )?;
+    let phase_clock = build_phase_clock_from_plan(phase_plan)?;
+    write_phase_windows(paths, phase_clock.zero_tsc, &phase_clock.windows)?;
+    phase_start.release(phase_clock.zero_instant, phase_clock.zero_tsc);
 
     // ── Step 5: wait for duration or early driver exit ────────────
-    let deadline = Instant::now() + duration;
+    let deadline = phase_clock.zero_instant + duration;
     while Instant::now() < deadline {
         if handles.iter().any(|(_, _, h)| h.is_finished()) {
             break;
@@ -654,7 +876,7 @@ fn run_full_drivers(
         None => eprintln!("[scenarios] external daemon left running — managed by upstream script"),
     }
 
-    Ok((driver_results, vm_id_mappings))
+    Ok((driver_results, vm_id_mappings, phase_clock.windows))
 }
 
 fn dump_vm_serial_on_driver_error(daemon: &DaemonTransport, slot_id: &str, vm_id: usize) {
@@ -702,6 +924,11 @@ fn maybe_create_and_boot(
         scenario_vm_id: vm.id.clone(),
         role: vm.role,
         duration,
+        phase_plan: probe_phase_plan(duration),
+        phase_zero_instant: Instant::now(),
+        phase_zero_tsc: read_host_tsc(),
+        phase_start: PhaseStart::released(Instant::now(), read_host_tsc()),
+        ready_notifier: None,
         stop_flag: Arc::new(AtomicBool::new(false)),
         snapshot_dir: PathBuf::new(),
         telemetry_sink: None,
@@ -1193,5 +1420,44 @@ impl Drop for IncompleteGuard {
                 eprintln!("[scenarios] WARN: failed to write INCOMPLETE sentinel: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LoadPhase, LoadShape};
+
+    #[test]
+    fn phase_windows_match_offsets_and_are_monotonic() {
+        let plan = LoadShape::PhasedStepFunction {
+            seed: 1,
+            phases: vec![
+                LoadPhase {
+                    name: "warmup".into(),
+                    duration_s: 2,
+                    rate_qps: 10.0,
+                    measured: false,
+                    lc_pressure: false,
+                },
+                LoadPhase {
+                    name: "measured".into(),
+                    duration_s: 3,
+                    rate_qps: 20.0,
+                    measured: true,
+                    lc_pressure: true,
+                },
+            ],
+        }
+        .effective_phase_plan(5);
+        let windows = phase_windows_from_plan(&plan, 1_000, 1_000_000_000);
+
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].start_tsc, 1_000);
+        assert_eq!(windows[0].end_tsc, 2_000_001_000);
+        assert_eq!(windows[1].start_tsc, windows[0].end_tsc);
+        assert_eq!(windows[1].end_tsc, 5_000_001_000);
+        assert!(windows[1].measured);
+        assert!(windows[1].lc_pressure);
     }
 }

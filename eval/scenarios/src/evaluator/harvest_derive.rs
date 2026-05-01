@@ -126,6 +126,22 @@ struct WorkInterval {
     end_tsc: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TscWindow {
+    start_tsc: u64,
+    end_tsc: u64,
+}
+
+impl TscWindow {
+    fn contains(self, tsc: u64) -> bool {
+        tsc >= self.start_tsc && tsc < self.end_tsc
+    }
+}
+
+fn in_measured_windows(tsc: u64, windows: &[TscWindow]) -> bool {
+    windows.iter().any(|window| window.contains(tsc))
+}
+
 impl WorkloadMetricRecord {
     /// Return the per-record timestamp for window-overlap checks:
     /// - `submit_tsc` for Pattern A targets (`lc_a*`).
@@ -182,6 +198,10 @@ struct DeriverContext {
     experiment_start_tsc: Option<u64>,
     /// Seconds from experiment start until LC step-function pressure releases.
     lc_pressure_release_after_s: Option<f64>,
+    /// Explicit measured windows from manifest.phase_windows.
+    measurement_windows: Vec<TscWindow>,
+    /// End of the last measured `lc_pressure=true` phase.
+    explicit_lc_pressure_release_tsc: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +276,7 @@ pub fn derive_enriched_events_with_tsc(
     let ctx = load_context(snapshot_dir);
     let telemetry_path = resolve_telemetry_path(snapshot_dir);
 
-    let (raw_harvests, workload_metrics, allocation_snapshots) = match telemetry_path {
+    let (mut raw_harvests, mut workload_metrics, mut allocation_snapshots) = match telemetry_path {
         Some(p) => load_telemetry_streams(&p)?,
         None => {
             eprintln!(
@@ -266,6 +286,25 @@ pub fn derive_enriched_events_with_tsc(
             (Vec::new(), Vec::new(), Vec::new())
         }
     };
+
+    if !ctx.measurement_windows.is_empty() {
+        let before_harvests = raw_harvests.len();
+        let before_metrics = workload_metrics.len();
+        let before_allocations = allocation_snapshots.len();
+        raw_harvests.retain(|h| in_measured_windows(h.harvest_start_tsc, &ctx.measurement_windows));
+        workload_metrics.retain(|m| in_measured_windows(m.window_ts(), &ctx.measurement_windows));
+        allocation_snapshots
+            .retain(|s| in_measured_windows(s.rdtsc_at_emit, &ctx.measurement_windows));
+        eprintln!(
+            "[snapshot-derive] measured-window filter: harvests {}→{}, workload_metrics {}→{}, allocation_snapshots {}→{}",
+            before_harvests,
+            raw_harvests.len(),
+            before_metrics,
+            workload_metrics.len(),
+            before_allocations,
+            allocation_snapshots.len()
+        );
+    }
 
     // If every harvest is stranded (or there are none), we can skip the freq
     // requirement and just pass everything through.
@@ -287,7 +326,7 @@ pub fn derive_enriched_events_with_tsc(
     // Index workload metrics by vm_id (owning VM) via target-prefix match.
     let metrics_by_vm = index_metrics_by_vm(&workload_metrics, &ctx.vm_target_prefixes);
     let allocations_by_vm = index_allocations_by_vm(&allocation_snapshots);
-    let lc_pressure_release_tsc = match (
+    let legacy_lc_pressure_release_tsc = match (
         ctx.experiment_start_tsc,
         ctx.lc_pressure_release_after_s,
         tsc_freq,
@@ -297,6 +336,9 @@ pub fn derive_enriched_events_with_tsc(
         }
         _ => None,
     };
+    let lc_pressure_release_tsc = ctx
+        .explicit_lc_pressure_release_tsc
+        .or(legacy_lc_pressure_release_tsc);
     let observed_lc_release_tsc = lc_pressure_release_tsc.and_then(|floor| {
         observed_lc_pressure_release_tsc(&allocations_by_vm, &ctx.lc_vm_ids, floor)
     });
@@ -868,6 +910,37 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
     }
     ctx.experiment_start_tsc = manifest.get("start_tsc").and_then(|v| v.as_u64());
 
+    if let Some(phases) = manifest.get("phase_windows").and_then(|v| v.as_array()) {
+        for phase in phases {
+            let measured = phase
+                .get("measured")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let start_tsc = phase.get("start_tsc").and_then(|v| v.as_u64());
+            let end_tsc = phase.get("end_tsc").and_then(|v| v.as_u64());
+            if let (true, Some(start), Some(end)) = (measured, start_tsc, end_tsc) {
+                if end > start {
+                    ctx.measurement_windows.push(TscWindow {
+                        start_tsc: start,
+                        end_tsc: end,
+                    });
+                }
+            }
+            let lc_pressure = phase
+                .get("lc_pressure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if measured && lc_pressure {
+                if let Some(end) = end_tsc {
+                    ctx.explicit_lc_pressure_release_tsc = Some(
+                        ctx.explicit_lc_pressure_release_tsc
+                            .map_or(end, |prev| prev.max(end)),
+                    );
+                }
+            }
+        }
+    }
+
     // Build vm_id -> workload_kind via vm_ids[] (authoritative).
     let vm_ids_arr = manifest
         .get("vm_ids")
@@ -1201,6 +1274,50 @@ mod tests {
         .unwrap();
     }
 
+    fn write_manifest_with_phase_windows(dir: &Path, tsc_freq: Option<u64>) {
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "host_topology": { "tsc_frequency_hz_if_known": tsc_freq },
+            "start_tsc": 0,
+            "phase_windows": [
+                {
+                    "name": "warmup",
+                    "measured": false,
+                    "lc_pressure": false,
+                    "lc_rate_qps": 10.0,
+                    "start_offset_ns": 0,
+                    "end_offset_ns": 100,
+                    "start_tsc": 0,
+                    "end_tsc": 100
+                },
+                {
+                    "name": "burst",
+                    "measured": true,
+                    "lc_pressure": true,
+                    "lc_rate_qps": 100.0,
+                    "start_offset_ns": 100,
+                    "end_offset_ns": 200,
+                    "start_tsc": 100,
+                    "end_tsc": 200
+                }
+            ],
+            "vm_ids": [
+                { "scenario_id": "lc",  "daemon_vm_id": 0, "workload_kind": "lc_microservice" },
+                { "scenario_id": "be",  "daemon_vm_id": 1, "workload_kind": "tpch_continuous" }
+            ],
+            "experiment_config": { "vms": [
+                { "id": "lc", "vcpus_max": 10 },
+                { "id": "be", "vcpus_max": 4 }
+            ] }
+        });
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
     fn write_telemetry(dir: &Path, jsonl: &str) {
         let raw = dir.join("raw");
         fs::create_dir_all(&raw).unwrap();
@@ -1268,6 +1385,23 @@ mod tests {
         let contents = fs::read_to_string(&path).expect("read");
         assert!(contents.contains("\"harvest_id\":7"));
         assert!(!contents.contains("recovery_not_detected_within_s"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn explicit_phase_windows_filter_warmup_harvests() {
+        let d = fresh_dir("phase-filter");
+        write_manifest_with_phase_windows(&d, Some(TEST_TSC_FREQ));
+        let jsonl = concat!(
+            "{\"kind\":\"harvest_event\",\"schema_version\":1,\"rdtsc_at_emit\":50,\"harvest_id\":1,\"harvest_start_tsc\":50,\"harvest_end_tsc\":51,\"recovery_point_tsc\":18446744073709551615,\"donor_vm_id\":0,\"recipient_vm_id\":2,\"donor_throughput_pre\":0,\"donor_throughput_post\":0,\"stall_count\":0,\"donor_throughput_during\":[0,0,0,0,0,0,0,0],\"cores_transferred\":1}\n",
+            "{\"kind\":\"harvest_event\",\"schema_version\":1,\"rdtsc_at_emit\":150,\"harvest_id\":2,\"harvest_start_tsc\":150,\"harvest_end_tsc\":151,\"recovery_point_tsc\":18446744073709551615,\"donor_vm_id\":0,\"recipient_vm_id\":2,\"donor_throughput_pre\":0,\"donor_throughput_post\":0,\"stall_count\":0,\"donor_throughput_during\":[0,0,0,0,0,0,0,0],\"cores_transferred\":1}\n",
+        );
+        write_telemetry(&d, jsonl);
+
+        let events = derive_enriched_events(&d).expect("derive");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].harvest_id, 2);
 
         let _ = fs::remove_dir_all(&d);
     }

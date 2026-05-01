@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "name": "colocation-canonical-short-query",
-  "description": "Short colocation variant using the semantic TPC-H Q1 continuous query-barrier donor. 30s total (10s baseline + 10s burst + 10s baseline), SF-0.01, Q1 only. This keeps the current partition-scan workload available while exercising movable barrier participants under configured_vcpus > initial active vCPUs.",
-  "duration_s": 30,
+  "description": "Short colocation variant using the semantic TPC-H Q1 continuous query-barrier donor. 12s warmup + 30s measured (10s baseline + 10s burst + 10s baseline), SF-0.01, Q1 only. This keeps the current partition-scan workload available while exercising movable barrier participants under configured_vcpus > initial active vCPUs.",
+  "duration_s": 42,
   "actuation_mode": "affinity",
   "lc_pattern": "a",
   "snapshot_root": "results/colocation-canonical-short-query",
@@ -18,14 +18,52 @@
       "slo_p99_us": 5000,
       "driver_concurrency": 11,
       "load": {
-        "shape": "step_function",
-        "rate_low_qps": 500,
-        "rate_high_qps": 10000,
-        "t_low_pre_s": 10,
-        "t_burst_s": 10,
-        "t_low_post_s": 10,
-        "t_tail_s": 0,
-        "seed": 42
+        "shape": "phased_step_function",
+        "seed": 42,
+        "phases": [
+          {
+            "name": "warmup_low",
+            "duration_s": 5,
+            "rate_qps": 500,
+            "measured": false,
+            "lc_pressure": false
+          },
+          {
+            "name": "warmup_high",
+            "duration_s": 5,
+            "rate_qps": 10000,
+            "measured": false,
+            "lc_pressure": false
+          },
+          {
+            "name": "settle_low",
+            "duration_s": 2,
+            "rate_qps": 500,
+            "measured": false,
+            "lc_pressure": false
+          },
+          {
+            "name": "pre",
+            "duration_s": 10,
+            "rate_qps": 500,
+            "measured": true,
+            "lc_pressure": false
+          },
+          {
+            "name": "burst",
+            "duration_s": 10,
+            "rate_qps": 10000,
+            "measured": true,
+            "lc_pressure": true
+          },
+          {
+            "name": "post",
+            "duration_s": 10,
+            "rate_qps": 500,
+            "measured": true,
+            "lc_pressure": false
+          }
+        ]
       }
     },
     {

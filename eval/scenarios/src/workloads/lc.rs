@@ -70,9 +70,12 @@
 //! 3. On scenario end, sends the shutdown sentinel on a separate
 //!    one-shot connection so the guest returns cleanly.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -80,7 +83,7 @@ use std::time::{Duration, Instant};
 use eval_lc_common::{RequestSample, poisson_intervals};
 use hyperflux_common::telemetry::WorkloadMetric;
 
-use crate::config::{LcPattern, LoadShape, VmConfig, WorkloadKind};
+use crate::config::{EffectivePhasePlan, LcPattern, LoadShape, VmConfig, WorkloadKind};
 use crate::workloads::{Workload, WorkloadContext, WorkloadError};
 
 /// Per-connection compute iteration count sent in every request header.
@@ -179,78 +182,47 @@ impl LcWorkload {
     /// driver starts sending requests, and are later split across driver
     /// threads. This keeps configured QPS as total offered load instead of
     /// multiplying it by `driver_concurrency`.
-    fn build_request_schedule(&self, duration: Duration) -> Vec<Duration> {
-        match &self.load {
-            LoadShape::Poisson { mean_qps, seed } => {
-                let count = ((duration.as_secs_f64() * *mean_qps).ceil() as usize).max(1);
-                let count = count.min(MAX_INTERVALS);
-                let intervals = poisson_intervals(*mean_qps, count, *seed);
-                scaled_offsets_from_intervals(intervals, Duration::ZERO, duration)
-            }
-            LoadShape::StepFunction {
-                rate_low_qps,
-                rate_high_qps,
-                t_low_pre_s,
-                t_burst_s,
-                t_low_post_s,
-                t_tail_s,
-                seed,
-            } => {
-                // Four-phase step function: pre(low) -> burst(high) ->
-                // post(low) -> tail(low). Each phase uses a derived seed
-                // so different phase-count configurations stay
-                // reproducible. Offsets are bounded to their phase so a
-                // burst cannot smear scheduled sends into the post-burst
-                // low-load window.
-                let pre = (*t_low_pre_s as f64 * *rate_low_qps).ceil() as usize;
-                let burst = (*t_burst_s as f64 * *rate_high_qps).ceil() as usize;
-                let post = (*t_low_post_s as f64 * *rate_low_qps).ceil() as usize;
-                let tail = (*t_tail_s as f64 * *rate_low_qps).ceil() as usize;
-                let [pre_c, burst_c, post_c, tail_c] =
-                    cap_phase_counts([pre, burst, post, tail], MAX_INTERVALS);
-
-                let mut out = Vec::with_capacity(pre_c + burst_c + post_c + tail_c);
-                let mut phase_start = Duration::ZERO;
-                append_phase_schedule(
-                    &mut out,
-                    phase_start,
-                    Duration::from_secs(*t_low_pre_s),
-                    *rate_low_qps,
-                    pre_c,
-                    *seed,
+    fn build_request_schedule(
+        &self,
+        phase_plan: &EffectivePhasePlan,
+        duration: Duration,
+    ) -> Vec<Duration> {
+        let base_seed = match &self.load {
+            LoadShape::StepFunction { seed, .. }
+            | LoadShape::Poisson { seed, .. }
+            | LoadShape::PhasedStepFunction { seed, .. } => *seed,
+        };
+        let counts: Vec<usize> = phase_plan
+            .phases
+            .iter()
+            .map(|phase| {
+                let phase_duration = duration_from_nanos(
+                    phase.end_offset_ns.saturating_sub(phase.start_offset_ns) as u128,
                 );
-                phase_start += Duration::from_secs(*t_low_pre_s);
-                append_phase_schedule(
-                    &mut out,
-                    phase_start,
-                    Duration::from_secs(*t_burst_s),
-                    *rate_high_qps,
-                    burst_c,
-                    seed.wrapping_add(1),
-                );
-                phase_start += Duration::from_secs(*t_burst_s);
-                append_phase_schedule(
-                    &mut out,
-                    phase_start,
-                    Duration::from_secs(*t_low_post_s),
-                    *rate_low_qps,
-                    post_c,
-                    seed.wrapping_add(2),
-                );
-                phase_start += Duration::from_secs(*t_low_post_s);
-                append_phase_schedule(
-                    &mut out,
-                    phase_start,
-                    Duration::from_secs(*t_tail_s),
-                    *rate_low_qps,
-                    tail_c,
-                    seed.wrapping_add(3),
-                );
-                out.retain(|offset| *offset < duration);
-                out.sort_unstable();
-                out
-            }
+                let rate = phase.lc_rate_qps.unwrap_or(0.0);
+                (phase_duration.as_secs_f64() * rate).ceil() as usize
+            })
+            .collect();
+        let capped = cap_phase_counts(&counts, MAX_INTERVALS);
+        let capacity = capped.iter().sum();
+        let mut out = Vec::with_capacity(capacity);
+        for (idx, (phase, &count)) in phase_plan.phases.iter().zip(capped.iter()).enumerate() {
+            let phase_start = duration_from_nanos(phase.start_offset_ns as u128);
+            let phase_duration = duration_from_nanos(
+                phase.end_offset_ns.saturating_sub(phase.start_offset_ns) as u128,
+            );
+            append_phase_schedule(
+                &mut out,
+                phase_start,
+                phase_duration,
+                phase.lc_rate_qps.unwrap_or(0.0),
+                count,
+                base_seed.wrapping_add(idx as u64),
+            );
         }
+        out.retain(|offset| *offset < duration);
+        out.sort_unstable();
+        out
     }
 }
 
@@ -265,25 +237,21 @@ const MAX_INTERVALS: usize = 1_000_000;
 /// backlog replayer: when the guest cannot keep up during a burst, stale burst
 /// sends do not leak for seconds into the following low-load phase.
 const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(20);
+const PERSISTENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Packet VMs need a little more post-boot slack than the legacy HostSocket
-/// path before host-side SYNs arrive. The request schedule starts after this
-/// grace, so offered-load phase timing remains relative to the actual driver
-/// start rather than to VM boot.
-const PACKET_STARTUP_GRACE: Duration = Duration::from_secs(1);
-
-fn cap_phase_counts(counts: [usize; 4], cap: usize) -> [usize; 4] {
+fn cap_phase_counts(counts: &[usize], cap: usize) -> Vec<usize> {
     let total: usize = counts.iter().sum();
     if total <= cap {
-        return counts;
+        return counts.to_vec();
     }
     if total == 0 || cap == 0 {
-        return [0; 4];
+        return vec![0; counts.len()];
     }
 
     let scale = cap as f64 / total as f64;
-    let mut scaled = [0usize; 4];
-    let mut remainders = [(0usize, 0.0f64); 4];
+    let mut scaled = vec![0usize; counts.len()];
+    let mut remainders = vec![(0usize, 0.0f64); counts.len()];
     let mut used = 0usize;
     for (idx, count) in counts.iter().copied().enumerate() {
         let raw = count as f64 * scale;
@@ -436,11 +404,11 @@ impl Workload for LcWorkload {
         // None), drain the duration honoring the stop flag so the
         // join+snapshot plumbing stays clean.
         if ctx.vm_id.is_none() {
+            ctx.mark_ready();
             return drain_idle(ctx);
         }
 
-        let schedule = self.build_request_schedule(ctx.duration);
-        let deadline = Instant::now() + ctx.duration;
+        let schedule = self.build_request_schedule(&ctx.phase_plan, ctx.duration);
         let ports = self.ports();
         let pattern = self.pattern;
         let iterations_per_request = self.iterations_per_request;
@@ -453,24 +421,16 @@ impl Workload for LcWorkload {
         let sink = ctx.telemetry_sink.as_ref();
         let target_host = ctx.network_target_host.clone();
 
-        // Brief pause so the guest has time to bind its listener before
-        // the first connect attempt races. Packet mode initializes a real
-        // guest TCP/IP stack and may boot alongside other Packet VMs, so it
-        // gets a slightly wider readiness grace than the legacy HostSocket
-        // smoke path. Honors stop_flag so shutdown stays prompt.
-        let startup_grace = if target_host == "127.0.0.1" {
-            Duration::from_millis(200)
-        } else {
-            PACKET_STARTUP_GRACE
-        };
-        sleep_with_flag(startup_grace, ctx, deadline);
-        if should_stop(ctx, deadline) {
+        let streams = preconnect_persistent_streams(&target_host, ports, n_drivers)?;
+        ctx.mark_ready();
+        let Some(anchor) = ctx.wait_for_phase_start() else {
             return Ok(());
-        }
-
-        let driver_start = Instant::now();
+        };
+        let driver_start = anchor.instant;
+        let deadline = driver_start + ctx.duration;
         let total_emitted = std::sync::atomic::AtomicU64::new(0);
         let total_dropped_late = std::sync::atomic::AtomicU64::new(0);
+        let late_drops_by_phase: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
         let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
         // Each driver thread owns ONE persistent TCP
@@ -482,31 +442,17 @@ impl Workload for LcWorkload {
         // needs. This design was introduced in
         // the harvest-policy tuning work.
         std::thread::scope(|scope| {
-            for t_idx in 0..n_drivers {
+            for (t_idx, mut stream) in streams.into_iter().enumerate() {
+                let t_idx = t_idx as u32;
                 let ctx_t = ctx.clone();
                 let schedule_t = std::mem::take(&mut partitions[t_idx as usize]);
                 let sink_t = sink.cloned();
                 let total_emitted = &total_emitted;
                 let total_dropped_late = &total_dropped_late;
+                let late_drops_by_phase = &late_drops_by_phase;
                 let first_error = &first_error;
                 let target_host_t = target_host.clone();
                 scope.spawn(move || {
-                    // Open the persistent connection up front. On failure
-                    // record the first error and exit this driver thread —
-                    // sibling threads keep running so the scenario produces
-                    // at least some metrics.
-                    let mut stream = match open_persistent_stream(&target_host_t, ports) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let mut slot = first_error.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(format!(
-                                    "driver-{t_idx} initial connect: {e}"
-                                ));
-                            }
-                            return;
-                        }
-                    };
                     if schedule_t.is_empty() {
                         while !should_stop(&ctx_t, deadline) {
                             sleep_with_flag(Duration::from_millis(50), &ctx_t, deadline);
@@ -523,6 +469,13 @@ impl Workload for LcWorkload {
                         } else if now.duration_since(target) > MAX_SCHEDULE_LAG {
                             total_dropped_late
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let phase_name =
+                                phase_name_for_offset(&ctx_t.phase_plan, target_offset);
+                            *late_drops_by_phase
+                                .lock()
+                                .unwrap()
+                                .entry(phase_name)
+                                .or_insert(0) += 1;
                             continue;
                         }
                         if should_stop(&ctx_t, deadline) {
@@ -619,9 +572,20 @@ impl Workload for LcWorkload {
 
         let emitted = total_emitted.load(std::sync::atomic::Ordering::Relaxed);
         let dropped_late = total_dropped_late.load(std::sync::atomic::Ordering::Relaxed);
+        let late_dropped_by_phase = late_drops_by_phase.into_inner().unwrap();
         let terminal_error = first_error.into_inner().unwrap();
         if let Some(msg) = &terminal_error {
             eprintln!("[lc] {msg}; remaining drivers stopped at deadline");
+        }
+        if let Err(error) = write_lc_driver_summary(
+            ctx,
+            pattern,
+            schedule.len(),
+            emitted,
+            dropped_late,
+            &late_dropped_by_phase,
+        ) {
+            eprintln!("[lc] WARN: failed to write LC driver summary: {error}");
         }
 
         // Best-effort shutdown sentinel. Failures are non-fatal — the
@@ -685,7 +649,14 @@ fn connect_any_with_timeout(
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .map_err(|e| format!("invalid workload target {host}:{port}: {e}"))?;
-            if let Ok(stream) = TcpStream::connect(addr) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let attempt_timeout = deadline
+                .saturating_duration_since(now)
+                .min(CONNECT_ATTEMPT_TIMEOUT);
+            if let Ok(stream) = TcpStream::connect_timeout(&addr, attempt_timeout) {
                 return Ok(stream);
             }
         }
@@ -703,7 +674,7 @@ fn connect_any_with_timeout(
 /// bound port, then set generous read/write timeouts so the driver can
 /// detect a stalled guest without blocking the scope's shutdown forever.
 fn open_persistent_stream(host: &str, ports: &[u16]) -> Result<TcpStream, String> {
-    let stream = connect_any_with_timeout(host, ports, Duration::from_secs(10))?;
+    let stream = connect_any_with_timeout(host, ports, PERSISTENT_CONNECT_TIMEOUT)?;
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -711,6 +682,35 @@ fn open_persistent_stream(host: &str, ports: &[u16]) -> Result<TcpStream, String
         .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("set_write_timeout: {e}"))?;
     Ok(stream)
+}
+
+fn preconnect_persistent_streams(
+    host: &str,
+    ports: &[u16],
+    n_drivers: u32,
+) -> Result<Vec<TcpStream>, WorkloadError> {
+    let mut streams = Vec::with_capacity(n_drivers as usize);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_drivers as usize);
+        for t_idx in 0..n_drivers {
+            handles.push(scope.spawn(move || (t_idx, open_persistent_stream(host, ports))));
+        }
+        for handle in handles {
+            let (t_idx, result) = handle
+                .join()
+                .map_err(|_| WorkloadError::Other("LC preconnect thread panicked".into()))?;
+            match result {
+                Ok(stream) => streams.push(stream),
+                Err(error) => {
+                    return Err(WorkloadError::Other(format!(
+                        "driver-{t_idx} initial connect: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(streams)
 }
 
 /// Send one request/reply exchange over an already-connected persistent
@@ -929,7 +929,10 @@ fn sleep_with_flag(dur: Duration, ctx: &WorkloadContext, deadline: Instant) {
 /// Idle wait when the orchestrator skipped VM creation (guest binary
 /// missing). Matches the `NoopWorkload` shutdown cadence.
 fn drain_idle(ctx: &WorkloadContext) -> Result<(), WorkloadError> {
-    let deadline = Instant::now() + ctx.duration;
+    let Some(anchor) = ctx.wait_for_phase_start() else {
+        return Ok(());
+    };
+    let deadline = anchor.instant + ctx.duration;
     while !should_stop(ctx, deadline) {
         thread::sleep(Duration::from_millis(50));
     }
@@ -938,6 +941,44 @@ fn drain_idle(ctx: &WorkloadContext) -> Result<(), WorkloadError> {
         ctx.scenario_vm_id
     );
     Ok(())
+}
+
+fn phase_name_for_offset(phase_plan: &EffectivePhasePlan, offset: Duration) -> String {
+    let ns = offset.as_nanos().min(u64::MAX as u128) as u64;
+    phase_plan
+        .phases
+        .iter()
+        .find(|phase| ns >= phase.start_offset_ns && ns < phase.end_offset_ns)
+        .map(|phase| phase.name.clone())
+        .unwrap_or_else(|| "<outside>".to_string())
+}
+
+fn write_lc_driver_summary(
+    ctx: &WorkloadContext,
+    pattern: LcPattern,
+    scheduled: usize,
+    emitted: u64,
+    dropped_late: u64,
+    late_dropped_by_phase: &BTreeMap<String, u64>,
+) -> std::io::Result<()> {
+    let raw_dir = ctx.snapshot_dir.join("raw");
+    fs::create_dir_all(&raw_dir)?;
+    let value = serde_json::json!({
+        "schema_version": 1,
+        "kind": "lc_driver_summary",
+        "scenario_vm_id": ctx.scenario_vm_id,
+        "pattern": match pattern {
+            LcPattern::A => "a",
+            LcPattern::B => "b",
+        },
+        "scheduled": scheduled,
+        "emitted": emitted,
+        "dropped_late": dropped_late,
+        "late_dropped_by_phase": late_dropped_by_phase,
+    });
+    let path = raw_dir.join(format!("lc-driver-summary-{}.json", ctx.scenario_vm_id));
+    let bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
+    fs::write(path, bytes)
 }
 
 #[cfg(test)]
@@ -964,7 +1005,8 @@ mod tests {
     #[test]
     fn step_schedule_counts_total_qps_once() {
         let workload = step_workload(8);
-        let schedule = workload.build_request_schedule(Duration::from_secs(5));
+        let plan = workload.load.effective_phase_plan(5);
+        let schedule = workload.build_request_schedule(&plan, Duration::from_secs(5));
 
         assert_eq!(
             schedule.len(),
@@ -991,6 +1033,52 @@ mod tests {
                 .filter(|t| **t >= Duration::from_secs(3) && **t < Duration::from_secs(5))
                 .count(),
             20
+        );
+    }
+
+    #[test]
+    fn phased_schedule_includes_warmup_before_measured_requests() {
+        let workload = LcWorkload {
+            pattern: LcPattern::A,
+            load: LoadShape::PhasedStepFunction {
+                seed: 9,
+                phases: vec![
+                    crate::config::LoadPhase {
+                        name: "warmup".into(),
+                        duration_s: 1,
+                        rate_qps: 10.0,
+                        measured: false,
+                        lc_pressure: false,
+                    },
+                    crate::config::LoadPhase {
+                        name: "measured".into(),
+                        duration_s: 2,
+                        rate_qps: 20.0,
+                        measured: true,
+                        lc_pressure: true,
+                    },
+                ],
+            },
+            iterations_per_request: DEFAULT_ITERATIONS_PER_REQUEST,
+            driver_concurrency: 2,
+        };
+        let plan = workload.load.effective_phase_plan(3);
+        let schedule = workload.build_request_schedule(&plan, Duration::from_secs(3));
+
+        assert_eq!(schedule.len(), 50);
+        assert_eq!(
+            schedule
+                .iter()
+                .filter(|t| **t < Duration::from_secs(1))
+                .count(),
+            10
+        );
+        assert_eq!(
+            schedule
+                .iter()
+                .filter(|t| **t >= Duration::from_secs(1))
+                .count(),
+            40
         );
     }
 
@@ -1064,7 +1152,7 @@ mod tests {
 
     #[test]
     fn cap_phase_counts_preserves_total_cap() {
-        let counts = cap_phase_counts([10, 30, 10, 0], 17);
+        let counts = cap_phase_counts(&[10, 30, 10, 0], 17);
         assert_eq!(counts.iter().sum::<usize>(), 17);
         assert!(
             counts[1] > counts[0],

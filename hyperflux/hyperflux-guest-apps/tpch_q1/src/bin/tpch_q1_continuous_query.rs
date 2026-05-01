@@ -26,13 +26,13 @@ use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
 use hyperflux_fluxos::sync::{Barrier, Mutex};
-use hyperflux_fluxos::{serial_println, spawn_closure, yield_now, JoinHandle};
+use hyperflux_fluxos::{JoinHandle, serial_println, spawn_closure, yield_now};
 
 use tpch_common::{
-    recv_exact, DrainHeader, PerQueryMetric, Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1,
-    SELFLOOP_DRAIN_MAGIC, SELFLOOP_DRAIN_SCHEMA_VERSION, STOP_DRAIN_OPCODE,
+    DrainHeader, PerQueryMetric, Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1, SELFLOOP_DRAIN_MAGIC,
+    SELFLOOP_DRAIN_SCHEMA_VERSION, STOP_DRAIN_OPCODE, recv_exact,
 };
-use tpch_q1::{load_dataset, merge_into, scan_chunk, AggAccum, Dataset, N_GROUPS};
+use tpch_q1::{AggAccum, Dataset, N_GROUPS, load_dataset, merge_into, scan_chunk};
 
 hyperflux_fluxos::entry!(main);
 
@@ -177,9 +177,7 @@ fn stop_listener_body(listener: TcpListener, shared: Arc<SharedState>) {
 
         serial_println!("tpch_q1_continuous_query: STOP opcode received");
         shared.stop_flag.store(true, Ordering::Release);
-        if !send_drain_packet(&shared, &stream, "listener") {
-            *shared.pending_drain_stream.lock() = Some(stream);
-        }
+        *shared.pending_drain_stream.lock() = Some(stream);
         return;
     }
 }
@@ -191,7 +189,8 @@ fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
 
     loop {
         if worker_id == 0 {
-            let should_stop = shared.stop_flag.load(Ordering::Acquire);
+            let should_stop =
+                shared.stop_flag.load(Ordering::Acquire) && !shared.metric_log.lock().is_empty();
             shared.round_stop.store(should_stop, Ordering::Release);
             if !should_stop {
                 let submit_tsc = read_tsc_serialized();
@@ -243,7 +242,7 @@ fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
 
 fn drain_to_host(shared: &SharedState) {
     if shared.drain_sent.load(Ordering::Acquire) {
-        serial_println!("tpch_q1_continuous_query: drain already completed by listener");
+        serial_println!("tpch_q1_continuous_query: drain already completed");
         return;
     }
 

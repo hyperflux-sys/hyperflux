@@ -11,6 +11,7 @@
 //!     "Validation rules" section. Violations surface as
 //!     [`ScenarioError`] pointing at the offending JSON key path.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -195,6 +196,275 @@ pub enum LoadShape {
         mean_qps: f64,
         seed: u64,
     },
+    PhasedStepFunction {
+        seed: u64,
+        phases: Vec<LoadPhase>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadPhase {
+    pub name: String,
+    pub duration_s: u64,
+    pub rate_qps: f64,
+    pub measured: bool,
+    pub lc_pressure: bool,
+}
+
+/// Runner-effective load timeline. Legacy step functions are translated into
+/// this form so all workloads and evaluators consume one clock contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectivePhasePlan {
+    pub total_duration_s: u64,
+    pub phases: Vec<EffectivePhase>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectivePhase {
+    pub name: String,
+    pub measured: bool,
+    pub lc_pressure: bool,
+    pub lc_rate_qps: Option<f64>,
+    pub start_offset_ns: u64,
+    pub end_offset_ns: u64,
+}
+
+impl Scenario {
+    pub fn effective_phase_plan(&self) -> EffectivePhasePlan {
+        self.vms
+            .iter()
+            .find_map(|vm| match &vm.workload {
+                WorkloadKind::LcMicroservice { load, .. } => {
+                    Some(load.effective_phase_plan(self.duration_s))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| EffectivePhasePlan {
+                total_duration_s: self.duration_s,
+                phases: vec![EffectivePhase {
+                    name: "run".to_string(),
+                    measured: true,
+                    lc_pressure: false,
+                    lc_rate_qps: None,
+                    start_offset_ns: 0,
+                    end_offset_ns: seconds_to_nanos(self.duration_s),
+                }],
+            })
+    }
+
+    fn requires_measured_lc_pressure_phase(&self) -> bool {
+        self.name.starts_with("colocation-canonical")
+    }
+}
+
+impl LoadShape {
+    pub fn effective_phase_plan(&self, total_duration_s: u64) -> EffectivePhasePlan {
+        let mut cursor_s = 0u64;
+        let mut phases = Vec::new();
+        match self {
+            Self::StepFunction {
+                rate_low_qps,
+                rate_high_qps,
+                t_low_pre_s,
+                t_burst_s,
+                t_low_post_s,
+                t_tail_s,
+                ..
+            } => {
+                push_effective_phase(
+                    &mut phases,
+                    &mut cursor_s,
+                    "pre",
+                    *t_low_pre_s,
+                    *rate_low_qps,
+                    true,
+                    false,
+                );
+                push_effective_phase(
+                    &mut phases,
+                    &mut cursor_s,
+                    "burst",
+                    *t_burst_s,
+                    *rate_high_qps,
+                    true,
+                    true,
+                );
+                push_effective_phase(
+                    &mut phases,
+                    &mut cursor_s,
+                    "post",
+                    *t_low_post_s,
+                    *rate_low_qps,
+                    true,
+                    false,
+                );
+                push_effective_phase(
+                    &mut phases,
+                    &mut cursor_s,
+                    "tail",
+                    *t_tail_s,
+                    *rate_low_qps,
+                    true,
+                    false,
+                );
+            }
+            Self::Poisson { mean_qps, .. } => {
+                push_effective_phase(
+                    &mut phases,
+                    &mut cursor_s,
+                    "poisson",
+                    total_duration_s,
+                    *mean_qps,
+                    true,
+                    false,
+                );
+            }
+            Self::PhasedStepFunction { phases: input, .. } => {
+                for phase in input {
+                    push_effective_phase(
+                        &mut phases,
+                        &mut cursor_s,
+                        &phase.name,
+                        phase.duration_s,
+                        phase.rate_qps,
+                        phase.measured,
+                        phase.lc_pressure,
+                    );
+                }
+            }
+        }
+        EffectivePhasePlan {
+            total_duration_s,
+            phases,
+        }
+    }
+}
+
+fn push_effective_phase(
+    phases: &mut Vec<EffectivePhase>,
+    cursor_s: &mut u64,
+    name: &str,
+    duration_s: u64,
+    rate_qps: f64,
+    measured: bool,
+    lc_pressure: bool,
+) {
+    let start_offset_ns = seconds_to_nanos(*cursor_s);
+    *cursor_s = cursor_s.saturating_add(duration_s);
+    let end_offset_ns = seconds_to_nanos(*cursor_s);
+    phases.push(EffectivePhase {
+        name: name.to_string(),
+        measured,
+        lc_pressure,
+        lc_rate_qps: Some(rate_qps),
+        start_offset_ns,
+        end_offset_ns,
+    });
+}
+
+fn seconds_to_nanos(seconds: u64) -> u64 {
+    seconds.saturating_mul(1_000_000_000)
+}
+
+fn validate_phased_step_function(
+    vm_id: &str,
+    phases: &[LoadPhase],
+    duration_s: u64,
+    require_lc_pressure: bool,
+) -> Result<(), ScenarioError> {
+    if phases.is_empty() {
+        return Err(ScenarioError::Validation {
+            key: format!("vms[id={}].load.phases", vm_id),
+            reason: "phased_step_function requires at least one phase".into(),
+        });
+    }
+
+    let mut seen = HashSet::new();
+    let mut sum = 0u64;
+    let mut measured_count = 0usize;
+    let mut measured_pressure_count = 0usize;
+    for phase in phases {
+        let name = phase.name.trim();
+        if name.is_empty() {
+            return Err(ScenarioError::Validation {
+                key: format!("vms[id={}].load.phases[*].name", vm_id),
+                reason: "phase names must be nonempty".into(),
+            });
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(ScenarioError::Validation {
+                key: format!("vms[id={}].load.phases[*].name", vm_id),
+                reason: format!("duplicate phase name '{}'", phase.name),
+            });
+        }
+        if phase.duration_s == 0 {
+            return Err(ScenarioError::Validation {
+                key: format!(
+                    "vms[id={}].load.phases[name={}].duration_s",
+                    vm_id, phase.name
+                ),
+                reason: "duration_s must be > 0".into(),
+            });
+        }
+        if !phase.rate_qps.is_finite() || !(phase.rate_qps > 0.0) {
+            return Err(ScenarioError::Validation {
+                key: format!(
+                    "vms[id={}].load.phases[name={}].rate_qps",
+                    vm_id, phase.name
+                ),
+                reason: format!("rate_qps ({}) must be finite and > 0", phase.rate_qps),
+            });
+        }
+        if phase.lc_pressure && !phase.measured {
+            return Err(ScenarioError::Validation {
+                key: format!(
+                    "vms[id={}].load.phases[name={}].lc_pressure",
+                    vm_id, phase.name
+                ),
+                reason: "lc_pressure phases must also be measured".into(),
+            });
+        }
+        if phase.measured {
+            measured_count += 1;
+            if phase.lc_pressure {
+                measured_pressure_count += 1;
+            }
+        }
+        sum = sum
+            .checked_add(phase.duration_s)
+            .ok_or_else(|| ScenarioError::Validation {
+                key: format!("vms[id={}].load.phases", vm_id),
+                reason: "phase durations overflow u64".into(),
+            })?;
+    }
+
+    if sum != duration_s {
+        return Err(ScenarioError::Validation {
+            key: format!("vms[id={}].load.phases", vm_id),
+            reason: format!(
+                "phased_step_function phases sum to {}, must equal duration_s={}",
+                sum, duration_s
+            ),
+        });
+    }
+    if measured_count == 0 {
+        return Err(ScenarioError::Validation {
+            key: format!("vms[id={}].load.phases[*].measured", vm_id),
+            reason: "at least one phase must set measured=true".into(),
+        });
+    }
+    if require_lc_pressure && measured_pressure_count != 1 {
+        return Err(ScenarioError::Validation {
+            key: format!("vms[id={}].load.phases[*].lc_pressure", vm_id),
+            reason: format!(
+                "canonical colocation scenarios require exactly one measured lc_pressure phase, found {}",
+                measured_pressure_count
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// `telemetry` block in the scenario JSON.
@@ -387,12 +657,20 @@ impl Scenario {
                         }
                     }
                     LoadShape::Poisson { mean_qps, .. } => {
-                        if !(*mean_qps > 0.0) {
+                        if !mean_qps.is_finite() || !(*mean_qps > 0.0) {
                             return Err(ScenarioError::Validation {
                                 key: format!("vms[id={}].load", vm.id),
                                 reason: format!("poisson mean_qps ({}) must be > 0", mean_qps),
                             });
                         }
+                    }
+                    LoadShape::PhasedStepFunction { phases, .. } => {
+                        validate_phased_step_function(
+                            &vm.id,
+                            phases,
+                            self.duration_s,
+                            self.requires_measured_lc_pressure_phase(),
+                        )?;
                     }
                 },
                 WorkloadKind::TpchContinuous { queries, sf, .. } => {
@@ -477,6 +755,8 @@ mod tests {
     const CANONICAL: &str = include_str!("../colocation-canonical.json");
     const SHORT: &str = include_str!("../colocation-canonical-short.json");
     const SHORT_QUERY: &str = include_str!("../colocation-canonical-short-query.json");
+    const LARGE_PHASE_QUERY: &str =
+        include_str!("../colocation-canonical-short-query_large_phase.json");
 
     #[test]
     fn canonical_parses() {
@@ -512,6 +792,24 @@ mod tests {
     }
 
     #[test]
+    fn large_phase_query_parses_and_builds_measured_windows() {
+        let s: Scenario =
+            serde_json::from_str(LARGE_PHASE_QUERY).expect("large phase JSON must parse");
+        s.validate().expect("large phase must validate");
+        assert_eq!(s.duration_s, 42);
+        let plan = s.effective_phase_plan();
+        assert_eq!(plan.total_duration_s, 42);
+        assert_eq!(plan.phases.len(), 6);
+        assert_eq!(plan.phases[0].name, "warmup_low");
+        assert!(!plan.phases[0].measured);
+        assert_eq!(plan.phases[3].name, "pre");
+        assert!(plan.phases[3].measured);
+        assert_eq!(plan.phases[4].name, "burst");
+        assert!(plan.phases[4].lc_pressure);
+        assert_eq!(plan.phases[5].end_offset_ns, 42_000_000_000);
+    }
+
+    #[test]
     fn tpch_continuous_mode_defaults_to_partition_scan() {
         let s: Scenario = serde_json::from_str(SHORT).expect("short parses");
         let be = s.vms.iter().find(|v| v.id == "be").expect("be VM");
@@ -537,6 +835,68 @@ mod tests {
             ScenarioError::Validation { key, .. } => assert!(key.contains("load")),
             _ => panic!("expected Validation error"),
         }
+    }
+
+    #[test]
+    fn phased_step_rejects_bad_phase_shapes() {
+        let mut duplicate: Scenario = serde_json::from_str(LARGE_PHASE_QUERY).unwrap();
+        let WorkloadKind::LcMicroservice { load, .. } = &mut duplicate.vms[0].workload else {
+            panic!("lc workload");
+        };
+        let LoadShape::PhasedStepFunction { phases, .. } = load else {
+            panic!("phased load");
+        };
+        phases[1].name = phases[0].name.clone();
+        assert!(duplicate.validate().is_err());
+
+        let mut zero_duration: Scenario = serde_json::from_str(LARGE_PHASE_QUERY).unwrap();
+        let WorkloadKind::LcMicroservice { load, .. } = &mut zero_duration.vms[0].workload else {
+            panic!("lc workload");
+        };
+        let LoadShape::PhasedStepFunction { phases, .. } = load else {
+            panic!("phased load");
+        };
+        phases[0].duration_s = 0;
+        assert!(zero_duration.validate().is_err());
+
+        let mut bad_total: Scenario = serde_json::from_str(LARGE_PHASE_QUERY).unwrap();
+        let WorkloadKind::LcMicroservice { load, .. } = &mut bad_total.vms[0].workload else {
+            panic!("lc workload");
+        };
+        let LoadShape::PhasedStepFunction { phases, .. } = load else {
+            panic!("phased load");
+        };
+        phases[0].duration_s += 1;
+        assert!(bad_total.validate().is_err());
+
+        let mut bad_rate: Scenario = serde_json::from_str(LARGE_PHASE_QUERY).unwrap();
+        let WorkloadKind::LcMicroservice { load, .. } = &mut bad_rate.vms[0].workload else {
+            panic!("lc workload");
+        };
+        let LoadShape::PhasedStepFunction { phases, .. } = load else {
+            panic!("phased load");
+        };
+        phases[0].rate_qps = 0.0;
+        assert!(bad_rate.validate().is_err());
+    }
+
+    #[test]
+    fn canonical_phased_requires_one_measured_pressure_phase_but_generic_does_not() {
+        let mut s: Scenario = serde_json::from_str(LARGE_PHASE_QUERY).unwrap();
+        let WorkloadKind::LcMicroservice { load, .. } = &mut s.vms[0].workload else {
+            panic!("lc workload");
+        };
+        let LoadShape::PhasedStepFunction { phases, .. } = load else {
+            panic!("phased load");
+        };
+        for phase in phases {
+            phase.lc_pressure = false;
+        }
+        assert!(s.validate().is_err());
+
+        s.name = "generic-phased".to_string();
+        s.validate()
+            .expect("generic phased scenarios may omit pressure marker");
     }
 
     #[test]

@@ -30,9 +30,9 @@
 //!   bind 9093 (listener uThread, t=0)
 //!   connect(9093) ───────────▶ accept() returns stream
 //!   send [STOP_DRAIN_OPCODE] ▶ recv_exact(1B), set stop_flag
-//!                              listener snapshots + drains metrics
-//!                              workers break out after current partition
-//!                              worker_0 joins peers
+//!                              workers break out after at least one
+//!                              completed metric exists
+//!                              worker_0 joins peers and drains metrics
 //!   ◀── DrainHeader (32B) ─── (schema_version = 2)
 //!   ◀── PerQueryMetric × R ── (32B each)
 //!   close ◀── stream drop ─── main returns; VM halts
@@ -87,9 +87,7 @@ struct SharedState {
     /// sends the stop opcode. `None` until then.
     pending_drain_stream: Mutex<Option<TcpStream>>,
 
-    /// Set after any uThread successfully writes the drain packet. The
-    /// listener is the primary drainer so host observability does not depend
-    /// on worker_0 being scheduled after STOP under elastic parking.
+    /// Set after any uThread successfully writes the drain packet.
     drain_sent: AtomicBool,
 
     /// Wall-clock TSC at start of `main()`, used to fill
@@ -200,10 +198,9 @@ fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> 
 ///
 /// 1. `accept()` — blocks until host connects.
 /// 2. `recv_exact(1)` — reads the 1-byte opcode.
-/// 3. If opcode == [`STOP_DRAIN_OPCODE`], set `stop_flag` and write a bounded
-///    snapshot of completed metrics. Otherwise close + exit.
-/// 4. Exit. Worker_0 still joins peer workers before guest shutdown, but host
-///    drain observability no longer depends on that scheduling path.
+/// 3. If opcode == [`STOP_DRAIN_OPCODE`], set `stop_flag` and stash the
+///    stream for the post-worker drain. Otherwise close + exit.
+/// 4. Exit. Worker_0 joins peer workers before writing the drain snapshot.
 fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
     serial_println!(
         "tpch_q1_continuous: listener bound on :{} — awaiting host connect",
@@ -237,14 +234,7 @@ fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
     // workers' Acquire load at the next partition boundary.
     shared.stop_flag.store(true, Ordering::Release);
 
-    // Waiting for worker_0 to re-run after STOP is fragile under zero-core
-    // elastic parking: Packet RX can wake the VM just enough to accept the
-    // control byte, then local worker joins may be delayed by the allocator.
-    // Snapshotting here gives the host a deterministic drain packet while
-    // workers still exit cleanly.
-    if !send_drain_packet(&shared, &stream, "listener") {
-        *shared.pending_drain_stream.lock() = Some(stream);
-    }
+    *shared.pending_drain_stream.lock() = Some(stream);
     // Listener exits — its job is done.
 }
 
@@ -263,7 +253,9 @@ fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
     let end_row = core::cmp::min(start_row + rows_per_worker, shared.ds.rows);
 
     loop {
-        if shared.stop_flag.load(Ordering::Acquire) {
+        if shared.stop_flag.load(Ordering::Acquire)
+            && shared.seq_counter.load(Ordering::Acquire) > 0
+        {
             break;
         }
 
@@ -293,7 +285,7 @@ fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
 /// (defensive — should not happen in normal scenarios).
 fn drain_to_host(shared: &SharedState) {
     if shared.drain_sent.load(Ordering::Acquire) {
-        serial_println!("tpch_q1_continuous: drain already completed by listener");
+        serial_println!("tpch_q1_continuous: drain already completed");
         return;
     }
 

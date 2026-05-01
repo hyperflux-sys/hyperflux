@@ -113,6 +113,7 @@ pub fn finalize(
     actuation_mode: ActuationMode,
     lc_pattern: LcPattern,
     vm_ids: Vec<VmIdMapping>,
+    phase_windows: Option<Vec<eval_snapshots::PhaseWindow>>,
 ) -> Result<BTreeMap<String, u64>, SnapshotError> {
     // Step 1: flush the shared sink. Best-effort — the Mutex
     // serialization inside FileSink guarantees every completed emit
@@ -141,6 +142,7 @@ pub fn finalize(
             vm_ids: Some(vm_ids),
             telemetry_summary: Some(counts.clone()),
             tsc_frequency_hz_if_known: Some(host_tsc_hz),
+            phase_windows,
         },
     )
     .map_err(SnapshotError::Io)?;

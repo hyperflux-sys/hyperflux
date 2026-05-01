@@ -167,10 +167,14 @@ impl Workload for TpchWorkload {
     }
 
     fn run(&mut self, ctx: &WorkloadContext) -> Result<(), WorkloadError> {
+        ctx.mark_ready();
         // Orchestrator skipped VM creation (no ELF or no dataset).
         if ctx.vm_id.is_none() {
             return drain_idle(ctx);
         }
+        let Some(anchor) = ctx.wait_for_phase_start() else {
+            return Ok(());
+        };
 
         // Schema v2: the guest listener binds 9093 at boot and
         // blocks on accept() for the entire scenario. Host owns the
@@ -182,13 +186,14 @@ impl Workload for TpchWorkload {
         // host has to issue Stop"; the guest itself does not have a
         // deadline. Grace covers orchestrator shutdown + drain RTT.
         let stop_grace = Duration::from_secs(30);
-        let connect_budget = ctx.duration + stop_grace;
-        let deadline = Instant::now() + ctx.duration + Duration::from_secs(45);
+        let run_deadline = anchor.instant + ctx.duration;
+        let connect_deadline = run_deadline + stop_grace;
+        let deadline = run_deadline + Duration::from_secs(45);
 
         let drain_result = match connect_when_stop(
             &ctx.stop_flag,
-            ctx.duration,
-            connect_budget,
+            run_deadline,
+            connect_deadline,
             &ctx.network_target_host,
         ) {
             Some(mut stream) => {
@@ -289,14 +294,10 @@ fn continuous_binary_name(mode: TpchContinuousMode) -> &'static str {
 /// connection is established.
 fn connect_when_stop(
     stop_flag: &std::sync::atomic::AtomicBool,
-    duration: Duration,
-    connect_budget: Duration,
+    duration_deadline: Instant,
+    budget_deadline: Instant,
     host: &str,
 ) -> Option<std::net::TcpStream> {
-    let start = Instant::now();
-    let duration_deadline = start + duration;
-    let budget_deadline = start + connect_budget;
-
     // Phase 1: wait for the host-side stop signal or the duration
     // budget to elapse. This replaces the schema-v1 "wait for guest to
     // open its listener" loop — in schema v2 the listener is already up.
@@ -342,7 +343,10 @@ fn connect_drain_to(host: &str, port: u16, timeout: Duration) -> Option<std::net
 /// Idle wait when the orchestrator skipped VM creation (ELF or
 /// dataset missing).  Matches the LC / NoopWorkload shutdown cadence.
 fn drain_idle(ctx: &WorkloadContext) -> Result<(), WorkloadError> {
-    let deadline = Instant::now() + ctx.duration;
+    let Some(anchor) = ctx.wait_for_phase_start() else {
+        return Ok(());
+    };
+    let deadline = anchor.instant + ctx.duration;
     while !ctx.stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
     }

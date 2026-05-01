@@ -123,7 +123,8 @@ fn tpch_q1_continuous_query_drains_full_query_metrics() {
     assert_eq!(packet.query_kind, QUERY_KIND_Q1);
     assert!(
         !packet.records.is_empty(),
-        "continuous-query mode must emit at least one full-query metric"
+        "continuous-query mode must emit at least one full-query metric; serial:\n{}",
+        output.serial_output
     );
     assert!(packet.total_wall_tsc > 0);
 

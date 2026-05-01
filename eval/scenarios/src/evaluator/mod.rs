@@ -48,6 +48,7 @@ pub mod throughput;
 pub mod recovery;
 pub mod attribution;
 pub mod harvest_derive;
+pub mod phase_summary;
 
 use std::collections::HashMap;
 use std::fs;

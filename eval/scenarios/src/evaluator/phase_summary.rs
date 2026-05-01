@@ -1,0 +1,521 @@
+//! Phase-binned scenario summary.
+//!
+//! `phase_windows` make warmup and measurement boundaries explicit. This module
+//! keeps the raw telemetry intact but writes derived summaries where each record
+//! is binned by host-TSC phase windows.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManifestPhaseWindow {
+    name: String,
+    measured: bool,
+    lc_pressure: bool,
+    lc_rate_qps: Option<f64>,
+    start_offset_ns: u64,
+    end_offset_ns: u64,
+    start_tsc: u64,
+    end_tsc: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct PhaseSummaryFile {
+    schema_version: u32,
+    phases: Vec<PhaseSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct PhaseSummary {
+    name: String,
+    measured: bool,
+    lc_pressure: bool,
+    lc_rate_qps: Option<f64>,
+    start_offset_ns: u64,
+    end_offset_ns: u64,
+    start_tsc: u64,
+    end_tsc: u64,
+    lc: LcSummary,
+    be: BeSummary,
+    allocations: BTreeMap<String, CoreSummary>,
+    harvests: HarvestSummary,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct LcSummary {
+    samples: u64,
+    p50_rtt_ns: Option<u64>,
+    p99_rtt_ns: Option<u64>,
+    p999_rtt_ns: Option<u64>,
+    max_rtt_ns: Option<u64>,
+    late_dropped: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct BeSummary {
+    samples: u64,
+    throughput_qps: f64,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct CoreSummary {
+    samples: u64,
+    avg_active_cores: f64,
+    max_active_cores: u32,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct HarvestSummary {
+    total: u64,
+    real: u64,
+    stranded: u64,
+}
+
+#[derive(Debug, Default)]
+struct PhaseAccumulator {
+    lc_rtt_ns: Vec<u64>,
+    lc_late_dropped: u64,
+    be_samples: u64,
+    core_samples: BTreeMap<u32, Vec<u32>>,
+    harvest_total: u64,
+    harvest_real: u64,
+    harvest_stranded: u64,
+}
+
+pub fn write_phase_summary(snapshot_dir: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let phases = load_phase_windows(snapshot_dir)?;
+    if phases.is_empty() {
+        return Ok(None);
+    }
+
+    let mut accumulators: Vec<PhaseAccumulator> =
+        phases.iter().map(|_| PhaseAccumulator::default()).collect();
+    if let Some(telemetry_path) = resolve_telemetry_path(snapshot_dir) {
+        scan_telemetry(&telemetry_path, &phases, &mut accumulators)?;
+    }
+    scan_lc_driver_summaries(snapshot_dir, &phases, &mut accumulators)?;
+
+    let summaries: Vec<PhaseSummary> = phases
+        .iter()
+        .zip(accumulators)
+        .map(|(phase, accumulator)| summarize_phase(phase, accumulator))
+        .collect();
+    let file = PhaseSummaryFile {
+        schema_version: 1,
+        phases: summaries,
+    };
+
+    let derived = snapshot_dir.join("derived");
+    fs::create_dir_all(&derived)?;
+    let json_path = derived.join("phase-summary.json");
+    let md_path = derived.join("phase-summary.md");
+    let json =
+        serde_json::to_vec_pretty(&file).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    fs::write(&json_path, json)?;
+    fs::write(&md_path, render_markdown(&file))?;
+    Ok(Some((json_path, md_path)))
+}
+
+fn load_phase_windows(snapshot_dir: &Path) -> io::Result<Vec<ManifestPhaseWindow>> {
+    let manifest_path = snapshot_dir.join("manifest.json");
+    let text = fs::read_to_string(&manifest_path)?;
+    let manifest: Value =
+        serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let Some(phases) = manifest.get("phase_windows") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value(phases.clone())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn scan_telemetry(
+    path: &Path,
+    phases: &[ManifestPhaseWindow],
+    accumulators: &mut [PhaseAccumulator],
+) -> io::Result<()> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match value.get("kind").and_then(|v| v.as_str()) {
+            Some("workload_metric") => bin_workload_metric(&value, phases, accumulators),
+            Some("allocation_snapshot") => bin_allocation_snapshot(&value, phases, accumulators),
+            Some("harvest_event") => bin_harvest_event(&value, phases, accumulators),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn scan_lc_driver_summaries(
+    snapshot_dir: &Path,
+    phases: &[ManifestPhaseWindow],
+    accumulators: &mut [PhaseAccumulator],
+) -> io::Result<()> {
+    let raw = snapshot_dir.join("raw");
+    let entries = match fs::read_dir(&raw) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("lc-driver-summary-") || !name.ends_with(".json") {
+            continue;
+        }
+        let bytes = fs::read(entry.path())?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let Some(by_phase) = value
+            .get("late_dropped_by_phase")
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        for (phase_name, count) in by_phase {
+            let Some(count) = count.as_u64() else {
+                continue;
+            };
+            if let Some(idx) = phases.iter().position(|phase| phase.name == *phase_name) {
+                accumulators[idx].lc_late_dropped =
+                    accumulators[idx].lc_late_dropped.saturating_add(count);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bin_workload_metric(
+    value: &Value,
+    phases: &[ManifestPhaseWindow],
+    accumulators: &mut [PhaseAccumulator],
+) {
+    let Some(target) = value.get("target").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let tsc = workload_metric_tsc(value, target);
+    let Some(idx) = phase_index(phases, tsc) else {
+        return;
+    };
+    if target.starts_with("lc_") {
+        if let Some(rtt_ns) = value.get("rtt_ns").and_then(|v| v.as_u64()) {
+            accumulators[idx].lc_rtt_ns.push(rtt_ns);
+        }
+    } else if target.starts_with('q') {
+        accumulators[idx].be_samples = accumulators[idx].be_samples.saturating_add(1);
+    }
+}
+
+fn bin_allocation_snapshot(
+    value: &Value,
+    phases: &[ManifestPhaseWindow],
+    accumulators: &mut [PhaseAccumulator],
+) {
+    let Some(tsc) = value.get("rdtsc_at_emit").and_then(|v| v.as_u64()) else {
+        return;
+    };
+    let Some(idx) = phase_index(phases, tsc) else {
+        return;
+    };
+    let Some(vm_id) = value
+        .get("vm_id")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+    else {
+        return;
+    };
+    let Some(active) = value
+        .get("active_core_count")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+    else {
+        return;
+    };
+    accumulators[idx]
+        .core_samples
+        .entry(vm_id)
+        .or_default()
+        .push(active);
+}
+
+fn bin_harvest_event(
+    value: &Value,
+    phases: &[ManifestPhaseWindow],
+    accumulators: &mut [PhaseAccumulator],
+) {
+    let Some(tsc) = value.get("harvest_start_tsc").and_then(|v| v.as_u64()) else {
+        return;
+    };
+    let Some(idx) = phase_index(phases, tsc) else {
+        return;
+    };
+    accumulators[idx].harvest_total = accumulators[idx].harvest_total.saturating_add(1);
+    let donor = value
+        .get("donor_vm_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(u32::MAX as u64);
+    if donor == u32::MAX as u64 {
+        accumulators[idx].harvest_stranded = accumulators[idx].harvest_stranded.saturating_add(1);
+    } else {
+        accumulators[idx].harvest_real = accumulators[idx].harvest_real.saturating_add(1);
+    }
+}
+
+fn workload_metric_tsc(value: &Value, target: &str) -> u64 {
+    if target.starts_with("lc_a") {
+        value
+            .get("submit_tsc")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else if target.starts_with("lc_b") {
+        value
+            .get("exec_end_tsc")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    } else {
+        value
+            .get("rdtsc_at_emit")
+            .and_then(|v| v.as_u64())
+            .or_else(|| value.get("reply_tsc").and_then(|v| v.as_u64()))
+            .unwrap_or(0)
+    }
+}
+
+fn phase_index(phases: &[ManifestPhaseWindow], tsc: u64) -> Option<usize> {
+    phases
+        .iter()
+        .position(|phase| tsc >= phase.start_tsc && tsc < phase.end_tsc)
+}
+
+fn summarize_phase(phase: &ManifestPhaseWindow, accumulator: PhaseAccumulator) -> PhaseSummary {
+    let duration_s =
+        (phase.end_offset_ns.saturating_sub(phase.start_offset_ns) as f64) / 1_000_000_000.0;
+    let mut lc = summarize_lc(accumulator.lc_rtt_ns);
+    lc.late_dropped = accumulator.lc_late_dropped;
+
+    let allocations = accumulator
+        .core_samples
+        .into_iter()
+        .map(|(vm_id, samples)| {
+            let count = samples.len() as u64;
+            let sum: u64 = samples.iter().map(|v| u64::from(*v)).sum();
+            let max = samples.iter().copied().max().unwrap_or(0);
+            let avg = if count == 0 {
+                0.0
+            } else {
+                sum as f64 / count as f64
+            };
+            (
+                vm_id.to_string(),
+                CoreSummary {
+                    samples: count,
+                    avg_active_cores: avg,
+                    max_active_cores: max,
+                },
+            )
+        })
+        .collect();
+
+    PhaseSummary {
+        name: phase.name.clone(),
+        measured: phase.measured,
+        lc_pressure: phase.lc_pressure,
+        lc_rate_qps: phase.lc_rate_qps,
+        start_offset_ns: phase.start_offset_ns,
+        end_offset_ns: phase.end_offset_ns,
+        start_tsc: phase.start_tsc,
+        end_tsc: phase.end_tsc,
+        lc,
+        be: BeSummary {
+            samples: accumulator.be_samples,
+            throughput_qps: if duration_s > 0.0 {
+                accumulator.be_samples as f64 / duration_s
+            } else {
+                0.0
+            },
+        },
+        allocations,
+        harvests: HarvestSummary {
+            total: accumulator.harvest_total,
+            real: accumulator.harvest_real,
+            stranded: accumulator.harvest_stranded,
+        },
+    }
+}
+
+fn summarize_lc(mut samples: Vec<u64>) -> LcSummary {
+    if samples.is_empty() {
+        return LcSummary::default();
+    }
+    samples.sort_unstable();
+    LcSummary {
+        samples: samples.len() as u64,
+        p50_rtt_ns: percentile(&samples, 0.50),
+        p99_rtt_ns: percentile(&samples, 0.99),
+        p999_rtt_ns: percentile(&samples, 0.999),
+        max_rtt_ns: samples.last().copied(),
+        late_dropped: 0,
+    }
+}
+
+fn percentile(samples: &[u64], q: f64) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let idx = ((samples.len() as f64 * q).ceil() as usize)
+        .saturating_sub(1)
+        .min(samples.len() - 1);
+    Some(samples[idx])
+}
+
+fn render_markdown(file: &PhaseSummaryFile) -> String {
+    let mut out = String::new();
+    out.push_str("# Phase Summary\n\n");
+    out.push_str("| phase | measured | pressure | lc_qps | lc_samples | lc_p99_ns | lc_p999_ns | be_qps | harvest_real | harvest_stranded | avg/max cores |\n");
+    out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+    for phase in &file.phases {
+        let cores = phase
+            .allocations
+            .iter()
+            .map(|(vm_id, stats)| {
+                format!(
+                    "{}:{:.2}/{}",
+                    vm_id, stats.avg_active_cores, stats.max_active_cores
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "| {} | {} | {} | {:.0} | {} | {} | {} | {:.2} | {} | {} | {} |\n",
+            phase.name,
+            phase.measured,
+            phase.lc_pressure,
+            phase.lc_rate_qps.unwrap_or(0.0),
+            phase.lc.samples,
+            opt_u64(phase.lc.p99_rtt_ns),
+            opt_u64(phase.lc.p999_rtt_ns),
+            phase.be.throughput_qps,
+            phase.harvests.real,
+            phase.harvests.stranded,
+            cores
+        ));
+    }
+    out
+}
+
+fn opt_u64(value: Option<u64>) -> String {
+    value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn resolve_telemetry_path(snapshot_dir: &Path) -> Option<PathBuf> {
+    let raw = snapshot_dir.join("raw").join("telemetry.jsonl");
+    if raw.exists() {
+        return Some(raw);
+    }
+    let root = snapshot_dir.join("telemetry.jsonl");
+    if root.exists() {
+        return Some(root);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "phase-summary-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("raw")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bins_telemetry_into_phase_windows() {
+        let dir = fresh_dir("bins");
+        let manifest = serde_json::json!({
+            "phase_windows": [
+                {
+                    "name": "warmup",
+                    "measured": false,
+                    "lc_pressure": false,
+                    "lc_rate_qps": 10.0,
+                    "start_offset_ns": 0,
+                    "end_offset_ns": 100_000_000u64,
+                    "start_tsc": 0,
+                    "end_tsc": 100
+                },
+                {
+                    "name": "measured",
+                    "measured": true,
+                    "lc_pressure": true,
+                    "lc_rate_qps": 20.0,
+                    "start_offset_ns": 100_000_000u64,
+                    "end_offset_ns": 200_000_000u64,
+                    "start_tsc": 100,
+                    "end_tsc": 200
+                }
+            ]
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("raw").join("telemetry.jsonl"),
+            concat!(
+                "{\"kind\":\"harvest_event\",\"harvest_start_tsc\":50,\"donor_vm_id\":1}\n",
+                "{\"kind\":\"workload_metric\",\"target\":\"lc_a\",\"rtt_ns\":77,\"submit_tsc\":120,\"exec_end_tsc\":0,\"rdtsc_at_emit\":0,\"reply_tsc\":0}\n",
+                "{\"kind\":\"workload_metric\",\"target\":\"q1\",\"rtt_ns\":0,\"submit_tsc\":0,\"exec_end_tsc\":0,\"rdtsc_at_emit\":130,\"reply_tsc\":0}\n",
+                "{\"kind\":\"allocation_snapshot\",\"rdtsc_at_emit\":150,\"vm_id\":2,\"active_core_count\":3}\n",
+                "{\"kind\":\"harvest_event\",\"harvest_start_tsc\":160,\"donor_vm_id\":4294967295}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("raw").join("lc-driver-summary-lc.json"),
+            r#"{"late_dropped_by_phase":{"measured":3}}"#,
+        )
+        .unwrap();
+
+        let (json, _md) = write_phase_summary(&dir).unwrap().expect("phase summary");
+        let parsed: Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
+        assert_eq!(parsed["phases"][0]["harvests"]["real"], 1);
+        assert_eq!(parsed["phases"][1]["lc"]["samples"], 1);
+        assert_eq!(parsed["phases"][1]["lc"]["p99_rtt_ns"], 77);
+        assert_eq!(parsed["phases"][1]["be"]["samples"], 1);
+        assert_eq!(parsed["phases"][1]["lc"]["late_dropped"], 3);
+        assert_eq!(
+            parsed["phases"][1]["allocations"]["2"]["max_active_cores"],
+            3
+        );
+        assert_eq!(parsed["phases"][1]["harvests"]["stranded"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

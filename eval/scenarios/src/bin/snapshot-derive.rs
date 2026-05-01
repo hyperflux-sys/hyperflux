@@ -28,6 +28,7 @@ use clap::Parser;
 use eval_scenarios::evaluator::harvest_derive::{
     derive_enriched_events_with_tsc, write_enriched_events,
 };
+use eval_scenarios::evaluator::phase_summary::write_phase_summary;
 
 /// Offline deriver for harvest_event throughput + recovery fields.
 #[derive(Debug, Parser)]
@@ -88,6 +89,24 @@ fn main() -> ExitCode {
         n = events.len(),
         path = path.display(),
     );
+
+    match write_phase_summary(&cli.snapshot_dir) {
+        Ok(Some((json, md))) => {
+            println!(
+                "snapshot-derive: phase summary → {}, {}",
+                json.display(),
+                md.display()
+            );
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!(
+                "[snapshot-derive] error writing phase summary under {}: {e}",
+                cli.snapshot_dir.display()
+            );
+            return ExitCode::from(1);
+        }
+    }
 
     ExitCode::SUCCESS
 }

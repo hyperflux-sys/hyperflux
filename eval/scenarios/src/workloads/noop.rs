@@ -42,7 +42,11 @@ impl Workload for NoopWorkload {
     }
 
     fn run(&mut self, ctx: &WorkloadContext) -> Result<(), WorkloadError> {
-        let deadline = Instant::now() + ctx.duration;
+        ctx.mark_ready();
+        let Some(anchor) = ctx.wait_for_phase_start() else {
+            return Ok(());
+        };
+        let deadline = anchor.instant + ctx.duration;
         // Poll the stop flag at 50 ms granularity. This is well under
         // the trait's ≤ 2 s shutdown-response budget and keeps the
         // test's wall-clock overhead negligible.

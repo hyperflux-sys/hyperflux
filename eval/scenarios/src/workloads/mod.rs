@@ -31,14 +31,108 @@
 //!    per VM and stops the daemon.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use hyperflux_common::telemetry::WorkloadMetricSink;
 use hyperflux_vmm::AttachedDirSpec;
 
-use crate::config::{ActuationMode, LcPattern, VmConfig, VmRole};
+use crate::config::{ActuationMode, EffectivePhasePlan, LcPattern, VmConfig, VmRole};
+
+/// Common scenario phase-zero release shared by every workload driver.
+///
+/// Drivers may perform workload-specific readiness work first (for example,
+/// LC opens persistent TCP connections), then block here until the
+/// orchestrator publishes the authoritative phase-zero instant/TSC.
+#[derive(Clone)]
+pub struct PhaseStart {
+    inner: Arc<PhaseStartInner>,
+}
+
+struct PhaseStartInner {
+    state: Mutex<Option<PhaseStartAnchor>>,
+    cv: Condvar,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PhaseStartAnchor {
+    pub instant: Instant,
+    pub tsc: u64,
+}
+
+impl PhaseStart {
+    pub fn pending() -> Self {
+        Self {
+            inner: Arc::new(PhaseStartInner {
+                state: Mutex::new(None),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+
+    pub fn released(instant: Instant, tsc: u64) -> Self {
+        let start = Self::pending();
+        start.release(instant, tsc);
+        start
+    }
+
+    pub fn release(&self, instant: Instant, tsc: u64) {
+        let mut guard = self.inner.state.lock().unwrap();
+        *guard = Some(PhaseStartAnchor { instant, tsc });
+        self.inner.cv.notify_all();
+    }
+
+    pub fn wait(&self, stop_flag: &AtomicBool) -> Option<PhaseStartAnchor> {
+        let mut guard = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(anchor) = *guard {
+                return Some(anchor);
+            }
+            if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let (next_guard, _) = self
+                .inner
+                .cv
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap();
+            guard = next_guard;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkloadReadyNotifier {
+    slot_id: String,
+    tx: mpsc::Sender<String>,
+    sent: Arc<AtomicBool>,
+}
+
+impl WorkloadReadyNotifier {
+    pub fn new(slot_id: String, tx: mpsc::Sender<String>) -> Self {
+        Self {
+            slot_id,
+            tx,
+            sent: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn mark_ready(&self) {
+        if self
+            .sent
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let _ = self.tx.send(self.slot_id.clone());
+        }
+    }
+}
 
 pub mod adversarial;
 pub mod lc;
@@ -123,6 +217,20 @@ pub struct WorkloadContext {
     /// Total workload duration. Drivers SHOULD return when elapsed
     /// even if `stop_flag` is not yet raised.
     pub duration: Duration,
+    /// Runner-effective phase timeline shared by every workload. Warmup
+    /// phases are real workload time but evaluators use `measured` for
+    /// headline summaries.
+    pub phase_plan: EffectivePhasePlan,
+    /// Common host wall-clock anchor for phase offset zero. Workloads should
+    /// schedule sends and drains relative to this, not thread spawn time.
+    pub phase_zero_instant: Instant,
+    /// Common host-TSC anchor corresponding to `phase_zero_instant`.
+    pub phase_zero_tsc: u64,
+    /// Shared release gate for the authoritative phase-zero anchor.
+    pub phase_start: PhaseStart,
+    /// Optional one-shot readiness notification consumed by the orchestrator
+    /// before it releases `phase_start`.
+    pub ready_notifier: Option<WorkloadReadyNotifier>,
     /// Shared shutdown signal. Raised by the orchestrator when the
     /// run phase ends. Drivers MUST poll it at sub-2s granularity.
     pub stop_flag: Arc<AtomicBool>,
@@ -149,6 +257,18 @@ pub struct WorkloadContext {
     pub network_target_host: String,
 }
 
+impl WorkloadContext {
+    pub fn mark_ready(&self) {
+        if let Some(notifier) = &self.ready_notifier {
+            notifier.mark_ready();
+        }
+    }
+
+    pub fn wait_for_phase_start(&self) -> Option<PhaseStartAnchor> {
+        self.phase_start.wait(&self.stop_flag)
+    }
+}
+
 impl std::fmt::Debug for WorkloadContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkloadContext")
@@ -156,6 +276,8 @@ impl std::fmt::Debug for WorkloadContext {
             .field("scenario_vm_id", &self.scenario_vm_id)
             .field("role", &self.role)
             .field("duration", &self.duration)
+            .field("phase_count", &self.phase_plan.phases.len())
+            .field("phase_zero_tsc", &self.phase_zero_tsc)
             .field("stop_flag", &"<AtomicBool>")
             .field("snapshot_dir", &self.snapshot_dir)
             .field(
