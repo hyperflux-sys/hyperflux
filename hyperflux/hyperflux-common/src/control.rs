@@ -58,13 +58,11 @@ pub const RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE: u64 = 1 << 1;
 /// Runtime progress source bit for Packet/smoltcp TCP timer expiry.
 pub const RUNTIME_PROGRESS_SOURCE_PACKET_TIMER: u64 = 1 << 2;
 
-/// Maximum Packet TCP lanes enabled by the current 2 MiB network ABI.
+/// Maximum Packet TCP lanes enabled by the current network ABI.
 ///
-/// This is intentionally lower than [`MAX_SUPPORTED_VCPUS`] for now: the
-/// Packet arena still has one global TX/RX queue pair, so four logical lanes
-/// are enough for the current LC/BE workload gates without over-partitioning
-/// packet buffers.
-pub const PACKET_RUNTIME_MAX_LANES: usize = 4;
+/// Packet lanes track the architectural vCPU lane space. Like Caladan, queue
+/// count is a runtime-topology property, not a benchmark-selected knob.
+pub const PACKET_RUNTIME_MAX_LANES: usize = 64;
 
 /// Fixed base address for the host-owned lane-scoped runtime-progress block.
 pub const RUNTIME_PROGRESS_LANE_BASE: u64 =
@@ -81,9 +79,8 @@ pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
 
 /// Derive the default Packet lane count from the configured VM vCPU count.
 ///
-/// Developer overrides may request fewer lanes, but workload scripts should
-/// not need to pass a shard count. This mirrors Caladan's model where network
-/// queues are a property of runtime lanes rather than per-benchmark knobs.
+/// This mirrors Caladan's model where network queues are a property of runtime
+/// lanes rather than per-benchmark knobs.
 #[inline]
 pub const fn packet_default_lane_count(configured_vcpus: usize) -> usize {
     if configured_vcpus == 0 {
@@ -1069,12 +1066,14 @@ mod tests {
     }
 
     #[test]
-    fn test_packet_default_lane_count_caps_at_four() {
+    fn test_packet_default_lane_count_tracks_vcpu_lanes() {
         assert_eq!(packet_default_lane_count(0), 1);
         assert_eq!(packet_default_lane_count(1), 1);
         assert_eq!(packet_default_lane_count(2), 2);
         assert_eq!(packet_default_lane_count(4), 4);
+        assert_eq!(packet_default_lane_count(63), 63);
         assert_eq!(packet_default_lane_count(64), PACKET_RUNTIME_MAX_LANES);
+        assert_eq!(packet_default_lane_count(65), PACKET_RUNTIME_MAX_LANES);
     }
 
     #[test]

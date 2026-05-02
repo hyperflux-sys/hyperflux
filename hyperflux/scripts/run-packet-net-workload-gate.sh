@@ -4,7 +4,9 @@ set -euo pipefail
 # Runs a workload-facing Packet networking gate against an external Fluxion
 # daemon with the DPDK AF_PACKET backend. The scenario runner boots LC/TPC-H
 # workload VMs with guest-owned Packet IPs and records Packet/DPDK counters in
-# the scenario snapshot.
+# the scenario snapshot. By default, the gate uses a bounded Fluxion
+# core pool so burst pressure exercises real donor-core transfers; set
+# HF_PACKET_WORKLOAD_CORE_POLICY=host-wide for exploratory host-wide runs.
 
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "${WORKSPACE_DIR}/.." && pwd)"
@@ -16,10 +18,11 @@ HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
 SCENARIO_CONFIG="${HF_PACKET_WORKLOAD_SCENARIO:-eval/scenarios/colocation-canonical-short-query_large_phase.json}"
 SCENARIO_NAME="${HF_PACKET_WORKLOAD_SCENARIO_NAME:-colocation-canonical-short-query}"
 PACKET_BASE_OCTET="${HF_PACKET_WORKLOAD_BASE_OCTET:-40}"
-PACKET_LANES="${HF_PACKET_WORKLOAD_LANES:-${HYPERFLUX_PACKET_LANES:-auto}}"
 BUILD_PROFILE="${HF_PACKET_WORKLOAD_PROFILE:-release}"
 WORKLOAD_ACTUATION="${HF_PACKET_WORKLOAD_ACTUATION:-affinity}"
 WORKLOAD_LC_PATTERN="${HF_PACKET_WORKLOAD_LC_PATTERN:-a}"
+WORKLOAD_CORE_POLICY="${HF_PACKET_WORKLOAD_CORE_POLICY:-bounded}"
+WORKLOAD_BOUNDED_CORES="${HF_PACKET_WORKLOAD_BOUNDED_CORES:-14}"
 
 note() {
   echo "[packet-workload-gate] $*" >&2
@@ -83,8 +86,36 @@ cpu_siblings() {
   fi
 }
 
+csv_contains_cpu() {
+  local list="$1"
+  local needle="$2"
+  local cpu
+  while read -r cpu; do
+    if [[ "${cpu}" == "${needle}" ]]; then
+      return 0
+    fi
+  done < <(expand_cpu_list "${list}")
+  return 1
+}
+
+first_n_online_cores() {
+  local online="$1"
+  local count="$2"
+  local -a selected=()
+  local cpu
+  while read -r cpu; do
+    [[ -z "${cpu}" ]] && continue
+    selected+=("${cpu}")
+    if [[ "${#selected[@]}" -ge "${count}" ]]; then
+      break
+    fi
+  done < <(expand_cpu_list "${online}")
+  (IFS=','; echo "${selected[*]}")
+}
+
 choose_host_core() {
   local online="$1"
+  local excluded="${2:-}"
   local selected=""
   local cpu
   while read -r cpu; do
@@ -92,6 +123,9 @@ choose_host_core() {
     case "${cpu}" in
       0|1|32) continue ;;
     esac
+    if [[ -n "${excluded}" ]] && csv_contains_cpu "${excluded}" "${cpu}"; then
+      continue
+    fi
     selected="${cpu}"
   done < <(expand_cpu_list "${online}")
   printf '%s\n' "${selected}"
@@ -101,8 +135,30 @@ reserve_host_peer_core() {
   local online
   online="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
 
+  case "${WORKLOAD_CORE_POLICY}" in
+    bounded|host-wide|host_wide) ;;
+    *)
+      die "HF_PACKET_WORKLOAD_CORE_POLICY must be 'bounded' or 'host-wide'"
+      ;;
+  esac
+  if [[ "${WORKLOAD_CORE_POLICY}" == "host_wide" ]]; then
+    WORKLOAD_CORE_POLICY="host-wide"
+  fi
+  if [[ ! "${WORKLOAD_BOUNDED_CORES}" =~ ^[1-9][0-9]*$ ]]; then
+    die "HF_PACKET_WORKLOAD_BOUNDED_CORES must be a positive integer"
+  fi
+
+  if [[ -z "${HF_PACKET_ALLOWED_CORES:-}" && "${WORKLOAD_CORE_POLICY}" == "bounded" ]]; then
+    HF_PACKET_ALLOWED_CORES="$(first_n_online_cores "${online}" "${WORKLOAD_BOUNDED_CORES}")"
+    export HF_PACKET_ALLOWED_CORES
+    note "using bounded Fluxion allowed cores=${HF_PACKET_ALLOWED_CORES}"
+  fi
+
   if [[ -z "${HF_PACKET_HOST_CORE:-}" ]]; then
-    HF_PACKET_HOST_CORE="$(choose_host_core "${online}")"
+    HF_PACKET_HOST_CORE="$(choose_host_core "${online}" "${HF_PACKET_ALLOWED_CORES:-}")"
+    if [[ -z "${HF_PACKET_HOST_CORE}" ]]; then
+      HF_PACKET_HOST_CORE="$(choose_host_core "${online}")"
+    fi
     export HF_PACKET_HOST_CORE
   fi
   if [[ -z "${HF_PACKET_HOST_CORE}" ]]; then
@@ -131,6 +187,8 @@ reserve_host_peer_core() {
     HF_PACKET_ALLOWED_CORES="$(IFS=','; echo "${allowed[*]}")"
     export HF_PACKET_ALLOWED_CORES
     note "reserving host workload core ${HF_PACKET_HOST_CORE}; Fluxion allowed cores=${HF_PACKET_ALLOWED_CORES}"
+  else
+    note "host workload core ${HF_PACKET_HOST_CORE}; Fluxion allowed cores=${HF_PACKET_ALLOWED_CORES}"
   fi
 }
 
@@ -261,7 +319,9 @@ host_iface=${HOST_IFACE}
 dpdk_iface=${DPDK_IFACE}
 host_cidr=${HOST_CIDR}
 packet_base_octet=${PACKET_BASE_OCTET}
-packet_lanes=${PACKET_LANES}
+workload_core_policy=${WORKLOAD_CORE_POLICY}
+workload_bounded_cores=${WORKLOAD_BOUNDED_CORES}
+fluxion_allowed_cores=${HF_PACKET_ALLOWED_CORES:-}
 build_profile=${BUILD_PROFILE}
 EOF
 

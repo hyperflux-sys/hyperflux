@@ -1,6 +1,6 @@
 //! Guest physical memory layout for FluxOS VMs.
 //!
-//! # Memory Map (default 32 MB VM, 4 vCPUs)
+//! # Memory Map (default 64 MB VM, 4 vCPUs)
 //!
 //! ```text
 //!  Guest Physical Address
@@ -73,7 +73,7 @@
 //!                     │ Mapped with 2 MB huge pages (PD[K+1..N])   │
 //!                     │                                            │
 //!            M - 2 MB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = net_region_base(M)
-//!                     │ Net region (2 MB = NET_REGION_SIZE)        │
+//!                     │ Net region (18 MB = NET_REGION_SIZE)       │
 //!                     │   NetRegionHeader                          │
 //!                     │   Command / Completion rings (ctrl plane)  │
 //!                     │   HostSocket TX/RX descriptor queues       │
@@ -85,7 +85,7 @@
 //!                  M  └────────────────────────────────────────────┘ ← end of guest memory
 //! ```
 //!
-//! `M` = `VmConfig::memory_size`, set by the VMM at VM creation (default 32 MB).
+//! `M` = `VmConfig::memory_size`, set by the VMM at VM creation (default 64 MB).
 //! The guest reads `M` from [`BootInfo`] at boot to discover its heap boundary.
 //! Valid range: `STACK_TOP` (2 MB) ≤ M ≤ `MAX_SUPPORTED_MEMORY` (1 GB).
 //!
@@ -115,9 +115,9 @@
 //! ```text
 //!  M (VmConfig)   heap_pool_start(M)  heap_pool_end(M)    Heap size
 //!  ─────────────  ──────────────────  ─────────────────   ─────────
-//!   32 MB          0x00A0_0000        0x01E0_0000          20 MB
-//!  256 MB          0x0420_0000        0x0FE0_0000         188 MB
-//!    1 GB          0x1020_0000        0x3FE0_0000         764 MB
+//!   64 MB          0x0120_0000        0x02E0_0000          28 MB
+//!  256 MB          0x0420_0000        0x0EE0_0000         172 MB
+//!    1 GB          0x1020_0000        0x3EE0_0000         748 MB
 //! ```
 //!
 //! NOTE: The above are compile-time values assuming no binary loaded.
@@ -176,8 +176,12 @@ pub const MAX_GPA: u64 = 0x0000_000f_ffff_ffff;
 /// Physical layout ceiling retained for geometry/headroom checks.
 pub const MAX_VCPUS: usize = 256;
 
-/// Default VM memory size for FluxOS guests (32MB)
-pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x2_000_000;
+/// Default VM memory size for FluxOS guests (64MB).
+///
+/// Packet networking now reserves an 18 MiB tail region for topology-derived
+/// runtime lanes, so the old 32 MiB default left too little heap for realistic
+/// guest workloads and allocator coverage.
+pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x4_000_000;
 /// Maximum supported VM memory size (1 GB).
 /// Limited by single PD with 512 × 2MB huge page entries.
 pub const MAX_SUPPORTED_MEMORY: u64 = 0x4_000_0000;
@@ -1159,9 +1163,9 @@ mod tests {
         // changes (see hyperflux-common/src/net.rs), update these expectations
         // deliberately so downstream consumers of `heap_pool_end` are forced to
         // reconcile with the new memory map.
-        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x01E0_0000);
-        assert_eq!(heap_pool_end(0x10000000), 0x0FE0_0000);
-        assert_eq!(heap_pool_end(0x4000_0000), 0x3FE0_0000);
+        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x02E0_0000);
+        assert_eq!(heap_pool_end(0x10000000), 0x0EE0_0000);
+        assert_eq!(heap_pool_end(0x4000_0000), 0x3EE0_0000);
     }
 
     #[test]
@@ -1170,7 +1174,7 @@ mod tests {
         // Depends on STACK_TOP, HUGE_PAGE_SIZE, and STACK_FRACTION — NOT on
         // NET_REGION_SIZE. These values are stable across net-region bumps; they
         // only move if the stack/heap boundary geometry itself is retuned.
-        assert_eq!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE), 0x00A0_0000);
+        assert_eq!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE), 0x0120_0000);
         assert_eq!(heap_pool_start(0x10000000), 0x0420_0000);
         assert_eq!(heap_pool_start(0x4000_0000), 0x1020_0000);
     }
@@ -1432,7 +1436,7 @@ mod tests {
         //   (net_region_base(MAX_SUPPORTED_MEMORY) - (STACK_TOP + MAX_STACK_PT_PAGES × HUGE_PAGE_SIZE)) / PAGE_SIZE
         // Depends on NET_REGION_SIZE via net_region_base(). If NET_REGION_SIZE
         // changes, update this expectation to acknowledge the new bitmap sizing.
-        assert_eq!(MAX_HEAP_PAGES, 195584);
+        assert_eq!(MAX_HEAP_PAGES, 191488);
     }
 
     #[test]

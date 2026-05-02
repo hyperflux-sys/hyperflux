@@ -20,8 +20,8 @@ use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_CONFIG_BASE, BOOT_CONFIG_MAGIC, BOOT_CONFIG_SIZE, BOOT_CONFIG_VERSION, BOOT_INFO_ADDR,
     BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader,
-    CONTROL_PLANE_BASE, CONTROL_PORT, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY,
-    MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    CONTROL_PLANE_BASE, CONTROL_PORT, DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::{NET_DEFAULT_MTU, NET_REGION_SIZE},
@@ -51,7 +51,7 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             num_vcpus: 1,
-            memory_size: 0x2000000,
+            memory_size: DEFAULT_VM_MEMORY_SIZE,
             host_tsc: HostTscSource::Auto,
             net: VmNetConfig::default(),
             args: Vec::new(),
@@ -1413,19 +1413,19 @@ mod tests {
     }
 
     #[test]
-    fn test_boot_info_default_32mb() {
+    fn test_boot_info_default_memory_size() {
         let config = VmConfig::default();
         let vm = Vm::new(config).unwrap();
         let mem = vm.memory().as_slice();
         let offset = BOOT_INFO_ADDR as usize;
         let memory_size = u64::from_le_bytes(mem[offset..offset + 8].try_into().unwrap());
-        assert_eq!(memory_size, 0x2000000);
+        assert_eq!(memory_size, DEFAULT_VM_MEMORY_SIZE);
     }
 
     #[test]
     fn test_finalize_layout_writes_boot_info() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
-        let load_size = HUGE_PAGE_SIZE + 0x1234;
+        let load_size = 0x1234;
         vm.memory.write_at(GUEST_CODE_START, &[0xaa; 16]).unwrap();
         vm.finalize_layout(load_size).unwrap();
 

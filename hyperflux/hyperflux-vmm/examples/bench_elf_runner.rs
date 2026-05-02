@@ -26,7 +26,6 @@ fn main() {
     let result = (|| -> hyperflux_vmm::Result<_> {
         let mut vm = Vm::new(VmConfig {
             num_vcpus: 1,
-            memory_size: 0x2000000,
             attached_dirs,
             ..VmConfig::default()
         })?;

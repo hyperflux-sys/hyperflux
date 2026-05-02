@@ -1985,6 +1985,10 @@ impl Scheduler {
                     if !self.check_idle() {
                         continue;
                     }
+                    if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
+                        core::hint::spin_loop();
+                        continue;
+                    }
                 }
                 let blocked_threads = self.blocked_threads.load(Ordering::Acquire);
                 let external_io_blocked = self.external_io_blocked_threads.load(Ordering::Acquire);
@@ -2021,6 +2025,10 @@ impl Scheduler {
                     self.vcpu_id,
                     self.tsc_khz,
                 );
+                if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
+                    core::hint::spin_loop();
+                    continue;
+                }
             }
             if !self.check_idle() {
                 continue;

@@ -153,7 +153,6 @@ pub struct Orchestrator {
 pub struct PacketNetRunConfig {
     pub base_octet: u8,
     pub profile: bool,
-    pub lanes: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -270,17 +269,9 @@ impl Orchestrator {
     /// backend, so [`run`] rejects this mode unless `with_external_daemon`
     /// was also supplied.
     pub fn with_packet_net_profile(mut self, base_octet: u8) -> Self {
-        let lanes = std::env::var("HF_PACKET_WORKLOAD_LANES")
-            .ok()
-            .or_else(|| std::env::var("HYPERFLUX_PACKET_LANES").ok())
-            .or_else(|| std::env::var("HF_PACKET_WORKLOAD_SHARDS").ok())
-            .or_else(|| std::env::var("HYPERFLUX_PACKET_SHARDS").ok())
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .filter(|count| *count > 0);
         self.packet_net = Some(PacketNetRunConfig {
             base_octet,
             profile: true,
-            lanes,
         });
         self
     }
@@ -781,7 +772,6 @@ fn run_full_drivers(
             duration,
             packet_assignment.as_ref(),
             packet_net.is_some_and(|cfg| cfg.profile),
-            packet_net.and_then(|cfg| cfg.lanes),
         )?;
         vm_id_mappings.push(snapshot::vm_id_mapping(
             vm.id.clone(),
@@ -925,7 +915,6 @@ fn maybe_create_and_boot(
     duration: Duration,
     packet_assignment: Option<&PacketVmAssignment>,
     packet_profile: bool,
-    packet_lanes: Option<usize>,
 ) -> Result<Option<usize>, OrchestratorError> {
     // Build a probe context carrying the scenario duration. Adapters
     // that need to size a `run.cfg` to the scenario (TPC-H) key on
@@ -1020,9 +1009,6 @@ fn maybe_create_and_boot(
     let mut env = Vec::new();
     if packet_profile {
         env.push(("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()));
-    }
-    if let Some(lanes) = packet_lanes {
-        env.push(("HYPERFLUX_PACKET_LANES".to_string(), lanes.to_string()));
     }
     if let Some(assignment) = packet_assignment {
         env.push((

@@ -20,14 +20,19 @@
 
 // ── Memory region constants ──────────────────────────────────────────────
 
-/// Base GPA for the network I/O region in the default 32 MiB VM layout.
-pub const NET_REGION_BASE: u64 = 0x01E0_0000;
+/// Base GPA for the network I/O region in the default 64 MiB VM layout.
+pub const NET_REGION_BASE: u64 = 0x02E0_0000;
 
-/// Total size of the network region in bytes (2 MiB).
-pub const NET_REGION_SIZE: u64 = 0x20_0000;
+/// Total size of the network region in bytes (18 MiB).
+///
+/// Packet mode provisions one logical TX/RX lane per supported vCPU. Keeping
+/// this as a fixed tail region preserves the existing guest heap discovery
+/// contract while making lane count an ABI/runtime property instead of a
+/// benchmark knob.
+pub const NET_REGION_SIZE: u64 = 0x0120_0000;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 6;
+pub const NET_ABI_VERSION: u32 = 7;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -36,17 +41,13 @@ pub const NET_QUEUE_SHARDS: u32 = 1;
 pub const NET_DESC_RING_LEN: u32 = 256;
 
 /// Maximum host-visible Packet lanes provisioned by the ABI.
-pub const NET_PACKET_MAX_LANES: u32 = 4;
+pub const NET_PACKET_MAX_LANES: u32 = crate::control::RUNTIME_PROGRESS_LANE_COUNT as u32;
 
 /// Ring length for each Packet lane TX/RX descriptor queue.
 pub const NET_PACKET_LANE_RING_LEN: u32 = 64;
 
 /// Descriptor capacity reserved for each Packet lane queue.
-///
-/// The descriptor area is sized for the single-lane worst case so VMs with
-/// fewer than four Packet lanes do not lose queue depth. The actual usable
-/// ring length is published per lane in `NetPacketLane::ring_len`.
-pub const NET_PACKET_LANE_DESC_RING_LEN: u32 = NET_DESC_RING_LEN;
+pub const NET_PACKET_LANE_DESC_RING_LEN: u32 = NET_PACKET_LANE_RING_LEN;
 
 /// Ring length for command/completion queues.
 pub const NET_CTRL_RING_LEN: u32 = 64;
@@ -1143,17 +1144,20 @@ pub const fn packet_lane_count_for_layout(lane_count: u16) -> u32 {
 
 #[inline]
 pub const fn packet_lane_ring_len_for_count(lane_count: u16) -> u32 {
-    NET_TX_PACKET_SLOTS / packet_lane_count_for_layout(lane_count)
+    let _ = packet_lane_count_for_layout(lane_count);
+    NET_PACKET_LANE_RING_LEN
 }
 
 #[inline]
 pub const fn packet_lane_tx_packet_base_idx_for_count(lane_id: u32, lane_count: u16) -> u32 {
-    lane_id * packet_lane_ring_len_for_count(lane_count)
+    let _ = packet_lane_count_for_layout(lane_count);
+    lane_id * NET_PACKET_LANE_RING_LEN
 }
 
 #[inline]
 pub const fn packet_lane_rx_packet_base_idx_for_count(lane_id: u32, lane_count: u16) -> u32 {
-    NET_RX_PACKET_BASE_IDX + lane_id * packet_lane_ring_len_for_count(lane_count)
+    let _ = packet_lane_count_for_layout(lane_count);
+    NET_RX_PACKET_BASE_IDX + lane_id * NET_PACKET_LANE_RING_LEN
 }
 
 #[inline]
@@ -1178,7 +1182,7 @@ const _: () = assert!(core::mem::size_of::<NetPacketDesc>() == 32);
 const _: () = assert!(core::mem::size_of::<NetConnEntry>() == 32);
 const _: () = assert!(NET_DESC_RING_LEN > 0 && (NET_DESC_RING_LEN & (NET_DESC_RING_LEN - 1)) == 0);
 const _: () = assert!(NET_CTRL_RING_LEN > 0 && (NET_CTRL_RING_LEN & (NET_CTRL_RING_LEN - 1)) == 0);
-const _: () = assert!(NET_PACKET_LANE_DESC_RING_LEN >= NET_DESC_RING_LEN);
+const _: () = assert!(NET_PACKET_LANE_DESC_RING_LEN >= NET_PACKET_LANE_RING_LEN);
 const _: () = assert!(NET_PACKET_ARENA_OFFSET < NET_REGION_SIZE);
 const _: () = assert!(
     NET_PACKET_LANE_TABLE_OFFSET
@@ -1195,9 +1199,9 @@ const _: () = assert!(
 );
 const _: () =
     assert!(NET_PACKET_ARENA_SIZE >= (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64);
-const _: () = assert!(NET_TX_PACKET_SLOTS >= NET_DESC_RING_LEN);
-const _: () = assert!(NET_RX_PACKET_SLOTS >= NET_DESC_RING_LEN);
-const _: () = assert!(NET_REGION_BASE + NET_REGION_SIZE <= 0x2000000);
+const _: () = assert!(NET_TX_PACKET_SLOTS >= NET_PACKET_LANE_RING_LEN);
+const _: () = assert!(NET_RX_PACKET_SLOTS >= NET_PACKET_LANE_RING_LEN);
+const _: () = assert!(NET_REGION_BASE + NET_REGION_SIZE <= crate::layout::DEFAULT_VM_MEMORY_SIZE);
 
 #[cfg(test)]
 mod tests {
@@ -1242,9 +1246,9 @@ mod tests {
         let two = NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, 2);
         let high = NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, 99);
         assert_eq!(zero.packet_lane_count, 1);
-        assert_eq!(zero.packet_lane_ring_len as u32, NET_DESC_RING_LEN);
+        assert_eq!(zero.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
         assert_eq!(two.packet_lane_count, 2);
-        assert_eq!(two.packet_lane_ring_len as u32, NET_DESC_RING_LEN / 2);
+        assert_eq!(two.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
         assert_eq!(high.packet_lane_count as u32, NET_PACKET_MAX_LANES);
         assert_eq!(high.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
     }
@@ -1351,21 +1355,21 @@ mod tests {
     }
 
     #[test]
-    fn test_packet_lane_layout_expands_for_fewer_lanes() {
+    fn test_packet_lane_layout_is_fixed_per_runtime_lane() {
         let one = NetPacketLane::new_with_lane_count(0, 1);
         assert_eq!(one.tx_packet_base_idx, 0);
         assert_eq!(one.rx_packet_base_idx, NET_RX_PACKET_BASE_IDX);
-        assert_eq!(one.tx_packet_slots, NET_DESC_RING_LEN);
-        assert_eq!(one.rx_packet_slots, NET_DESC_RING_LEN);
-        assert_eq!(one.ring_len, NET_DESC_RING_LEN);
+        assert_eq!(one.tx_packet_slots, NET_PACKET_LANE_RING_LEN);
+        assert_eq!(one.rx_packet_slots, NET_PACKET_LANE_RING_LEN);
+        assert_eq!(one.ring_len, NET_PACKET_LANE_RING_LEN);
 
         let two0 = NetPacketLane::new_with_lane_count(0, 2);
         let two1 = NetPacketLane::new_with_lane_count(1, 2);
-        assert_eq!(two0.tx_packet_slots, NET_DESC_RING_LEN / 2);
-        assert_eq!(two1.tx_packet_base_idx, NET_DESC_RING_LEN / 2);
+        assert_eq!(two0.tx_packet_slots, NET_PACKET_LANE_RING_LEN);
+        assert_eq!(two1.tx_packet_base_idx, NET_PACKET_LANE_RING_LEN);
         assert_eq!(
             two1.rx_packet_base_idx,
-            NET_RX_PACKET_BASE_IDX + NET_DESC_RING_LEN / 2
+            NET_RX_PACKET_BASE_IDX + NET_PACKET_LANE_RING_LEN
         );
     }
 
@@ -1410,7 +1414,10 @@ mod tests {
 
     #[test]
     fn test_net_region_base_scales_with_vm_size() {
-        assert_eq!(crate::layout::net_region_base(0x2000000), NET_REGION_BASE);
+        assert_eq!(
+            crate::layout::net_region_base(crate::layout::DEFAULT_VM_MEMORY_SIZE),
+            NET_REGION_BASE
+        );
         assert_eq!(
             crate::layout::net_region_base(0x10000000),
             0x10000000 - NET_REGION_SIZE

@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Once;
 
+use hyperflux_common::DEFAULT_VM_MEMORY_SIZE;
 use hyperflux_vmm::{Vm, VmConfig, VmOutput};
 
 #[allow(dead_code)]
@@ -46,7 +47,7 @@ pub fn load_guest_app_binary(name: &str) -> Option<Vec<u8>> {
 fn build_vm(binary: &[u8], num_vcpus: usize) -> Vm {
     let config = VmConfig {
         num_vcpus,
-        memory_size: 0x2000000,
+        memory_size: DEFAULT_VM_MEMORY_SIZE,
         ..VmConfig::default()
     };
     let mut vm = Vm::new(config).expect("Failed to create VM");

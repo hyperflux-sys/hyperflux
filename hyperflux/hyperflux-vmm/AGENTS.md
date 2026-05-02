@@ -10,7 +10,7 @@ Provides the host-side VMM library that creates and manages multi-vCPU virtual m
 
 ### Vm (vm.rs)
 Main VM struct managing vCPUs and memory.
-- `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 32MB / `0x2000000`). Validates memory layout via `MemoryLayout::validate()` to prevent stack/page-table overlap.
+- `Vm::new(VmConfig)` - Create VM with specified vCPU count and memory (default 64MB / `0x4000000`). Validates memory layout via `MemoryLayout::validate()` to prevent stack/page-table overlap.
 - `set_boot_config(args, env, config_blob)` - Rewrite boot metadata for a created VM before vCPU threads start; `load_elf()` finalizes stack-derived metadata during boot.
 - `load_elf(&[u8]) -> Result<LoadedElf>` - Load guest ELF binary and set entry point
 - `load_code(&[u8]) -> Result<()>` - Write raw bytes to `GUEST_CODE_START`

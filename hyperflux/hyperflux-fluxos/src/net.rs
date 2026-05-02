@@ -30,10 +30,9 @@ use hyperflux_common::{
     NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
     NetError, NetMode, NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader,
     NetWakeInterest, PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT,
-    RUNTIME_PROGRESS_SOURCE_PACKET_RX,
-    RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
-    packet_default_lane_count, packet_lane_count_clamped, packet_vcpu_owns_logical_lane,
-    layout::net_region_base,
+    RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, layout::net_region_base, packet_default_lane_count,
+    packet_vcpu_owns_logical_lane,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -560,7 +559,7 @@ impl PacketShard {
         let budget_exhausted = hit_iteration_budget
             && (self.device.ingress_pending()
                 || (self.device.direct_rx && packet_lane_rx_pending(self.shard_id))
-                || self.poll_delay_us() == Some(0));
+                || self.has_due_runtime_timer());
         increment_device_profile(|profile| {
             profile.poll_calls = profile.poll_calls.saturating_add(1);
             profile.poll_iterations = profile.poll_iterations.saturating_add(iterations);
@@ -587,6 +586,32 @@ impl PacketShard {
         self.iface
             .poll_delay(smol_now(), &self.sockets)
             .map(|delay| delay.total_micros())
+    }
+
+    fn socket_has_runtime_timer(socket: &tcp::Socket) -> bool {
+        !matches!(socket.state(), tcp::State::Closed | tcp::State::Listen)
+    }
+
+    fn has_runtime_timer_interest(&self) -> bool {
+        self.streams.values().any(|stream| {
+            Self::socket_has_runtime_timer(self.sockets.get::<tcp::Socket>(stream.handle))
+        }) || self.listeners.values().any(|listener| {
+            listener.handles.iter().any(|handle| {
+                Self::socket_has_runtime_timer(self.sockets.get::<tcp::Socket>(*handle))
+            })
+        })
+    }
+
+    fn runtime_poll_delay_us(&mut self) -> Option<u64> {
+        if self.has_runtime_timer_interest() {
+            self.poll_delay_us()
+        } else {
+            None
+        }
+    }
+
+    fn has_due_runtime_timer(&mut self) -> bool {
+        self.runtime_poll_delay_us() == Some(0)
     }
 
     fn stream_ready(&self, handle: SocketHandle) -> PacketStreamReady {
@@ -903,21 +928,18 @@ impl PacketRuntime {
 
     fn poll_shard(&mut self, shard_id: usize) -> PacketPollOutcome {
         self.dispatch_rx();
-        let mut outcome = self.shards[shard_id].poll_outcome();
+        let outcome = self.shards[shard_id].poll_outcome();
         if self.shard_count > 1 {
             for other_shard_id in 0..self.shard_count {
                 if other_shard_id == shard_id {
                     continue;
                 }
-                let should_poll = self.shards[other_shard_id].device.ingress_pending()
-                    || self.shards[other_shard_id].poll_delay_us() == Some(0);
-                if !should_poll {
-                    continue;
+                if self.shards[other_shard_id].device.ingress_pending()
+                    || (self.shards[other_shard_id].device.direct_rx
+                        && packet_lane_rx_pending(other_shard_id))
+                {
+                    let _ = self.shards[other_shard_id].poll_outcome();
                 }
-                let other = self.shards[other_shard_id].poll_outcome();
-                outcome.made_progress |= other.made_progress;
-                outcome.iterations = outcome.iterations.saturating_add(other.iterations);
-                outcome.budget_exhausted |= other.budget_exhausted;
             }
         }
         self.signal_listener_groups();
@@ -960,6 +982,21 @@ impl PacketRuntime {
             }
         }
         mask
+    }
+
+    fn assigned_due_timer(&mut self, vcpu_id: usize, active_lane_mask: u64) -> bool {
+        for shard_id in 0..self.shard_count {
+            if packet_vcpu_owns_logical_lane(
+                self.shard_count,
+                active_lane_mask,
+                vcpu_id,
+                shard_id,
+            ) && self.shards[shard_id].has_due_runtime_timer()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn has_pending_ingress(&self, shard_id: usize) -> bool {
@@ -1094,7 +1131,7 @@ impl PacketRuntime {
         let Some(delay_us) = self
             .shards
             .iter_mut()
-            .filter_map(PacketShard::poll_delay_us)
+            .filter_map(PacketShard::runtime_poll_delay_us)
             .min()
         else {
             crate::runtime_deadline::clear_packet_tcp_deadline();
@@ -1103,6 +1140,14 @@ impl PacketRuntime {
             });
             return;
         };
+
+        if delay_us == 0 && crate::runtime_deadline::packet_tcp_deadline_already_due() {
+            increment_device_profile(|profile| {
+                profile.timer_immediate_deadlines =
+                    profile.timer_immediate_deadlines.saturating_add(1);
+            });
+            return;
+        }
 
         let now_tsc = crate::metrics::read_tsc_serialized();
         let delay_cycles = delay_us
@@ -2716,11 +2761,7 @@ fn packet_config_from_boot_env() -> Option<PacketNetConfig> {
             .and_then(|value| value.parse::<u16>().ok())
             .unwrap_or(NET_DEFAULT_MTU);
         let configured_vcpus = crate::fluxos::runtime::configured_vcpus().max(1);
-        let shard_count = crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_LANES")
-            .or_else(|| crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_SHARDS"))
-            .and_then(|value| value.parse::<usize>().ok())
-            .map(packet_lane_count_clamped)
-            .unwrap_or_else(|| packet_default_lane_count(configured_vcpus))
+        let shard_count = packet_default_lane_count(configured_vcpus)
             .min(PACKET_MAX_SHARDS)
             .min(configured_vcpus);
         PacketNetConfig {
@@ -2805,6 +2846,15 @@ fn packet_rx_pending_for_lane(vcpu_id: usize) -> bool {
     false
 }
 
+fn packet_due_timer_for_lane(vcpu_id: usize) -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
+    with_packet_runtime(|runtime| Ok(runtime.assigned_due_timer(vcpu_id, active_lane_mask)))
+        .unwrap_or(false)
+}
+
 fn global_packet_progress_snapshot_changed() -> bool {
     let Some(snapshot) = crate::runtime_progress::snapshot() else {
         return false;
@@ -2831,6 +2881,11 @@ fn packet_lane_active(vcpu_id: usize) -> bool {
         && (PACKET_SOFTIRQ_ACTIVE_LANES.load(Ordering::Acquire)
             & packet_assigned_logical_lane_mask(vcpu_id))
             != 0
+}
+
+fn packet_lane_progress_available(vcpu_id: usize) -> bool {
+    vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
+        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
 }
 
 fn packet_progress_snapshot_changed(vcpu_id: usize) -> bool {
@@ -2952,11 +3007,10 @@ pub(crate) fn packet_softirq_needed(vcpu_id: usize) -> bool {
     increment_device_profile(|profile| {
         profile.softirq_needed_checks = profile.softirq_needed_checks.saturating_add(1);
     });
-    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
-        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
-    {
+    if packet_lane_progress_available(vcpu_id) {
         return packet_lane_active(vcpu_id)
             || packet_rx_pending_for_lane(vcpu_id)
+            || packet_due_timer_for_lane(vcpu_id)
             || packet_progress_snapshot_changed(vcpu_id);
     }
     packet_rx_pending_for_lane(vcpu_id) || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
@@ -2966,11 +3020,10 @@ pub(crate) fn packet_softirq_due_before_yield(vcpu_id: usize) -> bool {
     if !packet_mode_active() {
         return false;
     }
-    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
-        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
-    {
+    if packet_lane_progress_available(vcpu_id) {
         return packet_lane_active(vcpu_id)
             || packet_rx_pending_for_lane(vcpu_id)
+            || packet_due_timer_for_lane(vcpu_id)
             || packet_progress_snapshot_changed(vcpu_id);
     }
     packet_rx_pending_for_lane(vcpu_id) || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
@@ -2984,10 +3037,10 @@ pub(crate) fn run_packet_softirq(
     if !packet_mode_active() {
         return false;
     }
-    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
-        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
+    if packet_lane_progress_available(vcpu_id)
         && !packet_lane_active(vcpu_id)
         && !packet_rx_pending_for_lane(vcpu_id)
+        && !packet_due_timer_for_lane(vcpu_id)
         && !packet_progress_snapshot_changed(vcpu_id)
     {
         increment_device_profile(|profile| {
@@ -3026,7 +3079,8 @@ pub(crate) fn run_packet_softirq(
     let mut budget_exhausted = false;
     let mut force_poll = observe_packet_progress(vcpu_id) != 0
         || packet_lane_active(vcpu_id)
-        || packet_rx_pending_for_lane(vcpu_id);
+        || packet_rx_pending_for_lane(vcpu_id)
+        || packet_due_timer_for_lane(vcpu_id);
 
     loop {
         if !force_poll && !packet_softirq_due_before_yield(vcpu_id) {
@@ -3064,10 +3118,15 @@ pub(crate) fn run_packet_softirq(
     });
 
     owner.store(0, Ordering::Release);
+    let still_due = if packet_lane_progress_available(vcpu_id) {
+        packet_due_timer_for_lane(vcpu_id)
+    } else {
+        has_due_timer()
+    };
     if vcpu_id < 64
         && !packet_progress_snapshot_changed(vcpu_id)
         && !packet_rx_pending_for_lane(vcpu_id)
-        && !has_due_timer()
+        && !still_due
     {
         let clear_mask = packet_assigned_logical_lane_mask(vcpu_id);
         if clear_mask != 0 {

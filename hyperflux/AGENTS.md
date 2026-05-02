@@ -18,7 +18,7 @@ For repository tree, build commands, and testing instructions, see the root [AGE
 
 ### Vm (hyperflux-vmm)
 
-Multi-vCPU virtual machine with shared memory. Created with `Vm::new(VmConfig)` where config specifies vCPU count and memory size (default 32MB).
+Multi-vCPU virtual machine with shared memory. Created with `Vm::new(VmConfig)` where config specifies vCPU count and memory size (default 64MB).
 
 ### VCpu (hyperflux-vmm)
 

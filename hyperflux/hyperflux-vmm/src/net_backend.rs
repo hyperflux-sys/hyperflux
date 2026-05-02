@@ -1248,6 +1248,27 @@ impl NetBackend {
         stats
     }
 
+    pub fn packet_rx_lane_available_slots(&self, lane: usize) -> Option<usize> {
+        if !self.enabled || self.mode != VmNetMode::Packet {
+            return Some(0);
+        }
+        let meta = self.packet_lane_meta(lane)?;
+        let ring = self.packet_lane_rx_ring(meta);
+        let head = unsafe { ptr::read_volatile(&(*ring).head) };
+        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+        let size = unsafe { ptr::read_volatile(&(*ring).size) };
+        if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+            return None;
+        }
+        let occupancy = Self::ring_occupancy(head, tail, size);
+        Some(size.saturating_sub(1).saturating_sub(occupancy) as usize)
+    }
+
+    pub fn packet_rx_lane_has_space(&self, lane: usize) -> Option<bool> {
+        self.packet_rx_lane_available_slots(lane)
+            .map(|slots| slots > 0)
+    }
+
     pub fn push_packet_rx(&mut self, frame: &[u8]) -> bool {
         self.push_packet_rx_batch(core::iter::once(frame))
             .delivered_frames
@@ -2289,7 +2310,7 @@ mod tests {
         assert_eq!(backend.net_mode(), VmNetMode::Packet);
         assert_eq!(header.mode(), NetMode::Packet);
         assert_eq!(header.packet_lane_count, 1);
-        assert_eq!(header.packet_lane_ring_len as u32, NET_DESC_RING_LEN);
+        assert_eq!(header.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
         assert_eq!(config.mode(), NetMode::Packet);
         assert_eq!(config.ipv4, 0x0a00_0002);
         assert_eq!(config.mac, [2, 0, 0, 0, 0, 2]);
@@ -2305,14 +2326,14 @@ mod tests {
         );
         let lane0 = packet_lane(&backend, 0);
         assert_eq!(lane0.lane_id, 0);
-        assert_eq!(lane0.ring_len, NET_DESC_RING_LEN);
+        assert_eq!(lane0.ring_len, NET_PACKET_LANE_RING_LEN);
         assert_eq!(
             unsafe { (*packet_lane_tx_ring(&backend, 0)).size },
-            NET_DESC_RING_LEN
+            NET_PACKET_LANE_RING_LEN
         );
         assert_eq!(
             unsafe { (*packet_lane_rx_ring(&backend, 0)).size },
-            NET_DESC_RING_LEN
+            NET_PACKET_LANE_RING_LEN
         );
     }
 
@@ -2482,7 +2503,7 @@ mod tests {
         }
         assert_eq!(
             backend.packet_tx_occupancy_snapshot(),
-            Some(NET_DESC_RING_LEN - 2)
+            Some(NET_PACKET_LANE_RING_LEN - 2)
         );
 
         unsafe {
@@ -2648,7 +2669,7 @@ mod tests {
         assert!(!backend.push_packet_rx(&[1, 2, 3, 4]));
         let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
         assert_eq!(status.rx_drops, 1);
-        assert_eq!(status.rx_ring_high_water, NET_DESC_RING_LEN - 1);
+        assert_eq!(status.rx_ring_high_water, NET_PACKET_LANE_RING_LEN - 1);
     }
 
     #[test]

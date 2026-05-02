@@ -12,6 +12,7 @@ use hyperflux_vmm::{VmNetConfig, VmNetMode};
 pub type VmId = usize;
 
 const MAX_EXTERNAL_TX_QUEUE: usize = 4096;
+const MAX_LOCAL_RX_RETRY_QUEUE: usize = 8192;
 const MAX_TX_DRAIN_ROUNDS_PER_VM: usize = 8;
 const LOCAL_TX_COALESCE_TARGET_FRAMES: u32 = 8;
 const LOCAL_TX_COALESCE_MAX_POLLS: u8 = 4;
@@ -77,6 +78,10 @@ pub struct PacketServiceStats {
     pub rx_batch_max: u64,
     pub external_copied_frames: u64,
     pub external_copied_bytes: u64,
+    pub local_rx_retry_enqueued_frames: u64,
+    pub local_rx_retry_delivered_frames: u64,
+    pub local_rx_retry_dropped_frames: u64,
+    pub local_rx_retry_high_water: usize,
     pub vm_tx_coalesce_deferrals: u64,
     pub vm_tx_coalesce_deadline_flushes: u64,
     pub vm_tx_coalesce_occupancy_flushes: u64,
@@ -111,6 +116,19 @@ pub struct PacketWakeRequest {
     pub preferred_vcpu: Option<usize>,
 }
 
+struct PendingLocalRx {
+    target_vm: VmId,
+    lane: usize,
+    frame: GuestPacketFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRxAttempt {
+    Delivered,
+    Full,
+    Dropped,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PendingWake {
     reasons: u32,
@@ -123,6 +141,7 @@ pub struct PacketService {
     ip_to_vm: HashMap<u32, VmId>,
     mac_to_vm: HashMap<[u8; 6], VmId>,
     external_tx: VecDeque<GuestPacketFrame>,
+    local_rx_retry: VecDeque<PendingLocalRx>,
     pending_wakes: HashMap<VmId, PendingWake>,
     pending_progress: HashMap<(VmId, Option<usize>), u64>,
     active_wake_suppression: HashSet<VmId>,
@@ -173,6 +192,8 @@ impl PacketService {
         self.pending_progress
             .retain(|(pending_vm_id, _), _| *pending_vm_id != vm_id);
         self.active_wake_suppression.remove(&vm_id);
+        self.local_rx_retry
+            .retain(|pending| pending.target_vm != vm_id);
     }
 
     pub fn set_vm_active_for_wake(&mut self, vm_id: VmId, active: bool) {
@@ -200,7 +221,6 @@ impl PacketService {
 
         if active_lane_mask != 0 {
             self.active_wake_suppression.insert(vm_id);
-            self.pending_wakes.remove(&vm_id);
         } else {
             self.active_wake_suppression.remove(&vm_id);
         }
@@ -208,6 +228,10 @@ impl PacketService {
 
     pub fn poll_once(&mut self, budget_per_vm: usize) {
         self.stats.poll_calls = self.stats.poll_calls.saturating_add(1);
+        self.flush_local_rx_retry(budget_per_vm.saturating_mul(self.vms.len().max(1)));
+        if !self.local_rx_retry.is_empty() {
+            return;
+        }
         let vm_ids: Vec<_> = self.vms.keys().copied().collect();
         for vm_id in vm_ids {
             let Some(backend_handle) = self.vms.get(&vm_id).map(|vm| vm.backend.clone()) else {
@@ -526,7 +550,8 @@ impl PacketService {
                 )
             })
         });
-        if self.active_wake_suppression.contains(&vm_id) {
+        let active_suppressed = self.active_wake_suppression.contains(&vm_id);
+        if active_suppressed {
             if reason & WAKE_REASON_RX != 0 {
                 self.stats.rx_wake_active_suppressed =
                     self.stats.rx_wake_active_suppressed.saturating_add(1);
@@ -535,7 +560,6 @@ impl PacketService {
                 self.stats.tx_space_wake_active_suppressed =
                     self.stats.tx_space_wake_active_suppressed.saturating_add(1);
             }
-            return;
         }
 
         let entry = self.pending_wakes.entry(vm_id).or_default();
@@ -556,13 +580,17 @@ impl PacketService {
         }
         if new_reasons & WAKE_REASON_RX != 0 {
             self.stats.rx_wake_callbacks = self.stats.rx_wake_callbacks.saturating_add(1);
-            self.stats.rx_wake_zero_core = self.stats.rx_wake_zero_core.saturating_add(1);
+            if !active_suppressed {
+                self.stats.rx_wake_zero_core = self.stats.rx_wake_zero_core.saturating_add(1);
+            }
         }
         if new_reasons & WAKE_REASON_TX_SPACE != 0 {
             self.stats.tx_space_wake_callbacks =
                 self.stats.tx_space_wake_callbacks.saturating_add(1);
-            self.stats.tx_space_wake_zero_core =
-                self.stats.tx_space_wake_zero_core.saturating_add(1);
+            if !active_suppressed {
+                self.stats.tx_space_wake_zero_core =
+                    self.stats.tx_space_wake_zero_core.saturating_add(1);
+            }
         }
     }
 
@@ -720,6 +748,10 @@ impl PacketService {
         if frames.is_empty() {
             return;
         }
+        if count_borrowed_local {
+            self.deliver_local_frame_slices_to_vm_lanes(vm_id, &frames);
+            return;
+        }
         let Some((backend_handle, lane_count)) = self
             .vms
             .get(&vm_id)
@@ -780,6 +812,204 @@ impl PacketService {
         }
     }
 
+    fn deliver_local_frame_slices_to_vm_lanes(&mut self, vm_id: VmId, frames: &[&[u8]]) {
+        let Some((backend_handle, lane_count)) = self
+            .vms
+            .get(&vm_id)
+            .map(|vm| (vm.backend.clone(), vm.lane_count.max(1)))
+        else {
+            let dropped_bytes = frames
+                .iter()
+                .fold(0u64, |acc, frame| acc.saturating_add(frame.len() as u64));
+            self.stats.dropped_frames = self
+                .stats
+                .dropped_frames
+                .saturating_add(frames.len() as u64);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
+            return;
+        };
+
+        let mut lane_batches = vec![Vec::new(); lane_count];
+        for frame in frames {
+            for lane in self.rx_lanes_for_frame(vm_id, frame) {
+                if lane >= lane_count {
+                    continue;
+                }
+                lane_batches[lane].push(*frame);
+            }
+        }
+
+        for (lane, batch) in lane_batches.iter().enumerate() {
+            if batch.is_empty() {
+                continue;
+            }
+            let can_batch = {
+                let backend = backend_handle.lock().unwrap();
+                backend
+                    .packet_rx_lane_available_slots(lane)
+                    .is_some_and(|slots| slots >= batch.len())
+            };
+            if can_batch {
+                self.deliver_local_rx_batch(vm_id, lane, batch);
+                continue;
+            }
+
+            for frame in batch {
+                match self.attempt_local_rx_delivery(vm_id, lane, frame) {
+                    LocalRxAttempt::Delivered | LocalRxAttempt::Dropped => {}
+                    LocalRxAttempt::Full => self.enqueue_local_rx_retry(vm_id, lane, frame),
+                }
+            }
+        }
+    }
+
+    fn deliver_local_rx_batch(&mut self, vm_id: VmId, lane: usize, batch: &[&[u8]]) {
+        let Some(backend_handle) = self.vms.get(&vm_id).map(|vm| vm.backend.clone()) else {
+            let dropped_bytes = batch
+                .iter()
+                .fold(0u64, |acc, frame| acc.saturating_add(frame.len() as u64));
+            self.stats.dropped_frames =
+                self.stats.dropped_frames.saturating_add(batch.len() as u64);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
+            return;
+        };
+        let (result, has_rx_interest, wake_snapshot_valid) = {
+            let mut backend = backend_handle.lock().unwrap();
+            let result = backend.push_packet_rx_batch_to_lane(lane, batch.iter().copied());
+            let wake_interest =
+                (result.delivered_frames > 0).then(|| backend.wake_interest_snapshot());
+            let wake_snapshot_valid = wake_interest.as_ref().map(|snapshot| snapshot.is_some());
+            let has_rx_interest = wake_interest
+                .flatten()
+                .is_some_and(|interest| interest.has_rx_interest());
+            (result, has_rx_interest, wake_snapshot_valid)
+        };
+        self.finish_rx_delivery(
+            vm_id,
+            result,
+            has_rx_interest,
+            wake_snapshot_valid,
+            true,
+            Some(lane),
+        );
+    }
+
+    fn attempt_local_rx_delivery(
+        &mut self,
+        vm_id: VmId,
+        lane: usize,
+        frame: &[u8],
+    ) -> LocalRxAttempt {
+        let Some(backend_handle) = self.vms.get(&vm_id).map(|vm| vm.backend.clone()) else {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
+            return LocalRxAttempt::Dropped;
+        };
+
+        let (result, has_rx_interest, wake_snapshot_valid, was_full) = {
+            let mut backend = backend_handle.lock().unwrap();
+            let wake_interest = backend.wake_interest_snapshot();
+            let wake_snapshot_valid = Some(wake_interest.is_some());
+            let has_rx_interest = wake_interest.is_some_and(|interest| interest.has_rx_interest());
+            match backend.packet_rx_lane_has_space(lane) {
+                Some(true) => {
+                    let result =
+                        backend.push_packet_rx_batch_to_lane(lane, core::iter::once(frame));
+                    (result, has_rx_interest, wake_snapshot_valid, false)
+                }
+                Some(false) => (
+                    PacketRxBatchStats::default(),
+                    has_rx_interest,
+                    wake_snapshot_valid,
+                    true,
+                ),
+                None => {
+                    let result =
+                        backend.push_packet_rx_batch_to_lane(lane, core::iter::once(frame));
+                    (result, has_rx_interest, wake_snapshot_valid, false)
+                }
+            }
+        };
+
+        if was_full {
+            self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX, Some(lane));
+            self.request_wake(vm_id, WAKE_REASON_RX, Some(lane));
+            return LocalRxAttempt::Full;
+        }
+
+        let delivered = result.delivered_frames > 0;
+        let dropped = result.dropped_frames > 0;
+        self.finish_rx_delivery(
+            vm_id,
+            result,
+            has_rx_interest,
+            wake_snapshot_valid,
+            true,
+            Some(lane),
+        );
+        if delivered {
+            LocalRxAttempt::Delivered
+        } else if dropped {
+            LocalRxAttempt::Dropped
+        } else {
+            LocalRxAttempt::Full
+        }
+    }
+
+    fn enqueue_local_rx_retry(&mut self, vm_id: VmId, lane: usize, frame: &[u8]) {
+        if self.local_rx_retry.len() >= MAX_LOCAL_RX_RETRY_QUEUE {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
+            self.stats.local_rx_retry_dropped_frames =
+                self.stats.local_rx_retry_dropped_frames.saturating_add(1);
+            return;
+        }
+        self.local_rx_retry.push_back(PendingLocalRx {
+            target_vm: vm_id,
+            lane,
+            frame: GuestPacketFrame {
+                data: frame.to_vec(),
+                flags: 0,
+                queue_id: lane as u16,
+            },
+        });
+        self.stats.local_rx_retry_enqueued_frames =
+            self.stats.local_rx_retry_enqueued_frames.saturating_add(1);
+        self.stats.local_rx_retry_high_water = self
+            .stats
+            .local_rx_retry_high_water
+            .max(self.local_rx_retry.len());
+    }
+
+    fn flush_local_rx_retry(&mut self, budget: usize) {
+        if budget == 0 || self.local_rx_retry.is_empty() {
+            return;
+        }
+        for _ in 0..budget {
+            let Some(pending) = self.local_rx_retry.pop_front() else {
+                break;
+            };
+            match self.attempt_local_rx_delivery(
+                pending.target_vm,
+                pending.lane,
+                pending.frame.data.as_slice(),
+            ) {
+                LocalRxAttempt::Delivered => {
+                    self.stats.local_rx_retry_delivered_frames =
+                        self.stats.local_rx_retry_delivered_frames.saturating_add(1);
+                }
+                LocalRxAttempt::Dropped => {
+                    self.stats.local_rx_retry_dropped_frames =
+                        self.stats.local_rx_retry_dropped_frames.saturating_add(1);
+                }
+                LocalRxAttempt::Full => {
+                    self.local_rx_retry.push_front(pending);
+                    break;
+                }
+            }
+        }
+    }
+
     fn finish_rx_delivery(
         &mut self,
         vm_id: VmId,
@@ -815,14 +1045,11 @@ impl PacketService {
                     .saturating_add(result.delivered_bytes);
             }
             self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX, progress_lane);
-            if has_rx_interest {
-                self.request_wake(vm_id, WAKE_REASON_RX, progress_lane);
-            } else if wake_snapshot_valid == Some(true) {
-                self.stats.rx_wake_suppressed = self.stats.rx_wake_suppressed.saturating_add(1);
-            } else if wake_snapshot_valid == Some(false) {
+            if !has_rx_interest && wake_snapshot_valid == Some(false) {
                 self.stats.wake_interest_invalid_snapshots =
                     self.stats.wake_interest_invalid_snapshots.saturating_add(1);
             }
+            self.request_wake(vm_id, WAKE_REASON_RX, progress_lane);
         }
         if result.dropped_frames > 0 {
             self.stats.dropped_frames = self
@@ -1172,6 +1399,22 @@ mod tests {
         }
     }
 
+    fn advance_rx_tail(mem: &mut AlignedMem, count: u32) {
+        unsafe {
+            let base = mem.as_mut_ptr();
+            let lane = std::ptr::read_volatile(
+                base.add(hyperflux_common::NET_PACKET_LANE_TABLE_OFFSET as usize)
+                    .cast::<hyperflux_common::NetPacketLane>(),
+            );
+            let ring = base
+                .add(lane.rx_queue_offset as usize)
+                .cast::<hyperflux_common::NetQueueHeader>();
+            let tail = std::ptr::read_volatile(&(*ring).tail);
+            let size = std::ptr::read_volatile(&(*ring).size);
+            std::ptr::write_volatile(&mut (*ring).tail, (tail + count) & (size - 1));
+        }
+    }
+
     #[test]
     fn rejects_duplicate_identity() {
         let mut service = PacketService::default();
@@ -1243,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn same_host_unicast_suppresses_wake_without_rx_interest() {
+    fn same_host_unicast_wakes_inactive_target_without_rx_interest() {
         let mut service = PacketService::default();
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
@@ -1268,9 +1511,11 @@ mod tests {
         let stats = service.stats();
 
         assert_eq!(stats.vm_rx_frames, 1);
-        assert_eq!(stats.wake_callbacks, 0);
-        assert_eq!(stats.rx_wake_suppressed, 1);
-        assert!(sorted_wake_requests(&mut service).is_empty());
+        assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(stats.rx_wake_callbacks, 1);
+        assert_eq!(stats.rx_wake_zero_core, 1);
+        assert_eq!(stats.rx_wake_suppressed, 0);
+        assert_eq!(sorted_wake_requests(&mut service), vec![2]);
         assert_eq!(
             sorted_progress_requests(&mut service),
             vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
@@ -1305,11 +1550,11 @@ mod tests {
         let stats = service.stats();
 
         assert_eq!(stats.vm_rx_frames, 1);
-        assert_eq!(stats.wake_callbacks, 0);
-        assert_eq!(stats.rx_wake_callbacks, 0);
+        assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(stats.rx_wake_callbacks, 1);
         assert_eq!(stats.rx_wake_active_suppressed, 1);
         assert_eq!(stats.rx_wake_zero_core, 0);
-        assert!(sorted_wake_requests(&mut service).is_empty());
+        assert_eq!(sorted_wake_requests(&mut service), vec![2]);
         assert_eq!(
             sorted_progress_requests(&mut service),
             vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
@@ -1351,7 +1596,7 @@ mod tests {
         let stats = service.stats();
         assert_eq!(stats.flow_hashable_frames, 2);
         assert_eq!(stats.lane_progress_rx_requests, 2);
-        assert_eq!(stats.rx_wake_active_suppressed, 0);
+        assert_eq!(stats.rx_wake_active_suppressed, 2);
     }
 
     #[test]
@@ -1453,6 +1698,57 @@ mod tests {
     }
 
     #[test]
+    fn local_rx_ring_full_retries_without_counting_drop() {
+        let mut service = PacketService::default();
+        let mac_a = [2, 0, 0, 0, 0, 2];
+        let mac_b = [2, 0, 0, 0, 0, 3];
+        let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
+        let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
+        set_wake_interest(&mut mem_b, 1, 0);
+
+        service
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .expect("register source VM");
+        service
+            .register_vm(
+                2,
+                packet_config(0x0a00_0003, mac_b),
+                backend_b.clone(),
+                None,
+            )
+            .expect("register target VM");
+
+        let fill_frames: Vec<_> = (0..hyperflux_common::NET_PACKET_LANE_RING_LEN - 1)
+            .map(|_| ethernet_frame(mac_b, mac_a, 0x0800, 46))
+            .collect();
+        {
+            let mut backend = backend_b.lock().unwrap();
+            let result =
+                backend.push_packet_rx_batch_to_lane(0, fill_frames.iter().map(Vec::as_slice));
+            assert_eq!(
+                result.delivered_frames,
+                (hyperflux_common::NET_PACKET_LANE_RING_LEN - 1) as usize
+            );
+        }
+
+        let frame = ethernet_frame(mac_b, mac_a, 0x0800, 64);
+        write_guest_tx_frames(&mut mem_a, &[frame]);
+        service.poll_once(8);
+        let stats = service.stats();
+        assert_eq!(stats.dropped_frames, 0);
+        assert_eq!(stats.local_rx_retry_enqueued_frames, 1);
+        assert_eq!(stats.local_rx_retry_high_water, 1);
+        assert_eq!(stats.wake_callbacks, 1);
+
+        advance_rx_tail(&mut mem_b, 1);
+        service.poll_once(8);
+        let stats = service.stats();
+        assert_eq!(stats.dropped_frames, 0);
+        assert_eq!(stats.local_rx_retry_delivered_frames, 1);
+        assert!(service.local_rx_retry.is_empty());
+    }
+
+    #[test]
     fn external_rx_unicast_batches_by_target() {
         let mut service = PacketService::default();
         let mac_a = [2, 0, 0, 0, 0, 2];
@@ -1527,9 +1823,10 @@ mod tests {
             stats.vm_tx_coalesce_max_polls,
             LOCAL_TX_COALESCE_MAX_POLLS as u64
         );
-        assert_eq!(stats.wake_callbacks, 0);
+        assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(stats.rx_wake_callbacks, 1);
         assert_eq!(stats.rx_wake_active_suppressed, 1);
-        assert!(sorted_wake_requests(&mut service).is_empty());
+        assert_eq!(sorted_wake_requests(&mut service), vec![2]);
     }
 
     #[test]
@@ -1696,7 +1993,8 @@ mod tests {
         assert_eq!(stats.vm_tx_coalesce_deferrals, 1);
         assert_eq!(stats.vm_tx_coalesce_deadline_flushes, 0);
         assert_eq!(stats.vm_tx_coalesce_occupancy_flushes, 1);
-        assert_eq!(stats.wake_callbacks, 0);
+        assert_eq!(stats.wake_callbacks, 1);
+        assert_eq!(stats.rx_wake_callbacks, 1);
         assert_eq!(stats.rx_wake_active_suppressed, 1);
     }
 

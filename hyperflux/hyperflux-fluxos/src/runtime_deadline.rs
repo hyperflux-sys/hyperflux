@@ -110,6 +110,13 @@ pub(crate) fn publish_packet_tcp_deadline(deadline_guest_tsc: u64) {
     publish_deadline(RUNTIME_DEADLINE_SOURCE_PACKET_TCP, deadline_guest_tsc);
 }
 
+pub(crate) fn packet_tcp_deadline_already_due() -> bool {
+    let snapshot = snapshot();
+    !snapshot.no_deadline()
+        && (snapshot.source_mask & RUNTIME_DEADLINE_SOURCE_PACKET_TCP) != 0
+        && snapshot.next_deadline_guest_tsc <= crate::metrics::read_tsc_serialized()
+}
+
 pub(crate) fn clear_packet_tcp_deadline() {
     clear_deadline_source(RUNTIME_DEADLINE_SOURCE_PACKET_TCP);
 }

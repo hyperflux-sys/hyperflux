@@ -35,7 +35,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `RUNTIME_DEADLINE_BLOCK_SIZE`: 64 bytes (cache-line aligned)
 - `RUNTIME_DEADLINE_ABI_VERSION`: 1 - Shared ABI version for runtime deadline publication
 - `STACK_BASE`: `STACK_TOP - STACK_SIZE`
-- `DEFAULT_VM_MEMORY_SIZE`: 0x2000000 - Default VM memory size (32MB)
+- `DEFAULT_VM_MEMORY_SIZE`: 0x4000000 - Default VM memory size (64MB)
 - `STACK_FRACTION`: 4 - Fraction of memory reserved for stack PDs (25%)
 - `MAX_STACK_PT_PAGES`: 128 - Max pages reserved for stack page tables
 - `PT_PAGES`: 129 - Total fixed PT pages (1 infra + 128 stack)
@@ -79,13 +79,13 @@ Provides common definitions for memory layout, page table structures, control pl
 - `heap_pool_start(memory_size)` - Address where the heap begins (= `stack_pd_boundary()`)
 - `heap_pool_end(memory_size)` - Returns `net_region_base(memory_size)`, the top of the heap (below net region)
 
-### Addresses Table (32MB Memory)
+### Addresses Table (64MB Memory)
 
 | Region          | Start Address | End Address  | Size   |
 | --------------- | ------------- | ------------ | ------ |
-| Stacks          | 0x200000      | 0xA00000     | 8MB    |
-| Heap            | 0xA00000      | 0x1FF0000    | 23.9MB |
-| Network         | 0x1E00000     | 0x2000000    | 2MB    |
+| Stacks          | 0x200000      | 0x1200000    | 16MB   |
+| Heap            | 0x1200000     | 0x2E00000    | 28MB   |
+| Network         | 0x2E00000     | 0x4000000    | 18MB   |
 
 ### Page Table Entries (vmem.rs)
 
@@ -157,7 +157,7 @@ Provides common definitions for memory layout, page table structures, control pl
 
 Shared types for the queue-group networking ABI between FluxOS (guest) and the host reactor / packet service. `Packet` is the Ethernet-frame ABI where FluxOS owns IP, ARP, TCP state, retransmission, and socket buffers. `HostSocket` remains as a host-backed local test/dev backend.
 
-**Memory layout** (within the 2MB net region):
+**Memory layout** (within the 18MB net region):
 - `NetRegionHeader` at offset `0x0000`
 - `NetDeviceConfig` / `NetDeviceStatus` for mode, static IPv4/MAC/MTU, and packet counters
 - `NetWakeInterest` and `NetDeviceProfile` for Packet wait interest and opt-in guest progress profiling
@@ -165,13 +165,13 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - completion ring (`NetQueueHeader` + `NetCompletion[64]`)
 - TX/RX queues (`NetQueueHeader` + `NetDesc[256]`) for `HostSocket`
 - `NetConnEntry[256]` host-owned connection table
-- Packet lane table (`NetPacketLane[4]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[64]` each)
+- Packet lane table (`NetPacketLane[64]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[64]` each)
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
 
 **Constants:**
-- `NET_ABI_VERSION = 6`
-- `NET_REGION_SIZE = 2MB`
-- `NET_PACKET_MAX_LANES = 4`
+- `NET_ABI_VERSION = 7`
+- `NET_REGION_SIZE = 18MB`
+- `NET_PACKET_MAX_LANES = 64`
 - `NET_PACKET_LANE_RING_LEN = 64`
 - `NET_DESC_RING_LEN = 256`
 - `NET_CTRL_RING_LEN = 64`

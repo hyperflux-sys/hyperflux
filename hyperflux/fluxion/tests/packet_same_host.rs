@@ -144,10 +144,7 @@ fn boot_vm(daemon: &FluxionDaemonHandle, vm_id: usize, guest_name: &str) {
 }
 
 fn sharded_packet_env() -> Vec<(String, String)> {
-    vec![
-        ("HYPERFLUX_PACKET_LANES".to_string(), "4".to_string()),
-        ("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()),
-    ]
+    vec![("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string())]
 }
 
 fn destroy_vm(daemon: &FluxionDaemonHandle, vm_id: usize) {

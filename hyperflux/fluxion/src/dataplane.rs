@@ -1551,6 +1551,22 @@ impl Dataplane {
                 serde_json::json!(packet_stats.external_copied_bytes),
             );
             object.insert(
+                "local_rx_retry_enqueued_frames".to_string(),
+                serde_json::json!(packet_stats.local_rx_retry_enqueued_frames),
+            );
+            object.insert(
+                "local_rx_retry_delivered_frames".to_string(),
+                serde_json::json!(packet_stats.local_rx_retry_delivered_frames),
+            );
+            object.insert(
+                "local_rx_retry_dropped_frames".to_string(),
+                serde_json::json!(packet_stats.local_rx_retry_dropped_frames),
+            );
+            object.insert(
+                "local_rx_retry_high_water".to_string(),
+                serde_json::json!(packet_stats.local_rx_retry_high_water),
+            );
+            object.insert(
                 "vm_tx_coalesce_deferrals".to_string(),
                 serde_json::json!(packet_stats.vm_tx_coalesce_deferrals),
             );
