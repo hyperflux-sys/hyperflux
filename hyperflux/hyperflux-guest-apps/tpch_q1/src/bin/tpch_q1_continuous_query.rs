@@ -36,6 +36,8 @@ use tpch_q1::{AggAccum, Dataset, N_GROUPS, load_dataset, merge_into, scan_chunk}
 
 hyperflux_fluxos::entry!(main);
 
+const DRAIN_SEND_CHUNK_BYTES: usize = 16 * 1024;
+
 struct SharedState {
     ds: Arc<Dataset>,
     n_workers: usize,
@@ -106,6 +108,47 @@ fn metric_to_bytes(m: &PerQueryMetric) -> [u8; 32] {
     b
 }
 
+fn send_drain_bytes(stream: &TcpStream, bytes: &[u8], origin: &str, label: &str) -> bool {
+    match stream.send(bytes) {
+        Ok(written) if written == bytes.len() => true,
+        Ok(written) => {
+            serial_println!(
+                "tpch_q1_continuous_query: drain {} short write from {}: {}/{}",
+                label,
+                origin,
+                written,
+                bytes.len()
+            );
+            false
+        }
+        Err(e) => {
+            serial_println!(
+                "tpch_q1_continuous_query: drain {} failed from {}: {:?}",
+                label,
+                origin,
+                e
+            );
+            false
+        }
+    }
+}
+
+fn send_drain_metrics(log: &[PerQueryMetric], stream: &TcpStream, origin: &str) -> bool {
+    let mut chunk = Vec::with_capacity(DRAIN_SEND_CHUNK_BYTES);
+    for metric in log.iter() {
+        let bytes = metric_to_bytes(metric);
+        if chunk.len() + bytes.len() > DRAIN_SEND_CHUNK_BYTES {
+            if !send_drain_bytes(stream, &chunk, origin, "metric chunk") {
+                return false;
+            }
+            chunk.clear();
+        }
+        chunk.extend_from_slice(&bytes);
+    }
+
+    chunk.is_empty() || send_drain_bytes(stream, &chunk, origin, "metric chunk")
+}
+
 fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> bool {
     let log = shared.metric_log.lock();
     let record_count = log.len() as u32;
@@ -120,24 +163,12 @@ fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> 
         total_wall_tsc,
     };
 
-    if let Err(e) = stream.send(&header_to_bytes(&hdr)) {
-        serial_println!(
-            "tpch_q1_continuous_query: drain header failed from {}: {:?}",
-            origin,
-            e
-        );
+    if !send_drain_bytes(stream, &header_to_bytes(&hdr), origin, "header") {
         return false;
     }
 
-    for metric in log.iter() {
-        if let Err(e) = stream.send(&metric_to_bytes(metric)) {
-            serial_println!(
-                "tpch_q1_continuous_query: drain metric failed from {}: {:?}",
-                origin,
-                e
-            );
-            return false;
-        }
+    if !send_drain_metrics(&log, stream, origin) {
+        return false;
     }
 
     shared.drain_sent.store(true, Ordering::Release);
