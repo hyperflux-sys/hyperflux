@@ -38,6 +38,9 @@
 //!         0x000D_0080 ├────────────────────────────────────────────┤ ← RUNTIME_PROGRESS_BASE
 //!                     │ Host-owned runtime-progress block          │
 //!                     │ (guest-visible runtime work sequences)     │ 64 B
+//!         0x000D_00C0 ├────────────────────────────────────────────┤ ← RUNTIME_PROGRESS_LANE_BASE
+//!                     │ Host-owned lane runtime-progress block     │
+//!                     │ (64 vCPU lanes × Packet source sequences)  │ 1600 B
 //!                     │                                            │
 //!         0x000D_1000 ├────────────────────────────────────────────┤ ← BOOT_CONFIG_BASE
 //!                     │ Boot config region (args/env/blob)         │ 16 KB
@@ -252,6 +255,11 @@ const _: () = assert!(
 );
 const _: () = assert!(
     crate::control::RUNTIME_PROGRESS_BASE + crate::control::RUNTIME_PROGRESS_BLOCK_SIZE as u64
+        == crate::control::RUNTIME_PROGRESS_LANE_BASE
+);
+const _: () = assert!(
+    crate::control::RUNTIME_PROGRESS_LANE_BASE
+        + crate::control::RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
         <= BOOT_CONFIG_BASE
 );
 const _: () =
@@ -1358,6 +1366,11 @@ mod tests {
     #[test]
     fn test_boot_config_region_fits_before_control_plane() {
         assert!(BOOT_CONFIG_BASE >= GDT_ADDR + GDT_SIZE as u64);
+        assert!(
+            crate::control::RUNTIME_PROGRESS_LANE_BASE
+                + crate::control::RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
+                <= BOOT_CONFIG_BASE
+        );
         assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE);
     }
 

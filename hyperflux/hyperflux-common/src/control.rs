@@ -58,6 +58,19 @@ pub const RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE: u64 = 1 << 1;
 /// Runtime progress source bit for Packet/smoltcp TCP timer expiry.
 pub const RUNTIME_PROGRESS_SOURCE_PACKET_TIMER: u64 = 1 << 2;
 
+/// Fixed base address for the host-owned lane-scoped runtime-progress block.
+pub const RUNTIME_PROGRESS_LANE_BASE: u64 =
+    RUNTIME_PROGRESS_BASE + RUNTIME_PROGRESS_BLOCK_SIZE as u64;
+
+/// Number of vCPU lanes provisioned by the lane-scoped progress ABI.
+pub const RUNTIME_PROGRESS_LANE_COUNT: usize = 64;
+
+/// Size of the lane-scoped runtime-progress block.
+pub const RUNTIME_PROGRESS_LANE_BLOCK_SIZE: usize = 64 + RUNTIME_PROGRESS_LANE_COUNT * 24;
+
+/// Shared ABI version for the lane-scoped runtime-progress block layout.
+pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
+
 /// Shared ABI version for the control-plane block layout.
 ///
 /// Bump this when field ownership, units, or reserved-byte semantics change.
@@ -340,6 +353,16 @@ pub struct RuntimeProgressSnapshot {
     pub generation: u64,
 }
 
+/// Host-published lane-scoped runtime progress snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeProgressLaneSnapshot {
+    pub packet_rx_seq: u64,
+    pub packet_tx_space_seq: u64,
+    pub packet_timer_seq: u64,
+    pub publish_count: u64,
+    pub generation: u64,
+}
+
 /// Host-owned runtime-capacity block shared with the guest.
 ///
 /// `raw_generation` implements a seqlock-style stable snapshot protocol:
@@ -584,6 +607,116 @@ impl Default for RuntimeProgressBlock {
     }
 }
 
+/// Per-lane source sequence counters in [`RuntimeProgressLaneBlock`].
+#[repr(C)]
+pub struct RuntimeProgressLane {
+    pub packet_rx_seq: AtomicU64,
+    pub packet_tx_space_seq: AtomicU64,
+    pub packet_timer_seq: AtomicU64,
+}
+
+impl RuntimeProgressLane {
+    pub const fn new() -> Self {
+        Self {
+            packet_rx_seq: AtomicU64::new(0),
+            packet_tx_space_seq: AtomicU64::new(0),
+            packet_timer_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Default for RuntimeProgressLane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Host-owned lane-scoped runtime progress block shared with the guest.
+///
+/// The global [`RuntimeProgressBlock`] remains the aggregate/fallback surface.
+/// This block lets the host steer progress to a preferred scheduler lane while
+/// preserving one stable seqlock snapshot around all lane counters.
+#[repr(C, align(64))]
+pub struct RuntimeProgressLaneBlock {
+    pub raw_generation: AtomicU64,
+    pub publish_count: AtomicU64,
+    pub source_mask: AtomicU64,
+    pub lane_mask: AtomicU64,
+    pub abi_version: u32,
+    pub lane_count: u32,
+    pub flags: u32,
+    pub reserved: [u8; 20],
+    pub lanes: [RuntimeProgressLane; RUNTIME_PROGRESS_LANE_COUNT],
+}
+
+impl RuntimeProgressLaneBlock {
+    pub const fn new() -> Self {
+        Self {
+            raw_generation: AtomicU64::new(0),
+            publish_count: AtomicU64::new(0),
+            source_mask: AtomicU64::new(0),
+            lane_mask: AtomicU64::new(0),
+            abi_version: RUNTIME_PROGRESS_LANE_ABI_VERSION,
+            lane_count: RUNTIME_PROGRESS_LANE_COUNT as u32,
+            flags: 0,
+            reserved: [0u8; 20],
+            lanes: [const { RuntimeProgressLane::new() }; RUNTIME_PROGRESS_LANE_COUNT],
+        }
+    }
+
+    #[inline]
+    pub const fn encode_generation(generation: u64, in_progress: bool) -> u64 {
+        (generation << 1) | in_progress as u64
+    }
+
+    #[inline]
+    pub const fn decode_generation(raw_generation: u64) -> u64 {
+        raw_generation >> 1
+    }
+
+    #[inline]
+    pub const fn raw_generation_in_progress(raw_generation: u64) -> bool {
+        (raw_generation & 1) != 0
+    }
+
+    pub fn stable_lane_snapshot(&self, lane_id: usize) -> Option<RuntimeProgressLaneSnapshot> {
+        let lane = self.lanes.get(lane_id)?;
+        loop {
+            let raw_before = self.raw_generation.load(Ordering::Acquire);
+            if Self::raw_generation_in_progress(raw_before) {
+                core::hint::spin_loop();
+                continue;
+            }
+
+            compiler_fence(Ordering::Acquire);
+            let packet_rx_seq = lane.packet_rx_seq.load(Ordering::Relaxed);
+            let packet_tx_space_seq = lane.packet_tx_space_seq.load(Ordering::Relaxed);
+            let packet_timer_seq = lane.packet_timer_seq.load(Ordering::Relaxed);
+            let publish_count = self.publish_count.load(Ordering::Relaxed);
+            compiler_fence(Ordering::Acquire);
+
+            let raw_after = self.raw_generation.load(Ordering::Acquire);
+            if raw_before == raw_after && !Self::raw_generation_in_progress(raw_after) {
+                return Some(RuntimeProgressLaneSnapshot {
+                    packet_rx_seq,
+                    packet_tx_space_seq,
+                    packet_timer_seq,
+                    publish_count,
+                    generation: Self::decode_generation(raw_after),
+                });
+            }
+
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Default for RuntimeProgressLaneBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Per-vCPU control block for MMIO communication.
 ///
 /// Layout (64 bytes total, cache-line aligned):
@@ -766,6 +899,10 @@ pub const fn runtime_progress_block_addr() -> u64 {
     RUNTIME_PROGRESS_BASE
 }
 
+pub const fn runtime_progress_lane_block_addr() -> u64 {
+    RUNTIME_PROGRESS_LANE_BASE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +954,20 @@ mod tests {
     #[test]
     fn test_runtime_progress_block_alignment() {
         assert_eq!(core::mem::align_of::<RuntimeProgressBlock>(), 64);
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_block_size() {
+        assert_eq!(
+            core::mem::size_of::<RuntimeProgressLaneBlock>(),
+            RUNTIME_PROGRESS_LANE_BLOCK_SIZE
+        );
+        assert_eq!(RUNTIME_PROGRESS_LANE_BLOCK_SIZE, 1600);
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_block_alignment() {
+        assert_eq!(core::mem::align_of::<RuntimeProgressLaneBlock>(), 64);
     }
 
     #[test]
@@ -875,6 +1026,14 @@ mod tests {
         assert_eq!(
             runtime_progress_block_addr(),
             RUNTIME_DEADLINE_BASE + RUNTIME_DEADLINE_BLOCK_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_block_addr() {
+        assert_eq!(
+            runtime_progress_lane_block_addr(),
+            RUNTIME_PROGRESS_BASE + RUNTIME_PROGRESS_BLOCK_SIZE as u64
         );
     }
 
@@ -1124,6 +1283,76 @@ mod tests {
                 publish_count: 17,
                 generation: 5,
             }
+        );
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_generation_encoding() {
+        let raw = RuntimeProgressLaneBlock::encode_generation(9, true);
+        assert_eq!(RuntimeProgressLaneBlock::decode_generation(raw), 9);
+        assert!(RuntimeProgressLaneBlock::raw_generation_in_progress(raw));
+        assert!(!RuntimeProgressLaneBlock::raw_generation_in_progress(
+            RuntimeProgressLaneBlock::encode_generation(9, false)
+        ));
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_block_defaults_to_zeroed_snapshot() {
+        let block = RuntimeProgressLaneBlock::new();
+
+        assert_eq!(block.abi_version, RUNTIME_PROGRESS_LANE_ABI_VERSION);
+        assert_eq!(block.lane_count, RUNTIME_PROGRESS_LANE_COUNT as u32);
+        assert_eq!(
+            block.stable_lane_snapshot(0),
+            Some(RuntimeProgressLaneSnapshot::default())
+        );
+        assert_eq!(
+            block.stable_lane_snapshot(RUNTIME_PROGRESS_LANE_COUNT),
+            None
+        );
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_snapshot_reads_only_target_lane() {
+        let block = RuntimeProgressLaneBlock::new();
+
+        block.raw_generation.store(
+            RuntimeProgressLaneBlock::encode_generation(7, true),
+            Ordering::Release,
+        );
+        block.publish_count.store(3, Ordering::Relaxed);
+        block.source_mask.store(
+            RUNTIME_PROGRESS_SOURCE_PACKET_RX | RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+            Ordering::Relaxed,
+        );
+        block.lane_mask.store(1 << 3, Ordering::Relaxed);
+        block.lanes[3].packet_rx_seq.store(11, Ordering::Relaxed);
+        block.lanes[3].packet_timer_seq.store(12, Ordering::Relaxed);
+        block.lanes[4].packet_rx_seq.store(99, Ordering::Relaxed);
+        block.raw_generation.store(
+            RuntimeProgressLaneBlock::encode_generation(7, false),
+            Ordering::Release,
+        );
+
+        assert_eq!(
+            block.stable_lane_snapshot(3),
+            Some(RuntimeProgressLaneSnapshot {
+                packet_rx_seq: 11,
+                packet_tx_space_seq: 0,
+                packet_timer_seq: 12,
+                publish_count: 3,
+                generation: 7,
+            })
+        );
+        assert_eq!(
+            block.stable_lane_snapshot(4),
+            Some(RuntimeProgressLaneSnapshot {
+                packet_rx_seq: 99,
+                packet_tx_space_seq: 0,
+                packet_timer_seq: 0,
+                publish_count: 3,
+                generation: 7,
+            })
         );
     }
 }

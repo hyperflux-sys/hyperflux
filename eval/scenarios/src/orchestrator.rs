@@ -1174,6 +1174,12 @@ fn packet_workload_delta(
         "rx_wake_callbacks",
         "tx_space_wake_callbacks",
         "wake_callbacks_coalesced",
+        "flow_hashable_frames",
+        "flow_unhashable_frames",
+        "flow_table_recomputes",
+        "lane_progress_requests",
+        "fallback_progress_requests",
+        "zero_core_preferred_wakes",
         "external_tx_budget_exhausted",
     ];
     let dpdk_keys = [
@@ -1190,6 +1196,10 @@ fn packet_workload_delta(
         "poll_budget_exhausted",
         "active_poll_iterations",
         "active_poll_budget_exhausted",
+        "softirq_lane_progress_observations",
+        "softirq_not_targeted_skips",
+        "softirq_owner_contention",
+        "softirq_budget_exhausted",
         "rx_frames_consumed",
         "tx_frames_published",
         "tx_token_ring_full",
@@ -1259,8 +1269,11 @@ fn classify_packet_workload_delta(delta: &serde_json::Value) -> &'static str {
         "network-limited"
     } else if guest["poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
         || guest["active_poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
+        || guest["softirq_budget_exhausted"].as_u64().unwrap_or(0) > 0
     {
         "guest-runtime-limited"
+    } else if guest["softirq_owner_contention"].as_u64().unwrap_or(0) > 0 {
+        "global-stack-owner"
     } else {
         "clean"
     }

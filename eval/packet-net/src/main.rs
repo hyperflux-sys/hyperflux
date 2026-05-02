@@ -1818,6 +1818,10 @@ const PACKET_VM_PROFILE_KEYS: &[&str] = &[
     "softirq_progress_tx_space",
     "softirq_progress_timer",
     "readiness_wake_signals",
+    "softirq_lane_progress_observations",
+    "softirq_not_targeted_skips",
+    "readiness_wake_one_signals",
+    "readiness_wake_all_signals",
 ];
 
 fn packet_vm_profile_stat(info: &Value, key: &str) -> u64 {
@@ -1875,6 +1879,14 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "progress_rx_requests",
         "progress_tx_space_requests",
         "progress_requests_coalesced",
+        "flow_hashable_frames",
+        "flow_unhashable_frames",
+        "flow_table_recomputes",
+        "lane_progress_requests",
+        "lane_progress_rx_requests",
+        "lane_progress_tx_space_requests",
+        "fallback_progress_requests",
+        "zero_core_preferred_wakes",
         "borrowed_local_frames",
         "borrowed_local_bytes",
         "rx_batch_calls",
@@ -2053,6 +2065,14 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "progress_rx_requests",
     "progress_tx_space_requests",
     "progress_requests_coalesced",
+    "flow_hashable_frames",
+    "flow_unhashable_frames",
+    "flow_table_recomputes",
+    "lane_progress_requests",
+    "lane_progress_rx_requests",
+    "lane_progress_tx_space_requests",
+    "fallback_progress_requests",
+    "zero_core_preferred_wakes",
     "borrowed_local_frames",
     "borrowed_local_bytes",
     "rx_batch_calls",
@@ -2102,6 +2122,10 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "guest_softirq_progress_tx_space",
     "guest_softirq_progress_timer",
     "guest_readiness_wake_signals",
+    "guest_softirq_lane_progress_observations",
+    "guest_softirq_not_targeted_skips",
+    "guest_readiness_wake_one_signals",
+    "guest_readiness_wake_all_signals",
 ];
 
 const REPEAT_RUNTIME_PROGRESS_KEYS: &[&str] = &[
@@ -2110,6 +2134,11 @@ const REPEAT_RUNTIME_PROGRESS_KEYS: &[&str] = &[
     "packet_tx_space_publications",
     "packet_timer_publications",
     "invalid_snapshots",
+    "lane_publications",
+    "global_fallback_publications",
+    "packet_rx_lane_publications",
+    "packet_tx_space_lane_publications",
+    "packet_timer_lane_publications",
 ];
 
 const REPEAT_DPDK_KEYS: &[&str] = &[
@@ -2523,6 +2552,10 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "guest_softirq_progress_rx"
                     | "guest_softirq_progress_tx_space"
                     | "guest_softirq_progress_timer"
+                    | "guest_softirq_lane_progress_observations"
+                    | "guest_softirq_not_targeted_skips"
+                    | "guest_readiness_wake_one_signals"
+                    | "guest_readiness_wake_all_signals"
             ) {
                 continue;
             }
@@ -2554,6 +2587,14 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "progress_rx_requests"
                         | "progress_tx_space_requests"
                         | "progress_requests_coalesced"
+                        | "flow_hashable_frames"
+                        | "flow_unhashable_frames"
+                        | "flow_table_recomputes"
+                        | "lane_progress_requests"
+                        | "lane_progress_rx_requests"
+                        | "lane_progress_tx_space_requests"
+                        | "fallback_progress_requests"
+                        | "zero_core_preferred_wakes"
                         | "local_switch_bytes"
                         | "borrowed_local_frames"
                         | "borrowed_local_bytes"
@@ -2594,6 +2635,10 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "guest_softirq_progress_rx"
                         | "guest_softirq_progress_tx_space"
                         | "guest_softirq_progress_timer"
+                        | "guest_softirq_lane_progress_observations"
+                        | "guest_softirq_not_targeted_skips"
+                        | "guest_readiness_wake_one_signals"
+                        | "guest_readiness_wake_all_signals"
                 ),
                 "runtime_progress" => matches!(
                     key,
@@ -2602,6 +2647,11 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "packet_tx_space_publications"
                         | "packet_timer_publications"
                         | "invalid_snapshots"
+                        | "lane_publications"
+                        | "global_fallback_publications"
+                        | "packet_rx_lane_publications"
+                        | "packet_tx_space_lane_publications"
+                        | "packet_timer_lane_publications"
                 ),
                 "dpdk" => matches!(
                     key,

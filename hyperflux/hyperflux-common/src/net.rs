@@ -26,7 +26,7 @@ pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 pub const NET_REGION_SIZE: u64 = 0x20_0000;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 4;
+pub const NET_ABI_VERSION: u32 = 5;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -454,7 +454,11 @@ pub struct NetDeviceProfile {
     pub softirq_progress_tx_space: u64,
     pub softirq_progress_timer: u64,
     pub readiness_wake_signals: u64,
-    pub _reserved: [u8; 8],
+    pub softirq_lane_progress_observations: u64,
+    pub softirq_not_targeted_skips: u64,
+    pub readiness_wake_one_signals: u64,
+    pub readiness_wake_all_signals: u64,
+    pub _reserved: [u8; 40],
 }
 
 impl NetDeviceProfile {
@@ -500,7 +504,11 @@ impl NetDeviceProfile {
             softirq_progress_tx_space: 0,
             softirq_progress_timer: 0,
             readiness_wake_signals: 0,
-            _reserved: [0u8; 8],
+            softirq_lane_progress_observations: 0,
+            softirq_not_targeted_skips: 0,
+            readiness_wake_one_signals: 0,
+            readiness_wake_all_signals: 0,
+            _reserved: [0u8; 40],
         }
     }
 }
@@ -970,7 +978,7 @@ const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceConfig>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceStatus>() == 128);
 const _: () = assert!(core::mem::size_of::<NetWakeInterest>() == 64);
-const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 320);
+const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 384);
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);

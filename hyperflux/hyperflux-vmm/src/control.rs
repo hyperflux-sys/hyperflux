@@ -7,10 +7,12 @@ use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, ControlCommand,
     ControlStatus, GuestSignal, RUNTIME_CAPACITY_ABI_VERSION, RUNTIME_CAPACITY_BASE,
     RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RUNTIME_PROGRESS_ABI_VERSION,
-    RUNTIME_PROGRESS_BASE, RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+    RUNTIME_PROGRESS_BASE, RUNTIME_PROGRESS_LANE_ABI_VERSION, RUNTIME_PROGRESS_LANE_BASE,
+    RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
     RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, RuntimeCapacityBlock, RuntimeCapacitySnapshot,
-    RuntimeDeadlineBlock, RuntimeDeadlineSnapshot, RuntimeProgressBlock, RuntimeProgressSnapshot,
-    VcpuControlBlock, VcpuControlMetrics, VcpuControlTiming,
+    RuntimeDeadlineBlock, RuntimeDeadlineSnapshot, RuntimeProgressBlock, RuntimeProgressLaneBlock,
+    RuntimeProgressLaneSnapshot, RuntimeProgressSnapshot, VcpuControlBlock, VcpuControlMetrics,
+    VcpuControlTiming,
 };
 use tracing::warn;
 
@@ -233,6 +235,8 @@ pub struct ControlPlane {
     runtime_deadline_region: *mut RuntimeDeadlineBlock,
     /// Raw pointer to the host-owned runtime-progress block in VM memory.
     runtime_progress_region: *mut RuntimeProgressBlock,
+    /// Raw pointer to the host-owned lane-scoped runtime-progress block in VM memory.
+    runtime_progress_lane_region: *mut RuntimeProgressLaneBlock,
     /// Number of vCPUs managed.
     num_vcpus: usize,
 }
@@ -251,6 +255,9 @@ impl ControlPlane {
             unsafe { memory_base.add(RUNTIME_DEADLINE_BASE as usize) as *mut RuntimeDeadlineBlock };
         let runtime_progress_region =
             unsafe { memory_base.add(RUNTIME_PROGRESS_BASE as usize) as *mut RuntimeProgressBlock };
+        let runtime_progress_lane_region = unsafe {
+            memory_base.add(RUNTIME_PROGRESS_LANE_BASE as usize) as *mut RuntimeProgressLaneBlock
+        };
 
         for i in 0..num_vcpus {
             let block = unsafe {
@@ -262,6 +269,7 @@ impl ControlPlane {
             *runtime_capacity_region = RuntimeCapacityBlock::new();
             *runtime_deadline_region = RuntimeDeadlineBlock::new();
             *runtime_progress_region = RuntimeProgressBlock::new();
+            *runtime_progress_lane_region = RuntimeProgressLaneBlock::new();
         }
 
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
@@ -286,6 +294,7 @@ impl ControlPlane {
             runtime_capacity_region,
             runtime_deadline_region,
             runtime_progress_region,
+            runtime_progress_lane_region,
             num_vcpus,
         }
     }
@@ -302,6 +311,7 @@ impl ControlPlane {
             runtime_capacity_region: std::ptr::null_mut(),
             runtime_deadline_region: std::ptr::null_mut(),
             runtime_progress_region: std::ptr::null_mut(),
+            runtime_progress_lane_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
     }
@@ -336,6 +346,11 @@ impl ControlPlane {
         if !self.runtime_progress_region.is_null() {
             unsafe {
                 *self.runtime_progress_region = RuntimeProgressBlock::new();
+            }
+        }
+        if !self.runtime_progress_lane_region.is_null() {
+            unsafe {
+                *self.runtime_progress_lane_region = RuntimeProgressLaneBlock::new();
             }
         }
         self.refresh_runtime_capacity();
@@ -402,6 +417,25 @@ impl ControlPlane {
         }
         let block = unsafe { &*self.runtime_progress_region };
         (block.abi_version == RUNTIME_PROGRESS_ABI_VERSION).then_some(block)
+    }
+
+    #[inline(always)]
+    fn get_runtime_progress_lane_block(&self) -> &RuntimeProgressLaneBlock {
+        let block = unsafe { &*self.runtime_progress_lane_region };
+        assert_eq!(
+            block.abi_version, RUNTIME_PROGRESS_LANE_ABI_VERSION,
+            "runtime-progress-lane ABI version mismatch"
+        );
+        block
+    }
+
+    #[inline(always)]
+    fn try_get_runtime_progress_lane_block(&self) -> Option<&RuntimeProgressLaneBlock> {
+        if self.runtime_progress_lane_region.is_null() {
+            return None;
+        }
+        let block = unsafe { &*self.runtime_progress_lane_region };
+        (block.abi_version == RUNTIME_PROGRESS_LANE_ABI_VERSION).then_some(block)
     }
 
     /// Write a command byte to a vCPU's control block in shared memory.
@@ -531,6 +565,63 @@ impl ControlPlane {
                         .raw_generation
                         .store(raw_generation.wrapping_add(2), Ordering::Release);
                     return;
+                }
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    fn publish_runtime_progress_lane_locked(
+        block: &RuntimeProgressLaneBlock,
+        source_mask: u64,
+        lane_id: usize,
+    ) -> bool {
+        if source_mask == 0 || lane_id >= hyperflux_common::RUNTIME_PROGRESS_LANE_COUNT {
+            return false;
+        }
+
+        loop {
+            let raw_generation = block.raw_generation.load(Ordering::Acquire);
+            if RuntimeProgressLaneBlock::raw_generation_in_progress(raw_generation) {
+                std::hint::spin_loop();
+                continue;
+            }
+
+            let locked_generation = raw_generation.wrapping_add(1);
+            match block.raw_generation.compare_exchange(
+                raw_generation,
+                locked_generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let previous_mask = block.source_mask.load(Ordering::Relaxed);
+                    let next_mask = previous_mask | source_mask;
+                    let lane_bit = if lane_id < 64 { 1u64 << lane_id } else { 0 };
+                    let previous_lane_mask = block.lane_mask.load(Ordering::Relaxed);
+
+                    compiler_fence(Ordering::Release);
+                    block.source_mask.store(next_mask, Ordering::Relaxed);
+                    block
+                        .lane_mask
+                        .store(previous_lane_mask | lane_bit, Ordering::Relaxed);
+                    let lane = &block.lanes[lane_id];
+                    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+                        lane.packet_rx_seq.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+                        lane.packet_tx_space_seq.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+                        lane.packet_timer_seq.fetch_add(1, Ordering::Relaxed);
+                    }
+                    block.publish_count.fetch_add(1, Ordering::Relaxed);
+                    compiler_fence(Ordering::Release);
+
+                    block
+                        .raw_generation
+                        .store(raw_generation.wrapping_add(2), Ordering::Release);
+                    return true;
                 }
                 Err(_) => std::hint::spin_loop(),
             }
@@ -824,11 +915,46 @@ impl ControlPlane {
             .map(RuntimeProgressBlock::stable_snapshot)
     }
 
+    pub fn read_runtime_progress_lane_snapshot(
+        &self,
+        lane_id: usize,
+    ) -> Option<RuntimeProgressLaneSnapshot> {
+        self.get_runtime_progress_lane_block()
+            .stable_lane_snapshot(lane_id)
+    }
+
+    pub fn try_read_runtime_progress_lane_snapshot(
+        &self,
+        lane_id: usize,
+    ) -> Option<RuntimeProgressLaneSnapshot> {
+        self.try_get_runtime_progress_lane_block()
+            .and_then(|block| block.stable_lane_snapshot(lane_id))
+    }
+
     pub fn publish_runtime_progress(&self, source_mask: u64) {
         if self.runtime_progress_region.is_null() || source_mask == 0 {
             return;
         }
         Self::publish_runtime_progress_locked(self.get_runtime_progress_block(), source_mask);
+    }
+
+    pub fn publish_runtime_progress_to_lane(
+        &self,
+        source_mask: u64,
+        lane_id: Option<usize>,
+    ) -> bool {
+        if source_mask == 0 {
+            return false;
+        }
+
+        self.publish_runtime_progress(source_mask);
+        let Some(lane_id) = lane_id else {
+            return false;
+        };
+        let Some(block) = self.try_get_runtime_progress_lane_block() else {
+            return false;
+        };
+        Self::publish_runtime_progress_lane_locked(block, source_mask, lane_id)
     }
 
     /// Get the number of vCPUs managed by this control plane.
@@ -1169,6 +1295,13 @@ mod tests {
         cp.read_runtime_progress_snapshot()
     }
 
+    fn runtime_progress_lane(
+        cp: &ControlPlane,
+        lane_id: usize,
+    ) -> Option<RuntimeProgressLaneSnapshot> {
+        cp.read_runtime_progress_lane_snapshot(lane_id)
+    }
+
     struct AlignedMemory {
         ptr: *mut u8,
         layout: Layout,
@@ -1202,6 +1335,10 @@ mod tests {
         assert_eq!(runtime_capacity(&cp), RuntimeCapacitySnapshot::default());
         assert_eq!(runtime_deadline(&cp), RuntimeDeadlineSnapshot::default());
         assert_eq!(runtime_progress(&cp), RuntimeProgressSnapshot::default());
+        assert_eq!(
+            runtime_progress_lane(&cp, 0),
+            Some(RuntimeProgressLaneSnapshot::default())
+        );
     }
 
     #[test]
@@ -1356,6 +1493,54 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_progress_lane_publish_updates_only_target_lane() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(4, memory.as_mut_ptr());
+
+        assert!(cp.publish_runtime_progress_to_lane(
+            hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_RX
+                | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+            Some(2),
+        ));
+        assert!(!cp.publish_runtime_progress_to_lane(
+            hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+            Some(hyperflux_common::RUNTIME_PROGRESS_LANE_COUNT),
+        ));
+
+        assert_eq!(
+            runtime_progress(&cp),
+            RuntimeProgressSnapshot {
+                source_mask: hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_RX
+                    | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE
+                    | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+                packet_rx_seq: 1,
+                packet_tx_space_seq: 1,
+                packet_timer_seq: 1,
+                publish_count: 2,
+                generation: 2,
+            }
+        );
+        assert_eq!(
+            runtime_progress_lane(&cp, 2),
+            Some(RuntimeProgressLaneSnapshot {
+                packet_rx_seq: 1,
+                packet_tx_space_seq: 1,
+                packet_timer_seq: 0,
+                publish_count: 1,
+                generation: 1,
+            })
+        );
+        assert_eq!(
+            runtime_progress_lane(&cp, 1),
+            Some(RuntimeProgressLaneSnapshot {
+                publish_count: 1,
+                generation: 1,
+                ..RuntimeProgressLaneSnapshot::default()
+            })
+        );
+    }
+
+    #[test]
     fn test_runtime_progress_try_read_ignores_version_mismatch() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -1364,6 +1549,17 @@ mod tests {
         }
 
         assert_eq!(cp.try_read_runtime_progress_snapshot(), None);
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_try_read_ignores_version_mismatch() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        unsafe {
+            (*cp.runtime_progress_lane_region).abi_version = RUNTIME_PROGRESS_LANE_ABI_VERSION + 1;
+        }
+
+        assert_eq!(cp.try_read_runtime_progress_lane_snapshot(0), None);
     }
 
     #[test]
@@ -1397,6 +1593,10 @@ mod tests {
         cp.reinit_blocks();
 
         assert_eq!(runtime_progress(&cp), RuntimeProgressSnapshot::default());
+        assert_eq!(
+            runtime_progress_lane(&cp, 0),
+            Some(RuntimeProgressLaneSnapshot::default())
+        );
     }
 
     #[test]

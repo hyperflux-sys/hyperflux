@@ -29,8 +29,9 @@ use hyperflux_common::{
     NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry,
     NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError, NetMode,
     NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
-    RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
-    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, layout::net_region_base,
+    RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+    layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -76,6 +77,13 @@ static PACKET_SOFTIRQ_OWNER: AtomicU8 = AtomicU8::new(0);
 static PACKET_PROGRESS_RX_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
 static PACKET_PROGRESS_TX_SPACE_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
 static PACKET_PROGRESS_TIMER_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
+static PACKET_PROGRESS_LANE_RX_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
+    [const { AtomicU64::new(0) }; RUNTIME_PROGRESS_LANE_COUNT];
+static PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
+    [const { AtomicU64::new(0) }; RUNTIME_PROGRESS_LANE_COUNT];
+static PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
+    [const { AtomicU64::new(0) }; RUNTIME_PROGRESS_LANE_COUNT];
+static PACKET_SOFTIRQ_ACTIVE_LANES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 struct QueuedPacket {
@@ -275,11 +283,30 @@ impl PacketWaitEvent {
     }
 
     fn signal(&self) {
+        self.signal_with_notify_all(false);
+    }
+
+    fn signal_all(&self) {
+        self.signal_with_notify_all(true);
+    }
+
+    fn signal_with_notify_all(&self, notify_all: bool) {
         let mut generation = self.generation.lock();
         *generation = generation.wrapping_add(1);
-        self.condvar.notify_all();
+        if notify_all {
+            self.condvar.notify_all();
+        } else {
+            self.condvar.notify_one();
+        }
         increment_device_profile(|profile| {
             profile.readiness_wake_signals = profile.readiness_wake_signals.saturating_add(1);
+            if notify_all {
+                profile.readiness_wake_all_signals =
+                    profile.readiness_wake_all_signals.saturating_add(1);
+            } else {
+                profile.readiness_wake_one_signals =
+                    profile.readiness_wake_one_signals.saturating_add(1);
+            }
         });
     }
 
@@ -309,10 +336,10 @@ impl PacketStreamWaiters {
     }
 
     fn signal_all(&self) {
-        self.rx_ready.signal();
-        self.tx_ready.signal();
-        self.connect_ready.signal();
-        self.closed.signal();
+        self.rx_ready.signal_all();
+        self.tx_ready.signal_all();
+        self.connect_ready.signal_all();
+        self.closed.signal_all();
     }
 }
 
@@ -330,8 +357,8 @@ impl PacketListenerWaiters {
     }
 
     fn signal_all(&self) {
-        self.accept_ready.signal();
-        self.closed.signal();
+        self.accept_ready.signal_all();
+        self.closed.signal_all();
     }
 }
 
@@ -1958,7 +1985,7 @@ fn packet_rx_pending() -> bool {
     head != tail
 }
 
-fn packet_progress_snapshot_changed() -> bool {
+fn global_packet_progress_snapshot_changed() -> bool {
     let Some(snapshot) = crate::runtime_progress::snapshot() else {
         return false;
     };
@@ -1968,7 +1995,31 @@ fn packet_progress_snapshot_changed() -> bool {
         || snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire)
 }
 
-fn observe_packet_progress() -> u64 {
+fn lane_packet_progress_snapshot_changed(vcpu_id: usize) -> Option<bool> {
+    let snapshot = crate::runtime_progress::lane_snapshot(vcpu_id)?;
+    Some(
+        snapshot.packet_rx_seq != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
+            || snapshot.packet_tx_space_seq
+                != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
+            || snapshot.packet_timer_seq
+                != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire),
+    )
+}
+
+fn packet_lane_active(vcpu_id: usize) -> bool {
+    vcpu_id < 64 && (PACKET_SOFTIRQ_ACTIVE_LANES.load(Ordering::Acquire) & (1u64 << vcpu_id)) != 0
+}
+
+fn packet_progress_snapshot_changed(vcpu_id: usize) -> bool {
+    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
+        && let Some(changed) = lane_packet_progress_snapshot_changed(vcpu_id)
+    {
+        return changed;
+    }
+    global_packet_progress_snapshot_changed()
+}
+
+fn observe_global_packet_progress() -> u64 {
     let Some(snapshot) = crate::runtime_progress::snapshot() else {
         return 0;
     };
@@ -2006,6 +2057,60 @@ fn observe_packet_progress() -> u64 {
     observed_mask
 }
 
+fn observe_packet_progress(vcpu_id: usize) -> u64 {
+    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
+        && let Some(snapshot) = crate::runtime_progress::lane_snapshot(vcpu_id)
+    {
+        let mut observed_mask = 0u64;
+        if snapshot.packet_rx_seq
+            != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
+        {
+            PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id]
+                .store(snapshot.packet_rx_seq, Ordering::Release);
+            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
+        }
+        if snapshot.packet_tx_space_seq
+            != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
+        {
+            PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id]
+                .store(snapshot.packet_tx_space_seq, Ordering::Release);
+            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        }
+        if snapshot.packet_timer_seq
+            != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
+        {
+            PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id]
+                .store(snapshot.packet_timer_seq, Ordering::Release);
+            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+        }
+
+        if observed_mask != 0 {
+            PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(1u64 << vcpu_id, Ordering::AcqRel);
+            increment_device_profile(|profile| {
+                profile.softirq_progress_calls = profile.softirq_progress_calls.saturating_add(1);
+                profile.softirq_lane_progress_observations = profile
+                    .softirq_lane_progress_observations
+                    .saturating_add(1);
+                if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+                    profile.softirq_progress_rx = profile.softirq_progress_rx.saturating_add(1);
+                }
+                if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+                    profile.softirq_progress_tx_space =
+                        profile.softirq_progress_tx_space.saturating_add(1);
+                }
+                if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+                    profile.softirq_progress_timer =
+                        profile.softirq_progress_timer.saturating_add(1);
+                }
+            });
+        }
+
+        return observed_mask;
+    }
+
+    observe_global_packet_progress()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PacketSoftirqReason {
     BeforeDequeue,
@@ -2014,25 +2119,50 @@ pub(crate) enum PacketSoftirqReason {
     Idle,
 }
 
-pub(crate) fn packet_softirq_needed() -> bool {
+pub(crate) fn packet_softirq_needed(vcpu_id: usize) -> bool {
     if !packet_mode_active() {
         return false;
     }
     increment_device_profile(|profile| {
         profile.softirq_needed_checks = profile.softirq_needed_checks.saturating_add(1);
     });
-    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed()
+    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
+        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
+    {
+        return packet_lane_active(vcpu_id) || packet_progress_snapshot_changed(vcpu_id);
+    }
+    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
 }
 
-pub(crate) fn packet_softirq_due_before_yield() -> bool {
+pub(crate) fn packet_softirq_due_before_yield(vcpu_id: usize) -> bool {
     if !packet_mode_active() {
         return false;
     }
-    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed()
+    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
+        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
+    {
+        return packet_lane_active(vcpu_id) || packet_progress_snapshot_changed(vcpu_id);
+    }
+    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
 }
 
-pub(crate) fn run_packet_softirq(_reason: PacketSoftirqReason, tsc_khz: u64) -> bool {
+pub(crate) fn run_packet_softirq(
+    _reason: PacketSoftirqReason,
+    vcpu_id: usize,
+    tsc_khz: u64,
+) -> bool {
     if !packet_mode_active() {
+        return false;
+    }
+    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
+        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
+        && !packet_lane_active(vcpu_id)
+        && !packet_progress_snapshot_changed(vcpu_id)
+    {
+        increment_device_profile(|profile| {
+            profile.softirq_not_targeted_skips =
+                profile.softirq_not_targeted_skips.saturating_add(1);
+        });
         return false;
     }
     if PACKET_SOFTIRQ_OWNER
@@ -2058,10 +2188,10 @@ pub(crate) fn run_packet_softirq(_reason: PacketSoftirqReason, tsc_khz: u64) -> 
     let mut poll_calls = 0u64;
     let mut smoltcp_iterations = 0u64;
     let mut budget_exhausted = false;
-    let mut force_poll = observe_packet_progress() != 0;
+    let mut force_poll = observe_packet_progress(vcpu_id) != 0 || packet_lane_active(vcpu_id);
 
     loop {
-        if !force_poll && !packet_softirq_due_before_yield() {
+        if !force_poll && !packet_softirq_due_before_yield(vcpu_id) {
             break;
         }
         force_poll = false;
@@ -2076,10 +2206,10 @@ pub(crate) fn run_packet_softirq(_reason: PacketSoftirqReason, tsc_khz: u64) -> 
             smoltcp_iterations = smoltcp_iterations.saturating_add(outcome.iterations);
             budget_exhausted |= outcome.budget_exhausted;
         }
-        observe_packet_progress();
+        observe_packet_progress(vcpu_id);
 
         if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {
-            if packet_softirq_due_before_yield() {
+            if packet_softirq_due_before_yield(vcpu_id) {
                 budget_exhausted = true;
             }
             break;
@@ -2096,6 +2226,13 @@ pub(crate) fn run_packet_softirq(_reason: PacketSoftirqReason, tsc_khz: u64) -> 
     });
 
     PACKET_SOFTIRQ_OWNER.store(0, Ordering::Release);
+    if vcpu_id < 64
+        && !packet_progress_snapshot_changed(vcpu_id)
+        && !packet_rx_pending()
+        && !has_due_timer()
+    {
+        PACKET_SOFTIRQ_ACTIVE_LANES.fetch_and(!(1u64 << vcpu_id), Ordering::AcqRel);
+    }
     made_progress
 }
 
@@ -2172,6 +2309,15 @@ pub fn init_net(memory_size: u64) {
     *state_guard = None;
     let mut packet_guard = PACKET_STACK.lock();
     *packet_guard = packet_config.map(PacketStack::new);
+    PACKET_SOFTIRQ_ACTIVE_LANES.store(0, Ordering::Release);
+    PACKET_PROGRESS_RX_SEQ_SEEN.store(0, Ordering::Release);
+    PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.store(0, Ordering::Release);
+    PACKET_PROGRESS_TIMER_SEQ_SEEN.store(0, Ordering::Release);
+    for lane in 0..RUNTIME_PROGRESS_LANE_COUNT {
+        PACKET_PROGRESS_LANE_RX_SEQ_SEEN[lane].store(0, Ordering::Release);
+        PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[lane].store(0, Ordering::Release);
+        PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[lane].store(0, Ordering::Release);
+    }
     if !packet_mode_active() {
         crate::runtime_deadline::clear_packet_tcp_deadline();
     }

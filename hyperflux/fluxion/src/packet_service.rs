@@ -14,6 +14,7 @@ const MAX_EXTERNAL_TX_QUEUE: usize = 4096;
 const MAX_TX_DRAIN_ROUNDS_PER_VM: usize = 8;
 const LOCAL_TX_COALESCE_TARGET_FRAMES: u32 = 8;
 const LOCAL_TX_COALESCE_MAX_POLLS: u8 = 4;
+const PACKET_FLOW_BUCKETS: usize = 64;
 const WAKE_REASON_RX: u32 = 1 << 0;
 const WAKE_REASON_TX_SPACE: u32 = 1 << 1;
 
@@ -60,6 +61,14 @@ pub struct PacketServiceStats {
     pub progress_rx_requests: u64,
     pub progress_tx_space_requests: u64,
     pub progress_requests_coalesced: u64,
+    pub flow_hashable_frames: u64,
+    pub flow_unhashable_frames: u64,
+    pub flow_table_recomputes: u64,
+    pub lane_progress_requests: u64,
+    pub lane_progress_rx_requests: u64,
+    pub lane_progress_tx_space_requests: u64,
+    pub fallback_progress_requests: u64,
+    pub zero_core_preferred_wakes: u64,
     pub borrowed_local_frames: u64,
     pub borrowed_local_bytes: u64,
     pub rx_batch_calls: u64,
@@ -83,6 +92,29 @@ struct PacketVm {
     config: VmNetConfig,
     backend: NetBackendHandle,
     tx_coalesce_polls: u8,
+    lane_count: usize,
+    active_lane_mask: u64,
+    flow_table: [u8; PACKET_FLOW_BUCKETS],
+    next_unhashable_lane: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketProgressRequest {
+    pub vm_id: VmId,
+    pub source_mask: u64,
+    pub lane: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketWakeRequest {
+    pub vm_id: VmId,
+    pub preferred_vcpu: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PendingWake {
+    reasons: u32,
+    preferred_vcpu: Option<usize>,
 }
 
 #[derive(Default)]
@@ -91,8 +123,8 @@ pub struct PacketService {
     ip_to_vm: HashMap<u32, VmId>,
     mac_to_vm: HashMap<[u8; 6], VmId>,
     external_tx: VecDeque<GuestPacketFrame>,
-    pending_wakes: HashMap<VmId, u32>,
-    pending_progress: HashMap<VmId, u64>,
+    pending_wakes: HashMap<VmId, PendingWake>,
+    pending_progress: HashMap<(VmId, Option<usize>), u64>,
     active_wake_suppression: HashSet<VmId>,
     stats: PacketServiceStats,
 }
@@ -124,6 +156,10 @@ impl PacketService {
                 config,
                 backend,
                 tx_coalesce_polls: 0,
+                lane_count: 1,
+                active_lane_mask: 0,
+                flow_table: [0; PACKET_FLOW_BUCKETS],
+                next_unhashable_lane: 0,
             },
         );
         Ok(())
@@ -135,12 +171,35 @@ impl PacketService {
             self.mac_to_vm.remove(&vm.config.mac);
         }
         self.pending_wakes.remove(&vm_id);
-        self.pending_progress.remove(&vm_id);
+        self.pending_progress
+            .retain(|(pending_vm_id, _), _| *pending_vm_id != vm_id);
         self.active_wake_suppression.remove(&vm_id);
     }
 
     pub fn set_vm_active_for_wake(&mut self, vm_id: VmId, active: bool) {
-        if active {
+        self.set_vm_active_lanes(vm_id, 1, u64::from(active));
+    }
+
+    pub fn set_vm_active_lanes(&mut self, vm_id: VmId, lane_count: usize, active_lane_mask: u64) {
+        let lane_count = lane_count.clamp(1, 64);
+        let lane_mask = if lane_count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << lane_count) - 1
+        };
+        let active_lane_mask = active_lane_mask & lane_mask;
+        let Some(vm) = self.vms.get_mut(&vm_id) else {
+            return;
+        };
+        let changed = vm.lane_count != lane_count || vm.active_lane_mask != active_lane_mask;
+        vm.lane_count = lane_count;
+        vm.active_lane_mask = active_lane_mask;
+        if changed {
+            Self::recompute_flow_table(vm);
+            self.stats.flow_table_recomputes = self.stats.flow_table_recomputes.saturating_add(1);
+        }
+
+        if active_lane_mask != 0 {
             self.active_wake_suppression.insert(vm_id);
             self.pending_wakes.remove(&vm_id);
         } else {
@@ -161,10 +220,12 @@ impl PacketService {
             let mut remaining_budget = budget_per_vm;
             let mut rounds = 0usize;
             while remaining_budget > 0 && rounds < MAX_TX_DRAIN_ROUNDS_PER_VM {
+                let mut tx_progress_lane = None;
                 let (drain_stats, has_tx_interest, wake_snapshot_valid) = {
                     let mut backend = backend_handle.lock().unwrap();
                     let drain_stats =
                         backend.drain_packet_tx_borrowed(remaining_budget, |frames| {
+                            tx_progress_lane = self.select_lane_for_refs(vm_id, frames);
                             self.route_borrowed_batch(vm_id, frames);
                         });
                     let wake_interest =
@@ -201,9 +262,13 @@ impl PacketService {
                     }
                     _ => {}
                 }
-                self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE);
+                self.request_progress(
+                    vm_id,
+                    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+                    tx_progress_lane,
+                );
                 if has_tx_interest {
-                    self.request_wake(vm_id, WAKE_REASON_TX_SPACE);
+                    self.request_wake(vm_id, WAKE_REASON_TX_SPACE, tx_progress_lane);
                 }
             }
         }
@@ -384,19 +449,32 @@ impl PacketService {
         self.stats
     }
 
-    pub fn take_wake_requests(&mut self) -> Vec<VmId> {
-        self.pending_wakes.drain().map(|(vm_id, _)| vm_id).collect()
+    pub fn take_wake_requests(&mut self) -> Vec<PacketWakeRequest> {
+        self.pending_wakes
+            .drain()
+            .map(|(vm_id, wake)| PacketWakeRequest {
+                vm_id,
+                preferred_vcpu: wake.preferred_vcpu,
+            })
+            .collect()
     }
 
-    pub fn take_progress_requests(&mut self) -> Vec<(VmId, u64)> {
-        self.pending_progress.drain().collect()
+    pub fn take_progress_requests(&mut self) -> Vec<PacketProgressRequest> {
+        self.pending_progress
+            .drain()
+            .map(|((vm_id, lane), source_mask)| PacketProgressRequest {
+                vm_id,
+                source_mask,
+                lane,
+            })
+            .collect()
     }
 
-    fn request_progress(&mut self, vm_id: VmId, source_mask: u64) {
+    fn request_progress(&mut self, vm_id: VmId, source_mask: u64, lane: Option<usize>) {
         if source_mask == 0 {
             return;
         }
-        let entry = self.pending_progress.entry(vm_id).or_insert(0);
+        let entry = self.pending_progress.entry((vm_id, lane)).or_insert(0);
         let previous = *entry;
         let new_sources = source_mask & !previous;
         *entry |= source_mask;
@@ -414,9 +492,23 @@ impl PacketService {
             self.stats.progress_tx_space_requests =
                 self.stats.progress_tx_space_requests.saturating_add(1);
         }
+        if lane.is_some() {
+            self.stats.lane_progress_requests = self.stats.lane_progress_requests.saturating_add(1);
+            if new_sources & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+                self.stats.lane_progress_rx_requests =
+                    self.stats.lane_progress_rx_requests.saturating_add(1);
+            }
+            if new_sources & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+                self.stats.lane_progress_tx_space_requests =
+                    self.stats.lane_progress_tx_space_requests.saturating_add(1);
+            }
+        } else {
+            self.stats.fallback_progress_requests =
+                self.stats.fallback_progress_requests.saturating_add(1);
+        }
     }
 
-    fn request_wake(&mut self, vm_id: VmId, reason: u32) {
+    fn request_wake(&mut self, vm_id: VmId, reason: u32, preferred_vcpu: Option<usize>) {
         if self.active_wake_suppression.contains(&vm_id) {
             if reason & WAKE_REASON_RX != 0 {
                 self.stats.rx_wake_active_suppressed =
@@ -429,10 +521,15 @@ impl PacketService {
             return;
         }
 
-        let entry = self.pending_wakes.entry(vm_id).or_insert(0);
-        let previous = *entry;
+        let entry = self.pending_wakes.entry(vm_id).or_default();
+        let previous = entry.reasons;
         let new_reasons = reason & !previous;
-        *entry |= reason;
+        entry.reasons |= reason;
+        if entry.preferred_vcpu.is_none() && preferred_vcpu.is_some() {
+            entry.preferred_vcpu = preferred_vcpu;
+            self.stats.zero_core_preferred_wakes =
+                self.stats.zero_core_preferred_wakes.saturating_add(1);
+        }
 
         if previous == 0 {
             self.stats.wake_callbacks = self.stats.wake_callbacks.saturating_add(1);
@@ -552,6 +649,7 @@ impl PacketService {
         if selected.is_empty() {
             return;
         }
+        let progress_lane = self.select_lane_for_refs(target_vm, &selected);
 
         let Some(vm) = self.vms.get(&target_vm) else {
             let dropped_bytes = selected.iter().fold(0u64, |acc, frame| {
@@ -581,6 +679,7 @@ impl PacketService {
             has_rx_interest,
             wake_snapshot_valid,
             true,
+            progress_lane,
         );
     }
 
@@ -618,6 +717,7 @@ impl PacketService {
     }
 
     fn deliver_external_batch_to_vm(&mut self, vm_id: VmId, frames: &[&[u8]]) {
+        let progress_lane = self.select_lane_for_slices(vm_id, frames);
         let Some(vm) = self.vms.get(&vm_id) else {
             let dropped_bytes = frames
                 .iter()
@@ -640,7 +740,14 @@ impl PacketService {
                 .is_some_and(|interest| interest.has_rx_interest());
             (result, has_rx_interest, wake_snapshot_valid)
         };
-        self.finish_rx_delivery(vm_id, result, has_rx_interest, wake_snapshot_valid, false);
+        self.finish_rx_delivery(
+            vm_id,
+            result,
+            has_rx_interest,
+            wake_snapshot_valid,
+            false,
+            progress_lane,
+        );
     }
 
     fn finish_rx_delivery(
@@ -650,6 +757,7 @@ impl PacketService {
         has_rx_interest: bool,
         wake_snapshot_valid: Option<bool>,
         count_borrowed_local: bool,
+        progress_lane: Option<usize>,
     ) {
         if result.delivered_frames > 0 {
             self.stats.rx_batch_calls = self.stats.rx_batch_calls.saturating_add(1);
@@ -676,9 +784,9 @@ impl PacketService {
                     .borrowed_local_bytes
                     .saturating_add(result.delivered_bytes);
             }
-            self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX);
+            self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX, progress_lane);
             if has_rx_interest {
-                self.request_wake(vm_id, WAKE_REASON_RX);
+                self.request_wake(vm_id, WAKE_REASON_RX, progress_lane);
             } else if wake_snapshot_valid == Some(true) {
                 self.stats.rx_wake_suppressed = self.stats.rx_wake_suppressed.saturating_add(1);
             } else if wake_snapshot_valid == Some(false) {
@@ -710,6 +818,86 @@ impl PacketService {
             self.deliver_to_vm(vm_id, frame);
         }
     }
+
+    fn recompute_flow_table(vm: &mut PacketVm) {
+        for bucket in 0..PACKET_FLOW_BUCKETS {
+            vm.flow_table[bucket] =
+                lane_for_index(vm.lane_count, vm.active_lane_mask, bucket) as u8;
+        }
+    }
+
+    fn select_lane_for_refs(
+        &mut self,
+        vm_id: VmId,
+        frames: &[GuestPacketRef<'_>],
+    ) -> Option<usize> {
+        let hash = frames
+            .iter()
+            .find_map(|frame| tcp_ipv4_flow_hash(frame.data));
+        if let Some(hash) = hash {
+            self.stats.flow_hashable_frames = self.stats.flow_hashable_frames.saturating_add(1);
+            return self
+                .vms
+                .get(&vm_id)
+                .map(|vm| vm.flow_table[(hash as usize) % PACKET_FLOW_BUCKETS] as usize);
+        }
+        if !frames.is_empty() {
+            self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
+        }
+        self.round_robin_lane(vm_id)
+    }
+
+    fn select_lane_for_slices(&mut self, vm_id: VmId, frames: &[&[u8]]) -> Option<usize> {
+        let hash = frames.iter().find_map(|frame| tcp_ipv4_flow_hash(*frame));
+        if let Some(hash) = hash {
+            self.stats.flow_hashable_frames = self.stats.flow_hashable_frames.saturating_add(1);
+            return self
+                .vms
+                .get(&vm_id)
+                .map(|vm| vm.flow_table[(hash as usize) % PACKET_FLOW_BUCKETS] as usize);
+        }
+        if !frames.is_empty() {
+            self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
+        }
+        self.round_robin_lane(vm_id)
+    }
+
+    fn round_robin_lane(&mut self, vm_id: VmId) -> Option<usize> {
+        let vm = self.vms.get_mut(&vm_id)?;
+        let lane_count = vm.lane_count.max(1).min(64);
+        let active_count = vm.active_lane_mask.count_ones() as usize;
+        let ordinal = vm.next_unhashable_lane as usize;
+        let lane = if active_count > 0 {
+            lane_for_active_ordinal(vm.active_lane_mask, ordinal % active_count)
+        } else {
+            ordinal % lane_count
+        };
+        vm.next_unhashable_lane = vm.next_unhashable_lane.wrapping_add(1);
+        Some(lane)
+    }
+}
+
+fn lane_for_index(lane_count: usize, active_lane_mask: u64, index: usize) -> usize {
+    let lane_count = lane_count.max(1).min(64);
+    let active_count = active_lane_mask.count_ones() as usize;
+    if active_count > 0 {
+        return lane_for_active_ordinal(active_lane_mask, index % active_count);
+    }
+    index % lane_count
+}
+
+fn lane_for_active_ordinal(active_lane_mask: u64, ordinal: usize) -> usize {
+    let mut seen = 0usize;
+    for lane in 0..64 {
+        if active_lane_mask & (1u64 << lane) == 0 {
+            continue;
+        }
+        if seen == ordinal {
+            return lane;
+        }
+        seen += 1;
+    }
+    0
 }
 
 fn ethernet_dst(frame: &[u8]) -> Option<[u8; 6]> {
@@ -726,6 +914,46 @@ fn push_unique(targets: &mut Vec<VmId>, vm_id: VmId) {
 fn ethernet_ethertype(frame: &[u8]) -> Option<u16> {
     let bytes = frame.get(12..14)?;
     Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn tcp_ipv4_flow_hash(frame: &[u8]) -> Option<u64> {
+    if ethernet_ethertype(frame)? != 0x0800 {
+        return None;
+    }
+    let ipv4 = frame.get(14..)?;
+    let version_ihl = *ipv4.first()?;
+    if version_ihl >> 4 != 4 {
+        return None;
+    }
+    let ihl = ((version_ihl & 0x0f) as usize).checked_mul(4)?;
+    if ihl < 20 {
+        return None;
+    }
+    if *ipv4.get(9)? != 6 {
+        return None;
+    }
+    let frag = u16::from_be_bytes([*ipv4.get(6)?, *ipv4.get(7)?]);
+    if frag & 0x3fff != 0 {
+        return None;
+    }
+    let tcp = frame.get(14 + ihl..)?;
+    let src_ip: [u8; 4] = ipv4.get(12..16)?.try_into().ok()?;
+    let dst_ip: [u8; 4] = ipv4.get(16..20)?.try_into().ok()?;
+    let src_port = u16::from_be_bytes([*tcp.first()?, *tcp.get(1)?]);
+    let dst_port = u16::from_be_bytes([*tcp.get(2)?, *tcp.get(3)?]);
+
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in src_ip
+        .into_iter()
+        .chain(dst_ip)
+        .chain(src_port.to_be_bytes())
+        .chain(dst_port.to_be_bytes())
+        .chain([6])
+    {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(hash)
 }
 
 fn is_broadcast(dst_mac: Option<[u8; 6]>) -> bool {
@@ -812,16 +1040,31 @@ mod tests {
         }
     }
 
-    fn sorted_wake_requests(service: &mut PacketService) -> Vec<VmId> {
+    fn sorted_wake_request_details(service: &mut PacketService) -> Vec<PacketWakeRequest> {
         let mut requests = service.take_wake_requests();
-        requests.sort_unstable();
+        requests.sort_unstable_by_key(|request| request.vm_id);
+        requests
+    }
+
+    fn sorted_wake_requests(service: &mut PacketService) -> Vec<VmId> {
+        sorted_wake_request_details(service)
+            .into_iter()
+            .map(|request| request.vm_id)
+            .collect()
+    }
+
+    fn sorted_progress_request_details(service: &mut PacketService) -> Vec<PacketProgressRequest> {
+        let mut requests = service.take_progress_requests();
+        requests
+            .sort_unstable_by_key(|request| (request.vm_id, request.lane.unwrap_or(usize::MAX)));
         requests
     }
 
     fn sorted_progress_requests(service: &mut PacketService) -> Vec<(VmId, u64)> {
-        let mut requests = service.take_progress_requests();
-        requests.sort_unstable_by_key(|(vm_id, _)| *vm_id);
-        requests
+        sorted_progress_request_details(service)
+            .into_iter()
+            .map(|request| (request.vm_id, request.source_mask))
+            .collect()
     }
 
     fn ethernet_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload_len: usize) -> Vec<u8> {
@@ -832,6 +1075,40 @@ mod tests {
         for idx in 0..payload_len {
             frame.push((idx as u8).wrapping_mul(17));
         }
+        frame
+    }
+
+    fn tcp_ipv4_frame(
+        dst: [u8; 6],
+        src: [u8; 6],
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+    ) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(14 + 20 + 20);
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        frame.push(0x45);
+        frame.push(0);
+        frame.extend_from_slice(&40u16.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.push(64);
+        frame.push(6);
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&src_ip);
+        frame.extend_from_slice(&dst_ip);
+        frame.extend_from_slice(&src_port.to_be_bytes());
+        frame.extend_from_slice(&dst_port.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.push(5 << 4);
+        frame.push(0);
+        frame.extend_from_slice(&4096u16.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
         frame
     }
 
@@ -1019,6 +1296,80 @@ mod tests {
             sorted_progress_requests(&mut service),
             vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
         );
+    }
+
+    #[test]
+    fn tcp_flow_progress_steers_to_stable_active_lane() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 3];
+        let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
+
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .expect("register VM");
+        service.set_vm_active_lanes(2, 4, 0b1010);
+
+        let frame = tcp_ipv4_frame(
+            mac,
+            [2, 0, 0, 0, 0, 2],
+            [10, 0, 0, 2],
+            [10, 0, 0, 3],
+            1234,
+            32501,
+        );
+        assert_eq!(tcp_ipv4_flow_hash(&frame), tcp_ipv4_flow_hash(&frame));
+
+        service.deliver_to_vm(2, &frame);
+        let first = sorted_progress_request_details(&mut service);
+        assert_eq!(first.len(), 1);
+        let lane = first[0].lane.expect("TCP flow should select a lane");
+        assert!(lane == 1 || lane == 3);
+
+        service.deliver_to_vm(2, &frame);
+        let second = sorted_progress_request_details(&mut service);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].lane, Some(lane));
+
+        let stats = service.stats();
+        assert_eq!(stats.flow_hashable_frames, 2);
+        assert_eq!(stats.lane_progress_rx_requests, 2);
+        assert_eq!(stats.rx_wake_active_suppressed, 0);
+    }
+
+    #[test]
+    fn zero_core_packet_wake_keeps_preferred_lane_hint() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 3];
+        let (mut mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
+        set_wake_interest(&mut mem, 1, 0);
+
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .expect("register VM");
+        service.set_vm_active_lanes(2, 4, 0);
+
+        let frame = tcp_ipv4_frame(
+            mac,
+            [2, 0, 0, 0, 0, 2],
+            [10, 0, 0, 2],
+            [10, 0, 0, 3],
+            2234,
+            32501,
+        );
+        service.deliver_to_vm(2, &frame);
+
+        let progress = sorted_progress_request_details(&mut service);
+        assert_eq!(progress.len(), 1);
+        let preferred = progress[0]
+            .lane
+            .expect("zero-core TCP flow still has a lane hint");
+        assert!(preferred < 4);
+
+        let wakes = sorted_wake_request_details(&mut service);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].vm_id, 2);
+        assert_eq!(wakes[0].preferred_vcpu, Some(preferred));
+        assert_eq!(service.stats().zero_core_preferred_wakes, 1);
     }
 
     #[test]

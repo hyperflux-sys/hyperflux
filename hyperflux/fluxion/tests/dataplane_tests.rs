@@ -1,6 +1,6 @@
 #![cfg(feature = "testing")]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -224,7 +224,7 @@ fn test_dataplane_with_optional_kflux(
         net_wake_tx: None,
         net_wake_rx: None,
         packet_service: PacketService::default(),
-        pending_network_wakes: HashSet::new(),
+        pending_network_wakes: HashMap::new(),
         runtime_timer_due_observations: 0,
         runtime_timer_wake_enqueues: 0,
         runtime_timer_invalid_snapshots: 0,
@@ -233,6 +233,11 @@ fn test_dataplane_with_optional_kflux(
         runtime_progress_packet_tx_space_publications: 0,
         runtime_progress_packet_timer_publications: 0,
         runtime_progress_invalid_snapshots: 0,
+        runtime_progress_lane_publications: 0,
+        runtime_progress_global_fallback_publications: 0,
+        runtime_progress_packet_rx_lane_publications: 0,
+        runtime_progress_packet_tx_space_lane_publications: 0,
+        runtime_progress_packet_timer_lane_publications: 0,
         runtime_timer_last_due_generation: std::collections::HashMap::new(),
         runtime_timer_duplicate_due_suppressed: 0,
         test_hooks: DataplaneTestHooks {
@@ -3172,7 +3177,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
         VcpuState::Dormant,
         "network wake recording must not directly consume the free core"
     );
-    assert!(dataplane.pending_network_wakes.contains(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&1));
 
     let lc_metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
@@ -3234,7 +3239,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
     assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(7));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
     assert!(
-        dataplane.pending_network_wakes.contains(&1),
+        dataplane.pending_network_wakes.contains_key(&1),
         "BE network wake should remain pending until BE wins scheduler admission"
     );
 }
@@ -3247,7 +3252,7 @@ fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(dataplane.pending_network_wakes.contains(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
     assert_eq!(dataplane.runtime_timer_invalid_snapshots, 0);
@@ -3278,7 +3283,7 @@ fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
     assert_eq!(dataplane.runtime_progress_packet_timer_publications, 1);
     assert_eq!(dataplane.runtime_timer_duplicate_due_suppressed, 1);
     assert!(
-        !dataplane.pending_network_wakes.contains(&1),
+        !dataplane.pending_network_wakes.contains_key(&1),
         "same deadline generation should not enqueue a second zero-core wake"
     );
 
@@ -3287,7 +3292,7 @@ fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
     }
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(dataplane.pending_network_wakes.contains(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 2);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 2);
     assert_eq!(dataplane.runtime_progress_packet_timer_publications, 2);
@@ -3301,7 +3306,7 @@ fn test_future_runtime_deadline_does_not_wake_zero_core_packet_vm() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(!dataplane.pending_network_wakes.contains(&1));
+    assert!(!dataplane.pending_network_wakes.contains_key(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
     assert_eq!(dataplane.runtime_progress_publications, 0);
@@ -3320,7 +3325,7 @@ fn test_due_runtime_deadline_does_not_duplicate_wake_for_active_vm() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(!dataplane.pending_network_wakes.contains(&1));
+    assert!(!dataplane.pending_network_wakes.contains_key(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
     assert_eq!(dataplane.runtime_progress_publications, 1);
@@ -3337,7 +3342,7 @@ fn test_invalid_runtime_deadline_snapshot_is_ignored() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(!dataplane.pending_network_wakes.contains(&1));
+    assert!(!dataplane.pending_network_wakes.contains_key(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
     assert_eq!(dataplane.runtime_timer_invalid_snapshots, 1);
@@ -3355,7 +3360,7 @@ fn test_due_runtime_deadline_with_invalid_progress_abi_still_enqueues_core_wake(
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(dataplane.pending_network_wakes.contains(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&1));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
     assert_eq!(dataplane.runtime_progress_publications, 0);

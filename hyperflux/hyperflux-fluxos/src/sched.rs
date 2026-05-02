@@ -1810,9 +1810,10 @@ impl Scheduler {
         loop {
             self.handle_control_plane();
             let _ = self.service_timeouts();
-            if crate::net::packet_softirq_needed() {
+            if crate::net::packet_softirq_needed(self.vcpu_id) {
                 crate::net::run_packet_softirq(
                     crate::net::PacketSoftirqReason::BeforeDequeue,
+                    self.vcpu_id,
                     self.tsc_khz,
                 );
             }
@@ -1977,6 +1978,7 @@ impl Scheduler {
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
                 crate::net::run_packet_softirq(
                     crate::net::PacketSoftirqReason::ExternalIoBlocked,
+                    self.vcpu_id,
                     self.tsc_khz,
                 );
                 if !self.check_idle() {
@@ -1987,13 +1989,16 @@ impl Scheduler {
                 if blocked_threads > 0
                     && blocked_threads == external_io_blocked
                     && self.sleep_head.is_null()
-                    && !crate::net::packet_softirq_due_before_yield()
+                    && !crate::net::packet_softirq_due_before_yield(self.vcpu_id)
                 {
                     crate::net::run_packet_softirq(
                         crate::net::PacketSoftirqReason::BeforeYield,
+                        self.vcpu_id,
                         self.tsc_khz,
                     );
-                    if !self.check_idle() || crate::net::packet_softirq_due_before_yield() {
+                    if !self.check_idle()
+                        || crate::net::packet_softirq_due_before_yield(self.vcpu_id)
+                    {
                         continue;
                     }
                     self.voluntary_yield();
@@ -2008,7 +2013,11 @@ impl Scheduler {
                 continue;
             }
 
-            crate::net::run_packet_softirq(crate::net::PacketSoftirqReason::Idle, self.tsc_khz);
+            crate::net::run_packet_softirq(
+                crate::net::PacketSoftirqReason::Idle,
+                self.vcpu_id,
+                self.tsc_khz,
+            );
             if !self.check_idle() {
                 continue;
             }

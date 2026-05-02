@@ -10,26 +10,34 @@ hyperflux_fluxos::entry!(main);
 static FIRST_STACK_ADDR: AtomicUsize = AtomicUsize::new(0);
 static SECOND_STACK_ADDR: AtomicUsize = AtomicUsize::new(0);
 
+const MAX_REUSE_ATTEMPTS: usize = 24;
+
 fn main() {
     serial_println!("stack_reuse_test: starting");
 
     let first = spawn(worker).expect("failed to spawn first worker");
     first.join();
 
-    let second = spawn(worker).expect("failed to spawn second worker");
-    second.join();
+    for attempt in 1..=MAX_REUSE_ATTEMPTS {
+        let next = spawn(worker).expect("failed to spawn reuse worker");
+        next.join();
+
+        let first_addr = FIRST_STACK_ADDR.load(Ordering::SeqCst);
+        let second_addr = SECOND_STACK_ADDR.load(Ordering::SeqCst);
+        if first_addr != 0 && first_addr == second_addr {
+            serial_println!("STACK_REUSE_PASS: attempt={}", attempt);
+            return;
+        }
+    }
 
     let first_addr = FIRST_STACK_ADDR.load(Ordering::SeqCst);
     let second_addr = SECOND_STACK_ADDR.load(Ordering::SeqCst);
-    if first_addr != 0 && first_addr == second_addr {
-        serial_println!("STACK_REUSE_PASS");
-    } else {
-        serial_println!(
-            "STACK_REUSE_PENDING first=0x{:x} second=0x{:x}",
-            first_addr,
-            second_addr
-        );
-    }
+    serial_println!(
+        "STACK_REUSE_PENDING first=0x{:x} second=0x{:x} attempts={}",
+        first_addr,
+        second_addr,
+        MAX_REUSE_ATTEMPTS
+    );
 }
 
 fn worker() {

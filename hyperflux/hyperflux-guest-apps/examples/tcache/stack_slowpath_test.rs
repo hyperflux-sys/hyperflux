@@ -9,19 +9,22 @@ use hyperflux_fluxos::{serial_println, spawn};
 
 hyperflux_fluxos::entry!(main);
 
-/// Magazine size is 8 (STACK_MAG_SIZE). With 20 concurrent threads per wave:
+/// Magazine size is 8 (STACK_MAG_SIZE). With 36 concurrent threads per wave:
 ///
-/// Wave 1 alloc: 3 backend batch-allocs of 8 (24 stacks allocated, 20 consumed).
-/// Wave 1 free (join all): fills loaded(8), previous(8), pushes 1 magazine(8) to depot.
+/// Wave 1 alloc: 5 backend batch-allocs of 8 (40 stacks allocated, 36 consumed).
+/// Wave 1 free (join all): the scheduler keeps a small dead-thread quarantine,
+/// so only the non-quarantined stacks are immediately reusable.
 ///
 /// Wave 2 alloc exercises ALL slow-path branches:
 ///   - Fast path: first 8 from loaded magazine
 ///   - Previous swap: next 8 from previous magazine
-///   - Depot pop: next from shared depot magazine
+///   - Depot pop: at least one shared depot magazine
 ///   - (Remaining from depot magazine via fast path)
 ///
-/// Stacks from wave 2 should match wave 1 addresses (reuse).
-const WAVE_SIZE: usize = 20;
+/// The most recent dead threads may still be quarantined, so the test verifies
+/// that enough released stacks are reused to cover multiple magazines.
+const WAVE_SIZE: usize = 36;
+const MIN_REUSED_STACKS: usize = 24;
 
 static WAVE1_ADDRS: [AtomicUsize; WAVE_SIZE] = {
     const INIT: AtomicUsize = AtomicUsize::new(0);
@@ -86,12 +89,12 @@ fn main() {
         reused
     );
 
-    if reused >= WAVE_SIZE {
+    if reused >= MIN_REUSED_STACKS {
         serial_println!("STACK_SLOWPATH_PASS: reused={}", reused);
     } else {
         serial_println!(
             "STACK_SLOWPATH_FAIL: expected >={}, got {}",
-            WAVE_SIZE,
+            MIN_REUSED_STACKS,
             reused
         );
     }

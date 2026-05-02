@@ -98,6 +98,10 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
     field!(softirq_progress_tx_space);
     field!(softirq_progress_timer);
     field!(readiness_wake_signals);
+    field!(softirq_lane_progress_observations);
+    field!(softirq_not_targeted_skips);
+    field!(readiness_wake_one_signals);
+    field!(readiness_wake_all_signals);
     serde_json::Value::Object(map)
 }
 
@@ -283,8 +287,8 @@ pub struct Dataplane {
     pub net_wake_tx: Option<mpsc::Sender<VmId>>,
     /// Receiver for inbound network wake requests.
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
-    /// VMs with pending network-driven wake requests.
-    pub pending_network_wakes: HashSet<VmId>,
+    /// VMs with pending network-driven wake requests and optional preferred vCPU hints.
+    pub pending_network_wakes: HashMap<VmId, Option<usize>>,
     /// Due guest runtime deadlines observed by the dataplane.
     pub runtime_timer_due_observations: u64,
     /// Zero-core VM wake requests enqueued from due runtime deadlines.
@@ -301,6 +305,16 @@ pub struct Dataplane {
     pub runtime_progress_packet_timer_publications: u64,
     /// Runtime-progress snapshots/publishes skipped because the ABI was invalid.
     pub runtime_progress_invalid_snapshots: u64,
+    /// Runtime progress publications that carried a lane hint.
+    pub runtime_progress_lane_publications: u64,
+    /// Runtime progress publications that used the global fallback only.
+    pub runtime_progress_global_fallback_publications: u64,
+    /// Lane-scoped Packet RX progress publications.
+    pub runtime_progress_packet_rx_lane_publications: u64,
+    /// Lane-scoped Packet TX-space progress publications.
+    pub runtime_progress_packet_tx_space_lane_publications: u64,
+    /// Lane-scoped Packet timer progress publications.
+    pub runtime_progress_packet_timer_lane_publications: u64,
     /// Last due runtime-deadline generation published for each VM.
     ///
     /// Runtime deadlines are guest-owned publications. Treat each generation as
@@ -449,7 +463,7 @@ impl Dataplane {
             net_reactor: config.net_reactor,
             net_wake_tx: config.net_wake_tx,
             net_wake_rx: config.net_wake_rx,
-            pending_network_wakes: HashSet::new(),
+            pending_network_wakes: HashMap::new(),
             runtime_timer_due_observations: 0,
             runtime_timer_wake_enqueues: 0,
             runtime_timer_invalid_snapshots: 0,
@@ -458,6 +472,11 @@ impl Dataplane {
             runtime_progress_packet_tx_space_publications: 0,
             runtime_progress_packet_timer_publications: 0,
             runtime_progress_invalid_snapshots: 0,
+            runtime_progress_lane_publications: 0,
+            runtime_progress_global_fallback_publications: 0,
+            runtime_progress_packet_rx_lane_publications: 0,
+            runtime_progress_packet_tx_space_lane_publications: 0,
+            runtime_progress_packet_timer_lane_publications: 0,
             runtime_timer_last_due_generation: HashMap::new(),
             runtime_timer_duplicate_due_suppressed: 0,
             packet_service: PacketService::default(),
@@ -1180,6 +1199,47 @@ impl Dataplane {
         })
     }
 
+    fn preferred_or_next_inactive_vcpu(
+        &self,
+        vm_idx: usize,
+        preferred_vcpu: Option<usize>,
+    ) -> Option<usize> {
+        if let Some(vcpu_id) = preferred_vcpu
+            && vcpu_id < self.vms[vm_idx].config.num_vcpus
+        {
+            let control = &self.vms[vm_idx].control;
+            if control.vcpu_state(vcpu_id) == VcpuState::Dormant
+                || control.needs_explicit_wake(vcpu_id)
+            {
+                return Some(vcpu_id);
+            }
+        }
+        self.next_inactive_vcpu(vm_idx)
+    }
+
+    fn preferred_packet_progress_lane(&self, vm_idx: usize) -> Option<usize> {
+        (0..self.vms[vm_idx].config.num_vcpus.min(64))
+            .find(|&vcpu_id| {
+                matches!(
+                    self.vms[vm_idx].control.vcpu_state(vcpu_id),
+                    VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
+                )
+            })
+            .or_else(|| {
+                self.next_inactive_vcpu(vm_idx)
+                    .filter(|vcpu_id| *vcpu_id < 64)
+            })
+    }
+
+    fn insert_pending_network_wake(&mut self, vm_id: VmId, preferred_vcpu: Option<usize>) -> bool {
+        let inserted = !self.pending_network_wakes.contains_key(&vm_id);
+        let entry = self.pending_network_wakes.entry(vm_id).or_insert(None);
+        if preferred_vcpu.is_some() {
+            *entry = preferred_vcpu;
+        }
+        inserted
+    }
+
     fn cmd_destroy(&mut self, vm_id: VmId) -> ApiResponse {
         let pos = match self.vms.iter().position(|vm| vm.id == vm_id) {
             Some(pos) => pos,
@@ -1250,7 +1310,7 @@ impl Dataplane {
                     is_warming_up,
                     startup_pending,
                 );
-                metrics.external_wake_pending = self.pending_network_wakes.contains(&vm.id);
+                metrics.external_wake_pending = self.pending_network_wakes.contains_key(&vm.id);
                 all_metrics.push(metrics);
             }
         }
@@ -1532,6 +1592,38 @@ impl Dataplane {
                 "progress_requests_coalesced".to_string(),
                 serde_json::json!(packet_stats.progress_requests_coalesced),
             );
+            object.insert(
+                "flow_hashable_frames".to_string(),
+                serde_json::json!(packet_stats.flow_hashable_frames),
+            );
+            object.insert(
+                "flow_unhashable_frames".to_string(),
+                serde_json::json!(packet_stats.flow_unhashable_frames),
+            );
+            object.insert(
+                "flow_table_recomputes".to_string(),
+                serde_json::json!(packet_stats.flow_table_recomputes),
+            );
+            object.insert(
+                "lane_progress_requests".to_string(),
+                serde_json::json!(packet_stats.lane_progress_requests),
+            );
+            object.insert(
+                "lane_progress_rx_requests".to_string(),
+                serde_json::json!(packet_stats.lane_progress_rx_requests),
+            );
+            object.insert(
+                "lane_progress_tx_space_requests".to_string(),
+                serde_json::json!(packet_stats.lane_progress_tx_space_requests),
+            );
+            object.insert(
+                "fallback_progress_requests".to_string(),
+                serde_json::json!(packet_stats.fallback_progress_requests),
+            );
+            object.insert(
+                "zero_core_preferred_wakes".to_string(),
+                serde_json::json!(packet_stats.zero_core_preferred_wakes),
+            );
         }
         let runtime_deadlines = serde_json::json!({
             "due_observations": self.runtime_timer_due_observations,
@@ -1545,6 +1637,11 @@ impl Dataplane {
             "packet_tx_space_publications": self.runtime_progress_packet_tx_space_publications,
             "packet_timer_publications": self.runtime_progress_packet_timer_publications,
             "invalid_snapshots": self.runtime_progress_invalid_snapshots,
+            "lane_publications": self.runtime_progress_lane_publications,
+            "global_fallback_publications": self.runtime_progress_global_fallback_publications,
+            "packet_rx_lane_publications": self.runtime_progress_packet_rx_lane_publications,
+            "packet_tx_space_lane_publications": self.runtime_progress_packet_tx_space_lane_publications,
+            "packet_timer_lane_publications": self.runtime_progress_packet_timer_lane_publications,
         });
 
         ApiResponse::ok_with_data(
@@ -1640,7 +1737,7 @@ impl Dataplane {
                     is_warming_up,
                     startup_pending,
                 );
-                metric.external_wake_pending = self.pending_network_wakes.contains(&vm.id);
+                metric.external_wake_pending = self.pending_network_wakes.contains_key(&vm.id);
                 metrics.push(metric);
             }
         }
@@ -1703,15 +1800,22 @@ impl Dataplane {
             if vm.config.net.mode != hyperflux_vmm::VmNetMode::Packet {
                 continue;
             }
-            let active_for_wake = vm.status == VmStatus::Running
-                && (0..vm.control.num_vcpus()).any(|vcpu_id| {
-                    matches!(
+            let mut active_lane_mask = 0u64;
+            if vm.status == VmStatus::Running {
+                for vcpu_id in 0..vm.control.num_vcpus().min(64) {
+                    if matches!(
                         vm.control.vcpu_state(vcpu_id),
                         VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
-                    )
-                });
-            self.packet_service
-                .set_vm_active_for_wake(vm.id, active_for_wake);
+                    ) {
+                        active_lane_mask |= 1u64 << vcpu_id;
+                    }
+                }
+            }
+            self.packet_service.set_vm_active_lanes(
+                vm.id,
+                vm.control.num_vcpus().min(64).max(1),
+                active_lane_mask,
+            );
         }
     }
 
@@ -1763,7 +1867,12 @@ impl Dataplane {
 
             self.runtime_timer_due_observations =
                 self.runtime_timer_due_observations.wrapping_add(1);
-            self.publish_runtime_progress_for_vm_idx(vm_idx, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER);
+            let preferred_lane = self.preferred_packet_progress_lane(vm_idx);
+            self.publish_runtime_progress_for_vm_idx(
+                vm_idx,
+                RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+                preferred_lane,
+            );
             let has_active_vcpu = (0..self.vms[vm_idx].control.num_vcpus()).any(|vcpu_id| {
                 matches!(
                     self.vms[vm_idx].control.vcpu_state(vcpu_id),
@@ -1774,13 +1883,18 @@ impl Dataplane {
                 continue;
             }
 
-            if self.pending_network_wakes.insert(self.vms[vm_idx].id) {
+            if self.insert_pending_network_wake(self.vms[vm_idx].id, preferred_lane) {
                 self.runtime_timer_wake_enqueues = self.runtime_timer_wake_enqueues.wrapping_add(1);
             }
         }
     }
 
-    fn publish_runtime_progress_for_vm_idx(&mut self, vm_idx: usize, source_mask: u64) {
+    fn publish_runtime_progress_for_vm_idx(
+        &mut self,
+        vm_idx: usize,
+        source_mask: u64,
+        lane: Option<usize>,
+    ) {
         if source_mask == 0 {
             return;
         }
@@ -1794,58 +1908,98 @@ impl Dataplane {
             return;
         }
 
-        self.vms[vm_idx]
+        let lane_published = self.vms[vm_idx]
             .control
-            .publish_runtime_progress(source_mask);
+            .publish_runtime_progress_to_lane(source_mask, lane);
         self.runtime_progress_publications = self.runtime_progress_publications.wrapping_add(1);
+        if lane_published {
+            self.runtime_progress_lane_publications =
+                self.runtime_progress_lane_publications.wrapping_add(1);
+        } else {
+            self.runtime_progress_global_fallback_publications = self
+                .runtime_progress_global_fallback_publications
+                .wrapping_add(1);
+        }
         if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
             self.runtime_progress_packet_rx_publications =
                 self.runtime_progress_packet_rx_publications.wrapping_add(1);
+            if lane_published {
+                self.runtime_progress_packet_rx_lane_publications = self
+                    .runtime_progress_packet_rx_lane_publications
+                    .wrapping_add(1);
+            }
         }
         if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
             self.runtime_progress_packet_tx_space_publications = self
                 .runtime_progress_packet_tx_space_publications
                 .wrapping_add(1);
+            if lane_published {
+                self.runtime_progress_packet_tx_space_lane_publications = self
+                    .runtime_progress_packet_tx_space_lane_publications
+                    .wrapping_add(1);
+            }
         }
         if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
             self.runtime_progress_packet_timer_publications = self
                 .runtime_progress_packet_timer_publications
                 .wrapping_add(1);
+            if lane_published {
+                self.runtime_progress_packet_timer_lane_publications = self
+                    .runtime_progress_packet_timer_lane_publications
+                    .wrapping_add(1);
+            }
         }
     }
 
-    fn publish_runtime_progress_for_vm_id(&mut self, vm_id: VmId, source_mask: u64) {
+    fn publish_runtime_progress_for_vm_id(
+        &mut self,
+        vm_id: VmId,
+        source_mask: u64,
+        lane: Option<usize>,
+    ) {
         let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
             return;
         };
         if self.vms[vm_idx].status != VmStatus::Running {
             return;
         }
-        self.publish_runtime_progress_for_vm_idx(vm_idx, source_mask);
+        self.publish_runtime_progress_for_vm_idx(vm_idx, source_mask, lane);
     }
 
     fn process_packet_service_progress_requests(&mut self) {
-        for (vm_id, source_mask) in self.packet_service.take_progress_requests() {
-            self.publish_runtime_progress_for_vm_id(vm_id, source_mask);
+        for request in self.packet_service.take_progress_requests() {
+            self.publish_runtime_progress_for_vm_id(
+                request.vm_id,
+                request.source_mask,
+                request.lane,
+            );
         }
     }
 
     fn process_packet_service_wake_requests(&mut self) {
-        for vm_id in self.packet_service.take_wake_requests() {
-            self.pending_network_wakes.insert(vm_id);
+        for request in self.packet_service.take_wake_requests() {
+            self.insert_pending_network_wake(request.vm_id, request.preferred_vcpu);
         }
     }
 
     #[doc(hidden)]
     pub fn process_network_wake_events(&mut self) {
+        let mut reactor_wakes = Vec::new();
         if let Some(rx) = self.net_wake_rx.as_ref() {
             while let Ok(vm_id) = rx.try_recv() {
-                self.pending_network_wakes.insert(vm_id);
+                reactor_wakes.push(vm_id);
             }
         }
+        for vm_id in reactor_wakes {
+            self.insert_pending_network_wake(vm_id, None);
+        }
 
-        let pending: Vec<VmId> = self.pending_network_wakes.iter().copied().collect();
-        for vm_id in pending {
+        let pending: Vec<(VmId, Option<usize>)> = self
+            .pending_network_wakes
+            .iter()
+            .map(|(vm_id, preferred_vcpu)| (*vm_id, *preferred_vcpu))
+            .collect();
+        for (vm_id, preferred_vcpu) in pending {
             let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
                 self.pending_network_wakes.remove(&vm_id);
                 continue;
@@ -1853,6 +2007,10 @@ impl Dataplane {
 
             if self.vms[vm_idx].status != VmStatus::Running {
                 self.pending_network_wakes.remove(&vm_id);
+                continue;
+            }
+
+            if preferred_vcpu.is_none() {
                 continue;
             }
 
@@ -1866,7 +2024,8 @@ impl Dataplane {
                 continue;
             }
 
-            let Some(inactive_vcpu) = self.next_inactive_vcpu(vm_idx) else {
+            let Some(inactive_vcpu) = self.preferred_or_next_inactive_vcpu(vm_idx, preferred_vcpu)
+            else {
                 self.pending_network_wakes.remove(&vm_id);
                 continue;
             };
