@@ -533,10 +533,11 @@ impl Vm {
         }
 
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr);
-        let net = Arc::new(Mutex::new(NetBackend::new_with_config(
+        let net = Arc::new(Mutex::new(NetBackend::new_with_config_and_vcpus(
             memory.host_addr,
             config.memory_size,
             config.net.clone(),
+            config.num_vcpus,
         )));
         let attached_dir =
             AttachedDirState::new(&config.attached_dirs, memory.host_addr, config.memory_size)
@@ -869,10 +870,11 @@ impl Vm {
 
         // Rebuild control plane and net backend for new vCPU count
         self.control = ControlPlane::new(new_config.num_vcpus, self.memory.host_addr);
-        self.net = Arc::new(Mutex::new(NetBackend::new_with_config(
+        self.net = Arc::new(Mutex::new(NetBackend::new_with_config_and_vcpus(
             self.memory.host_addr,
             new_config.memory_size,
             new_config.net.clone(),
+            new_config.num_vcpus,
         )));
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new(
@@ -914,10 +916,11 @@ impl Vm {
         Self::install_boot_gdt(&mut self.memory)?;
 
         self.control = ControlPlane::new(new_config.num_vcpus, self.memory.host_addr);
-        self.net = Arc::new(Mutex::new(NetBackend::new_with_config(
+        self.net = Arc::new(Mutex::new(NetBackend::new_with_config_and_vcpus(
             self.memory.host_addr,
             new_config.memory_size,
             new_config.net.clone(),
+            new_config.num_vcpus,
         )));
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new(

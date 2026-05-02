@@ -76,8 +76,9 @@
 //!                     │ Net region (2 MB = NET_REGION_SIZE)        │
 //!                     │   NetRegionHeader                          │
 //!                     │   Command / Completion rings (ctrl plane)  │
-//!                     │   TX / RX descriptor queues (data plane)   │
+//!                     │   HostSocket TX/RX descriptor queues       │
 //!                     │   Conn table                               │
+//!                     │   Packet lane table + per-lane TX/RX rings │
 //!                     │   Packet arena (NET_PACKET_ARENA_SIZE)     │
 //!                     │ See `hyperflux-common/src/net.rs` for the  │
 //!                     │ authoritative offsets (NET_*_OFFSET).      │

@@ -16,6 +16,7 @@ HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
 SCENARIO_CONFIG="${HF_PACKET_WORKLOAD_SCENARIO:-eval/scenarios/colocation-canonical-short-query_large_phase.json}"
 SCENARIO_NAME="${HF_PACKET_WORKLOAD_SCENARIO_NAME:-colocation-canonical-short-query}"
 PACKET_BASE_OCTET="${HF_PACKET_WORKLOAD_BASE_OCTET:-40}"
+PACKET_LANES="${HF_PACKET_WORKLOAD_LANES:-${HYPERFLUX_PACKET_LANES:-auto}}"
 BUILD_PROFILE="${HF_PACKET_WORKLOAD_PROFILE:-release}"
 WORKLOAD_ACTUATION="${HF_PACKET_WORKLOAD_ACTUATION:-affinity}"
 WORKLOAD_LC_PATTERN="${HF_PACKET_WORKLOAD_LC_PATTERN:-a}"
@@ -260,6 +261,7 @@ host_iface=${HOST_IFACE}
 dpdk_iface=${DPDK_IFACE}
 host_cidr=${HOST_CIDR}
 packet_base_octet=${PACKET_BASE_OCTET}
+packet_lanes=${PACKET_LANES}
 build_profile=${BUILD_PROFILE}
 EOF
 
@@ -312,6 +314,7 @@ EVAL_BIN="${REPO_ROOT}/eval/scenarios/target/release/colocation-evaluate"
 
 FLUXION_ARGS=(
   --socket "${SOCKET_PATH}"
+  --actuation-backend "${WORKLOAD_ACTUATION}"
   --dpdk-af-packet-iface "${DPDK_IFACE}"
   --telemetry-output "${FLUXION_TELEMETRY}"
 )

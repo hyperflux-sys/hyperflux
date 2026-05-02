@@ -5,12 +5,13 @@
 //!
 //! - one command ring (guest -> host)
 //! - one completion ring (host -> guest)
-//! - one TX descriptor ring (guest -> host)
-//! - one RX descriptor ring (host -> guest)
+//! - one TX descriptor ring (guest -> host) for HostSocket
+//! - one RX descriptor ring (host -> guest) for HostSocket
 //! - one host-owned connection table
 //! - one packet-device config block
 //! - one packet-device status block
 //! - one guest-owned wake-interest block
+//! - per-lane Packet TX/RX descriptor rings
 //! - one shared packet arena with fixed-size buffer slots
 //!
 //! `Packet` is the primary Caladan-style path: FluxOS owns TCP/IP state and
@@ -26,13 +27,26 @@ pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 pub const NET_REGION_SIZE: u64 = 0x20_0000;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 5;
+pub const NET_ABI_VERSION: u32 = 6;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
 
 /// Ring length for TX/RX descriptor queues.
 pub const NET_DESC_RING_LEN: u32 = 256;
+
+/// Maximum host-visible Packet lanes provisioned by the ABI.
+pub const NET_PACKET_MAX_LANES: u32 = 4;
+
+/// Ring length for each Packet lane TX/RX descriptor queue.
+pub const NET_PACKET_LANE_RING_LEN: u32 = 64;
+
+/// Descriptor capacity reserved for each Packet lane queue.
+///
+/// The descriptor area is sized for the single-lane worst case so VMs with
+/// fewer than four Packet lanes do not lose queue depth. The actual usable
+/// ring length is published per lane in `NetPacketLane::ring_len`.
+pub const NET_PACKET_LANE_DESC_RING_LEN: u32 = NET_DESC_RING_LEN;
 
 /// Ring length for command/completion queues.
 pub const NET_CTRL_RING_LEN: u32 = 64;
@@ -50,10 +64,10 @@ pub const NET_DEFAULT_MTU: u16 = 1500;
 pub const NET_DEFAULT_ETH_FRAME_LEN: u16 = NET_DEFAULT_MTU + 14;
 
 /// Number of TX packet buffers reserved in the shared arena.
-pub const NET_TX_PACKET_SLOTS: u32 = NET_DESC_RING_LEN;
+pub const NET_TX_PACKET_SLOTS: u32 = NET_PACKET_MAX_LANES * NET_PACKET_LANE_RING_LEN;
 
 /// Number of RX packet buffers reserved in the shared arena.
-pub const NET_RX_PACKET_SLOTS: u32 = NET_DESC_RING_LEN;
+pub const NET_RX_PACKET_SLOTS: u32 = NET_PACKET_MAX_LANES * NET_PACKET_LANE_RING_LEN;
 
 /// Total number of packet buffers in the shared arena.
 pub const NET_PACKET_SLOT_COUNT: u32 = NET_TX_PACKET_SLOTS + NET_RX_PACKET_SLOTS;
@@ -175,10 +189,26 @@ pub struct NetRegionHeader {
     pub tx_packet_slots: u32,
     pub rx_packet_slots: u32,
     pub wake_interest_offset: u32,
+    /// Number of Packet lanes provisioned for this VM.
+    pub packet_lane_count: u16,
+    /// Descriptor ring length for each Packet lane.
+    pub packet_lane_ring_len: u16,
+    /// Offset of the `NetPacketLane` table from the net-region base.
+    pub packet_lane_table_offset: u32,
+    /// Size of each `NetPacketLane` table entry.
+    pub packet_lane_entry_size: u32,
+    pub _reserved1: [u8; 52],
 }
 
 impl NetRegionHeader {
-    pub const fn new_with_mode(mode: NetMode) -> Self {
+    pub const fn new_with_mode_and_packet_lanes(mode: NetMode, packet_lane_count: u16) -> Self {
+        let packet_lane_count = if packet_lane_count == 0 {
+            1
+        } else if packet_lane_count as u32 > NET_PACKET_MAX_LANES {
+            NET_PACKET_MAX_LANES as u16
+        } else {
+            packet_lane_count
+        };
         Self {
             abi_version: NET_ABI_VERSION,
             queue_shards: NET_QUEUE_SHARDS as u16,
@@ -201,7 +231,16 @@ impl NetRegionHeader {
             tx_packet_slots: NET_TX_PACKET_SLOTS,
             rx_packet_slots: NET_RX_PACKET_SLOTS,
             wake_interest_offset: NET_WAKE_INTEREST_OFFSET as u32,
+            packet_lane_count,
+            packet_lane_ring_len: packet_lane_ring_len_for_count(packet_lane_count) as u16,
+            packet_lane_table_offset: NET_PACKET_LANE_TABLE_OFFSET as u32,
+            packet_lane_entry_size: core::mem::size_of::<NetPacketLane>() as u32,
+            _reserved1: [0u8; 52],
         }
+    }
+
+    pub const fn new_with_mode(mode: NetMode) -> Self {
+        Self::new_with_mode_and_packet_lanes(mode, NET_PACKET_MAX_LANES as u16)
     }
 
     pub const fn new() -> Self {
@@ -216,6 +255,54 @@ impl NetRegionHeader {
 impl Default for NetRegionHeader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Packet per-lane queue metadata. The host writes this at VM creation and
+/// FluxOS validates it before enabling Packet mode.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetPacketLane {
+    pub abi_version: u32,
+    pub lane_id: u16,
+    pub flags: u16,
+    pub tx_queue_offset: u32,
+    pub tx_desc_offset: u32,
+    pub rx_queue_offset: u32,
+    pub rx_desc_offset: u32,
+    pub tx_packet_base_idx: u32,
+    pub rx_packet_base_idx: u32,
+    pub tx_packet_slots: u32,
+    pub rx_packet_slots: u32,
+    pub ring_len: u32,
+    pub _reserved0: u32,
+    pub _reserved1: [u8; 16],
+}
+
+impl NetPacketLane {
+    pub const fn new(lane_id: u16) -> Self {
+        Self::new_with_lane_count(lane_id, NET_PACKET_MAX_LANES as u16)
+    }
+
+    pub const fn new_with_lane_count(lane_id: u16, lane_count: u16) -> Self {
+        let lane = lane_id as u32;
+        let ring_len = packet_lane_ring_len_for_count(lane_count);
+        Self {
+            abi_version: NET_ABI_VERSION,
+            lane_id,
+            flags: 0,
+            tx_queue_offset: packet_lane_tx_queue_offset(lane) as u32,
+            tx_desc_offset: packet_lane_tx_desc_slots_offset(lane) as u32,
+            rx_queue_offset: packet_lane_rx_queue_offset(lane) as u32,
+            rx_desc_offset: packet_lane_rx_desc_slots_offset(lane) as u32,
+            tx_packet_base_idx: packet_lane_tx_packet_base_idx_for_count(lane, lane_count),
+            rx_packet_base_idx: packet_lane_rx_packet_base_idx_for_count(lane, lane_count),
+            tx_packet_slots: ring_len,
+            rx_packet_slots: ring_len,
+            ring_len,
+            _reserved0: 0,
+            _reserved1: [0u8; 16],
+        }
     }
 }
 
@@ -458,7 +545,12 @@ pub struct NetDeviceProfile {
     pub softirq_not_targeted_skips: u64,
     pub readiness_wake_one_signals: u64,
     pub readiness_wake_all_signals: u64,
-    pub _reserved: [u8; 40],
+    pub rx_dispatch_calls: u64,
+    pub rx_dispatch_frames: u64,
+    pub rx_dispatch_drops: u64,
+    pub rx_dispatch_contention: u64,
+    pub rx_dispatch_arp_fanout: u64,
+    pub _reserved: [u8; 0],
 }
 
 impl NetDeviceProfile {
@@ -508,7 +600,12 @@ impl NetDeviceProfile {
             softirq_not_targeted_skips: 0,
             readiness_wake_one_signals: 0,
             readiness_wake_all_signals: 0,
-            _reserved: [0u8; 40],
+            rx_dispatch_calls: 0,
+            rx_dispatch_frames: 0,
+            rx_dispatch_drops: 0,
+            rx_dispatch_contention: 0,
+            rx_dispatch_arp_fanout: 0,
+            _reserved: [0u8; 0],
         }
     }
 }
@@ -884,8 +981,23 @@ pub const NET_CONN_TABLE_OFFSET: u64 = align_up(
     NET_RX_DESC_SLOTS_OFFSET + (NET_DESC_RING_LEN as u64) * core::mem::size_of::<NetDesc>() as u64,
     64,
 );
-pub const NET_PACKET_ARENA_OFFSET: u64 = align_up(
+pub const NET_PACKET_LANE_TABLE_OFFSET: u64 = align_up(
     NET_CONN_TABLE_OFFSET + (NET_MAX_CONNS as u64) * core::mem::size_of::<NetConnEntry>() as u64,
+    64,
+);
+pub const NET_PACKET_LANE_QUEUE_STRIDE: u64 = align_up(
+    (core::mem::size_of::<NetQueueHeader>() as u64
+        + (NET_PACKET_LANE_DESC_RING_LEN as u64) * core::mem::size_of::<NetPacketDesc>() as u64)
+        * 2,
+    64,
+);
+pub const NET_PACKET_LANE_QUEUES_OFFSET: u64 = align_up(
+    NET_PACKET_LANE_TABLE_OFFSET
+        + (NET_PACKET_MAX_LANES as u64) * core::mem::size_of::<NetPacketLane>() as u64,
+    64,
+);
+pub const NET_PACKET_ARENA_OFFSET: u64 = align_up(
+    NET_PACKET_LANE_QUEUES_OFFSET + (NET_PACKET_MAX_LANES as u64) * NET_PACKET_LANE_QUEUE_STRIDE,
     64,
 );
 pub const NET_PACKET_ARENA_SIZE: u64 = NET_REGION_SIZE - NET_PACKET_ARENA_OFFSET;
@@ -938,6 +1050,11 @@ pub const fn conn_table_base() -> u64 {
 }
 
 #[inline]
+pub const fn packet_lane_table_base() -> u64 {
+    NET_REGION_BASE + NET_PACKET_LANE_TABLE_OFFSET
+}
+
+#[inline]
 pub const fn packet_arena_base() -> u64 {
     NET_REGION_BASE + NET_PACKET_ARENA_OFFSET
 }
@@ -968,17 +1085,90 @@ pub const fn conn_entry_addr(index: u32) -> u64 {
 }
 
 #[inline]
+pub const fn packet_lane_entry_addr(lane_id: u32) -> u64 {
+    packet_lane_table_base() + (lane_id as u64) * core::mem::size_of::<NetPacketLane>() as u64
+}
+
+#[inline]
+pub const fn packet_lane_tx_queue_offset(lane_id: u32) -> u64 {
+    NET_PACKET_LANE_QUEUES_OFFSET + (lane_id as u64) * NET_PACKET_LANE_QUEUE_STRIDE
+}
+
+#[inline]
+pub const fn packet_lane_tx_desc_slots_offset(lane_id: u32) -> u64 {
+    packet_lane_tx_queue_offset(lane_id) + core::mem::size_of::<NetQueueHeader>() as u64
+}
+
+#[inline]
+pub const fn packet_lane_rx_queue_offset(lane_id: u32) -> u64 {
+    packet_lane_tx_desc_slots_offset(lane_id)
+        + (NET_PACKET_LANE_DESC_RING_LEN as u64) * core::mem::size_of::<NetPacketDesc>() as u64
+}
+
+#[inline]
+pub const fn packet_lane_rx_desc_slots_offset(lane_id: u32) -> u64 {
+    packet_lane_rx_queue_offset(lane_id) + core::mem::size_of::<NetQueueHeader>() as u64
+}
+
+#[inline]
+pub const fn packet_lane_tx_queue_addr(lane_id: u32) -> u64 {
+    NET_REGION_BASE + packet_lane_tx_queue_offset(lane_id)
+}
+
+#[inline]
+pub const fn packet_lane_rx_queue_addr(lane_id: u32) -> u64 {
+    NET_REGION_BASE + packet_lane_rx_queue_offset(lane_id)
+}
+
+#[inline]
+pub const fn packet_lane_tx_packet_base_idx(lane_id: u32) -> u32 {
+    packet_lane_tx_packet_base_idx_for_count(lane_id, NET_PACKET_MAX_LANES as u16)
+}
+
+#[inline]
+pub const fn packet_lane_rx_packet_base_idx(lane_id: u32) -> u32 {
+    packet_lane_rx_packet_base_idx_for_count(lane_id, NET_PACKET_MAX_LANES as u16)
+}
+
+#[inline]
+pub const fn packet_lane_count_for_layout(lane_count: u16) -> u32 {
+    if lane_count == 0 {
+        1
+    } else if lane_count as u32 > NET_PACKET_MAX_LANES {
+        NET_PACKET_MAX_LANES
+    } else {
+        lane_count as u32
+    }
+}
+
+#[inline]
+pub const fn packet_lane_ring_len_for_count(lane_count: u16) -> u32 {
+    NET_TX_PACKET_SLOTS / packet_lane_count_for_layout(lane_count)
+}
+
+#[inline]
+pub const fn packet_lane_tx_packet_base_idx_for_count(lane_id: u32, lane_count: u16) -> u32 {
+    lane_id * packet_lane_ring_len_for_count(lane_count)
+}
+
+#[inline]
+pub const fn packet_lane_rx_packet_base_idx_for_count(lane_id: u32, lane_count: u16) -> u32 {
+    NET_RX_PACKET_BASE_IDX + lane_id * packet_lane_ring_len_for_count(lane_count)
+}
+
+#[inline]
 pub const fn packet_buf_addr(buf_idx: u32) -> u64 {
     packet_arena_base() + (buf_idx as u64) * NET_PACKET_BUF_SIZE as u64
 }
 
 // ── Compile-time validation ──────────────────────────────────────────────
 
-const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 128);
 const _: () = assert!(core::mem::size_of::<NetDeviceConfig>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceStatus>() == 128);
 const _: () = assert!(core::mem::size_of::<NetWakeInterest>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 384);
+const _: () = assert!(core::mem::size_of::<NetPacketLane>() == 64);
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);
@@ -988,7 +1178,17 @@ const _: () = assert!(core::mem::size_of::<NetPacketDesc>() == 32);
 const _: () = assert!(core::mem::size_of::<NetConnEntry>() == 32);
 const _: () = assert!(NET_DESC_RING_LEN > 0 && (NET_DESC_RING_LEN & (NET_DESC_RING_LEN - 1)) == 0);
 const _: () = assert!(NET_CTRL_RING_LEN > 0 && (NET_CTRL_RING_LEN & (NET_CTRL_RING_LEN - 1)) == 0);
+const _: () = assert!(NET_PACKET_LANE_DESC_RING_LEN >= NET_DESC_RING_LEN);
 const _: () = assert!(NET_PACKET_ARENA_OFFSET < NET_REGION_SIZE);
+const _: () = assert!(
+    NET_PACKET_LANE_TABLE_OFFSET
+        + (NET_PACKET_MAX_LANES as u64) * core::mem::size_of::<NetPacketLane>() as u64
+        <= NET_PACKET_LANE_QUEUES_OFFSET
+);
+const _: () = assert!(
+    NET_PACKET_LANE_QUEUES_OFFSET + (NET_PACKET_MAX_LANES as u64) * NET_PACKET_LANE_QUEUE_STRIDE
+        <= NET_PACKET_ARENA_OFFSET
+);
 const _: () = assert!(
     NET_PACKET_ARENA_OFFSET + (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64
         <= NET_REGION_SIZE
@@ -1018,6 +1218,12 @@ mod tests {
         assert_eq!(header.queue_shards as u32, NET_QUEUE_SHARDS);
         assert_eq!(header.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
         assert_eq!(header.packet_slot_count, NET_PACKET_SLOT_COUNT);
+        assert_eq!(header.packet_lane_count as u32, NET_PACKET_MAX_LANES);
+        assert_eq!(header.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
+        assert_eq!(
+            header.packet_lane_table_offset as u64,
+            NET_PACKET_LANE_TABLE_OFFSET
+        );
     }
 
     #[test]
@@ -1028,6 +1234,19 @@ mod tests {
         assert_eq!(header.device_config_offset as u64, NET_DEVICE_CONFIG_OFFSET);
         assert_eq!(header.device_status_offset as u64, NET_DEVICE_STATUS_OFFSET);
         assert_eq!(header.wake_interest_offset as u64, NET_WAKE_INTEREST_OFFSET);
+    }
+
+    #[test]
+    fn test_packet_region_header_clamps_lane_count() {
+        let zero = NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, 0);
+        let two = NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, 2);
+        let high = NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, 99);
+        assert_eq!(zero.packet_lane_count, 1);
+        assert_eq!(zero.packet_lane_ring_len as u32, NET_DESC_RING_LEN);
+        assert_eq!(two.packet_lane_count, 2);
+        assert_eq!(two.packet_lane_ring_len as u32, NET_DESC_RING_LEN / 2);
+        assert_eq!(high.packet_lane_count as u32, NET_PACKET_MAX_LANES);
+        assert_eq!(high.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
     }
 
     #[test]
@@ -1072,6 +1291,8 @@ mod tests {
         assert_eq!(profile.softirq_runs, 0);
         assert_eq!(profile.softirq_progress_rx, 0);
         assert_eq!(profile.readiness_wake_signals, 0);
+        assert_eq!(profile.rx_dispatch_calls, 0);
+        assert_eq!(profile.rx_dispatch_drops, 0);
     }
 
     #[test]
@@ -1085,7 +1306,67 @@ mod tests {
         assert!(NET_COMPLETION_RING_OFFSET < NET_TX_QUEUE_OFFSET);
         assert!(NET_TX_QUEUE_OFFSET < NET_RX_QUEUE_OFFSET);
         assert!(NET_RX_QUEUE_OFFSET < NET_CONN_TABLE_OFFSET);
+        assert!(NET_CONN_TABLE_OFFSET < NET_PACKET_LANE_TABLE_OFFSET);
+        assert!(NET_PACKET_LANE_TABLE_OFFSET < NET_PACKET_LANE_QUEUES_OFFSET);
+        assert!(NET_PACKET_LANE_QUEUES_OFFSET < NET_PACKET_ARENA_OFFSET);
         assert!(NET_CONN_TABLE_OFFSET < NET_PACKET_ARENA_OFFSET);
+    }
+
+    #[test]
+    fn test_packet_lane_layout_is_non_overlapping() {
+        for lane in 0..NET_PACKET_MAX_LANES {
+            let desc = NetPacketLane::new(lane as u16);
+            assert_eq!(desc.abi_version, NET_ABI_VERSION);
+            assert_eq!(desc.lane_id as u32, lane);
+            assert_eq!(
+                desc.tx_queue_offset as u64,
+                packet_lane_tx_queue_offset(lane)
+            );
+            assert_eq!(
+                desc.rx_queue_offset as u64,
+                packet_lane_rx_queue_offset(lane)
+            );
+            assert_eq!(
+                desc.tx_packet_base_idx,
+                packet_lane_tx_packet_base_idx(lane)
+            );
+            assert_eq!(
+                desc.rx_packet_base_idx,
+                packet_lane_rx_packet_base_idx(lane)
+            );
+            assert_eq!(desc.ring_len, NET_PACKET_LANE_RING_LEN);
+
+            let tx_start = desc.tx_queue_offset as u64;
+            let tx_end = desc.rx_queue_offset as u64;
+            let rx_start = desc.rx_queue_offset as u64;
+            let rx_end = if lane + 1 == NET_PACKET_MAX_LANES {
+                NET_PACKET_ARENA_OFFSET
+            } else {
+                packet_lane_tx_queue_offset(lane + 1)
+            };
+            assert!(tx_start < tx_end);
+            assert!(rx_start < rx_end);
+            assert!(rx_end <= NET_PACKET_ARENA_OFFSET);
+        }
+    }
+
+    #[test]
+    fn test_packet_lane_layout_expands_for_fewer_lanes() {
+        let one = NetPacketLane::new_with_lane_count(0, 1);
+        assert_eq!(one.tx_packet_base_idx, 0);
+        assert_eq!(one.rx_packet_base_idx, NET_RX_PACKET_BASE_IDX);
+        assert_eq!(one.tx_packet_slots, NET_DESC_RING_LEN);
+        assert_eq!(one.rx_packet_slots, NET_DESC_RING_LEN);
+        assert_eq!(one.ring_len, NET_DESC_RING_LEN);
+
+        let two0 = NetPacketLane::new_with_lane_count(0, 2);
+        let two1 = NetPacketLane::new_with_lane_count(1, 2);
+        assert_eq!(two0.tx_packet_slots, NET_DESC_RING_LEN / 2);
+        assert_eq!(two1.tx_packet_base_idx, NET_DESC_RING_LEN / 2);
+        assert_eq!(
+            two1.rx_packet_base_idx,
+            NET_RX_PACKET_BASE_IDX + NET_DESC_RING_LEN / 2
+        );
     }
 
     #[test]

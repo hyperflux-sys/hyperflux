@@ -58,6 +58,14 @@ pub const RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE: u64 = 1 << 1;
 /// Runtime progress source bit for Packet/smoltcp TCP timer expiry.
 pub const RUNTIME_PROGRESS_SOURCE_PACKET_TIMER: u64 = 1 << 2;
 
+/// Maximum Packet TCP lanes enabled by the current 2 MiB network ABI.
+///
+/// This is intentionally lower than [`MAX_SUPPORTED_VCPUS`] for now: the
+/// Packet arena still has one global TX/RX queue pair, so four logical lanes
+/// are enough for the current LC/BE workload gates without over-partitioning
+/// packet buffers.
+pub const PACKET_RUNTIME_MAX_LANES: usize = 4;
+
 /// Fixed base address for the host-owned lane-scoped runtime-progress block.
 pub const RUNTIME_PROGRESS_LANE_BASE: u64 =
     RUNTIME_PROGRESS_BASE + RUNTIME_PROGRESS_BLOCK_SIZE as u64;
@@ -70,6 +78,96 @@ pub const RUNTIME_PROGRESS_LANE_BLOCK_SIZE: usize = 64 + RUNTIME_PROGRESS_LANE_C
 
 /// Shared ABI version for the lane-scoped runtime-progress block layout.
 pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
+
+/// Derive the default Packet lane count from the configured VM vCPU count.
+///
+/// Developer overrides may request fewer lanes, but workload scripts should
+/// not need to pass a shard count. This mirrors Caladan's model where network
+/// queues are a property of runtime lanes rather than per-benchmark knobs.
+#[inline]
+pub const fn packet_default_lane_count(configured_vcpus: usize) -> usize {
+    if configured_vcpus == 0 {
+        1
+    } else if configured_vcpus < PACKET_RUNTIME_MAX_LANES {
+        configured_vcpus
+    } else {
+        PACKET_RUNTIME_MAX_LANES
+    }
+}
+
+#[inline]
+pub const fn packet_lane_count_clamped(lane_count: usize) -> usize {
+    if lane_count == 0 {
+        1
+    } else if lane_count > PACKET_RUNTIME_MAX_LANES {
+        PACKET_RUNTIME_MAX_LANES
+    } else {
+        lane_count
+    }
+}
+
+#[inline]
+pub const fn packet_lane_mask(lane_count: usize) -> u64 {
+    let lane_count = packet_lane_count_clamped(lane_count);
+    (1u64 << lane_count) - 1
+}
+
+#[inline]
+pub const fn packet_logical_lane_for_hash(hash: u64, lane_count: usize) -> usize {
+    (hash as usize) % packet_lane_count_clamped(lane_count)
+}
+
+#[inline]
+pub const fn packet_lane_for_active_ordinal(active_lane_mask: u64, ordinal: usize) -> usize {
+    let mut lane = 0usize;
+    let mut seen = 0usize;
+    while lane < RUNTIME_PROGRESS_LANE_COUNT {
+        if active_lane_mask & (1u64 << lane) != 0 {
+            if seen == ordinal {
+                return lane;
+            }
+            seen += 1;
+        }
+        lane += 1;
+    }
+    0
+}
+
+/// Map a stable logical Packet lane to the vCPU lane that should run its
+/// progress work right now.
+///
+/// If the logical lane is active, it owns itself. If it is inactive but other
+/// vCPUs are active, the lane is remapped round-robin across active vCPUs.
+/// With zero active vCPUs, the logical lane is returned as a preferred wake
+/// hint; TCP state is not moved.
+#[inline]
+pub const fn packet_progress_owner_for_logical_lane(
+    lane_count: usize,
+    active_lane_mask: u64,
+    logical_lane: usize,
+) -> usize {
+    let lane_count = packet_lane_count_clamped(lane_count);
+    let logical_lane = logical_lane % lane_count;
+    if active_lane_mask & (1u64 << logical_lane) != 0 {
+        return logical_lane;
+    }
+    let visible_active_mask = active_lane_mask & packet_lane_mask(lane_count);
+    let active_count = visible_active_mask.count_ones() as usize;
+    if active_count == 0 {
+        return logical_lane;
+    }
+    packet_lane_for_active_ordinal(visible_active_mask, logical_lane % active_count)
+}
+
+#[inline]
+pub const fn packet_vcpu_owns_logical_lane(
+    lane_count: usize,
+    active_lane_mask: u64,
+    vcpu_id: usize,
+    logical_lane: usize,
+) -> bool {
+    packet_progress_owner_for_logical_lane(lane_count, active_lane_mask, logical_lane) == vcpu_id
+}
 
 /// Shared ABI version for the control-plane block layout.
 ///
@@ -968,6 +1066,35 @@ mod tests {
     #[test]
     fn test_runtime_progress_lane_block_alignment() {
         assert_eq!(core::mem::align_of::<RuntimeProgressLaneBlock>(), 64);
+    }
+
+    #[test]
+    fn test_packet_default_lane_count_caps_at_four() {
+        assert_eq!(packet_default_lane_count(0), 1);
+        assert_eq!(packet_default_lane_count(1), 1);
+        assert_eq!(packet_default_lane_count(2), 2);
+        assert_eq!(packet_default_lane_count(4), 4);
+        assert_eq!(packet_default_lane_count(64), PACKET_RUNTIME_MAX_LANES);
+    }
+
+    #[test]
+    fn test_packet_lane_owner_keeps_active_logical_lane() {
+        assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 0), 0);
+        assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 2), 2);
+    }
+
+    #[test]
+    fn test_packet_lane_owner_remaps_inactive_lanes_to_active_vcpus() {
+        assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 1), 2);
+        assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 3), 2);
+        assert!(packet_vcpu_owns_logical_lane(4, 0b0101, 2, 1));
+        assert!(!packet_vcpu_owns_logical_lane(4, 0b0101, 1, 1));
+    }
+
+    #[test]
+    fn test_packet_lane_owner_zero_active_returns_logical_hint() {
+        assert_eq!(packet_progress_owner_for_logical_lane(4, 0, 3), 3);
+        assert_eq!(packet_progress_owner_for_logical_lane(2, 0, 3), 1);
     }
 
     #[test]

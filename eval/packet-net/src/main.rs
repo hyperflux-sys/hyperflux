@@ -1822,6 +1822,11 @@ const PACKET_VM_PROFILE_KEYS: &[&str] = &[
     "softirq_not_targeted_skips",
     "readiness_wake_one_signals",
     "readiness_wake_all_signals",
+    "rx_dispatch_calls",
+    "rx_dispatch_frames",
+    "rx_dispatch_drops",
+    "rx_dispatch_contention",
+    "rx_dispatch_arp_fanout",
 ];
 
 fn packet_vm_profile_stat(info: &Value, key: &str) -> u64 {
@@ -2126,6 +2131,11 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "guest_softirq_not_targeted_skips",
     "guest_readiness_wake_one_signals",
     "guest_readiness_wake_all_signals",
+    "guest_rx_dispatch_calls",
+    "guest_rx_dispatch_frames",
+    "guest_rx_dispatch_drops",
+    "guest_rx_dispatch_contention",
+    "guest_rx_dispatch_arp_fanout",
 ];
 
 const REPEAT_RUNTIME_PROGRESS_KEYS: &[&str] = &[
@@ -2556,6 +2566,11 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "guest_softirq_not_targeted_skips"
                     | "guest_readiness_wake_one_signals"
                     | "guest_readiness_wake_all_signals"
+                    | "guest_rx_dispatch_calls"
+                    | "guest_rx_dispatch_frames"
+                    | "guest_rx_dispatch_drops"
+                    | "guest_rx_dispatch_contention"
+                    | "guest_rx_dispatch_arp_fanout"
             ) {
                 continue;
             }
@@ -2639,6 +2654,11 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "guest_softirq_not_targeted_skips"
                         | "guest_readiness_wake_one_signals"
                         | "guest_readiness_wake_all_signals"
+                        | "guest_rx_dispatch_calls"
+                        | "guest_rx_dispatch_frames"
+                        | "guest_rx_dispatch_drops"
+                        | "guest_rx_dispatch_contention"
+                        | "guest_rx_dispatch_arp_fanout"
                 ),
                 "runtime_progress" => matches!(
                     key,

@@ -1763,6 +1763,7 @@ impl Scheduler {
             !current.is_null(),
             "park_current requires a running guest thread"
         );
+        self.assert_current_stack_matches_thread(current, "park_current");
 
         unsafe {
             if (*current).consume_park_permit() {
@@ -1789,7 +1790,6 @@ impl Scheduler {
         self.current = ptr::null_mut();
 
         unsafe {
-            self.assert_current_stack_matches_thread(current, "park_current");
             let from = &mut (*current).context as *mut ThreadContext;
             let to = &self.scheduler_context as *const ThreadContext;
             crate::context::context_switch(from, to);
@@ -1976,13 +1976,15 @@ impl Scheduler {
             }
 
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
-                crate::net::run_packet_softirq(
-                    crate::net::PacketSoftirqReason::ExternalIoBlocked,
-                    self.vcpu_id,
-                    self.tsc_khz,
-                );
-                if !self.check_idle() {
-                    continue;
+                if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
+                    crate::net::run_packet_softirq(
+                        crate::net::PacketSoftirqReason::ExternalIoBlocked,
+                        self.vcpu_id,
+                        self.tsc_khz,
+                    );
+                    if !self.check_idle() {
+                        continue;
+                    }
                 }
                 let blocked_threads = self.blocked_threads.load(Ordering::Acquire);
                 let external_io_blocked = self.external_io_blocked_threads.load(Ordering::Acquire);
@@ -2013,11 +2015,13 @@ impl Scheduler {
                 continue;
             }
 
-            crate::net::run_packet_softirq(
-                crate::net::PacketSoftirqReason::Idle,
-                self.vcpu_id,
-                self.tsc_khz,
-            );
+            if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
+                crate::net::run_packet_softirq(
+                    crate::net::PacketSoftirqReason::Idle,
+                    self.vcpu_id,
+                    self.tsc_khz,
+                );
+            }
             if !self.check_idle() {
                 continue;
             }
@@ -2033,6 +2037,7 @@ impl Scheduler {
         crate::interrupts::local_irq_disable();
         if !self.current.is_null() {
             let current = self.current;
+            self.assert_current_stack_matches_thread(current, "yield_current");
 
             unsafe {
                 (*current).set_state(ThreadState::Ready);
@@ -2041,7 +2046,6 @@ impl Scheduler {
             self.current = ptr::null_mut();
 
             unsafe {
-                self.assert_current_stack_matches_thread(current, "yield_current");
                 let from = &mut (*current).context as *mut ThreadContext;
                 let to = &self.scheduler_context as *const ThreadContext;
                 crate::context::context_switch(from, to);

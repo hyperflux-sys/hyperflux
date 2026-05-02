@@ -76,9 +76,14 @@ fn send_ok(daemon: &FluxionDaemonHandle, cmd: ApiCommand, label: &str) -> serde_
     response.data.unwrap_or(serde_json::Value::Null)
 }
 
-fn try_create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> ApiResponse {
+fn try_create_packet_vm_with_cores(
+    daemon: &FluxionDaemonHandle,
+    ip: u32,
+    mac: [u8; 6],
+    max_cores: usize,
+) -> ApiResponse {
     daemon.send_cmd(&ApiCommand::Create {
-        max_cores: 1,
+        max_cores,
         memory_mb: 64,
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
@@ -86,8 +91,17 @@ fn try_create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> 
     })
 }
 
-fn create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> usize {
-    let response = try_create_packet_vm(daemon, ip, mac);
+fn try_create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> ApiResponse {
+    try_create_packet_vm_with_cores(daemon, ip, mac, 1)
+}
+
+fn create_packet_vm_with_cores(
+    daemon: &FluxionDaemonHandle,
+    ip: u32,
+    mac: [u8; 6],
+    max_cores: usize,
+) -> usize {
+    let response = try_create_packet_vm_with_cores(daemon, ip, mac, max_cores);
     assert!(
         response.success,
         "create packet VM failed: {:?}",
@@ -101,7 +115,16 @@ fn create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> usiz
         .expect("create response vm_id") as usize
 }
 
-fn boot_vm(daemon: &FluxionDaemonHandle, vm_id: usize, guest_name: &str) {
+fn create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> usize {
+    create_packet_vm_with_cores(daemon, ip, mac, 1)
+}
+
+fn boot_vm_with_env(
+    daemon: &FluxionDaemonHandle,
+    vm_id: usize,
+    guest_name: &str,
+    env: Vec<(String, String)>,
+) {
     let elf_path = guest_app_path(guest_name);
     send_ok(
         daemon,
@@ -110,10 +133,21 @@ fn boot_vm(daemon: &FluxionDaemonHandle, vm_id: usize, guest_name: &str) {
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
             args: Vec::new(),
-            env: Vec::new(),
+            env,
         },
         &format!("boot {guest_name}"),
     );
+}
+
+fn boot_vm(daemon: &FluxionDaemonHandle, vm_id: usize, guest_name: &str) {
+    boot_vm_with_env(daemon, vm_id, guest_name, Vec::new());
+}
+
+fn sharded_packet_env() -> Vec<(String, String)> {
+    vec![
+        ("HYPERFLUX_PACKET_LANES".to_string(), "4".to_string()),
+        ("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()),
+    ]
 }
 
 fn destroy_vm(daemon: &FluxionDaemonHandle, vm_id: usize) {
@@ -155,6 +189,18 @@ fn packet_stat(stats: &serde_json::Value, key: &str) -> u64 {
         .get(key)
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_else(|| panic!("packet_service.{key} missing from Fluxion info: {stats:#}"))
+}
+
+fn packet_profile_stat(info: &serde_json::Value, key: &str) -> u64 {
+    info.get("packet_vms")
+        .and_then(serde_json::Value::as_array)
+        .map(|vms| {
+            vms.iter()
+                .filter_map(|vm| vm.get("profile").and_then(|profile| profile.get(key)))
+                .filter_map(serde_json::Value::as_u64)
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
@@ -300,8 +346,9 @@ fn assert_stress_stats(daemon: &FluxionDaemonHandle, wake_callbacks_before: u64)
         "Packet RX should have invoked at least one VM wake callback: {stats:#}"
     );
     assert!(
-        packet_stat(&stats, "tx_space_wake_callbacks") > 0,
-        "Packet TX drain should have invoked at least one TX-space wake callback: {stats:#}"
+        packet_stat(&stats, "lane_progress_tx_space_requests") > 0
+            || packet_stat(&stats, "tx_space_wake_callbacks") > 0,
+        "Packet TX drain should have published TX-space progress or invoked a zero-core wake callback: {stats:#}"
     );
 }
 
@@ -355,6 +402,86 @@ fn packet_same_host_stress_guest_to_guest() {
     };
 
     run_stress_pair(&daemon, true);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+#[test]
+fn packet_same_host_sharded_stress_guest_to_guest() {
+    let Some(daemon) = spawn_packet_daemon(4) else {
+        return;
+    };
+
+    let server_vm = create_packet_vm_with_cores(
+        &daemon,
+        STRESS_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x06],
+        4,
+    );
+    boot_vm_with_env(
+        &daemon,
+        server_vm,
+        "packet_stress_server",
+        sharded_packet_env(),
+    );
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_stress_server: listening",
+        Duration::from_secs(20),
+    );
+
+    let wake_callbacks_before = packet_stat(&packet_stats(&daemon), "wake_callbacks");
+    let client_vm = create_packet_vm_with_cores(
+        &daemon,
+        STRESS_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x07],
+        4,
+    );
+    boot_vm_with_env(
+        &daemon,
+        client_vm,
+        "packet_stress_client",
+        sharded_packet_env(),
+    );
+    wait_for_serial(
+        &daemon,
+        client_vm,
+        "packet_stress_client: success",
+        Duration::from_secs(60),
+    );
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_stress_server: success",
+        Duration::from_secs(60),
+    );
+
+    assert_stress_stats(&daemon, wake_callbacks_before);
+    let info = info_json(&daemon);
+    assert_eq!(
+        packet_profile_stat(&info, "rx_dispatch_drops"),
+        0,
+        "sharded Packet run should not drop at shard ingress: {info:#}"
+    );
+    assert_eq!(
+        packet_profile_stat(&info, "rx_dispatch_frames"),
+        0,
+        "physically steered Packet lanes should bypass the guest RX dispatcher: {info:#}"
+    );
+    let stats = info
+        .get("packet_service")
+        .unwrap_or_else(|| panic!("packet_service missing from Fluxion info: {info:#}"));
+    assert!(
+        packet_stat(stats, "flow_hashable_frames") > 0,
+        "sharded Packet run should exercise host-side flow steering: {info:#}"
+    );
+    assert!(
+        packet_stat(stats, "lane_progress_requests") > 0,
+        "sharded Packet run should publish lane-selected progress: {info:#}"
+    );
+    destroy_vm(&daemon, client_vm);
+    destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
     daemon.stop();
 }

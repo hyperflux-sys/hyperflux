@@ -10,6 +10,7 @@ use hyperflux_common::telemetry::{
 use hyperflux_common::{
     ControlCommand, MAX_SUPPORTED_VCPUS, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+    packet_default_lane_count,
 };
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now_fence};
@@ -102,6 +103,11 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
     field!(softirq_not_targeted_skips);
     field!(readiness_wake_one_signals);
     field!(readiness_wake_all_signals);
+    field!(rx_dispatch_calls);
+    field!(rx_dispatch_frames);
+    field!(rx_dispatch_drops);
+    field!(rx_dispatch_contention);
+    field!(rx_dispatch_arp_fanout);
     serde_json::Value::Object(map)
 }
 
@@ -1813,7 +1819,7 @@ impl Dataplane {
             }
             self.packet_service.set_vm_active_lanes(
                 vm.id,
-                vm.control.num_vcpus().min(64).max(1),
+                packet_default_lane_count(vm.control.num_vcpus()),
                 active_lane_mask,
             );
         }

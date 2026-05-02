@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use hyperflux_common::{
     RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+    packet_logical_lane_for_hash, packet_progress_owner_for_logical_lane,
 };
 use hyperflux_vmm::net_backend::{
     GuestPacketFrame, GuestPacketRef, NetBackendHandle, NetWakeCallback, PacketRxBatchStats,
@@ -95,7 +96,6 @@ struct PacketVm {
     lane_count: usize,
     active_lane_mask: u64,
     flow_table: [u8; PACKET_FLOW_BUCKETS],
-    next_unhashable_lane: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +159,6 @@ impl PacketService {
                 lane_count: 1,
                 active_lane_mask: 0,
                 flow_table: [0; PACKET_FLOW_BUCKETS],
-                next_unhashable_lane: 0,
             },
         );
         Ok(())
@@ -225,7 +224,7 @@ impl PacketService {
                     let mut backend = backend_handle.lock().unwrap();
                     let drain_stats =
                         backend.drain_packet_tx_borrowed(remaining_budget, |frames| {
-                            tx_progress_lane = self.select_lane_for_refs(vm_id, frames);
+                            tx_progress_lane = self.select_tx_space_lane_for_refs(vm_id, frames);
                             self.route_borrowed_batch(vm_id, frames);
                         });
                     let wake_interest =
@@ -470,10 +469,19 @@ impl PacketService {
             .collect()
     }
 
-    fn request_progress(&mut self, vm_id: VmId, source_mask: u64, lane: Option<usize>) {
+    fn request_progress(&mut self, vm_id: VmId, source_mask: u64, logical_lane: Option<usize>) {
         if source_mask == 0 {
             return;
         }
+        let lane = logical_lane.and_then(|logical_lane| {
+            self.vms.get(&vm_id).map(|vm| {
+                packet_progress_owner_for_logical_lane(
+                    vm.lane_count,
+                    vm.active_lane_mask,
+                    logical_lane,
+                )
+            })
+        });
         let entry = self.pending_progress.entry((vm_id, lane)).or_insert(0);
         let previous = *entry;
         let new_sources = source_mask & !previous;
@@ -508,7 +516,16 @@ impl PacketService {
         }
     }
 
-    fn request_wake(&mut self, vm_id: VmId, reason: u32, preferred_vcpu: Option<usize>) {
+    fn request_wake(&mut self, vm_id: VmId, reason: u32, logical_lane: Option<usize>) {
+        let preferred_vcpu = logical_lane.and_then(|logical_lane| {
+            self.vms.get(&vm_id).map(|vm| {
+                packet_progress_owner_for_logical_lane(
+                    vm.lane_count,
+                    vm.active_lane_mask,
+                    logical_lane,
+                )
+            })
+        });
         if self.active_wake_suppression.contains(&vm_id) {
             if reason & WAKE_REASON_RX != 0 {
                 self.stats.rx_wake_active_suppressed =
@@ -649,37 +666,10 @@ impl PacketService {
         if selected.is_empty() {
             return;
         }
-        let progress_lane = self.select_lane_for_refs(target_vm, &selected);
-
-        let Some(vm) = self.vms.get(&target_vm) else {
-            let dropped_bytes = selected.iter().fold(0u64, |acc, frame| {
-                acc.saturating_add(frame.data.len() as u64)
-            });
-            self.stats.dropped_frames = self
-                .stats
-                .dropped_frames
-                .saturating_add(selected.len() as u64);
-            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
-            return;
-        };
-        let (result, has_rx_interest, wake_snapshot_valid) = {
-            let mut backend = vm.backend.lock().unwrap();
-            let result = backend.push_packet_rx_batch(selected.iter().map(|frame| frame.data));
-            let wake_interest =
-                (result.delivered_frames > 0).then(|| backend.wake_interest_snapshot());
-            let wake_snapshot_valid = wake_interest.as_ref().map(|snapshot| snapshot.is_some());
-            let has_rx_interest = wake_interest
-                .flatten()
-                .is_some_and(|interest| interest.has_rx_interest());
-            (result, has_rx_interest, wake_snapshot_valid)
-        };
-        self.finish_rx_delivery(
+        self.deliver_frame_slices_to_vm_lanes(
             target_vm,
-            result,
-            has_rx_interest,
-            wake_snapshot_valid,
+            selected.iter().map(|frame| frame.data),
             true,
-            progress_lane,
         );
     }
 
@@ -717,8 +707,24 @@ impl PacketService {
     }
 
     fn deliver_external_batch_to_vm(&mut self, vm_id: VmId, frames: &[&[u8]]) {
-        let progress_lane = self.select_lane_for_slices(vm_id, frames);
-        let Some(vm) = self.vms.get(&vm_id) else {
+        self.deliver_frame_slices_to_vm_lanes(vm_id, frames.iter().copied(), false);
+    }
+
+    fn deliver_frame_slices_to_vm_lanes<'a>(
+        &mut self,
+        vm_id: VmId,
+        frames: impl IntoIterator<Item = &'a [u8]>,
+        count_borrowed_local: bool,
+    ) {
+        let frames: Vec<&'a [u8]> = frames.into_iter().collect();
+        if frames.is_empty() {
+            return;
+        }
+        let Some((backend_handle, lane_count)) = self
+            .vms
+            .get(&vm_id)
+            .map(|vm| (vm.backend.clone(), vm.lane_count.max(1)))
+        else {
             let dropped_bytes = frames
                 .iter()
                 .fold(0u64, |acc, frame| acc.saturating_add(frame.len() as u64));
@@ -729,25 +735,49 @@ impl PacketService {
             self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
             return;
         };
-        let (result, has_rx_interest, wake_snapshot_valid) = {
-            let mut backend = vm.backend.lock().unwrap();
-            let result = backend.push_packet_rx_batch(frames.iter().copied());
-            let wake_interest =
-                (result.delivered_frames > 0).then(|| backend.wake_interest_snapshot());
+
+        let mut lane_batches = vec![Vec::new(); lane_count];
+        for frame in frames {
+            for lane in self.rx_lanes_for_frame(vm_id, frame) {
+                if lane < lane_count {
+                    lane_batches[lane].push(frame);
+                }
+            }
+        }
+        if lane_batches.iter().all(Vec::is_empty) {
+            return;
+        }
+
+        let (results, has_rx_interest, wake_snapshot_valid) = {
+            let mut backend = backend_handle.lock().unwrap();
+            let mut delivered = 0u64;
+            let mut results = Vec::new();
+            for (lane, batch) in lane_batches.iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                let result = backend.push_packet_rx_batch_to_lane(lane, batch.iter().copied());
+                delivered = delivered.saturating_add(result.delivered_frames as u64);
+                results.push((lane, result));
+            }
+            let wake_interest = (delivered > 0).then(|| backend.wake_interest_snapshot());
             let wake_snapshot_valid = wake_interest.as_ref().map(|snapshot| snapshot.is_some());
             let has_rx_interest = wake_interest
                 .flatten()
                 .is_some_and(|interest| interest.has_rx_interest());
-            (result, has_rx_interest, wake_snapshot_valid)
+            (results, has_rx_interest, wake_snapshot_valid)
         };
-        self.finish_rx_delivery(
-            vm_id,
-            result,
-            has_rx_interest,
-            wake_snapshot_valid,
-            false,
-            progress_lane,
-        );
+
+        for (lane, result) in results {
+            self.finish_rx_delivery(
+                vm_id,
+                result,
+                has_rx_interest,
+                wake_snapshot_valid,
+                count_borrowed_local,
+                Some(lane),
+            );
+        }
     }
 
     fn finish_rx_delivery(
@@ -822,82 +852,51 @@ impl PacketService {
     fn recompute_flow_table(vm: &mut PacketVm) {
         for bucket in 0..PACKET_FLOW_BUCKETS {
             vm.flow_table[bucket] =
-                lane_for_index(vm.lane_count, vm.active_lane_mask, bucket) as u8;
+                packet_logical_lane_for_hash(bucket as u64, vm.lane_count) as u8;
         }
     }
 
-    fn select_lane_for_refs(
+    fn rx_lanes_for_frame(&mut self, vm_id: VmId, frame: &[u8]) -> Vec<usize> {
+        let Some((lane_count, flow_table)) = self
+            .vms
+            .get(&vm_id)
+            .map(|vm| (vm.lane_count.max(1), vm.flow_table))
+        else {
+            return Vec::new();
+        };
+        if ethernet_ethertype(frame) == Some(0x0806) {
+            self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
+            if arp_operation(frame) == Some(2) {
+                return (0..lane_count).collect();
+            }
+            return vec![0];
+        }
+        if let Some(hash) = tcp_ipv4_flow_hash(frame) {
+            self.stats.flow_hashable_frames = self.stats.flow_hashable_frames.saturating_add(1);
+            return vec![flow_table[(hash as usize) % PACKET_FLOW_BUCKETS] as usize];
+        }
+        if !frame.is_empty() {
+            self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
+        }
+        vec![0]
+    }
+
+    fn select_tx_space_lane_for_refs(
         &mut self,
         vm_id: VmId,
         frames: &[GuestPacketRef<'_>],
     ) -> Option<usize> {
-        let hash = frames
-            .iter()
-            .find_map(|frame| tcp_ipv4_flow_hash(frame.data));
-        if let Some(hash) = hash {
-            self.stats.flow_hashable_frames = self.stats.flow_hashable_frames.saturating_add(1);
-            return self
-                .vms
-                .get(&vm_id)
-                .map(|vm| vm.flow_table[(hash as usize) % PACKET_FLOW_BUCKETS] as usize);
-        }
-        if !frames.is_empty() {
-            self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
-        }
-        self.round_robin_lane(vm_id)
+        let vm = self.vms.get(&vm_id)?;
+        frames
+            .first()
+            .map(|frame| frame.queue_id as usize)
+            .filter(|lane| *lane < vm.lane_count)
+            .or_else(|| self.default_control_lane(vm_id))
     }
 
-    fn select_lane_for_slices(&mut self, vm_id: VmId, frames: &[&[u8]]) -> Option<usize> {
-        let hash = frames.iter().find_map(|frame| tcp_ipv4_flow_hash(*frame));
-        if let Some(hash) = hash {
-            self.stats.flow_hashable_frames = self.stats.flow_hashable_frames.saturating_add(1);
-            return self
-                .vms
-                .get(&vm_id)
-                .map(|vm| vm.flow_table[(hash as usize) % PACKET_FLOW_BUCKETS] as usize);
-        }
-        if !frames.is_empty() {
-            self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
-        }
-        self.round_robin_lane(vm_id)
+    fn default_control_lane(&self, vm_id: VmId) -> Option<usize> {
+        self.vms.get(&vm_id).map(|_| 0)
     }
-
-    fn round_robin_lane(&mut self, vm_id: VmId) -> Option<usize> {
-        let vm = self.vms.get_mut(&vm_id)?;
-        let lane_count = vm.lane_count.max(1).min(64);
-        let active_count = vm.active_lane_mask.count_ones() as usize;
-        let ordinal = vm.next_unhashable_lane as usize;
-        let lane = if active_count > 0 {
-            lane_for_active_ordinal(vm.active_lane_mask, ordinal % active_count)
-        } else {
-            ordinal % lane_count
-        };
-        vm.next_unhashable_lane = vm.next_unhashable_lane.wrapping_add(1);
-        Some(lane)
-    }
-}
-
-fn lane_for_index(lane_count: usize, active_lane_mask: u64, index: usize) -> usize {
-    let lane_count = lane_count.max(1).min(64);
-    let active_count = active_lane_mask.count_ones() as usize;
-    if active_count > 0 {
-        return lane_for_active_ordinal(active_lane_mask, index % active_count);
-    }
-    index % lane_count
-}
-
-fn lane_for_active_ordinal(active_lane_mask: u64, ordinal: usize) -> usize {
-    let mut seen = 0usize;
-    for lane in 0..64 {
-        if active_lane_mask & (1u64 << lane) == 0 {
-            continue;
-        }
-        if seen == ordinal {
-            return lane;
-        }
-        seen += 1;
-    }
-    0
 }
 
 fn ethernet_dst(frame: &[u8]) -> Option<[u8; 6]> {
@@ -913,6 +912,14 @@ fn push_unique(targets: &mut Vec<VmId>, vm_id: VmId) {
 
 fn ethernet_ethertype(frame: &[u8]) -> Option<u16> {
     let bytes = frame.get(12..14)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn arp_operation(frame: &[u8]) -> Option<u16> {
+    if ethernet_ethertype(frame)? != 0x0806 {
+        return None;
+    }
+    let bytes = frame.get(20..22)?;
     Some(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
@@ -1014,10 +1021,11 @@ mod tests {
     fn packet_backend(config: VmNetConfig) -> (AlignedMem, NetBackendHandle) {
         let mut mem = AlignedMem::new();
         let backend = Arc::new(Mutex::new(
-            hyperflux_vmm::net_backend::NetBackend::new_with_config(
+            hyperflux_vmm::net_backend::NetBackend::new_with_config_and_vcpus(
                 mem.as_mut_ptr(),
                 mem.len() as u64,
                 config,
+                4,
             ),
         ));
         (mem, backend)
@@ -1115,30 +1123,36 @@ mod tests {
     fn write_guest_tx_frames(mem: &mut AlignedMem, frames: &[Vec<u8>]) {
         unsafe {
             let base = mem.as_mut_ptr();
+            let lane = std::ptr::read_volatile(
+                base.add(hyperflux_common::NET_PACKET_LANE_TABLE_OFFSET as usize)
+                    .cast::<hyperflux_common::NetPacketLane>(),
+            );
             let desc = base
-                .add(hyperflux_common::NET_TX_DESC_SLOTS_OFFSET as usize)
+                .add(lane.tx_desc_offset as usize)
                 .cast::<hyperflux_common::NetPacketDesc>();
             for (idx, frame) in frames.iter().enumerate() {
                 assert!(frame.len() <= hyperflux_common::NET_PACKET_BUF_SIZE);
+                let buf_idx = lane.tx_packet_base_idx + idx as u32;
                 std::ptr::copy_nonoverlapping(
                     frame.as_ptr(),
                     base.add(
                         hyperflux_common::NET_PACKET_ARENA_OFFSET as usize
-                            + idx * hyperflux_common::NET_PACKET_BUF_SIZE,
+                            + buf_idx as usize * hyperflux_common::NET_PACKET_BUF_SIZE,
                     ),
                     frame.len(),
                 );
                 std::ptr::write(
                     desc.add(idx),
                     hyperflux_common::NetPacketDesc {
-                        buf_idx: idx as u32,
+                        buf_idx,
                         len: frame.len() as u16,
+                        queue_id: lane.lane_id,
                         ..hyperflux_common::NetPacketDesc::empty()
                     },
                 );
             }
             let ring = base
-                .add(hyperflux_common::NET_TX_QUEUE_OFFSET as usize)
+                .add(lane.tx_queue_offset as usize)
                 .cast::<hyperflux_common::NetQueueHeader>();
             (*ring).head = frames.len() as u32;
         }
@@ -1146,9 +1160,13 @@ mod tests {
 
     fn tx_ring_tail(mem: &mut AlignedMem) -> u32 {
         unsafe {
-            let ring = mem
-                .as_mut_ptr()
-                .add(hyperflux_common::NET_TX_QUEUE_OFFSET as usize)
+            let base = mem.as_mut_ptr();
+            let lane = std::ptr::read_volatile(
+                base.add(hyperflux_common::NET_PACKET_LANE_TABLE_OFFSET as usize)
+                    .cast::<hyperflux_common::NetPacketLane>(),
+            );
+            let ring = base
+                .add(lane.tx_queue_offset as usize)
                 .cast::<hyperflux_common::NetQueueHeader>();
             std::ptr::read_volatile(&(*ring).tail)
         }
@@ -1384,29 +1402,7 @@ mod tests {
             .expect("register VM");
 
         let frame = ethernet_frame([9, 9, 9, 9, 9, 9], mac, 0x0800, 46);
-        unsafe {
-            let base = mem.as_mut_ptr();
-            std::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                base.add(hyperflux_common::NET_PACKET_ARENA_OFFSET as usize),
-                frame.len(),
-            );
-            let desc = base
-                .add(hyperflux_common::NET_TX_DESC_SLOTS_OFFSET as usize)
-                .cast::<hyperflux_common::NetPacketDesc>();
-            std::ptr::write(
-                desc,
-                hyperflux_common::NetPacketDesc {
-                    buf_idx: 0,
-                    len: frame.len() as u16,
-                    ..hyperflux_common::NetPacketDesc::empty()
-                },
-            );
-            let ring = base
-                .add(hyperflux_common::NET_TX_QUEUE_OFFSET as usize)
-                .cast::<hyperflux_common::NetQueueHeader>();
-            (*ring).head = 1;
-        }
+        write_guest_tx_frames(&mut mem, &[frame]);
 
         service.poll_once(8);
         let stats = service.stats();
@@ -1441,45 +1437,7 @@ mod tests {
 
         let first = ethernet_frame(mac_b, mac_a, 0x0800, 46);
         let second = ethernet_frame(mac_b, mac_a, 0x0800, 64);
-        unsafe {
-            let base = mem_a.as_mut_ptr();
-            std::ptr::copy_nonoverlapping(
-                first.as_ptr(),
-                base.add(hyperflux_common::NET_PACKET_ARENA_OFFSET as usize),
-                first.len(),
-            );
-            std::ptr::copy_nonoverlapping(
-                second.as_ptr(),
-                base.add(
-                    hyperflux_common::NET_PACKET_ARENA_OFFSET as usize
-                        + hyperflux_common::NET_PACKET_BUF_SIZE,
-                ),
-                second.len(),
-            );
-            let desc = base
-                .add(hyperflux_common::NET_TX_DESC_SLOTS_OFFSET as usize)
-                .cast::<hyperflux_common::NetPacketDesc>();
-            std::ptr::write(
-                desc,
-                hyperflux_common::NetPacketDesc {
-                    buf_idx: 0,
-                    len: first.len() as u16,
-                    ..hyperflux_common::NetPacketDesc::empty()
-                },
-            );
-            std::ptr::write(
-                desc.add(1),
-                hyperflux_common::NetPacketDesc {
-                    buf_idx: 1,
-                    len: second.len() as u16,
-                    ..hyperflux_common::NetPacketDesc::empty()
-                },
-            );
-            let ring = base
-                .add(hyperflux_common::NET_TX_QUEUE_OFFSET as usize)
-                .cast::<hyperflux_common::NetQueueHeader>();
-            (*ring).head = 2;
-        }
+        write_guest_tx_frames(&mut mem_a, &[first.clone(), second.clone()]);
 
         service.poll_once(8);
         let stats = service.stats();

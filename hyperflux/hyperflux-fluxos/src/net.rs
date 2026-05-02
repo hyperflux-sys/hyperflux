@@ -24,20 +24,26 @@ use core::sync::atomic::{self, AtomicU8, AtomicU64, Ordering};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
     NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET,
-    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET,
-    NET_RX_PACKET_BASE_IDX, NET_RX_PACKET_SLOTS, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX,
-    NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry,
-    NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError, NetMode,
-    NetPacketDesc, NetQueueHeader, NetRegionHeader, NetWakeInterest,
-    RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
+    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_PACKET_MAX_LANES,
+    NET_REGION_HEADER_OFFSET, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX,
+    NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
+    NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
+    NetError, NetMode, NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader,
+    NetWakeInterest, PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT,
+    RUNTIME_PROGRESS_SOURCE_PACKET_RX,
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+    packet_default_lane_count, packet_lane_count_clamped, packet_vcpu_owns_logical_lane,
     layout::net_region_base,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{
+    ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet,
+    TcpPacket,
+};
 
 use crate::sync::{Condvar, Mutex};
 
@@ -67,11 +73,15 @@ static PACKET_WAKE_INTEREST_LOCK: Mutex<()> = Mutex::new(());
 /// Guest-local networking state.
 static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
 
-/// Guest-owned packet-mode TCP/IP stack.
-static PACKET_STACK: Mutex<Option<PacketStack>> = Mutex::new(None);
+/// Guest-owned packet-mode TCP/IP runtime.
+static PACKET_RUNTIME: Mutex<Option<PacketRuntime>> = Mutex::new(None);
 
-/// Single-owner guard for scheduler-owned Packet softirq progress.
-static PACKET_SOFTIRQ_OWNER: AtomicU8 = AtomicU8::new(0);
+/// Single-owner guard for the shared RX dispatcher.
+static PACKET_RX_DISPATCH_OWNER: AtomicU8 = AtomicU8::new(0);
+
+/// Per-shard single-owner guards for scheduler-owned Packet softirq progress.
+static PACKET_SHARD_SOFTIRQ_OWNERS: [AtomicU8; PACKET_MAX_SHARDS] =
+    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
 
 /// Last host-published progress sequences observed by FluxOS.
 static PACKET_PROGRESS_RX_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -135,10 +145,14 @@ struct PacketNetConfig {
     netmask: u32,
     gateway: u32,
     mtu: u16,
+    shard_count: usize,
 }
 
 struct SharedMemDevice {
+    shard_id: usize,
     mtu: u16,
+    direct_rx: bool,
+    ingress: VecDeque<Vec<u8>>,
 }
 
 /// A single smoltcp poll emits at most one egress packet per socket. Keep a
@@ -171,6 +185,11 @@ const PACKET_TCP_BUFFER_BYTES: usize = 256 * 1024;
 /// socket pool bounded and let host/client retries absorb larger admission
 /// bursts until we add a lighter-weight SYN backlog.
 const PACKET_LISTEN_BACKLOG_CAP: usize = 64;
+const PACKET_MAX_SHARDS: usize = PACKET_RUNTIME_MAX_LANES;
+const PACKET_SHARD_INGRESS_CAP: usize = 512;
+const PACKET_RX_DISPATCH_BUDGET: usize = NET_DESC_RING_LEN as usize;
+const PACKET_HANDLE_LOCAL_BITS: u32 = 24;
+const PACKET_HANDLE_LOCAL_MASK: u32 = (1u32 << PACKET_HANDLE_LOCAL_BITS) - 1;
 
 struct SharedMemRxToken {
     ring: *mut NetQueueHeader,
@@ -181,16 +200,28 @@ struct SharedMemRxToken {
     released: bool,
 }
 
+struct QueuedRxToken {
+    data: Vec<u8>,
+}
+
+enum PacketRxToken {
+    Shared(SharedMemRxToken),
+    Queued(QueuedRxToken),
+}
+
 struct SharedMemTxToken {
     ring: *mut NetQueueHeader,
+    desc_slot: *mut NetPacketDesc,
     slot: u32,
     size: u32,
+    queue_id: u16,
+    buf_idx: u32,
     data: *mut u8,
 }
 
 impl Device for SharedMemDevice {
     type RxToken<'a>
-        = SharedMemRxToken
+        = PacketRxToken
     where
         Self: 'a;
     type TxToken<'a>
@@ -202,13 +233,13 @@ impl Device for SharedMemDevice {
         &mut self,
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let rx = reserve_packet_rx_token()?;
-        let tx = reserve_packet_tx_token()?;
+        let tx = reserve_packet_tx_token(self.shard_id)?;
+        let rx = self.reserve_rx_token()?;
         Some((rx, tx))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        reserve_packet_tx_token()
+        reserve_packet_tx_token(self.shard_id)
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -217,6 +248,60 @@ impl Device for SharedMemDevice {
         caps.max_burst_size = Some(PACKET_DEVICE_MAX_BURST);
         caps.medium = Medium::Ethernet;
         caps
+    }
+}
+
+impl SharedMemDevice {
+    fn new(shard_id: usize, mtu: u16, direct_rx: bool) -> Self {
+        Self {
+            shard_id,
+            mtu,
+            direct_rx,
+            ingress: VecDeque::new(),
+        }
+    }
+
+    fn reserve_rx_token(&mut self) -> Option<PacketRxToken> {
+        if let Some(data) = self.ingress.pop_front() {
+            return Some(PacketRxToken::Queued(QueuedRxToken { data }));
+        }
+        if self.direct_rx {
+            return reserve_packet_rx_token(self.shard_id).map(PacketRxToken::Shared);
+        }
+        None
+    }
+
+    fn push_ingress(&mut self, frame: Vec<u8>) -> bool {
+        if self.ingress.len() >= PACKET_SHARD_INGRESS_CAP {
+            return false;
+        }
+        self.ingress.push_back(frame);
+        true
+    }
+
+    fn ingress_pending(&self) -> bool {
+        !self.ingress.is_empty()
+    }
+}
+
+impl RxToken for PacketRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        match self {
+            PacketRxToken::Shared(rx) => rx.consume(f),
+            PacketRxToken::Queued(rx) => rx.consume(f),
+        }
+    }
+}
+
+impl RxToken for QueuedRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.data)
     }
 }
 
@@ -240,7 +325,15 @@ impl TxToken for SharedMemTxToken {
         let tx_len = len.min(NET_PACKET_BUF_SIZE);
         let buf = unsafe { core::slice::from_raw_parts_mut(self.data, tx_len) };
         let result = f(buf);
-        publish_packet_tx_slot(self.ring, self.slot, self.size, tx_len);
+        publish_packet_tx_slot(
+            self.ring,
+            self.desc_slot,
+            self.slot,
+            self.size,
+            self.queue_id,
+            self.buf_idx,
+            tx_len,
+        );
         result
     }
 }
@@ -391,7 +484,16 @@ struct PacketPollOutcome {
     budget_exhausted: bool,
 }
 
-struct PacketStack {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct PacketFlowKey {
+    local_port: u16,
+    remote_ip: u32,
+    remote_port: u16,
+}
+
+struct PacketShard {
+    shard_id: usize,
+    shard_count: usize,
     device: SharedMemDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -402,12 +504,13 @@ struct PacketStack {
     next_ephemeral_port: u16,
 }
 
-impl PacketStack {
-    fn new(config: PacketNetConfig) -> Self {
-        let mut device = SharedMemDevice { mtu: config.mtu };
+impl PacketShard {
+    fn new(config: PacketNetConfig, shard_id: usize, shard_count: usize, direct_rx: bool) -> Self {
+        let mut device = SharedMemDevice::new(shard_id, config.mtu, direct_rx);
         let mut smol_config =
             SmolConfig::new(HardwareAddress::Ethernet(EthernetAddress(config.mac)));
-        smol_config.random_seed = crate::metrics::read_tsc_serialized();
+        smol_config.random_seed =
+            crate::metrics::read_tsc_serialized() ^ ((shard_id as u64 + 1) << 32);
         let mut iface = Interface::new(smol_config, &mut device, smol_now());
         let ipv4 = ipv4_from_u32(config.ipv4);
         let netmask = ipv4_from_u32(config.netmask);
@@ -424,6 +527,8 @@ impl PacketStack {
         }
 
         Self {
+            shard_id,
+            shard_count: shard_count.max(1),
             device,
             iface,
             sockets: SocketSet::new(Vec::new()),
@@ -431,14 +536,14 @@ impl PacketStack {
             listeners: BTreeMap::new(),
             next_stream_id: 1,
             next_listener_id: 1,
-            next_ephemeral_port: 49152,
+            next_ephemeral_port: 49152u16.saturating_add(shard_id as u16),
         }
     }
 
     fn poll_outcome(&mut self) -> PacketPollOutcome {
         let mut made_progress = false;
         let mut iterations = 0u64;
-        let mut budget_exhausted = true;
+        let mut hit_iteration_budget = true;
         for _ in 0..PACKET_STACK_POLL_BUDGET {
             iterations = iterations.saturating_add(1);
             match self
@@ -446,12 +551,16 @@ impl PacketStack {
                 .poll(smol_now(), &mut self.device, &mut self.sockets)
             {
                 PollResult::None => {
-                    budget_exhausted = false;
+                    hit_iteration_budget = false;
                     break;
                 }
                 PollResult::SocketStateChanged => made_progress = true,
             }
         }
+        let budget_exhausted = hit_iteration_budget
+            && (self.device.ingress_pending()
+                || (self.device.direct_rx && packet_lane_rx_pending(self.shard_id))
+                || self.poll_delay_us() == Some(0));
         increment_device_profile(|profile| {
             profile.poll_calls = profile.poll_calls.saturating_add(1);
             profile.poll_iterations = profile.poll_iterations.saturating_add(iterations);
@@ -463,7 +572,6 @@ impl PacketStack {
             }
         });
         self.signal_readiness();
-        self.publish_timer_deadline();
         PacketPollOutcome {
             made_progress,
             iterations,
@@ -475,28 +583,10 @@ impl PacketStack {
         self.poll_outcome().made_progress
     }
 
-    fn publish_timer_deadline(&mut self) {
-        let now_tsc = crate::metrics::read_tsc_serialized();
-        let Some(delay) = self.iface.poll_delay(smol_now(), &self.sockets) else {
-            crate::runtime_deadline::clear_packet_tcp_deadline();
-            increment_device_profile(|profile| {
-                profile.timer_deadline_clears = profile.timer_deadline_clears.saturating_add(1);
-            });
-            return;
-        };
-        let delay_ms = delay.total_millis();
-        let delay_cycles = delay
-            .total_millis()
-            .saturating_mul(crate::sched::current_tsc_khz().max(1));
-        crate::runtime_deadline::publish_packet_tcp_deadline(now_tsc.saturating_add(delay_cycles));
-        increment_device_profile(|profile| {
-            if delay_ms == 0 {
-                profile.timer_immediate_deadlines =
-                    profile.timer_immediate_deadlines.saturating_add(1);
-            } else {
-                profile.timer_future_deadlines = profile.timer_future_deadlines.saturating_add(1);
-            }
-        });
+    fn poll_delay_us(&mut self) -> Option<u64> {
+        self.iface
+            .poll_delay(smol_now(), &self.sockets)
+            .map(|delay| delay.total_micros())
     }
 
     fn stream_ready(&self, handle: SocketHandle) -> PacketStreamReady {
@@ -595,17 +685,17 @@ impl PacketStack {
 
     fn alloc_ephemeral_port(&mut self) -> u16 {
         let port = self.next_ephemeral_port;
-        self.next_ephemeral_port = if self.next_ephemeral_port == 65535 {
-            49152
+        let next = self.next_ephemeral_port as usize + self.shard_count;
+        self.next_ephemeral_port = if next > 65535 {
+            49152u16.saturating_add(self.shard_id as u16)
         } else {
-            self.next_ephemeral_port + 1
+            next as u16
         };
         port
     }
 
-    fn connect(&mut self, addr: SocketAddrV4) -> Result<u32, NetError> {
+    fn connect(&mut self, addr: SocketAddrV4, local_port: u16) -> Result<u32, NetError> {
         let handle = self.add_tcp_socket();
-        let local_port = self.alloc_ephemeral_port();
         let remote = IpEndpoint::new(
             IpAddress::Ipv4(ipv4_from_u32(addr.ip().into_u32())),
             addr.port(),
@@ -617,6 +707,30 @@ impl PacketStack {
                 .map_err(|_| NetError::NetworkUnreachable)?;
         }
         Ok(self.alloc_stream_id(handle))
+    }
+
+    fn alloc_ephemeral_port_for_reply_lane(
+        &mut self,
+        local_ip: u32,
+        remote_ip: u32,
+        remote_port: u16,
+        desired_shard: usize,
+    ) -> u16 {
+        let max_attempts = (u16::MAX as usize).saturating_sub(49152) + 1;
+        for _ in 0..max_attempts {
+            let port = self.alloc_ephemeral_port();
+            if tcp_reply_lane_for_packet_service_hash(
+                local_ip,
+                port,
+                remote_ip,
+                remote_port,
+                self.shard_count,
+            ) == desired_shard
+            {
+                return port;
+            }
+        }
+        self.alloc_ephemeral_port()
     }
 
     fn add_listen_socket(&mut self, port: u16) -> Result<SocketHandle, NetError> {
@@ -701,13 +815,6 @@ impl PacketStack {
             .ok_or(NetError::BadConnId)
     }
 
-    fn listener_waiters(&self, listener_id: u32) -> Result<Arc<PacketListenerWaiters>, NetError> {
-        self.listeners
-            .get(&listener_id)
-            .map(|listener| Arc::clone(&listener.waiters))
-            .ok_or(NetError::BadConnId)
-    }
-
     fn close_stream(&mut self, stream_id: u32) {
         if let Some(stream) = self.streams.remove(&stream_id) {
             self.sockets.get_mut::<tcp::Socket>(stream.handle).close();
@@ -723,6 +830,649 @@ impl PacketStack {
             listener.waiters.signal_all();
         }
     }
+}
+
+struct PacketListenerGroup {
+    local_ids: Vec<(usize, u32)>,
+    waiters: Arc<PacketListenerWaiters>,
+    accept_ready: bool,
+}
+
+struct PacketRuntime {
+    config: PacketNetConfig,
+    shard_count: usize,
+    shards: Vec<PacketShard>,
+    listeners: BTreeMap<u32, PacketListenerGroup>,
+    next_listener_id: u32,
+    next_connect_shard: usize,
+    next_unhashable_shard: usize,
+    flow_shards: BTreeMap<PacketFlowKey, usize>,
+}
+
+impl PacketRuntime {
+    fn new(config: PacketNetConfig) -> Self {
+        let shard_count = config.shard_count.max(1).min(PACKET_MAX_SHARDS);
+        let mut shards = Vec::with_capacity(shard_count);
+        for shard_id in 0..shard_count {
+            shards.push(PacketShard::new(config, shard_id, shard_count, true));
+        }
+        Self {
+            config,
+            shard_count,
+            shards,
+            listeners: BTreeMap::new(),
+            next_listener_id: 1,
+            next_connect_shard: 0,
+            next_unhashable_shard: 0,
+            flow_shards: BTreeMap::new(),
+        }
+    }
+
+    fn encode_handle(&self, shard_id: usize, local_id: u32) -> u32 {
+        if self.shard_count == 1 {
+            return local_id;
+        }
+        debug_assert!(shard_id < self.shard_count);
+        debug_assert!(local_id <= PACKET_HANDLE_LOCAL_MASK);
+        (((shard_id as u32) + 1) << PACKET_HANDLE_LOCAL_BITS)
+            | (local_id & PACKET_HANDLE_LOCAL_MASK)
+    }
+
+    fn decode_handle(&self, id: u32) -> Result<(usize, u32), NetError> {
+        if self.shard_count == 1 {
+            return (id != 0).then_some((0, id)).ok_or(NetError::BadConnId);
+        }
+        let shard = (id >> PACKET_HANDLE_LOCAL_BITS)
+            .checked_sub(1)
+            .ok_or(NetError::BadConnId)? as usize;
+        let local = id & PACKET_HANDLE_LOCAL_MASK;
+        if shard >= self.shard_count || local == 0 {
+            return Err(NetError::BadConnId);
+        }
+        Ok((shard, local))
+    }
+
+    fn poll(&mut self) -> bool {
+        self.dispatch_rx();
+        let mut made_progress = false;
+        for shard_id in 0..self.shard_count {
+            made_progress |= self.poll_shard(shard_id).made_progress;
+        }
+        made_progress
+    }
+
+    fn poll_shard(&mut self, shard_id: usize) -> PacketPollOutcome {
+        self.dispatch_rx();
+        let mut outcome = self.shards[shard_id].poll_outcome();
+        if self.shard_count > 1 {
+            for other_shard_id in 0..self.shard_count {
+                if other_shard_id == shard_id {
+                    continue;
+                }
+                let should_poll = self.shards[other_shard_id].device.ingress_pending()
+                    || self.shards[other_shard_id].poll_delay_us() == Some(0);
+                if !should_poll {
+                    continue;
+                }
+                let other = self.shards[other_shard_id].poll_outcome();
+                outcome.made_progress |= other.made_progress;
+                outcome.iterations = outcome.iterations.saturating_add(other.iterations);
+                outcome.budget_exhausted |= other.budget_exhausted;
+            }
+        }
+        self.signal_listener_groups();
+        self.publish_timer_deadline();
+        outcome
+    }
+
+    fn poll_assigned_shards(&mut self, vcpu_id: usize, active_lane_mask: u64) -> PacketPollOutcome {
+        self.dispatch_rx();
+        let mut outcome = PacketPollOutcome::default();
+        for shard_id in 0..self.shard_count {
+            if !packet_vcpu_owns_logical_lane(
+                self.shard_count,
+                active_lane_mask,
+                vcpu_id,
+                shard_id,
+            ) {
+                continue;
+            }
+            let shard_outcome = self.shards[shard_id].poll_outcome();
+            outcome.made_progress |= shard_outcome.made_progress;
+            outcome.iterations = outcome.iterations.saturating_add(shard_outcome.iterations);
+            outcome.budget_exhausted |= shard_outcome.budget_exhausted;
+        }
+        self.signal_listener_groups();
+        self.publish_timer_deadline();
+        outcome
+    }
+
+    fn assigned_lane_mask(&self, vcpu_id: usize, active_lane_mask: u64) -> u64 {
+        let mut mask = 0u64;
+        for shard_id in 0..self.shard_count {
+            if packet_vcpu_owns_logical_lane(
+                self.shard_count,
+                active_lane_mask,
+                vcpu_id,
+                shard_id,
+            ) {
+                mask |= 1u64 << shard_id;
+            }
+        }
+        mask
+    }
+
+    fn has_pending_ingress(&self, shard_id: usize) -> bool {
+        self.shards
+            .get(shard_id)
+            .is_some_and(|shard| shard.device.ingress_pending())
+    }
+
+    fn dispatch_rx(&mut self) -> bool {
+        if self.shards.iter().all(|shard| shard.device.direct_rx) {
+            return false;
+        }
+        if self.shard_count == 1 {
+            return false;
+        }
+        if PACKET_RX_DISPATCH_OWNER
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            increment_device_profile(|profile| {
+                profile.rx_dispatch_contention = profile.rx_dispatch_contention.saturating_add(1);
+            });
+            return false;
+        }
+
+        let mut dispatched = false;
+        let mut frames = 0u64;
+        for _ in 0..PACKET_RX_DISPATCH_BUDGET {
+            let Some(token) = reserve_packet_rx_token(0) else {
+                break;
+            };
+            let frame = token.consume(|data| data.to_vec());
+            self.dispatch_frame(frame);
+            dispatched = true;
+            frames = frames.saturating_add(1);
+        }
+        PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
+
+        if dispatched {
+            increment_device_profile(|profile| {
+                profile.rx_dispatch_calls = profile.rx_dispatch_calls.saturating_add(1);
+                profile.rx_dispatch_frames = profile.rx_dispatch_frames.saturating_add(frames);
+            });
+        }
+        dispatched
+    }
+
+    fn dispatch_frame(&mut self, frame: Vec<u8>) {
+        if let Some(cache_update) =
+            arp_request_cache_update(&frame, self.config.ipv4, self.config.mac)
+        {
+            self.push_frame_to_shard(0, frame);
+            for shard_id in 1..self.shard_count {
+                self.push_frame_to_shard(shard_id, cache_update.clone());
+            }
+            increment_device_profile(|profile| {
+                profile.rx_dispatch_arp_fanout = profile
+                    .rx_dispatch_arp_fanout
+                    .saturating_add(self.shard_count.saturating_sub(1) as u64);
+            });
+            return;
+        }
+
+        let mut targets = [usize::MAX; PACKET_MAX_SHARDS];
+        let target_count = self.route_frame(&frame, &mut targets);
+        if target_count == 0 {
+            return;
+        }
+
+        let mut frame = Some(frame);
+        for idx in 0..target_count {
+            let shard_id = targets[idx];
+            let data = if idx + 1 == target_count {
+                frame.take().unwrap_or_default()
+            } else {
+                frame.as_ref().cloned().unwrap_or_default()
+            };
+            self.push_frame_to_shard(shard_id, data);
+        }
+    }
+
+    fn push_frame_to_shard(&mut self, shard_id: usize, frame: Vec<u8>) {
+        if !self.shards[shard_id].device.push_ingress(frame) {
+            increment_device_status(|status| {
+                status.rx_drops = status.rx_drops.saturating_add(1);
+                status.last_error = NetError::TooManyConns as u32;
+            });
+            increment_device_profile(|profile| {
+                profile.rx_dispatch_drops = profile.rx_dispatch_drops.saturating_add(1);
+            });
+        }
+        if shard_id < 64 {
+            PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(1u64 << shard_id, Ordering::AcqRel);
+        }
+    }
+
+    fn route_frame(&mut self, frame: &[u8], targets: &mut [usize; PACKET_MAX_SHARDS]) -> usize {
+        if let Some(route) = classify_arp_route(frame, self.config.ipv4, self.shard_count) {
+            match route {
+                PacketArpRoute::Owner => {
+                    targets[0] = 0;
+                    return 1;
+                }
+                PacketArpRoute::Fanout => {
+                    increment_device_profile(|profile| {
+                        profile.rx_dispatch_arp_fanout =
+                            profile.rx_dispatch_arp_fanout.saturating_add(1);
+                    });
+                    for (idx, slot) in targets.iter_mut().enumerate().take(self.shard_count) {
+                        *slot = idx;
+                    }
+                    return self.shard_count;
+                }
+            }
+        }
+
+        let shard_id = if let Some(key) = tcp_flow_key(frame, self.config.ipv4) {
+            *self
+                .flow_shards
+                .entry(key)
+                .or_insert_with(|| hash_flow_key(key) as usize % self.shard_count)
+        } else {
+            let shard_id = self.next_unhashable_shard % self.shard_count;
+            self.next_unhashable_shard = self.next_unhashable_shard.wrapping_add(1);
+            shard_id
+        };
+        targets[0] = shard_id;
+        1
+    }
+
+    fn publish_timer_deadline(&mut self) {
+        let Some(delay_us) = self
+            .shards
+            .iter_mut()
+            .filter_map(PacketShard::poll_delay_us)
+            .min()
+        else {
+            crate::runtime_deadline::clear_packet_tcp_deadline();
+            increment_device_profile(|profile| {
+                profile.timer_deadline_clears = profile.timer_deadline_clears.saturating_add(1);
+            });
+            return;
+        };
+
+        let now_tsc = crate::metrics::read_tsc_serialized();
+        let delay_cycles = delay_us
+            .saturating_mul(crate::sched::current_tsc_khz().max(1))
+            .saturating_div(1_000);
+        crate::runtime_deadline::publish_packet_tcp_deadline(now_tsc.saturating_add(delay_cycles));
+        increment_device_profile(|profile| {
+            if delay_us == 0 {
+                profile.timer_immediate_deadlines =
+                    profile.timer_immediate_deadlines.saturating_add(1);
+            } else {
+                profile.timer_future_deadlines = profile.timer_future_deadlines.saturating_add(1);
+            }
+        });
+    }
+
+    fn signal_listener_groups(&mut self) {
+        let listener_ids: Vec<_> = self.listeners.keys().copied().collect();
+        for listener_id in listener_ids {
+            let Some((previous, waiters, local_ids)) = self.listeners.get(&listener_id).map(|g| {
+                (
+                    g.accept_ready,
+                    Arc::clone(&g.waiters),
+                    g.local_ids.clone(),
+                )
+            }) else {
+                continue;
+            };
+            let ready = local_ids.iter().any(|(shard_id, local_id)| {
+                self.shards[*shard_id]
+                    .listeners
+                    .get(local_id)
+                    .is_some_and(|listener| self.shards[*shard_id].listener_accept_ready(listener))
+            });
+            if let Some(group) = self.listeners.get_mut(&listener_id) {
+                group.accept_ready = ready;
+            }
+            if ready && !previous {
+                waiters.accept_ready.signal();
+            }
+        }
+    }
+
+    fn connect(&mut self, addr: SocketAddrV4) -> Result<u32, NetError> {
+        let shard_id = self.next_connect_shard % self.shard_count;
+        self.next_connect_shard = self.next_connect_shard.wrapping_add(1);
+        let local_port = self.shards[shard_id].alloc_ephemeral_port_for_reply_lane(
+            self.config.ipv4,
+            addr.ip().into_u32(),
+            addr.port(),
+            shard_id,
+        );
+        let local_id = self.shards[shard_id].connect(addr, local_port)?;
+        if let Some(key) = self.stream_flow_key(shard_id, local_id) {
+            self.flow_shards.insert(key, shard_id);
+        }
+        let id = self.encode_handle(shard_id, local_id);
+        self.poll_shard(shard_id);
+        Ok(id)
+    }
+
+    fn stream_flow_key(&self, shard_id: usize, local_id: u32) -> Option<PacketFlowKey> {
+        let shard = self.shards.get(shard_id)?;
+        let handle = shard.streams.get(&local_id)?.handle;
+        let socket = shard.sockets.get::<tcp::Socket>(handle);
+        let local = socket.local_endpoint()?;
+        let remote = socket.remote_endpoint()?;
+        let IpAddress::Ipv4(remote_ip) = remote.addr;
+        Some(PacketFlowKey {
+            local_port: local.port,
+            remote_ip: ipv4_to_u32(remote_ip),
+            remote_port: remote.port,
+        })
+    }
+
+    fn listen(&mut self, port: u16, backlog: usize) -> Result<u32, NetError> {
+        let listener_id = self.next_listener_id;
+        self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
+        let per_shard_backlog = backlog
+            .max(1)
+            .div_ceil(self.shard_count)
+            .min(PACKET_LISTEN_BACKLOG_CAP);
+        let mut local_ids = Vec::with_capacity(self.shard_count);
+        for shard_id in 0..self.shard_count {
+            match self.shards[shard_id].listen(port, per_shard_backlog) {
+                Ok(local_id) => local_ids.push((shard_id, local_id)),
+                Err(err) => {
+                    for (rollback_shard, rollback_id) in local_ids {
+                        self.shards[rollback_shard].close_listener(rollback_id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.listeners.insert(
+            listener_id,
+            PacketListenerGroup {
+                local_ids,
+                waiters: Arc::new(PacketListenerWaiters::new()),
+                accept_ready: false,
+            },
+        );
+        self.poll();
+        Ok(listener_id)
+    }
+
+    fn try_accept(&mut self, listener_id: u32) -> Result<Option<u32>, NetError> {
+        let local_ids = self
+            .listeners
+            .get(&listener_id)
+            .map(|group| group.local_ids.clone())
+            .ok_or(NetError::BadConnId)?;
+        self.dispatch_rx();
+        for (shard_id, local_id) in local_ids {
+            self.poll_shard(shard_id);
+            if let Some(local_stream_id) = self.shards[shard_id].try_accept(local_id)? {
+                if let Some(key) = self.stream_flow_key(shard_id, local_stream_id) {
+                    self.flow_shards.insert(key, shard_id);
+                }
+                return Ok(Some(self.encode_handle(shard_id, local_stream_id)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn stream_waiters(&self, stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
+        let (shard_id, local_id) = self.decode_handle(stream_id)?;
+        self.shards[shard_id].stream_waiters(local_id)
+    }
+
+    fn listener_waiters(&self, listener_id: u32) -> Result<Arc<PacketListenerWaiters>, NetError> {
+        self.listeners
+            .get(&listener_id)
+            .map(|group| Arc::clone(&group.waiters))
+            .ok_or(NetError::BadConnId)
+    }
+
+    fn stream_ready_state(&mut self, stream_id: u32) -> Result<PacketStreamReady, NetError> {
+        let (shard_id, local_id) = self.decode_handle(stream_id)?;
+        self.poll_shard(shard_id);
+        let handle = self.shards[shard_id].stream_handle(local_id)?;
+        Ok(self.shards[shard_id].stream_ready(handle))
+    }
+
+    fn try_send(&mut self, stream_id: u32, data: &[u8]) -> Result<Option<usize>, NetError> {
+        let (shard_id, local_id) = self.decode_handle(stream_id)?;
+        self.poll_shard(shard_id);
+        let handle = self.shards[shard_id].stream_handle(local_id)?;
+        let waiters = self.shards[shard_id].stream_waiters(local_id)?;
+        let socket = self.shards[shard_id].sockets.get_mut::<tcp::Socket>(handle);
+        if !socket.can_send() {
+            increment_device_profile(|profile| {
+                profile.try_send_would_block = profile.try_send_would_block.saturating_add(1);
+            });
+            return Ok(None);
+        }
+        let written = socket
+            .send_slice(data)
+            .map_err(|_| NetError::ConnectionRefused)?;
+        if written > 0 {
+            increment_device_profile(|profile| {
+                profile.try_send_bytes = profile.try_send_bytes.saturating_add(written as u64);
+            });
+        }
+        self.poll_shard(shard_id);
+        if self.shards[shard_id]
+            .sockets
+            .get::<tcp::Socket>(handle)
+            .can_send()
+        {
+            waiters.tx_ready.signal();
+        }
+        Ok((written > 0).then_some(written))
+    }
+
+    fn try_recv(&mut self, stream_id: u32, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
+        let (shard_id, local_id) = self.decode_handle(stream_id)?;
+        self.poll_shard(shard_id);
+        let handle = self.shards[shard_id].stream_handle(local_id)?;
+        let waiters = self.shards[shard_id].stream_waiters(local_id)?;
+        let socket = self.shards[shard_id].sockets.get_mut::<tcp::Socket>(handle);
+        if socket.can_recv() {
+            let read = socket
+                .recv_slice(buf)
+                .map_err(|_| NetError::ConnectionRefused)?;
+            if read > 0 {
+                increment_device_profile(|profile| {
+                    profile.try_recv_bytes = profile.try_recv_bytes.saturating_add(read as u64);
+                });
+            }
+            self.poll_shard(shard_id);
+            if self.shards[shard_id]
+                .sockets
+                .get::<tcp::Socket>(handle)
+                .can_recv()
+            {
+                waiters.rx_ready.signal();
+            }
+            return Ok(Some(read));
+        }
+        if !socket.is_active() {
+            return Ok(Some(0));
+        }
+        increment_device_profile(|profile| {
+            profile.try_recv_would_block = profile.try_recv_would_block.saturating_add(1);
+        });
+        Ok(None)
+    }
+
+    fn close_stream(&mut self, stream_id: u32) {
+        if let Ok((shard_id, local_id)) = self.decode_handle(stream_id) {
+            if let Some(key) = self.stream_flow_key(shard_id, local_id) {
+                self.flow_shards.remove(&key);
+            }
+            self.shards[shard_id].close_stream(local_id);
+            self.poll_shard(shard_id);
+        }
+    }
+
+    fn close_listener(&mut self, listener_id: u32) {
+        if let Some(group) = self.listeners.remove(&listener_id) {
+            for (shard_id, local_id) in group.local_ids {
+                self.shards[shard_id].close_listener(local_id);
+            }
+            group.waiters.signal_all();
+            self.poll();
+        }
+    }
+}
+
+enum PacketArpRoute {
+    Owner,
+    Fanout,
+}
+
+fn ipv4_to_u32(addr: Ipv4Address) -> u32 {
+    u32::from_be_bytes(addr.octets())
+}
+
+fn classify_arp_route(frame: &[u8], local_ip: u32, shard_count: usize) -> Option<PacketArpRoute> {
+    if shard_count <= 1 {
+        return None;
+    }
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Arp {
+        return None;
+    }
+    let packet = ArpPacket::new_checked(eth.payload()).ok()?;
+    let repr = ArpRepr::parse(&packet).ok()?;
+    let ArpRepr::EthernetIpv4 {
+        operation,
+        target_protocol_addr,
+        ..
+    } = repr
+    else {
+        return None;
+    };
+    match operation {
+        ArpOperation::Request if ipv4_to_u32(target_protocol_addr) == local_ip => {
+            Some(PacketArpRoute::Owner)
+        }
+        ArpOperation::Reply => Some(PacketArpRoute::Fanout),
+        _ => None,
+    }
+}
+
+fn arp_request_cache_update(frame: &[u8], local_ip: u32, local_mac: [u8; 6]) -> Option<Vec<u8>> {
+    if frame.len() < 42 {
+        return None;
+    }
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Arp {
+        return None;
+    }
+    let packet = ArpPacket::new_checked(eth.payload()).ok()?;
+    let repr = ArpRepr::parse(&packet).ok()?;
+    let ArpRepr::EthernetIpv4 {
+        operation,
+        target_protocol_addr,
+        ..
+    } = repr
+    else {
+        return None;
+    };
+    if operation != ArpOperation::Request || ipv4_to_u32(target_protocol_addr) != local_ip {
+        return None;
+    }
+
+    let mut reply = frame.to_vec();
+    reply[0..6].copy_from_slice(&local_mac);
+    reply[20..22].copy_from_slice(&2u16.to_be_bytes());
+    reply[32..38].copy_from_slice(&local_mac);
+    reply[38..42].copy_from_slice(&local_ip.to_be_bytes());
+    Some(reply)
+}
+
+fn tcp_flow_key(frame: &[u8], local_ip: u32) -> Option<PacketFlowKey> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let ipv4 = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    if ipv4.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let src_ip = ipv4_to_u32(ipv4.src_addr());
+    let dst_ip = ipv4_to_u32(ipv4.dst_addr());
+    let tcp = TcpPacket::new_checked(ipv4.payload()).ok()?;
+    if dst_ip == local_ip {
+        return Some(PacketFlowKey {
+            local_port: tcp.dst_port(),
+            remote_ip: src_ip,
+            remote_port: tcp.src_port(),
+        });
+    }
+    if src_ip == local_ip {
+        return Some(PacketFlowKey {
+            local_port: tcp.src_port(),
+            remote_ip: dst_ip,
+            remote_port: tcp.dst_port(),
+        });
+    }
+    None
+}
+
+fn hash_flow_key(key: PacketFlowKey) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key
+        .local_port
+        .to_be_bytes()
+        .into_iter()
+        .chain(key.remote_ip.to_be_bytes())
+        .chain(key.remote_port.to_be_bytes())
+    {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn packet_service_tcp_hash(
+    src_ip: u32,
+    dst_ip: u32,
+    src_port: u16,
+    dst_port: u16,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in src_ip
+        .to_be_bytes()
+        .into_iter()
+        .chain(dst_ip.to_be_bytes())
+        .chain(src_port.to_be_bytes())
+        .chain(dst_port.to_be_bytes())
+        .chain([6])
+    {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn tcp_reply_lane_for_packet_service_hash(
+    local_ip: u32,
+    local_port: u16,
+    remote_ip: u32,
+    remote_port: u16,
+    shard_count: usize,
+) -> usize {
+    let shard_count = shard_count.max(1);
+    (packet_service_tcp_hash(remote_ip, local_ip, remote_port, local_port) as usize) % shard_count
 }
 
 #[inline]
@@ -912,11 +1662,6 @@ fn tx_desc_slot(index: u32) -> *mut NetDesc {
 }
 
 #[inline]
-fn tx_packet_desc_slot(index: u32) -> *mut NetPacketDesc {
-    tx_desc_slot(index).cast::<NetPacketDesc>()
-}
-
-#[inline]
 fn rx_desc_slot(index: u32) -> *mut NetDesc {
     let header = rx_ring_header();
     (ring_slots_base::<NetDesc>(header) + index as usize * core::mem::size_of::<NetDesc>())
@@ -924,8 +1669,76 @@ fn rx_desc_slot(index: u32) -> *mut NetDesc {
 }
 
 #[inline]
-fn rx_packet_desc_slot(index: u32) -> *mut NetPacketDesc {
-    rx_desc_slot(index).cast::<NetPacketDesc>()
+fn packet_lane_count_from_header() -> usize {
+    let header = unsafe { ptr::read_volatile(region_header()) };
+    let count = header.packet_lane_count as usize;
+    count.clamp(1, NET_PACKET_MAX_LANES as usize)
+}
+
+#[inline]
+fn packet_lane_ptr(lane: usize) -> *mut NetPacketLane {
+    let header = unsafe { ptr::read_volatile(region_header()) };
+    let base = net_base() + header.packet_lane_table_offset as u64;
+    (base + (lane as u64) * header.packet_lane_entry_size as u64) as *mut NetPacketLane
+}
+
+fn packet_lane_meta(lane: usize) -> Option<NetPacketLane> {
+    if lane >= packet_lane_count_from_header() {
+        return None;
+    }
+    let meta = unsafe { ptr::read_volatile(packet_lane_ptr(lane)) };
+    let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
+    let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
+    if meta.abi_version != NET_ABI_VERSION
+        || meta.lane_id as usize != lane
+        || meta.ring_len == 0
+        || meta.ring_len > hyperflux_common::NET_PACKET_LANE_DESC_RING_LEN
+        || !meta.ring_len.is_power_of_two()
+        || meta.tx_packet_slots != meta.ring_len
+        || meta.rx_packet_slots != meta.ring_len
+        || tx_end > hyperflux_common::NET_TX_PACKET_SLOTS
+        || meta.rx_packet_base_idx < hyperflux_common::NET_RX_PACKET_BASE_IDX
+        || rx_end > hyperflux_common::NET_PACKET_SLOT_COUNT
+    {
+        return None;
+    }
+    Some(meta)
+}
+
+#[inline]
+fn packet_lane_tx_ring_header(meta: NetPacketLane) -> *mut NetQueueHeader {
+    (net_base() + meta.tx_queue_offset as u64) as *mut NetQueueHeader
+}
+
+#[inline]
+fn packet_lane_rx_ring_header(meta: NetPacketLane) -> *mut NetQueueHeader {
+    (net_base() + meta.rx_queue_offset as u64) as *mut NetQueueHeader
+}
+
+#[inline]
+fn packet_lane_tx_packet_desc_slot(meta: NetPacketLane, index: u32) -> *mut NetPacketDesc {
+    (net_base()
+        + meta.tx_desc_offset as u64
+        + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64)
+        as *mut NetPacketDesc
+}
+
+#[inline]
+fn packet_lane_rx_packet_desc_slot(meta: NetPacketLane, index: u32) -> *mut NetPacketDesc {
+    (net_base()
+        + meta.rx_desc_offset as u64
+        + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64)
+        as *mut NetPacketDesc
+}
+
+#[inline]
+fn packet_lane_buf_idx_valid(meta: NetPacketLane, buf_idx: u32, tx: bool) -> bool {
+    let (base, slots) = if tx {
+        (meta.tx_packet_base_idx, meta.tx_packet_slots)
+    } else {
+        (meta.rx_packet_base_idx, meta.rx_packet_slots)
+    };
+    buf_idx >= base && buf_idx < base.saturating_add(slots)
 }
 
 #[inline]
@@ -955,8 +1768,9 @@ fn ipv4_from_u32(value: u32) -> Ipv4Address {
     )
 }
 
-fn reserve_packet_rx_token() -> Option<SharedMemRxToken> {
-    let ring = rx_ring_header();
+fn reserve_packet_rx_token(lane_id: usize) -> Option<SharedMemRxToken> {
+    let meta = packet_lane_meta(lane_id)?;
+    let ring = packet_lane_rx_ring_header(meta);
     let head = unsafe { ptr::read_volatile(&(*ring).head) };
     let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
     let size = unsafe { ptr::read_volatile(&(*ring).size) };
@@ -975,10 +1789,9 @@ fn reserve_packet_rx_token() -> Option<SharedMemRxToken> {
     });
 
     atomic::fence(Ordering::Acquire);
-    let desc = unsafe { ptr::read_volatile(rx_packet_desc_slot(tail)) };
+    let desc = unsafe { ptr::read_volatile(packet_lane_rx_packet_desc_slot(meta, tail)) };
     let len = (desc.len as usize).min(NET_PACKET_BUF_SIZE);
-    if desc.buf_idx < NET_RX_PACKET_BASE_IDX
-        || desc.buf_idx >= NET_RX_PACKET_BASE_IDX + NET_RX_PACKET_SLOTS
+    if !packet_lane_buf_idx_valid(meta, desc.buf_idx, false)
         || desc.len as usize > NET_PACKET_BUF_SIZE
     {
         let next_tail = (tail + 1) & (size - 1);
@@ -1007,8 +1820,15 @@ fn reserve_packet_rx_token() -> Option<SharedMemRxToken> {
     })
 }
 
-fn reserve_packet_tx_token() -> Option<SharedMemTxToken> {
-    let ring = tx_ring_header();
+fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
+    let lane_id = queue_id.min(packet_lane_count_from_header().saturating_sub(1));
+    let Some(meta) = packet_lane_meta(lane_id) else {
+        increment_device_profile(|profile| {
+            profile.tx_token_invalid_ring = profile.tx_token_invalid_ring.saturating_add(1);
+        });
+        return None;
+    };
+    let ring = packet_lane_tx_ring_header(meta);
     let head = unsafe { ptr::read_volatile(&(*ring).head) };
     let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
     let size = unsafe { ptr::read_volatile(&(*ring).size) };
@@ -1031,22 +1851,34 @@ fn reserve_packet_tx_token() -> Option<SharedMemTxToken> {
         let occupancy = head.wrapping_sub(tail) & (size - 1);
         profile.tx_ring_high_water_guest = profile.tx_ring_high_water_guest.max(occupancy as u64);
     });
+    let buf_idx = meta.tx_packet_base_idx + head;
     Some(SharedMemTxToken {
         ring,
+        desc_slot: packet_lane_tx_packet_desc_slot(meta, head),
         slot: head,
         size,
-        data: packet_buf_ptr(head),
+        queue_id: lane_id.min(u16::MAX as usize) as u16,
+        buf_idx,
+        data: packet_buf_ptr(buf_idx),
     })
 }
 
-fn publish_packet_tx_slot(ring: *mut NetQueueHeader, slot: u32, size: u32, len: usize) {
-    let buf_idx = slot;
+fn publish_packet_tx_slot(
+    ring: *mut NetQueueHeader,
+    desc_slot: *mut NetPacketDesc,
+    slot: u32,
+    size: u32,
+    queue_id: u16,
+    buf_idx: u32,
+    len: usize,
+) {
     unsafe {
         ptr::write_volatile(
-            tx_packet_desc_slot(slot),
+            desc_slot,
             NetPacketDesc {
                 buf_idx,
                 len: len as u16,
+                queue_id,
                 ..NetPacketDesc::empty()
             },
         );
@@ -1290,38 +2122,35 @@ fn parse_accept_completion(completion: NetCompletion) -> Result<Option<TcpStream
     }
 }
 
-fn with_packet_stack<R>(
-    f: impl FnOnce(&mut PacketStack) -> Result<R, NetError>,
+fn with_packet_runtime<R>(
+    f: impl FnOnce(&mut PacketRuntime) -> Result<R, NetError>,
 ) -> Result<R, NetError> {
-    let mut guard = PACKET_STACK.lock();
-    let stack = guard.as_mut().ok_or(NetError::NetworkUnreachable)?;
-    f(stack)
+    let mut guard = PACKET_RUNTIME.lock();
+    let runtime = guard.as_mut().ok_or(NetError::NetworkUnreachable)?;
+    f(runtime)
 }
 
 fn packet_stream_waiters(stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
-    with_packet_stack(|stack| stack.stream_waiters(stream_id))
+    with_packet_runtime(|runtime| runtime.stream_waiters(stream_id))
 }
 
 fn packet_listener_waiters(listener_id: u32) -> Result<Arc<PacketListenerWaiters>, NetError> {
-    with_packet_stack(|stack| stack.listener_waiters(listener_id))
+    with_packet_runtime(|runtime| runtime.listener_waiters(listener_id))
 }
 
 fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
-    let (stream_id, waiters) = with_packet_stack(|stack| {
-        let stream_id = stack.connect(addr)?;
-        stack.poll();
-        let waiters = stack.stream_waiters(stream_id)?;
+    let (stream_id, waiters) = with_packet_runtime(|runtime| {
+        let stream_id = runtime.connect(addr)?;
+        let waiters = runtime.stream_waiters(stream_id)?;
         Ok((stream_id, waiters))
     })?;
 
     loop {
-        let result = with_packet_stack(|stack| {
-            stack.poll();
-            let handle = stack.stream_handle(stream_id)?;
-            let socket = stack.sockets.get::<tcp::Socket>(handle);
-            if socket.state() == tcp::State::Established {
+        let result = with_packet_runtime(|runtime| {
+            let ready = runtime.stream_ready_state(stream_id)?;
+            if ready.connect && !ready.closed {
                 Ok(Some(()))
-            } else if !socket.is_active() {
+            } else if ready.closed {
                 Err(NetError::ConnectionRefused)
             } else {
                 Ok(None)
@@ -1333,13 +2162,11 @@ fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
 
         let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
         let observed = waiters.connect_ready.snapshot();
-        let result = with_packet_stack(|stack| {
-            stack.poll();
-            let handle = stack.stream_handle(stream_id)?;
-            let socket = stack.sockets.get::<tcp::Socket>(handle);
-            if socket.state() == tcp::State::Established {
+        let result = with_packet_runtime(|runtime| {
+            let ready = runtime.stream_ready_state(stream_id)?;
+            if ready.connect && !ready.closed {
                 Ok(Some(()))
-            } else if !socket.is_active() {
+            } else if ready.closed {
                 Err(NetError::ConnectionRefused)
             } else {
                 Ok(None)
@@ -1401,31 +2228,7 @@ fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, 
     increment_device_profile(|profile| {
         profile.try_send_calls = profile.try_send_calls.saturating_add(1);
     });
-    with_packet_stack(|stack| {
-        stack.poll();
-        let handle = stack.stream_handle(stream_id)?;
-        let waiters = stack.stream_waiters(stream_id)?;
-        let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
-        if !socket.can_send() {
-            increment_device_profile(|profile| {
-                profile.try_send_would_block = profile.try_send_would_block.saturating_add(1);
-            });
-            return Ok(None);
-        }
-        let written = socket
-            .send_slice(data)
-            .map_err(|_| NetError::ConnectionRefused)?;
-        if written > 0 {
-            increment_device_profile(|profile| {
-                profile.try_send_bytes = profile.try_send_bytes.saturating_add(written as u64);
-            });
-        }
-        stack.poll();
-        if stack.sockets.get::<tcp::Socket>(handle).can_send() {
-            waiters.tx_ready.signal();
-        }
-        Ok((written > 0).then_some(written))
-    })
+    with_packet_runtime(|runtime| runtime.try_send(stream_id, data))
 }
 
 fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError> {
@@ -1460,58 +2263,26 @@ fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize
     increment_device_profile(|profile| {
         profile.try_recv_calls = profile.try_recv_calls.saturating_add(1);
     });
-    with_packet_stack(|stack| {
-        stack.poll();
-        let handle = stack.stream_handle(stream_id)?;
-        let waiters = stack.stream_waiters(stream_id)?;
-        let socket = stack.sockets.get_mut::<tcp::Socket>(handle);
-        if socket.can_recv() {
-            let read = socket
-                .recv_slice(buf)
-                .map_err(|_| NetError::ConnectionRefused)?;
-            if read > 0 {
-                increment_device_profile(|profile| {
-                    profile.try_recv_bytes = profile.try_recv_bytes.saturating_add(read as u64);
-                });
-            }
-            stack.poll();
-            if stack.sockets.get::<tcp::Socket>(handle).can_recv() {
-                waiters.rx_ready.signal();
-            }
-            return Ok(Some(read));
-        }
-        if !socket.is_active() {
-            return Ok(Some(0));
-        }
-        increment_device_profile(|profile| {
-            profile.try_recv_would_block = profile.try_recv_would_block.saturating_add(1);
-        });
-        Ok(None)
-    })
+    with_packet_runtime(|runtime| runtime.try_recv(stream_id, buf))
 }
 
 fn packet_stream_close(stream_id: u32) {
-    let _ = with_packet_stack(|stack| {
-        stack.close_stream(stream_id);
-        stack.poll();
+    let _ = with_packet_runtime(|runtime| {
+        runtime.close_stream(stream_id);
         Ok(())
     });
 }
 
 fn packet_listener_bind(port: u16, backlog: u32) -> Result<TcpListener, NetError> {
-    let listener_id = with_packet_stack(|stack| {
-        let listener_id = stack.listen(port, backlog as usize)?;
-        stack.poll();
-        Ok(listener_id)
-    })?;
+    let listener_id = with_packet_runtime(|runtime| runtime.listen(port, backlog as usize))?;
     Ok(TcpListener {
         inner: TcpListenerInner::Packet { listener_id },
     })
 }
 
 fn packet_listener_try_accept(listener_id: u32) -> Result<Option<TcpStream>, NetError> {
-    with_packet_stack(|stack| {
-        stack
+    with_packet_runtime(|runtime| {
+        runtime
             .try_accept(listener_id)
             .map(|stream_id| stream_id.map(TcpStream::packet))
     })
@@ -1535,9 +2306,8 @@ fn packet_listener_accept(listener_id: u32) -> Result<TcpStream, NetError> {
 }
 
 fn packet_listener_close(listener_id: u32) {
-    let _ = with_packet_stack(|stack| {
-        stack.close_listener(listener_id);
-        stack.poll();
+    let _ = with_packet_runtime(|runtime| {
+        runtime.close_listener(listener_id);
         Ok(())
     });
 }
@@ -1945,12 +2715,21 @@ fn packet_config_from_boot_env() -> Option<PacketNetConfig> {
         let mtu = crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_MTU")
             .and_then(|value| value.parse::<u16>().ok())
             .unwrap_or(NET_DEFAULT_MTU);
+        let configured_vcpus = crate::fluxos::runtime::configured_vcpus().max(1);
+        let shard_count = crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_LANES")
+            .or_else(|| crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_SHARDS"))
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(packet_lane_count_clamped)
+            .unwrap_or_else(|| packet_default_lane_count(configured_vcpus))
+            .min(PACKET_MAX_SHARDS)
+            .min(configured_vcpus);
         PacketNetConfig {
             mac,
             ipv4,
             netmask,
             gateway,
             mtu,
+            shard_count,
         }
     })
 }
@@ -1965,24 +2744,65 @@ pub fn poll() -> bool {
     if !packet_mode_active() {
         return false;
     }
-    with_packet_stack(|stack| Ok(stack.poll())).unwrap_or(false)
+    with_packet_runtime(|runtime| Ok(runtime.poll())).unwrap_or(false)
 }
 
-fn packet_poll_outcome() -> Option<PacketPollOutcome> {
+fn packet_poll_outcome_for_lane(vcpu_id: usize) -> Option<PacketPollOutcome> {
     if !packet_mode_active() {
         return None;
     }
-    with_packet_stack(|stack| Ok(stack.poll_outcome())).ok()
+    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
+    with_packet_runtime(|runtime| {
+        Ok(runtime.poll_assigned_shards(vcpu_id, active_lane_mask))
+    })
+    .ok()
 }
 
-fn packet_rx_pending() -> bool {
+fn packet_assigned_logical_lane_mask(vcpu_id: usize) -> u64 {
+    if !packet_mode_active() {
+        return 0;
+    }
+    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
+    let guard = PACKET_RUNTIME.lock();
+    guard
+        .as_ref()
+        .map(|runtime| runtime.assigned_lane_mask(vcpu_id, active_lane_mask))
+        .unwrap_or(0)
+}
+
+fn packet_lane_rx_pending(lane_id: usize) -> bool {
+    packet_lane_meta(lane_id).is_some_and(|meta| {
+        let ring = packet_lane_rx_ring_header(meta);
+        let head = unsafe { ptr::read_volatile(&(*ring).head) };
+        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+        head != tail
+    })
+}
+
+fn packet_rx_pending_for_lane(vcpu_id: usize) -> bool {
     if !packet_mode_active() {
         return false;
     }
-    let ring = rx_ring_header();
-    let head = unsafe { ptr::read_volatile(&(*ring).head) };
-    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-    head != tail
+    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
+    let guard = PACKET_RUNTIME.lock();
+    let Some(runtime) = guard.as_ref() else {
+        return false;
+    };
+    if runtime.shard_count == 1 {
+        return packet_lane_rx_pending(0) || runtime.has_pending_ingress(0);
+    }
+    for shard_id in 0..runtime.shard_count {
+        if packet_vcpu_owns_logical_lane(
+            runtime.shard_count,
+            active_lane_mask,
+            vcpu_id,
+            shard_id,
+        ) && (runtime.has_pending_ingress(shard_id) || packet_lane_rx_pending(shard_id))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn global_packet_progress_snapshot_changed() -> bool {
@@ -2007,7 +2827,10 @@ fn lane_packet_progress_snapshot_changed(vcpu_id: usize) -> Option<bool> {
 }
 
 fn packet_lane_active(vcpu_id: usize) -> bool {
-    vcpu_id < 64 && (PACKET_SOFTIRQ_ACTIVE_LANES.load(Ordering::Acquire) & (1u64 << vcpu_id)) != 0
+    vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
+        && (PACKET_SOFTIRQ_ACTIVE_LANES.load(Ordering::Acquire)
+            & packet_assigned_logical_lane_mask(vcpu_id))
+            != 0
 }
 
 fn packet_progress_snapshot_changed(vcpu_id: usize) -> bool {
@@ -2085,7 +2908,10 @@ fn observe_packet_progress(vcpu_id: usize) -> u64 {
         }
 
         if observed_mask != 0 {
-            PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(1u64 << vcpu_id, Ordering::AcqRel);
+            let lane_mask = packet_assigned_logical_lane_mask(vcpu_id);
+            if lane_mask != 0 {
+                PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(lane_mask, Ordering::AcqRel);
+            }
             increment_device_profile(|profile| {
                 profile.softirq_progress_calls = profile.softirq_progress_calls.saturating_add(1);
                 profile.softirq_lane_progress_observations = profile
@@ -2129,9 +2955,11 @@ pub(crate) fn packet_softirq_needed(vcpu_id: usize) -> bool {
     if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
         && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
     {
-        return packet_lane_active(vcpu_id) || packet_progress_snapshot_changed(vcpu_id);
+        return packet_lane_active(vcpu_id)
+            || packet_rx_pending_for_lane(vcpu_id)
+            || packet_progress_snapshot_changed(vcpu_id);
     }
-    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
+    packet_rx_pending_for_lane(vcpu_id) || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
 }
 
 pub(crate) fn packet_softirq_due_before_yield(vcpu_id: usize) -> bool {
@@ -2141,9 +2969,11 @@ pub(crate) fn packet_softirq_due_before_yield(vcpu_id: usize) -> bool {
     if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
         && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
     {
-        return packet_lane_active(vcpu_id) || packet_progress_snapshot_changed(vcpu_id);
+        return packet_lane_active(vcpu_id)
+            || packet_rx_pending_for_lane(vcpu_id)
+            || packet_progress_snapshot_changed(vcpu_id);
     }
-    packet_rx_pending() || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
+    packet_rx_pending_for_lane(vcpu_id) || has_due_timer() || packet_progress_snapshot_changed(vcpu_id)
 }
 
 pub(crate) fn run_packet_softirq(
@@ -2157,6 +2987,7 @@ pub(crate) fn run_packet_softirq(
     if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
         && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
         && !packet_lane_active(vcpu_id)
+        && !packet_rx_pending_for_lane(vcpu_id)
         && !packet_progress_snapshot_changed(vcpu_id)
     {
         increment_device_profile(|profile| {
@@ -2165,7 +2996,12 @@ pub(crate) fn run_packet_softirq(
         });
         return false;
     }
-    if PACKET_SOFTIRQ_OWNER
+    let assigned_lane_mask = packet_assigned_logical_lane_mask(vcpu_id);
+    let shard_owner_id = assigned_lane_mask
+        .trailing_zeros()
+        .min((PACKET_MAX_SHARDS - 1) as u32) as usize;
+    let owner = &PACKET_SHARD_SOFTIRQ_OWNERS[shard_owner_id.min(PACKET_MAX_SHARDS - 1)];
+    if owner
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -2188,7 +3024,9 @@ pub(crate) fn run_packet_softirq(
     let mut poll_calls = 0u64;
     let mut smoltcp_iterations = 0u64;
     let mut budget_exhausted = false;
-    let mut force_poll = observe_packet_progress(vcpu_id) != 0 || packet_lane_active(vcpu_id);
+    let mut force_poll = observe_packet_progress(vcpu_id) != 0
+        || packet_lane_active(vcpu_id)
+        || packet_rx_pending_for_lane(vcpu_id);
 
     loop {
         if !force_poll && !packet_softirq_due_before_yield(vcpu_id) {
@@ -2201,7 +3039,7 @@ pub(crate) fn run_packet_softirq(
         }
 
         poll_calls = poll_calls.saturating_add(1);
-        if let Some(outcome) = packet_poll_outcome() {
+        if let Some(outcome) = packet_poll_outcome_for_lane(vcpu_id) {
             made_progress |= outcome.made_progress;
             smoltcp_iterations = smoltcp_iterations.saturating_add(outcome.iterations);
             budget_exhausted |= outcome.budget_exhausted;
@@ -2225,13 +3063,16 @@ pub(crate) fn run_packet_softirq(
         }
     });
 
-    PACKET_SOFTIRQ_OWNER.store(0, Ordering::Release);
+    owner.store(0, Ordering::Release);
     if vcpu_id < 64
         && !packet_progress_snapshot_changed(vcpu_id)
-        && !packet_rx_pending()
+        && !packet_rx_pending_for_lane(vcpu_id)
         && !has_due_timer()
     {
-        PACKET_SOFTIRQ_ACTIVE_LANES.fetch_and(!(1u64 << vcpu_id), Ordering::AcqRel);
+        let clear_mask = packet_assigned_logical_lane_mask(vcpu_id);
+        if clear_mask != 0 {
+            PACKET_SOFTIRQ_ACTIVE_LANES.fetch_and(!clear_mask, Ordering::AcqRel);
+        }
     }
     made_progress
 }
@@ -2258,7 +3099,14 @@ pub fn init_net(memory_size: u64) {
 
     unsafe {
         let header = region_header();
-        ptr::write_volatile(header, NetRegionHeader::new_with_mode(mode));
+        let packet_lane_count = packet_config
+            .map(|config| config.shard_count)
+            .unwrap_or(1)
+            .clamp(1, NET_PACKET_MAX_LANES as usize);
+        ptr::write_volatile(
+            header,
+            NetRegionHeader::new_with_mode_and_packet_lanes(mode, packet_lane_count as u16),
+        );
         assert_eq!(
             ptr::read_volatile(&(*header).abi_version),
             NET_ABI_VERSION,
@@ -2299,6 +3147,22 @@ pub fn init_net(memory_size: u64) {
         );
         ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
         ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
+        for lane in 0..NET_PACKET_MAX_LANES as usize {
+            let meta = if lane < packet_lane_count {
+                NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16)
+            } else {
+                NetPacketLane::new(lane as u16)
+            };
+            ptr::write_volatile(packet_lane_ptr(lane), meta);
+            ptr::write_volatile(
+                packet_lane_tx_ring_header(meta),
+                NetQueueHeader::new(meta.ring_len),
+            );
+            ptr::write_volatile(
+                packet_lane_rx_ring_header(meta),
+                NetQueueHeader::new(meta.ring_len),
+            );
+        }
 
         for conn_id in 0..NET_MAX_CONNS {
             ptr::write_volatile(conn_table_entry(conn_id), NetConnEntry::empty());
@@ -2307,9 +3171,13 @@ pub fn init_net(memory_size: u64) {
 
     let mut state_guard = NET_STATE.lock();
     *state_guard = None;
-    let mut packet_guard = PACKET_STACK.lock();
-    *packet_guard = packet_config.map(PacketStack::new);
+    let mut packet_guard = PACKET_RUNTIME.lock();
+    *packet_guard = packet_config.map(PacketRuntime::new);
     PACKET_SOFTIRQ_ACTIVE_LANES.store(0, Ordering::Release);
+    PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
+    for owner in PACKET_SHARD_SOFTIRQ_OWNERS.iter() {
+        owner.store(0, Ordering::Release);
+    }
     PACKET_PROGRESS_RX_SEQ_SEEN.store(0, Ordering::Release);
     PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.store(0, Ordering::Release);
     PACKET_PROGRESS_TIMER_SEQ_SEEN.store(0, Ordering::Release);

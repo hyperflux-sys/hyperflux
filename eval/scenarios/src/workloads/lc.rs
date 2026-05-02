@@ -273,6 +273,8 @@ impl LcWorkload {
         let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (sample_tx, sample_rx) = mpsc::channel::<RequestSample>();
 
+        let mut conn_states: Vec<PatternCConnShared> = Vec::new();
+
         std::thread::scope(|scope| {
             for (conn_idx, stream) in streams.into_iter().enumerate() {
                 let writer_stream = match stream.try_clone() {
@@ -287,6 +289,7 @@ impl LcWorkload {
                 };
                 let reader_stream = stream;
                 let shared = Arc::new((Mutex::new(PatternCConnState::new()), Condvar::new()));
+                conn_states.push(Arc::clone(&shared));
                 let schedule_t = std::mem::take(&mut partitions[conn_idx]);
 
                 let ctx_t = ctx.clone();
@@ -338,10 +341,31 @@ impl LcWorkload {
         let emitted = total_emitted.load(std::sync::atomic::Ordering::Relaxed);
         let dropped_late = total_dropped_late.load(std::sync::atomic::Ordering::Relaxed);
         let late_dropped_by_phase = late_drops_by_phase.into_inner().unwrap();
-        let terminal_error = Arc::try_unwrap(first_error)
+        let mut terminal_error = Arc::try_unwrap(first_error)
             .ok()
             .and_then(|mutex| mutex.into_inner().ok())
             .flatten();
+        let mut total_sent = 0u64;
+        let mut total_matched = 0u64;
+        let mut total_in_flight = 0u64;
+        let mut total_drain_timeouts = 0u64;
+        let mut total_unexpected_replies = 0u64;
+        let mut total_reader_errors = 0u64;
+        for shared in &conn_states {
+            let state = shared.0.lock().unwrap();
+            total_sent = total_sent.saturating_add(state.sent);
+            total_matched = total_matched.saturating_add(state.matched_replies);
+            total_in_flight = total_in_flight.saturating_add(state.in_flight as u64);
+            total_drain_timeouts = total_drain_timeouts.saturating_add(state.drain_timeouts);
+            total_unexpected_replies =
+                total_unexpected_replies.saturating_add(state.unexpected_replies);
+            total_reader_errors = total_reader_errors.saturating_add(state.reader_errors);
+        }
+        if terminal_error.is_none() && total_matched < total_sent {
+            terminal_error = Some(format!(
+                "pattern-c missing replies after final drain: sent={total_sent} matched={total_matched} in_flight={total_in_flight}"
+            ));
+        }
         if let Some(msg) = &terminal_error {
             eprintln!("[lc] {msg}; pattern-c drivers stopped at deadline");
         }
@@ -352,18 +376,32 @@ impl LcWorkload {
             emitted,
             dropped_late,
             &late_dropped_by_phase,
+            Some(serde_json::json!({
+                "pattern_c_sent": total_sent,
+                "pattern_c_matched_replies": total_matched,
+                "pattern_c_metrics_emitted": emitted,
+                "pattern_c_samples_collected": samples.len(),
+                "pattern_c_in_flight": total_in_flight,
+                "pattern_c_drain_timeouts": total_drain_timeouts,
+                "pattern_c_unexpected_replies": total_unexpected_replies,
+                "pattern_c_reader_errors": total_reader_errors,
+            })),
         ) {
             eprintln!("[lc] WARN: failed to write LC driver summary: {error}");
         }
         eprintln!(
-            "[lc] driver exit: pattern={:?} vm={} scheduled={} emitted={} dropped_late={} metrics pipeline_window_per_connection={} samples_collected={}",
+            "[lc] driver exit: pattern={:?} vm={} scheduled={} sent={} matched_replies={} emitted={} dropped_late={} metrics pipeline_window_per_connection={} samples_collected={} in_flight={} drain_timeouts={}",
             LcPattern::C,
             ctx.scenario_vm_id,
             schedule.len(),
+            total_sent,
+            total_matched,
             emitted,
             dropped_late,
             window,
-            samples.len()
+            samples.len(),
+            total_in_flight,
+            total_drain_timeouts
         );
 
         if let Some(msg) = terminal_error {
@@ -404,6 +442,12 @@ struct PatternCSubmit {
 struct PatternCConnState {
     in_flight: usize,
     writer_done: bool,
+    reader_done: bool,
+    sent: u64,
+    matched_replies: u64,
+    drain_timeouts: u64,
+    unexpected_replies: u64,
+    reader_errors: u64,
     submits: HashMap<u32, PatternCSubmit>,
 }
 
@@ -412,6 +456,12 @@ impl PatternCConnState {
         Self {
             in_flight: 0,
             writer_done: false,
+            reader_done: false,
+            sent: 0,
+            matched_replies: 0,
+            drain_timeouts: 0,
+            unexpected_replies: 0,
+            reader_errors: 0,
             submits: HashMap::new(),
         }
     }
@@ -787,6 +837,7 @@ impl Workload for LcWorkload {
             emitted,
             dropped_late,
             &late_dropped_by_phase,
+            None,
         ) {
             eprintln!("[lc] WARN: failed to write LC driver summary: {error}");
         }
@@ -1066,6 +1117,10 @@ fn pattern_c_writer(
             );
             return;
         }
+        {
+            let mut state = state_lock.lock().unwrap();
+            state.sent = state.sent.saturating_add(1);
+        }
     }
 
     let drain_deadline = Instant::now() + PATTERN_C_REPLY_DRAIN_GRACE;
@@ -1076,11 +1131,13 @@ fn pattern_c_writer(
         }
         let now = Instant::now();
         if now >= drain_deadline {
-            let pending = state.in_flight;
+            let mut state = state;
+            state.drain_timeouts = state.drain_timeouts.saturating_add(1);
+            state.writer_done = true;
+            state_cv.notify_all();
             drop(state);
-            record_pattern_c_error(
-                &first_error,
-                format!("pattern-c conn-{conn_idx} timed out draining {pending} in-flight replies"),
+            eprintln!(
+                "[lc] pattern-c conn-{conn_idx} hit local drain timeout; final sent/matched accounting will decide failure"
             );
             break;
         }
@@ -1133,8 +1190,13 @@ fn pattern_c_reader(
         match stream.read_exact(&mut reply) {
             Ok(()) => {}
             Err(error) => {
-                let state = state_lock.lock().unwrap();
+                let mut state = state_lock.lock().unwrap();
                 let clean_shutdown = state.writer_done && state.in_flight == 0;
+                state.reader_done = true;
+                if !clean_shutdown {
+                    state.reader_errors = state.reader_errors.saturating_add(1);
+                }
+                state_cv.notify_all();
                 drop(state);
                 if !clean_shutdown {
                     record_pattern_c_error(
@@ -1157,6 +1219,11 @@ fn pattern_c_reader(
             let mut state = state_lock.lock().unwrap();
             let submit = state.submits.remove(&rid);
             state.in_flight = state.in_flight.saturating_sub(1);
+            if submit.is_some() {
+                state.matched_replies = state.matched_replies.saturating_add(1);
+            } else {
+                state.unexpected_replies = state.unexpected_replies.saturating_add(1);
+            }
             state_cv.notify_all();
             submit
         };
@@ -1454,10 +1521,11 @@ fn write_lc_driver_summary(
     emitted: u64,
     dropped_late: u64,
     late_dropped_by_phase: &BTreeMap<String, u64>,
+    extra: Option<serde_json::Value>,
 ) -> std::io::Result<()> {
     let raw_dir = ctx.snapshot_dir.join("raw");
     fs::create_dir_all(&raw_dir)?;
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "schema_version": 1,
         "kind": "lc_driver_summary",
         "scenario_vm_id": ctx.scenario_vm_id,
@@ -1471,6 +1539,13 @@ fn write_lc_driver_summary(
         "dropped_late": dropped_late,
         "late_dropped_by_phase": late_dropped_by_phase,
     });
+    if let Some(extra) = extra
+        && let (Some(object), Some(extra_object)) = (value.as_object_mut(), extra.as_object())
+    {
+        for (key, value) in extra_object {
+            object.insert(key.clone(), value.clone());
+        }
+    }
     let path = raw_dir.join(format!("lc-driver-summary-{}.json", ctx.scenario_vm_id));
     let bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
     fs::write(path, bytes)

@@ -146,6 +146,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `RuntimeCapacityBlock` is host-owned. The guest reads stable snapshots via the raw generation seqlock word and must not write this block.
 - `RuntimeDeadlineBlock` is guest-owned. The host reads stable snapshots via the raw generation seqlock word; `RUNTIME_DEADLINE_NONE` means no armed runtime timer, and source bit 0 is Packet TCP/smoltcp.
 - `RuntimeProgressBlock` is host-owned. Fluxion publishes source-specific sequence counters for Packet RX, TX-space, and timer progress; FluxOS consumes them as scheduler-owned runtime work, not runnable app work.
+- `RuntimeProgressLaneBlock` is host-owned. Fluxion publishes per-lane Packet RX, TX-space, and timer progress sequences; FluxOS uses these lane sequences to run Packet softirq work on the mapped scheduler lane instead of waking or contending on every vCPU.
 
 **Metrics timing markers:**
 - Guest timing stays raw: `MetricsProbe.tsc` is guest-owned raw guest TSC captured at probe time
@@ -162,15 +163,16 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - `NetWakeInterest` and `NetDeviceProfile` for Packet wait interest and opt-in guest progress profiling
 - command ring (`NetQueueHeader` + `NetCommand[64]`)
 - completion ring (`NetQueueHeader` + `NetCompletion[64]`)
-- TX queue (`NetQueueHeader` + `NetDesc[256]` in `HostSocket`, `NetPacketDesc[256]` in `Packet`)
-- RX queue (`NetQueueHeader` + `NetDesc[256]` in `HostSocket`, `NetPacketDesc[256]` in `Packet`)
+- TX/RX queues (`NetQueueHeader` + `NetDesc[256]`) for `HostSocket`
 - `NetConnEntry[256]` host-owned connection table
+- Packet lane table (`NetPacketLane[4]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[64]` each)
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
 
 **Constants:**
-- `NET_ABI_VERSION = 4`
+- `NET_ABI_VERSION = 6`
 - `NET_REGION_SIZE = 2MB`
-- `NET_QUEUE_SHARDS = 1` for the first cut
+- `NET_PACKET_MAX_LANES = 4`
+- `NET_PACKET_LANE_RING_LEN = 64`
 - `NET_DESC_RING_LEN = 256`
 - `NET_CTRL_RING_LEN = 64`
 - `NET_MAX_CONNS = 256`
@@ -179,9 +181,10 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 
 **Structs:**
 - `NetRegionHeader` - ABI/version/offset metadata for the whole net region
+- `NetPacketLane` - per-lane Packet queue metadata seeded by the VMM and validated by FluxOS
 - `NetDeviceConfig` / `NetDeviceStatus` - packet-device config, ring counters, and Packet TX doorbell/suppression counters
 - `NetWakeInterest` - guest-owned Packet RX/TX waiter interest used to gate active polling and wake suppression
-- `NetDeviceProfile` - guest-owned, opt-in diagnostic counters for Packet poll cadence, active-poll budget hits, RX/TX token activity, and ring high-water marks
+- `NetDeviceProfile` - guest-owned, opt-in diagnostic counters for Packet poll cadence, active-poll budget hits, RX/TX token activity, per-lane ring high-water marks, direct RX consumption, and fallback guest RX dispatcher activity
 - `NetQueueHeader` - generic ring header (`head`, `tail`, `size`, `flags`)
 - `NetCommand` - guest→host cold-path commands (`Connect`, `Bind`, `Listen`, `Accept`, `Close`, `Shutdown`)
 - `NetCompletion` - host→guest replies keyed by `seq`

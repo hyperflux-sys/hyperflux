@@ -15,13 +15,13 @@ use tracing::{debug, info, warn};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT,
     NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET,
-    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET,
-    NET_REGION_SIZE, NET_RX_PACKET_BASE_IDX, NET_RX_QUEUE_OFFSET, NET_TX_PACKET_SLOTS,
+    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_PACKET_MAX_LANES,
+    NET_REGION_HEADER_OFFSET, NET_REGION_SIZE, NET_RX_PACKET_BASE_IDX, NET_RX_QUEUE_OFFSET,
     NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand, NetCompletion,
     NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig, NetDeviceProfile,
     NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode, NetPacketDesc,
-    NetQueueHeader, NetRegionHeader, NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST,
-    layout::net_region_base,
+    NetPacketLane, NetQueueHeader, NetRegionHeader, NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST,
+    layout::net_region_base, packet_default_lane_count,
 };
 
 use crate::vm::{VmNetConfig, VmNetMode};
@@ -542,6 +542,7 @@ pub struct NetBackend {
     net_region_base: u64,
     enabled: bool,
     reactor_kick: Option<Arc<dyn Fn() + Send + Sync>>,
+    packet_lane_count: usize,
 }
 
 unsafe impl Send for NetBackend {}
@@ -556,10 +557,24 @@ impl NetBackend {
         guest_mem_size: u64,
         device_config: VmNetConfig,
     ) -> Self {
+        Self::new_with_config_and_vcpus(guest_mem_base, guest_mem_size, device_config, 1)
+    }
+
+    pub fn new_with_config_and_vcpus(
+        guest_mem_base: *mut u8,
+        guest_mem_size: u64,
+        device_config: VmNetConfig,
+        configured_vcpus: usize,
+    ) -> Self {
         let net_region_base = if guest_mem_size >= NET_REGION_SIZE {
             net_region_base(guest_mem_size)
         } else {
             0
+        };
+        let packet_lane_count = if device_config.mode == VmNetMode::Packet {
+            packet_default_lane_count(configured_vcpus.max(1))
+        } else {
+            1
         };
         let backend = Self {
             mode: device_config.mode,
@@ -574,6 +589,7 @@ impl NetBackend {
             net_region_base,
             enabled: guest_mem_size >= NET_REGION_SIZE,
             reactor_kick: None,
+            packet_lane_count,
         };
         backend.init_shared_region();
         backend
@@ -591,6 +607,11 @@ impl NetBackend {
 
     pub fn net_mode(&self) -> VmNetMode {
         self.mode
+    }
+
+    pub fn packet_lane_count(&self) -> usize {
+        self.packet_lane_count
+            .clamp(1, NET_PACKET_MAX_LANES as usize)
     }
 
     pub fn device_config(&self) -> &VmNetConfig {
@@ -639,8 +660,12 @@ impl NetBackend {
         }
 
         let mode: NetMode = self.mode.into();
+        let packet_lane_count = self.packet_lane_count();
         unsafe {
-            ptr::write_volatile(self.region_header(), NetRegionHeader::new_with_mode(mode));
+            ptr::write_volatile(
+                self.region_header(),
+                NetRegionHeader::new_with_mode_and_packet_lanes(mode, packet_lane_count as u16),
+            );
             ptr::write_volatile(self.device_config_ptr(), self.shared_device_config());
             ptr::write_volatile(
                 self.device_status_ptr(),
@@ -661,6 +686,22 @@ impl NetBackend {
             );
             ptr::write_volatile(self.tx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
             ptr::write_volatile(self.rx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
+            for lane in 0..NET_PACKET_MAX_LANES as usize {
+                let meta = if lane < packet_lane_count {
+                    NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16)
+                } else {
+                    NetPacketLane::new(lane as u16)
+                };
+                ptr::write_volatile(self.packet_lane_ptr(lane), meta);
+                ptr::write_volatile(
+                    self.packet_lane_tx_ring_unchecked(lane),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+                ptr::write_volatile(
+                    self.packet_lane_rx_ring_unchecked(lane),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+            }
         }
     }
 
@@ -734,6 +775,84 @@ impl NetBackend {
     }
 
     #[inline]
+    fn packet_lane_ptr(&self, lane: usize) -> *mut NetPacketLane {
+        let header = unsafe { ptr::read_volatile(self.region_header()) };
+        let base = self.net_region_base + header.packet_lane_table_offset as u64;
+        self.guest_ptr(base + (lane as u64) * header.packet_lane_entry_size as u64)
+    }
+
+    #[inline]
+    fn packet_lane_tx_ring_unchecked(&self, lane: usize) -> *mut NetQueueHeader {
+        let lane = NetPacketLane::new(lane as u16);
+        self.guest_ptr(self.net_region_base + lane.tx_queue_offset as u64)
+    }
+
+    #[inline]
+    fn packet_lane_rx_ring_unchecked(&self, lane: usize) -> *mut NetQueueHeader {
+        let lane = NetPacketLane::new(lane as u16);
+        self.guest_ptr(self.net_region_base + lane.rx_queue_offset as u64)
+    }
+
+    fn packet_lane_meta(&self, lane: usize) -> Option<NetPacketLane> {
+        if lane >= self.packet_lane_count() {
+            return None;
+        }
+        let meta = unsafe { ptr::read_volatile(self.packet_lane_ptr(lane)) };
+        let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
+        let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
+        if meta.abi_version != NET_ABI_VERSION
+            || meta.lane_id as usize != lane
+            || meta.ring_len == 0
+            || meta.ring_len > hyperflux_common::NET_PACKET_LANE_DESC_RING_LEN
+            || !meta.ring_len.is_power_of_two()
+            || meta.tx_packet_slots != meta.ring_len
+            || meta.rx_packet_slots != meta.ring_len
+            || tx_end > hyperflux_common::NET_TX_PACKET_SLOTS
+            || meta.rx_packet_base_idx < hyperflux_common::NET_RX_PACKET_BASE_IDX
+            || rx_end > hyperflux_common::NET_PACKET_SLOT_COUNT
+        {
+            return None;
+        }
+        Some(meta)
+    }
+
+    #[inline]
+    fn packet_lane_tx_ring(&self, meta: NetPacketLane) -> *mut NetQueueHeader {
+        self.guest_ptr(self.net_region_base + meta.tx_queue_offset as u64)
+    }
+
+    #[inline]
+    fn packet_lane_rx_ring(&self, meta: NetPacketLane) -> *mut NetQueueHeader {
+        self.guest_ptr(self.net_region_base + meta.rx_queue_offset as u64)
+    }
+
+    #[inline]
+    fn packet_lane_tx_packet_desc_slot(
+        &self,
+        meta: NetPacketLane,
+        index: u32,
+    ) -> *mut NetPacketDesc {
+        self.guest_ptr(
+            self.net_region_base
+                + meta.tx_desc_offset as u64
+                + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64,
+        )
+    }
+
+    #[inline]
+    fn packet_lane_rx_packet_desc_slot(
+        &self,
+        meta: NetPacketLane,
+        index: u32,
+    ) -> *mut NetPacketDesc {
+        self.guest_ptr(
+            self.net_region_base
+                + meta.rx_desc_offset as u64
+                + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64,
+        )
+    }
+
+    #[inline]
     fn command_slot(&self, index: u32) -> *mut NetCommand {
         let base = self.net_region_base
             + NET_COMMAND_RING_OFFSET
@@ -758,21 +877,11 @@ impl NetBackend {
     }
 
     #[inline]
-    fn tx_packet_desc_slot(&self, index: u32) -> *mut NetPacketDesc {
-        self.tx_desc_slot(index).cast::<NetPacketDesc>()
-    }
-
-    #[inline]
     fn rx_desc_slot(&self, index: u32) -> *mut NetDesc {
         let base = self.net_region_base
             + NET_RX_QUEUE_OFFSET
             + core::mem::size_of::<NetQueueHeader>() as u64;
         self.guest_ptr(base + (index as u64) * core::mem::size_of::<NetDesc>() as u64)
-    }
-
-    #[inline]
-    fn rx_packet_desc_slot(&self, index: u32) -> *mut NetPacketDesc {
-        self.rx_desc_slot(index).cast::<NetPacketDesc>()
     }
 
     #[inline]
@@ -813,8 +922,19 @@ impl NetBackend {
         size > 0 && size <= NET_DESC_RING_LEN && size.is_power_of_two()
     }
 
-    pub fn drain_packet_tx_borrowed(
+    #[inline]
+    fn packet_lane_buf_idx_is_valid(meta: NetPacketLane, buf_idx: u32, tx: bool) -> bool {
+        let (base, slots) = if tx {
+            (meta.tx_packet_base_idx, meta.tx_packet_slots)
+        } else {
+            (meta.rx_packet_base_idx, meta.rx_packet_slots)
+        };
+        buf_idx >= base && buf_idx < base.saturating_add(slots)
+    }
+
+    pub fn drain_packet_tx_lane_borrowed(
         &mut self,
+        lane: usize,
         budget: usize,
         mut on_frames: impl FnMut(&[GuestPacketRef<'_>]),
     ) -> PacketTxDrainStats {
@@ -822,7 +942,19 @@ impl NetBackend {
             return PacketTxDrainStats::default();
         }
 
-        let ring = self.tx_ring();
+        let Some(meta) = self.packet_lane_meta(lane) else {
+            let mut stats = PacketTxDrainStats::default();
+            stats.invalid_desc = 1;
+            stats.drops = 1;
+            self.increment_status_counter(|status| {
+                status.tx_drops = status.tx_drops.saturating_add(1);
+                status.tx_invalid_desc = status.tx_invalid_desc.saturating_add(1);
+                status.last_error = GuestNetError::InvalidArg as u32;
+            });
+            return stats;
+        };
+
+        let ring = self.packet_lane_tx_ring(meta);
         let mut stats = PacketTxDrainStats::default();
         let mut frames = Vec::new();
         let mut processed = 0usize;
@@ -844,9 +976,12 @@ impl NetBackend {
             }
 
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            let desc = unsafe { ptr::read_volatile(self.tx_packet_desc_slot(tail)) };
+            let desc =
+                unsafe { ptr::read_volatile(self.packet_lane_tx_packet_desc_slot(meta, tail)) };
             let len = desc.len as usize;
-            if desc.buf_idx >= NET_TX_PACKET_SLOTS || len > NET_PACKET_BUF_SIZE {
+            if !Self::packet_lane_buf_idx_is_valid(meta, desc.buf_idx, true)
+                || len > NET_PACKET_BUF_SIZE
+            {
                 stats.invalid_desc = stats.invalid_desc.saturating_add(1);
                 stats.drops = stats.drops.saturating_add(1);
                 processed += 1;
@@ -892,6 +1027,34 @@ impl NetBackend {
         stats
     }
 
+    pub fn drain_packet_tx_borrowed(
+        &mut self,
+        budget: usize,
+        mut on_frames: impl FnMut(&[GuestPacketRef<'_>]),
+    ) -> PacketTxDrainStats {
+        if !self.enabled || self.mode != VmNetMode::Packet || budget == 0 {
+            return PacketTxDrainStats::default();
+        }
+
+        let mut aggregate = PacketTxDrainStats::default();
+        let mut remaining = budget;
+        for lane in 0..self.packet_lane_count() {
+            if remaining == 0 {
+                break;
+            }
+            let stats = self.drain_packet_tx_lane_borrowed(lane, remaining, |frames| {
+                on_frames(frames);
+            });
+            remaining = remaining.saturating_sub(stats.frames + stats.invalid_desc as usize);
+            aggregate.frames += stats.frames;
+            aggregate.bytes = aggregate.bytes.saturating_add(stats.bytes);
+            aggregate.invalid_desc = aggregate.invalid_desc.saturating_add(stats.invalid_desc);
+            aggregate.drops = aggregate.drops.saturating_add(stats.drops);
+            aggregate.ring_high_water = aggregate.ring_high_water.max(stats.ring_high_water);
+        }
+        aggregate
+    }
+
     pub fn packet_tx_occupancy_snapshot(&self) -> Option<u32> {
         self.packet_tx_coalesce_snapshot(0, |_| true)
             .map(|(occupancy, _)| occupancy)
@@ -909,35 +1072,51 @@ impl NetBackend {
             return None;
         }
 
-        let ring = self.tx_ring();
-        let head = unsafe { ptr::read_volatile(&(*ring).head) };
-        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
-            return None;
-        }
+        let mut total_occupancy = 0u32;
+        let mut remaining_inspect = inspect_limit;
+        let mut all_deferrable = true;
 
-        let occupancy = Self::ring_occupancy(head, tail, size);
-        if occupancy == 0 || inspect_limit == 0 {
-            return Some((occupancy, true));
-        }
-
-        let mut idx = tail;
-        let inspect_limit = inspect_limit.min(occupancy as usize) as u32;
-        for _ in 0..inspect_limit {
-            let desc = unsafe { ptr::read_volatile(self.tx_packet_desc_slot(idx)) };
-            let len = desc.len as usize;
-            if desc.buf_idx >= NET_TX_PACKET_SLOTS || len == 0 || len > NET_PACKET_BUF_SIZE {
-                return Some((occupancy, false));
+        for lane in 0..self.packet_lane_count() {
+            let meta = self.packet_lane_meta(lane)?;
+            let ring = self.packet_lane_tx_ring(meta);
+            let head = unsafe { ptr::read_volatile(&(*ring).head) };
+            let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+            let size = unsafe { ptr::read_volatile(&(*ring).size) };
+            if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+                return None;
             }
-            let data = unsafe { std::slice::from_raw_parts(self.packet_buf(desc.buf_idx), len) };
-            if !frame_is_deferrable(data) {
-                return Some((occupancy, false));
+
+            let occupancy = Self::ring_occupancy(head, tail, size);
+            total_occupancy = total_occupancy.saturating_add(occupancy);
+            if occupancy == 0 || remaining_inspect == 0 {
+                continue;
             }
-            idx = (idx + 1) & (size - 1);
+
+            let mut idx = tail;
+            let inspect_count = remaining_inspect.min(occupancy as usize) as u32;
+            remaining_inspect = remaining_inspect.saturating_sub(inspect_count as usize);
+            for _ in 0..inspect_count {
+                let desc =
+                    unsafe { ptr::read_volatile(self.packet_lane_tx_packet_desc_slot(meta, idx)) };
+                let len = desc.len as usize;
+                if !Self::packet_lane_buf_idx_is_valid(meta, desc.buf_idx, true)
+                    || len == 0
+                    || len > NET_PACKET_BUF_SIZE
+                {
+                    all_deferrable = false;
+                    break;
+                }
+                let data =
+                    unsafe { std::slice::from_raw_parts(self.packet_buf(desc.buf_idx), len) };
+                if !frame_is_deferrable(data) {
+                    all_deferrable = false;
+                    break;
+                }
+                idx = (idx + 1) & (size - 1);
+            }
         }
 
-        Some((occupancy, true))
+        Some((total_occupancy, all_deferrable))
     }
 
     pub fn drain_packet_tx(&mut self, budget: usize) -> Vec<GuestPacketFrame> {
@@ -952,13 +1131,33 @@ impl NetBackend {
         &mut self,
         frames: impl IntoIterator<Item = &'a [u8]>,
     ) -> PacketRxBatchStats {
+        self.push_packet_rx_batch_to_lane(0, frames)
+    }
+
+    pub fn push_packet_rx_batch_to_lane<'a>(
+        &mut self,
+        lane: usize,
+        frames: impl IntoIterator<Item = &'a [u8]>,
+    ) -> PacketRxBatchStats {
         let mut stats = PacketRxBatchStats::default();
         if !self.enabled || self.mode != VmNetMode::Packet {
             return stats;
         }
 
         let mut frames = frames.into_iter();
-        let ring = self.rx_ring();
+        let Some(meta) = self.packet_lane_meta(lane) else {
+            if let Some(frame) = frames.next() {
+                stats.dropped_frames = 1;
+                stats.dropped_bytes = frame.len() as u64;
+            }
+            self.increment_status_counter(|status| {
+                status.rx_drops = status.rx_drops.saturating_add(stats.dropped_frames);
+                status.last_error = GuestNetError::InvalidArg as u32;
+            });
+            return stats;
+        };
+
+        let ring = self.packet_lane_rx_ring(meta);
         let mut rx_ring_high_water = 0u32;
         let mut rx_truncated = 0u64;
         let mut invalid_ring = false;
@@ -1004,14 +1203,15 @@ impl NetBackend {
             }
 
             let len = frame.len();
-            let buf_idx = NET_RX_PACKET_BASE_IDX + head;
+            let buf_idx = meta.rx_packet_base_idx + head;
             unsafe {
                 core::ptr::copy_nonoverlapping(frame.as_ptr(), self.packet_buf(buf_idx), len);
                 ptr::write_volatile(
-                    self.rx_packet_desc_slot(head),
+                    self.packet_lane_rx_packet_desc_slot(meta, head),
                     NetPacketDesc {
                         buf_idx,
                         len: len as u16,
+                        queue_id: lane as u16,
                         ..NetPacketDesc::empty()
                     },
                 );
@@ -1984,8 +2184,8 @@ impl NetBackend {
 mod tests {
     use super::*;
     use hyperflux_common::{
-        NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_PACKET_BUF_SIZE, NET_REGION_BASE,
-        NET_REGION_SIZE, NetQueueHeader,
+        NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_PACKET_BUF_SIZE, NET_PACKET_LANE_RING_LEN,
+        NET_REGION_BASE, NET_REGION_SIZE, NET_TX_PACKET_SLOTS, NetQueueHeader,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2052,6 +2252,22 @@ mod tests {
         VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2])
     }
 
+    fn packet_lane(backend: &NetBackend, lane: usize) -> NetPacketLane {
+        backend
+            .packet_lane_meta(lane)
+            .expect("packet lane metadata")
+    }
+
+    fn packet_lane_tx_ring(backend: &NetBackend, lane: usize) -> *mut NetQueueHeader {
+        let meta = packet_lane(backend, lane);
+        backend.packet_lane_tx_ring(meta)
+    }
+
+    fn packet_lane_rx_ring(backend: &NetBackend, lane: usize) -> *mut NetQueueHeader {
+        let meta = packet_lane(backend, lane);
+        backend.packet_lane_rx_ring(meta)
+    }
+
     #[test]
     fn test_backend_creation() {
         let mut mem = AlignedMem::new();
@@ -2072,6 +2288,8 @@ mod tests {
 
         assert_eq!(backend.net_mode(), VmNetMode::Packet);
         assert_eq!(header.mode(), NetMode::Packet);
+        assert_eq!(header.packet_lane_count, 1);
+        assert_eq!(header.packet_lane_ring_len as u32, NET_DESC_RING_LEN);
         assert_eq!(config.mode(), NetMode::Packet);
         assert_eq!(config.ipv4, 0x0a00_0002);
         assert_eq!(config.mac, [2, 0, 0, 0, 0, 2]);
@@ -2085,6 +2303,52 @@ mod tests {
             backend.device_profile_snapshot(),
             Some(NetDeviceProfile::new())
         );
+        let lane0 = packet_lane(&backend, 0);
+        assert_eq!(lane0.lane_id, 0);
+        assert_eq!(lane0.ring_len, NET_DESC_RING_LEN);
+        assert_eq!(
+            unsafe { (*packet_lane_tx_ring(&backend, 0)).size },
+            NET_DESC_RING_LEN
+        );
+        assert_eq!(
+            unsafe { (*packet_lane_rx_ring(&backend, 0)).size },
+            NET_DESC_RING_LEN
+        );
+    }
+
+    #[test]
+    fn test_packet_backend_initializes_vcpu_derived_lanes() {
+        let mut mem = AlignedMem::new();
+        let backend = NetBackend::new_with_config_and_vcpus(
+            mem.as_mut_ptr(),
+            mem.len() as u64,
+            packet_net_config(),
+            4,
+        );
+
+        let header = unsafe { ptr::read_volatile(backend.region_header()) };
+        assert_eq!(backend.packet_lane_count(), 4);
+        assert_eq!(header.packet_lane_count, 4);
+        for lane in 0..4 {
+            let meta = packet_lane(&backend, lane);
+            assert_eq!(meta.lane_id as usize, lane);
+            assert_eq!(
+                meta.tx_packet_base_idx,
+                lane as u32 * NET_PACKET_LANE_RING_LEN
+            );
+            assert_eq!(
+                meta.rx_packet_base_idx,
+                hyperflux_common::NET_RX_PACKET_BASE_IDX + lane as u32 * NET_PACKET_LANE_RING_LEN
+            );
+            assert_eq!(
+                unsafe { (*packet_lane_tx_ring(&backend, lane)).size },
+                NET_PACKET_LANE_RING_LEN
+            );
+            assert_eq!(
+                unsafe { (*packet_lane_rx_ring(&backend, lane)).size },
+                NET_PACKET_LANE_RING_LEN
+            );
+        }
     }
 
     #[test]
@@ -2122,20 +2386,26 @@ mod tests {
         let mut backend =
             NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
         let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 1, 2, 3, 4];
+        let lane = packet_lane(&backend, 0);
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
 
         unsafe {
-            ptr::copy_nonoverlapping(payload.as_ptr(), backend.packet_buf(0), payload.len());
+            ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                backend.packet_buf(lane.tx_packet_base_idx),
+                payload.len(),
+            );
             ptr::write_volatile(
-                backend.tx_packet_desc_slot(0),
+                backend.packet_lane_tx_packet_desc_slot(lane, 0),
                 NetPacketDesc {
-                    buf_idx: 0,
+                    buf_idx: lane.tx_packet_base_idx,
                     len: payload.len() as u16,
                     flags: 0x40,
                     queue_id: 3,
                     ..NetPacketDesc::empty()
                 },
             );
-            ptr::write_volatile(&mut (*backend.tx_ring()).head, 1);
+            ptr::write_volatile(&mut (*tx_ring).head, 1);
         }
 
         let frames = backend.drain_packet_tx(8);
@@ -2145,7 +2415,7 @@ mod tests {
         assert_eq!(frames[0].data, payload);
         assert_eq!(frames[0].flags, 0x40);
         assert_eq!(frames[0].queue_id, 3);
-        assert_eq!(unsafe { (*backend.tx_ring()).tail }, 1);
+        assert_eq!(unsafe { (*tx_ring).tail }, 1);
         assert_eq!(status.tx_packets, 1);
         assert_eq!(status.tx_bytes, payload.len() as u64);
         assert_eq!(status.tx_ring_high_water, 1);
@@ -2157,21 +2427,26 @@ mod tests {
         let mut backend =
             NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
         let payload = [0x10, 0x20, 0x30, 0x40];
+        let lane = packet_lane(&backend, 0);
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
 
         unsafe {
-            ptr::copy_nonoverlapping(payload.as_ptr(), backend.packet_buf(0), payload.len());
+            ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                backend.packet_buf(lane.tx_packet_base_idx),
+                payload.len(),
+            );
             ptr::write_volatile(
-                backend.tx_packet_desc_slot(0),
+                backend.packet_lane_tx_packet_desc_slot(lane, 0),
                 NetPacketDesc {
-                    buf_idx: 0,
+                    buf_idx: lane.tx_packet_base_idx,
                     len: payload.len() as u16,
                     ..NetPacketDesc::empty()
                 },
             );
-            ptr::write_volatile(&mut (*backend.tx_ring()).head, 1);
+            ptr::write_volatile(&mut (*tx_ring).head, 1);
         }
 
-        let tx_ring = backend.tx_ring();
         let stats = backend.drain_packet_tx_borrowed(8, |frames| {
             assert_eq!(unsafe { (*tx_ring).tail }, 0);
             assert_eq!(frames.len(), 1);
@@ -2179,7 +2454,7 @@ mod tests {
         });
 
         assert_eq!(stats.frames, 1);
-        assert_eq!(unsafe { (*backend.tx_ring()).tail }, 1);
+        assert_eq!(unsafe { (*tx_ring).tail }, 1);
     }
 
     #[test]
@@ -2187,22 +2462,23 @@ mod tests {
         let mut mem = AlignedMem::new();
         let backend =
             NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
 
         assert_eq!(backend.packet_tx_occupancy_snapshot(), Some(0));
 
         unsafe {
-            ptr::write_volatile(&mut (*backend.tx_ring()).head, 3);
+            ptr::write_volatile(&mut (*tx_ring).head, 3);
         }
         assert_eq!(backend.packet_tx_occupancy_snapshot(), Some(3));
 
         unsafe {
-            ptr::write_volatile(&mut (*backend.tx_ring()).tail, 1);
+            ptr::write_volatile(&mut (*tx_ring).tail, 1);
         }
         assert_eq!(backend.packet_tx_occupancy_snapshot(), Some(2));
 
         unsafe {
-            ptr::write_volatile(&mut (*backend.tx_ring()).head, 1);
-            ptr::write_volatile(&mut (*backend.tx_ring()).tail, 3);
+            ptr::write_volatile(&mut (*tx_ring).head, 1);
+            ptr::write_volatile(&mut (*tx_ring).tail, 3);
         }
         assert_eq!(
             backend.packet_tx_occupancy_snapshot(),
@@ -2210,7 +2486,7 @@ mod tests {
         );
 
         unsafe {
-            ptr::write_volatile(&mut (*backend.tx_ring()).size, 3);
+            ptr::write_volatile(&mut (*tx_ring).size, 3);
         }
         assert_eq!(backend.packet_tx_occupancy_snapshot(), None);
     }
@@ -2221,18 +2497,24 @@ mod tests {
         let backend =
             NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
         let payload = [0xde, 0xad, 0xbe, 0xef];
+        let lane = packet_lane(&backend, 0);
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
 
         unsafe {
-            ptr::copy_nonoverlapping(payload.as_ptr(), backend.packet_buf(0), payload.len());
+            ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                backend.packet_buf(lane.tx_packet_base_idx),
+                payload.len(),
+            );
             ptr::write_volatile(
-                backend.tx_packet_desc_slot(0),
+                backend.packet_lane_tx_packet_desc_slot(lane, 0),
                 NetPacketDesc {
-                    buf_idx: 0,
+                    buf_idx: lane.tx_packet_base_idx,
                     len: payload.len() as u16,
                     ..NetPacketDesc::empty()
                 },
             );
-            ptr::write_volatile(&mut (*backend.tx_ring()).head, 1);
+            ptr::write_volatile(&mut (*tx_ring).head, 1);
         }
 
         assert_eq!(
@@ -2246,7 +2528,7 @@ mod tests {
 
         unsafe {
             ptr::write_volatile(
-                backend.tx_packet_desc_slot(0),
+                backend.packet_lane_tx_packet_desc_slot(lane, 0),
                 NetPacketDesc {
                     buf_idx: NET_TX_PACKET_SLOTS,
                     len: payload.len() as u16,
@@ -2265,24 +2547,26 @@ mod tests {
         let mut mem = AlignedMem::new();
         let mut backend =
             NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let lane = packet_lane(&backend, 0);
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
 
         unsafe {
             ptr::write_volatile(
-                backend.tx_packet_desc_slot(0),
+                backend.packet_lane_tx_packet_desc_slot(lane, 0),
                 NetPacketDesc {
                     buf_idx: NET_TX_PACKET_SLOTS,
                     len: 64,
                     ..NetPacketDesc::empty()
                 },
             );
-            ptr::write_volatile(&mut (*backend.tx_ring()).head, 1);
+            ptr::write_volatile(&mut (*tx_ring).head, 1);
         }
 
         let frames = backend.drain_packet_tx(8);
         let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
 
         assert!(frames.is_empty());
-        assert_eq!(unsafe { (*backend.tx_ring()).tail }, 1);
+        assert_eq!(unsafe { (*tx_ring).tail }, 1);
         assert_eq!(status.tx_packets, 0);
         assert_eq!(status.tx_drops, 1);
         assert_eq!(status.tx_invalid_desc, 1);
@@ -2300,14 +2584,16 @@ mod tests {
 
         assert!(backend.push_packet_rx(&payload));
 
-        let desc = unsafe { ptr::read_volatile(backend.rx_packet_desc_slot(0)) };
+        let lane = packet_lane(&backend, 0);
+        let rx_ring = packet_lane_rx_ring(&backend, 0);
+        let desc = unsafe { ptr::read_volatile(backend.packet_lane_rx_packet_desc_slot(lane, 0)) };
         let data = unsafe {
             std::slice::from_raw_parts(backend.packet_buf(desc.buf_idx), desc.len as usize)
         };
         let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
 
-        assert_eq!(unsafe { (*backend.rx_ring()).head }, 1);
-        assert_eq!(desc.buf_idx, NET_RX_PACKET_BASE_IDX);
+        assert_eq!(unsafe { (*rx_ring).head }, 1);
+        assert_eq!(desc.buf_idx, lane.rx_packet_base_idx);
         assert_eq!(data, payload);
         assert_eq!(status.rx_packets, 1);
         assert_eq!(status.rx_bytes, payload.len() as u64);
@@ -2321,13 +2607,14 @@ mod tests {
             NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
         let first = [1u8, 2, 3, 4];
         let second = [5u8, 6, 7, 8, 9];
+        let rx_ring = packet_lane_rx_ring(&backend, 0);
 
         let stats = backend.push_packet_rx_batch([first.as_slice(), second.as_slice()]);
         let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
 
         assert_eq!(stats.delivered_frames, 2);
         assert_eq!(stats.delivered_bytes, (first.len() + second.len()) as u64);
-        assert_eq!(unsafe { (*backend.rx_ring()).head }, 2);
+        assert_eq!(unsafe { (*rx_ring).head }, 2);
         assert_eq!(status.rx_packets, 2);
         assert_eq!(status.rx_bytes, (first.len() + second.len()) as u64);
         assert_eq!(status.rx_ring_high_water, 2);
@@ -2351,10 +2638,11 @@ mod tests {
         let mut mem = AlignedMem::new();
         let mut backend =
             NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let rx_ring = packet_lane_rx_ring(&backend, 0);
 
         unsafe {
-            ptr::write_volatile(&mut (*backend.rx_ring()).head, 0);
-            ptr::write_volatile(&mut (*backend.rx_ring()).tail, 1);
+            ptr::write_volatile(&mut (*rx_ring).head, 0);
+            ptr::write_volatile(&mut (*rx_ring).tail, 1);
         }
 
         assert!(!backend.push_packet_rx(&[1, 2, 3, 4]));
@@ -2372,7 +2660,7 @@ mod tests {
 
         assert!(!backend.push_packet_rx(&payload));
         let status = unsafe { ptr::read_volatile(backend.device_status_ptr()) };
-        assert_eq!(unsafe { (*backend.rx_ring()).head }, 0);
+        assert_eq!(unsafe { (*packet_lane_rx_ring(&backend, 0)).head }, 0);
         assert_eq!(status.rx_drops, 1);
         assert_eq!(status.rx_truncated, 1);
         assert_eq!(status.last_error, GuestNetError::InvalidArg as u32);

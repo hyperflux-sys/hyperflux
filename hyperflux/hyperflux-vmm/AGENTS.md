@@ -102,7 +102,7 @@ Individual vCPU wrapper.
 - `setup_long_mode(pml4, rip, rsp)` - Configure x86_64 long mode
 - `run()` - Execute until VM exit
 - `inject_forced_preempt_interrupt()` / `request_interrupt_window()` / `interrupt_window_ready()` - Host-side async forced-preempt injection helpers for loaded donor reclaim
-- Each vCPU gets a separate boot stack (4KB, grows downward from `STACK_TOP`)
+- Each vCPU gets a separate boot stack (16KB, grows downward from `STACK_TOP`)
 
 ### ForcedPreemption (vcpu.rs)
 Per-vCPU pending-bit helper used by host vCPU threads to stage and inject the guest forced-preempt vector before re-entering `KVM_RUN`.

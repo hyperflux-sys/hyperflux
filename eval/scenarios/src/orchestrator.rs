@@ -153,6 +153,7 @@ pub struct Orchestrator {
 pub struct PacketNetRunConfig {
     pub base_octet: u8,
     pub profile: bool,
+    pub lanes: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -269,9 +270,17 @@ impl Orchestrator {
     /// backend, so [`run`] rejects this mode unless `with_external_daemon`
     /// was also supplied.
     pub fn with_packet_net_profile(mut self, base_octet: u8) -> Self {
+        let lanes = std::env::var("HF_PACKET_WORKLOAD_LANES")
+            .ok()
+            .or_else(|| std::env::var("HYPERFLUX_PACKET_LANES").ok())
+            .or_else(|| std::env::var("HF_PACKET_WORKLOAD_SHARDS").ok())
+            .or_else(|| std::env::var("HYPERFLUX_PACKET_SHARDS").ok())
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|count| *count > 0);
         self.packet_net = Some(PacketNetRunConfig {
             base_octet,
             profile: true,
+            lanes,
         });
         self
     }
@@ -772,6 +781,7 @@ fn run_full_drivers(
             duration,
             packet_assignment.as_ref(),
             packet_net.is_some_and(|cfg| cfg.profile),
+            packet_net.and_then(|cfg| cfg.lanes),
         )?;
         vm_id_mappings.push(snapshot::vm_id_mapping(
             vm.id.clone(),
@@ -915,6 +925,7 @@ fn maybe_create_and_boot(
     duration: Duration,
     packet_assignment: Option<&PacketVmAssignment>,
     packet_profile: bool,
+    packet_lanes: Option<usize>,
 ) -> Result<Option<usize>, OrchestratorError> {
     // Build a probe context carrying the scenario duration. Adapters
     // that need to size a `run.cfg` to the scenario (TPC-H) key on
@@ -1009,6 +1020,9 @@ fn maybe_create_and_boot(
     let mut env = Vec::new();
     if packet_profile {
         env.push(("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()));
+    }
+    if let Some(lanes) = packet_lanes {
+        env.push(("HYPERFLUX_PACKET_LANES".to_string(), lanes.to_string()));
     }
     if let Some(assignment) = packet_assignment {
         env.push((
@@ -1123,9 +1137,13 @@ fn write_packet_workload_verdict(paths: &SnapshotPaths, before: &ApiResponse, af
     let after = after.data.as_ref().unwrap_or(&serde_json::Value::Null);
     let delta = packet_workload_delta(before, after);
     let classification = classify_packet_workload_delta(&delta);
+    let runtime_progress_pressure = packet_runtime_progress_pressure(&delta);
+    let global_stack_owner_pressure = packet_global_stack_owner_pressure(&delta);
     let value = serde_json::json!({
         "classification": classification,
         "clean": classification == "clean",
+        "runtime_progress_pressure": runtime_progress_pressure,
+        "global_stack_owner_pressure": global_stack_owner_pressure,
         "stop_signal": if classification == "clean" {
             "workload Packet counters are clean; no tuning matrix required for this run"
         } else {
@@ -1135,7 +1153,7 @@ fn write_packet_workload_verdict(paths: &SnapshotPaths, before: &ApiResponse, af
         "notes": [
             "This verdict is counter-based. It does not judge workload latency or throughput.",
             "network-limited means Packet drops, guest TX-ring-full, or DPDK partial/unsent TX was observed.",
-            "guest-runtime-limited means clean host/DPDK counters but guest Packet progress budget exhaustion was observed."
+            "runtime_progress_pressure records guest Packet progress budget use; it is diagnostic pressure, not a hard failure without drops, TX-ring-full, DPDK TX pressure, or workload failure."
         ],
     });
 
@@ -1203,6 +1221,11 @@ fn packet_workload_delta(
         "rx_frames_consumed",
         "tx_frames_published",
         "tx_token_ring_full",
+        "rx_dispatch_calls",
+        "rx_dispatch_frames",
+        "rx_dispatch_drops",
+        "rx_dispatch_contention",
+        "rx_dispatch_arp_fanout",
         "recv_waits",
         "send_waits",
         "try_recv_would_block",
@@ -1267,16 +1290,23 @@ fn classify_packet_workload_delta(delta: &serde_json::Value) -> &'static str {
         || dpdk["tx_unsent_frames"].as_u64().unwrap_or(0) > 0
     {
         "network-limited"
-    } else if guest["poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
-        || guest["active_poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
-        || guest["softirq_budget_exhausted"].as_u64().unwrap_or(0) > 0
-    {
-        "guest-runtime-limited"
-    } else if guest["softirq_owner_contention"].as_u64().unwrap_or(0) > 0 {
-        "global-stack-owner"
     } else {
         "clean"
     }
+}
+
+fn packet_runtime_progress_pressure(delta: &serde_json::Value) -> bool {
+    let guest = &delta["guest_profile"];
+    guest["poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
+        || guest["active_poll_budget_exhausted"].as_u64().unwrap_or(0) > 0
+        || guest["softirq_budget_exhausted"].as_u64().unwrap_or(0) > 0
+}
+
+fn packet_global_stack_owner_pressure(delta: &serde_json::Value) -> bool {
+    delta["guest_profile"]["softirq_owner_contention"]
+        .as_u64()
+        .unwrap_or(0)
+        > 0
 }
 
 fn info_stat(info: &serde_json::Value, section: &str, key: &str) -> u64 {
