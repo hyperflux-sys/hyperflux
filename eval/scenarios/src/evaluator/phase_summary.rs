@@ -49,11 +49,18 @@ struct PhaseSummary {
 #[derive(Debug, Default, Serialize)]
 struct LcSummary {
     samples: u64,
+    scheduled: u64,
+    sent: u64,
+    matched: u64,
+    emitted: u64,
     p50_rtt_ns: Option<u64>,
     p99_rtt_ns: Option<u64>,
     p999_rtt_ns: Option<u64>,
     max_rtt_ns: Option<u64>,
     late_dropped: u64,
+    in_flight: u64,
+    matched_unemitted: u64,
+    unaccounted: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -79,7 +86,15 @@ struct HarvestSummary {
 #[derive(Debug, Default)]
 struct PhaseAccumulator {
     lc_rtt_ns: Vec<u64>,
+    lc_driver_observed: bool,
+    lc_scheduled: u64,
+    lc_sent: u64,
+    lc_matched: u64,
+    lc_emitted: u64,
     lc_late_dropped: u64,
+    lc_in_flight: u64,
+    lc_matched_unemitted: u64,
+    lc_unaccounted: u64,
     be_samples: u64,
     core_samples: BTreeMap<u32, Vec<u32>>,
     harvest_total: u64,
@@ -180,6 +195,37 @@ fn scan_lc_driver_summaries(
         let bytes = fs::read(entry.path())?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if let Some(phase_stats) = value.get("phase_stats").and_then(|v| v.as_object()) {
+            for (phase_name, stats) in phase_stats {
+                let Some(stats) = stats.as_object() else {
+                    continue;
+                };
+                let Some(idx) = phases.iter().position(|phase| phase.name == *phase_name) else {
+                    continue;
+                };
+                let acc = &mut accumulators[idx];
+                acc.lc_driver_observed = true;
+                acc.lc_scheduled = acc
+                    .lc_scheduled
+                    .saturating_add(json_u64(stats, "scheduled"));
+                acc.lc_sent = acc.lc_sent.saturating_add(json_u64(stats, "sent"));
+                acc.lc_matched = acc.lc_matched.saturating_add(json_u64(stats, "matched"));
+                acc.lc_emitted = acc.lc_emitted.saturating_add(json_u64(stats, "emitted"));
+                acc.lc_late_dropped = acc
+                    .lc_late_dropped
+                    .saturating_add(json_u64(stats, "late_dropped"));
+                acc.lc_in_flight = acc
+                    .lc_in_flight
+                    .saturating_add(json_u64(stats, "in_flight"));
+                acc.lc_matched_unemitted = acc
+                    .lc_matched_unemitted
+                    .saturating_add(json_u64(stats, "matched_unemitted"));
+                acc.lc_unaccounted = acc
+                    .lc_unaccounted
+                    .saturating_add(json_u64(stats, "unaccounted"));
+            }
+            continue;
+        }
         let Some(by_phase) = value
             .get("late_dropped_by_phase")
             .and_then(|v| v.as_object())
@@ -197,6 +243,10 @@ fn scan_lc_driver_summaries(
         }
     }
     Ok(())
+}
+
+fn json_u64(object: &serde_json::Map<String, Value>, key: &str) -> u64 {
+    object.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
 fn bin_workload_metric(
@@ -305,6 +355,20 @@ fn summarize_phase(phase: &ManifestPhaseWindow, accumulator: PhaseAccumulator) -
     let duration_s =
         (phase.end_offset_ns.saturating_sub(phase.start_offset_ns) as f64) / 1_000_000_000.0;
     let mut lc = summarize_lc(accumulator.lc_rtt_ns);
+    if accumulator.lc_driver_observed {
+        // The LC driver owns phase membership because it creates the
+        // schedule from wall-clock offsets. TSC-binned telemetry remains
+        // the latency source, but counts come from driver accounting to
+        // avoid phase-boundary rounding artifacts like "negative missing".
+        lc.samples = accumulator.lc_emitted;
+        lc.scheduled = accumulator.lc_scheduled;
+        lc.sent = accumulator.lc_sent;
+        lc.matched = accumulator.lc_matched;
+        lc.emitted = accumulator.lc_emitted;
+        lc.in_flight = accumulator.lc_in_flight;
+        lc.matched_unemitted = accumulator.lc_matched_unemitted;
+        lc.unaccounted = accumulator.lc_unaccounted;
+    }
     lc.late_dropped = accumulator.lc_late_dropped;
 
     let allocations = accumulator
@@ -364,11 +428,18 @@ fn summarize_lc(mut samples: Vec<u64>) -> LcSummary {
     samples.sort_unstable();
     LcSummary {
         samples: samples.len() as u64,
+        scheduled: 0,
+        sent: 0,
+        matched: 0,
+        emitted: samples.len() as u64,
         p50_rtt_ns: percentile(&samples, 0.50),
         p99_rtt_ns: percentile(&samples, 0.99),
         p999_rtt_ns: percentile(&samples, 0.999),
         max_rtt_ns: samples.last().copied(),
         late_dropped: 0,
+        in_flight: 0,
+        matched_unemitted: 0,
+        unaccounted: 0,
     }
 }
 
@@ -385,8 +456,8 @@ fn percentile(samples: &[u64], q: f64) -> Option<u64> {
 fn render_markdown(file: &PhaseSummaryFile) -> String {
     let mut out = String::new();
     out.push_str("# Phase Summary\n\n");
-    out.push_str("| phase | measured | pressure | lc_qps | lc_samples | lc_p99_ns | lc_p999_ns | be_qps | harvest_real | harvest_stranded | avg/max cores |\n");
-    out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+    out.push_str("| phase | measured | pressure | lc_qps | lc_scheduled | lc_emitted | lc_late | lc_in_flight | lc_unaccounted | lc_p99_ns | lc_p999_ns | be_qps | harvest_real | harvest_stranded | avg/max cores |\n");
+    out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
     for phase in &file.phases {
         let cores = phase
             .allocations
@@ -400,12 +471,16 @@ fn render_markdown(file: &PhaseSummaryFile) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "| {} | {} | {} | {:.0} | {} | {} | {} | {:.2} | {} | {} | {} |\n",
+            "| {} | {} | {} | {:.0} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {} | {} | {} |\n",
             phase.name,
             phase.measured,
             phase.lc_pressure,
             phase.lc_rate_qps.unwrap_or(0.0),
+            phase.lc.scheduled,
             phase.lc.samples,
+            phase.lc.late_dropped,
+            phase.lc.in_flight,
+            phase.lc.unaccounted,
             opt_u64(phase.lc.p99_rtt_ns),
             opt_u64(phase.lc.p999_rtt_ns),
             phase.be.throughput_qps,
@@ -499,17 +574,37 @@ mod tests {
         .unwrap();
         fs::write(
             dir.join("raw").join("lc-driver-summary-lc.json"),
-            r#"{"late_dropped_by_phase":{"measured":3}}"#,
+            r#"{
+                "late_dropped_by_phase":{"measured":99},
+                "phase_stats":{
+                    "measured":{
+                        "scheduled":4,
+                        "sent":3,
+                        "matched":2,
+                        "emitted":2,
+                        "late_dropped":1,
+                        "in_flight":1,
+                        "matched_unemitted":0,
+                        "unaccounted":0
+                    }
+                }
+            }"#,
         )
         .unwrap();
 
         let (json, _md) = write_phase_summary(&dir).unwrap().expect("phase summary");
         let parsed: Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
         assert_eq!(parsed["phases"][0]["harvests"]["real"], 1);
-        assert_eq!(parsed["phases"][1]["lc"]["samples"], 1);
+        assert_eq!(parsed["phases"][1]["lc"]["samples"], 2);
+        assert_eq!(parsed["phases"][1]["lc"]["scheduled"], 4);
+        assert_eq!(parsed["phases"][1]["lc"]["sent"], 3);
+        assert_eq!(parsed["phases"][1]["lc"]["matched"], 2);
+        assert_eq!(parsed["phases"][1]["lc"]["emitted"], 2);
         assert_eq!(parsed["phases"][1]["lc"]["p99_rtt_ns"], 77);
         assert_eq!(parsed["phases"][1]["be"]["samples"], 1);
-        assert_eq!(parsed["phases"][1]["lc"]["late_dropped"], 3);
+        assert_eq!(parsed["phases"][1]["lc"]["late_dropped"], 1);
+        assert_eq!(parsed["phases"][1]["lc"]["in_flight"], 1);
+        assert_eq!(parsed["phases"][1]["lc"]["unaccounted"], 0);
         assert_eq!(
             parsed["phases"][1]["allocations"]["2"]["max_active_cores"],
             3

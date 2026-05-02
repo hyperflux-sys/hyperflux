@@ -730,22 +730,24 @@ impl WarmPool {
     /// - **Tier 1**: Smallest watermark >= requested_size (zero additional EPT faults)
     /// - **Tier 2**: Largest watermark < requested_size (partial EPT coverage)
     /// - **Tier 3**: Returns None — caller must create a cold VM
-    pub fn acquire(&mut self, requested_size: u64) -> Option<WarmVmShell> {
+    pub fn acquire(&mut self, requested_size: u64, requested_vcpus: usize) -> Option<WarmVmShell> {
         if self.shells.is_empty() {
             return None;
         }
 
         // Tier 1: smallest watermark >= requested_size (best-fit)
         // Shells are sorted ascending by watermark, so find the first >= requested.
-        if let Some(idx) = self
-            .shells
-            .iter()
-            .position(|s| s.warm_watermark >= requested_size)
-        {
+        if let Some(idx) = self.shells.iter().position(|s| {
+            s.warm_watermark >= requested_size
+                && requested_size <= s.vm.memory().memory_size
+                && requested_vcpus <= s.max_vcpus
+        }) {
             debug!(
                 tier = 1,
                 watermark = %format!("{:#x}", self.shells[idx].warm_watermark),
                 requested = %format!("{:#x}", requested_size),
+                requested_vcpus,
+                shell_max_vcpus = self.shells[idx].max_vcpus,
                 "Warm pool hit: exact or over-provisioned shell"
             );
             return Some(self.shells.remove(idx));
@@ -754,12 +756,15 @@ impl WarmPool {
         // Tier 2: largest watermark < requested_size
         // All shells have watermark < requested (otherwise Tier 1 would have matched).
         // Take the last one (highest watermark) for maximum EPT coverage.
-        if !self.shells.is_empty() {
-            let idx = self.shells.len() - 1;
+        if let Some(idx) = self.shells.iter().rposition(|s| {
+            requested_size <= s.vm.memory().memory_size && requested_vcpus <= s.max_vcpus
+        }) {
             debug!(
                 tier = 2,
                 watermark = %format!("{:#x}", self.shells[idx].warm_watermark),
                 requested = %format!("{:#x}", requested_size),
+                requested_vcpus,
+                shell_max_vcpus = self.shells[idx].max_vcpus,
                 "Warm pool partial hit: largest available shell"
             );
             return Some(self.shells.remove(idx));
@@ -867,7 +872,7 @@ mod tests {
     #[test]
     fn test_tier1_smallest_sufficient_watermark() {
         let mut pool = mock_pool_with_watermarks(&[32 * MB, 64 * MB, 128 * MB]);
-        let shell = pool.acquire(32 * MB).expect("should get Tier 1 hit");
+        let shell = pool.acquire(32 * MB, 1).expect("should get Tier 1 hit");
         assert_eq!(shell.warm_watermark, 32 * MB);
         // 64MB and 128MB shells preserved for larger requests
         assert_eq!(pool.len(), 2);
@@ -877,7 +882,7 @@ mod tests {
     #[test]
     fn test_tier1_picks_smallest_over_provisioned() {
         let mut pool = mock_pool_with_watermarks(&[64 * MB, 128 * MB]);
-        let shell = pool.acquire(50 * MB).expect("should get Tier 1 hit");
+        let shell = pool.acquire(50 * MB, 1).expect("should get Tier 1 hit");
         assert_eq!(shell.warm_watermark, 64 * MB);
     }
 
@@ -885,7 +890,7 @@ mod tests {
     #[test]
     fn test_tier2_largest_watermark_fallback() {
         let mut pool = mock_pool_with_watermarks(&[32 * MB, 64 * MB]);
-        let shell = pool.acquire(128 * MB).expect("should get Tier 2 hit");
+        let shell = pool.acquire(128 * MB, 1).expect("should get Tier 2 hit");
         assert_eq!(shell.warm_watermark, 64 * MB);
     }
 
@@ -893,7 +898,14 @@ mod tests {
     #[test]
     fn test_tier3_cold_fallback() {
         let mut pool = mock_pool_with_watermarks(&[]);
-        assert!(pool.acquire(32 * MB).is_none());
+        assert!(pool.acquire(32 * MB, 1).is_none());
+    }
+
+    #[test]
+    fn test_acquire_rejects_shell_with_insufficient_vcpu_capacity() {
+        let mut pool = mock_pool_with_watermarks(&[64 * MB]);
+        assert!(pool.acquire(32 * MB, 2).is_none());
+        assert_eq!(pool.len(), 1, "undersized shell must remain available");
     }
 
     /// Watermark monotonically increases on release.
@@ -904,7 +916,7 @@ mod tests {
         pool.release(shell, 64 * MB);
         assert_eq!(pool.shells[0].warm_watermark, 64 * MB);
 
-        let shell = pool.acquire(32 * MB).unwrap();
+        let shell = pool.acquire(32 * MB, 1).unwrap();
         assert_eq!(shell.warm_watermark, 64 * MB);
         // Release with smaller served_size — watermark stays at 64MB
         pool.release(shell, 32 * MB);
@@ -944,7 +956,7 @@ mod tests {
         // Create a minimal real VM for testing
         let config = VmConfig {
             num_vcpus: 1,
-            memory_size: 0x800000, // 8MB minimum
+            memory_size: 256 * MB,
             host_tsc: HostTscSource::Fixed(HostTscKHz::new(TEST_TSC_KHZ).unwrap()),
             ..VmConfig::default()
         };

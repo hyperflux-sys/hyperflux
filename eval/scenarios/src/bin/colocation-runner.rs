@@ -13,11 +13,19 @@
 //!     --config eval/scenarios/colocation-canonical-short.json \
 //!     --workload-noop
 //!
-//! # Full run (requires the real workload adapters):
+//! # Full Packet run (default; requires external Fluxion with AF_PACKET):
 //! cargo run --manifest-path eval/scenarios/Cargo.toml --release \
 //!     --bin colocation-runner -- \
 //!     --config eval/scenarios/colocation-canonical.json \
-//!     --actuation affinity --lc-pattern a
+//!     --actuation affinity --lc-pattern a \
+//!     --fluxion-socket /tmp/fluxion.sock
+//!
+//! # Legacy HostSocket proxy run, for explicit compatibility ablations only:
+//! cargo run --manifest-path eval/scenarios/Cargo.toml --release \
+//!     --bin colocation-runner -- \
+//!     --config eval/scenarios/colocation-canonical.json \
+//!     --actuation affinity --lc-pattern a \
+//!     --net-mode host-socket
 //! ```
 
 use std::path::PathBuf;
@@ -76,9 +84,15 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     fluxion_socket: Option<PathBuf>,
 
-    /// Boot workload VMs with Packet networking and enable guest Packet
-    /// profiling counters. Requires `--fluxion-socket` pointed at an
-    /// external Fluxion daemon started with an AF_PACKET backend.
+    /// Network backend for workload VMs. Packet is the default and
+    /// requires `--fluxion-socket` pointed at an external Fluxion daemon
+    /// with AF_PACKET enabled. `host-socket` is the legacy proxy path and
+    /// should only be used for explicit compatibility ablations.
+    #[arg(long, value_enum, default_value = "packet")]
+    net_mode: NetModeArg,
+
+    /// Deprecated alias for the default Packet mode. Kept so older scripts
+    /// fail less abruptly; use `--net-mode packet` instead.
     #[arg(long)]
     packet_net_profile: bool,
 
@@ -121,6 +135,12 @@ impl From<LcPatternArg> for LcPattern {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum NetModeArg {
+    Packet,
+    HostSocket,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -158,12 +178,16 @@ fn main() -> ExitCode {
         );
         orch = orch.with_external_daemon(socket);
     }
-    if cli.packet_net_profile {
+    let use_packet_net = cli.packet_net_profile || cli.net_mode == NetModeArg::Packet;
+    if use_packet_net {
         eprintln!(
-            "[colocation-runner] packet workload profile mode: base_ip=10.77.0.{}",
+            "[colocation-runner] packet workload networking: base_ip=10.77.0.{}",
             cli.packet_net_base_octet
         );
         orch = orch.with_packet_net_profile(cli.packet_net_base_octet);
+    } else {
+        eprintln!("[colocation-runner] legacy HostSocket workload networking selected");
+        orch = orch.with_host_socket_net();
     }
 
     match orch.run() {

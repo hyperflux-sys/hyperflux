@@ -62,7 +62,8 @@ Provides common definitions for memory layout, page table structures, control pl
 | 32     | `config_base`        | Boot config region base address                     |
 | 40     | `config_len`         | Bytes of valid boot config payload                  |
 | 44     | `flags`              | Boot-info / config flags                            |
-| 48     | `reserved`           | 16-byte reserved budget                             |
+| 48     | `net_region_base`    | Explicit dynamic net-tail base when `HAS_NET_LAYOUT` is set |
+| 56     | `net_region_size`    | Explicit dynamic net-tail size when `HAS_NET_LAYOUT` is set |
 
 **Boot config payload**:
 - `BootConfigHeader` (64 bytes, cache-line aligned)
@@ -74,18 +75,20 @@ Provides common definitions for memory layout, page table structures, control pl
 **Functions:**
 - `stack_pd_count(memory_size)` - Number of PD entries reserved for stacks (25% of memory)
 - `stack_pd_boundary(memory_size)` - Address where the stack PD region ends (LOW-ish)
-- `net_region_base(memory_size)` - Base address of the net region (= `memory_size - NET_REGION_SIZE`)
+- `net_region_base(memory_size)` - Conservative 64-lane max-tail base
+- `net_region_base_for_size(memory_size, net_region_size)` - Dynamic net-tail base from the VMM-provided layout
 - `stack_pt_index(stack_pd_idx)` - Address of the 4KB page table for a given stack PD entry
 - `heap_pool_start(memory_size)` - Address where the heap begins (= `stack_pd_boundary()`)
-- `heap_pool_end(memory_size)` - Returns `net_region_base(memory_size)`, the top of the heap (below net region)
+- `heap_pool_end(memory_size)` - Conservative max-tail heap end; runtime guests use `BootInfo.net_region_base`
 
 ### Addresses Table (64MB Memory)
 
 | Region          | Start Address | End Address  | Size   |
 | --------------- | ------------- | ------------ | ------ |
 | Stacks          | 0x200000      | 0x1200000    | 16MB   |
-| Heap            | 0x1200000     | 0x2E00000    | 28MB   |
-| Network         | 0x2E00000     | 0x4000000    | 18MB   |
+| Heap (4 Packet lanes) | 0x1200000 | 0x3E00000 | 44MB   |
+| Network (4 Packet lanes) | 0x3E00000 | 0x4000000 | 2MB |
+| Network (64 Packet lanes) | 0x2E00000 | 0x4000000 | 18MB |
 
 ### Page Table Entries (vmem.rs)
 
@@ -157,7 +160,7 @@ Provides common definitions for memory layout, page table structures, control pl
 
 Shared types for the queue-group networking ABI between FluxOS (guest) and the host reactor / packet service. `Packet` is the Ethernet-frame ABI where FluxOS owns IP, ARP, TCP state, retransmission, and socket buffers. `HostSocket` remains as a host-backed local test/dev backend.
 
-**Memory layout** (within the 18MB net region):
+**Memory layout** (within the dynamic net tail):
 - `NetRegionHeader` at offset `0x0000`
 - `NetDeviceConfig` / `NetDeviceStatus` for mode, static IPv4/MAC/MTU, and packet counters
 - `NetWakeInterest` and `NetDeviceProfile` for Packet wait interest and opt-in guest progress profiling
@@ -166,11 +169,13 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - TX/RX queues (`NetQueueHeader` + `NetDesc[256]`) for `HostSocket`
 - `NetConnEntry[256]` host-owned connection table
 - Packet lane table (`NetPacketLane[64]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[64]` each)
-- packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers
+- packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers, sized from the VM's active Packet lane count and rounded to a 2MB boundary
 
 **Constants:**
-- `NET_ABI_VERSION = 7`
-- `NET_REGION_SIZE = 18MB`
+- `NET_ABI_VERSION = 8`
+- `NET_REGION_MAX_SIZE = 18MB` for 64 lanes
+- `NET_REGION_MIN_SIZE = 2MB` for small lane counts
+- `net_region_size_for_lanes(lanes)` computes the dynamic tail size
 - `NET_PACKET_MAX_LANES = 64`
 - `NET_PACKET_LANE_RING_LEN = 64`
 - `NET_DESC_RING_LEN = 256`

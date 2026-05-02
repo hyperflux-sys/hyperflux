@@ -89,6 +89,7 @@ use std::time::{Duration, Instant};
 
 use eval_lc_common::{RequestSample, poisson_intervals};
 use hyperflux_common::telemetry::{WorkloadMetric, WorkloadMetricSink};
+use serde::Serialize;
 
 use crate::config::{EffectivePhasePlan, LcPattern, LoadShape, VmConfig, WorkloadKind};
 use crate::workloads::{Workload, WorkloadContext, WorkloadError};
@@ -270,6 +271,7 @@ impl LcWorkload {
         let total_emitted = std::sync::atomic::AtomicU64::new(0);
         let total_dropped_late = std::sync::atomic::AtomicU64::new(0);
         let late_drops_by_phase: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+        let phase_stats = init_lc_phase_stats(&ctx.phase_plan, schedule);
         let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (sample_tx, sample_rx) = mpsc::channel::<RequestSample>();
 
@@ -297,6 +299,7 @@ impl LcWorkload {
                 let first_error_t = Arc::clone(&first_error);
                 let late_drops_by_phase_t = &late_drops_by_phase;
                 let total_dropped_late_t = &total_dropped_late;
+                let phase_stats_t = Arc::clone(&phase_stats);
                 scope.spawn(move || {
                     pattern_c_writer(
                         conn_idx,
@@ -310,6 +313,7 @@ impl LcWorkload {
                         shared_t,
                         total_dropped_late_t,
                         late_drops_by_phase_t,
+                        phase_stats_t,
                         first_error_t,
                     );
                 });
@@ -319,6 +323,7 @@ impl LcWorkload {
                 let sink_t = sink.clone();
                 let sample_tx_t = sample_tx.clone();
                 let total_emitted_t = &total_emitted;
+                let phase_stats_t = Arc::clone(&phase_stats);
                 scope.spawn(move || {
                     pattern_c_reader(
                         conn_idx,
@@ -327,6 +332,7 @@ impl LcWorkload {
                         sink_t,
                         sample_tx_t,
                         total_emitted_t,
+                        phase_stats_t,
                         driver_start,
                         first_error_t,
                     );
@@ -376,6 +382,7 @@ impl LcWorkload {
             emitted,
             dropped_late,
             &late_dropped_by_phase,
+            &finalize_lc_phase_stats(&phase_stats),
             Some(serde_json::json!({
                 "pattern_c_sent": total_sent,
                 "pattern_c_matched_replies": total_matched,
@@ -432,12 +439,36 @@ const PERSISTENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(200);
 const PATTERN_C_REPLY_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PatternCSubmit {
     host_submit_ns: u64,
     host_submit_tsc: u64,
     rtt_start: Instant,
+    phase_name: String,
 }
+
+#[derive(Clone, Default, Serialize)]
+struct LcPhaseRuntimeStats {
+    scheduled: u64,
+    sent: u64,
+    matched: u64,
+    emitted: u64,
+    late_dropped: u64,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct LcPhaseSummaryStats {
+    scheduled: u64,
+    sent: u64,
+    matched: u64,
+    emitted: u64,
+    late_dropped: u64,
+    in_flight: u64,
+    matched_unemitted: u64,
+    unaccounted: u64,
+}
+
+type LcPhaseStats = Arc<Mutex<BTreeMap<String, LcPhaseRuntimeStats>>>;
 
 struct PatternCConnState {
     in_flight: usize,
@@ -684,6 +715,7 @@ impl Workload for LcWorkload {
         let total_emitted = std::sync::atomic::AtomicU64::new(0);
         let total_dropped_late = std::sync::atomic::AtomicU64::new(0);
         let late_drops_by_phase: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+        let phase_stats = init_lc_phase_stats(&ctx.phase_plan, &schedule);
         let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
         // Each driver thread owns ONE persistent TCP
@@ -703,6 +735,7 @@ impl Workload for LcWorkload {
                 let total_emitted = &total_emitted;
                 let total_dropped_late = &total_dropped_late;
                 let late_drops_by_phase = &late_drops_by_phase;
+                let phase_stats = Arc::clone(&phase_stats);
                 let first_error = &first_error;
                 let target_host_t = target_host.clone();
                 scope.spawn(move || {
@@ -720,15 +753,13 @@ impl Workload for LcWorkload {
                         if now < target {
                             sleep_with_flag(target.duration_since(now), &ctx_t, deadline);
                         } else if now.duration_since(target) > MAX_SCHEDULE_LAG {
-                            total_dropped_late
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let phase_name =
-                                phase_name_for_offset(&ctx_t.phase_plan, target_offset);
-                            *late_drops_by_phase
-                                .lock()
-                                .unwrap()
-                                .entry(phase_name)
-                                .or_insert(0) += 1;
+                            record_lc_late_drop(
+                                &ctx_t,
+                                target_offset,
+                                total_dropped_late,
+                                late_drops_by_phase,
+                                &phase_stats,
+                            );
                             continue;
                         }
                         if should_stop(&ctx_t, deadline) {
@@ -791,6 +822,8 @@ impl Workload for LcWorkload {
                                 }
                             }
                         };
+                        let phase_name = phase_name_for_offset(&ctx_t.phase_plan, target_offset);
+                        record_lc_phase_sent_matched(&phase_stats, &phase_name);
                         if let Some(sink) = sink_t.as_ref() {
                             let metric =
                                 build_workload_metric(pattern, &sample);
@@ -813,6 +846,7 @@ impl Workload for LcWorkload {
                                 1,
                                 std::sync::atomic::Ordering::Relaxed,
                             );
+                            record_lc_phase_emitted(&phase_stats, &phase_name);
                         }
                     }
                     // `stream` drops here → FIN is sent to the guest, and
@@ -837,6 +871,7 @@ impl Workload for LcWorkload {
             emitted,
             dropped_late,
             &late_dropped_by_phase,
+            &finalize_lc_phase_stats(&phase_stats),
             None,
         ) {
             eprintln!("[lc] WARN: failed to write LC driver summary: {error}");
@@ -1024,6 +1059,7 @@ fn pattern_c_writer(
     shared: PatternCConnShared,
     total_dropped_late: &std::sync::atomic::AtomicU64,
     late_drops_by_phase: &Mutex<BTreeMap<String, u64>>,
+    phase_stats: LcPhaseStats,
     first_error: Arc<Mutex<Option<String>>>,
 ) {
     let (state_lock, state_cv) = &*shared;
@@ -1031,13 +1067,20 @@ fn pattern_c_writer(
 
     'requests: while let Some((request_id, target_offset)) = requests.next() {
         if should_stop(ctx, deadline) {
-            record_pattern_c_late_drop(ctx, target_offset, total_dropped_late, late_drops_by_phase);
+            record_lc_late_drop(
+                ctx,
+                target_offset,
+                total_dropped_late,
+                late_drops_by_phase,
+                &phase_stats,
+            );
             for (_, remaining_offset) in requests {
-                record_pattern_c_late_drop(
+                record_lc_late_drop(
                     ctx,
                     remaining_offset,
                     total_dropped_late,
                     late_drops_by_phase,
+                    &phase_stats,
                 );
             }
             break 'requests;
@@ -1050,29 +1093,32 @@ fn pattern_c_writer(
 
         loop {
             if should_stop(ctx, deadline) {
-                record_pattern_c_late_drop(
+                record_lc_late_drop(
                     ctx,
                     target_offset,
                     total_dropped_late,
                     late_drops_by_phase,
+                    &phase_stats,
                 );
                 for (_, remaining_offset) in requests {
-                    record_pattern_c_late_drop(
+                    record_lc_late_drop(
                         ctx,
                         remaining_offset,
                         total_dropped_late,
                         late_drops_by_phase,
+                        &phase_stats,
                     );
                 }
                 break 'requests;
             }
             let now = Instant::now();
             if now > target && now.duration_since(target) > MAX_SCHEDULE_LAG {
-                record_pattern_c_late_drop(
+                record_lc_late_drop(
                     ctx,
                     target_offset,
                     total_dropped_late,
                     late_drops_by_phase,
+                    &phase_stats,
                 );
                 continue 'requests;
             }
@@ -1088,10 +1134,12 @@ fn pattern_c_writer(
 
         let host_submit_ns = driver_start.elapsed().as_nanos() as u64;
         let host_submit_tsc = read_host_tsc();
+        let phase_name = phase_name_for_offset(&ctx.phase_plan, target_offset);
         let submit = PatternCSubmit {
             host_submit_ns,
             host_submit_tsc,
             rtt_start: Instant::now(),
+            phase_name: phase_name.clone(),
         };
 
         {
@@ -1121,6 +1169,7 @@ fn pattern_c_writer(
             let mut state = state_lock.lock().unwrap();
             state.sent = state.sent.saturating_add(1);
         }
+        record_lc_phase_sent(&phase_stats, &phase_name);
     }
 
     let drain_deadline = Instant::now() + PATTERN_C_REPLY_DRAIN_GRACE;
@@ -1158,21 +1207,6 @@ fn pattern_c_writer(
     state_cv.notify_all();
 }
 
-fn record_pattern_c_late_drop(
-    ctx: &WorkloadContext,
-    target_offset: Duration,
-    total_dropped_late: &std::sync::atomic::AtomicU64,
-    late_drops_by_phase: &Mutex<BTreeMap<String, u64>>,
-) {
-    total_dropped_late.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let phase_name = phase_name_for_offset(&ctx.phase_plan, target_offset);
-    *late_drops_by_phase
-        .lock()
-        .unwrap()
-        .entry(phase_name)
-        .or_insert(0) += 1;
-}
-
 fn pattern_c_reader(
     conn_idx: usize,
     mut stream: TcpStream,
@@ -1180,6 +1214,7 @@ fn pattern_c_reader(
     sink: Option<Arc<dyn WorkloadMetricSink>>,
     sample_tx: mpsc::Sender<RequestSample>,
     total_emitted: &std::sync::atomic::AtomicU64,
+    phase_stats: LcPhaseStats,
     driver_start: Instant,
     first_error: Arc<Mutex<Option<String>>>,
 ) {
@@ -1234,6 +1269,7 @@ fn pattern_c_reader(
             );
             continue;
         };
+        record_lc_phase_matched(&phase_stats, &submit.phase_name);
 
         let sample = RequestSample {
             request_id: rid,
@@ -1257,6 +1293,7 @@ fn pattern_c_reader(
                 break;
             }
             total_emitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            record_lc_phase_emitted(&phase_stats, &submit.phase_name);
         }
         let _ = sample_tx.send(sample);
     }
@@ -1514,6 +1551,100 @@ fn phase_name_for_offset(phase_plan: &EffectivePhasePlan, offset: Duration) -> S
         .unwrap_or_else(|| "<outside>".to_string())
 }
 
+fn init_lc_phase_stats(phase_plan: &EffectivePhasePlan, schedule: &[Duration]) -> LcPhaseStats {
+    let mut stats = BTreeMap::new();
+    for phase in &phase_plan.phases {
+        stats.insert(phase.name.clone(), LcPhaseRuntimeStats::default());
+    }
+    for &offset in schedule {
+        let phase_name = phase_name_for_offset(phase_plan, offset);
+        let entry = stats.entry(phase_name).or_default();
+        entry.scheduled = entry.scheduled.saturating_add(1);
+    }
+    Arc::new(Mutex::new(stats))
+}
+
+fn update_lc_phase_stats(
+    phase_stats: &LcPhaseStats,
+    phase_name: &str,
+    update: impl FnOnce(&mut LcPhaseRuntimeStats),
+) {
+    let mut stats = phase_stats.lock().unwrap();
+    update(stats.entry(phase_name.to_string()).or_default());
+}
+
+fn record_lc_phase_sent(phase_stats: &LcPhaseStats, phase_name: &str) {
+    update_lc_phase_stats(phase_stats, phase_name, |stats| {
+        stats.sent = stats.sent.saturating_add(1);
+    });
+}
+
+fn record_lc_phase_matched(phase_stats: &LcPhaseStats, phase_name: &str) {
+    update_lc_phase_stats(phase_stats, phase_name, |stats| {
+        stats.matched = stats.matched.saturating_add(1);
+    });
+}
+
+fn record_lc_phase_emitted(phase_stats: &LcPhaseStats, phase_name: &str) {
+    update_lc_phase_stats(phase_stats, phase_name, |stats| {
+        stats.emitted = stats.emitted.saturating_add(1);
+    });
+}
+
+fn record_lc_phase_sent_matched(phase_stats: &LcPhaseStats, phase_name: &str) {
+    update_lc_phase_stats(phase_stats, phase_name, |stats| {
+        stats.sent = stats.sent.saturating_add(1);
+        stats.matched = stats.matched.saturating_add(1);
+    });
+}
+
+fn record_lc_late_drop(
+    ctx: &WorkloadContext,
+    target_offset: Duration,
+    total_dropped_late: &std::sync::atomic::AtomicU64,
+    late_drops_by_phase: &Mutex<BTreeMap<String, u64>>,
+    phase_stats: &LcPhaseStats,
+) {
+    total_dropped_late.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let phase_name = phase_name_for_offset(&ctx.phase_plan, target_offset);
+    *late_drops_by_phase
+        .lock()
+        .unwrap()
+        .entry(phase_name.clone())
+        .or_insert(0) += 1;
+    update_lc_phase_stats(phase_stats, &phase_name, |stats| {
+        stats.late_dropped = stats.late_dropped.saturating_add(1);
+    });
+}
+
+fn finalize_lc_phase_stats(phase_stats: &LcPhaseStats) -> BTreeMap<String, LcPhaseSummaryStats> {
+    phase_stats
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(phase, stats)| {
+            let in_flight = stats.sent.saturating_sub(stats.matched);
+            let matched_unemitted = stats.matched.saturating_sub(stats.emitted);
+            let unaccounted = stats
+                .scheduled
+                .saturating_sub(stats.sent.saturating_add(stats.late_dropped));
+            (
+                phase.clone(),
+                LcPhaseSummaryStats {
+                    scheduled: stats.scheduled,
+                    sent: stats.sent,
+                    matched: stats.matched,
+                    emitted: stats.emitted,
+                    late_dropped: stats.late_dropped,
+                    in_flight,
+                    matched_unemitted,
+                    unaccounted,
+                },
+            )
+        })
+        .collect()
+}
+
 fn write_lc_driver_summary(
     ctx: &WorkloadContext,
     pattern: LcPattern,
@@ -1521,6 +1652,7 @@ fn write_lc_driver_summary(
     emitted: u64,
     dropped_late: u64,
     late_dropped_by_phase: &BTreeMap<String, u64>,
+    phase_stats: &BTreeMap<String, LcPhaseSummaryStats>,
     extra: Option<serde_json::Value>,
 ) -> std::io::Result<()> {
     let raw_dir = ctx.snapshot_dir.join("raw");
@@ -1538,6 +1670,7 @@ fn write_lc_driver_summary(
         "emitted": emitted,
         "dropped_late": dropped_late,
         "late_dropped_by_phase": late_dropped_by_phase,
+        "phase_stats": phase_stats,
     });
     if let Some(extra) = extra
         && let (Some(object), Some(extra_object)) = (value.as_object_mut(), extra.as_object())

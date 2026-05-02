@@ -950,7 +950,7 @@ impl Dataplane {
             }
         };
 
-        if let Some(shell) = self.warm_pool.acquire(config.memory_size) {
+        if let Some(shell) = self.warm_pool.acquire(config.memory_size, config.num_vcpus) {
             let warm_watermark_bytes = shell.warm_watermark;
             let warm_pool_hit_tier = if warm_watermark_bytes >= config.memory_size {
                 WarmPoolHitTier::Tier1ExactOrOver

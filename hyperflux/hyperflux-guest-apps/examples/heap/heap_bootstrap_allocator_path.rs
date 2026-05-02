@@ -43,8 +43,17 @@ pub extern "C" fn _start() -> ! {
     } else {
         boot_info.stack_pd_boundary as usize
     };
+    let heap_end = if boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0
+        && boot_info.net_region_base != 0
+        && boot_info.net_region_size != 0
+        && boot_info.net_region_base + boot_info.net_region_size <= boot_info.memory_size
+    {
+        boot_info.net_region_base as usize
+    } else {
+        hyperflux_common::layout::heap_pool_end(boot_info.memory_size)
+    };
     hyperflux_fluxos::fluxos::experimental::heap::PAGE_ALLOCATOR
-        .init(stack_pool_start, boot_info.memory_size);
+        .init(stack_pool_start, heap_end);
     let stack_start = if boot_info.stack_start == 0 {
         hyperflux_common::STACK_TOP as usize
     } else {

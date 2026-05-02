@@ -110,7 +110,18 @@ kflux-teardown:
   set -euo pipefail
   if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
     echo "[kflux-teardown] unloading kflux..."
-    sudo -n rmmod kflux
+    for attempt in {1..20}; do
+      if sudo -n rmmod kflux 2>/tmp/kflux-rmmod.err; then
+        rm -f /tmp/kflux-rmmod.err
+        break
+      fi
+      if [[ "${attempt}" -eq 20 ]]; then
+        cat /tmp/kflux-rmmod.err >&2 || true
+        rm -f /tmp/kflux-rmmod.err
+        exit 1
+      fi
+      sleep 0.1
+    done
     echo "[kflux-teardown] done"
   else
     echo "[kflux-teardown] kflux not loaded, nothing to do"
@@ -315,56 +326,14 @@ test-full-matrix-live:
 
 # ---------- Colocation Short-Variant Smoke Regression ----------
 
-# Colocation short-variant smoke regression (30 s scenario, pattern A, affinity).
+# Colocation short-variant smoke regression through the live Packet gate.
 #
-# Build-cascade prerequisite: Step 1 runs `cargo test --no-run` for hyperflux-vmm,
-# which triggers hyperflux-vmm/build.rs to cascade-compile the guest ELFs (LC
-# microservice, adversarial, TPC-H).  This MUST precede colocation-runner because
-# the runner boots real VMs that load those ELFs.  Requires kFlux to be loaded
-# (satisfied automatically when called from `just test-all-live`; for standalone
-# use run `just kflux-setup` first).
-#
-# Evaluator note: colocation-evaluate is invoked in single-snapshot (not --aggregate) mode.
-# In single-snapshot mode, zero harvest events produces a vacuous pass (exit 0) —
-# all four G sub-guarantees are vacuously true when no harvest events fired.  The
-# short variant is a pipeline smoke test; the gate is that colocation-runner completes
-# and writes a snapshot containing both lc_a and q1 telemetry, NOT that the
-# harvest policy triggered within the 30 s window.
+# Packet is the default workload network now, so this recipe must not invoke
+# colocation-runner directly in-process. The gate script starts Fluxion with
+# AF_PACKET, passes --fluxion-socket, builds the required guest ELFs, and runs
+# the same external-daemon path used by workload Packet evaluations.
 test-colocation-short:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  # Step 1: pre-build guest ELFs via hyperflux-vmm build.rs cascade.
-  cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --no-run --tests
-  # Step 2: build TPC-H guest ELFs from their crate dir so .cargo/config.toml
-  # supplies the bare-metal linker script.
-  cd {{ guest_apps_dir }}/tpch_q1 && cargo build --bin tpch_q1_continuous --bin tpch_q1_continuous_query --target x86_64-unknown-none --release
-  # Step 3: build scenario release binaries.
-  cd {{ repo_root }} && cargo build --manifest-path eval/scenarios/Cargo.toml --release
-  # Step 4: run the short-variant colocation scenario (30 s, pattern A, affinity).
-  cd {{ repo_root }}
-  TPCH_DATASET_DIR=eval/tpch/dataset/sf-0.01 timeout 120 \
-    ./eval/scenarios/target/release/colocation-runner \
-      --config eval/scenarios/colocation-canonical-short.json \
-      --actuation affinity --lc-pattern a
-  # Step 5: locate most-recent snapshot.
-  # Single-snapshot mode: N_harvest == 0 is a vacuous pass — see evaluator note above.
-  SNAPSHOT=""
-  while IFS= read -r candidate; do
-    [[ "$candidate" =~ /[0-9]{8}T[0-9]{6}Z$ ]] || continue
-    if [[ -z "$SNAPSHOT" || "$candidate" -nt "$SNAPSHOT" ]]; then
-      SNAPSHOT="$candidate"
-    fi
-  done < <(find results/colocation-canonical-short -mindepth 2 -maxdepth 2 -type d 2>/dev/null)
-  if [[ -z "$SNAPSHOT" ]]; then
-    echo "[test-colocation-short] ERROR: no snapshot found under results/colocation-canonical-short/" >&2
-    exit 1
-  fi
-  # Step 6: offline-derive donor_throughput + recovery_point.
-  # Must precede colocation-evaluate — the evaluator prefers derived/harvest-enriched.jsonl
-  # when present. Harmless on zero-harvest snapshots (no-op with exit 0).
-  ./eval/scenarios/target/release/snapshot-derive "$SNAPSHOT"
-  # Step 7: evaluate the (now enriched) snapshot.
-  ./eval/scenarios/target/release/colocation-evaluate "$SNAPSHOT"
+  COLOCATION_RUN_FILTER=affinity:a {{ repo_root }}/scripts/run-colocation-gate.sh short
 
 # ---------- Colocation Full External-Daemon Gate ----------
 

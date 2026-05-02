@@ -582,7 +582,9 @@ run_one() {
     --fluxion-socket "$socket_path"
   )
   if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
-    runner_cmd+=(--packet-net-profile --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
+    runner_cmd+=(--net-mode packet --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
+  else
+    runner_cmd+=(--net-mode host-socket)
   fi
   TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
     "${runner_cmd[@]}" \

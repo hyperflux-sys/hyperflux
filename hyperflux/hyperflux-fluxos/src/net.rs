@@ -31,8 +31,7 @@ use hyperflux_common::{
     NetError, NetMode, NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader,
     NetWakeInterest, PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT,
     RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
-    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, layout::net_region_base, packet_default_lane_count,
-    packet_vcpu_owns_logical_lane,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, packet_default_lane_count, packet_vcpu_owns_logical_lane,
 };
 use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -46,8 +45,9 @@ use smoltcp::wire::{
 
 use crate::sync::{Condvar, Mutex};
 
-/// Dynamic net region base address, set once during `init_net(memory_size)`.
+/// Dynamic net region base address, set once during `init_net`.
 static NET_BASE: AtomicU64 = AtomicU64::new(0);
+static NET_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// Active networking mode, written by `init_net`.
 static NET_MODE: AtomicU8 = AtomicU8::new(NetMode::Disabled as u8);
@@ -1732,6 +1732,7 @@ fn packet_lane_meta(lane: usize) -> Option<NetPacketLane> {
         return None;
     }
     let meta = unsafe { ptr::read_volatile(packet_lane_ptr(lane)) };
+    let header = unsafe { ptr::read_volatile(region_header()) };
     let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
     let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
     if meta.abi_version != NET_ABI_VERSION
@@ -1741,9 +1742,9 @@ fn packet_lane_meta(lane: usize) -> Option<NetPacketLane> {
         || !meta.ring_len.is_power_of_two()
         || meta.tx_packet_slots != meta.ring_len
         || meta.rx_packet_slots != meta.ring_len
-        || tx_end > hyperflux_common::NET_TX_PACKET_SLOTS
-        || meta.rx_packet_base_idx < hyperflux_common::NET_RX_PACKET_BASE_IDX
-        || rx_end > hyperflux_common::NET_PACKET_SLOT_COUNT
+        || tx_end > header.tx_packet_slots
+        || meta.rx_packet_base_idx < header.tx_packet_slots
+        || rx_end > header.packet_slot_count
     {
         return None;
     }
@@ -3144,9 +3145,9 @@ pub(crate) fn has_due_timer() -> bool {
 }
 
 /// Initialize the guest networking region.
-pub fn init_net(memory_size: u64) {
-    let base = net_region_base(memory_size);
+pub fn init_net(base: u64, size: u64) {
     NET_BASE.store(base, Ordering::Release);
+    NET_SIZE.store(size, Ordering::Release);
     let packet_config = packet_config_from_boot_env();
     PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
     let mode = if packet_config.is_some() {
@@ -3206,12 +3207,8 @@ pub fn init_net(memory_size: u64) {
         );
         ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
         ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
-        for lane in 0..NET_PACKET_MAX_LANES as usize {
-            let meta = if lane < packet_lane_count {
-                NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16)
-            } else {
-                NetPacketLane::new(lane as u16)
-            };
+        for lane in 0..packet_lane_count {
+            let meta = NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
             ptr::write_volatile(packet_lane_ptr(lane), meta);
             ptr::write_volatile(
                 packet_lane_tx_ring_header(meta),

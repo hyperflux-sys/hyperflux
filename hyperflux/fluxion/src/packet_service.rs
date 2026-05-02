@@ -1212,7 +1212,7 @@ mod tests {
     impl AlignedMem {
         fn new() -> Self {
             let layout = std::alloc::Layout::from_size_align(
-                hyperflux_common::net::NET_REGION_SIZE as usize,
+                hyperflux_common::net::net_region_size_for_lanes(4) as usize,
                 64,
             )
             .unwrap();

@@ -15,13 +15,12 @@ use tracing::{debug, info, warn};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT,
     NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET,
-    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_PACKET_MAX_LANES,
-    NET_REGION_HEADER_OFFSET, NET_REGION_SIZE, NET_RX_PACKET_BASE_IDX, NET_RX_QUEUE_OFFSET,
-    NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand, NetCompletion,
-    NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig, NetDeviceProfile,
-    NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode, NetPacketDesc,
-    NetPacketLane, NetQueueHeader, NetRegionHeader, NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST,
-    layout::net_region_base, packet_default_lane_count,
+    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET,
+    NET_RX_QUEUE_OFFSET, NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand,
+    NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig,
+    NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode,
+    NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader, NetRegionLayout,
+    NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST, net_region_layout, packet_default_lane_count,
 };
 
 use crate::vm::{VmNetConfig, VmNetMode};
@@ -539,10 +538,9 @@ pub struct NetBackend {
     next_conn_id: u32,
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
-    net_region_base: u64,
+    net_layout: NetRegionLayout,
     enabled: bool,
     reactor_kick: Option<Arc<dyn Fn() + Send + Sync>>,
-    packet_lane_count: usize,
 }
 
 unsafe impl Send for NetBackend {}
@@ -566,16 +564,14 @@ impl NetBackend {
         device_config: VmNetConfig,
         configured_vcpus: usize,
     ) -> Self {
-        let net_region_base = if guest_mem_size >= NET_REGION_SIZE {
-            net_region_base(guest_mem_size)
-        } else {
-            0
-        };
         let packet_lane_count = if device_config.mode == VmNetMode::Packet {
             packet_default_lane_count(configured_vcpus.max(1))
         } else {
             1
         };
+        let net_layout = net_region_layout(guest_mem_size, packet_lane_count as u16);
+        let enabled = net_layout.size <= guest_mem_size
+            && net_layout.base.saturating_add(net_layout.size) <= guest_mem_size;
         let backend = Self {
             mode: device_config.mode,
             device_config,
@@ -586,10 +582,9 @@ impl NetBackend {
             next_conn_id: 1,
             guest_mem_base,
             guest_mem_size,
-            net_region_base,
-            enabled: guest_mem_size >= NET_REGION_SIZE,
+            net_layout,
+            enabled,
             reactor_kick: None,
-            packet_lane_count,
         };
         backend.init_shared_region();
         backend
@@ -610,8 +605,15 @@ impl NetBackend {
     }
 
     pub fn packet_lane_count(&self) -> usize {
-        self.packet_lane_count
-            .clamp(1, NET_PACKET_MAX_LANES as usize)
+        self.net_layout.packet_lane_count.max(1) as usize
+    }
+
+    pub fn net_region_layout(&self) -> NetRegionLayout {
+        self.net_layout
+    }
+
+    fn rx_packet_base_idx(&self) -> u32 {
+        self.net_layout.tx_packet_slots
     }
 
     pub fn device_config(&self) -> &VmNetConfig {
@@ -686,12 +688,9 @@ impl NetBackend {
             );
             ptr::write_volatile(self.tx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
             ptr::write_volatile(self.rx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
-            for lane in 0..NET_PACKET_MAX_LANES as usize {
-                let meta = if lane < packet_lane_count {
-                    NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16)
-                } else {
-                    NetPacketLane::new(lane as u16)
-                };
+            for lane in 0..packet_lane_count {
+                let meta =
+                    NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
                 ptr::write_volatile(self.packet_lane_ptr(lane), meta);
                 ptr::write_volatile(
                     self.packet_lane_tx_ring_unchecked(lane),
@@ -731,66 +730,66 @@ impl NetBackend {
 
     #[inline]
     fn region_header(&self) -> *mut NetRegionHeader {
-        self.guest_ptr(self.net_region_base + NET_REGION_HEADER_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_REGION_HEADER_OFFSET)
     }
 
     #[inline]
     fn device_config_ptr(&self) -> *mut NetDeviceConfig {
-        self.guest_ptr(self.net_region_base + NET_DEVICE_CONFIG_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_DEVICE_CONFIG_OFFSET)
     }
 
     #[inline]
     fn device_status_ptr(&self) -> *mut NetDeviceStatus {
-        self.guest_ptr(self.net_region_base + NET_DEVICE_STATUS_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_DEVICE_STATUS_OFFSET)
     }
 
     #[inline]
     fn wake_interest_ptr(&self) -> *mut NetWakeInterest {
-        self.guest_ptr(self.net_region_base + NET_WAKE_INTEREST_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_WAKE_INTEREST_OFFSET)
     }
 
     #[inline]
     fn device_profile_ptr(&self) -> *mut NetDeviceProfile {
-        self.guest_ptr(self.net_region_base + NET_DEVICE_PROFILE_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_DEVICE_PROFILE_OFFSET)
     }
 
     #[inline]
     fn command_ring(&self) -> *mut NetQueueHeader {
-        self.guest_ptr(self.net_region_base + NET_COMMAND_RING_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_COMMAND_RING_OFFSET)
     }
 
     #[inline]
     fn completion_ring(&self) -> *mut NetQueueHeader {
-        self.guest_ptr(self.net_region_base + NET_COMPLETION_RING_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_COMPLETION_RING_OFFSET)
     }
 
     #[inline]
     fn tx_ring(&self) -> *mut NetQueueHeader {
-        self.guest_ptr(self.net_region_base + NET_TX_QUEUE_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_TX_QUEUE_OFFSET)
     }
 
     #[inline]
     fn rx_ring(&self) -> *mut NetQueueHeader {
-        self.guest_ptr(self.net_region_base + NET_RX_QUEUE_OFFSET)
+        self.guest_ptr(self.net_layout.base + NET_RX_QUEUE_OFFSET)
     }
 
     #[inline]
     fn packet_lane_ptr(&self, lane: usize) -> *mut NetPacketLane {
         let header = unsafe { ptr::read_volatile(self.region_header()) };
-        let base = self.net_region_base + header.packet_lane_table_offset as u64;
+        let base = self.net_layout.base + header.packet_lane_table_offset as u64;
         self.guest_ptr(base + (lane as u64) * header.packet_lane_entry_size as u64)
     }
 
     #[inline]
     fn packet_lane_tx_ring_unchecked(&self, lane: usize) -> *mut NetQueueHeader {
         let lane = NetPacketLane::new(lane as u16);
-        self.guest_ptr(self.net_region_base + lane.tx_queue_offset as u64)
+        self.guest_ptr(self.net_layout.base + lane.tx_queue_offset as u64)
     }
 
     #[inline]
     fn packet_lane_rx_ring_unchecked(&self, lane: usize) -> *mut NetQueueHeader {
         let lane = NetPacketLane::new(lane as u16);
-        self.guest_ptr(self.net_region_base + lane.rx_queue_offset as u64)
+        self.guest_ptr(self.net_layout.base + lane.rx_queue_offset as u64)
     }
 
     fn packet_lane_meta(&self, lane: usize) -> Option<NetPacketLane> {
@@ -798,6 +797,7 @@ impl NetBackend {
             return None;
         }
         let meta = unsafe { ptr::read_volatile(self.packet_lane_ptr(lane)) };
+        let header = unsafe { ptr::read_volatile(self.region_header()) };
         let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
         let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
         if meta.abi_version != NET_ABI_VERSION
@@ -807,9 +807,9 @@ impl NetBackend {
             || !meta.ring_len.is_power_of_two()
             || meta.tx_packet_slots != meta.ring_len
             || meta.rx_packet_slots != meta.ring_len
-            || tx_end > hyperflux_common::NET_TX_PACKET_SLOTS
-            || meta.rx_packet_base_idx < hyperflux_common::NET_RX_PACKET_BASE_IDX
-            || rx_end > hyperflux_common::NET_PACKET_SLOT_COUNT
+            || tx_end > header.tx_packet_slots
+            || meta.rx_packet_base_idx < header.tx_packet_slots
+            || rx_end > header.packet_slot_count
         {
             return None;
         }
@@ -818,12 +818,12 @@ impl NetBackend {
 
     #[inline]
     fn packet_lane_tx_ring(&self, meta: NetPacketLane) -> *mut NetQueueHeader {
-        self.guest_ptr(self.net_region_base + meta.tx_queue_offset as u64)
+        self.guest_ptr(self.net_layout.base + meta.tx_queue_offset as u64)
     }
 
     #[inline]
     fn packet_lane_rx_ring(&self, meta: NetPacketLane) -> *mut NetQueueHeader {
-        self.guest_ptr(self.net_region_base + meta.rx_queue_offset as u64)
+        self.guest_ptr(self.net_layout.base + meta.rx_queue_offset as u64)
     }
 
     #[inline]
@@ -833,7 +833,7 @@ impl NetBackend {
         index: u32,
     ) -> *mut NetPacketDesc {
         self.guest_ptr(
-            self.net_region_base
+            self.net_layout.base
                 + meta.tx_desc_offset as u64
                 + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64,
         )
@@ -846,7 +846,7 @@ impl NetBackend {
         index: u32,
     ) -> *mut NetPacketDesc {
         self.guest_ptr(
-            self.net_region_base
+            self.net_layout.base
                 + meta.rx_desc_offset as u64
                 + (index as u64) * core::mem::size_of::<NetPacketDesc>() as u64,
         )
@@ -854,7 +854,7 @@ impl NetBackend {
 
     #[inline]
     fn command_slot(&self, index: u32) -> *mut NetCommand {
-        let base = self.net_region_base
+        let base = self.net_layout.base
             + NET_COMMAND_RING_OFFSET
             + core::mem::size_of::<NetQueueHeader>() as u64;
         self.guest_ptr(base + (index as u64) * core::mem::size_of::<NetCommand>() as u64)
@@ -862,7 +862,7 @@ impl NetBackend {
 
     #[inline]
     fn completion_slot(&self, index: u32) -> *mut NetCompletion {
-        let base = self.net_region_base
+        let base = self.net_layout.base
             + NET_COMPLETION_RING_OFFSET
             + core::mem::size_of::<NetQueueHeader>() as u64;
         self.guest_ptr(base + (index as u64) * core::mem::size_of::<NetCompletion>() as u64)
@@ -870,7 +870,7 @@ impl NetBackend {
 
     #[inline]
     fn tx_desc_slot(&self, index: u32) -> *mut NetDesc {
-        let base = self.net_region_base
+        let base = self.net_layout.base
             + NET_TX_QUEUE_OFFSET
             + core::mem::size_of::<NetQueueHeader>() as u64;
         self.guest_ptr(base + (index as u64) * core::mem::size_of::<NetDesc>() as u64)
@@ -878,7 +878,7 @@ impl NetBackend {
 
     #[inline]
     fn rx_desc_slot(&self, index: u32) -> *mut NetDesc {
-        let base = self.net_region_base
+        let base = self.net_layout.base
             + NET_RX_QUEUE_OFFSET
             + core::mem::size_of::<NetQueueHeader>() as u64;
         self.guest_ptr(base + (index as u64) * core::mem::size_of::<NetDesc>() as u64)
@@ -887,14 +887,14 @@ impl NetBackend {
     #[inline]
     fn conn_entry(&self, conn_id: u32) -> *mut NetConnEntry {
         let header = unsafe { ptr::read_volatile(self.region_header()) };
-        let base = self.net_region_base + header.conn_table_offset as u64;
+        let base = self.net_layout.base + header.conn_table_offset as u64;
         self.guest_ptr(base + conn_id as u64 * core::mem::size_of::<NetConnEntry>() as u64)
     }
 
     #[inline]
     fn packet_buf(&self, buf_idx: u32) -> *mut u8 {
         let header = unsafe { ptr::read_volatile(self.region_header()) };
-        let base = self.net_region_base + header.packet_arena_offset as u64;
+        let base = self.net_layout.base + header.packet_arena_offset as u64;
         self.guest_ptr::<u8>(base + buf_idx as u64 * header.packet_buf_size as u64)
     }
 
@@ -1392,7 +1392,7 @@ impl NetBackend {
                 break;
             }
 
-            let buf_idx = NET_RX_PACKET_BASE_IDX + head;
+            let buf_idx = self.rx_packet_base_idx() + head;
             let copy_len = packet.data.len().min(NET_PACKET_BUF_SIZE);
             unsafe {
                 if copy_len > 0 {
@@ -2206,7 +2206,7 @@ mod tests {
     use super::*;
     use hyperflux_common::{
         NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_PACKET_BUF_SIZE, NET_PACKET_LANE_RING_LEN,
-        NET_REGION_BASE, NET_REGION_SIZE, NET_TX_PACKET_SLOTS, NetQueueHeader,
+        NET_REGION_BASE, NET_REGION_MIN_SIZE, NET_TX_PACKET_SLOTS, NetQueueHeader,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2217,7 +2217,7 @@ mod tests {
 
     impl AlignedMem {
         fn new() -> Self {
-            let mem_size = (NET_REGION_BASE + NET_REGION_SIZE) as usize;
+            let mem_size = (NET_REGION_BASE + NET_REGION_MIN_SIZE) as usize;
             let layout = std::alloc::Layout::from_size_align(mem_size, 64).unwrap();
             let ptr = unsafe {
                 let p = std::alloc::alloc_zeroed(layout);
@@ -2359,7 +2359,8 @@ mod tests {
             );
             assert_eq!(
                 meta.rx_packet_base_idx,
-                hyperflux_common::NET_RX_PACKET_BASE_IDX + lane as u32 * NET_PACKET_LANE_RING_LEN
+                hyperflux_common::packet_rx_packet_base_idx_for_count(4)
+                    + lane as u32 * NET_PACKET_LANE_RING_LEN
             );
             assert_eq!(
                 unsafe { (*packet_lane_tx_ring(&backend, lane)).size },
@@ -2839,7 +2840,8 @@ mod tests {
         let buf_ptr = unsafe {
             ptr.add(
                 (NET_REGION_BASE + hyperflux_common::NET_PACKET_ARENA_OFFSET) as usize
-                    + (NET_RX_PACKET_BASE_IDX as usize * NET_PACKET_BUF_SIZE),
+                    + (hyperflux_common::packet_rx_packet_base_idx_for_count(1) as usize
+                        * NET_PACKET_BUF_SIZE),
             )
         };
         let data = unsafe { std::slice::from_raw_parts(buf_ptr, 5) };

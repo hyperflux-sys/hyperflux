@@ -72,8 +72,10 @@
 //!                     │ (slab allocator: 64/128/256/512/1024 B)    │
 //!                     │ Mapped with 2 MB huge pages (PD[K+1..N])   │
 //!                     │                                            │
-//!            M - 2 MB ├────────────────────────────────────────────┤ ← heap_pool_end(M) = net_region_base(M)
-//!                     │ Net region (18 MB = NET_REGION_SIZE)       │
+//!    M - net_region_size ├─────────────────────────────────────────┤ ← BootInfo.net_region_base
+//!                     │ Dynamic net tail                           │
+//!                     │ (2 MB for small Packet lane counts;        │
+//!                     │  up to NET_REGION_MAX_SIZE for 64 lanes)   │
 //!                     │   NetRegionHeader                          │
 //!                     │   Command / Completion rings (ctrl plane)  │
 //!                     │   HostSocket TX/RX descriptor queues       │
@@ -86,7 +88,9 @@
 //! ```
 //!
 //! `M` = `VmConfig::memory_size`, set by the VMM at VM creation (default 64 MB).
-//! The guest reads `M` from [`BootInfo`] at boot to discover its heap boundary.
+//! The guest reads `BootInfo.net_region_base/size` at boot to discover its heap
+//! boundary. Older tests without the explicit flag fall back to the conservative
+//! 64-lane max-tail helper.
 //! Valid range: `STACK_TOP` (2 MB) ≤ M ≤ `MAX_SUPPORTED_MEMORY` (1 GB).
 //!
 //! # Paging Scheme (hybrid 4 KB / 2 MB)
@@ -113,11 +117,12 @@
 //! Everything below `STACK_TOP` (0x20_0000) is identical across all sizes (infrastructure zone).
 //!
 //! ```text
-//!  M (VmConfig)   heap_pool_start(M)  heap_pool_end(M)    Heap size
-//!  ─────────────  ──────────────────  ─────────────────   ─────────
-//!   64 MB          0x0120_0000        0x02E0_0000          28 MB
-//!  256 MB          0x0420_0000        0x0EE0_0000         172 MB
-//!    1 GB          0x1020_0000        0x3EE0_0000         748 MB
+//!  M (VmConfig)   Packet lanes   heap_start     net_base       Heap size
+//!  ─────────────  ────────────   ───────────    ───────────    ─────────
+//!   64 MB          4 lanes       0x0120_0000    0x03E0_0000    44 MB
+//!   64 MB         64 lanes       0x0120_0000    0x02E0_0000    28 MB
+//!  256 MB          4 lanes       0x0420_0000    0x0FE0_0000   188 MB
+//!    1 GB          4 lanes       0x1020_0000    0x3FE0_0000   764 MB
 //! ```
 //!
 //! NOTE: The above are compile-time values assuming no binary loaded.
@@ -156,6 +161,7 @@ pub const BOOT_CONFIG_SIZE: usize = 16 * 1024;
 pub const BOOT_CONFIG_MAGIC: u32 = 0x4846_4347; // "HFCG"
 pub const BOOT_CONFIG_VERSION: u16 = 1;
 pub const BOOT_INFO_FLAG_HAS_BOOT_CONFIG: u32 = 1;
+pub const BOOT_INFO_FLAG_HAS_NET_LAYOUT: u32 = 1 << 1;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
 pub const GUEST_CODE_START: u64 = STACK_TOP;
@@ -178,9 +184,9 @@ pub const MAX_VCPUS: usize = 256;
 
 /// Default VM memory size for FluxOS guests (64MB).
 ///
-/// Packet networking now reserves an 18 MiB tail region for topology-derived
-/// runtime lanes, so the old 32 MiB default left too little heap for realistic
-/// guest workloads and allocator coverage.
+/// Packet networking uses a topology-derived dynamic tail. The default remains
+/// 64 MiB so small-lane Packet guests have a useful heap while 64-lane stress
+/// guests still fit the conservative max tail.
 pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x4_000_000;
 /// Maximum supported VM memory size (1 GB).
 /// Limited by single PD with 512 × 2MB huge page entries.
@@ -206,7 +212,11 @@ pub const fn stack_pd_boundary(memory_size: u64) -> u64 {
 }
 
 pub const fn net_region_base(memory_size: u64) -> u64 {
-    memory_size - crate::net::NET_REGION_SIZE
+    memory_size - crate::net::NET_REGION_MAX_SIZE
+}
+
+pub const fn net_region_base_for_size(memory_size: u64, net_region_size: u64) -> u64 {
+    memory_size - net_region_size
 }
 
 /// Returns the runtime heap pool start address (= stack_pd_boundary).
@@ -223,12 +233,18 @@ pub const fn heap_pool_end(memory_size: u64) -> usize {
     net_region_base(memory_size) as usize
 }
 
+#[inline]
+pub const fn heap_pool_end_for_net(memory_size: u64, net_region_size: u64) -> usize {
+    net_region_base_for_size(memory_size, net_region_size) as usize
+}
+
 /// Maximum number of heap pages that can exist for MAX_SUPPORTED_MEMORY.
 /// Used to size the page allocator bitmap statically; this is an over-estimate
 /// once the guest binary occupies PD[1..B].
 pub const MAX_HEAP_PAGES: usize = {
     let max_boundary = STACK_TOP as usize + MAX_STACK_PT_PAGES * HUGE_PAGE_SIZE as usize;
-    (net_region_base(MAX_SUPPORTED_MEMORY) as usize - max_boundary) / PAGE_SIZE
+    (heap_pool_end_for_net(MAX_SUPPORTED_MEMORY, crate::net::NET_REGION_MIN_SIZE) - max_boundary)
+        / PAGE_SIZE
 };
 
 // Compile-time validation of memory layout invariants
@@ -240,7 +256,8 @@ const _: () = assert!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE) > STACK_TOP as usi
 const _: () =
     assert!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE) > heap_pool_start(DEFAULT_VM_MEMORY_SIZE));
 const _: () = assert!(
-    net_region_base(DEFAULT_VM_MEMORY_SIZE) + crate::net::NET_REGION_SIZE == DEFAULT_VM_MEMORY_SIZE
+    net_region_base(DEFAULT_VM_MEMORY_SIZE) + crate::net::NET_REGION_MAX_SIZE
+        == DEFAULT_VM_MEMORY_SIZE
 );
 // Boot info page fits in the gap between PT_END and GDT_ADDR
 const _: () = assert!(BOOT_INFO_ADDR >= PT_END);
@@ -913,7 +930,8 @@ const _: () = assert!(core::mem::align_of::<BootConfigHeader>() == 64);
 ///   [32..40] config_base
 ///   [40..44] config_len
 ///   [44..48] flags
-///   [48..64] reserved
+///   [48..56] net_region_base
+///   [56..64] net_region_size
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootInfo {
@@ -926,7 +944,8 @@ pub struct BootInfo {
     pub config_base: u64,
     pub config_len: u32,
     pub flags: u32,
-    pub reserved: [u8; 16],
+    pub net_region_base: u64,
+    pub net_region_size: u64,
 }
 
 impl BootInfo {
@@ -948,7 +967,33 @@ impl BootInfo {
             config_base,
             config_len,
             flags,
-            reserved: [0; 16],
+            net_region_base: 0,
+            net_region_size: 0,
+        }
+    }
+
+    pub const fn new_with_net_layout(
+        memory_size: u64,
+        num_vcpus: u16,
+        stack_pd_boundary: u64,
+        stack_start: u64,
+        config_base: u64,
+        config_len: u32,
+        flags: u32,
+        net_region_base: u64,
+        net_region_size: u64,
+    ) -> Self {
+        Self {
+            memory_size,
+            num_vcpus,
+            _pad: [0; 6],
+            stack_pd_boundary,
+            stack_start,
+            config_base,
+            config_len,
+            flags: flags | BOOT_INFO_FLAG_HAS_NET_LAYOUT,
+            net_region_base,
+            net_region_size,
         }
     }
 
@@ -962,7 +1007,8 @@ impl BootInfo {
         bytes[32..40].copy_from_slice(&self.config_base.to_le_bytes());
         bytes[40..44].copy_from_slice(&self.config_len.to_le_bytes());
         bytes[44..48].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[48..64].copy_from_slice(&self.reserved);
+        bytes[48..56].copy_from_slice(&self.net_region_base.to_le_bytes());
+        bytes[56..64].copy_from_slice(&self.net_region_size.to_le_bytes());
         bytes
     }
 
@@ -976,8 +1022,8 @@ impl BootInfo {
         let config_base = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
         let config_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
         let flags = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
-        let mut reserved = [0u8; 16];
-        reserved.copy_from_slice(&bytes[48..64]);
+        let net_region_base = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        let net_region_size = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
         Self {
             memory_size,
             num_vcpus,
@@ -987,7 +1033,8 @@ impl BootInfo {
             config_base,
             config_len,
             flags,
-            reserved,
+            net_region_base,
+            net_region_size,
         }
     }
 }
@@ -1159,21 +1206,22 @@ mod tests {
 
     #[test]
     fn test_heap_pool_end_scales_with_memory() {
-        // Sentinel: `heap_pool_end(M) = M - NET_REGION_SIZE`. If NET_REGION_SIZE
-        // changes (see hyperflux-common/src/net.rs), update these expectations
-        // deliberately so downstream consumers of `heap_pool_end` are forced to
-        // reconcile with the new memory map.
+        // Legacy helper remains the conservative 64-lane max-tail boundary.
         assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x02E0_0000);
         assert_eq!(heap_pool_end(0x10000000), 0x0EE0_0000);
         assert_eq!(heap_pool_end(0x4000_0000), 0x3EE0_0000);
+        assert_eq!(
+            heap_pool_end_for_net(DEFAULT_VM_MEMORY_SIZE, crate::net::NET_REGION_MIN_SIZE),
+            0x03E0_0000
+        );
     }
 
     #[test]
     fn test_heap_pool_start_scales_with_memory() {
         // Sentinel: `heap_pool_start(M) = STACK_TOP + stack_pd_count(M) × HUGE_PAGE_SIZE`.
-        // Depends on STACK_TOP, HUGE_PAGE_SIZE, and STACK_FRACTION — NOT on
-        // NET_REGION_SIZE. These values are stable across net-region bumps; they
-        // only move if the stack/heap boundary geometry itself is retuned.
+        // Depends on STACK_TOP, HUGE_PAGE_SIZE, and STACK_FRACTION, not the
+        // dynamic net-tail size. These values only move if the stack/heap
+        // boundary geometry itself is retuned.
         assert_eq!(heap_pool_start(DEFAULT_VM_MEMORY_SIZE), 0x0120_0000);
         assert_eq!(heap_pool_start(0x10000000), 0x0420_0000);
         assert_eq!(heap_pool_start(0x4000_0000), 0x1020_0000);
@@ -1204,7 +1252,8 @@ mod tests {
         assert_eq!(info.config_base, BOOT_CONFIG_BASE);
         assert_eq!(info.config_len, 96);
         assert_eq!(info.flags, BOOT_INFO_FLAG_HAS_BOOT_CONFIG);
-        assert_eq!(info.reserved, [0; 16]);
+        assert_eq!(info.net_region_base, 0);
+        assert_eq!(info.net_region_size, 0);
         let bytes = info.to_bytes();
         assert_eq!(
             u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
@@ -1243,7 +1292,8 @@ mod tests {
         bytes[32..40].copy_from_slice(&BOOT_CONFIG_BASE.to_le_bytes());
         bytes[40..44].copy_from_slice(&160u32.to_le_bytes());
         bytes[44..48].copy_from_slice(&BOOT_INFO_FLAG_HAS_BOOT_CONFIG.to_le_bytes());
-        bytes[48..64].fill(0xCD);
+        bytes[48..56].copy_from_slice(&0x01E00000u64.to_le_bytes());
+        bytes[56..64].copy_from_slice(&0x00200000u64.to_le_bytes());
         let info = BootInfo::from_bytes(&bytes);
         assert_eq!(info.memory_size, 0x2000000);
         assert_eq!(info.num_vcpus, 4);
@@ -1253,7 +1303,8 @@ mod tests {
         assert_eq!(info.config_base, BOOT_CONFIG_BASE);
         assert_eq!(info.config_len, 160);
         assert_eq!(info.flags, BOOT_INFO_FLAG_HAS_BOOT_CONFIG);
-        assert_eq!(info.reserved, [0xCD; 16]);
+        assert_eq!(info.net_region_base, 0x01E00000);
+        assert_eq!(info.net_region_size, 0x00200000);
         let out = info.to_bytes();
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x2000000);
         assert_eq!(u16::from_le_bytes(out[8..10].try_into().unwrap()), 4);
@@ -1275,7 +1326,14 @@ mod tests {
             u32::from_le_bytes(out[44..48].try_into().unwrap()),
             BOOT_INFO_FLAG_HAS_BOOT_CONFIG
         );
-        assert!(out[48..64].iter().all(|b| *b == 0xCD));
+        assert_eq!(
+            u64::from_le_bytes(out[48..56].try_into().unwrap()),
+            0x01E00000
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[56..64].try_into().unwrap()),
+            0x00200000
+        );
     }
 
     #[test]
@@ -1433,10 +1491,11 @@ mod tests {
     #[test]
     fn test_max_heap_pages() {
         // Sentinel: MAX_HEAP_PAGES =
-        //   (net_region_base(MAX_SUPPORTED_MEMORY) - (STACK_TOP + MAX_STACK_PT_PAGES × HUGE_PAGE_SIZE)) / PAGE_SIZE
-        // Depends on NET_REGION_SIZE via net_region_base(). If NET_REGION_SIZE
-        // changes, update this expectation to acknowledge the new bitmap sizing.
-        assert_eq!(MAX_HEAP_PAGES, 191488);
+        //   (heap_pool_end_for_net(MAX_SUPPORTED_MEMORY, NET_REGION_MIN_SIZE)
+        //    - (STACK_TOP + MAX_STACK_PT_PAGES × HUGE_PAGE_SIZE)) / PAGE_SIZE
+        // Sized for the dynamic minimum tail; update this expectation if the
+        // minimum Packet tail or stack geometry changes.
+        assert_eq!(MAX_HEAP_PAGES, 195584);
     }
 
     #[test]

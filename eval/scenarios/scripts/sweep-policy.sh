@@ -36,6 +36,8 @@
 # Prerequisites:
 #   - /dev/kvm access (use `sg kvm -c "..."` if needed)
 #   - kflux module NOT required — sweep uses affinity actuation only
+#   - default Packet mode requires passwordless sudo for the veth pair and
+#     repo-local DPDK; set SWEEP_NET_MODE=host-socket only for legacy ablations
 #   - TPCH_DATASET_DIR env var or default eval/tpch/dataset/sf-0.01 present
 #
 # Exit code: 0 if all 27 runs completed (individual run failures logged to
@@ -71,11 +73,97 @@ FLUXION_BIN="hyperflux/target/release/fluxion"
 RUNNER_BIN="eval/scenarios/target/release/colocation-runner"
 DERIVE_BIN="eval/scenarios/target/release/snapshot-derive"
 EVAL_BIN="eval/scenarios/target/release/colocation-evaluate"
+DPDK_BUILD_SCRIPT="hyperflux/scripts/build-dpdk.sh"
 
 SCENARIO_CONFIG="eval/scenarios/colocation-canonical-short.json"
 SCENARIO_NAME="colocation-canonical-short"
 ACTUATION="affinity"
 LC_PATTERN="b"   # Pattern B: 30s consistently produces ≥1 real harvest
+SWEEP_NET_MODE="${SWEEP_NET_MODE:-packet}"
+SWEEP_PACKET_HOST_IFACE="${SWEEP_PACKET_HOST_IFACE:-hf-sweep-host}"
+SWEEP_PACKET_DPDK_IFACE="${SWEEP_PACKET_DPDK_IFACE:-hf-sweep-dpdk}"
+SWEEP_PACKET_HOST_CIDR="${SWEEP_PACKET_HOST_CIDR:-10.77.0.1/24}"
+SWEEP_PACKET_BASE_OCTET="${SWEEP_PACKET_BASE_OCTET:-40}"
+
+case "$SWEEP_NET_MODE" in
+  packet|host-socket|host_socket) ;;
+  *)
+    echo "[sweep-policy] ERROR: SWEEP_NET_MODE must be packet or host-socket, got $SWEEP_NET_MODE" >&2
+    exit 2
+    ;;
+esac
+if [[ "$SWEEP_NET_MODE" == "host_socket" ]]; then
+  SWEEP_NET_MODE="host-socket"
+fi
+
+run_root() {
+  if [[ "${EUID}" -eq 0 ]]; then
+    "$@"
+  else
+    sudo -n "$@"
+  fi
+}
+
+resolve_dpdk_pkg_config_path() {
+  if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
+    PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
+      || {
+        echo "[sweep-policy] ERROR: pkg-config cannot find libdpdk via HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH}" >&2
+        exit 3
+      }
+    printf '%s\n' "${HF_DPDK_PKG_CONFIG_PATH}"
+    return
+  fi
+  if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
+    PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
+      || {
+        echo "[sweep-policy] ERROR: pkg-config cannot find libdpdk via PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >&2
+        exit 3
+      }
+    printf '%s\n' "${PKG_CONFIG_PATH}"
+    return
+  fi
+  if ! "$DPDK_BUILD_SCRIPT" --check >/dev/null 2>&1; then
+    echo "[sweep-policy] repo-local DPDK is missing; building it now"
+    "$DPDK_BUILD_SCRIPT" --build
+  fi
+  "$DPDK_BUILD_SCRIPT" --print-pkg-config-path
+}
+
+setup_packet_links() {
+  if [[ "$SWEEP_PACKET_HOST_CIDR" != 10.77.0.1/* ]]; then
+    echo "[sweep-policy] ERROR: SWEEP_PACKET_HOST_CIDR=$SWEEP_PACKET_HOST_CIDR is unsupported; workload fixtures expect host 10.77.0.1" >&2
+    exit 2
+  fi
+  command -v ip >/dev/null || {
+    echo "[sweep-policy] ERROR: ip command is required for Packet AF_PACKET setup" >&2
+    exit 3
+  }
+  command -v pkg-config >/dev/null || {
+    echo "[sweep-policy] ERROR: pkg-config is required for Packet AF_PACKET setup" >&2
+    exit 3
+  }
+  if [[ "${EUID}" -ne 0 ]]; then
+    sudo -n ip link show >/dev/null 2>&1 || {
+      echo "[sweep-policy] ERROR: passwordless sudo is required for Packet veth setup" >&2
+      exit 3
+    }
+  fi
+  run_root ip link del "$SWEEP_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
+  if run_root ip link show "$SWEEP_PACKET_DPDK_IFACE" >/dev/null 2>&1; then
+    echo "[sweep-policy] ERROR: interface $SWEEP_PACKET_DPDK_IFACE already exists after deleting $SWEEP_PACKET_HOST_IFACE" >&2
+    exit 3
+  fi
+  echo "[sweep-policy] creating Packet veth pair $SWEEP_PACKET_HOST_IFACE<->$SWEEP_PACKET_DPDK_IFACE"
+  run_root ip link add "$SWEEP_PACKET_HOST_IFACE" type veth peer name "$SWEEP_PACKET_DPDK_IFACE"
+  run_root ip addr add "$SWEEP_PACKET_HOST_CIDR" dev "$SWEEP_PACKET_HOST_IFACE"
+  run_root ip link set "$SWEEP_PACKET_HOST_IFACE" mtu 1500 up
+  run_root ip link set "$SWEEP_PACKET_DPDK_IFACE" mtu 1500 up
+  if command -v ethtool >/dev/null; then
+    run_root ethtool -K "$SWEEP_PACKET_HOST_IFACE" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
+    run_root ethtool -K "$SWEEP_PACKET_DPDK_IFACE" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
+  fi
+}
 
 # Timestamp for this sweep run
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -89,15 +177,35 @@ echo "[sweep-policy] sweep run: $STAMP"
 echo "[sweep-policy] output:    $SWEEP_DIR"
 echo "[sweep-policy] axes: poll_us∈{50,100,200}  grant_ns∈{5000,10000,50000}  warmup_ms∈{1000,2000,3000}"
 echo "[sweep-policy] pattern: ${ACTUATION}-${LC_PATTERN}  (Pattern B, 30s, affinity)"
+echo "[sweep-policy] net mode:  ${SWEEP_NET_MODE}"
 
 # ── 1. build ──────────────────────────────────────────────────────────────────
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "[sweep-policy] building fluxion (release)..."
-  ( cd hyperflux && sg kvm -c "cargo build --release -p fluxion" ) 2>&1 | grep -v "^$" || \
-    ( cd hyperflux && cargo build --release -p fluxion )
+  if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
+    PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
+    export PKG_CONFIG_PATH
+    DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
+    if [[ -n "$DPDK_LIB_DIR" ]]; then
+      export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    fi
+    setup_packet_links
+    ( cd hyperflux && cargo build --release -p fluxion --features dpdk-net )
+  else
+    ( cd hyperflux && sg kvm -c "cargo build --release -p fluxion" ) 2>&1 | grep -v "^$" || \
+      ( cd hyperflux && cargo build --release -p fluxion )
+  fi
 
   echo "[sweep-policy] building colocation-runner + colocation-evaluate + snapshot-derive (release)..."
   cargo build --manifest-path eval/scenarios/Cargo.toml --release 2>&1 | grep -v "^$"
+elif [[ "$SWEEP_NET_MODE" == "packet" ]]; then
+  PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
+  export PKG_CONFIG_PATH
+  DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
+  if [[ -n "$DPDK_LIB_DIR" ]]; then
+    export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  fi
+  setup_packet_links
 fi
 
 for bin in "$FLUXION_BIN" "$RUNNER_BIN" "$DERIVE_BIN" "$EVAL_BIN"; do
@@ -130,6 +238,9 @@ stop_fluxion() {
 
 cleanup() {
   stop_fluxion
+  if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
+    run_root ip link del "$SWEEP_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
+  fi
   rm -rf "$SOCKET_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -151,14 +262,35 @@ for poll_us in 50 100 200; do
       FLUXION_LOG="${SOCKET_DIR}/fluxion-${CONFIG_HASH}.log"
       FLUXION_JSONL="${SOCKET_DIR}/fluxion-${CONFIG_HASH}.jsonl"
 
-      # Start fluxion with env-var tunable overrides
-      FLUXION_POLL_US="$poll_us" \
-      FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
-      FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
-      "$FLUXION_BIN" \
-        --socket "$SOCKET_PATH" \
-        --telemetry-output "$FLUXION_JSONL" \
-        >"$FLUXION_LOG" 2>&1 &
+      fluxion_cmd=(
+        "$FLUXION_BIN"
+        --socket "$SOCKET_PATH"
+        --telemetry-output "$FLUXION_JSONL"
+      )
+      if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
+        fluxion_cmd+=(--dpdk-af-packet-iface "$SWEEP_PACKET_DPDK_IFACE")
+      fi
+
+      # Start fluxion with env-var tunable overrides.
+      if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
+        FLUXION_POLL_US="$poll_us" \
+        FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
+        FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
+        run_root env \
+          PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}" \
+          LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
+          FLUXION_POLL_US="$poll_us" \
+          FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
+          FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
+          "${fluxion_cmd[@]}" \
+          >"$FLUXION_LOG" 2>&1 &
+      else
+        FLUXION_POLL_US="$poll_us" \
+        FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
+        FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
+        "${fluxion_cmd[@]}" \
+          >"$FLUXION_LOG" 2>&1 &
+      fi
       FLUXION_PID=$!
 
       # Wait up to 10 s for the socket
@@ -188,6 +320,8 @@ for poll_us in 50 100 200; do
           --actuation "$ACTUATION" \
           --lc-pattern "$LC_PATTERN" \
           --fluxion-socket "$SOCKET_PATH" \
+          --net-mode "$SWEEP_NET_MODE" \
+          --packet-net-base-octet "$SWEEP_PACKET_BASE_OCTET" \
         || RUNNER_RC=$?
 
       stop_fluxion

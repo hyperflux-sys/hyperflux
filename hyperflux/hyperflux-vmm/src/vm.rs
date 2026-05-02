@@ -19,12 +19,14 @@ use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_CONFIG_BASE, BOOT_CONFIG_MAGIC, BOOT_CONFIG_SIZE, BOOT_CONFIG_VERSION, BOOT_INFO_ADDR,
-    BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader,
-    CONTROL_PLANE_BASE, CONTROL_PORT, DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BOOT_INFO_FLAG_HAS_NET_LAYOUT, BootConfigArgEntry,
+    BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT, DEFAULT_VM_MEMORY_SIZE,
+    GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR,
+    SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
-    net::{NET_DEFAULT_MTU, NET_REGION_SIZE},
+    net::{NET_DEFAULT_MTU, NetRegionLayout, net_region_layout},
+    packet_default_lane_count,
 };
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +83,36 @@ impl VmConfig {
 
     pub fn validate_net(&self) -> Result<()> {
         self.net.validate()
+    }
+
+    pub fn packet_lane_count(&self) -> usize {
+        if self.net.mode == VmNetMode::Packet {
+            packet_default_lane_count(self.num_vcpus.max(1))
+        } else {
+            1
+        }
+    }
+
+    pub fn net_region_layout(&self) -> NetRegionLayout {
+        net_region_layout(self.memory_size, self.packet_lane_count() as u16)
+    }
+
+    fn validate_dynamic_net_layout(&self, heap_start: u64) -> Result<()> {
+        let layout = self.net_region_layout();
+        if layout.base == 0 || layout.base.saturating_add(layout.size) != self.memory_size {
+            return Err(Error::InvalidConfig(format!(
+                "invalid net layout for memory_size {:#x}: base={:#x} size={:#x}",
+                self.memory_size, layout.base, layout.size
+            )));
+        }
+        if heap_start >= layout.base {
+            return Err(Error::InvalidConfig(format!(
+                "memory_size {:#x} leaves no heap before dynamic net region: \
+                 heap_start={:#x} net_base={:#x} net_size={:#x}",
+                self.memory_size, heap_start, layout.base, layout.size
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -422,14 +454,17 @@ impl Vm {
         memory.write_at(BOOT_CONFIG_BASE, &boot_config)?;
 
         debug_assert!(config.num_vcpus <= u16::MAX as usize);
-        let boot_info = BootInfo::new(
+        let net_layout = config.net_region_layout();
+        let boot_info = BootInfo::new_with_net_layout(
             config.memory_size,
             config.num_vcpus as u16,
             stack_pd_boundary_addr,
             stack_start,
             BOOT_CONFIG_BASE,
             boot_config_len,
-            BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
+            BOOT_INFO_FLAG_HAS_BOOT_CONFIG | BOOT_INFO_FLAG_HAS_NET_LAYOUT,
+            net_layout.base,
+            net_layout.size,
         );
         memory.write_at(BOOT_INFO_ADDR, &boot_info.to_bytes())
     }
@@ -465,6 +500,7 @@ impl Vm {
 
         let layout =
             MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_BOOT_STACK_SIZE)?;
+        config.validate_dynamic_net_layout(stack_pd_boundary(config.memory_size))?;
 
         debug!(
             num_vcpus = config.num_vcpus,
@@ -568,16 +604,15 @@ impl Vm {
         let binary_pd_count = ((binary_end - GUEST_CODE_START) / HUGE_PAGE_SIZE) as usize;
         let stack_pd_count = stack_pd_count(self.config.memory_size);
         let stack_pd_boundary = binary_end + stack_pd_count as u64 * HUGE_PAGE_SIZE;
-        if stack_pd_boundary + NET_REGION_SIZE >= self.config.memory_size {
+        let net_layout = self.config.net_region_layout();
+        if stack_pd_boundary >= net_layout.base {
             return Err(Error::InvalidConfig(format!(
                 "binary too large for memory_size {:#x}: stack boundary {:#x} leaves \
                  {} byte(s) of heap before the net region — guest PAGE_ALLOCATOR would \
                  init with zero usable pages",
                 self.config.memory_size,
                 stack_pd_boundary,
-                self.config
-                    .memory_size
-                    .saturating_sub(stack_pd_boundary + NET_REGION_SIZE)
+                net_layout.base.saturating_sub(stack_pd_boundary)
             )));
         }
         finalize_binary_layout(&mut self.memory, binary_pd_count, stack_pd_count)?;
@@ -854,6 +889,7 @@ impl Vm {
     pub fn reset(&mut self, new_config: VmConfig) -> Result<()> {
         let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
         new_config.validate_net()?;
+        new_config.validate_dynamic_net_layout(stack_pd_boundary(new_config.memory_size))?;
 
         // Reset all guest-visible bytes from the prior VM run.
         self.memory.reset_region(0, self.memory.memory_size)?;
@@ -905,6 +941,9 @@ impl Vm {
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
         new_config.validate_net()?;
+        new_config.validate_dynamic_net_layout(stack_pd_boundary(new_config.memory_size))?;
+        let net_layout = new_config.net_region_layout();
+        self.memory.reset_region(net_layout.base, net_layout.size)?;
 
         setup_identity_page_tables(&mut self.memory, new_config.memory_size)?;
         Self::write_boot_metadata(
@@ -1083,8 +1122,9 @@ impl Vm {
 mod tests {
     use super::*;
     use hyperflux_common::{
-        BOOT_CONFIG_BASE, BOOT_INFO_ADDR, BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BootConfigArgEntry,
-        BootConfigEnvEntry, BootConfigHeader, layout::binary_end_aligned,
+        BOOT_CONFIG_BASE, BOOT_INFO_ADDR, BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
+        BOOT_INFO_FLAG_HAS_NET_LAYOUT, BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader,
+        NetRegionHeader, layout::binary_end_aligned,
     };
 
     fn guest_code_hlt_loop() -> Vec<u8> {
@@ -1286,6 +1326,80 @@ mod tests {
     }
 
     #[test]
+    fn test_boot_info_contains_dynamic_net_layout() {
+        let config = VmConfig {
+            num_vcpus: 6,
+            net: VmNetConfig::packet(
+                u32::from_be_bytes([10, 77, 0, 10]),
+                u32::from_be_bytes([255, 255, 255, 0]),
+                0,
+                [0x02, 0, 0, 0, 0x77, 0x0a],
+            ),
+            ..VmConfig::default()
+        };
+        let expected = config.net_region_layout();
+        let vm = Vm::new(config).unwrap();
+        let mem = vm.memory().as_slice();
+        let boot_info = BootInfo::from_bytes(
+            mem[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(boot_info.flags & BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0);
+        assert_eq!(boot_info.net_region_base, expected.base);
+        assert_eq!(boot_info.net_region_size, expected.size);
+
+        let header = unsafe {
+            core::ptr::read_volatile(
+                vm.memory_host_addr().add(expected.base as usize) as *const NetRegionHeader
+            )
+        };
+        assert_eq!(header.packet_lane_count, 6);
+        assert_eq!(header.packet_slot_count, expected.packet_slot_count);
+    }
+
+    #[test]
+    fn test_reset_warm_recomputes_packet_net_layout() {
+        let packet4 = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 4]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x04],
+        );
+        let packet8 = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 8]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x08],
+        );
+        let mut vm = Vm::new(VmConfig {
+            num_vcpus: 4,
+            net: packet4,
+            ..VmConfig::default()
+        })
+        .unwrap();
+
+        let new_config = VmConfig {
+            num_vcpus: 8,
+            net: packet8,
+            ..VmConfig::default()
+        };
+        let expected = new_config.net_region_layout();
+        vm.reset_warm(new_config).unwrap();
+
+        let backend_layout = vm.net_backend().lock().unwrap().net_region_layout();
+        assert_eq!(backend_layout, expected);
+        let boot_info = BootInfo::from_bytes(
+            vm.memory().as_slice()[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(boot_info.net_region_base, expected.base);
+        assert_eq!(boot_info.net_region_size, expected.size);
+        assert_eq!(vm.net_backend().lock().unwrap().packet_lane_count(), 8);
+    }
+
+    #[test]
     fn test_encode_boot_config_default_payload_includes_net_mode_env() {
         let (payload, used_len) =
             Vm::encode_boot_config(&VmConfig::default()).expect("encode default boot config");
@@ -1444,7 +1558,9 @@ mod tests {
     #[test]
     fn test_binary_too_large_for_memory() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
-        let load_size = vm.config.memory_size - GUEST_CODE_START - NET_REGION_SIZE + HUGE_PAGE_SIZE;
+        let load_size =
+            vm.config.memory_size - GUEST_CODE_START - vm.config.net_region_layout().size
+                + HUGE_PAGE_SIZE;
         let err = vm.finalize_layout(load_size).unwrap_err().to_string();
         assert!(err.contains("binary too large"), "got: {err}");
     }
@@ -1619,7 +1735,7 @@ mod tests {
             .expect("listener addr")
             .port();
 
-        let net_block_offset = hyperflux_common::layout::net_region_base(config.memory_size);
+        let net_block_offset = config.net_region_layout().base;
         let mem_ptr = vm.memory_mut().as_mut_slice().as_mut_ptr();
 
         // The guest OS normally initializes these headers (see

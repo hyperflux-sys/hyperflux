@@ -20,19 +20,25 @@
 
 // ── Memory region constants ──────────────────────────────────────────────
 
-/// Base GPA for the network I/O region in the default 64 MiB VM layout.
+/// Base GPA for the maximum-size network I/O region in the default 64 MiB VM
+/// layout.
 pub const NET_REGION_BASE: u64 = 0x02E0_0000;
 
-/// Total size of the network region in bytes (18 MiB).
+/// Maximum size of the network region in bytes (18 MiB, 64 Packet lanes).
 ///
-/// Packet mode provisions one logical TX/RX lane per supported vCPU. Keeping
-/// this as a fixed tail region preserves the existing guest heap discovery
-/// contract while making lane count an ABI/runtime property instead of a
-/// benchmark knob.
-pub const NET_REGION_SIZE: u64 = 0x0120_0000;
+/// Runtime VM layouts usually reserve less than this: Packet buffer space is
+/// sized from the configured lane count and rounded up to 2 MiB.
+pub const NET_REGION_MAX_SIZE: u64 = 0x0120_0000;
+
+/// Minimum dynamic net tail reservation. This keeps the tail hugepage-aligned
+/// and leaves enough room for HostSocket descriptor rings plus Packet metadata.
+pub const NET_REGION_MIN_SIZE: u64 = 0x0020_0000;
+
+/// Compatibility alias for callers that still need the architectural maximum.
+pub const NET_REGION_SIZE: u64 = NET_REGION_MAX_SIZE;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 7;
+pub const NET_ABI_VERSION: u32 = 8;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -64,13 +70,13 @@ pub const NET_DEFAULT_MTU: u16 = 1500;
 /// Ethernet frame length for the default MTU, excluding FCS.
 pub const NET_DEFAULT_ETH_FRAME_LEN: u16 = NET_DEFAULT_MTU + 14;
 
-/// Number of TX packet buffers reserved in the shared arena.
+/// Maximum number of TX packet buffers reserved in the shared arena.
 pub const NET_TX_PACKET_SLOTS: u32 = NET_PACKET_MAX_LANES * NET_PACKET_LANE_RING_LEN;
 
 /// Number of RX packet buffers reserved in the shared arena.
 pub const NET_RX_PACKET_SLOTS: u32 = NET_PACKET_MAX_LANES * NET_PACKET_LANE_RING_LEN;
 
-/// Total number of packet buffers in the shared arena.
+/// Maximum total number of packet buffers in the shared arena.
 pub const NET_PACKET_SLOT_COUNT: u32 = NET_TX_PACKET_SLOTS + NET_RX_PACKET_SLOTS;
 
 /// Wake-interest bit for packet RX readiness.
@@ -79,9 +85,58 @@ pub const NET_WAKE_INTEREST_RX: u32 = 1 << 0;
 /// Wake-interest bit for packet TX-space readiness.
 pub const NET_WAKE_INTEREST_TX: u32 = 1 << 1;
 
-const fn align_up(value: u64, align: u64) -> u64 {
+pub const fn align_up(value: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
     (value + align - 1) & !(align - 1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetRegionLayout {
+    pub base: u64,
+    pub size: u64,
+    pub packet_lane_count: u16,
+    pub packet_slot_count: u32,
+    pub tx_packet_slots: u32,
+    pub rx_packet_slots: u32,
+}
+
+impl NetRegionLayout {
+    pub const fn new(memory_size: u64, packet_lane_count: u16) -> Self {
+        let packet_lane_count = packet_lane_count_for_layout(packet_lane_count) as u16;
+        let size = net_region_size_for_lanes(packet_lane_count);
+        let base = if memory_size >= size {
+            memory_size - size
+        } else {
+            0
+        };
+        Self {
+            base,
+            size,
+            packet_lane_count,
+            packet_slot_count: packet_slot_count_for_lanes(packet_lane_count),
+            tx_packet_slots: packet_tx_slots_for_lanes(packet_lane_count),
+            rx_packet_slots: packet_rx_slots_for_lanes(packet_lane_count),
+        }
+    }
+}
+
+#[inline]
+pub const fn net_region_size_for_lanes(packet_lane_count: u16) -> u64 {
+    let packet_bytes =
+        packet_slot_count_for_lanes(packet_lane_count) as u64 * NET_PACKET_BUF_SIZE as u64;
+    let size = align_up(NET_PACKET_ARENA_OFFSET + packet_bytes, NET_REGION_MIN_SIZE);
+    if size < NET_REGION_MIN_SIZE {
+        NET_REGION_MIN_SIZE
+    } else if size > NET_REGION_MAX_SIZE {
+        NET_REGION_MAX_SIZE
+    } else {
+        size
+    }
+}
+
+#[inline]
+pub const fn net_region_layout(memory_size: u64, packet_lane_count: u16) -> NetRegionLayout {
+    NetRegionLayout::new(memory_size, packet_lane_count)
 }
 
 // ── I/O ports ────────────────────────────────────────────────────────────
@@ -210,6 +265,8 @@ impl NetRegionHeader {
         } else {
             packet_lane_count
         };
+        let tx_packet_slots = packet_tx_slots_for_lanes(packet_lane_count);
+        let rx_packet_slots = packet_rx_slots_for_lanes(packet_lane_count);
         Self {
             abi_version: NET_ABI_VERSION,
             queue_shards: NET_QUEUE_SHARDS as u16,
@@ -228,9 +285,9 @@ impl NetRegionHeader {
             conn_table_offset: NET_CONN_TABLE_OFFSET as u32,
             packet_arena_offset: NET_PACKET_ARENA_OFFSET as u32,
             packet_buf_size: NET_PACKET_BUF_SIZE as u32,
-            packet_slot_count: NET_PACKET_SLOT_COUNT,
-            tx_packet_slots: NET_TX_PACKET_SLOTS,
-            rx_packet_slots: NET_RX_PACKET_SLOTS,
+            packet_slot_count: tx_packet_slots + rx_packet_slots,
+            tx_packet_slots,
+            rx_packet_slots,
             wake_interest_offset: NET_WAKE_INTEREST_OFFSET as u32,
             packet_lane_count,
             packet_lane_ring_len: packet_lane_ring_len_for_count(packet_lane_count) as u16,
@@ -241,7 +298,7 @@ impl NetRegionHeader {
     }
 
     pub const fn new_with_mode(mode: NetMode) -> Self {
-        Self::new_with_mode_and_packet_lanes(mode, NET_PACKET_MAX_LANES as u16)
+        Self::new_with_mode_and_packet_lanes(mode, 1)
     }
 
     pub const fn new() -> Self {
@@ -1143,6 +1200,31 @@ pub const fn packet_lane_count_for_layout(lane_count: u16) -> u32 {
 }
 
 #[inline]
+pub const fn packet_tx_slots_for_lanes(lane_count: u16) -> u32 {
+    let lane_slots = packet_lane_count_for_layout(lane_count) * NET_PACKET_LANE_RING_LEN;
+    if lane_slots < NET_DESC_RING_LEN {
+        NET_DESC_RING_LEN
+    } else {
+        lane_slots
+    }
+}
+
+#[inline]
+pub const fn packet_rx_slots_for_lanes(lane_count: u16) -> u32 {
+    packet_tx_slots_for_lanes(lane_count)
+}
+
+#[inline]
+pub const fn packet_slot_count_for_lanes(lane_count: u16) -> u32 {
+    packet_tx_slots_for_lanes(lane_count) + packet_rx_slots_for_lanes(lane_count)
+}
+
+#[inline]
+pub const fn packet_rx_packet_base_idx_for_count(lane_count: u16) -> u32 {
+    packet_tx_slots_for_lanes(lane_count)
+}
+
+#[inline]
 pub const fn packet_lane_ring_len_for_count(lane_count: u16) -> u32 {
     let _ = packet_lane_count_for_layout(lane_count);
     NET_PACKET_LANE_RING_LEN
@@ -1156,8 +1238,7 @@ pub const fn packet_lane_tx_packet_base_idx_for_count(lane_id: u32, lane_count: 
 
 #[inline]
 pub const fn packet_lane_rx_packet_base_idx_for_count(lane_id: u32, lane_count: u16) -> u32 {
-    let _ = packet_lane_count_for_layout(lane_count);
-    NET_RX_PACKET_BASE_IDX + lane_id * NET_PACKET_LANE_RING_LEN
+    packet_rx_packet_base_idx_for_count(lane_count) + lane_id * NET_PACKET_LANE_RING_LEN
 }
 
 #[inline]
@@ -1183,7 +1264,7 @@ const _: () = assert!(core::mem::size_of::<NetConnEntry>() == 32);
 const _: () = assert!(NET_DESC_RING_LEN > 0 && (NET_DESC_RING_LEN & (NET_DESC_RING_LEN - 1)) == 0);
 const _: () = assert!(NET_CTRL_RING_LEN > 0 && (NET_CTRL_RING_LEN & (NET_CTRL_RING_LEN - 1)) == 0);
 const _: () = assert!(NET_PACKET_LANE_DESC_RING_LEN >= NET_PACKET_LANE_RING_LEN);
-const _: () = assert!(NET_PACKET_ARENA_OFFSET < NET_REGION_SIZE);
+const _: () = assert!(NET_PACKET_ARENA_OFFSET < NET_REGION_MAX_SIZE);
 const _: () = assert!(
     NET_PACKET_LANE_TABLE_OFFSET
         + (NET_PACKET_MAX_LANES as u64) * core::mem::size_of::<NetPacketLane>() as u64
@@ -1195,13 +1276,14 @@ const _: () = assert!(
 );
 const _: () = assert!(
     NET_PACKET_ARENA_OFFSET + (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64
-        <= NET_REGION_SIZE
+        <= NET_REGION_MAX_SIZE
 );
 const _: () =
     assert!(NET_PACKET_ARENA_SIZE >= (NET_PACKET_SLOT_COUNT as u64) * NET_PACKET_BUF_SIZE as u64);
 const _: () = assert!(NET_TX_PACKET_SLOTS >= NET_PACKET_LANE_RING_LEN);
 const _: () = assert!(NET_RX_PACKET_SLOTS >= NET_PACKET_LANE_RING_LEN);
-const _: () = assert!(NET_REGION_BASE + NET_REGION_SIZE <= crate::layout::DEFAULT_VM_MEMORY_SIZE);
+const _: () =
+    assert!(NET_REGION_BASE + NET_REGION_MAX_SIZE <= crate::layout::DEFAULT_VM_MEMORY_SIZE);
 
 #[cfg(test)]
 mod tests {
@@ -1221,8 +1303,10 @@ mod tests {
         assert_eq!(header.mode(), NetMode::HostSocket);
         assert_eq!(header.queue_shards as u32, NET_QUEUE_SHARDS);
         assert_eq!(header.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
-        assert_eq!(header.packet_slot_count, NET_PACKET_SLOT_COUNT);
-        assert_eq!(header.packet_lane_count as u32, NET_PACKET_MAX_LANES);
+        assert_eq!(header.packet_slot_count, packet_slot_count_for_lanes(1));
+        assert_eq!(header.packet_lane_count, 1);
+        assert_eq!(header.tx_packet_slots, packet_tx_slots_for_lanes(1));
+        assert_eq!(header.rx_packet_slots, packet_rx_slots_for_lanes(1));
         assert_eq!(header.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
         assert_eq!(
             header.packet_lane_table_offset as u64,
@@ -1358,7 +1442,10 @@ mod tests {
     fn test_packet_lane_layout_is_fixed_per_runtime_lane() {
         let one = NetPacketLane::new_with_lane_count(0, 1);
         assert_eq!(one.tx_packet_base_idx, 0);
-        assert_eq!(one.rx_packet_base_idx, NET_RX_PACKET_BASE_IDX);
+        assert_eq!(
+            one.rx_packet_base_idx,
+            packet_rx_packet_base_idx_for_count(1)
+        );
         assert_eq!(one.tx_packet_slots, NET_PACKET_LANE_RING_LEN);
         assert_eq!(one.rx_packet_slots, NET_PACKET_LANE_RING_LEN);
         assert_eq!(one.ring_len, NET_PACKET_LANE_RING_LEN);
@@ -1369,8 +1456,26 @@ mod tests {
         assert_eq!(two1.tx_packet_base_idx, NET_PACKET_LANE_RING_LEN);
         assert_eq!(
             two1.rx_packet_base_idx,
-            NET_RX_PACKET_BASE_IDX + NET_PACKET_LANE_RING_LEN
+            packet_rx_packet_base_idx_for_count(2) + NET_PACKET_LANE_RING_LEN
         );
+    }
+
+    #[test]
+    fn test_dynamic_net_region_size_tracks_packet_lanes() {
+        assert_eq!(net_region_size_for_lanes(1), NET_REGION_MIN_SIZE);
+        assert_eq!(net_region_size_for_lanes(4), NET_REGION_MIN_SIZE);
+        assert_eq!(net_region_size_for_lanes(6), NET_REGION_MIN_SIZE);
+        assert_eq!(net_region_size_for_lanes(64), NET_REGION_MAX_SIZE);
+
+        let layout = net_region_layout(crate::layout::DEFAULT_VM_MEMORY_SIZE, 6);
+        assert_eq!(layout.size, NET_REGION_MIN_SIZE);
+        assert_eq!(
+            layout.base,
+            crate::layout::DEFAULT_VM_MEMORY_SIZE - NET_REGION_MIN_SIZE
+        );
+        assert_eq!(layout.packet_lane_count, 6);
+        assert_eq!(layout.tx_packet_slots, 6 * NET_PACKET_LANE_RING_LEN);
+        assert_eq!(layout.rx_packet_slots, 6 * NET_PACKET_LANE_RING_LEN);
     }
 
     #[test]

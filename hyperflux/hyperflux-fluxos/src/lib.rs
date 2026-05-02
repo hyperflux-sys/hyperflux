@@ -112,7 +112,23 @@ pub fn __fluxos_enter_scheduler(vcpu_id: usize) -> ! {
 
     if vcpu_id == 0 && !FLUXOS_MAIN_SPAWNED.swap(true, Ordering::AcqRel) {
         let memory_size = FLUXOS_MEMORY_SIZE.load(Ordering::Acquire);
-        net::init_net(memory_size);
+        let boot_info = unsafe {
+            &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
+        };
+        let (net_region_base, net_region_size) =
+            if boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0
+                && boot_info.net_region_base != 0
+                && boot_info.net_region_size != 0
+                && boot_info.net_region_base + boot_info.net_region_size <= memory_size
+            {
+                (boot_info.net_region_base, boot_info.net_region_size)
+            } else {
+                (
+                    hyperflux_common::layout::net_region_base(memory_size),
+                    hyperflux_common::net::NET_REGION_MAX_SIZE,
+                )
+            };
+        net::init_net(net_region_base, net_region_size);
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_SCHED_INIT);
         spawn(__fluxos_main_wrapper).expect("failed to spawn main thread");
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);
@@ -153,6 +169,19 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
         } else {
             boot_info.stack_start as usize
         };
+        let (net_region_base, _) =
+            if boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0
+                && boot_info.net_region_base != 0
+                && boot_info.net_region_size != 0
+                && boot_info.net_region_base + boot_info.net_region_size <= memory_size
+            {
+                (boot_info.net_region_base, boot_info.net_region_size)
+            } else {
+                (
+                    hyperflux_common::layout::net_region_base(memory_size),
+                    hyperflux_common::net::NET_REGION_MAX_SIZE,
+                )
+            };
 
         let boot_num_vcpus = boot_info.num_vcpus as usize;
         if boot_num_vcpus == 0 {
@@ -173,7 +202,7 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
         thread::set_runtime_configured_vcpus(boot_num_vcpus);
         fluxos::init_boot_config(boot_info.config_base, boot_info.config_len as usize);
         stack_pool::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
-        page_pool::PAGE_ALLOCATOR.init(stack_pool_start, memory_size);
+        page_pool::PAGE_ALLOCATOR.init(stack_pool_start, net_region_base as usize);
         sync::init_shutdown_token();
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
         FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);

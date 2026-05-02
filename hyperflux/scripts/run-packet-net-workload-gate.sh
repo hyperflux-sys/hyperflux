@@ -415,7 +415,7 @@ timeout "${HF_PACKET_WORKLOAD_TIMEOUT:-150}" \
     --lc-pattern "${WORKLOAD_LC_PATTERN}" \
     --snapshot-root "${OUT_ROOT}" \
     --fluxion-socket "${SOCKET_PATH}" \
-    --packet-net-profile \
+    --net-mode packet \
     --packet-net-base-octet "${PACKET_BASE_OCTET}"
 
 SNAPSHOT="$(find_latest_snapshot "${OUT_ROOT}")" || die "no snapshot found under ${OUT_ROOT}/${SCENARIO_NAME}"

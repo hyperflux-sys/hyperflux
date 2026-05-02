@@ -36,13 +36,12 @@ impl PageAllocator {
     /// `heap_start` is the runtime heap base address sourced from
     /// `BootInfo.stack_pd_boundary` (falls back to the compile-time
     /// `stack_pd_boundary(memory_size)` when the field is zero).
-    /// `memory_size` determines the heap end (net region base).
+    /// `heap_end` is the first byte reserved for non-heap runtime regions.
     ///
     /// No phantom page marking is needed — all alloc/free paths are bounded
     /// by `total_pages`, so bits beyond that index are never read or written.
-    pub fn init(&self, heap_start: usize, memory_size: u64) {
+    pub fn init(&self, heap_start: usize, heap_end: usize) {
         let base = heap_start;
-        let heap_end = hyperflux_common::layout::heap_pool_end(memory_size);
         let pages = (heap_end - base) / PAGE_SIZE;
         self.heap_base.store(base, Ordering::Release);
         self.total_pages.store(pages, Ordering::Release);

@@ -10,7 +10,7 @@
 //! 4. For each VM: `create_vm` → `boot` → spawn driver thread. Each
 //!    driver receives the same shared sink through its
 //!    [`WorkloadContext::telemetry_sink`].
-//! 5. Wait for `duration_s` (or a driver thread exit, whichever first).
+//! 5. Wait for `duration_s` (or until every driver exits).
 //! 6. Raise `stop_flag`; join driver threads.
 //! 7. Destroy VMs, stop daemon.
 //! 8. `snapshot::finalize(...)`:
@@ -164,6 +164,7 @@ struct PacketVmAssignment {
 
 const PACKET_WORKLOAD_NETMASK: u32 = 0xffff_ff00;
 const PACKET_WORKLOAD_GATEWAY: u32 = 0;
+const DEFAULT_PACKET_WORKLOAD_BASE_OCTET: u8 = 40;
 const PACKET_WORKLOAD_MIN_MEMORY_MB: usize = 128;
 const SCENARIO_PHASE_ZERO_DELAY: Duration = Duration::from_secs(1);
 const WORKLOAD_READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -191,7 +192,10 @@ impl Orchestrator {
             results_root,
             factory: Box::new(DefaultFactory::with_lc_pattern(lc_pattern)),
             external_daemon_socket: None,
-            packet_net: None,
+            packet_net: Some(PacketNetRunConfig {
+                base_octet: DEFAULT_PACKET_WORKLOAD_BASE_OCTET,
+                profile: true,
+            }),
         }
     }
 
@@ -263,16 +267,25 @@ impl Orchestrator {
 
     /// Enable Packet networking for workload-gate scenarios.
     ///
-    /// This mode is intentionally external-daemon oriented: LC/TPC-H
-    /// drivers are host processes that need AF_PACKET external I/O to
-    /// reach guest-owned Packet IPs. In-process Fluxion has no DPDK
-    /// backend, so [`run`] rejects this mode unless `with_external_daemon`
-    /// was also supplied.
+    /// This is the default for full workload runs. LC/TPC-H drivers are
+    /// host processes that need AF_PACKET external I/O to reach guest-owned
+    /// Packet IPs. In-process Fluxion has no DPDK backend, so [`run`]
+    /// rejects this mode unless `with_external_daemon` was also supplied.
     pub fn with_packet_net_profile(mut self, base_octet: u8) -> Self {
         self.packet_net = Some(PacketNetRunConfig {
             base_octet,
             profile: true,
         });
+        self
+    }
+
+    /// Explicitly use the legacy host socket proxy path.
+    ///
+    /// This exists for compatibility ablations only. New workload runs should
+    /// use Packet networking so benchmarked apps exercise FluxOS's
+    /// guest-owned TCP/IP stack.
+    pub fn with_host_socket_net(mut self) -> Self {
+        self.packet_net = None;
         self
     }
 
@@ -627,10 +640,11 @@ fn run_noop_drivers(
     write_phase_windows(paths, phase_clock.zero_tsc, &phase_clock.windows)?;
     phase_start.release(phase_clock.zero_instant, phase_clock.zero_tsc);
 
-    // Wait for the scenario duration OR for any driver to error out.
+    // Wait for the full phase timeline. A single early-finishing driver
+    // must not truncate later phases for the other workloads.
     let deadline = phase_clock.zero_instant + duration;
     while Instant::now() < deadline {
-        if handles.iter().any(|(_, h)| h.is_finished()) {
+        if handles.iter().all(|(_, h)| h.is_finished()) {
             break;
         }
         thread::sleep(Duration::from_millis(50));
@@ -674,7 +688,7 @@ fn run_full_drivers(
 > {
     if packet_net.is_some() && external_daemon_socket.is_none() {
         return Err(OrchestratorError::DaemonCreateFailed(
-            "Packet workload profiling requires --fluxion-socket connected to a fluxion built with dpdk-net"
+            "Packet workload networking is the default and requires --fluxion-socket connected to a Fluxion daemon with AF_PACKET/dpdk-net; run through scripts/run-colocation-gate.sh or hyperflux/scripts/run-packet-net-workload-gate.sh, or pass --net-mode host-socket for the legacy proxy path"
                 .to_string(),
         ));
     }
@@ -823,10 +837,10 @@ fn run_full_drivers(
     write_phase_windows(paths, phase_clock.zero_tsc, &phase_clock.windows)?;
     phase_start.release(phase_clock.zero_instant, phase_clock.zero_tsc);
 
-    // ── Step 5: wait for duration or early driver exit ────────────
+    // ── Step 5: wait for the full phase timeline ──────────────────
     let deadline = phase_clock.zero_instant + duration;
     while Instant::now() < deadline {
-        if handles.iter().any(|(_, _, h)| h.is_finished()) {
+        if handles.iter().all(|(_, _, h)| h.is_finished()) {
             break;
         }
         thread::sleep(Duration::from_millis(50));
@@ -1488,5 +1502,28 @@ mod tests {
         assert_eq!(windows[1].end_tsc, 5_000_001_000);
         assert!(windows[1].measured);
         assert!(windows[1].lc_pressure);
+    }
+
+    #[test]
+    fn orchestrator_defaults_to_packet_workload_networking() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../colocation-canonical-short.json"))
+                .expect("short scenario parses");
+        let orchestrator = Orchestrator::new(scenario);
+
+        assert!(orchestrator.packet_net.is_some());
+        let cfg = orchestrator.packet_net.unwrap();
+        assert_eq!(cfg.base_octet, DEFAULT_PACKET_WORKLOAD_BASE_OCTET);
+        assert!(cfg.profile);
+    }
+
+    #[test]
+    fn orchestrator_can_explicitly_select_legacy_host_socket_networking() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../colocation-canonical-short.json"))
+                .expect("short scenario parses");
+        let orchestrator = Orchestrator::new(scenario).with_host_socket_net();
+
+        assert!(orchestrator.packet_net.is_none());
     }
 }

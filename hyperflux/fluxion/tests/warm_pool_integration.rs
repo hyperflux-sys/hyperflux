@@ -89,7 +89,9 @@ fn boot_and_return_shell(
     vm_id: usize,
     elf_path: &std::path::Path,
 ) -> fluxion::warm_pool::WarmVmShell {
-    let shell = pool.acquire(TEST_MEMORY).expect("pool should have a shell");
+    let shell = pool
+        .acquire(TEST_MEMORY, 1)
+        .expect("pool should have a shell");
     let config = test_vm_config();
     let mut mvm = ManagedVm::from_warm_shell(
         vm_id,
@@ -109,7 +111,7 @@ fn boot_and_return_shell(
         .expect("take_warm_shell should return shell");
     pool.release(shell, served_size);
 
-    pool.acquire(TEST_MEMORY)
+    pool.acquire(TEST_MEMORY, 1)
         .expect("shell should be back in pool after release")
 }
 
@@ -139,7 +141,9 @@ fn test_prewarm_creates_shell_with_parked_threads() {
     assert_eq!(pool.len(), 1, "pool should have 1 shell after pre-warm");
 
     // Acquire the shell and inspect its state.
-    let shell = pool.acquire(TEST_MEMORY).expect("acquire should succeed");
+    let shell = pool
+        .acquire(TEST_MEMORY, 1)
+        .expect("acquire should succeed");
     assert_eq!(pool.len(), 0, "pool should be empty after acquire");
 
     // Watermark should match the pre-warm size.
@@ -181,7 +185,9 @@ fn test_full_lifecycle_acquire_boot_destroy_release() {
     assert_eq!(pool.len(), 1);
 
     // === Cycle 1: Acquire → boot → shutdown → return ===
-    let shell = pool.acquire(TEST_MEMORY).expect("acquire should succeed");
+    let shell = pool
+        .acquire(TEST_MEMORY, 1)
+        .expect("acquire should succeed");
     assert_eq!(pool.len(), 0, "pool empty after acquire");
 
     let config = test_vm_config();
@@ -236,7 +242,7 @@ fn test_multi_cycle_persistent_threads_survive() {
 
     for cycle in 0..num_cycles {
         let shell = pool
-            .acquire(TEST_MEMORY)
+            .acquire(TEST_MEMORY, 1)
             .unwrap_or_else(|| panic!("acquire should succeed on cycle {cycle}"));
 
         // Verify threads are alive and parked before boot.
@@ -297,7 +303,9 @@ fn test_memory_zeroed_after_release() {
     let mut pool = pool_with_one_shell(TEST_MEMORY);
 
     // Acquire shell and write a recognizable pattern into guest memory.
-    let mut shell = pool.acquire(TEST_MEMORY).expect("acquire should succeed");
+    let mut shell = pool
+        .acquire(TEST_MEMORY, 1)
+        .expect("acquire should succeed");
 
     // Write a non-zero pattern into the heap region, safely above the
     // rebuilt page tables / boot metadata that reset() intentionally rewrites.
@@ -387,7 +395,7 @@ fn test_memory_zeroed_after_release() {
 
     // Re-acquire and verify the pattern is gone (memory zeroed by MADV_DONTNEED).
     let shell = pool
-        .acquire(TEST_MEMORY)
+        .acquire(TEST_MEMORY, 1)
         .expect("re-acquire should succeed");
     let mem_slice = shell.vm.memory().as_slice();
     let after_release = &mem_slice[pattern_offset as usize..pattern_offset as usize + 8];
@@ -472,13 +480,13 @@ fn test_watermark_increases_on_release() {
     let mut pool = pool_with_one_shell(TEST_MEMORY); // 32MB watermark
 
     // Acquire — watermark should be 32MB.
-    let shell = pool.acquire(TEST_MEMORY).expect("acquire");
+    let shell = pool.acquire(TEST_MEMORY, 1).expect("acquire");
     assert_eq!(shell.warm_watermark, TEST_MEMORY);
 
     // Release with a LARGER served_size — watermark should increase.
     pool.release(shell, 64 * MB);
     let shell = pool
-        .acquire(TEST_MEMORY)
+        .acquire(TEST_MEMORY, 1)
         .expect("acquire after 64MB release");
     assert_eq!(
         shell.warm_watermark,
@@ -489,7 +497,7 @@ fn test_watermark_increases_on_release() {
     // Release with a SMALLER served_size — watermark should NOT decrease.
     pool.release(shell, 32 * MB);
     let shell = pool
-        .acquire(TEST_MEMORY)
+        .acquire(TEST_MEMORY, 1)
         .expect("acquire after 32MB release");
     assert_eq!(
         shell.warm_watermark,
@@ -528,7 +536,7 @@ fn test_warm_boot_pinning_verification() {
     };
 
     let mut pool = pool_with_one_shell(TEST_MEMORY);
-    let shell = pool.acquire(TEST_MEMORY).expect("acquire shell");
+    let shell = pool.acquire(TEST_MEMORY, 1).expect("acquire shell");
     let mut mvm = ManagedVm::from_warm_shell(
         0,
         shell,
@@ -591,7 +599,7 @@ fn test_multi_cycle_warm_boot_pinning_survives_reuse() {
     let mut pool = pool_with_one_shell(TEST_MEMORY);
 
     for (cycle, target_core) in [core_a, core_b, core_a].into_iter().enumerate() {
-        let shell = pool.acquire(TEST_MEMORY).expect("acquire shell");
+        let shell = pool.acquire(TEST_MEMORY, 1).expect("acquire shell");
         let mut mvm = ManagedVm::from_warm_shell(
             cycle,
             shell,
@@ -661,7 +669,7 @@ fn test_warm_boot_multi_vcpu_pinning() {
         test_tsc(),
     );
 
-    let shell = pool.acquire(TEST_MEMORY).expect("acquire shell");
+    let shell = pool.acquire(TEST_MEMORY, 1).expect("acquire shell");
     let mut mvm = ManagedVm::from_warm_shell(
         0,
         shell,
