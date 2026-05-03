@@ -321,6 +321,18 @@ pub trait HarvestSink: Send + Sync {
         let _ = (rdtsc_at_emit, snapshot);
         Ok(())
     }
+
+    /// Append one periodic core-policy snapshot. The default is a no-op so
+    /// sinks that only care about harvest events do not need to implement the
+    /// newer observability surface.
+    fn emit_policy_snapshot(
+        &self,
+        rdtsc_at_emit: u64,
+        snapshot: &PolicySnapshot,
+    ) -> std::io::Result<()> {
+        let _ = (rdtsc_at_emit, snapshot);
+        Ok(())
+    }
 }
 
 /// Append-only JSON-Lines file sink.
@@ -388,6 +400,23 @@ impl HarvestSink for FileSink {
         use std::io::Write as _;
         let mut line = alloc::string::String::with_capacity(512);
         serialize_allocation_snapshot_jsonl(snapshot, rdtsc_at_emit, &mut line);
+        line.push('\n');
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("telemetry FileSink mutex poisoned");
+        guard.write_all(line.as_bytes())?;
+        guard.flush()
+    }
+
+    fn emit_policy_snapshot(
+        &self,
+        rdtsc_at_emit: u64,
+        snapshot: &PolicySnapshot,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut line = alloc::string::String::with_capacity(512);
+        serialize_policy_snapshot_jsonl(snapshot, rdtsc_at_emit, &mut line);
         line.push('\n');
         let mut guard = self
             .inner
@@ -486,6 +515,80 @@ pub fn serialize_allocation_snapshot_jsonl(
         avg_qd = snapshot.avg_queue_delay_ns,
         max_qd = snapshot.max_queue_delay_ns,
         max_inactive_qd = snapshot.max_inactive_queue_delay_ns,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PolicySnapshot — periodic scheduler-policy telemetry.
+//
+// These counters explain why a core did or did not move. They are host-only
+// observability, not shared-memory ABI.
+// ---------------------------------------------------------------------------
+
+/// Schema version for [`PolicySnapshot`] NDJSON records.
+pub const POLICY_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+/// Cumulative host-side view of core-allocation policy decisions.
+pub struct PolicySnapshot {
+    pub plan_calls: u64,
+    pub lc_congested_ticks: u64,
+    pub lc_congested_vm_observations: u64,
+    pub lc_pool_grants: u64,
+    pub non_lc_pool_grants: u64,
+    pub non_lc_pool_suppressed_while_lc_congested: u64,
+    pub pool_to_non_lc_while_lc_congested: u64,
+    pub lc_harvest_grants: u64,
+    pub multi_harvest_grants: u64,
+    pub pair_cooldown_blocks: u64,
+    pub lc_pair_cooldown_blocks: u64,
+    pub min_hold_blocks: u64,
+    pub no_donor_surplus_blocks: u64,
+    pub donor_floor_blocks: u64,
+    pub donor_burst_floor_blocks: u64,
+}
+
+/// Serialize a [`PolicySnapshot`] to its NDJSON form (no trailing newline).
+pub fn serialize_policy_snapshot_jsonl(
+    snapshot: &PolicySnapshot,
+    rdtsc_at_emit: u64,
+    out: &mut alloc::string::String,
+) {
+    use core::fmt::Write as _;
+    let _ = write!(
+        out,
+        "{{\"kind\":\"policy_snapshot\",\"schema_version\":{sv},\
+         \"rdtsc_at_emit\":{rdtsc},\"plan_calls\":{plan_calls},\
+         \"lc_congested_ticks\":{lc_congested_ticks},\
+         \"lc_congested_vm_observations\":{lc_congested_vm_observations},\
+         \"lc_pool_grants\":{lc_pool_grants},\
+         \"non_lc_pool_grants\":{non_lc_pool_grants},\
+         \"non_lc_pool_suppressed_while_lc_congested\":{non_lc_pool_suppressed},\
+         \"pool_to_non_lc_while_lc_congested\":{pool_to_non_lc},\
+         \"lc_harvest_grants\":{lc_harvest_grants},\
+         \"multi_harvest_grants\":{multi_harvest_grants},\
+         \"pair_cooldown_blocks\":{pair_cooldown_blocks},\
+         \"lc_pair_cooldown_blocks\":{lc_pair_cooldown_blocks},\
+         \"min_hold_blocks\":{min_hold_blocks},\
+         \"no_donor_surplus_blocks\":{no_donor_surplus_blocks},\
+         \"donor_floor_blocks\":{donor_floor_blocks},\
+         \"donor_burst_floor_blocks\":{donor_burst_floor_blocks}}}",
+        sv = POLICY_SNAPSHOT_SCHEMA_VERSION,
+        rdtsc = rdtsc_at_emit,
+        plan_calls = snapshot.plan_calls,
+        lc_congested_ticks = snapshot.lc_congested_ticks,
+        lc_congested_vm_observations = snapshot.lc_congested_vm_observations,
+        lc_pool_grants = snapshot.lc_pool_grants,
+        non_lc_pool_grants = snapshot.non_lc_pool_grants,
+        non_lc_pool_suppressed = snapshot.non_lc_pool_suppressed_while_lc_congested,
+        pool_to_non_lc = snapshot.pool_to_non_lc_while_lc_congested,
+        lc_harvest_grants = snapshot.lc_harvest_grants,
+        multi_harvest_grants = snapshot.multi_harvest_grants,
+        pair_cooldown_blocks = snapshot.pair_cooldown_blocks,
+        lc_pair_cooldown_blocks = snapshot.lc_pair_cooldown_blocks,
+        min_hold_blocks = snapshot.min_hold_blocks,
+        no_donor_surplus_blocks = snapshot.no_donor_surplus_blocks,
+        donor_floor_blocks = snapshot.donor_floor_blocks,
+        donor_burst_floor_blocks = snapshot.donor_burst_floor_blocks,
     );
 }
 
@@ -857,6 +960,62 @@ mod emitter_tests {
         assert!(line.contains("\"parked_vcpu_count\":1"));
         assert!(line.contains("\"total_runqueue_depth\":9"));
         assert!(line.contains("\"max_queue_delay_ns\":25000"));
+
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn file_sink_round_trip_policy_snapshot() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hyperflux-policy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp_dir.join("policy.jsonl");
+        let _ = std::fs::remove_file(&log_path);
+
+        let sink = FileSink::new(&log_path).expect("FileSink::new");
+        let snapshot = PolicySnapshot {
+            plan_calls: 10,
+            lc_congested_ticks: 8,
+            lc_congested_vm_observations: 9,
+            lc_pool_grants: 4,
+            non_lc_pool_grants: 1,
+            non_lc_pool_suppressed_while_lc_congested: 3,
+            pool_to_non_lc_while_lc_congested: 0,
+            lc_harvest_grants: 5,
+            multi_harvest_grants: 2,
+            pair_cooldown_blocks: 7,
+            lc_pair_cooldown_blocks: 0,
+            min_hold_blocks: 6,
+            no_donor_surplus_blocks: 11,
+            donor_floor_blocks: 12,
+            donor_burst_floor_blocks: 13,
+        };
+
+        let sink_obj: &dyn HarvestSink = &sink;
+        sink_obj
+            .emit_policy_snapshot(66_666, &snapshot)
+            .expect("emit_policy_snapshot");
+        sink.flush().expect("flush");
+        drop(sink);
+
+        let file = std::fs::File::open(&log_path).unwrap();
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "expected one line in {}", log_path.display());
+        let mut next = String::new();
+        assert_eq!(reader.read_line(&mut next).unwrap(), 0);
+
+        let line = line.trim_end_matches('\n');
+        assert!(line.starts_with("{\"kind\":\"policy_snapshot\","));
+        assert!(line.contains("\"schema_version\":1"));
+        assert!(line.contains("\"rdtsc_at_emit\":66666"));
+        assert!(line.contains("\"lc_congested_ticks\":8"));
+        assert!(line.contains("\"non_lc_pool_suppressed_while_lc_congested\":3"));
+        assert!(line.contains("\"multi_harvest_grants\":2"));
+        assert!(line.contains("\"donor_floor_blocks\":12"));
+        assert!(line.contains("\"donor_burst_floor_blocks\":13"));
 
         let _ = std::fs::remove_file(&log_path);
         let _ = std::fs::remove_dir(&tmp_dir);

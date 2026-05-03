@@ -1146,6 +1146,8 @@ fn write_packet_workload_verdict(paths: &SnapshotPaths, before: &ApiResponse, af
         "global_stack_owner_pressure": global_stack_owner_pressure,
         "stop_signal": if classification == "clean" {
             "workload Packet counters are clean; no tuning matrix required for this run"
+        } else if classification == "policy-limited" {
+            "Packet counters are clean but allocator policy counters show LC-first violations"
         } else {
             "run the bounded Packet tuning matrix before considering architecture changes"
         },
@@ -1153,6 +1155,7 @@ fn write_packet_workload_verdict(paths: &SnapshotPaths, before: &ApiResponse, af
         "notes": [
             "This verdict is counter-based. It does not judge workload latency or throughput.",
             "network-limited means Packet drops, guest TX-ring-full, or DPDK partial/unsent TX was observed.",
+            "policy-limited means Packet counters were clean but core policy granted non-LC cores or cooldown-blocked LC during congestion.",
             "runtime_progress_pressure records guest Packet progress budget use; it is diagnostic pressure, not a hard failure without drops, TX-ring-full, DPDK TX pressure, or workload failure."
         ],
     });
@@ -1231,6 +1234,23 @@ fn packet_workload_delta(
         "try_recv_would_block",
         "try_send_would_block",
     ];
+    let policy_keys = [
+        "plan_calls",
+        "lc_congested_ticks",
+        "lc_congested_vm_observations",
+        "lc_pool_grants",
+        "non_lc_pool_grants",
+        "non_lc_pool_suppressed_while_lc_congested",
+        "pool_to_non_lc_while_lc_congested",
+        "lc_harvest_grants",
+        "multi_harvest_grants",
+        "pair_cooldown_blocks",
+        "lc_pair_cooldown_blocks",
+        "min_hold_blocks",
+        "no_donor_surplus_blocks",
+        "donor_floor_blocks",
+        "donor_burst_floor_blocks",
+    ];
 
     let packet = packet_keys
         .into_iter()
@@ -1270,11 +1290,27 @@ fn packet_workload_delta(
             )
         })
         .collect::<serde_json::Map<_, _>>();
+    let core_policy = policy_keys
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                serde_json::json!(
+                    info_stat(after, "core_policy", key).saturating_sub(info_stat(
+                        before,
+                        "core_policy",
+                        key
+                    ))
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
 
     serde_json::json!({
         "packet_service": packet,
         "dpdk": dpdk,
         "guest_profile": guest_profile,
+        "core_policy": core_policy,
         "packet_vms_after": after.get("packet_vms").cloned().unwrap_or(serde_json::Value::Null),
     })
 }
@@ -1283,6 +1319,7 @@ fn classify_packet_workload_delta(delta: &serde_json::Value) -> &'static str {
     let packet = &delta["packet_service"];
     let dpdk = &delta["dpdk"];
     let guest = &delta["guest_profile"];
+    let policy = &delta["core_policy"];
     if packet["dropped_frames"].as_u64().unwrap_or(0) > 0
         || packet["external_rx_dropped_frames"].as_u64().unwrap_or(0) > 0
         || guest["tx_token_ring_full"].as_u64().unwrap_or(0) > 0
@@ -1290,6 +1327,13 @@ fn classify_packet_workload_delta(delta: &serde_json::Value) -> &'static str {
         || dpdk["tx_unsent_frames"].as_u64().unwrap_or(0) > 0
     {
         "network-limited"
+    } else if policy["pool_to_non_lc_while_lc_congested"]
+        .as_u64()
+        .unwrap_or(0)
+        > 0
+        || policy["lc_pair_cooldown_blocks"].as_u64().unwrap_or(0) > 0
+    {
+        "policy-limited"
     } else {
         "clean"
     }

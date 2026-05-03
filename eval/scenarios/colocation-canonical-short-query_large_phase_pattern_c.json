@@ -14,7 +14,7 @@
       "memory_mb": 128,
       "guaranteed_cores": 6,
       "workload": "lc_microservice",
-      "compute_us": 100,
+      "compute_us": 300,
       "slo_p99_us": 5000,
       "driver_concurrency": 4,
       "pipeline_window_per_connection": 16,

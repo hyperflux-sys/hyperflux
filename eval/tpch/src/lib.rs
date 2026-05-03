@@ -415,10 +415,13 @@ pub fn read_drain(stream: &mut std::net::TcpStream) -> Result<DrainResult, Strin
     let total_wall_tsc = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
 
     let mut records = Vec::with_capacity(record_count as usize);
-    for _ in 0..record_count {
+    for record_idx in 0..record_count {
         let mut rec = [0u8; 32];
         if !drain_read_exact(stream, &mut rec) {
-            return Err("failed to read PerQueryMetric record".into());
+            return Err(format!(
+                "failed to read PerQueryMetric record {}/{}",
+                record_idx, record_count
+            ));
         }
         let seq = u32::from_le_bytes(rec[0..4].try_into().unwrap());
         // rec[4..8] = _pad (ignored)

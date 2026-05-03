@@ -44,6 +44,7 @@ struct PhaseSummary {
     be: BeSummary,
     allocations: BTreeMap<String, CoreSummary>,
     harvests: HarvestSummary,
+    policy: PolicySummary,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -83,6 +84,44 @@ struct HarvestSummary {
     stranded: u64,
 }
 
+#[derive(Debug, Default, Serialize)]
+struct PolicySummary {
+    plan_calls: u64,
+    lc_congested_ticks: u64,
+    lc_congested_vm_observations: u64,
+    lc_pool_grants: u64,
+    non_lc_pool_grants: u64,
+    non_lc_pool_suppressed_while_lc_congested: u64,
+    pool_to_non_lc_while_lc_congested: u64,
+    lc_harvest_grants: u64,
+    multi_harvest_grants: u64,
+    pair_cooldown_blocks: u64,
+    lc_pair_cooldown_blocks: u64,
+    min_hold_blocks: u64,
+    no_donor_surplus_blocks: u64,
+    donor_floor_blocks: u64,
+    donor_burst_floor_blocks: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PolicyCumulative {
+    plan_calls: u64,
+    lc_congested_ticks: u64,
+    lc_congested_vm_observations: u64,
+    lc_pool_grants: u64,
+    non_lc_pool_grants: u64,
+    non_lc_pool_suppressed_while_lc_congested: u64,
+    pool_to_non_lc_while_lc_congested: u64,
+    lc_harvest_grants: u64,
+    multi_harvest_grants: u64,
+    pair_cooldown_blocks: u64,
+    lc_pair_cooldown_blocks: u64,
+    min_hold_blocks: u64,
+    no_donor_surplus_blocks: u64,
+    donor_floor_blocks: u64,
+    donor_burst_floor_blocks: u64,
+}
+
 #[derive(Debug, Default)]
 struct PhaseAccumulator {
     lc_rtt_ns: Vec<u64>,
@@ -100,6 +139,8 @@ struct PhaseAccumulator {
     harvest_total: u64,
     harvest_real: u64,
     harvest_stranded: u64,
+    policy_first: Option<PolicyCumulative>,
+    policy_last: Option<PolicyCumulative>,
 }
 
 pub fn write_phase_summary(snapshot_dir: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
@@ -168,10 +209,49 @@ fn scan_telemetry(
             Some("workload_metric") => bin_workload_metric(&value, phases, accumulators),
             Some("allocation_snapshot") => bin_allocation_snapshot(&value, phases, accumulators),
             Some("harvest_event") => bin_harvest_event(&value, phases, accumulators),
+            Some("policy_snapshot") => bin_policy_snapshot(&value, phases, accumulators),
             _ => {}
         }
     }
     Ok(())
+}
+
+fn bin_policy_snapshot(
+    value: &Value,
+    phases: &[ManifestPhaseWindow],
+    accumulators: &mut [PhaseAccumulator],
+) {
+    let Some(tsc) = value.get("rdtsc_at_emit").and_then(|v| v.as_u64()) else {
+        return;
+    };
+    let Some(idx) = phase_index(phases, tsc) else {
+        return;
+    };
+    let snapshot = PolicyCumulative {
+        plan_calls: value_u64(value, "plan_calls"),
+        lc_congested_ticks: value_u64(value, "lc_congested_ticks"),
+        lc_congested_vm_observations: value_u64(value, "lc_congested_vm_observations"),
+        lc_pool_grants: value_u64(value, "lc_pool_grants"),
+        non_lc_pool_grants: value_u64(value, "non_lc_pool_grants"),
+        non_lc_pool_suppressed_while_lc_congested: value_u64(
+            value,
+            "non_lc_pool_suppressed_while_lc_congested",
+        ),
+        pool_to_non_lc_while_lc_congested: value_u64(value, "pool_to_non_lc_while_lc_congested"),
+        lc_harvest_grants: value_u64(value, "lc_harvest_grants"),
+        multi_harvest_grants: value_u64(value, "multi_harvest_grants"),
+        pair_cooldown_blocks: value_u64(value, "pair_cooldown_blocks"),
+        lc_pair_cooldown_blocks: value_u64(value, "lc_pair_cooldown_blocks"),
+        min_hold_blocks: value_u64(value, "min_hold_blocks"),
+        no_donor_surplus_blocks: value_u64(value, "no_donor_surplus_blocks"),
+        donor_floor_blocks: value_u64(value, "donor_floor_blocks"),
+        donor_burst_floor_blocks: value_u64(value, "donor_burst_floor_blocks"),
+    };
+    let accumulator = &mut accumulators[idx];
+    if accumulator.policy_first.is_none() {
+        accumulator.policy_first = Some(snapshot.clone());
+    }
+    accumulator.policy_last = Some(snapshot);
 }
 
 fn scan_lc_driver_summaries(
@@ -247,6 +327,10 @@ fn scan_lc_driver_summaries(
 
 fn json_u64(object: &serde_json::Map<String, Value>, key: &str) -> u64 {
     object.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+fn value_u64(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
 fn bin_workload_metric(
@@ -418,6 +502,58 @@ fn summarize_phase(phase: &ManifestPhaseWindow, accumulator: PhaseAccumulator) -
             real: accumulator.harvest_real,
             stranded: accumulator.harvest_stranded,
         },
+        policy: summarize_policy(accumulator.policy_first, accumulator.policy_last),
+    }
+}
+
+fn summarize_policy(
+    first: Option<PolicyCumulative>,
+    last: Option<PolicyCumulative>,
+) -> PolicySummary {
+    let Some(last) = last else {
+        return PolicySummary::default();
+    };
+    let first = first.unwrap_or_default();
+    PolicySummary {
+        plan_calls: last.plan_calls.saturating_sub(first.plan_calls),
+        lc_congested_ticks: last
+            .lc_congested_ticks
+            .saturating_sub(first.lc_congested_ticks),
+        lc_congested_vm_observations: last
+            .lc_congested_vm_observations
+            .saturating_sub(first.lc_congested_vm_observations),
+        lc_pool_grants: last.lc_pool_grants.saturating_sub(first.lc_pool_grants),
+        non_lc_pool_grants: last
+            .non_lc_pool_grants
+            .saturating_sub(first.non_lc_pool_grants),
+        non_lc_pool_suppressed_while_lc_congested: last
+            .non_lc_pool_suppressed_while_lc_congested
+            .saturating_sub(first.non_lc_pool_suppressed_while_lc_congested),
+        pool_to_non_lc_while_lc_congested: last
+            .pool_to_non_lc_while_lc_congested
+            .saturating_sub(first.pool_to_non_lc_while_lc_congested),
+        lc_harvest_grants: last
+            .lc_harvest_grants
+            .saturating_sub(first.lc_harvest_grants),
+        multi_harvest_grants: last
+            .multi_harvest_grants
+            .saturating_sub(first.multi_harvest_grants),
+        pair_cooldown_blocks: last
+            .pair_cooldown_blocks
+            .saturating_sub(first.pair_cooldown_blocks),
+        lc_pair_cooldown_blocks: last
+            .lc_pair_cooldown_blocks
+            .saturating_sub(first.lc_pair_cooldown_blocks),
+        min_hold_blocks: last.min_hold_blocks.saturating_sub(first.min_hold_blocks),
+        no_donor_surplus_blocks: last
+            .no_donor_surplus_blocks
+            .saturating_sub(first.no_donor_surplus_blocks),
+        donor_floor_blocks: last
+            .donor_floor_blocks
+            .saturating_sub(first.donor_floor_blocks),
+        donor_burst_floor_blocks: last
+            .donor_burst_floor_blocks
+            .saturating_sub(first.donor_burst_floor_blocks),
     }
 }
 
@@ -456,8 +592,8 @@ fn percentile(samples: &[u64], q: f64) -> Option<u64> {
 fn render_markdown(file: &PhaseSummaryFile) -> String {
     let mut out = String::new();
     out.push_str("# Phase Summary\n\n");
-    out.push_str("| phase | measured | pressure | lc_qps | lc_scheduled | lc_emitted | lc_late | lc_in_flight | lc_unaccounted | lc_p99_ns | lc_p999_ns | be_qps | harvest_real | harvest_stranded | avg/max cores |\n");
-    out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+    out.push_str("| phase | measured | pressure | lc_qps | lc_scheduled | lc_emitted | lc_late | lc_in_flight | lc_unaccounted | lc_p99_ns | lc_p999_ns | be_qps | harvest_real | harvest_stranded | policy_lc_ticks | policy_pool_to_non_lc | policy_lc_harvest | avg/max cores |\n");
+    out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
     for phase in &file.phases {
         let cores = phase
             .allocations
@@ -471,7 +607,7 @@ fn render_markdown(file: &PhaseSummaryFile) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "| {} | {} | {} | {:.0} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {} | {} | {} |\n",
+            "| {} | {} | {} | {:.0} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {} | {} | {} | {} | {} | {} |\n",
             phase.name,
             phase.measured,
             phase.lc_pressure,
@@ -486,6 +622,9 @@ fn render_markdown(file: &PhaseSummaryFile) -> String {
             phase.be.throughput_qps,
             phase.harvests.real,
             phase.harvests.stranded,
+            phase.policy.lc_congested_ticks,
+            phase.policy.pool_to_non_lc_while_lc_congested,
+            phase.policy.lc_harvest_grants,
             cores
         ));
     }
@@ -568,6 +707,8 @@ mod tests {
                 "{\"kind\":\"workload_metric\",\"target\":\"lc_a\",\"rtt_ns\":77,\"submit_tsc\":120,\"exec_end_tsc\":0,\"rdtsc_at_emit\":0,\"reply_tsc\":0}\n",
                 "{\"kind\":\"workload_metric\",\"target\":\"q1\",\"rtt_ns\":0,\"submit_tsc\":0,\"exec_end_tsc\":0,\"rdtsc_at_emit\":130,\"reply_tsc\":0}\n",
                 "{\"kind\":\"allocation_snapshot\",\"rdtsc_at_emit\":150,\"vm_id\":2,\"active_core_count\":3}\n",
+                "{\"kind\":\"policy_snapshot\",\"rdtsc_at_emit\":120,\"plan_calls\":10,\"lc_congested_ticks\":2,\"lc_congested_vm_observations\":2,\"lc_pool_grants\":1,\"non_lc_pool_grants\":0,\"non_lc_pool_suppressed_while_lc_congested\":4,\"pool_to_non_lc_while_lc_congested\":0,\"lc_harvest_grants\":1,\"multi_harvest_grants\":0,\"pair_cooldown_blocks\":0,\"lc_pair_cooldown_blocks\":0,\"min_hold_blocks\":1,\"no_donor_surplus_blocks\":2,\"donor_floor_blocks\":3,\"donor_burst_floor_blocks\":4}\n",
+                "{\"kind\":\"policy_snapshot\",\"rdtsc_at_emit\":180,\"plan_calls\":20,\"lc_congested_ticks\":5,\"lc_congested_vm_observations\":6,\"lc_pool_grants\":2,\"non_lc_pool_grants\":0,\"non_lc_pool_suppressed_while_lc_congested\":9,\"pool_to_non_lc_while_lc_congested\":0,\"lc_harvest_grants\":4,\"multi_harvest_grants\":1,\"pair_cooldown_blocks\":0,\"lc_pair_cooldown_blocks\":0,\"min_hold_blocks\":3,\"no_donor_surplus_blocks\":4,\"donor_floor_blocks\":5,\"donor_burst_floor_blocks\":8}\n",
                 "{\"kind\":\"harvest_event\",\"harvest_start_tsc\":160,\"donor_vm_id\":4294967295}\n",
             ),
         )
@@ -610,6 +751,14 @@ mod tests {
             3
         );
         assert_eq!(parsed["phases"][1]["harvests"]["stranded"], 1);
+        assert_eq!(parsed["phases"][1]["policy"]["plan_calls"], 10);
+        assert_eq!(parsed["phases"][1]["policy"]["lc_congested_ticks"], 3);
+        assert_eq!(
+            parsed["phases"][1]["policy"]["non_lc_pool_suppressed_while_lc_congested"],
+            5
+        );
+        assert_eq!(parsed["phases"][1]["policy"]["lc_harvest_grants"], 3);
+        assert_eq!(parsed["phases"][1]["policy"]["donor_burst_floor_blocks"], 4);
 
         let _ = fs::remove_dir_all(&dir);
     }

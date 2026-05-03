@@ -23,6 +23,9 @@ use hyperflux_common::telemetry::HarvestMechanism;
 
 use crate::control::{ControlPlane, VcpuState};
 
+const LC_CONGESTION_CLEAR_GRACE: Duration = Duration::from_millis(5);
+const LC_FAST_RECLAIM_PRESSURE_NS: u64 = 500_000;
+
 /// Static priority classes for host-side scheduling decisions.
 ///
 /// This mirrors Caladan's latency-critical vs best-effort distinction and
@@ -179,6 +182,18 @@ pub struct OrchestratorConfig {
     /// the same donor cannot yet acknowledge a park request.
     pub lc_fast_reclaim_retry_cooldown_ms: u64,
 
+    /// Extra active cores beyond a latency-critical VM's guaranteed floor that
+    /// are considered sufficient for the fast reclaim path before donor-harm
+    /// guards become stricter. This is an internal Caladan-style burst target,
+    /// not a user-facing workload knob.
+    pub lc_fast_reclaim_burst_target_cores: usize,
+
+    /// Extra cores above a best-effort donor's guaranteed floor to preserve
+    /// once an LC has reached [`Self::lc_fast_reclaim_burst_target_cores`].
+    /// This prevents the fast path from creating thousands of short BE→LC
+    /// loans that satisfy LC latency but violate donor throughput bounds.
+    pub be_fast_reclaim_burst_floor_cores: usize,
+
     /// Which published queue-delay signal the policy engine consumes on the
     /// active-vCPU branch of `needs_cores` / `can_donate` / `grant_pressure_ns`.
     /// See [`QueueDelaySignal`]. Default is `OldestReadyMax`.
@@ -215,6 +230,8 @@ impl Default for OrchestratorConfig {
             // the next tick.
             cooldown_ms: 500,
             lc_fast_reclaim_retry_cooldown_ms: 50,
+            lc_fast_reclaim_burst_target_cores: 2,
+            be_fast_reclaim_burst_floor_cores: 1,
             queue_delay_signal: QueueDelaySignal::OldestReadyMax,
             // Default to the new preempt path. `HarvestMechanism`
             // implements `Default = Preemption` in `hyperflux-common`.
@@ -614,6 +631,59 @@ impl ReallocationDecision {
     }
 }
 
+/// Cumulative host-side observability for core-allocation policy decisions.
+///
+/// This is not guest ABI. It exists so workload gates can distinguish
+/// Packet/backend pressure from allocator-policy pressure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PolicyCounters {
+    pub plan_calls: u64,
+    pub lc_congested_ticks: u64,
+    pub lc_congested_vm_observations: u64,
+    pub lc_pool_grants: u64,
+    pub non_lc_pool_grants: u64,
+    pub non_lc_pool_suppressed_while_lc_congested: u64,
+    pub pool_to_non_lc_while_lc_congested: u64,
+    pub lc_harvest_grants: u64,
+    pub multi_harvest_grants: u64,
+    pub pair_cooldown_blocks: u64,
+    pub lc_pair_cooldown_blocks: u64,
+    pub min_hold_blocks: u64,
+    pub no_donor_surplus_blocks: u64,
+    pub donor_floor_blocks: u64,
+    pub donor_burst_floor_blocks: u64,
+}
+
+impl PolicyCounters {
+    fn add_assign_saturating(&mut self, other: Self) {
+        macro_rules! add {
+            ($field:ident) => {
+                self.$field = self.$field.saturating_add(other.$field);
+            };
+        }
+        add!(plan_calls);
+        add!(lc_congested_ticks);
+        add!(lc_congested_vm_observations);
+        add!(lc_pool_grants);
+        add!(non_lc_pool_grants);
+        add!(non_lc_pool_suppressed_while_lc_congested);
+        add!(pool_to_non_lc_while_lc_congested);
+        add!(lc_harvest_grants);
+        add!(multi_harvest_grants);
+        add!(pair_cooldown_blocks);
+        add!(lc_pair_cooldown_blocks);
+        add!(min_hold_blocks);
+        add!(no_donor_surplus_blocks);
+        add!(donor_floor_blocks);
+        add!(donor_burst_floor_blocks);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LcCongestionState {
+    last_pressure_at: Instant,
+}
+
 /// Does the given VM "want more" idle-pool cores on the current tick?
 ///
 /// This is Caladan-aligned admission, not eager fill: a VM below its elastic
@@ -679,6 +749,48 @@ fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Opt
         .filter(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
         .map(|v| v.vcpu_id)
         .find(|id| !excluded.contains(id))
+}
+
+#[inline]
+fn pick_donor_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Option<usize> {
+    vm.vcpus
+        .iter()
+        .filter(|v| matches!(v.state, VcpuState::Active(_)))
+        .filter(|v| !excluded.contains(&v.vcpu_id))
+        .min_by_key(|v| v.runqueue_depth)
+        .map(|v| v.vcpu_id)
+}
+
+#[inline]
+fn effective_active_count(vm: &VmMetrics, extra_granted: usize, donor_taken: usize) -> usize {
+    vm.active_core_count
+        .saturating_add(extra_granted)
+        .saturating_sub(donor_taken)
+}
+
+#[inline]
+fn lc_fast_reclaim_recipient_target_met(
+    needer: &VmMetrics,
+    extra_granted: usize,
+    burst_target_cores: usize,
+) -> bool {
+    effective_active_count(needer, extra_granted, 0)
+        >= needer.guaranteed_cores.saturating_add(burst_target_cores)
+}
+
+#[inline]
+fn can_receive_with_grants(vm: &VmMetrics, extra_granted: usize, active_limit: usize) -> bool {
+    vm.active_core_count + extra_granted < vm.num_vcpus.min(active_limit)
+}
+
+#[inline]
+fn has_dormant_vcpu_with_grants(
+    vm: &VmMetrics,
+    consumed_dormant: &HashMap<usize, HashSet<usize>>,
+) -> bool {
+    let empty = HashSet::new();
+    let consumed = consumed_dormant.get(&vm.vm_id).unwrap_or(&empty);
+    pick_dormant_vcpu_excluding(vm, consumed).is_some()
 }
 
 /// Score a candidate VM for receiving a specific idle core, mirroring
@@ -826,6 +938,16 @@ pub struct Orchestrator {
     /// `FixedBitSet::grow_and_insert`, so the orchestrator does not need to
     /// know `managed_host_cores` at construction time.
     ias_reserved_cores: RefCell<FixedBitSet>,
+    /// Persistent Caladan-style LC congestion state.
+    ///
+    /// A VM enters when the current metrics show LC queue pressure and exits
+    /// when runnable demand clears, it has no headroom, or pressure stays
+    /// below threshold for [`LC_CONGESTION_CLEAR_GRACE`]. This keeps burst
+    /// absorption sticky across noisy samples without letting low-rate phases
+    /// borrow BE cores indefinitely.
+    congested_lc_vms: RefCell<HashMap<usize, LcCongestionState>>,
+    /// Cumulative policy observability counters.
+    policy_counters: RefCell<PolicyCounters>,
 }
 
 impl Orchestrator {
@@ -845,6 +967,8 @@ impl Orchestrator {
             // "orchestrator does not know managed_host_cores at construction
             // time" model.
             ias_reserved_cores: RefCell::new(FixedBitSet::new()),
+            congested_lc_vms: RefCell::new(HashMap::new()),
+            policy_counters: RefCell::new(PolicyCounters::default()),
         }
     }
 
@@ -954,6 +1078,86 @@ impl Orchestrator {
         })
     }
 
+    /// Return cumulative policy counters for Fluxion Info and telemetry.
+    pub fn policy_counters(&self) -> PolicyCounters {
+        *self.policy_counters.borrow()
+    }
+
+    fn add_policy_counters(&self, delta: PolicyCounters) {
+        self.policy_counters
+            .borrow_mut()
+            .add_assign_saturating(delta);
+    }
+
+    fn refresh_lc_congestion_state(&self, vm_metrics: &[VmMetrics], now: Instant) {
+        let signal = self.config.queue_delay_signal;
+        let threshold = self.config.queue_delay_grant_threshold_ns;
+        let active_limit = self.config.active_core_limit;
+        let live_ids: HashSet<usize> = vm_metrics.iter().map(|vm| vm.vm_id).collect();
+        let mut congested = self.congested_lc_vms.borrow_mut();
+        congested.retain(|vm_id, _| live_ids.contains(vm_id));
+        for vm in vm_metrics {
+            if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+                congested.remove(&vm.vm_id);
+                continue;
+            }
+            let has_headroom = vm.active_core_count < vm.num_vcpus.min(active_limit);
+            let has_demand = vm.total_runqueue_depth > 0;
+            let pressure = vm.active_branch_delay_ns(signal) > threshold
+                || vm.has_inactive_runnable_pressure(threshold);
+            if has_headroom && has_demand && pressure {
+                congested.insert(
+                    vm.vm_id,
+                    LcCongestionState {
+                        last_pressure_at: now,
+                    },
+                );
+            } else if !has_headroom || !has_demand {
+                congested.remove(&vm.vm_id);
+            } else if let Some(state) = congested.get(&vm.vm_id) {
+                if now.duration_since(state.last_pressure_at) >= LC_CONGESTION_CLEAR_GRACE {
+                    congested.remove(&vm.vm_id);
+                }
+            }
+        }
+    }
+
+    fn is_lc_congested_effective(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
+        if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+            return false;
+        }
+        if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
+            return false;
+        }
+        if vm.total_runqueue_depth == 0 {
+            return false;
+        }
+        let threshold = self.config.queue_delay_grant_threshold_ns;
+        let signal = self.config.queue_delay_signal;
+        vm.active_branch_delay_ns(signal) > threshold
+            || vm.has_inactive_runnable_pressure(threshold)
+            || self.congested_lc_vms.borrow().contains_key(&vm.vm_id)
+    }
+
+    fn has_current_lc_fast_reclaim_pressure(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
+        if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+            return false;
+        }
+        if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
+            return false;
+        }
+        if vm.total_runqueue_depth == 0 {
+            return false;
+        }
+        let threshold = self
+            .config
+            .queue_delay_grant_threshold_ns
+            .max(LC_FAST_RECLAIM_PRESSURE_NS);
+        let signal = self.config.queue_delay_signal;
+        vm.active_branch_delay_ns(signal) > threshold
+            || vm.has_inactive_runnable_pressure(threshold)
+    }
+
     /// Pick the least-disruptive donor for `needer` under the preempt
     /// mechanism. Eligibility is purely structural: any VM with
     /// `donatable_cores > 0` whose priority permits preemption and whose
@@ -981,6 +1185,7 @@ impl Orchestrator {
     /// pair cooldown when reclaiming surplus BE cores. The structural donor
     /// floor, priority gate, and min-hold check still apply; only the
     /// anti-oscillation cooldown is relaxed.
+    #[cfg(test)]
     pub(crate) fn select_donor_for_needer<'a>(
         &self,
         needer: &VmMetrics,
@@ -989,8 +1194,6 @@ impl Orchestrator {
         used_donors: &HashSet<usize>,
     ) -> Option<(&'a VmMetrics, usize, usize)> {
         let pair_cooldown = Duration::from_millis(self.config.cooldown_ms);
-        let lc_fast_reclaim_retry_cooldown =
-            Duration::from_millis(self.config.lc_fast_reclaim_retry_cooldown_ms);
         let signal = self.config.queue_delay_signal;
         let pair_cooldowns = self.pair_cooldowns.borrow();
 
@@ -1007,9 +1210,7 @@ impl Orchestrator {
                 ) && !d.priority.is_lc();
                 let pair_key = (d.vm_id, needer.vm_id);
                 match pair_cooldowns.get(&pair_key) {
-                    Some(&ts) if lc_fast_reclaim => {
-                        now.duration_since(ts) >= lc_fast_reclaim_retry_cooldown
-                    }
+                    Some(_) if lc_fast_reclaim => true,
                     Some(&ts) => now.duration_since(ts) >= pair_cooldown,
                     None => true,
                 }
@@ -1238,12 +1439,27 @@ impl Orchestrator {
         let mut decisions = Vec::new();
         let now = Instant::now();
         let pair_cooldown = Duration::from_millis(self.config.cooldown_ms);
+        let mut policy_delta = PolicyCounters {
+            plan_calls: 1,
+            ..PolicyCounters::default()
+        };
 
         // Opportunistic prune: drop expired pair-cooldown entries so the map
         // stays bounded even under sustained harvest traffic.
         self.pair_cooldowns
             .borrow_mut()
             .retain(|_, ts| now.duration_since(*ts) < pair_cooldown);
+        self.refresh_lc_congestion_state(vm_metrics, now);
+        let congested_lc_ids: HashSet<usize> =
+            self.congested_lc_vms.borrow().keys().copied().collect();
+        let lc_congested_observations = vm_metrics
+            .iter()
+            .filter(|vm| congested_lc_ids.contains(&vm.vm_id))
+            .count() as u64;
+        if lc_congested_observations > 0 {
+            policy_delta.lc_congested_ticks = 1;
+            policy_delta.lc_congested_vm_observations = lc_congested_observations;
+        }
 
         // Identify needers and donors
         let signal = self.config.queue_delay_signal;
@@ -1280,98 +1496,53 @@ impl Orchestrator {
         #[cfg(feature = "harvest-mechanism-donation")]
         donors.sort_by(|a, b| self.donor_sort_order(a, b));
 
-        // ── Phase 1: Drain the free-core pool (pool activations) ──
+        // ── Phase 1: LC-first free-core distribution ──
         //
-        // An idle/unowned core is donor-harm-free: any needer can take it
-        // with no preemption and no attribution. Mirrors Caladan's
-        // `ias_can_preempt_core` early return when `cur == NULL`
-        // (`deps/caladan/iokernel/ias.c:270-272`).
-        //
-        // We iterate needers in priority order; for each needer with a
-        // dormant vCPU and headroom below its num_vcpus ceiling, pop one
-        // core from the pool. Needers that received a pool core are tagged
-        // in `satisfied_by_pool` so the donor-hunt loop below skips them.
-        let mut satisfied_by_pool: HashSet<usize> = HashSet::new();
-        for needer in &needers {
-            if self.free_core_pool.borrow().is_clear() {
-                break;
-            }
-            // Needer must have a dormant vCPU to activate and must not be
-            // at its num_vcpus ceiling. These mirror the same gates the
-            // harvest loop enforces below.
-            let Some(recipient_vcpu) = needer.pick_dormant_vcpu() else {
-                continue;
-            };
-            if !self.can_vm_receive_more(needer) {
-                continue;
-            }
-            let Some(core_id) = self.try_take_core_from_pool() else {
-                break;
-            };
-            decisions.push(ReallocationDecision::pool_activation(
-                needer.vm_id,
-                recipient_vcpu,
-                core_id,
-            ));
-            satisfied_by_pool.insert(needer.vm_id);
-        }
-
-        // ── Phase 2: Distribute idle cores to "wants-more" VMs ──
-        //
-        // Whatever Phase 1 could not drain — either because no congested
-        // needer wanted it, or because every congested needer had no dormant
-        // vCPU / was at its ceiling — is now offered to VMs that `wants_more`:
-        // startup/external-wake first-core candidates, zero-core stranded
-        // recovery, or VMs with queue-delay pressure above the grant
-        // threshold. A nonempty runqueue on an already-active VM is not
-        // enough. For each remaining pool core we pick the highest-scoring
-        // VM per `score_vm_for_core`, mirroring Caladan's
-        // `ias_sched_poll:642-648` idle-distribution loop + `ias_kthread_score`
-        // at `ias.c:496-510`.
-        //
-        // Early-return on an empty pool — the
-        // per-tick-deterministic path when VMs have reached their natural
-        // active size. Warmup grace does not gate pool
-        // activations (no donor, no harvest), so we reuse the `needers`
-        // warmup filter only — VMs outside the needers set are still
-        // eligible for distribute. This pass runs strictly between
-        // Phase 1 and Phase 3 (preempt), so a wants-more candidate cannot
-        // cause a preemption this tick.
-        //
-        // Multi-core grant: a single VM may claim multiple pool cores on the
-        // same tick (Caladan's `ias_sched_poll` gives multiple idle cores to
-        // a congested LC in a single poll; the old one-per-VM gate was
-        // conservative). To avoid the `pick_dormant_vcpu` aliasing problem
-        // on the stale pre-tick snapshot (`VmMetrics::vcpus` is not mutated
-        // as decisions are emitted), we track the specific vCPU IDs
-        // consumed this tick per VM in `consumed_dormant`, and compute the
-        // effective active-core count as
-        // `vm.active_core_count + consumed_dormant[vm].len()` when
-        // re-evaluating `wants_more`, the num_vcpus ceiling, and
-        // `can_vm_receive_more`. `satisfied_by_pool` still gates Phase 3
-        // preemption: once any pool core has reached a VM on this tick, we
-        // do not also preempt donors on its behalf.
+        // Free cores are donor-harm-free, but they are not neutral during LC
+        // pressure. Caladan keeps congested LC processes ahead of BE
+        // time-sharing; HyperFlux mirrors that here by restricting pool
+        // distribution to congested LCs while any such LC can still receive a
+        // dormant vCPU. Only after LC headroom is exhausted do BE/ADV startup,
+        // stranded-wake, and ordinary wants-more candidates compete.
+        let mut consumed_dormant: HashMap<usize, HashSet<usize>> = HashMap::new();
+        let mut pool_granted_by_vm: HashMap<usize, usize> = HashMap::new();
         if !self.free_core_pool.borrow().is_clear() {
             let n_cores = self.config.active_core_limit;
-            // Snapshot pool cores in deterministic (bitmap) order; we mutate
-            // the pool inside the loop as we allocate.
             let pool_snapshot: Vec<usize> = self.free_core_pool.borrow().ones().collect();
             let empty_reserved = FixedBitSet::new();
             let empty_consumed: HashSet<usize> = HashSet::new();
-            let mut consumed_dormant: HashMap<usize, HashSet<usize>> = HashMap::new();
-            // Seed `consumed_dormant` from Phase 1 grants so a needer that
-            // already took a pool core can still claim additional cores in
-            // Phase 2 without aliasing on its first dormant vCPU.
-            for d in &decisions {
-                if d.from_pool {
-                    consumed_dormant
-                        .entry(d.recipient_vm)
-                        .or_default()
-                        .insert(d.recipient_vcpu);
-                }
-            }
             let active_limit = self.config.active_core_limit;
             for core in pool_snapshot {
+                let lc_candidate_exists = vm_metrics.iter().any(|vm| {
+                    let granted = consumed_dormant
+                        .get(&vm.vm_id)
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    self.is_lc_congested_effective(vm, granted)
+                        && has_dormant_vcpu_with_grants(vm, &consumed_dormant)
+                });
+                if lc_candidate_exists {
+                    let suppressed = vm_metrics
+                        .iter()
+                        .filter(|vm| !vm.priority.is_lc())
+                        .filter(|vm| {
+                            let granted = consumed_dormant
+                                .get(&vm.vm_id)
+                                .map(|s| s.len())
+                                .unwrap_or(0);
+                            wants_more_effective(
+                                vm,
+                                granted,
+                                self.config.queue_delay_grant_threshold_ns,
+                                signal,
+                            ) && can_receive_with_grants(vm, granted, active_limit)
+                                && has_dormant_vcpu_with_grants(vm, &consumed_dormant)
+                        })
+                        .count() as u64;
+                    policy_delta.non_lc_pool_suppressed_while_lc_congested = policy_delta
+                        .non_lc_pool_suppressed_while_lc_congested
+                        .saturating_add(suppressed);
+                }
                 let best_vm = vm_metrics
                     .iter()
                     .filter(|vm| {
@@ -1379,19 +1550,23 @@ impl Orchestrator {
                             .get(&vm.vm_id)
                             .map(|s| s.len())
                             .unwrap_or(0);
-                        wants_more_effective(
-                            vm,
-                            granted,
-                            self.config.queue_delay_grant_threshold_ns,
-                            signal,
-                        )
+                        if lc_candidate_exists {
+                            self.is_lc_congested_effective(vm, granted)
+                        } else {
+                            wants_more_effective(
+                                vm,
+                                granted,
+                                self.config.queue_delay_grant_threshold_ns,
+                                signal,
+                            )
+                        }
                     })
                     .filter(|vm| {
                         let granted = consumed_dormant
                             .get(&vm.vm_id)
                             .map(|s| s.len())
                             .unwrap_or(0);
-                        vm.active_core_count + granted < vm.num_vcpus.min(active_limit)
+                        can_receive_with_grants(vm, granted, active_limit)
                     })
                     .filter(|vm| {
                         let consumed = consumed_dormant.get(&vm.vm_id).unwrap_or(&empty_consumed);
@@ -1405,14 +1580,8 @@ impl Orchestrator {
                         score_vm_for_core(vm, resv, core, n_cores)
                     });
                 let Some(best_vm) = best_vm else {
-                    // No candidate wants this core. Leave it in the pool for
-                    // the next tick; do NOT `break` because a later core (in
-                    // the deterministic iteration order) may still match a
-                    // candidate if, e.g., reserved affinity bits differ per
-                    // core.
                     continue;
                 };
-                // Safe: `pick_dormant_vcpu_excluding().is_some()` verified above.
                 let consumed = consumed_dormant
                     .get(&best_vm.vm_id)
                     .unwrap_or(&empty_consumed);
@@ -1428,7 +1597,18 @@ impl Orchestrator {
                     .entry(recipient_vm_id)
                     .or_default()
                     .insert(recipient_vcpu);
-                satisfied_by_pool.insert(recipient_vm_id);
+                *pool_granted_by_vm.entry(recipient_vm_id).or_default() += 1;
+                if best_vm.priority.is_lc() {
+                    policy_delta.lc_pool_grants = policy_delta.lc_pool_grants.saturating_add(1);
+                } else {
+                    policy_delta.non_lc_pool_grants =
+                        policy_delta.non_lc_pool_grants.saturating_add(1);
+                    if lc_candidate_exists {
+                        policy_delta.pool_to_non_lc_while_lc_congested = policy_delta
+                            .pool_to_non_lc_while_lc_congested
+                            .saturating_add(1);
+                    }
+                }
                 self.free_core_pool.borrow_mut().remove(core);
             }
         }
@@ -1448,8 +1628,13 @@ impl Orchestrator {
             // formatting) for A/B evaluation against the new preempt path.
             let mut donor_idx = 0;
             for needer in &needers {
-                // Skip needers already satisfied by the pool on this tick.
-                if satisfied_by_pool.contains(&needer.vm_id) {
+                let granted = consumed_dormant
+                    .get(&needer.vm_id)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                if pool_granted_by_vm.contains_key(&needer.vm_id)
+                    && !self.is_lc_congested_effective(needer, granted)
+                {
                     continue;
                 }
                 if donor_idx >= donors.len() {
@@ -1504,13 +1689,17 @@ impl Orchestrator {
                 }
 
                 // Check needer has a dormant vCPU to activate
-                let recipient_vcpu = match needer.pick_dormant_vcpu() {
+                let empty_consumed = HashSet::new();
+                let consumed = consumed_dormant
+                    .get(&needer.vm_id)
+                    .unwrap_or(&empty_consumed);
+                let recipient_vcpu = match pick_dormant_vcpu_excluding(needer, consumed) {
                     Some(v) => v,
                     None => continue, // No available vCPU to activate
                 };
 
                 // Check max cores constraint for recipient
-                if !self.can_vm_receive_more(needer) {
+                if !can_receive_with_grants(needer, granted, self.config.active_core_limit) {
                     continue;
                 }
 
@@ -1536,47 +1725,176 @@ impl Orchestrator {
                 // Record the pair so subsequent calls within the cooldown window
                 // are suppressed.
                 self.pair_cooldowns.borrow_mut().insert(pair_key, now);
+                consumed_dormant
+                    .entry(needer.vm_id)
+                    .or_default()
+                    .insert(recipient_vcpu);
+                if needer.priority.is_lc() {
+                    policy_delta.lc_harvest_grants =
+                        policy_delta.lc_harvest_grants.saturating_add(1);
+                }
 
                 donor_idx += 1;
             }
 
+            self.add_policy_counters(policy_delta);
             return decisions;
         }
 
         // Preempt path (default): donor eligibility is purely structural
-        // (`donatable_cores > 0`); `select_donor_for_needer` orders candidates
-        // by ascending grant_pressure_ns and descending donatable_cores.
+        // (`donatable_cores > 0`). Congested LC recipients may keep claiming
+        // cores from surplus donors in the same pass until they run out of
+        // dormant vCPUs, reach their ceiling, or no donor can safely give.
         let mut used_donors: HashSet<usize> = HashSet::new();
+        let mut donor_taken: HashMap<usize, HashSet<usize>> = HashMap::new();
+        let mut harvest_granted_by_vm: HashMap<usize, usize> = HashMap::new();
         for needer in &needers {
-            if satisfied_by_pool.contains(&needer.vm_id) {
-                continue;
-            }
-            // Needer must have a dormant vCPU and room below its ceiling.
-            let Some(recipient_vcpu) = needer.pick_dormant_vcpu() else {
-                continue;
-            };
-            if !self.can_vm_receive_more(needer) {
-                continue;
-            }
-            let Some((donor, donor_vcpu, core_id)) =
-                self.select_donor_for_needer(needer, vm_metrics, now, &used_donors)
-            else {
-                continue;
-            };
+            loop {
+                let granted = consumed_dormant
+                    .get(&needer.vm_id)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let congested_lc = self.is_lc_congested_effective(needer, granted);
+                let lc_fast_reclaim = self.has_current_lc_fast_reclaim_pressure(needer, granted);
+                if pool_granted_by_vm.contains_key(&needer.vm_id) && !congested_lc {
+                    break;
+                }
+                if !can_receive_with_grants(needer, granted, self.config.active_core_limit) {
+                    break;
+                }
+                let empty_consumed = HashSet::new();
+                let consumed = consumed_dormant
+                    .get(&needer.vm_id)
+                    .unwrap_or(&empty_consumed);
+                let Some(recipient_vcpu) = pick_dormant_vcpu_excluding(needer, consumed) else {
+                    break;
+                };
 
-            decisions.push(ReallocationDecision::harvest(
-                donor.vm_id,
-                donor_vcpu,
-                needer.vm_id,
-                recipient_vcpu,
-                core_id,
-            ));
-            self.pair_cooldowns
-                .borrow_mut()
-                .insert((donor.vm_id, needer.vm_id), now);
-            used_donors.insert(donor.vm_id);
+                let allow_multi_from_donor = lc_fast_reclaim;
+                let picked = {
+                    let pair_cooldowns = self.pair_cooldowns.borrow();
+                    let mut candidates: Vec<(usize, usize, usize, u64, usize)> = Vec::new();
+                    for donor in vm_metrics {
+                        if donor.vm_id == needer.vm_id {
+                            continue;
+                        }
+                        if !needer.can_receive_preempted_core_from(donor) {
+                            continue;
+                        }
+                        if !allow_multi_from_donor && used_donors.contains(&donor.vm_id) {
+                            continue;
+                        }
+                        let empty_taken = HashSet::new();
+                        let taken = donor_taken.get(&donor.vm_id).unwrap_or(&empty_taken);
+                        let simulated_active = effective_active_count(donor, 0, taken.len());
+                        let simulated_donatable =
+                            simulated_active.saturating_sub(donor.guaranteed_cores);
+                        if simulated_donatable == 0 {
+                            policy_delta.donor_floor_blocks =
+                                policy_delta.donor_floor_blocks.saturating_add(1);
+                            continue;
+                        }
+                        if congested_lc
+                            && !donor.priority.is_lc()
+                            && donor.guaranteed_cores > 0
+                            && self.config.be_fast_reclaim_burst_floor_cores > 0
+                            && lc_fast_reclaim_recipient_target_met(
+                                needer,
+                                granted,
+                                self.config.lc_fast_reclaim_burst_target_cores,
+                            )
+                        {
+                            let donor_floor = donor
+                                .guaranteed_cores
+                                .saturating_add(self.config.be_fast_reclaim_burst_floor_cores);
+                            if simulated_active <= donor_floor {
+                                policy_delta.donor_burst_floor_blocks =
+                                    policy_delta.donor_burst_floor_blocks.saturating_add(1);
+                                continue;
+                            }
+                        }
+                        let pair_key = (donor.vm_id, needer.vm_id);
+                        if let Some(&cooldown_start) = pair_cooldowns.get(&pair_key) {
+                            let bypass_pair_cooldown = lc_fast_reclaim && !donor.priority.is_lc();
+                            if !bypass_pair_cooldown
+                                && now.duration_since(cooldown_start) < pair_cooldown
+                            {
+                                if needer.priority.is_lc() && lc_fast_reclaim {
+                                    policy_delta.lc_pair_cooldown_blocks =
+                                        policy_delta.lc_pair_cooldown_blocks.saturating_add(1);
+                                } else {
+                                    policy_delta.pair_cooldown_blocks =
+                                        policy_delta.pair_cooldown_blocks.saturating_add(1);
+                                }
+                                continue;
+                            }
+                        }
+                        let Some(donor_vcpu) = pick_donor_vcpu_excluding(donor, taken) else {
+                            continue;
+                        };
+                        let Some(core_id) = donor
+                            .vcpus
+                            .iter()
+                            .find(|v| v.vcpu_id == donor_vcpu)
+                            .and_then(|v| v.core_id)
+                        else {
+                            continue;
+                        };
+                        if !self.core_meets_min_hold_time(core_id, now) {
+                            policy_delta.min_hold_blocks =
+                                policy_delta.min_hold_blocks.saturating_add(1);
+                            continue;
+                        }
+                        candidates.push((
+                            donor.vm_id,
+                            donor_vcpu,
+                            core_id,
+                            donor.grant_pressure_ns(signal),
+                            simulated_donatable,
+                        ));
+                    }
+                    candidates.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| b.4.cmp(&a.4)));
+                    candidates.into_iter().next()
+                };
+                let Some((donor_vm, donor_vcpu, core_id, _, _)) = picked else {
+                    policy_delta.no_donor_surplus_blocks =
+                        policy_delta.no_donor_surplus_blocks.saturating_add(1);
+                    break;
+                };
+
+                decisions.push(ReallocationDecision::harvest(
+                    donor_vm,
+                    donor_vcpu,
+                    needer.vm_id,
+                    recipient_vcpu,
+                    core_id,
+                ));
+                self.pair_cooldowns
+                    .borrow_mut()
+                    .insert((donor_vm, needer.vm_id), now);
+                donor_taken.entry(donor_vm).or_default().insert(donor_vcpu);
+                consumed_dormant
+                    .entry(needer.vm_id)
+                    .or_default()
+                    .insert(recipient_vcpu);
+                let prior_harvests = harvest_granted_by_vm.entry(needer.vm_id).or_default();
+                if *prior_harvests > 0 {
+                    policy_delta.multi_harvest_grants =
+                        policy_delta.multi_harvest_grants.saturating_add(1);
+                }
+                *prior_harvests += 1;
+                if needer.priority.is_lc() {
+                    policy_delta.lc_harvest_grants =
+                        policy_delta.lc_harvest_grants.saturating_add(1);
+                }
+                if !lc_fast_reclaim {
+                    used_donors.insert(donor_vm);
+                    break;
+                }
+            }
         }
 
+        self.add_policy_counters(policy_delta);
         decisions
     }
 
@@ -1676,6 +1994,8 @@ mod tests {
         assert_eq!(config.min_cores_per_vm, 0); // Protocol-based safety
         assert_eq!(config.active_core_limit, 16);
         assert_eq!(config.lc_fast_reclaim_retry_cooldown_ms, 50);
+        assert_eq!(config.lc_fast_reclaim_burst_target_cores, 2);
+        assert_eq!(config.be_fast_reclaim_burst_floor_cores, 1);
         assert_eq!(config.queue_delay_signal, QueueDelaySignal::OldestReadyMax);
     }
 
@@ -2808,6 +3128,232 @@ mod tests {
     }
 
     #[test]
+    fn test_congested_lc_drains_pool_before_non_lc_recovery() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(30);
+        orch.return_core_to_pool(31);
+
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 60_000, 8),
+                make_yielded_vcpu(1, 800_000, 2),
+                make_dormant_vcpu(2),
+            ],
+        );
+        let mut be_wake = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_dormant_vcpu(0), make_dormant_vcpu(1)],
+        );
+        be_wake.external_wake_pending = true;
+
+        let decisions = orch.plan_reallocations_with_reserved(&[lc, be_wake], &HashMap::new());
+        assert_eq!(decisions.len(), 2);
+        assert!(decisions.iter().all(|d| d.from_pool));
+        assert!(
+            decisions.iter().all(|d| d.recipient_vm == 0),
+            "BE recovery must wait while congested LC can still receive pool cores: {decisions:?}"
+        );
+        let policy = orch.policy_counters();
+        assert_eq!(policy.lc_pool_grants, 2);
+        assert_eq!(policy.pool_to_non_lc_while_lc_congested, 0);
+        assert!(
+            policy.non_lc_pool_suppressed_while_lc_congested > 0,
+            "suppression counter should prove BE was intentionally held back"
+        );
+    }
+
+    #[test]
+    fn test_lc_congestion_persists_while_demand_remains() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+
+        let high_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 80_000, 4),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+            ],
+        );
+        assert!(
+            orch.plan_reallocations_with_reserved(&[high_pressure_lc], &HashMap::new())
+                .is_empty(),
+            "first tick only records LC congestion because no core is available"
+        );
+
+        orch.return_core_to_pool(30);
+        let low_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 1),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+            ],
+        );
+        let mut be_wake = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            1,
+            vec![make_dormant_vcpu(0)],
+        );
+        be_wake.external_wake_pending = true;
+
+        let decisions =
+            orch.plan_reallocations_with_reserved(&[low_pressure_lc, be_wake], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].from_pool);
+        assert_eq!(
+            decisions[0].recipient_vm, 0,
+            "HyperFlux keeps LC congestion sticky while demand remains because queue-delay samples can transiently clear between policy ticks"
+        );
+        assert_eq!(orch.policy_counters().pool_to_non_lc_while_lc_congested, 0);
+    }
+
+    #[test]
+    fn test_lc_congestion_clears_after_pressure_grace() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        let high_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 80_000, 4),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+            ],
+        );
+        let low_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 1),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+            ],
+        );
+
+        let t0 = Instant::now();
+        orch.refresh_lc_congestion_state(&[high_pressure_lc.clone()], t0);
+        orch.refresh_lc_congestion_state(
+            &[low_pressure_lc.clone()],
+            t0 + LC_CONGESTION_CLEAR_GRACE.saturating_sub(Duration::from_nanos(1)),
+        );
+        assert!(
+            orch.is_lc_congested_effective(&low_pressure_lc, 0),
+            "LC congestion should tolerate a short below-threshold sample"
+        );
+
+        orch.refresh_lc_congestion_state(
+            &[low_pressure_lc.clone()],
+            t0 + LC_CONGESTION_CLEAR_GRACE,
+        );
+        assert!(
+            !orch.is_lc_congested_effective(&low_pressure_lc, 0),
+            "LC congestion must clear once pressure remains absent for the grace window"
+        );
+    }
+
+    #[test]
+    fn test_lc_congestion_clears_when_demand_clears() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+
+        let high_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 80_000, 4),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+            ],
+        );
+        assert!(
+            orch.plan_reallocations_with_reserved(&[high_pressure_lc], &HashMap::new())
+                .is_empty(),
+            "first tick only records LC congestion because no core is available"
+        );
+
+        orch.return_core_to_pool(30);
+        let idle_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![
+                make_active_vcpu(0, 10, 0, 0),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+            ],
+        );
+        let mut be_wake = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            1,
+            vec![make_dormant_vcpu(0)],
+        );
+        be_wake.external_wake_pending = true;
+
+        let decisions = orch.plan_reallocations_with_reserved(&[idle_lc, be_wake], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].from_pool);
+        assert_eq!(
+            decisions[0].recipient_vm, 1,
+            "LC congestion must clear once the LC has no runnable demand"
+        );
+        assert_eq!(orch.policy_counters().pool_to_non_lc_while_lc_congested, 0);
+    }
+
+    #[test]
     fn test_lc_inactive_pressure_can_preempt_surplus_be_donor() {
         let orch = Orchestrator::new(OrchestratorConfig {
             cooldown_ms: 0,
@@ -2832,17 +3378,83 @@ mod tests {
             3,
             vec![
                 make_active_vcpu(0, 10, 0, 0),
-                make_yielded_vcpu(1, 50_000, 2),
+                make_yielded_vcpu(1, 800_000, 2),
                 make_dormant_vcpu(2),
             ],
         );
 
         let decisions = orch.plan_reallocations_with_reserved(&[donor, lc], &HashMap::new());
-        assert_eq!(decisions.len(), 1);
-        assert!(!decisions[0].from_pool);
-        assert_eq!(decisions[0].donor_vm, 1);
-        assert_eq!(decisions[0].recipient_vm, 0);
-        assert_eq!(decisions[0].recipient_vcpu, 1);
+        assert_eq!(
+            decisions.len(),
+            2,
+            "congested LC should take both surplus donor cores in one pass"
+        );
+        assert!(decisions.iter().all(|d| !d.from_pool));
+        assert!(decisions.iter().all(|d| d.donor_vm == 1));
+        assert!(decisions.iter().all(|d| d.recipient_vm == 0));
+    }
+
+    #[test]
+    fn test_congested_lc_can_harvest_multiple_surplus_cores_in_one_pass() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 60_000,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            4,
+            vec![
+                make_active_vcpu(0, 20, 0, 0),
+                make_active_vcpu(1, 21, 0, 0),
+                make_active_vcpu(2, 22, 0, 0),
+                make_active_vcpu(3, 23, 0, 0),
+            ],
+        );
+        let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            5,
+            vec![
+                make_active_vcpu(0, 10, 800_000, 16),
+                make_yielded_vcpu(1, 700_000, 4),
+                make_dormant_vcpu(2),
+                make_dormant_vcpu(3),
+                make_dormant_vcpu(4),
+            ],
+        );
+
+        let decisions = orch.plan_reallocations_with_reserved(&[donor, lc], &HashMap::new());
+        assert_eq!(
+            decisions.len(),
+            2,
+            "LC should take the fast burst target while preserving one BE burst core"
+        );
+        assert!(decisions.iter().all(|d| !d.from_pool));
+        assert!(decisions.iter().all(|d| d.donor_vm == 1));
+        assert!(decisions.iter().all(|d| d.recipient_vm == 0));
+        let mut donor_vcpus: Vec<_> = decisions.iter().map(|d| d.donor_vcpu).collect();
+        donor_vcpus.sort_unstable();
+        donor_vcpus.dedup();
+        assert_eq!(donor_vcpus.len(), 2, "donor vCPUs must not alias");
+        let mut recipient_vcpus: Vec<_> = decisions.iter().map(|d| d.recipient_vcpu).collect();
+        recipient_vcpus.sort_unstable();
+        recipient_vcpus.dedup();
+        assert_eq!(recipient_vcpus.len(), 2, "recipient vCPUs must not alias");
+        let policy = orch.policy_counters();
+        assert_eq!(policy.lc_harvest_grants, 2);
+        assert_eq!(policy.multi_harvest_grants, 1);
+        assert!(
+            policy.donor_burst_floor_blocks > 0,
+            "donor burst guard should preserve BE throughput once LC reaches its fast target"
+        );
     }
 
     #[test]
@@ -2871,18 +3483,18 @@ mod tests {
             3,
             vec![
                 make_active_vcpu(0, 10, 0, 0),
-                make_yielded_vcpu(1, 50_000, 2),
+                make_yielded_vcpu(1, 800_000, 2),
                 make_dormant_vcpu(2),
             ],
         );
 
         let first =
             orch.plan_reallocations_with_reserved(&[donor.clone(), lc.clone()], &HashMap::new());
-        assert_eq!(first.len(), 1);
+        assert_eq!(first.len(), 2);
         let second = orch.plan_reallocations_with_reserved(&[donor, lc], &HashMap::new());
         assert_eq!(
             second.len(),
-            1,
+            2,
             "active LC congestion should not wait for the directed BE->LC cooldown"
         );
         assert_eq!(second[0].donor_vm, 1);
@@ -2890,7 +3502,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lc_fast_reclaim_retry_guard_suppresses_immediate_failed_retry_storm() {
+    fn test_successful_lc_fast_reclaim_is_not_retry_throttled() {
         let orch = Orchestrator::new(OrchestratorConfig {
             cooldown_ms: 60_000,
             lc_fast_reclaim_retry_cooldown_ms: 50,
@@ -2915,18 +3527,79 @@ mod tests {
             3,
             vec![
                 make_active_vcpu(0, 10, 0, 0),
-                make_yielded_vcpu(1, 50_000, 2),
+                make_yielded_vcpu(1, 800_000, 2),
                 make_dormant_vcpu(2),
             ],
         );
 
         let first =
             orch.plan_reallocations_with_reserved(&[donor.clone(), lc.clone()], &HashMap::new());
-        assert_eq!(first.len(), 1);
+        assert_eq!(first.len(), 2);
         let second = orch.plan_reallocations_with_reserved(&[donor, lc], &HashMap::new());
+        assert_eq!(
+            second.len(),
+            2,
+            "successful LC reclaim must not be throttled by the retry guard"
+        );
+        assert_eq!(second[0].donor_vm, 1);
+        assert_eq!(orch.policy_counters().lc_pair_cooldown_blocks, 0);
+    }
+
+    #[test]
+    fn test_sticky_lc_congestion_does_not_bypass_pair_cooldown_without_fast_pressure() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 60_000,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            1,
+            vec![make_active_vcpu(0, 20, 0, 0)],
+        );
+        let high_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 10, 800_000, 4), make_dormant_vcpu(1)],
+        );
+
+        let first = orch
+            .plan_reallocations_with_reserved(&[donor.clone(), high_pressure_lc], &HashMap::new());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].donor_vm, 1);
+        assert_eq!(first[0].recipient_vm, 0);
+
+        let low_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 10, 80_000, 1), make_dormant_vcpu(1)],
+        );
+        let second =
+            orch.plan_reallocations_with_reserved(&[donor, low_pressure_lc], &HashMap::new());
         assert!(
             second.is_empty(),
-            "LC fast reclaim should not retry the same failed pair every policy tick"
+            "sticky LC congestion should preserve LC priority but not bypass pair cooldown without fast-reclaim pressure"
+        );
+        assert!(
+            orch.policy_counters().pair_cooldown_blocks > 0,
+            "policy counter should prove the stale sticky state was cooldown-limited"
+        );
+        assert_eq!(
+            orch.policy_counters().lc_pair_cooldown_blocks,
+            0,
+            "only fast LC pressure should count as an LC cooldown block"
         );
     }
 

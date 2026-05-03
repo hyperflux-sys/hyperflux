@@ -1169,6 +1169,20 @@ impl Scheduler {
         self.sleep_head = remaining_head;
     }
 
+    fn should_yield_for_external_io_waiters(
+        blocked_threads: usize,
+        external_io_blocked: usize,
+        has_sleepers: bool,
+        packet_progress_due: bool,
+    ) -> bool {
+        // External Packet waiters depend on host-published progress. If this
+        // scheduler has no runnable work and no local timer to service, staying
+        // guest-Running in HLT can hide the VM from Fluxion's zero-core wake
+        // path. This remains true when a generic waiter, such as a joiner, is
+        // also blocked behind those external waiters.
+        blocked_threads > 0 && external_io_blocked > 0 && !has_sleepers && !packet_progress_due
+    }
+
     pub fn enter_parking(&mut self) {
         if self.park_request_observed_tsc != 0 {
             let last_park_latency_ns = cycles_to_ns(
@@ -1992,11 +2006,12 @@ impl Scheduler {
                 }
                 let blocked_threads = self.blocked_threads.load(Ordering::Acquire);
                 let external_io_blocked = self.external_io_blocked_threads.load(Ordering::Acquire);
-                if blocked_threads > 0
-                    && blocked_threads == external_io_blocked
-                    && self.sleep_head.is_null()
-                    && !crate::net::packet_softirq_due_before_yield(self.vcpu_id)
-                {
+                if Self::should_yield_for_external_io_waiters(
+                    blocked_threads,
+                    external_io_blocked,
+                    !self.sleep_head.is_null(),
+                    crate::net::packet_softirq_due_before_yield(self.vcpu_id),
+                ) {
                     crate::net::run_packet_softirq(
                         crate::net::PacketSoftirqReason::BeforeYield,
                         self.vcpu_id,
@@ -2683,6 +2698,30 @@ mod sched_oldest_ready_tests {
         assert_eq!(bytes, &u64::MAX.to_le_bytes());
         // And the dedicated accessor returns the sentinel too.
         assert_eq!(block.oldest_ready_tsc(), u64::MAX);
+    }
+
+    #[test]
+    fn mixed_generic_and_external_io_waiters_still_yield_to_host() {
+        assert!(Scheduler::should_yield_for_external_io_waiters(
+            2, 1, false, false
+        ));
+    }
+
+    #[test]
+    fn external_io_waiters_do_not_yield_over_local_timers_or_due_packet_work() {
+        assert!(!Scheduler::should_yield_for_external_io_waiters(
+            2, 1, true, false
+        ));
+        assert!(!Scheduler::should_yield_for_external_io_waiters(
+            2, 1, false, true
+        ));
+    }
+
+    #[test]
+    fn pure_generic_blockers_do_not_use_packet_external_yield_path() {
+        assert!(!Scheduler::should_yield_for_external_io_waiters(
+            1, 0, false, false
+        ));
     }
 }
 

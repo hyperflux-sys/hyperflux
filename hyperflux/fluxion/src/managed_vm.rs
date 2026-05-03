@@ -151,6 +151,7 @@ impl ColdAdmissionGate {
 pub enum ExplicitWakeOutcome {
     Pending,
     KfluxCoreGranted(i32),
+    KfluxWakeAlreadyCompleted,
     ShutdownAbort,
     ShutdownObservedBeforePark,
     InterruptedNoGrant,
@@ -308,6 +309,15 @@ pub struct ManagedVm {
 }
 
 impl ManagedVm {
+    fn explicit_wake_already_completed(
+        control: &ControlPlane,
+        vcpu_id: usize,
+        observed_seq: u64,
+    ) -> bool {
+        control.wake_completion_seq(vcpu_id) != observed_seq
+            || matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_))
+    }
+
     /// Create a new managed VM (not yet booted).
     pub fn new(id: VmId, config: VmConfig) -> hyperflux_vmm::Result<Self> {
         Self::new_with_priority_and_scheduling(
@@ -740,6 +750,9 @@ impl ManagedVm {
 
                     if let Some(kflux) = kflux.as_ref() {
                         loop {
+                            if matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_)) {
+                                break;
+                            }
                             match kflux.start() {
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(core)) => {
                                     if control.complete_backend_wake(vcpu_id)
@@ -762,6 +775,9 @@ impl ManagedVm {
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::InterruptedNoGrant) => {
                                     if shutdown.load(Ordering::Acquire) {
                                         return;
+                                    }
+                                    if matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_)) {
+                                        break;
                                     }
                                 }
                                 Err(error) => {
@@ -1504,6 +1520,16 @@ impl ManagedVm {
                     return false;
                 }
 
+                if Self::explicit_wake_already_completed(control, vcpu_id, observed_seq) {
+                    #[cfg(any(test, feature = "testing"))]
+                    record_explicit_wake_outcome(
+                        explicit_wake_trace,
+                        vcpu_id,
+                        ExplicitWakeOutcome::KfluxWakeAlreadyCompleted,
+                    );
+                    return true;
+                }
+
                 #[cfg(any(test, feature = "testing"))]
                 maybe_wait_on_pre_park_gate();
 
@@ -1515,6 +1541,16 @@ impl ManagedVm {
                         ExplicitWakeOutcome::ShutdownObservedBeforePark,
                     );
                     return false;
+                }
+
+                if Self::explicit_wake_already_completed(control, vcpu_id, observed_seq) {
+                    #[cfg(any(test, feature = "testing"))]
+                    record_explicit_wake_outcome(
+                        explicit_wake_trace,
+                        vcpu_id,
+                        ExplicitWakeOutcome::KfluxWakeAlreadyCompleted,
+                    );
+                    return true;
                 }
 
                 match kflux.park() {
@@ -1556,6 +1592,15 @@ impl ManagedVm {
                             vcpu_id,
                             ExplicitWakeOutcome::InterruptedNoGrant,
                         );
+                        if Self::explicit_wake_already_completed(control, vcpu_id, observed_seq) {
+                            #[cfg(any(test, feature = "testing"))]
+                            record_explicit_wake_outcome(
+                                explicit_wake_trace,
+                                vcpu_id,
+                                ExplicitWakeOutcome::KfluxWakeAlreadyCompleted,
+                            );
+                            return true;
+                        }
                     }
                     Err(error) => {
                         #[cfg(any(test, feature = "testing"))]
@@ -1974,5 +2019,114 @@ impl Drop for ManagedVm {
         if matches!(self.status, VmStatus::Running | VmStatus::Faulted) {
             self.wait_shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperflux_common::ControlStatus;
+
+    struct AlignedMemory {
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+    }
+
+    impl AlignedMemory {
+        fn new(size: usize) -> Self {
+            let layout = std::alloc::Layout::from_size_align(size, 64).expect("aligned layout");
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!ptr.is_null(), "failed to allocate aligned test memory");
+            Self { ptr, layout }
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.ptr
+        }
+    }
+
+    impl Drop for AlignedMemory {
+        fn drop(&mut self) {
+            unsafe {
+                std::alloc::dealloc(self.ptr, self.layout);
+            }
+        }
+    }
+
+    struct TestControlPlane {
+        _memory: AlignedMemory,
+        control: ControlPlane,
+    }
+
+    fn test_control_plane() -> TestControlPlane {
+        let mut memory = AlignedMemory::new(0x20_0000);
+        let control = ControlPlane::new(1, memory.as_mut_ptr());
+        TestControlPlane {
+            _memory: memory,
+            control,
+        }
+    }
+
+    #[test]
+    fn explicit_wake_completion_detects_sequence_advance() {
+        let fixture = test_control_plane();
+        let observed_seq = fixture.control.wake_completion_seq(0);
+
+        assert!(!ManagedVm::explicit_wake_already_completed(
+            &fixture.control,
+            0,
+            observed_seq
+        ));
+
+        fixture
+            .control
+            .publish_wake_on_core(0, 3)
+            .expect("publish staged wake");
+
+        assert!(ManagedVm::explicit_wake_already_completed(
+            &fixture.control,
+            0,
+            observed_seq
+        ));
+    }
+
+    #[test]
+    fn explicit_wake_completion_treats_active_state_as_complete() {
+        let fixture = test_control_plane();
+        fixture
+            .control
+            .publish_wake_on_core(0, 3)
+            .expect("publish staged wake");
+        let observed_seq = fixture.control.wake_completion_seq(0);
+
+        assert!(ManagedVm::explicit_wake_already_completed(
+            &fixture.control,
+            0,
+            observed_seq
+        ));
+    }
+
+    #[test]
+    fn explicit_wake_completion_remains_false_for_quiesced_same_epoch() {
+        let fixture = test_control_plane();
+        fixture
+            .control
+            .publish_wake_on_core(0, 3)
+            .expect("publish staged wake");
+        fixture
+            .control
+            .handle_guest_status(0, ControlStatus::Running)
+            .expect("guest observes activate command");
+        fixture
+            .control
+            .handle_guest_status(0, ControlStatus::Yield)
+            .expect("guest yields");
+        let observed_seq = fixture.control.wake_completion_seq(0);
+
+        assert!(!ManagedVm::explicit_wake_already_completed(
+            &fixture.control,
+            0,
+            observed_seq
+        ));
     }
 }

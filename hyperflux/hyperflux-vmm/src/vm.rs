@@ -33,6 +33,8 @@ use serde::{Deserialize, Serialize};
 const GDT_NULL: u64 = 0x0000_0000_0000_0000;
 const GDT_CODE64: u64 = 0x00af_9b00_0000_ffff;
 const GDT_DATA64: u64 = 0x00cf_9300_0000_ffff;
+const UNMANAGED_IDLE_HALT_WAKE_THRESHOLD: usize = 1024;
+const UNMANAGED_IDLE_HALT_RECHECK_THRESHOLD: usize = UNMANAGED_IDLE_HALT_WAKE_THRESHOLD / 2;
 
 #[derive(Clone)]
 pub struct VmConfig {
@@ -767,12 +769,23 @@ impl Vm {
                 let shutdown_reason = &shutdown_reason;
                 s.spawn(move || {
                     let vcpu_id = vcpu.id();
+                    let mut non_explicit_halt_count = 0usize;
                     loop {
                         if shutdown.load(Ordering::Acquire) {
                             break;
                         }
                         match vcpu.run() {
                             Ok(VcpuRunResult::Halt) => {
+                                // `Vm::run()` is the unmanaged integration-test
+                                // runner: there is no Fluxion dataplane policy
+                                // loop to notice a voluntarily yielded vCPU that
+                                // later receives movable work. Let the host
+                                // publish an explicit wake for exactly that
+                                // case before the current vCPU blocks or
+                                // re-enters a HLT loop.
+                                if control.wake_runnable_yielded_vcpu().is_some() {
+                                    non_explicit_halt_count = 0;
+                                }
                                 // If this vCPU is behind the explicit wake boundary,
                                 // block the host thread until a completed wake is
                                 // published rather than spinning back into KVM_RUN.
@@ -780,15 +793,29 @@ impl Vm {
                                     .needs_explicit_wake(vcpu_id)
                                     .then(|| control.wake_completion_seq(vcpu_id))
                                 {
+                                    non_explicit_halt_count = 0;
                                     control.wait_for_wake_completion(vcpu_id, observed_seq, || {
                                         shutdown.load(Ordering::Acquire)
                                     });
+                                } else {
+                                    non_explicit_halt_count =
+                                        non_explicit_halt_count.saturating_add(1);
+                                    if non_explicit_halt_count >= UNMANAGED_IDLE_HALT_WAKE_THRESHOLD
+                                    {
+                                        if control.wake_any_yielded_vcpu().is_some() {
+                                            non_explicit_halt_count = 0;
+                                        } else {
+                                            non_explicit_halt_count =
+                                                UNMANAGED_IDLE_HALT_RECHECK_THRESHOLD;
+                                        }
+                                    }
                                 }
                                 if shutdown.load(Ordering::Acquire) {
                                     break;
                                 }
                             }
                             Ok(VcpuRunResult::IoOut { port, data }) => {
+                                non_explicit_halt_count = 0;
                                 if port == SERIAL_PORT {
                                     for &b in &data {
                                         let _ = tx.send(b);
@@ -820,11 +847,13 @@ impl Vm {
                                 }
                             }
                             Ok(VcpuRunResult::MmioWrite { addr, data }) => {
+                                non_explicit_halt_count = 0;
                                 if addr >= CONTROL_PLANE_BASE {
                                     control.handle_mmio_write(addr, &data);
                                 }
                             }
                             Ok(VcpuRunResult::MmioRead { addr }) => {
+                                non_explicit_halt_count = 0;
                                 if addr >= CONTROL_PLANE_BASE {
                                     let _ = control.handle_mmio_read(addr);
                                 }

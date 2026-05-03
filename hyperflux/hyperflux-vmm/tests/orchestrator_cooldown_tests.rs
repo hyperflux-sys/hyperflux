@@ -14,7 +14,9 @@
 //!
 //! The scenario uses the same synthetic-VmMetrics factory pattern as
 //! `orchestrator_policy_tests.rs` and `orchestrator_guaranteed_floor_tests.rs`:
-//! two VMs (best-effort donor, latency-critical needer) with static metrics.
+//! two VMs (best-effort donor and best-effort needer) with static metrics.
+//! Latency-critical reclaim intentionally bypasses this directed-pair cooldown
+//! on the fast path and is covered by orchestrator unit tests.
 //!
 //! **Clock precision note**: sleeps include a ~20 ms margin to avoid flakiness
 //! on slow CI. `cooldown_ms = 500` is the default; the test uses a shorter
@@ -60,7 +62,7 @@ fn dormant(vcpu_id: usize) -> VcpuMetrics {
 }
 
 /// Canonical two-VM scenario: best-effort donor (vm_id=2, 2 active cores,
-/// no queue pressure) + latency-critical needer (vm_id=0, 1 active core with
+/// no queue pressure) + best-effort needer (vm_id=0, 1 active core with
 /// 50 µs queue delay, 1 dormant vCPU ready to receive).
 ///
 /// `donor_depth=1` ensures `total_runqueue_depth > 0` so the retained-fraction guard runs;
@@ -79,7 +81,7 @@ fn build_scenario() -> (VmMetrics, VmMetrics) {
 
     let needer = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
-        VmPriorityClass::LatencyCritical,
+        VmPriorityClass::BestEffort,
         VmSchedulingConfig {
             guaranteed_cores: 1,
         },

@@ -875,6 +875,49 @@ impl ControlPlane {
         )
     }
 
+    /// Wake one voluntarily yielded vCPU that still has guest-published
+    /// runnable work.
+    ///
+    /// A yielded vCPU is normally behind an explicit host wake boundary. FluxOS
+    /// can still enqueue movable work on that inactive lane so active siblings
+    /// may drain it. The direct `Vm::run()` test runner has no Fluxion policy
+    /// loop, so this is its bounded progress backstop for the case where the
+    /// only available runnable work is stranded behind a voluntary-yield
+    /// boundary.
+    pub fn wake_runnable_yielded_vcpu(&self) -> Option<usize> {
+        for vcpu_id in 0..self.num_vcpus {
+            if self.vcpu_state(vcpu_id) != VcpuState::Yielded {
+                continue;
+            }
+            if self.read_metrics_snapshot(vcpu_id).runqueue_depth == 0 {
+                continue;
+            }
+            if self.publish_wake_on_core(vcpu_id, vcpu_id).is_ok() {
+                return Some(vcpu_id);
+            }
+        }
+        None
+    }
+
+    /// Wake one voluntarily yielded vCPU.
+    ///
+    /// This is intentionally broader than `wake_runnable_yielded_vcpu()` and
+    /// exists for direct unmanaged VM runs that do not have Fluxion's policy
+    /// loop. It should only be called after the runner has evidence that an
+    /// active vCPU is making no progress, because an actually idle yielded vCPU
+    /// will simply re-yield.
+    pub fn wake_any_yielded_vcpu(&self) -> Option<usize> {
+        for vcpu_id in 0..self.num_vcpus {
+            if self.vcpu_state(vcpu_id) != VcpuState::Yielded {
+                continue;
+            }
+            if self.publish_wake_on_core(vcpu_id, vcpu_id).is_ok() {
+                return Some(vcpu_id);
+            }
+        }
+        None
+    }
+
     /// Read the version-gated timing extension for a vCPU.
     pub fn read_timing_snapshot(&self, vcpu_id: usize) -> VcpuControlTiming {
         assert!(vcpu_id < self.num_vcpus);
@@ -1155,6 +1198,17 @@ impl ControlPlane {
             {
                 Ok(GuestStatusAction::Continue)
             }
+            // Late quiesce signals from the pre-wake epoch must not override
+            // an in-flight Activate command or the guest can miss the wake.
+            // Keep the Activating state intact, but tell the VMM to wait for
+            // backend wake completion. This matters for kFlux: the vCPU thread
+            // has to enter the backend wait path before a pending grant can be
+            // consumed.
+            (VcpuState::Activating(_), GuestSignal::ReclaimAck)
+                if self.check_command(vcpu_id) == ControlCommand::Activate =>
+            {
+                Ok(GuestStatusAction::WaitForWake)
+            }
             (VcpuState::Parking(_), GuestSignal::ReclaimAck)
             | (VcpuState::Parked, GuestSignal::ReclaimAck) => {
                 self.set_state(vcpu_id, VcpuState::Parked);
@@ -1166,8 +1220,6 @@ impl ControlPlane {
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::WaitForWake)
             }
-            // A late Yield from the pre-wake epoch must not override an
-            // in-flight Activate command or the guest can miss the wake.
             (VcpuState::Active(_), GuestSignal::VoluntaryCede)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
@@ -1176,7 +1228,7 @@ impl ControlPlane {
             (VcpuState::Activating(_), GuestSignal::VoluntaryCede)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
-                Ok(GuestStatusAction::Continue)
+                Ok(GuestStatusAction::WaitForWake)
             }
             (VcpuState::Activating(_), GuestSignal::VoluntaryCede) => {
                 self.set_state(vcpu_id, VcpuState::Yielded);
@@ -1283,6 +1335,14 @@ mod tests {
         }
     }
 
+    fn write_runqueue_depth(cp: &ControlPlane, vcpu_id: usize, depth: u32) {
+        unsafe {
+            let block_ptr =
+                cp.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*block_ptr).runqueue_depth), depth);
+        }
+    }
+
     fn runtime_capacity(cp: &ControlPlane) -> RuntimeCapacitySnapshot {
         cp.read_runtime_capacity_snapshot()
     }
@@ -1381,6 +1441,69 @@ mod tests {
         );
         cp.handle_guest_status(0, ControlStatus::Running)
             .expect("running status should clear the wake command");
+    }
+
+    #[test]
+    fn test_wake_runnable_yielded_vcpu_ignores_empty_yield() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running status should clear the wake command");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield status should succeed");
+
+        assert_eq!(cp.wake_runnable_yielded_vcpu(), None);
+        assert_eq!(cp.vcpu_state(0), VcpuState::Yielded);
+    }
+
+    #[test]
+    fn test_wake_runnable_yielded_vcpu_publishes_explicit_wake() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running status should clear the first wake command");
+        cp.activate_on_core(1, 1);
+        cp.handle_guest_status(1, ControlStatus::Running)
+            .expect("running status should clear the second wake command");
+        cp.handle_guest_status(1, ControlStatus::Yield)
+            .expect("yield status should succeed");
+        let observed_seq = cp.wake_completion_seq(1);
+        write_runqueue_depth(&cp, 1, 3);
+
+        assert_eq!(cp.wake_runnable_yielded_vcpu(), Some(1));
+        assert_eq!(cp.vcpu_state(1), VcpuState::Active(1));
+        assert_ne!(cp.wake_completion_seq(1), observed_seq);
+        assert_eq!(
+            runtime_capacity(&cp),
+            RuntimeCapacitySnapshot {
+                active_mask: 0b11,
+                quiesced_mask: 0,
+                generation: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn test_wake_any_yielded_vcpu_is_explicit_runner_backstop() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("running status should clear the first wake command");
+        cp.activate_on_core(1, 1);
+        cp.handle_guest_status(1, ControlStatus::Running)
+            .expect("running status should clear the second wake command");
+        cp.handle_guest_status(1, ControlStatus::Yield)
+            .expect("yield status should succeed");
+
+        assert_eq!(cp.read_metrics_snapshot(1).runqueue_depth, 0);
+        assert_eq!(cp.wake_any_yielded_vcpu(), Some(1));
+        assert_eq!(cp.vcpu_state(1), VcpuState::Active(1));
     }
 
     #[test]
@@ -2052,7 +2175,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stale_yield_after_wake_is_ignored_while_activate_is_in_flight() {
+    fn test_stale_yield_after_wake_preserves_in_flight_backend_activation() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
@@ -2067,7 +2190,29 @@ mod tests {
             .handle_guest_status(0, ControlStatus::Yield)
             .expect("ignore stale yield after wake");
 
-        assert_eq!(action, GuestStatusAction::Continue);
+        assert_eq!(action, GuestStatusAction::WaitForWake);
+        assert_eq!(cp.state(0), VcpuState::Activating(5));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+    }
+
+    #[test]
+    fn test_stale_park_ack_after_wake_preserves_in_flight_backend_activation() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.request_park(0);
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("initial park ack");
+        cp.wake_on_core(0, 5).expect("stage wake");
+
+        let action = cp
+            .handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("ignore stale park ack after wake");
+
+        assert_eq!(action, GuestStatusAction::WaitForWake);
         assert_eq!(cp.state(0), VcpuState::Activating(5));
         assert_eq!(cp.check_command(0), ControlCommand::Activate);
     }

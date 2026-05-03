@@ -5,7 +5,7 @@ use fixedbitset::FixedBitSet;
 use hyperflux_common::net::NetDeviceProfile;
 use hyperflux_common::telemetry::{
     ALLOCATION_SNAPSHOT_SCHEMA_VERSION, AllocationSnapshot, HARVEST_RECOVERY_PENDING, HarvestEvent,
-    HarvestMechanism, HarvestSink, TELEMETRY_SCHEMA_VERSION,
+    HarvestMechanism, HarvestSink, PolicySnapshot, TELEMETRY_SCHEMA_VERSION,
 };
 use hyperflux_common::{
     ControlCommand, MAX_SUPPORTED_VCPUS, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
@@ -18,7 +18,8 @@ use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback};
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, VmMetrics, VmPriorityClass, VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, PolicyCounters, VmMetrics, VmPriorityClass,
+    VmSchedulingConfig,
 };
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
 use std::collections::{HashMap, HashSet};
@@ -111,6 +112,27 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
+fn policy_snapshot_from_counters(counters: PolicyCounters) -> PolicySnapshot {
+    PolicySnapshot {
+        plan_calls: counters.plan_calls,
+        lc_congested_ticks: counters.lc_congested_ticks,
+        lc_congested_vm_observations: counters.lc_congested_vm_observations,
+        lc_pool_grants: counters.lc_pool_grants,
+        non_lc_pool_grants: counters.non_lc_pool_grants,
+        non_lc_pool_suppressed_while_lc_congested: counters
+            .non_lc_pool_suppressed_while_lc_congested,
+        pool_to_non_lc_while_lc_congested: counters.pool_to_non_lc_while_lc_congested,
+        lc_harvest_grants: counters.lc_harvest_grants,
+        multi_harvest_grants: counters.multi_harvest_grants,
+        pair_cooldown_blocks: counters.pair_cooldown_blocks,
+        lc_pair_cooldown_blocks: counters.lc_pair_cooldown_blocks,
+        min_hold_blocks: counters.min_hold_blocks,
+        no_donor_surplus_blocks: counters.no_donor_surplus_blocks,
+        donor_floor_blocks: counters.donor_floor_blocks,
+        donor_burst_floor_blocks: counters.donor_burst_floor_blocks,
+    }
+}
+
 /// Mechanism stamped onto every emitted [`HarvestEvent`].
 /// The *actuator* — not the policy layer — owns this
 /// value, and the choice is fixed at compile time by the
@@ -170,6 +192,8 @@ fn park_ack_failure_reason(err: &TransitionError, default_reason: &'static str) 
 pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
 const ALLOCATION_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+const KFLUX_ASYNC_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
     std::time::Duration::from_millis(1);
@@ -274,6 +298,16 @@ pub struct Dataplane {
     pub pending_donor_restores: Vec<PendingDonorRestore>,
     /// Accepted kFlux grants whose target vCPU has not completed activation yet.
     pub pending_kflux_grants: Vec<PendingKfluxGrant>,
+    /// kFlux cores that recently failed to consume an async activation grant.
+    ///
+    /// The free-core pool is rebuilt from VM state every tick. Without a short
+    /// host-side backoff, a non-consuming low-numbered core can be selected
+    /// again immediately after rollback and can dominate pool admissions.
+    pub kflux_core_backoff_until: HashMap<usize, std::time::Instant>,
+    /// Async kFlux grants that timed out before the target waiter consumed them.
+    pub kflux_async_grant_timeouts: u64,
+    /// Candidate core skips caused by [`Self::kflux_core_backoff_until`].
+    pub kflux_core_backoff_blocks: u64,
     /// Aggregate observability for donor restore recovery/fault outcomes.
     pub donor_restore_stats: DonorRestoreStats,
     /// Channel to receive commands from the control thread.
@@ -461,6 +495,9 @@ impl Dataplane {
             host_tsc_khz,
             pending_donor_restores: Vec::new(),
             pending_kflux_grants: Vec::new(),
+            kflux_core_backoff_until: HashMap::new(),
+            kflux_async_grant_timeouts: 0,
+            kflux_core_backoff_blocks: 0,
             donor_restore_stats: DonorRestoreStats::default(),
             cmd_rx,
             dp_core,
@@ -694,6 +731,14 @@ impl Dataplane {
                     "failed to emit allocation snapshot"
                 );
             }
+        }
+        let policy = policy_snapshot_from_counters(self.orchestrator.policy_counters());
+        if let Err(err) = sink.emit_policy_snapshot(rdtsc_at_emit, &policy) {
+            warn!(
+                record_kind = "policy_snapshot",
+                error = %err,
+                "failed to emit policy snapshot"
+            );
         }
     }
 
@@ -1171,7 +1216,9 @@ impl Dataplane {
 
     /// Find up to `count` free cores from the managed VM core pool.
     #[doc(hidden)]
-    pub fn find_n_free_cores(&self, count: usize) -> Vec<usize> {
+    pub fn find_n_free_cores(&mut self, count: usize) -> Vec<usize> {
+        self.prune_kflux_core_backoff();
+        let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
         let assigned: HashSet<usize> = self
             .vms
@@ -1184,11 +1231,19 @@ impl Dataplane {
             })
             .collect();
 
-        self.vm_cores
-            .iter()
-            .filter(|c| !assigned.contains(c) && !reserved.contains(c))
+        let cores = self.vm_cores.clone();
+        cores
+            .into_iter()
+            .filter(|c| {
+                let assignable = !assigned.contains(c) && !reserved.contains(c);
+                if assignable && self.core_in_kflux_backoff_at(*c, now) {
+                    self.kflux_core_backoff_blocks =
+                        self.kflux_core_backoff_blocks.saturating_add(1);
+                    return false;
+                }
+                assignable
+            })
             .take(count)
-            .copied()
             .collect()
     }
 
@@ -1665,6 +1720,20 @@ impl Dataplane {
             "packet_tx_space_lane_publications": self.runtime_progress_packet_tx_space_lane_publications,
             "packet_timer_lane_publications": self.runtime_progress_packet_timer_lane_publications,
         });
+        let core_policy = serde_json::to_value(self.orchestrator.policy_counters())
+            .unwrap_or_else(|_| serde_json::Value::Null);
+        let now = std::time::Instant::now();
+        let active_kflux_core_backoffs = self
+            .kflux_core_backoff_until
+            .values()
+            .filter(|deadline| **deadline > now)
+            .count();
+        let kflux = serde_json::json!({
+            "async_grant_timeouts": self.kflux_async_grant_timeouts,
+            "core_backoff_blocks": self.kflux_core_backoff_blocks,
+            "active_core_backoffs": active_kflux_core_backoffs,
+            "pending_async_grants": self.pending_kflux_grants.len(),
+        });
 
         ApiResponse::ok_with_data(
             "Fluxion status",
@@ -1687,6 +1756,8 @@ impl Dataplane {
                 "donor_restore_recovered_total": self.donor_restore_stats.recovered_total,
                 "donor_restore_fault_total": self.donor_restore_stats.fault_total,
                 "packet_service": packet_service,
+                "core_policy": core_policy,
+                "kflux": kflux,
                 "runtime_deadlines": runtime_deadlines,
                 "runtime_progress": runtime_progress,
                 "packet_vms": packet_vms,
@@ -1817,22 +1888,33 @@ impl Dataplane {
         self.runtime_timer_last_due_generation.remove(&vm_id);
     }
 
+    fn vm_packet_progress_active_lane_mask(vm: &ManagedVm) -> u64 {
+        if vm.status != VmStatus::Running {
+            return 0;
+        }
+
+        let mut active_lane_mask = 0u64;
+        for vcpu_id in 0..vm.control.num_vcpus().min(64) {
+            if matches!(
+                vm.control.vcpu_state(vcpu_id),
+                VcpuState::Active(_) | VcpuState::Parking(_)
+            ) {
+                active_lane_mask |= 1u64 << vcpu_id;
+            }
+        }
+        active_lane_mask
+    }
+
+    fn vm_has_packet_progress_executor(vm: &ManagedVm) -> bool {
+        Self::vm_packet_progress_active_lane_mask(vm) != 0
+    }
+
     fn update_packet_wake_activity(&mut self) {
         for vm in &self.vms {
             if vm.config.net.mode != hyperflux_vmm::VmNetMode::Packet {
                 continue;
             }
-            let mut active_lane_mask = 0u64;
-            if vm.status == VmStatus::Running {
-                for vcpu_id in 0..vm.control.num_vcpus().min(64) {
-                    if matches!(
-                        vm.control.vcpu_state(vcpu_id),
-                        VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
-                    ) {
-                        active_lane_mask |= 1u64 << vcpu_id;
-                    }
-                }
-            }
+            let active_lane_mask = Self::vm_packet_progress_active_lane_mask(vm);
             self.packet_service.set_vm_active_lanes(
                 vm.id,
                 packet_default_lane_count(vm.control.num_vcpus()),
@@ -1895,13 +1977,7 @@ impl Dataplane {
                 RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
                 preferred_lane,
             );
-            let has_active_vcpu = (0..self.vms[vm_idx].control.num_vcpus()).any(|vcpu_id| {
-                matches!(
-                    self.vms[vm_idx].control.vcpu_state(vcpu_id),
-                    VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
-                )
-            });
-            if has_active_vcpu {
+            if Self::vm_has_packet_progress_executor(&self.vms[vm_idx]) {
                 continue;
             }
 
@@ -2036,13 +2112,7 @@ impl Dataplane {
                 continue;
             }
 
-            let has_active_vcpu = (0..self.vms[vm_idx].control.num_vcpus()).any(|vcpu_id| {
-                matches!(
-                    self.vms[vm_idx].control.vcpu_state(vcpu_id),
-                    VcpuState::Active(_) | VcpuState::Activating(_) | VcpuState::Parking(_)
-                )
-            });
-            if has_active_vcpu {
+            if Self::vm_has_packet_progress_executor(&self.vms[vm_idx]) {
                 continue;
             }
 
@@ -2561,7 +2631,9 @@ impl Dataplane {
     /// (`deps/caladan/iokernel/ias.c:20`, sched.c) — but rebuilt from VM
     /// state rather than tracked by per-event set/clear.
     #[doc(hidden)]
-    pub fn rebuild_free_core_pool(&self) {
+    pub fn rebuild_free_core_pool(&mut self) {
+        self.prune_kflux_core_backoff();
+        let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
         let assigned: HashSet<usize> = self
             .vms
@@ -2574,11 +2646,23 @@ impl Dataplane {
             })
             .collect();
 
-        let free = self
+        let mut skipped_backoff = 0u64;
+        let free: Vec<usize> = self
             .vm_cores
             .iter()
             .copied()
-            .filter(|c| !assigned.contains(c) && !reserved.contains(c));
+            .filter(|c| {
+                let assignable = !assigned.contains(c) && !reserved.contains(c);
+                if assignable && self.core_in_kflux_backoff_at(*c, now) {
+                    skipped_backoff = skipped_backoff.saturating_add(1);
+                    return false;
+                }
+                assignable
+            })
+            .collect();
+        self.kflux_core_backoff_blocks = self
+            .kflux_core_backoff_blocks
+            .saturating_add(skipped_backoff);
         self.orchestrator.set_free_pool(free);
     }
 
@@ -2587,7 +2671,9 @@ impl Dataplane {
     /// A core is "free" if no VM currently has an Active or Parking vCPU
     /// assigned to it.
     #[doc(hidden)]
-    pub fn find_free_core(&self) -> Option<usize> {
+    pub fn find_free_core(&mut self) -> Option<usize> {
+        self.prune_kflux_core_backoff();
+        let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
         let assigned: HashSet<usize> = self
             .vms
@@ -2600,10 +2686,18 @@ impl Dataplane {
             })
             .collect();
 
-        self.vm_cores
-            .iter()
-            .find(|c| !assigned.contains(c) && !reserved.contains(c))
-            .copied()
+        let cores = self.vm_cores.clone();
+        for core in cores {
+            if assigned.contains(&core) || reserved.contains(&core) {
+                continue;
+            }
+            if self.core_in_kflux_backoff_at(core, now) {
+                self.kflux_core_backoff_blocks = self.kflux_core_backoff_blocks.saturating_add(1);
+                continue;
+            }
+            return Some(core);
+        }
+        None
     }
 
     /// Handle Wake command: activate a dormant vCPU on a specific core.
@@ -3134,7 +3228,7 @@ impl Dataplane {
             core_id,
             previous_state,
             command,
-            deadline: std::time::Instant::now() + std::time::Duration::from_millis(10),
+            deadline: std::time::Instant::now() + KFLUX_ASYNC_GRANT_DEADLINE,
         });
     }
 
@@ -3160,12 +3254,16 @@ impl Dataplane {
                     idx += 1;
                 }
                 KfluxGrantState::Pending => {
+                    self.kflux_async_grant_timeouts =
+                        self.kflux_async_grant_timeouts.saturating_add(1);
+                    self.backoff_kflux_core(pending.core_id, now);
                     warn!(
                         vm_id = pending.vm_id,
                         vcpu_id = pending.vcpu_id,
                         core_id = pending.core_id,
                         generation = pending.command.generation,
-                        "kFlux grant timed out; cancelling staged wake"
+                        backoff_ms = KFLUX_GRANT_TIMEOUT_CORE_BACKOFF.as_millis() as u64,
+                        "kFlux grant timed out; backing off core and cancelling staged wake"
                     );
                     let _ = self.vms[vm_idx].cancel_kflux_activation(
                         pending.vcpu_id,
@@ -3328,5 +3426,107 @@ impl Dataplane {
             .iter()
             .map(|pending| pending.preferred_core)
             .collect()
+    }
+
+    fn core_in_kflux_backoff_at(&self, core_id: usize, now: std::time::Instant) -> bool {
+        self.kflux_core_backoff_until
+            .get(&core_id)
+            .is_some_and(|deadline| *deadline > now)
+    }
+
+    fn prune_kflux_core_backoff(&mut self) {
+        let now = std::time::Instant::now();
+        self.kflux_core_backoff_until
+            .retain(|_, deadline| *deadline > now);
+    }
+
+    fn backoff_kflux_core(&mut self, core_id: usize, now: std::time::Instant) {
+        self.kflux_core_backoff_until
+            .insert(core_id, now + KFLUX_GRANT_TIMEOUT_CORE_BACKOFF);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperflux_vmm::control::ControlPlane;
+    use hyperflux_vmm::vm::{VmConfig, VmNetConfig};
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+    struct AlignedMemory {
+        ptr: *mut u8,
+        layout: Layout,
+    }
+
+    impl AlignedMemory {
+        fn new(size: usize) -> Self {
+            let layout = Layout::from_size_align(size, 64).expect("aligned memory layout");
+            let ptr = unsafe { alloc_zeroed(layout) };
+            assert!(!ptr.is_null(), "failed to allocate aligned test memory");
+            Self { ptr, layout }
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.ptr
+        }
+    }
+
+    impl Drop for AlignedMemory {
+        fn drop(&mut self) {
+            unsafe {
+                dealloc(self.ptr, self.layout);
+            }
+        }
+    }
+
+    struct PacketVmFixture {
+        vm: ManagedVm,
+        _memory: AlignedMemory,
+    }
+
+    fn packet_vm_fixture(num_vcpus: usize) -> PacketVmFixture {
+        let mut memory = AlignedMemory::new(0x20_0000);
+        let mut config = VmConfig {
+            num_vcpus,
+            memory_size: 0x400_0000,
+            ..VmConfig::default()
+        };
+        config.net = VmNetConfig::packet(0x0a4d_0101, 0xffff_ff00, 0, [0x02, 0, 0, 0, 0x7d, 0x01]);
+        let mut vm = ManagedVm::new(0, config).expect("create managed packet VM");
+        vm.control = Arc::new(ControlPlane::new(num_vcpus, memory.as_mut_ptr()));
+        vm.status = VmStatus::Running;
+        PacketVmFixture {
+            vm,
+            _memory: memory,
+        }
+    }
+
+    #[test]
+    fn packet_progress_active_lane_mask_excludes_activating_vcpus() {
+        let fixture = packet_vm_fixture(3);
+
+        fixture.vm.control.activate_on_core(0, 4);
+        fixture.vm.control.wake_on_core(1, 5).expect("stage wake");
+        fixture.vm.control.activate_on_core(2, 6);
+        fixture.vm.control.request_park(2);
+
+        assert_eq!(
+            Dataplane::vm_packet_progress_active_lane_mask(&fixture.vm),
+            0b101
+        );
+        assert!(Dataplane::vm_has_packet_progress_executor(&fixture.vm));
+    }
+
+    #[test]
+    fn packet_progress_executor_requires_guest_visible_active_capacity() {
+        let fixture = packet_vm_fixture(1);
+
+        fixture.vm.control.wake_on_core(0, 5).expect("stage wake");
+
+        assert_eq!(
+            Dataplane::vm_packet_progress_active_lane_mask(&fixture.vm),
+            0
+        );
+        assert!(!Dataplane::vm_has_packet_progress_executor(&fixture.vm));
     }
 }

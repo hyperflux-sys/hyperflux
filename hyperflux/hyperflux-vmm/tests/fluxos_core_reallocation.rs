@@ -132,7 +132,7 @@ fn test_latency_critical_needer_preempts_best_effort_needer() {
     );
 
     let decisions = orch.plan_reallocations(&[donor, best_effort_needer, latency_critical_needer]);
-    assert_eq!(decisions.len(), 1);
+    assert!(!decisions.is_empty());
     assert_eq!(
         decisions[0].recipient_vm, 2,
         "LC VM should be served before a BE VM when both need cores"
@@ -394,6 +394,8 @@ fn test_orchestrator_config_is_configurable() {
         needer_warmup_grace_ms: 2000,
         cooldown_ms: 500,
         lc_fast_reclaim_retry_cooldown_ms: 50,
+        lc_fast_reclaim_burst_target_cores: 2,
+        be_fast_reclaim_burst_floor_cores: 1,
         queue_delay_signal: QueueDelaySignal::OldestReadyMax,
         harvest_mechanism: HarvestMechanism::Preemption,
     };

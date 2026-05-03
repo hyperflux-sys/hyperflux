@@ -215,6 +215,9 @@ fn test_dataplane_with_optional_kflux(
         vm_cores,
         pending_donor_restores: Vec::new(),
         pending_kflux_grants: Vec::new(),
+        kflux_core_backoff_until: HashMap::new(),
+        kflux_async_grant_timeouts: 0,
+        kflux_core_backoff_blocks: 0,
         donor_restore_stats: DonorRestoreStats::default(),
         cmd_rx: rx,
         dp_core: 0,
@@ -2714,6 +2717,35 @@ fn test_find_free_core_reserves_pending_restore_core() {
         None,
         "pending donor restore should reserve its preferred core"
     );
+}
+
+#[test]
+fn test_find_free_core_skips_active_kflux_backoff_core() {
+    let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
+    dataplane
+        .kflux_core_backoff_until
+        .insert(1, Instant::now() + Duration::from_secs(1));
+
+    assert_eq!(dataplane.find_free_core(), Some(2));
+    assert_eq!(dataplane.kflux_core_backoff_blocks, 1);
+}
+
+#[test]
+fn test_rebuild_free_core_pool_skips_active_kflux_backoff_core() {
+    let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
+    dataplane
+        .kflux_core_backoff_until
+        .insert(1, Instant::now() + Duration::from_secs(1));
+
+    dataplane.rebuild_free_core_pool();
+
+    let decisions = dataplane.orchestrator.plan_reallocations(&[]);
+    assert!(
+        decisions.is_empty(),
+        "empty metrics only probes that rebuild did not panic"
+    );
+    assert_eq!(dataplane.orchestrator.free_core_pool_len(), 2);
+    assert_eq!(dataplane.kflux_core_backoff_blocks, 1);
 }
 
 #[test]
