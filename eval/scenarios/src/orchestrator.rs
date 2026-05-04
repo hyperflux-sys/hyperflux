@@ -1139,23 +1139,34 @@ fn write_packet_workload_verdict(paths: &SnapshotPaths, before: &ApiResponse, af
     let classification = classify_packet_workload_delta(&delta);
     let runtime_progress_pressure = packet_runtime_progress_pressure(&delta);
     let global_stack_owner_pressure = packet_global_stack_owner_pressure(&delta);
+    let stop_signal = match classification {
+        "clean" => "workload Packet counters are clean; no tuning matrix required for this run",
+        "policy-limited" => {
+            "Packet counters are clean but allocator policy counters show LC-first violations"
+        }
+        "low-load-wake-limited" => {
+            "Packet counters are clean but runtime congestion counters show missed fast-rewake opportunities"
+        }
+        "timer-limited" => "Packet counters are clean but runtime TCP timer lateness was observed",
+        "guest-runtime-limited" => {
+            "Packet counters are clean but guest Packet softirq/progress budgets were exhausted"
+        }
+        _ => "run the bounded Packet tuning matrix before considering architecture changes",
+    };
     let value = serde_json::json!({
         "classification": classification,
         "clean": classification == "clean",
         "runtime_progress_pressure": runtime_progress_pressure,
         "global_stack_owner_pressure": global_stack_owner_pressure,
-        "stop_signal": if classification == "clean" {
-            "workload Packet counters are clean; no tuning matrix required for this run"
-        } else if classification == "policy-limited" {
-            "Packet counters are clean but allocator policy counters show LC-first violations"
-        } else {
-            "run the bounded Packet tuning matrix before considering architecture changes"
-        },
+        "stop_signal": stop_signal,
         "delta": delta,
         "notes": [
             "This verdict is counter-based. It does not judge workload latency or throughput.",
             "network-limited means Packet drops, guest TX-ring-full, or DPDK partial/unsent TX was observed.",
             "policy-limited means Packet counters were clean but core policy granted non-LC cores or cooldown-blocked LC during congestion.",
+            "low-load-wake-limited means Packet work arrived around voluntary yield but fast-rewake could not use the recent core.",
+            "timer-limited means Packet TCP timer deadlines were observed late without backend drops.",
+            "guest-runtime-limited means guest Packet softirq/progress budget or global-owner pressure remains visible.",
             "runtime_progress_pressure records guest Packet progress budget use; it is diagnostic pressure, not a hard failure without drops, TX-ring-full, DPDK TX pressure, or workload failure."
         ],
     });
@@ -1251,6 +1262,22 @@ fn packet_workload_delta(
         "donor_floor_blocks",
         "donor_burst_floor_blocks",
     ];
+    let runtime_congestion_keys = [
+        "observations",
+        "packet_rx_observations",
+        "packet_tx_backpressure_observations",
+        "packet_tx_waiter_observations",
+        "packet_timer_due_observations",
+        "external_wake_observations",
+        "packet_rx_max_delay_ns",
+        "packet_tx_max_delay_ns",
+        "packet_timer_max_delay_ns",
+        "fast_rewake_eligible",
+        "fast_rewake_taken",
+        "fast_rewake_missed_no_recent_yield",
+        "fast_rewake_missed_core_busy",
+        "fast_rewake_missed_not_packet",
+    ];
 
     let packet = packet_keys
         .into_iter()
@@ -1305,12 +1332,28 @@ fn packet_workload_delta(
             )
         })
         .collect::<serde_json::Map<_, _>>();
+    let runtime_congestion = runtime_congestion_keys
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                serde_json::json!(
+                    info_stat(after, "runtime_congestion", key).saturating_sub(info_stat(
+                        before,
+                        "runtime_congestion",
+                        key
+                    ))
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
 
     serde_json::json!({
         "packet_service": packet,
         "dpdk": dpdk,
         "guest_profile": guest_profile,
         "core_policy": core_policy,
+        "runtime_congestion": runtime_congestion,
         "packet_vms_after": after.get("packet_vms").cloned().unwrap_or(serde_json::Value::Null),
     })
 }
@@ -1320,6 +1363,7 @@ fn classify_packet_workload_delta(delta: &serde_json::Value) -> &'static str {
     let dpdk = &delta["dpdk"];
     let guest = &delta["guest_profile"];
     let policy = &delta["core_policy"];
+    let runtime = &delta["runtime_congestion"];
     if packet["dropped_frames"].as_u64().unwrap_or(0) > 0
         || packet["external_rx_dropped_frames"].as_u64().unwrap_or(0) > 0
         || guest["tx_token_ring_full"].as_u64().unwrap_or(0) > 0
@@ -1334,6 +1378,30 @@ fn classify_packet_workload_delta(delta: &serde_json::Value) -> &'static str {
         || policy["lc_pair_cooldown_blocks"].as_u64().unwrap_or(0) > 0
     {
         "policy-limited"
+    } else if packet_runtime_progress_pressure(delta) || packet_global_stack_owner_pressure(delta) {
+        "guest-runtime-limited"
+    } else if runtime["packet_timer_due_observations"]
+        .as_u64()
+        .unwrap_or(0)
+        > 0
+        && runtime["packet_timer_max_delay_ns"].as_u64().unwrap_or(0) > 0
+    {
+        "timer-limited"
+    } else if (runtime["packet_rx_observations"].as_u64().unwrap_or(0) > 0
+        || runtime["packet_timer_due_observations"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0)
+        && (runtime["fast_rewake_missed_no_recent_yield"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+            || runtime["fast_rewake_missed_core_busy"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0)
+    {
+        "low-load-wake-limited"
     } else {
         "clean"
     }
@@ -1569,5 +1637,88 @@ mod tests {
         let orchestrator = Orchestrator::new(scenario).with_host_socket_net();
 
         assert!(orchestrator.packet_net.is_none());
+    }
+
+    #[test]
+    fn packet_workload_delta_includes_runtime_congestion_counters() {
+        let before = serde_json::json!({
+            "runtime_congestion": {
+                "packet_rx_observations": 4,
+                "fast_rewake_eligible": 2,
+            }
+        });
+        let after = serde_json::json!({
+            "runtime_congestion": {
+                "packet_rx_observations": 9,
+                "fast_rewake_eligible": 7,
+            }
+        });
+
+        let delta = packet_workload_delta(&before, &after);
+
+        assert_eq!(
+            delta["runtime_congestion"]["packet_rx_observations"].as_u64(),
+            Some(5)
+        );
+        assert_eq!(
+            delta["runtime_congestion"]["fast_rewake_eligible"].as_u64(),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn packet_workload_verdict_classifies_low_load_wake_pressure() {
+        let delta = serde_json::json!({
+            "packet_service": {},
+            "dpdk": {},
+            "guest_profile": {},
+            "core_policy": {},
+            "runtime_congestion": {
+                "packet_rx_observations": 10,
+                "fast_rewake_missed_no_recent_yield": 3,
+            }
+        });
+
+        assert_eq!(
+            classify_packet_workload_delta(&delta),
+            "low-load-wake-limited"
+        );
+    }
+
+    #[test]
+    fn packet_workload_verdict_classifies_timer_pressure() {
+        let delta = serde_json::json!({
+            "packet_service": {},
+            "dpdk": {},
+            "guest_profile": {},
+            "core_policy": {},
+            "runtime_congestion": {
+                "packet_timer_due_observations": 10,
+                "packet_timer_max_delay_ns": 42,
+            }
+        });
+
+        assert_eq!(classify_packet_workload_delta(&delta), "timer-limited");
+    }
+
+    #[test]
+    fn packet_workload_verdict_prefers_guest_runtime_over_timer_pressure() {
+        let delta = serde_json::json!({
+            "packet_service": {},
+            "dpdk": {},
+            "guest_profile": {
+                "softirq_budget_exhausted": 1,
+            },
+            "core_policy": {},
+            "runtime_congestion": {
+                "packet_timer_due_observations": 10,
+                "packet_timer_max_delay_ns": 42,
+            }
+        });
+
+        assert_eq!(
+            classify_packet_workload_delta(&delta),
+            "guest-runtime-limited"
+        );
     }
 }

@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use fluxion::dataplane::{
     Dataplane, DataplaneTestHooks, DonorRestoreStats, MAX_PENDING_DONOR_RESTORE_RETRIES,
-    PendingDonorRestore,
+    PendingDonorRestore, RecentYield, RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmStatus};
 use fluxion::packet_service::PacketService;
 use hyperflux_common::{
-    RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RUNTIME_DEADLINE_SOURCE_PACKET_TCP,
-    RUNTIME_PROGRESS_BASE, RuntimeDeadlineBlock, RuntimeProgressBlock,
+    ControlStatus, RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE,
+    RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RUNTIME_PROGRESS_BASE, RuntimeDeadlineBlock,
+    RuntimeProgressBlock,
 };
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
@@ -25,8 +26,8 @@ use hyperflux_vmm::kflux::{
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, ReallocationDecision, VcpuMetrics, VmMetrics,
-    VmPriorityClass, VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, RUNTIME_CONGESTION_SOURCE_PACKET_RX, ReallocationDecision,
+    RuntimeCongestionSignal, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::vm::{VmConfig, VmNetConfig};
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
@@ -228,6 +229,10 @@ fn test_dataplane_with_optional_kflux(
         net_wake_rx: None,
         packet_service: PacketService::default(),
         pending_network_wakes: HashMap::new(),
+        runtime_congestion_stats: RuntimeCongestionStats::default(),
+        last_active_core_by_vcpu: HashMap::new(),
+        last_yield_count_by_vcpu: HashMap::new(),
+        recent_yields: HashMap::new(),
         runtime_timer_due_observations: 0,
         runtime_timer_wake_enqueues: 0,
         runtime_timer_invalid_snapshots: 0,
@@ -3274,6 +3279,65 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
         dataplane.pending_network_wakes.contains_key(&1),
         "BE network wake should remain pending until BE wins scheduler admission"
     );
+}
+
+#[test]
+fn test_packet_fast_rewake_reuses_recent_yield_core() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+    assert_eq!(packet.vm.control.vcpu_state(0), VcpuState::Yielded);
+
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+    dataplane.recent_yields.insert(
+        1,
+        RecentYield {
+            vcpu_id: 0,
+            core_id: 7,
+            observed_at: Instant::now(),
+        },
+    );
+
+    let mut congestion = RuntimeCongestionSignal::default();
+    congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 10_000);
+    let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        1,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 0,
+        },
+        1,
+        vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Yielded,
+            core_id: None,
+            runqueue_depth: 0,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            yield_count: 1,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }],
+    );
+    metric.set_runtime_congestion(congestion);
+
+    dataplane.try_fast_rewake_packet_io(&[metric]);
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_eligible, 1);
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
+    assert!(!dataplane.recent_yields.contains_key(&1));
 }
 
 #[test]

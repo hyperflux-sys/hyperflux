@@ -560,6 +560,7 @@ impl PacketService {
                 self.stats.tx_space_wake_active_suppressed =
                     self.stats.tx_space_wake_active_suppressed.saturating_add(1);
             }
+            return;
         }
 
         let entry = self.pending_wakes.entry(vm_id).or_default();
@@ -1550,11 +1551,11 @@ mod tests {
         let stats = service.stats();
 
         assert_eq!(stats.vm_rx_frames, 1);
-        assert_eq!(stats.wake_callbacks, 1);
-        assert_eq!(stats.rx_wake_callbacks, 1);
+        assert_eq!(stats.wake_callbacks, 0);
+        assert_eq!(stats.rx_wake_callbacks, 0);
         assert_eq!(stats.rx_wake_active_suppressed, 1);
         assert_eq!(stats.rx_wake_zero_core, 0);
-        assert_eq!(sorted_wake_requests(&mut service), vec![2]);
+        assert!(sorted_wake_requests(&mut service).is_empty());
         assert_eq!(
             sorted_progress_requests(&mut service),
             vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
@@ -1823,10 +1824,10 @@ mod tests {
             stats.vm_tx_coalesce_max_polls,
             LOCAL_TX_COALESCE_MAX_POLLS as u64
         );
-        assert_eq!(stats.wake_callbacks, 1);
-        assert_eq!(stats.rx_wake_callbacks, 1);
+        assert_eq!(stats.wake_callbacks, 0);
+        assert_eq!(stats.rx_wake_callbacks, 0);
         assert_eq!(stats.rx_wake_active_suppressed, 1);
-        assert_eq!(sorted_wake_requests(&mut service), vec![2]);
+        assert!(sorted_wake_requests(&mut service).is_empty());
     }
 
     #[test]
@@ -1993,8 +1994,8 @@ mod tests {
         assert_eq!(stats.vm_tx_coalesce_deferrals, 1);
         assert_eq!(stats.vm_tx_coalesce_deadline_flushes, 0);
         assert_eq!(stats.vm_tx_coalesce_occupancy_flushes, 1);
-        assert_eq!(stats.wake_callbacks, 1);
-        assert_eq!(stats.rx_wake_callbacks, 1);
+        assert_eq!(stats.wake_callbacks, 0);
+        assert_eq!(stats.rx_wake_callbacks, 0);
         assert_eq!(stats.rx_wake_active_suppressed, 1);
     }
 

@@ -16,10 +16,12 @@ use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
-use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback};
+use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback, PacketQueuePressureSnapshot};
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, PolicyCounters, VmMetrics, VmPriorityClass,
-    VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, PolicyCounters, RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE,
+    RUNTIME_CONGESTION_SOURCE_PACKET_RX, RUNTIME_CONGESTION_SOURCE_PACKET_TIMER,
+    RUNTIME_CONGESTION_SOURCE_PACKET_TX_BACKPRESSURE, RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER,
+    RuntimeCongestionSignal, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
 use std::collections::{HashMap, HashSet};
@@ -110,6 +112,26 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
     field!(rx_dispatch_contention);
     field!(rx_dispatch_arp_fanout);
     serde_json::Value::Object(map)
+}
+
+fn runtime_congestion_stats_json(stats: RuntimeCongestionStats) -> serde_json::Value {
+    serde_json::json!({
+        "observations": stats.observations,
+        "packet_rx_observations": stats.packet_rx_observations,
+        "packet_tx_backpressure_observations": stats.packet_tx_backpressure_observations,
+        "packet_tx_waiter_observations": stats.packet_tx_waiter_observations,
+        "packet_timer_due_observations": stats.packet_timer_due_observations,
+        "external_wake_observations": stats.external_wake_observations,
+        "packet_rx_max_delay_ns": stats.packet_rx_max_delay_ns,
+        "packet_tx_max_delay_ns": stats.packet_tx_max_delay_ns,
+        "packet_timer_max_delay_ns": stats.packet_timer_max_delay_ns,
+        "fast_rewake_eligible": stats.fast_rewake_eligible,
+        "fast_rewake_taken": stats.fast_rewake_taken,
+        "fast_rewake_missed_no_recent_yield": stats.fast_rewake_missed_no_recent_yield,
+        "fast_rewake_missed_core_busy": stats.fast_rewake_missed_core_busy,
+        "fast_rewake_missed_not_packet": stats.fast_rewake_missed_not_packet,
+        "active_suppressed_wake_stale_clears": stats.active_suppressed_wake_stale_clears,
+    })
 }
 
 fn policy_snapshot_from_counters(counters: PolicyCounters) -> PolicySnapshot {
@@ -329,6 +351,14 @@ pub struct Dataplane {
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
     /// VMs with pending network-driven wake requests and optional preferred vCPU hints.
     pub pending_network_wakes: HashMap<VmId, Option<usize>>,
+    /// Runtime congestion observations derived from app, Packet, and timer queues.
+    pub runtime_congestion_stats: RuntimeCongestionStats,
+    /// Last active core seen for each vCPU, used to make Packet fast-rewake same-core.
+    pub last_active_core_by_vcpu: HashMap<(VmId, usize), usize>,
+    /// Last yield counter observed for each vCPU.
+    pub last_yield_count_by_vcpu: HashMap<(VmId, usize), u64>,
+    /// Recently yielded vCPU/core candidates for Caladan-style Packet fast rewake.
+    pub recent_yields: HashMap<VmId, RecentYield>,
     /// Due guest runtime deadlines observed by the dataplane.
     pub runtime_timer_due_observations: u64,
     /// Zero-core VM wake requests enqueued from due runtime deadlines.
@@ -436,6 +466,34 @@ fn vm_status_label(status: VmStatus) -> &'static str {
     }
 }
 
+const PACKET_FAST_REWAKE_WINDOW_US: u64 = 50;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeCongestionStats {
+    pub observations: u64,
+    pub packet_rx_observations: u64,
+    pub packet_tx_backpressure_observations: u64,
+    pub packet_tx_waiter_observations: u64,
+    pub packet_timer_due_observations: u64,
+    pub external_wake_observations: u64,
+    pub packet_rx_max_delay_ns: u64,
+    pub packet_tx_max_delay_ns: u64,
+    pub packet_timer_max_delay_ns: u64,
+    pub fast_rewake_eligible: u64,
+    pub fast_rewake_taken: u64,
+    pub fast_rewake_missed_no_recent_yield: u64,
+    pub fast_rewake_missed_core_busy: u64,
+    pub fast_rewake_missed_not_packet: u64,
+    pub active_suppressed_wake_stale_clears: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecentYield {
+    pub vcpu_id: usize,
+    pub core_id: usize,
+    pub observed_at: std::time::Instant,
+}
+
 impl Dataplane {
     /// Create a new dataplane.
     pub fn new(
@@ -507,6 +565,10 @@ impl Dataplane {
             net_wake_tx: config.net_wake_tx,
             net_wake_rx: config.net_wake_rx,
             pending_network_wakes: HashMap::new(),
+            runtime_congestion_stats: RuntimeCongestionStats::default(),
+            last_active_core_by_vcpu: HashMap::new(),
+            last_yield_count_by_vcpu: HashMap::new(),
+            recent_yields: HashMap::new(),
             runtime_timer_due_observations: 0,
             runtime_timer_wake_enqueues: 0,
             runtime_timer_invalid_snapshots: 0,
@@ -814,6 +876,7 @@ impl Dataplane {
                 // `ias_idle_cores` bitmap maintenance
                 // (`deps/caladan/iokernel/ias.c:20`, sched.c).
                 self.rebuild_free_core_pool();
+                self.try_fast_rewake_packet_io(&metrics);
 
                 // Priority 2: Normal reallocation policy. Thread the
                 // per-VM `reserved_cores` bitmaps through so the
@@ -1720,6 +1783,7 @@ impl Dataplane {
             "packet_tx_space_lane_publications": self.runtime_progress_packet_tx_space_lane_publications,
             "packet_timer_lane_publications": self.runtime_progress_packet_timer_lane_publications,
         });
+        let runtime_congestion = runtime_congestion_stats_json(self.runtime_congestion_stats);
         let core_policy = serde_json::to_value(self.orchestrator.policy_counters())
             .unwrap_or_else(|_| serde_json::Value::Null);
         let now = std::time::Instant::now();
@@ -1760,6 +1824,7 @@ impl Dataplane {
                 "kflux": kflux,
                 "runtime_deadlines": runtime_deadlines,
                 "runtime_progress": runtime_progress,
+                "runtime_congestion": runtime_congestion,
                 "packet_vms": packet_vms,
                 "dpdk": dpdk_stats,
             }),
@@ -1802,35 +1867,42 @@ impl Dataplane {
     }
 
     /// Collect metrics from all running VMs.
-    fn collect_metrics(&self) -> Vec<VmMetrics> {
+    fn collect_metrics(&mut self) -> Vec<VmMetrics> {
         let mut metrics = Vec::new();
+        let host_now_tsc = host_tsc_now_fence();
         // Boot-transient pressure suppression. A VM
         // within its warmup grace window after status→Running is tagged
         // `is_warming_up=true`, causing `plan_reallocations` to skip it from
         // the needers set only (donor eligibility unaffected).
         let warmup_grace =
             std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
-        for vm in &self.vms {
-            if vm.is_schedulable() && !self.vm_has_pending_restore(vm.id) {
+        for vm_idx in 0..self.vms.len() {
+            let vm_id = self.vms[vm_idx].id;
+            if self.vms[vm_idx].is_schedulable() && !self.vm_has_pending_restore(vm_id) {
                 // `unwrap_or(true)` safely treats a VM without a
                 // running_since timestamp as still warming up.
-                let startup_pending = vm.status == VmStatus::BootPending;
+                let startup_pending = self.vms[vm_idx].status == VmStatus::BootPending;
                 let is_warming_up = !startup_pending
-                    && vm
+                    && self.vms[vm_idx]
                         .running_since
                         .map(|t| t.elapsed() < warmup_grace)
                         .unwrap_or(true);
                 let mut metric = self.orchestrator.read_vm_metrics(
-                    vm.id,
-                    vm.priority,
-                    vm.scheduling(),
-                    &vm.control,
-                    vm.vm.tsc_offsets(),
+                    vm_id,
+                    self.vms[vm_idx].priority,
+                    self.vms[vm_idx].scheduling(),
+                    &self.vms[vm_idx].control,
+                    self.vms[vm_idx].vm.tsc_offsets(),
                     self.host_tsc_khz.get(),
                     is_warming_up,
                     startup_pending,
                 );
-                metric.external_wake_pending = self.pending_network_wakes.contains_key(&vm.id);
+                let external_wake_pending = self.pending_network_wakes.contains_key(&vm_id);
+                metric.external_wake_pending = external_wake_pending;
+                let congestion =
+                    self.packet_congestion_for_vm(vm_idx, host_now_tsc, external_wake_pending);
+                metric.set_runtime_congestion(congestion);
+                self.observe_recent_yield(&metric);
                 metrics.push(metric);
             }
         }
@@ -1886,6 +1958,11 @@ impl Dataplane {
         }
         self.pending_network_wakes.remove(&vm_id);
         self.runtime_timer_last_due_generation.remove(&vm_id);
+        self.recent_yields.remove(&vm_id);
+        self.last_active_core_by_vcpu
+            .retain(|(id, _), _| *id != vm_id);
+        self.last_yield_count_by_vcpu
+            .retain(|(id, _), _| *id != vm_id);
     }
 
     fn vm_packet_progress_active_lane_mask(vm: &ManagedVm) -> u64 {
@@ -2077,6 +2154,302 @@ impl Dataplane {
     fn process_packet_service_wake_requests(&mut self) {
         for request in self.packet_service.take_wake_requests() {
             self.insert_pending_network_wake(request.vm_id, request.preferred_vcpu);
+        }
+    }
+
+    fn host_tsc_delta_ns(&self, later_tsc: u64, earlier_tsc: u64) -> u64 {
+        later_tsc
+            .saturating_sub(earlier_tsc)
+            .saturating_mul(1_000_000)
+            / self.host_tsc_khz.get().max(1)
+    }
+
+    fn packet_queue_delay_ns(&self, now_tsc: u64, since_tsc: Option<u64>, occupancy: u32) -> u64 {
+        if occupancy == 0 {
+            0
+        } else {
+            since_tsc
+                .map(|since| self.host_tsc_delta_ns(now_tsc, since))
+                .unwrap_or(0)
+        }
+    }
+
+    fn packet_runtime_timer_delay_ns(&self, vm_idx: usize, host_now_tsc: u64) -> u64 {
+        if self.vms[vm_idx].config.net.mode != hyperflux_vmm::VmNetMode::Packet {
+            return 0;
+        }
+        let Some(snapshot) = self.vms[vm_idx]
+            .control
+            .try_read_runtime_deadline_snapshot()
+        else {
+            return 0;
+        };
+        if snapshot.no_deadline() {
+            return 0;
+        }
+        let tsc_offset = self.vms[vm_idx]
+            .vm
+            .tsc_offsets()
+            .first()
+            .copied()
+            .unwrap_or_default();
+        let guest_now = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
+        if snapshot.next_deadline_guest_tsc > guest_now {
+            return 0;
+        }
+        self.host_tsc_delta_ns(guest_now, snapshot.next_deadline_guest_tsc)
+    }
+
+    fn congestion_from_packet_snapshot(
+        &mut self,
+        pressure: PacketQueuePressureSnapshot,
+        rx_waiters: u32,
+        tx_waiters: u32,
+        timer_delay_ns: u64,
+        external_wake_pending: bool,
+        host_now_tsc: u64,
+    ) -> RuntimeCongestionSignal {
+        let mut signal = RuntimeCongestionSignal {
+            packet_rx_occupancy: pressure.rx_occupancy,
+            packet_tx_occupancy: pressure.tx_occupancy,
+            packet_rx_waiters: rx_waiters,
+            packet_tx_waiters: tx_waiters,
+            packet_rx_delay_ns: self.packet_queue_delay_ns(
+                host_now_tsc,
+                pressure.rx_oldest_busy_since_tsc,
+                pressure.rx_occupancy,
+            ),
+            packet_tx_delay_ns: self.packet_queue_delay_ns(
+                host_now_tsc,
+                pressure.tx_oldest_busy_since_tsc,
+                pressure.tx_occupancy,
+            ),
+            packet_timer_delay_ns: timer_delay_ns,
+            external_wake_pending,
+            ..RuntimeCongestionSignal::default()
+        };
+
+        if pressure.rx_occupancy > 0 || rx_waiters > 0 {
+            signal.add_executor_source(
+                RUNTIME_CONGESTION_SOURCE_PACKET_RX,
+                signal.packet_rx_delay_ns,
+            );
+        }
+        if pressure.tx_occupancy > 0 {
+            signal.add_donor_protection_source(
+                RUNTIME_CONGESTION_SOURCE_PACKET_TX_BACKPRESSURE,
+                signal.packet_tx_delay_ns,
+            );
+        }
+        if tx_waiters > 0 {
+            signal.add_executor_source(
+                RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER,
+                signal.packet_tx_delay_ns,
+            );
+        }
+        if timer_delay_ns > 0 {
+            signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, timer_delay_ns);
+        }
+        if external_wake_pending {
+            signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE, u64::MAX - 1);
+        }
+
+        if signal.source_mask != 0 {
+            self.runtime_congestion_stats.observations =
+                self.runtime_congestion_stats.observations.saturating_add(1);
+        }
+        if signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX != 0 {
+            self.runtime_congestion_stats.packet_rx_observations = self
+                .runtime_congestion_stats
+                .packet_rx_observations
+                .saturating_add(1);
+            self.runtime_congestion_stats.packet_rx_max_delay_ns = self
+                .runtime_congestion_stats
+                .packet_rx_max_delay_ns
+                .max(signal.packet_rx_delay_ns);
+        }
+        if signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_TX_BACKPRESSURE != 0 {
+            self.runtime_congestion_stats
+                .packet_tx_backpressure_observations = self
+                .runtime_congestion_stats
+                .packet_tx_backpressure_observations
+                .saturating_add(1);
+            self.runtime_congestion_stats.packet_tx_max_delay_ns = self
+                .runtime_congestion_stats
+                .packet_tx_max_delay_ns
+                .max(signal.packet_tx_delay_ns);
+        }
+        if signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER != 0 {
+            self.runtime_congestion_stats.packet_tx_waiter_observations = self
+                .runtime_congestion_stats
+                .packet_tx_waiter_observations
+                .saturating_add(1);
+        }
+        if signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_TIMER != 0 {
+            self.runtime_congestion_stats.packet_timer_due_observations = self
+                .runtime_congestion_stats
+                .packet_timer_due_observations
+                .saturating_add(1);
+            self.runtime_congestion_stats.packet_timer_max_delay_ns = self
+                .runtime_congestion_stats
+                .packet_timer_max_delay_ns
+                .max(signal.packet_timer_delay_ns);
+        }
+        if external_wake_pending {
+            self.runtime_congestion_stats.external_wake_observations = self
+                .runtime_congestion_stats
+                .external_wake_observations
+                .saturating_add(1);
+        }
+
+        signal
+    }
+
+    fn packet_congestion_for_vm(
+        &mut self,
+        vm_idx: usize,
+        host_now_tsc: u64,
+        external_wake_pending: bool,
+    ) -> RuntimeCongestionSignal {
+        if self.vms[vm_idx].config.net.mode != hyperflux_vmm::VmNetMode::Packet {
+            return RuntimeCongestionSignal::default();
+        }
+
+        let timer_delay_ns = self.packet_runtime_timer_delay_ns(vm_idx, host_now_tsc);
+        let backend = self.vms[vm_idx].net_backend();
+        let (pressure, wake_interest) = {
+            let mut backend = match backend.lock() {
+                Ok(backend) => backend,
+                Err(_) => return RuntimeCongestionSignal::default(),
+            };
+            (
+                backend.packet_queue_pressure_snapshot(host_now_tsc),
+                backend.wake_interest_snapshot(),
+            )
+        };
+        let rx_waiters = wake_interest
+            .as_ref()
+            .map(|interest| interest.rx_waiters)
+            .unwrap_or(0);
+        let tx_waiters = wake_interest
+            .as_ref()
+            .map(|interest| interest.tx_waiters)
+            .unwrap_or(0);
+        self.congestion_from_packet_snapshot(
+            pressure.unwrap_or_default(),
+            rx_waiters,
+            tx_waiters,
+            timer_delay_ns,
+            external_wake_pending,
+            host_now_tsc,
+        )
+    }
+
+    fn observe_recent_yield(&mut self, metric: &VmMetrics) {
+        let now = std::time::Instant::now();
+        for vcpu in &metric.vcpus {
+            let key = (metric.vm_id, vcpu.vcpu_id);
+            if let VcpuState::Active(core)
+            | VcpuState::Activating(core)
+            | VcpuState::Parking(core) = vcpu.state
+            {
+                self.last_active_core_by_vcpu.insert(key, core);
+            }
+
+            let previous_yields = self.last_yield_count_by_vcpu.insert(key, vcpu.yield_count);
+            if vcpu.state == VcpuState::Yielded
+                && previous_yields.is_some_and(|previous| vcpu.yield_count > previous)
+                && let Some(core_id) = self.last_active_core_by_vcpu.get(&key).copied()
+            {
+                self.recent_yields.insert(
+                    metric.vm_id,
+                    RecentYield {
+                        vcpu_id: vcpu.vcpu_id,
+                        core_id,
+                        observed_at: now,
+                    },
+                );
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn try_fast_rewake_packet_io(&mut self, metrics: &[VmMetrics]) {
+        let now = std::time::Instant::now();
+        self.recent_yields.retain(|_, recent| {
+            now.duration_since(recent.observed_at)
+                <= std::time::Duration::from_micros(PACKET_FAST_REWAKE_WINDOW_US)
+        });
+
+        for metric in metrics {
+            let packet_work = metric.runtime_congestion.source_mask
+                & (RUNTIME_CONGESTION_SOURCE_PACKET_RX | RUNTIME_CONGESTION_SOURCE_PACKET_TIMER)
+                != 0;
+            if !packet_work {
+                if metric.runtime_congestion.has_executor_work {
+                    self.runtime_congestion_stats.fast_rewake_missed_not_packet = self
+                        .runtime_congestion_stats
+                        .fast_rewake_missed_not_packet
+                        .saturating_add(1);
+                }
+                continue;
+            }
+            self.runtime_congestion_stats.fast_rewake_eligible = self
+                .runtime_congestion_stats
+                .fast_rewake_eligible
+                .saturating_add(1);
+
+            let Some(recent) = self.recent_yields.get(&metric.vm_id).copied() else {
+                self.runtime_congestion_stats
+                    .fast_rewake_missed_no_recent_yield = self
+                    .runtime_congestion_stats
+                    .fast_rewake_missed_no_recent_yield
+                    .saturating_add(1);
+                continue;
+            };
+            if !self
+                .orchestrator
+                .try_take_specific_core_from_pool(recent.core_id)
+            {
+                self.runtime_congestion_stats.fast_rewake_missed_core_busy = self
+                    .runtime_congestion_stats
+                    .fast_rewake_missed_core_busy
+                    .saturating_add(1);
+                continue;
+            }
+
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == metric.vm_id) else {
+                self.orchestrator.return_core_to_pool(recent.core_id);
+                continue;
+            };
+            if self.vms[vm_idx].status == VmStatus::Faulted
+                || self.vm_has_pending_restore(metric.vm_id)
+                || recent.vcpu_id >= self.vms[vm_idx].control.num_vcpus()
+            {
+                self.orchestrator.return_core_to_pool(recent.core_id);
+                continue;
+            }
+            if !self.vms[vm_idx]
+                .control
+                .vcpu_state(recent.vcpu_id)
+                .needs_explicit_wake()
+            {
+                self.orchestrator.return_core_to_pool(recent.core_id);
+                continue;
+            }
+
+            if self.wake_vcpu(vm_idx, recent.vcpu_id, recent.core_id) {
+                self.orchestrator
+                    .record_allocation(metric.vm_id, recent.vcpu_id, recent.core_id);
+                self.pending_network_wakes.remove(&metric.vm_id);
+                self.recent_yields.remove(&metric.vm_id);
+                self.runtime_congestion_stats.fast_rewake_taken = self
+                    .runtime_congestion_stats
+                    .fast_rewake_taken
+                    .saturating_add(1);
+            } else {
+                self.orchestrator.return_core_to_pool(recent.core_id);
+            }
         }
     }
 

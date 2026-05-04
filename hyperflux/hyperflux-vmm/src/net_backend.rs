@@ -15,12 +15,13 @@ use tracing::{debug, info, warn};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT,
     NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET,
-    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_REGION_HEADER_OFFSET,
-    NET_RX_QUEUE_OFFSET, NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand,
-    NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig,
-    NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode,
-    NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader, NetRegionLayout,
-    NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST, net_region_layout, packet_default_lane_count,
+    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_PACKET_MAX_LANES,
+    NET_REGION_HEADER_OFFSET, NET_RX_QUEUE_OFFSET, NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET,
+    NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState,
+    NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
+    NetError as GuestNetError, NetMode, NetPacketDesc, NetPacketLane, NetQueueHeader,
+    NetRegionHeader, NetRegionLayout, NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST,
+    net_region_layout, packet_default_lane_count,
 };
 
 use crate::vm::{VmNetConfig, VmNetMode};
@@ -527,6 +528,19 @@ pub struct PacketRxBatchStats {
     pub dropped_bytes: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PacketQueuePressureSnapshot {
+    pub lane_count: usize,
+    pub rx_occupancy: u32,
+    pub tx_occupancy: u32,
+    pub rx_busy_lanes: u32,
+    pub tx_busy_lanes: u32,
+    pub rx_full_lanes: u32,
+    pub tx_full_lanes: u32,
+    pub rx_oldest_busy_since_tsc: Option<u64>,
+    pub tx_oldest_busy_since_tsc: Option<u64>,
+}
+
 /// Passive per-VM net-region view plus host socket state.
 pub struct NetBackend {
     mode: VmNetMode,
@@ -541,6 +555,8 @@ pub struct NetBackend {
     net_layout: NetRegionLayout,
     enabled: bool,
     reactor_kick: Option<Arc<dyn Fn() + Send + Sync>>,
+    packet_rx_busy_since_tsc: [u64; NET_PACKET_MAX_LANES as usize],
+    packet_tx_busy_since_tsc: [u64; NET_PACKET_MAX_LANES as usize],
 }
 
 unsafe impl Send for NetBackend {}
@@ -585,6 +601,8 @@ impl NetBackend {
             net_layout,
             enabled,
             reactor_kick: None,
+            packet_rx_busy_since_tsc: [0; NET_PACKET_MAX_LANES as usize],
+            packet_tx_busy_since_tsc: [0; NET_PACKET_MAX_LANES as usize],
         };
         backend.init_shared_region();
         backend
@@ -1058,6 +1076,88 @@ impl NetBackend {
     pub fn packet_tx_occupancy_snapshot(&self) -> Option<u32> {
         self.packet_tx_coalesce_snapshot(0, |_| true)
             .map(|(occupancy, _)| occupancy)
+    }
+
+    pub fn packet_queue_pressure_snapshot(
+        &mut self,
+        now_tsc: u64,
+    ) -> Option<PacketQueuePressureSnapshot> {
+        if !self.enabled || self.mode != VmNetMode::Packet {
+            return None;
+        }
+
+        let lane_count = self.packet_lane_count().min(NET_PACKET_MAX_LANES as usize);
+        let mut snapshot = PacketQueuePressureSnapshot {
+            lane_count,
+            ..PacketQueuePressureSnapshot::default()
+        };
+
+        for lane in 0..lane_count {
+            let meta = self.packet_lane_meta(lane)?;
+
+            let rx_ring = self.packet_lane_rx_ring(meta);
+            let rx_head = unsafe { ptr::read_volatile(&(*rx_ring).head) };
+            let rx_tail = unsafe { ptr::read_volatile(&(*rx_ring).tail) };
+            let rx_size = unsafe { ptr::read_volatile(&(*rx_ring).size) };
+            if !Self::packet_ring_size_is_valid(rx_size) || rx_head >= rx_size || rx_tail >= rx_size
+            {
+                return None;
+            }
+            let rx_occupancy = Self::ring_occupancy(rx_head, rx_tail, rx_size);
+            snapshot.rx_occupancy = snapshot.rx_occupancy.saturating_add(rx_occupancy);
+            if rx_occupancy == 0 {
+                self.packet_rx_busy_since_tsc[lane] = 0;
+            } else {
+                if self.packet_rx_busy_since_tsc[lane] == 0 {
+                    self.packet_rx_busy_since_tsc[lane] = now_tsc;
+                }
+                snapshot.rx_busy_lanes = snapshot.rx_busy_lanes.saturating_add(1);
+                if rx_occupancy >= rx_size.saturating_sub(1) {
+                    snapshot.rx_full_lanes = snapshot.rx_full_lanes.saturating_add(1);
+                }
+                let since = self.packet_rx_busy_since_tsc[lane];
+                snapshot.rx_oldest_busy_since_tsc = Some(
+                    snapshot
+                        .rx_oldest_busy_since_tsc
+                        .map_or(since, |oldest| oldest.min(since)),
+                );
+            }
+
+            let tx_ring = self.packet_lane_tx_ring(meta);
+            let tx_head = unsafe { ptr::read_volatile(&(*tx_ring).head) };
+            let tx_tail = unsafe { ptr::read_volatile(&(*tx_ring).tail) };
+            let tx_size = unsafe { ptr::read_volatile(&(*tx_ring).size) };
+            if !Self::packet_ring_size_is_valid(tx_size) || tx_head >= tx_size || tx_tail >= tx_size
+            {
+                return None;
+            }
+            let tx_occupancy = Self::ring_occupancy(tx_head, tx_tail, tx_size);
+            snapshot.tx_occupancy = snapshot.tx_occupancy.saturating_add(tx_occupancy);
+            if tx_occupancy == 0 {
+                self.packet_tx_busy_since_tsc[lane] = 0;
+            } else {
+                if self.packet_tx_busy_since_tsc[lane] == 0 {
+                    self.packet_tx_busy_since_tsc[lane] = now_tsc;
+                }
+                snapshot.tx_busy_lanes = snapshot.tx_busy_lanes.saturating_add(1);
+                if tx_occupancy >= tx_size.saturating_sub(1) {
+                    snapshot.tx_full_lanes = snapshot.tx_full_lanes.saturating_add(1);
+                }
+                let since = self.packet_tx_busy_since_tsc[lane];
+                snapshot.tx_oldest_busy_since_tsc = Some(
+                    snapshot
+                        .tx_oldest_busy_since_tsc
+                        .map_or(since, |oldest| oldest.min(since)),
+                );
+            }
+        }
+
+        for lane in lane_count..NET_PACKET_MAX_LANES as usize {
+            self.packet_rx_busy_since_tsc[lane] = 0;
+            self.packet_tx_busy_since_tsc[lane] = 0;
+        }
+
+        Some(snapshot)
     }
 
     pub fn packet_tx_coalesce_snapshot<F>(
@@ -2511,6 +2611,65 @@ mod tests {
             ptr::write_volatile(&mut (*tx_ring).size, 3);
         }
         assert_eq!(backend.packet_tx_occupancy_snapshot(), None);
+    }
+
+    #[test]
+    fn test_packet_queue_pressure_tracks_rx_busy_since_until_guest_drains() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let payload = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 2, 0x08, 0x06,
+        ];
+        let rx_ring = packet_lane_rx_ring(&backend, 0);
+
+        let empty = backend.packet_queue_pressure_snapshot(10).unwrap();
+        assert_eq!(empty.rx_occupancy, 0);
+        assert_eq!(empty.rx_oldest_busy_since_tsc, None);
+
+        assert!(backend.push_packet_rx(&payload));
+        let busy = backend.packet_queue_pressure_snapshot(100).unwrap();
+        assert_eq!(busy.rx_occupancy, 1);
+        assert_eq!(busy.rx_busy_lanes, 1);
+        assert_eq!(busy.rx_oldest_busy_since_tsc, Some(100));
+
+        let still_busy = backend.packet_queue_pressure_snapshot(150).unwrap();
+        assert_eq!(still_busy.rx_oldest_busy_since_tsc, Some(100));
+
+        unsafe {
+            ptr::write_volatile(&mut (*rx_ring).tail, 1);
+        }
+        let drained = backend.packet_queue_pressure_snapshot(200).unwrap();
+        assert_eq!(drained.rx_occupancy, 0);
+        assert_eq!(drained.rx_oldest_busy_since_tsc, None);
+
+        assert!(backend.push_packet_rx(&payload));
+        let busy_again = backend.packet_queue_pressure_snapshot(300).unwrap();
+        assert_eq!(busy_again.rx_oldest_busy_since_tsc, Some(300));
+    }
+
+    #[test]
+    fn test_packet_queue_pressure_reports_tx_backpressure() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
+
+        unsafe {
+            ptr::write_volatile(&mut (*tx_ring).head, NET_PACKET_LANE_RING_LEN - 1);
+        }
+        let full = backend.packet_queue_pressure_snapshot(500).unwrap();
+        assert_eq!(full.tx_occupancy, NET_PACKET_LANE_RING_LEN - 1);
+        assert_eq!(full.tx_busy_lanes, 1);
+        assert_eq!(full.tx_full_lanes, 1);
+        assert_eq!(full.tx_oldest_busy_since_tsc, Some(500));
+
+        unsafe {
+            ptr::write_volatile(&mut (*tx_ring).tail, NET_PACKET_LANE_RING_LEN - 1);
+        }
+        let drained = backend.packet_queue_pressure_snapshot(600).unwrap();
+        assert_eq!(drained.tx_occupancy, 0);
+        assert_eq!(drained.tx_oldest_busy_since_tsc, None);
     }
 
     #[test]

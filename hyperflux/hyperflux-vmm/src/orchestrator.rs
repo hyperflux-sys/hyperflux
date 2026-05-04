@@ -26,6 +26,14 @@ use crate::control::{ControlPlane, VcpuState};
 const LC_CONGESTION_CLEAR_GRACE: Duration = Duration::from_millis(5);
 const LC_FAST_RECLAIM_PRESSURE_NS: u64 = 500_000;
 
+pub const RUNTIME_CONGESTION_SOURCE_APP_RUNQUEUE: u64 = 1 << 0;
+pub const RUNTIME_CONGESTION_SOURCE_INACTIVE_RUNNABLE: u64 = 1 << 1;
+pub const RUNTIME_CONGESTION_SOURCE_PACKET_RX: u64 = 1 << 2;
+pub const RUNTIME_CONGESTION_SOURCE_PACKET_TX_BACKPRESSURE: u64 = 1 << 3;
+pub const RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER: u64 = 1 << 4;
+pub const RUNTIME_CONGESTION_SOURCE_PACKET_TIMER: u64 = 1 << 5;
+pub const RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE: u64 = 1 << 6;
+
 /// Static priority classes for host-side scheduling decisions.
 ///
 /// This mirrors Caladan's latency-critical vs best-effort distinction and
@@ -259,6 +267,52 @@ pub struct VcpuMetrics {
     pub queue_delay_ns_oldest: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RuntimeCongestionSignal {
+    pub source_mask: u64,
+    pub has_executor_work: bool,
+    pub has_donor_protection_work: bool,
+    pub standing_queue: bool,
+    pub max_grant_delay_ns: u64,
+    pub max_donor_delay_ns: u64,
+    pub app_runqueue_depth: u32,
+    pub app_queue_delay_ns: u64,
+    pub inactive_queue_delay_ns: u64,
+    pub packet_rx_occupancy: u32,
+    pub packet_rx_delay_ns: u64,
+    pub packet_tx_occupancy: u32,
+    pub packet_tx_delay_ns: u64,
+    pub packet_rx_waiters: u32,
+    pub packet_tx_waiters: u32,
+    pub packet_timer_delay_ns: u64,
+    pub external_wake_pending: bool,
+}
+
+impl RuntimeCongestionSignal {
+    #[inline]
+    pub fn add_source(&mut self, source: u64) {
+        self.source_mask |= source;
+    }
+
+    #[inline]
+    pub fn add_executor_source(&mut self, source: u64, delay_ns: u64) {
+        self.add_source(source);
+        self.has_executor_work = true;
+        self.has_donor_protection_work = true;
+        self.max_grant_delay_ns = self.max_grant_delay_ns.max(delay_ns);
+        self.max_donor_delay_ns = self.max_donor_delay_ns.max(delay_ns);
+        self.standing_queue |= delay_ns > 0;
+    }
+
+    #[inline]
+    pub fn add_donor_protection_source(&mut self, source: u64, delay_ns: u64) {
+        self.add_source(source);
+        self.has_donor_protection_work = true;
+        self.max_donor_delay_ns = self.max_donor_delay_ns.max(delay_ns);
+        self.standing_queue |= delay_ns > 0;
+    }
+}
+
 /// Snapshot of an entire VM's metrics.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VmMetrics {
@@ -291,6 +345,7 @@ pub struct VmMetrics {
     /// This is internal policy state, not control-plane or telemetry ABI.
     #[serde(skip_serializing)]
     pub external_wake_pending: bool,
+    pub runtime_congestion: RuntimeCongestionSignal,
 }
 
 impl VmMetrics {
@@ -368,7 +423,7 @@ impl VmMetrics {
             .max()
             .unwrap_or(0);
 
-        Self {
+        let mut metrics = Self {
             vm_id,
             priority,
             guaranteed_cores: scheduling.guaranteed_cores,
@@ -384,7 +439,10 @@ impl VmMetrics {
             is_warming_up: false,
             startup_pending: false,
             external_wake_pending: false,
-        }
+            runtime_congestion: RuntimeCongestionSignal::default(),
+        };
+        metrics.refresh_app_congestion(QueueDelaySignal::OldestReadyMax);
+        metrics
     }
 
     /// Select the active-branch delay metric based on the caller's signal
@@ -396,6 +454,73 @@ impl VmMetrics {
             QueueDelaySignal::OldestReadyMax => self.max_queue_delay_ns,
             QueueDelaySignal::Avg => self.avg_queue_delay_ns,
         }
+    }
+
+    pub fn refresh_app_congestion(&mut self, signal: QueueDelaySignal) {
+        let mut congestion = self.runtime_congestion;
+        congestion.app_runqueue_depth = self.total_runqueue_depth;
+        congestion.app_queue_delay_ns = self.active_branch_delay_ns(signal);
+        congestion.inactive_queue_delay_ns = self.inactive_runnable_pressure_ns();
+
+        if self.total_runqueue_depth > 0 {
+            congestion.add_executor_source(
+                RUNTIME_CONGESTION_SOURCE_APP_RUNQUEUE,
+                congestion.app_queue_delay_ns,
+            );
+        }
+        if congestion.inactive_queue_delay_ns > 0 {
+            congestion.add_executor_source(
+                RUNTIME_CONGESTION_SOURCE_INACTIVE_RUNNABLE,
+                congestion.inactive_queue_delay_ns,
+            );
+        }
+        if self.external_wake_pending {
+            congestion.external_wake_pending = true;
+            let delay_ns = if self.active_core_count == 0 {
+                u64::MAX - 1
+            } else {
+                0
+            };
+            congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE, delay_ns);
+        }
+
+        self.runtime_congestion = congestion;
+    }
+
+    pub fn set_runtime_congestion(&mut self, mut congestion: RuntimeCongestionSignal) {
+        congestion.app_runqueue_depth = self.total_runqueue_depth;
+        congestion.app_queue_delay_ns = self.max_queue_delay_ns;
+        congestion.inactive_queue_delay_ns = self.inactive_runnable_pressure_ns();
+        self.runtime_congestion = congestion;
+        self.refresh_app_congestion(QueueDelaySignal::OldestReadyMax);
+    }
+
+    pub fn runtime_grant_pressure_ns(&self, signal: QueueDelaySignal) -> u64 {
+        self.active_branch_delay_ns(signal)
+            .max(self.inactive_runnable_pressure_ns())
+            .max(self.runtime_congestion.max_grant_delay_ns)
+    }
+
+    pub fn runtime_donor_pressure_ns(&self, signal: QueueDelaySignal) -> u64 {
+        self.active_branch_delay_ns(signal)
+            .max(self.inactive_runnable_pressure_ns())
+            .max(self.runtime_congestion.max_donor_delay_ns)
+    }
+
+    pub fn has_runtime_executor_work(&self) -> bool {
+        self.total_runqueue_depth > 0
+            || self.has_stranded_work()
+            || self.runtime_congestion.has_executor_work
+            || self.external_wake_pending
+    }
+
+    pub fn has_packet_donor_protection_pressure(&self, threshold_ns: u64) -> bool {
+        let packet_sources = RUNTIME_CONGESTION_SOURCE_PACKET_RX
+            | RUNTIME_CONGESTION_SOURCE_PACKET_TX_BACKPRESSURE
+            | RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER
+            | RUNTIME_CONGESTION_SOURCE_PACKET_TIMER;
+        self.runtime_congestion.source_mask & packet_sources != 0
+            && self.runtime_congestion.max_donor_delay_ns > threshold_ns
     }
 
     /// Maximum queued-work delay on vCPUs that cannot currently run. This is
@@ -426,8 +551,8 @@ impl VmMetrics {
         self.priority.is_lc()
             && !self.startup_pending
             && self.active_core_count < self.num_vcpus
-            && self.total_runqueue_depth > 0
-            && (self.active_branch_delay_ns(signal) > threshold_ns
+            && self.has_runtime_executor_work()
+            && (self.runtime_grant_pressure_ns(signal) > threshold_ns
                 || self.has_inactive_runnable_pressure(threshold_ns))
     }
 
@@ -445,18 +570,20 @@ impl VmMetrics {
             return self.active_core_count == 0;
         }
 
-        if self.external_wake_pending && self.active_core_count == 0 {
+        if (self.external_wake_pending || self.runtime_congestion.has_executor_work)
+            && self.active_core_count == 0
+        {
             return true;
         }
 
-        if self.total_runqueue_depth == 0 {
+        if !self.has_runtime_executor_work() {
             return false;
         }
 
         if self.active_core_count == 0 {
-            self.has_stranded_work()
+            self.has_stranded_work() || self.runtime_congestion.has_executor_work
         } else {
-            self.active_branch_delay_ns(signal) > threshold_ns
+            self.runtime_grant_pressure_ns(signal) > threshold_ns
                 || self.has_inactive_runnable_pressure(threshold_ns)
         }
     }
@@ -474,15 +601,17 @@ impl VmMetrics {
             return u64::MAX;
         }
 
-        if self.external_wake_pending && self.active_core_count == 0 {
+        if (self.external_wake_pending || self.runtime_congestion.has_executor_work)
+            && self.active_core_count == 0
+        {
             return u64::MAX - 1;
         }
 
         if self.active_core_count == 0 {
             self.max_inactive_queue_delay_ns
+                .max(self.runtime_congestion.max_grant_delay_ns)
         } else {
-            self.active_branch_delay_ns(signal)
-                .max(self.inactive_runnable_pressure_ns())
+            self.runtime_grant_pressure_ns(signal)
         }
     }
 
@@ -507,7 +636,7 @@ impl VmMetrics {
     #[cfg(feature = "harvest-mechanism-donation")]
     pub fn can_donate(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
         self.active_core_count > self.guaranteed_cores
-            && self.active_branch_delay_ns(signal) < threshold_ns
+            && self.runtime_donor_pressure_ns(signal) < threshold_ns
     }
 
     /// Pick the best vCPU to park (lowest queue depth among active vCPUs).
@@ -719,18 +848,20 @@ fn wants_more_effective(
     if vm.startup_pending {
         return effective_active == 0;
     }
-    if vm.external_wake_pending && effective_active == 0 {
+    if (vm.external_wake_pending || vm.runtime_congestion.has_executor_work)
+        && effective_active == 0
+    {
         return effective_active == 0;
     }
-    let has_demand = vm.total_runqueue_depth > 0 || vm.has_stranded_work();
+    let has_demand = vm.has_runtime_executor_work();
     if !has_demand {
         return false;
     }
 
     if effective_active == 0 {
-        vm.has_stranded_work()
+        vm.has_stranded_work() || vm.runtime_congestion.has_executor_work
     } else {
-        vm.active_branch_delay_ns(signal) > threshold_ns
+        vm.runtime_grant_pressure_ns(signal) > threshold_ns
             || vm.has_inactive_runnable_pressure(threshold_ns)
     }
 }
@@ -1040,6 +1171,7 @@ impl Orchestrator {
         );
         metrics.is_warming_up = is_warming_up;
         metrics.startup_pending = startup_pending;
+        metrics.refresh_app_congestion(self.config.queue_delay_signal);
         metrics
     }
 
@@ -1065,8 +1197,8 @@ impl Orchestrator {
             .donor_rank()
             .cmp(&b.priority.donor_rank())
             .then_with(|| {
-                a.grant_pressure_ns(signal)
-                    .cmp(&b.grant_pressure_ns(signal))
+                a.runtime_donor_pressure_ns(signal)
+                    .cmp(&b.runtime_donor_pressure_ns(signal))
             })
             .then_with(|| b.surplus_cores().cmp(&a.surplus_cores()))
     }
@@ -1102,8 +1234,8 @@ impl Orchestrator {
                 continue;
             }
             let has_headroom = vm.active_core_count < vm.num_vcpus.min(active_limit);
-            let has_demand = vm.total_runqueue_depth > 0;
-            let pressure = vm.active_branch_delay_ns(signal) > threshold
+            let has_demand = vm.has_runtime_executor_work();
+            let pressure = vm.runtime_grant_pressure_ns(signal) > threshold
                 || vm.has_inactive_runnable_pressure(threshold);
             if has_headroom && has_demand && pressure {
                 congested.insert(
@@ -1129,12 +1261,12 @@ impl Orchestrator {
         if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
             return false;
         }
-        if vm.total_runqueue_depth == 0 {
+        if !vm.has_runtime_executor_work() {
             return false;
         }
         let threshold = self.config.queue_delay_grant_threshold_ns;
         let signal = self.config.queue_delay_signal;
-        vm.active_branch_delay_ns(signal) > threshold
+        vm.runtime_grant_pressure_ns(signal) > threshold
             || vm.has_inactive_runnable_pressure(threshold)
             || self.congested_lc_vms.borrow().contains_key(&vm.vm_id)
     }
@@ -1146,7 +1278,7 @@ impl Orchestrator {
         if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
             return false;
         }
-        if vm.total_runqueue_depth == 0 {
+        if !vm.has_runtime_executor_work() {
             return false;
         }
         let threshold = self
@@ -1154,7 +1286,7 @@ impl Orchestrator {
             .queue_delay_grant_threshold_ns
             .max(LC_FAST_RECLAIM_PRESSURE_NS);
         let signal = self.config.queue_delay_signal;
-        vm.active_branch_delay_ns(signal) > threshold
+        vm.runtime_grant_pressure_ns(signal) > threshold
             || vm.has_inactive_runnable_pressure(threshold)
     }
 
@@ -1202,6 +1334,11 @@ impl Orchestrator {
             .filter(|d| d.vm_id != needer.vm_id)
             .filter(|d| !used_donors.contains(&d.vm_id))
             .filter(|d| d.donatable_cores() > 0)
+            .filter(|d| {
+                !d.has_packet_donor_protection_pressure(
+                    self.config.queue_delay_reclaim_threshold_ns,
+                )
+            })
             .filter(|d| needer.can_receive_preempted_core_from(d))
             .filter(|d| {
                 let lc_fast_reclaim = needer.is_lc_congested_for_fast_reclaim(
@@ -1224,8 +1361,8 @@ impl Orchestrator {
         // Pressure-asc → surplus-desc tiebreak. The delay
         // signal is an ORDERING input, not an ELIGIBILITY gate.
         candidates.sort_by(|a, b| {
-            a.grant_pressure_ns(signal)
-                .cmp(&b.grant_pressure_ns(signal))
+            a.runtime_donor_pressure_ns(signal)
+                .cmp(&b.runtime_donor_pressure_ns(signal))
                 .then_with(|| b.donatable_cores().cmp(&a.donatable_cores()))
         });
 
@@ -1275,6 +1412,15 @@ impl Orchestrator {
         let first = pool.ones().next()?;
         pool.remove(first);
         Some(first)
+    }
+
+    pub fn try_take_specific_core_from_pool(&self, core_id: usize) -> bool {
+        let mut pool = self.free_core_pool.borrow_mut();
+        if !pool.contains(core_id) {
+            return false;
+        }
+        pool.remove(core_id);
+        true
     }
 
     /// Replace the free-core pool with the given set of unowned cores.
@@ -1489,8 +1635,8 @@ impl Orchestrator {
                 .grant_rank()
                 .cmp(&a.priority.grant_rank())
                 .then_with(|| {
-                    b.grant_pressure_ns(signal)
-                        .cmp(&a.grant_pressure_ns(signal))
+                    b.runtime_grant_pressure_ns(signal)
+                        .cmp(&a.runtime_grant_pressure_ns(signal))
                 })
         });
         #[cfg(feature = "harvest-mechanism-donation")]
@@ -1794,6 +1940,13 @@ impl Orchestrator {
                                 policy_delta.donor_floor_blocks.saturating_add(1);
                             continue;
                         }
+                        if donor.has_packet_donor_protection_pressure(
+                            self.config.queue_delay_reclaim_threshold_ns,
+                        ) {
+                            policy_delta.donor_floor_blocks =
+                                policy_delta.donor_floor_blocks.saturating_add(1);
+                            continue;
+                        }
                         if congested_lc
                             && !donor.priority.is_lc()
                             && donor.guaranteed_cores > 0
@@ -1849,7 +2002,7 @@ impl Orchestrator {
                             donor.vm_id,
                             donor_vcpu,
                             core_id,
-                            donor.grant_pressure_ns(signal),
+                            donor.runtime_donor_pressure_ns(signal),
                             simulated_donatable,
                         ));
                     }
@@ -2837,6 +2990,76 @@ mod tests {
         assert_eq!(decisions[0].recipient_vcpu, 0);
         assert_eq!(decisions[0].core_id, 3);
         assert_eq!(orch.free_core_pool_len(), 1);
+    }
+
+    #[test]
+    fn test_packet_rx_congestion_wakes_zero_core_vm_without_app_runqueue() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(7);
+
+        let mut packet_vm = VmMetrics::from_vcpus_with_priority(
+            0,
+            VmPriorityClass::LatencyCritical,
+            vec![make_yielded_vcpu(0, 0, 0), make_dormant_vcpu(1)],
+        );
+        let mut congestion = RuntimeCongestionSignal {
+            packet_rx_occupancy: 1,
+            packet_rx_delay_ns: 20_000,
+            ..RuntimeCongestionSignal::default()
+        };
+        congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 20_000);
+        packet_vm.set_runtime_congestion(congestion);
+
+        assert_eq!(packet_vm.total_runqueue_depth, 0);
+        assert!(packet_vm.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+
+        let decisions = orch.plan_reallocations_with_reserved(&[packet_vm], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].from_pool);
+        assert_eq!(decisions[0].recipient_vm, 0);
+    }
+
+    #[test]
+    fn test_packet_tx_backpressure_protects_donor_without_creating_needer() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            queue_delay_reclaim_threshold_ns: 1_000,
+            ..Default::default()
+        });
+
+        let mut donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 0, 0, 0), make_active_vcpu(1, 1, 0, 0)],
+        );
+        let mut donor_congestion = RuntimeCongestionSignal {
+            packet_tx_occupancy: 8,
+            packet_tx_delay_ns: 20_000,
+            ..RuntimeCongestionSignal::default()
+        };
+        donor_congestion
+            .add_donor_protection_source(RUNTIME_CONGESTION_SOURCE_PACKET_TX_BACKPRESSURE, 20_000);
+        donor.set_runtime_congestion(donor_congestion);
+        assert!(!donor.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
+        assert!(donor.has_packet_donor_protection_pressure(1_000));
+
+        let needer = VmMetrics::from_vcpus_with_priority(
+            1,
+            VmPriorityClass::LatencyCritical,
+            vec![make_active_vcpu(0, 2, 20_000, 4), make_dormant_vcpu(1)],
+        );
+        let decisions = orch.plan_reallocations_with_reserved(&[donor, needer], &HashMap::new());
+        assert!(
+            decisions.is_empty(),
+            "packet-backpressured donor should not be harvested as the only donor"
+        );
     }
 
     #[test]
