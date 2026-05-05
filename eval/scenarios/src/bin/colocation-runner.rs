@@ -70,7 +70,7 @@ struct Cli {
 
     /// Connect to an already-running `fluxion` daemon
     /// at the given Unix-socket path instead of spawning a daemon
-    /// in-process. Used by `scripts/run-colocation-gate.sh` to drive the
+    /// in-process. Used by `scripts/run-colocation-scenario.sh` to run
     /// four-run colocation gate against a real fluxion + kflux stack.
     /// When omitted, the runner falls back to the in-process
     /// `FluxionDaemonHandle::spawn(...)` path (the CI regression).

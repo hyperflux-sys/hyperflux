@@ -247,9 +247,9 @@ bench-packet-live-throughput-repeat repeat="3" bulk="8388608":
 bench-packet-live-profile-repeat repeat="5" bulk="67108864":
   {{ repo_root }}/eval/run.sh packet-net live-profile-repeat af-packet -- env HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
 
-# Run the workload-facing Packet networking gate over AF_PACKET.
-gate-packet-workload:
-  {{ repo_root }}/eval/run.sh packet-net-workload gate af-packet -- {{ workspace_dir }}/scripts/run-packet-net-workload-gate.sh
+# Run the workload-facing Pattern-C colocation scenario over Packet AF_PACKET.
+run-colocation-pattern-c:
+  {{ repo_root }}/eval/run.sh colocation pattern-c af-packet -- env COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh pattern-c
 
 # Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
 test-fluxion-eager-live:
@@ -337,34 +337,33 @@ test-full-matrix-live:
 
 # ---------- Colocation Short-Variant Smoke Regression ----------
 
-# Colocation short-variant smoke regression through the live Packet gate.
+# Colocation short-variant smoke regression through the live Packet path.
 #
 # Packet is the default workload network now, so this recipe must not invoke
-# colocation-runner directly in-process. The gate script starts Fluxion with
+# colocation-runner directly in-process. The scenario script starts Fluxion with
 # AF_PACKET, passes --fluxion-socket, builds the required guest ELFs, and runs
 # the same external-daemon path used by workload Packet evaluations.
 test-colocation-short:
-  COLOCATION_RUN_FILTER=affinity:a {{ repo_root }}/scripts/run-colocation-gate.sh short
+  COLOCATION_RUN_FILTER=affinity:a {{ repo_root }}/scripts/run-colocation-scenario.sh short
 
-# ---------- Colocation Full External-Daemon Gate ----------
+# ---------- Colocation External-Daemon Scenarios ----------
 
-# Four-run colocation gate against a real fluxion + kflux stack.
+# Colocation scenario runner against a real fluxion + kflux stack.
 # Defaults to Packet networking over AF_PACKET for workload VMs; set
 # COLOCATION_NET_MODE=host-socket for the legacy proxy path.
 #
-# Wraps `scripts/run-colocation-gate.sh`. Default variant is `short`
-# (4 × 30 s ≈ 4 min). Use `just gate-colocation full` for the
+# Wraps `scripts/run-colocation-scenario.sh`. Default variant is `short`
+# (4 × 30 s ≈ 4 min). Use `just run-colocation full` for the
 # full 4 × 120 s gate (~12 min). The script:
-#   1. ensures kflux is loaded (sudo only if not already loaded),
+#   1. ensures kflux is loaded when a kflux run is selected,
 #   2. starts a private `fluxion` daemon on a per-run socket,
-#   3. invokes colocation-runner --fluxion-socket for each of
-#      {affinity, kflux} × {a, b},
-#   4. aggregates verdict via `colocation-evaluate --aggregate`,
+#   3. invokes colocation-runner --fluxion-socket for each selected run,
+#   4. evaluates verdict via `colocation-evaluate`,
 #   5. tears down only what it started (preserves pre-existing
 #      kflux/fluxion state).
-gate-colocation variant="short":
-  {{ repo_root }}/scripts/run-colocation-gate.sh {{ variant }}
+run-colocation variant="short":
+  {{ repo_root }}/scripts/run-colocation-scenario.sh {{ variant }}
 
-# Run the colocation gate through the legacy HostSocket proxy for explicit ablations.
-gate-colocation-host-socket variant="short":
-  COLOCATION_NET_MODE=host-socket {{ repo_root }}/scripts/run-colocation-gate.sh {{ variant }}
+# Run colocation through the legacy HostSocket proxy for explicit ablations.
+run-colocation-host-socket variant="short":
+  COLOCATION_NET_MODE=host-socket {{ repo_root }}/scripts/run-colocation-scenario.sh {{ variant }}

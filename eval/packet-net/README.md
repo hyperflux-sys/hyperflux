@@ -80,7 +80,7 @@ passing explicit benchmark sizes such as the throughput-repeat Just target.
 To check Packet networking under a bounded colocation workload, run:
 
 ```bash
-just gate-packet-workload
+just run-colocation-pattern-c
 ```
 
 That wrapper starts an external Fluxion with AF_PACKET, boots the short
@@ -88,7 +88,7 @@ colocation workload with Packet VM IPs (`10.77.0.40+` by default), enables guest
 Packet profiling, runs `snapshot-derive`/`colocation-evaluate`, and writes
 `derived/packet-net-workload-verdict.json` into the scenario snapshot.
 The workload gate uses a bounded core pool by default
-(`HF_PACKET_WORKLOAD_CORE_POLICY=bounded`, `HF_PACKET_WORKLOAD_BOUNDED_CORES=14`)
+(`COLOCATION_CORE_POLICY=bounded`, `COLOCATION_BOUNDED_CORES=14`)
 so LC burst pressure has to exercise real core transfers instead of absorbing
-idle host-wide cores. Set `HF_PACKET_WORKLOAD_CORE_POLICY=host-wide` or provide
-`HF_PACKET_ALLOWED_CORES` explicitly for exploratory runs.
+idle host-wide cores. Set `COLOCATION_CORE_POLICY=host-wide` or provide
+`COLOCATION_ALLOWED_CORES` explicitly for exploratory runs.

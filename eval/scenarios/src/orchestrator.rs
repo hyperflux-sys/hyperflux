@@ -688,7 +688,7 @@ fn run_full_drivers(
 > {
     if packet_net.is_some() && external_daemon_socket.is_none() {
         return Err(OrchestratorError::DaemonCreateFailed(
-            "Packet workload networking is the default and requires --fluxion-socket connected to a Fluxion daemon with AF_PACKET/dpdk-net; run through scripts/run-colocation-gate.sh or hyperflux/scripts/run-packet-net-workload-gate.sh, or pass --net-mode host-socket for the legacy proxy path"
+            "Packet workload networking is the default and requires --fluxion-socket connected to a Fluxion daemon with AF_PACKET/dpdk-net; run through scripts/run-colocation-scenario.sh, or pass --net-mode host-socket for the legacy proxy path"
                 .to_string(),
         ));
     }
@@ -1026,9 +1026,12 @@ fn maybe_create_and_boot(
     }
     if let Some(assignment) = packet_assignment {
         env.push((
-            "HF_PACKET_WORKLOAD_GUEST_IP".to_string(),
+            "COLOCATION_PACKET_GUEST_IP".to_string(),
             assignment.ip_string.clone(),
         ));
+    }
+    if let Ok(shards) = std::env::var("COLOCATION_PACKET_SHARDS") {
+        env.push(("HYPERFLUX_PACKET_SHARDS".to_string(), shards));
     }
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
@@ -1451,7 +1454,7 @@ fn packet_vm_profile_stat(info: &serde_json::Value, key: &str) -> u64 {
 /// * [`DaemonTransport::External`] — connects to an already-running
 ///   `fluxion` process at `socket_path`. Cannot wire a `HarvestSink`
 ///   (the daemon owns its own dataplane in another process). Used by
-///   `scripts/run-colocation-gate.sh`.
+///   `scripts/run-colocation-scenario.sh`.
 enum DaemonTransport {
     InProcess(FluxionDaemonHandle),
     External { socket_path: PathBuf },

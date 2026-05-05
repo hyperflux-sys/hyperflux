@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# scripts/run-colocation-gate.sh — colocation gate driver.
+# scripts/run-colocation-scenario.sh — external-daemon colocation scenario runner.
 #
-# Runs the canonical colocation scenario four times against a real
-# fluxion daemon + kflux kernel module, then aggregates the four
-# resulting snapshots through `colocation-evaluate --aggregate`.
+# Runs one or more LC/TPC-H/adversarial colocation scenarios against a real
+# Fluxion daemon. The default matrix runs the canonical colocation scenario,
+# while COLOCATION_SCENARIO_CONFIG plus COLOCATION_RUN_FILTER/COLOCATION_RUN_MATRIX
+# cover single-run and custom scenario reruns.
 #
 # The default workload network mode is Packet over DPDK AF_PACKET so the
 # benchmarked LC/TPC-H guest apps use the same guest-owned TCP/IP path as the
@@ -12,7 +13,7 @@
 # host socket proxy for explicit compatibility comparisons.
 #
 # Usage:
-#   scripts/run-colocation-gate.sh [short|short-query|large-phase-query|full]
+#   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full]
 #
 #     short — runs eval/scenarios/colocation-canonical-short.json
 #             (4 × 30 s = ~3–4 min, used for smoke + acceptance)
@@ -20,23 +21,31 @@
 #             (same duration, but BE uses tpch_q1_continuous_query)
 #     large-phase-query — runs eval/scenarios/colocation-canonical-short-query_large_phase.json
 #             (same BE, with a warmup before the measured phases)
+#     pattern-c — runs eval/scenarios/colocation-canonical-short-query_large_phase_pattern_c.json
+#             (single kflux:c run by default, used for Packet/Pattern-C validation)
 #     full  — runs eval/scenarios/colocation-canonical.json
 #             (4 × 120 s = ~10–12 min, used for the full gate)
 #
 # Optional:
-#   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-gate.sh large-phase-query
+#   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-scenario.sh large-phase-query
 #             runs only one matrix cell. Accepted separator is ":" or "-".
 #
-#   COLOCATION_NET_MODE=host-socket scripts/run-colocation-gate.sh large-phase-query
+#   COLOCATION_NET_MODE=host-socket scripts/run-colocation-scenario.sh large-phase-query
 #             runs the legacy HostSocket backend instead of Packet.
+#
+#   COLOCATION_SCENARIO_CONFIG=eval/scenarios/custom.json \
+#   COLOCATION_SCENARIO_NAME=custom-name \
+#   COLOCATION_RUN_MATRIX=kflux:c \
+#     scripts/run-colocation-scenario.sh
 #
 # Default: short.
 #
 # Lifecycle:
-#   1. Ensure kflux is loaded — skip insmod if `lsmod` shows it already
-#   2. Build fluxion + hf-ctl + colocation-runner + colocation-evaluate (release)
-#   3. Pre-build guest ELFs via the hyperflux-vmm build.rs cascade
-#   4. For each of {affinity, kflux} × {a, b}:
+#   1. Resolve the selected run matrix and bounded core pool
+#   2. Ensure kflux is loaded when a kflux run is selected
+#   3. Build fluxion + hf-ctl + colocation-runner + colocation-evaluate (release)
+#   4. Pre-build guest ELFs via the hyperflux-vmm build.rs cascade
+#   5. For each selected actuation/pattern run:
 #        a. Start fluxion with `--telemetry-output <per-run-jsonl>` so
 #           the daemon's dataplane appends harvest_event records to a
 #           dedicated per-run file
@@ -53,8 +62,8 @@
 #           may under-count harvest events — but the colocation evaluator
 #           reads telemetry.jsonl directly, so the gate verdict sees
 #           every record.
-#   5. Aggregate the four snapshot dirs through colocation-evaluate
-#   6. Tear down — unload kflux if WE loaded it
+#   6. Evaluate the produced snapshot(s) through colocation-evaluate
+#   7. Tear down — unload kflux if this script loaded it
 #
 # Pre-existing kflux/fluxion state is preserved on exit (the script only
 # tears down what it started). A pre-loaded kflux needs no sudo when
@@ -62,42 +71,69 @@
 # device-node group/mode setup used by the live kFlux test harness and then
 # verifies that unprivileged mmap works before any kflux-labeled run starts.
 #
-# Exit code: 0 on aggregate colocation-evaluate pass, nonzero otherwise.
+# Exit code: 0 when colocation-evaluate passes, nonzero otherwise.
 
 set -euo pipefail
 
+LOG_PREFIX="[colocation-scenario]"
+
+note() {
+  echo "${LOG_PREFIX} $*" >&2
+}
+
+die() {
+  echo "${LOG_PREFIX} ERROR: $*" >&2
+  exit 1
+}
+
 # ── argument parsing ──────────────────────────────────────────────────
-VARIANT="${1:-short}"
+VARIANT="${1:-${COLOCATION_VARIANT:-short}}"
+DEFAULT_RUN_MATRIX="affinity:a affinity:b kflux:a kflux:b"
 case "$VARIANT" in
   short)
     CONFIG="eval/scenarios/colocation-canonical-short.json"
     SCENARIO_NAME="colocation-canonical-short"
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
-    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
     ;;
   short-query)
     CONFIG="eval/scenarios/colocation-canonical-short-query.json"
     SCENARIO_NAME="colocation-canonical-short-query"
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
-    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
     ;;
   large-phase-query)
     CONFIG="eval/scenarios/colocation-canonical-short-query_large_phase.json"
     SCENARIO_NAME="colocation-canonical-short-query"
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
-    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
+    ;;
+  pattern-c)
+    CONFIG="eval/scenarios/colocation-canonical-short-query_large_phase_pattern_c.json"
+    SCENARIO_NAME="colocation-canonical-short-query-pattern-c"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    DEFAULT_RUN_MATRIX="kflux:c"
     ;;
   full)
     CONFIG="eval/scenarios/colocation-canonical.json"
     SCENARIO_NAME="colocation-canonical"
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
-    DEFAULT_FLUXION_ALLOWED_CORES="0-13"
     ;;
   *)
-    echo "[run-colocation-gate] usage: $0 [short|short-query|large-phase-query|full]" >&2
+    echo "${LOG_PREFIX} usage: $0 [short|short-query|large-phase-query|pattern-c|full]" >&2
     exit 2
     ;;
 esac
+
+if [[ -n "${COLOCATION_SCENARIO_CONFIG:-}" ]]; then
+  CONFIG="${COLOCATION_SCENARIO_CONFIG}"
+  if [[ -z "${COLOCATION_RUN_MATRIX:-}" && -z "${COLOCATION_RUN_FILTER:-}" ]]; then
+    DEFAULT_RUN_MATRIX="${COLOCATION_ACTUATION:-affinity}:${COLOCATION_LC_PATTERN:-a}"
+  fi
+fi
+if [[ -z "${COLOCATION_RUN_MATRIX:-}" && -z "${COLOCATION_RUN_FILTER:-}" ]] &&
+  [[ -n "${COLOCATION_ACTUATION:-}" || -n "${COLOCATION_LC_PATTERN:-}" ]]; then
+  DEFAULT_RUN_MATRIX="${COLOCATION_ACTUATION:-affinity}:${COLOCATION_LC_PATTERN:-a}"
+fi
+SCENARIO_NAME="${COLOCATION_SCENARIO_NAME:-$SCENARIO_NAME}"
+TPCH_Q1_CONTINUOUS_BIN="${COLOCATION_TPCH_Q1_BIN:-$TPCH_Q1_CONTINUOUS_BIN}"
 
 # ── repo-root setup ───────────────────────────────────────────────────
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -112,25 +148,38 @@ RUNNER_BIN="eval/scenarios/target/release/colocation-runner"
 EVAL_BIN="eval/scenarios/target/release/colocation-evaluate"
 DERIVE_BIN="eval/scenarios/target/release/snapshot-derive"
 
-# Per-gate-run scratch dir holds the socket + per-run fluxion logs +
+# Per invocation scratch dir holds the socket + per-run fluxion logs +
 # per-run fluxion telemetry jsonl files. We never collide with a running
 # production daemon because we mint a fresh socket path here.
-SOCKET_DIR="$(mktemp -d -t fluxion-colocation-gate.XXXXXX)"
+SOCKET_DIR="$(mktemp -d -t fluxion-colocation.XXXXXX)"
 
-# This is a contention gate: Fluxion must manage a bounded core pool so LC
+# Colocation evaluation is a contention gate: Fluxion must manage a bounded core pool so LC
 # pressure has to harvest BE/ADV surplus instead of draining an oversized
 # host-wide free pool. The default pool leaves 11 VM cores after Fluxion's
 # three control/dataplane/network reservations. Startup admission is now
 # scheduler-owned, so the query-barrier variant uses the same bounded pool
 # instead of needing extra boot cores. Operators can override this for
 # nonstandard hosts.
-FLUXION_ALLOWED_CORES="${FLUXION_COLOCATION_ALLOWED_CORES:-$DEFAULT_FLUXION_ALLOWED_CORES}"
+COLOCATION_CORE_POLICY="${COLOCATION_CORE_POLICY:-bounded}"
+COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-14}"
+case "$COLOCATION_CORE_POLICY" in
+  bounded|host-wide|host_wide) ;;
+  *)
+    die "COLOCATION_CORE_POLICY must be 'bounded' or 'host-wide'"
+    ;;
+esac
+if [[ "$COLOCATION_CORE_POLICY" == "host_wide" ]]; then
+  COLOCATION_CORE_POLICY="host-wide"
+fi
+if [[ ! "$COLOCATION_BOUNDED_CORES" =~ ^[1-9][0-9]*$ ]]; then
+  die "COLOCATION_BOUNDED_CORES must be a positive integer"
+fi
 
 COLOCATION_NET_MODE="${COLOCATION_NET_MODE:-packet}"
 case "$COLOCATION_NET_MODE" in
   packet|host-socket|host_socket) ;;
   *)
-    echo "[run-colocation-gate] ERROR: COLOCATION_NET_MODE must be 'packet' or 'host-socket', got '$COLOCATION_NET_MODE'" >&2
+    echo "${LOG_PREFIX} ERROR: COLOCATION_NET_MODE must be 'packet' or 'host-socket', got '$COLOCATION_NET_MODE'" >&2
     exit 2
     ;;
 esac
@@ -138,10 +187,13 @@ if [[ "$COLOCATION_NET_MODE" == "host_socket" ]]; then
   COLOCATION_NET_MODE="host-socket"
 fi
 
-COLOCATION_PACKET_HOST_IFACE="${COLOCATION_PACKET_HOST_IFACE:-hf-coloc-host}"
-COLOCATION_PACKET_DPDK_IFACE="${COLOCATION_PACKET_DPDK_IFACE:-hf-coloc-dpdk}"
+COLOCATION_PACKET_HOST_IFACE="${COLOCATION_PACKET_HOST_IFACE:-hf-col-host}"
+COLOCATION_PACKET_DPDK_IFACE="${COLOCATION_PACKET_DPDK_IFACE:-hf-col-dpdk}"
 COLOCATION_PACKET_HOST_CIDR="${COLOCATION_PACKET_HOST_CIDR:-10.77.0.1/24}"
 COLOCATION_PACKET_BASE_OCTET="${COLOCATION_PACKET_BASE_OCTET:-40}"
+COLOCATION_SNAPSHOT_ROOT="${COLOCATION_SNAPSHOT_ROOT:-${EVAL_RUN_DIR:-}}"
+COLOCATION_SUMMARY_ROOT="${COLOCATION_SUMMARY_ROOT:-${EVAL_RUN_DIR:-}}"
+FLUXION_ALLOWED_CORES=""
 
 PKG_CONFIG_PATH_FOR_DPDK=""
 DPDK_LIB_DIR=""
@@ -154,11 +206,109 @@ run_root() {
   fi
 }
 
+expand_cpu_list() {
+  local list="$1"
+  local part start end cpu
+  IFS=',' read -ra parts <<<"${list}"
+  for part in "${parts[@]}"; do
+    if [[ "${part}" == *-* ]]; then
+      start="${part%-*}"
+      end="${part#*-}"
+      for ((cpu = start; cpu <= end; cpu++)); do
+        printf '%s\n' "${cpu}"
+      done
+    elif [[ -n "${part}" ]]; then
+      printf '%s\n' "${part}"
+    fi
+  done
+}
+
+first_n_online_cores() {
+  local online="$1"
+  local count="$2"
+  local -a selected=()
+  local cpu
+  while read -r cpu; do
+    [[ -z "${cpu}" ]] && continue
+    selected+=("${cpu}")
+    if [[ "${#selected[@]}" -ge "${count}" ]]; then
+      break
+    fi
+  done < <(expand_cpu_list "${online}")
+  (IFS=','; echo "${selected[*]}")
+}
+
+find_latest_snapshot() {
+  local root="$1"
+  local newest=""
+  while IFS= read -r candidate; do
+    [[ "${candidate}" =~ /[0-9]{8}T[0-9]{6}Z$ ]] || continue
+    if [[ -z "${newest}" || "${candidate}" -nt "${newest}" ]]; then
+      newest="${candidate}"
+    fi
+  done < <(find "${root}/${SCENARIO_NAME}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+  [[ -n "${newest}" ]] || return 1
+  printf '%s\n' "${newest}"
+}
+
+write_summary() {
+  local out_root="$1"
+  shift
+  [[ -n "${out_root}" ]] || return 0
+  python3 - "$out_root" "$@" <<'PY'
+import json
+import pathlib
+import sys
+
+out_root = pathlib.Path(sys.argv[1])
+snapshots = [pathlib.Path(arg) for arg in sys.argv[2:]]
+items = []
+for snapshot in snapshots:
+    packet_path = snapshot / "derived" / "packet-net-workload-verdict.json"
+    colocation_path = snapshot / "derived" / "colocation_result.json"
+    telemetry_summary_path = snapshot / "raw" / "telemetry_summary.txt"
+    packet = json.loads(packet_path.read_text()) if packet_path.exists() else {"classification": "missing"}
+    colocation = json.loads(colocation_path.read_text()) if colocation_path.exists() else {"verdict": "missing"}
+    workload_counts = {}
+    if telemetry_summary_path.exists():
+        for line in telemetry_summary_path.read_text().splitlines():
+            if line.startswith("#") or " count=" not in line:
+                continue
+            key, raw_count = line.split(" count=", 1)
+            workload_counts[key.strip()] = int(raw_count.strip())
+    items.append(
+        {
+            "snapshot": str(snapshot),
+            "packet_verdict": packet,
+            "colocation_result": colocation,
+            "workload_counts": workload_counts,
+        }
+    )
+
+summary = {"snapshots": items}
+out_root.mkdir(parents=True, exist_ok=True)
+(out_root / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+lines = ["# Colocation Scenario Summary", ""]
+for item in items:
+    packet = item["packet_verdict"]
+    colocation = item["colocation_result"]
+    lines.extend(
+        [
+            f"- snapshot: `{item['snapshot']}`",
+            f"  - packet classification: `{packet.get('classification', 'unknown')}`",
+            f"  - colocation verdict: `{colocation.get('colocation_verdict', colocation.get('verdict', colocation.get('classification', 'unknown')))}`",
+        ]
+    )
+lines.append("")
+(out_root / "summary.md").write_text("\n".join(lines))
+PY
+}
+
 resolve_dpdk_pkg_config_path() {
   if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
     PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
       || {
-        echo "[run-colocation-gate] ERROR: pkg-config cannot find libdpdk via HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH}" >&2
+        echo "[colocation-scenario] ERROR: pkg-config cannot find libdpdk via HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH}" >&2
         exit 3
       }
     printf '%s\n' "${HF_DPDK_PKG_CONFIG_PATH}"
@@ -168,7 +318,7 @@ resolve_dpdk_pkg_config_path() {
   if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
     PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
       || {
-        echo "[run-colocation-gate] ERROR: pkg-config cannot find libdpdk via PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >&2
+        echo "[colocation-scenario] ERROR: pkg-config cannot find libdpdk via PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >&2
         exit 3
       }
     printf '%s\n' "${PKG_CONFIG_PATH}"
@@ -176,7 +326,7 @@ resolve_dpdk_pkg_config_path() {
   fi
 
   if ! "$DPDK_BUILD_SCRIPT" --check >/dev/null 2>&1; then
-    echo "[run-colocation-gate] repo-local DPDK is missing; building it now"
+    echo "[colocation-scenario] repo-local DPDK is missing; building it now"
     "$DPDK_BUILD_SCRIPT" --build
   fi
   "$DPDK_BUILD_SCRIPT" --print-pkg-config-path
@@ -184,33 +334,33 @@ resolve_dpdk_pkg_config_path() {
 
 setup_packet_links() {
   if [[ "$COLOCATION_PACKET_HOST_CIDR" != 10.77.0.1/* ]]; then
-    echo "[run-colocation-gate] ERROR: COLOCATION_PACKET_HOST_CIDR=${COLOCATION_PACKET_HOST_CIDR} is unsupported; workload fixtures expect host 10.77.0.1" >&2
+    echo "[colocation-scenario] ERROR: COLOCATION_PACKET_HOST_CIDR=${COLOCATION_PACKET_HOST_CIDR} is unsupported; workload fixtures expect host 10.77.0.1" >&2
     exit 2
   fi
 
   if ! command -v ip >/dev/null; then
-    echo "[run-colocation-gate] ERROR: ip command is required for Packet AF_PACKET setup" >&2
+    echo "[colocation-scenario] ERROR: ip command is required for Packet AF_PACKET setup" >&2
     exit 3
   fi
   if ! command -v pkg-config >/dev/null; then
-    echo "[run-colocation-gate] ERROR: pkg-config is required for Packet AF_PACKET setup" >&2
+    echo "[colocation-scenario] ERROR: pkg-config is required for Packet AF_PACKET setup" >&2
     exit 3
   fi
   if [[ "${EUID}" -ne 0 ]]; then
     sudo -n ip link show >/dev/null 2>&1 \
       || {
-        echo "[run-colocation-gate] ERROR: passwordless sudo is required for Packet veth setup" >&2
+        echo "[colocation-scenario] ERROR: passwordless sudo is required for Packet veth setup" >&2
         exit 3
       }
   fi
 
   run_root ip link del "$COLOCATION_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
   if run_root ip link show "$COLOCATION_PACKET_DPDK_IFACE" >/dev/null 2>&1; then
-    echo "[run-colocation-gate] ERROR: interface $COLOCATION_PACKET_DPDK_IFACE already exists after deleting $COLOCATION_PACKET_HOST_IFACE" >&2
+    echo "[colocation-scenario] ERROR: interface $COLOCATION_PACKET_DPDK_IFACE already exists after deleting $COLOCATION_PACKET_HOST_IFACE" >&2
     exit 3
   fi
 
-  echo "[run-colocation-gate] creating Packet veth pair $COLOCATION_PACKET_HOST_IFACE<->$COLOCATION_PACKET_DPDK_IFACE with $COLOCATION_PACKET_HOST_CIDR"
+  echo "[colocation-scenario] creating Packet veth pair $COLOCATION_PACKET_HOST_IFACE<->$COLOCATION_PACKET_DPDK_IFACE with $COLOCATION_PACKET_HOST_CIDR"
   run_root ip link add "$COLOCATION_PACKET_HOST_IFACE" type veth peer name "$COLOCATION_PACKET_DPDK_IFACE"
   run_root ip addr add "$COLOCATION_PACKET_HOST_CIDR" dev "$COLOCATION_PACKET_HOST_IFACE"
   run_root ip link set "$COLOCATION_PACKET_HOST_IFACE" mtu 1500 up
@@ -227,14 +377,14 @@ declare -a COLOCATION_TSC_ARGS=()
 set_colocation_tsc_freq_hz() {
   local freq_hz="$1" source="$2"
   if [[ ! "$freq_hz" =~ ^[1-9][0-9]*$ ]]; then
-    echo "[run-colocation-gate] ERROR: COLOCATION_TSC_FREQ_HZ from $source must be a positive integer, got '${freq_hz}'" >&2
+    echo "[colocation-scenario] ERROR: COLOCATION_TSC_FREQ_HZ from $source must be a positive integer, got '${freq_hz}'" >&2
     exit 2
   fi
 
   COLOCATION_TSC_FREQ_HZ="$freq_hz"
   export COLOCATION_TSC_FREQ_HZ
   COLOCATION_TSC_ARGS=(--tsc-freq-hz "$COLOCATION_TSC_FREQ_HZ")
-  echo "[run-colocation-gate] using COLOCATION_TSC_FREQ_HZ=$COLOCATION_TSC_FREQ_HZ from $source for runner/derive/evaluate"
+  echo "[colocation-scenario] using COLOCATION_TSC_FREQ_HZ=$COLOCATION_TSC_FREQ_HZ from $source for runner/derive/evaluate"
 }
 
 if [[ -n "${COLOCATION_TSC_FREQ_HZ:-}" ]]; then
@@ -249,7 +399,7 @@ ensure_colocation_tsc_freq_from_fluxion() {
 
   local freq_hz
   if ! freq_hz="$("$HF_CTL_BIN" --socket "$socket_path" tsc-freq)"; then
-    echo "[run-colocation-gate] ERROR: failed to query calibrated TSC frequency from fluxion" >&2
+    echo "[colocation-scenario] ERROR: failed to query calibrated TSC frequency from fluxion" >&2
     return 2
   fi
 
@@ -343,9 +493,9 @@ wait_for_kflux_device() {
   done
 
   if [[ "$want_present" == "1" ]]; then
-    echo "[run-colocation-gate] ERROR: $KFLUX_DEVICE did not appear after kflux load" >&2
+    echo "[colocation-scenario] ERROR: $KFLUX_DEVICE did not appear after kflux load" >&2
   else
-    echo "[run-colocation-gate] ERROR: $KFLUX_DEVICE did not disappear after kflux unload" >&2
+    echo "[colocation-scenario] ERROR: $KFLUX_DEVICE did not disappear after kflux unload" >&2
   fi
   return 3
 }
@@ -354,13 +504,13 @@ ensure_kflux_device_access() {
   wait_for_kflux_device 1
 
   if [[ ! -r "$KFLUX_DEVICE" || ! -w "$KFLUX_DEVICE" ]]; then
-    echo "[run-colocation-gate] granting current group access to $KFLUX_DEVICE"
+    echo "[colocation-scenario] granting current group access to $KFLUX_DEVICE"
     sudo -n chgrp "$(id -g)" "$KFLUX_DEVICE" 2>/dev/null || sudo chgrp "$(id -g)" "$KFLUX_DEVICE"
     sudo -n chmod 660 "$KFLUX_DEVICE" 2>/dev/null || sudo chmod 660 "$KFLUX_DEVICE"
   fi
 
   if [[ ! -r "$KFLUX_DEVICE" || ! -w "$KFLUX_DEVICE" ]]; then
-    echo "[run-colocation-gate] ERROR: $KFLUX_DEVICE is not readable/writable by $(id -un)" >&2
+    echo "[colocation-scenario] ERROR: $KFLUX_DEVICE is not readable/writable by $(id -un)" >&2
     ls -l "$KFLUX_DEVICE" >&2 || true
     return 3
   fi
@@ -383,8 +533,8 @@ try:
     mapping.close()
 except OSError as exc:
     sys.stderr.write(
-        f"[run-colocation-gate] ERROR: unprivileged mmap of {path} failed: {exc}\n"
-        "[run-colocation-gate]        kflux legs require TEST_MODE=1 kflux "
+        f"[colocation-scenario] ERROR: unprivileged mmap of {path} failed: {exc}\n"
+        "[colocation-scenario]        kflux legs require TEST_MODE=1 kflux "
         "or a Fluxion process with CAP_SYS_ADMIN.\n"
     )
     sys.exit(3)
@@ -392,7 +542,7 @@ finally:
     os.close(fd)
 PY
   else
-    echo "[run-colocation-gate] WARN: python3 missing; skipping /dev/kflux mmap preflight" >&2
+    echo "[colocation-scenario] WARN: python3 missing; skipping /dev/kflux mmap preflight" >&2
   fi
 }
 
@@ -404,7 +554,7 @@ cleanup() {
   fi
   if [[ "$WE_LOADED_KFLUX" == "1" ]]; then
     if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
-      echo "[run-colocation-gate] unloading kflux (we loaded it)"
+      echo "[colocation-scenario] unloading kflux (we loaded it)"
       sudo -n rmmod kflux 2>/dev/null || sudo rmmod kflux || true
     fi
   fi
@@ -414,34 +564,106 @@ cleanup() {
     cp "$SOCKET_DIR"/*.jsonl "$preserve_dir"/ 2>/dev/null || true
     cp "$SOCKET_DIR"/*.log "$preserve_dir"/ 2>/dev/null || true
     cp "$SOCKET_DIR"/*.pid "$preserve_dir"/ 2>/dev/null || true
-    echo "[run-colocation-gate] preserved failure telemetry: $preserve_dir" >&2
+    echo "[colocation-scenario] preserved failure telemetry: $preserve_dir" >&2
   fi
   rm -rf "$SOCKET_DIR" 2>/dev/null || true
   exit "$exit_code"
 }
 trap cleanup EXIT
 
-# ── 1. ensure kflux is loaded ─────────────────────────────────────────
-if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
-  echo "[run-colocation-gate] kflux already loaded — preserving"
-else
-  if [[ ! -f "$KFLUX_KO" ]]; then
-    echo "[run-colocation-gate] ERROR: kflux module not built at $KFLUX_KO" >&2
-    echo "[run-colocation-gate]        run \`just kflux-setup\` first." >&2
-    exit 3
-  fi
-  echo "[run-colocation-gate] loading kflux ($KFLUX_KO) — sudo required"
-  if sudo -n insmod "$KFLUX_KO" 2>/dev/null || sudo insmod "$KFLUX_KO"; then
-    WE_LOADED_KFLUX=1
-  else
-    echo "[run-colocation-gate] ERROR: failed to load kflux module" >&2
-    exit 3
-  fi
-fi
-ensure_kflux_device_access
+# ── 1. resolve run matrix + core pool ─────────────────────────────────
+declare -a SNAPSHOT_DIRS=()
+declare -a RUN_LABELS=()
+declare -a SELECTED_RUNS=()
 
-# ── 2. build host binaries + pre-build guest ELFs ─────────────────────
-echo "[run-colocation-gate] building fluxion daemon + hf-ctl (release)..."
+RUN_MATRIX_RAW="${COLOCATION_RUN_MATRIX:-$DEFAULT_RUN_MATRIX}"
+RUN_MATRIX_RAW="${RUN_MATRIX_RAW//,/ }"
+read -ra MATRIX_ENTRIES <<<"$RUN_MATRIX_RAW"
+
+COLOCATION_RUN_FILTER_NORMALIZED="${COLOCATION_RUN_FILTER:-}"
+COLOCATION_RUN_FILTER_NORMALIZED="${COLOCATION_RUN_FILTER_NORMALIZED/:/-}"
+for entry in "${MATRIX_ENTRIES[@]}"; do
+  [[ -n "$entry" ]] || continue
+  if [[ "$entry" != *:* ]]; then
+    echo "[colocation-scenario] ERROR: invalid COLOCATION_RUN_MATRIX entry '$entry' (expected actuation:pattern)" >&2
+    exit 2
+  fi
+  label="${entry/:/-}"
+  if [[ -z "$COLOCATION_RUN_FILTER_NORMALIZED" || "$label" == "$COLOCATION_RUN_FILTER_NORMALIZED" ]]; then
+    SELECTED_RUNS+=("$entry")
+  fi
+done
+if [[ "${#SELECTED_RUNS[@]}" -eq 0 ]]; then
+  echo "[colocation-scenario] ERROR: COLOCATION_RUN_FILTER=${COLOCATION_RUN_FILTER:-} matched no matrix cell" >&2
+  echo "[colocation-scenario]        configured cells: ${RUN_MATRIX_RAW}" >&2
+  exit 2
+fi
+TOTAL_RUNS="${#SELECTED_RUNS[@]}"
+
+NEEDS_KFLUX=0
+for entry in "${SELECTED_RUNS[@]}"; do
+  IFS=: read -r actuation _lc_pattern <<<"$entry"
+  if [[ "$actuation" == "kflux" ]]; then
+    NEEDS_KFLUX=1
+  fi
+done
+
+if [[ -n "${COLOCATION_ALLOWED_CORES:-}" ]]; then
+  FLUXION_ALLOWED_CORES="$COLOCATION_ALLOWED_CORES"
+elif [[ "$COLOCATION_CORE_POLICY" == "bounded" ]]; then
+  online_cores="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
+  FLUXION_ALLOWED_CORES="$(first_n_online_cores "$online_cores" "$COLOCATION_BOUNDED_CORES")"
+fi
+if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
+  note "using Fluxion allowed cores=${FLUXION_ALLOWED_CORES}"
+else
+  note "using host-wide Fluxion core pool"
+fi
+
+if [[ -n "$COLOCATION_SUMMARY_ROOT" ]]; then
+  mkdir -p "$COLOCATION_SUMMARY_ROOT"
+  cat >"${COLOCATION_SUMMARY_ROOT}/colocation-metadata.env" <<EOF
+variant=${VARIANT}
+scenario_config=${CONFIG}
+scenario_name=${SCENARIO_NAME}
+run_matrix=${RUN_MATRIX_RAW}
+run_filter=${COLOCATION_RUN_FILTER:-}
+net_mode=${COLOCATION_NET_MODE}
+packet_host_iface=${COLOCATION_PACKET_HOST_IFACE}
+packet_dpdk_iface=${COLOCATION_PACKET_DPDK_IFACE}
+packet_host_cidr=${COLOCATION_PACKET_HOST_CIDR}
+packet_base_octet=${COLOCATION_PACKET_BASE_OCTET}
+core_policy=${COLOCATION_CORE_POLICY}
+bounded_cores=${COLOCATION_BOUNDED_CORES}
+fluxion_allowed_cores=${FLUXION_ALLOWED_CORES}
+snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
+tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
+EOF
+fi
+
+# ── 2. ensure kflux is loaded when selected ───────────────────────────
+if [[ "$NEEDS_KFLUX" == "1" ]]; then
+  if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
+    echo "[colocation-scenario] kflux already loaded — preserving"
+  else
+    if [[ ! -f "$KFLUX_KO" ]]; then
+      echo "[colocation-scenario] ERROR: kflux module not built at $KFLUX_KO" >&2
+      echo "[colocation-scenario]        run \`just kflux-setup\` first." >&2
+      exit 3
+    fi
+    echo "[colocation-scenario] loading kflux ($KFLUX_KO) — sudo required"
+    if sudo -n insmod "$KFLUX_KO" 2>/dev/null || sudo insmod "$KFLUX_KO"; then
+      WE_LOADED_KFLUX=1
+    else
+      echo "[colocation-scenario] ERROR: failed to load kflux module" >&2
+      exit 3
+    fi
+  fi
+  ensure_kflux_device_access
+fi
+
+# ── 3. build host binaries + pre-build guest ELFs ─────────────────────
+echo "[colocation-scenario] building fluxion daemon + hf-ctl (release)..."
 if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
   PKG_CONFIG_PATH_FOR_DPDK="$(resolve_dpdk_pkg_config_path)"
   export PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_DPDK"
@@ -456,57 +678,38 @@ else
   ( cd hyperflux && cargo build --release -p fluxion -p hf-ctl ) >/dev/null
 fi
 
-echo "[run-colocation-gate] building colocation-runner + colocation-evaluate (release)..."
+echo "[colocation-scenario] building colocation-runner + colocation-evaluate (release)..."
 cargo build --manifest-path eval/scenarios/Cargo.toml --release >/dev/null
 
-echo "[run-colocation-gate] pre-building guest ELFs via hyperflux-vmm build.rs cascade..."
+echo "[colocation-scenario] pre-building guest ELFs via hyperflux-vmm build.rs cascade..."
 ( cd hyperflux && cargo test -p hyperflux-vmm --no-run --tests ) >/dev/null
 
-echo "[run-colocation-gate] building selected TPC-H Q1 guest ELF ($TPCH_Q1_CONTINUOUS_BIN)..."
+echo "[colocation-scenario] building selected TPC-H Q1 guest ELF ($TPCH_Q1_CONTINUOUS_BIN)..."
 ( cd hyperflux/hyperflux-guest-apps && \
   cargo build --release -p tpch_q1 --bin "$TPCH_Q1_CONTINUOUS_BIN" --target x86_64-unknown-none ) >/dev/null
 
 if [[ ! -x "$FLUXION_BIN" ]]; then
-  echo "[run-colocation-gate] ERROR: fluxion binary missing at $FLUXION_BIN" >&2
+  echo "[colocation-scenario] ERROR: fluxion binary missing at $FLUXION_BIN" >&2
   exit 3
 fi
 if [[ ! -x "$HF_CTL_BIN" ]]; then
-  echo "[run-colocation-gate] ERROR: hf-ctl binary missing at $HF_CTL_BIN" >&2
+  echo "[colocation-scenario] ERROR: hf-ctl binary missing at $HF_CTL_BIN" >&2
   exit 3
 fi
 if [[ ! -x "$RUNNER_BIN" ]]; then
-  echo "[run-colocation-gate] ERROR: colocation-runner missing at $RUNNER_BIN" >&2
+  echo "[colocation-scenario] ERROR: colocation-runner missing at $RUNNER_BIN" >&2
   exit 3
 fi
 if [[ ! -x "$EVAL_BIN" ]]; then
-  echo "[run-colocation-gate] ERROR: colocation-evaluate missing at $EVAL_BIN" >&2
+  echo "[colocation-scenario] ERROR: colocation-evaluate missing at $EVAL_BIN" >&2
   exit 3
 fi
 if [[ ! -x "$DERIVE_BIN" ]]; then
-  echo "[run-colocation-gate] ERROR: snapshot-derive missing at $DERIVE_BIN" >&2
+  echo "[colocation-scenario] ERROR: snapshot-derive missing at $DERIVE_BIN" >&2
   exit 3
 fi
 
-# ── 3. run the selected canonical combinations ───────────────────────
-declare -a SNAPSHOT_DIRS=()
-declare -a RUN_LABELS=()
-declare -a COLOCATION_RUN_MATRIX=("affinity:a" "affinity:b" "kflux:a" "kflux:b")
-declare -a SELECTED_RUNS=()
-COLOCATION_RUN_FILTER_NORMALIZED="${COLOCATION_RUN_FILTER:-}"
-COLOCATION_RUN_FILTER_NORMALIZED="${COLOCATION_RUN_FILTER_NORMALIZED/:/-}"
-for entry in "${COLOCATION_RUN_MATRIX[@]}"; do
-  label="${entry/:/-}"
-  if [[ -z "$COLOCATION_RUN_FILTER_NORMALIZED" || "$label" == "$COLOCATION_RUN_FILTER_NORMALIZED" ]]; then
-    SELECTED_RUNS+=("$entry")
-  fi
-done
-if [[ "${#SELECTED_RUNS[@]}" -eq 0 ]]; then
-  echo "[run-colocation-gate] ERROR: COLOCATION_RUN_FILTER=${COLOCATION_RUN_FILTER:-} matched no matrix cell" >&2
-  echo "[run-colocation-gate]        valid cells: affinity:a affinity:b kflux:a kflux:b" >&2
-  exit 2
-fi
-TOTAL_RUNS="${#SELECTED_RUNS[@]}"
-
+# ── 4. run the selected combinations ─────────────────────────────────
 # Each run gets its own fluxion instance + dedicated telemetry
 # output file. After the runner's snapshot is finalized we concatenate
 # fluxion's per-run telemetry into the snapshot's `raw/telemetry.jsonl`
@@ -516,7 +719,7 @@ run_one() {
   local idx="${#SNAPSHOT_DIRS[@]}"
   local label="${actuation}-${lc_pattern}"
   echo
-  echo "[run-colocation-gate] === run $((idx + 1)) of $TOTAL_RUNS: actuation=$actuation lc_pattern=$lc_pattern ==="
+  echo "[colocation-scenario] === run $((idx + 1)) of $TOTAL_RUNS: actuation=$actuation lc_pattern=$lc_pattern ==="
 
   local run_tag="run${idx}-${label}"
   local socket_path="$SOCKET_DIR/fluxion-${run_tag}.sock"
@@ -526,14 +729,25 @@ run_one() {
   local fluxion_jsonl="$SOCKET_DIR/fluxion-${run_tag}.jsonl"
   FLUXION_SOCKET_PATH="$socket_path"
 
-  echo "[run-colocation-gate] starting fluxion (socket=$socket_path telemetry=$fluxion_jsonl)"
+  echo "[colocation-scenario] starting fluxion (socket=$socket_path telemetry=$fluxion_jsonl)"
   local -a fluxion_cmd=(
     "$FLUXION_BIN"
-    --allowed-cores "$FLUXION_ALLOWED_CORES" \
     --actuation-backend "$actuation" \
     --socket "$socket_path" \
     --telemetry-output "$fluxion_jsonl"
   )
+  if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
+    fluxion_cmd+=(--allowed-cores "$FLUXION_ALLOWED_CORES")
+  fi
+  if [[ -n "${COLOCATION_CONTROL_CORE:-}" ]]; then
+    fluxion_cmd+=(--control-core "$COLOCATION_CONTROL_CORE")
+  fi
+  if [[ -n "${COLOCATION_DATAPLANE_CORE:-}" ]]; then
+    fluxion_cmd+=(--dataplane-core "$COLOCATION_DATAPLANE_CORE")
+  fi
+  if [[ -n "${COLOCATION_NET_CORE:-}" ]]; then
+    fluxion_cmd+=(--net-core "$COLOCATION_NET_CORE")
+  fi
   if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
     fluxion_cmd+=(--dpdk-af-packet-iface "$COLOCATION_PACKET_DPDK_IFACE")
   fi
@@ -556,23 +770,24 @@ run_one() {
   for _ in $(seq 1 100); do
     if [[ -S "$socket_path" ]]; then ready=1; break; fi
     if ! kill -0 "$FLUXION_PID" 2>/dev/null; then
-      echo "[run-colocation-gate] ERROR: fluxion exited before opening socket. Log:" >&2
+      echo "[colocation-scenario] ERROR: fluxion exited before opening socket. Log:" >&2
       sed 's/^/[fluxion] /' "$fluxion_log" >&2 || true
       return 3
     fi
     sleep 0.1
   done
   if [[ "$ready" != "1" ]]; then
-    echo "[run-colocation-gate] ERROR: fluxion did not open $socket_path within 10 s" >&2
+    echo "[colocation-scenario] ERROR: fluxion did not open $socket_path within 10 s" >&2
     sed 's/^/[fluxion] /' "$fluxion_log" >&2 || true
     stop_fluxion
     return 3
   fi
-  echo "[run-colocation-gate] fluxion ready (PID $FLUXION_PID)"
+  echo "[colocation-scenario] fluxion ready (PID $FLUXION_PID)"
   ensure_colocation_tsc_freq_from_fluxion "$socket_path"
 
+  local snapshot_search_root="${COLOCATION_SNAPSHOT_ROOT:-results/$SCENARIO_NAME}"
   local before
-  before=$(ls -td "results/$SCENARIO_NAME/$SCENARIO_NAME"/*/ 2>/dev/null | head -1 || true)
+  before=$(find_latest_snapshot "$snapshot_search_root" || true)
   local runner_rc=0
   local -a runner_cmd=(
     "$RUNNER_BIN"
@@ -586,9 +801,18 @@ run_one() {
   else
     runner_cmd+=(--net-mode host-socket)
   fi
-  TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
-    "${runner_cmd[@]}" \
-    || runner_rc=$?
+  if [[ -n "$COLOCATION_SNAPSHOT_ROOT" ]]; then
+    runner_cmd+=(--snapshot-root "$COLOCATION_SNAPSHOT_ROOT")
+  fi
+  if [[ -n "${COLOCATION_TIMEOUT_SECONDS:-}" ]]; then
+    TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
+      timeout "$COLOCATION_TIMEOUT_SECONDS" "${runner_cmd[@]}" \
+      || runner_rc=$?
+  else
+    TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
+      "${runner_cmd[@]}" \
+      || runner_rc=$?
+  fi
 
   # Stop fluxion BEFORE the merge so its FileSink flushes + closes
   # and no stray emit interleaves with our append. stop_fluxion sends
@@ -596,23 +820,23 @@ run_one() {
   stop_fluxion
 
   if [[ "$runner_rc" != "0" ]]; then
-    echo "[run-colocation-gate] ERROR: colocation-runner exited nonzero ($runner_rc) for $label" >&2
-    echo "[run-colocation-gate] fluxion log tail for $run_tag:" >&2
+    echo "[colocation-scenario] ERROR: colocation-runner exited nonzero ($runner_rc) for $label" >&2
+    echo "[colocation-scenario] fluxion log tail for $run_tag:" >&2
     tail -40 "$fluxion_log" 2>/dev/null | sed 's/^/[fluxion] /' >&2 || true
     return 1
   fi
 
   local newest
-  newest=$(ls -td "results/$SCENARIO_NAME/$SCENARIO_NAME"/*/ 2>/dev/null | head -1 || true)
+  newest=$(find_latest_snapshot "$snapshot_search_root" || true)
   if [[ -z "$newest" || "$newest" == "$before" ]]; then
-    echo "[run-colocation-gate] ERROR: no new snapshot dir produced for $label" >&2
+    echo "[colocation-scenario] ERROR: no new snapshot dir produced for $label" >&2
     return 1
   fi
   # Reject INCOMPLETE-marked snapshots up-front so the aggregate
   # evaluator gets clean inputs.
-  if [[ -f "${newest}raw/INCOMPLETE" ]]; then
-    echo "[run-colocation-gate] ERROR: snapshot $newest is marked INCOMPLETE" >&2
-    cat "${newest}raw/INCOMPLETE" >&2 || true
+  if [[ -f "${newest}/raw/INCOMPLETE" ]]; then
+    echo "[colocation-scenario] ERROR: snapshot $newest is marked INCOMPLETE" >&2
+    cat "${newest}/raw/INCOMPLETE" >&2 || true
     return 1
   fi
 
@@ -620,7 +844,7 @@ run_one() {
   # telemetry.jsonl so the evaluator sees both record kinds. Files
   # are per-record NDJSON, so a concat-append is sufficient; both
   # writers already emit "\n"-terminated lines.
-  local snapshot_telemetry="${newest}raw/telemetry.jsonl"
+  local snapshot_telemetry="${newest}/raw/telemetry.jsonl"
   local harvest_count=0
   local allocation_count=0
   if [[ -s "$fluxion_jsonl" ]]; then
@@ -628,7 +852,7 @@ run_one() {
     allocation_count=$(grep -c '"kind":"allocation_snapshot"' "$fluxion_jsonl" 2>/dev/null || echo 0)
     cat "$fluxion_jsonl" >> "$snapshot_telemetry"
   fi
-  echo "[run-colocation-gate] $label: merged $harvest_count harvest_event and $allocation_count allocation_snapshot records into $snapshot_telemetry"
+  echo "[colocation-scenario] $label: merged $harvest_count harvest_event and $allocation_count allocation_snapshot records into $snapshot_telemetry"
 
   # Offline-derive donor_throughput_{pre,during,post},
   # allocation-scaled retained fractions, and post-release recovery
@@ -637,13 +861,13 @@ run_one() {
   # this pre-pass must run before colocation-evaluate sees the snapshot.
   # Fluxion stays control-plane-only — derivation is offline by design.
   if ! "$DERIVE_BIN" "${COLOCATION_TSC_ARGS[@]}" "${newest%/}"; then
-    echo "[run-colocation-gate] ERROR: snapshot-derive failed for $label (snapshot ${newest%/})" >&2
+    echo "[colocation-scenario] ERROR: snapshot-derive failed for $label (snapshot ${newest%/})" >&2
     return 1
   fi
 
   SNAPSHOT_DIRS+=("${newest%/}")
   RUN_LABELS+=("$label")
-  echo "[run-colocation-gate] $label snapshot: ${newest%/}"
+  echo "[colocation-scenario] $label snapshot: ${newest%/}"
 }
 
 for entry in "${SELECTED_RUNS[@]}"; do
@@ -651,18 +875,27 @@ for entry in "${SELECTED_RUNS[@]}"; do
   run_one "$actuation" "$lc_pattern"
 done
 
-# ── 5. aggregate verdict ──────────────────────────────────────────────
+# ── 5. evaluate verdict ───────────────────────────────────────────────
 echo
-echo "[run-colocation-gate] === aggregate colocation-evaluate over ${#SNAPSHOT_DIRS[@]} snapshots ==="
+echo "[colocation-scenario] === colocation-evaluate over ${#SNAPSHOT_DIRS[@]} snapshot(s) ==="
 for i in "${!SNAPSHOT_DIRS[@]}"; do
   echo "  [$i] ${RUN_LABELS[$i]}: ${SNAPSHOT_DIRS[$i]}"
 done
 
 # colocation-evaluate exit code drives the overall gate verdict.
-if "$EVAL_BIN" "${COLOCATION_TSC_ARGS[@]}" --aggregate "${SNAPSHOT_DIRS[@]}"; then
-  echo "[run-colocation-gate] COLOCATION GATE: PASS"
+eval_rc=0
+if [[ "${#SNAPSHOT_DIRS[@]}" -eq 1 ]]; then
+  "$EVAL_BIN" "${COLOCATION_TSC_ARGS[@]}" "${SNAPSHOT_DIRS[0]}" || eval_rc=$?
+else
+  "$EVAL_BIN" "${COLOCATION_TSC_ARGS[@]}" --aggregate "${SNAPSHOT_DIRS[@]}" || eval_rc=$?
+fi
+
+write_summary "$COLOCATION_SUMMARY_ROOT" "${SNAPSHOT_DIRS[@]}"
+
+if [[ "$eval_rc" -eq 0 ]]; then
+  echo "[colocation-scenario] COLOCATION SCENARIO: PASS"
   exit 0
 else
-  echo "[run-colocation-gate] COLOCATION GATE: FAIL" >&2
-  exit 1
+  echo "[colocation-scenario] COLOCATION SCENARIO: FAIL" >&2
+  exit "$eval_rc"
 fi

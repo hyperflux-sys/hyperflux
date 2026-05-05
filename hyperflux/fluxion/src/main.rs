@@ -308,7 +308,7 @@ fn main() {
     // Wire an out-of-process harvest-event sink if the
     // operator requested one via `--telemetry-output`. Mirrors the
     // in-process `FluxionDaemonHandle::spawn_with_harvest_sink` path so
-    // colocation snapshots produced by `scripts/run-colocation-gate.sh` contain
+    // snapshots produced by `scripts/run-colocation-scenario.sh` contain
     // `harvest_event` NDJSON records alongside the `workload_metric`
     // records emitted by the scenario runner.
     if let Some(path) = cli.telemetry_output.as_ref() {

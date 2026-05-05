@@ -187,7 +187,7 @@ fn warmup_grace_blocks_boot_harvests() {
 /// Driving a genuine LC burst (step-function 500 QPS → 8000 QPS → 500 QPS)
 /// requires the `lc_microservice` + `adversarial_donor` ELF binaries from
 /// `eval/scenarios/`.  Those workloads are built and driven by the
-/// `colocation-runner` binary (see `scripts/run-colocation-gate.sh`) — they are
+/// `colocation-runner` binary (see `scripts/run-colocation-scenario.sh`) — they are
 /// **not** available as standalone guest ELFs for a bare `FluxionDaemonHandle`
 /// integration test.
 ///
@@ -201,7 +201,7 @@ fn warmup_grace_blocks_boot_harvests() {
 /// post-warmup-grace.  **Pattern B 30s produces 1 real harvest** consistently,
 /// but that also requires the full scenario runner infrastructure.
 ///
-/// **Authoritative burst regression**: `./scripts/run-colocation-gate.sh full`
+/// **Authoritative burst regression**: `./scripts/run-colocation-scenario.sh full`
 /// (4 × 120-second canonical runs) is where a
 /// harvest at the burst is checked.  The sweep script
 /// `eval/scenarios/scripts/sweep-policy.sh` uses Pattern B + affinity and
@@ -212,7 +212,7 @@ fn warmup_grace_blocks_boot_harvests() {
 #[test]
 #[ignore = "requires lc_microservice + adversarial_donor ELF workloads from eval/scenarios/; \
             bare FluxionDaemonHandle cannot drive the step-function LC burst pattern. \
-            The full gate (scripts/run-colocation-gate.sh full) is the authoritative burst regression. \
+            The full gate (scripts/run-colocation-scenario.sh full) is the authoritative burst regression. \
             See policy_burst_regression.rs doc comment for full rationale."]
 fn burst_window_fires_at_least_one_harvest() {
     // Intended scenario when re-enabled:
