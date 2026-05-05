@@ -50,6 +50,17 @@ build-vmm:
 build-fluxion:
   cd {{ workspace_dir }} && cargo build -p fluxion
 
+# Build Fluxion release binary with the optional repo-local DPDK AF_PACKET backend.
+build-fluxion-dpdk:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if ! {{ workspace_dir }}/scripts/build-dpdk.sh --check >/dev/null 2>&1; then
+    {{ workspace_dir }}/scripts/build-dpdk.sh --build
+  fi
+  DPDK_PKG_CONFIG_PATH="$({{ workspace_dir }}/scripts/build-dpdk.sh --print-pkg-config-path)"
+  cd {{ workspace_dir }}
+  PKG_CONFIG_PATH="${DPDK_PKG_CONFIG_PATH}" cargo build -p fluxion --release --features dpdk-net
+
 # Verify the repo-local DPDK build used by Fluxion's optional dpdk-net feature.
 dpdk-check:
   {{ workspace_dir }}/scripts/build-dpdk.sh --check
