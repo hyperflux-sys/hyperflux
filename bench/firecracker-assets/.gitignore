@@ -1,0 +1,7 @@
+*
+!.gitignore
+!download-kernel.sh
+!README.md
+!bin/
+!bin/.gitkeep
+!build-firecracker.sh

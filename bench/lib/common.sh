@@ -34,15 +34,31 @@ bench_hfctl_bin() {
 # TSC / timing helpers
 # ---------------------------------------------------------------------------
 
-# detect_tsc_khz: read TSC frequency from sysfs, print kHz, exit 1 if missing.
+# detect_tsc_khz: query Fluxion's calibrated host TSC frequency, print kHz,
+# exit 1 if missing. Fluxion calibrates this once at startup and threads the
+# value into all VM configs, so this is the benchmark conversion ground truth.
 detect_tsc_khz() {
-    local sysfs_path="/sys/devices/system/cpu/cpu0/tsc_freq_khz"
-    if [[ ! -r "${sysfs_path}" ]]; then
-        printf '[bench][error] cannot read TSC frequency from %s\n' "${sysfs_path}" >&2
-        printf '[bench][error] ensure kflux module is loaded and kernel exposes tsc_freq_khz\n' >&2
+    local hf_ctl
+    hf_ctl="$(bench_hfctl_bin)"
+    if [[ ! -x "${hf_ctl}" ]]; then
+        printf '[bench][error] hf-ctl not found or not executable at %s\n' "${hf_ctl}" >&2
+        printf '[bench][error] build hf-ctl before detecting Fluxion TSC frequency\n' >&2
         return 1
     fi
-    cat "${sysfs_path}"
+
+    local freq_hz
+    if ! freq_hz="$("${hf_ctl}" --socket "${FLUXION_SOCKET}" tsc-freq 2>/dev/null)"; then
+        printf '[bench][error] failed to query Fluxion calibrated TSC via hf-ctl tsc-freq\n' >&2
+        printf '[bench][error] ensure Fluxion is running and socket is %s\n' "${FLUXION_SOCKET}" >&2
+        return 1
+    fi
+    freq_hz="$(printf '%s\n' "${freq_hz}" | tail -n1)"
+    if [[ ! "${freq_hz}" =~ ^[0-9]+$ || "${freq_hz}" -le 0 ]]; then
+        printf '[bench][error] invalid Fluxion host_tsc_freq_hz: %s\n' "${freq_hz}" >&2
+        return 1
+    fi
+
+    printf '%s\n' "$(((freq_hz + 500) / 1000))"
 }
 
 # cycles_to_ns CYCLES TSC_KHZ

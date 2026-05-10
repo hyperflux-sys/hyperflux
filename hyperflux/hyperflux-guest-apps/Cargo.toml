@@ -4,9 +4,7 @@ exclude = [
     "rdtsc_trap_probe",
     "startup_latency_probe",
     "uthread_spawn_probe_common",
-    "uthread_spawn_probe_cold",
-    "uthread_spawn_probe_warm_fast",
-    "uthread_spawn_probe_warm_slow",
+    "uthread_spawn_probe",
 ]
 
 [package]

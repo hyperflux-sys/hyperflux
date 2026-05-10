@@ -1,10 +1,11 @@
 # hyperflux benchmarks
 
-End-to-end latency and throughput benchmarks for the hyperflux/fluxion VM stack.
+End-to-end latency and throughput benchmarks for the hyperflux/fluxion VM stack,
+plus host-side comparator benchmarks used to interpret FluxOS measurements.
 
 ## Self-contained execution
 
-Each benchmark script handles its own setup and teardown:
+VM-stack benchmark scripts handle their own setup and teardown:
 
 1. **Builds** all required binaries (fluxion, hf-ctl, guest probes)
 2. **Loads** the kflux kernel module if not already present
@@ -14,6 +15,8 @@ Each benchmark script handles its own setup and teardown:
 
 This requires `sudo` for kflux and fluxion. Set `SKIP_BUILD=1` or `SKIP_SETUP=1`
 to skip individual phases if you already have binaries built or infrastructure running.
+Host-side comparator benchmarks do not start Fluxion or load kFlux; they build
+and run their local benchmark program directly.
 
 All scripts source `bench/lib/common.sh` for shared setup, teardown, and statistics helpers.
 Startup-oriented scripts also validate the warm-pool mode of any already-running
@@ -28,7 +31,32 @@ wrong mode.
 | [`vm-warm-startup/`](vm-warm-startup/README.md) | Warm-path startup latency with default lazy memory and pre-warmed VM shells |
 | [`core-realloc/`](core-realloc/README.md) | Latency to reallocate vCPUs across VMs under the orchestrator |
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
-| [`uthread-spawn/`](uthread-spawn/README.md) | uThread spawn latency under cold/warm-fast/warm-slow tcache states (single vCPU) |
+| [`hyperflux-uthread-spawn/`](hyperflux-uthread-spawn/README.md) | HyperFlux uThread spawn latency for warmed steady-state and zero-warmup first-N paths (single vCPU) |
+| [`thread-spawn/`](thread-spawn/README.md) | Canonical pthread, Go, and Tokio lifecycle comparators across host, Docker, QEMU/KVM, and Firecracker |
+| [`pthread-create-join/`](pthread-create-join/README.md) | Compatibility wrapper for the pthread host comparator |
+| [`go-goroutine-spawn/`](go-goroutine-spawn/README.md) | Compatibility wrapper for the Go host comparator |
+| [`tokio-task-spawn/`](tokio-task-spawn/README.md) | Compatibility wrapper for the Tokio host comparator |
+
+## Thread-spawn comparator units
+
+The canonical `thread-spawn` comparator suite writes `UNIT=ns` in
+`metadata.env`, and its `aggregated.csv` values are nanoseconds. Leaf outputs
+preserve the older per-benchmark schema, while the suite-level CSV adds
+`environment,runtime,...,unit`.
+
+`hyperflux-uthread-spawn` writes nanoseconds in `aggregated.csv`, matching the
+thread-spawn comparator suite. It also preserves the guest probe's raw
+TSC-cycle values in `aggregated_cycles.csv`. The conversion is:
+
+```text
+ns = cycles * 1,000,000 / host_tsc_khz
+```
+
+`bench/hyperflux-uthread-spawn/run.sh` queries Fluxion's calibrated startup
+value through `hf-ctl tsc-freq` and records it as `TSC_KHZ`,
+`HOST_TSC_KHZ`, and `HOST_TSC_FREQ_HZ` in `metadata.env`. The helper
+`bench/thread-spawn/compare-hyperflux.sh` accepts both older cycle-valued
+HyperFlux runs and newer nanosecond-valued runs.
 
 ## Running a benchmark
 
@@ -39,15 +67,16 @@ cd /path/to/hyperflux
 ITERATIONS=200 MEMORY_MB=64 bench/vm-startup/run.sh
 ```
 
-Raw results are saved to `results/vm-startup/<timestamp>/` when the `results/` directory exists.
+Raw results are saved to `results/<benchmark>/<timestamp>/`.
 
 ## Adding a new benchmark
 
 1. Create `bench/<name>/` with `run.sh` and `README.md`.
 2. Source `../lib/common.sh` at the top of `run.sh`.
-3. Add `trap bench_cleanup EXIT` for automatic teardown.
-4. Call `ensure_kflux` and `ensure_fluxion` (auto-build, auto-start) or the
-   check-only `require_kflux`/`require_fluxion` variants.
+3. Add `trap bench_cleanup EXIT` for automatic teardown if the script starts
+   kFlux or Fluxion.
+4. Call `ensure_kflux` and `ensure_fluxion` only for VM-stack benchmarks; host
+   comparators should avoid privileged setup.
 5. Use `build_cargo_binary` / `build_guest_binary` for build phases.
 6. Use `compute_stats` to summarise raw nanosecond values at the end.
 7. Document what the benchmark measures and how to interpret results in `README.md`.

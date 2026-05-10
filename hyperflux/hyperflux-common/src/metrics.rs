@@ -31,6 +31,17 @@ pub const PROBE_SPAWN_JOIN_RT_P99: u16 = PROBE_APP_BASE + 0x0E;
 pub const PROBE_SPAWN_JOIN_RT_MAX: u16 = PROBE_APP_BASE + 0x0F;
 pub const PROBE_SPAWN_TCACHE_STATE_FAIL: u16 = PROBE_APP_BASE + 0x10;
 pub const PROBE_SPAWN_NO_RDTSCP: u16 = PROBE_APP_BASE + 0x11;
+pub const PROBE_SPAWN_DONE: u16 = PROBE_APP_BASE + 0x12;
+
+pub const PROBE_SPAWN_TCACHE_INITIAL: u16 = PROBE_APP_BASE + 0x13;
+pub const PROBE_SPAWN_TCACHE_AFTER_PREP: u16 = PROBE_APP_BASE + 0x14;
+pub const PROBE_SPAWN_TCACHE_AFTER_WARMUP: u16 = PROBE_APP_BASE + 0x15;
+pub const PROBE_SPAWN_TCACHE_AFTER_MEASURE: u16 = PROBE_APP_BASE + 0x16;
+
+pub const PROBE_SPAWN_FIRST_N_COUNT: usize = 32;
+pub const PROBE_SPAWN_FIRST_N_CALL_BASE: u16 = PROBE_APP_BASE + 0x20;
+pub const PROBE_SPAWN_FIRST_N_TO_ENTRY_BASE: u16 = PROBE_APP_BASE + 0x40;
+pub const PROBE_SPAWN_FIRST_N_JOIN_RT_BASE: u16 = PROBE_APP_BASE + 0x60;
 
 #[inline]
 pub fn guest_tsc_to_host_ns(guest_tsc: u64, tsc_offset: i64, host_tsc_khz: u64) -> u64 {
@@ -62,8 +73,6 @@ pub struct ResolvedProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-
     #[test]
     fn test_tsc_conversion_basic() {
         assert_eq!(guest_tsc_to_host_ns(1_000_000, 0, 3_200_000), 312_500);
@@ -85,7 +94,8 @@ mod tests {
 
     #[test]
     fn test_spawn_probe_ids_unique() {
-        let ids: HashSet<u16> = [
+        let mut ids = std::collections::HashSet::new();
+        for id in [
             PROBE_SPAWN_BASELINE_OVERHEAD,
             PROBE_SPAWN_CALL_MIN,
             PROBE_SPAWN_CALL_P50,
@@ -104,10 +114,26 @@ mod tests {
             PROBE_SPAWN_JOIN_RT_MAX,
             PROBE_SPAWN_TCACHE_STATE_FAIL,
             PROBE_SPAWN_NO_RDTSCP,
-        ]
-        .iter()
-        .cloned()
-        .collect();
-        assert_eq!(ids.len(), 18, "All PROBE_SPAWN_* IDs must be unique");
+            PROBE_SPAWN_DONE,
+            PROBE_SPAWN_TCACHE_INITIAL,
+            PROBE_SPAWN_TCACHE_AFTER_PREP,
+            PROBE_SPAWN_TCACHE_AFTER_WARMUP,
+            PROBE_SPAWN_TCACHE_AFTER_MEASURE,
+        ] {
+            assert!(ids.insert(id), "duplicate PROBE_SPAWN_* id: {id:#x}");
+        }
+
+        for base in [
+            PROBE_SPAWN_FIRST_N_CALL_BASE,
+            PROBE_SPAWN_FIRST_N_TO_ENTRY_BASE,
+            PROBE_SPAWN_FIRST_N_JOIN_RT_BASE,
+        ] {
+            for sample in 0..PROBE_SPAWN_FIRST_N_COUNT {
+                let id = base + sample as u16;
+                assert!(ids.insert(id), "duplicate first-N probe id: {id:#x}");
+            }
+        }
+
+        assert_eq!(ids.len(), 119, "All PROBE_SPAWN_* IDs must be unique");
     }
 }
