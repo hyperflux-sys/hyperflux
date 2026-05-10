@@ -3672,6 +3672,12 @@ impl Dataplane {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_poll_pending_kflux_grants(&mut self) {
+        self.poll_pending_kflux_grants();
+    }
+
     #[doc(hidden)]
     pub fn retry_pending_donor_restores(&mut self) {
         let mut idx = 0;

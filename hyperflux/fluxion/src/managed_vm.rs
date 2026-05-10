@@ -383,7 +383,7 @@ impl ManagedVm {
     ///
     /// The VM memory is reset for the new config and vCPU registers are
     /// restored to the golden long-mode baseline. Threads are not yet
-    /// started — `boot()` / `boot_with_pinned_cores()` must be called next.
+    /// started — `boot()` must be called next.
     pub fn from_warm_shell(
         id: VmId,
         mut shell: WarmVmShell,
@@ -552,7 +552,7 @@ impl ManagedVm {
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
     ) -> hyperflux_vmm::Result<()> {
-        self.boot_internal(elf_path, kflux, &[])
+        self.boot_internal(elf_path, kflux)
     }
 
     pub fn set_boot_config(
@@ -565,30 +565,10 @@ impl ManagedVm {
         self.vm.set_boot_config(args, env, Vec::new())
     }
 
-    /// Load an ELF binary, boot the VM, and pin the given vCPUs to
-    /// physical cores **before** any guest code executes.
-    ///
-    /// `boot_pins` is a slice of `(vcpu_id, core_id)` pairs. A barrier
-    /// inside `spawn_vcpu_threads` guarantees that every vCPU thread has
-    /// reported its TID before any thread enters `KVM_RUN`. When kFlux is
-    /// available, cold threads first attach via `KFLUX_IOC_START` and the
-    /// host waits for the parked waiter state before issuing the initial
-    /// core grants. The non-kFlux cold path still falls back to
-    /// `sched_setaffinity`.
-    pub fn boot_with_pinned_cores(
-        &mut self,
-        elf_path: &Path,
-        kflux: Option<Arc<KfluxHandle>>,
-        boot_pins: &[(usize, usize)],
-    ) -> hyperflux_vmm::Result<()> {
-        self.boot_internal(elf_path, kflux, boot_pins)
-    }
-
     fn boot_internal(
         &mut self,
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
-        boot_pins: &[(usize, usize)],
     ) -> hyperflux_vmm::Result<()> {
         self.startup_timestamps.clear_boot_timestamps();
         self.startup_timestamps.boot_started_tsc = host_tsc_now_fence();
@@ -618,18 +598,6 @@ impl ManagedVm {
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
         self.control = Arc::new(vm_control);
         self.kflux = kflux;
-        let cold_kflux_boot = self.kflux.is_some() && self.persistent_threads.is_empty();
-        for &(vcpu_id, core_id) in boot_pins {
-            if cold_kflux_boot {
-                self.control.wake_on_core(vcpu_id, core_id).map_err(|error| {
-                    hyperflux_vmm::Error::InvalidConfig(format!(
-                        "cold kFlux bootstrap: failed to stage vCPU {vcpu_id} on core {core_id}: {error:?}"
-                    ))
-                })?;
-            } else {
-                self.control.activate_on_core(vcpu_id, core_id);
-            }
-        }
 
         // Spawn vCPU threads. The cold kFlux path attaches each thread into
         // the kernel waiter state before the first KVM_RUN; the fallback path
@@ -637,9 +605,9 @@ impl ManagedVm {
         // code before the scheduler's first grant.
         let guest_admit_tsc = {
             if !self.persistent_threads.is_empty() {
-                self.boot_warm(boot_pins)
+                self.boot_warm()
             } else {
-                self.spawn_vcpu_threads(boot_pins)
+                self.spawn_vcpu_threads()
             }
         };
         let guest_admit_tsc = match guest_admit_tsc {
@@ -670,31 +638,19 @@ impl ManagedVm {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn boot_with_active_vcpus(
-        &mut self,
-        elf_path: &Path,
-        kflux: Option<Arc<KfluxHandle>>,
-        active_vcpus: &[(usize, usize)],
-    ) -> hyperflux_vmm::Result<()> {
-        self.boot_internal(elf_path, kflux, active_vcpus)
-    }
-
     /// Spawn a thread per vCPU, mirroring the existing `Vm::run()` pattern
     /// but without blocking — threads run detached and report via shared state.
     ///
-    /// When `boot_pins` is non-empty a [Barrier] holds every vCPU thread
-    /// **before** its first `KVM_RUN` call, giving the main thread a
-    /// chance to `sched_setaffinity` (or kFlux-activate) the initial
-    /// vCPUs on their assigned cores.  Once all threads are pinned the
-    /// barrier is released and guest execution begins.
-    fn spawn_vcpu_threads(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<u64> {
+    /// A [Barrier] holds every cold vCPU thread until all TIDs are known.
+    /// Threads then arm the backend-specific scheduler admission boundary:
+    /// kFlux threads enter `KFLUX_IOC_START`; affinity threads wait on a
+    /// host-side admission gate.
+    fn spawn_vcpu_threads(&mut self) -> hyperflux_vmm::Result<u64> {
         let mut vcpus = std::mem::take(&mut self.vm.vcpus);
         let num_vcpus = vcpus.len();
 
         // Use a barrier so every cold thread has published its TID before
-        // the host either grants initial pins or arms zero-core admission.
+        // the host arms zero-core scheduler admission.
         let barrier = Arc::new(std::sync::Barrier::new(num_vcpus + 1));
 
         // Shared state across all vCPU threads
@@ -707,14 +663,9 @@ impl ManagedVm {
         let net = self.vm.net_backend();
         let attached_dir = self.vm.attached_dir().clone();
         let vm_id = self.id;
-        let boot_admitted: Vec<bool> = (0..num_vcpus)
-            .map(|vcpu_id| boot_pins.iter().any(|(id, _)| *id == vcpu_id))
-            .collect();
         self.cold_admission_gates = if self.kflux.is_none() {
-            boot_admitted
-                .iter()
-                .copied()
-                .map(ColdAdmissionGate::new)
+            (0..num_vcpus)
+                .map(|_| ColdAdmissionGate::new(false))
                 .collect()
         } else {
             Vec::new()
@@ -747,10 +698,9 @@ impl ManagedVm {
                     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
                     let _ = tid_tx.send((vcpu_id, tid));
 
-                    // Wait for the main thread to collect all TIDs and
-                    // either grant explicit boot pins or arm zero-core
-                    // scheduler admission. No guest code runs before this
-                    // rendezvous.
+                    // Wait for the main thread to collect all TIDs before
+                    // arming scheduler admission. No guest code runs before
+                    // this rendezvous.
                     barrier.wait();
 
                     if shutdown.load(Ordering::Acquire) {
@@ -859,102 +809,35 @@ impl ManagedVm {
             // publication barrier. Core admission remains scheduler-owned.
             barrier.wait();
 
-            // ── Phase 3: grant the boot-selected cores ──
-            for &(vcpu_id, core_id) in boot_pins {
-                let command =
-                    self.stage_kflux_activation(vcpu_id, core_id, "cold kFlux bootstrap")?;
-                self.wait_for_kflux_grant_complete(command, "cold kFlux bootstrap")?;
-                if !self.control.complete_backend_wake(vcpu_id)
-                    && !matches!(self.control.vcpu_state(vcpu_id), VcpuState::Active(_))
-                {
-                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                        "cold kFlux bootstrap: grant completed for vCPU {vcpu_id} on core {core_id}, but control state stayed {:?}",
-                        self.control.vcpu_state(vcpu_id)
-                    )));
-                }
-            }
-
             debug!(
                 vm_id = self.id,
                 tids = ?self.vcpu_tids,
-                boot_pins = boot_pins.len(),
-                "vCPU threads attached to kFlux and boot grants applied"
+                "vCPU threads attached to kFlux for scheduler admission"
             );
 
-            let guest_admit_tsc = if boot_pins.is_empty() {
-                0
-            } else {
-                host_tsc_now_fence()
-            };
-            return Ok(guest_admit_tsc);
-        }
-
-        // ── Phase 2: pin boot-assigned cores (threads are guaranteed alive) ──
-        //
-        // Cold-start vCPU threads have not yet entered the explicit-wake /
-        // kFlux parked-waiter path, so `kflux.activate()` is the wrong
-        // primitive here: it can stage a command, but it cannot establish the
-        // local `running_task` ownership that later self-dispatch relies on.
-        // Bootstrap pinning must therefore use `sched_setaffinity` directly.
-        for &(vcpu_id, core_id) in boot_pins {
-            let tid = self.vcpu_tids[vcpu_id];
-            if tid > 0 {
-                if !Self::pin_tid_to_core(tid, core_id) {
-                    warn!(
-                        vm_id = self.id,
-                        vcpu_id,
-                        core_id,
-                        tid,
-                        "explicit boot pinning failed; vCPU will start unpinned"
-                    );
-                }
-            }
+            return Ok(0);
         }
 
         debug!(
             vm_id = self.id,
             tids = ?self.vcpu_tids,
-            boot_pins = boot_pins.len(),
-            "vCPU threads spawned and boot pins applied"
+            "vCPU threads spawned and armed for scheduler admission"
         );
 
-        // ── Phase 3: release all vCPU threads to enter KVM_RUN ──
+        // ── Phase 2: release all vCPU threads to wait for scheduler admission ──
         barrier.wait();
 
-        let guest_admit_tsc = if boot_pins.is_empty() {
-            0
-        } else {
-            host_tsc_now_fence()
-        };
-        Ok(guest_admit_tsc)
+        Ok(0)
     }
 
-    /// Boot a warm-origin VM by waking its persistent vCPU threads.
+    /// Arm a warm-origin VM for scheduler-owned admission.
     ///
-    /// Instead of spawning new threads, updates the shared state that
-    /// persistent threads read, resets vCPU registers, wakes threads via
-    /// condvar, collects TIDs, and applies boot pins.
-    fn boot_warm(&mut self, boot_pins: &[(usize, usize)]) -> hyperflux_vmm::Result<u64> {
-        let wake_targets: Vec<(usize, Option<usize>)> = if boot_pins.is_empty() {
-            // A zero-core boot leaves the VM fully armed but dormant. The
-            // scheduler admits the first vCPU later via the normal wake path.
-            Vec::new()
-        } else {
-            boot_pins
-                .iter()
-                .map(|&(vcpu_id, core_id)| (vcpu_id, Some(core_id)))
-                .collect()
-        };
-        let num_vcpus = wake_targets.len();
+    /// Instead of spawning new threads, this updates the shared state that
+    /// persistent threads read when the dataplane later wakes them. No
+    /// persistent thread enters guest execution during boot.
+    fn boot_warm(&mut self) -> hyperflux_vmm::Result<u64> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<usize>();
-        let (dormant_ready_tx, dormant_ready_rx) = std::sync::mpsc::channel::<usize>();
-        drop(dormant_ready_rx);
-
-        let boot_barrier = if self.kflux.is_none() && !wake_targets.is_empty() {
-            Some(Arc::new(std::sync::Barrier::new(num_vcpus + 1)))
-        } else {
-            None
-        };
+        drop(ready_rx);
 
         let reset_state = self
             .warm_reset_state
@@ -969,9 +852,6 @@ impl ManagedVm {
             let stack_offset = (vcpu_id as u64) * hyperflux_common::VCPU_BOOT_STACK_SIZE;
             let vcpu_stack_top = hyperflux_common::STACK_TOP - stack_offset;
             let thread = &self.persistent_threads[vcpu_id];
-            let participates_in_initial_boot = wake_targets
-                .iter()
-                .any(|(wake_vcpu_id, _)| *wake_vcpu_id == vcpu_id);
 
             *thread.shared_state.lock().unwrap() = Some(SharedVcpuState {
                 vm_id: self.id,
@@ -982,16 +862,7 @@ impl ManagedVm {
                 attached_dir: self.vm.attached_dir().clone(),
                 kflux: self.kflux.clone(),
                 forced_preemption: self.forced_preemption.clone(),
-                ready_tx: if participates_in_initial_boot {
-                    ready_tx.clone()
-                } else {
-                    dormant_ready_tx.clone()
-                },
-                boot_barrier: if participates_in_initial_boot {
-                    boot_barrier.clone()
-                } else {
-                    None
-                },
+                ready_tx: ready_tx.clone(),
                 reset_state: reset_state.clone(),
                 entry_point,
                 vcpu_stack_top,
@@ -1000,89 +871,20 @@ impl ManagedVm {
         }
         drop(ready_tx);
 
-        for &(vcpu_id, core) in &wake_targets {
-            let thread = &self.persistent_threads[vcpu_id];
-            thread.wake(core, "warm boot")?;
-        }
-
         self.vcpu_tids = self
             .persistent_threads
             .iter()
             .take(self.config.num_vcpus)
             .map(|thread| thread.tid)
             .collect();
-        for _ in 0..num_vcpus {
-            let vcpu_id = ready_rx.recv().map_err(|_| {
-                hyperflux_vmm::Error::InvalidConfig(
-                    "vCPU thread failed to send ready signal — reset_state.apply() may have failed"
-                        .into(),
-                )
-            })?;
-            let tid = self.persistent_threads[vcpu_id].tid;
-            if vcpu_id < self.vcpu_tids.len() {
-                self.vcpu_tids[vcpu_id] = tid;
-            }
-        }
-        let mut guest_admit_tsc = if self.kflux.is_some() && !wake_targets.is_empty() {
-            host_tsc_now_fence()
-        } else {
-            0
-        };
-
-        if let Some(ref barrier) = boot_barrier {
-            for &(vcpu_id, core_id) in boot_pins {
-                let tid = self.vcpu_tids[vcpu_id];
-                if tid > 0 {
-                    unsafe {
-                        let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
-                        libc::CPU_ZERO(&mut cpuset);
-                        libc::CPU_SET(core_id, &mut cpuset);
-                        let ret = libc::sched_setaffinity(
-                            tid as libc::pid_t,
-                            std::mem::size_of::<libc::cpu_set_t>(),
-                            &cpuset,
-                        );
-                        if ret != 0 {
-                            warn!(
-                                vm_id = self.id,
-                                vcpu_id,
-                                core_id,
-                                tid,
-                                error = %std::io::Error::last_os_error(),
-                                "condvar explicit boot sched_setaffinity failed"
-                            );
-                        }
-                    }
-                }
-            }
-            barrier.wait();
-            guest_admit_tsc = host_tsc_now_fence();
-
-            // The boot barrier is only valid for the initial host-orchestrated
-            // entry into KVM_RUN. Persistent threads may later be woken again
-            // after parking or guest-driven dormancy; those later wakes must not
-            // inherit the original barrier or the thread can deadlock waiting
-            // for a host participant that no longer exists.
-            for &(vcpu_id, _) in &wake_targets {
-                if let Some(state) = self.persistent_threads[vcpu_id]
-                    .shared_state
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                {
-                    state.boot_barrier = None;
-                }
-            }
-        }
 
         debug!(
             vm_id = self.id,
             tids = ?self.vcpu_tids,
-            boot_pins = boot_pins.len(),
-            "Persistent vCPU threads woken for warm boot"
+            "Persistent vCPU threads armed for scheduler admission"
         );
 
-        Ok(guest_admit_tsc)
+        Ok(0)
     }
 
     pub(crate) fn has_persistent_thread(&self, vcpu_id: usize) -> bool {
@@ -1347,7 +1149,7 @@ impl ManagedVm {
                 warn!(
                     tid, core_id,
                     error = %std::io::Error::last_os_error(),
-                    "explicit boot sched_setaffinity failed"
+                    "vCPU sched_setaffinity failed"
                 );
                 return false;
             }
@@ -2018,20 +1820,6 @@ impl ManagedVm {
         self.persistent_threads
             .get(vcpu_id)
             .map(|thread| thread.wake_generation.load(Ordering::Acquire))
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn test_persistent_boot_barrier_present(&self, vcpu_id: usize) -> Option<bool> {
-        self.persistent_threads.get(vcpu_id).map(|thread| {
-            thread
-                .shared_state
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|state| state.boot_barrier.as_ref())
-                .is_some()
-        })
     }
 }
 

@@ -188,6 +188,25 @@ const PACKET_MAX_SHARDS: usize = PACKET_RUNTIME_MAX_LANES;
 const PACKET_SHARD_INGRESS_CAP: usize = 512;
 const PACKET_RX_DISPATCH_BUDGET: usize = NET_DESC_RING_LEN as usize;
 const PACKET_HANDLE_LOCAL_BITS: u32 = 24;
+
+const fn packet_per_shard_listen_backlog(backlog: usize, shard_count: usize) -> usize {
+    let shard_count = if shard_count == 0 { 1 } else { shard_count };
+    let capped = if backlog == 0 {
+        1
+    } else if backlog > PACKET_LISTEN_BACKLOG_CAP {
+        PACKET_LISTEN_BACKLOG_CAP
+    } else {
+        backlog
+    };
+    let per_shard = capped.div_ceil(shard_count);
+    if per_shard == 0 { 1 } else { per_shard }
+}
+
+const _: () = assert!(packet_per_shard_listen_backlog(4096, 8) == 8);
+const _: () = assert!(packet_per_shard_listen_backlog(4096, 8) * 8 == PACKET_LISTEN_BACKLOG_CAP);
+const _: () = assert!(packet_per_shard_listen_backlog(8, 8) == 1);
+const _: () = assert!(packet_per_shard_listen_backlog(0, 8) == 1);
+const _: () = assert!(packet_per_shard_listen_backlog(4096, 1) == 64);
 const PACKET_HANDLE_LOCAL_MASK: u32 = (1u32 << PACKET_HANDLE_LOCAL_BITS) - 1;
 
 struct SharedMemRxToken {
@@ -1226,10 +1245,7 @@ impl PacketRuntime {
     fn listen(&mut self, port: u16, backlog: usize) -> Result<u32, NetError> {
         let listener_id = self.next_listener_id;
         self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
-        let per_shard_backlog = backlog
-            .max(1)
-            .div_ceil(self.shard_count)
-            .min(PACKET_LISTEN_BACKLOG_CAP);
+        let per_shard_backlog = packet_per_shard_listen_backlog(backlog, self.shard_count);
         let mut local_ids = Vec::with_capacity(self.shard_count);
         for shard_id in 0..self.shard_count {
             match self.shards[shard_id].listen(port, per_shard_backlog) {

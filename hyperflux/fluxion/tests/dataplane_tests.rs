@@ -718,6 +718,67 @@ fn wait_for_live_transfer_decision(
     }
 }
 
+fn boot_zero_core_vm(
+    id: VmId,
+    config: VmConfig,
+    priority: VmPriorityClass,
+    elf_path: &Path,
+    kflux: Option<Arc<KfluxHandle>>,
+) -> ManagedVm {
+    let mut vm = ManagedVm::new_with_priority(id, config, priority).expect("create managed vm");
+    vm.boot(elf_path, kflux).expect("boot managed vm");
+    vm
+}
+
+fn boot_and_admit_single_vm(
+    id: VmId,
+    config: VmConfig,
+    priority: VmPriorityClass,
+    elf_path: &Path,
+    kflux: Option<Arc<KfluxHandle>>,
+    vm_cores: Vec<usize>,
+    active_vcpus: &[(usize, usize)],
+) -> ManagedVm {
+    let vm = boot_zero_core_vm(id, config, priority, elf_path, kflux.clone());
+    let mut dataplane = test_dataplane_with_optional_kflux(vm_cores, vec![vm], kflux);
+    admit_initial_vcpus(&mut dataplane, 0, active_vcpus);
+    dataplane.vms.remove(0)
+}
+
+fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &[(usize, usize)]) {
+    for &(vcpu_id, core_id) in active_vcpus {
+        assert!(
+            dataplane.wake_vcpu(vm_idx, vcpu_id, core_id),
+            "failed to admit VM index {vm_idx} vCPU {vcpu_id} on core {core_id}; state={:?}",
+            dataplane.vms[vm_idx].control.vcpu_state(vcpu_id)
+        );
+    }
+
+    if dataplane.kflux.is_some() {
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                dataplane.test_poll_pending_kflux_grants();
+                active_vcpus.iter().all(|&(vcpu_id, _)| {
+                    let state = dataplane.vms[vm_idx].control.vcpu_state(vcpu_id);
+                    let grant_pending = dataplane.pending_kflux_grants.iter().any(|grant| {
+                        grant.vm_id == dataplane.vms[vm_idx].id && grant.vcpu_id == vcpu_id
+                    });
+                    !grant_pending
+                        && !matches!(state, VcpuState::Dormant | VcpuState::Activating(_))
+                })
+            }),
+            "timed out admitting kFlux vCPUs {:?}; states={:?}; pending={:?}; serial='{}'",
+            active_vcpus,
+            active_vcpus
+                .iter()
+                .map(|&(vcpu_id, _)| dataplane.vms[vm_idx].control.vcpu_state(vcpu_id))
+                .collect::<Vec<_>>(),
+            dataplane.pending_kflux_grants,
+            serial_text(&dataplane.vms[vm_idx])
+        );
+    }
+}
+
 fn assert_real_kflux_transfer(
     dataplane: &Dataplane,
     kflux: &Arc<KfluxHandle>,
@@ -880,19 +941,23 @@ fn test_actuate_live_affinity_transfer_completes_guest_work() {
         ..VmConfig::default()
     };
 
-    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    donor
-        .boot_with_active_vcpus(&donor_path, None, &[(0, cores[0]), (1, cores[1])])
-        .expect("boot donor vm");
-
-    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
-        .expect("create recipient vm");
-    recipient
-        .boot_with_active_vcpus(&recipient_path, None, &[(0, cores[2]), (1, cores[3])])
-        .expect("boot recipient vm");
-
+    let donor = boot_zero_core_vm(
+        0,
+        config.clone(),
+        VmPriorityClass::BestEffort,
+        &donor_path,
+        None,
+    );
+    let recipient = boot_zero_core_vm(
+        1,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &recipient_path,
+        None,
+    );
     let mut dataplane = test_dataplane(cores.clone(), vec![donor, recipient]);
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0]), (1, cores[1])]);
+    admit_initial_vcpus(&mut dataplane, 1, &[(0, cores[2]), (1, cores[3])]);
     dataplane.orchestrator = Orchestrator::new(OrchestratorConfig {
         queue_delay_grant_threshold_ns: 1,
         queue_delay_reclaim_threshold_ns: 1_000_000,
@@ -992,23 +1057,27 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
         ..VmConfig::default()
     };
 
-    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    donor
-        .boot_with_active_vcpus(&donor_path, Some(kflux.clone()), &[(0, cores[0])])
-        .expect("boot donor vm");
-
-    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
-        .expect("create recipient vm");
-    recipient
-        .boot_with_active_vcpus(&recipient_path, Some(kflux.clone()), &[(0, cores[2])])
-        .expect("boot recipient vm");
-
+    let donor = boot_zero_core_vm(
+        0,
+        config.clone(),
+        VmPriorityClass::BestEffort,
+        &donor_path,
+        Some(kflux.clone()),
+    );
+    let recipient = boot_zero_core_vm(
+        1,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &recipient_path,
+        Some(kflux.clone()),
+    );
     let mut dataplane = test_dataplane_with_optional_kflux(
         cores.clone(),
         vec![donor, recipient],
         Some(kflux.clone()),
     );
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0])]);
+    admit_initial_vcpus(&mut dataplane, 1, &[(0, cores[2])]);
     dataplane.orchestrator = Orchestrator::new(OrchestratorConfig {
         queue_delay_grant_threshold_ns: 1,
         queue_delay_reclaim_threshold_ns: 1_000_000,
@@ -1084,7 +1153,7 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
 }
 
 #[test]
-fn test_live_kflux_cold_boot_bootstraps_selected_vcpu_and_leaves_sibling_parked() {
+fn test_live_kflux_scheduler_admission_bootstraps_selected_vcpu_and_leaves_sibling_parked() {
     install_sigusr1_handler();
 
     let Some(context) = live_kflux_context(2) else {
@@ -1102,22 +1171,27 @@ fn test_live_kflux_cold_boot_bootstraps_selected_vcpu_and_leaves_sibling_parked(
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[(0, cores[0])])
-        .expect("boot donor vm");
+    let mut vm = boot_and_admit_single_vm(
+        0,
+        config,
+        VmPriorityClass::BestEffort,
+        &boot_path,
+        Some(kflux.clone()),
+        cores.clone(),
+        &[(0, cores[0])],
+    );
 
     assert!(
         wait_until(Duration::from_secs(2), || {
             serial_text(&vm).contains("FluxOS booted successfully")
         }),
-        "selected cold-boot vCPU did not complete the guest boot. Serial: '{}'",
+        "scheduler-admitted vCPU did not complete the guest boot. Serial: '{}'",
         serial_text(&vm)
     );
 
     assert!(
         wait_until_tid_parked(&kflux, vm.vcpu_tids[1], Duration::from_secs(2)),
-        "cold-boot live-kFlux sibling vCPU never reached the kernel waiter state. tid={}, serial='{}'",
+        "scheduler-owned live-kFlux sibling vCPU never reached the kernel waiter state. tid={}, serial='{}'",
         vm.vcpu_tids[1],
         serial_text(&vm)
     );
@@ -1144,10 +1218,15 @@ fn test_live_kflux_cold_boot_loaded_donor_builds_seed_backlog() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    vm.boot_with_active_vcpus(&binary, Some(kflux), &[(0, cores[0]), (1, cores[1])])
-        .expect("boot donor vm");
+    let mut vm = boot_and_admit_single_vm(
+        0,
+        config,
+        VmPriorityClass::BestEffort,
+        &binary,
+        Some(kflux),
+        cores.clone(),
+        &[(0, cores[0]), (1, cores[1])],
+    );
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -1183,10 +1262,13 @@ fn test_live_kflux_zero_core_cold_boot_starts_dormant() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
-        .expect("create zero-core vm");
-    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[])
-        .expect("boot zero-core vm");
+    let mut vm = boot_zero_core_vm(
+        0,
+        config,
+        VmPriorityClass::BestEffort,
+        &boot_path,
+        Some(kflux.clone()),
+    );
 
     assert!(
         wait_until_tid_parked(&kflux, vm.vcpu_tids[0], Duration::from_secs(2)),
@@ -1224,10 +1306,15 @@ fn test_live_kflux_pending_grant_completes_when_waiter_enters_park() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
-        .expect("create pending-grant vm");
-    vm.boot_with_active_vcpus(&binary, Some(kflux.clone()), &[(0, cores[0])])
-        .expect("boot pending-grant vm");
+    let mut vm = boot_and_admit_single_vm(
+        0,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &binary,
+        Some(kflux.clone()),
+        cores.clone(),
+        &[(0, cores[0])],
+    );
 
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -1323,10 +1410,13 @@ fn test_live_kflux_shutdown_aborts_never_granted_bootstrap_waiter() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
-        .expect("create shutdown vm");
-    vm.boot_with_active_vcpus(&boot_path, Some(kflux.clone()), &[])
-        .expect("boot shutdown vm");
+    let mut vm = boot_zero_core_vm(
+        0,
+        config,
+        VmPriorityClass::BestEffort,
+        &boot_path,
+        Some(kflux.clone()),
+    );
 
     let tid = vm.vcpu_tids[0];
     assert!(
@@ -1363,19 +1453,23 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
         ..VmConfig::default()
     };
 
-    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    donor
-        .boot_with_active_vcpus(&donor_path, None, &[(0, cores[0]), (1, cores[1])])
-        .expect("boot donor vm");
-
-    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
-        .expect("create recipient vm");
-    recipient
-        .boot_with_active_vcpus(&recipient_path, None, &[(0, cores[2]), (1, cores[3])])
-        .expect("boot recipient vm");
-
+    let donor = boot_zero_core_vm(
+        0,
+        config.clone(),
+        VmPriorityClass::BestEffort,
+        &donor_path,
+        None,
+    );
+    let recipient = boot_zero_core_vm(
+        1,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &recipient_path,
+        None,
+    );
     let mut dataplane = test_dataplane(cores.clone(), vec![donor, recipient]);
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0]), (1, cores[1])]);
+    admit_initial_vcpus(&mut dataplane, 1, &[(0, cores[2]), (1, cores[3])]);
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -1502,31 +1596,27 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
         ..VmConfig::default()
     };
 
-    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    donor
-        .boot_with_active_vcpus(
-            &donor_path,
-            Some(kflux.clone()),
-            &[(0, cores[0]), (1, cores[1])],
-        )
-        .expect("boot donor vm");
-
-    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
-        .expect("create recipient vm");
-    recipient
-        .boot_with_active_vcpus(
-            &recipient_path,
-            Some(kflux.clone()),
-            &[(0, cores[2]), (1, cores[3])],
-        )
-        .expect("boot recipient vm");
-
+    let donor = boot_zero_core_vm(
+        0,
+        config.clone(),
+        VmPriorityClass::BestEffort,
+        &donor_path,
+        Some(kflux.clone()),
+    );
+    let recipient = boot_zero_core_vm(
+        1,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &recipient_path,
+        Some(kflux.clone()),
+    );
     let mut dataplane = test_dataplane_with_optional_kflux(
         cores.clone(),
         vec![donor, recipient],
         Some(kflux.clone()),
     );
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0]), (1, cores[1])]);
+    admit_initial_vcpus(&mut dataplane, 1, &[(0, cores[2]), (1, cores[3])]);
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -1640,12 +1730,9 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
-        .expect("create parked vm");
-    vm.boot_with_active_vcpus(&binary, None, &[(0, cores[0])])
-        .expect("boot parked vm");
-
+    let vm = boot_zero_core_vm(0, config, VmPriorityClass::LatencyCritical, &binary, None);
     let mut dataplane = test_dataplane(cores.clone(), vec![vm]);
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0])]);
 
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -1718,10 +1805,15 @@ fn test_live_kflux_forced_park_requires_explicit_wake_to_resume_progress() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
-        .expect("create parked vm");
-    vm.boot_with_active_vcpus(&binary, Some(kflux.clone()), &[(0, cores[0])])
-        .expect("boot parked vm");
+    let vm = boot_and_admit_single_vm(
+        0,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &binary,
+        Some(kflux.clone()),
+        cores.clone(),
+        &[(0, cores[0])],
+    );
 
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -1787,13 +1879,16 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
-        .expect("create parked vm");
-    vm.boot_with_active_vcpus(&binary, Some(kflux.clone()), &[(0, cores[0])])
-        .expect("boot parked vm");
-
+    let vm = boot_zero_core_vm(
+        0,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &binary,
+        Some(kflux.clone()),
+    );
     let mut dataplane =
         test_dataplane_with_optional_kflux(cores.clone(), vec![vm], Some(kflux.clone()));
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0])]);
 
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -1893,10 +1988,15 @@ fn test_live_kflux_shutdown_releases_active_runner_and_parked_waiter() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::BestEffort)
-        .expect("create mixed-state vm");
-    vm.boot_with_active_vcpus(&binary, Some(kflux), &[(0, cores[0]), (1, cores[1])])
-        .expect("boot mixed-state vm");
+    let mut vm = boot_and_admit_single_vm(
+        0,
+        config,
+        VmPriorityClass::BestEffort,
+        &binary,
+        Some(kflux),
+        cores.clone(),
+        &[(0, cores[0]), (1, cores[1])],
+    );
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -1952,10 +2052,15 @@ fn test_live_kflux_shutdown_aborts_parked_waiter() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
-        .expect("create parked vm");
-    vm.boot_with_active_vcpus(&binary, Some(kflux), &[(0, cores[0])])
-        .expect("boot parked vm");
+    let mut vm = boot_and_admit_single_vm(
+        0,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &binary,
+        Some(kflux),
+        cores.clone(),
+        &[(0, cores[0])],
+    );
 
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -2013,10 +2118,15 @@ fn test_live_kflux_shutdown_before_park_short_circuits_waiter_entry() {
         ..VmConfig::default()
     };
 
-    let mut vm = ManagedVm::new_with_priority(0, config, VmPriorityClass::LatencyCritical)
-        .expect("create shutdown vm");
-    vm.boot_with_active_vcpus(&binary, Some(kflux), &[(0, cores[0])])
-        .expect("boot shutdown vm");
+    let mut vm = boot_and_admit_single_vm(
+        0,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &binary,
+        Some(kflux),
+        cores.clone(),
+        &[(0, cores[0])],
+    );
 
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -2088,19 +2198,23 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
         ..VmConfig::default()
     };
 
-    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    donor
-        .boot_with_active_vcpus(&donor_path, None, &[(0, cores[0]), (1, cores[1])])
-        .expect("boot donor vm");
-
-    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
-        .expect("create recipient vm");
-    recipient
-        .boot_with_active_vcpus(&recipient_path, None, &[(0, cores[2]), (1, cores[3])])
-        .expect("boot recipient vm");
-
+    let donor = boot_zero_core_vm(
+        0,
+        config.clone(),
+        VmPriorityClass::BestEffort,
+        &donor_path,
+        None,
+    );
+    let recipient = boot_zero_core_vm(
+        1,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &recipient_path,
+        None,
+    );
     let mut dataplane = test_dataplane(cores.clone(), vec![donor, recipient]);
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0]), (1, cores[1])]);
+    admit_initial_vcpus(&mut dataplane, 1, &[(0, cores[2]), (1, cores[3])]);
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -2213,31 +2327,27 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
         ..VmConfig::default()
     };
 
-    let mut donor = ManagedVm::new_with_priority(0, config.clone(), VmPriorityClass::BestEffort)
-        .expect("create donor vm");
-    donor
-        .boot_with_active_vcpus(
-            &donor_path,
-            Some(kflux.clone()),
-            &[(0, cores[0]), (1, cores[1])],
-        )
-        .expect("boot donor vm");
-
-    let mut recipient = ManagedVm::new_with_priority(1, config, VmPriorityClass::LatencyCritical)
-        .expect("create recipient vm");
-    recipient
-        .boot_with_active_vcpus(
-            &recipient_path,
-            Some(kflux.clone()),
-            &[(0, cores[2]), (1, cores[3])],
-        )
-        .expect("boot recipient vm");
-
+    let donor = boot_zero_core_vm(
+        0,
+        config.clone(),
+        VmPriorityClass::BestEffort,
+        &donor_path,
+        Some(kflux.clone()),
+    );
+    let recipient = boot_zero_core_vm(
+        1,
+        config,
+        VmPriorityClass::LatencyCritical,
+        &recipient_path,
+        Some(kflux.clone()),
+    );
     let mut dataplane = test_dataplane_with_optional_kflux(
         cores.clone(),
         vec![donor, recipient],
         Some(kflux.clone()),
     );
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0]), (1, cores[1])]);
+    admit_initial_vcpus(&mut dataplane, 1, &[(0, cores[2]), (1, cores[3])]);
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -2486,11 +2596,6 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
     );
     assert!(boot.success, "warm boot failed: {:?}", boot.message);
     assert_eq!(dataplane.vms[0].status, VmStatus::BootPending);
-    assert_eq!(
-        dataplane.vms[0].test_persistent_boot_barrier_present(0),
-        Some(false),
-        "zero-core warm boot should arm persistent threads without an initial boot barrier"
-    );
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(0),
         VcpuState::Dormant,

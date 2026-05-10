@@ -91,7 +91,6 @@ pub struct SharedVcpuState {
     pub kflux: Option<Arc<KfluxHandle>>,
     pub forced_preemption: Arc<ForcedPreemption>,
     pub ready_tx: std::sync::mpsc::Sender<usize>,
-    pub boot_barrier: Option<Arc<Barrier>>,
     /// Golden register state to apply before entering KVM_RUN.
     pub reset_state: VcpuResetState,
     /// Guest entry point address.
@@ -331,7 +330,6 @@ fn persistent_vcpu_loop(
                 kflux: s.kflux.clone(),
                 forced_preemption: s.forced_preemption.clone(),
                 ready_tx: s.ready_tx.clone(),
-                boot_barrier: s.boot_barrier.clone(),
                 reset_state: s.reset_state.clone(),
                 entry_point: s.entry_point,
                 vcpu_stack_top: s.vcpu_stack_top,
@@ -354,10 +352,6 @@ fn persistent_vcpu_loop(
                 park_signal.store(false, Ordering::Release);
 
                 let _ = state.ready_tx.send(vcpu.id());
-
-                if let Some(barrier) = &state.boot_barrier {
-                    barrier.wait();
-                }
 
                 // RUN: enter KVM_RUN loop. Returns when park_signal or shutdown is set.
                 ManagedVm::vcpu_thread_main(
