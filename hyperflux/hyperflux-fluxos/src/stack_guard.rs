@@ -3,7 +3,13 @@ use core::ptr;
 
 use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PAGE_SIZE, PML4_ADDR, PTE_ADDR_MASK};
 
-pub unsafe fn set_page_not_present(vaddr: usize) -> Result<(), ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePresenceChange {
+    Changed,
+    Unchanged,
+}
+
+pub unsafe fn ensure_page_not_present(vaddr: usize) -> Result<PagePresenceChange, ()> {
     if (vaddr & (PAGE_SIZE - 1)) != 0 {
         return Err(());
     }
@@ -40,11 +46,15 @@ pub unsafe fn set_page_not_present(vaddr: usize) -> Result<(), ()> {
     let pt_base = (pde & PTE_ADDR_MASK) as usize;
     let pte_ptr = (pt_base + pt_idx * core::mem::size_of::<u64>()) as *mut u64;
     let pte = unsafe { ptr::read_volatile(pte_ptr) };
+    if (pte & PAGE_PRESENT) == 0 {
+        return Ok(PagePresenceChange::Unchanged);
+    }
+
     unsafe { ptr::write_volatile(pte_ptr, pte & !PAGE_PRESENT) };
 
     unsafe {
         asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
     }
 
-    Ok(())
+    Ok(PagePresenceChange::Changed)
 }

@@ -8,7 +8,12 @@ use hyperflux_common::{
     RuntimeCapacitySnapshot,
 };
 
+use crate::percpu::{preempt_is_disabled, rdgsbase};
 use crate::sync::{CancellationToken, Cancelled};
+use crate::tcache::{
+    Tcache, TcacheOps, TcacheShared, tcache_alloc, tcache_alloc_preempt_disabled, tcache_free,
+    tcache_free_preempt_disabled,
+};
 
 pub const THREAD_STACK_SIZE: usize = 128 * 1024;
 const CAPACITY_WAIT_POLL_INTERVAL: Duration = Duration::from_micros(50);
@@ -217,12 +222,35 @@ pub(crate) struct JoinState {
 }
 
 impl JoinState {
-    pub(crate) fn new() -> *mut Self {
-        Box::into_raw(Box::new(Self {
+    fn reset_state() -> Self {
+        Self {
             done: AtomicBool::new(false),
             waiter: AtomicPtr::new(ptr::null_mut()),
             refs: AtomicUsize::new(2),
-        }))
+        }
+    }
+
+    pub(crate) fn alloc() -> *mut Self {
+        let percpu_ptr = rdgsbase();
+        if !percpu_ptr.is_null() {
+            let join_tc = make_join_state_tcache();
+            let percpu = unsafe { &mut *percpu_ptr };
+            let ptr = if preempt_is_disabled() {
+                tcache_alloc_preempt_disabled(&join_tc, &mut percpu.join_state_tcache_local)
+            } else {
+                tcache_alloc(&join_tc, &mut percpu.join_state_tcache_local)
+            };
+            if !ptr.is_null() {
+                unsafe { ptr::write(ptr, Self::reset_state()) };
+                return ptr;
+            }
+        }
+
+        Box::into_raw(Box::new(Self::reset_state()))
+    }
+
+    pub(crate) fn new() -> *mut Self {
+        Self::alloc()
     }
 
     pub(crate) unsafe fn mark_done(ptr: *mut Self) {
@@ -275,9 +303,54 @@ impl JoinState {
         }
         let state = unsafe { &*ptr };
         if state.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
-            drop(unsafe { Box::from_raw(ptr) });
+            unsafe { Self::free(ptr) };
         }
     }
+
+    unsafe fn free(ptr: *mut Self) {
+        let percpu_ptr = rdgsbase();
+        if !percpu_ptr.is_null() {
+            let join_tc = make_join_state_tcache();
+            let percpu = unsafe { &mut *percpu_ptr };
+            if preempt_is_disabled() {
+                tcache_free_preempt_disabled(&join_tc, &mut percpu.join_state_tcache_local, ptr);
+            } else {
+                tcache_free(&join_tc, &mut percpu.join_state_tcache_local, ptr);
+            }
+            return;
+        }
+
+        drop(unsafe { Box::from_raw(ptr) });
+    }
+}
+
+pub(crate) struct JoinStateHeapBackend;
+
+impl TcacheOps for JoinStateHeapBackend {
+    fn alloc_batch(&self, count: usize, items: &mut [*mut u8]) -> usize {
+        let mut allocated = 0;
+        for slot in items.iter_mut().take(count) {
+            let ptr = Box::into_raw(Box::new(JoinState::reset_state()));
+            *slot = ptr.cast::<u8>();
+            allocated += 1;
+        }
+        allocated
+    }
+
+    fn free_batch(&self, count: usize, items: &[*mut u8]) {
+        for &ptr in items.iter().take(count) {
+            if !ptr.is_null() {
+                drop(unsafe { Box::from_raw(ptr.cast::<JoinState>()) });
+            }
+        }
+    }
+}
+
+pub(crate) static JOIN_STATE_HEAP_BACKEND: JoinStateHeapBackend = JoinStateHeapBackend;
+pub(crate) static JOIN_STATE_TCACHE_SHARED: TcacheShared = TcacheShared::new();
+
+pub(crate) fn make_join_state_tcache() -> Tcache<'static, JoinState, JoinStateHeapBackend> {
+    Tcache::new(&JOIN_STATE_HEAP_BACKEND, &JOIN_STATE_TCACHE_SHARED)
 }
 
 pub struct ParkTimeoutResult {

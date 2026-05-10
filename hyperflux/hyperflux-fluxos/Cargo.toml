@@ -25,6 +25,7 @@ panic = "abort"
 default = ["alloc-slab"]
 alloc-slab = []
 alloc-buddy = []
+debug = []
 # No-op: allows `--features testing` passed globally by rust-analyzer without error.
 testing = []
 # Cooperative-only ablation. When active, the forced-preempt

@@ -21,10 +21,10 @@ use crate::percpu::{
     take_forced_preempt, this_vcpu_id,
 };
 use crate::slab::{slab_alloc, slab_free};
-use crate::stack_guard::set_page_not_present;
+use crate::stack_guard::ensure_page_not_present;
 use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::sync::SpinLock;
-use crate::tcache::{tcache_alloc, tcache_free};
+use crate::tcache::{tcache_alloc_preempt_disabled, tcache_free_preempt_disabled};
 use crate::thread::{
     JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadBlockReason, ThreadContext,
     ThreadPlacement, ThreadResumeKind, ThreadState, num_configured_vcpus,
@@ -36,12 +36,14 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
 const ASYNC_SAVED_GPR_COUNT: u64 = 15;
+#[cfg(feature = "debug")]
 const THREAD_REGISTRY_CAPACITY: usize = 8192;
 const DEAD_THREAD_QUARANTINE_LEN: usize = 8;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
-// Fatal-path stack ownership diagnostics. This is intentionally maintained in
-// normal builds because scheduler corruption often only appears under live
-// kFlux/adversarial pressure where debug builds change timing too much.
+// Fatal-path stack ownership diagnostics. This registry is compiled only for
+// explicit diagnostic builds so normal benchmark runs do not pay its spawn/free
+// overhead.
+#[cfg(feature = "debug")]
 static THREAD_REGISTRY: [AtomicPtr<Thread>; THREAD_REGISTRY_CAPACITY] =
     [const { AtomicPtr::new(ptr::null_mut()) }; THREAD_REGISTRY_CAPACITY];
 
@@ -869,7 +871,7 @@ impl Scheduler {
         } else {
             let percpu = unsafe { &mut *percpu_ptr };
             let thread_tc = make_thread_tcache();
-            let ptr = tcache_alloc(&thread_tc, &mut percpu.thread_tcache_local);
+            let ptr = tcache_alloc_preempt_disabled(&thread_tc, &mut percpu.thread_tcache_local);
             if ptr.is_null() {
                 return Err(());
             }
@@ -888,9 +890,9 @@ impl Scheduler {
         } else {
             let percpu = unsafe { &mut *percpu_ptr };
             let stack_tc = crate::stack_pool::make_stack_tcache();
-            let usable = tcache_alloc(&stack_tc, &mut percpu.stack_tcache_local);
+            let usable = tcache_alloc_preempt_disabled(&stack_tc, &mut percpu.stack_tcache_local);
             if usable.is_null() {
-                tcache_free(
+                tcache_free_preempt_disabled(
                     &make_thread_tcache(),
                     &mut percpu.thread_tcache_local,
                     thread,
@@ -900,17 +902,17 @@ impl Scheduler {
             unsafe { usable.cast::<u8>().sub(PAGE_SIZE) }
         };
 
-        if unsafe { set_page_not_present(stack_base as usize) }.is_err() {
+        if unsafe { ensure_page_not_present(stack_base as usize) }.is_err() {
             if percpu_ptr.is_null() {
                 slab_free(thread.cast::<u8>(), size_of::<Thread>());
             } else {
                 let percpu = unsafe { &mut *percpu_ptr };
-                tcache_free(
+                tcache_free_preempt_disabled(
                     &crate::stack_pool::make_stack_tcache(),
                     &mut percpu.stack_tcache_local,
                     unsafe { stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>() },
                 );
-                tcache_free(
+                tcache_free_preempt_disabled(
                     &make_thread_tcache(),
                     &mut percpu.thread_tcache_local,
                     thread,
@@ -1289,6 +1291,7 @@ impl Scheduler {
         rsp >= lo && rsp <= hi
     }
 
+    #[cfg(feature = "debug")]
     fn register_thread_allocation(thread: *mut Thread) {
         for slot in THREAD_REGISTRY.iter() {
             let current = slot.load(Ordering::Acquire);
@@ -1309,6 +1312,11 @@ impl Scheduler {
         );
     }
 
+    #[cfg(not(feature = "debug"))]
+    #[inline(always)]
+    fn register_thread_allocation(_thread: *mut Thread) {}
+
+    #[cfg(feature = "debug")]
     fn unregister_thread_allocation(thread: *mut Thread) {
         for slot in THREAD_REGISTRY.iter() {
             if slot.load(Ordering::Acquire) == thread {
@@ -1323,16 +1331,21 @@ impl Scheduler {
         }
     }
 
+    #[cfg(not(feature = "debug"))]
+    #[inline(always)]
+    fn unregister_thread_allocation(_thread: *mut Thread) {}
+
     fn release_dead_thread(&mut self, thread: *mut Thread) {
         if thread.is_null() {
             return;
         }
 
+        let _guard = SchedulerPreemptGuard::new();
         let percpu = get_percpu();
         unsafe {
             let stack_base = (*thread).stack_base;
             if !stack_base.is_null() {
-                tcache_free(
+                tcache_free_preempt_disabled(
                     &crate::stack_pool::make_stack_tcache(),
                     &mut percpu.stack_tcache_local,
                     stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
@@ -1341,7 +1354,7 @@ impl Scheduler {
             }
 
             Self::unregister_thread_allocation(thread);
-            tcache_free(
+            tcache_free_preempt_disabled(
                 &make_thread_tcache(),
                 &mut percpu.thread_tcache_local,
                 thread,
@@ -1375,6 +1388,7 @@ impl Scheduler {
         self.dead_quarantine_len = 0;
     }
 
+    #[cfg(feature = "debug")]
     fn registered_thread_for_rsp(rsp: u64) -> *mut Thread {
         for slot in THREAD_REGISTRY.iter() {
             let thread = slot.load(Ordering::Acquire);
@@ -1385,6 +1399,7 @@ impl Scheduler {
         ptr::null_mut()
     }
 
+    #[cfg(feature = "debug")]
     fn print_thread_runtime_owners(thread: *mut Thread) {
         for vcpu_id in 0..num_configured_vcpus().min(MAX_SUPPORTED_VCPUS) {
             let percpu = SCHEDULERS[vcpu_id].load(Ordering::SeqCst);
@@ -1456,26 +1471,35 @@ impl Scheduler {
                 (*thread).state()
             );
         }
-        let owner = Self::registered_thread_for_rsp(rsp);
-        if !owner.is_null() {
-            let (owner_lo, owner_hi) = Self::stack_bounds(owner);
-            unsafe {
-                crate::serial_println!(
-                    "FATAL: rsp belongs to registered thread={} ptr={:#x} stack=[{:#x},{:#x}] state={:?} resume={:?} home_vcpu={} placement={:?} handoff_busy={}",
-                    (*owner).id,
-                    owner as usize,
-                    owner_lo,
-                    owner_hi,
-                    (*owner).state(),
-                    (*owner).resume_kind,
-                    (*owner).home_vcpu_hint.load(Ordering::Acquire),
-                    (*owner).placement(),
-                    (*owner).handoff_busy.load(Ordering::Acquire)
-                );
+        #[cfg(feature = "debug")]
+        {
+            let owner = Self::registered_thread_for_rsp(rsp);
+            if !owner.is_null() {
+                let (owner_lo, owner_hi) = Self::stack_bounds(owner);
+                unsafe {
+                    crate::serial_println!(
+                        "FATAL: rsp belongs to registered thread={} ptr={:#x} stack=[{:#x},{:#x}] state={:?} resume={:?} home_vcpu={} placement={:?} handoff_busy={}",
+                        (*owner).id,
+                        owner as usize,
+                        owner_lo,
+                        owner_hi,
+                        (*owner).state(),
+                        (*owner).resume_kind,
+                        (*owner).home_vcpu_hint.load(Ordering::Acquire),
+                        (*owner).placement(),
+                        (*owner).handoff_busy.load(Ordering::Acquire)
+                    );
+                }
+                Self::print_thread_runtime_owners(owner);
+            } else {
+                crate::serial_println!("FATAL: rsp does not belong to any registered thread stack");
             }
-            Self::print_thread_runtime_owners(owner);
-        } else {
-            crate::serial_println!("FATAL: rsp does not belong to any registered thread stack");
+        }
+        #[cfg(not(feature = "debug"))]
+        {
+            crate::serial_println!(
+                "FATAL: stack-owner registry disabled; rebuild FluxOS with --features debug for owner details"
+            );
         }
         panic!("refusing to save invalid thread stack context");
     }

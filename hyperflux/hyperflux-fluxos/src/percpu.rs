@@ -9,7 +9,7 @@ use crate::page_pool::PAGE_ALLOCATOR;
 use crate::sched::Scheduler;
 use crate::stack_pool::StackTcacheNode;
 use crate::tcache::TcacheLocal;
-use crate::thread::Thread;
+use crate::thread::{JoinState, Thread};
 
 #[repr(C)]
 pub struct PerVcpu {
@@ -24,6 +24,7 @@ pub struct PerVcpu {
     pub(crate) preempt_handler_active: AtomicBool,
     #[cfg(feature = "alloc-slab")]
     pub(crate) heap_tcache_locals: [TcacheLocal<usize>; crate::slab::NUM_SIZE_CLASSES],
+    pub(crate) join_state_tcache_local: TcacheLocal<JoinState>,
     pub(crate) stack_tcache_local: TcacheLocal<StackTcacheNode>,
     pub(crate) thread_tcache_local: TcacheLocal<Thread>,
 }
@@ -42,6 +43,7 @@ impl PerVcpu {
             preempt_handler_active: AtomicBool::new(false),
             #[cfg(feature = "alloc-slab")]
             heap_tcache_locals: [const { TcacheLocal::new() }; crate::slab::NUM_SIZE_CLASSES],
+            join_state_tcache_local: TcacheLocal::new(),
             stack_tcache_local: TcacheLocal::new(),
             thread_tcache_local: TcacheLocal::new(),
         }
@@ -96,6 +98,14 @@ pub fn preempt_enable() {
     if percpu.preempt_count == 0 {
         crate::sched::service_deferred_forced_preempt();
     }
+}
+
+pub fn preempt_is_disabled() -> bool {
+    let ptr = rdgsbase();
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe { &*ptr }.preempt_count > 0
 }
 
 pub fn request_forced_preempt() {
@@ -156,6 +166,7 @@ pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut
         (*raw).self_ptr = raw;
         (*raw).control_block = control_block;
         set_percpu(raw);
+        crate::thread::make_join_state_tcache().init_local(&mut (*raw).join_state_tcache_local);
         crate::stack_pool::make_stack_tcache().init_local(&mut (*raw).stack_tcache_local);
         crate::thread_alloc::make_thread_tcache().init_local(&mut (*raw).thread_tcache_local);
         #[cfg(feature = "alloc-slab")]
