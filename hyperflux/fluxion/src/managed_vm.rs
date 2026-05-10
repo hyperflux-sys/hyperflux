@@ -618,8 +618,17 @@ impl ManagedVm {
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
         self.control = Arc::new(vm_control);
         self.kflux = kflux;
+        let cold_kflux_boot = self.kflux.is_some() && self.persistent_threads.is_empty();
         for &(vcpu_id, core_id) in boot_pins {
-            self.control.activate_on_core(vcpu_id, core_id);
+            if cold_kflux_boot {
+                self.control.wake_on_core(vcpu_id, core_id).map_err(|error| {
+                    hyperflux_vmm::Error::InvalidConfig(format!(
+                        "cold kFlux bootstrap: failed to stage vCPU {vcpu_id} on core {core_id}: {error:?}"
+                    ))
+                })?;
+            } else {
+                self.control.activate_on_core(vcpu_id, core_id);
+            }
         }
 
         // Spawn vCPU threads. The cold kFlux path attaches each thread into
@@ -855,6 +864,14 @@ impl ManagedVm {
                 let command =
                     self.stage_kflux_activation(vcpu_id, core_id, "cold kFlux bootstrap")?;
                 self.wait_for_kflux_grant_complete(command, "cold kFlux bootstrap")?;
+                if !self.control.complete_backend_wake(vcpu_id)
+                    && !matches!(self.control.vcpu_state(vcpu_id), VcpuState::Active(_))
+                {
+                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "cold kFlux bootstrap: grant completed for vCPU {vcpu_id} on core {core_id}, but control state stayed {:?}",
+                        self.control.vcpu_state(vcpu_id)
+                    )));
+                }
             }
 
             debug!(
@@ -1245,8 +1262,12 @@ impl ManagedVm {
             }
 
             if Instant::now() >= deadline {
+                let snapshot = self
+                    .kflux
+                    .as_ref()
+                    .map(|kflux| kflux.snapshot(command.core_id));
                 return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                    "{context}: timed out waiting for kFlux grant generation {} on core {} to complete",
+                    "{context}: timed out waiting for kFlux grant generation {} on core {} to complete; snapshot={snapshot:?}",
                     command.generation, command.core_id
                 )));
             }
