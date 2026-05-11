@@ -57,7 +57,7 @@ hyperflux-guest-apps/
 | `closure_spawn` | `entry!(main)` | Closure-based spawn with value capture |
 | `notify_coordination` | `entry!(main)` | Notify-based blocked-thread coordination smoke |
 | `condvar_coordination` | `entry!(main)` | `Mutex` + `Condvar` coordination smoke |
-| `api_thread_advisory` | `entry!(main)` | Stable thread/runtime/advisory smoke for movable vs pinned spawn, configured/max vCPU reporting, capacity snapshot, scoped advisory restore, and `hint::spin_loop()` |
+| `api_thread_advisory` | `entry!(main)` | Stable thread/runtime/advisory smoke for movable vs pinned spawn, cross-queue FIFO ordering, configured/max vCPU reporting, capacity snapshot, scoped advisory restore, and `hint::spin_loop()` |
 | `api_blocking_time` | `entry!(main)` | `park`, explicit `UnparkHandle`, `park_timeout`, `sleep`, `sleep_until`, and `Instant` lower-bound timing checks |
 | `api_sync` | `entry!(main)` | `WaitQueue`, timeout variants, `Barrier`, `Semaphore`, and `Once` contract coverage |
 | `api_channels` | `entry!(main)` | `mpsc` close/full/timeout behavior plus `oneshot` close, timeout, and retry-friendly receive cases |
@@ -117,7 +117,7 @@ fn worker() {
 | `spawn_pinned(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned thread bound to the current guest vCPU |
 | `spawn_pinned_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned closure bound to the current guest vCPU |
 | `yield_now()` | `hyperflux_fluxos::thread` or crate root | Cooperative fairness hint for runnable work |
-| `yield_to_ready()` | `hyperflux_fluxos::thread` or crate root | Cooperative yield that runs already-ready local work before requeueing the caller |
+| `yield_to_ready()` | `hyperflux_fluxos::thread` or crate root | Cooperative yield that runs already-ready local work before resuming the caller through a private same-vCPU handoff queue |
 | `park()` / `park_timeout()` | `hyperflux_fluxos::thread` | Low-level blocked-thread power APIs |
 | `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until thread completes |
 | `current()` / `UnparkHandle::unpark()` | `hyperflux_fluxos::thread` | Current-thread inspection and explicit wake handles |

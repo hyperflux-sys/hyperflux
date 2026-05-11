@@ -560,7 +560,6 @@ pub struct Scheduler {
     post_switch_current: *mut Thread,
     movable_run_queue: SpinLock<RunQueue>,
     pinned_run_queue: SpinLock<RunQueue>,
-    prefer_pinned_next: bool,
     sleep_head: *mut Thread,
     blocked_threads: AtomicUsize,
     external_io_blocked_threads: AtomicUsize,
@@ -571,10 +570,12 @@ pub struct Scheduler {
     boot_pending: bool,
     park_requested: bool,
     parked_draining: AtomicBool,
-    // Scheduler-owned ready threads that should run after already-queued work
-    // without paying a full runqueue publish/dequeue cycle.
-    deferred_ready: ThreadBatch,
-    defer_post_switch_ready: bool,
+    // Scheduler-local continuations that should run after already-ready local
+    // work without publishing through normal run queues. This is intentionally
+    // private until a park boundary flushes it; it is for short same-vCPU
+    // handoff/lifecycle cases, not a general run queue.
+    local_handoff_queue: ThreadBatch,
+    post_switch_to_local_handoff: bool,
     metrics: SpinLock<SchedulerMetricsState>,
     park_request_observed_tsc: u64,
     tsc_khz: u64,
@@ -591,7 +592,6 @@ impl Scheduler {
             post_switch_current: ptr::null_mut(),
             movable_run_queue: SpinLock::new(RunQueue::new()),
             pinned_run_queue: SpinLock::new(RunQueue::new()),
-            prefer_pinned_next: false,
             sleep_head: ptr::null_mut(),
             blocked_threads: AtomicUsize::new(0),
             external_io_blocked_threads: AtomicUsize::new(0),
@@ -602,8 +602,8 @@ impl Scheduler {
             boot_pending: false,
             park_requested: false,
             parked_draining: AtomicBool::new(false),
-            deferred_ready: ThreadBatch::new(),
-            defer_post_switch_ready: false,
+            local_handoff_queue: ThreadBatch::new(),
+            post_switch_to_local_handoff: false,
             metrics: SpinLock::new(SchedulerMetricsState::new()),
             park_request_observed_tsc: 0,
             tsc_khz: 0,
@@ -659,7 +659,6 @@ impl Scheduler {
         self.post_switch_current = ptr::null_mut();
         self.movable_run_queue = SpinLock::new(RunQueue::new());
         self.pinned_run_queue = SpinLock::new(RunQueue::new());
-        self.prefer_pinned_next = false;
         self.sleep_head = ptr::null_mut();
         self.blocked_threads.store(0, Ordering::Release);
         self.external_io_blocked_threads.store(0, Ordering::Release);
@@ -667,8 +666,8 @@ impl Scheduler {
         self.boot_pending = false;
         self.park_requested = false;
         self.parked_draining.store(false, Ordering::Release);
-        self.deferred_ready = ThreadBatch::new();
-        self.defer_post_switch_ready = false;
+        self.local_handoff_queue = ThreadBatch::new();
+        self.post_switch_to_local_handoff = false;
         self.metrics = SpinLock::new(SchedulerMetricsState::new());
         self.park_request_observed_tsc = 0;
 
@@ -840,24 +839,44 @@ impl Scheduler {
         !self.pinned_run_queue.lock().is_empty()
     }
 
-    fn defer_ready_thread(&mut self, thread: *mut Thread) {
+    fn enqueue_local_handoff(&mut self, thread: *mut Thread) {
         unsafe {
             (*thread).next = ptr::null_mut();
         }
-        self.deferred_ready.push_back(thread);
+        self.local_handoff_queue.push_back(thread);
     }
 
-    fn flush_deferred_ready(&mut self) -> bool {
-        if self.deferred_ready.is_empty() {
+    fn flush_local_handoffs(&mut self) -> bool {
+        if self.local_handoff_queue.is_empty() {
             return false;
         }
 
         let mut flushed = false;
-        while let Some(thread) = self.deferred_ready.pop_front() {
+        while let Some(thread) = self.local_handoff_queue.pop_front() {
             self.enqueue(thread);
             flushed = true;
         }
         flushed
+    }
+
+    fn dequeue_oldest_ready(movable: &mut RunQueue, pinned: &mut RunQueue) -> Option<*mut Thread> {
+        let movable_len = movable.len();
+        let pinned_len = pinned.len();
+
+        match (movable_len > 0, pinned_len > 0) {
+            (false, false) => None,
+            (true, false) => movable.dequeue(),
+            (false, true) => pinned.dequeue(),
+            (true, true) => {
+                let movable_head = movable.head_ready_tsc().unwrap_or(u64::MAX);
+                let pinned_head = pinned.head_ready_tsc().unwrap_or(u64::MAX);
+                if pinned_head <= movable_head {
+                    pinned.dequeue()
+                } else {
+                    movable.dequeue()
+                }
+            }
+        }
     }
 
     pub(crate) fn dequeue(&mut self) -> Option<*mut Thread> {
@@ -865,28 +884,7 @@ impl Scheduler {
             let now_tsc = read_tsc();
             let mut movable = self.movable_run_queue.lock();
             let mut pinned = self.pinned_run_queue.lock();
-            let movable_len = movable.len();
-            let pinned_len = pinned.len();
-
-            let result = match (movable_len > 0, pinned_len > 0) {
-                (false, false) => None,
-                (true, false) => {
-                    self.prefer_pinned_next = true;
-                    movable.dequeue()
-                }
-                (false, true) => {
-                    self.prefer_pinned_next = false;
-                    pinned.dequeue()
-                }
-                (true, true) if self.prefer_pinned_next => {
-                    self.prefer_pinned_next = false;
-                    pinned.dequeue()
-                }
-                (true, true) => {
-                    self.prefer_pinned_next = true;
-                    movable.dequeue()
-                }
-            };
+            let result = Self::dequeue_oldest_ready(&mut movable, &mut pinned);
 
             // Dequeue always recomputes oldest_ready_tsc. If both
             // queues are now empty, MIN(u64::MAX, u64::MAX) == u64::MAX — the
@@ -1135,7 +1133,7 @@ impl Scheduler {
         self.movable_run_queue.lock().is_empty()
             && self.pinned_run_queue.lock().is_empty()
             && self.current.is_null()
-            && self.deferred_ready.is_empty()
+            && self.local_handoff_queue.is_empty()
             && !self.boot_pending
     }
 
@@ -1245,7 +1243,7 @@ impl Scheduler {
             metrics.event_seq = metrics.event_seq.wrapping_add(1);
         }
         self.park_request_observed_tsc = 0;
-        self.flush_deferred_ready();
+        self.flush_local_handoffs();
         self.make_movable_sleepers_stealable();
         self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
@@ -1911,8 +1909,8 @@ impl Scheduler {
                 continue;
             }
 
-            let next = if !self.deferred_ready.is_empty() && !self.has_queued_work() {
-                self.deferred_ready.pop_front()
+            let next = if !self.local_handoff_queue.is_empty() && !self.has_queued_work() {
+                self.local_handoff_queue.pop_front()
             } else {
                 self.dequeue()
             };
@@ -1982,8 +1980,8 @@ impl Scheduler {
 
                 if !current.is_null() {
                     Self::finish_thread_handoff(current);
-                    let defer_ready_requeue = self.defer_post_switch_ready;
-                    self.defer_post_switch_ready = false;
+                    let post_switch_to_local_handoff = self.post_switch_to_local_handoff;
+                    self.post_switch_to_local_handoff = false;
                     // Snapshot the self-published post-switch state while the
                     // owner pointer is still visible, then clear ownership
                     // before handling Blocked. Unparks that arrive after this
@@ -2017,10 +2015,11 @@ impl Scheduler {
                                 self.quarantine_dead_thread(current);
                             }
                             ThreadState::Ready => {
-                                if defer_ready_requeue
-                                    && (self.has_queued_work() || !self.deferred_ready.is_empty())
+                                if post_switch_to_local_handoff
+                                    && (self.has_queued_work()
+                                        || !self.local_handoff_queue.is_empty())
                                 {
-                                    self.defer_ready_thread(current);
+                                    self.enqueue_local_handoff(current);
                                 } else if (*current).resume_kind == ThreadResumeKind::AsyncInterrupt
                                 {
                                     self.enqueue_preempted(current);
@@ -2155,7 +2154,7 @@ impl Scheduler {
                 (*current).set_state(ThreadState::Ready);
             }
             self.post_switch_current = current;
-            self.defer_post_switch_ready = defer_behind_ready;
+            self.post_switch_to_local_handoff = defer_behind_ready;
             self.current = ptr::null_mut();
 
             unsafe {
@@ -2286,7 +2285,7 @@ fn park_current_with_reason(timeout: Option<Duration>, reason: ThreadBlockReason
 fn try_unpark_thread_on_current_vcpu(
     thread: *mut Thread,
     percpu_ptr: *mut PerVcpu,
-    defer_local_ready: bool,
+    use_local_handoff: bool,
 ) -> Option<bool> {
     if percpu_ptr.is_null() {
         return None;
@@ -2312,15 +2311,15 @@ fn try_unpark_thread_on_current_vcpu(
     }
 
     sched.note_thread_unblocked(thread);
-    if defer_local_ready {
-        sched.defer_ready_thread(thread);
+    if use_local_handoff {
+        sched.enqueue_local_handoff(thread);
     } else {
         sched.enqueue(thread);
     }
     Some(true)
 }
 
-fn unpark_thread_with_policy(thread: *mut Thread, defer_local_ready: bool) -> bool {
+fn unpark_thread_with_policy(thread: *mut Thread, use_local_handoff: bool) -> bool {
     if thread.is_null() {
         return false;
     }
@@ -2343,7 +2342,7 @@ fn unpark_thread_with_policy(thread: *mut Thread, defer_local_ready: bool) -> bo
 
     if state == ThreadState::Blocked {
         if let Some(result) =
-            try_unpark_thread_on_current_vcpu(thread, percpu_ptr, defer_local_ready)
+            try_unpark_thread_on_current_vcpu(thread, percpu_ptr, use_local_handoff)
         {
             return result;
         }
@@ -2860,6 +2859,76 @@ mod sched_oldest_ready_tests {
         pinned.enqueue_preserving_timestamp(p);
         // Movable empty → pinned head wins.
         assert_eq!(combined_oldest(&movable, &pinned), 200);
+    }
+
+    #[test]
+    fn dequeue_oldest_ready_picks_movable_when_older() {
+        let mut movable = RunQueue::new();
+        let mut pinned = RunQueue::new();
+        let m = mk_thread(100, ThreadPlacement::Movable);
+        let p = mk_thread(200, ThreadPlacement::Pinned);
+        movable.enqueue_preserving_timestamp(m);
+        pinned.enqueue_preserving_timestamp(p);
+        assert_eq!(
+            Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
+            Some(m)
+        );
+    }
+
+    #[test]
+    fn dequeue_oldest_ready_picks_pinned_when_older() {
+        let mut movable = RunQueue::new();
+        let mut pinned = RunQueue::new();
+        let m = mk_thread(200, ThreadPlacement::Movable);
+        let p = mk_thread(100, ThreadPlacement::Pinned);
+        movable.enqueue_preserving_timestamp(m);
+        pinned.enqueue_preserving_timestamp(p);
+        assert_eq!(
+            Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
+            Some(p)
+        );
+    }
+
+    #[test]
+    fn dequeue_oldest_ready_tie_breaks_to_pinned() {
+        let mut movable = RunQueue::new();
+        let mut pinned = RunQueue::new();
+        let m = mk_thread(100, ThreadPlacement::Movable);
+        let p = mk_thread(100, ThreadPlacement::Pinned);
+        movable.enqueue_preserving_timestamp(m);
+        pinned.enqueue_preserving_timestamp(p);
+        assert_eq!(
+            Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
+            Some(p)
+        );
+    }
+
+    #[test]
+    fn dequeue_oldest_ready_handles_single_and_empty_queues() {
+        let mut movable = RunQueue::new();
+        let mut pinned = RunQueue::new();
+        assert_eq!(
+            Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
+            None
+        );
+
+        let m = mk_thread(100, ThreadPlacement::Movable);
+        movable.enqueue_preserving_timestamp(m);
+        assert_eq!(
+            Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
+            Some(m)
+        );
+        assert_eq!(
+            Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
+            None
+        );
+
+        let p = mk_thread(200, ThreadPlacement::Pinned);
+        pinned.enqueue_preserving_timestamp(p);
+        assert_eq!(
+            Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
+            Some(p)
+        );
     }
 
     #[test]

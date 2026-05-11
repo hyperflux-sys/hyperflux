@@ -656,8 +656,9 @@ pub fn yield_now() {
 /// Yield cooperatively, placing the current thread behind work that is already ready.
 ///
 /// This is useful for poll-style waits that want to hand off to runnable peers
-/// without making the yielding thread compete in the run queue before those peers
-/// have had a chance to run.
+/// without making the yielding thread compete in the normal run queues before
+/// those peers have had a chance to run. Internally this uses a private
+/// same-vCPU handoff queue that is flushed before parking.
 pub fn yield_to_ready() {
     crate::sched::yield_to_ready();
 }

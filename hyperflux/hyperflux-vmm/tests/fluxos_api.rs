@@ -73,6 +73,15 @@ fn test_api_thread_advisory() {
 }
 
 #[test]
+fn test_api_thread_advisory_cross_queue_fifo() {
+    run_guest_and_assert_marker(
+        "api_thread_advisory",
+        1,
+        "api_thread_advisory: cross-queue-fifo success",
+    );
+}
+
+#[test]
 fn test_api_blocking_time() {
     run_guest_and_assert_marker("api_blocking_time", 1, "api_blocking_time: success");
 }

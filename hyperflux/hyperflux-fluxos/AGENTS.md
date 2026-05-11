@@ -111,7 +111,7 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 - `spawn_head()` / `spawn_batch()` — power-user scheduling helpers
 - `JoinHandle::{join,is_finished,try_join,join_timeout,detach}` — blocking plus polling/timed lifecycle helpers; `join()` remains the consuming path
 - `JoinHandle::{join_cancelable,join_timeout_cancelable}` — cooperative cancellation-aware join helpers
-- `yield_now()` / `yield_to_ready()` — cooperative fairness hints; `yield_to_ready()` places the caller behind already-ready local work
+- `yield_now()` / `yield_to_ready()` — cooperative fairness hints; `yield_to_ready()` places the caller behind already-ready local work through a private same-vCPU handoff queue that is flushed before parking
 - `park()` / `park_timeout()` / `park_cancelable()` / `park_timeout_cancelable()` / `UnparkHandle::unpark()` — low-level blocked-thread primitives used by `sync` and `time`
 - `fluxos::runtime::configured_vcpus()` — boot-time configured guest vCPU count
 - `fluxos::runtime::capacity()` / `wait_for_capacity_change()` — live host-published capacity snapshot (active/quiesced/generation)
@@ -149,6 +149,7 @@ See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 - Per-vCPU `PerVcpu` struct via GS register holds the scheduler and local state
 - Work-stealing enabled: vCPUs can steal threads from other vCPUs' run queues when idle
   or when an inactive sibling is parked/yielded and has movable work to drain
+- Local dequeue keeps separate movable/pinned queues for stealing and locality, but selects between their heads by oldest `runnable_tsc` rather than alternation
 - Cooperative scheduling for runnable work plus blocked-task wakeups, voluntary yield when no runnable work exists, and async forced preemption for host-driven donor reclaim
 
 ## vCPU ID Detection
