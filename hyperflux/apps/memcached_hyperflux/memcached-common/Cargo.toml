@@ -1,0 +1,11 @@
+[package]
+name = "memcached-common"
+version = "0.1.0"
+edition = "2024"
+description = "Shared no_std memcached protocol, workload, and storage helpers for HyperFlux benchmarks"
+
+[lib]
+name = "memcached_common"
+path = "src/lib.rs"
+
+[dependencies]

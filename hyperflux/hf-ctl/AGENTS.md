@@ -11,8 +11,8 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 | Command   | Description                          | Arguments                        |
 | --------- | ------------------------------------ | -------------------------------- |
 | `create`  | Create a new VM                      | `--max-cores N --memory M` plus optional scheduling flags |
-| `boot`    | Load an ELF binary and boot a VM     | `--vm ID --elf PATH`, optional `--arg VALUE`, `--env KEY=VALUE` |
-| `run`     | Create, load, and boot VM(s) in one step | `--config FILE` or `--max-cores N --memory M --elf PATH` |
+| `boot`    | Load an ELF binary and boot a VM     | `--vm ID --elf PATH`, optional `--arg VALUE`, `--env KEY=VALUE`, `--attach-dir LABEL=PATH` |
+| `run`     | Create, load, and boot VM(s) in one step | `--config FILE` or `--max-cores N --memory M --elf PATH`, optional `--attach-dir LABEL=PATH` |
 | `destroy` | Destroy a running VM                 | `--vm ID`                        |
 | `list`    | List all managed VMs                 | (none)                           |
 | `metrics` | Show live orchestrator metrics       | `--vm ID` (optional)             |
@@ -30,13 +30,13 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 hf-ctl run --max-cores 4 --memory 256 --elf ./path/to/guest.elf
 
 # Run from a single-VM TOML config file
-hf-ctl run --config vm.toml
+hf-ctl run --config configs/hyperflux/single-vm.toml
 
 # Run multiple VMs from a multi-VM TOML config file
-hf-ctl run --config cluster.toml
+hf-ctl run --config configs/hyperflux/multi-vm.toml
 
 # Config file with CLI overrides (single-VM only)
-hf-ctl run --config vm.toml --max-cores 8
+hf-ctl run --config configs/hyperflux/single-vm.toml --max-cores 8
 
 # === Separate create + boot workflow ===
 
@@ -48,7 +48,7 @@ hf-ctl create --max-cores 4 --memory 64
 hf-ctl create --max-cores 4 --memory 64 --guaranteed-cores 1
 
 # Boot with a guest ELF binary and optional boot metadata
-hf-ctl boot --vm 0 --elf ./path/to/guest.elf --arg worker --env MODE=bench
+hf-ctl boot --vm 0 --elf ./path/to/guest.elf --arg worker --env MODE=bench --attach-dir config=/tmp/guest-config
 
 # === Management commands ===
 
@@ -77,6 +77,7 @@ memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
+attached_dirs = [{ label = "config", host_path = "/tmp/guest-config" }]
 ```
 
 **Multi-VM** (`cluster.toml`):
@@ -87,6 +88,7 @@ memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
+attached_dirs = [{ label = "config", host_path = "/tmp/vm0-config" }]
 
 [[vm]]
 max_cores = 2
@@ -96,6 +98,8 @@ priority = "best-effort"
 ```
 
 Format auto-detection: tries multi-VM (`[[vm]]` array) first, falls back to single-VM (bare fields).
+Checked-in experiment configs live under repo-root `configs/hyperflux/`; workload-specific attached configs live under repo-root `configs/<workload>/`.
+Paths inside TOML files are resolved relative to the TOML file directory. CLI path arguments are resolved relative to the caller's current working directory.
 
 ## Scheduling Flags
 
@@ -111,6 +115,8 @@ active vCPU through the normal allocator path.
 - Connects to Fluxion daemon via Unix socket (default: `/var/run/fluxion.sock`, override with `--socket`)
 - Sends one JSON line, receives one JSON line
 - Resolves relative ELF paths to absolute paths client-side before sending
+- Resolves attached directory host paths to absolute paths client-side before sending
+- For `run --config`, TOML `elf` and `attached_dirs[].host_path` are resolved relative to the TOML file directory before canonicalization
 - 5-second socket timeout to prevent hanging
 - Shuts down write side after sending to signal end of request
 

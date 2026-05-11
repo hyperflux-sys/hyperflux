@@ -1,0 +1,12 @@
+[package]
+name = "memcached-hyperflux-integration"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+hyperflux-vmm = { path = "../../../hyperflux-vmm" }
+memcached-common = { path = "../memcached-common" }

@@ -1,0 +1,907 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use hyperflux_common::telemetry::{WorkloadMetric, WorkloadMetricSink};
+use memcached_common::protocol::Status;
+use memcached_common::workload::{
+    OperationGenerator, OperationKind, WorkloadProfile, XorShift64, default_zipf_theta, key_for_id,
+    value_for_key, warmup_key_count,
+};
+use memcached_common::{DEFAULT_KEYSPACE, DEFAULT_SEED, DEFAULT_VALUE_BYTES};
+
+use crate::client::{ClientResponse, MemcachedClient, read_response_from};
+
+pub const TELEMETRY_TARGET: &str = "memcached_lc";
+
+#[derive(Debug, Clone)]
+pub struct RatePhase {
+    pub name: String,
+    pub duration: Duration,
+    pub rate_rps: f64,
+    pub measured: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriverConfig {
+    pub addr: String,
+    pub profile: WorkloadProfile,
+    pub keyspace: u64,
+    pub value_bytes: usize,
+    pub cache_mb: usize,
+    pub connections: usize,
+    pub pipeline_window: usize,
+    pub rate_rps: f64,
+    pub rate_phases: Vec<RatePhase>,
+    pub duration: Duration,
+    pub warmup_ops: u64,
+    pub seed: u64,
+    pub backend_label: String,
+    pub out_dir: PathBuf,
+}
+
+impl Default for DriverConfig {
+    fn default() -> Self {
+        Self {
+            addr: "127.0.0.1:11211".to_string(),
+            profile: WorkloadProfile::YcsbB,
+            keyspace: DEFAULT_KEYSPACE,
+            value_bytes: DEFAULT_VALUE_BYTES,
+            cache_mb: 64,
+            connections: 8,
+            pipeline_window: 1,
+            rate_rps: 10_000.0,
+            rate_phases: Vec::new(),
+            duration: Duration::from_secs(10),
+            warmup_ops: 0,
+            seed: DEFAULT_SEED,
+            backend_label: "linux".to_string(),
+            out_dir: PathBuf::from("results/memcached"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LatencyRecord {
+    pub request_id: u64,
+    pub op: OperationKind,
+    pub key_id: u64,
+    pub submit_ns: u128,
+    pub complete_ns: u128,
+    pub rtt_ns: u64,
+    pub status: Status,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingOperation {
+    request_id: u64,
+    op: OperationKind,
+    key_id: u64,
+    submit_at: Instant,
+    submit_tsc: u64,
+}
+
+#[derive(Debug)]
+struct ConnectionState {
+    pending: VecDeque<PendingOperation>,
+    sender_done: bool,
+    error: Option<String>,
+}
+
+impl ConnectionState {
+    fn new(window: usize) -> Self {
+        Self {
+            pending: VecDeque::with_capacity(window),
+            sender_done: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunSummary {
+    pub backend_label: String,
+    pub profile: WorkloadProfile,
+    pub keyspace: u64,
+    pub value_bytes: usize,
+    pub cache_mb: usize,
+    pub seed: u64,
+    pub connections: usize,
+    pub pipeline_window: usize,
+    pub rate_rps: f64,
+    pub duration_s: f64,
+    pub total_ops: u64,
+    pub throughput_ops_s: f64,
+    pub errors: u64,
+    pub status_counts: BTreeMap<String, u64>,
+    pub op_counts: BTreeMap<String, u64>,
+    pub p50_ns: u64,
+    pub p95_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+}
+
+pub fn run_workload(
+    cfg: &DriverConfig,
+    sink: Option<Arc<dyn WorkloadMetricSink>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+) -> Result<RunSummary, String> {
+    warmup(cfg)?;
+    run_measured(cfg, sink, stop_flag)
+}
+
+pub fn warmup(cfg: &DriverConfig) -> Result<(), String> {
+    validate_config(cfg)?;
+    let mut client = MemcachedClient::connect(&cfg.addr, Duration::from_secs(10))
+        .map_err(|e| format!("warmup connect {} failed: {e}", cfg.addr))?;
+    let count = warmup_key_count(cfg.keyspace, cfg.warmup_ops);
+    for i in 0..count {
+        let key_id = i % cfg.keyspace;
+        let key = key_for_id(key_id);
+        let value = value_for_key(key_id, cfg.value_bytes, cfg.seed);
+        let rsp = client
+            .set(i as u32, &key, &value, 0)
+            .map_err(|e| format!("warmup set failed at key_id={key_id}: {e}"))?;
+        if rsp.status != Status::NoError {
+            return Err(format!(
+                "warmup set key_id={key_id} returned {}",
+                rsp.status.as_str()
+            ));
+        }
+    }
+    let _ = client.noop(0);
+    Ok(())
+}
+
+pub fn run_measured(
+    cfg: &DriverConfig,
+    sink: Option<Arc<dyn WorkloadMetricSink>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+) -> Result<RunSummary, String> {
+    validate_config(cfg)?;
+    fs::create_dir_all(cfg.out_dir.join("raw"))
+        .map_err(|e| format!("create output dir {} failed: {e}", cfg.out_dir.display()))?;
+
+    let run_start = Instant::now();
+    let measured_duration = effective_duration(cfg);
+    let run_deadline = run_start + measured_duration;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let next_request_id = Arc::new(AtomicU64::new(1));
+    let mut handles = Vec::new();
+
+    for thread_idx in 0..cfg.connections {
+        let cfg_t = cfg.clone();
+        let records_t = records.clone();
+        let sink_t = sink.clone();
+        let stop_t = stop_flag.clone();
+        let next_id_t = next_request_id.clone();
+        handles.push(thread::spawn(move || -> Result<(), String> {
+            let mut client = MemcachedClient::connect(&cfg_t.addr, Duration::from_secs(10))
+                .map_err(|e| format!("driver connect {} failed: {e}", cfg_t.addr))?;
+            let mut reader = client
+                .try_clone_stream()
+                .map_err(|e| format!("clone driver stream failed: {e}"))?;
+            reader
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .map_err(|e| format!("set driver read timeout failed: {e}"))?;
+            let window = cfg_t.pipeline_window.max(1);
+            let state = Arc::new((Mutex::new(ConnectionState::new(window)), Condvar::new()));
+            let reader_state = state.clone();
+            let reader_records = records_t.clone();
+            let reader_sink = sink_t.clone();
+            let reader_handle = thread::spawn(move || {
+                read_connection_responses(
+                    thread_idx,
+                    &mut reader,
+                    reader_state,
+                    reader_records,
+                    reader_sink,
+                    run_start,
+                )
+            });
+            let mut op_gen = OperationGenerator::new(
+                cfg_t.profile,
+                cfg_t.keyspace,
+                cfg_t.seed ^ (thread_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                default_zipf_theta(),
+            );
+            let mut rng = XorShift64::new(cfg_t.seed ^ thread_idx as u64 ^ 0xa5a5_5a5a);
+            let mut next_send = run_start;
+
+            loop {
+                if Instant::now() >= run_deadline {
+                    break;
+                }
+                if stop_t
+                    .as_ref()
+                    .map(|flag| flag.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+
+                let elapsed = Instant::now().duration_since(run_start);
+                let Some(rate) = rate_for_elapsed(&cfg_t, elapsed) else {
+                    break;
+                };
+                next_send += poisson_interval(rate / cfg_t.connections as f64, &mut rng);
+                let now = Instant::now();
+                if next_send > now {
+                    thread::sleep(next_send.duration_since(now));
+                }
+                if Instant::now() >= run_deadline {
+                    break;
+                }
+
+                let request_id = next_id_t.fetch_add(1, Ordering::Relaxed);
+                let op = op_gen.next(request_id);
+                let submit_tsc = read_host_tsc();
+                let submit_at = Instant::now();
+                let pending = PendingOperation {
+                    request_id,
+                    op: op.kind,
+                    key_id: op.key_id,
+                    submit_at,
+                    submit_tsc,
+                };
+                wait_for_pipeline_slot(thread_idx, &state, window)?;
+                {
+                    let (lock, _) = &*state;
+                    let mut guard = lock
+                        .lock()
+                        .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+                    guard.pending.push_back(pending);
+                }
+                if let Err(e) = client.send_operation(&op, cfg_t.value_bytes, cfg_t.seed) {
+                    let (lock, cvar) = &*state;
+                    let mut guard = lock
+                        .lock()
+                        .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+                    guard.error = Some(format!("request_id={request_id} send failed: {e}"));
+                    guard.sender_done = true;
+                    cvar.notify_all();
+                    break;
+                }
+            }
+            finish_connection(thread_idx, state, reader_handle)
+        }));
+    }
+
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("memcached driver thread panicked".to_string()),
+        }
+    }
+
+    let elapsed = run_start.elapsed();
+    let mut records = Arc::try_unwrap(records)
+        .map_err(|_| "records still shared".to_string())?
+        .into_inner()
+        .map_err(|_| "records mutex poisoned".to_string())?;
+    records.sort_by_key(|r| (r.submit_ns, r.request_id));
+    write_latency_csv(cfg, &records)?;
+    let summary = summarize(cfg, &records, elapsed);
+    write_summary_json(cfg, &summary)?;
+    Ok(summary)
+}
+
+fn wait_for_pipeline_slot(
+    thread_idx: usize,
+    state: &Arc<(Mutex<ConnectionState>, Condvar)>,
+    window: usize,
+) -> Result<(), String> {
+    let (lock, cvar) = &**state;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+    while guard.pending.len() >= window && guard.error.is_none() {
+        guard = cvar
+            .wait(guard)
+            .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+    }
+    if let Some(error) = guard.error.clone() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn finish_connection(
+    thread_idx: usize,
+    state: Arc<(Mutex<ConnectionState>, Condvar)>,
+    reader_handle: thread::JoinHandle<Result<(), String>>,
+) -> Result<(), String> {
+    let drain_deadline = Instant::now() + Duration::from_secs(30);
+    let state_error = {
+        let (lock, cvar) = &*state;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+        guard.sender_done = true;
+        cvar.notify_all();
+        while !guard.pending.is_empty() && guard.error.is_none() {
+            let now = Instant::now();
+            if now >= drain_deadline {
+                guard.error = Some(format!(
+                    "connection {thread_idx} timed out waiting for {} pending responses",
+                    guard.pending.len()
+                ));
+                cvar.notify_all();
+                break;
+            }
+            let wait_for = (drain_deadline - now).min(Duration::from_millis(100));
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, wait_for)
+                .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+            guard = next_guard;
+        }
+        guard.error.clone()
+    };
+
+    let reader_result = match reader_handle.join() {
+        Ok(result) => result,
+        Err(_) => Err(format!("connection {thread_idx} reader thread panicked")),
+    };
+
+    if let Some(error) = state_error {
+        return Err(error);
+    }
+    reader_result
+}
+
+fn read_connection_responses(
+    thread_idx: usize,
+    reader: &mut std::net::TcpStream,
+    state: Arc<(Mutex<ConnectionState>, Condvar)>,
+    records: Arc<Mutex<Vec<LatencyRecord>>>,
+    sink: Option<Arc<dyn WorkloadMetricSink>>,
+    run_start: Instant,
+) -> Result<(), String> {
+    loop {
+        match read_response_from(reader) {
+            Ok(rsp) => {
+                let pending = pop_pending_response(thread_idx, &state, rsp.opaque)?;
+                record_completed_response(run_start, &records, sink.as_ref(), pending, rsp)?;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                let (lock, _) = &*state;
+                let guard = lock
+                    .lock()
+                    .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+                if guard.sender_done && guard.pending.is_empty() {
+                    return Ok(());
+                }
+                if let Some(error) = guard.error.clone() {
+                    return Err(error);
+                }
+            }
+            Err(e) => {
+                let (lock, cvar) = &*state;
+                let mut guard = lock
+                    .lock()
+                    .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+                if guard.sender_done && guard.pending.is_empty() {
+                    return Ok(());
+                }
+                let error = format!("connection {thread_idx} read response failed: {e}");
+                guard.error = Some(error.clone());
+                cvar.notify_all();
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn pop_pending_response(
+    thread_idx: usize,
+    state: &Arc<(Mutex<ConnectionState>, Condvar)>,
+    opaque: u32,
+) -> Result<PendingOperation, String> {
+    let (lock, cvar) = &**state;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+    let Some(pending) = guard.pending.pop_front() else {
+        let error = format!("connection {thread_idx} received response with no pending request");
+        guard.error = Some(error.clone());
+        cvar.notify_all();
+        return Err(error);
+    };
+    if pending.request_id as u32 != opaque {
+        let error = format!(
+            "connection {thread_idx} response opaque mismatch: expected {} got {}",
+            pending.request_id as u32, opaque
+        );
+        guard.error = Some(error.clone());
+        cvar.notify_all();
+        return Err(error);
+    }
+    cvar.notify_all();
+    Ok(pending)
+}
+
+fn record_completed_response(
+    run_start: Instant,
+    records: &Arc<Mutex<Vec<LatencyRecord>>>,
+    sink: Option<&Arc<dyn WorkloadMetricSink>>,
+    pending: PendingOperation,
+    rsp: ClientResponse,
+) -> Result<(), String> {
+    let complete_at = Instant::now();
+    let complete_tsc = read_host_tsc();
+    let rtt_ns = complete_at.duration_since(pending.submit_at).as_nanos() as u64;
+    let bytes = rsp.value.len();
+
+    if let Some(sink) = sink {
+        let metric = WorkloadMetric {
+            target: TELEMETRY_TARGET.to_string(),
+            query_id: pending.request_id as u32,
+            rtt_ns,
+            submit_tsc: pending.submit_tsc,
+            exec_start_tsc: 0,
+            exec_end_tsc: 0,
+            reply_tsc: complete_tsc,
+        };
+        sink.emit_metric(complete_tsc, &metric)
+            .map_err(|e| format!("emit workload metric failed: {e}"))?;
+    }
+
+    let record = LatencyRecord {
+        request_id: pending.request_id,
+        op: pending.op,
+        key_id: pending.key_id,
+        submit_ns: pending.submit_at.duration_since(run_start).as_nanos(),
+        complete_ns: complete_at.duration_since(run_start).as_nanos(),
+        rtt_ns,
+        status: rsp.status,
+        bytes,
+    };
+    records
+        .lock()
+        .map_err(|_| "records mutex poisoned".to_string())?
+        .push(record);
+    Ok(())
+}
+
+fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
+    if cfg.addr.trim().is_empty() {
+        return Err("addr must be nonempty".to_string());
+    }
+    if cfg.keyspace == 0 {
+        return Err("keyspace must be > 0".to_string());
+    }
+    if cfg.value_bytes == 0 {
+        return Err("value_bytes must be > 0".to_string());
+    }
+    if cfg.connections == 0 {
+        return Err("connections must be > 0".to_string());
+    }
+    if cfg.pipeline_window == 0 {
+        return Err("pipeline_window must be > 0".to_string());
+    }
+    if !cfg.rate_rps.is_finite() || cfg.rate_rps <= 0.0 {
+        return Err("rate_rps must be finite and > 0".to_string());
+    }
+    for phase in &cfg.rate_phases {
+        if phase.duration.is_zero() {
+            return Err("rate phase duration must be > 0".to_string());
+        }
+        if !phase.rate_rps.is_finite() || phase.rate_rps <= 0.0 {
+            return Err("rate phase rate_rps must be finite and > 0".to_string());
+        }
+    }
+    if cfg.duration.is_zero() {
+        return Err("duration must be > 0".to_string());
+    }
+    Ok(())
+}
+
+fn effective_duration(cfg: &DriverConfig) -> Duration {
+    if cfg.rate_phases.is_empty() {
+        cfg.duration
+    } else {
+        cfg.rate_phases
+            .iter()
+            .fold(Duration::ZERO, |acc, phase| acc + phase.duration)
+    }
+}
+
+fn rate_for_elapsed(cfg: &DriverConfig, elapsed: Duration) -> Option<f64> {
+    if cfg.rate_phases.is_empty() {
+        return (elapsed < cfg.duration).then_some(cfg.rate_rps);
+    }
+    let mut cursor = Duration::ZERO;
+    for phase in &cfg.rate_phases {
+        let end = cursor + phase.duration;
+        if elapsed < end {
+            return Some(phase.rate_rps);
+        }
+        cursor = end;
+    }
+    None
+}
+
+fn poisson_interval(rate: f64, rng: &mut XorShift64) -> Duration {
+    let u = rng.next_unit().clamp(1e-12, 1.0 - 1e-12);
+    Duration::from_secs_f64(-u.ln() / rate)
+}
+
+fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<(), String> {
+    let path = cfg.out_dir.join("raw/latency.csv");
+    let file = File::create(&path).map_err(|e| format!("create {} failed: {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    writeln!(
+        w,
+        "request_id,op,key_id,submit_ns,complete_ns,rtt_ns,status,bytes"
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    for r in records {
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{},{}",
+            r.request_id,
+            r.op.as_str(),
+            r.key_id,
+            r.submit_ns,
+            r.complete_ns,
+            r.rtt_ns,
+            r.status.as_str(),
+            r.bytes
+        )
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -> RunSummary {
+    let mut latencies: Vec<u64> = records.iter().map(|r| r.rtt_ns).collect();
+    latencies.sort_unstable();
+    let mut status_counts = BTreeMap::new();
+    let mut op_counts = BTreeMap::new();
+    let mut errors = 0u64;
+    for r in records {
+        *status_counts
+            .entry(r.status.as_str().to_string())
+            .or_insert(0) += 1;
+        *op_counts.entry(r.op.as_str().to_string()).or_insert(0) += 1;
+        if r.status != Status::NoError
+            && !(r.op == OperationKind::Get && r.status == Status::KeyNotFound)
+        {
+            errors += 1;
+        }
+    }
+    let elapsed_s = elapsed.as_secs_f64().max(1e-9);
+    RunSummary {
+        backend_label: cfg.backend_label.clone(),
+        profile: cfg.profile,
+        keyspace: cfg.keyspace,
+        value_bytes: cfg.value_bytes,
+        cache_mb: cfg.cache_mb,
+        seed: cfg.seed,
+        connections: cfg.connections,
+        pipeline_window: cfg.pipeline_window,
+        rate_rps: cfg.rate_rps,
+        duration_s: effective_duration(cfg).as_secs_f64(),
+        total_ops: records.len() as u64,
+        throughput_ops_s: records.len() as f64 / elapsed_s,
+        errors,
+        status_counts,
+        op_counts,
+        p50_ns: percentile(&latencies, 0.50),
+        p95_ns: percentile(&latencies, 0.95),
+        p99_ns: percentile(&latencies, 0.99),
+        p999_ns: percentile(&latencies, 0.999),
+    }
+}
+
+fn percentile(sorted: &[u64], q: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() as f64 * q).ceil() as usize).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), String> {
+    let path = cfg.out_dir.join("summary.json");
+    let file = File::create(&path).map_err(|e| format!("create {} failed: {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    writeln!(w, "{{").map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"backend_label\": \"{}\",",
+        escape_json(&summary.backend_label)
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"profile\": \"{}\",", summary.profile.as_str())
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"keyspace\": {},", summary.keyspace)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"value_bytes\": {},", summary.value_bytes)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"cache_mb\": {},", summary.cache_mb)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"seed\": {},", summary.seed)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"connections\": {},", summary.connections)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"pipeline_window\": {},", summary.pipeline_window)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"rate_rps\": {},", summary.rate_rps)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"duration_s\": {},", summary.duration_s)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"total_ops\": {},", summary.total_ops)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"throughput_ops_s\": {},", summary.throughput_ops_s)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"errors\": {},", summary.errors)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    write_map(&mut w, "status_counts", &summary.status_counts, true)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    write_map(&mut w, "op_counts", &summary.op_counts, true)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"p50_ns\": {},", summary.p50_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"p95_ns\": {},", summary.p95_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"p99_ns\": {},", summary.p99_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"p999_ns\": {}", summary.p999_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "}}").map_err(|e| format!("write {} failed: {e}", path.display()))?;
+
+    let _ = cfg;
+    Ok(())
+}
+
+fn write_map<W: Write>(
+    w: &mut W,
+    name: &str,
+    map: &BTreeMap<String, u64>,
+    trailing_comma: bool,
+) -> std::io::Result<()> {
+    writeln!(w, "  \"{name}\": {{")?;
+    for (idx, (k, v)) in map.iter().enumerate() {
+        let comma = if idx + 1 == map.len() { "" } else { "," };
+        writeln!(w, "    \"{}\": {}{}", escape_json(k), v, comma)?;
+    }
+    if trailing_comma {
+        writeln!(w, "  }},")
+    } else {
+        writeln!(w, "  }}")
+    }
+}
+
+fn escape_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[inline]
+fn read_host_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+
+    use memcached_common::protocol::{
+        HEADER_LEN, Opcode, Request, RequestHeader, Status, build_get_response, build_response,
+        parse_request,
+    };
+
+    #[test]
+    fn percentile_handles_empty_and_nearest_rank() {
+        assert_eq!(percentile(&[], 0.99), 0);
+        assert_eq!(percentile(&[1, 2, 3, 4], 0.50), 2);
+        assert_eq!(percentile(&[1, 2, 3, 4], 0.99), 4);
+    }
+
+    #[test]
+    fn validates_pipeline_window_must_be_positive() {
+        let cfg = DriverConfig {
+            pipeline_window: 0,
+            ..DriverConfig::default()
+        };
+        assert!(
+            validate_config(&cfg)
+                .unwrap_err()
+                .contains("pipeline_window")
+        );
+    }
+
+    #[test]
+    fn run_workload_supports_pipelined_connections_against_mock_server() {
+        let (addr, stop, server) = start_mock_memcached();
+        let out_dir = std::env::temp_dir().join(format!(
+            "eval-memcached-pipeline-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let cfg = DriverConfig {
+            addr: addr.clone(),
+            keyspace: 16,
+            value_bytes: 32,
+            cache_mb: 8,
+            connections: 2,
+            pipeline_window: 4,
+            rate_rps: 800.0,
+            duration: Duration::from_millis(150),
+            warmup_ops: 16,
+            out_dir: out_dir.clone(),
+            ..DriverConfig::default()
+        };
+
+        let summary = run_workload(&cfg, None, None).expect("pipelined mock workload should run");
+        assert_eq!(summary.pipeline_window, 4);
+        assert!(summary.total_ops > 0);
+        assert_eq!(summary.errors, 0);
+        assert!(out_dir.join("raw/latency.csv").exists());
+        assert!(out_dir.join("summary.json").exists());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(&addr);
+        server
+            .join()
+            .expect("mock server thread should join")
+            .expect("mock server should not fail");
+        let _ = std::fs::remove_dir_all(out_dir);
+    }
+
+    type MockStore = Arc<Mutex<HashMap<Vec<u8>, (u32, Vec<u8>)>>>;
+
+    fn start_mock_memcached() -> (
+        String,
+        Arc<AtomicBool>,
+        thread::JoinHandle<Result<(), String>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock memcached");
+        listener
+            .set_nonblocking(true)
+            .expect("set mock listener nonblocking");
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let store: MockStore = Arc::new(Mutex::new(HashMap::new()));
+        let stop_t = stop.clone();
+        let server = thread::spawn(move || -> Result<(), String> {
+            let mut handlers = Vec::new();
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let store_t = store.clone();
+                        handlers.push(thread::spawn(move || {
+                            handle_mock_connection(stream, store_t)
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => return Err(format!("mock accept failed: {e}")),
+                }
+            }
+            for handler in handlers {
+                handler
+                    .join()
+                    .map_err(|_| "mock connection handler panicked".to_string())??;
+            }
+            Ok(())
+        });
+        (addr, stop, server)
+    }
+
+    fn handle_mock_connection(mut stream: TcpStream, store: MockStore) -> Result<(), String> {
+        loop {
+            let mut header_bytes = [0u8; HEADER_LEN];
+            match stream.read_exact(&mut header_bytes) {
+                Ok(()) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+                        || e.kind() == std::io::ErrorKind::ConnectionReset =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(format!("mock read header failed: {e}")),
+            }
+            let header = RequestHeader::decode(&header_bytes)
+                .map_err(|e| format!("mock decode header failed: {e:?}"))?;
+            let mut body = vec![0u8; header.total_body_len as usize];
+            stream
+                .read_exact(&mut body)
+                .map_err(|e| format!("mock read body failed: {e}"))?;
+            let request = parse_request(header, &body)
+                .map_err(|e| format!("mock parse request failed: {e:?}"))?;
+            let response = match request {
+                Request::Get { key } => {
+                    let got = store.lock().unwrap().get(key).cloned();
+                    match got {
+                        Some((flags, value)) => {
+                            build_get_response(Status::NoError, header.opaque, flags, &value)
+                        }
+                        None => build_get_response(Status::KeyNotFound, header.opaque, 0, &[]),
+                    }
+                }
+                Request::Set {
+                    key, value, flags, ..
+                } => {
+                    store
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_vec(), (flags, value.to_vec()));
+                    build_response(
+                        Opcode::Set as u8,
+                        Status::NoError,
+                        header.opaque,
+                        &[],
+                        &[],
+                        &[],
+                    )
+                }
+                Request::Delete { key } => {
+                    let status = if store.lock().unwrap().remove(key).is_some() {
+                        Status::NoError
+                    } else {
+                        Status::KeyNotFound
+                    };
+                    build_response(Opcode::Delete as u8, status, header.opaque, &[], &[], &[])
+                }
+                Request::Noop => build_response(
+                    Opcode::Noop as u8,
+                    Status::NoError,
+                    header.opaque,
+                    &[],
+                    &[],
+                    &[],
+                ),
+                Request::Quit => {
+                    let response = build_response(
+                        Opcode::Quit as u8,
+                        Status::NoError,
+                        header.opaque,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                    stream
+                        .write_all(&response)
+                        .map_err(|e| format!("mock write quit failed: {e}"))?;
+                    return Ok(());
+                }
+                Request::Unknown => build_response(
+                    header.opcode,
+                    Status::UnknownCommand,
+                    header.opaque,
+                    &[],
+                    &[],
+                    &[],
+                ),
+            };
+            stream
+                .write_all(&response)
+                .map_err(|e| format!("mock write response failed: {e}"))?;
+        }
+    }
+}

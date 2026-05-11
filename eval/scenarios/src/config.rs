@@ -111,6 +111,26 @@ pub enum WorkloadKind {
         sf: f64,
         dataset_dir_override: Option<PathBuf>,
     },
+    MemcachedLc {
+        #[serde(default)]
+        profile: MemcachedProfile,
+        #[serde(default = "default_memcached_keyspace")]
+        keyspace: u64,
+        #[serde(default = "default_memcached_value_bytes")]
+        value_bytes: usize,
+        #[serde(default = "default_memcached_cache_mb")]
+        cache_mb: usize,
+        #[serde(default = "default_memcached_load")]
+        load: LoadShape,
+        #[serde(default = "default_driver_concurrency")]
+        driver_concurrency: u32,
+        #[serde(default = "default_memcached_pipeline_window")]
+        pipeline_window_per_connection: u32,
+        #[serde(default)]
+        warmup_ops: u64,
+        #[serde(default = "default_memcached_seed")]
+        seed: u64,
+    },
     AdversarialDonor {
         variant: AdversarialVariant,
     },
@@ -125,6 +145,33 @@ fn default_driver_concurrency() -> u32 {
 
 fn default_pipeline_window_per_connection() -> u32 {
     16
+}
+
+fn default_memcached_keyspace() -> u64 {
+    100_000
+}
+
+fn default_memcached_value_bytes() -> usize {
+    256
+}
+
+fn default_memcached_cache_mb() -> usize {
+    64
+}
+
+fn default_memcached_pipeline_window() -> u32 {
+    1
+}
+
+fn default_memcached_seed() -> u64 {
+    1
+}
+
+fn default_memcached_load() -> LoadShape {
+    LoadShape::Poisson {
+        mean_qps: 10_000.0,
+        seed: 1,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -182,6 +229,25 @@ pub enum TpchContinuousMode {
     #[default]
     PartitionScan,
     QueryBarrier,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemcachedProfile {
+    YcsbA,
+    #[default]
+    YcsbB,
+    YcsbC,
+}
+
+impl MemcachedProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::YcsbA => "ycsb-a",
+            Self::YcsbB => "ycsb-b",
+            Self::YcsbC => "ycsb-c",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,7 +313,8 @@ impl Scenario {
         self.vms
             .iter()
             .find_map(|vm| match &vm.workload {
-                WorkloadKind::LcMicroservice { load, .. } => {
+                WorkloadKind::LcMicroservice { load, .. }
+                | WorkloadKind::MemcachedLc { load, .. } => {
                     Some(load.effective_phase_plan(self.duration_s))
                 }
                 _ => None,
@@ -479,6 +546,56 @@ fn validate_phased_step_function(
     Ok(())
 }
 
+fn validate_load_shape(
+    vm_id: &str,
+    load: &LoadShape,
+    duration_s: u64,
+) -> Result<(), ScenarioError> {
+    match load {
+        LoadShape::StepFunction {
+            rate_low_qps,
+            rate_high_qps,
+            t_low_pre_s,
+            t_burst_s,
+            t_low_post_s,
+            t_tail_s,
+            ..
+        } => {
+            let sum = t_low_pre_s + t_burst_s + t_low_post_s + t_tail_s;
+            if sum != duration_s {
+                return Err(ScenarioError::Validation {
+                    key: format!("vms[id={}].load", vm_id),
+                    reason: format!(
+                        "step_function segments sum to {}, must equal duration_s={}",
+                        sum, duration_s
+                    ),
+                });
+            }
+            if !(rate_high_qps > rate_low_qps) {
+                return Err(ScenarioError::Validation {
+                    key: format!("vms[id={}].load", vm_id),
+                    reason: format!(
+                        "rate_high_qps ({}) must be > rate_low_qps ({})",
+                        rate_high_qps, rate_low_qps
+                    ),
+                });
+            }
+        }
+        LoadShape::Poisson { mean_qps, .. } => {
+            if !mean_qps.is_finite() || !(*mean_qps > 0.0) {
+                return Err(ScenarioError::Validation {
+                    key: format!("vms[id={}].load", vm_id),
+                    reason: format!("poisson mean_qps ({}) must be > 0", mean_qps),
+                });
+            }
+        }
+        LoadShape::PhasedStepFunction { phases, .. } => {
+            validate_phased_step_function(vm_id, phases, duration_s, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// `telemetry` block in the scenario JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -621,13 +738,18 @@ impl Scenario {
         let lc_count = self
             .vms
             .iter()
-            .filter(|v| matches!(v.workload, WorkloadKind::LcMicroservice { .. }))
+            .filter(|v| {
+                matches!(
+                    v.workload,
+                    WorkloadKind::LcMicroservice { .. } | WorkloadKind::MemcachedLc { .. }
+                )
+            })
             .count();
         if lc_count != 1 {
             return Err(ScenarioError::Validation {
                 key: "vms[*].workload".into(),
                 reason: format!(
-                    "expected exactly 1 lc_microservice VM, found {} (single-LC analysis)",
+                    "expected exactly 1 LC VM (lc_microservice or memcached_lc), found {} (single-LC analysis)",
                     lc_count
                 ),
             });
@@ -705,6 +827,48 @@ impl Scenario {
                             ),
                         });
                     }
+                }
+                WorkloadKind::MemcachedLc {
+                    keyspace,
+                    value_bytes,
+                    cache_mb,
+                    load,
+                    driver_concurrency,
+                    pipeline_window_per_connection,
+                    ..
+                } => {
+                    if *keyspace == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].keyspace", vm.id),
+                            reason: "memcached_lc keyspace must be > 0".into(),
+                        });
+                    }
+                    if *value_bytes == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].value_bytes", vm.id),
+                            reason: "memcached_lc value_bytes must be > 0".into(),
+                        });
+                    }
+                    if *cache_mb == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].cache_mb", vm.id),
+                            reason: "memcached_lc cache_mb must be > 0".into(),
+                        });
+                    }
+                    if *driver_concurrency == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].driver_concurrency", vm.id),
+                            reason: "memcached_lc driver_concurrency must be > 0".into(),
+                        });
+                    }
+                    if *pipeline_window_per_connection == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].pipeline_window_per_connection", vm.id),
+                            reason: "memcached_lc pipeline_window_per_connection must be > 0"
+                                .into(),
+                        });
+                    }
+                    validate_load_shape(&vm.id, load, self.duration_s)?;
                 }
                 WorkloadKind::AdversarialDonor { .. } => {}
             }
@@ -788,6 +952,100 @@ mod tests {
         s.validate().expect("short must validate");
         assert_eq!(s.duration_s, 30);
         assert_eq!(s.vms.len(), 3);
+    }
+
+    #[test]
+    fn memcached_lc_parses_with_defaults() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "memcached-smoke",
+          "description": "memcached lc smoke",
+          "duration_s": 3,
+          "actuation_mode": "affinity",
+          "lc_pattern": "a",
+          "snapshot_root": "results/memcached-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 4,
+              "memory_mb": 256,
+              "workload": "memcached_lc"
+            },
+            {
+              "id": "adv",
+              "role": "best_effort",
+              "vcpus_max": 2,
+              "memory_mb": 128,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("memcached JSON must parse");
+        s.validate().expect("memcached scenario must validate");
+        let lc = s.vms.iter().find(|v| v.id == "lc").expect("lc VM");
+        match &lc.workload {
+            WorkloadKind::MemcachedLc {
+                profile,
+                keyspace,
+                value_bytes,
+                cache_mb,
+                pipeline_window_per_connection,
+                ..
+            } => {
+                assert_eq!(*profile, MemcachedProfile::YcsbB);
+                assert_eq!(*keyspace, 100_000);
+                assert_eq!(*value_bytes, 256);
+                assert_eq!(*cache_mb, 64);
+                assert_eq!(*pipeline_window_per_connection, 1);
+            }
+            _ => panic!("lc VM must be memcached_lc"),
+        }
+    }
+
+    #[test]
+    fn memcached_lc_accepts_pipelined_connections() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "memcached-pipeline-smoke",
+          "description": "memcached lc pipeline smoke",
+          "duration_s": 3,
+          "actuation_mode": "affinity",
+          "lc_pattern": "a",
+          "snapshot_root": "results/memcached-pipeline-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 4,
+              "memory_mb": 256,
+              "workload": "memcached_lc",
+              "pipeline_window_per_connection": 4
+            },
+            {
+              "id": "adv",
+              "role": "best_effort",
+              "vcpus_max": 2,
+              "memory_mb": 128,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("memcached JSON must parse");
+        s.validate()
+            .expect("memcached pipelined scenario must validate");
     }
 
     #[test]

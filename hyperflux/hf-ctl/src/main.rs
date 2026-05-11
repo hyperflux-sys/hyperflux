@@ -112,6 +112,22 @@ fn parse_env_pair(value: &str) -> (String, String) {
     (key.to_string(), value.to_string())
 }
 
+fn parse_attach_dir_arg(value: &str) -> Result<config::AttachedDirSpec, String> {
+    let Some((label, host_path)) = value.split_once('=') else {
+        return Err("expected LABEL=PATH".to_string());
+    };
+    if label.is_empty() {
+        return Err("attached directory label must not be empty".to_string());
+    }
+    if host_path.is_empty() {
+        return Err("attached directory host path must not be empty".to_string());
+    }
+    Ok(config::AttachedDirSpec {
+        label: label.to_string(),
+        host_path: PathBuf::from(host_path),
+    })
+}
+
 fn build_net_json(
     mode: NetModeArg,
     ipv4: Option<&str>,
@@ -194,6 +210,9 @@ enum Command {
         /// Environment variable passed to the guest boot config as KEY=VALUE. May be repeated.
         #[arg(long = "env")]
         env: Vec<String>,
+        /// Host directory exposed to the guest as LABEL. May be repeated.
+        #[arg(long = "attach-dir", value_name = "LABEL=PATH", value_parser = parse_attach_dir_arg)]
+        attached_dirs: Vec<config::AttachedDirSpec>,
     },
     /// Destroy a VM.
     Destroy {
@@ -266,6 +285,9 @@ enum Command {
         /// Guaranteed cores floor (overrides config).
         #[arg(long)]
         guaranteed_cores: Option<usize>,
+        /// Host directory exposed to the guest as LABEL. May be repeated.
+        #[arg(long = "attach-dir", value_name = "LABEL=PATH", value_parser = parse_attach_dir_arg)]
+        attached_dirs: Vec<config::AttachedDirSpec>,
     },
 }
 
@@ -302,15 +324,23 @@ fn main() {
                 "net": net,
             })
         }
-        Command::Boot { vm, elf, args, env } => {
+        Command::Boot {
+            vm,
+            elf,
+            args,
+            env,
+            attached_dirs,
+        } => {
             // Resolve relative path to absolute path client-side
             let abs_path = canonicalize_elf_path(elf);
             let env: Vec<(String, String)> =
                 env.iter().map(|value| parse_env_pair(value)).collect();
+            let attached_dirs = canonicalize_attached_dirs(attached_dirs);
             json!({
                 "cmd": "boot",
                 "vm_id": vm,
                 "elf_path": abs_path,
+                "attached_dirs": attached_dirs,
                 "args": args,
                 "env": env,
             })
@@ -350,8 +380,10 @@ fn main() {
         elf,
         priority,
         guaranteed_cores,
+        attached_dirs,
     } = &cli.command
     {
+        let attached_dirs = (!attached_dirs.is_empty()).then_some(attached_dirs.as_slice());
         handle_run(
             &cli.socket,
             config.as_deref(),
@@ -360,6 +392,7 @@ fn main() {
             elf.as_deref(),
             priority.as_ref(),
             *guaranteed_cores,
+            attached_dirs,
         );
         return;
     }
@@ -448,6 +481,38 @@ fn canonicalize_elf_path(path: &Path) -> String {
     }
 }
 
+fn canonicalize_attached_dirs(specs: &[config::AttachedDirSpec]) -> Vec<config::AttachedDirSpec> {
+    specs
+        .iter()
+        .map(|spec| config::AttachedDirSpec {
+            label: spec.label.clone(),
+            host_path: canonicalize_attached_dir_path(&spec.host_path),
+        })
+        .collect()
+}
+
+fn canonicalize_attached_dir_path(path: &Path) -> PathBuf {
+    let abs_path = match std::fs::canonicalize(path) {
+        Ok(abs_path) => abs_path,
+        Err(e) => {
+            eprintln!(
+                "Error: cannot resolve attached directory '{}': {e}",
+                path.display()
+            );
+            eprintln!("Make sure the directory exists and the path is correct.");
+            process::exit(1);
+        }
+    };
+    if !abs_path.is_dir() {
+        eprintln!(
+            "Error: attached directory '{}' is not a directory",
+            abs_path.display()
+        );
+        process::exit(1);
+    }
+    abs_path
+}
+
 /// Connect to the Fluxion daemon and send a JSON command.
 ///
 /// Returns the response as a string.
@@ -525,12 +590,14 @@ fn handle_run(
     elf: Option<&Path>,
     priority: Option<&PriorityArg>,
     guaranteed_cores: Option<usize>,
+    attached_dirs: Option<&[config::AttachedDirSpec]>,
 ) {
     let has_cli_overrides = max_cores.is_some()
         || memory.is_some()
         || elf.is_some()
         || priority.is_some()
-        || guaranteed_cores.is_some();
+        || guaranteed_cores.is_some()
+        || attached_dirs.is_some();
 
     let specs = if let Some(path) = config_path {
         let mut specs = match config::load_config(path) {
@@ -557,6 +624,7 @@ fn handle_run(
                 elf,
                 priority.map(|p| p.to_string()).as_deref(),
                 guaranteed_cores,
+                attached_dirs.map(|dirs| dirs.to_vec()),
             );
         }
 
@@ -594,6 +662,7 @@ fn handle_run(
             elf: elf_path,
             priority: pri,
             guaranteed_cores: guaranteed_cores.unwrap_or(0),
+            attached_dirs: attached_dirs.map(|dirs| dirs.to_vec()).unwrap_or_default(),
         }]
     };
 
@@ -647,6 +716,7 @@ fn handle_run(
             "cmd": "boot",
             "vm_id": vm_id,
             "elf_path": elf_abs,
+            "attached_dirs": canonicalize_attached_dirs(&spec.attached_dirs),
         });
 
         let response = send_command(socket_path, &boot_json);
@@ -803,10 +873,96 @@ mod tests {
 
     #[test]
     fn test_boot_command_json() {
-        let cmd = json!({"cmd": "boot", "vm_id": 0, "elf_path": "/abs/path/to/app"});
+        let attached_dirs = vec![config::AttachedDirSpec {
+            label: "config".to_string(),
+            host_path: PathBuf::from("/tmp/cfg"),
+        }];
+        let cmd = json!({
+            "cmd": "boot",
+            "vm_id": 0,
+            "elf_path": "/abs/path/to/app",
+            "attached_dirs": attached_dirs,
+        });
         assert_eq!(cmd["cmd"], "boot");
         assert_eq!(cmd["vm_id"], 0);
         assert_eq!(cmd["elf_path"], "/abs/path/to/app");
+        assert_eq!(cmd["attached_dirs"][0]["label"], "config");
+        assert_eq!(cmd["attached_dirs"][0]["host_path"], "/tmp/cfg");
+    }
+
+    #[test]
+    fn test_parse_attach_dir_arg() {
+        let spec = parse_attach_dir_arg("config=/tmp/cfg").expect("parse attach dir");
+        assert_eq!(spec.label, "config");
+        assert_eq!(spec.host_path, PathBuf::from("/tmp/cfg"));
+
+        assert!(parse_attach_dir_arg("missing-separator").is_err());
+        assert!(parse_attach_dir_arg("=/tmp/cfg").is_err());
+        assert!(parse_attach_dir_arg("config=").is_err());
+    }
+
+    #[test]
+    fn test_cli_parses_boot_attach_dirs() {
+        let cli = Cli::try_parse_from([
+            "hf-ctl",
+            "boot",
+            "--vm",
+            "7",
+            "--elf",
+            "app.elf",
+            "--attach-dir",
+            "config=/tmp/cfg",
+            "--attach-dir",
+            "data=/tmp/data",
+        ])
+        .expect("parse boot command with attached dirs");
+
+        match cli.command {
+            Command::Boot {
+                vm,
+                elf,
+                attached_dirs,
+                ..
+            } => {
+                assert_eq!(vm, 7);
+                assert_eq!(elf, PathBuf::from("app.elf"));
+                assert_eq!(attached_dirs.len(), 2);
+                assert_eq!(attached_dirs[0].label, "config");
+                assert_eq!(attached_dirs[0].host_path, PathBuf::from("/tmp/cfg"));
+                assert_eq!(attached_dirs[1].label, "data");
+                assert_eq!(attached_dirs[1].host_path, PathBuf::from("/tmp/data"));
+            }
+            _ => panic!("expected boot command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parses_run_attach_dirs() {
+        let cli = Cli::try_parse_from([
+            "hf-ctl",
+            "run",
+            "--max-cores",
+            "4",
+            "--memory",
+            "256",
+            "--elf",
+            "memcached_hyperflux",
+            "--attach-dir",
+            "config=configs/memcached/default",
+        ])
+        .expect("parse run command with attached dir");
+
+        match cli.command {
+            Command::Run { attached_dirs, .. } => {
+                assert_eq!(attached_dirs.len(), 1);
+                assert_eq!(attached_dirs[0].label, "config");
+                assert_eq!(
+                    attached_dirs[0].host_path,
+                    PathBuf::from("configs/memcached/default")
+                );
+            }
+            _ => panic!("expected run command"),
+        }
     }
 
     #[test]

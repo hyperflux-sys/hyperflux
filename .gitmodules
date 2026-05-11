@@ -7,3 +7,6 @@
 [submodule "hyperflux/deps/dpdk"]
 	path = hyperflux/deps/dpdk
 	url = https://github.com/DPDK/dpdk
+[submodule "deps/memcached"]
+	path = deps/memcached
+	url = https://github.com/memcached/memcached.git

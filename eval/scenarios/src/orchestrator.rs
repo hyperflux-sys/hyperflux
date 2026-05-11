@@ -1540,6 +1540,7 @@ fn workload_kind_str(wk: &WorkloadKind) -> &'static str {
     match wk {
         WorkloadKind::LcMicroservice { .. } => "lc_microservice",
         WorkloadKind::TpchContinuous { .. } => "tpch_continuous",
+        WorkloadKind::MemcachedLc { .. } => "memcached_lc",
         WorkloadKind::AdversarialDonor { .. } => "adversarial_donor",
     }
 }

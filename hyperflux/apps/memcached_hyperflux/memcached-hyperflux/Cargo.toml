@@ -1,0 +1,15 @@
+[package]
+name = "memcached-hyperflux"
+version = "0.1.0"
+edition = "2024"
+description = "HyperFlux-native memcached-compatible benchmark guest"
+build = "build.rs"
+
+[[bin]]
+name = "memcached_hyperflux"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos" }
+memcached-common = { path = "../memcached-common" }

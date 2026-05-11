@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 fn default_priority() -> String {
     "best-effort".to_string()
@@ -25,6 +25,16 @@ pub struct VmSpec {
     pub priority: String,
     #[serde(default)]
     pub guaranteed_cores: usize,
+    #[serde(default)]
+    pub attached_dirs: Vec<AttachedDirSpec>,
+}
+
+/// Host directory exposed to the guest through Fluxion's attached_dir subsystem.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttachedDirSpec {
+    pub label: String,
+    pub host_path: PathBuf,
 }
 
 /// Multi-VM config wrapper.
@@ -38,10 +48,42 @@ struct MultiVmConfig {
 ///
 /// Auto-detects single-VM vs multi-VM format.
 pub fn load_config(path: &Path) -> Result<Vec<VmSpec>, String> {
-    let content = std::fs::read_to_string(path)
+    let abs_path = absolute_config_path(path)?;
+    let content = std::fs::read_to_string(&abs_path)
         .map_err(|e| format!("failed to read config file '{}': {e}", path.display()))?;
 
-    parse_config(&content)
+    let mut specs = parse_config(&content)?;
+    if let Some(base_dir) = abs_path.parent() {
+        resolve_config_relative_paths(&mut specs, base_dir);
+    }
+    Ok(specs)
+}
+
+fn absolute_config_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
+        Ok(cwd.join(path))
+    }
+}
+
+fn resolve_config_relative_paths(specs: &mut [VmSpec], base_dir: &Path) {
+    for spec in specs {
+        spec.elf = resolve_config_relative_path(base_dir, &spec.elf);
+        for attached in &mut spec.attached_dirs {
+            attached.host_path = resolve_config_relative_path(base_dir, &attached.host_path);
+        }
+    }
+}
+
+fn resolve_config_relative_path(base_dir: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    }
 }
 
 /// Normalize a user-facing priority string to the wire-format expected by
@@ -86,6 +128,7 @@ pub fn merge_cli_overrides(
     elf: Option<&Path>,
     priority: Option<&str>,
     guaranteed_cores: Option<usize>,
+    attached_dirs: Option<Vec<AttachedDirSpec>>,
 ) {
     if let Some(mc) = max_cores {
         spec.max_cores = mc;
@@ -101,6 +144,9 @@ pub fn merge_cli_overrides(
     }
     if let Some(gc) = guaranteed_cores {
         spec.guaranteed_cores = gc;
+    }
+    if let Some(dirs) = attached_dirs {
+        spec.attached_dirs = dirs;
     }
 }
 
@@ -123,6 +169,7 @@ guaranteed_cores = 1
         assert_eq!(specs[0].memory, 256);
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
+        assert!(specs[0].attached_dirs.is_empty());
     }
 
     #[test]
@@ -134,6 +181,7 @@ memory = 256
 elf = "app_a"
 priority = "latency-critical"
 guaranteed_cores = 1
+attached_dirs = [{ label = "config", host_path = "/tmp/app-a-config" }]
 
 [[vm]]
 max_cores = 2
@@ -145,9 +193,16 @@ elf = "app_b"
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
+        assert_eq!(specs[0].attached_dirs.len(), 1);
+        assert_eq!(specs[0].attached_dirs[0].label, "config");
+        assert_eq!(
+            specs[0].attached_dirs[0].host_path,
+            PathBuf::from("/tmp/app-a-config")
+        );
         assert_eq!(specs[1].max_cores, 2);
         assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
+        assert!(specs[1].attached_dirs.is_empty());
     }
 
     #[test]
@@ -170,7 +225,12 @@ elf = "app"
             elf: PathBuf::from("original"),
             priority: "best-effort".to_string(),
             guaranteed_cores: 0,
+            attached_dirs: Vec::new(),
         };
+        let attached_dirs = vec![AttachedDirSpec {
+            label: "config".to_string(),
+            host_path: PathBuf::from("/tmp/cfg"),
+        }];
 
         merge_cli_overrides(
             &mut spec,
@@ -179,6 +239,7 @@ elf = "app"
             Some(Path::new("override.elf")),
             Some("latency-critical"),
             Some(1),
+            Some(attached_dirs.clone()),
         );
 
         assert_eq!(spec.max_cores, 4);
@@ -186,6 +247,7 @@ elf = "app"
         assert_eq!(spec.elf, PathBuf::from("override.elf"));
         assert_eq!(spec.priority, "latency-critical"); // merge_cli_overrides passes through raw value
         assert_eq!(spec.guaranteed_cores, 1);
+        assert_eq!(spec.attached_dirs, attached_dirs);
     }
 
     #[test]
@@ -194,6 +256,43 @@ elf = "app"
 vm = []
 "#;
         assert!(parse_config(toml).is_err());
+    }
+
+    #[test]
+    fn test_load_config_resolves_paths_relative_to_config_file() {
+        let root = unique_temp_dir("path-resolution");
+        let config_dir = root.join("configs").join("hyperflux");
+        std::fs::create_dir_all(&config_dir).expect("create config dir");
+        let config_path = config_dir.join("vm.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+max_cores = 4
+memory = 256
+elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+priority = "latency-critical"
+guaranteed_cores = 1
+attached_dirs = [{ label = "config", host_path = "../memcached/default" }]
+"#,
+        )
+        .expect("write config");
+
+        let specs = load_config(&config_path).expect("load config");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].elf,
+            config_dir.join(
+                "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+            )
+        );
+        assert_eq!(specs[0].attached_dirs.len(), 1);
+        assert_eq!(specs[0].attached_dirs[0].label, "config");
+        assert_eq!(
+            specs[0].attached_dirs[0].host_path,
+            config_dir.join("../memcached/default")
+        );
+
+        std::fs::remove_dir_all(root).expect("remove config temp dir");
     }
 
     #[test]
@@ -218,5 +317,13 @@ autostart = true
 "#;
         let err = parse_config(toml).expect_err("autostart must be rejected");
         assert!(err.contains("autostart"), "unexpected error: {err}");
+    }
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("hf-ctl-{name}-{}-{nanos}", std::process::id()))
     }
 }

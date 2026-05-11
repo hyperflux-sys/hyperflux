@@ -1,0 +1,101 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use eval_memcached::{DriverConfig, run_workload};
+use memcached_common::workload::WorkloadProfile;
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("memcached-driver: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn real_main() -> Result<(), String> {
+    let mut cfg = DriverConfig::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_help();
+                return Ok(());
+            }
+            "--addr" => cfg.addr = next_value(&mut args, "--addr")?,
+            "--profile" => {
+                let v = next_value(&mut args, "--profile")?;
+                cfg.profile = WorkloadProfile::parse(&v).ok_or_else(|| {
+                    format!("invalid --profile {v}; expected ycsb-a|ycsb-b|ycsb-c")
+                })?;
+            }
+            "--keyspace" => cfg.keyspace = parse_value(&mut args, "--keyspace")?,
+            "--value-bytes" => cfg.value_bytes = parse_value(&mut args, "--value-bytes")?,
+            "--cache-mb" => cfg.cache_mb = parse_value(&mut args, "--cache-mb")?,
+            "--connections" => cfg.connections = parse_value(&mut args, "--connections")?,
+            "--pipeline-window" => {
+                cfg.pipeline_window = parse_value(&mut args, "--pipeline-window")?
+            }
+            "--rate-rps" => cfg.rate_rps = parse_value(&mut args, "--rate-rps")?,
+            "--duration" => {
+                let seconds: f64 = parse_value(&mut args, "--duration")?;
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err("--duration must be finite and > 0".to_string());
+                }
+                cfg.duration = Duration::from_secs_f64(seconds);
+            }
+            "--warmup-ops" => cfg.warmup_ops = parse_value(&mut args, "--warmup-ops")?,
+            "--seed" => cfg.seed = parse_value(&mut args, "--seed")?,
+            "--backend-label" => cfg.backend_label = next_value(&mut args, "--backend-label")?,
+            "--out" => cfg.out_dir = PathBuf::from(next_value(&mut args, "--out")?),
+            other => return Err(format!("unknown argument {other}; use --help")),
+        }
+    }
+
+    let summary = run_workload(&cfg, None, None)?;
+    println!(
+        "memcached-driver: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns errors={}",
+        summary.backend_label,
+        summary.profile.as_str(),
+        summary.total_ops,
+        summary.throughput_ops_s,
+        summary.p99_ns,
+        summary.errors
+    );
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "Usage: memcached-driver [OPTIONS]\n\
+         \n\
+         Options:\n\
+           --addr HOST:PORT              memcached TCP endpoint [default: 127.0.0.1:11211]\n\
+           --profile ycsb-a|ycsb-b|ycsb-c [default: ycsb-b]\n\
+           --keyspace N                 logical key count [default: 100000]\n\
+           --value-bytes N              value size [default: 256]\n\
+           --cache-mb N                 cache size metadata [default: 64]\n\
+           --connections N              persistent client connections [default: 8]\n\
+           --pipeline-window N          max in-flight requests per connection [default: 1]\n\
+           --rate-rps N                 aggregate offered rate [default: 10000]\n\
+           --duration SECONDS           measured duration [default: 10]\n\
+           --warmup-ops N               warmup SETs; 0 means keyspace [default: 0]\n\
+           --seed N                     deterministic seed [default: 1]\n\
+           --backend-label LABEL        linux|hyperflux metadata [default: linux]\n\
+           --out DIR                    output directory [default: results/memcached]"
+    );
+}
+
+fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_value<T>(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let value = next_value(args, flag)?;
+    value
+        .parse::<T>()
+        .map_err(|e| format!("invalid {flag} value {value}: {e}"))
+}

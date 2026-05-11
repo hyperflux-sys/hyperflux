@@ -136,6 +136,7 @@ impl WorkloadReadyNotifier {
 
 pub mod adversarial;
 pub mod lc;
+pub mod memcached;
 pub mod noop;
 pub mod tpch;
 
@@ -407,6 +408,10 @@ impl WorkloadFactory for DefaultFactory {
             } => {
                 let adapter =
                     tpch::TpchWorkload::new(queries, *sf, dataset_dir_override.clone(), *mode);
+                Ok(Box::new(adapter))
+            }
+            WorkloadKind::MemcachedLc { .. } => {
+                let adapter = memcached::MemcachedWorkload::from_vm(vm)?;
                 Ok(Box::new(adapter))
             }
             WorkloadKind::AdversarialDonor { variant } => {

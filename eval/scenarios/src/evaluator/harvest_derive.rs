@@ -1014,11 +1014,13 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
 /// Map a workload_kind to the `workload_metric.target` prefixes that VMs of
 /// that kind emit. See `eval/scenarios/src/workloads/*.rs` adapters:
 /// - `lc_microservice` emits `lc_a` / `lc_b` / `lc_c` (Pattern A / B / C).
+/// - `memcached_lc` emits `memcached_lc`.
 /// - `tpch_continuous` emits `q1`, `q6`, …
 /// - `adversarial_donor` emits no workload metrics.
 fn workload_kind_target_prefixes(kind: &str) -> Vec<String> {
     match kind {
         "lc_microservice" => vec!["lc_".into()],
+        "memcached_lc" => vec!["memcached_lc".into()],
         "tpch_continuous" => vec!["q".into()],
         _ => Vec::new(),
     }

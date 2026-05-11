@@ -57,3 +57,5 @@ eval-lc-common = { path = "../lc-common" }
 # connect_drain, read_drain) + WorkloadMetric for the TPC-H adapter.
 # Extracted from selfloop_driver.rs.
 tpch-dataset-gen = { path = "../tpch" }
+eval-memcached = { path = "../memcached" }
+memcached-common = { path = "../../hyperflux/apps/memcached_hyperflux/memcached-common" }

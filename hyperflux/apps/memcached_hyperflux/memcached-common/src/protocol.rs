@@ -1,0 +1,361 @@
+use alloc::vec::Vec;
+
+pub const HEADER_LEN: usize = 24;
+pub const REQUEST_MAGIC: u8 = 0x80;
+pub const RESPONSE_MAGIC: u8 = 0x81;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Opcode {
+    Get = 0x00,
+    Set = 0x01,
+    Delete = 0x04,
+    Quit = 0x07,
+    Noop = 0x0a,
+}
+
+impl Opcode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x00 => Some(Self::Get),
+            0x01 => Some(Self::Set),
+            0x04 => Some(Self::Delete),
+            0x07 => Some(Self::Quit),
+            0x0a => Some(Self::Noop),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u16)]
+pub enum Status {
+    NoError = 0x0000,
+    KeyNotFound = 0x0001,
+    KeyExists = 0x0002,
+    ValueTooLarge = 0x0003,
+    InvalidArguments = 0x0004,
+    ItemNotStored = 0x0005,
+    UnknownCommand = 0x0081,
+    OutOfMemory = 0x0082,
+}
+
+impl Status {
+    pub fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            0x0000 => Some(Self::NoError),
+            0x0001 => Some(Self::KeyNotFound),
+            0x0002 => Some(Self::KeyExists),
+            0x0003 => Some(Self::ValueTooLarge),
+            0x0004 => Some(Self::InvalidArguments),
+            0x0005 => Some(Self::ItemNotStored),
+            0x0081 => Some(Self::UnknownCommand),
+            0x0082 => Some(Self::OutOfMemory),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoError => "success",
+            Self::KeyNotFound => "not_found",
+            Self::KeyExists => "exists",
+            Self::ValueTooLarge => "value_too_large",
+            Self::InvalidArguments => "invalid",
+            Self::ItemNotStored => "not_stored",
+            Self::UnknownCommand => "unknown_command",
+            Self::OutOfMemory => "oom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolError {
+    ShortHeader,
+    BadMagic,
+    BodyLengthMismatch,
+    InvalidExtras,
+    InvalidKeyLength,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestHeader {
+    pub opcode: u8,
+    pub key_len: u16,
+    pub extras_len: u8,
+    pub data_type: u8,
+    pub vbucket: u16,
+    pub total_body_len: u32,
+    pub opaque: u32,
+    pub cas: u64,
+}
+
+impl RequestHeader {
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(ProtocolError::ShortHeader);
+        }
+        if bytes[0] != REQUEST_MAGIC {
+            return Err(ProtocolError::BadMagic);
+        }
+        Ok(Self {
+            opcode: bytes[1],
+            key_len: u16::from_be_bytes([bytes[2], bytes[3]]),
+            extras_len: bytes[4],
+            data_type: bytes[5],
+            vbucket: u16::from_be_bytes([bytes[6], bytes[7]]),
+            total_body_len: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            opaque: u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            cas: u64::from_be_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseHeader {
+    pub opcode: u8,
+    pub key_len: u16,
+    pub extras_len: u8,
+    pub data_type: u8,
+    pub status: Status,
+    pub total_body_len: u32,
+    pub opaque: u32,
+    pub cas: u64,
+}
+
+impl ResponseHeader {
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(ProtocolError::ShortHeader);
+        }
+        if bytes[0] != RESPONSE_MAGIC {
+            return Err(ProtocolError::BadMagic);
+        }
+        let status_raw = u16::from_be_bytes([bytes[6], bytes[7]]);
+        Ok(Self {
+            opcode: bytes[1],
+            key_len: u16::from_be_bytes([bytes[2], bytes[3]]),
+            extras_len: bytes[4],
+            data_type: bytes[5],
+            status: Status::from_u16(status_raw).unwrap_or(Status::InvalidArguments),
+            total_body_len: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            opaque: u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            cas: u64::from_be_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request<'a> {
+    Get {
+        key: &'a [u8],
+    },
+    Set {
+        key: &'a [u8],
+        value: &'a [u8],
+        flags: u32,
+        expiration: u32,
+    },
+    Delete {
+        key: &'a [u8],
+    },
+    Noop,
+    Quit,
+    Unknown,
+}
+
+pub fn parse_request<'a>(
+    header: RequestHeader,
+    body: &'a [u8],
+) -> Result<Request<'a>, ProtocolError> {
+    if body.len() != header.total_body_len as usize {
+        return Err(ProtocolError::BodyLengthMismatch);
+    }
+    let extras_len = header.extras_len as usize;
+    let key_len = header.key_len as usize;
+    if extras_len + key_len > body.len() {
+        return Err(ProtocolError::InvalidKeyLength);
+    }
+    let extras = &body[..extras_len];
+    let key = &body[extras_len..extras_len + key_len];
+    let value = &body[extras_len + key_len..];
+
+    match Opcode::from_u8(header.opcode) {
+        Some(Opcode::Get) => {
+            if extras_len != 0 || key.is_empty() || !value.is_empty() {
+                return Err(ProtocolError::InvalidExtras);
+            }
+            Ok(Request::Get { key })
+        }
+        Some(Opcode::Set) => {
+            if extras_len != 8 || key.is_empty() {
+                return Err(ProtocolError::InvalidExtras);
+            }
+            let flags = u32::from_be_bytes([extras[0], extras[1], extras[2], extras[3]]);
+            let expiration = u32::from_be_bytes([extras[4], extras[5], extras[6], extras[7]]);
+            Ok(Request::Set {
+                key,
+                value,
+                flags,
+                expiration,
+            })
+        }
+        Some(Opcode::Delete) => {
+            if extras_len != 0 || key.is_empty() || !value.is_empty() {
+                return Err(ProtocolError::InvalidExtras);
+            }
+            Ok(Request::Delete { key })
+        }
+        Some(Opcode::Noop) => {
+            if header.total_body_len != 0 {
+                return Err(ProtocolError::InvalidExtras);
+            }
+            Ok(Request::Noop)
+        }
+        Some(Opcode::Quit) => {
+            if header.total_body_len != 0 {
+                return Err(ProtocolError::InvalidExtras);
+            }
+            Ok(Request::Quit)
+        }
+        None => Ok(Request::Unknown),
+    }
+}
+
+pub fn build_request(
+    opcode: Opcode,
+    opaque: u32,
+    extras: &[u8],
+    key: &[u8],
+    value: &[u8],
+) -> Vec<u8> {
+    let total = extras.len() + key.len() + value.len();
+    assert!(key.len() <= u16::MAX as usize);
+    assert!(extras.len() <= u8::MAX as usize);
+    let mut out = Vec::with_capacity(HEADER_LEN + total);
+    out.push(REQUEST_MAGIC);
+    out.push(opcode as u8);
+    out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    out.push(extras.len() as u8);
+    out.push(0);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.extend_from_slice(&opaque.to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(extras);
+    out.extend_from_slice(key);
+    out.extend_from_slice(value);
+    out
+}
+
+pub fn build_get_request(opaque: u32, key: &[u8]) -> Vec<u8> {
+    build_request(Opcode::Get, opaque, &[], key, &[])
+}
+
+pub fn build_delete_request(opaque: u32, key: &[u8]) -> Vec<u8> {
+    build_request(Opcode::Delete, opaque, &[], key, &[])
+}
+
+pub fn build_set_request(opaque: u32, key: &[u8], value: &[u8], flags: u32) -> Vec<u8> {
+    let mut extras = [0u8; 8];
+    extras[0..4].copy_from_slice(&flags.to_be_bytes());
+    extras[4..8].copy_from_slice(&0u32.to_be_bytes());
+    build_request(Opcode::Set, opaque, &extras, key, value)
+}
+
+pub fn build_noop_request(opaque: u32) -> Vec<u8> {
+    build_request(Opcode::Noop, opaque, &[], &[], &[])
+}
+
+pub fn build_quit_request(opaque: u32) -> Vec<u8> {
+    build_request(Opcode::Quit, opaque, &[], &[], &[])
+}
+
+pub fn build_response(
+    opcode: u8,
+    status: Status,
+    opaque: u32,
+    extras: &[u8],
+    key: &[u8],
+    value: &[u8],
+) -> Vec<u8> {
+    let total = extras.len() + key.len() + value.len();
+    let mut out = Vec::with_capacity(HEADER_LEN + total);
+    out.push(RESPONSE_MAGIC);
+    out.push(opcode);
+    out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    out.push(extras.len() as u8);
+    out.push(0);
+    out.extend_from_slice(&(status as u16).to_be_bytes());
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.extend_from_slice(&opaque.to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(extras);
+    out.extend_from_slice(key);
+    out.extend_from_slice(value);
+    out
+}
+
+pub fn build_get_response(status: Status, opaque: u32, flags: u32, value: &[u8]) -> Vec<u8> {
+    if status == Status::NoError {
+        build_response(
+            Opcode::Get as u8,
+            status,
+            opaque,
+            &flags.to_be_bytes(),
+            &[],
+            value,
+        )
+    } else {
+        build_response(Opcode::Get as u8, status, opaque, &[], &[], &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_and_decodes_set_request() {
+        let req = build_set_request(7, b"hello", b"world", 0xfeed);
+        let header = RequestHeader::decode(&req[..HEADER_LEN]).unwrap();
+        assert_eq!(header.opcode, Opcode::Set as u8);
+        assert_eq!(header.key_len, 5);
+        assert_eq!(header.extras_len, 8);
+        let parsed = parse_request(header, &req[HEADER_LEN..]).unwrap();
+        match parsed {
+            Request::Set {
+                key, value, flags, ..
+            } => {
+                assert_eq!(key, b"hello");
+                assert_eq!(value, b"world");
+                assert_eq!(flags, 0xfeed);
+            }
+            _ => panic!("expected set"),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let mut req = build_get_request(1, b"k");
+        req[0] = 0;
+        assert_eq!(
+            RequestHeader::decode(&req[..HEADER_LEN]).unwrap_err(),
+            ProtocolError::BadMagic
+        );
+    }
+
+    #[test]
+    fn response_status_round_trips() {
+        let rsp = build_response(Opcode::Noop as u8, Status::NoError, 9, &[], &[], &[]);
+        let header = ResponseHeader::decode(&rsp[..HEADER_LEN]).unwrap();
+        assert_eq!(header.status, Status::NoError);
+        assert_eq!(header.opaque, 9);
+    }
+}

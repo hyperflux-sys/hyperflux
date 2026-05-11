@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "memcached-common",
+    "memcached-hyperflux",
+    "memcached-integration",
+]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"

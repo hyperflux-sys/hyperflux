@@ -1,0 +1,13 @@
+# HyperFlux single-VM configuration.
+#
+# Usage:
+#   hyperflux/target/release/hf-ctl --socket /tmp/fluxion.sock run \
+#     --config configs/hyperflux/single-vm.toml
+#
+# Paths in this TOML are relative to this file's directory.
+
+max_cores = 4
+memory = 64
+elf = "../../hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/many_threads"
+priority = "best-effort"
+guaranteed_cores = 1
