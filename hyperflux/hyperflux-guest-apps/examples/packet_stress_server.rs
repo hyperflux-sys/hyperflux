@@ -1,8 +1,12 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::serial_println;
+use hyperflux_fluxos::{serial_println, spawn_closure};
 
 hyperflux_fluxos::entry!(main);
 
@@ -94,16 +98,24 @@ fn serve_round(stream: &TcpStream, round: usize) {
 
 fn main() {
     serial_println!("packet_stress_server: starting");
-    let listener = TcpListener::bind(PORT, 1).expect("packet_stress_server bind");
+    let listener = TcpListener::bind(PORT, CONNECTIONS as u32).expect("packet_stress_server bind");
     serial_println!("packet_stress_server: listening");
 
+    let mut handles = Vec::new();
     for round in 0..CONNECTIONS {
         let stream = listener.accept().expect("packet_stress_server accept");
-        serve_round(&stream, round);
-        stream.close();
-        serial_println!("packet_stress_server: round {} done", round);
+        let handle = spawn_closure(Box::new(move || {
+            serve_round(&stream, round);
+            stream.close();
+            serial_println!("packet_stress_server: round {} done", round);
+        }))
+        .expect("packet_stress_server spawn worker");
+        handles.push(handle);
     }
 
     listener.close();
+    for handle in handles {
+        handle.join();
+    }
     serial_println!("packet_stress_server: success");
 }

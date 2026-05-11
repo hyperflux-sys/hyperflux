@@ -14,11 +14,16 @@ just bench-packet-smoke
 just bench-packet-repeat
 just bench-packet-throughput-repeat
 just bench-packet-profile-repeat
+just bench-packet-multiflow-profile-repeat
+just bench-packet-multiflow-matrix
+just test-packet-multiflow-matrix
 just bench-packet
 just bench-packet-live
 just bench-packet-live-repeat
 just bench-packet-live-throughput-repeat
 just bench-packet-live-profile-repeat
+just bench-packet-live-profile-gate
+just test-packet-live-gate
 ```
 
 Throughput-oriented wrappers run release host binaries by default. Smoke
@@ -57,6 +62,22 @@ phase-level PacketService, DPDK, and guest profile deltas for the two host-facin
 directions instead of one combined upload+download counter window. The
 `bench-packet-live-profile-repeat` wrapper enables this split by default.
 
+For multi-shard same-host validation, use:
+
+```bash
+just bench-packet-multiflow-profile-repeat 3 67108864 4 4
+just bench-packet-multiflow-matrix
+just test-packet-multiflow-matrix
+```
+
+`bench-packet-multiflow-profile-repeat` runs one selected vCPU/flow shape.
+`bench-packet-multiflow-matrix` runs a bounded matrix such as
+`1x1,2x2,4x4`, parses each `repeat-summary.json`, and writes
+`matrix-summary.json` / `matrix-summary.md`. The matrix fails on Packet drops,
+queued RX-dispatch fallback, excessive TX-ring-full p50/max, high throughput
+coefficient of variation, or severe non-monotonic scaling.
+`test-packet-multiflow-matrix` is the faster smoke version for regression runs.
+
 Pass `--profile` directly, or use the `*-profile-repeat` Just targets, to
 enable guest-side Packet progress counters. Profiling is opt-in because it
 updates shared-memory counters on hot smoltcp/RX/TX paths. Profile summaries
@@ -76,11 +97,22 @@ guest-to-host phases do not contend with Fluxion or VM vCPU cores; override with
 custom core partition.
 The live helper runs smoke by default; set `HF_PACKET_BENCH_SMOKE=0` when
 passing explicit benchmark sizes such as the throughput-repeat Just target.
+Use `bench-packet-live-profile-gate` for the full live AF_PACKET guardrail
+check, or `test-packet-live-gate` for the faster regression gate. These run the
+profiled split-throughput live benchmark and then validate `repeat-summary.json`
+with `eval/packet-net/scripts/check-packet-summary.py`. The gate fails on Packet
+drops, direct-RX fallback (`guest_rx_dispatch_*`), DPDK partial/unsent TX,
+missing bottleneck verdicts, or missing/zero throughput rows. The fast smoke
+gate requires zero guest TX-ring-full events. The full 64 MiB live profile gate
+allows bounded TX-ring backpressure (`p50 <= 64`, `max <= 128`) because the
+single-lane Packet ABI currently has a 64-slot guest TX ring; it still reports
+the `network-limited` verdict in the generated gate summary.
 
 To check Packet networking under a bounded colocation workload, run:
 
 ```bash
 just run-colocation-pattern-c
+just run-colocation-pattern-a-packet-gate
 ```
 
 That wrapper starts an external Fluxion with AF_PACKET, boots the short
@@ -92,3 +124,13 @@ The workload gate uses a bounded core pool by default
 so LC burst pressure has to exercise real core transfers instead of absorbing
 idle host-wide cores. Set `COLOCATION_CORE_POLICY=host-wide` or provide
 `COLOCATION_ALLOWED_CORES` explicitly for exploratory runs.
+`run-colocation-pattern-a-packet-gate` does the same with LC Pattern A. It runs
+the `affinity:a` short scenario through the same external AF_PACKET path and
+then validates `summary.json` with
+`eval/scenarios/scripts/check-colocation-packet-gate.py`. That gate requires the
+hard Packet networking symptoms to be absent and records the colocation verdict as
+diagnostic context. Non-network diagnostic classifications such as
+`guest-runtime-limited` remain visible in the generated
+`colocation-packet-gate.json` / `.md` without being treated as Packet
+correctness failures. Use `run-colocation short` when the strict colocation policy
+gate is the target.

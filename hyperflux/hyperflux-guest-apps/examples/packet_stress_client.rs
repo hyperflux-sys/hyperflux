@@ -1,8 +1,12 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use hyperflux_fluxos::{serial_println, thread};
+use hyperflux_fluxos::{serial_println, spawn_closure, thread};
 
 hyperflux_fluxos::entry!(main);
 
@@ -107,8 +111,14 @@ fn run_round(round: usize) {
 
 fn main() {
     serial_println!("packet_stress_client: starting");
+    let mut handles = Vec::new();
     for round in 0..CONNECTIONS {
-        run_round(round);
+        let handle = spawn_closure(Box::new(move || run_round(round)))
+            .expect("packet_stress_client spawn worker");
+        handles.push(handle);
+    }
+    for handle in handles {
+        handle.join();
     }
     serial_println!("packet_stress_client: success");
 }

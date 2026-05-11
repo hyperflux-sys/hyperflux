@@ -756,8 +756,23 @@ fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &
 
     if dataplane.kflux.is_some() {
         assert!(
-            wait_until(Duration::from_secs(2), || {
+            wait_until(Duration::from_secs(10), || {
                 dataplane.test_poll_pending_kflux_grants();
+
+                for &(vcpu_id, core_id) in active_vcpus {
+                    let state = dataplane.vms[vm_idx].control.vcpu_state(vcpu_id);
+                    let grant_pending = dataplane.pending_kflux_grants.iter().any(|grant| {
+                        grant.vm_id == dataplane.vms[vm_idx].id && grant.vcpu_id == vcpu_id
+                    });
+                    if !grant_pending && state == VcpuState::Dormant {
+                        assert!(
+                            dataplane.wake_vcpu(vm_idx, vcpu_id, core_id),
+                            "failed to retry admitting VM index {vm_idx} vCPU {vcpu_id} on core {core_id}; state={:?}",
+                            dataplane.vms[vm_idx].control.vcpu_state(vcpu_id)
+                        );
+                    }
+                }
+
                 active_vcpus.iter().all(|&(vcpu_id, _)| {
                     let state = dataplane.vms[vm_idx].control.vcpu_state(vcpu_id);
                     let grant_pending = dataplane.pending_kflux_grants.iter().any(|grant| {

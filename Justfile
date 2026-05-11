@@ -231,6 +231,18 @@ bench-packet-throughput-repeat repeat="3" bulk="8388608":
 bench-packet-profile-repeat repeat="5" bulk="67108864":
   {{ repo_root }}/eval/run.sh packet-net profile-repeat packet-same-host -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --profile --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
 
+# Run repeated multi-vCPU, multi-flow same-host Packet throughput with profiling enabled.
+bench-packet-multiflow-profile-repeat repeat="3" bulk="67108864" vcpus="4" connections="4":
+  {{ repo_root }}/eval/run.sh packet-net multiflow-profile-repeat packet-same-host -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384 --packet-vcpus {{ vcpus }} --multi-flow-connections {{ connections }} --skip-zero-core
+
+# Run a bounded multi-vCPU, multi-flow Packet matrix and fail on unstable/unsafe results.
+bench-packet-multiflow-matrix repeat="3" bulk="67108864" cases="1x1,2x2,4x4":
+  {{ repo_root }}/eval/run.sh packet-net multiflow-matrix packet-same-host -- python3 {{ repo_root }}/eval/packet-net/scripts/run-multiflow-matrix.py --repeat {{ repeat }} --bulk-bytes {{ bulk }} --cases {{ cases }}
+
+# Fast multi-flow Packet matrix for regression checks.
+test-packet-multiflow-matrix cases="2x2,4x4":
+  {{ repo_root }}/eval/run.sh packet-net multiflow-matrix-smoke packet-same-host -- python3 {{ repo_root }}/eval/packet-net/scripts/run-multiflow-matrix.py --repeat 2 --bulk-bytes 8388608 --cases {{ cases }} --max-cv 0.50 --skip-scale-check
+
 # Run a privileged Packet networking benchmark against DPDK AF_PACKET.
 bench-packet-live:
   {{ repo_root }}/eval/run.sh packet-net live af-packet -- {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh
@@ -247,9 +259,29 @@ bench-packet-live-throughput-repeat repeat="3" bulk="8388608":
 bench-packet-live-profile-repeat repeat="5" bulk="67108864":
   {{ repo_root }}/eval/run.sh packet-net live-profile-repeat af-packet -- env HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
 
+# Run and validate repeated AF_PACKET throughput against hard Packet guardrails.
+bench-packet-live-profile-gate repeat="3" bulk="67108864":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  {{ repo_root }}/eval/run.sh packet-net live-profile-gate af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict --allow-classification network-limited --max-tx-full-p50 64 --max-tx-full-max 128 --min-throughput-mibps 150'
+
+# Fast AF_PACKET live regression gate. Still privileged and KVM-backed.
+test-packet-live-gate repeat="2" bulk="8388608":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict'
+
 # Run the workload-facing Pattern-C colocation scenario over Packet AF_PACKET.
 run-colocation-pattern-c:
   {{ repo_root }}/eval/run.sh colocation pattern-c af-packet -- env COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh pattern-c
+
+# Run Pattern A through the external Packet AF_PACKET colocation path and
+# validate hard Packet networking guardrails. The colocation verdict is diagnostic
+# evidence here; use `run-colocation short` for the strict colocation gate.
+run-colocation-pattern-a-packet-gate:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  {{ repo_root }}/eval/run.sh colocation pattern-a af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error COLOCATION_RUN_FILTER=affinity:a COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh short; python3 {{ repo_root }}/eval/scenarios/scripts/check-colocation-packet-gate.py "${EVAL_RUN_DIR}/summary.json"'
 
 # Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
 test-fluxion-eager-live:

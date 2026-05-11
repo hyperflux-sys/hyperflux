@@ -3,11 +3,15 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use hyperflux_fluxos::sync::Barrier;
 use hyperflux_fluxos::{serial_println, thread, time};
 
 hyperflux_fluxos::entry!(main);
@@ -28,6 +32,7 @@ const BULK_DOWNLOAD_GO: u8 = 0x6a;
 const THROUGHPUT_UPLOAD: u8 = 0x1;
 const THROUGHPUT_DOWNLOAD: u8 = 0x2;
 const THROUGHPUT_BOTH: u8 = THROUGHPUT_UPLOAD | THROUGHPUT_DOWNLOAD;
+const DEFAULT_CONNECTIONS: usize = 1;
 
 #[derive(Clone, Copy)]
 struct RttSample {
@@ -246,6 +251,47 @@ fn run_zero_core_phase(stream: &TcpStream) -> u64 {
     duration_ns(start.elapsed())
 }
 
+fn run_parallel_bulk_phase(
+    addr: SocketAddrV4,
+    connections: usize,
+    bulk_bytes: usize,
+    chunk_size: usize,
+    directions: u8,
+) -> u64 {
+    assert!(
+        directions == THROUGHPUT_UPLOAD || directions == THROUGHPUT_DOWNLOAD,
+        "parallel throughput requires one direction per session"
+    );
+    let ready = Arc::new(Barrier::new(connections + 1));
+    let start = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for connection in 0..connections {
+        let ready = Arc::clone(&ready);
+        let start = Arc::clone(&start);
+        let handle = thread::spawn_closure(Box::new(move || {
+            let stream = connect_with_retries(addr);
+            serial_println!("net_bench_client: connection {} ready", connection);
+            ready.wait();
+            while !start.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            let _ = run_bulk_phase(&stream, bulk_bytes, chunk_size, directions);
+            send_all(&stream, &header(b"DON1"));
+            stream.close();
+        }))
+        .expect("net_bench_client spawn parallel worker");
+        handles.push(handle);
+    }
+
+    ready.wait();
+    let phase_start = time::Instant::now();
+    start.store(true, Ordering::Release);
+    for handle in handles {
+        handle.join();
+    }
+    duration_ns(phase_start.elapsed())
+}
+
 fn connect_with_retries(addr: SocketAddrV4) -> TcpStream {
     for _ in 0..1_000 {
         match TcpStream::connect(addr) {
@@ -274,7 +320,35 @@ fn main() {
     let port = env_u16("HF_NET_BENCH_PORT", DEFAULT_PORT);
     let peer = peer_ip();
     let addr = SocketAddrV4::new(peer, port);
+    let bulk_bytes = env_usize("HF_NET_BENCH_BULK_BYTES", DEFAULT_BULK_BYTES);
+    let chunk_size = env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE).min(CHUNK_MAX);
+    let directions = throughput_directions();
+    let connections = env_usize("HF_NET_BENCH_CONNECTIONS", DEFAULT_CONNECTIONS).max(1);
+
     serial_println!("net_bench_client: starting");
+    if connections > 1 {
+        assert!(
+            phases == "throughput",
+            "parallel connection mode is throughput-only"
+        );
+        let elapsed_ns =
+            run_parallel_bulk_phase(addr, connections, bulk_bytes, chunk_size, directions);
+        let direction = if directions == THROUGHPUT_UPLOAD {
+            "upload"
+        } else {
+            "download"
+        };
+        serial_println!(
+            "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"{}\",\"bytes\":{},\"duration_ns\":{}}}",
+            flow,
+            direction,
+            bulk_bytes * connections,
+            elapsed_ns
+        );
+        serial_println!("net_bench_client: success");
+        return;
+    }
+
     let stream = connect_with_retries(addr);
     serial_println!("net_bench_client: connected");
 
@@ -289,9 +363,6 @@ fn main() {
         let payloads = payload_sizes();
         let warmup = env_usize("HF_NET_BENCH_RTT_WARMUP", DEFAULT_RTT_WARMUP);
         let iterations = env_usize("HF_NET_BENCH_RTT_ITERS", DEFAULT_RTT_ITERS);
-        let bulk_bytes = env_usize("HF_NET_BENCH_BULK_BYTES", DEFAULT_BULK_BYTES);
-        let chunk_size = env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE).min(CHUNK_MAX);
-        let directions = throughput_directions();
 
         if phases.contains("rtt") {
             let samples = run_rtt_phase(&stream, &payloads, warmup, iterations);
@@ -319,9 +390,8 @@ fn main() {
                     download_ns
                 );
             }
+            send_all(&stream, &header(b"DON1"));
         }
-
-        send_all(&stream, &header(b"DON1"));
     }
 
     stream.close();

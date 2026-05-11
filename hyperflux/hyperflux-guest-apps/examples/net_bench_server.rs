@@ -1,9 +1,13 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::serial_println;
+use hyperflux_fluxos::{serial_println, spawn_closure};
 
 hyperflux_fluxos::entry!(main);
 
@@ -164,13 +168,31 @@ fn main() {
     let listener = TcpListener::bind(port, sessions as u32).expect("net_bench_server bind");
     serial_println!("net_bench_server: listening");
 
-    for session in 0..sessions {
+    if sessions == 1 {
         let stream = listener.accept().expect("net_bench_server accept");
         serve_connection(&stream);
         stream.close();
-        serial_println!("net_bench_server: session {} done", session);
+        serial_println!("net_bench_server: session 0 done");
+        listener.close();
+        serial_println!("net_bench_server: success");
+        return;
+    }
+
+    let mut handles = Vec::new();
+    for session in 0..sessions {
+        let stream = listener.accept().expect("net_bench_server accept");
+        let handle = spawn_closure(Box::new(move || {
+            serve_connection(&stream);
+            stream.close();
+            serial_println!("net_bench_server: session {} done", session);
+        }))
+        .expect("net_bench_server spawn worker");
+        handles.push(handle);
     }
 
     listener.close();
+    for handle in handles {
+        handle.join();
+    }
     serial_println!("net_bench_server: success");
 }

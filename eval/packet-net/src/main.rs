@@ -93,6 +93,15 @@ struct Args {
     /// vCPU threads.
     #[arg(long)]
     host_core: Option<usize>,
+    /// Max/guaranteed vCPUs per Packet VM for same-host runs.
+    #[arg(long, default_value_t = 1)]
+    packet_vcpus: usize,
+    /// Concurrent guest TCP connections per same-host throughput direction.
+    #[arg(long, default_value_t = 1)]
+    multi_flow_connections: usize,
+    /// Skip the same-host zero-core wake microbenchmark.
+    #[arg(long)]
+    skip_zero_core: bool,
 }
 
 #[derive(Clone)]
@@ -105,6 +114,9 @@ struct BenchConfig {
     profile: bool,
     throughput_flags: u8,
     split_throughput: bool,
+    packet_vcpus: usize,
+    multi_flow_connections: usize,
+    skip_zero_core: bool,
 }
 
 impl BenchConfig {
@@ -119,6 +131,9 @@ impl BenchConfig {
                 profile: args.profile,
                 throughput_flags: THROUGHPUT_BOTH,
                 split_throughput: args.split_throughput,
+                packet_vcpus: args.packet_vcpus.max(1),
+                multi_flow_connections: args.multi_flow_connections.max(1),
+                skip_zero_core: args.skip_zero_core,
             }
         } else {
             Self {
@@ -130,6 +145,9 @@ impl BenchConfig {
                 profile: args.profile,
                 throughput_flags: THROUGHPUT_BOTH,
                 split_throughput: args.split_throughput,
+                packet_vcpus: args.packet_vcpus.max(1),
+                multi_flow_connections: args.multi_flow_connections.max(1),
+                skip_zero_core: args.skip_zero_core,
             }
         }
     }
@@ -173,6 +191,10 @@ impl BenchConfig {
             (
                 "HF_NET_BENCH_THROUGHPUT_DIRECTIONS".to_string(),
                 throughput_flags_env(self.throughput_flags).to_string(),
+            ),
+            (
+                "HF_NET_BENCH_CONNECTIONS".to_string(),
+                self.multi_flow_connections.to_string(),
             ),
         ];
         self.add_profile_env(&mut env);
@@ -550,11 +572,15 @@ fn run_packet_same_host(
     artifacts: &mut RunArtifacts,
 ) -> Result<()> {
     let mode = Mode::PacketSameHost.as_str();
+    if cfg.multi_flow_connections > 1 && !cfg.split_throughput {
+        return Err("multi-flow same-host runs require --split-throughput".into());
+    }
     let cores = available_cores();
-    if cores.len() < 2 {
+    let needed_cores = cfg.packet_vcpus.saturating_mul(2).max(2);
+    if cores.len() < needed_cores {
         return Err(format!(
-            "packet same-host benchmark needs at least 2 VM cores, got {}",
-            cores.len()
+            "packet same-host benchmark needs at least {needed_cores} VM cores, got {}",
+            cores.len(),
         )
         .into());
     }
@@ -564,18 +590,25 @@ fn run_packet_same_host(
         .info_before
         .insert(mode.to_string(), before.clone());
 
-    let server_vm = create_packet_vm_inproc_with_guarantee(
+    let server_vm = create_packet_vm_inproc_with_resources(
         &daemon,
         ipv4(10, 77, 0, 20),
         [0x02, 0, 0, 0, 0x77, 0x20],
-        1,
+        cfg.packet_vcpus,
+        cfg.packet_vcpus,
     )?;
+    let directions: &[u8] = if cfg.split_throughput {
+        &[THROUGHPUT_UPLOAD, THROUGHPUT_DOWNLOAD]
+    } else {
+        &[THROUGHPUT_BOTH]
+    };
+    let server_sessions = cfg.multi_flow_connections.saturating_mul(directions.len());
     boot_vm_inproc(
         &daemon,
         server_vm,
         repo_root,
         "net_bench_server",
-        cfg.server_env(BENCH_PORT, 1),
+        cfg.server_env(BENCH_PORT, server_sessions as u32),
     )?;
     wait_for_serial_inproc(
         &daemon,
@@ -583,58 +616,112 @@ fn run_packet_same_host(
         "net_bench_server: listening",
         Duration::from_secs(20),
     )?;
-    let phase_before = info_json_inproc(&daemon)?;
 
-    let client_vm = create_packet_vm_inproc_with_guarantee(
-        &daemon,
-        ipv4(10, 77, 0, 21),
-        [0x02, 0, 0, 0, 0x77, 0x21],
-        1,
-    )?;
-    boot_vm_inproc(
-        &daemon,
-        client_vm,
-        repo_root,
-        "net_bench_client",
-        cfg.env("10.77.0.20", BENCH_PORT, "guest_to_guest", "rtt,throughput"),
-    )?;
-    let client_serial = wait_for_serial_inproc(
-        &daemon,
-        client_vm,
-        "net_bench_client: success",
-        Duration::from_secs(120),
-    )?;
+    let flow = if cfg.multi_flow_connections > 1 || cfg.packet_vcpus > 1 {
+        "guest_to_guest_multiflow"
+    } else {
+        "guest_to_guest"
+    };
+    let mut client_vms = Vec::new();
+    for (idx, &flags) in directions.iter().enumerate() {
+        let phase_before = info_json_inproc(&daemon)?;
+        let client_octet = 21 + idx as u8;
+        let client_vm = create_packet_vm_inproc_with_resources(
+            &daemon,
+            ipv4(10, 77, 0, client_octet),
+            [0x02, 0, 0, 0, 0x77, client_octet],
+            cfg.packet_vcpus,
+            cfg.packet_vcpus,
+        )?;
+        client_vms.push(client_vm);
+        let client_cfg = cfg.with_throughput_flags(flags);
+        let phases = if flags == THROUGHPUT_BOTH {
+            "rtt,throughput"
+        } else {
+            "throughput"
+        };
+        boot_vm_inproc(
+            &daemon,
+            client_vm,
+            repo_root,
+            "net_bench_client",
+            client_cfg.env("10.77.0.20", BENCH_PORT, flow, phases),
+        )?;
+        let client_serial = match wait_for_serial_inproc(
+            &daemon,
+            client_vm,
+            "net_bench_client: success",
+            Duration::from_secs(120),
+        ) {
+            Ok(serial) => serial,
+            Err(error) => {
+                write_packet_same_host_failure_diagnostics(
+                    out_dir,
+                    &daemon,
+                    server_vm,
+                    &client_vms,
+                );
+                return Err(error);
+            }
+        };
+        artifacts
+            .samples
+            .extend(parse_guest_samples(mode, &client_serial)?);
+        let phase_after = info_json_inproc(&daemon)?;
+        record_phase_delta(
+            artifacts,
+            mode,
+            flow,
+            throughput_phase_name(flags),
+            &phase_before,
+            &phase_after,
+        );
+        write_serial(out_dir, mode, client_vm, &client_serial)?;
+    }
     let server_serial = wait_for_serial_inproc(
         &daemon,
         server_vm,
         "net_bench_server: success",
         Duration::from_secs(120),
     )?;
-    artifacts
-        .samples
-        .extend(parse_guest_samples(mode, &client_serial)?);
-    let phase_after = info_json_inproc(&daemon)?;
-    record_phase_delta(
-        artifacts,
-        mode,
-        "guest_to_guest",
-        "rtt_throughput",
-        &phase_before,
-        &phase_after,
-    );
-    write_serial(out_dir, mode, client_vm, &client_serial)?;
     write_serial(out_dir, mode, server_vm, &server_serial)?;
 
-    run_packet_zero_core_inproc(repo_root, out_dir, cfg, artifacts, &daemon)?;
+    if !cfg.skip_zero_core {
+        run_packet_zero_core_inproc(repo_root, out_dir, cfg, artifacts, &daemon)?;
+    }
 
     let after = info_json_inproc(&daemon)?;
     artifacts.info_after.insert(mode.to_string(), after.clone());
     artifacts
         .packet_deltas
         .insert(mode.to_string(), packet_delta(&before, &after));
-    destroy_vm_inproc(&daemon, client_vm);
+    for client_vm in client_vms {
+        destroy_vm_inproc(&daemon, client_vm);
+    }
     destroy_vm_inproc(&daemon, server_vm);
     Ok(())
+}
+
+fn write_packet_same_host_failure_diagnostics(
+    out_dir: &Path,
+    daemon: &FluxionDaemonHandle,
+    server_vm: usize,
+    client_vms: &[usize],
+) {
+    if let Ok(info) = info_json_inproc(daemon) {
+        let _ = fs::write(
+            out_dir.join("fluxion-info-failure.json"),
+            serde_json::to_vec_pretty(&info).unwrap_or_default(),
+        );
+    }
+    if let Ok(serial) = serial_inproc(daemon, server_vm) {
+        let _ = write_serial(out_dir, Mode::PacketSameHost.as_str(), server_vm, &serial);
+    }
+    for &client_vm in client_vms {
+        if let Ok(serial) = serial_inproc(daemon, client_vm) {
+            let _ = write_serial(out_dir, Mode::PacketSameHost.as_str(), client_vm, &serial);
+        }
+    }
 }
 
 fn run_packet_zero_core_inproc(
@@ -1089,8 +1176,18 @@ fn create_packet_vm_inproc_with_guarantee(
     mac: [u8; 6],
     guaranteed_cores: usize,
 ) -> Result<usize> {
+    create_packet_vm_inproc_with_resources(daemon, ip, mac, 1, guaranteed_cores)
+}
+
+fn create_packet_vm_inproc_with_resources(
+    daemon: &FluxionDaemonHandle,
+    ip: u32,
+    mac: [u8; 6],
+    max_cores: usize,
+    guaranteed_cores: usize,
+) -> Result<usize> {
     let response = daemon.send_cmd(&ApiCommand::Create {
-        max_cores: 1,
+        max_cores,
         memory_mb: 64,
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores,
