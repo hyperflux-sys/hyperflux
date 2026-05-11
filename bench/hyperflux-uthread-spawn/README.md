@@ -30,6 +30,11 @@ Each scenario reports 1000 measured samples, summarized as percentiles:
   `JoinHandle::join()` return; for `detached`, spawn through probe-local worker
   completion.
 
+Detached completion waits use FluxOS `yield_to_ready()`, which lets already
+ready local work run before requeueing the polling parent. This keeps detached
+`spawn_to_entry` from measuring an eager parent requeue ahead of the spawned
+worker.
+
 `steady_hot` performs the optimized loaded-tcache prep and then 30 untimed
 spawn/join warmups before each measured metric. `first_n` performs no prep and
 no internal warmup.

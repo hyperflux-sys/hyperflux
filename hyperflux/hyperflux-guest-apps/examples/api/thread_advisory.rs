@@ -9,12 +9,13 @@ use hyperflux_fluxos::fluxos::{
 };
 use hyperflux_fluxos::{
     available_parallelism, current, hint, serial_println, spawn, spawn_batch, spawn_head,
-    spawn_pinned,
+    spawn_pinned, yield_to_ready,
 };
 
 hyperflux_fluxos::entry!(main);
 
 static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+static YIELD_TO_READY_ORDER: AtomicUsize = AtomicUsize::new(0);
 
 fn worker_local() {
     COMPLETED.fetch_add(1, Ordering::SeqCst);
@@ -34,6 +35,12 @@ fn worker_batch_a() {
 
 fn worker_batch_b() {
     COMPLETED.fetch_add(1, Ordering::SeqCst);
+}
+
+fn worker_yield_to_ready() {
+    YIELD_TO_READY_ORDER
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .expect("yield_to_ready worker should run first");
 }
 
 fn main() {
@@ -70,6 +77,15 @@ fn main() {
     advisory::set_parallelism_hint(7);
     assert_eq!(advisory::task_class(), TaskClass::Default);
     assert_eq!(advisory::parallelism_hint(), 7);
+
+    let yield_peer = spawn_pinned(worker_yield_to_ready).expect("spawn_pinned yield peer failed");
+    yield_to_ready();
+    assert_eq!(
+        YIELD_TO_READY_ORDER.load(Ordering::SeqCst),
+        1,
+        "yield_to_ready should run already-ready local work before the caller resumes"
+    );
+    yield_peer.join();
 
     let local = spawn_pinned(worker_local).expect("spawn_pinned failed");
     let head = spawn_head(worker_head).expect("spawn_head failed");

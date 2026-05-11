@@ -23,7 +23,7 @@ use hyperflux_fluxos::fluxos::experimental::{
 };
 use hyperflux_fluxos::fluxos::runtime::env_var;
 use hyperflux_fluxos::serial_println;
-use hyperflux_fluxos::{spawn, spawn_detached, yield_now};
+use hyperflux_fluxos::{spawn, spawn_detached, yield_to_ready};
 
 pub const MEASUREMENT_COUNT: usize = 1000;
 pub const WARMUP_COUNT: usize = 30;
@@ -124,7 +124,7 @@ fn noop_detached_worker() {
 
 fn wait_detached_worker_done() {
     while DONE_TSC.load(Ordering::Acquire) == 0 {
-        yield_now();
+        yield_to_ready();
     }
 }
 

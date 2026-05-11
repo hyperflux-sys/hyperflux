@@ -571,6 +571,10 @@ pub struct Scheduler {
     boot_pending: bool,
     park_requested: bool,
     parked_draining: AtomicBool,
+    // Scheduler-owned ready threads that should run after already-queued work
+    // without paying a full runqueue publish/dequeue cycle.
+    deferred_ready: ThreadBatch,
+    defer_post_switch_ready: bool,
     metrics: SpinLock<SchedulerMetricsState>,
     park_request_observed_tsc: u64,
     tsc_khz: u64,
@@ -598,6 +602,8 @@ impl Scheduler {
             boot_pending: false,
             park_requested: false,
             parked_draining: AtomicBool::new(false),
+            deferred_ready: ThreadBatch::new(),
+            defer_post_switch_ready: false,
             metrics: SpinLock::new(SchedulerMetricsState::new()),
             park_request_observed_tsc: 0,
             tsc_khz: 0,
@@ -661,6 +667,8 @@ impl Scheduler {
         self.boot_pending = false;
         self.park_requested = false;
         self.parked_draining.store(false, Ordering::Release);
+        self.deferred_ready = ThreadBatch::new();
+        self.defer_post_switch_ready = false;
         self.metrics = SpinLock::new(SchedulerMetricsState::new());
         self.park_request_observed_tsc = 0;
 
@@ -820,6 +828,36 @@ impl Scheduler {
 
     pub(crate) fn enqueue_preempted(&mut self, thread: *mut Thread) {
         self.enqueue_with_timestamp(thread, read_tsc(), true, false);
+    }
+
+    fn has_queued_work(&self) -> bool {
+        {
+            let movable = self.movable_run_queue.lock();
+            if !movable.is_empty() {
+                return true;
+            }
+        }
+        !self.pinned_run_queue.lock().is_empty()
+    }
+
+    fn defer_ready_thread(&mut self, thread: *mut Thread) {
+        unsafe {
+            (*thread).next = ptr::null_mut();
+        }
+        self.deferred_ready.push_back(thread);
+    }
+
+    fn flush_deferred_ready(&mut self) -> bool {
+        if self.deferred_ready.is_empty() {
+            return false;
+        }
+
+        let mut flushed = false;
+        while let Some(thread) = self.deferred_ready.pop_front() {
+            self.enqueue(thread);
+            flushed = true;
+        }
+        flushed
     }
 
     pub(crate) fn dequeue(&mut self) -> Option<*mut Thread> {
@@ -1097,6 +1135,7 @@ impl Scheduler {
         self.movable_run_queue.lock().is_empty()
             && self.pinned_run_queue.lock().is_empty()
             && self.current.is_null()
+            && self.deferred_ready.is_empty()
             && !self.boot_pending
     }
 
@@ -1206,6 +1245,7 @@ impl Scheduler {
             metrics.event_seq = metrics.event_seq.wrapping_add(1);
         }
         self.park_request_observed_tsc = 0;
+        self.flush_deferred_ready();
         self.make_movable_sleepers_stealable();
         self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
@@ -1871,7 +1911,13 @@ impl Scheduler {
                 continue;
             }
 
-            if let Some(next) = self.dequeue() {
+            let next = if !self.deferred_ready.is_empty() && !self.has_queued_work() {
+                self.deferred_ready.pop_front()
+            } else {
+                self.dequeue()
+            };
+
+            if let Some(next) = next {
                 crate::interrupts::local_irq_disable();
                 if !Self::try_claim_thread_handoff(next) {
                     unsafe {
@@ -1936,6 +1982,8 @@ impl Scheduler {
 
                 if !current.is_null() {
                     Self::finish_thread_handoff(current);
+                    let defer_ready_requeue = self.defer_post_switch_ready;
+                    self.defer_post_switch_ready = false;
                     // Snapshot the self-published post-switch state while the
                     // owner pointer is still visible, then clear ownership
                     // before handling Blocked. Unparks that arrive after this
@@ -1969,7 +2017,12 @@ impl Scheduler {
                                 self.quarantine_dead_thread(current);
                             }
                             ThreadState::Ready => {
-                                if (*current).resume_kind == ThreadResumeKind::AsyncInterrupt {
+                                if defer_ready_requeue
+                                    && (self.has_queued_work() || !self.deferred_ready.is_empty())
+                                {
+                                    self.defer_ready_thread(current);
+                                } else if (*current).resume_kind == ThreadResumeKind::AsyncInterrupt
+                                {
                                     self.enqueue_preempted(current);
                                 } else {
                                     self.enqueue(current);
@@ -2092,7 +2145,7 @@ impl Scheduler {
         self.enter_scheduler_from_boot(false);
     }
 
-    pub fn yield_current(&mut self) {
+    fn yield_current_with_policy(&mut self, defer_behind_ready: bool) {
         crate::interrupts::local_irq_disable();
         if !self.current.is_null() {
             let current = self.current;
@@ -2102,6 +2155,7 @@ impl Scheduler {
                 (*current).set_state(ThreadState::Ready);
             }
             self.post_switch_current = current;
+            self.defer_post_switch_ready = defer_behind_ready;
             self.current = ptr::null_mut();
 
             unsafe {
@@ -2113,6 +2167,14 @@ impl Scheduler {
         }
 
         self.enter_scheduler_from_boot(true);
+    }
+
+    pub fn yield_current(&mut self) {
+        self.yield_current_with_policy(false);
+    }
+
+    pub fn yield_current_behind_ready(&mut self) {
+        self.yield_current_with_policy(true);
     }
 }
 
@@ -2189,6 +2251,11 @@ pub fn yield_now() {
     get_percpu().scheduler.yield_current();
 }
 
+pub fn yield_to_ready() {
+    crate::interrupts::local_irq_disable();
+    get_percpu().scheduler.yield_current_behind_ready();
+}
+
 pub(crate) fn park_current(timeout: Option<Duration>) -> bool {
     park_current_with_reason(timeout, ThreadBlockReason::Generic)
 }
@@ -2216,7 +2283,44 @@ fn park_current_with_reason(timeout: Option<Duration>, reason: ThreadBlockReason
     }
 }
 
-pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
+fn try_unpark_thread_on_current_vcpu(
+    thread: *mut Thread,
+    percpu_ptr: *mut PerVcpu,
+    defer_local_ready: bool,
+) -> Option<bool> {
+    if percpu_ptr.is_null() {
+        return None;
+    }
+
+    debug_assert!(crate::percpu::preempt_is_disabled());
+    let sched = unsafe { &mut (*percpu_ptr).scheduler };
+    let owner_vcpu = unsafe { (*thread).home_vcpu_hint.load(Ordering::Acquire) };
+    if owner_vcpu != sched.vcpu_id {
+        return None;
+    }
+
+    if sched.current == thread || sched.post_switch_current == thread {
+        return Some(true);
+    }
+
+    if unsafe {
+        (*thread)
+            .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
+            .is_err()
+    } {
+        return Some(false);
+    }
+
+    sched.note_thread_unblocked(thread);
+    if defer_local_ready {
+        sched.defer_ready_thread(thread);
+    } else {
+        sched.enqueue(thread);
+    }
+    Some(true)
+}
+
+fn unpark_thread_with_policy(thread: *mut Thread, defer_local_ready: bool) -> bool {
     if thread.is_null() {
         return false;
     }
@@ -2238,6 +2342,12 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
     }
 
     if state == ThreadState::Blocked {
+        if let Some(result) =
+            try_unpark_thread_on_current_vcpu(thread, percpu_ptr, defer_local_ready)
+        {
+            return result;
+        }
+
         let blocked_owner = unsafe { (*thread).home_vcpu_hint.load(Ordering::Acquire) };
         let mut owner_ptr_for_count: *mut PerVcpu = ptr::null_mut();
         if blocked_owner < MAX_SUPPORTED_VCPUS {
@@ -2286,6 +2396,14 @@ pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
     }
 
     true
+}
+
+pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
+    unpark_thread_with_policy(thread, false)
+}
+
+pub(crate) fn unpark_thread_after_current_completion(thread: *mut Thread) -> bool {
+    unpark_thread_with_policy(thread, true)
 }
 
 pub(crate) fn current_tsc_khz() -> u64 {
@@ -2503,8 +2621,13 @@ pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
 }
 
 pub fn spawn_detached(entry: fn()) -> Result<(), SpawnError> {
-    spawn_thread_with_placement(entry, ThreadPlacement::Movable, false, SpawnJoinMode::Detached)
-        .map(|_| ())
+    spawn_thread_with_placement(
+        entry,
+        ThreadPlacement::Movable,
+        false,
+        SpawnJoinMode::Detached,
+    )
+    .map(|_| ())
 }
 
 extern "C" fn thread_entry_wrapper() {

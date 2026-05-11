@@ -258,7 +258,7 @@ impl JoinState {
         state.done.store(true, Ordering::Release);
         let waiter = state.waiter.swap(ptr::null_mut(), Ordering::AcqRel);
         if !waiter.is_null() {
-            crate::sched::unpark_thread(waiter);
+            crate::sched::unpark_thread_after_current_completion(waiter);
         }
     }
 
@@ -651,6 +651,15 @@ pub fn spawn_pinned_closure(f: Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnErr
 
 pub fn yield_now() {
     crate::sched::yield_now();
+}
+
+/// Yield cooperatively, placing the current thread behind work that is already ready.
+///
+/// This is useful for poll-style waits that want to hand off to runnable peers
+/// without making the yielding thread compete in the run queue before those peers
+/// have had a chance to run.
+pub fn yield_to_ready() {
+    crate::sched::yield_to_ready();
 }
 
 pub fn park() {
