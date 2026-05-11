@@ -62,6 +62,12 @@ impl Drop for SchedulerPreemptGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpawnJoinMode {
+    Joinable,
+    Detached,
+}
+
 #[repr(u8)]
 pub enum TestProbeEvent {
     Armed = 1,
@@ -859,7 +865,7 @@ impl Scheduler {
         result
     }
 
-    fn get_or_create_thread(&mut self) -> Result<*mut Thread, ()> {
+    fn get_or_create_thread(&mut self, join_mode: SpawnJoinMode) -> Result<*mut Thread, ()> {
         let percpu_ptr = rdgsbase();
 
         let thread = if percpu_ptr.is_null() {
@@ -935,7 +941,11 @@ impl Scheduler {
                     runnable_tsc: 0,
                     stack_base,
                     stack_size: THREAD_STACK_SIZE,
-                    join_state: JoinState::new(),
+                    join_state: if matches!(join_mode, SpawnJoinMode::Joinable) {
+                        JoinState::new_preempt_disabled()
+                    } else {
+                        ptr::null_mut()
+                    },
                     park_permit: AtomicBool::new(false),
                     park_timed_out: AtomicBool::new(false),
                     wait_queue_waiting: AtomicBool::new(false),
@@ -1950,7 +1960,9 @@ impl Scheduler {
                                 (*current).sleep_next = ptr::null_mut();
 
                                 if !(*current).join_state.is_null() {
-                                    JoinState::release((*current).join_state);
+                                    JoinState::release_local_no_preempt_enable(
+                                        (*current).join_state,
+                                    );
                                     (*current).join_state = ptr::null_mut();
                                 }
 
@@ -2439,11 +2451,12 @@ unsafe fn prepare_thread_context(
     }
 }
 
-fn spawn_with_placement(
+fn spawn_thread_with_placement(
     entry: fn(),
     placement: ThreadPlacement,
     enqueue_front: bool,
-) -> Result<JoinHandle, SpawnError> {
+    join_mode: SpawnJoinMode,
+) -> Result<*mut JoinState, SpawnError> {
     let _guard = SchedulerPreemptGuard::new();
     let vcpu_id = this_vcpu_id();
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
@@ -2452,7 +2465,7 @@ fn spawn_with_placement(
 
     let sched = &mut get_percpu().scheduler;
     let thread = sched
-        .get_or_create_thread()
+        .get_or_create_thread(join_mode)
         .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {
@@ -2472,11 +2485,26 @@ fn spawn_with_placement(
     }
 
     let join_state = unsafe { (*thread).join_state };
+    Ok(join_state)
+}
+
+fn spawn_with_placement(
+    entry: fn(),
+    placement: ThreadPlacement,
+    enqueue_front: bool,
+) -> Result<JoinHandle, SpawnError> {
+    let join_state =
+        spawn_thread_with_placement(entry, placement, enqueue_front, SpawnJoinMode::Joinable)?;
     Ok(JoinHandle::new(join_state))
 }
 
 pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
     spawn_with_placement(entry, ThreadPlacement::Movable, false)
+}
+
+pub fn spawn_detached(entry: fn()) -> Result<(), SpawnError> {
+    spawn_thread_with_placement(entry, ThreadPlacement::Movable, false, SpawnJoinMode::Detached)
+        .map(|_| ())
 }
 
 extern "C" fn thread_entry_wrapper() {
@@ -2527,7 +2555,7 @@ fn spawn_closure_with_placement(
 
     let sched = &mut get_percpu().scheduler;
     let thread = sched
-        .get_or_create_thread()
+        .get_or_create_thread(SpawnJoinMode::Joinable)
         .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {

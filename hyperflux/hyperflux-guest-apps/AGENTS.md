@@ -75,7 +75,7 @@ hyperflux-guest-apps/
 | `work_stealing` | `entry!(main)` | Cross-vCPU work stealing |
 | `heap/*` (10) | `entry!(main)` | Slab allocator validation: size classes, reuse, alignment, OOM, multi-vCPU stress, fragmentation, bootstrap, dealloc |
 | `rdtsc_trap_probe` | raw `_start` | Pre-flight check that RDTSC/RDTSCP is not VMExit-trapped; used by check-rdtsc-exiting.sh |
-| `uthread_spawn_probe_common` | N/A | Shared measurement library for uThread spawn latency probes (`steady_hot` and `first_n`) |
+| `uthread_spawn_probe_common` | N/A | Shared measurement library for uThread spawn latency probes (`joinable`/`detached`, `steady_hot` and `first_n`) |
 | `uthread_spawn_probe` | `entry!(main)` | Env-configured probe binary for warmed steady-state spawn and zero-warmup first-N samples |
 
 ## Writing a New Example
@@ -112,6 +112,7 @@ fn worker() {
 |-----|--------|-------------|
 | `entry!(main)` | `hyperflux_fluxos` | Declarative entry point macro |
 | `spawn(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn movable thread from function pointer |
+| `spawn_detached(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn movable thread without a `JoinHandle` or `JoinState` |
 | `spawn_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn movable thread from closure |
 | `spawn_pinned(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned thread bound to the current guest vCPU |
 | `spawn_pinned_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned closure bound to the current guest vCPU |

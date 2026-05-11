@@ -36,7 +36,7 @@ pub use sched::init_scheduler;
 pub use thread::{
     JoinHandle, JoinTimeoutError, JoinWaitError, TryJoinError, available_parallelism, current,
     park, park_cancelable, park_timeout, park_timeout_cancelable, spawn, spawn_batch,
-    spawn_closure, spawn_head, spawn_pinned, spawn_pinned_closure, yield_now,
+    spawn_closure, spawn_detached, spawn_head, spawn_pinned, spawn_pinned_closure, yield_now,
 };
 
 const BOOT_STATE_UNINITIALIZED: u8 = 0;

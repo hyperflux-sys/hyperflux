@@ -44,9 +44,10 @@ The canonical `thread-spawn` comparator suite writes `UNIT=ns` in
 preserve the older per-benchmark schema, while the suite-level CSV adds
 `environment,runtime,...,unit`.
 
-`hyperflux-uthread-spawn` writes nanoseconds in `aggregated.csv`, matching the
-thread-spawn comparator suite. It also preserves the guest probe's raw
-TSC-cycle values in `aggregated_cycles.csv`. The conversion is:
+`hyperflux-uthread-spawn` writes nanoseconds in `aggregated.csv`, with an extra
+`spawn_kind` column that separates `joinable` from `detached` uThread spawns.
+It also preserves the guest probe's raw TSC-cycle values in
+`aggregated_cycles.csv`. The conversion is:
 
 ```text
 ns = cycles * 1,000,000 / host_tsc_khz
@@ -56,7 +57,8 @@ ns = cycles * 1,000,000 / host_tsc_khz
 value through `hf-ctl tsc-freq` and records it as `TSC_KHZ`,
 `HOST_TSC_KHZ`, and `HOST_TSC_FREQ_HZ` in `metadata.env`. The helper
 `bench/thread-spawn/compare-hyperflux.sh` accepts both older cycle-valued
-HyperFlux runs and newer nanosecond-valued runs.
+HyperFlux runs and newer nanosecond-valued runs. Its merged output includes
+`spawn_kind`, using `native` for pthread/Go/Tokio rows.
 
 ## Running a benchmark
 

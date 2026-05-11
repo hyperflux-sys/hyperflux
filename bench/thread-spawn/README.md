@@ -145,6 +145,8 @@ bench/thread-spawn/compare-hyperflux.sh \
 
 If the HyperFlux `metadata.env` contains `TSC_KHZ` or `HOST_TSC_KHZ`, the
 comparison script uses it automatically. Otherwise pass `--tsc-khz`.
+The merged `comparison.csv` includes a `spawn_kind` column; non-HyperFlux rows
+use `native`, while HyperFlux rows use `joinable` or `detached`.
 
 ## Dependencies
 

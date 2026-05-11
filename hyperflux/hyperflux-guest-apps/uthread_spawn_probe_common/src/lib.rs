@@ -23,7 +23,7 @@ use hyperflux_fluxos::fluxos::experimental::{
 };
 use hyperflux_fluxos::fluxos::runtime::env_var;
 use hyperflux_fluxos::serial_println;
-use hyperflux_fluxos::spawn;
+use hyperflux_fluxos::{spawn, spawn_detached, yield_now};
 
 pub const MEASUREMENT_COUNT: usize = 1000;
 pub const WARMUP_COUNT: usize = 30;
@@ -71,6 +71,21 @@ impl BenchMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum SpawnKind {
+    Joinable,
+    Detached,
+}
+
+impl SpawnKind {
+    fn from_env() -> Self {
+        match env_var("HF_UTHREAD_SPAWN_KIND") {
+            Some("detached") => Self::Detached,
+            _ => Self::Joinable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MetricSelection {
     All,
     One(MetricKind),
@@ -94,11 +109,43 @@ enum PrepKind {
 }
 
 pub static ENTRY_TSC: AtomicU64 = AtomicU64::new(0);
+static DONE_TSC: AtomicU64 = AtomicU64::new(0);
 
 pub static mut SAMPLE_BUFFER: [u64; MEASUREMENT_COUNT] = [0; MEASUREMENT_COUNT];
 
 fn noop_worker() {
     ENTRY_TSC.store(read_tsc_serialized(), Ordering::Release);
+}
+
+fn noop_detached_worker() {
+    ENTRY_TSC.store(read_tsc_serialized(), Ordering::Release);
+    DONE_TSC.store(1, Ordering::Release);
+}
+
+fn wait_detached_worker_done() {
+    while DONE_TSC.load(Ordering::Acquire) == 0 {
+        yield_now();
+    }
+}
+
+fn run_one_spawn(kind: SpawnKind) -> bool {
+    match kind {
+        SpawnKind::Joinable => match spawn(noop_worker) {
+            Ok(h) => {
+                h.join();
+                true
+            }
+            Err(_) => false,
+        },
+        SpawnKind::Detached => {
+            DONE_TSC.store(0, Ordering::Release);
+            if spawn_detached(noop_detached_worker).is_err() {
+                return false;
+            }
+            wait_detached_worker_done();
+            true
+        }
+    }
 }
 
 fn drain_preempt_pending() {
@@ -121,8 +168,15 @@ fn pack_tcache_state() -> u64 {
     if state.stack_has_previous {
         packed |= 1 << 3;
     }
+    if state.join_has_loaded {
+        packed |= 1 << 4;
+    }
+    if state.join_has_previous {
+        packed |= 1 << 5;
+    }
     packed |= ((state.thread_rounds as u64) & 0xffff) << 8;
     packed |= ((state.stack_rounds as u64) & 0xffff) << 24;
+    packed |= ((state.join_rounds as u64) & 0xffff) << 40;
     packed
 }
 
@@ -130,7 +184,7 @@ fn record_tcache_state(writer: &MetricsWriter, probe_id: u16) {
     writer.record_with_value(probe_id, pack_tcache_state());
 }
 
-fn assert_tcache_state_for(prep: PrepKind) -> bool {
+fn assert_tcache_state_for(prep: PrepKind, kind: SpawnKind) -> bool {
     let state = spawn_tcache_state();
 
     match prep {
@@ -140,26 +194,24 @@ fn assert_tcache_state_for(prep: PrepKind) -> bool {
                 && state.thread_rounds > 0
                 && state.stack_has_loaded
                 && state.stack_rounds > 0
+                && (kind == SpawnKind::Detached
+                    || (state.join_has_loaded && state.join_rounds > 0))
         }
     }
 }
 
-fn prep_tcache_state(prep: PrepKind) {
+fn prep_tcache_state(prep: PrepKind, kind: SpawnKind) {
     match prep {
         PrepKind::None => {}
         PrepKind::WarmFast => {
-            if let Ok(h) = spawn(noop_worker) {
-                h.join();
-            }
+            let _ = run_one_spawn(kind);
         }
     }
 }
 
-fn run_spawn_warmup() {
+fn run_spawn_warmup(kind: SpawnKind) {
     for _ in 0..WARMUP_COUNT {
-        if let Ok(h) = spawn(noop_worker) {
-            h.join();
-        }
+        let _ = run_one_spawn(kind);
     }
 }
 
@@ -193,49 +245,98 @@ fn maybe_record_first_n<const RECORD_FIRST_N: bool>(
     }
 }
 
-fn measure_spawn_call<const RECORD_FIRST_N: bool>(writer: &MetricsWriter) {
+fn measure_spawn_call<const RECORD_FIRST_N: bool>(writer: &MetricsWriter, kind: SpawnKind) {
     for i in 0..MEASUREMENT_COUNT {
-        let start = read_tsc_serialized();
-        let h = match spawn(noop_worker) {
-            Ok(h) => h,
-            Err(_) => {
+        match kind {
+            SpawnKind::Joinable => {
+                let start = read_tsc_serialized();
+                let h = match spawn(noop_worker) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        unsafe {
+                            (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+                        }
+                        maybe_record_first_n::<RECORD_FIRST_N>(
+                            writer,
+                            MetricKind::SpawnCall,
+                            i,
+                            u64::MAX,
+                        );
+                        continue;
+                    }
+                };
+                let end = read_tsc_serialized();
+                let sample = end.wrapping_sub(start);
                 unsafe {
-                    (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+                    (*(&raw mut SAMPLE_BUFFER))[i] = sample;
                 }
-                maybe_record_first_n::<RECORD_FIRST_N>(writer, MetricKind::SpawnCall, i, u64::MAX);
-                continue;
+                maybe_record_first_n::<RECORD_FIRST_N>(writer, MetricKind::SpawnCall, i, sample);
+                h.join();
             }
-        };
-        let end = read_tsc_serialized();
-        let sample = end.wrapping_sub(start);
-        unsafe {
-            (*(&raw mut SAMPLE_BUFFER))[i] = sample;
+            SpawnKind::Detached => {
+                DONE_TSC.store(0, Ordering::Release);
+                let start = read_tsc_serialized();
+                if spawn_detached(noop_detached_worker).is_err() {
+                    unsafe {
+                        (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+                    }
+                    maybe_record_first_n::<RECORD_FIRST_N>(
+                        writer,
+                        MetricKind::SpawnCall,
+                        i,
+                        u64::MAX,
+                    );
+                    continue;
+                }
+                let end = read_tsc_serialized();
+                let sample = end.wrapping_sub(start);
+                unsafe {
+                    (*(&raw mut SAMPLE_BUFFER))[i] = sample;
+                }
+                maybe_record_first_n::<RECORD_FIRST_N>(writer, MetricKind::SpawnCall, i, sample);
+                wait_detached_worker_done();
+            }
         }
-        maybe_record_first_n::<RECORD_FIRST_N>(writer, MetricKind::SpawnCall, i, sample);
-        h.join();
     }
 }
 
-fn measure_spawn_to_entry<const RECORD_FIRST_N: bool>(writer: &MetricsWriter) {
+fn measure_spawn_to_entry<const RECORD_FIRST_N: bool>(writer: &MetricsWriter, kind: SpawnKind) {
     for i in 0..MEASUREMENT_COUNT {
         ENTRY_TSC.store(0, Ordering::Release);
+        DONE_TSC.store(0, Ordering::Release);
         let start = read_tsc_serialized();
-        let h = match spawn(noop_worker) {
-            Ok(h) => h,
-            Err(_) => {
-                unsafe {
-                    (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+        match kind {
+            SpawnKind::Joinable => match spawn(noop_worker) {
+                Ok(h) => h.join(),
+                Err(_) => {
+                    unsafe {
+                        (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+                    }
+                    maybe_record_first_n::<RECORD_FIRST_N>(
+                        writer,
+                        MetricKind::SpawnToEntry,
+                        i,
+                        u64::MAX,
+                    );
+                    continue;
                 }
-                maybe_record_first_n::<RECORD_FIRST_N>(
-                    writer,
-                    MetricKind::SpawnToEntry,
-                    i,
-                    u64::MAX,
-                );
-                continue;
+            },
+            SpawnKind::Detached => {
+                if spawn_detached(noop_detached_worker).is_err() {
+                    unsafe {
+                        (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+                    }
+                    maybe_record_first_n::<RECORD_FIRST_N>(
+                        writer,
+                        MetricKind::SpawnToEntry,
+                        i,
+                        u64::MAX,
+                    );
+                    continue;
+                }
+                wait_detached_worker_done();
             }
-        };
-        h.join();
+        }
         let entry = ENTRY_TSC.load(Ordering::Acquire);
         let sample = entry.wrapping_sub(start);
         unsafe {
@@ -245,25 +346,48 @@ fn measure_spawn_to_entry<const RECORD_FIRST_N: bool>(writer: &MetricsWriter) {
     }
 }
 
-fn measure_spawn_join_roundtrip<const RECORD_FIRST_N: bool>(writer: &MetricsWriter) {
+fn measure_spawn_join_roundtrip<const RECORD_FIRST_N: bool>(
+    writer: &MetricsWriter,
+    kind: SpawnKind,
+) {
     for i in 0..MEASUREMENT_COUNT {
+        DONE_TSC.store(0, Ordering::Release);
         let start = read_tsc_serialized();
-        let h = match spawn(noop_worker) {
-            Ok(h) => h,
-            Err(_) => {
-                unsafe {
-                    (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
-                }
-                maybe_record_first_n::<RECORD_FIRST_N>(
-                    writer,
-                    MetricKind::SpawnJoinRoundtrip,
-                    i,
-                    u64::MAX,
-                );
-                continue;
+        match kind {
+            SpawnKind::Joinable => {
+                let h = match spawn(noop_worker) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        unsafe {
+                            (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+                        }
+                        maybe_record_first_n::<RECORD_FIRST_N>(
+                            writer,
+                            MetricKind::SpawnJoinRoundtrip,
+                            i,
+                            u64::MAX,
+                        );
+                        continue;
+                    }
+                };
+                h.join();
             }
-        };
-        h.join();
+            SpawnKind::Detached => {
+                if spawn_detached(noop_detached_worker).is_err() {
+                    unsafe {
+                        (*(&raw mut SAMPLE_BUFFER))[i] = u64::MAX;
+                    }
+                    maybe_record_first_n::<RECORD_FIRST_N>(
+                        writer,
+                        MetricKind::SpawnJoinRoundtrip,
+                        i,
+                        u64::MAX,
+                    );
+                    continue;
+                }
+                wait_detached_worker_done();
+            }
+        }
         let end = read_tsc_serialized();
         let sample = end.wrapping_sub(start);
         unsafe {
@@ -311,12 +435,13 @@ fn publish_results(writer: &MetricsWriter, metric: MetricKind, p: &Percentiles) 
 fn run_metric(
     writer: &MetricsWriter,
     metric: MetricKind,
+    kind: SpawnKind,
     warmup: bool,
     record_first_n: bool,
     after_warmup_recorded: &mut bool,
 ) {
     if warmup {
-        run_spawn_warmup();
+        run_spawn_warmup(kind);
     }
     if !*after_warmup_recorded {
         record_tcache_state(writer, PROBE_SPAWN_TCACHE_AFTER_WARMUP);
@@ -324,12 +449,16 @@ fn run_metric(
     }
 
     match (metric, record_first_n) {
-        (MetricKind::SpawnCall, false) => measure_spawn_call::<false>(writer),
-        (MetricKind::SpawnCall, true) => measure_spawn_call::<true>(writer),
-        (MetricKind::SpawnToEntry, false) => measure_spawn_to_entry::<false>(writer),
-        (MetricKind::SpawnToEntry, true) => measure_spawn_to_entry::<true>(writer),
-        (MetricKind::SpawnJoinRoundtrip, false) => measure_spawn_join_roundtrip::<false>(writer),
-        (MetricKind::SpawnJoinRoundtrip, true) => measure_spawn_join_roundtrip::<true>(writer),
+        (MetricKind::SpawnCall, false) => measure_spawn_call::<false>(writer, kind),
+        (MetricKind::SpawnCall, true) => measure_spawn_call::<true>(writer, kind),
+        (MetricKind::SpawnToEntry, false) => measure_spawn_to_entry::<false>(writer, kind),
+        (MetricKind::SpawnToEntry, true) => measure_spawn_to_entry::<true>(writer, kind),
+        (MetricKind::SpawnJoinRoundtrip, false) => {
+            measure_spawn_join_roundtrip::<false>(writer, kind)
+        }
+        (MetricKind::SpawnJoinRoundtrip, true) => {
+            measure_spawn_join_roundtrip::<true>(writer, kind)
+        }
     }
 
     let buf: &mut [u64] = unsafe { &mut *(&raw mut SAMPLE_BUFFER) };
@@ -342,7 +471,13 @@ fn finish(writer: &MetricsWriter) {
     writer.seal();
 }
 
-fn run_with_spec(prep: PrepKind, warmup: bool, selection: MetricSelection, record_first_n: bool) {
+fn run_with_spec(
+    prep: PrepKind,
+    warmup: bool,
+    selection: MetricSelection,
+    kind: SpawnKind,
+    record_first_n: bool,
+) {
     let writer = MetricsWriter::init(0);
 
     if !cpuid_has_rdtscp() {
@@ -356,10 +491,10 @@ fn run_with_spec(prep: PrepKind, warmup: bool, selection: MetricSelection, recor
     drain_preempt_pending();
 
     record_tcache_state(&writer, PROBE_SPAWN_TCACHE_INITIAL);
-    prep_tcache_state(prep);
+    prep_tcache_state(prep, kind);
     record_tcache_state(&writer, PROBE_SPAWN_TCACHE_AFTER_PREP);
 
-    if !assert_tcache_state_for(prep) {
+    if !assert_tcache_state_for(prep, kind) {
         writer.record_with_value(PROBE_SPAWN_TCACHE_STATE_FAIL, 1);
         finish(&writer);
         preempt_enable();
@@ -376,6 +511,7 @@ fn run_with_spec(prep: PrepKind, warmup: bool, selection: MetricSelection, recor
             run_metric(
                 &writer,
                 MetricKind::SpawnCall,
+                kind,
                 warmup,
                 record_first_n,
                 &mut after_warmup_recorded,
@@ -383,6 +519,7 @@ fn run_with_spec(prep: PrepKind, warmup: bool, selection: MetricSelection, recor
             run_metric(
                 &writer,
                 MetricKind::SpawnToEntry,
+                kind,
                 warmup,
                 record_first_n,
                 &mut after_warmup_recorded,
@@ -390,6 +527,7 @@ fn run_with_spec(prep: PrepKind, warmup: bool, selection: MetricSelection, recor
             run_metric(
                 &writer,
                 MetricKind::SpawnJoinRoundtrip,
+                kind,
                 warmup,
                 record_first_n,
                 &mut after_warmup_recorded,
@@ -399,6 +537,7 @@ fn run_with_spec(prep: PrepKind, warmup: bool, selection: MetricSelection, recor
             run_metric(
                 &writer,
                 metric,
+                kind,
                 warmup,
                 record_first_n,
                 &mut after_warmup_recorded,
@@ -418,13 +557,14 @@ fn run_with_spec(prep: PrepKind, warmup: bool, selection: MetricSelection, recor
 
 pub fn run_env_bench() {
     let mode = BenchMode::from_env();
+    let kind = SpawnKind::from_env();
     let selection = match (mode, MetricSelection::from_env()) {
         (BenchMode::FirstN, MetricSelection::All) => MetricSelection::One(MetricKind::SpawnCall),
         (_, selection) => selection,
     };
 
     match mode {
-        BenchMode::SteadyHot => run_with_spec(PrepKind::WarmFast, true, selection, false),
-        BenchMode::FirstN => run_with_spec(PrepKind::None, false, selection, true),
+        BenchMode::SteadyHot => run_with_spec(PrepKind::WarmFast, true, selection, kind, false),
+        BenchMode::FirstN => run_with_spec(PrepKind::None, false, selection, kind, true),
     }
 }

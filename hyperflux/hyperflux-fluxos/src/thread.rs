@@ -11,7 +11,7 @@ use hyperflux_common::{
 use crate::percpu::{preempt_is_disabled, rdgsbase};
 use crate::sync::{CancellationToken, Cancelled};
 use crate::tcache::{
-    Tcache, TcacheOps, TcacheShared, tcache_alloc, tcache_alloc_preempt_disabled, tcache_free,
+    Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free,
     tcache_free_preempt_disabled,
 };
 
@@ -230,16 +230,13 @@ impl JoinState {
         }
     }
 
-    pub(crate) fn alloc() -> *mut Self {
+    pub(crate) fn alloc_preempt_disabled() -> *mut Self {
         let percpu_ptr = rdgsbase();
         if !percpu_ptr.is_null() {
+            debug_assert!(preempt_is_disabled());
             let join_tc = make_join_state_tcache();
             let percpu = unsafe { &mut *percpu_ptr };
-            let ptr = if preempt_is_disabled() {
-                tcache_alloc_preempt_disabled(&join_tc, &mut percpu.join_state_tcache_local)
-            } else {
-                tcache_alloc(&join_tc, &mut percpu.join_state_tcache_local)
-            };
+            let ptr = tcache_alloc_preempt_disabled(&join_tc, &mut percpu.join_state_tcache_local);
             if !ptr.is_null() {
                 unsafe { ptr::write(ptr, Self::reset_state()) };
                 return ptr;
@@ -249,8 +246,8 @@ impl JoinState {
         Box::into_raw(Box::new(Self::reset_state()))
     }
 
-    pub(crate) fn new() -> *mut Self {
-        Self::alloc()
+    pub(crate) fn new_preempt_disabled() -> *mut Self {
+        Self::alloc_preempt_disabled()
     }
 
     pub(crate) unsafe fn mark_done(ptr: *mut Self) {
@@ -307,6 +304,16 @@ impl JoinState {
         }
     }
 
+    pub(crate) unsafe fn release_local_no_preempt_enable(ptr: *mut Self) {
+        if ptr.is_null() {
+            return;
+        }
+        let state = unsafe { &*ptr };
+        if state.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            unsafe { Self::free_local_no_preempt_enable(ptr) };
+        }
+    }
+
     unsafe fn free(ptr: *mut Self) {
         let percpu_ptr = rdgsbase();
         if !percpu_ptr.is_null() {
@@ -317,6 +324,18 @@ impl JoinState {
             } else {
                 tcache_free(&join_tc, &mut percpu.join_state_tcache_local, ptr);
             }
+            return;
+        }
+
+        drop(unsafe { Box::from_raw(ptr) });
+    }
+
+    unsafe fn free_local_no_preempt_enable(ptr: *mut Self) {
+        let percpu_ptr = rdgsbase();
+        if !percpu_ptr.is_null() {
+            let join_tc = make_join_state_tcache();
+            let percpu = unsafe { &mut *percpu_ptr };
+            join_tc.free(&mut percpu.join_state_tcache_local, ptr);
             return;
         }
 
@@ -604,6 +623,10 @@ pub enum SpawnError {
 
 pub fn spawn(entry: fn()) -> Result<JoinHandle, SpawnError> {
     crate::sched::spawn(entry)
+}
+
+pub fn spawn_detached(entry: fn()) -> Result<(), SpawnError> {
+    crate::sched::spawn_detached(entry)
 }
 
 pub fn spawn_pinned(entry: fn()) -> Result<JoinHandle, SpawnError> {

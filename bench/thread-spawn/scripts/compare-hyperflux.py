@@ -25,6 +25,7 @@ THREAD_HEADER = [
 OUT_HEADER = [
     "environment",
     "runtime",
+    "spawn_kind",
     "config",
     "metric",
     "min_ns",
@@ -115,6 +116,7 @@ def main() -> int:
                 {
                     "environment": row["environment"],
                     "runtime": row["runtime"],
+                    "spawn_kind": "native",
                     "config": row["config"],
                     "metric": row["metric"],
                     "min_ns": row["min"],
@@ -131,10 +133,12 @@ def main() -> int:
         reader = csv.DictReader(f)
         source_unit = "ns" if uthread_unit == "ns" else f"cycles@{tsc_khz}khz"
         for row in reader:
+            spawn_kind = row.get("spawn_kind") or "joinable"
             rows.append(
                 {
                     "environment": "hyperflux",
                     "runtime": "uthread",
+                    "spawn_kind": spawn_kind,
                     "config": row["config"],
                     "metric": row["metric"],
                     "min_ns": uthread_value_to_ns(row["min"], uthread_unit, tsc_khz),

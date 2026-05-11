@@ -322,6 +322,9 @@ pub mod experimental {
             pub stack_has_loaded: bool,
             pub stack_has_previous: bool,
             pub stack_rounds: usize,
+            pub join_has_loaded: bool,
+            pub join_has_previous: bool,
+            pub join_rounds: usize,
         }
 
         pub fn spawn_tcache_state() -> SpawnTcacheState {
@@ -333,6 +336,9 @@ pub mod experimental {
                 stack_has_loaded: percpu.stack_tcache_local.has_loaded(),
                 stack_has_previous: percpu.stack_tcache_local.has_previous(),
                 stack_rounds: percpu.stack_tcache_local.rounds(),
+                join_has_loaded: percpu.join_state_tcache_local.has_loaded(),
+                join_has_previous: percpu.join_state_tcache_local.has_previous(),
+                join_rounds: percpu.join_state_tcache_local.rounds(),
             }
         }
     }

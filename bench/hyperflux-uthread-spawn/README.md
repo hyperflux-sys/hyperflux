@@ -1,11 +1,17 @@
 # hyperflux-uthread-spawn benchmark
 
 Measures HyperFlux FluxOS uThread spawn latency inside a single-vCPU guest.
-The benchmark has two explicit scenarios:
+The benchmark reports two spawn kinds:
 
-- `steady_hot`: optimized warm-path creation latency. This is the apple-to-apple
-  row to compare against Go goroutines or Tokio tasks after their own runtime
-  warmup.
+- `joinable`: existing `spawn() -> JoinHandle` semantics, including the pooled
+  `JoinState` needed for `JoinHandle::join()`.
+- `detached`: `spawn_detached()` semantics, with no `JoinState` allocation. Use
+  this for the closest comparison to Go goroutine or Tokio task spawn.
+
+Each spawn kind has two explicit scenarios:
+
+- `steady_hot`: optimized warm-path creation latency. For cross-runtime spawn
+  comparison, use the `detached,steady_hot` rows.
 - `first_n`: zero-probe-warmup early-sample behavior. Each metric runs in a
   separate VM, so `spawn_call`, `spawn_to_entry`, and `spawn_join_roundtrip`
   each start from their own post-boot guest state.
@@ -17,11 +23,12 @@ warmup made those rows converge and easy to misinterpret.
 
 Each scenario reports 1000 measured samples, summarized as percentiles:
 
-- `spawn_call`: time from `spawn()` call to `spawn()` return.
-- `spawn_to_entry`: time from `spawn()` call to the first instruction in the
-  worker uThread.
-- `spawn_join_roundtrip`: full lifecycle time from `spawn()` call through
-  `JoinHandle::join()` return.
+- `spawn_call`: time from spawn call to spawn return.
+- `spawn_to_entry`: time from spawn call to the first instruction in the worker
+  uThread.
+- `spawn_join_roundtrip`: for `joinable`, full lifecycle time through
+  `JoinHandle::join()` return; for `detached`, spawn through probe-local worker
+  completion.
 
 `steady_hot` performs the optimized loaded-tcache prep and then 30 untimed
 spawn/join warmups before each measured metric. `first_n` performs no prep and
@@ -45,8 +52,9 @@ boot environment variables:
 
 - `HF_UTHREAD_SPAWN_MODE=steady_hot|first_n`
 - `HF_UTHREAD_SPAWN_METRIC=all|spawn_call|spawn_to_entry|spawn_join_roundtrip`
+- `HF_UTHREAD_SPAWN_KIND=joinable|detached`
 
-Manual probe boots default to `steady_hot` + `all`.
+Manual probe boots default to `joinable` + `steady_hot` + `all`.
 
 ## Output format
 
@@ -64,30 +72,32 @@ Results are saved to `results/hyperflux-uthread-spawn/<timestamp>/`.
 `aggregated.csv` schema:
 
 ```csv
-config,metric,min,p50,p90,p99,max,baseline_overhead
+spawn_kind,config,metric,min,p50,p90,p99,max,baseline_overhead
 ```
 
 Expected rows are:
 
-- `steady_hot` x 3 metrics
-- `first_n` x 3 metrics
+- 2 spawn kinds x `steady_hot` x 3 metrics
+- 2 spawn kinds x `first_n` x 3 metrics
 
 `first_n.csv` schema:
 
 ```csv
-config,metric,sample,ns
+spawn_kind,config,metric,sample,ns
 ```
 
 `tcache_state.csv` schema:
 
 ```csv
-config,metric,stage,thread_has_loaded,thread_has_previous,thread_rounds,stack_has_loaded,stack_has_previous,stack_rounds,packed
+spawn_kind,config,metric,stage,thread_has_loaded,thread_has_previous,thread_rounds,stack_has_loaded,stack_has_previous,stack_rounds,join_has_loaded,join_has_previous,join_rounds,packed
 ```
 
 ## Interpreting results
 
-- Use `steady_hot` for the main comparison against Go goroutines, Tokio tasks,
-  or pthreads.
+- Use `detached,steady_hot` for the main spawn comparison against Go goroutines
+  or Tokio tasks.
+- Use `joinable,steady_hot` to measure the cost of HyperFlux's `JoinHandle`
+  semantics.
 - Use `first_n.csv` to inspect how the first 32 samples move from post-boot
   guest state toward the hot path.
 - `first_n` percentile rows are summarized from zero-warmup samples and should

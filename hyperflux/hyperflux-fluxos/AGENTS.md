@@ -105,6 +105,7 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 ## Threading
 
 - `spawn(fn()) -> Result<JoinHandle, SpawnError>` — movable function-pointer spawn
+- `spawn_detached(fn()) -> Result<(), SpawnError>` — movable function-pointer spawn without `JoinHandle` / `JoinState`
 - `spawn_closure(Box<dyn FnOnce()>) -> Result<JoinHandle, SpawnError>` — movable closure-based spawn (double-boxing for thin pointer in r12)
 - `spawn_pinned(fn()) -> Result<JoinHandle, SpawnError>` / `spawn_pinned_closure(...)` — hard-pin work to the current guest vCPU; pinned threads are not stolen and can strand while that vCPU is quiesced
 - `spawn_head()` / `spawn_batch()` — power-user scheduling helpers
