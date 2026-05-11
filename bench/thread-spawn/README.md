@@ -1,10 +1,13 @@
-# Thread-Spawn Environment Comparator Suite
+# Thread-Spawn Latency Benchmarks
 
-This suite runs the pthread, Go, and Tokio thread/task-spawn comparators from
-one canonical source tree across host, Docker, QEMU/KVM, and Firecracker
-environments.
+This directory is the canonical home for every thread-spawn latency benchmark:
 
-It measures the same lifecycle metrics as `bench/hyperflux-uthread-spawn`:
+- `run.sh`: pthread, Go, and Tokio comparators across host, Docker, QEMU/KVM,
+  and Firecracker.
+- `hyperflux/run.sh`: HyperFlux FluxOS uThread spawn latency inside a
+  single-vCPU guest.
+
+Both surfaces measure the same lifecycle metrics:
 
 - `spawn_call`
 - `spawn_to_entry`
@@ -16,18 +19,22 @@ Comparator results are nanoseconds and write `UNIT=ns`.
 
 ```bash
 cd /path/to/hyperflux
-SAMPLES=1000 WARMUP=30 bench/thread-spawn/run.sh --environment host --runtime all
+
+# Native/runtime comparators: pthread, Go, Tokio
+SAMPLES=1000 WARMUP=30 \
+  bench/thread-spawn/run.sh --environment host --runtime all
+
+# HyperFlux uThread spawn
+bench/thread-spawn/hyperflux/run.sh
 ```
 
-The compatibility wrappers still work:
+## Native Comparator Suite
 
-```bash
-bench/pthread-create-join/run.sh
-bench/go-goroutine-spawn/run.sh
-bench/tokio-task-spawn/run.sh
-```
+`bench/thread-spawn/run.sh` runs native/runtime comparators. It builds the
+selected workloads from `workloads/`, pins the process or VM to `BENCH_CPU`,
+and writes nanosecond results.
 
-## Environments
+### Environments
 
 - `host`: runs the optimized binaries directly under `taskset -c BENCH_CPU`.
 - `docker`: runs the same benchmark bundle in an Ubuntu container with
@@ -47,7 +54,7 @@ completion boundary and terminates the Firecracker process after the payload is
 available. This avoids charging guest-halt behavior or Firecracker process
 shutdown latency to the per-runtime suite wall time.
 
-## Commands
+### Commands
 
 ```bash
 bench/thread-spawn/run.sh \
@@ -94,7 +101,7 @@ If the kernel is missing, it invokes
 `THREAD_SPAWN_FIRECRACKER_BIN`, or `THREAD_SPAWN_FIRECRACKER_KERNEL` only when
 you want to override those defaults.
 
-## Results
+### Results
 
 Results are saved under:
 
@@ -132,19 +139,52 @@ Leaf `aggregated.csv` files keep the older schema:
 config,metric,min,p50,p90,p99,max,baseline_overhead
 ```
 
+## HyperFlux uThread Suite
+
+`bench/thread-spawn/hyperflux/run.sh` runs the FluxOS uThread spawn benchmark
+inside a single-vCPU HyperFlux guest. It reports joinable and detached uThread
+spawn costs for warmed `steady_hot` and zero-probe-warmup `first_n` scenarios.
+See [`hyperflux/README.md`](hyperflux/README.md) for the full schema and
+interpretation notes.
+
+Results are saved under:
+
+```text
+results/thread-spawn/hyperflux/<timestamp>/
+```
+
+Important files:
+
+```text
+aggregated.csv          # nanoseconds
+aggregated_cycles.csv   # raw guest TSC cycles
+first_n.csv             # first 32 early samples per metric, nanoseconds
+first_n_cycles.csv      # first 32 early samples per metric, cycles
+tcache_state.csv        # decoded thread/stack/join tcache state
+metadata.env            # TSC source, sample counts, host settings
+```
+
 ## HyperFlux Comparison
 
-Run a comparator suite, then merge it with a HyperFlux hyperflux-uthread-spawn run:
+Run a native comparator suite, run the HyperFlux suite, then merge the two
+result directories:
 
 ```bash
+SAMPLES=1000 WARMUP=30 \
+  bench/thread-spawn/run.sh --environment host --runtime all
+
+bench/thread-spawn/hyperflux/run.sh
+
 bench/thread-spawn/compare-hyperflux.sh \
   --thread-spawn results/thread-spawn/<timestamp> \
-  --uthread results/hyperflux-uthread-spawn/<timestamp> \
-  --tsc-khz 2100001
+  --uthread results/thread-spawn/hyperflux/<timestamp>
 ```
 
 If the HyperFlux `metadata.env` contains `TSC_KHZ` or `HOST_TSC_KHZ`, the
-comparison script uses it automatically. Otherwise pass `--tsc-khz`.
+comparison script uses it automatically. Fresh `hyperflux/run.sh` results write
+that metadata automatically. For older cycle-valued results without metadata,
+pass `--tsc-khz`.
+
 The merged `comparison.csv` includes a `spawn_kind` column; non-HyperFlux rows
 use `native`, while HyperFlux rows use `joinable` or `detached`.
 

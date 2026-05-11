@@ -31,11 +31,7 @@ wrong mode.
 | [`vm-warm-startup/`](vm-warm-startup/README.md) | Warm-path startup latency with default lazy memory and pre-warmed VM shells |
 | [`core-realloc/`](core-realloc/README.md) | Latency to reallocate vCPUs across VMs under the orchestrator |
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
-| [`hyperflux-uthread-spawn/`](hyperflux-uthread-spawn/README.md) | HyperFlux uThread spawn latency for warmed steady-state and zero-warmup first-N paths (single vCPU) |
-| [`thread-spawn/`](thread-spawn/README.md) | Canonical pthread, Go, and Tokio lifecycle comparators across host, Docker, QEMU/KVM, and Firecracker |
-| [`pthread-create-join/`](pthread-create-join/README.md) | Compatibility wrapper for the pthread host comparator |
-| [`go-goroutine-spawn/`](go-goroutine-spawn/README.md) | Compatibility wrapper for the Go host comparator |
-| [`tokio-task-spawn/`](tokio-task-spawn/README.md) | Compatibility wrapper for the Tokio host comparator |
+| [`thread-spawn/`](thread-spawn/README.md) | Canonical thread-spawn latency suite: pthread, Go, Tokio, and HyperFlux uThread spawn |
 
 ## Thread-spawn comparator units
 
@@ -44,16 +40,16 @@ The canonical `thread-spawn` comparator suite writes `UNIT=ns` in
 preserve the older per-benchmark schema, while the suite-level CSV adds
 `environment,runtime,...,unit`.
 
-`hyperflux-uthread-spawn` writes nanoseconds in `aggregated.csv`, with an extra
-`spawn_kind` column that separates `joinable` from `detached` uThread spawns.
-It also preserves the guest probe's raw TSC-cycle values in
+`thread-spawn/hyperflux` writes nanoseconds in `aggregated.csv`, with an
+extra `spawn_kind` column that separates `joinable` from `detached` uThread
+spawns. It also preserves the guest probe's raw TSC-cycle values in
 `aggregated_cycles.csv`. The conversion is:
 
 ```text
 ns = cycles * 1,000,000 / host_tsc_khz
 ```
 
-`bench/hyperflux-uthread-spawn/run.sh` queries Fluxion's calibrated startup
+`bench/thread-spawn/hyperflux/run.sh` queries Fluxion's calibrated startup
 value through `hf-ctl tsc-freq` and records it as `TSC_KHZ`,
 `HOST_TSC_KHZ`, and `HOST_TSC_FREQ_HZ` in `metadata.env`. The helper
 `bench/thread-spawn/compare-hyperflux.sh` accepts both older cycle-valued
@@ -82,3 +78,6 @@ Raw results are saved to `results/<benchmark>/<timestamp>/`.
 5. Use `build_cargo_binary` / `build_guest_binary` for build phases.
 6. Use `compute_stats` to summarise raw nanosecond values at the end.
 7. Document what the benchmark measures and how to interpret results in `README.md`.
+
+For thread-spawn latency benchmarks specifically, add the implementation under
+`bench/thread-spawn/`.

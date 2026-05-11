@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# hyperflux-uthread-spawn/run.sh — Measure HyperFlux uThread spawn latency.
-# Usage: bash bench/hyperflux-uthread-spawn/run.sh
+# thread-spawn/hyperflux/run.sh — Measure HyperFlux uThread spawn latency.
+# Usage: bash bench/thread-spawn/hyperflux/run.sh
 # Environment variables:
 #   MEMORY_MB=32
 #   SKIP_BUILD=0
@@ -9,13 +9,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../lib/common.sh
-source "${SCRIPT_DIR}/../lib/common.sh"
+# shellcheck source=bench/lib/common.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/../../lib/common.sh"
 
 HF_CTL="$(bench_hfctl_bin)"
 
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-RESULTS_DIR="${REPO_ROOT}/results/hyperflux-uthread-spawn/${TIMESTAMP}"
+RESULTS_DIR="${REPO_ROOT}/results/thread-spawn/hyperflux/${TIMESTAMP}"
 VCPUS=1
 MEMORY_MB="${MEMORY_MB:-32}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
@@ -93,9 +94,9 @@ wait_for_spawn_done() {
         local json
         json=$("${HF_CTL}" --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>&1 | tail -n +2) || true
         if [[ -n "${json}" ]]; then
-            local done
-            done=$(echo "${json}" | jq --argjson pid "${PROBE_DONE}" 'any(.vcpus[0].probes[]?; .probe_id == $pid)' 2>/dev/null || echo "false")
-            if [[ "${done}" == "true" ]]; then
+            local done_flag
+            done_flag=$(echo "${json}" | jq --argjson pid "${PROBE_DONE}" 'any(.vcpus[0].probes[]?; .probe_id == $pid)' 2>/dev/null || echo "false")
+            if [[ "${done_flag}" == "true" ]]; then
                 echo "${json}"
                 return 0
             fi

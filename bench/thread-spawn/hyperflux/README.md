@@ -43,13 +43,13 @@ no internal warmup.
 
 ```bash
 # Default: 1 vCPU, 32 MB guest memory
-./bench/hyperflux-uthread-spawn/run.sh
+./bench/thread-spawn/hyperflux/run.sh
 
 # Custom guest memory
-MEMORY_MB=64 ./bench/hyperflux-uthread-spawn/run.sh
+MEMORY_MB=64 ./bench/thread-spawn/hyperflux/run.sh
 
 # Skip build or setup phases
-SKIP_BUILD=1 SKIP_SETUP=1 ./bench/hyperflux-uthread-spawn/run.sh
+SKIP_BUILD=1 SKIP_SETUP=1 ./bench/thread-spawn/hyperflux/run.sh
 ```
 
 The runner builds one guest binary, `uthread_spawn_probe`, and configures it via
@@ -63,7 +63,7 @@ Manual probe boots default to `joinable` + `steady_hot` + `all`.
 
 ## Output format
 
-Results are saved to `results/hyperflux-uthread-spawn/<timestamp>/`.
+Results are saved to `results/thread-spawn/hyperflux/<timestamp>/`.
 
 - `aggregated.csv`: percentile summaries in nanoseconds.
 - `aggregated_cycles.csv`: the same summaries in raw guest TSC cycles.
