@@ -13,6 +13,11 @@
       "vcpus_max": 10,
       "memory_mb": 128,
       "guaranteed_cores": 6,
+      "guest_elf_by_lc_pattern": {
+        "a": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/lc_microservice_pattern_a",
+        "b": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/lc_microservice_pattern_b",
+        "c": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/lc_microservice_pattern_c"
+      },
       "workload": "lc_microservice",
       "compute_us": 300,
       "slo_p99_us": 5000,
@@ -73,6 +78,7 @@
       "vcpus_max": 4,
       "memory_mb": 512,
       "guaranteed_cores": 1,
+      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous_query",
       "workload": "tpch_continuous",
       "mode": "query_barrier",
       "queries": ["q1"],
@@ -85,6 +91,7 @@
       "vcpus_max": 2,
       "memory_mb": 32,
       "guaranteed_cores": 0,
+      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/adversarial_donor_compute",
       "workload": "adversarial_donor",
       "variant": "compute_bound"
     }

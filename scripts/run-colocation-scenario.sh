@@ -13,7 +13,7 @@
 # host socket proxy for explicit compatibility comparisons.
 #
 # Usage:
-#   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full]
+#   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full]
 #
 #     short — runs eval/scenarios/colocation-canonical-short.json
 #             (4 × 30 s = ~3–4 min, used for smoke + acceptance)
@@ -25,6 +25,10 @@
 #             (single kflux:c run by default, used for Packet/Pattern-C validation)
 #     full  — runs eval/scenarios/colocation-canonical.json
 #             (4 × 120 s = ~10–12 min, used for the full gate)
+#     memcached-short — runs eval/scenarios/memcached-canonical-short.json
+#             (4 × 30 s = ~3–4 min, HyperFlux-native memcached LC smoke)
+#     memcached-full — runs eval/scenarios/memcached-canonical.json
+#             (4 × 120 s = ~10–12 min, HyperFlux-native memcached LC gate)
 #
 # Optional:
 #   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-scenario.sh large-phase-query
@@ -32,6 +36,11 @@
 #
 #   COLOCATION_NET_MODE=host-socket scripts/run-colocation-scenario.sh large-phase-query
 #             runs the legacy HostSocket backend instead of Packet.
+#
+#   COLOCATION_KFLUX_TEST_MODE=0 scripts/run-colocation-scenario.sh memcached-short
+#             uses the already-built production kFlux module. The default is 1
+#             because this harness verifies unprivileged /dev/kflux mmap before
+#             running kflux-labeled cells.
 #
 #   COLOCATION_SCENARIO_CONFIG=eval/scenarios/custom.json \
 #   COLOCATION_SCENARIO_NAME=custom-name \
@@ -116,8 +125,18 @@ case "$VARIANT" in
     SCENARIO_NAME="colocation-canonical"
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
     ;;
+  memcached-short)
+    CONFIG="eval/scenarios/memcached-canonical-short.json"
+    SCENARIO_NAME="memcached-canonical-short"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    ;;
+  memcached-full)
+    CONFIG="eval/scenarios/memcached-canonical.json"
+    SCENARIO_NAME="memcached-canonical"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
+    ;;
   *)
-    echo "${LOG_PREFIX} usage: $0 [short|short-query|large-phase-query|pattern-c|full]" >&2
+    echo "${LOG_PREFIX} usage: $0 [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full]" >&2
     exit 2
     ;;
 esac
@@ -193,6 +212,13 @@ COLOCATION_PACKET_HOST_CIDR="${COLOCATION_PACKET_HOST_CIDR:-10.77.0.1/24}"
 COLOCATION_PACKET_BASE_OCTET="${COLOCATION_PACKET_BASE_OCTET:-40}"
 COLOCATION_SNAPSHOT_ROOT="${COLOCATION_SNAPSHOT_ROOT:-${EVAL_RUN_DIR:-}}"
 COLOCATION_SUMMARY_ROOT="${COLOCATION_SUMMARY_ROOT:-${EVAL_RUN_DIR:-}}"
+COLOCATION_KFLUX_TEST_MODE="${COLOCATION_KFLUX_TEST_MODE:-1}"
+case "$COLOCATION_KFLUX_TEST_MODE" in
+  0|1) ;;
+  *)
+    die "COLOCATION_KFLUX_TEST_MODE must be 0 or 1"
+    ;;
+esac
 FLUXION_ALLOWED_CORES=""
 
 PKG_CONFIG_PATH_FOR_DPDK=""
@@ -638,6 +664,7 @@ bounded_cores=${COLOCATION_BOUNDED_CORES}
 fluxion_allowed_cores=${FLUXION_ALLOWED_CORES}
 snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
 tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
+kflux_test_mode=${COLOCATION_KFLUX_TEST_MODE}
 EOF
 fi
 
@@ -646,9 +673,13 @@ if [[ "$NEEDS_KFLUX" == "1" ]]; then
   if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
     echo "[colocation-scenario] kflux already loaded — preserving"
   else
+    if [[ "$COLOCATION_KFLUX_TEST_MODE" == "1" ]]; then
+      echo "[colocation-scenario] building TEST_MODE=1 kflux module for unprivileged mmap preflight..."
+      make -C hyperflux/kflux TEST_MODE=1 >/dev/null
+    fi
     if [[ ! -f "$KFLUX_KO" ]]; then
       echo "[colocation-scenario] ERROR: kflux module not built at $KFLUX_KO" >&2
-      echo "[colocation-scenario]        run \`just kflux-setup\` first." >&2
+      echo "[colocation-scenario]        run \`make -C hyperflux/kflux TEST_MODE=1\` first." >&2
       exit 3
     fi
     echo "[colocation-scenario] loading kflux ($KFLUX_KO) — sudo required"
@@ -687,6 +718,10 @@ echo "[colocation-scenario] pre-building guest ELFs via hyperflux-vmm build.rs c
 echo "[colocation-scenario] building selected TPC-H Q1 guest ELF ($TPCH_Q1_CONTINUOUS_BIN)..."
 ( cd hyperflux/hyperflux-guest-apps && \
   cargo build --release -p tpch_q1 --bin "$TPCH_Q1_CONTINUOUS_BIN" --target x86_64-unknown-none ) >/dev/null
+
+echo "[colocation-scenario] building HyperFlux-native memcached guest ELF..."
+cargo build --manifest-path hyperflux/apps/memcached_hyperflux/Cargo.toml \
+  -p memcached-hyperflux --release --target x86_64-unknown-none >/dev/null
 
 if [[ ! -x "$FLUXION_BIN" ]]; then
   echo "[colocation-scenario] ERROR: fluxion binary missing at $FLUXION_BIN" >&2
@@ -795,7 +830,14 @@ run_one() {
     --actuation "$actuation"
     --lc-pattern "$lc_pattern"
     --fluxion-socket "$socket_path"
+    --fluxion-core-policy "$COLOCATION_CORE_POLICY"
   )
+  if [[ "$COLOCATION_CORE_POLICY" == "bounded" ]]; then
+    runner_cmd+=(--fluxion-bounded-cores "$COLOCATION_BOUNDED_CORES")
+  fi
+  if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
+    runner_cmd+=(--fluxion-allowed-cores "$FLUXION_ALLOWED_CORES")
+  fi
   if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
     runner_cmd+=(--net-mode packet --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
   else

@@ -8,15 +8,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::sync::Mutex;
 use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println, spawn_closure};
+mod concurrent_store;
+use concurrent_store::{ConcurrentStore, StoreGet};
 use memcached_common::protocol::{
-    HEADER_LEN, Opcode, ProtocolError, Request, RequestHeader, Status, build_get_response,
-    build_response, parse_request,
+    HEADER_LEN, Opcode, ProtocolError, Request, RequestHeader, Status, build_get_hit_prefix,
+    build_get_response, build_response, parse_request,
 };
-use memcached_common::store::{MemcacheStore, murmur3_32};
+use memcached_common::store::{HASHPOWER_DEFAULT, ITEM_LOCK_POWER_DEFAULT, murmur3_32};
 use memcached_common::{
     DEFAULT_CACHE_MB, DEFAULT_MAX_CONNECTIONS, DEFAULT_PORT, RunConfig, parse_run_cfg,
 };
@@ -24,41 +24,28 @@ use memcached_common::{
 hyperflux_fluxos::entry!(main);
 
 const LISTEN_BACKLOG: u32 = 128;
-const DEFAULT_BUCKETS_PER_SHARD: usize = 4096;
 
 struct ServerState {
-    shards: Vec<Mutex<MemcacheStore>>,
+    store: ConcurrentStore,
 }
 
 impl ServerState {
     fn new(cfg: RunConfig) -> Self {
-        let shard_count = cfg.shards.max(1);
         let total_bytes = cfg.cache_mb.saturating_mul(1024 * 1024);
-        let shard_bytes = (total_bytes / shard_count).max(1024 * 1024);
-        let mut shards = Vec::with_capacity(shard_count);
-        for _ in 0..shard_count {
-            shards.push(Mutex::new(MemcacheStore::new(
-                shard_bytes,
-                cfg.buckets_per_shard.max(1),
-            )));
+        Self {
+            store: ConcurrentStore::new(total_bytes, cfg.hashpower, cfg.item_lock_power),
         }
-        Self { shards }
-    }
-
-    fn shard_for(&self, hash: u32) -> &Mutex<MemcacheStore> {
-        let idx = hash as usize % self.shards.len();
-        &self.shards[idx]
     }
 }
 
 fn main() {
     let cfg = load_config();
     serial_println!(
-        "memcached_hyperflux: starting port={} cache_mb={} shards={} buckets_per_shard={} max_connections={}",
+        "memcached_hyperflux: starting port={} cache_mb={} hashpower={} item_lock_power={} max_connections={}",
         DEFAULT_PORT,
         cfg.cache_mb,
-        cfg.shards,
-        cfg.buckets_per_shard,
+        cfg.hashpower,
+        cfg.item_lock_power,
         cfg.max_connections
     );
 
@@ -104,9 +91,11 @@ fn main() {
 fn load_config() -> RunConfig {
     let mut cfg = read_attached_run_cfg().unwrap_or_else(RunConfig::default);
     cfg.cache_mb = cfg.cache_mb.max(1);
-    cfg.shards = cfg.shards.max(runtime::configured_vcpus().max(1));
-    if cfg.buckets_per_shard == 0 {
-        cfg.buckets_per_shard = DEFAULT_BUCKETS_PER_SHARD;
+    if cfg.hashpower == 0 {
+        cfg.hashpower = HASHPOWER_DEFAULT;
+    }
+    if cfg.item_lock_power == 0 || cfg.item_lock_power >= cfg.hashpower {
+        cfg.item_lock_power = ITEM_LOCK_POWER_DEFAULT.min(cfg.hashpower.saturating_sub(1).max(1));
     }
     if cfg.cache_mb == 0 {
         cfg.cache_mb = DEFAULT_CACHE_MB;
@@ -175,12 +164,18 @@ fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
         match request {
             Request::Get { key } => {
                 let hash = murmur3_32(key, 0);
-                let mut shard = state.shard_for(hash).lock();
-                let got = shard.get(key, hash);
-                let rsp = build_get_response(got.status, header.opaque, got.flags, &got.value);
-                drop(shard);
-                if !send_all(&stream, &rsp) {
-                    return;
+                match state.store.get(key, hash) {
+                    StoreGet::Hit { flags, value } => {
+                        if !send_get_hit(&stream, header.opaque, flags, value.as_ref()) {
+                            return;
+                        }
+                    }
+                    StoreGet::Miss => {
+                        let rsp = build_get_response(Status::KeyNotFound, header.opaque, 0, &[]);
+                        if !send_all(&stream, &rsp) {
+                            return;
+                        }
+                    }
                 }
             }
             Request::Set {
@@ -190,9 +185,7 @@ fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
                 expiration,
             } => {
                 let hash = murmur3_32(key, 0);
-                let mut shard = state.shard_for(hash).lock();
-                let status = shard.set(key, value, flags, expiration, hash);
-                drop(shard);
+                let status = state.store.set(key, value, flags, expiration, hash);
                 let rsp = build_response(header.opcode, status, header.opaque, &[], &[], &[]);
                 if !send_all(&stream, &rsp) {
                     return;
@@ -200,9 +193,7 @@ fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
             }
             Request::Delete { key } => {
                 let hash = murmur3_32(key, 0);
-                let mut shard = state.shard_for(hash).lock();
-                let status = shard.delete(key, hash);
-                drop(shard);
+                let status = state.store.delete(key, hash);
                 let rsp =
                     build_response(Opcode::Delete as u8, status, header.opaque, &[], &[], &[]);
                 if !send_all(&stream, &rsp) {
@@ -280,4 +271,12 @@ fn send_all(stream: &TcpStream, mut buf: &[u8]) -> bool {
         }
     }
     true
+}
+
+fn send_get_hit(stream: &TcpStream, opaque: u32, flags: u32, value: &[u8]) -> bool {
+    let prefix = build_get_hit_prefix(opaque, flags, value.len());
+    let mut response = Vec::with_capacity(prefix.len() + value.len());
+    response.extend_from_slice(&prefix);
+    response.extend_from_slice(value);
+    send_all(stream, &response)
 }

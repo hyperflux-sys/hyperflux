@@ -36,6 +36,7 @@ use clap::Parser;
 use eval_scenarios::{
     ActuationMode, LcPattern, Orchestrator, OrchestratorError, RunMode, Scenario,
 };
+use fluxion::topology::parse_cpu_list;
 
 /// Drive one colocation scenario end-to-end.
 #[derive(Debug, Parser)]
@@ -101,6 +102,20 @@ struct Cli {
     /// MAC addresses.
     #[arg(long, default_value_t = 40)]
     packet_net_base_octet: u8,
+
+    /// Runner/script-level Fluxion core-pool policy, recorded in the snapshot
+    /// manifest for reproducibility.
+    #[arg(long, value_name = "POLICY")]
+    fluxion_core_policy: Option<String>,
+
+    /// Runner/script-level bounded core count before Fluxion reserves
+    /// control/dataplane/network cores.
+    #[arg(long, value_name = "N")]
+    fluxion_bounded_cores: Option<usize>,
+
+    /// Exact `--allowed-cores` list passed to Fluxion by the outer runner.
+    #[arg(long, value_name = "LIST")]
+    fluxion_allowed_cores: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -177,6 +192,29 @@ fn main() -> ExitCode {
             socket.display()
         );
         orch = orch.with_external_daemon(socket);
+    }
+    if cli.fluxion_core_policy.is_some()
+        || cli.fluxion_bounded_cores.is_some()
+        || cli.fluxion_allowed_cores.is_some()
+    {
+        let requested_allowed_cores = cli
+            .fluxion_allowed_cores
+            .as_deref()
+            .map(parse_cpu_list)
+            .filter(|cores| !cores.is_empty());
+        orch = orch.with_fluxion_core_config(eval_snapshots::FluxionCoreConfig {
+            daemon_mode: None,
+            core_policy: cli.fluxion_core_policy,
+            bounded_cores: cli.fluxion_bounded_cores,
+            requested_allowed_cores_raw: cli.fluxion_allowed_cores,
+            requested_allowed_cores,
+            effective_allowed_cores: None,
+            control_core: None,
+            dataplane_core: None,
+            net_core: None,
+            vm_cores: None,
+            num_vm_cores: None,
+        });
     }
     let use_packet_net = cli.packet_net_profile || cli.net_mode == NetModeArg::Packet;
     if use_packet_net {

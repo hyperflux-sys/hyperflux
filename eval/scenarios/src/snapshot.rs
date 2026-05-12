@@ -19,7 +19,9 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eval_snapshots::{FinalizeFields, VmIdMapping, create_snapshot, finalize_manifest};
+use eval_snapshots::{
+    FinalizeFields, FluxionCoreConfig, VmIdMapping, create_snapshot, finalize_manifest,
+};
 use hyperflux_common::telemetry::FileSink;
 
 use crate::config::{ActuationMode, LcPattern, Scenario};
@@ -114,6 +116,7 @@ pub fn finalize(
     lc_pattern: LcPattern,
     vm_ids: Vec<VmIdMapping>,
     phase_windows: Option<Vec<eval_snapshots::PhaseWindow>>,
+    fluxion_core_config: Option<FluxionCoreConfig>,
 ) -> Result<BTreeMap<String, u64>, SnapshotError> {
     // Step 1: flush the shared sink. Best-effort — the Mutex
     // serialization inside FileSink guarantees every completed emit
@@ -143,6 +146,7 @@ pub fn finalize(
             telemetry_summary: Some(counts.clone()),
             tsc_frequency_hz_if_known: Some(host_tsc_hz),
             phase_windows,
+            fluxion_core_config,
         },
     )
     .map_err(SnapshotError::Io)?;

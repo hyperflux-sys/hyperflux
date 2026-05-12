@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use hyperflux_vmm::{VCpu, Vm, VmConfig, VmOutput};
 use memcached_common::protocol::{
-    HEADER_LEN, ResponseHeader, Status, build_get_request, build_noop_request, build_quit_request,
-    build_set_request,
+    HEADER_LEN, ResponseHeader, Status, build_delete_request, build_get_request,
+    build_noop_request, build_quit_request, build_set_request,
 };
 
 const MEMCACHED_PORT: u16 = 11211;
@@ -128,6 +128,10 @@ fn request(stream: &mut TcpStream, bytes: &[u8]) -> Result<(ResponseHeader, Vec<
     stream
         .write_all(bytes)
         .map_err(|e| format!("write request failed: {e}"))?;
+    read_response(stream)
+}
+
+fn read_response(stream: &mut TcpStream) -> Result<(ResponseHeader, Vec<u8>), String> {
     let mut header_bytes = [0u8; HEADER_LEN];
     stream
         .read_exact(&mut header_bytes)
@@ -174,6 +178,24 @@ fn assert_get_value(
     }
 }
 
+fn assert_get_value_is_one_of(
+    header: &ResponseHeader,
+    body: &[u8],
+    expected_values: &[&[u8]],
+) -> Result<(), String> {
+    assert_status(header, Status::NoError)?;
+    let extras_len = header.extras_len as usize;
+    if body.len() < extras_len {
+        return Err("GET response body shorter than extras".to_string());
+    }
+    let value = &body[extras_len..];
+    if expected_values.iter().any(|expected| value == *expected) {
+        Ok(())
+    } else {
+        Err(format!("GET value was not coherent: got {:?}", value))
+    }
+}
+
 fn run_guest(binary: &[u8]) -> VmOutput {
     let config = VmConfig {
         num_vcpus: 1,
@@ -211,6 +233,28 @@ fn run_host_client() -> Result<(), String> {
     assert_status(&header, Status::KeyNotFound)?;
     let (header, _) = request(&mut streams[0], &build_noop_request(4))?;
     assert_status(&header, Status::NoError)?;
+    let (header, _) = request(
+        &mut streams[0],
+        &build_set_request(5, b"alpha", b"two", 0xbeef),
+    )?;
+    assert_status(&header, Status::NoError)?;
+    let (header, body) = request(&mut streams[0], &build_get_request(6, b"alpha"))?;
+    assert_get_value(&header, &body, b"two")?;
+    let (header, _) = request(&mut streams[0], &build_delete_request(7, b"alpha"))?;
+    assert_status(&header, Status::NoError)?;
+    let (header, _) = request(&mut streams[0], &build_get_request(8, b"alpha"))?;
+    assert_status(&header, Status::KeyNotFound)?;
+
+    streams[0]
+        .write_all(&build_set_request(20, b"pipe", b"v", 0))
+        .map_err(|e| format!("pipeline set write failed: {e}"))?;
+    streams[0]
+        .write_all(&build_get_request(21, b"pipe"))
+        .map_err(|e| format!("pipeline get write failed: {e}"))?;
+    let (header, _) = read_response(&mut streams[0])?;
+    assert_status(&header, Status::NoError)?;
+    let (header, body) = read_response(&mut streams[0])?;
+    assert_get_value(&header, &body, b"v")?;
 
     for (idx, stream) in streams.iter_mut().enumerate().skip(1) {
         let key = format!("conn{idx}");
@@ -224,6 +268,108 @@ fn run_host_client() -> Result<(), String> {
         let (header, body) = request(stream, &build_get_request(opaque + 100, key.as_bytes()))?;
         assert_get_value(&header, &body, value.as_bytes())?;
     }
+
+    let mut workers = Vec::new();
+    for idx in 0..MEMCACHED_CONNECTIONS {
+        workers.push(thread::spawn(move || -> Result<(), String> {
+            normalize_host_affinity();
+            let mut stream = connect_with_timeout(MEMCACHED_PORT, Duration::from_secs(10))?;
+            let key = format!("parallel{idx}");
+            let value = format!("value{idx}");
+            let base = 2000 + idx as u32 * 100;
+            let (header, _) = request(
+                &mut stream,
+                &build_set_request(base, key.as_bytes(), value.as_bytes(), 0),
+            )?;
+            assert_status(&header, Status::NoError)?;
+            for iter in 0..32 {
+                let (header, body) = request(
+                    &mut stream,
+                    &build_get_request(base + 1 + iter, key.as_bytes()),
+                )?;
+                assert_get_value(&header, &body, value.as_bytes())?;
+            }
+            let (header, _) = request(&mut stream, &build_quit_request(base + 99))?;
+            assert_status(&header, Status::NoError)
+        }));
+    }
+    for worker in workers {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(payload) => {
+                return Err(format!(
+                    "parallel client panicked: {}",
+                    panic_message(payload)
+                ));
+            }
+        }
+    }
+
+    let churn_key = b"churn";
+    let short_value = b"short-value";
+    let long_value = b"long-value-with-a-distinct-length-and-content";
+    let (header, _) = request(
+        &mut streams[0],
+        &build_set_request(3000, churn_key, short_value, 0),
+    )?;
+    assert_status(&header, Status::NoError)?;
+
+    let writer = thread::spawn(move || -> Result<(), String> {
+        normalize_host_affinity();
+        let mut stream = connect_with_timeout(MEMCACHED_PORT, Duration::from_secs(10))?;
+        for iter in 0..64u32 {
+            let value = if iter % 2 == 0 {
+                long_value.as_slice()
+            } else {
+                short_value.as_slice()
+            };
+            let (header, _) = request(
+                &mut stream,
+                &build_set_request(3100 + iter * 2, churn_key, value, 0),
+            )?;
+            assert_status(&header, Status::NoError)?;
+            if iter % 8 == 7 {
+                let (header, _) = request(
+                    &mut stream,
+                    &build_delete_request(3100 + iter * 2 + 1, churn_key),
+                )?;
+                assert_status(&header, Status::NoError)?;
+                let (header, _) = request(
+                    &mut stream,
+                    &build_set_request(3100 + iter * 2 + 2, churn_key, short_value, 0),
+                )?;
+                assert_status(&header, Status::NoError)?;
+            }
+        }
+        let (header, _) = request(&mut stream, &build_quit_request(3999))?;
+        assert_status(&header, Status::NoError)
+    });
+
+    let mut reader = connect_with_timeout(MEMCACHED_PORT, Duration::from_secs(10))?;
+    for iter in 0..128u32 {
+        let (header, body) = request(&mut reader, &build_get_request(4000 + iter, churn_key))?;
+        match header.status {
+            Status::NoError => {
+                assert_get_value_is_one_of(&header, &body, &[short_value, long_value])?;
+            }
+            Status::KeyNotFound => {
+                if !body.is_empty() {
+                    return Err("GET miss returned a non-empty body".to_string());
+                }
+            }
+            other => return Err(format!("unexpected churn GET status: {}", other.as_str())),
+        }
+    }
+    match writer.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(payload) => {
+            return Err(format!("churn writer panicked: {}", panic_message(payload)));
+        }
+    }
+    let (header, _) = request(&mut reader, &build_quit_request(4099))?;
+    assert_status(&header, Status::NoError)?;
 
     for (idx, stream) in streams.iter_mut().enumerate() {
         let (header, _) = request(stream, &build_quit_request(1000 + idx as u32))?;

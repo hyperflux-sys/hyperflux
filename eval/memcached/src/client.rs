@@ -9,6 +9,7 @@ use memcached_common::protocol::{
 use memcached_common::workload::{Operation, OperationKind, key_for_id, value_for_key};
 
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const RESPONSE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct ClientResponse {
@@ -111,15 +112,15 @@ impl MemcachedClient {
 
 pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientResponse> {
     let mut header_bytes = [0u8; HEADER_LEN];
-    stream.read_exact(&mut header_bytes)?;
+    read_exact_retry_timeouts(stream, &mut header_bytes, RESPONSE_FRAME_TIMEOUT)?;
     let header = ResponseHeader::decode(&header_bytes).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("invalid memcached response header: {e:?}"),
+            format!("invalid memcached response header: {e:?}; bytes={header_bytes:02x?}"),
         )
     })?;
     let mut body = vec![0u8; header.total_body_len as usize];
-    stream.read_exact(&mut body)?;
+    read_exact_retry_timeouts(stream, &mut body, RESPONSE_FRAME_TIMEOUT)?;
 
     let extras_len = header.extras_len as usize;
     let flags = if header.opcode == Opcode::Get as u8
@@ -145,6 +146,44 @@ pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientRespo
     })
 }
 
+fn read_exact_retry_timeouts(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    frame_timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + frame_timeout;
+    while !buf.is_empty() {
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed while reading memcached response",
+                ));
+            }
+            Ok(n) => {
+                let tmp = buf;
+                buf = &mut tmp[n..];
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out assembling memcached response frame with {} bytes remaining",
+                            buf.len()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn operation_request(op: &Operation, value_bytes: usize, seed: u64) -> Vec<u8> {
     let key = key_for_id(op.key_id);
     let opaque = op.request_id as u32;
@@ -154,5 +193,39 @@ fn operation_request(op: &Operation, value_bytes: usize, seed: u64) -> Vec<u8> {
             let value = value_for_key(op.key_id, value_bytes, seed);
             build_set_request(opaque, &key, &value, 0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use memcached_common::protocol::build_get_hit_prefix;
+
+    #[test]
+    fn read_response_retries_timeout_after_partial_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let prefix = build_get_hit_prefix(99, 0xfeed_beef, 5);
+            stream.write_all(&prefix).unwrap();
+            thread::sleep(Duration::from_millis(30));
+            stream.write_all(b"value").unwrap();
+        });
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let rsp = read_response_from(&mut stream).unwrap();
+
+        assert_eq!(rsp.status, Status::NoError);
+        assert_eq!(rsp.flags, 0xfeed_beef);
+        assert_eq!(rsp.opaque, 99);
+        assert_eq!(rsp.value, b"value");
+        server.join().unwrap();
     }
 }

@@ -231,6 +231,7 @@ dependencies = [
  "memcached-common",
  "serde",
  "serde_json",
+ "toml",
  "tpch-dataset-gen",
 ]
 

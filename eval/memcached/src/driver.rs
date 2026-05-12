@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use hyperflux_common::telemetry::{WorkloadMetric, WorkloadMetricSink};
 use memcached_common::protocol::Status;
 use memcached_common::workload::{
-    OperationGenerator, OperationKind, WorkloadProfile, XorShift64, default_zipf_theta, key_for_id,
+    Operation, OperationKind, WorkloadProfile, XorShift64, default_zipf_theta, key_for_id,
     value_for_key, warmup_key_count,
 };
 use memcached_common::{DEFAULT_KEYSPACE, DEFAULT_SEED, DEFAULT_VALUE_BYTES};
@@ -85,6 +85,93 @@ struct PendingOperation {
     key_id: u64,
     submit_at: Instant,
     submit_tsc: u64,
+}
+
+#[derive(Debug, Clone)]
+struct HostZipfGenerator {
+    cdf: Vec<f64>,
+}
+
+impl HostZipfGenerator {
+    fn new(keyspace: u64, theta: f64) -> Result<Self, String> {
+        if keyspace == 0 {
+            return Err("zipf keyspace must be > 0".to_string());
+        }
+        if !theta.is_finite() || theta < 0.0 {
+            return Err("zipf theta must be finite and >= 0".to_string());
+        }
+        if keyspace > usize::MAX as u64 {
+            return Err("zipf keyspace exceeds addressable memory".to_string());
+        }
+        let mut cdf = Vec::with_capacity(keyspace as usize);
+        let mut sum = 0.0;
+        for i in 1..=keyspace {
+            sum += if theta == 0.0 {
+                1.0
+            } else {
+                1.0 / (i as f64).powf(theta)
+            };
+        }
+        let mut acc = 0.0;
+        for i in 1..=keyspace {
+            let weight = if theta == 0.0 {
+                1.0
+            } else {
+                1.0 / (i as f64).powf(theta)
+            };
+            acc += weight / sum;
+            cdf.push(acc);
+        }
+        if let Some(last) = cdf.last_mut() {
+            *last = 1.0;
+        }
+        Ok(Self { cdf })
+    }
+
+    fn sample(&self, rng: &mut XorShift64) -> u64 {
+        let x = rng.next_unit();
+        match self
+            .cdf
+            .binary_search_by(|probe| probe.partial_cmp(&x).unwrap())
+        {
+            Ok(i) | Err(i) => i as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HostOperationGenerator {
+    profile: WorkloadProfile,
+    rng: XorShift64,
+    zipf: HostZipfGenerator,
+}
+
+impl HostOperationGenerator {
+    fn new(
+        profile: WorkloadProfile,
+        keyspace: u64,
+        seed: u64,
+        zipf_theta: f64,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            profile,
+            rng: XorShift64::new(seed),
+            zipf: HostZipfGenerator::new(keyspace, zipf_theta)?,
+        })
+    }
+
+    fn next(&mut self, request_id: u64) -> Operation {
+        let kind = if self.rng.next_unit() < self.profile.set_ratio() {
+            OperationKind::Set
+        } else {
+            OperationKind::Get
+        };
+        Operation {
+            request_id,
+            kind,
+            key_id: self.zipf.sample(&mut self.rng),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -205,12 +292,12 @@ pub fn run_measured(
                     run_start,
                 )
             });
-            let mut op_gen = OperationGenerator::new(
+            let mut op_gen = HostOperationGenerator::new(
                 cfg_t.profile,
                 cfg_t.keyspace,
                 cfg_t.seed ^ (thread_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
                 default_zipf_theta(),
-            );
+            )?;
             let mut rng = XorShift64::new(cfg_t.seed ^ thread_idx as u64 ^ 0xa5a5_5a5a);
             let mut next_send = run_start;
 
@@ -258,6 +345,8 @@ pub fn run_measured(
                         .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
                     guard.pending.push_back(pending);
                 }
+                let (_, cvar) = &*state;
+                cvar.notify_all();
                 if let Err(e) = client.send_operation(&op, cfg_t.value_bytes, cfg_t.seed) {
                     let (lock, cvar) = &*state;
                     let mut guard = lock
@@ -365,25 +454,13 @@ fn read_connection_responses(
     run_start: Instant,
 ) -> Result<(), String> {
     loop {
+        if !wait_for_pending_response(thread_idx, &state)? {
+            return Ok(());
+        }
         match read_response_from(reader) {
             Ok(rsp) => {
                 let pending = pop_pending_response(thread_idx, &state, rsp.opaque)?;
                 record_completed_response(run_start, &records, sink.as_ref(), pending, rsp)?;
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                let (lock, _) = &*state;
-                let guard = lock
-                    .lock()
-                    .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
-                if guard.sender_done && guard.pending.is_empty() {
-                    return Ok(());
-                }
-                if let Some(error) = guard.error.clone() {
-                    return Err(error);
-                }
             }
             Err(e) => {
                 let (lock, cvar) = &*state;
@@ -400,6 +477,25 @@ fn read_connection_responses(
             }
         }
     }
+}
+
+fn wait_for_pending_response(
+    thread_idx: usize,
+    state: &Arc<(Mutex<ConnectionState>, Condvar)>,
+) -> Result<bool, String> {
+    let (lock, cvar) = &**state;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+    while guard.pending.is_empty() && !guard.sender_done && guard.error.is_none() {
+        guard = cvar
+            .wait(guard)
+            .map_err(|_| format!("connection {thread_idx} state mutex poisoned"))?;
+    }
+    if let Some(error) = guard.error.clone() {
+        return Err(error);
+    }
+    Ok(!guard.pending.is_empty())
 }
 
 fn pop_pending_response(
@@ -731,6 +827,27 @@ mod tests {
                 .unwrap_err()
                 .contains("pipeline_window")
         );
+    }
+
+    #[test]
+    fn host_zipf_is_exact_generalized_and_reproducible() {
+        let zipf = HostZipfGenerator::new(4, 0.99).expect("zipf");
+        let expected_sum: f64 = (1..=4).map(|i| 1.0 / (i as f64).powf(0.99)).sum();
+        assert!((zipf.cdf[0] - (1.0 / expected_sum)).abs() < 1e-12);
+        let mut a = XorShift64::new(9);
+        let mut b = XorShift64::new(9);
+        for _ in 0..100 {
+            assert_eq!(zipf.sample(&mut a), zipf.sample(&mut b));
+        }
+    }
+
+    #[test]
+    fn host_operation_generator_is_deterministic() {
+        let mut a = HostOperationGenerator::new(WorkloadProfile::YcsbB, 128, 7, 0.99).unwrap();
+        let mut b = HostOperationGenerator::new(WorkloadProfile::YcsbB, 128, 7, 0.99).unwrap();
+        for id in 1..100 {
+            assert_eq!(a.next(id), b.next(id));
+        }
     }
 
     #[test]

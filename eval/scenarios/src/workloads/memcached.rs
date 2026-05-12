@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -23,8 +23,6 @@ pub struct MemcachedWorkload {
     pipeline_window_per_connection: u32,
     warmup_ops: u64,
     seed: u64,
-    elf_path: Option<PathBuf>,
-    config_dir: Option<PathBuf>,
 }
 
 impl MemcachedWorkload {
@@ -45,6 +43,8 @@ impl MemcachedWorkload {
                 "MemcachedWorkload::from_vm called for non-memcached VM".into(),
             ));
         };
+        let attached_dirs = explicit_attached_dirs_from_vm(vm);
+        validate_cache_mb_matches_run_cfg(vm, *cache_mb, &attached_dirs)?;
         Ok(Self {
             profile: *profile,
             keyspace: *keyspace,
@@ -55,8 +55,6 @@ impl MemcachedWorkload {
             pipeline_window_per_connection: *pipeline_window_per_connection,
             warmup_ops: *warmup_ops,
             seed: *seed,
-            elf_path: find_memcached_elf(),
-            config_dir: None,
         })
     }
 
@@ -81,50 +79,9 @@ impl MemcachedWorkload {
     }
 }
 
-impl Drop for MemcachedWorkload {
-    fn drop(&mut self) {
-        if let Some(dir) = self.config_dir.take() {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-}
-
 impl Workload for MemcachedWorkload {
     fn kind(&self) -> &'static str {
         "memcached_lc"
-    }
-
-    fn guest_elf(&self, _ctx: &WorkloadContext) -> Option<PathBuf> {
-        self.elf_path.clone()
-    }
-
-    fn attached_dirs(
-        &mut self,
-        ctx: &WorkloadContext,
-    ) -> Result<Vec<AttachedDirSpec>, WorkloadError> {
-        if self.elf_path.is_none() {
-            return Ok(Vec::new());
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "hyperflux-memcached-{}-{}",
-            std::process::id(),
-            ctx.scenario_vm_id
-        ));
-        fs::create_dir_all(&dir)?;
-        fs::write(
-            dir.join("run.cfg"),
-            format!(
-                "cache_mb={}\nshards={}\nbuckets_per_shard={}\n",
-                self.cache_mb,
-                self.driver_concurrency.max(1),
-                4096
-            ),
-        )?;
-        self.config_dir = Some(dir.clone());
-        Ok(vec![AttachedDirSpec {
-            label: "config".into(),
-            host_path: dir,
-        }])
     }
 
     fn run(&mut self, ctx: &WorkloadContext) -> Result<(), WorkloadError> {
@@ -141,7 +98,13 @@ impl Workload for MemcachedWorkload {
         }
 
         let cfg = self.driver_config(ctx);
-        warmup(&cfg).map_err(WorkloadError::Other)?;
+        if let Err(error) = warmup(&cfg) {
+            eprintln!(
+                "[memcached] vm={} warmup failed against {}: {}",
+                ctx.scenario_vm_id, cfg.addr, error
+            );
+            return Err(WorkloadError::Other(error));
+        }
         ctx.mark_ready();
         let Some(_anchor) = ctx.wait_for_phase_start() else {
             return Ok(());
@@ -164,20 +127,81 @@ impl Workload for MemcachedWorkload {
     }
 }
 
-fn find_memcached_elf() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("MEMCACHED_HYPERFLUX_PATH") {
-        let pb = PathBuf::from(&p);
-        if pb.exists() {
-            return Some(pb);
-        }
-        eprintln!(
-            "[memcached] WARNING: MEMCACHED_HYPERFLUX_PATH={} not found on disk",
-            p
-        );
+fn explicit_attached_dirs_from_vm(vm: &VmConfig) -> Vec<AttachedDirSpec> {
+    vm.attached_dirs
+        .iter()
+        .map(|dir| AttachedDirSpec {
+            label: dir.label.clone(),
+            host_path: resolve_repo_path(&dir.host_path),
+        })
+        .collect()
+}
+
+fn cache_mb_from_attached_dirs(attached_dirs: &[AttachedDirSpec]) -> Option<usize> {
+    let config_dir = attached_dirs.iter().find(|dir| dir.label == "config")?;
+    let run_cfg = config_dir.host_path.join("run.cfg");
+    cache_mb_from_run_cfg(&run_cfg)
+}
+
+fn validate_cache_mb_matches_run_cfg(
+    vm: &VmConfig,
+    cache_mb: usize,
+    attached_dirs: &[AttachedDirSpec],
+) -> Result<(), WorkloadError> {
+    let Some(config_dir) = attached_dirs.iter().find(|dir| dir.label == "config") else {
+        return Ok(());
+    };
+    let run_cfg = config_dir.host_path.join("run.cfg");
+    let Some(server_cache_mb) = cache_mb_from_attached_dirs(attached_dirs) else {
+        return Ok(());
+    };
+    if cache_mb != server_cache_mb {
+        return Err(WorkloadError::Other(format!(
+            "memcached VM '{}' cache_mb={} but {} has cache_mb={}",
+            vm.id,
+            cache_mb,
+            run_cfg.display(),
+            server_cache_mb
+        )));
     }
-    let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux");
-    candidate.exists().then_some(candidate)
+    Ok(())
+}
+
+fn cache_mb_from_run_cfg(path: &Path) -> Option<usize> {
+    let bytes = fs::read(path).ok()?;
+    let text = core::str::from_utf8(&bytes).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "cache_mb" {
+            return value.trim().parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn resolve_repo_path(path: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return normalize_existing_path(path);
+    }
+    normalize_existing_path(&repo_root().join(path))
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn normalize_existing_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn to_driver_profile(profile: MemcachedProfile) -> WorkloadProfile {
@@ -207,6 +231,9 @@ fn rate_phases_from_ctx(ctx: &WorkloadContext) -> Vec<RatePhase> {
         .iter()
         .filter_map(|phase| {
             let duration_ns = phase.end_offset_ns.checked_sub(phase.start_offset_ns)?;
+            if duration_ns == 0 {
+                return None;
+            }
             let rate = phase.lc_rate_qps?;
             Some(RatePhase {
                 name: phase.name.clone(),
@@ -216,4 +243,78 @@ fn rate_phases_from_ctx(ctx: &WorkloadContext) -> Vec<RatePhase> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_mb_is_read_from_shared_run_cfg() {
+        let run_cfg = repo_root().join("configs/memcached/default/run.cfg");
+        assert_eq!(cache_mb_from_run_cfg(&run_cfg), Some(64));
+    }
+
+    #[test]
+    fn from_vm_uses_vm_level_attached_config() {
+        let scenario: crate::config::Scenario =
+            serde_json::from_str(include_str!("../../memcached-canonical-short.json"))
+                .expect("memcached short parses");
+        let lc = scenario.vms.iter().find(|vm| vm.id == "lc").expect("lc VM");
+        let workload = MemcachedWorkload::from_vm(lc).expect("memcached workload builds");
+        assert_eq!(workload.cache_mb, 64);
+        assert_eq!(workload.driver_concurrency, 64);
+
+        let attached_dirs = explicit_attached_dirs_from_vm(lc);
+        let config_dir = attached_dirs
+            .iter()
+            .find(|dir| dir.label == "config")
+            .expect("config attached_dir");
+        assert!(config_dir.host_path.ends_with("configs/memcached/default"));
+        assert_eq!(cache_mb_from_attached_dirs(&attached_dirs), Some(64));
+    }
+
+    #[test]
+    fn rate_phases_skip_zero_duration_tail() {
+        let ctx = WorkloadContext {
+            actuation_mode: crate::config::ActuationMode::Kflux,
+            duration: Duration::from_secs(30),
+            lc_pattern: crate::config::LcPattern::A,
+            network_target_host: "127.0.0.1".to_string(),
+            phase_plan: crate::config::EffectivePhasePlan {
+                total_duration_s: 30,
+                phases: vec![
+                    crate::config::EffectivePhase {
+                        name: "low".to_string(),
+                        measured: true,
+                        lc_pressure: false,
+                        lc_rate_qps: Some(1000.0),
+                        start_offset_ns: 0,
+                        end_offset_ns: 10,
+                    },
+                    crate::config::EffectivePhase {
+                        name: "tail".to_string(),
+                        measured: false,
+                        lc_pressure: false,
+                        lc_rate_qps: Some(1000.0),
+                        start_offset_ns: 10,
+                        end_offset_ns: 10,
+                    },
+                ],
+            },
+            phase_start: crate::workloads::PhaseStart::released(Instant::now(), 0),
+            phase_zero_instant: Instant::now(),
+            phase_zero_tsc: 0,
+            ready_notifier: None,
+            role: crate::config::VmRole::LatencyCritical,
+            scenario_vm_id: "lc".to_string(),
+            snapshot_dir: PathBuf::new(),
+            stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            telemetry_sink: None,
+            vm_id: Some(0),
+        };
+        let phases = rate_phases_from_ctx(&ctx);
+        assert_eq!(phases.len(), 1);
+        assert_eq!(phases[0].name, "low");
+    }
 }

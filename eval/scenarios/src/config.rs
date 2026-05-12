@@ -11,7 +11,7 @@
 //!     "Validation rules" section. Violations surface as
 //!     [`ScenarioError`] pointing at the offending JSON key path.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,27 @@ pub struct VmConfig {
     /// is surfaced early instead of silently clamped.
     #[serde(default)]
     pub guaranteed_cores: Option<usize>,
+    /// Optional import path for a HyperFlux VM TOML. This is an escape
+    /// hatch for ad hoc runs; canonical scenarios should prefer the
+    /// explicit VM-level fields below so the benchmark manifest shows the
+    /// boot contract directly.
+    #[serde(default)]
+    pub hyperflux_config: Option<PathBuf>,
+    /// Static guest ELF for this VM. Relative paths resolve from the repo
+    /// root. Mutually exclusive with `hyperflux_config` and
+    /// `guest_elf_by_lc_pattern`.
+    #[serde(default)]
+    pub guest_elf: Option<PathBuf>,
+    /// Pattern-selected guest ELFs for LC benchmarks whose guest binary
+    /// changes with the runner's `--lc-pattern` override. The orchestrator
+    /// selects the entry for the effective pattern at boot time.
+    #[serde(default)]
+    pub guest_elf_by_lc_pattern: BTreeMap<LcPattern, PathBuf>,
+    /// Static host directories attached to this VM at boot. Dynamic
+    /// workload attachments, such as TPC-H dataset directories, may still be
+    /// supplied by the workload adapter and are merged by the orchestrator.
+    #[serde(default)]
+    pub attached_dirs: Vec<ScenarioAttachedDir>,
     #[serde(flatten)]
     pub workload: WorkloadKind,
 }
@@ -136,6 +157,13 @@ pub enum WorkloadKind {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioAttachedDir {
+    pub label: String,
+    pub host_path: PathBuf,
+}
+
 /// Serde default for `LcMicroservice::driver_concurrency` — see the field
 /// doc for why N = 8 is the baseline (matches the 8 vCPU guest ceiling
 /// so a fully-harvested LC can be exactly saturated by the driver).
@@ -188,7 +216,7 @@ pub enum ActuationMode {
     Kflux,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum LcPattern {
     A,
@@ -732,6 +760,72 @@ impl Scenario {
                 });
             }
         }
+        // VM boot-source fields are common to every workload. Ad hoc runs may
+        // import a HyperFlux TOML, but canonical benchmark scenarios should
+        // spell out their guest ELF and static attached dirs directly here.
+        for vm in &self.vms {
+            if vm.hyperflux_config.is_some()
+                && (vm.guest_elf.is_some()
+                    || !vm.guest_elf_by_lc_pattern.is_empty()
+                    || !vm.attached_dirs.is_empty())
+            {
+                return Err(ScenarioError::Validation {
+                    key: format!("vms[id={}].hyperflux_config", vm.id),
+                    reason: "use either hyperflux_config or explicit VM boot fields, not both"
+                        .into(),
+                });
+            }
+            if vm.guest_elf.is_some() && !vm.guest_elf_by_lc_pattern.is_empty() {
+                return Err(ScenarioError::Validation {
+                    key: format!("vms[id={}].guest_elf", vm.id),
+                    reason: "guest_elf is mutually exclusive with guest_elf_by_lc_pattern".into(),
+                });
+            }
+            if !vm.guest_elf_by_lc_pattern.is_empty()
+                && !vm.guest_elf_by_lc_pattern.contains_key(&self.lc_pattern)
+            {
+                return Err(ScenarioError::Validation {
+                    key: format!("vms[id={}].guest_elf_by_lc_pattern", vm.id),
+                    reason: format!(
+                        "missing guest ELF for default lc_pattern={:?}",
+                        self.lc_pattern
+                    ),
+                });
+            }
+            let mut labels = HashSet::new();
+            for (idx, dir) in vm.attached_dirs.iter().enumerate() {
+                if dir.label.is_empty() {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].attached_dirs[{}].label", vm.id, idx),
+                        reason: "attached directory label must not be empty".into(),
+                    });
+                }
+                if !labels.insert(dir.label.as_str()) {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].attached_dirs[{}].label", vm.id, idx),
+                        reason: format!("duplicate attached directory label '{}'", dir.label),
+                    });
+                }
+                if dir.host_path.as_os_str().is_empty() {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].attached_dirs[{}].host_path", vm.id, idx),
+                        reason: "attached directory host_path must not be empty".into(),
+                    });
+                }
+            }
+            if matches!(vm.workload, WorkloadKind::MemcachedLc { .. })
+                && vm.hyperflux_config.is_none()
+                && vm.guest_elf.is_none()
+                && vm.guest_elf_by_lc_pattern.is_empty()
+            {
+                return Err(ScenarioError::Validation {
+                    key: format!("vms[id={}].guest_elf", vm.id),
+                    reason:
+                        "memcached_lc requires a VM-level guest_elf, guest_elf_by_lc_pattern, or hyperflux_config"
+                            .into(),
+                });
+            }
+        }
 
         // Rule 6: exactly one lc_microservice VM per scenario (colocation
         // single-LC analysis assumption).
@@ -935,6 +1029,8 @@ mod tests {
         include_str!("../colocation-canonical-short-query_large_phase.json");
     const LARGE_PHASE_PATTERN_C: &str =
         include_str!("../colocation-canonical-short-query_large_phase_pattern_c.json");
+    const MEMCACHED_SHORT: &str = include_str!("../memcached-canonical-short.json");
+    const MEMCACHED_CANONICAL: &str = include_str!("../memcached-canonical.json");
 
     #[test]
     fn canonical_parses() {
@@ -970,7 +1066,8 @@ mod tests {
               "role": "latency_critical",
               "vcpus_max": 4,
               "memory_mb": 256,
-              "workload": "memcached_lc"
+              "workload": "memcached_lc",
+              "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
             },
             {
               "id": "adv",
@@ -1026,6 +1123,7 @@ mod tests {
               "vcpus_max": 4,
               "memory_mb": 256,
               "workload": "memcached_lc",
+              "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux",
               "pipeline_window_per_connection": 4
             },
             {
@@ -1046,6 +1144,100 @@ mod tests {
         let s: Scenario = serde_json::from_str(json).expect("memcached JSON must parse");
         s.validate()
             .expect("memcached pipelined scenario must validate");
+    }
+
+    #[test]
+    fn memcached_lc_rejects_missing_boot_source() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "memcached-missing-boot",
+          "description": "memcached lc missing boot source",
+          "duration_s": 3,
+          "actuation_mode": "affinity",
+          "lc_pattern": "a",
+          "snapshot_root": "results/memcached-missing-boot",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 4,
+              "memory_mb": 256,
+              "workload": "memcached_lc"
+            },
+            {
+              "id": "adv",
+              "role": "best_effort",
+              "vcpus_max": 2,
+              "memory_mb": 128,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("memcached JSON must parse");
+        let err = s.validate().expect_err("missing guest_elf must fail");
+        assert!(
+            err.to_string().contains("requires a VM-level guest_elf"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn memcached_scenario_files_parse() {
+        for (raw, name, duration) in [
+            (MEMCACHED_SHORT, "memcached-canonical-short", 30),
+            (MEMCACHED_CANONICAL, "memcached-canonical", 120),
+        ] {
+            let s: Scenario = serde_json::from_str(raw).expect("memcached JSON must parse");
+            s.validate().expect("memcached scenario must validate");
+            assert_eq!(s.name, name);
+            assert_eq!(s.duration_s, duration);
+            let lc = s.vms.iter().find(|v| v.id == "lc").expect("lc VM");
+            assert_eq!(lc.vcpus_max, 8);
+            assert_eq!(lc.guaranteed_cores, Some(4));
+            assert!(lc.hyperflux_config.is_none());
+            assert_eq!(
+                lc.guest_elf.as_deref(),
+                Some(Path::new(
+                    "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+                ))
+            );
+            assert_eq!(lc.attached_dirs.len(), 1);
+            assert_eq!(lc.attached_dirs[0].label, "config");
+            assert_eq!(
+                lc.attached_dirs[0].host_path,
+                PathBuf::from("configs/memcached/default")
+            );
+            match &lc.workload {
+                WorkloadKind::MemcachedLc {
+                    driver_concurrency,
+                    cache_mb,
+                    load,
+                    ..
+                } => {
+                    assert_eq!(*driver_concurrency, 64);
+                    assert_eq!(*cache_mb, 64);
+                    match load {
+                        LoadShape::StepFunction {
+                            rate_low_qps,
+                            rate_high_qps,
+                            ..
+                        } => {
+                            assert_eq!(*rate_low_qps, 5000.0);
+                            assert_eq!(*rate_high_qps, 32000.0);
+                        }
+                        other => panic!("expected step_function load, got {other:?}"),
+                    }
+                }
+                _ => panic!("lc VM must be memcached_lc"),
+            }
+            assert_eq!(s.effective_phase_plan().phases[1].name, "burst");
+        }
     }
 
     #[test]

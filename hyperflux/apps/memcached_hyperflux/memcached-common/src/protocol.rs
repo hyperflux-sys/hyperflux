@@ -177,6 +177,9 @@ pub fn parse_request<'a>(
     if body.len() != header.total_body_len as usize {
         return Err(ProtocolError::BodyLengthMismatch);
     }
+    if header.data_type != 0 {
+        return Err(ProtocolError::InvalidExtras);
+    }
     let extras_len = header.extras_len as usize;
     let key_len = header.key_len as usize;
     if extras_len + key_len > body.len() {
@@ -188,12 +191,18 @@ pub fn parse_request<'a>(
 
     match Opcode::from_u8(header.opcode) {
         Some(Opcode::Get) => {
+            if header.cas != 0 {
+                return Err(ProtocolError::InvalidExtras);
+            }
             if extras_len != 0 || key.is_empty() || !value.is_empty() {
                 return Err(ProtocolError::InvalidExtras);
             }
             Ok(Request::Get { key })
         }
         Some(Opcode::Set) => {
+            if header.cas != 0 {
+                return Err(ProtocolError::InvalidExtras);
+            }
             if extras_len != 8 || key.is_empty() {
                 return Err(ProtocolError::InvalidExtras);
             }
@@ -207,18 +216,27 @@ pub fn parse_request<'a>(
             })
         }
         Some(Opcode::Delete) => {
+            if header.cas != 0 {
+                return Err(ProtocolError::InvalidExtras);
+            }
             if extras_len != 0 || key.is_empty() || !value.is_empty() {
                 return Err(ProtocolError::InvalidExtras);
             }
             Ok(Request::Delete { key })
         }
         Some(Opcode::Noop) => {
+            if header.cas != 0 {
+                return Err(ProtocolError::InvalidExtras);
+            }
             if header.total_body_len != 0 {
                 return Err(ProtocolError::InvalidExtras);
             }
             Ok(Request::Noop)
         }
         Some(Opcode::Quit) => {
+            if header.cas != 0 {
+                return Err(ProtocolError::InvalidExtras);
+            }
             if header.total_body_len != 0 {
                 return Err(ProtocolError::InvalidExtras);
             }
@@ -317,6 +335,26 @@ pub fn build_get_response(status: Status, opaque: u32, flags: u32, value: &[u8])
     }
 }
 
+pub fn build_get_hit_prefix(opaque: u32, flags: u32, value_len: usize) -> [u8; HEADER_LEN + 4] {
+    let total = 4usize
+        .checked_add(value_len)
+        .expect("GET value length overflow");
+    assert!(total <= u32::MAX as usize);
+
+    let mut out = [0u8; HEADER_LEN + 4];
+    out[0] = RESPONSE_MAGIC;
+    out[1] = Opcode::Get as u8;
+    out[2..4].copy_from_slice(&0u16.to_be_bytes());
+    out[4] = 4;
+    out[5] = 0;
+    out[6..8].copy_from_slice(&(Status::NoError as u16).to_be_bytes());
+    out[8..12].copy_from_slice(&(total as u32).to_be_bytes());
+    out[12..16].copy_from_slice(&opaque.to_be_bytes());
+    out[16..24].copy_from_slice(&0u64.to_be_bytes());
+    out[24..28].copy_from_slice(&flags.to_be_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +395,60 @@ mod tests {
         let header = ResponseHeader::decode(&rsp[..HEADER_LEN]).unwrap();
         assert_eq!(header.status, Status::NoError);
         assert_eq!(header.opaque, 9);
+    }
+
+    #[test]
+    fn get_hit_prefix_encodes_header_and_flags() {
+        let prefix = build_get_hit_prefix(0x1122_3344, 0xfeed_beef, 256);
+        let header = ResponseHeader::decode(&prefix[..HEADER_LEN]).unwrap();
+        assert_eq!(header.opcode, Opcode::Get as u8);
+        assert_eq!(header.key_len, 0);
+        assert_eq!(header.extras_len, 4);
+        assert_eq!(header.status, Status::NoError);
+        assert_eq!(header.total_body_len, 260);
+        assert_eq!(header.opaque, 0x1122_3344);
+        assert_eq!(&prefix[HEADER_LEN..], &0xfeed_beefu32.to_be_bytes());
+    }
+
+    #[test]
+    fn get_miss_response_stays_empty_body() {
+        let rsp = build_get_response(Status::KeyNotFound, 7, 0, &[]);
+        let header = ResponseHeader::decode(&rsp[..HEADER_LEN]).unwrap();
+        assert_eq!(header.status, Status::KeyNotFound);
+        assert_eq!(header.extras_len, 0);
+        assert_eq!(header.total_body_len, 0);
+        assert_eq!(rsp.len(), HEADER_LEN);
+    }
+
+    #[test]
+    fn rejects_mismatched_body_length() {
+        let req = build_get_request(1, b"k");
+        let header = RequestHeader::decode(&req[..HEADER_LEN]).unwrap();
+        assert_eq!(
+            parse_request(header, &[]).unwrap_err(),
+            ProtocolError::BodyLengthMismatch
+        );
+    }
+
+    #[test]
+    fn rejects_nonzero_cas_for_supported_ops() {
+        let mut req = build_get_request(1, b"k");
+        req[23] = 1;
+        let header = RequestHeader::decode(&req[..HEADER_LEN]).unwrap();
+        assert_eq!(
+            parse_request(header, &req[HEADER_LEN..]).unwrap_err(),
+            ProtocolError::InvalidExtras
+        );
+    }
+
+    #[test]
+    fn maps_unknown_opcode_to_unknown_request() {
+        let mut req = build_get_request(1, b"k");
+        req[1] = 0xff;
+        let header = RequestHeader::decode(&req[..HEADER_LEN]).unwrap();
+        assert_eq!(
+            parse_request(header, &req[HEADER_LEN..]).unwrap(),
+            Request::Unknown
+        );
     }
 }

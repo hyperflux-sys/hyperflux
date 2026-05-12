@@ -10,9 +10,9 @@
 #
 # Paths in this TOML are relative to this file's directory.
 
-max_cores = 4
+max_cores = 8
 memory = 256
 elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
 priority = "latency-critical"
-guaranteed_cores = 1
+guaranteed_cores = 4
 attached_dirs = [{ label = "config", host_path = "../memcached/default" }]

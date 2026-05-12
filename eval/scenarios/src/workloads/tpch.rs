@@ -155,7 +155,10 @@ impl Workload for TpchWorkload {
         _ctx: &WorkloadContext,
     ) -> Result<Vec<AttachedDirSpec>, WorkloadError> {
         let Some(dataset_dir) = self.dataset_dir.clone() else {
-            return Ok(Vec::new());
+            return Err(WorkloadError::Other(format!(
+                "TPC-H workload '{}' requires dataset_dir_override or TPCH_DATASET_DIR when the VM is booted",
+                self.binary_name
+            )));
         };
 
         // The guest binary runs forever and stops on

@@ -33,9 +33,10 @@ use fluxion::client;
 use fluxion::control::{ApiCommand, ApiResponse};
 use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_common::telemetry::{HarvestSink, WorkloadMetricSink};
-use hyperflux_vmm::VmNetConfig as HostVmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::vcpu::VCpu;
+use hyperflux_vmm::{AttachedDirSpec, VmNetConfig as HostVmNetConfig};
+use serde::Deserialize;
 
 use crate::config::{
     ActuationMode, EffectivePhasePlan, LcPattern, Scenario, VmConfig, VmRole, WorkloadKind,
@@ -147,6 +148,10 @@ pub struct Orchestrator {
     /// scenario VMs are created with Packet identities and host-side
     /// workload drivers connect to the configured guest IPs.
     packet_net: Option<PacketNetRunConfig>,
+    /// Optional Fluxion core-pool metadata supplied by the outer runner.
+    /// The orchestrator enriches this with the daemon's observed core
+    /// assignment from `Info` before finalizing the manifest.
+    fluxion_core_config: Option<eval_snapshots::FluxionCoreConfig>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,6 +201,7 @@ impl Orchestrator {
                 base_octet: DEFAULT_PACKET_WORKLOAD_BASE_OCTET,
                 profile: true,
             }),
+            fluxion_core_config: None,
         }
     }
 
@@ -265,6 +271,15 @@ impl Orchestrator {
         self
     }
 
+    /// Attach runner-known Fluxion core-pool metadata to the snapshot manifest.
+    pub fn with_fluxion_core_config(
+        mut self,
+        core_config: eval_snapshots::FluxionCoreConfig,
+    ) -> Self {
+        self.fluxion_core_config = Some(core_config);
+        self
+    }
+
     /// Enable Packet networking for workload-gate scenarios.
     ///
     /// This is the default for full workload runs. LC/TPC-H drivers are
@@ -317,7 +332,7 @@ impl Orchestrator {
 
         // Noop mode: skip daemon + VMs entirely, still run drivers.
         // Full mode: daemon + per-VM create/boot/drive/destroy.
-        let (driver_results, vm_id_mappings, phase_windows) = match self.mode {
+        let (driver_results, vm_id_mappings, phase_windows, fluxion_core_config) = match self.mode {
             RunMode::Noop => {
                 let (results, phase_windows) = run_noop_drivers(
                     &self.scenario,
@@ -336,7 +351,12 @@ impl Orchestrator {
                         snapshot::vm_id_mapping(v.id.clone(), None, workload_kind_str(&v.workload))
                     })
                     .collect();
-                (results, mappings, phase_windows)
+                (
+                    results,
+                    mappings,
+                    phase_windows,
+                    self.fluxion_core_config.clone(),
+                )
             }
             RunMode::Full => run_full_drivers(
                 &self.scenario,
@@ -346,6 +366,7 @@ impl Orchestrator {
                 adapters,
                 self.external_daemon_socket.as_deref(),
                 self.packet_net,
+                self.fluxion_core_config.clone(),
             )?,
         };
 
@@ -356,6 +377,7 @@ impl Orchestrator {
             self.lc_pattern,
             vm_id_mappings,
             Some(phase_windows),
+            fluxion_core_config,
         )?;
         guard.disarm();
 
@@ -484,17 +506,18 @@ fn write_phase_windows(
 
 fn wait_for_workload_readiness(
     slot_ids: &[String],
-    mut any_finished: impl FnMut() -> bool,
+    mut finished_slots: impl FnMut() -> Vec<String>,
     ready_rx: &mpsc::Receiver<String>,
 ) -> Result<(), OrchestratorError> {
     let expected = slot_ids.len();
     let deadline = Instant::now() + WORKLOAD_READY_TIMEOUT;
     let mut ready = std::collections::BTreeSet::new();
     while ready.len() < expected {
-        if any_finished() {
-            return Err(OrchestratorError::Workload(WorkloadError::Other(
-                "workload driver exited before phase-zero readiness".to_string(),
-            )));
+        let finished = finished_slots();
+        if !finished.is_empty() {
+            return Err(OrchestratorError::Workload(WorkloadError::Other(format!(
+                "workload driver exited before phase-zero readiness; finished={finished:?}"
+            ))));
         }
         let now = Instant::now();
         if now >= deadline {
@@ -633,7 +656,13 @@ fn run_noop_drivers(
     let slot_ids: Vec<String> = handles.iter().map(|(slot, _)| slot.clone()).collect();
     wait_for_workload_readiness(
         &slot_ids,
-        || handles.iter().any(|(_, handle)| handle.is_finished()),
+        || {
+            handles
+                .iter()
+                .filter(|(_, handle)| handle.is_finished())
+                .map(|(slot, _)| slot.clone())
+                .collect()
+        },
         &ready_rx,
     )?;
     let phase_clock = build_phase_clock_from_plan(phase_plan)?;
@@ -678,11 +707,13 @@ fn run_full_drivers(
     adapters: Vec<(String, Box<dyn Workload>)>,
     external_daemon_socket: Option<&Path>,
     packet_net: Option<PacketNetRunConfig>,
+    requested_core_config: Option<eval_snapshots::FluxionCoreConfig>,
 ) -> Result<
     (
         Vec<(String, Result<(), String>)>,
         Vec<eval_snapshots::VmIdMapping>,
         Vec<eval_snapshots::PhaseWindow>,
+        Option<eval_snapshots::FluxionCoreConfig>,
     ),
     OrchestratorError,
 > {
@@ -767,6 +798,15 @@ fn run_full_drivers(
 
     let info_before = daemon.send_cmd(&ApiCommand::Info);
     write_daemon_info(paths, "packet-info-before.json", &info_before);
+    let fluxion_core_config = fluxion_core_config_from_info(
+        requested_core_config,
+        &info_before,
+        if external_daemon_socket.is_some() {
+            "external"
+        } else {
+            "in-process"
+        },
+    );
 
     for (slot_idx, (slot_id, mut adapter)) in adapters.into_iter().enumerate() {
         let vm = scenario
@@ -784,6 +824,8 @@ fn run_full_drivers(
             &vm,
             adapter.as_mut(),
             duration,
+            lc_pattern,
+            actuation_mode,
             packet_assignment.as_ref(),
             packet_net.is_some_and(|cfg| cfg.profile),
         )?;
@@ -830,7 +872,13 @@ fn run_full_drivers(
     let slot_ids: Vec<String> = handles.iter().map(|(slot, _, _)| slot.clone()).collect();
     wait_for_workload_readiness(
         &slot_ids,
-        || handles.iter().any(|(_, _, handle)| handle.is_finished()),
+        || {
+            handles
+                .iter()
+                .filter(|(_, _, handle)| handle.is_finished())
+                .map(|(slot, _, _)| slot.clone())
+                .collect()
+        },
         &ready_rx,
     )?;
     let phase_clock = build_phase_clock_from_plan(phase_plan)?;
@@ -890,7 +938,12 @@ fn run_full_drivers(
         None => eprintln!("[scenarios] external daemon left running — managed by upstream script"),
     }
 
-    Ok((driver_results, vm_id_mappings, phase_clock.windows))
+    Ok((
+        driver_results,
+        vm_id_mappings,
+        phase_clock.windows,
+        fluxion_core_config,
+    ))
 }
 
 fn dump_vm_serial_on_driver_error(daemon: &DaemonTransport, slot_id: &str, vm_id: usize) {
@@ -915,6 +968,252 @@ fn dump_vm_serial_on_driver_error(daemon: &DaemonTransport, slot_id: &str, vm_id
     );
 }
 
+#[derive(Debug)]
+struct ResolvedVmBootConfig {
+    elf_path: PathBuf,
+    attached_dirs: Vec<AttachedDirSpec>,
+}
+
+#[derive(Debug)]
+struct HyperfluxVmBootConfig {
+    source: PathBuf,
+    max_cores: usize,
+    memory_mb: usize,
+    guaranteed_cores: usize,
+    priority: Option<String>,
+    elf_path: PathBuf,
+    attached_dirs: Vec<AttachedDirSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HyperfluxVmToml {
+    max_cores: usize,
+    memory: usize,
+    elf: PathBuf,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    guaranteed_cores: usize,
+    #[serde(default)]
+    attached_dirs: Vec<HyperfluxAttachedDirToml>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HyperfluxAttachedDirToml {
+    label: String,
+    host_path: PathBuf,
+}
+
+fn resolve_vm_boot_config(
+    vm: &VmConfig,
+    adapter: &mut dyn Workload,
+    ctx: &WorkloadContext,
+) -> Result<Option<ResolvedVmBootConfig>, OrchestratorError> {
+    let (elf_path, mut attached_dirs) = if let Some(path) = &vm.hyperflux_config {
+        let boot = load_hyperflux_vm_config(path)?;
+        validate_vm_matches_imported_boot_config(vm, &boot)?;
+        (boot.elf_path, boot.attached_dirs)
+    } else if let Some(path) = explicit_vm_guest_elf(vm, ctx.lc_pattern)? {
+        (
+            resolve_repo_path(path),
+            vm.attached_dirs
+                .iter()
+                .map(|dir| AttachedDirSpec {
+                    label: dir.label.clone(),
+                    host_path: resolve_repo_path(&dir.host_path),
+                })
+                .collect(),
+        )
+    } else {
+        let Some(elf_path) = adapter.guest_elf(ctx) else {
+            return Ok(None);
+        };
+        (elf_path, Vec::new())
+    };
+
+    // Query adapter attachments only after we know this VM will boot. Static
+    // VM-level attachments and dynamic workload attachments share the Boot
+    // payload, so duplicate labels are rejected before reaching Fluxion.
+    attached_dirs.extend(adapter.attached_dirs(ctx)?);
+    validate_attached_dir_labels(vm, &attached_dirs)?;
+    Ok(Some(ResolvedVmBootConfig {
+        elf_path,
+        attached_dirs,
+    }))
+}
+
+fn explicit_vm_guest_elf(
+    vm: &VmConfig,
+    lc_pattern: LcPattern,
+) -> Result<Option<&Path>, OrchestratorError> {
+    if let Some(path) = &vm.guest_elf {
+        return Ok(Some(path.as_path()));
+    }
+    if vm.guest_elf_by_lc_pattern.is_empty() {
+        return Ok(None);
+    }
+    vm.guest_elf_by_lc_pattern
+        .get(&lc_pattern)
+        .map(PathBuf::as_path)
+        .map(Some)
+        .ok_or_else(|| {
+            OrchestratorError::Workload(WorkloadError::Other(format!(
+                "VM '{}' has guest_elf_by_lc_pattern but no entry for effective lc_pattern={:?}",
+                vm.id, lc_pattern
+            )))
+        })
+}
+
+fn load_hyperflux_vm_config(path: &Path) -> Result<HyperfluxVmBootConfig, OrchestratorError> {
+    let source = resolve_repo_path(path);
+    let bytes = fs::read_to_string(&source).map_err(|e| {
+        OrchestratorError::Workload(WorkloadError::Other(format!(
+            "read HyperFlux VM config {} failed: {e}",
+            source.display()
+        )))
+    })?;
+    let raw: HyperfluxVmToml = toml::from_str(&bytes).map_err(|e| {
+        OrchestratorError::Workload(WorkloadError::Other(format!(
+            "parse HyperFlux VM config {} failed: {e}",
+            source.display()
+        )))
+    })?;
+    let base_dir = source
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let attached_dirs = raw
+        .attached_dirs
+        .into_iter()
+        .map(|dir| AttachedDirSpec {
+            label: dir.label,
+            host_path: resolve_config_relative_path(&base_dir, &dir.host_path),
+        })
+        .collect();
+    Ok(HyperfluxVmBootConfig {
+        source,
+        max_cores: raw.max_cores,
+        memory_mb: raw.memory,
+        guaranteed_cores: raw.guaranteed_cores,
+        priority: raw.priority,
+        elf_path: resolve_config_relative_path(&base_dir, &raw.elf),
+        attached_dirs,
+    })
+}
+
+fn validate_vm_matches_imported_boot_config(
+    vm: &VmConfig,
+    boot: &HyperfluxVmBootConfig,
+) -> Result<(), OrchestratorError> {
+    let expected_guaranteed = effective_guaranteed_cores(vm);
+    let mut mismatches = Vec::new();
+    if vm.vcpus_max != boot.max_cores {
+        mismatches.push(format!(
+            "vcpus_max={} but {} has max_cores={}",
+            vm.vcpus_max,
+            boot.source.display(),
+            boot.max_cores
+        ));
+    }
+    if vm.memory_mb != boot.memory_mb {
+        mismatches.push(format!(
+            "memory_mb={} but {} has memory={}",
+            vm.memory_mb,
+            boot.source.display(),
+            boot.memory_mb
+        ));
+    }
+    if expected_guaranteed != boot.guaranteed_cores {
+        mismatches.push(format!(
+            "guaranteed_cores={} but {} has guaranteed_cores={}",
+            expected_guaranteed,
+            boot.source.display(),
+            boot.guaranteed_cores
+        ));
+    }
+    if let Some(priority) = &boot.priority {
+        let expected = match vm.role {
+            VmRole::LatencyCritical => "latency-critical",
+            VmRole::BestEffort => "best-effort",
+        };
+        if !priority_matches(priority, expected) {
+            mismatches.push(format!(
+                "role={:?} but {} has priority={}",
+                vm.role,
+                boot.source.display(),
+                priority
+            ));
+        }
+    }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(OrchestratorError::Workload(WorkloadError::Other(format!(
+            "scenario/HyperFlux TOML mismatch for VM '{}': {}",
+            vm.id,
+            mismatches.join("; ")
+        ))))
+    }
+}
+
+fn validate_attached_dir_labels(
+    vm: &VmConfig,
+    attached_dirs: &[AttachedDirSpec],
+) -> Result<(), OrchestratorError> {
+    let mut labels = std::collections::HashSet::new();
+    for dir in attached_dirs {
+        if !labels.insert(dir.label.as_str()) {
+            return Err(OrchestratorError::Workload(WorkloadError::Other(format!(
+                "VM '{}' has duplicate attached_dir label '{}'",
+                vm.id, dir.label
+            ))));
+        }
+    }
+    Ok(())
+}
+
+fn priority_matches(actual: &str, expected: &str) -> bool {
+    let normalize = |value: &str| value.replace('_', "-").to_ascii_lowercase();
+    normalize(actual) == normalize(expected)
+}
+
+fn effective_guaranteed_cores(vm: &VmConfig) -> usize {
+    vm.guaranteed_cores.unwrap_or(match vm.role {
+        VmRole::LatencyCritical => vm.vcpus_max,
+        VmRole::BestEffort => 0,
+    })
+}
+
+fn resolve_repo_path(path: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return normalize_existing_path(path);
+    }
+    normalize_existing_path(&repo_root().join(path))
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_config_relative_path(base_dir: &Path, path: &Path) -> PathBuf {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    };
+    normalize_existing_path(&resolved)
+}
+
+fn normalize_existing_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Best-effort VM create + boot against the daemon. Returns the
 /// daemon-assigned VM ID, or `None` if the adapter opted out of VM
 /// creation (noop/host-side workloads).
@@ -927,6 +1226,8 @@ fn maybe_create_and_boot(
     vm: &VmConfig,
     adapter: &mut dyn Workload,
     duration: Duration,
+    lc_pattern: LcPattern,
+    actuation_mode: ActuationMode,
     packet_assignment: Option<&PacketVmAssignment>,
     packet_profile: bool,
 ) -> Result<Option<usize>, OrchestratorError> {
@@ -946,20 +1247,15 @@ fn maybe_create_and_boot(
         stop_flag: Arc::new(AtomicBool::new(false)),
         snapshot_dir: PathBuf::new(),
         telemetry_sink: None,
-        lc_pattern: LcPattern::A,
-        actuation_mode: ActuationMode::Affinity,
+        lc_pattern,
+        actuation_mode,
         network_target_host: packet_assignment
             .map(|assignment| assignment.ip_string.clone())
             .unwrap_or_else(|| "127.0.0.1".to_string()),
     };
-    let Some(elf_path) = adapter.guest_elf(&probe_ctx) else {
+    let Some(boot_config) = resolve_vm_boot_config(vm, adapter, &probe_ctx)? else {
         return Ok(None);
     };
-
-    // Query attached_dirs AFTER guest_elf confirmed we intend to boot,
-    // so adapters that materialize host state only pay the cost when
-    // the VM is actually being created.
-    let attached_dirs = adapter.attached_dirs(&probe_ctx)?;
 
     let priority = match vm.role {
         VmRole::LatencyCritical => VmPriorityClass::LatencyCritical,
@@ -1036,8 +1332,8 @@ fn maybe_create_and_boot(
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
-        elf_path: elf_path.to_string_lossy().into_owned(),
-        attached_dirs,
+        elf_path: boot_config.elf_path.to_string_lossy().into_owned(),
+        attached_dirs: boot_config.attached_dirs,
         args: Vec::new(),
         env,
     });
@@ -1102,6 +1398,68 @@ fn write_daemon_info(paths: &SnapshotPaths, filename: &str, response: &ApiRespon
         }
         Err(error) => eprintln!("[scenarios] WARN: failed to encode daemon info: {error}"),
     }
+}
+
+fn fluxion_core_config_from_info(
+    requested: Option<eval_snapshots::FluxionCoreConfig>,
+    info: &ApiResponse,
+    daemon_mode: &str,
+) -> Option<eval_snapshots::FluxionCoreConfig> {
+    let mut config = requested.unwrap_or_default();
+    config.daemon_mode = Some(daemon_mode.to_string());
+
+    if info.success {
+        if let Some(data) = info.data.as_ref() {
+            config.control_core = json_usize(data.get("control_core"));
+            config.dataplane_core = json_usize(data.get("dataplane_core"));
+            config.net_core = json_usize(data.get("net_core"));
+            config.vm_cores = json_usize_array(data.get("vm_cores"));
+            config.num_vm_cores = json_usize(data.get("num_vm_cores"))
+                .or_else(|| config.vm_cores.as_ref().map(Vec::len));
+
+            let mut effective = Vec::new();
+            if let Some(core) = config.control_core {
+                effective.push(core);
+            }
+            if let Some(core) = config.dataplane_core {
+                effective.push(core);
+            }
+            if let Some(core) = config.net_core {
+                effective.push(core);
+            }
+            if let Some(vm_cores) = config.vm_cores.as_ref() {
+                effective.extend(vm_cores.iter().copied());
+            }
+            effective.sort_unstable();
+            effective.dedup();
+            if !effective.is_empty() {
+                config.effective_allowed_cores = Some(effective);
+            }
+        }
+    }
+
+    if config == eval_snapshots::FluxionCoreConfig::default() {
+        None
+    } else {
+        Some(config)
+    }
+}
+
+fn json_usize(value: Option<&serde_json::Value>) -> Option<usize> {
+    value
+        .and_then(|value| value.as_u64())
+        .and_then(|value| usize::try_from(value).ok())
+}
+
+fn json_usize_array(value: Option<&serde_json::Value>) -> Option<Vec<usize>> {
+    let values = value?.as_array()?;
+    Some(
+        values
+            .iter()
+            .filter_map(|value| value.as_u64())
+            .filter_map(|value| usize::try_from(value).ok())
+            .collect(),
+    )
 }
 
 fn write_vm_serial_logs(paths: &SnapshotPaths, daemon: &DaemonTransport, vm_ids: &[usize]) {
@@ -1641,6 +1999,82 @@ mod tests {
         let orchestrator = Orchestrator::new(scenario).with_host_socket_net();
 
         assert!(orchestrator.packet_net.is_none());
+    }
+
+    #[test]
+    fn vm_pattern_map_selects_effective_lc_guest_elf() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../colocation-canonical-short.json"))
+                .expect("short scenario parses");
+        let lc = scenario.vms.iter().find(|vm| vm.id == "lc").expect("lc VM");
+
+        let path = explicit_vm_guest_elf(lc, LcPattern::B)
+            .expect("pattern map resolves")
+            .expect("pattern map has B");
+
+        assert!(path.ends_with("lc_microservice_pattern_b"));
+    }
+
+    #[test]
+    fn hyperflux_toml_import_resolves_paths_and_rejects_vm_drift() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../memcached-canonical-short.json"))
+                .expect("memcached short scenario parses");
+        let lc = scenario.vms.iter().find(|vm| vm.id == "lc").expect("lc VM");
+        let boot =
+            load_hyperflux_vm_config(Path::new("configs/hyperflux/memcached-hyperflux.toml"))
+                .expect("HyperFlux TOML loads");
+
+        validate_vm_matches_imported_boot_config(lc, &boot).expect("matching config validates");
+        assert!(boot.elf_path.ends_with(
+            "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+        ));
+        assert!(boot.attached_dirs.iter().any(
+            |dir| dir.label == "config" && dir.host_path.ends_with("configs/memcached/default")
+        ));
+
+        let mut drift = lc.clone();
+        drift.guaranteed_cores = Some(8);
+        let err = validate_vm_matches_imported_boot_config(&drift, &boot)
+            .expect_err("core drift must fail")
+            .to_string();
+        assert!(err.contains("scenario/HyperFlux TOML mismatch"), "{err}");
+        assert!(err.contains("guaranteed_cores=8"), "{err}");
+    }
+
+    #[test]
+    fn fluxion_core_config_merges_requested_and_observed_core_pool() {
+        let requested = eval_snapshots::FluxionCoreConfig {
+            core_policy: Some("bounded".to_string()),
+            bounded_cores: Some(14),
+            requested_allowed_cores_raw: Some("0,1,2,3,4".to_string()),
+            requested_allowed_cores: Some(vec![0, 1, 2, 3, 4]),
+            ..eval_snapshots::FluxionCoreConfig::default()
+        };
+        let info = ApiResponse::ok_with_data(
+            "Fluxion status",
+            serde_json::json!({
+                "control_core": 0,
+                "dataplane_core": 1,
+                "net_core": 2,
+                "num_vm_cores": 2,
+                "vm_cores": [3, 4],
+            }),
+        );
+
+        let config =
+            fluxion_core_config_from_info(Some(requested), &info, "external").expect("config");
+
+        assert_eq!(config.daemon_mode.as_deref(), Some("external"));
+        assert_eq!(config.core_policy.as_deref(), Some("bounded"));
+        assert_eq!(config.bounded_cores, Some(14));
+        assert_eq!(config.requested_allowed_cores, Some(vec![0, 1, 2, 3, 4]));
+        assert_eq!(config.effective_allowed_cores, Some(vec![0, 1, 2, 3, 4]));
+        assert_eq!(config.control_core, Some(0));
+        assert_eq!(config.dataplane_core, Some(1));
+        assert_eq!(config.net_core, Some(2));
+        assert_eq!(config.vm_cores, Some(vec![3, 4]));
+        assert_eq!(config.num_vm_cores, Some(2));
     }
 
     #[test]

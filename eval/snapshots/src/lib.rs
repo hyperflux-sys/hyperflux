@@ -46,7 +46,7 @@ pub struct HostTopology {
 
 /// Full manifest written to <snapshot-dir>/manifest.json.
 ///
-/// The last five fields (after `snapshot_tool_version`) are populated
+/// The final fields (after `snapshot_tool_version`) are populated
 /// by [`finalize_manifest`] at the end of a scenario run. They are
 /// `Option` + `serde(skip_serializing_if = "Option::is_none")` so a
 /// freshly-seeded manifest with no runner-finalize pass still round-trips
@@ -93,6 +93,11 @@ pub struct Manifest {
     /// to choose headline windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_windows: Option<Vec<PhaseWindow>>,
+    /// Fluxion core-pool metadata for this run. Scenario JSON captures VM
+    /// vCPU ceilings/floors; this captures the host core pool Fluxion actually
+    /// managed for the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluxion_core_config: Option<FluxionCoreConfig>,
 }
 
 /// Post-boot mapping from the scenario-level VM id to the daemon-assigned
@@ -117,6 +122,37 @@ pub struct PhaseWindow {
     pub end_tsc: u64,
 }
 
+/// Core-pool metadata for a Fluxion-backed scenario run.
+///
+/// `requested_*` fields reflect runner/script intent. The assignment fields
+/// reflect the daemon's `Info` response after topology filtering and core
+/// reservation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FluxionCoreConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounded_cores: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_allowed_cores_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_allowed_cores: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_allowed_cores: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataplane_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_cores: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_vm_cores: Option<usize>,
+}
+
 /// Fields supplied by the scenario runner to [`finalize_manifest`].
 #[derive(Debug, Clone, Default)]
 pub struct FinalizeFields {
@@ -126,6 +162,7 @@ pub struct FinalizeFields {
     pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
     pub tsc_frequency_hz_if_known: Option<u64>,
     pub phase_windows: Option<Vec<PhaseWindow>>,
+    pub fluxion_core_config: Option<FluxionCoreConfig>,
 }
 
 /// Rewrite `<snapshot_dir>/manifest.json` with the runner-effective
@@ -155,6 +192,9 @@ pub fn finalize_manifest(snapshot_dir: &Path, fields: FinalizeFields) -> io::Res
     }
     if fields.phase_windows.is_some() {
         manifest.phase_windows = fields.phase_windows;
+    }
+    if fields.fluxion_core_config.is_some() {
+        manifest.fluxion_core_config = fields.fluxion_core_config;
     }
     if fields.tsc_frequency_hz_if_known.is_some() {
         manifest.host_topology.tsc_frequency_hz_if_known = fields.tsc_frequency_hz_if_known;
@@ -223,6 +263,7 @@ pub fn build_manifest(exp_config: serde_json::Value) -> io::Result<Manifest> {
         end_timestamp_iso8601: None,
         telemetry_summary: None,
         phase_windows: None,
+        fluxion_core_config: None,
     })
 }
 
@@ -388,4 +429,56 @@ fn read_cpu_model() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root(name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "eval-snapshots-{name}-{}-{}",
+            std::process::id(),
+            rdtscp()
+        ));
+        path
+    }
+
+    #[test]
+    fn finalize_manifest_records_fluxion_core_config() {
+        let root = test_root("fluxion-core-config");
+        let snapshot =
+            create_snapshot(&root, "core-config", serde_json::json!({})).expect("snapshot created");
+        let core_config = FluxionCoreConfig {
+            daemon_mode: Some("external".to_string()),
+            core_policy: Some("bounded".to_string()),
+            bounded_cores: Some(14),
+            requested_allowed_cores_raw: Some("0,1,2,3".to_string()),
+            requested_allowed_cores: Some(vec![0, 1, 2, 3]),
+            effective_allowed_cores: Some(vec![0, 1, 2, 3]),
+            control_core: Some(0),
+            dataplane_core: Some(1),
+            net_core: Some(2),
+            vm_cores: Some(vec![3]),
+            num_vm_cores: Some(1),
+        };
+
+        finalize_manifest(
+            &snapshot,
+            FinalizeFields {
+                fluxion_core_config: Some(core_config.clone()),
+                ..FinalizeFields::default()
+            },
+        )
+        .expect("manifest finalized");
+
+        let manifest: Manifest = serde_json::from_slice(
+            &fs::read(snapshot.join("manifest.json")).expect("manifest readable"),
+        )
+        .expect("manifest parses");
+        assert_eq!(manifest.fluxion_core_config, Some(core_config));
+
+        let _ = fs::remove_dir_all(root);
+    }
 }
