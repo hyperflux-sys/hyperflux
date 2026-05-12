@@ -99,6 +99,11 @@ pub struct SharedVcpuState {
     pub vcpu_stack_top: u64,
     /// Test-only trace of explicit wake outcomes.
     pub explicit_wake_trace: ExplicitWakeTrace,
+    /// Shared Packet same-core resume counters for this boot cycle.
+    pub packet_same_core_resume_attempts: Arc<AtomicU64>,
+    pub packet_same_core_resume_taken: Arc<AtomicU64>,
+    pub packet_same_core_resume_missed: Arc<AtomicU64>,
+    pub packet_same_core_resume_enabled: bool,
 }
 
 /// Thread-safe holder for per-boot shared state. `boot_warm` replaces the
@@ -334,6 +339,10 @@ fn persistent_vcpu_loop(
                 entry_point: s.entry_point,
                 vcpu_stack_top: s.vcpu_stack_top,
                 explicit_wake_trace: s.explicit_wake_trace.clone(),
+                packet_same_core_resume_attempts: s.packet_same_core_resume_attempts.clone(),
+                packet_same_core_resume_taken: s.packet_same_core_resume_taken.clone(),
+                packet_same_core_resume_missed: s.packet_same_core_resume_missed.clone(),
+                packet_same_core_resume_enabled: s.packet_same_core_resume_enabled,
             })
         };
 
@@ -365,6 +374,10 @@ fn persistent_vcpu_loop(
                     state.kflux,
                     state.forced_preemption,
                     state.explicit_wake_trace,
+                    state.packet_same_core_resume_attempts,
+                    state.packet_same_core_resume_taken,
+                    state.packet_same_core_resume_missed,
+                    state.packet_same_core_resume_enabled,
                     park_signal.clone(),
                 );
             }

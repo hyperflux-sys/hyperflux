@@ -72,8 +72,11 @@ pub struct LatencyRecord {
     pub op: OperationKind,
     pub key_id: u64,
     pub submit_ns: u128,
+    pub wire_submit_ns: u128,
     pub complete_ns: u128,
     pub rtt_ns: u64,
+    pub pipeline_wait_ns: u64,
+    pub wire_rtt_ns: u64,
     pub status: Status,
     pub bytes: usize,
 }
@@ -85,6 +88,7 @@ struct PendingOperation {
     key_id: u64,
     submit_at: Instant,
     submit_tsc: u64,
+    wire_submit_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +216,14 @@ pub struct RunSummary {
     pub p95_ns: u64,
     pub p99_ns: u64,
     pub p999_ns: u64,
+    pub wire_p50_ns: u64,
+    pub wire_p95_ns: u64,
+    pub wire_p99_ns: u64,
+    pub wire_p999_ns: u64,
+    pub pipeline_wait_p50_ns: u64,
+    pub pipeline_wait_p95_ns: u64,
+    pub pipeline_wait_p99_ns: u64,
+    pub pipeline_wait_p999_ns: u64,
 }
 
 pub fn run_workload(
@@ -330,14 +342,16 @@ pub fn run_measured(
                 let op = op_gen.next(request_id);
                 let submit_tsc = read_host_tsc();
                 let submit_at = Instant::now();
+                wait_for_pipeline_slot(thread_idx, &state, window)?;
+                let wire_submit_at = Instant::now();
                 let pending = PendingOperation {
                     request_id,
                     op: op.kind,
                     key_id: op.key_id,
                     submit_at,
                     submit_tsc,
+                    wire_submit_at,
                 };
-                wait_for_pipeline_slot(thread_idx, &state, window)?;
                 {
                     let (lock, _) = &*state;
                     let mut guard = lock
@@ -536,6 +550,13 @@ fn record_completed_response(
     let complete_at = Instant::now();
     let complete_tsc = read_host_tsc();
     let rtt_ns = complete_at.duration_since(pending.submit_at).as_nanos() as u64;
+    let pipeline_wait_ns = pending
+        .wire_submit_at
+        .duration_since(pending.submit_at)
+        .as_nanos() as u64;
+    let wire_rtt_ns = complete_at
+        .duration_since(pending.wire_submit_at)
+        .as_nanos() as u64;
     let bytes = rsp.value.len();
 
     if let Some(sink) = sink {
@@ -557,8 +578,11 @@ fn record_completed_response(
         op: pending.op,
         key_id: pending.key_id,
         submit_ns: pending.submit_at.duration_since(run_start).as_nanos(),
+        wire_submit_ns: pending.wire_submit_at.duration_since(run_start).as_nanos(),
         complete_ns: complete_at.duration_since(run_start).as_nanos(),
         rtt_ns,
+        pipeline_wait_ns,
+        wire_rtt_ns,
         status: rsp.status,
         bytes,
     };
@@ -638,19 +662,22 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "request_id,op,key_id,submit_ns,complete_ns,rtt_ns,status,bytes"
+        "request_id,op,key_id,submit_ns,wire_submit_ns,complete_ns,rtt_ns,pipeline_wait_ns,wire_rtt_ns,status,bytes"
     )
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     for r in records {
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{}",
             r.request_id,
             r.op.as_str(),
             r.key_id,
             r.submit_ns,
+            r.wire_submit_ns,
             r.complete_ns,
             r.rtt_ns,
+            r.pipeline_wait_ns,
+            r.wire_rtt_ns,
             r.status.as_str(),
             r.bytes
         )
@@ -662,6 +689,10 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
 fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -> RunSummary {
     let mut latencies: Vec<u64> = records.iter().map(|r| r.rtt_ns).collect();
     latencies.sort_unstable();
+    let mut wire_latencies: Vec<u64> = records.iter().map(|r| r.wire_rtt_ns).collect();
+    wire_latencies.sort_unstable();
+    let mut pipeline_waits: Vec<u64> = records.iter().map(|r| r.pipeline_wait_ns).collect();
+    pipeline_waits.sort_unstable();
     let mut status_counts = BTreeMap::new();
     let mut op_counts = BTreeMap::new();
     let mut errors = 0u64;
@@ -697,6 +728,14 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         p95_ns: percentile(&latencies, 0.95),
         p99_ns: percentile(&latencies, 0.99),
         p999_ns: percentile(&latencies, 0.999),
+        wire_p50_ns: percentile(&wire_latencies, 0.50),
+        wire_p95_ns: percentile(&wire_latencies, 0.95),
+        wire_p99_ns: percentile(&wire_latencies, 0.99),
+        wire_p999_ns: percentile(&wire_latencies, 0.999),
+        pipeline_wait_p50_ns: percentile(&pipeline_waits, 0.50),
+        pipeline_wait_p95_ns: percentile(&pipeline_waits, 0.95),
+        pipeline_wait_p99_ns: percentile(&pipeline_waits, 0.99),
+        pipeline_wait_p999_ns: percentile(&pipeline_waits, 0.999),
     }
 }
 
@@ -755,8 +794,40 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"p99_ns\": {},", summary.p99_ns)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
-    writeln!(w, "  \"p999_ns\": {}", summary.p999_ns)
+    writeln!(w, "  \"p999_ns\": {},", summary.p999_ns)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"wire_p50_ns\": {},", summary.wire_p50_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"wire_p95_ns\": {},", summary.wire_p95_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"wire_p99_ns\": {},", summary.wire_p99_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"wire_p999_ns\": {},", summary.wire_p999_ns)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"pipeline_wait_p50_ns\": {},",
+        summary.pipeline_wait_p50_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"pipeline_wait_p95_ns\": {},",
+        summary.pipeline_wait_p95_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"pipeline_wait_p99_ns\": {},",
+        summary.pipeline_wait_p99_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"pipeline_wait_p999_ns\": {}",
+        summary.pipeline_wait_p999_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "}}").map_err(|e| format!("write {} failed: {e}", path.display()))?;
 
     let _ = cfg;

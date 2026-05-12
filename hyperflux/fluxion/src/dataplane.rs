@@ -122,6 +122,9 @@ fn runtime_congestion_stats_json(stats: RuntimeCongestionStats) -> serde_json::V
         "packet_tx_waiter_observations": stats.packet_tx_waiter_observations,
         "packet_timer_due_observations": stats.packet_timer_due_observations,
         "external_wake_observations": stats.external_wake_observations,
+        "packet_inactive_lane_observations": stats.packet_inactive_lane_observations,
+        "packet_inactive_rx_observations": stats.packet_inactive_rx_observations,
+        "packet_inactive_timer_observations": stats.packet_inactive_timer_observations,
         "packet_rx_max_delay_ns": stats.packet_rx_max_delay_ns,
         "packet_tx_max_delay_ns": stats.packet_tx_max_delay_ns,
         "packet_timer_max_delay_ns": stats.packet_timer_max_delay_ns,
@@ -496,6 +499,9 @@ pub struct RuntimeCongestionStats {
     pub packet_tx_waiter_observations: u64,
     pub packet_timer_due_observations: u64,
     pub external_wake_observations: u64,
+    pub packet_inactive_lane_observations: u64,
+    pub packet_inactive_rx_observations: u64,
+    pub packet_inactive_timer_observations: u64,
     pub packet_rx_max_delay_ns: u64,
     pub packet_tx_max_delay_ns: u64,
     pub packet_timer_max_delay_ns: u64,
@@ -1877,7 +1883,17 @@ impl Dataplane {
             "packet_tx_space_lane_publications": self.runtime_progress_packet_tx_space_lane_publications,
             "packet_timer_lane_publications": self.runtime_progress_packet_timer_lane_publications,
         });
-        let runtime_congestion = runtime_congestion_stats_json(self.runtime_congestion_stats);
+        let mut runtime_congestion = runtime_congestion_stats_json(self.runtime_congestion_stats);
+        if let serde_json::Value::Object(map) = &mut runtime_congestion {
+            map.insert(
+                "packet_residency_enabled".to_string(),
+                serde_json::Value::Bool(self.packet_residency_enabled),
+            );
+            map.insert(
+                "packet_residency_hold_us".to_string(),
+                serde_json::Value::from(self.packet_residency_hold.as_micros() as u64),
+            );
+        }
         let core_policy = serde_json::to_value(self.orchestrator.policy_counters())
             .unwrap_or_else(|_| serde_json::Value::Null);
         let now = std::time::Instant::now();
@@ -2288,6 +2304,25 @@ impl Dataplane {
         }
     }
 
+    fn parked_packet_lane_delay_ns(&self, measured_delay_ns: u64) -> u64 {
+        measured_delay_ns.max(
+            self.orchestrator
+                .config()
+                .queue_delay_grant_threshold_ns
+                .saturating_add(1),
+        )
+    }
+
+    fn visible_packet_lane_mask(lane_count: usize) -> u64 {
+        if lane_count >= 64 {
+            u64::MAX
+        } else if lane_count == 0 {
+            0
+        } else {
+            (1u64 << lane_count) - 1
+        }
+    }
+
     fn packet_runtime_timer_delay_ns(&self, vm_idx: usize, host_now_tsc: u64) -> u64 {
         if self.vms[vm_idx].config.net.mode != hyperflux_vmm::VmNetMode::Packet {
             return 0;
@@ -2321,6 +2356,8 @@ impl Dataplane {
         tx_waiters: u32,
         timer_delay_ns: u64,
         external_wake_pending: bool,
+        active_or_pending_lane_mask: u64,
+        timer_lane: Option<usize>,
         host_now_tsc: u64,
     ) -> RuntimeCongestionSignal {
         let mut signal = RuntimeCongestionSignal {
@@ -2366,6 +2403,42 @@ impl Dataplane {
         }
         if external_wake_pending {
             signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE, u64::MAX - 1);
+        }
+
+        let visible_mask = Self::visible_packet_lane_mask(pressure.lane_count as usize);
+        let inactive_rx_mask =
+            pressure.rx_busy_lane_mask & visible_mask & !active_or_pending_lane_mask;
+        if inactive_rx_mask != 0 {
+            let delay = self.parked_packet_lane_delay_ns(signal.packet_rx_delay_ns);
+            signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, delay);
+            self.runtime_congestion_stats
+                .packet_inactive_lane_observations = self
+                .runtime_congestion_stats
+                .packet_inactive_lane_observations
+                .saturating_add(1);
+            self.runtime_congestion_stats
+                .packet_inactive_rx_observations = self
+                .runtime_congestion_stats
+                .packet_inactive_rx_observations
+                .saturating_add(1);
+        }
+
+        if timer_delay_ns > 0
+            && let Some(lane) = timer_lane.filter(|lane| *lane < 64)
+            && active_or_pending_lane_mask & (1u64 << lane) == 0
+        {
+            let delay = self.parked_packet_lane_delay_ns(timer_delay_ns);
+            signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, delay);
+            self.runtime_congestion_stats
+                .packet_inactive_lane_observations = self
+                .runtime_congestion_stats
+                .packet_inactive_lane_observations
+                .saturating_add(1);
+            self.runtime_congestion_stats
+                .packet_inactive_timer_observations = self
+                .runtime_congestion_stats
+                .packet_inactive_timer_observations
+                .saturating_add(1);
         }
 
         if signal.source_mask != 0 {
@@ -2450,6 +2523,10 @@ impl Dataplane {
             .map(|interest| interest.tx_waiters)
             .unwrap_or(0);
         let pressure = pressure.unwrap_or_default();
+        let (active_lane_mask, pending_lane_mask) =
+            Self::vm_packet_progress_lane_masks(&self.vms[vm_idx]);
+        let active_or_pending_lane_mask = active_lane_mask | pending_lane_mask;
+        let timer_lane = self.preferred_packet_progress_lane(vm_idx);
         if pressure.rx_occupancy > 0
             || pressure.tx_occupancy > 0
             || timer_delay_ns > 0
@@ -2466,8 +2543,20 @@ impl Dataplane {
             tx_waiters,
             timer_delay_ns,
             external_wake_pending,
+            active_or_pending_lane_mask,
+            timer_lane,
             host_now_tsc,
         )
+    }
+
+    #[doc(hidden)]
+    pub fn test_packet_congestion_for_vm(
+        &mut self,
+        vm_idx: usize,
+        host_now_tsc: u64,
+        external_wake_pending: bool,
+    ) -> RuntimeCongestionSignal {
+        self.packet_congestion_for_vm(vm_idx, host_now_tsc, external_wake_pending)
     }
 
     fn observe_recent_yield(&mut self, metric: &VmMetrics) {

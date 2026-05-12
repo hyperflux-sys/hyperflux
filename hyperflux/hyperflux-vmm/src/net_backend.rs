@@ -537,6 +537,10 @@ pub struct PacketQueuePressureSnapshot {
     pub tx_busy_lanes: u32,
     pub rx_full_lanes: u32,
     pub tx_full_lanes: u32,
+    pub rx_busy_lane_mask: u64,
+    pub tx_busy_lane_mask: u64,
+    pub rx_full_lane_mask: u64,
+    pub tx_full_lane_mask: u64,
     pub rx_oldest_busy_since_tsc: Option<u64>,
     pub tx_oldest_busy_since_tsc: Option<u64>,
 }
@@ -1114,8 +1118,14 @@ impl NetBackend {
                     self.packet_rx_busy_since_tsc[lane] = now_tsc;
                 }
                 snapshot.rx_busy_lanes = snapshot.rx_busy_lanes.saturating_add(1);
+                if lane < 64 {
+                    snapshot.rx_busy_lane_mask |= 1u64 << lane;
+                }
                 if rx_occupancy >= rx_size.saturating_sub(1) {
                     snapshot.rx_full_lanes = snapshot.rx_full_lanes.saturating_add(1);
+                    if lane < 64 {
+                        snapshot.rx_full_lane_mask |= 1u64 << lane;
+                    }
                 }
                 let since = self.packet_rx_busy_since_tsc[lane];
                 snapshot.rx_oldest_busy_since_tsc = Some(
@@ -1142,8 +1152,14 @@ impl NetBackend {
                     self.packet_tx_busy_since_tsc[lane] = now_tsc;
                 }
                 snapshot.tx_busy_lanes = snapshot.tx_busy_lanes.saturating_add(1);
+                if lane < 64 {
+                    snapshot.tx_busy_lane_mask |= 1u64 << lane;
+                }
                 if tx_occupancy >= tx_size.saturating_sub(1) {
                     snapshot.tx_full_lanes = snapshot.tx_full_lanes.saturating_add(1);
+                    if lane < 64 {
+                        snapshot.tx_full_lane_mask |= 1u64 << lane;
+                    }
                 }
                 let since = self.packet_tx_busy_since_tsc[lane];
                 snapshot.tx_oldest_busy_since_tsc = Some(
@@ -2638,6 +2654,7 @@ mod tests {
         let busy = backend.packet_queue_pressure_snapshot(100).unwrap();
         assert_eq!(busy.rx_occupancy, 1);
         assert_eq!(busy.rx_busy_lanes, 1);
+        assert_eq!(busy.rx_busy_lane_mask, 1);
         assert_eq!(busy.rx_oldest_busy_since_tsc, Some(100));
 
         let still_busy = backend.packet_queue_pressure_snapshot(150).unwrap();
@@ -2669,6 +2686,8 @@ mod tests {
         assert_eq!(full.tx_occupancy, NET_PACKET_LANE_RING_LEN - 1);
         assert_eq!(full.tx_busy_lanes, 1);
         assert_eq!(full.tx_full_lanes, 1);
+        assert_eq!(full.tx_busy_lane_mask, 1);
+        assert_eq!(full.tx_full_lane_mask, 1);
         assert_eq!(full.tx_oldest_busy_since_tsc, Some(500));
 
         unsafe {

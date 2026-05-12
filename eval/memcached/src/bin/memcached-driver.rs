@@ -56,12 +56,14 @@ fn real_main() -> Result<(), String> {
 
     let summary = run_workload(&cfg, None, None)?;
     println!(
-        "memcached-driver: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns errors={}",
+        "memcached-driver: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns wire_p99={}ns pipeline_wait_p99={}ns errors={}",
         summary.backend_label,
         summary.profile.as_str(),
         summary.total_ops,
         summary.throughput_ops_s,
         summary.p99_ns,
+        summary.wire_p99_ns,
+        summary.pipeline_wait_p99_ns,
         summary.errors
     );
     Ok(())

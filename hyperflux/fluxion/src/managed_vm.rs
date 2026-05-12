@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -92,8 +92,23 @@ pub struct VmInfo {
     pub num_vcpus: usize,
     pub memory_mb: usize,
     pub elf_path: Option<String>,
+    pub packet_same_core_resume_enabled: bool,
+    pub packet_same_core_resume_attempts: u64,
+    pub packet_same_core_resume_taken: u64,
+    pub packet_same_core_resume_missed: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<VmFaultInfo>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PacketYieldResumeProgressCache {
+    initialized: bool,
+    lane_rx_seq: u64,
+    lane_tx_space_seq: u64,
+    lane_timer_seq: u64,
+    global_rx_seq: u64,
+    global_tx_space_seq: u64,
+    global_timer_seq: u64,
 }
 
 #[derive(Clone)]
@@ -278,6 +293,16 @@ pub struct ManagedVm {
     kflux: Option<Arc<KfluxHandle>>,
     /// Test-only trace of how each explicit wake boundary completed.
     explicit_wake_trace: ExplicitWakeTrace,
+    /// Packet same-core resume attempts made at the explicit-yield boundary.
+    packet_same_core_resume_attempts: Arc<AtomicU64>,
+    /// Packet same-core resumes that transitioned Yielded → Active without a
+    /// backend park/grant cycle.
+    packet_same_core_resume_taken: Arc<AtomicU64>,
+    /// Packet same-core resume attempts that found work but could not safely
+    /// complete the state transition.
+    packet_same_core_resume_missed: Arc<AtomicU64>,
+    /// A/B switch for the Packet same-core yield-return fast path.
+    packet_same_core_resume_enabled: bool,
     /// Whether this VM was created from a warm pool shell.
     warm_origin: bool,
     /// Golden vCPU register state from the warm shell (used when returning to pool).
@@ -309,6 +334,12 @@ pub struct ManagedVm {
 }
 
 impl ManagedVm {
+    fn packet_same_core_resume_enabled_from_env() -> bool {
+        std::env::var("FLUXION_PACKET_SAME_CORE_RESUME")
+            .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    }
+
     fn explicit_wake_already_completed(
         control: &ControlPlane,
         vcpu_id: usize,
@@ -316,6 +347,98 @@ impl ManagedVm {
     ) -> bool {
         control.wake_completion_seq(vcpu_id) != observed_seq
             || matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_))
+    }
+
+    fn current_cpu() -> Option<usize> {
+        let cpu = unsafe { libc::sched_getcpu() };
+        (cpu >= 0).then_some(cpu as usize)
+    }
+
+    fn packet_progress_changed_for_resume(
+        control: &ControlPlane,
+        vcpu_id: usize,
+        cache: &mut PacketYieldResumeProgressCache,
+    ) -> bool {
+        let lane_snapshot = control.try_read_runtime_progress_lane_snapshot(vcpu_id);
+        let global_snapshot = control.try_read_runtime_progress_snapshot();
+        let mut changed = false;
+
+        if let Some(snapshot) = lane_snapshot {
+            changed |= snapshot.packet_rx_seq != cache.lane_rx_seq;
+            changed |= snapshot.packet_tx_space_seq != cache.lane_tx_space_seq;
+            changed |= snapshot.packet_timer_seq != cache.lane_timer_seq;
+            cache.lane_rx_seq = snapshot.packet_rx_seq;
+            cache.lane_tx_space_seq = snapshot.packet_tx_space_seq;
+            cache.lane_timer_seq = snapshot.packet_timer_seq;
+        }
+
+        if let Some(snapshot) = global_snapshot {
+            changed |= snapshot.packet_rx_seq != cache.global_rx_seq;
+            changed |= snapshot.packet_tx_space_seq != cache.global_tx_space_seq;
+            changed |= snapshot.packet_timer_seq != cache.global_timer_seq;
+            cache.global_rx_seq = snapshot.packet_rx_seq;
+            cache.global_tx_space_seq = snapshot.packet_tx_space_seq;
+            cache.global_timer_seq = snapshot.packet_timer_seq;
+        }
+
+        if !cache.initialized {
+            cache.initialized = true;
+            return false;
+        }
+        changed
+    }
+
+    fn packet_lane_has_host_queue_pressure(vcpu_id: usize, net: &NetBackendHandle) -> bool {
+        if vcpu_id >= 64 {
+            return false;
+        }
+        let lane_bit = 1u64 << vcpu_id;
+        let Ok(mut backend) = net.lock() else {
+            return false;
+        };
+        let Some(pressure) = backend.packet_queue_pressure_snapshot(host_tsc_now_fence()) else {
+            return false;
+        };
+        pressure.rx_busy_lane_mask & lane_bit != 0
+    }
+
+    fn try_same_core_packet_resume(
+        vcpu_id: usize,
+        control: &ControlPlane,
+        net: &NetBackendHandle,
+        packet_resume_cache: &mut PacketYieldResumeProgressCache,
+        attempts: &AtomicU64,
+        taken: &AtomicU64,
+        missed: &AtomicU64,
+        enabled: bool,
+    ) -> bool {
+        if !enabled {
+            return false;
+        }
+        if control.vcpu_state(vcpu_id) != VcpuState::Yielded {
+            return false;
+        }
+
+        let progress_changed =
+            Self::packet_progress_changed_for_resume(control, vcpu_id, packet_resume_cache);
+        let queue_pressure = Self::packet_lane_has_host_queue_pressure(vcpu_id, net);
+        if !progress_changed && !queue_pressure {
+            return false;
+        }
+
+        attempts.fetch_add(1, Ordering::AcqRel);
+        let Some(core_id) = Self::current_cpu() else {
+            missed.fetch_add(1, Ordering::AcqRel);
+            return false;
+        };
+
+        if control.resume_yielded_on_core(vcpu_id, core_id) {
+            taken.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+
+        missed.fetch_add(1, Ordering::AcqRel);
+        false
     }
 
     /// Create a new managed VM (not yet booted).
@@ -366,6 +489,10 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
+            packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
+            packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
+            packet_same_core_resume_missed: Arc::new(AtomicU64::new(0)),
+            packet_same_core_resume_enabled: Self::packet_same_core_resume_enabled_from_env(),
             warm_origin: false,
             warm_reset_state: None,
             persistent_threads: Vec::new(),
@@ -437,6 +564,10 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
+            packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
+            packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
+            packet_same_core_resume_missed: Arc::new(AtomicU64::new(0)),
+            packet_same_core_resume_enabled: Self::packet_same_core_resume_enabled_from_env(),
             warm_origin: true,
             warm_reset_state: Some(reset_state),
             persistent_threads,
@@ -660,6 +791,10 @@ impl ManagedVm {
         let kflux = self.kflux.clone();
         let forced_preemption = self.forced_preemption.clone();
         let explicit_wake_trace = self.explicit_wake_trace.clone();
+        let packet_same_core_resume_attempts = self.packet_same_core_resume_attempts.clone();
+        let packet_same_core_resume_taken = self.packet_same_core_resume_taken.clone();
+        let packet_same_core_resume_missed = self.packet_same_core_resume_missed.clone();
+        let packet_same_core_resume_enabled = self.packet_same_core_resume_enabled;
         let net = self.vm.net_backend();
         let attached_dir = self.vm.attached_dir().clone();
         let vm_id = self.id;
@@ -683,6 +818,10 @@ impl ManagedVm {
             let kflux = kflux.clone();
             let forced_preemption = forced_preemption.clone();
             let explicit_wake_trace = explicit_wake_trace.clone();
+            let packet_same_core_resume_attempts = packet_same_core_resume_attempts.clone();
+            let packet_same_core_resume_taken = packet_same_core_resume_taken.clone();
+            let packet_same_core_resume_missed = packet_same_core_resume_missed.clone();
+            let packet_same_core_resume_enabled = packet_same_core_resume_enabled;
             let net = net.clone();
             let attached_dir = attached_dir.clone();
             let tid_tx = tid_tx.clone();
@@ -776,6 +915,10 @@ impl ManagedVm {
                         kflux,
                         forced_preemption,
                         explicit_wake_trace,
+                        packet_same_core_resume_attempts,
+                        packet_same_core_resume_taken,
+                        packet_same_core_resume_missed,
+                        packet_same_core_resume_enabled,
                         park_signal,
                     );
                 })
@@ -867,6 +1010,10 @@ impl ManagedVm {
                 entry_point,
                 vcpu_stack_top,
                 explicit_wake_trace: self.explicit_wake_trace.clone(),
+                packet_same_core_resume_attempts: self.packet_same_core_resume_attempts.clone(),
+                packet_same_core_resume_taken: self.packet_same_core_resume_taken.clone(),
+                packet_same_core_resume_missed: self.packet_same_core_resume_missed.clone(),
+                packet_same_core_resume_enabled: self.packet_same_core_resume_enabled,
             });
         }
         drop(ready_tx);
@@ -1175,9 +1322,14 @@ impl ManagedVm {
         kflux: Option<Arc<KfluxHandle>>,
         forced_preemption: Arc<ForcedPreemption>,
         explicit_wake_trace: ExplicitWakeTrace,
+        packet_same_core_resume_attempts: Arc<AtomicU64>,
+        packet_same_core_resume_taken: Arc<AtomicU64>,
+        packet_same_core_resume_missed: Arc<AtomicU64>,
+        packet_same_core_resume_enabled: bool,
         park_signal: Arc<AtomicBool>,
     ) {
         let vcpu_id = vcpu.id();
+        let mut packet_resume_cache = PacketYieldResumeProgressCache::default();
         loop {
             if shutdown.load(Ordering::Acquire) {
                 break;
@@ -1221,6 +1373,12 @@ impl ManagedVm {
                             &control,
                             kflux.as_ref(),
                             &explicit_wake_trace,
+                            &net,
+                            &mut packet_resume_cache,
+                            &packet_same_core_resume_attempts,
+                            &packet_same_core_resume_taken,
+                            &packet_same_core_resume_missed,
+                            packet_same_core_resume_enabled,
                         ) {
                             continue;
                         }
@@ -1264,6 +1422,12 @@ impl ManagedVm {
                                 &control,
                                 kflux.as_ref(),
                                 &explicit_wake_trace,
+                                &net,
+                                &mut packet_resume_cache,
+                                &packet_same_core_resume_attempts,
+                                &packet_same_core_resume_taken,
+                                &packet_same_core_resume_missed,
+                                packet_same_core_resume_enabled,
                             );
                         }
                     } else if port == ATTACHED_DIR_PORT {
@@ -1327,9 +1491,28 @@ impl ManagedVm {
         kflux: Option<&Arc<KfluxHandle>>,
         #[cfg(any(test, feature = "testing"))] explicit_wake_trace: &ExplicitWakeTrace,
         #[cfg(not(any(test, feature = "testing")))] _explicit_wake_trace: &ExplicitWakeTrace,
+        net: &NetBackendHandle,
+        packet_resume_cache: &mut PacketYieldResumeProgressCache,
+        packet_same_core_resume_attempts: &AtomicU64,
+        packet_same_core_resume_taken: &AtomicU64,
+        packet_same_core_resume_missed: &AtomicU64,
+        packet_same_core_resume_enabled: bool,
     ) -> bool {
         #[cfg(any(test, feature = "testing"))]
         record_explicit_wake_outcome(explicit_wake_trace, vcpu_id, ExplicitWakeOutcome::Pending);
+
+        if Self::try_same_core_packet_resume(
+            vcpu_id,
+            control,
+            net,
+            packet_resume_cache,
+            packet_same_core_resume_attempts,
+            packet_same_core_resume_taken,
+            packet_same_core_resume_missed,
+            packet_same_core_resume_enabled,
+        ) {
+            return true;
+        }
 
         if let Some(kflux) = kflux {
             loop {
@@ -1353,6 +1536,19 @@ impl ManagedVm {
                     return true;
                 }
 
+                if Self::try_same_core_packet_resume(
+                    vcpu_id,
+                    control,
+                    net,
+                    packet_resume_cache,
+                    packet_same_core_resume_attempts,
+                    packet_same_core_resume_taken,
+                    packet_same_core_resume_missed,
+                    packet_same_core_resume_enabled,
+                ) {
+                    return true;
+                }
+
                 #[cfg(any(test, feature = "testing"))]
                 maybe_wait_on_pre_park_gate();
 
@@ -1373,6 +1569,19 @@ impl ManagedVm {
                         vcpu_id,
                         ExplicitWakeOutcome::KfluxWakeAlreadyCompleted,
                     );
+                    return true;
+                }
+
+                if Self::try_same_core_packet_resume(
+                    vcpu_id,
+                    control,
+                    net,
+                    packet_resume_cache,
+                    packet_same_core_resume_attempts,
+                    packet_same_core_resume_taken,
+                    packet_same_core_resume_missed,
+                    packet_same_core_resume_enabled,
+                ) {
                     return true;
                 }
 
@@ -1725,6 +1934,16 @@ impl ManagedVm {
             num_vcpus: self.config.num_vcpus,
             memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
             elf_path: self.elf_path.clone(),
+            packet_same_core_resume_enabled: self.packet_same_core_resume_enabled,
+            packet_same_core_resume_attempts: self
+                .packet_same_core_resume_attempts
+                .load(Ordering::Acquire),
+            packet_same_core_resume_taken: self
+                .packet_same_core_resume_taken
+                .load(Ordering::Acquire),
+            packet_same_core_resume_missed: self
+                .packet_same_core_resume_missed
+                .load(Ordering::Acquire),
             fault: self.fault.clone(),
         }
     }
@@ -1835,6 +2054,7 @@ impl Drop for ManagedVm {
 mod tests {
     use super::*;
     use hyperflux_common::ControlStatus;
+    use hyperflux_vmm::vm::VmNetConfig;
 
     struct AlignedMemory {
         ptr: *mut u8,
@@ -1937,5 +2157,62 @@ mod tests {
             0,
             observed_seq
         ));
+    }
+
+    #[test]
+    fn packet_same_core_resume_reactivates_yielded_lane_with_rx_pressure() {
+        let fixture = test_control_plane();
+        fixture
+            .control
+            .publish_wake_on_core(0, 3)
+            .expect("publish staged wake");
+        fixture
+            .control
+            .handle_guest_status(0, ControlStatus::Running)
+            .expect("guest observes activate command");
+        fixture
+            .control
+            .handle_guest_status(0, ControlStatus::Yield)
+            .expect("guest yields");
+
+        let mut net_memory = AlignedMemory::new(0x20_0000);
+        let net = Arc::new(std::sync::Mutex::new(
+            NetBackend::new_with_config_and_vcpus(
+                net_memory.as_mut_ptr(),
+                0x20_0000,
+                VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2]),
+                1,
+            ),
+        ));
+        {
+            let frame = [0u8; 64];
+            let mut backend = net.lock().expect("packet backend lock");
+            let stats = backend.push_packet_rx_batch_to_lane(0, [frame.as_slice()]);
+            assert_eq!(stats.delivered_frames, 1);
+        }
+
+        let attempts = AtomicU64::new(0);
+        let taken = AtomicU64::new(0);
+        let missed = AtomicU64::new(0);
+        let mut cache = PacketYieldResumeProgressCache::default();
+
+        assert!(ManagedVm::try_same_core_packet_resume(
+            0,
+            &fixture.control,
+            &net,
+            &mut cache,
+            &attempts,
+            &taken,
+            &missed,
+            true,
+        ));
+
+        assert!(matches!(
+            fixture.control.vcpu_state(0),
+            VcpuState::Active(_)
+        ));
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+        assert_eq!(taken.load(Ordering::Acquire), 1);
+        assert_eq!(missed.load(Ordering::Acquire), 0);
     }
 }

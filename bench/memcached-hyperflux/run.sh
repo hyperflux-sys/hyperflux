@@ -213,6 +213,18 @@ fluxion_env=(
 if [[ -n "${RUST_LOG:-}" ]]; then
   fluxion_env+=("RUST_LOG=${RUST_LOG}")
 fi
+for fluxion_var in \
+  FLUXION_PACKET_RESIDENCY \
+  FLUXION_PACKET_RESIDENCY_HOLD_US \
+  FLUXION_PACKET_SAME_CORE_RESUME \
+  FLUXION_POLL_US \
+  FLUXION_GRANT_THRESHOLD_NS \
+  FLUXION_WARMUP_GRACE_MS
+do
+  if [[ -n "${!fluxion_var:-}" ]]; then
+    fluxion_env+=("${fluxion_var}=${!fluxion_var}")
+  fi
+done
 run_root env "${fluxion_env[@]}" \
   "${REPO_ROOT}/hyperflux/target/release/fluxion" \
   --socket "${FLUXION_SOCKET}" \
@@ -252,6 +264,13 @@ printf '%s\n' "${RUN_OUTPUT}" >"${OUT_ROOT}/hf-ctl-run.log"
 VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n 's/.*VM \([0-9][0-9]*\) created.*/\1/p' | tail -n1)"
 [[ "${VM_ID}" =~ ^[0-9]+$ ]] || die "could not parse VM id from hf-ctl run output; see ${OUT_ROOT}/hf-ctl-run.log"
 
+"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
+  --socket "${FLUXION_SOCKET}" \
+  metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-metrics-before.json" 2>"${OUT_ROOT}/hf-ctl-metrics-before.err" || true
+"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
+  --socket "${FLUXION_SOCKET}" \
+  list >"${OUT_ROOT}/hf-ctl-list-before.json" 2>"${OUT_ROOT}/hf-ctl-list-before.err" || true
+
 note "running shared memcached driver against ${DRIVER_ADDR}"
 "${REPO_ROOT}/eval/memcached/target/release/memcached-driver" \
   --addr "${DRIVER_ADDR}" \
@@ -267,6 +286,17 @@ note "running shared memcached driver against ${DRIVER_ADDR}"
   --seed "${SEED}" \
   --backend-label hyperflux \
   --out "${DRIVER_OUT}"
+
+"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
+  --socket "${FLUXION_SOCKET}" \
+  metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-metrics.json" 2>"${OUT_ROOT}/hf-ctl-metrics.err" || true
+"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
+  --socket "${FLUXION_SOCKET}" \
+  list >"${OUT_ROOT}/hf-ctl-list.json" 2>"${OUT_ROOT}/hf-ctl-list.err" || true
+
+"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
+  --socket "${FLUXION_SOCKET}" \
+  bench-metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-bench-metrics.json" 2>"${OUT_ROOT}/hf-ctl-bench-metrics.err" || true
 
 "${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
   --socket "${FLUXION_SOCKET}" \

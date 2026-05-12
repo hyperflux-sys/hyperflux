@@ -1106,6 +1106,26 @@ impl ControlPlane {
         false
     }
 
+    /// Resume a vCPU that just voluntarily yielded without waiting for an
+    /// external backend grant.
+    ///
+    /// This is used only by a same-core Packet fast path where the host vCPU
+    /// thread is still running on its previously assigned core and can prove
+    /// there is Packet runtime work available before entering the explicit
+    /// wake wait. It preserves the normal wake-completion sequence so the
+    /// vCPU thread leaves the same boundary as an ordinary host wake.
+    pub fn resume_yielded_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
+        if !self.compare_exchange_state(vcpu_id, VcpuState::Yielded, VcpuState::Active(core_id)) {
+            return false;
+        }
+        self.write_command(vcpu_id, ControlCommand::None);
+        self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
+        if let Some(waiter) = self.wake_waiters.get(vcpu_id) {
+            waiter.cvar.notify_all();
+        }
+        true
+    }
+
     /// Block the caller while this vCPU remains in the explicit wait-for-wake
     /// boundary until the host publishes a completed wake. Returns `true` if a
     /// wake completion was observed and `false` if the caller requested an
@@ -2233,6 +2253,28 @@ mod tests {
 
         assert_eq!(cp.state(0), VcpuState::Active(4));
         assert!(cp.wake_completion_seq(0) > observed_seq);
+    }
+
+    #[test]
+    fn test_resume_yielded_on_core_completes_explicit_wake_boundary() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        assert!(cp.resume_yielded_on_core(0, 4));
+        let completed_seq = cp.wake_completion_seq(0);
+        assert_eq!(cp.state(0), VcpuState::Active(4));
+        assert!(completed_seq > observed_seq);
+
+        assert!(!cp.resume_yielded_on_core(0, 4));
+        assert_eq!(cp.wake_completion_seq(0), completed_seq);
+        assert_eq!(cp.state(0), VcpuState::Active(4));
     }
 
     #[test]

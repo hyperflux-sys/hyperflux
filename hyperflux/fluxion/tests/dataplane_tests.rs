@@ -27,8 +27,9 @@ use hyperflux_vmm::kflux::{
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, RUNTIME_CONGESTION_SOURCE_PACKET_RX,
-    RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER, ReallocationDecision, RuntimeCongestionSignal,
-    VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
+    RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER,
+    ReallocationDecision, RuntimeCongestionSignal, VcpuMetrics, VmMetrics, VmPriorityClass,
+    VmSchedulingConfig,
 };
 use hyperflux_vmm::vm::{VmConfig, VmNetConfig};
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
@@ -107,10 +108,20 @@ fn test_vm(id: VmId, tid: i32) -> TestVmFixture {
 }
 
 fn test_vm_with_vcpus(id: VmId, tid: i32, num_vcpus: usize) -> TestVmFixture {
+    test_vm_with_vcpus_and_net(id, tid, num_vcpus, VmNetConfig::default())
+}
+
+fn test_vm_with_vcpus_and_net(
+    id: VmId,
+    tid: i32,
+    num_vcpus: usize,
+    net: VmNetConfig,
+) -> TestVmFixture {
     let config = VmConfig {
         num_vcpus,
         memory_size: 0x20_00000,
         host_tsc: HostTscSource::Fixed(test_tsc()),
+        net,
         ..VmConfig::default()
     };
     let mut vm = ManagedVm::new(id, config.clone()).expect("create managed vm");
@@ -127,14 +138,23 @@ fn test_vm_with_vcpus(id: VmId, tid: i32, num_vcpus: usize) -> TestVmFixture {
 }
 
 fn test_packet_vm(id: VmId, tid: i32) -> TestVmFixture {
-    let mut fixture = test_vm(id, tid);
-    fixture.vm.config.net = VmNetConfig::packet(
+    let net = VmNetConfig::packet(
         0x0a4d_0002 + id as u32,
         0xffff_ff00,
         0,
         [0x02, 0, 0, 0, 0x4d, id as u8],
     );
-    fixture
+    test_vm_with_vcpus_and_net(id, tid, 1, net)
+}
+
+fn test_packet_vm_with_vcpus(id: VmId, tid: i32, num_vcpus: usize) -> TestVmFixture {
+    let net = VmNetConfig::packet(
+        0x0a4d_0002 + id as u32,
+        0xffff_ff00,
+        0,
+        [0x02, 0, 0, 0, 0x4d, id as u8],
+    );
+    test_vm_with_vcpus_and_net(id, tid, num_vcpus, net)
 }
 
 fn runtime_deadline_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeDeadlineBlock {
@@ -3633,6 +3653,83 @@ fn test_packet_fast_rewake_requires_live_residency_lease() {
         dataplane
             .runtime_congestion_stats
             .fast_rewake_missed_no_recent_yield,
+        1
+    );
+}
+
+#[test]
+fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("active lane should report running");
+    let frame = [0u8; 64];
+    {
+        let backend = packet.vm.net_backend();
+        let mut backend = backend.lock().expect("packet backend lock");
+        let stats = backend.push_packet_rx_batch_to_lane(1, [frame.as_slice()]);
+        assert_eq!(stats.delivered_frames, 1);
+    }
+
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+    let signal = dataplane.test_packet_congestion_for_vm(0, 1_000, false);
+
+    assert!(signal.has_executor_work);
+    assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
+    assert!(
+        signal.max_grant_delay_ns
+            > dataplane
+                .orchestrator
+                .config()
+                .queue_delay_grant_threshold_ns
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_inactive_lane_observations,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_inactive_rx_observations,
+        1
+    );
+}
+
+#[test]
+fn test_packet_congestion_treats_due_timer_on_inactive_lane_as_executor_pressure() {
+    let mut packet = test_packet_vm_with_vcpus(1, 202, 2);
+    publish_packet_deadline(&mut packet, 0);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+
+    let signal = dataplane.test_packet_congestion_for_vm(0, 1_000, false);
+
+    assert!(signal.has_executor_work);
+    assert_ne!(
+        signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_TIMER,
+        0
+    );
+    assert!(
+        signal.max_grant_delay_ns
+            > dataplane
+                .orchestrator
+                .config()
+                .queue_delay_grant_threshold_ns
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_inactive_lane_observations,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_inactive_timer_observations,
         1
     );
 }
