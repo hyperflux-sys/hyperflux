@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use eval_memcached::{DriverConfig, run_workload};
+use eval_memcached::{DriverConfig, RatePhase, run_workload};
 use memcached_common::workload::WorkloadProfile;
 
 fn main() {
@@ -35,6 +35,10 @@ fn real_main() -> Result<(), String> {
                 cfg.pipeline_window = parse_value(&mut args, "--pipeline-window")?
             }
             "--rate-rps" => cfg.rate_rps = parse_value(&mut args, "--rate-rps")?,
+            "--rate-phase" => {
+                let v = next_value(&mut args, "--rate-phase")?;
+                cfg.rate_phases.push(parse_rate_phase(&v)?);
+            }
             "--duration" => {
                 let seconds: f64 = parse_value(&mut args, "--duration")?;
                 if !seconds.is_finite() || seconds <= 0.0 {
@@ -76,12 +80,63 @@ fn print_help() {
            --connections N              persistent client connections [default: 8]\n\
            --pipeline-window N          max in-flight requests per connection [default: 1]\n\
            --rate-rps N                 aggregate offered rate [default: 10000]\n\
+           --rate-phase NAME:SECONDS:RPS[:MEASURED]\n\
+                                        append one phased offered-load segment; repeatable\n\
            --duration SECONDS           measured duration [default: 10]\n\
            --warmup-ops N               warmup SETs; 0 means keyspace [default: 0]\n\
            --seed N                     deterministic seed [default: 1]\n\
            --backend-label LABEL        linux|hyperflux metadata [default: linux]\n\
            --out DIR                    output directory [default: results/memcached]"
     );
+}
+
+fn parse_rate_phase(spec: &str) -> Result<RatePhase, String> {
+    let mut parts = spec.split(':');
+    let name = parts
+        .next()
+        .ok_or_else(|| "rate phase must be NAME:SECONDS:RPS[:MEASURED]".to_string())?;
+    let seconds = parts
+        .next()
+        .ok_or_else(|| "rate phase must include SECONDS".to_string())?;
+    let rate = parts
+        .next()
+        .ok_or_else(|| "rate phase must include RPS".to_string())?;
+    let measured = parts.next();
+    if parts.next().is_some() {
+        return Err(format!(
+            "invalid --rate-phase {spec}; expected NAME:SECONDS:RPS[:MEASURED]"
+        ));
+    }
+    if name.trim().is_empty() {
+        return Err("rate phase name must be nonempty".to_string());
+    }
+    let seconds: f64 = seconds
+        .parse()
+        .map_err(|e| format!("invalid rate phase seconds in {spec}: {e}"))?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(format!("invalid rate phase seconds in {spec}: must be > 0"));
+    }
+    let rate_rps: f64 = rate
+        .parse()
+        .map_err(|e| format!("invalid rate phase rps in {spec}: {e}"))?;
+    if !rate_rps.is_finite() || rate_rps <= 0.0 {
+        return Err(format!("invalid rate phase rps in {spec}: must be > 0"));
+    }
+    let measured = match measured.unwrap_or("true") {
+        "1" | "true" | "yes" | "measured" => true,
+        "0" | "false" | "no" | "unmeasured" => false,
+        other => {
+            return Err(format!(
+                "invalid rate phase measured flag {other}; expected true|false"
+            ));
+        }
+    };
+    Ok(RatePhase {
+        name: name.to_string(),
+        duration: Duration::from_secs_f64(seconds),
+        rate_rps,
+        measured,
+    })
 }
 
 fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {

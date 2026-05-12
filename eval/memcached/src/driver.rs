@@ -747,6 +747,8 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     write_map(&mut w, "op_counts", &summary.op_counts, true)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    write_rate_phases(&mut w, &cfg.rate_phases)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"p50_ns\": {},", summary.p50_ns)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"p95_ns\": {},", summary.p95_ns)
@@ -759,6 +761,23 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
 
     let _ = cfg;
     Ok(())
+}
+
+fn write_rate_phases<W: Write>(w: &mut W, phases: &[RatePhase]) -> std::io::Result<()> {
+    writeln!(w, "  \"rate_phases\": [")?;
+    for (idx, phase) in phases.iter().enumerate() {
+        let comma = if idx + 1 == phases.len() { "" } else { "," };
+        writeln!(
+            w,
+            "    {{\"name\": \"{}\", \"duration_s\": {}, \"rate_rps\": {}, \"measured\": {}}}{}",
+            escape_json(&phase.name),
+            phase.duration.as_secs_f64(),
+            phase.rate_rps,
+            phase.measured,
+            comma
+        )?;
+    }
+    writeln!(w, "  ],")
 }
 
 fn write_map<W: Write>(
