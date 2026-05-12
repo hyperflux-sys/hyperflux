@@ -26,8 +26,9 @@ use hyperflux_vmm::kflux::{
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, RUNTIME_CONGESTION_SOURCE_PACKET_RX, ReallocationDecision,
-    RuntimeCongestionSignal, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, RUNTIME_CONGESTION_SOURCE_PACKET_RX,
+    RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER, ReallocationDecision, RuntimeCongestionSignal,
+    VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::vm::{VmConfig, VmNetConfig};
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
@@ -233,6 +234,9 @@ fn test_dataplane_with_optional_kflux(
         last_active_core_by_vcpu: HashMap::new(),
         last_yield_count_by_vcpu: HashMap::new(),
         recent_yields: HashMap::new(),
+        packet_residency_enabled: true,
+        packet_residency_hold: Duration::from_micros(500),
+        packet_lane_leases: HashMap::new(),
         runtime_timer_due_observations: 0,
         runtime_timer_wake_enqueues: 0,
         runtime_timer_invalid_snapshots: 0,
@@ -936,6 +940,56 @@ fn test_wake_vcpu_rolls_back_state_on_actuation_failure() {
 
     assert!(!dataplane.wake_vcpu(0, 0, 2));
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_wake_transition_rejection_counters_classify_active_and_activating() {
+    let fixture = test_vm(0, 101);
+    let mut dataplane = test_dataplane(vec![2, 3], vec![fixture.vm]);
+
+    dataplane.vms[0]
+        .control
+        .publish_wake_on_core(0, 2)
+        .expect("publish active wake");
+    assert!(!dataplane.wake_vcpu(0, 0, 3));
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .wake_transition_rejected_total,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .wake_transition_rejected_active,
+        1
+    );
+
+    let fixture = test_vm(0, 101);
+    let mut dataplane = test_dataplane(vec![2, 3], vec![fixture.vm]);
+    dataplane.vms[0]
+        .control
+        .wake_on_core(0, 2)
+        .expect("stage activating wake");
+    assert!(!dataplane.wake_vcpu(0, 0, 3));
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .wake_transition_rejected_total,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .wake_transition_rejected_activating,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .wake_transition_rejected_other,
+        0
+    );
 }
 
 #[test]
@@ -3334,7 +3388,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
         VcpuState::Dormant,
         "network wake recording must not directly consume the free core"
     );
-    assert!(dataplane.pending_network_wakes.contains_key(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&(1, None)));
 
     let lc_metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
@@ -3396,7 +3450,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
     assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(7));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
     assert!(
-        dataplane.pending_network_wakes.contains_key(&1),
+        dataplane.pending_network_wakes.contains_key(&(1, None)),
         "BE network wake should remain pending until BE wins scheduler admission"
     );
 }
@@ -3421,7 +3475,127 @@ fn test_packet_fast_rewake_reuses_recent_yield_core() {
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
     dataplane.rebuild_free_core_pool();
     dataplane.recent_yields.insert(
+        (1, 0),
+        RecentYield {
+            vcpu_id: 0,
+            core_id: 7,
+            observed_at: Instant::now(),
+        },
+    );
+    dataplane
+        .packet_lane_leases
+        .insert((1, 0), Instant::now() + Duration::from_micros(500));
+
+    let mut congestion = RuntimeCongestionSignal::default();
+    congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 10_000);
+    let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 0,
+        },
+        1,
+        vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Yielded,
+            core_id: None,
+            runqueue_depth: 0,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            yield_count: 1,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }],
+    );
+    metric.set_runtime_congestion(congestion);
+
+    dataplane.try_fast_rewake_packet_io(&[metric]);
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_eligible, 1);
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
+    assert!(!dataplane.recent_yields.contains_key(&(1, 0)));
+}
+
+#[test]
+fn test_packet_fast_rewake_accepts_tx_waiter_with_active_lease() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+    dataplane.recent_yields.insert(
+        (1, 0),
+        RecentYield {
+            vcpu_id: 0,
+            core_id: 7,
+            observed_at: Instant::now(),
+        },
+    );
+    dataplane
+        .packet_lane_leases
+        .insert((1, 0), Instant::now() + Duration::from_micros(500));
+
+    let mut congestion = RuntimeCongestionSignal::default();
+    congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER, 10_000);
+    let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        1,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 0,
+        },
+        1,
+        vec![VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Yielded,
+            core_id: None,
+            runqueue_depth: 0,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            yield_count: 1,
+            steal_count: 0,
+            queue_delay_ns_oldest: 0,
+        }],
+    );
+    metric.set_runtime_congestion(congestion);
+
+    dataplane.try_fast_rewake_packet_io(&[metric]);
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
+}
+
+#[test]
+fn test_packet_fast_rewake_requires_live_residency_lease() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+    dataplane.recent_yields.insert(
+        (1, 0),
         RecentYield {
             vcpu_id: 0,
             core_id: 7,
@@ -3454,10 +3628,13 @@ fn test_packet_fast_rewake_reuses_recent_yield_core() {
 
     dataplane.try_fast_rewake_packet_io(&[metric]);
 
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
-    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_eligible, 1);
-    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
-    assert!(!dataplane.recent_yields.contains_key(&1));
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Yielded);
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .fast_rewake_missed_no_recent_yield,
+        1
+    );
 }
 
 #[test]
@@ -3468,7 +3645,7 @@ fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(dataplane.pending_network_wakes.contains_key(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
     assert_eq!(dataplane.runtime_timer_invalid_snapshots, 0);
@@ -3499,7 +3676,7 @@ fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
     assert_eq!(dataplane.runtime_progress_packet_timer_publications, 1);
     assert_eq!(dataplane.runtime_timer_duplicate_due_suppressed, 1);
     assert!(
-        !dataplane.pending_network_wakes.contains_key(&1),
+        !dataplane.pending_network_wakes.contains_key(&(1, Some(0))),
         "same deadline generation should not enqueue a second zero-core wake"
     );
 
@@ -3508,7 +3685,7 @@ fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
     }
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(dataplane.pending_network_wakes.contains_key(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 2);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 2);
     assert_eq!(dataplane.runtime_progress_packet_timer_publications, 2);
@@ -3522,7 +3699,7 @@ fn test_future_runtime_deadline_does_not_wake_zero_core_packet_vm() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(!dataplane.pending_network_wakes.contains_key(&1));
+    assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
     assert_eq!(dataplane.runtime_progress_publications, 0);
@@ -3541,7 +3718,7 @@ fn test_due_runtime_deadline_does_not_duplicate_wake_for_active_vm() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(!dataplane.pending_network_wakes.contains_key(&1));
+    assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
     assert_eq!(dataplane.runtime_progress_publications, 1);
@@ -3558,7 +3735,7 @@ fn test_invalid_runtime_deadline_snapshot_is_ignored() {
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(!dataplane.pending_network_wakes.contains_key(&1));
+    assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 0);
     assert_eq!(dataplane.runtime_timer_invalid_snapshots, 1);
@@ -3576,7 +3753,7 @@ fn test_due_runtime_deadline_with_invalid_progress_abi_still_enqueues_core_wake(
 
     dataplane.process_runtime_deadline_wakes();
 
-    assert!(dataplane.pending_network_wakes.contains_key(&1));
+    assert!(dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
     assert_eq!(dataplane.runtime_progress_publications, 0);
@@ -3914,8 +4091,7 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
 //       `mechanism: u8` byte at offset 89).
 //   (d) Running the same test twice back-to-back yields the same shape.
 //
-// Scope note: this regression covers the success-path emission site
-// (and the stranded-wake emit is exercised separately). The
+// Scope note: this regression covers the success-path emission site. The
 // recovery-queue sites are covered by the dedicated
 // `test_harvest_event_recovery_queue_*` tests further below — they thread
 // the same `harvest_id` through `PendingDonorRestore` so retry success /
@@ -4089,15 +4265,11 @@ fn test_harvest_event_coverage_regression_is_stable_across_reruns() {
     }
 }
 
-/// Regression anchor for the stranded-wake emission bucket.
-///
-/// Stranded wakes have no donor. The emit path therefore fills
-/// `donor_vm_id` with the `u32::MAX` sentinel so analysis scripts can bucket
-/// those events separately from real donor harvests. This test pins that
-/// contract: any refactor that changes the sentinel value must also update
-/// the analysis scripts in lockstep.
+/// Free-pool wake/admission churn is not a donor harvest. Keep it out of
+/// `harvest_event` so harvest telemetry counts only real donor-to-recipient
+/// transfers.
 #[test]
-fn test_stranded_wake_emits_sentinel_donor_vm_id() {
+fn test_wake_stranded_vms_does_not_emit_harvest_event() {
     let log_path = harvest_event_coverage_temp_log_path("stranded");
     let _ = std::fs::remove_file(&log_path);
 
@@ -4109,7 +4281,7 @@ fn test_stranded_wake_emits_sentinel_donor_vm_id() {
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
     let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
-        .expect("open FileSink for stranded-wake regression");
+        .expect("open FileSink for free-pool wake regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
     let metrics = vec![VmMetrics::from_vcpus_with_priority(
@@ -4146,35 +4318,13 @@ fn test_stranded_wake_emits_sentinel_donor_vm_id() {
 
     assert_eq!(
         stranded_events.len(),
-        1,
-        "expected exactly one stranded-wake harvest event; got {}. Lines:\n{}",
-        stranded_events.len(),
+        0,
+        "free-pool stranded wake must not emit harvest_event. Lines:\n{}",
         lines.join("\n"),
     );
-
-    // The load-bearing sentinel: u32::MAX = 4294967295.
-    assert!(
-        stranded_events[0].contains("\"donor_vm_id\":4294967295"),
-        "stranded-wake event must use u32::MAX sentinel for donor_vm_id. Got: {}",
-        stranded_events[0],
-    );
-    // Recipient = the stranded VM itself (id = 0).
-    assert!(
-        stranded_events[0].contains("\"recipient_vm_id\":0"),
-        "stranded-wake event must record recipient_vm_id. Got: {}",
-        stranded_events[0],
-    );
-    // Schema version pinned (bumped 1 → 2).
-    assert!(
-        stranded_events[0].contains("\"schema_version\":2"),
-        "stranded-wake event must carry schema_version:2. Got: {}",
-        stranded_events[0],
-    );
-    // cores_transferred = 1 for a successful wake.
-    assert!(
-        stranded_events[0].contains("\"cores_transferred\":1"),
-        "stranded-wake event must record cores_transferred:1. Got: {}",
-        stranded_events[0],
+    assert_eq!(
+        dataplane.runtime_congestion_stats.packet_pool_wake_grants,
+        1
     );
 
     // Cleanup.
@@ -4185,7 +4335,7 @@ fn test_stranded_wake_emits_sentinel_donor_vm_id() {
 }
 
 #[test]
-fn test_zero_core_pool_admission_emits_stranded_wake_sentinel_donor_vm_id() {
+fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
     let log_path = harvest_event_coverage_temp_log_path("stranded-pool");
     let _ = std::fs::remove_file(&log_path);
 
@@ -4227,15 +4377,13 @@ fn test_zero_core_pool_admission_emits_stranded_wake_sentinel_donor_vm_id() {
 
     assert_eq!(
         stranded_events.len(),
-        1,
-        "expected exactly one stranded-wake harvest event; got {}. Lines:\n{}",
-        stranded_events.len(),
+        0,
+        "free-pool pool activation must not emit harvest_event. Lines:\n{}",
         lines.join("\n"),
     );
-    assert!(
-        stranded_events[0].contains("\"donor_vm_id\":4294967295"),
-        "stranded-wake event must use u32::MAX sentinel for donor_vm_id. Got: {}",
-        stranded_events[0],
+    assert_eq!(
+        dataplane.runtime_congestion_stats.packet_pool_wake_grants,
+        1
     );
 
     let _ = std::fs::remove_file(&log_path);

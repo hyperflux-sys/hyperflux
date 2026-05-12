@@ -16,3 +16,10 @@ elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/relea
 priority = "latency-critical"
 guaranteed_cores = 4
 attached_dirs = [{ label = "config", host_path = "../memcached/default" }]
+
+[net]
+mode = "packet"
+ipv4 = "10.77.0.40"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:28"

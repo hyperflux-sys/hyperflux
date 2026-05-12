@@ -38,8 +38,8 @@ pub enum ApiCommand {
         priority: VmPriorityClass,
         #[serde(default)]
         guaranteed_cores: usize,
-        /// Optional static guest network identity. Defaults to HostSocket;
-        /// set `mode = "packet"` for guest-owned TCP/IP.
+        /// Optional static guest network identity. Omitted means networking is
+        /// disabled; set `mode = "packet"` for guest-owned TCP/IP.
         #[serde(default)]
         net: Option<VmNetConfig>,
     },

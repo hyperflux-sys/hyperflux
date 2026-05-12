@@ -294,16 +294,6 @@ impl Orchestrator {
         self
     }
 
-    /// Explicitly use the legacy host socket proxy path.
-    ///
-    /// This exists for compatibility ablations only. New workload runs should
-    /// use Packet networking so benchmarked apps exercise FluxOS's
-    /// guest-owned TCP/IP stack.
-    pub fn with_host_socket_net(mut self) -> Self {
-        self.packet_net = None;
-        self
-    }
-
     /// Execute the scenario end-to-end. Returns a [`RunReport`] on
     /// every control-flow-normal exit (clean or driver-error) so the
     /// CLI can decide exit-code policy. Infra-level failures
@@ -719,7 +709,7 @@ fn run_full_drivers(
 > {
     if packet_net.is_some() && external_daemon_socket.is_none() {
         return Err(OrchestratorError::DaemonCreateFailed(
-            "Packet workload networking is the default and requires --fluxion-socket connected to a Fluxion daemon with AF_PACKET/dpdk-net; run through scripts/run-colocation-scenario.sh, or pass --net-mode host-socket for the legacy proxy path"
+            "Packet workload networking requires --fluxion-socket connected to a Fluxion daemon with AF_PACKET/dpdk-net; run through scripts/run-colocation-scenario.sh"
                 .to_string(),
         ));
     }
@@ -1989,16 +1979,6 @@ mod tests {
         let cfg = orchestrator.packet_net.unwrap();
         assert_eq!(cfg.base_octet, DEFAULT_PACKET_WORKLOAD_BASE_OCTET);
         assert!(cfg.profile);
-    }
-
-    #[test]
-    fn orchestrator_can_explicitly_select_legacy_host_socket_networking() {
-        let scenario: Scenario =
-            serde_json::from_str(include_str!("../colocation-canonical-short.json"))
-                .expect("short scenario parses");
-        let orchestrator = Orchestrator::new(scenario).with_host_socket_net();
-
-        assert!(orchestrator.packet_net.is_none());
     }
 
     #[test]

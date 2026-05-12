@@ -78,8 +78,8 @@ impl HarvestSink for CaptureSink {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-/// A real harvest has a donor VM — `u32::MAX` is the "stranded-wake / no
-/// donor" sentinel used by `emit_stranded_wake` in dataplane.rs.
+/// A real harvest has a donor VM. `u32::MAX` remains a defensive legacy
+/// sentinel, but free-pool wake churn no longer emits `harvest_event`.
 fn is_real_harvest(ev: &HarvestEvent) -> bool {
     ev.donor_vm_id != u32::MAX
 }

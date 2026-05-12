@@ -138,8 +138,8 @@ fn mac_to_string(mac: [u8; 6]) -> String {
 fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
     let mut env = Vec::new();
     match config.net.mode {
-        VmNetMode::HostSocket => {
-            env.push(("HYPERFLUX_NET_MODE".to_string(), "host_socket".to_string()));
+        VmNetMode::Disabled | VmNetMode::HostSocket => {
+            env.push(("HYPERFLUX_NET_MODE".to_string(), "disabled".to_string()));
         }
         VmNetMode::Packet => {
             env.push(("HYPERFLUX_NET_MODE".to_string(), "packet".to_string()));
@@ -169,19 +169,21 @@ fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmNetMode {
+    Disabled,
     HostSocket,
     Packet,
 }
 
 impl Default for VmNetMode {
     fn default() -> Self {
-        Self::HostSocket
+        Self::Disabled
     }
 }
 
 impl From<VmNetMode> for hyperflux_common::net::NetMode {
     fn from(value: VmNetMode) -> Self {
         match value {
+            VmNetMode::Disabled => Self::Disabled,
             VmNetMode::HostSocket => Self::HostSocket,
             VmNetMode::Packet => Self::Packet,
         }
@@ -211,7 +213,7 @@ const fn default_vm_net_mtu() -> u16 {
 impl Default for VmNetConfig {
     fn default() -> Self {
         Self {
-            mode: VmNetMode::HostSocket,
+            mode: VmNetMode::Disabled,
             ipv4: 0,
             netmask: 0,
             gateway: 0,
@@ -222,8 +224,15 @@ impl Default for VmNetConfig {
 }
 
 impl VmNetConfig {
-    pub fn host_socket() -> Self {
+    pub fn disabled() -> Self {
         Self::default()
+    }
+
+    pub fn host_socket() -> Self {
+        Self {
+            mode: VmNetMode::HostSocket,
+            ..Self::default()
+        }
     }
 
     pub fn packet(ipv4: u32, netmask: u32, gateway: u32, mac: [u8; 6]) -> Self {
@@ -243,6 +252,13 @@ impl VmNetConfig {
                 "net MTU {} is outside the supported IPv4 range 576..=9216",
                 self.mtu
             )));
+        }
+
+        if self.mode == VmNetMode::HostSocket {
+            return Err(Error::InvalidConfig(
+                "host-socket networking is deprecated; use packet or disabled networking"
+                    .to_string(),
+            ));
         }
 
         if self.mode == VmNetMode::Packet {
@@ -1388,6 +1404,17 @@ mod tests {
     }
 
     #[test]
+    fn test_host_socket_net_config_is_rejected() {
+        let err = VmNetConfig::host_socket()
+            .validate()
+            .expect_err("host-socket must be rejected");
+        assert!(
+            err.to_string().contains("deprecated"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_reset_warm_recomputes_packet_net_layout() {
         let packet4 = VmNetConfig::packet(
             u32::from_be_bytes([10, 77, 0, 4]),
@@ -1429,7 +1456,7 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_boot_config_default_payload_includes_net_mode_env() {
+    fn test_encode_boot_config_default_payload_includes_disabled_net_mode_env() {
         let (payload, used_len) =
             Vm::encode_boot_config(&VmConfig::default()).expect("encode default boot config");
         let header = BootConfigHeader::from_bytes(
@@ -1444,7 +1471,7 @@ mod tests {
         assert_eq!(header.blob_len, 0);
         assert_eq!(
             boot_config_env(&payload, 0, &header, 0),
-            ("HYPERFLUX_NET_MODE".to_string(), "host_socket".to_string())
+            ("HYPERFLUX_NET_MODE".to_string(), "disabled".to_string())
         );
     }
 
@@ -1510,7 +1537,7 @@ mod tests {
 
         assert_eq!(
             boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 0),
-            ("HYPERFLUX_NET_MODE".to_string(), "host_socket".to_string())
+            ("HYPERFLUX_NET_MODE".to_string(), "disabled".to_string())
         );
         assert_eq!(
             boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 1),

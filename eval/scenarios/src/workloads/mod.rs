@@ -253,8 +253,8 @@ pub struct WorkloadContext {
     /// chooses a different policy knob under kflux).
     pub actuation_mode: ActuationMode,
     /// Host-side address that workload drivers should connect to for
-    /// this VM. Defaults to `127.0.0.1` for HostSocket runs; Packet
-    /// workload gates set this to the VM's static Packet IPv4 address.
+    /// this VM. Packet workload gates set this to the VM's static Packet
+    /// IPv4 address.
     pub network_target_host: String,
 }
 

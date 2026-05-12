@@ -158,7 +158,7 @@ Provides common definitions for memory layout, page table structures, control pl
 
 ### Networking Protocol (net.rs)
 
-Shared types for the queue-group networking ABI between FluxOS (guest) and the host reactor / packet service. `Packet` is the Ethernet-frame ABI where FluxOS owns IP, ARP, TCP state, retransmission, and socket buffers. `HostSocket` remains as a host-backed local test/dev backend.
+Shared types for the queue-group networking ABI between FluxOS (guest) and the host reactor / packet service. `Packet` is the Ethernet-frame ABI where FluxOS owns IP, ARP, TCP state, retransmission, and socket buffers. New VMs default to disabled networking unless Packet is configured explicitly.
 
 **Memory layout** (within the dynamic net tail):
 - `NetRegionHeader` at offset `0x0000`
@@ -166,7 +166,7 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - `NetWakeInterest` and `NetDeviceProfile` for Packet wait interest and opt-in guest progress profiling
 - command ring (`NetQueueHeader` + `NetCommand[64]`)
 - completion ring (`NetQueueHeader` + `NetCompletion[64]`)
-- TX/RX queues (`NetQueueHeader` + `NetDesc[256]`) for `HostSocket`
+- Legacy TX/RX queues (`NetQueueHeader` + `NetDesc[256]`)
 - `NetConnEntry[256]` host-owned connection table
 - Packet lane table (`NetPacketLane[64]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[64]` each)
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers, sized from the VM's active Packet lane count and rounded to a 2MB boundary

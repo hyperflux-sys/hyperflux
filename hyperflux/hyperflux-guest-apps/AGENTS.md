@@ -36,7 +36,7 @@ hyperflux-guest-apps/
     │   ├── net_client.rs      # Typed client-side networking coverage
     │   └── net_listener.rs    # Guest-listener networking coverage
     ├── packet_wait_pressure_*.rs # Packet readiness-wait pressure probes
-    ├── net_bench_*.rs      # Packet/HostSocket performance harness peers configured through boot env
+    ├── net_bench_*.rs      # Packet performance harness peers configured through boot env
     ├── many_threads.rs     # 40 threads in batches of 8
     ├── stack_guard.rs      # Stack overflow protection test
     ├── closure_spawn.rs    # Closure-based thread spawning

@@ -36,8 +36,7 @@
 # Prerequisites:
 #   - /dev/kvm access (use `sg kvm -c "..."` if needed)
 #   - kflux module NOT required — sweep uses affinity actuation only
-#   - default Packet mode requires passwordless sudo for the veth pair and
-#     repo-local DPDK; set SWEEP_NET_MODE=host-socket only for legacy ablations
+#   - Packet mode requires passwordless sudo for the veth pair and repo-local DPDK
 #   - TPCH_DATASET_DIR env var or default eval/tpch/dataset/sf-0.01 present
 #
 # Exit code: 0 if all 27 runs completed (individual run failures logged to
@@ -85,15 +84,9 @@ SWEEP_PACKET_DPDK_IFACE="${SWEEP_PACKET_DPDK_IFACE:-hf-sweep-dpdk}"
 SWEEP_PACKET_HOST_CIDR="${SWEEP_PACKET_HOST_CIDR:-10.77.0.1/24}"
 SWEEP_PACKET_BASE_OCTET="${SWEEP_PACKET_BASE_OCTET:-40}"
 
-case "$SWEEP_NET_MODE" in
-  packet|host-socket|host_socket) ;;
-  *)
-    echo "[sweep-policy] ERROR: SWEEP_NET_MODE must be packet or host-socket, got $SWEEP_NET_MODE" >&2
-    exit 2
-    ;;
-esac
-if [[ "$SWEEP_NET_MODE" == "host_socket" ]]; then
-  SWEEP_NET_MODE="host-socket"
+if [[ "$SWEEP_NET_MODE" != "packet" ]]; then
+  echo "[sweep-policy] ERROR: SWEEP_NET_MODE must be packet; HostSocket is deprecated" >&2
+  exit 2
 fi
 
 run_root() {
@@ -223,7 +216,7 @@ SOCKET_DIR="$(mktemp -d -t sweep-policy.XXXXXX)"
 FLUXION_PID=0
 
 stop_fluxion() {
-  local pid="${1:-$FLUXION_PID}"
+  local pid="$FLUXION_PID"
   if [[ "$pid" -gt 0 ]] && kill -0 "$pid" 2>/dev/null; then
     kill -TERM "$pid" 2>/dev/null || true
     for _ in 1 2 3 4 5 6; do
@@ -311,6 +304,7 @@ for poll_us in 50 100 200; do
       fi
 
       # Snapshot dir before the run
+      # shellcheck disable=SC2012
       BEFORE_SNAPSHOT="$(ls -td "results/${SCENARIO_NAME}/${SCENARIO_NAME}"/*/ 2>/dev/null | head -1 || true)"
 
       RUNNER_RC=0
@@ -333,6 +327,7 @@ for poll_us in 50 100 200; do
       fi
 
       # Find the newly created snapshot
+      # shellcheck disable=SC2012
       SNAPSHOT="$(ls -td "results/${SCENARIO_NAME}/${SCENARIO_NAME}"/*/ 2>/dev/null | head -1 || true)"
       if [[ -z "$SNAPSHOT" || "$SNAPSHOT" == "$BEFORE_SNAPSHOT" ]]; then
         echo "[sweep-policy] WARN: no new snapshot for $CONFIG_HASH — skipping" >&2

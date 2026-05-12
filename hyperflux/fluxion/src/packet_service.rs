@@ -56,6 +56,8 @@ pub struct PacketServiceStats {
     pub tx_space_wake_suppressed: u64,
     pub rx_wake_active_suppressed: u64,
     pub tx_space_wake_active_suppressed: u64,
+    pub rx_wake_pending_suppressed: u64,
+    pub tx_space_wake_pending_suppressed: u64,
     pub rx_wake_zero_core: u64,
     pub tx_space_wake_zero_core: u64,
     pub wake_interest_invalid_snapshots: u64,
@@ -100,6 +102,7 @@ struct PacketVm {
     tx_coalesce_polls: u8,
     lane_count: usize,
     active_lane_mask: u64,
+    pending_lane_mask: u64,
     flow_table: [u8; PACKET_FLOW_BUCKETS],
 }
 
@@ -113,6 +116,7 @@ pub struct PacketProgressRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketWakeRequest {
     pub vm_id: VmId,
+    pub lane: Option<usize>,
     pub preferred_vcpu: Option<usize>,
 }
 
@@ -136,6 +140,12 @@ struct PendingWake {
     preferred_vcpu: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeSuppression {
+    Active,
+    Pending,
+}
+
 #[derive(Default)]
 pub struct PacketService {
     vms: HashMap<VmId, PacketVm>,
@@ -143,9 +153,8 @@ pub struct PacketService {
     mac_to_vm: HashMap<[u8; 6], VmId>,
     external_tx: VecDeque<GuestPacketFrame>,
     local_rx_retry: VecDeque<PendingLocalRx>,
-    pending_wakes: HashMap<VmId, PendingWake>,
+    pending_wakes: HashMap<(VmId, Option<usize>), PendingWake>,
     pending_progress: HashMap<(VmId, Option<usize>), u64>,
-    active_wake_suppression: HashSet<VmId>,
     stats: PacketServiceStats,
 }
 
@@ -178,6 +187,7 @@ impl PacketService {
                 tx_coalesce_polls: 0,
                 lane_count: 1,
                 active_lane_mask: 0,
+                pending_lane_mask: 0,
                 flow_table: [0; PACKET_FLOW_BUCKETS],
             },
         );
@@ -189,10 +199,10 @@ impl PacketService {
             self.ip_to_vm.remove(&vm.config.ipv4);
             self.mac_to_vm.remove(&vm.config.mac);
         }
-        self.pending_wakes.remove(&vm_id);
+        self.pending_wakes
+            .retain(|(pending_vm_id, _), _| *pending_vm_id != vm_id);
         self.pending_progress
             .retain(|(pending_vm_id, _), _| *pending_vm_id != vm_id);
-        self.active_wake_suppression.remove(&vm_id);
         self.local_rx_retry
             .retain(|pending| pending.target_vm != vm_id);
     }
@@ -202,6 +212,16 @@ impl PacketService {
     }
 
     pub fn set_vm_active_lanes(&mut self, vm_id: VmId, lane_count: usize, active_lane_mask: u64) {
+        self.set_vm_lane_activity(vm_id, lane_count, active_lane_mask, 0);
+    }
+
+    pub fn set_vm_lane_activity(
+        &mut self,
+        vm_id: VmId,
+        lane_count: usize,
+        active_lane_mask: u64,
+        pending_lane_mask: u64,
+    ) {
         let lane_count = lane_count.clamp(1, 64);
         let lane_mask = if lane_count == 64 {
             u64::MAX
@@ -209,21 +229,17 @@ impl PacketService {
             (1u64 << lane_count) - 1
         };
         let active_lane_mask = active_lane_mask & lane_mask;
+        let pending_lane_mask = pending_lane_mask & lane_mask;
         let Some(vm) = self.vms.get_mut(&vm_id) else {
             return;
         };
         let lane_count_changed = vm.lane_count != lane_count;
         vm.lane_count = lane_count;
         vm.active_lane_mask = active_lane_mask;
+        vm.pending_lane_mask = pending_lane_mask;
         if lane_count_changed {
             Self::recompute_flow_table(vm);
             self.stats.flow_table_recomputes = self.stats.flow_table_recomputes.saturating_add(1);
-        }
-
-        if active_lane_mask != 0 {
-            self.active_wake_suppression.insert(vm_id);
-        } else {
-            self.active_wake_suppression.remove(&vm_id);
         }
     }
 
@@ -309,7 +325,7 @@ impl PacketService {
     }
 
     fn should_defer_vm_tx(&mut self, vm_id: VmId) -> bool {
-        if !self.active_wake_suppression.contains(&vm_id) {
+        if !self.vm_has_active_or_pending_lanes(vm_id) {
             if let Some(vm) = self.vms.get_mut(&vm_id) {
                 vm.tx_coalesce_polls = 0;
             }
@@ -319,7 +335,13 @@ impl PacketService {
         let Some(backend_handle) = self.vms.get(&vm_id).map(|vm| vm.backend.clone()) else {
             return false;
         };
-        let active_wake_suppression = &self.active_wake_suppression;
+        let active_or_pending_vms: HashSet<VmId> = self
+            .vms
+            .iter()
+            .filter_map(|(target_vm_id, vm)| {
+                ((vm.active_lane_mask | vm.pending_lane_mask) != 0).then_some(*target_vm_id)
+            })
+            .collect();
         let mac_to_vm = &self.mac_to_vm;
         let snapshot = {
             let backend = backend_handle.lock().unwrap();
@@ -328,7 +350,7 @@ impl PacketService {
                     vm_id,
                     frame,
                     mac_to_vm,
-                    active_wake_suppression,
+                    &active_or_pending_vms,
                 )
             })
         };
@@ -379,7 +401,7 @@ impl PacketService {
         source_vm: VmId,
         frame: &[u8],
         mac_to_vm: &HashMap<[u8; 6], VmId>,
-        active_wake_suppression: &HashSet<VmId>,
+        active_or_pending_vms: &HashSet<VmId>,
     ) -> bool {
         let dst_mac = ethernet_dst(frame);
         if is_broadcast(dst_mac) || is_multicast(dst_mac) {
@@ -388,7 +410,7 @@ impl PacketService {
         let Some(target_vm) = dst_mac.and_then(|mac| mac_to_vm.get(&mac).copied()) else {
             return false;
         };
-        target_vm != source_vm && active_wake_suppression.contains(&target_vm)
+        target_vm != source_vm && active_or_pending_vms.contains(&target_vm)
     }
 
     pub fn enqueue_external_rx(&mut self, frame: &[u8]) {
@@ -486,8 +508,9 @@ impl PacketService {
     pub fn take_wake_requests(&mut self) -> Vec<PacketWakeRequest> {
         self.pending_wakes
             .drain()
-            .map(|(vm_id, wake)| PacketWakeRequest {
+            .map(|((vm_id, lane), wake)| PacketWakeRequest {
                 vm_id,
+                lane,
                 preferred_vcpu: wake.preferred_vcpu,
             })
             .collect()
@@ -551,6 +574,73 @@ impl PacketService {
         }
     }
 
+    fn lane_bit(lane: usize) -> Option<u64> {
+        (lane < 64).then_some(1u64 << lane)
+    }
+
+    fn vm_has_active_or_pending_lanes(&self, vm_id: VmId) -> bool {
+        self.vms
+            .get(&vm_id)
+            .is_some_and(|vm| (vm.active_lane_mask | vm.pending_lane_mask) != 0)
+    }
+
+    fn wake_suppression(
+        &self,
+        vm_id: VmId,
+        logical_lane: Option<usize>,
+    ) -> Option<WakeSuppression> {
+        let vm = self.vms.get(&vm_id)?;
+        match logical_lane.and_then(Self::lane_bit) {
+            Some(lane_bit) => {
+                if vm.active_lane_mask & lane_bit != 0 {
+                    Some(WakeSuppression::Active)
+                } else if vm.pending_lane_mask & lane_bit != 0 {
+                    Some(WakeSuppression::Pending)
+                } else {
+                    None
+                }
+            }
+            None => {
+                if vm.active_lane_mask != 0 {
+                    Some(WakeSuppression::Active)
+                } else if vm.pending_lane_mask != 0 {
+                    Some(WakeSuppression::Pending)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn record_wake_suppression(&mut self, reason: u32, suppression: WakeSuppression) {
+        if reason & WAKE_REASON_RX != 0 {
+            match suppression {
+                WakeSuppression::Active => {
+                    self.stats.rx_wake_active_suppressed =
+                        self.stats.rx_wake_active_suppressed.saturating_add(1);
+                }
+                WakeSuppression::Pending => {
+                    self.stats.rx_wake_pending_suppressed =
+                        self.stats.rx_wake_pending_suppressed.saturating_add(1);
+                }
+            }
+        }
+        if reason & WAKE_REASON_TX_SPACE != 0 {
+            match suppression {
+                WakeSuppression::Active => {
+                    self.stats.tx_space_wake_active_suppressed =
+                        self.stats.tx_space_wake_active_suppressed.saturating_add(1);
+                }
+                WakeSuppression::Pending => {
+                    self.stats.tx_space_wake_pending_suppressed = self
+                        .stats
+                        .tx_space_wake_pending_suppressed
+                        .saturating_add(1);
+                }
+            }
+        }
+    }
+
     fn request_wake(&mut self, vm_id: VmId, reason: u32, logical_lane: Option<usize>) {
         let preferred_vcpu = logical_lane.and_then(|logical_lane| {
             self.vms.get(&vm_id).map(|vm| {
@@ -561,20 +651,13 @@ impl PacketService {
                 )
             })
         });
-        let active_suppressed = self.active_wake_suppression.contains(&vm_id);
-        if active_suppressed {
-            if reason & WAKE_REASON_RX != 0 {
-                self.stats.rx_wake_active_suppressed =
-                    self.stats.rx_wake_active_suppressed.saturating_add(1);
-            }
-            if reason & WAKE_REASON_TX_SPACE != 0 {
-                self.stats.tx_space_wake_active_suppressed =
-                    self.stats.tx_space_wake_active_suppressed.saturating_add(1);
-            }
+        let wake_lane = preferred_vcpu.or(logical_lane);
+        if let Some(suppression) = self.wake_suppression(vm_id, wake_lane) {
+            self.record_wake_suppression(reason, suppression);
             return;
         }
 
-        let entry = self.pending_wakes.entry(vm_id).or_default();
+        let entry = self.pending_wakes.entry((vm_id, wake_lane)).or_default();
         let previous = entry.reasons;
         let new_reasons = reason & !previous;
         entry.reasons |= reason;
@@ -592,17 +675,13 @@ impl PacketService {
         }
         if new_reasons & WAKE_REASON_RX != 0 {
             self.stats.rx_wake_callbacks = self.stats.rx_wake_callbacks.saturating_add(1);
-            if !active_suppressed {
-                self.stats.rx_wake_zero_core = self.stats.rx_wake_zero_core.saturating_add(1);
-            }
+            self.stats.rx_wake_zero_core = self.stats.rx_wake_zero_core.saturating_add(1);
         }
         if new_reasons & WAKE_REASON_TX_SPACE != 0 {
             self.stats.tx_space_wake_callbacks =
                 self.stats.tx_space_wake_callbacks.saturating_add(1);
-            if !active_suppressed {
-                self.stats.tx_space_wake_zero_core =
-                    self.stats.tx_space_wake_zero_core.saturating_add(1);
-            }
+            self.stats.tx_space_wake_zero_core =
+                self.stats.tx_space_wake_zero_core.saturating_add(1);
         }
     }
 
@@ -1301,7 +1380,8 @@ mod tests {
 
     fn sorted_wake_request_details(service: &mut PacketService) -> Vec<PacketWakeRequest> {
         let mut requests = service.take_wake_requests();
-        requests.sort_unstable_by_key(|request| request.vm_id);
+        requests
+            .sort_unstable_by_key(|request| (request.vm_id, request.lane.unwrap_or(usize::MAX)));
         requests
     }
 
@@ -1589,6 +1669,73 @@ mod tests {
             sorted_progress_requests(&mut service),
             vec![(2, RUNTIME_PROGRESS_SOURCE_PACKET_RX)]
         );
+    }
+
+    #[test]
+    fn wake_suppression_is_lane_aware() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 3];
+        let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
+
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .expect("register VM");
+        service.set_vm_active_lanes(2, 4, 0b0010);
+
+        service.request_wake(2, WAKE_REASON_RX, Some(1));
+        service.request_wake(2, WAKE_REASON_RX, Some(2));
+
+        let stats = service.stats();
+        assert_eq!(stats.rx_wake_active_suppressed, 2);
+        assert_eq!(stats.rx_wake_callbacks, 0);
+        assert!(sorted_wake_request_details(&mut service).is_empty());
+    }
+
+    #[test]
+    fn wake_suppression_tracks_pending_activation_per_lane() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 3];
+        let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
+
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .expect("register VM");
+        service.set_vm_lane_activity(2, 4, 0, 0b0100);
+
+        service.request_wake(2, WAKE_REASON_RX, Some(2));
+        service.request_wake(2, WAKE_REASON_TX_SPACE, Some(3));
+
+        let stats = service.stats();
+        assert_eq!(stats.rx_wake_pending_suppressed, 1);
+        assert_eq!(stats.tx_space_wake_callbacks, 1);
+        let wakes = sorted_wake_request_details(&mut service);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].lane, Some(3));
+        assert_eq!(wakes[0].preferred_vcpu, Some(3));
+    }
+
+    #[test]
+    fn repeated_wakes_coalesce_per_vm_lane() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 3];
+        let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
+
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .expect("register VM");
+        service.set_vm_active_lanes(2, 4, 0);
+
+        service.request_wake(2, WAKE_REASON_RX, Some(0));
+        service.request_wake(2, WAKE_REASON_RX, Some(0));
+        service.request_wake(2, WAKE_REASON_RX, Some(1));
+
+        let stats = service.stats();
+        assert_eq!(stats.wake_callbacks, 2);
+        assert_eq!(stats.wake_callbacks_coalesced, 1);
+        let wakes = sorted_wake_request_details(&mut service);
+        assert_eq!(wakes.len(), 2);
+        assert_eq!(wakes[0].lane, Some(0));
+        assert_eq!(wakes[1].lane, Some(1));
     }
 
     #[test]

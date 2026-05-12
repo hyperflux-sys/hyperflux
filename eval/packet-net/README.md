@@ -1,9 +1,8 @@
 # Packet Networking Benchmark
 
 `eval/packet-net` is the repeatable performance harness for HyperFlux networking.
-It compares:
+It compares Packet paths only:
 
-- `host-socket`: the host socket proxy baseline.
 - `packet-same-host`: two Packet VMs switched locally by Fluxion.
 - `packet-af-packet`: Packet VMs through the DPDK AF_PACKET live backend.
 

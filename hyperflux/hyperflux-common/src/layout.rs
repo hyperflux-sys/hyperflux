@@ -78,7 +78,7 @@
 //!                     │  up to NET_REGION_MAX_SIZE for 64 lanes)   │
 //!                     │   NetRegionHeader                          │
 //!                     │   Command / Completion rings (ctrl plane)  │
-//!                     │   HostSocket TX/RX descriptor queues       │
+//!                     │   Legacy host-socket TX/RX descriptor queues│
 //!                     │   Conn table                               │
 //!                     │   Packet lane table + per-lane TX/RX rings │
 //!                     │   Packet arena (NET_PACKET_ARENA_SIZE)     │

@@ -47,6 +47,11 @@ hf-ctl create --max-cores 4 --memory 64
 # Create with explicit scheduling policy
 hf-ctl create --max-cores 4 --memory 64 --guaranteed-cores 1
 
+# Create a Packet-networked VM
+hf-ctl create --max-cores 4 --memory 64 \
+  --net-mode packet --net-ipv4 10.77.0.40 --net-netmask 255.255.255.0 \
+  --net-gateway 10.77.0.1 --net-mac 02:00:00:00:77:28
+
 # Boot with a guest ELF binary and optional boot metadata
 hf-ctl boot --vm 0 --elf ./path/to/guest.elf --arg worker --env MODE=bench --attach-dir config=/tmp/guest-config
 
@@ -78,6 +83,13 @@ elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
 attached_dirs = [{ label = "config", host_path = "/tmp/guest-config" }]
+
+[net]
+mode = "packet"
+ipv4 = "10.77.0.40"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:28"
 ```
 
 **Multi-VM** (`cluster.toml`):
@@ -100,6 +112,7 @@ priority = "best-effort"
 Format auto-detection: tries multi-VM (`[[vm]]` array) first, falls back to single-VM (bare fields).
 Checked-in experiment configs live under repo-root `configs/hyperflux/`; workload-specific attached configs live under repo-root `configs/<workload>/`.
 Paths inside TOML files are resolved relative to the TOML file directory. CLI path arguments are resolved relative to the caller's current working directory.
+Networking defaults to disabled. Networked benchmark VMs must specify Packet identity through `[net]` in TOML or the `--net-mode packet` CLI flags.
 
 ## Scheduling Flags
 

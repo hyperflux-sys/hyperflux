@@ -13,7 +13,7 @@ use fluxion::client::{send_command_with_timeout, wait_for_socket};
 use fluxion::control::{ApiCommand, ApiResponse};
 use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
-use hyperflux_vmm::{ShutdownReason, VCpu, Vm, VmConfig, VmNetConfig};
+use hyperflux_vmm::{VCpu, VmNetConfig};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -35,7 +35,6 @@ static HOST_PEER_CORE: OnceLock<Option<usize>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Mode {
-    HostSocket,
     PacketSameHost,
     PacketAfPacket,
     All,
@@ -44,7 +43,6 @@ enum Mode {
 impl Mode {
     fn as_str(self) -> &'static str {
         match self {
-            Self::HostSocket => "host-socket",
             Self::PacketSameHost => "packet-same-host",
             Self::PacketAfPacket => "packet-af-packet",
             Self::All => "all",
@@ -325,7 +323,6 @@ fn run_single(args: &Args) -> Result<()> {
 
     let mut artifacts = RunArtifacts::default();
     match args.mode {
-        Mode::HostSocket => run_host_socket(&repo_root, &out_dir, &cfg, &mut artifacts)?,
         Mode::PacketSameHost => run_packet_same_host(&repo_root, &out_dir, &cfg, &mut artifacts)?,
         Mode::PacketAfPacket => {
             let iface = args
@@ -347,7 +344,6 @@ fn run_single(args: &Args) -> Result<()> {
             )?;
         }
         Mode::All => {
-            run_host_socket(&repo_root, &out_dir, &cfg, &mut artifacts)?;
             run_packet_same_host(&repo_root, &out_dir, &cfg, &mut artifacts)?;
         }
     }
@@ -458,92 +454,6 @@ fn guest_app_path(repo_root: &Path, name: &str) -> PathBuf {
 
 fn ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
     ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | d as u32
-}
-
-fn run_vm(repo_root: &Path, app: &str, config: VmConfig) -> Result<String> {
-    let elf = fs::read(guest_app_path(repo_root, app))?;
-    let mut vm = Vm::new(config)?;
-    let loaded = vm.load_elf(&elf)?;
-    vm.setup_vcpus(loaded.entry_point)?;
-    let output = vm.run()?;
-    if let ShutdownReason::Error(error) = output.shutdown_reason {
-        return Err(format!(
-            "guest {app} failed: {error}; serial={}",
-            output.serial_output
-        )
-        .into());
-    }
-    Ok(output.serial_output)
-}
-
-fn host_socket_vm_config(env: Vec<(String, String)>) -> VmConfig {
-    VmConfig {
-        num_vcpus: 1,
-        memory_size: 64 * 1024 * 1024,
-        env,
-        ..VmConfig::default()
-    }
-}
-
-fn run_host_socket(
-    repo_root: &Path,
-    out_dir: &Path,
-    cfg: &BenchConfig,
-    artifacts: &mut RunArtifacts,
-) -> Result<()> {
-    let mode = Mode::HostSocket.as_str();
-    let guest_to_host_port = allocate_loopback_port()?;
-    let server = spawn_host_bench_server(
-        format!("127.0.0.1:{guest_to_host_port}").parse()?,
-        cfg.clone(),
-        mode,
-        "guest_to_host",
-    )?;
-    let serial = run_vm(
-        repo_root,
-        "net_bench_client",
-        host_socket_vm_config(cfg.env(
-            "127.0.0.1",
-            guest_to_host_port,
-            "guest_to_host",
-            "rtt,throughput",
-        )),
-    )?;
-    artifacts.samples.extend(join_host_thread(server)?);
-    write_serial(out_dir, mode, 0, &serial)?;
-    artifacts
-        .samples
-        .extend(parse_guest_samples(mode, &serial)?);
-
-    let host_to_guest_port = allocate_loopback_port()?;
-    let server_env = cfg.server_env(host_to_guest_port, 1);
-    let server_repo = repo_root.to_path_buf();
-    let server_handle = thread::spawn(move || {
-        run_vm(
-            &server_repo,
-            "net_bench_server",
-            host_socket_vm_config(server_env),
-        )
-    });
-    thread::sleep(Duration::from_millis(100));
-    let mut host_samples = spawn_host_bench_client(
-        mode,
-        "host_to_guest",
-        format!("127.0.0.1:{host_to_guest_port}").parse()?,
-        cfg,
-        false,
-    )?;
-    artifacts.samples.append(&mut host_samples);
-    let server_serial = server_handle
-        .join()
-        .map_err(|_| "host-socket guest server thread panicked")??;
-    write_serial(out_dir, mode, 1, &server_serial)?;
-    Ok(())
-}
-
-fn allocate_loopback_port() -> Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(listener.local_addr()?.port())
 }
 
 fn available_cores() -> Vec<usize> {

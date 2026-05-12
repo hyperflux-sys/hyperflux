@@ -72,19 +72,17 @@ FluxHeapAllocator (#[global_allocator])
 ```
 Guest (FluxOS net.rs)                    Host (reactor / PacketService)
 ┌────────────────────────┐              ┌──────────────────────────────┐
-│ HostSocket API path    │──cmd/desc──> │ host TCP reactor             │
 │ Packet smoltcp stack   │──frames────> │ PacketService local/DPDK I/O │
 │ readiness wait events  │<─wake/deadline│ scheduler-owned wake path    │
 └────────────────────────┘              └──────────────────────────────┘
 ```
 
 **Data path:**
-1. `HostSocket` remains the host-owned socket implementation for legacy tests and development.
-2. `Packet` runs smoltcp in FluxOS. RX/TX tokens borrow fixed shared packet buffers directly, with no temporary packet `Vec` in the normal token path.
-3. Packet TX is host-polled: FluxOS publishes Ethernet-frame descriptors and does not ring the per-frame `NET_DOORBELL_PORT`.
-4. Fluxion's PacketService drains VM TX rings, performs same-host local switching, or forwards owned copies to the optional DPDK backend.
-5. Packet blocking APIs park on readiness events; runtime TCP timers are published through `RuntimeDeadlineBlock`, and host RX/TX/timer progress is consumed through scheduler-owned Packet softirq work instead of runnable fake pressure.
-6. Packet smoltcp state is shard-local. The global runtime object is an initialization anchor; send/recv/connect/accept and softirq progress lock only the owning shard or the small listener table. Listener backlog is represented as shard-local listening sockets plus accepted queues that share one public listener waiter, following the Caladan-style “wake after releasing the data lock” pattern.
+1. `Packet` runs smoltcp in FluxOS. RX/TX tokens borrow fixed shared packet buffers directly, with no temporary packet `Vec` in the normal token path.
+2. Packet TX is host-polled: FluxOS publishes Ethernet-frame descriptors and does not ring the per-frame `NET_DOORBELL_PORT`.
+3. Fluxion's PacketService drains VM TX rings, performs same-host local switching, or forwards owned copies to the optional DPDK backend.
+4. Packet blocking APIs park on readiness events; runtime TCP timers are published through `RuntimeDeadlineBlock`, and host RX/TX/timer progress is consumed through scheduler-owned Packet softirq work instead of runnable fake pressure.
+5. Packet smoltcp state is shard-local. The global runtime object is an initialization anchor; send/recv/connect/accept and softirq progress lock only the owning shard or the small listener table. Listener backlog is represented as shard-local listening sockets plus accepted queues that share one public listener waiter, following the Caladan-style “wake after releasing the data lock” pattern.
 
 **Control path:**
 - `Connect`, `Bind`, `Listen`, `Accept`, `Close`, and `Shutdown` are sequence-numbered `NetCommand`s on the command ring.
@@ -133,7 +131,7 @@ Guest-side TCP via the queue-group shared-memory ABI:
 - `TcpStream`: `connect(SocketAddrV4)`, `connect_raw(ip, port)`, `send`, `recv`, `try_send`, `try_recv`, `close`
 - `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`
 
-`HostSocket` is the host-owned socket implementation. `Packet` uses `smoltcp` inside FluxOS, with a shared-memory Ethernet device and static IPv4/MAC/MTU provided in `NetDeviceConfig`; blocking Packet connect/send/recv/accept park on per-socket readiness events instead of yield-looping. Packet lane count is topology-derived as `min(configured_vcpus, 64)`, matching the runtime progress lane space; workload scripts and guest boot env do not select Packet lane counts.
+New networked workloads use `Packet`, which runs `smoltcp` inside FluxOS with a shared-memory Ethernet device and static IPv4/MAC/MTU provided in `NetDeviceConfig`; blocking Packet connect/send/recv/accept park on per-socket readiness events instead of yield-looping. VMs default to disabled networking unless Packet is configured explicitly. Packet lane count is topology-derived as `min(configured_vcpus, 64)`, matching the runtime progress lane space; workload scripts and guest boot env do not select Packet lane counts.
 
 Packet mode is host-polled: FluxOS publishes TX descriptors without ringing the per-packet network doorbell, and TX/RX descriptors are partitioned by Packet lane. The current Ethernet-mode multi-lane runtime consumes host-steered per-lane RX rings directly; the bounded guest RX dispatcher remains only as a fallback for non-direct paths. The full `smoltcp` `Medium::Ip` Option 2 front-end is still future work: one VM-level L2/ARP owner plus per-lane IP-mode TCP shards. Packet progress is Caladan-style: `net::poll()` publishes the minimum shard-local smoltcp TCP timer as a guest-owned `RuntimeDeadlineBlock` deadline, while Fluxion publishes Packet RX/TX-space/timer progress sequences through `RuntimeProgressBlock` and `RuntimeProgressLaneBlock`. The scheduler runs bounded lane-aware Packet softirqs before app dequeue and before voluntary yield, so smoltcp progress is runtime work rather than app runqueue pressure. If no uThreads are runnable and only a future Packet timer remains, the scheduler can voluntarily yield the vCPU; Fluxion wakes the VM when the deadline becomes due.
 

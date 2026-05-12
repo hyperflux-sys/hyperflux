@@ -20,12 +20,6 @@
 //!     --actuation affinity --lc-pattern a \
 //!     --fluxion-socket /tmp/fluxion.sock
 //!
-//! # Legacy HostSocket proxy run, for explicit compatibility ablations only:
-//! cargo run --manifest-path eval/scenarios/Cargo.toml --release \
-//!     --bin colocation-runner -- \
-//!     --config eval/scenarios/colocation-canonical.json \
-//!     --actuation affinity --lc-pattern a \
-//!     --net-mode host-socket
 //! ```
 
 use std::path::PathBuf;
@@ -85,10 +79,9 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     fluxion_socket: Option<PathBuf>,
 
-    /// Network backend for workload VMs. Packet is the default and
-    /// requires `--fluxion-socket` pointed at an external Fluxion daemon
-    /// with AF_PACKET enabled. `host-socket` is the legacy proxy path and
-    /// should only be used for explicit compatibility ablations.
+    /// Network backend for workload VMs. Packet is the only supported
+    /// benchmark path and requires `--fluxion-socket` pointed at an
+    /// external Fluxion daemon with AF_PACKET enabled.
     #[arg(long, value_enum, default_value = "packet")]
     net_mode: NetModeArg,
 
@@ -153,7 +146,6 @@ impl From<LcPatternArg> for LcPattern {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum NetModeArg {
     Packet,
-    HostSocket,
 }
 
 fn main() -> ExitCode {
@@ -216,17 +208,17 @@ fn main() -> ExitCode {
             num_vm_cores: None,
         });
     }
-    let use_packet_net = cli.packet_net_profile || cli.net_mode == NetModeArg::Packet;
-    if use_packet_net {
-        eprintln!(
-            "[colocation-runner] packet workload networking: base_ip=10.77.0.{}",
-            cli.packet_net_base_octet
-        );
-        orch = orch.with_packet_net_profile(cli.packet_net_base_octet);
-    } else {
-        eprintln!("[colocation-runner] legacy HostSocket workload networking selected");
-        orch = orch.with_host_socket_net();
+    if cli.packet_net_profile {
+        eprintln!("[colocation-runner] --packet-net-profile is deprecated; Packet is the default");
     }
+    match cli.net_mode {
+        NetModeArg::Packet => {}
+    }
+    eprintln!(
+        "[colocation-runner] packet workload networking: base_ip=10.77.0.{}",
+        cli.packet_net_base_octet
+    );
+    orch = orch.with_packet_net_profile(cli.packet_net_base_octet);
 
     match orch.run() {
         Ok(report) => {

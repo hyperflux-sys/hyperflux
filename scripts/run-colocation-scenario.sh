@@ -7,10 +7,9 @@
 # while COLOCATION_SCENARIO_CONFIG plus COLOCATION_RUN_FILTER/COLOCATION_RUN_MATRIX
 # cover single-run and custom scenario reruns.
 #
-# The default workload network mode is Packet over DPDK AF_PACKET so the
-# benchmarked LC/TPC-H guest apps use the same guest-owned TCP/IP path as the
-# Packet networking harness. Set COLOCATION_NET_MODE=host-socket to run the legacy
-# host socket proxy for explicit compatibility comparisons.
+# Workload networking is Packet over DPDK AF_PACKET so the benchmarked
+# LC/TPC-H guest apps use the same guest-owned TCP/IP path as the Packet
+# networking harness.
 #
 # Usage:
 #   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full]
@@ -33,9 +32,6 @@
 # Optional:
 #   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-scenario.sh large-phase-query
 #             runs only one matrix cell. Accepted separator is ":" or "-".
-#
-#   COLOCATION_NET_MODE=host-socket scripts/run-colocation-scenario.sh large-phase-query
-#             runs the legacy HostSocket backend instead of Packet.
 #
 #   COLOCATION_KFLUX_TEST_MODE=0 scripts/run-colocation-scenario.sh memcached-short
 #             uses the already-built production kFlux module. The default is 1
@@ -195,15 +191,8 @@ if [[ ! "$COLOCATION_BOUNDED_CORES" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 COLOCATION_NET_MODE="${COLOCATION_NET_MODE:-packet}"
-case "$COLOCATION_NET_MODE" in
-  packet|host-socket|host_socket) ;;
-  *)
-    echo "${LOG_PREFIX} ERROR: COLOCATION_NET_MODE must be 'packet' or 'host-socket', got '$COLOCATION_NET_MODE'" >&2
-    exit 2
-    ;;
-esac
-if [[ "$COLOCATION_NET_MODE" == "host_socket" ]]; then
-  COLOCATION_NET_MODE="host-socket"
+if [[ "$COLOCATION_NET_MODE" != "packet" ]]; then
+  die "COLOCATION_NET_MODE must be 'packet'; HostSocket is deprecated"
 fi
 
 COLOCATION_PACKET_HOST_IFACE="${COLOCATION_PACKET_HOST_IFACE:-hf-col-host}"
@@ -490,7 +479,7 @@ stop_fluxion_socket_processes() {
 }
 
 stop_fluxion() {
-  local pid="${1:-$FLUXION_PID}"
+  local pid="$FLUXION_PID"
   if [[ "$pid" -gt 0 ]] && pid_exists "$pid"; then
     terminate_pid "$pid"
     # Give it 3 s to drain; SIGKILL if it lingers.
@@ -572,6 +561,7 @@ PY
   fi
 }
 
+# shellcheck disable=SC2317
 cleanup() {
   local exit_code=$?
   stop_fluxion
@@ -585,7 +575,8 @@ cleanup() {
     fi
   fi
   if [[ "$exit_code" -ne 0 ]] && [[ -n "$SOCKET_DIR" ]] && [[ -d "$SOCKET_DIR" ]]; then
-    local preserve_dir="${REPO_ROOT}/results/fluxion-jsonl-$(date +%Y%m%dT%H%M%SZ)"
+    local preserve_dir
+    preserve_dir="${REPO_ROOT}/results/fluxion-jsonl-$(date +%Y%m%dT%H%M%SZ)"
     mkdir -p "$preserve_dir"
     cp "$SOCKET_DIR"/*.jsonl "$preserve_dir"/ 2>/dev/null || true
     cp "$SOCKET_DIR"/*.log "$preserve_dir"/ 2>/dev/null || true
@@ -695,19 +686,15 @@ fi
 
 # ── 3. build host binaries + pre-build guest ELFs ─────────────────────
 echo "[colocation-scenario] building fluxion daemon + hf-ctl (release)..."
-if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
-  PKG_CONFIG_PATH_FOR_DPDK="$(resolve_dpdk_pkg_config_path)"
-  export PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_DPDK"
-  DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
-  if [[ -n "$DPDK_LIB_DIR" ]]; then
-    export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-  fi
-  setup_packet_links
-  ( cd hyperflux && PKG_CONFIG_PATH="$PKG_CONFIG_PATH" cargo build --release -p fluxion --features dpdk-net ) >/dev/null
-  ( cd hyperflux && cargo build --release -p hf-ctl ) >/dev/null
-else
-  ( cd hyperflux && cargo build --release -p fluxion -p hf-ctl ) >/dev/null
+PKG_CONFIG_PATH_FOR_DPDK="$(resolve_dpdk_pkg_config_path)"
+export PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_DPDK"
+DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
+if [[ -n "$DPDK_LIB_DIR" ]]; then
+  export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
+setup_packet_links
+( cd hyperflux && PKG_CONFIG_PATH="$PKG_CONFIG_PATH" cargo build --release -p fluxion --features dpdk-net ) >/dev/null
+( cd hyperflux && cargo build --release -p hf-ctl ) >/dev/null
 
 echo "[colocation-scenario] building colocation-runner + colocation-evaluate (release)..."
 cargo build --manifest-path eval/scenarios/Cargo.toml --release >/dev/null
@@ -783,21 +770,15 @@ run_one() {
   if [[ -n "${COLOCATION_NET_CORE:-}" ]]; then
     fluxion_cmd+=(--net-core "$COLOCATION_NET_CORE")
   fi
-  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
-    fluxion_cmd+=(--dpdk-af-packet-iface "$COLOCATION_PACKET_DPDK_IFACE")
+  fluxion_cmd+=(--dpdk-af-packet-iface "$COLOCATION_PACKET_DPDK_IFACE")
+  local -a packet_env=(
+    "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}"
+    "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
+  )
+  if [[ -n "${HF_DISABLE_WARM_POOL:-}" ]]; then
+    packet_env+=("HF_DISABLE_WARM_POOL=${HF_DISABLE_WARM_POOL}")
   fi
-  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
-    local -a packet_env=(
-      "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}"
-      "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
-    )
-    if [[ -n "${HF_DISABLE_WARM_POOL:-}" ]]; then
-      packet_env+=("HF_DISABLE_WARM_POOL=${HF_DISABLE_WARM_POOL}")
-    fi
-    run_root env "${packet_env[@]}" "${fluxion_cmd[@]}" >"$fluxion_log" 2>&1 &
-  else
-    "${fluxion_cmd[@]}" >"$fluxion_log" 2>&1 &
-  fi
+  run_root env "${packet_env[@]}" "${fluxion_cmd[@]}" >"$fluxion_log" 2>&1 &
   FLUXION_PID=$!
 
   # Wait for the socket to appear (10 s budget).
@@ -838,11 +819,7 @@ run_one() {
   if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
     runner_cmd+=(--fluxion-allowed-cores "$FLUXION_ALLOWED_CORES")
   fi
-  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
-    runner_cmd+=(--net-mode packet --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
-  else
-    runner_cmd+=(--net-mode host-socket)
-  fi
+  runner_cmd+=(--net-mode packet --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
   if [[ -n "$COLOCATION_SNAPSHOT_ROOT" ]]; then
     runner_cmd+=(--snapshot-root "$COLOCATION_SNAPSHOT_ROOT")
   fi

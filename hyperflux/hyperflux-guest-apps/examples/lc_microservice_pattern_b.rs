@@ -140,8 +140,8 @@ const WORKER_POLL_MS: u64 = 10;
 const READER_HANDOFF_YIELDS: usize = 4;
 
 /// Drain completed connection-reader handles when the pending vec reaches
-/// this size. Draining must be nonblocking because the legacy HostSocket
-/// path can deliver EOF after the reader has already sent its final reply.
+/// this size. Draining must be nonblocking because legacy proxy paths can
+/// deliver EOF after the reader has already sent its final reply.
 const READER_DRAIN_THRESHOLD: usize = 64;
 
 fn drain_finished_reader_handles(handles: &mut Vec<JoinHandle>) {
@@ -513,7 +513,7 @@ fn main() {
     // Shared shutdown flag: set by any reader that observes the
     // `iterations == 0` sentinel. The accept loop yields to spawned readers
     // before checking it again, so a sentinel connection can shut the app down
-    // without a HostSocket-era polling loop.
+    // without a legacy proxy-era polling loop.
     let shutdown: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
     // Accept loop on main uThread (vCPU 0). Spawns one long-lived
@@ -563,7 +563,7 @@ fn main() {
     if shutdown.load(Ordering::Relaxed) {
         // The shutdown sentinel is sent only after host drivers have read all
         // expected replies. Detach idle readers still waiting for EOF so
-        // HostSocket close latency cannot strand VM teardown.
+        // network close latency cannot strand VM teardown.
         for handle in reader_handles {
             handle.detach();
         }

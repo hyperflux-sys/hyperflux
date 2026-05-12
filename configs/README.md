@@ -11,4 +11,7 @@ Paths inside checked-in TOMLs are resolved relative to the TOML file's own
 directory by `hf-ctl run --config`. CLI path arguments still use normal
 shell/current-working-directory semantics.
 
+Networking defaults to disabled. Any networked HyperFlux workload config should
+include an explicit Packet `[net]` block with IPv4/netmask/gateway/MAC identity.
+
 Keep generated benchmark outputs under `results/`, not here.

@@ -40,11 +40,9 @@ impl std::fmt::Display for PriorityArg {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum NetModeArg {
-    #[default]
-    #[value(alias = "host-socket")]
-    HostSocket,
+    Disabled,
     Packet,
 }
 
@@ -129,15 +127,21 @@ fn parse_attach_dir_arg(value: &str) -> Result<config::AttachedDirSpec, String> 
 }
 
 fn build_net_json(
-    mode: NetModeArg,
+    mode: Option<NetModeArg>,
     ipv4: Option<&str>,
     netmask: Option<&str>,
     gateway: Option<&str>,
     mac: Option<&str>,
     mtu: u16,
 ) -> serde_json::Value {
+    let has_net_fields = ipv4.is_some() || netmask.is_some() || gateway.is_some() || mac.is_some();
+    let mode = mode.unwrap_or(if has_net_fields {
+        NetModeArg::Packet
+    } else {
+        NetModeArg::Disabled
+    });
     match mode {
-        NetModeArg::HostSocket => serde_json::Value::Null,
+        NetModeArg::Disabled => serde_json::Value::Null,
         NetModeArg::Packet => json!({
             "mode": "packet",
             "ipv4": require_ipv4("net-ipv4", ipv4),
@@ -146,6 +150,55 @@ fn build_net_json(
             "mac": require_mac("net-mac", mac),
             "mtu": mtu,
         }),
+    }
+}
+
+fn net_spec_from_cli(
+    mode: Option<NetModeArg>,
+    ipv4: Option<&str>,
+    netmask: Option<&str>,
+    gateway: Option<&str>,
+    mac: Option<&str>,
+    mtu: u16,
+) -> Option<config::NetSpec> {
+    let has_net_fields = ipv4.is_some() || netmask.is_some() || gateway.is_some() || mac.is_some();
+    let mode = match mode {
+        Some(mode) => mode,
+        None if has_net_fields => NetModeArg::Packet,
+        None => return None,
+    };
+    let mode = match mode {
+        NetModeArg::Disabled => "disabled",
+        NetModeArg::Packet => "packet",
+    };
+    Some(config::NetSpec {
+        mode: mode.to_string(),
+        ipv4: ipv4.map(str::to_string),
+        netmask: netmask.map(str::to_string),
+        gateway: gateway.map(str::to_string),
+        mac: mac.map(str::to_string),
+        mtu,
+    })
+}
+
+fn build_config_net_json(net: Option<&config::NetSpec>) -> serde_json::Value {
+    let Some(net) = net else {
+        return serde_json::Value::Null;
+    };
+    match net.mode.as_str() {
+        "disabled" => serde_json::Value::Null,
+        "packet" => build_net_json(
+            Some(NetModeArg::Packet),
+            net.ipv4.as_deref(),
+            net.netmask.as_deref(),
+            net.gateway.as_deref(),
+            net.mac.as_deref(),
+            net.mtu,
+        ),
+        other => {
+            eprintln!("Error: invalid net.mode '{other}'");
+            process::exit(2);
+        }
     }
 }
 
@@ -178,8 +231,8 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         guaranteed_cores: usize,
         /// Guest networking mode.
-        #[arg(long, value_enum, default_value_t = NetModeArg::HostSocket)]
-        net_mode: NetModeArg,
+        #[arg(long, value_enum)]
+        net_mode: Option<NetModeArg>,
         /// Static guest IPv4 address for packet mode, e.g. 10.10.0.2.
         #[arg(long)]
         net_ipv4: Option<String>,
@@ -288,6 +341,24 @@ enum Command {
         /// Host directory exposed to the guest as LABEL. May be repeated.
         #[arg(long = "attach-dir", value_name = "LABEL=PATH", value_parser = parse_attach_dir_arg)]
         attached_dirs: Vec<config::AttachedDirSpec>,
+        /// Guest networking mode override.
+        #[arg(long, value_enum)]
+        net_mode: Option<NetModeArg>,
+        /// Static guest IPv4 address for packet mode, e.g. 10.77.0.40.
+        #[arg(long)]
+        net_ipv4: Option<String>,
+        /// Static guest IPv4 netmask for packet mode, e.g. 255.255.255.0.
+        #[arg(long)]
+        net_netmask: Option<String>,
+        /// Static guest default gateway for packet mode.
+        #[arg(long)]
+        net_gateway: Option<String>,
+        /// Static guest MAC for packet mode, e.g. 02:00:00:00:77:28.
+        #[arg(long)]
+        net_mac: Option<String>,
+        /// Guest IP MTU for packet mode.
+        #[arg(long, default_value_t = 1500)]
+        net_mtu: u16,
     },
 }
 
@@ -381,6 +452,12 @@ fn main() {
         priority,
         guaranteed_cores,
         attached_dirs,
+        net_mode,
+        net_ipv4,
+        net_netmask,
+        net_gateway,
+        net_mac,
+        net_mtu,
     } = &cli.command
     {
         let attached_dirs = (!attached_dirs.is_empty()).then_some(attached_dirs.as_slice());
@@ -393,6 +470,14 @@ fn main() {
             priority.as_ref(),
             *guaranteed_cores,
             attached_dirs,
+            net_spec_from_cli(
+                *net_mode,
+                net_ipv4.as_deref(),
+                net_netmask.as_deref(),
+                net_gateway.as_deref(),
+                net_mac.as_deref(),
+                *net_mtu,
+            ),
         );
         return;
     }
@@ -591,13 +676,15 @@ fn handle_run(
     priority: Option<&PriorityArg>,
     guaranteed_cores: Option<usize>,
     attached_dirs: Option<&[config::AttachedDirSpec]>,
+    net: Option<config::NetSpec>,
 ) {
     let has_cli_overrides = max_cores.is_some()
         || memory.is_some()
         || elf.is_some()
         || priority.is_some()
         || guaranteed_cores.is_some()
-        || attached_dirs.is_some();
+        || attached_dirs.is_some()
+        || net.is_some();
 
     let specs = if let Some(path) = config_path {
         let mut specs = match config::load_config(path) {
@@ -625,6 +712,7 @@ fn handle_run(
                 priority.map(|p| p.to_string()).as_deref(),
                 guaranteed_cores,
                 attached_dirs.map(|dirs| dirs.to_vec()),
+                net.clone(),
             );
         }
 
@@ -663,6 +751,7 @@ fn handle_run(
             priority: pri,
             guaranteed_cores: guaranteed_cores.unwrap_or(0),
             attached_dirs: attached_dirs.map(|dirs| dirs.to_vec()).unwrap_or_default(),
+            net,
         }]
     };
 
@@ -678,6 +767,7 @@ fn handle_run(
             "memory_mb": spec.memory,
             "priority": spec.priority,
             "guaranteed_cores": spec.guaranteed_cores,
+            "net": build_config_net_json(spec.net.as_ref()),
         });
 
         let response = send_command(socket_path, &create_json);

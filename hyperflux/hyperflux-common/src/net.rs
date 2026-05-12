@@ -5,8 +5,8 @@
 //!
 //! - one command ring (guest -> host)
 //! - one completion ring (host -> guest)
-//! - one TX descriptor ring (guest -> host) for HostSocket
-//! - one RX descriptor ring (host -> guest) for HostSocket
+//! - one legacy TX descriptor ring (guest -> host)
+//! - one legacy RX descriptor ring (host -> guest)
 //! - one host-owned connection table
 //! - one packet-device config block
 //! - one packet-device status block
@@ -15,8 +15,8 @@
 //! - one shared packet arena with fixed-size buffer slots
 //!
 //! `Packet` is the primary Caladan-style path: FluxOS owns TCP/IP state and
-//! the host moves complete Ethernet frames. `HostSocket` remains as a small
-//! host-socket backend for fast local tests and development.
+//! the host moves complete Ethernet frames. New code should either configure
+//! `Packet` explicitly or leave networking disabled.
 
 // ── Memory region constants ──────────────────────────────────────────────
 
@@ -31,7 +31,7 @@ pub const NET_REGION_BASE: u64 = 0x02E0_0000;
 pub const NET_REGION_MAX_SIZE: u64 = 0x0120_0000;
 
 /// Minimum dynamic net tail reservation. This keeps the tail hugepage-aligned
-/// and leaves enough room for HostSocket descriptor rings plus Packet metadata.
+/// and leaves enough room for legacy descriptor rings plus Packet metadata.
 pub const NET_REGION_MIN_SIZE: u64 = 0x0020_0000;
 
 /// Compatibility alias for callers that still need the architectural maximum.
@@ -302,7 +302,7 @@ impl NetRegionHeader {
     }
 
     pub const fn new() -> Self {
-        Self::new_with_mode(NetMode::HostSocket)
+        Self::new_with_mode(NetMode::Disabled)
     }
 
     pub fn mode(&self) -> NetMode {
@@ -404,6 +404,20 @@ pub struct NetDeviceConfig {
 }
 
 impl NetDeviceConfig {
+    pub const fn disabled() -> Self {
+        Self {
+            mode: NetMode::Disabled as u8,
+            mac: [0u8; 6],
+            _pad0: 0,
+            ipv4: 0,
+            netmask: 0,
+            gateway: 0,
+            mtu: NET_DEFAULT_MTU,
+            flags: 0,
+            _reserved: [0u8; 36],
+        }
+    }
+
     pub const fn host_socket() -> Self {
         Self {
             mode: NetMode::HostSocket as u8,
@@ -439,7 +453,7 @@ impl NetDeviceConfig {
 
 impl Default for NetDeviceConfig {
     fn default() -> Self {
-        Self::host_socket()
+        Self::disabled()
     }
 }
 
@@ -465,7 +479,7 @@ pub struct NetDeviceStatus {
     /// Packet-mode TX frames published without an I/O-port doorbell.
     pub tx_doorbells_suppressed: u64,
     /// Packet-mode TX doorbells observed by the host. Should stay zero on the
-    /// polled Packet path; HostSocket still uses the doorbell port.
+    /// polled Packet path; the legacy host-socket path used this port.
     pub tx_doorbells: u64,
     pub _reserved: [u8; 24],
 }
@@ -1300,7 +1314,7 @@ mod tests {
     fn test_region_header_defaults() {
         let header = NetRegionHeader::new();
         assert_eq!(header.abi_version, NET_ABI_VERSION);
-        assert_eq!(header.mode(), NetMode::HostSocket);
+        assert_eq!(header.mode(), NetMode::Disabled);
         assert_eq!(header.queue_shards as u32, NET_QUEUE_SHARDS);
         assert_eq!(header.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
         assert_eq!(header.packet_slot_count, packet_slot_count_for_lanes(1));
@@ -1496,9 +1510,9 @@ mod tests {
     }
 
     #[test]
-    fn test_device_config_defaults_to_host_socket() {
+    fn test_device_config_defaults_to_disabled() {
         let config = NetDeviceConfig::default();
-        assert_eq!(config.mode(), NetMode::HostSocket);
+        assert_eq!(config.mode(), NetMode::Disabled);
         assert_eq!(config.mtu, NET_DEFAULT_MTU);
     }
 

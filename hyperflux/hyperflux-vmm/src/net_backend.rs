@@ -541,7 +541,7 @@ pub struct PacketQueuePressureSnapshot {
     pub tx_oldest_busy_since_tsc: Option<u64>,
 }
 
-/// Passive per-VM net-region view plus host socket state.
+/// Passive per-VM net-region view plus legacy connection state.
 pub struct NetBackend {
     mode: VmNetMode,
     device_config: VmNetConfig,
@@ -691,6 +691,7 @@ impl NetBackend {
                 self.device_status_ptr(),
                 NetDeviceStatus::new(
                     match self.mode {
+                        VmNetMode::Disabled => NetDeviceState::Down,
                         VmNetMode::HostSocket => NetDeviceState::Ready,
                         VmNetMode::Packet => NetDeviceState::LinkUp,
                     },
@@ -724,6 +725,7 @@ impl NetBackend {
 
     fn shared_device_config(&self) -> NetDeviceConfig {
         match self.mode {
+            VmNetMode::Disabled => NetDeviceConfig::disabled(),
             VmNetMode::HostSocket => NetDeviceConfig::host_socket(),
             VmNetMode::Packet => NetDeviceConfig::packet(
                 self.device_config.mac,
@@ -1388,7 +1390,7 @@ impl NetBackend {
         // Intentionally no-op. The net ABI identifies packets only by conn_id,
         // with no generation/epoch. Reusing an id within one VM lifetime can
         // route a late TX descriptor from an old guest TcpStream into a new
-        // host socket with the same id.
+        // host-owned connection with the same id.
     }
 
     fn set_conn_entry(
@@ -2373,6 +2375,10 @@ mod tests {
         VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2])
     }
 
+    fn host_socket_net_config() -> VmNetConfig {
+        VmNetConfig::host_socket()
+    }
+
     fn packet_lane(backend: &NetBackend, lane: usize) -> NetPacketLane {
         backend
             .packet_lane_meta(lane)
@@ -2395,6 +2401,7 @@ mod tests {
         init_region(mem.as_mut_ptr());
         let backend = NetBackend::new(mem.as_mut_ptr(), mem.len() as u64);
         assert_eq!(backend.active_connections(), 0);
+        assert_eq!(backend.net_mode(), VmNetMode::Disabled);
     }
 
     #[test]
@@ -2859,7 +2866,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
 
         let cmd_ring = unsafe {
             &mut *(ptr.add((NET_REGION_BASE + NET_COMMAND_RING_OFFSET) as usize)
@@ -2906,7 +2914,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
         backend.process_connect(NetCommand {
             seq: 1,
             kind: NetCmdKind::Connect as u8,
@@ -2965,7 +2974,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
         backend.process_connect(NetCommand {
             seq: 1,
             kind: NetCmdKind::Connect as u8,
@@ -3017,7 +3027,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
         backend.process_connect(NetCommand {
             seq: 1,
             kind: NetCmdKind::Connect as u8,
@@ -3085,7 +3096,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
 
         backend.process_connect(NetCommand {
             seq: 1,
@@ -3197,7 +3209,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
         backend.process_connect(NetCommand {
             seq: 1,
             kind: NetCmdKind::Connect as u8,
@@ -3365,7 +3378,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
         backend.process_connect(NetCommand {
             seq: 1,
             kind: NetCmdKind::Connect as u8,
@@ -3496,7 +3510,8 @@ mod tests {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
         let ptr = mem.as_mut_ptr();
-        let mut backend = NetBackend::new(ptr, mem.len() as u64);
+        let mut backend =
+            NetBackend::new_with_config(ptr, mem.len() as u64, host_socket_net_config());
         backend.process_connect(NetCommand {
             seq: 1,
             kind: NetCmdKind::Connect as u8,
@@ -3636,9 +3651,10 @@ mod tests {
         let (handle, join) = spawn_net_reactor("test-net-reactor", None).unwrap();
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
-        let backend = Arc::new(Mutex::new(NetBackend::new(
+        let backend = Arc::new(Mutex::new(NetBackend::new_with_config(
             mem.as_mut_ptr(),
             mem.len() as u64,
+            host_socket_net_config(),
         )));
         handle.register_vm(7, backend, None);
         handle.unregister_vm(7);
@@ -3650,7 +3666,11 @@ mod tests {
     fn test_listener_ready_reports_delivery_for_queued_accept() {
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
-        let mut backend = NetBackend::new(mem.as_mut_ptr(), mem.len() as u64);
+        let mut backend = NetBackend::new_with_config(
+            mem.as_mut_ptr(),
+            mem.len() as u64,
+            host_socket_net_config(),
+        );
 
         let mut bind = NetCommand::new(NetCmdKind::Bind, 1);
         bind.local_port = 0;
@@ -3692,9 +3712,10 @@ mod tests {
 
         let mut mem = AlignedMem::new();
         init_region(mem.as_mut_ptr());
-        let backend = Arc::new(Mutex::new(NetBackend::new(
+        let backend = Arc::new(Mutex::new(NetBackend::new_with_config(
             mem.as_mut_ptr(),
             mem.len() as u64,
+            host_socket_net_config(),
         )));
         backend.lock().unwrap().process_connect(NetCommand {
             seq: 1,

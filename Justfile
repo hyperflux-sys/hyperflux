@@ -211,7 +211,7 @@ test-fluxion-lazy-mem-live:
 test-packet-live:
   {{ workspace_dir }}/scripts/run-packet-af-packet-live.sh
 
-# Run a short non-root Packet networking benchmark over HostSocket + same-host Packet.
+# Run a short non-root Packet networking benchmark over same-host Packet.
 bench-packet-smoke:
   {{ repo_root }}/eval/run.sh packet-net smoke host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all --smoke
 
@@ -219,7 +219,7 @@ bench-packet-smoke:
 bench-packet-repeat repeat="3":
   {{ repo_root }}/eval/run.sh packet-net smoke-repeat host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all --smoke --repeat {{ repeat }}
 
-# Run the full non-root Packet networking benchmark over HostSocket + same-host Packet.
+# Run the full non-root Packet networking benchmark over same-host Packet.
 bench-packet:
   {{ repo_root }}/eval/run.sh packet-net full host-packet -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode all
 
@@ -381,8 +381,7 @@ test-colocation-short:
 # ---------- Colocation External-Daemon Scenarios ----------
 
 # Colocation scenario runner against a real fluxion + kflux stack.
-# Defaults to Packet networking over AF_PACKET for workload VMs; set
-# COLOCATION_NET_MODE=host-socket for the legacy proxy path.
+# Uses Packet networking over AF_PACKET for workload VMs.
 #
 # Wraps `scripts/run-colocation-scenario.sh`. Default variant is `short`
 # (4 × 30 s ≈ 4 min). Use `just run-colocation full` for the
@@ -395,7 +394,3 @@ test-colocation-short:
 #      kflux/fluxion state).
 run-colocation variant="short":
   {{ repo_root }}/scripts/run-colocation-scenario.sh {{ variant }}
-
-# Run colocation through the legacy HostSocket proxy for explicit ablations.
-run-colocation-host-socket variant="short":
-  COLOCATION_NET_MODE=host-socket {{ repo_root }}/scripts/run-colocation-scenario.sh {{ variant }}

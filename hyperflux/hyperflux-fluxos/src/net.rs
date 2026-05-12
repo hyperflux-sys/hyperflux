@@ -9,7 +9,7 @@
 //!
 //! Packet mode uses smoltcp plus Caladan-style readiness waits: blocking TCP
 //! operations park guest uThreads on per-socket events, while `try_*` calls poll
-//! once and return without parking. HostSocket remains the legacy proxy path.
+//! once and return without parking. New benchmark workloads should use Packet.
 
 extern crate alloc;
 
@@ -1756,6 +1756,11 @@ fn packet_mode_active() -> bool {
 }
 
 #[inline]
+fn host_socket_mode_active() -> bool {
+    active_net_mode() == NetMode::HostSocket
+}
+
+#[inline]
 fn region_header() -> *mut NetRegionHeader {
     (net_base() + NET_REGION_HEADER_OFFSET) as *mut NetRegionHeader
 }
@@ -2680,6 +2685,9 @@ impl TcpStream {
         if packet_mode_active() {
             return packet_connect(addr);
         }
+        if !host_socket_mode_active() {
+            return Err(NetError::NetworkUnreachable);
+        }
         let completion = issue_command_blocking(|seq| {
             let mut cmd = NetCommand::new(NetCmdKind::Connect, seq);
             cmd.remote_ip = addr.ip().into_u32();
@@ -2885,6 +2893,9 @@ impl TcpListener {
     pub fn bind(port: u16, backlog: u32) -> Result<Self, NetError> {
         if packet_mode_active() {
             return packet_listener_bind(port, backlog);
+        }
+        if !host_socket_mode_active() {
+            return Err(NetError::NetworkUnreachable);
         }
         let bind_completion = issue_command_blocking(|seq| {
             let mut cmd = NetCommand::new(NetCmdKind::Bind, seq);
@@ -3378,10 +3389,9 @@ pub fn init_net(base: u64, size: u64) {
     NET_SIZE.store(size, Ordering::Release);
     let packet_config = packet_config_from_boot_env();
     PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
-    let mode = if packet_config.is_some() {
-        NetMode::Packet
-    } else {
-        NetMode::HostSocket
+    let mode = match packet_config.is_some() {
+        true => NetMode::Packet,
+        false => NetMode::Disabled,
     };
     NET_MODE.store(mode as u8, Ordering::Release);
 
@@ -3416,10 +3426,10 @@ pub fn init_net(base: u64, size: u64) {
                 NetDeviceStatus::new(NetDeviceState::LinkUp, config.mtu),
             );
         } else {
-            ptr::write_volatile(device_config_ptr(), NetDeviceConfig::host_socket());
+            ptr::write_volatile(device_config_ptr(), NetDeviceConfig::disabled());
             ptr::write_volatile(
                 device_status_ptr(),
-                NetDeviceStatus::new(NetDeviceState::Ready, NET_DEFAULT_MTU),
+                NetDeviceStatus::new(NetDeviceState::Down, NET_DEFAULT_MTU),
             );
         }
         ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());

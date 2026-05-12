@@ -14,6 +14,10 @@ fn default_priority() -> String {
     "best-effort".to_string()
 }
 
+fn default_net_mtu() -> u16 {
+    1500
+}
+
 /// A single VM specification from a TOML config file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +31,8 @@ pub struct VmSpec {
     pub guaranteed_cores: usize,
     #[serde(default)]
     pub attached_dirs: Vec<AttachedDirSpec>,
+    #[serde(default)]
+    pub net: Option<NetSpec>,
 }
 
 /// Host directory exposed to the guest through Fluxion's attached_dir subsystem.
@@ -35,6 +41,24 @@ pub struct VmSpec {
 pub struct AttachedDirSpec {
     pub label: String,
     pub host_path: PathBuf,
+}
+
+/// Guest network identity for Packet mode.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NetSpec {
+    #[serde(default = "default_net_mode")]
+    pub mode: String,
+    pub ipv4: Option<String>,
+    pub netmask: Option<String>,
+    pub gateway: Option<String>,
+    pub mac: Option<String>,
+    #[serde(default = "default_net_mtu")]
+    pub mtu: u16,
+}
+
+fn default_net_mode() -> String {
+    "packet".to_string()
 }
 
 /// Multi-VM config wrapper.
@@ -99,6 +123,27 @@ fn normalize_priority(input: &str) -> Result<String, String> {
     }
 }
 
+fn normalize_net_mode(input: &str) -> Result<String, String> {
+    match input {
+        "packet" => Ok("packet".to_string()),
+        "disabled" | "none" | "off" => Ok("disabled".to_string()),
+        "host-socket" | "host_socket" => {
+            Err("host-socket networking is deprecated; use 'packet' or 'disabled'".to_string())
+        }
+        other => Err(format!(
+            "invalid net.mode '{}': expected 'packet' or 'disabled'",
+            other
+        )),
+    }
+}
+
+fn normalize_net(spec: &mut VmSpec) -> Result<(), String> {
+    if let Some(net) = &mut spec.net {
+        net.mode = normalize_net_mode(&net.mode)?;
+    }
+    Ok(())
+}
+
 /// Parse TOML content into VM specifications.
 fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
     // Try multi-VM format first (has [[vm]] array)
@@ -109,6 +154,7 @@ fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
         let mut specs = multi.vm;
         for spec in &mut specs {
             spec.priority = normalize_priority(&spec.priority)?;
+            normalize_net(spec)?;
         }
         return Ok(specs);
     }
@@ -117,6 +163,7 @@ fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
     let mut spec: VmSpec =
         toml::from_str(content).map_err(|e| format!("failed to parse TOML config: {e}"))?;
     spec.priority = normalize_priority(&spec.priority)?;
+    normalize_net(&mut spec)?;
     Ok(vec![spec])
 }
 
@@ -129,6 +176,7 @@ pub fn merge_cli_overrides(
     priority: Option<&str>,
     guaranteed_cores: Option<usize>,
     attached_dirs: Option<Vec<AttachedDirSpec>>,
+    net: Option<NetSpec>,
 ) {
     if let Some(mc) = max_cores {
         spec.max_cores = mc;
@@ -147,6 +195,9 @@ pub fn merge_cli_overrides(
     }
     if let Some(dirs) = attached_dirs {
         spec.attached_dirs = dirs;
+    }
+    if let Some(net) = net {
+        spec.net = Some(net);
     }
 }
 
@@ -170,6 +221,7 @@ guaranteed_cores = 1
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
         assert!(specs[0].attached_dirs.is_empty());
+        assert!(specs[0].net.is_none());
     }
 
     #[test]
@@ -226,6 +278,7 @@ elf = "app"
             priority: "best-effort".to_string(),
             guaranteed_cores: 0,
             attached_dirs: Vec::new(),
+            net: None,
         };
         let attached_dirs = vec![AttachedDirSpec {
             label: "config".to_string(),
@@ -240,6 +293,7 @@ elf = "app"
             Some("latency-critical"),
             Some(1),
             Some(attached_dirs.clone()),
+            None,
         );
 
         assert_eq!(spec.max_cores, 4);
@@ -248,6 +302,43 @@ elf = "app"
         assert_eq!(spec.priority, "latency-critical"); // merge_cli_overrides passes through raw value
         assert_eq!(spec.guaranteed_cores, 1);
         assert_eq!(spec.attached_dirs, attached_dirs);
+        assert!(spec.net.is_none());
+    }
+
+    #[test]
+    fn test_parse_packet_net_config() {
+        let toml = r#"
+max_cores = 4
+memory = 256
+elf = "app"
+
+[net]
+mode = "packet"
+ipv4 = "10.77.0.40"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:28"
+"#;
+        let specs = parse_config(toml).expect("parse net config");
+        let net = specs[0].net.as_ref().expect("net");
+        assert_eq!(net.mode, "packet");
+        assert_eq!(net.ipv4.as_deref(), Some("10.77.0.40"));
+        assert_eq!(net.mac.as_deref(), Some("02:00:00:00:77:28"));
+        assert_eq!(net.mtu, 1500);
+    }
+
+    #[test]
+    fn test_parse_rejects_host_socket_net_config() {
+        let toml = r#"
+max_cores = 1
+memory = 64
+elf = "app"
+
+[net]
+mode = "host-socket"
+"#;
+        let err = parse_config(toml).expect_err("host socket rejected");
+        assert!(err.contains("deprecated"), "unexpected error: {err}");
     }
 
     #[test]
