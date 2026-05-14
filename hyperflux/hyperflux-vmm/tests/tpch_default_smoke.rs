@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-host-socket-tests")]
+
 //! TPC-H default-mode smoke regression.
 //!
 //! Boots `tpch_q1` then `tpch_q6` under default FluxOS scheduling (forced

@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-host-socket-tests")]
+
 //! TPC-H self-loop (Mode B) cooperative-only smoke regression.
 //!
 //! Boots `tpch_q1_selfloop` under the `fluxion/cooperative-only` feature

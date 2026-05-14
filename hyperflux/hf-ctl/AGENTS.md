@@ -44,8 +44,8 @@ hf-ctl run --config configs/hyperflux/single-vm.toml --max-cores 8
 hf-ctl create --max-cores 4 --memory 64
 # Output: vm_id (e.g., "0")
 
-# Create with explicit scheduling policy
-hf-ctl create --max-cores 4 --memory 64 --guaranteed-cores 1
+# Create with explicit scheduling policy and a Caladan-style spin floor
+hf-ctl create --max-cores 4 --memory 64 --guaranteed-cores 1 --spinning-vcpus 1
 
 # Create a Packet-networked VM
 hf-ctl create --max-cores 4 --memory 64 \
@@ -82,6 +82,7 @@ memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
+spinning_vcpus = 1
 attached_dirs = [{ label = "config", host_path = "/tmp/guest-config" }]
 
 [net]
@@ -100,6 +101,7 @@ memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
+spinning_vcpus = 1
 attached_dirs = [{ label = "config", host_path = "/tmp/vm0-config" }]
 
 [[vm]]
@@ -119,6 +121,7 @@ Networking defaults to disabled. Networked benchmark VMs must specify Packet ide
 `create` and `run` scheduling flags:
 - `--max-cores`: total number of vCPUs (elastic ceiling). This is the canonical VM width parameter.
 - `--guaranteed-cores`: reservation/floor admitted at create time
+- `--spinning-vcpus`: guest resident-vCPU floor for voluntary idle yield only. Defaults to `0`; forced park/preemption still wins.
 
 Startup is scheduler-owned: `boot` arms the VM, then Fluxion admits the first
 active vCPU through the normal allocator path.

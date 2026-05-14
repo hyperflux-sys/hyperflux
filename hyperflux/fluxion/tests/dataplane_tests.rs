@@ -2663,7 +2663,7 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
 
     let mut dataplane = test_dataplane_with_warm_pool(vec![0, 1], 32 * 1024 * 1024, 2);
 
-    let create = dataplane.cmd_create(2, 32, VmPriorityClass::BestEffort, 0, None);
+    let create = dataplane.cmd_create(2, 32, VmPriorityClass::BestEffort, 0, 0, None);
     assert!(create.success, "warm create failed: {:?}", create.message);
     assert_eq!(
         create.data.as_ref().and_then(|data| data["warm"].as_bool()),
@@ -3009,7 +3009,7 @@ fn test_faulted_vm_retains_assigned_core_until_reaped() {
 fn test_cmd_create_defaults_to_zero_guarantee() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0, None);
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 0, 0, None);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -3018,6 +3018,7 @@ fn test_cmd_create_defaults_to_zero_guarantee() {
     assert_eq!(vms.len(), 1);
     assert_eq!(vms[0]["priority"], "latency_critical");
     assert_eq!(vms[0]["guaranteed_cores"], 0);
+    assert_eq!(vms[0]["spinning_vcpus"], 0);
     assert_eq!(vms[0]["max_cores"], 2);
 }
 
@@ -3025,7 +3026,7 @@ fn test_cmd_create_defaults_to_zero_guarantee() {
 fn test_cmd_create_reports_guarantee_without_boot_core_fields() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 1, None);
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 1, 0, None);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let listed = dataplane.cmd_list();
@@ -3039,11 +3040,40 @@ fn test_cmd_create_reports_guarantee_without_boot_core_fields() {
 }
 
 #[test]
+fn test_cmd_create_reports_spinning_vcpus() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 0, 2, None);
+    assert!(response.success, "cmd_create failed: {:?}", response);
+    assert_eq!(response.data.as_ref().unwrap()["spinning_vcpus"], 2);
+
+    let listed = dataplane.cmd_list();
+    let data = listed.data.expect("list payload");
+    let vms = data.as_array().expect("vm list");
+    assert_eq!(vms.len(), 1);
+    assert_eq!(vms[0]["spinning_vcpus"], 2);
+}
+
+#[test]
+fn test_cmd_create_rejects_spinning_vcpus_above_max_cores() {
+    let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::BestEffort, 0, 3, None);
+    assert!(!response.success, "cmd_create should reject spin floor");
+    let message = response.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("spinning_vcpus"),
+        "unexpected error: {:?}",
+        response.message
+    );
+}
+
+#[test]
 fn test_cmd_create_records_startup_create_timestamps() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
     let before = hyperflux_vmm::host_tsc::host_tsc_now_fence();
 
-    let response = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, None);
+    let response = dataplane.cmd_create(1, 8, VmPriorityClass::BestEffort, 0, 0, None);
     assert!(response.success, "cmd_create failed: {:?}", response);
 
     let after = hyperflux_vmm::host_tsc::host_tsc_now_fence();
@@ -3144,7 +3174,7 @@ fn test_cmd_bench_metrics_includes_startup_breakdown_and_provenance() {
 fn test_cmd_create_allows_guarantee_without_boot_core_contract() {
     let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
 
-    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 2, None);
+    let response = dataplane.cmd_create(2, 8, VmPriorityClass::LatencyCritical, 2, 0, None);
 
     assert!(response.success, "cmd_create failed: {:?}", response);
     assert_eq!(dataplane.vms[0].scheduling().guaranteed_cores, 2);
@@ -3159,6 +3189,7 @@ fn test_cmd_create_rejects_invalid_memory_layout() {
         hyperflux_common::MAX_SUPPORTED_VCPUS + 1,
         64,
         VmPriorityClass::LatencyCritical,
+        0,
         0,
         None,
     );
@@ -4038,7 +4069,7 @@ fn test_cmd_boot_zero_guarantee_starts_boot_pending() {
     };
 
     let mut dataplane = test_dataplane(vec![7], Vec::new());
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, 0, None);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -4075,7 +4106,7 @@ fn test_cmd_boot_waits_for_scheduler_admission() {
     let mut dataplane = test_dataplane(vec![7], Vec::new());
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, 0, None);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let vm_id = create
@@ -4138,7 +4169,7 @@ fn test_cmd_boot_succeeds_when_capacity_is_unavailable() {
     let mut dataplane = test_dataplane(vec![7], vec![donor]);
     dataplane.next_vm_id = 1;
 
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, None);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::BestEffort, 0, 0, None);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(
@@ -4161,10 +4192,10 @@ fn test_cmd_boot_succeeds_when_capacity_is_unavailable() {
 fn test_cmd_create_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
     let mut dataplane = test_dataplane(vec![7], Vec::new());
 
-    let first = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1, None);
+    let first = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1, 0, None);
     assert!(first.success, "first cmd_create failed: {:?}", first);
 
-    let response = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1, None);
+    let response = dataplane.cmd_create(1, 8, VmPriorityClass::LatencyCritical, 1, 0, None);
     assert!(!response.success);
     assert!(
         response
@@ -4201,7 +4232,7 @@ fn test_cmd_boot_reserved_core_busy_becomes_startup_pending() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let create = dataplane.cmd_create(1, 32, VmPriorityClass::LatencyCritical, 1, None);
+    let create = dataplane.cmd_create(1, 32, VmPriorityClass::LatencyCritical, 1, 0, None);
     assert!(create.success, "cmd_create failed: {:?}", create);
 
     let response = dataplane.cmd_boot(
@@ -4226,7 +4257,7 @@ fn test_cmd_create_rejects_vcpus_exceeding_managed_cores() {
     // 4 managed cores — requesting 5 vCPUs must be rejected.
     let mut dataplane = test_dataplane(vec![2, 3, 4, 5], Vec::new());
 
-    let response = dataplane.cmd_create(5, 8, VmPriorityClass::BestEffort, 0, None);
+    let response = dataplane.cmd_create(5, 8, VmPriorityClass::BestEffort, 0, 0, None);
 
     assert!(
         !response.success,
@@ -4249,7 +4280,14 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
     let supported_max = hyperflux_common::MAX_SUPPORTED_VCPUS;
     let mut dataplane = test_dataplane((0..supported_max + 16).collect(), Vec::new());
 
-    let response = dataplane.cmd_create(supported_max + 1, 8, VmPriorityClass::BestEffort, 0, None);
+    let response = dataplane.cmd_create(
+        supported_max + 1,
+        8,
+        VmPriorityClass::BestEffort,
+        0,
+        0,
+        None,
+    );
 
     assert!(
         !response.success,

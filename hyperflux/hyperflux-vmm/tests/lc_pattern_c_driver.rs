@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-host-socket-tests")]
+
 //! Host-side smoke test for `lc_microservice_pattern_c`.
 //!
 //! Pattern C uses exactly four persistent connections. Each connection

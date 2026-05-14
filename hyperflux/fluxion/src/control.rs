@@ -38,6 +38,8 @@ pub enum ApiCommand {
         priority: VmPriorityClass,
         #[serde(default)]
         guaranteed_cores: usize,
+        #[serde(default)]
+        spinning_vcpus: usize,
         /// Optional static guest network identity. Omitted means networking is
         /// disabled; set `mode = "packet"` for guest-owned TCP/IP.
         #[serde(default)]
@@ -310,12 +312,14 @@ mod tests {
                 max_cores,
                 memory_mb,
                 priority,
+                spinning_vcpus,
                 net,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::BestEffort);
+                assert_eq!(spinning_vcpus, 0);
                 assert!(net.is_none());
             }
             _ => panic!("Expected Create command"),
@@ -331,12 +335,14 @@ mod tests {
                 max_cores,
                 memory_mb,
                 priority,
+                spinning_vcpus,
                 net,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
+                assert_eq!(spinning_vcpus, 0);
                 assert!(net.is_none());
             }
             _ => panic!("Expected Create command"),
@@ -353,13 +359,32 @@ mod tests {
                 memory_mb,
                 priority,
                 guaranteed_cores,
+                spinning_vcpus,
                 net,
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
                 assert_eq!(guaranteed_cores, 1);
+                assert_eq!(spinning_vcpus, 0);
                 assert!(net.is_none());
+            }
+            _ => panic!("Expected Create command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_create_command_with_spinning_vcpus() {
+        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"spinning_vcpus":2}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Create {
+                max_cores,
+                spinning_vcpus,
+                ..
+            } => {
+                assert_eq!(max_cores, 4);
+                assert_eq!(spinning_vcpus, 2);
             }
             _ => panic!("Expected Create command"),
         }

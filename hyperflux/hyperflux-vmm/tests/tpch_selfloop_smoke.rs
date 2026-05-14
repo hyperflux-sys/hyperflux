@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-host-socket-tests")]
+
 //! TPC-H self-loop (Mode B) smoke regression.
 //!
 //! Boots each self-loop guest binary (`tpch_q1_selfloop` and

@@ -230,6 +230,9 @@ enum Command {
         /// Hard floor of cores preserved for this VM after boot.
         #[arg(long, default_value_t = 0)]
         guaranteed_cores: usize,
+        /// Voluntary-yield spin floor for guest vCPU threads.
+        #[arg(long, default_value_t = 0)]
+        spinning_vcpus: usize,
         /// Guest networking mode.
         #[arg(long, value_enum)]
         net_mode: Option<NetModeArg>,
@@ -341,6 +344,9 @@ enum Command {
         /// Guaranteed cores floor (overrides config).
         #[arg(long)]
         guaranteed_cores: Option<usize>,
+        /// Voluntary-yield spin floor (overrides config).
+        #[arg(long)]
+        spinning_vcpus: Option<usize>,
         /// Host directory exposed to the guest as LABEL. May be repeated.
         #[arg(long = "attach-dir", value_name = "LABEL=PATH", value_parser = parse_attach_dir_arg)]
         attached_dirs: Vec<config::AttachedDirSpec>,
@@ -374,6 +380,7 @@ fn main() {
             memory,
             priority,
             guaranteed_cores,
+            spinning_vcpus,
             net_mode,
             net_ipv4,
             net_netmask,
@@ -395,6 +402,7 @@ fn main() {
                 "memory_mb": memory,
                 "priority": priority,
                 "guaranteed_cores": guaranteed_cores,
+                "spinning_vcpus": spinning_vcpus,
                 "net": net,
             })
         }
@@ -455,6 +463,7 @@ fn main() {
         env,
         priority,
         guaranteed_cores,
+        spinning_vcpus,
         attached_dirs,
         net_mode,
         net_ipv4,
@@ -479,6 +488,7 @@ fn main() {
             env,
             priority.as_ref(),
             *guaranteed_cores,
+            *spinning_vcpus,
             attached_dirs,
             net_spec_from_cli(
                 *net_mode,
@@ -686,6 +696,7 @@ fn handle_run(
     env: Option<Vec<(String, String)>>,
     priority: Option<&PriorityArg>,
     guaranteed_cores: Option<usize>,
+    spinning_vcpus: Option<usize>,
     attached_dirs: Option<&[config::AttachedDirSpec]>,
     net: Option<config::NetSpec>,
 ) {
@@ -695,6 +706,7 @@ fn handle_run(
         || env.is_some()
         || priority.is_some()
         || guaranteed_cores.is_some()
+        || spinning_vcpus.is_some()
         || attached_dirs.is_some()
         || net.is_some();
 
@@ -724,6 +736,7 @@ fn handle_run(
                 env.clone(),
                 priority.map(|p| p.to_string()).as_deref(),
                 guaranteed_cores,
+                spinning_vcpus,
                 attached_dirs.map(|dirs| dirs.to_vec()),
                 net.clone(),
             );
@@ -764,6 +777,7 @@ fn handle_run(
             env: env.unwrap_or_default(),
             priority: pri,
             guaranteed_cores: guaranteed_cores.unwrap_or(0),
+            spinning_vcpus: spinning_vcpus.unwrap_or(0),
             attached_dirs: attached_dirs.map(|dirs| dirs.to_vec()).unwrap_or_default(),
             net,
         }]
@@ -781,6 +795,7 @@ fn handle_run(
             "memory_mb": spec.memory,
             "priority": spec.priority,
             "guaranteed_cores": spec.guaranteed_cores,
+            "spinning_vcpus": spec.spinning_vcpus,
             "net": build_config_net_json(spec.net.as_ref()),
         });
 
@@ -920,6 +935,8 @@ mod tests {
             "64",
             "--guaranteed-cores",
             "1",
+            "--spinning-vcpus",
+            "2",
         ])
         .expect("parse create command with scheduling flags");
 
@@ -927,10 +944,12 @@ mod tests {
             Command::Create {
                 max_cores,
                 guaranteed_cores,
+                spinning_vcpus,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(guaranteed_cores, 1);
+                assert_eq!(spinning_vcpus, 2);
             }
             _ => panic!("expected create command"),
         }

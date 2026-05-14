@@ -149,6 +149,7 @@ See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
   or when an inactive sibling is parked/yielded and has movable work to drain
 - Local dequeue keeps separate movable/pinned queues for stealing and locality, but selects between their heads by oldest `runnable_tsc` rather than alternation
 - Cooperative scheduling for runnable work plus blocked-task wakeups, voluntary yield when no runnable work exists, and async forced preemption for host-driven donor reclaim
+- `HYPERFLUX_SPINNING_VCPUS=N` is an optional boot env set by the VMM. It prevents voluntary idle yield only when yielding would reduce resident vCPUs below `N`; default `0` preserves normal yielding, and forced parking/preemption bypasses the floor.
 
 ## vCPU ID Detection
 

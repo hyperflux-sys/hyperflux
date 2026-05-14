@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-host-socket-tests")]
+
 //! TPC-H cooperative-only smoke regression.
 //!
 //! Boots the `tpch_q1` guest app under the `fluxion/cooperative-only` feature

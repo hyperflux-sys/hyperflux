@@ -147,12 +147,7 @@ impl InteractiveVm {
         control.wait_for_wake_completion(vcpu_id, observed_seq, || shutdown.load(Ordering::Acquire))
     }
 
-    fn build_vm_with_memory(binary: &[u8], num_vcpus: usize, memory_size: u64) -> Vm {
-        let config = VmConfig {
-            num_vcpus,
-            memory_size,
-            ..VmConfig::default()
-        };
+    fn build_vm_with_config(binary: &[u8], config: VmConfig) -> Vm {
         let mut vm = Vm::new(config).expect("Failed to create VM");
         let loaded = vm.load_elf(binary).expect("Failed to load ELF");
         vm.setup_vcpus(loaded.entry_point)
@@ -209,6 +204,23 @@ impl InteractiveVm {
 
                             match vcpu.run() {
                                 Ok(VcpuRunResult::Halt) => {
+                                    if control.check_status(vcpu.id()) == ControlStatus::Yield {
+                                        let observed_seq =
+                                            control.wake_completion_seq(vcpu.id());
+                                        let action =
+                                            control.handle_guest_status(vcpu.id(), ControlStatus::Yield);
+                                        if matches!(
+                                            action,
+                                            Ok(hyperflux_vmm::control::GuestStatusAction::WaitForWake)
+                                        ) && Self::wait_for_explicit_wake(
+                                            vcpu.id(),
+                                            observed_seq,
+                                            &shutdown,
+                                            &control,
+                                        ) {
+                                            continue;
+                                        }
+                                    }
                                     if let Some(observed_seq) = control
                                         .needs_explicit_wake(vcpu.id())
                                         .then(|| control.wake_completion_seq(vcpu.id()))
@@ -315,9 +327,26 @@ impl InteractiveVm {
         active_vcpus: &[(usize, usize)],
         memory_size: u64,
     ) -> Self {
+        Self::boot_with_active_vcpus_and_config(
+            binary,
+            VmConfig {
+                num_vcpus,
+                memory_size,
+                ..VmConfig::default()
+            },
+            active_vcpus,
+        )
+    }
+
+    fn boot_with_active_vcpus_and_config(
+        binary: &[u8],
+        config: VmConfig,
+        active_vcpus: &[(usize, usize)],
+    ) -> Self {
         install_sigusr1_handler();
 
-        let mut vm = Self::build_vm_with_memory(binary, num_vcpus, memory_size);
+        let num_vcpus = config.num_vcpus;
+        let mut vm = Self::build_vm_with_config(binary, config);
         let vcpus = std::mem::take(&mut vm.vcpus);
         let control = Arc::new(std::mem::replace(&mut vm.control, ControlPlane::empty()));
         for &(vcpu_id, core_id) in active_vcpus {
@@ -350,6 +379,19 @@ impl InteractiveVm {
 
     fn boot_active(binary: &[u8], num_vcpus: usize, core_id: usize) -> Self {
         Self::boot_with_active_vcpus(binary, num_vcpus, &[(0, core_id)])
+    }
+
+    fn vcpu_state_counts(&self) -> (usize, usize) {
+        let mut active = 0;
+        let mut yielded = 0;
+        for vcpu_id in 0..self.tids.len() {
+            match self.control.vcpu_state(vcpu_id) {
+                VcpuState::Active(_) => active += 1,
+                VcpuState::Yielded => yielded += 1,
+                _ => {}
+            }
+        }
+        (active, yielded)
     }
 
     fn serial_text(&self) -> String {
@@ -700,6 +742,192 @@ fn test_fluxos_voluntary_yield() {
         output.serial_output,
         output.shutdown_reason
     );
+}
+
+#[test]
+fn test_fluxos_spinning_vcpus_zero_preserves_idle_yield() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("simple_boot") {
+        Some(b) => b,
+        None => {
+            info!("simple_boot binary not found, skipping test");
+            return;
+        }
+    };
+    let core = available_vm_cores(1)[0];
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x2000000,
+            spinning_vcpus: 0,
+            ..VmConfig::default()
+        },
+        &[(0, core)],
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("FluxOS booted successfully")
+                && fixture.control.vcpu_state(0) == VcpuState::Yielded
+        }),
+        "spinning_vcpus=0 should preserve voluntary idle yield. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+    let output = vm.finish();
+    assert!(output.contains("FluxOS booted successfully"));
+}
+
+#[test]
+fn test_fluxos_spinning_vcpus_holds_single_idle_vcpu_resident() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("simple_boot") {
+        Some(b) => b,
+        None => {
+            info!("simple_boot binary not found, skipping test");
+            return;
+        }
+    };
+    let core = available_vm_cores(1)[0];
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x2000000,
+            spinning_vcpus: 1,
+            ..VmConfig::default()
+        },
+        &[(0, core)],
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("FluxOS booted successfully")
+        }),
+        "spinning_vcpus=1 guest did not boot. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        matches!(vm.control.vcpu_state(0), VcpuState::Active(_)),
+        "spinning_vcpus=1 should keep the last resident idle vCPU active. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+    assert!(
+        !vm.control.check_yielded(0),
+        "last resident idle vCPU should not publish Yield while spin floor is 1"
+    );
+    let output = vm.finish();
+    assert!(output.contains("FluxOS booted successfully"));
+}
+
+#[test]
+fn test_fluxos_spinning_vcpus_allows_idle_yield_above_floor() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("simple_boot") {
+        Some(b) => b,
+        None => {
+            info!("simple_boot binary not found, skipping test");
+            return;
+        }
+    };
+    let cores = available_vm_cores(2);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 2,
+            memory_size: 0x2000000,
+            spinning_vcpus: 1,
+            ..VmConfig::default()
+        },
+        &[(0, cores[0]), (1, cores[1])],
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            let (active, yielded) = fixture.vcpu_state_counts();
+            fixture.serial_text().contains("FluxOS booted successfully")
+                && active == 1
+                && yielded == 1
+        }),
+        "spinning_vcpus=1 with two residents should allow one idle vCPU to yield but keep one active. Counts: {:?}, states: [{:?}, {:?}], serial: '{}'",
+        vm.vcpu_state_counts(),
+        vm.control.vcpu_state(0),
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        vm.vcpu_state_counts(),
+        (1, 1),
+        "resident count should remain at the spin floor after one idle yield. States: [{:?}, {:?}], serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+    let output = vm.finish();
+    assert!(output.contains("FluxOS booted successfully"));
+}
+
+#[test]
+fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("simple_boot") {
+        Some(b) => b,
+        None => {
+            info!("simple_boot binary not found, skipping test");
+            return;
+        }
+    };
+    let core = available_vm_cores(1)[0];
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x2000000,
+            spinning_vcpus: 1,
+            ..VmConfig::default()
+        },
+        &[(0, core)],
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("FluxOS booted successfully")
+                && matches!(fixture.control.vcpu_state(0), VcpuState::Active(_))
+        }),
+        "spinning idle vCPU did not become active/resident. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+    vm.request_forced_park(0)
+        .expect("forced park request should bypass spinning floor");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(0, Duration::from_millis(50)),
+        "forced park should get ParkAck even when spinning_vcpus=1. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+    assert_eq!(
+        vm.control.vcpu_state(0),
+        VcpuState::Parked,
+        "forced park should reclaim the last spinning resident vCPU"
+    );
+    let output = vm.finish();
+    assert!(output.contains("FluxOS booted successfully"));
 }
 
 #[test]

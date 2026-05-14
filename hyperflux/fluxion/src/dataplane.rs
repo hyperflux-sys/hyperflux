@@ -1072,8 +1072,16 @@ impl Dataplane {
                 memory_mb,
                 priority,
                 guaranteed_cores,
+                spinning_vcpus,
                 net,
-            } => self.cmd_create(max_cores, memory_mb, priority, guaranteed_cores, net),
+            } => self.cmd_create(
+                max_cores,
+                memory_mb,
+                priority,
+                guaranteed_cores,
+                spinning_vcpus,
+                net,
+            ),
             ApiCommand::Boot {
                 vm_id,
                 elf_path,
@@ -1109,6 +1117,7 @@ impl Dataplane {
         memory_mb: usize,
         priority: VmPriorityClass,
         guaranteed_cores: usize,
+        spinning_vcpus: usize,
         net: Option<hyperflux_vmm::VmNetConfig>,
     ) -> ApiResponse {
         if num_vcpus > self.max_vcpus_per_vm {
@@ -1125,6 +1134,9 @@ impl Dataplane {
             Ok(scheduling) => scheduling,
             Err(message) => return ApiResponse::error(message),
         };
+        if let Err(message) = Self::validate_spinning_vcpus(num_vcpus, spinning_vcpus) {
+            return ApiResponse::error(message);
+        }
         let net = net.unwrap_or_default();
         if let Err(message) = self.validate_net_identity(&net) {
             return ApiResponse::error(message);
@@ -1135,6 +1147,7 @@ impl Dataplane {
             memory_size: (memory_mb as u64) * 1024 * 1024,
             host_tsc: HostTscSource::Fixed(self.host_tsc_khz),
             net,
+            spinning_vcpus,
             ..hyperflux_vmm::vm::VmConfig::default()
         };
         let create_started_tsc = host_tsc_now_fence();
@@ -1191,6 +1204,7 @@ impl Dataplane {
                         memory_mb,
                         priority = ?priority,
                         guaranteed_cores = scheduling.guaranteed_cores,
+                        spinning_vcpus,
                         warm = true,
                         "VM created from warm pool"
                     );
@@ -1201,6 +1215,7 @@ impl Dataplane {
                             "max_cores": num_vcpus,
                             "num_vcpus": num_vcpus,
                             "guaranteed_cores": scheduling.guaranteed_cores,
+                            "spinning_vcpus": spinning_vcpus,
                             "warm": true,
                         }),
                     );
@@ -1234,6 +1249,7 @@ impl Dataplane {
                     memory_mb,
                     priority = ?priority,
                     guaranteed_cores = scheduling.guaranteed_cores,
+                    spinning_vcpus,
                     "VM created"
                 );
                 ApiResponse::ok_with_data(
@@ -1243,6 +1259,7 @@ impl Dataplane {
                         "max_cores": num_vcpus,
                         "num_vcpus": num_vcpus,
                         "guaranteed_cores": scheduling.guaranteed_cores,
+                        "spinning_vcpus": spinning_vcpus,
                     }),
                 )
             }
@@ -1266,6 +1283,15 @@ impl Dataplane {
         }
 
         Ok(VmSchedulingConfig { guaranteed_cores })
+    }
+
+    fn validate_spinning_vcpus(num_vcpus: usize, spinning_vcpus: usize) -> Result<(), String> {
+        if spinning_vcpus > num_vcpus {
+            return Err(format!(
+                "spinning_vcpus ({spinning_vcpus}) exceeds max_cores ({num_vcpus})"
+            ));
+        }
+        Ok(())
     }
 
     fn validate_net_identity(&self, net: &hyperflux_vmm::VmNetConfig) -> Result<(), String> {
@@ -4572,6 +4598,19 @@ mod tests {
     struct PacketVmFixture {
         vm: ManagedVm,
         _memory: AlignedMemory,
+    }
+
+    #[test]
+    fn validate_spinning_vcpus_accepts_vm_width_floor() {
+        assert!(Dataplane::validate_spinning_vcpus(4, 4).is_ok());
+        assert!(Dataplane::validate_spinning_vcpus(4, 0).is_ok());
+    }
+
+    #[test]
+    fn validate_spinning_vcpus_rejects_values_above_max_cores() {
+        let err = Dataplane::validate_spinning_vcpus(4, 5).expect_err("spin floor too high");
+        assert!(err.contains("spinning_vcpus"), "{err}");
+        assert!(err.contains("max_cores"), "{err}");
     }
 
     fn packet_vm_fixture(num_vcpus: usize) -> PacketVmFixture {

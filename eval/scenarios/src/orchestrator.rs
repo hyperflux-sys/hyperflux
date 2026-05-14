@@ -1415,6 +1415,7 @@ fn maybe_create_and_boot(
         memory_mb,
         priority,
         guaranteed_cores,
+        spinning_vcpus: 0,
         net: packet_assignment.map(|assignment| {
             HostVmNetConfig::packet(
                 assignment.ip_u32,

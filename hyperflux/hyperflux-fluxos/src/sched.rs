@@ -42,9 +42,12 @@ const DEAD_THREAD_QUARANTINE_LEN: usize = 8;
 const HLT_YIELD_NOTIFY_UNINIT: u8 = 0;
 const HLT_YIELD_NOTIFY_DISABLED: u8 = 1;
 const HLT_YIELD_NOTIFY_ENABLED: u8 = 2;
+const SPINNING_VCPUS_UNINIT: usize = usize::MAX;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
 static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+static SPINNING_VCPUS_CONFIG: AtomicUsize = AtomicUsize::new(SPINNING_VCPUS_UNINIT);
+static RESIDENT_VCPUS: AtomicUsize = AtomicUsize::new(0);
 // Fatal-path stack ownership diagnostics. This registry is compiled only for
 // explicit diagnostic builds so normal benchmark runs do not pay its spawn/free
 // overhead.
@@ -138,6 +141,61 @@ fn external_io_yield_with_sleepers_enabled() -> bool {
         Ordering::Release,
     );
     enabled
+}
+
+fn spinning_vcpus_from_env_value(value: Option<&str>, configured_vcpus: usize) -> usize {
+    let Some(value) = value else {
+        return 0;
+    };
+    let Ok(parsed) = value.parse::<usize>() else {
+        return 0;
+    };
+    parsed.min(configured_vcpus)
+}
+
+fn spinning_vcpus_config() -> usize {
+    let cached = SPINNING_VCPUS_CONFIG.load(Ordering::Acquire);
+    if cached != SPINNING_VCPUS_UNINIT {
+        return cached;
+    }
+
+    let value = crate::fluxos::runtime::internal_env_var("HYPERFLUX_SPINNING_VCPUS");
+    let configured = spinning_vcpus_from_env_value(value, num_configured_vcpus());
+    SPINNING_VCPUS_CONFIG.store(configured, Ordering::Release);
+    configured
+}
+
+fn try_release_resident_counter_for_voluntary_yield(counter: &AtomicUsize, floor: usize) -> bool {
+    loop {
+        let current = counter.load(Ordering::Acquire);
+        if current == 0 {
+            return true;
+        }
+        if current <= floor {
+            return false;
+        }
+        if counter
+            .compare_exchange_weak(current, current - 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+fn release_resident_counter(counter: &AtomicUsize) {
+    loop {
+        let current = counter.load(Ordering::Acquire);
+        if current == 0 {
+            return;
+        }
+        if counter
+            .compare_exchange_weak(current, current - 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
 }
 
 fn should_yield_for_external_io_waiters_policy(
@@ -669,6 +727,7 @@ pub struct Scheduler {
     post_switch_to_local_handoff: bool,
     metrics: SpinLock<SchedulerMetricsState>,
     park_request_observed_tsc: u64,
+    resident_accounted: bool,
     tsc_khz: u64,
     dead_quarantine: [DeadThreadQuarantineEntry; DEAD_THREAD_QUARANTINE_LEN],
     dead_quarantine_next: usize,
@@ -697,6 +756,7 @@ impl Scheduler {
             post_switch_to_local_handoff: false,
             metrics: SpinLock::new(SchedulerMetricsState::new()),
             park_request_observed_tsc: 0,
+            resident_accounted: false,
             tsc_khz: 0,
             dead_quarantine: [DeadThreadQuarantineEntry::empty(); DEAD_THREAD_QUARANTINE_LEN],
             dead_quarantine_next: 0,
@@ -1220,6 +1280,35 @@ impl Scheduler {
         metrics.steal_count = metrics.steal_count.saturating_add(stolen_threads as u64);
     }
 
+    fn mark_resident(&mut self) {
+        if !self.resident_accounted {
+            RESIDENT_VCPUS.fetch_add(1, Ordering::AcqRel);
+            self.resident_accounted = true;
+        }
+    }
+
+    fn release_resident_for_forced_parking(&mut self) {
+        if self.resident_accounted {
+            release_resident_counter(&RESIDENT_VCPUS);
+            self.resident_accounted = false;
+        }
+    }
+
+    fn try_release_resident_for_voluntary_yield(&mut self) -> bool {
+        if !self.resident_accounted {
+            return true;
+        }
+        if try_release_resident_counter_for_voluntary_yield(
+            &RESIDENT_VCPUS,
+            spinning_vcpus_config(),
+        ) {
+            self.resident_accounted = false;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn check_idle(&self) -> bool {
         self.movable_run_queue.lock().is_empty()
             && self.pinned_run_queue.lock().is_empty()
@@ -1229,6 +1318,10 @@ impl Scheduler {
     }
 
     pub fn voluntary_yield(&mut self) {
+        if !self.try_release_resident_for_voluntary_yield() {
+            core::hint::spin_loop();
+            return;
+        }
         self.increment_yield_count();
         // A yielded vCPU is inactive from the host's point of view. If movable
         // work is later enqueued here, active sibling schedulers must drain it
@@ -1259,6 +1352,7 @@ impl Scheduler {
 
     fn resume_after_activate(&mut self) {
         self.clear_pending_park_request();
+        self.mark_resident();
         self.write_status_fast(ControlStatus::Running);
         emit_test_probe_event(TestProbeEvent::WakeObserved);
     }
@@ -1345,6 +1439,7 @@ impl Scheduler {
             metrics.event_seq = metrics.event_seq.wrapping_add(1);
         }
         self.park_request_observed_tsc = 0;
+        self.release_resident_for_forced_parking();
         self.flush_local_handoffs();
         self.make_movable_sleepers_stealable();
         self.parked_draining.store(true, Ordering::Release);
@@ -1395,6 +1490,7 @@ impl Scheduler {
 
     fn enter_scheduler_from_boot(&mut self, return_to_boot: bool) {
         self.boot_pending = return_to_boot;
+        self.mark_resident();
         self.write_status_fast(ControlStatus::Running);
         unsafe {
             let from = &mut self.boot_context as *mut ThreadContext;
@@ -1996,6 +2092,7 @@ impl Scheduler {
 
     pub fn scheduler_loop(&mut self) -> ! {
         loop {
+            self.mark_resident();
             self.handle_control_plane();
             let _ = self.service_timeouts();
             crate::net::packet_softirq_ensure_lane_worker(self.vcpu_id);
@@ -3146,6 +3243,48 @@ mod sched_oldest_ready_tests {
     fn legacy_yield_notify_selects_hlt_mode() {
         assert!(hlt_yield_notify_enabled_from_env(None, Some("hlt")));
         assert!(!hlt_yield_notify_enabled_from_env(None, Some("io")));
+    }
+
+    #[test]
+    fn spinning_vcpus_env_defaults_to_zero() {
+        assert_eq!(spinning_vcpus_from_env_value(None, 8), 0);
+    }
+
+    #[test]
+    fn spinning_vcpus_env_parses_valid_values() {
+        assert_eq!(spinning_vcpus_from_env_value(Some("2"), 8), 2);
+    }
+
+    #[test]
+    fn spinning_vcpus_env_invalid_values_disable_spinning() {
+        assert_eq!(spinning_vcpus_from_env_value(Some("bad"), 8), 0);
+    }
+
+    #[test]
+    fn spinning_vcpus_env_clamps_to_configured_vcpus() {
+        assert_eq!(spinning_vcpus_from_env_value(Some("16"), 8), 8);
+    }
+
+    #[test]
+    fn resident_counter_preserves_spin_floor_on_voluntary_yield() {
+        let counter = AtomicUsize::new(2);
+
+        assert!(!try_release_resident_counter_for_voluntary_yield(
+            &counter, 2
+        ));
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+
+        assert!(try_release_resident_counter_for_voluntary_yield(
+            &counter, 1
+        ));
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn forced_resident_release_bypasses_spin_floor() {
+        let counter = AtomicUsize::new(1);
+        release_resident_counter(&counter);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }
 

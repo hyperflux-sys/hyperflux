@@ -22,7 +22,6 @@
 //! HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --features fluxion/testing --test daemon_e2e -- --test-threads=1
 //! ```
 
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Once;
 use std::thread;
@@ -203,6 +202,7 @@ fn create_vm(daemon: &FluxionDaemonHandle, max_vcpus: usize, memory_mb: usize) -
         memory_mb,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        spinning_vcpus: 0,
         net: None,
     });
     assert!(resp.success, "Create failed: {:?}", resp.message);
@@ -255,44 +255,6 @@ fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned()
-}
-
-fn wait_for_serial_substring(
-    daemon: &FluxionDaemonHandle,
-    vm_id: usize,
-    needle: &str,
-    timeout: Duration,
-) -> String {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let output = serial_output(daemon, vm_id);
-        if output.contains(needle) {
-            return output;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Timed out waiting for serial output to contain '{needle}'. last='{}'",
-            output
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn connect_any_with_timeout(ports: &[u16], timeout: Duration) -> std::net::TcpStream {
-    let deadline = Instant::now() + timeout;
-    loop {
-        for &port in ports {
-            if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-                return stream;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Timed out connecting to any daemon guest listener port in {:?}",
-            ports
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +450,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        spinning_vcpus: 0,
         net: None,
     });
     assert!(
@@ -575,6 +538,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        spinning_vcpus: 0,
         net: None,
     });
     assert!(vm0.success, "Create VM0 failed");
@@ -585,6 +549,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
+        spinning_vcpus: 0,
         net: None,
     });
     assert!(vm1.success, "Create VM1 failed");
@@ -670,84 +635,6 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     daemon.stop();
 }
 
-#[test]
-fn test_daemon_e2e_net_listener_affinity() {
-    let listener_guest = match guest_app_path("api_net_listener") {
-        Some(path) => path,
-        None => {
-            eprintln!("SKIP: api_net_listener guest binary not built");
-            return;
-        }
-    };
-
-    let daemon = FluxionDaemonHandle::spawn(available_cores());
-    let create_resp = daemon.send_cmd(&ApiCommand::Create {
-        max_cores: 1,
-        memory_mb: 32,
-        priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
-        guaranteed_cores: 0,
-        net: None,
-    });
-    assert!(
-        create_resp.success,
-        "Create listener VM failed: {:?}",
-        create_resp.message
-    );
-    let vm_id = create_resp
-        .data
-        .as_ref()
-        .and_then(|d| d["vm_id"].as_u64())
-        .unwrap() as usize;
-
-    let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm_id,
-        elf_path: listener_guest.to_str().unwrap().to_owned(),
-        attached_dirs: Vec::new(),
-        args: Vec::new(),
-        env: Vec::new(),
-    });
-    assert!(
-        boot_resp.success,
-        "Boot listener VM failed: {:?}",
-        boot_resp.message
-    );
-
-    let host_client = thread::spawn(|| {
-        let mut stream =
-            connect_any_with_timeout(&[32114, 32124, 32134, 32144], Duration::from_secs(10));
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set_read_timeout for daemon listener client");
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .expect("set_write_timeout for daemon listener client");
-        stream
-            .write_all(b"HELLO")
-            .expect("write HELLO to daemon guest");
-        stream.flush().expect("flush HELLO");
-        let mut buf = [0u8; 5];
-        stream
-            .read_exact(&mut buf)
-            .expect("read WORLD from daemon guest");
-        assert_eq!(&buf, b"WORLD");
-    });
-
-    let output = wait_for_serial_substring(
-        &daemon,
-        vm_id,
-        "api_net_listener: success",
-        Duration::from_secs(10),
-    );
-    host_client.join().unwrap();
-    assert!(
-        output.contains("api_net_listener: success"),
-        "Expected listener success marker. Got: '{}'",
-        output
-    );
-
-    daemon.stop();
-}
-
 // ---------------------------------------------------------------------------
 // Test 4 — Wake command relay through socket (affinity path)
 // ---------------------------------------------------------------------------
@@ -780,6 +667,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0, // only 1 core initially
+        spinning_vcpus: 0,
         net: None,
     });
     assert!(
@@ -864,6 +752,7 @@ fn test_daemon_e2e_info_reflects_state() {
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
+        spinning_vcpus: 0,
         net: None,
     });
     assert!(create_resp.success);

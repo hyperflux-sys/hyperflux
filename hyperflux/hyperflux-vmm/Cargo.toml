@@ -26,6 +26,9 @@ cooperative-only = []
 # mechanism or to keep the historical-contract audit tests in scope
 # (see `tests/fluxos_core_reallocation.rs :: test_vm_with_work_not_selected_as_donor_at_high_delay`).
 harvest-mechanism-donation = []
+# Compile legacy host-socket integration tests. HostSocket is deprecated and
+# rejected by normal VM config; Packet tests are the default networking surface.
+legacy-host-socket-tests = []
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }

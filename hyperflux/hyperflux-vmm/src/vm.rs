@@ -42,6 +42,7 @@ pub struct VmConfig {
     pub memory_size: u64,
     pub host_tsc: HostTscSource,
     pub net: VmNetConfig,
+    pub spinning_vcpus: usize,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub config_blob: Vec<u8>,
@@ -58,6 +59,7 @@ impl Default for VmConfig {
             memory_size: DEFAULT_VM_MEMORY_SIZE,
             host_tsc: HostTscSource::Auto,
             net: VmNetConfig::default(),
+            spinning_vcpus: 0,
             args: Vec::new(),
             env: Vec::new(),
             config_blob: Vec::new(),
@@ -85,6 +87,16 @@ impl VmConfig {
 
     pub fn validate_net(&self) -> Result<()> {
         self.net.validate()
+    }
+
+    pub fn validate_spinning_vcpus(&self) -> Result<()> {
+        if self.spinning_vcpus > self.num_vcpus {
+            return Err(Error::InvalidConfig(format!(
+                "spinning_vcpus ({}) exceeds num_vcpus ({})",
+                self.spinning_vcpus, self.num_vcpus
+            )));
+        }
+        Ok(())
     }
 
     pub fn packet_lane_count(&self) -> usize {
@@ -161,6 +173,12 @@ fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
             ));
             env.push(("HYPERFLUX_NET_MTU".to_string(), config.net.mtu.to_string()));
         }
+    }
+    if config.spinning_vcpus > 0 {
+        env.push((
+            "HYPERFLUX_SPINNING_VCPUS".to_string(),
+            config.spinning_vcpus.to_string(),
+        ));
     }
     env.extend(config.env.iter().cloned());
     env
@@ -514,6 +532,7 @@ impl Vm {
         // Reject malformed attachment sets before allocating anything.
         config.validate_attached_dirs()?;
         config.validate_net()?;
+        config.validate_spinning_vcpus()?;
         let host_tsc_khz = resolve_host_tsc_source_with(config.host_tsc, calibrate_host_tsc)?.get();
 
         let layout =
@@ -956,6 +975,7 @@ impl Vm {
     pub fn reset(&mut self, new_config: VmConfig) -> Result<()> {
         let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
         new_config.validate_net()?;
+        new_config.validate_spinning_vcpus()?;
         new_config.validate_dynamic_net_layout(stack_pd_boundary(new_config.memory_size))?;
 
         // Reset all guest-visible bytes from the prior VM run.
@@ -1008,6 +1028,7 @@ impl Vm {
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
         new_config.validate_net()?;
+        new_config.validate_spinning_vcpus()?;
         new_config.validate_dynamic_net_layout(stack_pd_boundary(new_config.memory_size))?;
         let net_layout = new_config.net_region_layout();
         self.memory.reset_region(net_layout.base, net_layout.size)?;
@@ -1333,6 +1354,23 @@ mod tests {
     }
 
     #[test]
+    fn test_create_vm_rejects_spinning_vcpus_above_num_vcpus() {
+        let config = VmConfig {
+            num_vcpus: 2,
+            spinning_vcpus: 3,
+            ..VmConfig::default()
+        };
+        let err = match Vm::new(config) {
+            Ok(_) => panic!("spinning_vcpus must be bounded by num_vcpus"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("spinning_vcpus"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_create_vm_256mb() {
         let config = VmConfig {
             num_vcpus: 1,
@@ -1498,6 +1536,26 @@ mod tests {
     }
 
     #[test]
+    fn test_encode_boot_config_includes_nonzero_spinning_vcpus_env() {
+        let config = VmConfig {
+            num_vcpus: 4,
+            spinning_vcpus: 2,
+            ..VmConfig::default()
+        };
+        let (payload, _used_len) =
+            Vm::encode_boot_config(&config).expect("encode spinning vCPU config");
+        let header = BootConfigHeader::from_bytes(
+            payload[0..BootConfigHeader::BYTE_LEN].try_into().unwrap(),
+        );
+
+        assert_eq!(header.envc, 2);
+        assert_eq!(
+            boot_config_env(&payload, 0, &header, 1),
+            ("HYPERFLUX_SPINNING_VCPUS".to_string(), "2".to_string())
+        );
+    }
+
+    #[test]
     fn test_encode_boot_config_rejects_over_budget_payload() {
         let config = VmConfig {
             config_blob: vec![0u8; hyperflux_common::BOOT_CONFIG_SIZE + 1],
@@ -1569,7 +1627,12 @@ mod tests {
 
     #[test]
     fn test_set_boot_config_rewrites_boot_payload() {
-        let mut vm = Vm::new(VmConfig::default()).expect("vm should build");
+        let mut vm = Vm::new(VmConfig {
+            num_vcpus: 4,
+            spinning_vcpus: 2,
+            ..VmConfig::default()
+        })
+        .expect("vm should build");
         vm.set_boot_config(
             vec!["bench".to_string()],
             vec![("MODE".to_string(), "packet".to_string())],
@@ -1584,7 +1647,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(header.argc, 1);
-        assert_eq!(header.envc, 2);
+        assert_eq!(header.envc, 3);
         assert_eq!(header.blob_len, b"packet-bench".len() as u32);
 
         let first_arg = BootConfigArgEntry::from_bytes(
@@ -1600,6 +1663,10 @@ mod tests {
         assert_eq!(core::str::from_utf8(first_arg_bytes).unwrap(), "bench");
         assert_eq!(
             boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 1),
+            ("HYPERFLUX_SPINNING_VCPUS".to_string(), "2".to_string())
+        );
+        assert_eq!(
+            boot_config_env(mem, BOOT_CONFIG_BASE as usize, &header, 2),
             ("MODE".to_string(), "packet".to_string())
         );
     }
@@ -1792,112 +1859,46 @@ mod tests {
     }
 
     #[test]
-    fn test_reset_clears_host_side_net_backend_state() {
-        use hyperflux_common::NET_CTRL_RING_LEN;
-        use hyperflux_common::net::{
-            NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_REGION_HEADER_OFFSET,
-            NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetQueueHeader,
-            NetRegionHeader,
-        };
-
-        let config = VmConfig {
-            num_vcpus: 1,
+    fn test_reset_rebuilds_packet_net_backend_state() {
+        let packet4 = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 4]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x04],
+        );
+        let packet2 = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 2]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x02],
+        );
+        let mut vm = Vm::new(VmConfig {
+            num_vcpus: 4,
             memory_size: 0x2000000,
+            net: packet4,
+            ..VmConfig::default()
+        })
+        .expect("Failed to create VM");
+        let original_backend = vm.net_backend();
+        assert_eq!(original_backend.lock().unwrap().packet_lane_count(), 4);
+
+        let new_config = VmConfig {
+            num_vcpus: 2,
+            memory_size: 0x2000000,
+            net: packet2,
             ..VmConfig::default()
         };
-        let mut vm = Vm::new(config.clone()).expect("Failed to create VM");
+        let expected_layout = new_config.net_region_layout();
+        vm.reset(new_config).expect("reset should succeed");
 
-        let listen_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("reserve local port")
-            .local_addr()
-            .expect("listener addr")
-            .port();
-
-        let net_block_offset = config.net_region_layout().base;
-        let mem_ptr = vm.memory_mut().as_mut_slice().as_mut_ptr();
-
-        // The guest OS normally initializes these headers (see
-        // hyperflux-fluxos/src/net.rs). This test exercises the host backend
-        // without a running guest, so it must populate the region/ring
-        // headers itself — mirroring `net_backend::tests::init_region`.
-        unsafe {
-            core::ptr::write(
-                mem_ptr.add((net_block_offset + NET_REGION_HEADER_OFFSET) as usize)
-                    as *mut NetRegionHeader,
-                NetRegionHeader::new(),
-            );
-            core::ptr::write(
-                mem_ptr.add((net_block_offset + NET_COMMAND_RING_OFFSET) as usize)
-                    as *mut NetQueueHeader,
-                NetQueueHeader::new(NET_CTRL_RING_LEN),
-            );
-            core::ptr::write(
-                mem_ptr.add((net_block_offset + NET_COMPLETION_RING_OFFSET) as usize)
-                    as *mut NetQueueHeader,
-                NetQueueHeader::new(NET_CTRL_RING_LEN),
-            );
-        }
-
-        let cmd_ring = unsafe {
-            &mut *(mem_ptr.add((net_block_offset + NET_COMMAND_RING_OFFSET) as usize)
-                as *mut NetQueueHeader)
-        };
-        let cmd_slots_base = (net_block_offset + NET_COMMAND_RING_OFFSET) as usize
-            + core::mem::size_of::<NetQueueHeader>();
-        let completion_slots_base = (net_block_offset + NET_COMPLETION_RING_OFFSET) as usize
-            + core::mem::size_of::<NetQueueHeader>();
-
-        // Create a listener owned by the current backend.
-        let bind_cmd = unsafe { &mut *(mem_ptr.add(cmd_slots_base) as *mut NetCommand) };
-        *bind_cmd = NetCommand::new(NetCmdKind::Bind, 1);
-        bind_cmd.local_port = listen_port;
-        cmd_ring.head = 1;
-        vm.net.lock().unwrap().process_command_ring();
-        let bind_completion =
-            unsafe { &*(mem_ptr.add(completion_slots_base) as *const NetCompletion) };
-        assert_eq!(
-            bind_completion.status(),
-            NetCompletionStatus::Complete,
-            "bind should complete successfully"
+        let rebuilt_backend = vm.net_backend();
+        assert!(
+            !Arc::ptr_eq(&original_backend, &rebuilt_backend),
+            "reset must replace the net backend instead of preserving stale host state"
         );
-
-        let bind_again_err = std::net::TcpListener::bind(("127.0.0.1", listen_port))
-            .expect_err("listener should still be owned by backend");
-        assert_eq!(bind_again_err.kind(), std::io::ErrorKind::AddrInUse);
-
-        // Create one active outbound connection owned by the backend.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let connect_port = listener.local_addr().unwrap().port();
-        let connect_cmd = unsafe {
-            &mut *(mem_ptr.add(cmd_slots_base + core::mem::size_of::<NetCommand>())
-                as *mut NetCommand)
-        };
-        *connect_cmd = NetCommand::new(NetCmdKind::Connect, 2);
-        connect_cmd.remote_ip = 0x7F000001;
-        connect_cmd.remote_port = connect_port;
-        cmd_ring.head = 2;
-        vm.net.lock().unwrap().process_command_ring();
-        let connect_completion = unsafe {
-            &*(mem_ptr.add(completion_slots_base + core::mem::size_of::<NetCompletion>())
-                as *const NetCompletion)
-        };
-        assert_eq!(
-            connect_completion.status(),
-            NetCompletionStatus::Complete,
-            "connect should complete successfully"
-        );
-        let _accepted = listener.accept().expect("backend should connect");
-        assert_eq!(vm.net.lock().unwrap().active_connections(), 1);
-
-        vm.reset(config).expect("reset should succeed");
-
-        assert_eq!(
-            vm.net.lock().unwrap().active_connections(),
-            0,
-            "reset must drop all host-side connections from the prior tenant"
-        );
-        std::net::TcpListener::bind(("127.0.0.1", listen_port))
-            .expect("reset must drop listeners from the prior tenant");
+        let backend = rebuilt_backend.lock().unwrap();
+        assert_eq!(backend.net_region_layout(), expected_layout);
+        assert_eq!(backend.packet_lane_count(), 2);
     }
 
     #[test]

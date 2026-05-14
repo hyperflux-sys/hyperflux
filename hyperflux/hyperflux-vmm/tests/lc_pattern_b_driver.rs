@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-host-socket-tests")]
+
 //! Host-side load driver + smoke tests for `lc_microservice_pattern_b`
 //! (worker-pool LC pattern).
 //!

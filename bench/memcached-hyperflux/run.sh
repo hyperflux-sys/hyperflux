@@ -126,6 +126,7 @@ WARMUP_OPS="${WARMUP_OPS:-0}"
 SEED="${SEED:-1}"
 VM_MAX_CORES="${VM_MAX_CORES:-}"
 VM_GUARANTEED_CORES="${VM_GUARANTEED_CORES:-}"
+VM_SPINNING_VCPUS="${VM_SPINNING_VCPUS:-}"
 GUEST_ENV="${GUEST_ENV:-}"
 FLUXION_ALLOWED_CORES="${FLUXION_ALLOWED_CORES:-}"
 FLUXION_SERVICE_CORES="${FLUXION_SERVICE_CORES:-}"
@@ -267,6 +268,7 @@ fi
   printf 'host_affinity_cores=%s\n' "${HOST_AFFINITY_CORES}"
   printf 'vm_max_cores=%s\n' "${VM_MAX_CORES}"
   printf 'vm_guaranteed_cores=%s\n' "${VM_GUARANTEED_CORES}"
+  printf 'vm_spinning_vcpus=%s\n' "${VM_SPINNING_VCPUS}"
   printf 'connections=%s\n' "${CONNECTIONS}"
   printf 'pipeline_window=%s\n' "${PIPELINE_WINDOW}"
   printf 'rate_rps=%s\n' "${RATE_RPS}"
@@ -300,6 +302,9 @@ if [[ -n "${VM_MAX_CORES}" ]]; then
 fi
 if [[ -n "${VM_GUARANTEED_CORES}" ]]; then
   run_cmd+=(--guaranteed-cores "${VM_GUARANTEED_CORES}")
+fi
+if [[ -n "${VM_SPINNING_VCPUS}" ]]; then
+  run_cmd+=(--spinning-vcpus "${VM_SPINNING_VCPUS}")
 fi
 if [[ -n "${HYPERFLUX_NET_PROFILE:-}" ]]; then
   run_cmd+=(--env "HYPERFLUX_NET_PROFILE=${HYPERFLUX_NET_PROFILE}")

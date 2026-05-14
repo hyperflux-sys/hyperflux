@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-host-socket-tests")]
+
 //! TPC-H Q1 continuous-mode smoke regression.
 //!
 //! Boots `tpch_q1_continuous` with four configured vCPUs but only vCPU 0
