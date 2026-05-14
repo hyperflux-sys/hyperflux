@@ -24,13 +24,16 @@ fn real_main() -> Result<(), String> {
             "--profile" => {
                 let v = next_value(&mut args, "--profile")?;
                 cfg.profile = WorkloadProfile::parse(&v).ok_or_else(|| {
-                    format!("invalid --profile {v}; expected ycsb-a|ycsb-b|ycsb-c")
+                    format!("invalid --profile {v}; expected ycsb-a|ycsb-b|ycsb-c|noop")
                 })?;
             }
             "--keyspace" => cfg.keyspace = parse_value(&mut args, "--keyspace")?,
             "--value-bytes" => cfg.value_bytes = parse_value(&mut args, "--value-bytes")?,
             "--cache-mb" => cfg.cache_mb = parse_value(&mut args, "--cache-mb")?,
             "--connections" => cfg.connections = parse_value(&mut args, "--connections")?,
+            "--local-port-base" => {
+                cfg.local_port_base = Some(parse_value(&mut args, "--local-port-base")?)
+            }
             "--pipeline-window" => {
                 cfg.pipeline_window = parse_value(&mut args, "--pipeline-window")?
             }
@@ -75,11 +78,12 @@ fn print_help() {
          \n\
          Options:\n\
            --addr HOST:PORT              memcached TCP endpoint [default: 127.0.0.1:11211]\n\
-           --profile ycsb-a|ycsb-b|ycsb-c [default: ycsb-b]\n\
+           --profile ycsb-a|ycsb-b|ycsb-c|noop [default: ycsb-b]\n\
            --keyspace N                 logical key count [default: 100000]\n\
            --value-bytes N              value size [default: 256]\n\
            --cache-mb N                 cache size metadata [default: 64]\n\
            --connections N              persistent client connections [default: 8]\n\
+           --local-port-base N          bind connection i to local port N+i [default: disabled]\n\
            --pipeline-window N          max in-flight requests per connection [default: 1]\n\
            --rate-rps N                 aggregate offered rate [default: 10000]\n\
            --rate-phase NAME:SECONDS:RPS[:MEASURED]\n\

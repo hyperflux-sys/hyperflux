@@ -636,9 +636,11 @@ impl<T> Mutex<T> {
             }
 
             let current = crate::sched::current_thread_ptr();
-            if current.is_null() {
+            if current.is_null() || !crate::sched::current_thread_can_park() {
                 // Some runtime-adjacent paths can briefly contend while no
-                // uThread is installed as the current scheduler owner. There
+                // uThread is installed as the current scheduler owner, or
+                // while the scheduler is running on its runtime stack with a
+                // stale current pointer visible during handoff cleanup. There
                 // is nowhere safe to park from that context, so fall back to a
                 // bounded-by-owner spin and retry the lock acquisition.
                 core::hint::spin_loop();

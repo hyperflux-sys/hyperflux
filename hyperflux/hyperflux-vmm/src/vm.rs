@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::attached_dir::{AttachedDirSpec, AttachedDirState, validate_attached_dirs};
-use crate::control::{ControlPlane, VcpuState};
+use crate::control::{ControlPlane, GuestStatusAction, VcpuState};
 use crate::host_tsc::{
     HostTscCalibrationError, HostTscKHz, HostTscSource, calibrated_host_tsc_khz,
 };
@@ -20,9 +20,9 @@ use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_CONFIG_BASE, BOOT_CONFIG_MAGIC, BOOT_CONFIG_SIZE, BOOT_CONFIG_VERSION, BOOT_INFO_ADDR,
     BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BOOT_INFO_FLAG_HAS_NET_LAYOUT, BootConfigArgEntry,
-    BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT, DEFAULT_VM_MEMORY_SIZE,
-    GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR,
-    SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus,
+    DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY,
+    MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::{NET_DEFAULT_MTU, NetRegionLayout, net_region_layout},
@@ -792,6 +792,28 @@ impl Vm {
                         }
                         match vcpu.run() {
                             Ok(VcpuRunResult::Halt) => {
+                                if control.check_status(vcpu_id) == ControlStatus::Yield {
+                                    let observed_seq = control.wake_completion_seq(vcpu_id);
+                                    match control.handle_guest_status(vcpu_id, ControlStatus::Yield)
+                                    {
+                                        Ok(GuestStatusAction::WaitForWake) => {
+                                            non_explicit_halt_count = 0;
+                                            control.wait_for_wake_completion(
+                                                vcpu_id,
+                                                observed_seq,
+                                                || shutdown.load(Ordering::Acquire),
+                                            );
+                                        }
+                                        Ok(GuestStatusAction::Continue) => {}
+                                        Err(error) => {
+                                            debug!(
+                                                vcpu_id,
+                                                ?error,
+                                                "shared-memory yield status ignored on HLT"
+                                            );
+                                        }
+                                    }
+                                }
                                 // `Vm::run()` is the unmanaged integration-test
                                 // runner: there is no Fluxion dataplane policy
                                 // loop to notice a voluntarily yielded vCPU that

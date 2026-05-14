@@ -109,6 +109,15 @@ struct Cli {
     /// Exact `--allowed-cores` list passed to Fluxion by the outer runner.
     #[arg(long, value_name = "LIST")]
     fluxion_allowed_cores: Option<String>,
+
+    /// CPU affinity used to launch the Fluxion process and inherited helper
+    /// threads before explicit per-thread pinning takes over.
+    #[arg(long, value_name = "LIST")]
+    fluxion_launch_affinity_cores: Option<String>,
+
+    /// CPU affinity used for host-side scenario work and workload clients.
+    #[arg(long, value_name = "LIST")]
+    host_affinity_cores: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -188,9 +197,21 @@ fn main() -> ExitCode {
     if cli.fluxion_core_policy.is_some()
         || cli.fluxion_bounded_cores.is_some()
         || cli.fluxion_allowed_cores.is_some()
+        || cli.fluxion_launch_affinity_cores.is_some()
+        || cli.host_affinity_cores.is_some()
     {
         let requested_allowed_cores = cli
             .fluxion_allowed_cores
+            .as_deref()
+            .map(parse_cpu_list)
+            .filter(|cores| !cores.is_empty());
+        let fluxion_launch_affinity_cores = cli
+            .fluxion_launch_affinity_cores
+            .as_deref()
+            .map(parse_cpu_list)
+            .filter(|cores| !cores.is_empty());
+        let host_affinity_cores = cli
+            .host_affinity_cores
             .as_deref()
             .map(parse_cpu_list)
             .filter(|cores| !cores.is_empty());
@@ -200,6 +221,10 @@ fn main() -> ExitCode {
             bounded_cores: cli.fluxion_bounded_cores,
             requested_allowed_cores_raw: cli.fluxion_allowed_cores,
             requested_allowed_cores,
+            fluxion_launch_affinity_cores_raw: cli.fluxion_launch_affinity_cores,
+            fluxion_launch_affinity_cores,
+            host_affinity_cores_raw: cli.host_affinity_cores,
+            host_affinity_cores,
             effective_allowed_cores: None,
             control_core: None,
             dataplane_core: None,

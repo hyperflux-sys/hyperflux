@@ -25,6 +25,8 @@ pub struct VmSpec {
     pub max_cores: usize,
     pub memory: usize,
     pub elf: PathBuf,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
     #[serde(default = "default_priority")]
     pub priority: String,
     #[serde(default)]
@@ -173,6 +175,7 @@ pub fn merge_cli_overrides(
     max_cores: Option<usize>,
     memory: Option<usize>,
     elf: Option<&Path>,
+    env: Option<Vec<(String, String)>>,
     priority: Option<&str>,
     guaranteed_cores: Option<usize>,
     attached_dirs: Option<Vec<AttachedDirSpec>>,
@@ -186,6 +189,9 @@ pub fn merge_cli_overrides(
     }
     if let Some(e) = elf {
         spec.elf = e.to_path_buf();
+    }
+    if let Some(env) = env {
+        spec.env = env;
     }
     if let Some(p) = priority {
         spec.priority = p.to_string();
@@ -211,6 +217,7 @@ mod tests {
 max_cores = 4
 memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
+env = [["MODE", "bench"]]
 priority = "latency-critical"
 guaranteed_cores = 1
 "#;
@@ -218,6 +225,10 @@ guaranteed_cores = 1
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].memory, 256);
+        assert_eq!(
+            specs[0].env,
+            vec![("MODE".to_string(), "bench".to_string())]
+        );
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
         assert!(specs[0].attached_dirs.is_empty());
@@ -252,6 +263,7 @@ elf = "app_b"
             PathBuf::from("/tmp/app-a-config")
         );
         assert_eq!(specs[1].max_cores, 2);
+        assert!(specs[1].env.is_empty());
         assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
         assert!(specs[1].attached_dirs.is_empty());
@@ -275,6 +287,7 @@ elf = "app"
             max_cores: 2,
             memory: 128,
             elf: PathBuf::from("original"),
+            env: Vec::new(),
             priority: "best-effort".to_string(),
             guaranteed_cores: 0,
             attached_dirs: Vec::new(),
@@ -290,6 +303,7 @@ elf = "app"
             Some(4),
             None,
             Some(Path::new("override.elf")),
+            Some(vec![("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string())]),
             Some("latency-critical"),
             Some(1),
             Some(attached_dirs.clone()),
@@ -299,6 +313,10 @@ elf = "app"
         assert_eq!(spec.max_cores, 4);
         assert_eq!(spec.memory, 128); // unchanged
         assert_eq!(spec.elf, PathBuf::from("override.elf"));
+        assert_eq!(
+            spec.env,
+            vec![("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string())]
+        );
         assert_eq!(spec.priority, "latency-critical"); // merge_cli_overrides passes through raw value
         assert_eq!(spec.guaranteed_cores, 1);
         assert_eq!(spec.attached_dirs, attached_dirs);

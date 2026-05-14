@@ -22,6 +22,7 @@
 //! `raw/INCOMPLETE` sentinel so downstream tooling can tell the
 //! snapshot is unusable.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -72,6 +73,7 @@ pub enum OrchestratorError {
     Workload(WorkloadError),
     DaemonCreateFailed(String),
     DaemonBootFailed(String),
+    InvalidGuestEnv(String),
     /// Issued when a driver thread panics; the string is the panic payload.
     DriverPanicked(String),
     Io(std::io::Error),
@@ -84,6 +86,7 @@ impl std::fmt::Display for OrchestratorError {
             Self::Workload(e) => write!(f, "workload error: {}", e),
             Self::DaemonCreateFailed(m) => write!(f, "daemon VM create failed: {}", m),
             Self::DaemonBootFailed(m) => write!(f, "daemon VM boot failed: {}", m),
+            Self::InvalidGuestEnv(m) => write!(f, "invalid guest env: {}", m),
             Self::DriverPanicked(m) => write!(f, "driver thread panicked: {}", m),
             Self::Io(e) => write!(f, "i/o error: {}", e),
         }
@@ -300,9 +303,11 @@ impl Orchestrator {
     /// (snapshot, daemon spawn) surface as [`OrchestratorError`].
     pub fn run(self) -> Result<RunReport, OrchestratorError> {
         let started = Instant::now();
+        let mut scenario = self.scenario.clone();
+        apply_runner_guest_env_to_scenario(&mut scenario)?;
 
         // ── Step 2: create snapshot dir + seed manifest + open sink ─
-        let paths = snapshot::create(&self.scenario, &self.results_root)?;
+        let paths = snapshot::create(&scenario, &self.results_root)?;
         eprintln!("[scenarios] snapshot dir: {}", paths.root.display());
 
         // Arm an INCOMPLETE guard before any fallible step. It writes
@@ -313,9 +318,8 @@ impl Orchestrator {
 
         // Build per-VM workload adapters up-front so config errors
         // surface before any daemon cost.
-        let mut adapters: Vec<(String, Box<dyn Workload>)> =
-            Vec::with_capacity(self.scenario.vms.len());
-        for vm in &self.scenario.vms {
+        let mut adapters: Vec<(String, Box<dyn Workload>)> = Vec::with_capacity(scenario.vms.len());
+        for vm in &scenario.vms {
             let w = self.factory.build(vm)?;
             adapters.push((vm.id.clone(), w));
         }
@@ -325,7 +329,7 @@ impl Orchestrator {
         let (driver_results, vm_id_mappings, phase_windows, fluxion_core_config) = match self.mode {
             RunMode::Noop => {
                 let (results, phase_windows) = run_noop_drivers(
-                    &self.scenario,
+                    &scenario,
                     &paths,
                     self.lc_pattern,
                     self.actuation_mode,
@@ -333,8 +337,7 @@ impl Orchestrator {
                 )?;
                 // In noop mode no VMs are booted — mappings reflect
                 // that so downstream evaluation can distinguish run modes.
-                let mappings = self
-                    .scenario
+                let mappings = scenario
                     .vms
                     .iter()
                     .map(|v| {
@@ -349,7 +352,7 @@ impl Orchestrator {
                 )
             }
             RunMode::Full => run_full_drivers(
-                &self.scenario,
+                &scenario,
                 &paths,
                 self.lc_pattern,
                 self.actuation_mode,
@@ -373,7 +376,7 @@ impl Orchestrator {
 
         let elapsed = started.elapsed();
         Ok(RunReport {
-            scenario_name: self.scenario.name.clone(),
+            scenario_name: scenario.name.clone(),
             snapshot_dir: paths.root,
             telemetry_path: paths.telemetry_path,
             actuation_mode: self.actuation_mode,
@@ -987,6 +990,8 @@ struct HyperfluxVmToml {
     guaranteed_cores: usize,
     #[serde(default)]
     attached_dirs: Vec<HyperfluxAttachedDirToml>,
+    #[serde(default)]
+    net: Option<HyperfluxNetToml>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -994,6 +999,23 @@ struct HyperfluxVmToml {
 struct HyperfluxAttachedDirToml {
     label: String,
     host_path: PathBuf,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HyperfluxNetToml {
+    mode: String,
+    #[serde(default)]
+    ipv4: Option<String>,
+    #[serde(default)]
+    netmask: Option<String>,
+    #[serde(default)]
+    gateway: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
+    #[serde(default)]
+    mtu: Option<u16>,
 }
 
 fn resolve_vm_boot_config(
@@ -1070,6 +1092,10 @@ fn load_hyperflux_vm_config(path: &Path) -> Result<HyperfluxVmBootConfig, Orches
             source.display()
         )))
     })?;
+    // Scenario import only needs boot-shape fields; network identity is still
+    // assigned by the scenario harness so multi-VM runs do not inherit a
+    // single standalone config's static IP.
+    let _standalone_net_config = raw.net.as_ref();
     let base_dir = source
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -1174,6 +1200,116 @@ fn effective_guaranteed_cores(vm: &VmConfig) -> usize {
         VmRole::LatencyCritical => vm.vcpus_max,
         VmRole::BestEffort => 0,
     })
+}
+
+fn parse_guest_env_override(raw: &str) -> Result<BTreeMap<String, String>, OrchestratorError> {
+    let mut env = BTreeMap::new();
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (key, value) = entry.split_once('=').ok_or_else(|| {
+            OrchestratorError::InvalidGuestEnv(format!(
+                "COLOCATION_GUEST_ENV entry '{entry}' must use KEY=VALUE syntax"
+            ))
+        })?;
+        if key.is_empty() {
+            return Err(OrchestratorError::InvalidGuestEnv(
+                "COLOCATION_GUEST_ENV key must not be empty".to_string(),
+            ));
+        }
+        if key.contains('=') {
+            return Err(OrchestratorError::InvalidGuestEnv(format!(
+                "COLOCATION_GUEST_ENV key '{key}' must not contain '='"
+            )));
+        }
+        if env.insert(key.to_string(), value.to_string()).is_some() {
+            return Err(OrchestratorError::InvalidGuestEnv(format!(
+                "COLOCATION_GUEST_ENV contains duplicate key '{key}'"
+            )));
+        }
+    }
+    Ok(env)
+}
+
+fn runner_guest_env_override() -> Result<BTreeMap<String, String>, OrchestratorError> {
+    match std::env::var("COLOCATION_GUEST_ENV") {
+        Ok(raw) => parse_guest_env_override(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(BTreeMap::new()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(OrchestratorError::InvalidGuestEnv(
+            "COLOCATION_GUEST_ENV must be valid UTF-8".to_string(),
+        )),
+    }
+}
+
+fn apply_runner_guest_env_to_scenario(scenario: &mut Scenario) -> Result<(), OrchestratorError> {
+    let override_env = runner_guest_env_override()?;
+    if override_env.is_empty() {
+        return Ok(());
+    }
+    for vm in &mut scenario.vms {
+        for (key, value) in &override_env {
+            insert_guest_env(
+                &mut vm.env,
+                key.clone(),
+                value.clone(),
+                "COLOCATION_GUEST_ENV",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_guest_env(
+    env: &mut BTreeMap<String, String>,
+    key: impl Into<String>,
+    value: impl Into<String>,
+    source: &str,
+) -> Result<(), OrchestratorError> {
+    let key = key.into();
+    let value = value.into();
+    if let Some(existing) = env.get(&key) {
+        if existing == &value {
+            return Ok(());
+        }
+        return Err(OrchestratorError::InvalidGuestEnv(format!(
+            "{source} wants {key}={value}, but scenario already sets {key}={existing}"
+        )));
+    }
+    env.insert(key, value);
+    Ok(())
+}
+
+fn build_vm_boot_env(
+    vm: &VmConfig,
+    packet_assignment: Option<&PacketVmAssignment>,
+    packet_profile: bool,
+) -> Result<Vec<(String, String)>, OrchestratorError> {
+    let mut env = vm.env.clone();
+    for (key, value) in runner_guest_env_override()? {
+        insert_guest_env(&mut env, key, value, "COLOCATION_GUEST_ENV")?;
+    }
+    if packet_profile {
+        insert_guest_env(&mut env, "HYPERFLUX_NET_PROFILE", "1", "Packet profile")?;
+    }
+    if let Some(assignment) = packet_assignment {
+        insert_guest_env(
+            &mut env,
+            "COLOCATION_PACKET_GUEST_IP",
+            assignment.ip_string.clone(),
+            "Packet assignment",
+        )?;
+    }
+    if let Ok(shards) = std::env::var("COLOCATION_PACKET_SHARDS") {
+        insert_guest_env(
+            &mut env,
+            "HYPERFLUX_PACKET_SHARDS",
+            shards,
+            "COLOCATION_PACKET_SHARDS",
+        )?;
+    }
+    Ok(env.into_iter().collect())
 }
 
 fn resolve_repo_path(path: &Path) -> PathBuf {
@@ -1306,19 +1442,7 @@ fn maybe_create_and_boot(
             ))
         })? as usize;
 
-    let mut env = Vec::new();
-    if packet_profile {
-        env.push(("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()));
-    }
-    if let Some(assignment) = packet_assignment {
-        env.push((
-            "COLOCATION_PACKET_GUEST_IP".to_string(),
-            assignment.ip_string.clone(),
-        ));
-    }
-    if let Ok(shards) = std::env::var("COLOCATION_PACKET_SHARDS") {
-        env.push(("HYPERFLUX_PACKET_SHARDS".to_string(), shards));
-    }
+    let env = build_vm_boot_env(vm, packet_assignment, packet_profile)?;
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm_id,
@@ -1996,6 +2120,75 @@ mod tests {
     }
 
     #[test]
+    fn parses_runner_guest_env_override() {
+        let parsed = parse_guest_env_override(
+            "HYPERFLUX_PACKET_SOFTIRQ_WORKERS=1, HYPERFLUX_PACKET_ACTIVE_POLL_US=16",
+        )
+        .expect("guest env parses");
+
+        assert_eq!(
+            parsed.get("HYPERFLUX_PACKET_SOFTIRQ_WORKERS"),
+            Some(&"1".to_string())
+        );
+        assert_eq!(
+            parsed.get("HYPERFLUX_PACKET_ACTIVE_POLL_US"),
+            Some(&"16".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_runner_guest_env_keys() {
+        let err = parse_guest_env_override("A=1,A=2")
+            .expect_err("duplicate guest env key should fail")
+            .to_string();
+        assert!(err.contains("duplicate key 'A'"), "{err}");
+    }
+
+    #[test]
+    fn boot_env_rejects_conflicting_automatic_packet_env() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../colocation-canonical-short.json"))
+                .expect("short scenario parses");
+        let mut lc = scenario
+            .vms
+            .iter()
+            .find(|vm| vm.id == "lc")
+            .expect("lc VM")
+            .clone();
+        lc.env
+            .insert("HYPERFLUX_NET_PROFILE".to_string(), "0".to_string());
+
+        let err = build_vm_boot_env(&lc, None, true)
+            .expect_err("automatic packet profile conflict should fail")
+            .to_string();
+        assert!(err.contains("HYPERFLUX_NET_PROFILE"), "{err}");
+    }
+
+    #[test]
+    fn runner_guest_env_overlay_updates_effective_scenario() {
+        let mut scenario: Scenario =
+            serde_json::from_str(include_str!("../colocation-canonical-short.json"))
+                .expect("short scenario parses");
+        let override_env =
+            parse_guest_env_override("HYPERFLUX_PACKET_SOFTIRQ_WORKERS=1").expect("env");
+        for vm in &mut scenario.vms {
+            for (key, value) in &override_env {
+                insert_guest_env(
+                    &mut vm.env,
+                    key.clone(),
+                    value.clone(),
+                    "COLOCATION_GUEST_ENV",
+                )
+                .expect("overlay inserts");
+            }
+        }
+
+        assert!(scenario.vms.iter().all(|vm| {
+            vm.env.get("HYPERFLUX_PACKET_SOFTIRQ_WORKERS") == Some(&"1".to_string())
+        }));
+    }
+
+    #[test]
     fn hyperflux_toml_import_resolves_paths_and_rejects_vm_drift() {
         let scenario: Scenario =
             serde_json::from_str(include_str!("../memcached-canonical-short.json"))
@@ -2029,6 +2222,10 @@ mod tests {
             bounded_cores: Some(14),
             requested_allowed_cores_raw: Some("0,1,2,3,4".to_string()),
             requested_allowed_cores: Some(vec![0, 1, 2, 3, 4]),
+            fluxion_launch_affinity_cores_raw: Some("0,1,2".to_string()),
+            fluxion_launch_affinity_cores: Some(vec![0, 1, 2]),
+            host_affinity_cores_raw: Some("5,6".to_string()),
+            host_affinity_cores: Some(vec![5, 6]),
             ..eval_snapshots::FluxionCoreConfig::default()
         };
         let info = ApiResponse::ok_with_data(
@@ -2049,6 +2246,8 @@ mod tests {
         assert_eq!(config.core_policy.as_deref(), Some("bounded"));
         assert_eq!(config.bounded_cores, Some(14));
         assert_eq!(config.requested_allowed_cores, Some(vec![0, 1, 2, 3, 4]));
+        assert_eq!(config.fluxion_launch_affinity_cores, Some(vec![0, 1, 2]));
+        assert_eq!(config.host_affinity_cores, Some(vec![5, 6]));
         assert_eq!(config.effective_allowed_cores, Some(vec![0, 1, 2, 3, 4]));
         assert_eq!(config.control_core, Some(0));
         assert_eq!(config.dataplane_core, Some(1));

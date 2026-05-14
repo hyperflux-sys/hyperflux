@@ -35,6 +35,7 @@ pub struct DriverConfig {
     pub value_bytes: usize,
     pub cache_mb: usize,
     pub connections: usize,
+    pub local_port_base: Option<u16>,
     pub pipeline_window: usize,
     pub rate_rps: f64,
     pub rate_phases: Vec<RatePhase>,
@@ -54,6 +55,7 @@ impl Default for DriverConfig {
             value_bytes: DEFAULT_VALUE_BYTES,
             cache_mb: 64,
             connections: 8,
+            local_port_base: None,
             pipeline_window: 1,
             rate_rps: 10_000.0,
             rate_phases: Vec::new(),
@@ -165,7 +167,9 @@ impl HostOperationGenerator {
     }
 
     fn next(&mut self, request_id: u64) -> Operation {
-        let kind = if self.rng.next_unit() < self.profile.set_ratio() {
+        let kind = if self.profile == WorkloadProfile::Noop {
+            OperationKind::Noop
+        } else if self.rng.next_unit() < self.profile.set_ratio() {
             OperationKind::Set
         } else {
             OperationKind::Get
@@ -204,6 +208,7 @@ pub struct RunSummary {
     pub cache_mb: usize,
     pub seed: u64,
     pub connections: usize,
+    pub local_port_base: Option<u16>,
     pub pipeline_window: usize,
     pub rate_rps: f64,
     pub duration_s: f64,
@@ -281,8 +286,18 @@ pub fn run_measured(
         let stop_t = stop_flag.clone();
         let next_id_t = next_request_id.clone();
         handles.push(thread::spawn(move || -> Result<(), String> {
-            let mut client = MemcachedClient::connect(&cfg_t.addr, Duration::from_secs(10))
-                .map_err(|e| format!("driver connect {} failed: {e}", cfg_t.addr))?;
+            let local_port = local_port_for_connection(&cfg_t, thread_idx)?;
+            let mut client = MemcachedClient::connect_with_local_port(
+                &cfg_t.addr,
+                Duration::from_secs(10),
+                local_port,
+            )
+            .map_err(|e| {
+                let binding = local_port
+                    .map(|port| format!(" from local port {port}"))
+                    .unwrap_or_default();
+                format!("driver connect {}{} failed: {e}", cfg_t.addr, binding)
+            })?;
             let mut reader = client
                 .try_clone_stream()
                 .map_err(|e| format!("clone driver stream failed: {e}"))?;
@@ -606,6 +621,15 @@ fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
     if cfg.connections == 0 {
         return Err("connections must be > 0".to_string());
     }
+    if let Some(base) = cfg.local_port_base {
+        let last = base as usize + cfg.connections - 1;
+        if last > u16::MAX as usize {
+            return Err(format!(
+                "local_port_base {base} with {} connections exceeds u16 port range",
+                cfg.connections
+            ));
+        }
+    }
     if cfg.pipeline_window == 0 {
         return Err("pipeline_window must be > 0".to_string());
     }
@@ -624,6 +648,19 @@ fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
         return Err("duration must be > 0".to_string());
     }
     Ok(())
+}
+
+fn local_port_for_connection(cfg: &DriverConfig, thread_idx: usize) -> Result<Option<u16>, String> {
+    let Some(base) = cfg.local_port_base else {
+        return Ok(None);
+    };
+    let port = base as usize + thread_idx;
+    if port > u16::MAX as usize {
+        return Err(format!(
+            "local_port_base {base} plus connection index {thread_idx} exceeds u16 port range"
+        ));
+    }
+    Ok(Some(port as u16))
 }
 
 fn effective_duration(cfg: &DriverConfig) -> Duration {
@@ -716,6 +753,7 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         cache_mb: cfg.cache_mb,
         seed: cfg.seed,
         connections: cfg.connections,
+        local_port_base: cfg.local_port_base,
         pipeline_window: cfg.pipeline_window,
         rate_rps: cfg.rate_rps,
         duration_s: effective_duration(cfg).as_secs_f64(),
@@ -770,6 +808,11 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"connections\": {},", summary.connections)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    match summary.local_port_base {
+        Some(port) => writeln!(w, "  \"local_port_base\": {},", port),
+        None => writeln!(w, "  \"local_port_base\": null,"),
+    }
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"pipeline_window\": {},", summary.pipeline_window)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"rate_rps\": {},", summary.rate_rps)

@@ -257,6 +257,8 @@ fn test_dataplane_with_optional_kflux(
         packet_residency_enabled: true,
         packet_residency_hold: Duration::from_micros(500),
         packet_lane_leases: HashMap::new(),
+        packet_active_rx_kick_enabled: false,
+        packet_halted_rx_kick_enabled: false,
         runtime_timer_due_observations: 0,
         runtime_timer_wake_enqueues: 0,
         runtime_timer_invalid_snapshots: 0,
@@ -3679,6 +3681,8 @@ fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
 
     assert!(signal.has_executor_work);
     assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
+    assert!(signal.packet_parked_executor_busy);
+    assert_eq!(signal.packet_parked_executor_busy_lane_mask, 1 << 1);
     assert!(
         signal.max_grant_delay_ns
             > dataplane
@@ -3698,6 +3702,12 @@ fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
             .packet_inactive_rx_observations,
         1
     );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_parked_executor_busy_observations,
+        1
+    );
 }
 
 #[test]
@@ -3713,6 +3723,8 @@ fn test_packet_congestion_treats_due_timer_on_inactive_lane_as_executor_pressure
         signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_TIMER,
         0
     );
+    assert!(signal.packet_parked_executor_busy);
+    assert_ne!(signal.packet_parked_executor_busy_lane_mask, 0);
     assert!(
         signal.max_grant_delay_ns
             > dataplane
@@ -3730,6 +3742,89 @@ fn test_packet_congestion_treats_due_timer_on_inactive_lane_as_executor_pressure
         dataplane
             .runtime_congestion_stats
             .packet_inactive_timer_observations,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_parked_executor_busy_observations,
+        1
+    );
+}
+
+#[test]
+fn test_packet_parked_executor_busy_wakes_exact_lane_without_residency_lease() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    packet.vm.control.activate_on_core(1, 8);
+    packet
+        .vm
+        .control
+        .handle_guest_status(1, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(1, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+    dataplane.last_active_core_by_vcpu.insert((1, 1), 8);
+
+    let mut congestion = RuntimeCongestionSignal {
+        packet_parked_executor_busy: true,
+        packet_parked_executor_busy_lane_mask: 1 << 1,
+        ..RuntimeCongestionSignal::default()
+    };
+    congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 10_000);
+    let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        1,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 0,
+        },
+        2,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Dormant,
+                core_id: None,
+                runqueue_depth: 0,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+            VcpuMetrics {
+                vcpu_id: 1,
+                state: VcpuState::Yielded,
+                core_id: None,
+                runqueue_depth: 0,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 1,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+        ],
+    );
+    metric.set_runtime_congestion(congestion);
+
+    dataplane.try_fast_rewake_packet_io(&[metric]);
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(8));
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_parked_executor_busy_wake_attempts,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_parked_executor_busy_wake_taken,
         1
     );
 }

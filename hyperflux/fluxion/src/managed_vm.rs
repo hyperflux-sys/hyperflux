@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
-use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, attached_dir::ATTACHED_DIR_PORT};
-use hyperflux_vmm::control::{ControlPlane, VcpuState};
+use hyperflux_common::{
+    CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, attached_dir::ATTACHED_DIR_PORT,
+};
+use hyperflux_vmm::control::{ControlPlane, GuestStatusAction, VcpuState};
 use hyperflux_vmm::host_tsc::host_tsc_now_fence;
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState, KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::metrics::{StartupHostTimestamps, StartupMode, WarmPoolHitTier};
@@ -50,6 +52,7 @@ const KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION: Duration = Duration::from_millis(1
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(any(test, feature = "testing")))]
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION;
+const KFLUX_COLD_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -347,6 +350,22 @@ impl ManagedVm {
     ) -> bool {
         control.wake_completion_seq(vcpu_id) != observed_seq
             || matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_))
+    }
+
+    fn handle_halt_shared_yield(control: &ControlPlane, vcpu_id: usize) -> Option<u64> {
+        if control.check_status(vcpu_id) != ControlStatus::Yield {
+            return None;
+        }
+
+        let observed_seq = control.wake_completion_seq(vcpu_id);
+        match control.handle_guest_status(vcpu_id, ControlStatus::Yield) {
+            Ok(GuestStatusAction::WaitForWake) => Some(observed_seq),
+            Ok(GuestStatusAction::Continue) => None,
+            Err(error) => {
+                debug!(vcpu_id, ?error, "shared-memory yield status ignored on HLT");
+                None
+            }
+        }
     }
 
     fn current_cpu() -> Option<usize> {
@@ -946,16 +965,53 @@ impl ManagedVm {
         if self.kflux.is_some() {
             // ── Phase 2: release every cold thread into the kernel waiter ──
             //
-            // kFlux v3 accepts grants before the target has reached
-            // PF_KFLUX_PARKED and completes them when the thread enters
-            // KFLUX_IOC_START/KFLUX_IOC_PARK, so startup only needs the TID
-            // publication barrier. Core admission remains scheduler-owned.
+            // Do not return BootPending until every cold vCPU thread has
+            // actually reached KFLUX_IOC_START. kFlux can represent an early
+            // grant as PENDING_WAITER, but relying on that at cold boot makes
+            // first admission depend on target-core idle timing. Waiting here
+            // keeps the scheduler contract simple: once a VM is schedulable,
+            // every staged cold grant targets a real parked waiter.
             barrier.wait();
+
+            let kflux = self.kflux.as_ref().expect("kFlux checked above");
+            let deadline = Instant::now() + KFLUX_COLD_WAITER_READY_TIMEOUT;
+            loop {
+                let mut not_ready = Vec::new();
+                for (vcpu_id, &tid) in self.vcpu_tids.iter().enumerate() {
+                    if tid <= 0 {
+                        not_ready.push((vcpu_id, tid, "invalid tid"));
+                        continue;
+                    }
+                    match kflux.is_parked_tid(tid) {
+                        Ok(true) => {}
+                        Ok(false) => not_ready.push((vcpu_id, tid, "not parked")),
+                        Err(_) => not_ready.push((vcpu_id, tid, "query failed")),
+                    }
+                }
+
+                if not_ready.is_empty() {
+                    break;
+                }
+
+                if Instant::now() >= deadline {
+                    self.shutdown.store(true, Ordering::Release);
+                    for &tid in &self.vcpu_tids {
+                        if tid > 0 {
+                            let _ = kflux.abort_park(tid);
+                        }
+                    }
+                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "timed out waiting for cold kFlux vCPU waiters to park: {not_ready:?}"
+                    )));
+                }
+
+                std::thread::sleep(Duration::from_micros(50));
+            }
 
             debug!(
                 vm_id = self.id,
                 tids = ?self.vcpu_tids,
-                "vCPU threads attached to kFlux for scheduler admission"
+                "vCPU threads attached to kFlux waiters for scheduler admission"
             );
 
             return Ok(0);
@@ -1358,6 +1414,25 @@ impl ManagedVm {
 
             match vcpu.run() {
                 Ok(VcpuRunResult::Halt) => {
+                    if let Some(observed_seq) = Self::handle_halt_shared_yield(&control, vcpu_id) {
+                        if Self::wait_for_explicit_wake(
+                            vcpu_id,
+                            observed_seq,
+                            &shutdown,
+                            &control,
+                            kflux.as_ref(),
+                            &explicit_wake_trace,
+                            &net,
+                            &mut packet_resume_cache,
+                            &packet_same_core_resume_attempts,
+                            &packet_same_core_resume_taken,
+                            &packet_same_core_resume_missed,
+                            packet_same_core_resume_enabled,
+                        ) {
+                            continue;
+                        }
+                    }
+
                     if let Some(observed_seq) = control
                         .needs_explicit_wake(vcpu_id)
                         .then(|| control.wake_completion_seq(vcpu_id))
@@ -1410,10 +1485,7 @@ impl ManagedVm {
                         // (voluntary cede or reclaim ack), wait for the host to
                         // complete an explicit wake before allowing progress to resume.
                         if guest_vcpu_id == vcpu_id
-                            && matches!(
-                                action,
-                                hyperflux_vmm::control::GuestStatusAction::WaitForWake
-                            )
+                            && matches!(action, GuestStatusAction::WaitForWake)
                         {
                             let _ = Self::wait_for_explicit_wake(
                                 vcpu_id,

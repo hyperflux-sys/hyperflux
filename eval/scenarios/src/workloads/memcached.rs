@@ -67,6 +67,7 @@ impl MemcachedWorkload {
             value_bytes: self.value_bytes,
             cache_mb: self.cache_mb,
             connections: self.driver_concurrency as usize,
+            local_port_base: None,
             pipeline_window: self.pipeline_window_per_connection as usize,
             rate_rps: fallback_rate(&self.load),
             rate_phases: rate_phases_from_ctx(ctx),

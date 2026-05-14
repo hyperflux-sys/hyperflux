@@ -93,6 +93,11 @@ pub struct VmConfig {
     /// supplied by the workload adapter and are merged by the orchestrator.
     #[serde(default)]
     pub attached_dirs: Vec<ScenarioAttachedDir>,
+    /// Guest boot environment variables for this VM. Scenario files use this
+    /// for explicit runtime feature gates so benchmark manifests record the
+    /// guest-visible contract directly.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(flatten)]
     pub workload: WorkloadKind,
 }
@@ -813,6 +818,20 @@ impl Scenario {
                     });
                 }
             }
+            for key in vm.env.keys() {
+                if key.is_empty() {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].env", vm.id),
+                        reason: "guest env key must not be empty".into(),
+                    });
+                }
+                if key.contains('=') {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].env.{}", vm.id, key),
+                        reason: "guest env key must not contain '='".into(),
+                    });
+                }
+            }
             if matches!(vm.workload, WorkloadKind::MemcachedLc { .. })
                 && vm.hyperflux_config.is_none()
                 && vm.guest_elf.is_none()
@@ -1238,6 +1257,97 @@ mod tests {
             }
             assert_eq!(s.effective_phase_plan().phases[1].name, "burst");
         }
+    }
+
+    #[test]
+    fn vm_guest_env_map_parses_and_validates() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "env-smoke",
+          "description": "",
+          "duration_s": 1,
+          "actuation_mode": "affinity",
+          "lc_pattern": "a",
+          "snapshot_root": "results/env-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 4,
+              "memory_mb": 128,
+              "env": {
+                "HYPERFLUX_PACKET_SOFTIRQ_WORKERS": "1",
+                "HYPERFLUX_NET_PROFILE": "1"
+              },
+              "workload": "lc_microservice",
+              "compute_us": 100,
+              "slo_p99_us": 500,
+              "load": { "shape": "poisson", "mean_qps": 10.0, "seed": 1 }
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 2,
+              "memory_mb": 32,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": false,
+            "emit_harvest_events": false
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("env scenario parses");
+        s.validate().expect("env scenario validates");
+        assert_eq!(
+            s.vms[0].env.get("HYPERFLUX_PACKET_SOFTIRQ_WORKERS"),
+            Some(&"1".to_string())
+        );
+        assert!(s.vms[1].env.is_empty());
+    }
+
+    #[test]
+    fn vm_guest_env_rejects_empty_key() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "env-bad",
+          "description": "",
+          "duration_s": 1,
+          "actuation_mode": "affinity",
+          "lc_pattern": "a",
+          "snapshot_root": "results/env-bad",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 4,
+              "memory_mb": 128,
+              "env": { "": "1" },
+              "workload": "lc_microservice",
+              "compute_us": 100,
+              "slo_p99_us": 500,
+              "load": { "shape": "poisson", "mean_qps": 10.0, "seed": 1 }
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 2,
+              "memory_mb": 32,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": false,
+            "emit_harvest_events": false
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("env scenario parses");
+        let err = s.validate().expect_err("empty env key must fail");
+        assert!(err.to_string().contains("guest env key must not be empty"));
     }
 
     #[test]

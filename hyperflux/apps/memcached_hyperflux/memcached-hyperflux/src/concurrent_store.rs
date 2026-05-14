@@ -1,4 +1,3 @@
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +29,7 @@ struct ItemRecord {
     hash: u32,
     class_id: usize,
     chunk_ids: Vec<usize>,
+    lru_node: usize,
     requested_bytes: usize,
     fetched: bool,
     active: bool,
@@ -53,10 +53,21 @@ struct HashStripe {
 
 #[derive(Debug)]
 struct LruClass {
-    refs: VecDeque<ItemRef>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    nodes: Vec<LruNode>,
+    free_nodes: Vec<usize>,
     live_items: usize,
     live_chunks: usize,
     requested_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LruNode {
+    item_ref: ItemRef,
+    prev: Option<usize>,
+    next: Option<usize>,
+    live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -184,12 +195,14 @@ impl ConcurrentStore {
             hash,
             class_id,
             chunk_ids,
+            lru_node: usize::MAX,
             requested_bytes: total,
             fetched: false,
             active: false,
         };
         let item_ref = stripe.insert(item);
-        self.link_lru(class_id, item_ref, chunks_needed, total);
+        let lru_node = self.link_lru(class_id, item_ref, chunks_needed, total);
+        stripe.set_lru_node(item_ref, lru_node);
         self.stats.curr_items.fetch_add(1, Ordering::Relaxed);
         self.stats.total_items.fetch_add(1, Ordering::Relaxed);
         Status::NoError
@@ -229,32 +242,35 @@ impl ConcurrentStore {
 
     fn evict_from_class(&self, class_id: usize) -> bool {
         let mut lru = self.lrus[class_id].lock();
-        let attempts = lru.refs.len().saturating_mul(2).max(1);
+        let attempts = lru.live_items.saturating_mul(2).max(1);
 
         for _ in 0..attempts {
-            let Some(item_ref) = lru.refs.pop_back() else {
+            let Some((lru_node, item_ref)) = lru.tail_ref() else {
                 return false;
             };
             let Some(mut stripe) = self.stripes[item_ref.stripe].try_lock() else {
-                lru.refs.push_front(item_ref);
+                lru.move_to_head(lru_node);
                 continue;
             };
             let Some(item) = stripe.item_mut(item_ref) else {
+                lru.remove_stale_node(lru_node);
                 continue;
             };
             if item.class_id != class_id {
+                lru.remove_stale_node(lru_node);
                 continue;
             }
             if item.active {
                 item.active = false;
-                lru.refs.push_front(item_ref);
+                lru.move_to_head(lru_node);
                 continue;
             }
 
             let Some(evicted) = stripe.remove_ref(item_ref) else {
+                lru.remove_stale_node(lru_node);
                 continue;
             };
-            lru.remove_accounting(&evicted);
+            lru.remove_node(lru_node, &evicted);
             drop(stripe);
             drop(lru);
             self.free_chunks(evicted.class_id, evicted.chunk_ids);
@@ -266,18 +282,20 @@ impl ConcurrentStore {
         false
     }
 
-    fn link_lru(&self, class_id: usize, item_ref: ItemRef, chunks: usize, requested_bytes: usize) {
+    fn link_lru(
+        &self,
+        class_id: usize,
+        item_ref: ItemRef,
+        chunks: usize,
+        requested_bytes: usize,
+    ) -> usize {
         let mut lru = self.lrus[class_id].lock();
-        lru.refs.push_front(item_ref);
-        lru.live_items += 1;
-        lru.live_chunks += chunks;
-        lru.requested_bytes += requested_bytes;
+        lru.insert_head(item_ref, chunks, requested_bytes)
     }
 
-    fn unlink_lru(&self, class_id: usize, item_ref: ItemRef, item: &ItemRecord) {
+    fn unlink_lru(&self, class_id: usize, _item_ref: ItemRef, item: &ItemRecord) {
         let mut lru = self.lrus[class_id].lock();
-        lru.remove_ref(item_ref);
-        lru.remove_accounting(item);
+        lru.remove_node(item.lru_node, item);
     }
 
     fn free_chunks(&self, class_id: usize, chunk_ids: Vec<usize>) {
@@ -311,6 +329,12 @@ impl HashStripe {
             item.active = true;
         }
         Some((item.flags, item.value.clone()))
+    }
+
+    fn set_lru_node(&mut self, item_ref: ItemRef, lru_node: usize) {
+        if let Some(item) = self.item_mut(item_ref) {
+            item.lru_node = lru_node;
+        }
     }
 
     fn insert(&mut self, item: ItemRecord) -> ItemRef {
@@ -405,30 +429,128 @@ impl HashStripe {
 impl LruClass {
     fn new() -> Self {
         Self {
-            refs: VecDeque::new(),
+            head: None,
+            tail: None,
+            nodes: Vec::new(),
+            free_nodes: Vec::new(),
             live_items: 0,
             live_chunks: 0,
             requested_bytes: 0,
         }
     }
 
-    fn remove_ref(&mut self, item_ref: ItemRef) -> bool {
-        if let Some(pos) = self
-            .refs
-            .iter()
-            .position(|&candidate| candidate == item_ref)
-        {
-            self.refs.remove(pos);
-            true
+    fn insert_head(&mut self, item_ref: ItemRef, chunks: usize, requested_bytes: usize) -> usize {
+        let node_id = if let Some(node_id) = self.free_nodes.pop() {
+            self.nodes[node_id] = LruNode {
+                item_ref,
+                prev: None,
+                next: self.head,
+                live: true,
+            };
+            node_id
         } else {
-            false
+            let node_id = self.nodes.len();
+            self.nodes.push(LruNode {
+                item_ref,
+                prev: None,
+                next: self.head,
+                live: true,
+            });
+            node_id
+        };
+
+        if let Some(old_head) = self.head {
+            self.nodes[old_head].prev = Some(node_id);
+        }
+        self.head = Some(node_id);
+        if self.tail.is_none() {
+            self.tail = Some(node_id);
+        }
+        self.live_items += 1;
+        self.live_chunks += chunks;
+        self.requested_bytes += requested_bytes;
+        node_id
+    }
+
+    fn tail_ref(&self) -> Option<(usize, ItemRef)> {
+        let node_id = self.tail?;
+        let node = self.nodes.get(node_id)?;
+        if node.live {
+            Some((node_id, node.item_ref))
+        } else {
+            None
         }
     }
 
-    fn remove_accounting(&mut self, item: &ItemRecord) {
+    fn move_to_head(&mut self, node_id: usize) {
+        if self.head == Some(node_id) || !self.node_live(node_id) {
+            return;
+        }
+        let prev = self.nodes[node_id].prev;
+        let next = self.nodes[node_id].next;
+        self.unlink_live_node(node_id, prev, next);
+
+        self.nodes[node_id].prev = None;
+        self.nodes[node_id].next = self.head;
+        if let Some(old_head) = self.head {
+            self.nodes[old_head].prev = Some(node_id);
+        }
+        self.head = Some(node_id);
+        if self.tail.is_none() {
+            self.tail = Some(node_id);
+        }
+    }
+
+    fn remove_node(&mut self, node_id: usize, item: &ItemRecord) {
+        if !self.node_live(node_id) {
+            return;
+        }
+        let prev = self.nodes[node_id].prev;
+        let next = self.nodes[node_id].next;
+        self.unlink_live_node(node_id, prev, next);
+        self.nodes[node_id].live = false;
+        self.nodes[node_id].prev = None;
+        self.nodes[node_id].next = None;
+        self.free_nodes.push(node_id);
         self.live_items = self.live_items.saturating_sub(1);
         self.live_chunks = self.live_chunks.saturating_sub(item.chunk_ids.len());
         self.requested_bytes = self.requested_bytes.saturating_sub(item.requested_bytes);
+    }
+
+    fn remove_stale_node(&mut self, node_id: usize) {
+        if !self.node_live(node_id) {
+            return;
+        }
+        let prev = self.nodes[node_id].prev;
+        let next = self.nodes[node_id].next;
+        self.unlink_live_node(node_id, prev, next);
+        self.nodes[node_id].live = false;
+        self.nodes[node_id].prev = None;
+        self.nodes[node_id].next = None;
+        self.free_nodes.push(node_id);
+        self.live_items = self.live_items.saturating_sub(1);
+    }
+
+    fn unlink_live_node(&mut self, node_id: usize, prev: Option<usize>, next: Option<usize>) {
+        if let Some(prev_id) = prev {
+            self.nodes[prev_id].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next_id) = next {
+            self.nodes[next_id].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[node_id].prev = None;
+        self.nodes[node_id].next = None;
+    }
+
+    fn node_live(&self, node_id: usize) -> bool {
+        self.nodes
+            .get(node_id)
+            .map(|node| node.live)
+            .unwrap_or(false)
     }
 }
 

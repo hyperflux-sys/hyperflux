@@ -44,6 +44,7 @@ KEYSPACE="${KEYSPACE:-100000}"
 VALUE_BYTES="${VALUE_BYTES:-256}"
 CACHE_MB="${CACHE_MB:-64}"
 CONNECTIONS="${CONNECTIONS:-8}"
+LOCAL_PORT_BASE="${LOCAL_PORT_BASE:-}"
 PIPELINE_WINDOW="${PIPELINE_WINDOW:-1}"
 RATE_RPS="${RATE_RPS:-10000}"
 RATE_PHASES="${RATE_PHASES:-}"
@@ -105,6 +106,7 @@ write_run_env() {
     printf 'value_bytes=%s\n' "${VALUE_BYTES}"
     printf 'cache_mb=%s\n' "${CACHE_MB}"
     printf 'connections=%s\n' "${CONNECTIONS}"
+    printf 'local_port_base=%s\n' "${LOCAL_PORT_BASE:-disabled}"
     printf 'pipeline_window=%s\n' "${PIPELINE_WINDOW}"
     printf 'rate_rps=%s\n' "${RATE_RPS}"
     printf 'rate_phases=%s\n' "${RATE_PHASES}"
@@ -152,7 +154,8 @@ wait_for_tcp "${LISTEN_ADDR}" "${PORT}" 200 || {
 }
 
 note "running shared driver against upstream memcached"
-"${REPO_ROOT}/eval/memcached/target/release/memcached-driver" \
+driver_cmd=(
+  "${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
   --addr "${DRIVER_ADDR}" \
   --profile "${PROFILE}" \
   --keyspace "${KEYSPACE}" \
@@ -167,6 +170,11 @@ note "running shared driver against upstream memcached"
   --seed "${SEED}" \
   --backend-label linux \
   --out "${DRIVER_OUT}"
+)
+if [[ -n "${LOCAL_PORT_BASE}" ]]; then
+  driver_cmd+=(--local-port-base "${LOCAL_PORT_BASE}")
+fi
+"${driver_cmd[@]}"
 
 if ! grep -q '"errors": 0' "${DRIVER_OUT}/summary.json"; then
   die "driver reported nonzero errors; see ${DRIVER_OUT}/summary.json"

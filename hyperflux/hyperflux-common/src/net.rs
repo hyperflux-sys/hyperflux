@@ -38,7 +38,7 @@ pub const NET_REGION_MIN_SIZE: u64 = 0x0020_0000;
 pub const NET_REGION_SIZE: u64 = NET_REGION_MAX_SIZE;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 8;
+pub const NET_ABI_VERSION: u32 = 9;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -609,12 +609,31 @@ pub struct NetDeviceProfile {
     pub softirq_progress_calls: u64,
     pub softirq_budget_exhausted: u64,
     pub softirq_owner_contention: u64,
+    pub softirq_lane_owner_contention: u64,
+    pub softirq_shard_lock_contention: u64,
     pub softirq_progress_rx: u64,
     pub softirq_progress_tx_space: u64,
     pub softirq_progress_timer: u64,
     pub readiness_wake_signals: u64,
     pub softirq_lane_progress_observations: u64,
     pub softirq_not_targeted_skips: u64,
+    pub softirq_before_dequeue_runs: u64,
+    pub softirq_external_io_blocked_runs: u64,
+    pub softirq_before_yield_runs: u64,
+    pub softirq_idle_runs: u64,
+    pub softirq_workers_created: u64,
+    pub softirq_ready_head_enqueues: u64,
+    pub softirq_worker_parks: u64,
+    pub softirq_worker_runs: u64,
+    pub softirq_worker_progress_runs: u64,
+    pub softirq_worker_no_progress_runs: u64,
+    pub softirq_worker_budget_exhausted: u64,
+    pub softirq_worker_owner_contention: u64,
+    pub softirq_schedule_coalesced: u64,
+    pub softirq_schedule_rx: u64,
+    pub softirq_schedule_tx_space: u64,
+    pub softirq_schedule_timer: u64,
+    pub softirq_schedule_external_wake: u64,
     pub readiness_wake_one_signals: u64,
     pub readiness_wake_all_signals: u64,
     pub rx_dispatch_calls: u64,
@@ -664,12 +683,31 @@ impl NetDeviceProfile {
             softirq_progress_calls: 0,
             softirq_budget_exhausted: 0,
             softirq_owner_contention: 0,
+            softirq_lane_owner_contention: 0,
+            softirq_shard_lock_contention: 0,
             softirq_progress_rx: 0,
             softirq_progress_tx_space: 0,
             softirq_progress_timer: 0,
             readiness_wake_signals: 0,
             softirq_lane_progress_observations: 0,
             softirq_not_targeted_skips: 0,
+            softirq_before_dequeue_runs: 0,
+            softirq_external_io_blocked_runs: 0,
+            softirq_before_yield_runs: 0,
+            softirq_idle_runs: 0,
+            softirq_workers_created: 0,
+            softirq_ready_head_enqueues: 0,
+            softirq_worker_parks: 0,
+            softirq_worker_runs: 0,
+            softirq_worker_progress_runs: 0,
+            softirq_worker_no_progress_runs: 0,
+            softirq_worker_budget_exhausted: 0,
+            softirq_worker_owner_contention: 0,
+            softirq_schedule_coalesced: 0,
+            softirq_schedule_rx: 0,
+            softirq_schedule_tx_space: 0,
+            softirq_schedule_timer: 0,
+            softirq_schedule_external_wake: 0,
             readiness_wake_one_signals: 0,
             readiness_wake_all_signals: 0,
             rx_dispatch_calls: 0,
@@ -1266,7 +1304,7 @@ const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 128);
 const _: () = assert!(core::mem::size_of::<NetDeviceConfig>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceStatus>() == 128);
 const _: () = assert!(core::mem::size_of::<NetWakeInterest>() == 64);
-const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 384);
+const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 576);
 const _: () = assert!(core::mem::size_of::<NetPacketLane>() == 64);
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);

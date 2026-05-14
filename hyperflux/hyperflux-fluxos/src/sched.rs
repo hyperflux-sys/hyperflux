@@ -39,7 +39,12 @@ const ASYNC_SAVED_GPR_COUNT: u64 = 15;
 #[cfg(feature = "debug")]
 const THREAD_REGISTRY_CAPACITY: usize = 8192;
 const DEAD_THREAD_QUARANTINE_LEN: usize = 8;
+const HLT_YIELD_NOTIFY_UNINIT: u8 = 0;
+const HLT_YIELD_NOTIFY_DISABLED: u8 = 1;
+const HLT_YIELD_NOTIFY_ENABLED: u8 = 2;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
+static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 // Fatal-path stack ownership diagnostics. This registry is compiled only for
 // explicit diagnostic builds so normal benchmark runs do not pay its spawn/free
 // overhead.
@@ -66,6 +71,92 @@ impl Drop for SchedulerPreemptGuard {
 enum SpawnJoinMode {
     Joinable,
     Detached,
+}
+
+fn env_bool_enabled(value: &str) -> bool {
+    value == "1"
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("yes")
+        || value.eq_ignore_ascii_case("on")
+}
+
+fn hlt_yield_notify_enabled_from_env(
+    explicit_hlt: Option<&str>,
+    yield_notify: Option<&str>,
+) -> bool {
+    if let Some(value) = explicit_hlt {
+        return env_bool_enabled(value);
+    }
+    if let Some(value) = yield_notify {
+        return value.eq_ignore_ascii_case("hlt");
+    }
+    // Fluxion and the unmanaged VMM runner both handle a shared-memory Yield
+    // status observed on the subsequent HLT. Default to that one-exit path and
+    // keep the older control-port notification as an opt-out fallback.
+    true
+}
+
+fn hlt_yield_notify_enabled() -> bool {
+    match HLT_YIELD_NOTIFY.load(Ordering::Acquire) {
+        HLT_YIELD_NOTIFY_ENABLED => return true,
+        HLT_YIELD_NOTIFY_DISABLED => return false,
+        _ => {}
+    }
+
+    let explicit_hlt = crate::fluxos::runtime::internal_env_var("HYPERFLUX_HLT_YIELD_NOTIFY");
+    let yield_notify = crate::fluxos::runtime::internal_env_var("HYPERFLUX_YIELD_NOTIFY");
+    let enabled =
+        hlt_yield_notify_enabled_from_env(explicit_hlt.as_deref(), yield_notify.as_deref());
+    HLT_YIELD_NOTIFY.store(
+        if enabled {
+            HLT_YIELD_NOTIFY_ENABLED
+        } else {
+            HLT_YIELD_NOTIFY_DISABLED
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
+fn external_io_yield_with_sleepers_enabled() -> bool {
+    match EXTERNAL_IO_YIELD_WITH_SLEEPERS.load(Ordering::Acquire) {
+        HLT_YIELD_NOTIFY_ENABLED => return true,
+        HLT_YIELD_NOTIFY_DISABLED => return false,
+        _ => {}
+    }
+
+    let enabled =
+        crate::fluxos::runtime::internal_env_var("HYPERFLUX_EXTERNAL_IO_YIELD_WITH_SLEEPERS")
+            .as_deref()
+            .is_some_and(env_bool_enabled);
+    EXTERNAL_IO_YIELD_WITH_SLEEPERS.store(
+        if enabled {
+            HLT_YIELD_NOTIFY_ENABLED
+        } else {
+            HLT_YIELD_NOTIFY_DISABLED
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
+fn should_yield_for_external_io_waiters_policy(
+    blocked_threads: usize,
+    external_io_blocked: usize,
+    has_sleepers: bool,
+    packet_progress_due: bool,
+    yield_with_sleepers: bool,
+) -> bool {
+    // External Packet waiters depend on host-published progress. If this
+    // scheduler has no runnable work and no local Packet work to drain, staying
+    // guest-Running in HLT can hide the lane from Fluxion's Packet wake path.
+    // The sleeper guard remains the default for generic guest timers, but the
+    // diagnostic switch lets us test whether Packet TCP timer sleepers are the
+    // source of hidden-HLT tail latency.
+    blocked_threads > 0
+        && external_io_blocked > 0
+        && (!has_sleepers || yield_with_sleepers)
+        && !packet_progress_due
 }
 
 #[repr(u8)]
@@ -1146,7 +1237,11 @@ impl Scheduler {
         self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
         // This is a voluntary explicit-wake boundary, not a reclaim ack.
-        self.write_status_notify(ControlStatus::Yield);
+        if hlt_yield_notify_enabled() {
+            self.write_status_fast(ControlStatus::Yield);
+        } else {
+            self.write_status_notify(ControlStatus::Yield);
+        }
         unsafe { asm!("hlt") };
 
         self.handle_control_plane();
@@ -1166,6 +1261,12 @@ impl Scheduler {
         self.clear_pending_park_request();
         self.write_status_fast(ControlStatus::Running);
         emit_test_probe_event(TestProbeEvent::WakeObserved);
+    }
+
+    fn active_halt_once(&self) {
+        self.write_status_fast(ControlStatus::ActiveHalt);
+        unsafe { asm!("hlt") };
+        self.write_status_fast(ControlStatus::Running);
     }
 
     fn make_movable_sleepers_stealable(&mut self) {
@@ -1224,12 +1325,13 @@ impl Scheduler {
         has_sleepers: bool,
         packet_progress_due: bool,
     ) -> bool {
-        // External Packet waiters depend on host-published progress. If this
-        // scheduler has no runnable work and no local timer to service, staying
-        // guest-Running in HLT can hide the VM from Fluxion's zero-core wake
-        // path. This remains true when a generic waiter, such as a joiner, is
-        // also blocked behind those external waiters.
-        blocked_threads > 0 && external_io_blocked > 0 && !has_sleepers && !packet_progress_due
+        should_yield_for_external_io_waiters_policy(
+            blocked_threads,
+            external_io_blocked,
+            has_sleepers,
+            packet_progress_due,
+            false,
+        )
     }
 
     pub fn enter_parking(&mut self) {
@@ -1896,8 +1998,11 @@ impl Scheduler {
         loop {
             self.handle_control_plane();
             let _ = self.service_timeouts();
-            if crate::net::packet_softirq_needed(self.vcpu_id) {
-                crate::net::run_packet_softirq(
+            crate::net::packet_softirq_ensure_lane_worker(self.vcpu_id);
+            if !crate::net::packet_softirq_workers_active()
+                && crate::net::packet_softirq_needed(self.vcpu_id)
+            {
+                crate::net::packet_softirq_schedule_if_pending(
                     crate::net::PacketSoftirqReason::BeforeDequeue,
                     self.vcpu_id,
                     self.tsc_khz,
@@ -2059,6 +2164,17 @@ impl Scheduler {
                 continue;
             }
 
+            if crate::net::packet_softirq_workers_active()
+                && crate::net::packet_softirq_needed(self.vcpu_id)
+            {
+                crate::net::packet_softirq_schedule_if_pending(
+                    crate::net::PacketSoftirqReason::BeforeDequeue,
+                    self.vcpu_id,
+                    self.tsc_khz,
+                );
+                continue;
+            }
+
             let stolen_batch = self.steal_batch();
             if !stolen_batch.is_empty() {
                 let stolen_threads = stolen_batch.len();
@@ -2079,35 +2195,38 @@ impl Scheduler {
 
             if self.blocked_threads.load(Ordering::Acquire) > 0 {
                 if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
-                    crate::net::run_packet_softirq(
+                    crate::net::packet_softirq_schedule_if_pending(
                         crate::net::PacketSoftirqReason::ExternalIoBlocked,
                         self.vcpu_id,
                         self.tsc_khz,
                     );
-                    if !self.check_idle() {
-                        continue;
-                    }
-                    if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
-                        core::hint::spin_loop();
-                        continue;
-                    }
+                    continue;
                 }
                 let blocked_threads = self.blocked_threads.load(Ordering::Acquire);
                 let external_io_blocked = self.external_io_blocked_threads.load(Ordering::Acquire);
                 if Self::should_yield_for_external_io_waiters(
                     blocked_threads,
                     external_io_blocked,
-                    !self.sleep_head.is_null(),
+                    !self.sleep_head.is_null() && !external_io_yield_with_sleepers_enabled(),
                     crate::net::packet_softirq_due_before_yield(self.vcpu_id),
                 ) {
-                    crate::net::run_packet_softirq(
+                    if crate::net::packet_active_poll_before_yield(self.vcpu_id, self.tsc_khz) {
+                        continue;
+                    }
+                    if crate::net::packet_softirq_schedule_if_pending(
                         crate::net::PacketSoftirqReason::BeforeYield,
                         self.vcpu_id,
                         self.tsc_khz,
-                    );
+                    ) {
+                        continue;
+                    }
                     if !self.check_idle()
                         || crate::net::packet_softirq_due_before_yield(self.vcpu_id)
                     {
+                        continue;
+                    }
+                    if crate::net::packet_resident_hold_before_yield(self.vcpu_id, self.tsc_khz) {
+                        self.active_halt_once();
                         continue;
                     }
                     self.voluntary_yield();
@@ -2118,20 +2237,17 @@ impl Scheduler {
                     core::hint::spin_loop();
                     continue;
                 }
-                unsafe { asm!("hlt") };
+                self.active_halt_once();
                 continue;
             }
 
             if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
-                crate::net::run_packet_softirq(
+                crate::net::packet_softirq_schedule_if_pending(
                     crate::net::PacketSoftirqReason::Idle,
                     self.vcpu_id,
                     self.tsc_khz,
                 );
-                if crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
-                    core::hint::spin_loop();
-                    continue;
-                }
+                continue;
             }
             if !self.check_idle() {
                 continue;
@@ -2245,6 +2361,14 @@ pub(crate) fn current_thread_ptr() -> *mut Thread {
     percpu.scheduler.current
 }
 
+pub(crate) fn current_thread_can_park() -> bool {
+    let percpu = get_percpu();
+    let current = percpu.scheduler.current;
+    !current.is_null()
+        && unsafe { (*current).state() == ThreadState::Running }
+        && percpu.scheduler.current_stack_matches_thread(current)
+}
+
 pub fn yield_now() {
     crate::interrupts::local_irq_disable();
     get_percpu().scheduler.yield_current();
@@ -2286,6 +2410,7 @@ fn try_unpark_thread_on_current_vcpu(
     thread: *mut Thread,
     percpu_ptr: *mut PerVcpu,
     use_local_handoff: bool,
+    enqueue_front: bool,
 ) -> Option<bool> {
     if percpu_ptr.is_null() {
         return None;
@@ -2313,13 +2438,19 @@ fn try_unpark_thread_on_current_vcpu(
     sched.note_thread_unblocked(thread);
     if use_local_handoff {
         sched.enqueue_local_handoff(thread);
+    } else if enqueue_front {
+        sched.enqueue_preempted(thread);
     } else {
         sched.enqueue(thread);
     }
     Some(true)
 }
 
-fn unpark_thread_with_policy(thread: *mut Thread, use_local_handoff: bool) -> bool {
+fn unpark_thread_with_policy(
+    thread: *mut Thread,
+    use_local_handoff: bool,
+    enqueue_front: bool,
+) -> bool {
     if thread.is_null() {
         return false;
     }
@@ -2342,7 +2473,7 @@ fn unpark_thread_with_policy(thread: *mut Thread, use_local_handoff: bool) -> bo
 
     if state == ThreadState::Blocked {
         if let Some(result) =
-            try_unpark_thread_on_current_vcpu(thread, percpu_ptr, use_local_handoff)
+            try_unpark_thread_on_current_vcpu(thread, percpu_ptr, use_local_handoff, enqueue_front)
         {
             return result;
         }
@@ -2388,7 +2519,11 @@ fn unpark_thread_with_policy(thread: *mut Thread, use_local_handoff: bool) -> bo
                             .scheduler
                             .note_thread_unblocked(thread);
                     }
-                    (*target_ptr).scheduler.enqueue(thread);
+                    if enqueue_front {
+                        (*target_ptr).scheduler.enqueue_preempted(thread);
+                    } else {
+                        (*target_ptr).scheduler.enqueue(thread);
+                    }
                 }
             }
         }
@@ -2398,11 +2533,15 @@ fn unpark_thread_with_policy(thread: *mut Thread, use_local_handoff: bool) -> bo
 }
 
 pub(crate) fn unpark_thread(thread: *mut Thread) -> bool {
-    unpark_thread_with_policy(thread, false)
+    unpark_thread_with_policy(thread, false, false)
 }
 
 pub(crate) fn unpark_thread_after_current_completion(thread: *mut Thread) -> bool {
-    unpark_thread_with_policy(thread, true)
+    unpark_thread_with_policy(thread, true, false)
+}
+
+pub(crate) fn unpark_thread_front(thread: *mut Thread) -> bool {
+    unpark_thread_with_policy(thread, false, true)
 }
 
 pub(crate) fn current_tsc_khz() -> u64 {
@@ -2651,6 +2790,16 @@ pub fn get_vcpu_id() -> usize {
 
 pub fn spawn_pinned(entry: fn()) -> Result<JoinHandle, SpawnError> {
     spawn_with_placement(entry, ThreadPlacement::Pinned, false)
+}
+
+pub(crate) fn spawn_pinned_detached(entry: fn()) -> Result<(), SpawnError> {
+    spawn_thread_with_placement(
+        entry,
+        ThreadPlacement::Pinned,
+        false,
+        SpawnJoinMode::Detached,
+    )
+    .map(|_| ())
 }
 
 pub fn spawn_head(entry: fn()) -> Result<JoinHandle, SpawnError> {
@@ -2962,10 +3111,41 @@ mod sched_oldest_ready_tests {
     }
 
     #[test]
+    fn external_io_waiters_can_yield_over_sleepers_for_packet_diagnostic() {
+        assert!(should_yield_for_external_io_waiters_policy(
+            2, 1, true, false, true
+        ));
+        assert!(!should_yield_for_external_io_waiters_policy(
+            2, 1, true, true, true
+        ));
+    }
+
+    #[test]
     fn pure_generic_blockers_do_not_use_packet_external_yield_path() {
         assert!(!Scheduler::should_yield_for_external_io_waiters(
             1, 0, false, false
         ));
+    }
+
+    #[test]
+    fn hlt_yield_notify_defaults_on() {
+        assert!(hlt_yield_notify_enabled_from_env(None, None));
+    }
+
+    #[test]
+    fn hlt_yield_notify_explicit_env_overrides_default() {
+        assert!(!hlt_yield_notify_enabled_from_env(Some("0"), None));
+        assert!(!hlt_yield_notify_enabled_from_env(
+            Some("false"),
+            Some("hlt")
+        ));
+        assert!(hlt_yield_notify_enabled_from_env(Some("1"), None));
+    }
+
+    #[test]
+    fn legacy_yield_notify_selects_hlt_mode() {
+        assert!(hlt_yield_notify_enabled_from_env(None, Some("hlt")));
+        assert!(!hlt_yield_notify_enabled_from_env(None, Some("io")));
     }
 }
 

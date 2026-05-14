@@ -8,14 +8,18 @@ use hyperflux_common::telemetry::{
     HarvestMechanism, HarvestSink, PolicySnapshot, TELEMETRY_SCHEMA_VERSION,
 };
 use hyperflux_common::{
-    ControlCommand, MAX_SUPPORTED_VCPUS, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
+    ControlCommand, ControlStatus, MAX_SUPPORTED_VCPUS, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
     packet_default_lane_count,
 };
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now_fence};
-use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState};
+use hyperflux_vmm::kflux::{
+    KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxCoreSnapshot, KfluxGrantState,
+};
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
+#[cfg(feature = "dpdk-net")]
+use hyperflux_vmm::net_backend::GuestPacketFrame;
 use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback, PacketQueuePressureSnapshot};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, PolicyCounters, RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE,
@@ -98,12 +102,31 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
     field!(softirq_progress_calls);
     field!(softirq_budget_exhausted);
     field!(softirq_owner_contention);
+    field!(softirq_lane_owner_contention);
+    field!(softirq_shard_lock_contention);
     field!(softirq_progress_rx);
     field!(softirq_progress_tx_space);
     field!(softirq_progress_timer);
     field!(readiness_wake_signals);
     field!(softirq_lane_progress_observations);
     field!(softirq_not_targeted_skips);
+    field!(softirq_before_dequeue_runs);
+    field!(softirq_external_io_blocked_runs);
+    field!(softirq_before_yield_runs);
+    field!(softirq_idle_runs);
+    field!(softirq_workers_created);
+    field!(softirq_ready_head_enqueues);
+    field!(softirq_worker_parks);
+    field!(softirq_worker_runs);
+    field!(softirq_worker_progress_runs);
+    field!(softirq_worker_no_progress_runs);
+    field!(softirq_worker_budget_exhausted);
+    field!(softirq_worker_owner_contention);
+    field!(softirq_schedule_coalesced);
+    field!(softirq_schedule_rx);
+    field!(softirq_schedule_tx_space);
+    field!(softirq_schedule_timer);
+    field!(softirq_schedule_external_wake);
     field!(readiness_wake_one_signals);
     field!(readiness_wake_all_signals);
     field!(rx_dispatch_calls);
@@ -142,6 +165,19 @@ fn runtime_congestion_stats_json(stats: RuntimeCongestionStats) -> serde_json::V
         "packet_lane_lease_extensions": stats.packet_lane_lease_extensions,
         "packet_lane_lease_expirations": stats.packet_lane_lease_expirations,
         "packet_lane_lease_active": stats.packet_lane_lease_active,
+        "packet_parked_executor_busy_observations": stats.packet_parked_executor_busy_observations,
+        "packet_parked_executor_busy_wake_attempts": stats.packet_parked_executor_busy_wake_attempts,
+        "packet_parked_executor_busy_wake_taken": stats.packet_parked_executor_busy_wake_taken,
+        "packet_parked_executor_busy_wake_missed_core_busy": stats.packet_parked_executor_busy_wake_missed_core_busy,
+        "packet_parked_executor_busy_lane_active_suppressed": stats.packet_parked_executor_busy_lane_active_suppressed,
+        "packet_active_rx_kick_enabled": stats.packet_active_rx_kick_enabled,
+        "packet_active_rx_kick_requests": stats.packet_active_rx_kick_requests,
+        "packet_active_rx_kicks_sent": stats.packet_active_rx_kicks_sent,
+        "packet_active_rx_kicks_skipped": stats.packet_active_rx_kicks_skipped,
+        "packet_halted_rx_kick_enabled": stats.packet_halted_rx_kick_enabled,
+        "packet_halted_rx_kick_requests": stats.packet_halted_rx_kick_requests,
+        "packet_halted_rx_kicks_sent": stats.packet_halted_rx_kicks_sent,
+        "packet_halted_rx_kicks_skipped": stats.packet_halted_rx_kicks_skipped,
     })
 }
 
@@ -226,6 +262,7 @@ pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
 const ALLOCATION_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const KFLUX_ASYNC_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+const KFLUX_ACCEPTED_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
@@ -275,6 +312,7 @@ pub struct PendingKfluxGrant {
     pub previous_state: VcpuState,
     pub command: KfluxCommand,
     pub deadline: std::time::Instant,
+    pub accepted_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -378,6 +416,11 @@ pub struct Dataplane {
     /// Packet lane leases extended by real queue progress, timer deadlines, or
     /// external wakes. Waiters alone do not extend these leases.
     pub packet_lane_leases: HashMap<PacketLaneKey, std::time::Instant>,
+    /// Diagnostic vCPU kick for Packet RX delivered to an already-active lane.
+    pub packet_active_rx_kick_enabled: bool,
+    /// Virtual-NIC style vCPU kick for Packet RX delivered to a lane that
+    /// explicitly reported active guest `hlt`.
+    pub packet_halted_rx_kick_enabled: bool,
     /// Due guest runtime deadlines observed by the dataplane.
     pub runtime_timer_due_observations: u64,
     /// Zero-core VM wake requests enqueued from due runtime deadlines.
@@ -419,6 +462,10 @@ pub struct Dataplane {
     /// Optional DPDK packet backend for Packet external I/O.
     #[cfg(feature = "dpdk-net")]
     pub dpdk_backend: Option<DpdkBackend>,
+    /// Reused DPDK TX drain buffer to avoid allocating a Vec on every Packet
+    /// external transmit burst.
+    #[cfg(feature = "dpdk-net")]
+    pub packet_external_tx_scratch: Vec<GuestPacketFrame>,
     /// Set by the control-plane Shutdown command so production daemons can
     /// unwind owned resources instead of being killed by orchestration scripts.
     pub shutdown_requested: bool,
@@ -519,6 +566,19 @@ pub struct RuntimeCongestionStats {
     pub packet_lane_lease_extensions: u64,
     pub packet_lane_lease_expirations: u64,
     pub packet_lane_lease_active: u64,
+    pub packet_parked_executor_busy_observations: u64,
+    pub packet_parked_executor_busy_wake_attempts: u64,
+    pub packet_parked_executor_busy_wake_taken: u64,
+    pub packet_parked_executor_busy_wake_missed_core_busy: u64,
+    pub packet_parked_executor_busy_lane_active_suppressed: u64,
+    pub packet_active_rx_kick_enabled: bool,
+    pub packet_active_rx_kick_requests: u64,
+    pub packet_active_rx_kicks_sent: u64,
+    pub packet_active_rx_kicks_skipped: u64,
+    pub packet_halted_rx_kick_enabled: bool,
+    pub packet_halted_rx_kick_requests: u64,
+    pub packet_halted_rx_kicks_sent: u64,
+    pub packet_halted_rx_kicks_skipped: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -585,7 +645,15 @@ impl Dataplane {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(DEFAULT_PACKET_RESIDENCY_HOLD_US),
         );
-
+        let packet_active_rx_kick_enabled = std::env::var("FLUXION_PACKET_ACTIVE_RX_KICK")
+            .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        let packet_halted_rx_kick_enabled = std::env::var("FLUXION_PACKET_HALTED_RX_KICK")
+            .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        let mut packet_service = PacketService::default();
+        packet_service
+            .set_rx_kick_policy(packet_active_rx_kick_enabled, packet_halted_rx_kick_enabled);
         Ok(Self {
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
@@ -608,13 +676,19 @@ impl Dataplane {
             net_wake_tx: config.net_wake_tx,
             net_wake_rx: config.net_wake_rx,
             pending_network_wakes: HashMap::new(),
-            runtime_congestion_stats: RuntimeCongestionStats::default(),
+            runtime_congestion_stats: RuntimeCongestionStats {
+                packet_active_rx_kick_enabled,
+                packet_halted_rx_kick_enabled,
+                ..RuntimeCongestionStats::default()
+            },
             last_active_core_by_vcpu: HashMap::new(),
             last_yield_count_by_vcpu: HashMap::new(),
             recent_yields: HashMap::new(),
             packet_residency_enabled,
             packet_residency_hold,
             packet_lane_leases: HashMap::new(),
+            packet_active_rx_kick_enabled,
+            packet_halted_rx_kick_enabled,
             runtime_timer_due_observations: 0,
             runtime_timer_wake_enqueues: 0,
             runtime_timer_invalid_snapshots: 0,
@@ -630,9 +704,11 @@ impl Dataplane {
             runtime_progress_packet_timer_lane_publications: 0,
             runtime_timer_last_due_generation: HashMap::new(),
             runtime_timer_duplicate_due_suppressed: 0,
-            packet_service: PacketService::default(),
+            packet_service,
             #[cfg(feature = "dpdk-net")]
             dpdk_backend: config.dpdk_backend,
+            #[cfg(feature = "dpdk-net")]
+            packet_external_tx_scratch: Vec::with_capacity(DPDK_BURST),
             shutdown_requested: false,
             #[cfg(any(test, feature = "testing"))]
             test_hooks: DataplaneTestHooks::default(),
@@ -862,6 +938,8 @@ impl Dataplane {
             self.packet_service.poll_once(64);
             self.poll_packet_backend();
             self.process_packet_service_progress_requests();
+            self.process_packet_service_halted_rx_kicks();
+            self.process_packet_service_active_rx_kicks();
             self.process_packet_service_wake_requests();
             self.process_runtime_deadline_wakes();
             self.process_network_wake_events();
@@ -934,25 +1012,33 @@ impl Dataplane {
 
     #[cfg(feature = "dpdk-net")]
     fn poll_packet_backend(&mut self) {
+        {
+            let Some(dpdk) = self.dpdk_backend.as_mut() else {
+                return;
+            };
+            let packet_service = &mut self.packet_service;
+            dpdk.rx_burst_with(|rx_frames| {
+                if !rx_frames.is_empty() {
+                    packet_service.enqueue_external_rx_batch(rx_frames.iter().copied());
+                }
+            });
+        }
+
+        self.packet_external_tx_scratch.clear();
+        self.packet_service
+            .drain_external_tx_into(DPDK_BURST, &mut self.packet_external_tx_scratch);
+        if self.packet_external_tx_scratch.is_empty() {
+            return;
+        }
         let Some(dpdk) = self.dpdk_backend.as_mut() else {
             return;
         };
-
-        let rx_frames = dpdk.rx_burst();
-        if !rx_frames.is_empty() {
+        let sent = dpdk.tx_burst(&self.packet_external_tx_scratch);
+        if sent < self.packet_external_tx_scratch.len() {
             self.packet_service
-                .enqueue_external_rx_batch(rx_frames.iter().map(Vec::as_slice));
+                .requeue_external_tx_front(self.packet_external_tx_scratch.drain(sent..).collect());
         }
-
-        let tx_frames = self.packet_service.drain_external_tx(DPDK_BURST);
-        if tx_frames.is_empty() {
-            return;
-        }
-        let sent = dpdk.tx_burst(&tx_frames);
-        if sent < tx_frames.len() {
-            self.packet_service
-                .requeue_external_tx_front(tx_frames.into_iter().skip(sent).collect());
-        }
+        self.packet_external_tx_scratch.clear();
     }
 
     #[cfg(not(feature = "dpdk-net"))]
@@ -1715,6 +1801,7 @@ impl Dataplane {
             "external_tx_drain_nonempty_calls": packet_stats.external_tx_drain_nonempty_calls,
             "external_tx_budget_exhausted": packet_stats.external_tx_budget_exhausted,
             "external_tx_max_burst": packet_stats.external_tx_max_burst,
+            "external_tx_redundant_ack_drops": packet_stats.external_tx_redundant_ack_drops,
             "dropped_frames": packet_stats.dropped_frames,
             "dropped_bytes": packet_stats.dropped_bytes,
             "wake_callbacks": packet_stats.wake_callbacks,
@@ -1751,6 +1838,30 @@ impl Dataplane {
             object.insert(
                 "rx_batch_max".to_string(),
                 serde_json::json!(packet_stats.rx_batch_max),
+            );
+            object.insert(
+                "external_tx_purged_frames".to_string(),
+                serde_json::json!(packet_stats.external_tx_purged_frames),
+            );
+            object.insert(
+                "external_tx_purged_bytes".to_string(),
+                serde_json::json!(packet_stats.external_tx_purged_bytes),
+            );
+            object.insert(
+                "local_rx_retry_purged_frames".to_string(),
+                serde_json::json!(packet_stats.local_rx_retry_purged_frames),
+            );
+            object.insert(
+                "rx_lane_delivered_frames".to_string(),
+                serde_json::json!(packet_stats.rx_lane_delivered_frames),
+            );
+            object.insert(
+                "external_rx_lane_delivered_frames".to_string(),
+                serde_json::json!(packet_stats.external_rx_lane_delivered_frames),
+            );
+            object.insert(
+                "local_rx_lane_delivered_frames".to_string(),
+                serde_json::json!(packet_stats.local_rx_lane_delivered_frames),
             );
             object.insert(
                 "external_copied_frames".to_string(),
@@ -1809,6 +1920,22 @@ impl Dataplane {
                 serde_json::json!(packet_stats.tx_space_wake_pending_suppressed),
             );
             object.insert(
+                "active_rx_kick_requests".to_string(),
+                serde_json::json!(packet_stats.active_rx_kick_requests),
+            );
+            object.insert(
+                "active_rx_kick_coalesced".to_string(),
+                serde_json::json!(packet_stats.active_rx_kick_coalesced),
+            );
+            object.insert(
+                "halted_rx_kick_requests".to_string(),
+                serde_json::json!(packet_stats.halted_rx_kick_requests),
+            );
+            object.insert(
+                "halted_rx_kick_coalesced".to_string(),
+                serde_json::json!(packet_stats.halted_rx_kick_coalesced),
+            );
+            object.insert(
                 "rx_wake_zero_core".to_string(),
                 serde_json::json!(packet_stats.rx_wake_zero_core),
             );
@@ -1843,6 +1970,26 @@ impl Dataplane {
             object.insert(
                 "flow_table_recomputes".to_string(),
                 serde_json::json!(packet_stats.flow_table_recomputes),
+            );
+            object.insert(
+                "flow_state_hits".to_string(),
+                serde_json::json!(packet_stats.flow_state_hits),
+            );
+            object.insert(
+                "flow_state_new_syn".to_string(),
+                serde_json::json!(packet_stats.flow_state_new_syn),
+            );
+            object.insert(
+                "flow_state_hash_fallback".to_string(),
+                serde_json::json!(packet_stats.flow_state_hash_fallback),
+            );
+            object.insert(
+                "flow_state_high_water".to_string(),
+                serde_json::json!(packet_stats.flow_state_high_water),
+            );
+            object.insert(
+                "flow_lane_assignments".to_string(),
+                serde_json::json!(packet_stats.flow_lane_assignments),
             );
             object.insert(
                 "lane_progress_requests".to_string(),
@@ -2079,24 +2226,28 @@ impl Dataplane {
         Self::vm_packet_progress_lane_masks(vm).0
     }
 
-    fn vm_packet_progress_lane_masks(vm: &ManagedVm) -> (u64, u64) {
+    fn vm_packet_progress_lane_masks(vm: &ManagedVm) -> (u64, u64, u64) {
         if vm.status != VmStatus::Running {
-            return (0, 0);
+            return (0, 0, 0);
         }
 
         let mut active_lane_mask = 0u64;
         let mut pending_lane_mask = 0u64;
+        let mut halted_lane_mask = 0u64;
         for vcpu_id in 0..vm.control.num_vcpus().min(64) {
             if matches!(
                 vm.control.vcpu_state(vcpu_id),
                 VcpuState::Active(_) | VcpuState::Parking(_)
             ) {
                 active_lane_mask |= 1u64 << vcpu_id;
+                if vm.control.check_status(vcpu_id) == ControlStatus::ActiveHalt {
+                    halted_lane_mask |= 1u64 << vcpu_id;
+                }
             } else if matches!(vm.control.vcpu_state(vcpu_id), VcpuState::Activating(_)) {
                 pending_lane_mask |= 1u64 << vcpu_id;
             }
         }
-        (active_lane_mask, pending_lane_mask)
+        (active_lane_mask, pending_lane_mask, halted_lane_mask)
     }
 
     fn vm_has_packet_progress_executor(vm: &ManagedVm) -> bool {
@@ -2104,7 +2255,7 @@ impl Dataplane {
     }
 
     fn vm_has_packet_progress_executor_for_lane(vm: &ManagedVm, lane: Option<usize>) -> bool {
-        let (active_lane_mask, pending_lane_mask) = Self::vm_packet_progress_lane_masks(vm);
+        let (active_lane_mask, pending_lane_mask, _) = Self::vm_packet_progress_lane_masks(vm);
         match lane.filter(|lane| *lane < 64) {
             Some(lane) => ((active_lane_mask | pending_lane_mask) & (1u64 << lane)) != 0,
             None => (active_lane_mask | pending_lane_mask) != 0,
@@ -2116,12 +2267,14 @@ impl Dataplane {
             if vm.config.net.mode != hyperflux_vmm::VmNetMode::Packet {
                 continue;
             }
-            let (active_lane_mask, pending_lane_mask) = Self::vm_packet_progress_lane_masks(vm);
+            let (active_lane_mask, pending_lane_mask, halted_lane_mask) =
+                Self::vm_packet_progress_lane_masks(vm);
             self.packet_service.set_vm_lane_activity(
                 vm.id,
                 packet_default_lane_count(vm.control.num_vcpus()),
                 active_lane_mask,
                 pending_lane_mask,
+                halted_lane_mask,
             );
         }
     }
@@ -2280,6 +2433,99 @@ impl Dataplane {
         }
     }
 
+    fn process_packet_service_halted_rx_kicks(&mut self) {
+        let requests = self.packet_service.take_halted_rx_kick_requests();
+        if requests.is_empty() {
+            return;
+        }
+        self.runtime_congestion_stats.packet_halted_rx_kick_requests = self
+            .runtime_congestion_stats
+            .packet_halted_rx_kick_requests
+            .saturating_add(requests.len() as u64);
+        if !self.packet_halted_rx_kick_enabled {
+            self.runtime_congestion_stats.packet_halted_rx_kicks_skipped = self
+                .runtime_congestion_stats
+                .packet_halted_rx_kicks_skipped
+                .saturating_add(requests.len() as u64);
+            return;
+        }
+
+        for (vm_id, lane) in requests {
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
+                self.runtime_congestion_stats.packet_halted_rx_kicks_skipped = self
+                    .runtime_congestion_stats
+                    .packet_halted_rx_kicks_skipped
+                    .saturating_add(1);
+                continue;
+            };
+            if self.vms[vm_idx].status != VmStatus::Running
+                || lane >= self.vms[vm_idx].control.num_vcpus()
+                || self.vms[vm_idx].control.check_status(lane) != ControlStatus::ActiveHalt
+                || !matches!(
+                    self.vms[vm_idx].control.vcpu_state(lane),
+                    VcpuState::Active(_)
+                )
+            {
+                self.runtime_congestion_stats.packet_halted_rx_kicks_skipped = self
+                    .runtime_congestion_stats
+                    .packet_halted_rx_kicks_skipped
+                    .saturating_add(1);
+                continue;
+            }
+            self.interrupt_vcpu(vm_idx, lane);
+            self.runtime_congestion_stats.packet_halted_rx_kicks_sent = self
+                .runtime_congestion_stats
+                .packet_halted_rx_kicks_sent
+                .saturating_add(1);
+        }
+    }
+
+    fn process_packet_service_active_rx_kicks(&mut self) {
+        let requests = self.packet_service.take_active_rx_kick_requests();
+        if requests.is_empty() {
+            return;
+        }
+        self.runtime_congestion_stats.packet_active_rx_kick_requests = self
+            .runtime_congestion_stats
+            .packet_active_rx_kick_requests
+            .saturating_add(requests.len() as u64);
+        if !self.packet_active_rx_kick_enabled {
+            self.runtime_congestion_stats.packet_active_rx_kicks_skipped = self
+                .runtime_congestion_stats
+                .packet_active_rx_kicks_skipped
+                .saturating_add(requests.len() as u64);
+            return;
+        }
+
+        for (vm_id, lane) in requests {
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
+                self.runtime_congestion_stats.packet_active_rx_kicks_skipped = self
+                    .runtime_congestion_stats
+                    .packet_active_rx_kicks_skipped
+                    .saturating_add(1);
+                continue;
+            };
+            if self.vms[vm_idx].status != VmStatus::Running
+                || lane >= self.vms[vm_idx].control.num_vcpus()
+                || !matches!(
+                    self.vms[vm_idx].control.vcpu_state(lane),
+                    VcpuState::Active(_)
+                )
+            {
+                self.runtime_congestion_stats.packet_active_rx_kicks_skipped = self
+                    .runtime_congestion_stats
+                    .packet_active_rx_kicks_skipped
+                    .saturating_add(1);
+                continue;
+            }
+            self.interrupt_vcpu(vm_idx, lane);
+            self.runtime_congestion_stats.packet_active_rx_kicks_sent = self
+                .runtime_congestion_stats
+                .packet_active_rx_kicks_sent
+                .saturating_add(1);
+        }
+    }
+
     fn process_packet_service_wake_requests(&mut self) {
         for request in self.packet_service.take_wake_requests() {
             self.extend_packet_lane_lease(request.vm_id, request.lane);
@@ -2406,9 +2652,20 @@ impl Dataplane {
         }
 
         let visible_mask = Self::visible_packet_lane_mask(pressure.lane_count as usize);
+        let mut parked_executor_busy_lane_mask = 0u64;
+        let active_rx_mask =
+            pressure.rx_busy_lane_mask & visible_mask & active_or_pending_lane_mask;
+        if active_rx_mask != 0 {
+            self.runtime_congestion_stats
+                .packet_parked_executor_busy_lane_active_suppressed = self
+                .runtime_congestion_stats
+                .packet_parked_executor_busy_lane_active_suppressed
+                .saturating_add(1);
+        }
         let inactive_rx_mask =
             pressure.rx_busy_lane_mask & visible_mask & !active_or_pending_lane_mask;
         if inactive_rx_mask != 0 {
+            parked_executor_busy_lane_mask |= inactive_rx_mask;
             let delay = self.parked_packet_lane_delay_ns(signal.packet_rx_delay_ns);
             signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, delay);
             self.runtime_congestion_stats
@@ -2423,21 +2680,51 @@ impl Dataplane {
                 .saturating_add(1);
         }
 
-        if timer_delay_ns > 0
-            && let Some(lane) = timer_lane.filter(|lane| *lane < 64)
-            && active_or_pending_lane_mask & (1u64 << lane) == 0
-        {
-            let delay = self.parked_packet_lane_delay_ns(timer_delay_ns);
-            signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, delay);
+        if let Some(lane) = timer_lane.filter(|lane| *lane < 64) {
+            let lane_bit = 1u64 << lane;
+            if timer_delay_ns > 0 {
+                if active_or_pending_lane_mask & lane_bit == 0 {
+                    parked_executor_busy_lane_mask |= lane_bit;
+                    let delay = self.parked_packet_lane_delay_ns(timer_delay_ns);
+                    signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, delay);
+                    self.runtime_congestion_stats
+                        .packet_inactive_lane_observations = self
+                        .runtime_congestion_stats
+                        .packet_inactive_lane_observations
+                        .saturating_add(1);
+                    self.runtime_congestion_stats
+                        .packet_inactive_timer_observations = self
+                        .runtime_congestion_stats
+                        .packet_inactive_timer_observations
+                        .saturating_add(1);
+                } else {
+                    self.runtime_congestion_stats
+                        .packet_parked_executor_busy_lane_active_suppressed = self
+                        .runtime_congestion_stats
+                        .packet_parked_executor_busy_lane_active_suppressed
+                        .saturating_add(1);
+                }
+            }
+
+            if tx_waiters > 0
+                && pressure.tx_occupancy > 0
+                && active_or_pending_lane_mask & lane_bit == 0
+            {
+                parked_executor_busy_lane_mask |= lane_bit;
+            }
+            if external_wake_pending && active_or_pending_lane_mask & lane_bit == 0 {
+                parked_executor_busy_lane_mask |= lane_bit;
+            }
+        }
+
+        if parked_executor_busy_lane_mask != 0 {
+            signal.packet_parked_executor_busy = true;
+            signal.packet_parked_executor_busy_lane_mask =
+                parked_executor_busy_lane_mask & visible_mask;
             self.runtime_congestion_stats
-                .packet_inactive_lane_observations = self
+                .packet_parked_executor_busy_observations = self
                 .runtime_congestion_stats
-                .packet_inactive_lane_observations
-                .saturating_add(1);
-            self.runtime_congestion_stats
-                .packet_inactive_timer_observations = self
-                .runtime_congestion_stats
-                .packet_inactive_timer_observations
+                .packet_parked_executor_busy_observations
                 .saturating_add(1);
         }
 
@@ -2523,7 +2810,7 @@ impl Dataplane {
             .map(|interest| interest.tx_waiters)
             .unwrap_or(0);
         let pressure = pressure.unwrap_or_default();
-        let (active_lane_mask, pending_lane_mask) =
+        let (active_lane_mask, pending_lane_mask, _) =
             Self::vm_packet_progress_lane_masks(&self.vms[vm_idx]);
         let active_or_pending_lane_mask = active_lane_mask | pending_lane_mask;
         let timer_lane = self.preferred_packet_progress_lane(vm_idx);
@@ -2612,6 +2899,86 @@ impl Dataplane {
                 continue;
             }
 
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == metric.vm_id) else {
+                continue;
+            };
+
+            let busy_lane_mask = metric
+                .runtime_congestion
+                .packet_parked_executor_busy_lane_mask;
+            for lane in 0..self.vms[vm_idx].control.num_vcpus().min(64) {
+                if busy_lane_mask & (1u64 << lane) == 0 {
+                    continue;
+                }
+
+                self.runtime_congestion_stats
+                    .packet_parked_executor_busy_wake_attempts = self
+                    .runtime_congestion_stats
+                    .packet_parked_executor_busy_wake_attempts
+                    .saturating_add(1);
+
+                if self.vms[vm_idx].status == VmStatus::Faulted
+                    || self.vm_has_pending_restore(metric.vm_id)
+                    || !self.vms[vm_idx]
+                        .control
+                        .vcpu_state(lane)
+                        .needs_explicit_wake()
+                {
+                    self.runtime_congestion_stats
+                        .packet_parked_executor_busy_lane_active_suppressed = self
+                        .runtime_congestion_stats
+                        .packet_parked_executor_busy_lane_active_suppressed
+                        .saturating_add(1);
+                    continue;
+                }
+
+                let last_core = self
+                    .last_active_core_by_vcpu
+                    .get(&(metric.vm_id, lane))
+                    .copied();
+                let core = if let Some(core) = last_core {
+                    if self.orchestrator.try_take_specific_core_from_pool(core) {
+                        Some(core)
+                    } else {
+                        self.runtime_congestion_stats
+                            .packet_parked_executor_busy_wake_missed_core_busy = self
+                            .runtime_congestion_stats
+                            .packet_parked_executor_busy_wake_missed_core_busy
+                            .saturating_add(1);
+                        self.find_free_core()
+                    }
+                } else {
+                    self.find_free_core()
+                };
+
+                let Some(core) = core else {
+                    self.runtime_congestion_stats
+                        .packet_parked_executor_busy_wake_missed_core_busy = self
+                        .runtime_congestion_stats
+                        .packet_parked_executor_busy_wake_missed_core_busy
+                        .saturating_add(1);
+                    continue;
+                };
+
+                if self.wake_vcpu(vm_idx, lane, core) {
+                    self.orchestrator
+                        .record_allocation(metric.vm_id, lane, core);
+                    self.remove_pending_network_wake_key(metric.vm_id, Some(lane));
+                    self.remove_pending_network_wake_key(metric.vm_id, None);
+                    self.recent_yields.remove(&(metric.vm_id, lane));
+                    self.packet_lane_leases.remove(&(metric.vm_id, lane));
+                    self.runtime_congestion_stats.packet_lane_lease_active =
+                        self.packet_lane_leases.len() as u64;
+                    self.runtime_congestion_stats
+                        .packet_parked_executor_busy_wake_taken = self
+                        .runtime_congestion_stats
+                        .packet_parked_executor_busy_wake_taken
+                        .saturating_add(1);
+                } else if last_core == Some(core) {
+                    self.orchestrator.return_core_to_pool(core);
+                }
+            }
+
             let candidates: Vec<(usize, RecentYield)> = self
                 .recent_yields
                 .iter()
@@ -2654,9 +3021,6 @@ impl Dataplane {
                     .fast_rewake_eligible
                     .saturating_add(1);
 
-                let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == metric.vm_id) else {
-                    continue;
-                };
                 if self.vms[vm_idx].status == VmStatus::Faulted
                     || self.vm_has_pending_restore(metric.vm_id)
                     || recent.vcpu_id >= self.vms[vm_idx].control.num_vcpus()
@@ -3255,6 +3619,7 @@ impl Dataplane {
         self.prune_kflux_core_backoff();
         let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
+        let pending_kflux_cores = self.pending_kflux_cores();
         let assigned: HashSet<usize> = self
             .vms
             .iter()
@@ -3272,7 +3637,10 @@ impl Dataplane {
             .iter()
             .copied()
             .filter(|c| {
-                let assignable = !assigned.contains(c) && !reserved.contains(c);
+                let assignable = !assigned.contains(c)
+                    && !reserved.contains(c)
+                    && !pending_kflux_cores.contains(c)
+                    && self.kflux_core_slot_is_idle(*c);
                 if assignable && self.core_in_kflux_backoff_at(*c, now) {
                     skipped_backoff = skipped_backoff.saturating_add(1);
                     return false;
@@ -3286,6 +3654,33 @@ impl Dataplane {
         self.orchestrator.set_free_pool(free);
     }
 
+    fn pending_kflux_cores(&self) -> HashSet<usize> {
+        self.pending_kflux_grants
+            .iter()
+            .map(|grant| grant.core_id)
+            .collect()
+    }
+
+    fn kflux_core_has_pending_grant(&self, core_id: usize) -> bool {
+        self.pending_kflux_grants
+            .iter()
+            .any(|grant| grant.core_id == core_id)
+    }
+
+    fn kflux_core_slot_is_idle(&self, core_id: usize) -> bool {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return true;
+        };
+        let snapshot = kflux.snapshot(core_id);
+        snapshot.busy == 0 && snapshot.generation == snapshot.complete_gen
+    }
+
+    fn kflux_grant_accepted(snapshot: KfluxCoreSnapshot, command: KfluxCommand) -> bool {
+        snapshot.last_gen == command.generation
+            && snapshot.status == KFLUX_STATUS_PENDING_WAITER
+            && snapshot.complete_gen < command.generation
+    }
+
     /// Find an unassigned core from the VM core pool.
     ///
     /// A core is "free" if no VM currently has an Active or Parking vCPU
@@ -3295,6 +3690,7 @@ impl Dataplane {
         self.prune_kflux_core_backoff();
         let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
+        let pending_kflux_cores = self.pending_kflux_cores();
         let assigned: HashSet<usize> = self
             .vms
             .iter()
@@ -3308,7 +3704,11 @@ impl Dataplane {
 
         let cores = self.vm_cores.clone();
         for core in cores {
-            if assigned.contains(&core) || reserved.contains(&core) {
+            if assigned.contains(&core)
+                || reserved.contains(&core)
+                || pending_kflux_cores.contains(&core)
+                || !self.kflux_core_slot_is_idle(core)
+            {
                 continue;
             }
             if self.core_in_kflux_backoff_at(core, now) {
@@ -3558,6 +3958,16 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn wake_vcpu(&mut self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
+            debug!(
+                vm_id = self.vms[vm_idx].id,
+                vcpu_id,
+                core_id,
+                "kFlux wake rejected because target core already has a pending grant"
+            );
+            return false;
+        }
+
         let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
             Some(previous) => previous,
             None => return false,
@@ -3881,6 +4291,7 @@ impl Dataplane {
             previous_state,
             command,
             deadline: std::time::Instant::now() + KFLUX_ASYNC_GRANT_DEADLINE,
+            accepted_at: None,
         });
     }
 
@@ -3906,6 +4317,23 @@ impl Dataplane {
                     idx += 1;
                 }
                 KfluxGrantState::Pending => {
+                    let slot_snapshot = self
+                        .kflux
+                        .as_ref()
+                        .map(|kflux| kflux.snapshot(pending.core_id));
+                    if let Some(snapshot) = slot_snapshot
+                        && Self::kflux_grant_accepted(snapshot, pending.command)
+                    {
+                        let accepted_at = pending.accepted_at.unwrap_or(now);
+                        if now.duration_since(accepted_at) < KFLUX_ACCEPTED_GRANT_DEADLINE {
+                            self.pending_kflux_grants[idx].accepted_at = Some(accepted_at);
+                            self.pending_kflux_grants[idx].deadline =
+                                now + KFLUX_ASYNC_GRANT_DEADLINE;
+                            idx += 1;
+                            continue;
+                        }
+                    }
+
                     self.kflux_async_grant_timeouts =
                         self.kflux_async_grant_timeouts.saturating_add(1);
                     self.backoff_kflux_core(pending.core_id, now);
@@ -3914,6 +4342,10 @@ impl Dataplane {
                         vcpu_id = pending.vcpu_id,
                         core_id = pending.core_id,
                         generation = pending.command.generation,
+                        accepted_for_ms = pending
+                            .accepted_at
+                            .map(|accepted_at| now.duration_since(accepted_at).as_millis() as u64),
+                        slot = ?slot_snapshot,
                         backoff_ms = KFLUX_GRANT_TIMEOUT_CORE_BACKOFF.as_millis() as u64,
                         "kFlux grant timed out; backing off core and cancelling staged wake"
                     );

@@ -9,6 +9,7 @@ pub enum WorkloadProfile {
     YcsbA,
     YcsbB,
     YcsbC,
+    Noop,
 }
 
 impl WorkloadProfile {
@@ -17,6 +18,7 @@ impl WorkloadProfile {
             "ycsb-a" | "a" => Some(Self::YcsbA),
             "ycsb-b" | "b" => Some(Self::YcsbB),
             "ycsb-c" | "c" => Some(Self::YcsbC),
+            "noop" => Some(Self::Noop),
             _ => None,
         }
     }
@@ -26,6 +28,7 @@ impl WorkloadProfile {
             Self::YcsbA => "ycsb-a",
             Self::YcsbB => "ycsb-b",
             Self::YcsbC => "ycsb-c",
+            Self::Noop => "noop",
         }
     }
 
@@ -34,6 +37,7 @@ impl WorkloadProfile {
             Self::YcsbA => 0.50,
             Self::YcsbB => 0.05,
             Self::YcsbC => 0.0,
+            Self::Noop => 0.0,
         }
     }
 }
@@ -42,6 +46,7 @@ impl WorkloadProfile {
 pub enum OperationKind {
     Get,
     Set,
+    Noop,
 }
 
 impl OperationKind {
@@ -49,6 +54,7 @@ impl OperationKind {
         match self {
             Self::Get => "get",
             Self::Set => "set",
+            Self::Noop => "noop",
         }
     }
 }
@@ -148,7 +154,9 @@ impl OperationGenerator {
     }
 
     pub fn next(&mut self, request_id: u64) -> Operation {
-        let kind = if self.rng.next_unit() < self.profile.set_ratio() {
+        let kind = if self.profile == WorkloadProfile::Noop {
+            OperationKind::Noop
+        } else if self.rng.next_unit() < self.profile.set_ratio() {
             OperationKind::Set
         } else {
             OperationKind::Get

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Direct HyperFlux-native memcached live smoke through Fluxion + kFlux.
+# shellcheck disable=SC2317
 
 set -euo pipefail
 
@@ -117,6 +118,7 @@ KEYSPACE="${KEYSPACE:-100000}"
 VALUE_BYTES="${VALUE_BYTES:-256}"
 CACHE_MB="${CACHE_MB:-64}"
 CONNECTIONS="${CONNECTIONS:-8}"
+LOCAL_PORT_BASE="${LOCAL_PORT_BASE:-}"
 PIPELINE_WINDOW="${PIPELINE_WINDOW:-1}"
 RATE_RPS="${RATE_RPS:-1000}"
 DURATION="${DURATION:-10}"
@@ -124,6 +126,13 @@ WARMUP_OPS="${WARMUP_OPS:-0}"
 SEED="${SEED:-1}"
 VM_MAX_CORES="${VM_MAX_CORES:-}"
 VM_GUARANTEED_CORES="${VM_GUARANTEED_CORES:-}"
+GUEST_ENV="${GUEST_ENV:-}"
+FLUXION_ALLOWED_CORES="${FLUXION_ALLOWED_CORES:-}"
+FLUXION_SERVICE_CORES="${FLUXION_SERVICE_CORES:-}"
+FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
+FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
+FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
+HOST_AFFINITY_CORES="${HOST_AFFINITY_CORES:-}"
 
 mkdir -p "${OUT_ROOT}"
 
@@ -216,6 +225,8 @@ fi
 for fluxion_var in \
   FLUXION_PACKET_RESIDENCY \
   FLUXION_PACKET_RESIDENCY_HOLD_US \
+  FLUXION_PACKET_ACTIVE_RX_KICK \
+  FLUXION_PACKET_HALTED_RX_KICK \
   FLUXION_PACKET_SAME_CORE_RESUME \
   FLUXION_POLL_US \
   FLUXION_GRANT_THRESHOLD_NS \
@@ -225,12 +236,43 @@ do
     fluxion_env+=("${fluxion_var}=${!fluxion_var}")
   fi
 done
-run_root env "${fluxion_env[@]}" \
+fluxion_cmd=(
   "${REPO_ROOT}/hyperflux/target/release/fluxion" \
   --socket "${FLUXION_SOCKET}" \
   --actuation-backend kflux \
   --dpdk-af-packet-iface "${PACKET_DPDK_IFACE}" \
   --telemetry-output "${FLUXION_TELEMETRY}" \
+)
+if [[ -n "${FLUXION_ALLOWED_CORES}" ]]; then
+  fluxion_cmd+=(--allowed-cores "${FLUXION_ALLOWED_CORES}")
+fi
+if [[ -n "${FLUXION_CONTROL_CORE}" ]]; then
+  fluxion_cmd+=(--control-core "${FLUXION_CONTROL_CORE}")
+fi
+if [[ -n "${FLUXION_DATAPLANE_CORE}" ]]; then
+  fluxion_cmd+=(--dataplane-core "${FLUXION_DATAPLANE_CORE}")
+fi
+if [[ -n "${FLUXION_NET_CORE}" ]]; then
+  fluxion_cmd+=(--net-core "${FLUXION_NET_CORE}")
+fi
+if [[ -n "${FLUXION_SERVICE_CORES}" ]]; then
+  fluxion_cmd=(taskset -c "${FLUXION_SERVICE_CORES}" "${fluxion_cmd[@]}")
+fi
+{
+  printf 'fluxion_allowed_cores=%s\n' "${FLUXION_ALLOWED_CORES}"
+  printf 'fluxion_service_cores=%s\n' "${FLUXION_SERVICE_CORES}"
+  printf 'fluxion_control_core=%s\n' "${FLUXION_CONTROL_CORE}"
+  printf 'fluxion_dataplane_core=%s\n' "${FLUXION_DATAPLANE_CORE}"
+  printf 'fluxion_net_core=%s\n' "${FLUXION_NET_CORE}"
+  printf 'host_affinity_cores=%s\n' "${HOST_AFFINITY_CORES}"
+  printf 'vm_max_cores=%s\n' "${VM_MAX_CORES}"
+  printf 'vm_guaranteed_cores=%s\n' "${VM_GUARANTEED_CORES}"
+  printf 'connections=%s\n' "${CONNECTIONS}"
+  printf 'pipeline_window=%s\n' "${PIPELINE_WINDOW}"
+  printf 'rate_rps=%s\n' "${RATE_RPS}"
+  printf 'duration=%s\n' "${DURATION}"
+} >"${OUT_ROOT}/run-metadata.env"
+run_root env "${fluxion_env[@]}" "${fluxion_cmd[@]}" \
   >"${FLUXION_LOG}" 2>&1 &
 FLUXION_PID=$!
 
@@ -259,6 +301,15 @@ fi
 if [[ -n "${VM_GUARANTEED_CORES}" ]]; then
   run_cmd+=(--guaranteed-cores "${VM_GUARANTEED_CORES}")
 fi
+if [[ -n "${HYPERFLUX_NET_PROFILE:-}" ]]; then
+  run_cmd+=(--env "HYPERFLUX_NET_PROFILE=${HYPERFLUX_NET_PROFILE}")
+fi
+if [[ -n "${GUEST_ENV}" ]]; then
+  read -r -a guest_env_pairs <<<"${GUEST_ENV}"
+  for guest_env_pair in "${guest_env_pairs[@]}"; do
+    run_cmd+=(--env "${guest_env_pair}")
+  done
+fi
 RUN_OUTPUT="$("${run_cmd[@]}" 2>&1)"
 printf '%s\n' "${RUN_OUTPUT}" >"${OUT_ROOT}/hf-ctl-run.log"
 VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n 's/.*VM \([0-9][0-9]*\) created.*/\1/p' | tail -n1)"
@@ -272,7 +323,8 @@ VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n 's/.*VM \([0-9][0-9]*\) created.
   list >"${OUT_ROOT}/hf-ctl-list-before.json" 2>"${OUT_ROOT}/hf-ctl-list-before.err" || true
 
 note "running shared memcached driver against ${DRIVER_ADDR}"
-"${REPO_ROOT}/eval/memcached/target/release/memcached-driver" \
+driver_cmd=(
+  "${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
   --addr "${DRIVER_ADDR}" \
   --profile "${PROFILE}" \
   --keyspace "${KEYSPACE}" \
@@ -286,6 +338,16 @@ note "running shared memcached driver against ${DRIVER_ADDR}"
   --seed "${SEED}" \
   --backend-label hyperflux \
   --out "${DRIVER_OUT}"
+)
+if [[ -n "${LOCAL_PORT_BASE}" ]]; then
+  driver_cmd+=(--local-port-base "${LOCAL_PORT_BASE}")
+fi
+driver_status=0
+driver_launch_cmd=("${driver_cmd[@]}")
+if [[ -n "${HOST_AFFINITY_CORES}" ]]; then
+  driver_launch_cmd=(taskset -c "${HOST_AFFINITY_CORES}" "${driver_launch_cmd[@]}")
+fi
+"${driver_launch_cmd[@]}" || driver_status=$?
 
 "${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
   --socket "${FLUXION_SOCKET}" \
@@ -303,3 +365,4 @@ note "running shared memcached driver against ${DRIVER_ADDR}"
   info >"${OUT_ROOT}/hf-ctl-info.json" 2>"${OUT_ROOT}/hf-ctl-info.err" || true
 
 note "result directory: ${OUT_ROOT}"
+exit "${driver_status}"

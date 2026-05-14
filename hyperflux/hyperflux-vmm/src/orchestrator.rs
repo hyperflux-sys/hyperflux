@@ -286,6 +286,8 @@ pub struct RuntimeCongestionSignal {
     pub packet_tx_waiters: u32,
     pub packet_timer_delay_ns: u64,
     pub external_wake_pending: bool,
+    pub packet_parked_executor_busy: bool,
+    pub packet_parked_executor_busy_lane_mask: u64,
 }
 
 impl RuntimeCongestionSignal {

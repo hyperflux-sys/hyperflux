@@ -1,5 +1,7 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+#[cfg(unix)]
+use std::os::fd::FromRawFd;
 use std::time::{Duration, Instant};
 
 use memcached_common::protocol::{
@@ -25,6 +27,30 @@ pub struct MemcachedClient {
 
 impl MemcachedClient {
     pub fn connect(addr: &str, timeout: Duration) -> std::io::Result<Self> {
+        Self::connect_with_local_port(addr, timeout, None)
+    }
+
+    pub fn connect_with_local_port(
+        addr: &str,
+        timeout: Duration,
+        local_port: Option<u16>,
+    ) -> std::io::Result<Self> {
+        if let Some(local_port) = local_port {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match connect_bound_local_port(addr, local_port) {
+                    Ok(client) => return Ok(client),
+                    Err(e) if Instant::now() < deadline => {
+                        if e.kind() != std::io::ErrorKind::TimedOut
+                            && e.kind() != std::io::ErrorKind::ConnectionRefused
+                        {
+                            std::thread::sleep(CONNECT_RETRY_INTERVAL);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let deadline = Instant::now() + timeout;
         let socket: SocketAddr = addr.parse().map_err(|e| {
             std::io::Error::new(
@@ -110,6 +136,122 @@ impl MemcachedClient {
     }
 }
 
+#[cfg(unix)]
+fn connect_bound_local_port(addr: &str, local_port: u16) -> std::io::Result<MemcachedClient> {
+    let socket: SocketAddr = addr.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid memcached address {addr}: {e}"),
+        )
+    })?;
+    let SocketAddr::V4(remote) = socket else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bound local ports are currently supported only for IPv4 endpoints",
+        ));
+    };
+    let stream = unix_connect_bound_ipv4(remote, local_port)?;
+    stream.set_nodelay(true).ok();
+    Ok(MemcachedClient { stream })
+}
+
+#[cfg(not(unix))]
+fn connect_bound_local_port(_addr: &str, _local_port: u16) -> std::io::Result<MemcachedClient> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "bound local ports require a Unix-like target",
+    ))
+}
+
+#[cfg(unix)]
+fn unix_connect_bound_ipv4(remote: SocketAddrV4, local_port: u16) -> std::io::Result<TcpStream> {
+    use std::ffi::c_void;
+    use std::mem;
+    use std::os::raw::{c_int, c_uint};
+
+    const AF_INET: c_int = 2;
+    const SOCK_STREAM: c_int = 1;
+    const IPPROTO_TCP: c_int = 6;
+    const SOL_SOCKET: c_int = 1;
+    const SO_REUSEADDR: c_int = 2;
+
+    #[repr(C)]
+    struct InAddr {
+        s_addr: u32,
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: InAddr,
+        sin_zero: [u8; 8],
+    }
+
+    unsafe extern "C" {
+        fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+        fn setsockopt(
+            sockfd: c_int,
+            level: c_int,
+            optname: c_int,
+            optval: *const c_void,
+            optlen: c_uint,
+        ) -> c_int;
+        fn bind(sockfd: c_int, addr: *const c_void, addrlen: c_uint) -> c_int;
+        fn connect(sockfd: c_int, addr: *const c_void, addrlen: c_uint) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    fn sockaddr(addr: Ipv4Addr, port: u16) -> SockAddrIn {
+        SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: port.to_be(),
+            sin_addr: InAddr {
+                s_addr: u32::from_ne_bytes(addr.octets()),
+            },
+            sin_zero: [0; 8],
+        }
+    }
+
+    let fd = unsafe { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let reuse: c_int = 1;
+    let reuse_len = mem::size_of::<c_int>() as c_uint;
+    let _ = unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &reuse as *const c_int as *const c_void,
+            reuse_len,
+        )
+    };
+
+    let local = sockaddr(Ipv4Addr::UNSPECIFIED, local_port);
+    let addr_len = mem::size_of::<SockAddrIn>() as c_uint;
+    if unsafe { bind(fd, &local as *const SockAddrIn as *const c_void, addr_len) } != 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe {
+            close(fd);
+        }
+        return Err(error);
+    }
+
+    let remote = sockaddr(*remote.ip(), remote.port());
+    if unsafe { connect(fd, &remote as *const SockAddrIn as *const c_void, addr_len) } != 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe {
+            close(fd);
+        }
+        return Err(error);
+    }
+
+    Ok(unsafe { TcpStream::from_raw_fd(fd) })
+}
+
 pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientResponse> {
     let mut header_bytes = [0u8; HEADER_LEN];
     read_exact_retry_timeouts(stream, &mut header_bytes, RESPONSE_FRAME_TIMEOUT)?;
@@ -193,6 +335,7 @@ fn operation_request(op: &Operation, value_bytes: usize, seed: u64) -> Vec<u8> {
             let value = value_for_key(op.key_id, value_bytes, seed);
             build_set_request(opaque, &key, &value, 0)
         }
+        OperationKind::Noop => build_noop_request(opaque),
     }
 }
 

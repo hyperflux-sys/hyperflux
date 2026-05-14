@@ -345,6 +345,11 @@ pub enum ControlStatus {
     /// This still requires a host-owned wake to resume execution, but it does
     /// not imply that the vCPU is reclaim-safe for donor transfer.
     Yield = 3,
+    /// vCPU remains host-active but has entered guest `hlt` with no runnable
+    /// uThread. This is not an explicit yield boundary; it lets host-side
+    /// Packet code distinguish "executing" from "active but halted" so it can
+    /// deliver a virtual-NIC style wake without treating the vCPU as yielded.
+    ActiveHalt = 4,
 }
 
 impl From<u8> for ControlStatus {
@@ -353,6 +358,7 @@ impl From<u8> for ControlStatus {
             1 => ControlStatus::Running,
             2 => ControlStatus::ParkAck,
             3 => ControlStatus::Yield,
+            4 => ControlStatus::ActiveHalt,
             _ => ControlStatus::Idle,
         }
     }
@@ -376,7 +382,7 @@ impl From<ControlStatus> for GuestSignal {
     fn from(status: ControlStatus) -> Self {
         match status {
             ControlStatus::Idle => GuestSignal::Idle,
-            ControlStatus::Running => GuestSignal::Running,
+            ControlStatus::Running | ControlStatus::ActiveHalt => GuestSignal::Running,
             ControlStatus::ParkAck => GuestSignal::ReclaimAck,
             ControlStatus::Yield => GuestSignal::VoluntaryCede,
         }
@@ -1110,13 +1116,18 @@ mod tests {
         assert_eq!(ControlStatus::from(1), ControlStatus::Running);
         assert_eq!(ControlStatus::from(2), ControlStatus::ParkAck);
         assert_eq!(ControlStatus::from(3), ControlStatus::Yield);
-        assert_eq!(ControlStatus::from(4), ControlStatus::Idle);
+        assert_eq!(ControlStatus::from(4), ControlStatus::ActiveHalt);
+        assert_eq!(ControlStatus::from(5), ControlStatus::Idle);
     }
 
     #[test]
     fn test_control_status_maps_to_semantic_guest_signal() {
         assert_eq!(ControlStatus::Idle.guest_signal(), GuestSignal::Idle);
         assert_eq!(ControlStatus::Running.guest_signal(), GuestSignal::Running);
+        assert_eq!(
+            ControlStatus::ActiveHalt.guest_signal(),
+            GuestSignal::Running
+        );
         assert_eq!(
             ControlStatus::Yield.guest_signal(),
             GuestSignal::VoluntaryCede

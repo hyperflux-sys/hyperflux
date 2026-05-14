@@ -140,6 +140,14 @@ pub struct FluxionCoreConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_allowed_cores: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluxion_launch_affinity_cores_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluxion_launch_affinity_cores: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_affinity_cores_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_affinity_cores: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_allowed_cores: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_core: Option<usize>,
@@ -456,6 +464,10 @@ mod tests {
             bounded_cores: Some(14),
             requested_allowed_cores_raw: Some("0,1,2,3".to_string()),
             requested_allowed_cores: Some(vec![0, 1, 2, 3]),
+            fluxion_launch_affinity_cores_raw: Some("0,1,2".to_string()),
+            fluxion_launch_affinity_cores: Some(vec![0, 1, 2]),
+            host_affinity_cores_raw: Some("4,5".to_string()),
+            host_affinity_cores: Some(vec![4, 5]),
             effective_allowed_cores: Some(vec![0, 1, 2, 3]),
             control_core: Some(0),
             dataplane_core: Some(1),

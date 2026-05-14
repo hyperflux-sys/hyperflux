@@ -43,6 +43,20 @@
 #   COLOCATION_RUN_MATRIX=kflux:c \
 #     scripts/run-colocation-scenario.sh
 #
+#   COLOCATION_GUEST_ENV=HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0 \
+#   COLOCATION_RUN_MATRIX=kflux:a scripts/run-colocation-scenario.sh memcached-short
+#             overlays comma-separated KEY=VALUE guest boot env on every VM.
+#             Scenario JSON `vms[].env` is preferred for canonical,
+#             measurement configurations; this override is for A/B probes such
+#             as comparing against the legacy inline Packet polling fallback.
+#
+#   COLOCATION_HOST_CORES=14-31 scripts/run-colocation-scenario.sh memcached-short
+#             pins host-side helper work such as the scenario runner and client
+#             workloads away from Fluxion's managed VM cores. By default, the
+#             harness uses online cores outside FLUXION_ALLOWED_CORES when a
+#             bounded pool is configured, falling back to Fluxion service cores
+#             only on small hosts with no spare helper cores.
+#
 # Default: short.
 #
 # Lifecycle:
@@ -209,6 +223,8 @@ case "$COLOCATION_KFLUX_TEST_MODE" in
     ;;
 esac
 FLUXION_ALLOWED_CORES=""
+FLUXION_SERVICE_CORES=""
+COLOCATION_HOST_CORES_RESOLVED=""
 
 PKG_CONFIG_PATH_FOR_DPDK=""
 DPDK_LIB_DIR=""
@@ -251,6 +267,91 @@ first_n_online_cores() {
     fi
   done < <(expand_cpu_list "${online}")
   (IFS=','; echo "${selected[*]}")
+}
+
+cpu_list_difference() {
+  local universe="$1"
+  local exclude="$2"
+  python3 - "$universe" "$exclude" <<'PY'
+import sys
+
+def expand(raw):
+    cpus = set()
+    if not raw:
+        return cpus
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start, end = part.split("-", 1)
+            cpus.update(range(int(start), int(end) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+items = sorted(expand(sys.argv[1]) - expand(sys.argv[2]))
+print(",".join(str(cpu) for cpu in items))
+PY
+}
+
+join_cpu_csv() {
+  local -a cpus=("$@")
+  local joined=""
+  local cpu
+  for cpu in "${cpus[@]}"; do
+    [[ -n "$cpu" ]] || continue
+    if [[ -z "$joined" ]]; then
+      joined="$cpu"
+    else
+      joined="${joined},${cpu}"
+    fi
+  done
+  printf '%s\n' "$joined"
+}
+
+derive_fluxion_service_cores() {
+  local allowed="$1"
+  local ctrl="${COLOCATION_CONTROL_CORE:-}"
+  local dp="${COLOCATION_DATAPLANE_CORE:-}"
+  local net="${COLOCATION_NET_CORE:-}"
+  if [[ -n "$ctrl" || -n "$dp" || -n "$net" ]]; then
+    if [[ -z "$ctrl" ]]; then
+      ctrl="$(first_n_online_cores "$allowed" 1)"
+    fi
+    if [[ -z "$dp" ]]; then
+      dp="$(first_n_online_cores "$(cpu_list_difference "$allowed" "$ctrl")" 1)"
+    fi
+    if [[ -z "$net" ]]; then
+      net="$(first_n_online_cores "$(cpu_list_difference "$allowed" "$(join_cpu_csv "$ctrl" "$dp")")" 1)"
+    fi
+    join_cpu_csv "$ctrl" "$dp" "$net"
+    return
+  fi
+
+  first_n_online_cores "$allowed" 3
+}
+
+resolve_host_affinity_cores() {
+  local online="$1"
+  local allowed="$2"
+  local service="$3"
+
+  if [[ -n "${COLOCATION_HOST_CORES:-}" ]]; then
+    printf '%s\n' "$COLOCATION_HOST_CORES"
+    return
+  fi
+
+  if [[ -n "$allowed" ]]; then
+    local outside
+    outside="$(cpu_list_difference "$online" "$allowed")"
+    if [[ -n "$outside" ]]; then
+      printf '%s\n' "$outside"
+      return
+    fi
+  fi
+
+  printf '%s\n' "$service"
 }
 
 find_latest_snapshot() {
@@ -413,7 +514,11 @@ ensure_colocation_tsc_freq_from_fluxion() {
   fi
 
   local freq_hz
-  if ! freq_hz="$("$HF_CTL_BIN" --socket "$socket_path" tsc-freq)"; then
+  local -a tsc_cmd=("$HF_CTL_BIN" --socket "$socket_path" tsc-freq)
+  if [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
+    tsc_cmd=(taskset -c "$COLOCATION_HOST_CORES_RESOLVED" "${tsc_cmd[@]}")
+  fi
+  if ! freq_hz="$("${tsc_cmd[@]}")"; then
     echo "[colocation-scenario] ERROR: failed to query calibrated TSC frequency from fluxion" >&2
     return 2
   fi
@@ -631,8 +736,17 @@ elif [[ "$COLOCATION_CORE_POLICY" == "bounded" ]]; then
   online_cores="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
   FLUXION_ALLOWED_CORES="$(first_n_online_cores "$online_cores" "$COLOCATION_BOUNDED_CORES")"
 fi
+ONLINE_CORES="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
 if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
+  FLUXION_SERVICE_CORES="$(derive_fluxion_service_cores "$FLUXION_ALLOWED_CORES")"
+  COLOCATION_HOST_CORES_RESOLVED="$(resolve_host_affinity_cores "$ONLINE_CORES" "$FLUXION_ALLOWED_CORES" "$FLUXION_SERVICE_CORES")"
   note "using Fluxion allowed cores=${FLUXION_ALLOWED_CORES}"
+  if [[ -n "$FLUXION_SERVICE_CORES" ]]; then
+    note "using Fluxion service/helper launch cores=${FLUXION_SERVICE_CORES}"
+  fi
+  if [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
+    note "using host workload/helper cores=${COLOCATION_HOST_CORES_RESOLVED}"
+  fi
 else
   note "using host-wide Fluxion core pool"
 fi
@@ -653,9 +767,12 @@ packet_base_octet=${COLOCATION_PACKET_BASE_OCTET}
 core_policy=${COLOCATION_CORE_POLICY}
 bounded_cores=${COLOCATION_BOUNDED_CORES}
 fluxion_allowed_cores=${FLUXION_ALLOWED_CORES}
+fluxion_service_cores=${FLUXION_SERVICE_CORES}
+host_affinity_cores=${COLOCATION_HOST_CORES_RESOLVED}
 snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
 tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
 kflux_test_mode=${COLOCATION_KFLUX_TEST_MODE}
+guest_env_override=${COLOCATION_GUEST_ENV:-}
 EOF
 fi
 
@@ -778,7 +895,11 @@ run_one() {
   if [[ -n "${HF_DISABLE_WARM_POOL:-}" ]]; then
     packet_env+=("HF_DISABLE_WARM_POOL=${HF_DISABLE_WARM_POOL}")
   fi
-  run_root env "${packet_env[@]}" "${fluxion_cmd[@]}" >"$fluxion_log" 2>&1 &
+  local -a fluxion_launch_cmd=(env "${packet_env[@]}" "${fluxion_cmd[@]}")
+  if [[ -n "$FLUXION_SERVICE_CORES" ]]; then
+    fluxion_launch_cmd=(taskset -c "$FLUXION_SERVICE_CORES" "${fluxion_launch_cmd[@]}")
+  fi
+  run_root "${fluxion_launch_cmd[@]}" >"$fluxion_log" 2>&1 &
   FLUXION_PID=$!
 
   # Wait for the socket to appear (10 s budget).
@@ -819,17 +940,27 @@ run_one() {
   if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
     runner_cmd+=(--fluxion-allowed-cores "$FLUXION_ALLOWED_CORES")
   fi
+  if [[ -n "$FLUXION_SERVICE_CORES" ]]; then
+    runner_cmd+=(--fluxion-launch-affinity-cores "$FLUXION_SERVICE_CORES")
+  fi
+  if [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
+    runner_cmd+=(--host-affinity-cores "$COLOCATION_HOST_CORES_RESOLVED")
+  fi
   runner_cmd+=(--net-mode packet --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
   if [[ -n "$COLOCATION_SNAPSHOT_ROOT" ]]; then
     runner_cmd+=(--snapshot-root "$COLOCATION_SNAPSHOT_ROOT")
   fi
+  local -a runner_launch_cmd=("${runner_cmd[@]}")
+  if [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
+    runner_launch_cmd=(taskset -c "$COLOCATION_HOST_CORES_RESOLVED" "${runner_launch_cmd[@]}")
+  fi
   if [[ -n "${COLOCATION_TIMEOUT_SECONDS:-}" ]]; then
     TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
-      timeout "$COLOCATION_TIMEOUT_SECONDS" "${runner_cmd[@]}" \
+      timeout "$COLOCATION_TIMEOUT_SECONDS" "${runner_launch_cmd[@]}" \
       || runner_rc=$?
   else
     TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
-      "${runner_cmd[@]}" \
+      "${runner_launch_cmd[@]}" \
       || runner_rc=$?
   fi
 

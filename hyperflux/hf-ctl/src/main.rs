@@ -332,6 +332,9 @@ enum Command {
         /// Path to guest ELF binary (overrides config).
         #[arg(long)]
         elf: Option<PathBuf>,
+        /// Environment variable passed to the guest boot config as KEY=VALUE. May be repeated.
+        #[arg(long = "env")]
+        env: Vec<String>,
         /// Priority class (overrides config).
         #[arg(long)]
         priority: Option<PriorityArg>,
@@ -449,6 +452,7 @@ fn main() {
         max_cores,
         memory,
         elf,
+        env,
         priority,
         guaranteed_cores,
         attached_dirs,
@@ -461,12 +465,18 @@ fn main() {
     } = &cli.command
     {
         let attached_dirs = (!attached_dirs.is_empty()).then_some(attached_dirs.as_slice());
+        let env = (!env.is_empty()).then(|| {
+            env.iter()
+                .map(|value| parse_env_pair(value))
+                .collect::<Vec<_>>()
+        });
         handle_run(
             &cli.socket,
             config.as_deref(),
             *max_cores,
             *memory,
             elf.as_deref(),
+            env,
             priority.as_ref(),
             *guaranteed_cores,
             attached_dirs,
@@ -673,6 +683,7 @@ fn handle_run(
     max_cores: Option<usize>,
     memory: Option<usize>,
     elf: Option<&Path>,
+    env: Option<Vec<(String, String)>>,
     priority: Option<&PriorityArg>,
     guaranteed_cores: Option<usize>,
     attached_dirs: Option<&[config::AttachedDirSpec]>,
@@ -681,6 +692,7 @@ fn handle_run(
     let has_cli_overrides = max_cores.is_some()
         || memory.is_some()
         || elf.is_some()
+        || env.is_some()
         || priority.is_some()
         || guaranteed_cores.is_some()
         || attached_dirs.is_some()
@@ -709,6 +721,7 @@ fn handle_run(
                 max_cores,
                 memory,
                 elf,
+                env.clone(),
                 priority.map(|p| p.to_string()).as_deref(),
                 guaranteed_cores,
                 attached_dirs.map(|dirs| dirs.to_vec()),
@@ -748,6 +761,7 @@ fn handle_run(
             max_cores: mc,
             memory: mem,
             elf: elf_path,
+            env: env.unwrap_or_default(),
             priority: pri,
             guaranteed_cores: guaranteed_cores.unwrap_or(0),
             attached_dirs: attached_dirs.map(|dirs| dirs.to_vec()).unwrap_or_default(),
@@ -807,6 +821,7 @@ fn handle_run(
             "vm_id": vm_id,
             "elf_path": elf_abs,
             "attached_dirs": canonicalize_attached_dirs(&spec.attached_dirs),
+            "env": spec.env,
         });
 
         let response = send_command(socket_path, &boot_json);
@@ -1039,17 +1054,22 @@ mod tests {
             "memcached_hyperflux",
             "--attach-dir",
             "config=configs/memcached/default",
+            "--env",
+            "HYPERFLUX_NET_PROFILE=1",
         ])
         .expect("parse run command with attached dir");
 
         match cli.command {
-            Command::Run { attached_dirs, .. } => {
+            Command::Run {
+                attached_dirs, env, ..
+            } => {
                 assert_eq!(attached_dirs.len(), 1);
                 assert_eq!(attached_dirs[0].label, "config");
                 assert_eq!(
                     attached_dirs[0].host_path,
                     PathBuf::from("configs/memcached/default")
                 );
+                assert_eq!(env, vec!["HYPERFLUX_NET_PROFILE=1".to_string()]);
             }
             _ => panic!("expected run command"),
         }

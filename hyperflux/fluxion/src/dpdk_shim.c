@@ -16,6 +16,12 @@ struct hf_dpdk_frame {
     uint8_t data[HF_DPDK_FRAME_CAPACITY];
 };
 
+struct hf_dpdk_frame_ref {
+    const uint8_t *data;
+    uint16_t len;
+    uint16_t flags;
+};
+
 static struct rte_mempool *hf_pool;
 static uint16_t hf_port_id;
 static int hf_initialized;
@@ -99,7 +105,7 @@ uint16_t hf_dpdk_rx_burst(struct hf_dpdk_frame *frames, uint16_t max_frames) {
     return n;
 }
 
-uint16_t hf_dpdk_tx_burst(const struct hf_dpdk_frame *frames, uint16_t n_frames) {
+uint16_t hf_dpdk_tx_burst_refs(const struct hf_dpdk_frame_ref *frames, uint16_t n_frames) {
     if (!hf_initialized || n_frames == 0) {
         return 0;
     }
@@ -130,6 +136,17 @@ uint16_t hf_dpdk_tx_burst(const struct hf_dpdk_frame *frames, uint16_t n_frames)
         rte_pktmbuf_free(bufs[i]);
     }
     return sent;
+}
+
+uint16_t hf_dpdk_tx_burst(const struct hf_dpdk_frame *frames, uint16_t n_frames) {
+    struct hf_dpdk_frame_ref refs[HF_DPDK_BURST];
+    uint16_t n = n_frames < HF_DPDK_BURST ? n_frames : HF_DPDK_BURST;
+    for (uint16_t i = 0; i < n; i++) {
+        refs[i].data = frames[i].data;
+        refs[i].len = frames[i].len;
+        refs[i].flags = frames[i].flags;
+    }
+    return hf_dpdk_tx_burst_refs(refs, n);
 }
 
 void hf_dpdk_shutdown(void) {

@@ -27,8 +27,16 @@ unsafe extern "C" {
     fn hf_dpdk_init(argc: i32, argv: *mut *mut i8, port_id: u16, rx_desc: u16, tx_desc: u16)
     -> i32;
     fn hf_dpdk_rx_burst(frames: *mut DpdkFrame, max_frames: u16) -> u16;
-    fn hf_dpdk_tx_burst(frames: *const DpdkFrame, n_frames: u16) -> u16;
+    fn hf_dpdk_tx_burst_refs(frames: *const DpdkFrameRef, n_frames: u16) -> u16;
     fn hf_dpdk_shutdown();
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DpdkFrameRef {
+    data: *const u8,
+    len: u16,
+    flags: u16,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +60,8 @@ pub struct DpdkStats {
 
 pub struct DpdkBackend {
     stats: DpdkStats,
+    rx_frames: Vec<DpdkFrame>,
+    tx_refs: Vec<DpdkFrameRef>,
 }
 
 impl DpdkBackend {
@@ -72,12 +82,23 @@ impl DpdkBackend {
         }
         Ok(Self {
             stats: DpdkStats::default(),
+            rx_frames: vec![DpdkFrame::default(); DPDK_BURST],
+            tx_refs: Vec::with_capacity(DPDK_BURST),
         })
     }
 
     pub fn rx_burst(&mut self) -> Vec<Vec<u8>> {
-        let mut frames = vec![DpdkFrame::default(); DPDK_BURST];
-        let n = unsafe { hf_dpdk_rx_burst(frames.as_mut_ptr(), frames.len() as u16) } as usize;
+        let mut copied = Vec::new();
+        self.rx_burst_with(|frames| {
+            copied.extend(frames.iter().map(|frame| frame.to_vec()));
+        });
+        copied
+    }
+
+    pub fn rx_burst_with(&mut self, on_frames: impl FnOnce(&[&[u8]])) -> usize {
+        let n =
+            unsafe { hf_dpdk_rx_burst(self.rx_frames.as_mut_ptr(), self.rx_frames.len() as u16) }
+                as usize;
         self.stats.rx_frames = self.stats.rx_frames.saturating_add(n as u64);
         self.stats.rx_bursts = self.stats.rx_bursts.saturating_add(1);
         self.stats.rx_max_burst = self.stats.rx_max_burst.max(n as u64);
@@ -87,38 +108,43 @@ impl DpdkBackend {
         if n == DPDK_BURST {
             self.stats.rx_full_bursts = self.stats.rx_full_bursts.saturating_add(1);
         }
-        let rx_bytes = frames
+        let rx_bytes = self
+            .rx_frames
             .iter()
             .take(n)
             .map(|frame| frame.len as u64)
             .sum::<u64>();
         self.stats.rx_bytes = self.stats.rx_bytes.saturating_add(rx_bytes);
-        frames
-            .into_iter()
-            .take(n)
-            .map(|frame| frame.data[..frame.len as usize].to_vec())
-            .collect()
+        let mut slices: [&[u8]; DPDK_BURST] = [&[]; DPDK_BURST];
+        for (dst, frame) in slices.iter_mut().zip(self.rx_frames.iter()).take(n) {
+            *dst = &frame.data[..frame.len as usize];
+        }
+        on_frames(&slices[..n]);
+        n
     }
 
     pub fn tx_burst(&mut self, frames: &[GuestPacketFrame]) -> usize {
-        let mut dpdk_frames = vec![DpdkFrame::default(); frames.len().min(DPDK_BURST)];
-        for (dst, src) in dpdk_frames.iter_mut().zip(frames.iter()) {
+        let attempted = frames.len().min(DPDK_BURST);
+        self.tx_refs.clear();
+        for src in frames.iter().take(attempted) {
             let len = src.data.len().min(DPDK_FRAME_CAPACITY);
-            dst.len = len as u16;
-            dst.flags = src.flags;
-            dst.data[..len].copy_from_slice(&src.data[..len]);
+            self.tx_refs.push(DpdkFrameRef {
+                data: src.data.as_ptr(),
+                len: len as u16,
+                flags: src.flags,
+            });
         }
         let sent =
-            unsafe { hf_dpdk_tx_burst(dpdk_frames.as_ptr(), dpdk_frames.len() as u16) as usize };
-        let attempted = dpdk_frames.len();
-        let attempted_bytes = dpdk_frames
+            unsafe { hf_dpdk_tx_burst_refs(self.tx_refs.as_ptr(), attempted as u16) } as usize;
+        let attempted_bytes = frames
             .iter()
-            .map(|frame| frame.len as u64)
+            .take(attempted)
+            .map(|frame| frame.data.len().min(DPDK_FRAME_CAPACITY) as u64)
             .sum::<u64>();
-        let tx_bytes = dpdk_frames
+        let tx_bytes = frames
             .iter()
             .take(sent)
-            .map(|frame| frame.len as u64)
+            .map(|frame| frame.data.len().min(DPDK_FRAME_CAPACITY) as u64)
             .sum::<u64>();
         if attempted > 0 {
             self.stats.tx_bursts = self.stats.tx_bursts.saturating_add(1);

@@ -54,6 +54,20 @@ static NET_MODE: AtomicU8 = AtomicU8::new(NetMode::Disabled as u8);
 /// Packet profiling is opt-in because these counters sit on hot RX/TX paths.
 static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
 
+/// Caladan-style parked Packet softirq worker path. This is the default Packet
+/// progress mechanism; set `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` only for
+/// diagnostics against the legacy inline scheduler-polling fallback.
+static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Runtime-configured Packet softirq poll hold window, in microseconds.
+static PACKET_ACTIVE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_ACTIVE_POLL_US);
+
+/// Runtime-configured Packet idle-poll window before external-I/O yield.
+static PACKET_IDLE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_IDLE_POLL_US);
+
+/// Runtime-configured Packet resident-hold window before external-I/O yield.
+static PACKET_RESIDENT_HOLD_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_RESIDENT_HOLD_US);
+
 /// Serialize command submission and completion waits.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -97,10 +111,64 @@ static PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_CO
 static PACKET_SOFTIRQ_ACTIVE_LANES: AtomicU64 = AtomicU64::new(0);
 static PACKET_SHARD_TIMER_DEADLINES: [AtomicU64; PACKET_MAX_SHARDS] =
     [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
+static PACKET_SHARD_RECENT_PROGRESS_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
+    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
 static PACKET_SHARD_INGRESS_QUEUED: [AtomicU64; PACKET_MAX_SHARDS] =
     [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
 static PACKET_SHARD_TX_FULL: [AtomicU8; PACKET_MAX_SHARDS] =
     [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
+
+/// Per-lane Packet softirq workers. State values: 0 absent, 1 spawning,
+/// 2 registered. Workers are pinned to their owning vCPU and park when no
+/// Packet RX/TX/timer work remains.
+static PACKET_SOFTIRQ_WORKER_STATE: [AtomicU8; PACKET_MAX_SHARDS] =
+    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
+static PACKET_SOFTIRQ_THREAD_PTRS: [AtomicPtr<crate::thread::Thread>; PACKET_MAX_SHARDS] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; PACKET_MAX_SHARDS];
+static PACKET_SOFTIRQ_BUSY: [AtomicU8; PACKET_MAX_SHARDS] =
+    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
+static PACKET_SOFTIRQ_PARKED: [AtomicU8; PACKET_MAX_SHARDS] =
+    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
+static PACKET_SOFTIRQ_PENDING_SOURCE_MASK: [AtomicU64; PACKET_MAX_SHARDS] =
+    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
+static PACKET_SOFTIRQ_LAST_READY_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
+    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
+static PACKET_SOFTIRQ_LAST_RUN_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
+    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
+static PACKET_SOFTIRQ_LAST_PROGRESS_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
+    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
+
+const PACKET_SOFTIRQ_WORKER_ABSENT: u8 = 0;
+const PACKET_SOFTIRQ_WORKER_SPAWNING: u8 = 1;
+const PACKET_SOFTIRQ_WORKER_REGISTERED: u8 = 2;
+const PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE: u64 = 1 << 63;
+
+macro_rules! profile_inc {
+    ($field:ident) => {
+        profile_inc!($field, 1u64)
+    };
+    ($field:ident, $delta:expr) => {{
+        if packet_profile_enabled() {
+            unsafe {
+                let field = core::ptr::addr_of_mut!((*device_profile_ptr()).$field);
+                let value = ptr::read_volatile(field);
+                ptr::write_volatile(field, value.saturating_add($delta as u64));
+            }
+        }
+    }};
+}
+
+macro_rules! profile_max {
+    ($field:ident, $value:expr) => {{
+        if packet_profile_enabled() {
+            unsafe {
+                let field = core::ptr::addr_of_mut!((*device_profile_ptr()).$field);
+                let current = ptr::read_volatile(field);
+                ptr::write_volatile(field, current.max($value as u64));
+            }
+        }
+    }};
+}
 
 #[derive(Debug, Clone)]
 struct QueuedPacket {
@@ -170,8 +238,20 @@ const PACKET_STACK_POLL_BUDGET: usize = 64;
 /// Caladan keeps a runtime core active for a tiny polling window before
 /// parking so I/O bursts can complete without one host wake per packet. Keep
 /// the same shape here, but gate it on explicit Packet waiter interest so idle
-/// VMs still cede promptly.
-const PACKET_ACTIVE_POLL_US: u64 = 2;
+/// VMs still cede promptly. The 16us default is calibrated from small-message
+/// Packet TCP: 2us caused avoidable HLT/PIO churn, while 32us over-held.
+const PACKET_ACTIVE_POLL_US: u64 = 16;
+
+/// Optional diagnostic busy-poll window before a vCPU with only Packet waiters
+/// yields to the host. Default off: unconditional spinning regresses sparse LC
+/// traffic and must be enabled only for controlled A/B runs.
+const PACKET_IDLE_POLL_US: u64 = 0;
+
+/// Optional diagnostic resident-hold window before a vCPU with only Packet
+/// waiters yields to the host. Unlike active polling, this keeps the vCPU in
+/// the normal Running/HLT path for a short post-progress quiet window. Default
+/// off until benchmark data proves a safe workload-agnostic value.
+const PACKET_RESIDENT_HOLD_US: u64 = 0;
 
 /// Keep Packet softirq progress bounded in the scheduler. A call into
 /// `PacketStack::poll()` already contains `PACKET_STACK_POLL_BUDGET`
@@ -373,6 +453,10 @@ impl TxToken for SharedMemTxToken {
 }
 
 impl SharedMemRxToken {
+    fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.data, self.len) }
+    }
+
     fn release(&mut self) {
         if self.released {
             return;
@@ -390,6 +474,13 @@ impl Drop for SharedMemRxToken {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacketDispatchResult {
+    Dispatched,
+    Contended,
+    Dropped,
 }
 
 struct PacketWaitEvent {
@@ -425,16 +516,12 @@ impl PacketWaitEvent {
         } else {
             self.condvar.notify_one();
         }
-        increment_device_profile(|profile| {
-            profile.readiness_wake_signals = profile.readiness_wake_signals.saturating_add(1);
-            if notify_all {
-                profile.readiness_wake_all_signals =
-                    profile.readiness_wake_all_signals.saturating_add(1);
-            } else {
-                profile.readiness_wake_one_signals =
-                    profile.readiness_wake_one_signals.saturating_add(1);
-            }
-        });
+        profile_inc!(readiness_wake_signals);
+        if notify_all {
+            profile_inc!(readiness_wake_all_signals);
+        } else {
+            profile_inc!(readiness_wake_one_signals);
+        }
     }
 
     fn wait_for_change(&self, observed: u64) {
@@ -656,16 +743,14 @@ impl PacketShard {
             && (self.device.ingress_pending()
                 || (self.device.direct_rx && packet_lane_rx_pending(self.shard_id))
                 || self.has_due_runtime_timer());
-        increment_device_profile(|profile| {
-            profile.poll_calls = profile.poll_calls.saturating_add(1);
-            profile.poll_iterations = profile.poll_iterations.saturating_add(iterations);
-            if made_progress {
-                profile.poll_progress_calls = profile.poll_progress_calls.saturating_add(1);
-            }
-            if budget_exhausted {
-                profile.poll_budget_exhausted = profile.poll_budget_exhausted.saturating_add(1);
-            }
-        });
+        profile_inc!(poll_calls);
+        profile_inc!(poll_iterations, iterations);
+        if made_progress {
+            profile_inc!(poll_progress_calls);
+        }
+        if budget_exhausted {
+            profile_inc!(poll_budget_exhausted);
+        }
         let mut signals = PacketDeferredSignals::default();
         self.signal_readiness(&mut signals);
         self.drain_listener_accepts(&mut signals);
@@ -1103,10 +1188,8 @@ impl PacketRuntime {
         let shard_lock = self.shards.get(shard_id)?;
         let report = {
             let Some(mut shard) = shard_lock.try_lock() else {
-                increment_device_profile(|profile| {
-                    profile.softirq_owner_contention =
-                        profile.softirq_owner_contention.saturating_add(1);
-                });
+                profile_inc!(softirq_owner_contention);
+                profile_inc!(softirq_shard_lock_contention);
                 return None;
             };
             shard.poll_report()
@@ -1177,9 +1260,7 @@ impl PacketRuntime {
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            increment_device_profile(|profile| {
-                profile.rx_dispatch_contention = profile.rx_dispatch_contention.saturating_add(1);
-            });
+            profile_inc!(rx_dispatch_contention);
             return false;
         }
 
@@ -1189,45 +1270,58 @@ impl PacketRuntime {
             let Some(token) = reserve_packet_rx_token(0) else {
                 break;
             };
-            let frame = token.consume(|data| data.to_vec());
-            self.dispatch_frame(frame);
-            dispatched = true;
-            frames = frames.saturating_add(1);
+            let frame = token.as_slice().to_vec();
+            match self.dispatch_frame(frame) {
+                PacketDispatchResult::Dispatched => {
+                    dispatched = true;
+                    frames = frames.saturating_add(1);
+                }
+                PacketDispatchResult::Dropped => {}
+                PacketDispatchResult::Contended => {
+                    // Keep the RX descriptor live so a later softirq pass can
+                    // retry without dropping the packet. This mirrors the
+                    // nonblocking Caladan softirq shape: do not park the
+                    // scheduler/softirq path behind an application-held shard.
+                    core::mem::forget(token);
+                    break;
+                }
+            }
         }
         PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
 
         if dispatched {
-            increment_device_profile(|profile| {
-                profile.rx_dispatch_calls = profile.rx_dispatch_calls.saturating_add(1);
-                profile.rx_dispatch_frames = profile.rx_dispatch_frames.saturating_add(frames);
-            });
+            profile_inc!(rx_dispatch_calls);
+            profile_inc!(rx_dispatch_frames, frames);
         }
         dispatched
     }
 
-    fn dispatch_frame(&self, frame: Vec<u8>) {
+    fn dispatch_frame(&self, frame: Vec<u8>) -> PacketDispatchResult {
         if let Some(cache_update) =
             arp_request_cache_update(&frame, self.config.ipv4, self.config.mac)
         {
-            self.push_frame_to_shard(0, frame);
+            let mut result = self.push_frame_to_shard(0, frame);
             for shard_id in 1..self.shard_count {
-                self.push_frame_to_shard(shard_id, cache_update.clone());
+                let shard_result = self.push_frame_to_shard(shard_id, cache_update.clone());
+                if shard_result == PacketDispatchResult::Contended {
+                    result = PacketDispatchResult::Contended;
+                }
             }
-            increment_device_profile(|profile| {
-                profile.rx_dispatch_arp_fanout = profile
-                    .rx_dispatch_arp_fanout
-                    .saturating_add(self.shard_count.saturating_sub(1) as u64);
-            });
-            return;
+            profile_inc!(
+                rx_dispatch_arp_fanout,
+                self.shard_count.saturating_sub(1) as u64
+            );
+            return result;
         }
 
         let mut targets = [usize::MAX; PACKET_MAX_SHARDS];
         let target_count = self.route_frame(&frame, &mut targets);
         if target_count == 0 {
-            return;
+            return PacketDispatchResult::Dropped;
         }
 
         let mut frame = Some(frame);
+        let mut result = PacketDispatchResult::Dispatched;
         for idx in 0..target_count {
             let shard_id = targets[idx];
             let data = if idx + 1 == target_count {
@@ -1235,31 +1329,45 @@ impl PacketRuntime {
             } else {
                 frame.as_ref().cloned().unwrap_or_default()
             };
-            self.push_frame_to_shard(shard_id, data);
+            let shard_result = self.push_frame_to_shard(shard_id, data);
+            if shard_result == PacketDispatchResult::Contended {
+                result = PacketDispatchResult::Contended;
+            } else if shard_result == PacketDispatchResult::Dropped
+                && result == PacketDispatchResult::Dispatched
+            {
+                result = PacketDispatchResult::Dropped;
+            }
         }
+        result
     }
 
-    fn push_frame_to_shard(&self, shard_id: usize, frame: Vec<u8>) {
-        let pushed = self
-            .shards
-            .get(shard_id)
-            .map(|shard_lock| {
-                let mut shard = shard_lock.lock();
-                shard.device.push_ingress(frame)
-            })
-            .unwrap_or(false);
+    fn push_frame_to_shard(&self, shard_id: usize, frame: Vec<u8>) -> PacketDispatchResult {
+        let Some(shard_lock) = self.shards.get(shard_id) else {
+            increment_device_status(|status| {
+                status.rx_drops = status.rx_drops.saturating_add(1);
+                status.last_error = NetError::BadConnId as u32;
+            });
+            profile_inc!(rx_dispatch_drops);
+            return PacketDispatchResult::Dropped;
+        };
+        let Some(mut shard) = shard_lock.try_lock() else {
+            profile_inc!(softirq_owner_contention);
+            profile_inc!(softirq_shard_lock_contention);
+            return PacketDispatchResult::Contended;
+        };
+        let pushed = shard.device.push_ingress(frame);
         if !pushed {
             increment_device_status(|status| {
                 status.rx_drops = status.rx_drops.saturating_add(1);
                 status.last_error = NetError::TooManyConns as u32;
             });
-            increment_device_profile(|profile| {
-                profile.rx_dispatch_drops = profile.rx_dispatch_drops.saturating_add(1);
-            });
+            profile_inc!(rx_dispatch_drops);
+            return PacketDispatchResult::Dropped;
         }
         if shard_id < 64 {
             PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(1u64 << shard_id, Ordering::AcqRel);
         }
+        PacketDispatchResult::Dispatched
     }
 
     fn route_frame(&self, frame: &[u8], targets: &mut [usize; PACKET_MAX_SHARDS]) -> usize {
@@ -1270,10 +1378,7 @@ impl PacketRuntime {
                     return 1;
                 }
                 PacketArpRoute::Fanout => {
-                    increment_device_profile(|profile| {
-                        profile.rx_dispatch_arp_fanout =
-                            profile.rx_dispatch_arp_fanout.saturating_add(1);
-                    });
+                    profile_inc!(rx_dispatch_arp_fanout);
                     for (idx, slot) in targets.iter_mut().enumerate().take(self.shard_count) {
                         *slot = idx;
                     }
@@ -1436,56 +1541,73 @@ impl PacketRuntime {
 
     fn try_send(&self, stream_id: u32, data: &[u8]) -> Result<Option<usize>, NetError> {
         let (shard_id, local_id) = self.decode_handle(stream_id)?;
-        let (result, signals) = {
+        let (result, signals, schedule_worker) = {
             let mut shard = self.shards[shard_id].lock();
-            let mut signals = shard.poll_report().signals;
             let handle = shard.stream_handle(local_id)?;
             let waiters = shard.stream_waiters(local_id)?;
-            let written = {
+            let mut signals = PacketDeferredSignals::default();
+            let mut schedule_worker = false;
+            let mut written = {
                 let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
-                if !socket.can_send() {
-                    increment_device_profile(|profile| {
-                        profile.try_send_would_block =
-                            profile.try_send_would_block.saturating_add(1);
-                    });
-                    None
-                } else {
+                if socket.can_send() {
                     Some(
                         socket
                             .send_slice(data)
                             .map_err(|_| NetError::ConnectionRefused)?,
                     )
+                } else {
+                    None
                 }
             };
+            // In worker mode, miss-side polling belongs to the Packet softirq
+            // worker. Let the application park so the worker can run at the
+            // runqueue head instead of racing it on the same shard lock.
+            if written.is_none() {
+                if packet_softirq_workers_enabled() {
+                    schedule_worker = true;
+                } else {
+                    signals.extend(shard.poll_report().signals);
+                    let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
+                    if socket.can_send() {
+                        written = Some(
+                            socket
+                                .send_slice(data)
+                                .map_err(|_| NetError::ConnectionRefused)?,
+                        );
+                    }
+                }
+            }
             if let Some(written) = written {
                 if written > 0 {
-                    increment_device_profile(|profile| {
-                        profile.try_send_bytes =
-                            profile.try_send_bytes.saturating_add(written as u64);
-                    });
+                    profile_inc!(try_send_bytes, written as u64);
                 }
                 signals.extend(shard.poll_report().signals);
                 if shard.sockets.get::<tcp::Socket>(handle).can_send() {
                     signals.stream_tx(waiters);
                 }
-                ((written > 0).then_some(written), signals)
+                ((written > 0).then_some(written), signals, schedule_worker)
             } else {
-                (None, signals)
+                profile_inc!(try_send_would_block);
+                (None, signals, schedule_worker)
             }
         };
         signals.fire();
+        if schedule_worker {
+            packet_softirq_schedule_target_lane_after_app_miss(shard_id);
+        }
         publish_packet_timer_deadline_from_shards(self.shard_count);
         Ok(result)
     }
 
     fn try_recv(&self, stream_id: u32, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
         let (shard_id, local_id) = self.decode_handle(stream_id)?;
-        let (result, signals) = {
+        let (result, signals, schedule_worker) = {
             let mut shard = self.shards[shard_id].lock();
-            let mut signals = shard.poll_report().signals;
             let handle = shard.stream_handle(local_id)?;
             let waiters = shard.stream_waiters(local_id)?;
-            let recv_result = {
+            let mut signals = PacketDeferredSignals::default();
+            let mut schedule_worker = false;
+            let mut recv_result = {
                 let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
                 if socket.can_recv() {
                     Some(
@@ -1499,11 +1621,31 @@ impl PacketRuntime {
                     None
                 }
             };
+            // In worker mode, miss-side polling belongs to the Packet softirq
+            // worker. Let the application park so the worker can run at the
+            // runqueue head instead of racing it on the same shard lock.
+            if recv_result.is_none() {
+                if packet_softirq_workers_enabled() {
+                    schedule_worker = true;
+                } else {
+                    signals.extend(shard.poll_report().signals);
+                    let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
+                    recv_result = if socket.can_recv() {
+                        Some(
+                            socket
+                                .recv_slice(buf)
+                                .map_err(|_| NetError::ConnectionRefused)?,
+                        )
+                    } else if !socket.is_active() {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                }
+            }
             if let Some(read) = recv_result {
                 if read > 0 {
-                    increment_device_profile(|profile| {
-                        profile.try_recv_bytes = profile.try_recv_bytes.saturating_add(read as u64);
-                    });
+                    profile_inc!(try_recv_bytes, read as u64);
                 }
                 if read > 0 {
                     signals.extend(shard.poll_report().signals);
@@ -1511,15 +1653,16 @@ impl PacketRuntime {
                         signals.stream_rx(waiters);
                     }
                 }
-                (Some(read), signals)
+                (Some(read), signals, schedule_worker)
             } else {
-                increment_device_profile(|profile| {
-                    profile.try_recv_would_block = profile.try_recv_would_block.saturating_add(1);
-                });
-                (None, signals)
+                profile_inc!(try_recv_would_block);
+                (None, signals, schedule_worker)
             }
         };
         signals.fire();
+        if schedule_worker {
+            packet_softirq_schedule_target_lane_after_app_miss(shard_id);
+        }
         publish_packet_timer_deadline_from_shards(self.shard_count);
         Ok(result)
     }
@@ -1724,20 +1867,16 @@ fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
 
     if min_deadline == u64::MAX {
         crate::runtime_deadline::clear_packet_tcp_deadline();
-        increment_device_profile(|profile| {
-            profile.timer_deadline_clears = profile.timer_deadline_clears.saturating_add(1);
-        });
+        profile_inc!(timer_deadline_clears);
         return;
     }
 
     crate::runtime_deadline::publish_packet_tcp_deadline(min_deadline);
-    increment_device_profile(|profile| {
-        if min_deadline <= crate::metrics::read_tsc_serialized() {
-            profile.timer_immediate_deadlines = profile.timer_immediate_deadlines.saturating_add(1);
-        } else {
-            profile.timer_future_deadlines = profile.timer_future_deadlines.saturating_add(1);
-        }
-    });
+    if min_deadline <= crate::metrics::read_tsc_serialized() {
+        profile_inc!(timer_immediate_deadlines);
+    } else {
+        profile_inc!(timer_future_deadlines);
+    }
 }
 
 #[inline]
@@ -1793,19 +1932,13 @@ fn packet_profile_enabled() -> bool {
     PACKET_PROFILE_ENABLED.load(Ordering::Relaxed) != 0
 }
 
-fn increment_device_profile(update: impl FnOnce(&mut NetDeviceProfile)) {
-    if !packet_profile_enabled() {
-        return;
-    }
+#[inline]
+fn packet_softirq_workers_enabled() -> bool {
+    PACKET_SOFTIRQ_WORKERS_ENABLED.load(Ordering::Relaxed) != 0
+}
 
-    unsafe {
-        let mut profile = ptr::read_volatile(device_profile_ptr());
-        if profile.abi_version != NET_ABI_VERSION {
-            profile = NetDeviceProfile::new();
-        }
-        update(&mut profile);
-        ptr::write_volatile(device_profile_ptr(), profile);
-    }
+pub(crate) fn packet_softirq_workers_active() -> bool {
+    packet_softirq_workers_enabled()
 }
 
 #[inline]
@@ -2047,15 +2180,11 @@ fn reserve_packet_rx_token(lane_id: usize) -> Option<SharedMemRxToken> {
         return None;
     }
     if head == tail {
-        increment_device_profile(|profile| {
-            profile.rx_token_empty = profile.rx_token_empty.saturating_add(1);
-        });
+        profile_inc!(rx_token_empty);
         return None;
     }
-    increment_device_profile(|profile| {
-        let occupancy = head.wrapping_sub(tail) & (size - 1);
-        profile.rx_ring_high_water_guest = profile.rx_ring_high_water_guest.max(occupancy as u64);
-    });
+    let occupancy = head.wrapping_sub(tail) & (size - 1);
+    profile_max!(rx_ring_high_water_guest, occupancy as u64);
 
     atomic::fence(Ordering::Acquire);
     let desc = unsafe { ptr::read_volatile(packet_lane_rx_packet_desc_slot(meta, tail)) };
@@ -2071,14 +2200,10 @@ fn reserve_packet_rx_token(lane_id: usize) -> Option<SharedMemRxToken> {
             status.rx_drops = status.rx_drops.saturating_add(1);
             status.last_error = NetError::InvalidArg as u32;
         });
-        increment_device_profile(|profile| {
-            profile.rx_token_invalid_desc = profile.rx_token_invalid_desc.saturating_add(1);
-        });
+        profile_inc!(rx_token_invalid_desc);
         return None;
     }
-    increment_device_profile(|profile| {
-        profile.rx_frames_consumed = profile.rx_frames_consumed.saturating_add(1);
-    });
+    profile_inc!(rx_frames_consumed);
     Some(SharedMemRxToken {
         ring,
         tail,
@@ -2092,9 +2217,7 @@ fn reserve_packet_rx_token(lane_id: usize) -> Option<SharedMemRxToken> {
 fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
     let lane_id = queue_id.min(packet_lane_count_from_header().saturating_sub(1));
     let Some(meta) = packet_lane_meta(lane_id) else {
-        increment_device_profile(|profile| {
-            profile.tx_token_invalid_ring = profile.tx_token_invalid_ring.saturating_add(1);
-        });
+        profile_inc!(tx_token_invalid_ring);
         return None;
     };
     let ring = packet_lane_tx_ring_header(meta);
@@ -2102,9 +2225,7 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
     let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
     let size = unsafe { ptr::read_volatile(&(*ring).size) };
     if size == 0 || !size.is_power_of_two() || head >= size || tail >= size {
-        increment_device_profile(|profile| {
-            profile.tx_token_invalid_ring = profile.tx_token_invalid_ring.saturating_add(1);
-        });
+        profile_inc!(tx_token_invalid_ring);
         return None;
     }
     let next_head = (head + 1) & (size - 1);
@@ -2113,20 +2234,15 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
             PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
             PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
         }
-        increment_device_profile(|profile| {
-            profile.tx_token_ring_full = profile.tx_token_ring_full.saturating_add(1);
-            profile.tx_ring_high_water_guest =
-                profile.tx_ring_high_water_guest.max(size as u64 - 1);
-        });
+        profile_inc!(tx_token_ring_full);
+        profile_max!(tx_ring_high_water_guest, size as u64 - 1);
         return None;
     }
     if lane_id < PACKET_MAX_SHARDS {
         PACKET_SHARD_TX_FULL[lane_id].store(0, Ordering::Release);
     }
-    increment_device_profile(|profile| {
-        let occupancy = head.wrapping_sub(tail) & (size - 1);
-        profile.tx_ring_high_water_guest = profile.tx_ring_high_water_guest.max(occupancy as u64);
-    });
+    let occupancy = head.wrapping_sub(tail) & (size - 1);
+    profile_max!(tx_ring_high_water_guest, occupancy as u64);
     let buf_idx = meta.tx_packet_base_idx + head;
     Some(SharedMemTxToken {
         ring,
@@ -2164,9 +2280,7 @@ fn publish_packet_tx_slot(
     increment_device_status(|status| {
         status.tx_doorbells_suppressed = status.tx_doorbells_suppressed.saturating_add(1);
     });
-    increment_device_profile(|profile| {
-        profile.tx_frames_published = profile.tx_frames_published.saturating_add(1);
-    });
+    profile_inc!(tx_frames_published);
 }
 
 fn conn_index(conn_id: u32) -> Result<usize, NetError> {
@@ -2490,9 +2604,7 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
                             break;
                         }
                         None => {
-                            increment_device_profile(|profile| {
-                                profile.send_waits = profile.send_waits.saturating_add(1);
-                            });
+                            profile_inc!(send_waits);
                             waiters.tx_ready.wait_for_change(observed);
                         }
                     }
@@ -2507,9 +2619,7 @@ fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, 
     if data.is_empty() {
         return Ok(Some(0));
     }
-    increment_device_profile(|profile| {
-        profile.try_send_calls = profile.try_send_calls.saturating_add(1);
-    });
+    profile_inc!(try_send_calls);
     with_packet_runtime(|runtime| runtime.try_send(stream_id, data))
 }
 
@@ -2527,9 +2637,7 @@ fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError>
                 match packet_stream_try_recv(stream_id, buf)? {
                     Some(read) => return Ok(read),
                     None => {
-                        increment_device_profile(|profile| {
-                            profile.recv_waits = profile.recv_waits.saturating_add(1);
-                        });
+                        profile_inc!(recv_waits);
                         waiters.rx_ready.wait_for_change(observed);
                     }
                 }
@@ -2542,9 +2650,7 @@ fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize
     if buf.is_empty() {
         return Ok(Some(0));
     }
-    increment_device_profile(|profile| {
-        profile.try_recv_calls = profile.try_recv_calls.saturating_add(1);
-    });
+    profile_inc!(try_recv_calls);
     with_packet_runtime(|runtime| runtime.try_recv(stream_id, buf))
 }
 
@@ -3024,6 +3130,33 @@ fn packet_profile_from_boot_env() -> bool {
         .unwrap_or(false)
 }
 
+fn packet_softirq_workers_from_boot_env() -> bool {
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_SOFTIRQ_WORKERS")
+        .map(|value| !matches!(value, "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"))
+        .unwrap_or(true)
+}
+
+fn packet_active_poll_us_from_boot_env() -> u64 {
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_ACTIVE_POLL_US")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.min(100))
+        .unwrap_or(PACKET_ACTIVE_POLL_US)
+}
+
+fn packet_idle_poll_us_from_boot_env() -> u64 {
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_IDLE_POLL_US")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.min(100))
+        .unwrap_or(PACKET_IDLE_POLL_US)
+}
+
+fn packet_resident_hold_us_from_boot_env() -> u64 {
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_RESIDENT_HOLD_US")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.min(1_000))
+        .unwrap_or(PACKET_RESIDENT_HOLD_US)
+}
+
 pub fn poll() -> bool {
     if !packet_mode_active() {
         return false;
@@ -3089,27 +3222,6 @@ fn packet_due_timer_for_lane(vcpu_id: usize) -> bool {
         .unwrap_or(false)
 }
 
-fn global_packet_progress_snapshot_changed() -> bool {
-    let Some(snapshot) = crate::runtime_progress::snapshot() else {
-        return false;
-    };
-
-    snapshot.packet_rx_seq != PACKET_PROGRESS_RX_SEQ_SEEN.load(Ordering::Acquire)
-        || snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire)
-        || snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire)
-}
-
-fn lane_packet_progress_snapshot_changed(vcpu_id: usize) -> Option<bool> {
-    let snapshot = crate::runtime_progress::lane_snapshot(vcpu_id)?;
-    Some(
-        snapshot.packet_rx_seq != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
-            || snapshot.packet_tx_space_seq
-                != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
-            || snapshot.packet_timer_seq
-                != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire),
-    )
-}
-
 fn packet_lane_active(vcpu_id: usize) -> bool {
     vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
         && (PACKET_SOFTIRQ_ACTIVE_LANES.load(Ordering::Acquire)
@@ -3122,13 +3234,10 @@ fn packet_lane_progress_available(vcpu_id: usize) -> bool {
         && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
 }
 
-fn packet_progress_snapshot_changed(vcpu_id: usize) -> bool {
-    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
-        && let Some(changed) = lane_packet_progress_snapshot_changed(vcpu_id)
-    {
-        return changed;
-    }
-    global_packet_progress_snapshot_changed()
+fn packet_assigned_shard_id(vcpu_id: usize) -> usize {
+    packet_assigned_logical_lane_mask(vcpu_id)
+        .trailing_zeros()
+        .min((PACKET_MAX_SHARDS - 1) as u32) as usize
 }
 
 fn observe_global_packet_progress() -> u64 {
@@ -3151,19 +3260,17 @@ fn observe_global_packet_progress() -> u64 {
     }
 
     if observed_mask != 0 {
-        increment_device_profile(|profile| {
-            profile.softirq_progress_calls = profile.softirq_progress_calls.saturating_add(1);
-            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
-                profile.softirq_progress_rx = profile.softirq_progress_rx.saturating_add(1);
-            }
-            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
-                profile.softirq_progress_tx_space =
-                    profile.softirq_progress_tx_space.saturating_add(1);
-            }
-            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
-                profile.softirq_progress_timer = profile.softirq_progress_timer.saturating_add(1);
-            }
-        });
+        record_packet_recent_progress(0, observed_mask);
+        profile_inc!(softirq_progress_calls);
+        if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+            profile_inc!(softirq_progress_rx);
+        }
+        if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+            profile_inc!(softirq_progress_tx_space);
+        }
+        if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+            profile_inc!(softirq_progress_timer);
+        }
     }
 
     observed_mask
@@ -3197,26 +3304,22 @@ fn observe_packet_progress(vcpu_id: usize) -> u64 {
         }
 
         if observed_mask != 0 {
+            record_packet_recent_progress(vcpu_id, observed_mask);
             let lane_mask = packet_assigned_logical_lane_mask(vcpu_id);
             if lane_mask != 0 {
                 PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(lane_mask, Ordering::AcqRel);
             }
-            increment_device_profile(|profile| {
-                profile.softirq_progress_calls = profile.softirq_progress_calls.saturating_add(1);
-                profile.softirq_lane_progress_observations =
-                    profile.softirq_lane_progress_observations.saturating_add(1);
-                if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
-                    profile.softirq_progress_rx = profile.softirq_progress_rx.saturating_add(1);
-                }
-                if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
-                    profile.softirq_progress_tx_space =
-                        profile.softirq_progress_tx_space.saturating_add(1);
-                }
-                if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
-                    profile.softirq_progress_timer =
-                        profile.softirq_progress_timer.saturating_add(1);
-                }
-            });
+            profile_inc!(softirq_progress_calls);
+            profile_inc!(softirq_lane_progress_observations);
+            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+                profile_inc!(softirq_progress_rx);
+            }
+            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+                profile_inc!(softirq_progress_tx_space);
+            }
+            if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+                profile_inc!(softirq_progress_timer);
+            }
         }
 
         return observed_mask;
@@ -3225,87 +3328,381 @@ fn observe_packet_progress(vcpu_id: usize) -> u64 {
     observe_global_packet_progress()
 }
 
+fn record_packet_recent_progress(vcpu_id: usize, observed_mask: u64) {
+    if observed_mask & (RUNTIME_PROGRESS_SOURCE_PACKET_RX | RUNTIME_PROGRESS_SOURCE_PACKET_TIMER)
+        == 0
+    {
+        return;
+    }
+    let shard_id = packet_assigned_shard_id(vcpu_id);
+    PACKET_SHARD_RECENT_PROGRESS_TSC[shard_id]
+        .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PacketSoftirqReason {
     BeforeDequeue,
     ExternalIoBlocked,
     BeforeYield,
     Idle,
+    Worker,
+}
+
+fn global_packet_progress_source_mask_changed() -> u64 {
+    let Some(snapshot) = crate::runtime_progress::snapshot() else {
+        return 0;
+    };
+
+    let mut mask = 0u64;
+    if snapshot.packet_rx_seq != PACKET_PROGRESS_RX_SEQ_SEEN.load(Ordering::Acquire) {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
+    }
+    if snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire) {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+    }
+    if snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire) {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+    }
+    mask
+}
+
+fn lane_packet_progress_source_mask_changed(vcpu_id: usize) -> u64 {
+    let Some(snapshot) = crate::runtime_progress::lane_snapshot(vcpu_id) else {
+        return global_packet_progress_source_mask_changed();
+    };
+
+    let mut mask = 0u64;
+    if snapshot.packet_rx_seq != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id].load(Ordering::Acquire) {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
+    }
+    if snapshot.packet_tx_space_seq
+        != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
+    {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+    }
+    if snapshot.packet_timer_seq
+        != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
+    {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+    }
+    mask
+}
+
+fn packet_softirq_source_mask_for_lane(vcpu_id: usize) -> u64 {
+    if !packet_mode_active() {
+        return 0;
+    }
+
+    let mut mask = 0u64;
+    if packet_rx_pending_for_lane(vcpu_id) {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
+    }
+    if packet_due_timer_for_lane(vcpu_id) {
+        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+    }
+    mask | lane_packet_progress_source_mask_changed(vcpu_id)
+}
+
+fn packet_softirq_due_for_lane(vcpu_id: usize) -> bool {
+    let source_due = packet_softirq_source_mask_for_lane(vcpu_id) != 0;
+    if packet_softirq_workers_enabled() {
+        source_due
+    } else {
+        packet_lane_active(vcpu_id) || source_due
+    }
 }
 
 pub(crate) fn packet_softirq_needed(vcpu_id: usize) -> bool {
     if !packet_mode_active() {
         return false;
     }
-    increment_device_profile(|profile| {
-        profile.softirq_needed_checks = profile.softirq_needed_checks.saturating_add(1);
-    });
-    if packet_lane_progress_available(vcpu_id) {
-        return packet_lane_active(vcpu_id)
-            || packet_rx_pending_for_lane(vcpu_id)
-            || packet_due_timer_for_lane(vcpu_id)
-            || packet_progress_snapshot_changed(vcpu_id);
-    }
-    packet_rx_pending_for_lane(vcpu_id)
-        || has_due_timer()
-        || packet_progress_snapshot_changed(vcpu_id)
+    profile_inc!(softirq_needed_checks);
+    packet_softirq_due_for_lane(vcpu_id)
 }
 
 pub(crate) fn packet_softirq_due_before_yield(vcpu_id: usize) -> bool {
     if !packet_mode_active() {
         return false;
     }
-    if packet_lane_progress_available(vcpu_id) {
-        return packet_lane_active(vcpu_id)
-            || packet_rx_pending_for_lane(vcpu_id)
-            || packet_due_timer_for_lane(vcpu_id)
-            || packet_progress_snapshot_changed(vcpu_id);
+    packet_softirq_due_for_lane(vcpu_id)
+}
+
+fn packet_softirq_worker_lane_is_valid(vcpu_id: usize) -> bool {
+    packet_runtime()
+        .ok()
+        .is_some_and(|runtime| vcpu_id < runtime.shard_count.min(PACKET_MAX_SHARDS))
+}
+
+fn profile_packet_softirq_schedule_sources(source_mask: u64) {
+    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
+        profile_inc!(softirq_schedule_rx);
     }
-    packet_rx_pending_for_lane(vcpu_id)
-        || has_due_timer()
-        || packet_progress_snapshot_changed(vcpu_id)
+    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
+        profile_inc!(softirq_schedule_tx_space);
+    }
+    if source_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
+        profile_inc!(softirq_schedule_timer);
+    }
+    if source_mask & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE != 0 {
+        profile_inc!(softirq_schedule_external_wake);
+    }
+}
+
+fn packet_softirq_take_external_wake(vcpu_id: usize) -> bool {
+    vcpu_id < PACKET_MAX_SHARDS
+        && PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id]
+            .fetch_and(!PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE, Ordering::AcqRel)
+            & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE
+            != 0
+}
+
+fn packet_softirq_publish_recomputed_sources(vcpu_id: usize, source_mask: u64) -> u64 {
+    if vcpu_id >= PACKET_MAX_SHARDS {
+        return 0;
+    }
+    let mut observed = PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].load(Ordering::Acquire);
+    loop {
+        let next = (observed & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE) | source_mask;
+        match PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].compare_exchange_weak(
+            observed,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return next,
+            Err(current) => observed = current,
+        }
+    }
+}
+
+pub(crate) fn packet_softirq_ensure_lane_worker(vcpu_id: usize) {
+    if !packet_softirq_workers_enabled() || !packet_mode_active() || vcpu_id >= PACKET_MAX_SHARDS {
+        return;
+    }
+    if !packet_softirq_worker_lane_is_valid(vcpu_id) {
+        return;
+    }
+    if PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].load(Ordering::Acquire) != PACKET_SOFTIRQ_WORKER_ABSENT
+    {
+        return;
+    }
+    if PACKET_SOFTIRQ_WORKER_STATE[vcpu_id]
+        .compare_exchange(
+            PACKET_SOFTIRQ_WORKER_ABSENT,
+            PACKET_SOFTIRQ_WORKER_SPAWNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    if crate::sched::spawn_pinned_detached(packet_softirq_worker_entry).is_err() {
+        PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].store(PACKET_SOFTIRQ_WORKER_ABSENT, Ordering::Release);
+    }
+}
+
+pub(crate) fn packet_softirq_schedule_if_pending(
+    reason: PacketSoftirqReason,
+    vcpu_id: usize,
+    tsc_khz: u64,
+) -> bool {
+    if !packet_mode_active() || vcpu_id >= PACKET_MAX_SHARDS {
+        return false;
+    }
+    if !packet_softirq_workers_enabled() {
+        return run_packet_softirq(reason, vcpu_id, tsc_khz);
+    }
+
+    packet_softirq_ensure_lane_worker(vcpu_id);
+
+    let source_mask = packet_softirq_source_mask_for_lane(vcpu_id);
+    if source_mask == 0 {
+        return false;
+    }
+    PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].fetch_or(source_mask, Ordering::AcqRel);
+    profile_packet_softirq_schedule_sources(source_mask);
+
+    let thread = PACKET_SOFTIRQ_THREAD_PTRS[vcpu_id].load(Ordering::Acquire);
+    if thread.is_null()
+        || PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].load(Ordering::Acquire)
+            != PACKET_SOFTIRQ_WORKER_REGISTERED
+    {
+        return run_packet_softirq(reason, vcpu_id, tsc_khz);
+    }
+
+    if PACKET_SOFTIRQ_BUSY[vcpu_id]
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        profile_inc!(softirq_schedule_coalesced);
+        return true;
+    }
+
+    PACKET_SOFTIRQ_LAST_READY_TSC[vcpu_id]
+        .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
+    if crate::sched::unpark_thread_front(thread) {
+        profile_inc!(softirq_ready_head_enqueues);
+    }
+    true
+}
+
+fn packet_softirq_schedule_target_lane_after_app_miss(vcpu_id: usize) -> bool {
+    packet_softirq_kick_lane_worker(vcpu_id)
+}
+
+fn packet_softirq_kick_lane_worker(vcpu_id: usize) -> bool {
+    if !packet_softirq_workers_enabled()
+        || !packet_mode_active()
+        || vcpu_id >= PACKET_MAX_SHARDS
+        || !packet_softirq_worker_lane_is_valid(vcpu_id)
+    {
+        return false;
+    }
+
+    packet_softirq_ensure_lane_worker(vcpu_id);
+    let previous = PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id]
+        .fetch_or(PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE, Ordering::AcqRel);
+    if previous & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE == 0 {
+        profile_packet_softirq_schedule_sources(PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE);
+    }
+
+    let thread = PACKET_SOFTIRQ_THREAD_PTRS[vcpu_id].load(Ordering::Acquire);
+    if thread.is_null()
+        || PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].load(Ordering::Acquire)
+            != PACKET_SOFTIRQ_WORKER_REGISTERED
+    {
+        return false;
+    }
+
+    if PACKET_SOFTIRQ_BUSY[vcpu_id]
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        profile_inc!(softirq_schedule_coalesced);
+        return true;
+    }
+
+    PACKET_SOFTIRQ_LAST_READY_TSC[vcpu_id]
+        .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
+    if crate::sched::unpark_thread_front(thread) {
+        profile_inc!(softirq_ready_head_enqueues);
+    }
+    true
+}
+
+fn packet_softirq_worker_entry() {
+    let vcpu_id = crate::sched::get_vcpu_id();
+    if vcpu_id >= PACKET_MAX_SHARDS {
+        return;
+    }
+    let thread = crate::sched::current_thread_ptr();
+    if thread.is_null() {
+        return;
+    }
+    PACKET_SOFTIRQ_THREAD_PTRS[vcpu_id].store(thread, Ordering::Release);
+    PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].store(PACKET_SOFTIRQ_WORKER_REGISTERED, Ordering::Release);
+    profile_inc!(softirq_workers_created);
+
+    loop {
+        PACKET_SOFTIRQ_PARKED[vcpu_id].store(1, Ordering::Release);
+        profile_inc!(softirq_worker_parks);
+        let _ = crate::sched::park_current_external_io(None);
+        PACKET_SOFTIRQ_PARKED[vcpu_id].store(0, Ordering::Release);
+
+        loop {
+            PACKET_SOFTIRQ_LAST_RUN_TSC[vcpu_id]
+                .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
+            let made_progress = run_packet_softirq(
+                PacketSoftirqReason::Worker,
+                vcpu_id,
+                crate::sched::current_tsc_khz(),
+            );
+            if made_progress {
+                PACKET_SOFTIRQ_LAST_PROGRESS_TSC[vcpu_id]
+                    .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
+                profile_inc!(softirq_worker_progress_runs);
+            } else {
+                profile_inc!(softirq_worker_no_progress_runs);
+            }
+
+            // Match Caladan's softirq-thread discipline: a softirq uThread
+            // keeps ownership while real work remains, then parks. This closes
+            // the coalesced-wake race where work can arrive while BUSY=1 and
+            // would be lost if the worker clears BUSY and parks without a final
+            // rescan. The synthetic app-miss external wake is deliberately
+            // one-shot, so it cannot self-sustain no-progress worker churn.
+            let source_mask = packet_softirq_source_mask_for_lane(vcpu_id);
+            let merged_source_mask =
+                packet_softirq_publish_recomputed_sources(vcpu_id, source_mask);
+            if made_progress && source_mask != 0 {
+                continue;
+            }
+            PACKET_SOFTIRQ_BUSY[vcpu_id].store(0, Ordering::Release);
+            let rescan_mask = packet_softirq_source_mask_for_lane(vcpu_id)
+                | PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].load(Ordering::Acquire);
+            if rescan_mask != 0
+                && (source_mask != 0
+                    || merged_source_mask & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE != 0)
+                && PACKET_SOFTIRQ_BUSY[vcpu_id]
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                packet_softirq_publish_recomputed_sources(vcpu_id, rescan_mask);
+                continue;
+            }
+            break;
+        }
+    }
 }
 
 pub(crate) fn run_packet_softirq(
-    _reason: PacketSoftirqReason,
+    reason: PacketSoftirqReason,
     vcpu_id: usize,
     tsc_khz: u64,
 ) -> bool {
     if !packet_mode_active() {
         return false;
     }
+    let external_kick = packet_softirq_take_external_wake(vcpu_id);
     if packet_lane_progress_available(vcpu_id)
         && !packet_lane_active(vcpu_id)
         && !packet_rx_pending_for_lane(vcpu_id)
         && !packet_due_timer_for_lane(vcpu_id)
-        && !packet_progress_snapshot_changed(vcpu_id)
+        && !external_kick
+        && packet_softirq_source_mask_for_lane(vcpu_id) == 0
     {
-        increment_device_profile(|profile| {
-            profile.softirq_not_targeted_skips =
-                profile.softirq_not_targeted_skips.saturating_add(1);
-        });
+        profile_inc!(softirq_not_targeted_skips);
         return false;
     }
-    let assigned_lane_mask = packet_assigned_logical_lane_mask(vcpu_id);
-    let shard_owner_id = assigned_lane_mask
-        .trailing_zeros()
-        .min((PACKET_MAX_SHARDS - 1) as u32) as usize;
+    let shard_owner_id = packet_assigned_shard_id(vcpu_id);
     let owner = &PACKET_SHARD_SOFTIRQ_OWNERS[shard_owner_id.min(PACKET_MAX_SHARDS - 1)];
     if owner
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        increment_device_profile(|profile| {
-            profile.softirq_owner_contention = profile.softirq_owner_contention.saturating_add(1);
-        });
+        profile_inc!(softirq_owner_contention);
+        profile_inc!(softirq_lane_owner_contention);
+        if matches!(reason, PacketSoftirqReason::Worker) {
+            profile_inc!(softirq_worker_owner_contention);
+        }
         return false;
     }
 
-    increment_device_profile(|profile| {
-        profile.softirq_runs = profile.softirq_runs.saturating_add(1);
-    });
+    profile_inc!(softirq_runs);
+    match reason {
+        PacketSoftirqReason::BeforeDequeue => profile_inc!(softirq_before_dequeue_runs),
+        PacketSoftirqReason::ExternalIoBlocked => {
+            profile_inc!(softirq_external_io_blocked_runs)
+        }
+        PacketSoftirqReason::BeforeYield => profile_inc!(softirq_before_yield_runs),
+        PacketSoftirqReason::Idle => profile_inc!(softirq_idle_runs),
+        PacketSoftirqReason::Worker => profile_inc!(softirq_worker_runs),
+    }
 
-    let budget_cycles = PACKET_ACTIVE_POLL_US
+    let budget_cycles = PACKET_ACTIVE_POLL_US_CONFIG
+        .load(Ordering::Relaxed)
         .saturating_mul(tsc_khz)
         .saturating_div(1_000)
         .max(1);
@@ -3316,6 +3713,7 @@ pub(crate) fn run_packet_softirq(
     let mut budget_exhausted = false;
     let mut lock_contended = false;
     let mut force_poll = observe_packet_progress(vcpu_id) != 0
+        || external_kick
         || packet_lane_active(vcpu_id)
         || packet_rx_pending_for_lane(vcpu_id)
         || packet_due_timer_for_lane(vcpu_id);
@@ -3347,14 +3745,13 @@ pub(crate) fn run_packet_softirq(
         }
     }
 
-    increment_device_profile(|profile| {
-        profile.softirq_poll_iterations = profile
-            .softirq_poll_iterations
-            .saturating_add(smoltcp_iterations);
-        if budget_exhausted {
-            profile.softirq_budget_exhausted = profile.softirq_budget_exhausted.saturating_add(1);
+    profile_inc!(softirq_poll_iterations, smoltcp_iterations);
+    if budget_exhausted {
+        profile_inc!(softirq_budget_exhausted);
+        if matches!(reason, PacketSoftirqReason::Worker) {
+            profile_inc!(softirq_worker_budget_exhausted);
         }
-    });
+    }
 
     owner.store(0, Ordering::Release);
     let still_due = if packet_lane_progress_available(vcpu_id) {
@@ -3364,7 +3761,7 @@ pub(crate) fn run_packet_softirq(
     };
     if vcpu_id < 64
         && !lock_contended
-        && !packet_progress_snapshot_changed(vcpu_id)
+        && packet_softirq_source_mask_for_lane(vcpu_id) == 0
         && !packet_rx_pending_for_lane(vcpu_id)
         && !still_due
     {
@@ -3374,6 +3771,69 @@ pub(crate) fn run_packet_softirq(
         }
     }
     made_progress
+}
+
+pub(crate) fn packet_active_poll_before_yield(vcpu_id: usize, tsc_khz: u64) -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+    let budget_us = PACKET_IDLE_POLL_US_CONFIG.load(Ordering::Relaxed);
+    if budget_us == 0 {
+        return false;
+    }
+
+    profile_inc!(active_poll_calls);
+    let budget_cycles = budget_us
+        .saturating_mul(tsc_khz)
+        .saturating_div(1_000)
+        .max(1);
+    let start = crate::metrics::read_tsc_serialized();
+    let mut made_progress = false;
+    let mut iterations = 0u64;
+
+    loop {
+        iterations = iterations.saturating_add(1);
+        if packet_softirq_due_before_yield(vcpu_id) {
+            let progressed = run_packet_softirq(PacketSoftirqReason::BeforeYield, vcpu_id, tsc_khz);
+            made_progress |= progressed;
+            if progressed {
+                profile_inc!(active_poll_progress_calls);
+            }
+        }
+
+        if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {
+            if packet_softirq_due_before_yield(vcpu_id) {
+                profile_inc!(active_poll_budget_exhausted);
+            }
+            break;
+        }
+        if !packet_softirq_due_before_yield(vcpu_id) {
+            core::hint::spin_loop();
+        }
+    }
+
+    profile_inc!(active_poll_iterations, iterations);
+    if !packet_softirq_due_before_yield(vcpu_id) {
+        profile_inc!(active_poll_interest_cleared);
+    }
+    made_progress
+}
+
+pub(crate) fn packet_resident_hold_before_yield(vcpu_id: usize, tsc_khz: u64) -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+    let hold_us = PACKET_RESIDENT_HOLD_US_CONFIG.load(Ordering::Relaxed);
+    if hold_us == 0 {
+        return false;
+    }
+    let shard_id = packet_assigned_shard_id(vcpu_id);
+    let last_progress = PACKET_SHARD_RECENT_PROGRESS_TSC[shard_id].load(Ordering::Acquire);
+    if last_progress == 0 {
+        return false;
+    }
+    let hold_cycles = hold_us.saturating_mul(tsc_khz).saturating_div(1_000);
+    crate::metrics::read_tsc_serialized().saturating_sub(last_progress) <= hold_cycles
 }
 
 pub(crate) fn has_due_timer() -> bool {
@@ -3389,6 +3849,14 @@ pub fn init_net(base: u64, size: u64) {
     NET_SIZE.store(size, Ordering::Release);
     let packet_config = packet_config_from_boot_env();
     PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
+    PACKET_SOFTIRQ_WORKERS_ENABLED.store(
+        packet_softirq_workers_from_boot_env() as u8,
+        Ordering::Release,
+    );
+    PACKET_ACTIVE_POLL_US_CONFIG.store(packet_active_poll_us_from_boot_env(), Ordering::Release);
+    PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
+    PACKET_RESIDENT_HOLD_US_CONFIG
+        .store(packet_resident_hold_us_from_boot_env(), Ordering::Release);
     let mode = match packet_config.is_some() {
         true => NetMode::Packet,
         false => NetMode::Disabled,
