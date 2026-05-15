@@ -235,6 +235,14 @@ install-cloud-hypervisor:
 install-kata:
   {{ repo_root }}/bench/core-realloc/install-kata.sh
 
+# Install Kata runtime-rs under /opt/kata-rs for Dragonball/QEMU/CLH ablations.
+install-kata-rs:
+  INSTALL_KATA_GO=0 INSTALL_KATA_RS=1 {{ repo_root }}/bench/core-realloc/install-kata.sh
+
+# Install or refresh the full Kata backend-ablation surface.
+install-kata-full-ablation:
+  KATA_FULL_ABLATION=1 {{ repo_root }}/bench/core-realloc/install-kata.sh
+
 # Run the full non-root Packet networking benchmark over same-host Packet.
 bench-packet:
   {{ repo_root }}/eval/run.sh packet-net full host-packet -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode all
