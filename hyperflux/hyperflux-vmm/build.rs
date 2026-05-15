@@ -10,6 +10,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "print_exit",
     "counter",
     "simple_boot",
+    "blocked_idle_probe",
     "simple_halt",
     "net_echo",
     "control_metrics_probe",

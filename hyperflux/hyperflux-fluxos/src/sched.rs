@@ -5,30 +5,30 @@ use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicUsize, Ordering, compiler_fence,
+    compiler_fence, AtomicBool, AtomicPtr, AtomicU16, AtomicU8, AtomicUsize, Ordering,
 };
 use core::time::Duration;
 
 use hyperflux_common::{
-    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
-    GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
-    VcpuControlTiming,
+    ControlCommand, ControlStatus, VcpuControlTiming, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE,
+    CONTROL_PORT, GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET,
+    PAGE_SIZE,
 };
 
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
-    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
-    take_forced_preempt, this_vcpu_id,
+    exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
+    take_forced_preempt, this_vcpu_id, PerVcpu,
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::ensure_page_not_present;
-use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
+use crate::stack_pool::{StackTcacheNode, STACK_ALLOCATOR};
 use crate::sync::SpinLock;
 use crate::tcache::{tcache_alloc_preempt_disabled, tcache_free_preempt_disabled};
 use crate::thread::{
-    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadBlockReason, ThreadContext,
-    ThreadPlacement, ThreadResumeKind, ThreadState, num_configured_vcpus,
-    read_runtime_capacity_snapshot,
+    num_configured_vcpus, read_runtime_capacity_snapshot, JoinHandle, JoinState, SpawnError,
+    Thread, ThreadBlockReason, ThreadContext, ThreadPlacement, ThreadResumeKind, ThreadState,
+    THREAD_STACK_SIZE,
 };
 use crate::thread_alloc::make_thread_tcache;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
@@ -74,6 +74,32 @@ impl Drop for SchedulerPreemptGuard {
 enum SpawnJoinMode {
     Joinable,
     Detached,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleWaitReason {
+    PlainIdle,
+    PacketResidentHold,
+    BlockedThreads,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleWaitAction {
+    VoluntaryYield,
+    ActiveHalt,
+}
+
+fn idle_wait_action_for_reason(reason: IdleWaitReason, spinning_vcpus: usize) -> IdleWaitAction {
+    if spinning_vcpus > 0 {
+        return IdleWaitAction::VoluntaryYield;
+    }
+
+    match reason {
+        IdleWaitReason::PlainIdle => IdleWaitAction::VoluntaryYield,
+        IdleWaitReason::PacketResidentHold | IdleWaitReason::BlockedThreads => {
+            IdleWaitAction::ActiveHalt
+        }
+    }
 }
 
 fn env_bool_enabled(value: &str) -> bool {
@@ -1363,6 +1389,13 @@ impl Scheduler {
         self.write_status_fast(ControlStatus::Running);
     }
 
+    fn idle_wait(&mut self, reason: IdleWaitReason) {
+        match idle_wait_action_for_reason(reason, spinning_vcpus_config()) {
+            IdleWaitAction::VoluntaryYield => self.voluntary_yield(),
+            IdleWaitAction::ActiveHalt => self.active_halt_once(),
+        }
+    }
+
     fn make_movable_sleepers_stealable(&mut self) {
         let mut remaining_head: *mut Thread = ptr::null_mut();
         let mut remaining_tail: *mut Thread = ptr::null_mut();
@@ -2323,10 +2356,10 @@ impl Scheduler {
                         continue;
                     }
                     if crate::net::packet_resident_hold_before_yield(self.vcpu_id, self.tsc_khz) {
-                        self.active_halt_once();
+                        self.idle_wait(IdleWaitReason::PacketResidentHold);
                         continue;
                     }
-                    self.voluntary_yield();
+                    self.idle_wait(IdleWaitReason::PlainIdle);
                     continue;
                 }
                 self.write_status_fast(ControlStatus::Running);
@@ -2334,7 +2367,7 @@ impl Scheduler {
                     core::hint::spin_loop();
                     continue;
                 }
-                self.active_halt_once();
+                self.idle_wait(IdleWaitReason::BlockedThreads);
                 continue;
             }
 
@@ -2349,7 +2382,7 @@ impl Scheduler {
             if !self.check_idle() {
                 continue;
             }
-            self.voluntary_yield();
+            self.idle_wait(IdleWaitReason::PlainIdle);
         }
     }
 
@@ -3278,6 +3311,32 @@ mod sched_oldest_ready_tests {
             &counter, 1
         ));
         assert_eq!(counter.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn idle_wait_policy_preserves_legacy_active_halt_without_spin_floor() {
+        assert_eq!(
+            idle_wait_action_for_reason(IdleWaitReason::PacketResidentHold, 0),
+            IdleWaitAction::ActiveHalt
+        );
+        assert_eq!(
+            idle_wait_action_for_reason(IdleWaitReason::BlockedThreads, 0),
+            IdleWaitAction::ActiveHalt
+        );
+    }
+
+    #[test]
+    fn idle_wait_policy_routes_all_voluntary_waits_through_spin_floor() {
+        for reason in [
+            IdleWaitReason::PlainIdle,
+            IdleWaitReason::PacketResidentHold,
+            IdleWaitReason::BlockedThreads,
+        ] {
+            assert_eq!(
+                idle_wait_action_for_reason(reason, 1),
+                IdleWaitAction::VoluntaryYield
+            );
+        }
     }
 
     #[test]

@@ -34,6 +34,10 @@ name = "simple_boot"
 path = "examples/simple_boot.rs"
 
 [[example]]
+name = "blocked_idle_probe"
+path = "examples/blocked_idle_probe.rs"
+
+[[example]]
 name = "many_threads"
 path = "examples/many_threads.rs"
 

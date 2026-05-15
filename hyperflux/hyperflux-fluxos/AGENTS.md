@@ -148,8 +148,8 @@ See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 - Work-stealing enabled: vCPUs can steal threads from other vCPUs' run queues when idle
   or when an inactive sibling is parked/yielded and has movable work to drain
 - Local dequeue keeps separate movable/pinned queues for stealing and locality, but selects between their heads by oldest `runnable_tsc` rather than alternation
-- Cooperative scheduling for runnable work plus blocked-task wakeups, voluntary yield when no runnable work exists, and async forced preemption for host-driven donor reclaim
-- `HYPERFLUX_SPINNING_VCPUS=N` is an optional boot env set by the VMM. It prevents voluntary idle yield only when yielding would reduce resident vCPUs below `N`; default `0` preserves normal yielding, and forced parking/preemption bypasses the floor.
+- Cooperative scheduling for runnable work plus blocked-task wakeups, centralized voluntary idle waits, and async forced preemption for host-driven donor reclaim
+- `HYPERFLUX_SPINNING_VCPUS=N` is an optional boot env set by the VMM. It routes all non-forced idle waits through the spin-floor policy: vCPUs above the floor may yield, while the floor itself busy-spins instead of publishing `Yield` or entering `ActiveHalt`. Default `0` preserves normal yielding/active-halt behavior, and forced parking/preemption bypasses the floor.
 
 ## vCPU ID Detection
 

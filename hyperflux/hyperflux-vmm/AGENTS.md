@@ -163,7 +163,7 @@ The VMM's `build.rs` automatically builds FluxOS and all guest-app examples befo
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-Runs 227 tests total: 110 unit tests + 117 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
+Runs 229 tests total: 110 unit tests + 119 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
 
 **Note**: `--test-threads=1` is required because KVM-based tests cannot run concurrently on the same machine.
 
@@ -187,7 +187,7 @@ Runs 227 tests total: 110 unit tests + 117 integration tests. All integration te
 | `core_pinning.rs` | 29 | CPU affinity, vCPU lifecycle, bounded park-ack, thread-safety |
 | `fluxos_api.rs` | 4 | Stable/advisory FluxOS API thread, sync, channel, and timing coverage |
 | `fluxos_core_reallocation.rs` | 24 | Orchestrator policy, metrics, hysteresis, constraints |
-| `fluxos_control_plane.rs` | 18 | Parking, yield, forced-preempt, wake cycles |
+| `fluxos_control_plane.rs` | 20 | Parking, yield, forced-preempt, wake cycles, spinning-vCPU idle-wait policy |
 | `fluxos_heap.rs` | 11 | 3-layer heap allocator validation |
 | `fluxos_guest_apps.rs` | 10 | Guest threading, coordination, work stealing, closures |
 | `page_alloc_logic.rs` | 8 | Page allocation logic |

@@ -830,6 +830,92 @@ fn test_fluxos_spinning_vcpus_holds_single_idle_vcpu_resident() {
 }
 
 #[test]
+fn test_fluxos_blocked_idle_uses_active_halt_without_spin_floor() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("blocked_idle_probe") {
+        Some(b) => b,
+        None => {
+            info!("blocked_idle_probe binary not found, skipping test");
+            return;
+        }
+    };
+    let core = available_vm_cores(1)[0];
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x2000000,
+            spinning_vcpus: 0,
+            ..VmConfig::default()
+        },
+        &[(0, core)],
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("blocked_idle_probe: ready")
+                && fixture.control.check_status(0) == ControlStatus::ActiveHalt
+        }),
+        "blocked idle without spin floor should preserve legacy ActiveHalt. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+    let output = vm.finish();
+    assert!(output.contains("blocked_idle_probe: ready"));
+}
+
+#[test]
+fn test_fluxos_spinning_vcpus_vetoes_blocked_idle_active_halt() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("blocked_idle_probe") {
+        Some(b) => b,
+        None => {
+            info!("blocked_idle_probe binary not found, skipping test");
+            return;
+        }
+    };
+    let core = available_vm_cores(1)[0];
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x2000000,
+            spinning_vcpus: 1,
+            ..VmConfig::default()
+        },
+        &[(0, core)],
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("blocked_idle_probe: ready")
+                && matches!(fixture.control.vcpu_state(0), VcpuState::Active(_))
+        }),
+        "spinning blocked-idle vCPU did not become active/resident. State: {:?}, status: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.check_status(0),
+        vm.serial_text()
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        vm.control.check_status(0),
+        ControlStatus::Running,
+        "spinning_vcpus=1 should route blocked idle through the spin-floor veto instead of ActiveHalt. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.serial_text()
+    );
+    assert!(
+        !vm.control.check_yielded(0),
+        "spinning blocked-idle vCPU should not publish Yield while at the spin floor"
+    );
+    let output = vm.finish();
+    assert!(output.contains("blocked_idle_probe: ready"));
+}
+
+#[test]
 fn test_fluxos_spinning_vcpus_allows_idle_yield_above_floor() {
     init_tracing();
 

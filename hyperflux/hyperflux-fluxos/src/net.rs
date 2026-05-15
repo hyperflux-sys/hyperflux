@@ -58,6 +58,7 @@ static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
 /// progress mechanism; set `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` only for
 /// diagnostics against the legacy inline scheduler-polling fallback.
 static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
+static PACKET_APP_MISS_KICKS_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 /// Runtime-configured Packet softirq poll hold window, in microseconds.
 static PACKET_ACTIVE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_ACTIVE_POLL_US);
@@ -1853,6 +1854,33 @@ fn packet_shard_tx_full(shard_id: usize) -> bool {
         .is_some_and(|full| full.load(Ordering::Acquire) != 0)
 }
 
+fn packet_any_shard_tx_full() -> bool {
+    PACKET_SHARD_TX_FULL
+        .iter()
+        .any(|full| full.load(Ordering::Acquire) != 0)
+}
+
+fn packet_tx_space_needed_for_lane(vcpu_id: usize) -> bool {
+    if !packet_mode_active() {
+        return false;
+    }
+    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
+    let Ok(runtime) = packet_runtime() else {
+        return false;
+    };
+    if runtime.shard_count == 1 {
+        return packet_shard_tx_full(0);
+    }
+    for shard_id in 0..runtime.shard_count {
+        if packet_vcpu_owns_logical_lane(runtime.shard_count, active_lane_mask, vcpu_id, shard_id)
+            && packet_shard_tx_full(shard_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
     let mut min_deadline = u64::MAX;
     for shard_id in 0..shard_count.min(PACKET_MAX_SHARDS) {
@@ -1935,6 +1963,11 @@ fn packet_profile_enabled() -> bool {
 #[inline]
 fn packet_softirq_workers_enabled() -> bool {
     PACKET_SOFTIRQ_WORKERS_ENABLED.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+fn packet_app_miss_kicks_enabled() -> bool {
+    PACKET_APP_MISS_KICKS_ENABLED.load(Ordering::Relaxed) != 0
 }
 
 pub(crate) fn packet_softirq_workers_active() -> bool {
@@ -3136,6 +3169,12 @@ fn packet_softirq_workers_from_boot_env() -> bool {
         .unwrap_or(true)
 }
 
+fn packet_app_miss_kicks_from_boot_env() -> bool {
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_APP_MISS_KICKS")
+        .map(|value| !matches!(value, "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"))
+        .unwrap_or(true)
+}
+
 fn packet_active_poll_us_from_boot_env() -> u64 {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_ACTIVE_POLL_US")
         .and_then(|value| value.parse::<u64>().ok())
@@ -3252,7 +3291,9 @@ fn observe_global_packet_progress() -> u64 {
     }
     if snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire) {
         PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.store(snapshot.packet_tx_space_seq, Ordering::Release);
-        observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        if packet_any_shard_tx_full() {
+            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        }
     }
     if snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire) {
         PACKET_PROGRESS_TIMER_SEQ_SEEN.store(snapshot.packet_timer_seq, Ordering::Release);
@@ -3293,7 +3334,9 @@ fn observe_packet_progress(vcpu_id: usize) -> u64 {
         {
             PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id]
                 .store(snapshot.packet_tx_space_seq, Ordering::Release);
-            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+            if packet_tx_space_needed_for_lane(vcpu_id) {
+                observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+            }
         }
         if snapshot.packet_timer_seq
             != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
@@ -3358,7 +3401,12 @@ fn global_packet_progress_source_mask_changed() -> u64 {
         mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
     }
     if snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire) {
-        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        if packet_any_shard_tx_full() {
+            mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        } else {
+            PACKET_PROGRESS_TX_SPACE_SEQ_SEEN
+                .store(snapshot.packet_tx_space_seq, Ordering::Release);
+        }
     }
     if snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire) {
         mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
@@ -3378,7 +3426,12 @@ fn lane_packet_progress_source_mask_changed(vcpu_id: usize) -> u64 {
     if snapshot.packet_tx_space_seq
         != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
     {
-        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        if packet_tx_space_needed_for_lane(vcpu_id) {
+            mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        } else {
+            PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id]
+                .store(snapshot.packet_tx_space_seq, Ordering::Release);
+        }
     }
     if snapshot.packet_timer_seq
         != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
@@ -3406,6 +3459,10 @@ fn packet_softirq_source_mask_for_lane(vcpu_id: usize) -> u64 {
 fn packet_softirq_due_for_lane(vcpu_id: usize) -> bool {
     let source_due = packet_softirq_source_mask_for_lane(vcpu_id) != 0;
     if packet_softirq_workers_enabled() {
+        if vcpu_id < PACKET_MAX_SHARDS && PACKET_SOFTIRQ_BUSY[vcpu_id].load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
         source_due
     } else {
         packet_lane_active(vcpu_id) || source_due
@@ -3537,7 +3594,7 @@ pub(crate) fn packet_softirq_schedule_if_pending(
         .is_err()
     {
         profile_inc!(softirq_schedule_coalesced);
-        return true;
+        return false;
     }
 
     PACKET_SOFTIRQ_LAST_READY_TSC[vcpu_id]
@@ -3549,6 +3606,9 @@ pub(crate) fn packet_softirq_schedule_if_pending(
 }
 
 fn packet_softirq_schedule_target_lane_after_app_miss(vcpu_id: usize) -> bool {
+    if !packet_app_miss_kicks_enabled() {
+        return false;
+    }
     packet_softirq_kick_lane_worker(vcpu_id)
 }
 
@@ -3851,6 +3911,10 @@ pub fn init_net(base: u64, size: u64) {
     PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
     PACKET_SOFTIRQ_WORKERS_ENABLED.store(
         packet_softirq_workers_from_boot_env() as u8,
+        Ordering::Release,
+    );
+    PACKET_APP_MISS_KICKS_ENABLED.store(
+        packet_app_miss_kicks_from_boot_env() as u8,
         Ordering::Release,
     );
     PACKET_ACTIVE_POLL_US_CONFIG.store(packet_active_poll_us_from_boot_env(), Ordering::Release);
