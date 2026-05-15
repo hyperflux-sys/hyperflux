@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+# Install Kata Containers static release under /opt for local benchmark use.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC2034 # consumed by sourced hotplug-common.sh helpers
+HOTPLUG_LOG_PREFIX="[core-realloc][install-kata]"
+# shellcheck source=scripts/hotplug-common.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/scripts/hotplug-common.sh"
+
+INSTALL_PARENT="${INSTALL_PARENT:-/opt}"
+KATA_LINK="${KATA_LINK:-/opt/kata}"
+INSTALL_SYMLINKS="${INSTALL_SYMLINKS:-1}"
+RESTART_SERVICES="${RESTART_SERVICES:-0}"
+KATA_BACKENDS="${KATA_BACKENDS:-auto}"
+KATA_DEFAULT_BACKEND="${KATA_DEFAULT_BACKEND:-qemu}"
+KATA_REFRESH_SHIMS_ONLY="${KATA_REFRESH_SHIMS_ONLY:-0}"
+KATA_ENABLE_DRAGONBALL="${KATA_ENABLE_DRAGONBALL:-auto}"
+DEFAULT_KATA_VERSION="3.30.0"
+KATA_VERSION="${KATA_VERSION:-${DEFAULT_KATA_VERSION}}"
+DOWNLOAD_DIR="${DOWNLOAD_DIR:-${SCRIPT_DIR}/target/downloads}"
+
+hotplug_require_cmd curl "install curl"
+hotplug_require_cmd python3 "install python3"
+hotplug_require_cmd sudo "install sudo or run the install steps manually"
+hotplug_require_cmd tar "install tar"
+
+kata_backend_list_for_root() {
+  local kata_root="$1"
+  local requested="$2"
+  local backend normalized config_rel old_ifs item found emitted_backends
+
+  if [[ "${requested}" == "auto" ]]; then
+    for backend in qemu clh fc dragonball stratovirt remote; do
+      config_rel="$(hotplug_kata_backend_config_rel "${backend}")"
+      if [[ -f "${kata_root}/${config_rel}" ]]; then
+        printf '%s\n' "${backend}"
+      fi
+    done
+    return
+  fi
+
+  emitted_backends=""
+  old_ifs="${IFS}"
+  IFS=,
+  for item in ${requested}; do
+    item="${item//[[:space:]]/}"
+    [[ -n "${item}" ]] || continue
+    normalized="$(hotplug_kata_normalize_backend "${item}")"
+    config_rel="$(hotplug_kata_backend_config_rel "${normalized}")"
+    [[ -f "${kata_root}/${config_rel}" ]] || hotplug_die "KATA_BACKENDS requested ${item}, but ${config_rel} is missing from ${kata_root}"
+    found=0
+    for backend in ${emitted_backends:-}; do
+      if [[ "${backend}" == "${normalized}" ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ "${found}" == "0" ]]; then
+      emitted_backends="${emitted_backends:-} ${normalized}"
+      printf '%s\n' "${normalized}"
+    fi
+  done
+  IFS="${old_ifs}"
+}
+
+write_kata_shim() {
+  local kata_root="$1"
+  local backend="$2"
+  local suffix config_rel shim_path
+
+  suffix="$(hotplug_kata_backend_runtime_suffix "${backend}")"
+  config_rel="$(hotplug_kata_backend_config_rel "${backend}")"
+  shim_path="${kata_root}/bin/containerd-shim-kata-${suffix}-v2"
+  cat >"${shim_path}" <<EOF
+#!/usr/bin/env sh
+export KATA_CONF_FILE="\${KATA_CONF_FILE:-${KATA_LINK}/${config_rel}}"
+exec "${KATA_LINK}/bin/containerd-shim-kata-v2" "\$@"
+EOF
+  chmod +x "${shim_path}"
+}
+
+install_kata_shim_with_sudo() {
+  local kata_root="$1"
+  local backend="$2"
+  local suffix config_rel shim_tmp
+
+  suffix="$(hotplug_kata_backend_runtime_suffix "${backend}")"
+  config_rel="$(hotplug_kata_backend_config_rel "${backend}")"
+  shim_tmp="$(mktemp)"
+  cat >"${shim_tmp}" <<EOF
+#!/usr/bin/env sh
+export KATA_CONF_FILE="\${KATA_CONF_FILE:-${KATA_LINK}/${config_rel}}"
+exec "${KATA_LINK}/bin/containerd-shim-kata-v2" "\$@"
+EOF
+  sudo install -m 0755 "${shim_tmp}" "${kata_root}/bin/containerd-shim-kata-${suffix}-v2"
+  rm -f "${shim_tmp}"
+}
+
+maybe_generate_kata_dragonball_config() {
+  local kata_root="$1"
+  local install_with_sudo="${2:-0}"
+  local config_rel config_path qemu_config_rel qemu_config_path image_rel kernel_rel candidate tmp
+
+  [[ "${KATA_ENABLE_DRAGONBALL}" != "0" ]] || return
+
+  config_rel="$(hotplug_kata_backend_config_rel dragonball)"
+  config_path="${kata_root}/${config_rel}"
+  [[ -f "${config_path}" ]] && return
+
+  qemu_config_rel="$(hotplug_kata_backend_config_rel qemu)"
+  qemu_config_path="${kata_root}/${qemu_config_rel}"
+  if [[ ! -f "${qemu_config_path}" ]]; then
+    hotplug_note "Dragonball config generation skipped: missing ${qemu_config_rel}"
+    return
+  fi
+
+  kernel_rel=""
+  for candidate in \
+    share/kata-containers/vmlinux-dragonball-experimental.container \
+    share/kata-containers/vmlinuz-dragonball-experimental.container \
+    share/kata-containers/vmlinux-dragonball.container \
+    share/kata-containers/vmlinuz-dragonball.container; do
+    if [[ -e "${kata_root}/${candidate}" ]]; then
+      kernel_rel="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${kernel_rel}" ]]; then
+    hotplug_note "Dragonball config generation skipped: no Dragonball kernel artifact under ${kata_root}/share/kata-containers"
+    return
+  fi
+
+  image_rel="share/kata-containers/kata-containers.img"
+  if [[ ! -e "${kata_root}/${image_rel}" ]]; then
+    hotplug_note "Dragonball config generation skipped: missing ${image_rel}"
+    return
+  fi
+
+  tmp="$(mktemp)"
+  {
+    cat <<EOF
+# Generated by HyperFlux core-realloc install-kata.sh from installed Kata assets.
+# Dragonball is a built-in Kata VMM; the static release may ship its kernel
+# artifact without a ready configuration-dragonball.toml.
+
+[hypervisor.dragonball]
+path = ""
+ctlpath = ""
+kernel = "${KATA_LINK}/${kernel_rel}"
+image = "${KATA_LINK}/${image_rel}"
+rootfs_type = "ext4"
+kernel_params = "cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1"
+
+# Keep CPU hotplug headroom; the benchmark rejects static-resource configs.
+default_vcpus = 1
+default_maxvcpus = 0
+default_bridges = 0
+default_memory = 2048
+memory_slots = 10
+default_maxmemory = 0
+entropy_source = "/dev/urandom"
+
+EOF
+    awk 'found || /^\[factory\]/{found=1; print}' "${qemu_config_path}"
+  } >"${tmp}"
+
+  if [[ "${install_with_sudo}" == "1" ]]; then
+    sudo install -m 0644 "${tmp}" "${config_path}"
+    rm -f "${tmp}"
+  else
+    mv "${tmp}" "${config_path}"
+  fi
+  hotplug_note "generated Dragonball config ${config_rel} using ${kernel_rel}"
+}
+
+link_kata_binaries() {
+  local kata_root="$1"
+  local backend suffix shim_link
+
+  for link in /usr/local/bin/containerd-shim-kata-v2 /usr/local/bin/kata-runtime /usr/local/bin/kata-collect-data.sh; do
+    if [[ -e "${link}" && ! -L "${link}" ]]; then
+      hotplug_die "${link} exists and is not a symlink; set INSTALL_SYMLINKS=0 or move it manually"
+    fi
+  done
+  while read -r backend; do
+    [[ -n "${backend}" ]] || continue
+    suffix="$(hotplug_kata_backend_runtime_suffix "${backend}")"
+    shim_link="/usr/local/bin/containerd-shim-kata-${suffix}-v2"
+    if [[ -e "${shim_link}" && ! -L "${shim_link}" ]]; then
+      hotplug_die "${shim_link} exists and is not a symlink; set INSTALL_SYMLINKS=0 or move it manually"
+    fi
+  done < <(kata_backend_list_for_root "${kata_root}" "${KATA_BACKENDS}")
+
+  hotplug_note "linking Kata binaries into /usr/local/bin"
+  sudo ln -sfn "${KATA_LINK}/bin/containerd-shim-kata-v2" /usr/local/bin/containerd-shim-kata-v2
+  sudo ln -sfn "${KATA_LINK}/bin/kata-runtime" /usr/local/bin/kata-runtime
+  if [[ -x "${KATA_LINK}/bin/kata-collect-data.sh" ]]; then
+    sudo ln -sfn "${KATA_LINK}/bin/kata-collect-data.sh" /usr/local/bin/kata-collect-data.sh
+  fi
+  while read -r backend; do
+    [[ -n "${backend}" ]] || continue
+    suffix="$(hotplug_kata_backend_runtime_suffix "${backend}")"
+    sudo ln -sfn "${KATA_LINK}/bin/containerd-shim-kata-${suffix}-v2" "/usr/local/bin/containerd-shim-kata-${suffix}-v2"
+  done < <(kata_backend_list_for_root "${kata_root}" "${KATA_BACKENDS}")
+}
+
+case "$(uname -m)" in
+  x86_64|amd64)
+    KATA_ARCH="amd64"
+    QEMU_BINARY="qemu-system-x86_64"
+    ;;
+  aarch64|arm64)
+    KATA_ARCH="arm64"
+    QEMU_BINARY="qemu-system-aarch64"
+    ;;
+  ppc64le)
+    KATA_ARCH="ppc64le"
+    QEMU_BINARY="qemu-system-ppc64"
+    ;;
+  s390x)
+    KATA_ARCH="s390x"
+    QEMU_BINARY="qemu-system-s390x"
+    ;;
+  *)
+    hotplug_die "unsupported architecture $(uname -m); set up Kata manually"
+    ;;
+esac
+
+if [[ "${KATA_REFRESH_SHIMS_ONLY}" == "1" ]]; then
+  [[ -d "${KATA_LINK}" ]] || hotplug_die "${KATA_LINK} does not exist; run just install-kata first"
+  hotplug_note "refreshing Kata backend shim wrappers under ${KATA_LINK}"
+  maybe_generate_kata_dragonball_config "${KATA_LINK}" 1
+  while read -r backend; do
+    [[ -n "${backend}" ]] || continue
+    config_rel="$(hotplug_kata_backend_config_rel "${backend}")"
+    static_resource_mgmt="$(hotplug_kata_parse_static_sandbox_resource_mgmt "${KATA_LINK}/${config_rel}")"
+    install_kata_shim_with_sudo "${KATA_LINK}" "${backend}"
+    hotplug_note "shim containerd-shim-kata-$(hotplug_kata_backend_runtime_suffix "${backend}")-v2 -> ${config_rel} (static_sandbox_resource_mgmt=${static_resource_mgmt})"
+  done < <(kata_backend_list_for_root "${KATA_LINK}" "${KATA_BACKENDS}")
+  if [[ "${INSTALL_SYMLINKS}" == "1" ]]; then
+    link_kata_binaries "${KATA_LINK}"
+  fi
+  hotplug_note "refreshed Kata backend shims"
+  exit 0
+fi
+
+release_json="$(mktemp)"
+trap 'rm -f "${release_json}"' EXIT
+
+if [[ "${KATA_VERSION}" == "latest" ]]; then
+  api_url="https://api.github.com/repos/kata-containers/kata-containers/releases/latest"
+else
+  api_url="https://api.github.com/repos/kata-containers/kata-containers/releases/tags/${KATA_VERSION}"
+fi
+
+hotplug_note "querying ${api_url}"
+curl -fsSL "${api_url}" -o "${release_json}"
+
+read -r tag archive_name archive_url < <(
+  python3 - "${release_json}" "${KATA_ARCH}" <<'PY'
+import json
+import sys
+
+path, arch = sys.argv[1:]
+with open(path, encoding="utf-8") as handle:
+    release = json.load(handle)
+prefix = f"kata-static-{release['tag_name']}-{arch}.tar."
+matches = [
+    (asset["name"], asset["browser_download_url"])
+    for asset in release.get("assets", [])
+    if asset["name"].startswith(prefix)
+]
+if not matches:
+    raise SystemExit(f"missing kata-static asset for arch {arch}")
+print(release["tag_name"], matches[0][0], matches[0][1])
+PY
+)
+
+case "${archive_name}" in
+  *.tar.zst)
+    hotplug_require_cmd zstd "install zstd to unpack ${archive_name}"
+    ;;
+  *.tar.xz|*.tar.gz)
+    ;;
+  *)
+    hotplug_die "unsupported Kata archive format: ${archive_name}"
+    ;;
+esac
+
+install_dir="${INSTALL_PARENT}/kata-${tag}"
+if [[ -e "${install_dir}" ]]; then
+  hotplug_die "${install_dir} already exists; refusing to overwrite"
+fi
+if [[ -e "${KATA_LINK}" && ! -L "${KATA_LINK}" ]]; then
+  hotplug_die "${KATA_LINK} exists and is not a symlink; refusing to replace it"
+fi
+
+mkdir -p "${DOWNLOAD_DIR}"
+archive_path="${DOWNLOAD_DIR}/${archive_name}"
+hotplug_note "downloading ${archive_name}"
+curl -fL -o "${archive_path}" "${archive_url}"
+
+extract_dir="$(mktemp -d)"
+trap 'rm -f "${release_json}"; rm -rf "${extract_dir}"' EXIT
+tar -xaf "${archive_path}" -C "${extract_dir}"
+
+if [[ -d "${extract_dir}/opt/kata" ]]; then
+  extracted_kata="${extract_dir}/opt/kata"
+else
+  shim_path="$(find "${extract_dir}" -type f -name containerd-shim-kata-v2 -print -quit)"
+  if [[ -n "${shim_path}" ]]; then
+    extracted_kata="$(dirname "$(dirname "${shim_path}")")"
+  fi
+fi
+[[ -n "${extracted_kata:-}" && -d "${extracted_kata}" ]] || hotplug_die "could not locate extracted Kata tree"
+[[ -x "${extracted_kata}/bin/containerd-shim-kata-v2" ]] || hotplug_die "Kata shim missing from extracted tree"
+default_config_rel="share/defaults/kata-containers/configuration.toml"
+maybe_generate_kata_dragonball_config "${extracted_kata}" 0
+default_backend="$(hotplug_kata_normalize_backend "${KATA_DEFAULT_BACKEND}")"
+default_backend_config_rel="$(hotplug_kata_backend_config_rel "${default_backend}")"
+[[ -f "${extracted_kata}/${default_backend_config_rel}" ]] || hotplug_die "default backend ${KATA_DEFAULT_BACKEND} config ${default_backend_config_rel} missing from extracted Kata tree"
+if [[ "${default_backend}" == "qemu" ]]; then
+  [[ -x "${extracted_kata}/bin/${QEMU_BINARY}" ]] || hotplug_die "QEMU binary ${QEMU_BINARY} missing from extracted Kata tree"
+fi
+
+if [[ -e "${extracted_kata}/${default_config_rel}" && ! -L "${extracted_kata}/${default_config_rel}" ]]; then
+  cp -a "${extracted_kata}/${default_config_rel}" "${extracted_kata}/${default_config_rel}.upstream"
+fi
+ln -sfn "$(basename "${default_backend_config_rel}")" "${extracted_kata}/${default_config_rel}"
+
+while read -r backend; do
+  [[ -n "${backend}" ]] || continue
+  config_rel="$(hotplug_kata_backend_config_rel "${backend}")"
+  static_resource_mgmt="$(hotplug_kata_parse_static_sandbox_resource_mgmt "${extracted_kata}/${config_rel}")"
+  write_kata_shim "${extracted_kata}" "${backend}"
+  hotplug_note "prepared shim containerd-shim-kata-$(hotplug_kata_backend_runtime_suffix "${backend}")-v2 -> ${config_rel} (static_sandbox_resource_mgmt=${static_resource_mgmt})"
+done < <(kata_backend_list_for_root "${extracted_kata}" "${KATA_BACKENDS}")
+
+hotplug_note "installing to ${install_dir}"
+sudo mkdir -p "${INSTALL_PARENT}"
+sudo cp -a "${extracted_kata}" "${install_dir}"
+sudo ln -sfn "${install_dir}" "${KATA_LINK}"
+
+if [[ "${INSTALL_SYMLINKS}" == "1" ]]; then
+  link_kata_binaries "${install_dir}"
+fi
+
+if [[ "${RESTART_SERVICES}" == "1" ]]; then
+  hotplug_note "restarting container runtime services"
+  sudo systemctl restart containerd 2>/dev/null || hotplug_note "containerd restart skipped/failed"
+  sudo systemctl restart docker 2>/dev/null || hotplug_note "docker restart skipped/failed"
+else
+  hotplug_note "not restarting container runtime services; set RESTART_SERVICES=1 if Docker/containerd cannot see the shim"
+fi
+
+"${KATA_LINK}/bin/kata-runtime" --version || true
+hotplug_note "installed Kata Containers ${tag}"
+hotplug_note "generic shim path: ${KATA_LINK}/bin/containerd-shim-kata-v2"
+while read -r backend; do
+  [[ -n "${backend}" ]] || continue
+  suffix="$(hotplug_kata_backend_runtime_suffix "${backend}")"
+  hotplug_note "$(hotplug_kata_backend_pretty "${backend}") shim path: ${KATA_LINK}/bin/containerd-shim-kata-${suffix}-v2"
+  hotplug_note "$(hotplug_kata_backend_pretty "${backend}") runtime type: io.containerd.kata-${suffix}.v2"
+done < <(kata_backend_list_for_root "${install_dir}" "${KATA_BACKENDS}")

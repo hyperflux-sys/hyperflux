@@ -29,7 +29,7 @@ wrong mode.
 |---|---|
 | [`vm-startup/`](vm-startup/README.md) | Cold-path startup latency with default lazy memory and warm-pool reuse disabled |
 | [`vm-warm-startup/`](vm-warm-startup/README.md) | Warm-path startup latency with default lazy memory and pre-warmed VM shells |
-| [`core-realloc/`](core-realloc/README.md) | Latency to reallocate vCPUs across VMs under the orchestrator |
+| [`core-realloc/`](core-realloc/README.md) | Motivation baselines for conventional Cloud Hypervisor and selectable Kata-backend CPU hotplug latency |
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
 | [`thread-spawn/`](thread-spawn/README.md) | Canonical thread-spawn latency suite: pthread, Go, Tokio, and HyperFlux uThread spawn |
 

@@ -219,6 +219,22 @@ bench-packet-smoke:
 bench-packet-repeat repeat="3":
   {{ repo_root }}/eval/run.sh packet-net smoke-repeat host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all --smoke --repeat {{ repeat }}
 
+# Run the Cloud Hypervisor CPU-hotplug benchmark.
+bench-core-realloc-cloud-hypervisor:
+  {{ repo_root }}/bench/core-realloc/cloud-hypervisor-hotplug.sh
+
+# Run the Kata CPU-hotplug benchmark (KATA_BACKEND=qemu|clh|dragonball...).
+bench-core-realloc-kata:
+  {{ repo_root }}/bench/core-realloc/kata-hotplug.sh
+
+# Install Cloud Hypervisor release binaries under /opt for hotplug benchmarks.
+install-cloud-hypervisor:
+  {{ repo_root }}/bench/core-realloc/install-cloud-hypervisor.sh
+
+# Install Kata Containers static release under /opt with per-backend shim wrappers.
+install-kata:
+  {{ repo_root }}/bench/core-realloc/install-kata.sh
+
 # Run the full non-root Packet networking benchmark over same-host Packet.
 bench-packet:
   {{ repo_root }}/eval/run.sh packet-net full host-packet -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode all
