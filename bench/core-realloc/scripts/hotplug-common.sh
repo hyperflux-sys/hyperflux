@@ -257,7 +257,7 @@ hotplug_kata_backend_pretty_for_flavor() {
   if [[ "${flavor}" == "go" ]]; then
     hotplug_kata_backend_pretty "${backend}"
   else
-    printf 'Kata runtime-rs/%s\n' "$(hotplug_kata_backend_pretty "${backend}" | sed 's/^Kata\\///')"
+    printf 'Kata runtime-rs/%s\n' "$(hotplug_kata_backend_pretty "${backend}" | sed 's#^Kata/##')"
   fi
 }
 

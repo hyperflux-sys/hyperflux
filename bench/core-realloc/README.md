@@ -10,9 +10,9 @@ This directory currently contains two comparator lanes:
 | Script | What it measures |
 |---|---|
 | `install-cloud-hypervisor.sh` | Installs Cloud Hypervisor release binaries under `/opt/cloud-hypervisor/<version>/` and updates `/opt/cloud-hypervisor/current`. |
-| `install-kata.sh` | Installs the Kata static release under `/opt/kata-<version>/`, updates `/opt/kata`, and creates per-backend shim wrappers for the installed Kata configs. |
+| `install-kata.sh` | Installs the Kata static release under `/opt/kata-<version>/`, optional Kata runtime-rs under `/opt/kata-rs-<version>/`, and per-backend shim wrappers for both runtime families. |
 | `cloud-hypervisor-hotplug.sh` | Cloud Hypervisor `--cpus boot=...,max=...` plus `/vm.resize` CPU add/remove latency, with guest-visible CPU online state observed through a serial initramfs probe. |
-| `kata-hotplug.sh` | Kata CPU update latency through Docker or nerdctl, with selectable Kata hypervisor backend and guest-visible CPU online state observed from inside the Kata sandbox container. |
+| `kata-hotplug.sh` | Kata CPU update latency through Docker or nerdctl, with selectable Kata runtime family and hypervisor backend observed from inside the Kata sandbox container. |
 
 The scripts report two timings:
 
@@ -84,6 +84,18 @@ Install locally:
 just install-kata
 ```
 
+For the full backend-ablation setup, add runtime-rs as well:
+
+```bash
+just install-kata-full-ablation
+```
+
+If `/opt/kata` is already installed and you only need the Rust-runtime surface:
+
+```bash
+just install-kata-rs
+```
+
 Defaults:
 
 - Pins Kata Containers `3.30.0` by default.
@@ -102,41 +114,68 @@ Defaults:
   `RESTART_SERVICES=1 just install-kata` if the container
   runtime cannot see the shim after installation.
 - Set `KATA_BACKENDS=auto` to create wrappers for every config shipped by the
-  Kata release, or set a comma-separated list such as `KATA_BACKENDS=qemu,clh`.
+  Kata release except Go-runtime Dragonball, or set a comma-separated list such
+  as `KATA_BACKENDS=qemu,clh`.
 - Set `KATA_REFRESH_SHIMS_ONLY=1 just install-kata` to add/update wrappers for
   an existing `/opt/kata` installation without downloading a new release.
+- Set `INSTALL_KATA_RS=1` or use `just install-kata-full-ablation` to build
+  Kata runtime-rs from the same pinned Kata tag, install it under
+  `/opt/kata-rs-3.30.0/`, update `/opt/kata-rs`, and create runtime-rs shim
+  wrappers such as `/usr/local/bin/containerd-shim-kata-rs-dragonball-v2`.
+  runtime-rs reuses the static release assets from `/opt/kata/share/kata-containers`.
+- `KATA_RS_BACKENDS` defaults to `dragonball,qemu,clh`. Dragonball is a
+  runtime-rs backend; the Go-runtime static shim is deliberately not used for
+  that row because it maps Dragonball to Kata's mock hypervisor.
+- The runtime-rs build defaults to `KATA_RS_LIBC=gnu`, which is the reliable
+  local ablation path and produces a dynamically linked Rust shim. Set
+  `KATA_RS_LIBC=musl` only if you intentionally want a fully static shim; in
+  that mode the installer adds the Rust target and installs `musl-tools` on
+  apt-based hosts when needed. For the default GNU build, the installer adds
+  the Rust target, installs `zlib1g-dev` on apt-based hosts if `libz.a` is
+  missing, and passes the host multiarch zlib directory through
+  `EXTRA_RUSTFLAGS`; use `KATA_RS_EXTRA_RUSTFLAGS` for additional local linker
+  flags.
 - Set `KATA_VERSION=latest` only when you intentionally want the moving
   upstream latest release.
 
 ```bash
 KATA_FRONTEND=docker \
 KATA_BACKEND=qemu \
-KATA_RUNTIME=io.containerd.kata-qemu.v2 \
+KATA_RUNTIME_FLAVOR=go \
 IMAGE=busybox:latest \
 ITERATIONS=100 WARMUP_ITERATIONS=10 \
 BOOT_CPUS=1 TARGET_CPUS=2 \
   bench/core-realloc/kata-hotplug.sh
 ```
 
-`KATA_BACKEND` defaults to `qemu`. Supported selector names are:
+`KATA_BACKEND` defaults to `qemu`. `KATA_RUNTIME_FLAVOR` defaults to `go`,
+except `KATA_BACKEND=dragonball` defaults to `rs`. Supported selector names are:
 
-| `KATA_BACKEND` | Default runtime | Default config | Hotplug behavior |
-|---|---|---|---|
-| `qemu` | `io.containerd.kata-qemu.v2` | `configuration-qemu.toml` | allowed when `static_sandbox_resource_mgmt=false` |
-| `clh` or `cloud-hypervisor` | `io.containerd.kata-clh.v2` | `configuration-clh.toml` | allowed when `static_sandbox_resource_mgmt=false` |
-| `dragonball` | `io.containerd.kata-dragonball.v2` | `configuration-dragonball.toml` | allowed only if that config exists and sets `static_sandbox_resource_mgmt=false` |
-| `fc` or `firecracker` | `io.containerd.kata-fc.v2` | `configuration-fc.toml` | rejected by default when the shipped config is static-resource |
-| `stratovirt` | `io.containerd.kata-stratovirt.v2` | `configuration-stratovirt.toml` | rejected by default when the shipped config is static-resource |
-| `remote` | `io.containerd.kata-remote.v2` | `configuration-remote.toml` | rejected by default when the shipped config is static-resource |
+| Runtime family | `KATA_BACKEND` | Default runtime | Default config | Hotplug behavior |
+|---|---|---|---|---|
+| Go | `qemu` | `io.containerd.kata-qemu.v2` | `/opt/kata/.../configuration-qemu.toml` | allowed when `static_sandbox_resource_mgmt=false` |
+| Go | `clh` or `cloud-hypervisor` | `io.containerd.kata-clh.v2` | `/opt/kata/.../configuration-clh.toml` | allowed when `static_sandbox_resource_mgmt=false` |
+| runtime-rs | `dragonball` | `io.containerd.kata-rs-dragonball.v2` | `/opt/kata-rs/.../runtime-rs/configuration-dragonball.toml` | intended Dragonball row; allowed when dynamic hotplug is configured |
+| runtime-rs | `qemu` | `io.containerd.kata-rs-qemu.v2` | `/opt/kata-rs/.../runtime-rs/configuration-qemu-runtime-rs.toml` | comparable runtime-rs control row |
+| runtime-rs | `clh` or `cloud-hypervisor` | `io.containerd.kata-rs-clh.v2` | `/opt/kata-rs/.../runtime-rs/configuration-clh-runtime-rs.toml` | comparable runtime-rs control row |
+| Either | `fc` or `firecracker` | `io.containerd.kata-fc.v2` or `io.containerd.kata-rs-fc.v2` | backend-specific Firecracker config | rejected by default when the config is static-resource |
+| Go | `stratovirt` | `io.containerd.kata-stratovirt.v2` | `/opt/kata/.../configuration-stratovirt.toml` | rejected by default when the shipped config is static-resource |
+| Either | `remote` | `io.containerd.kata-remote.v2` or `io.containerd.kata-rs-remote.v2` | backend-specific remote config | rejected by default when the config is static-resource |
 
 The script fails closed unless the selected config's `[hypervisor.<name>]`
 matches the backend and `static_sandbox_resource_mgmt=false`. This prevents
 accidentally reporting a static-resource backend as a CPU-hotplug benchmark.
-Dragonball has one additional guard: the installed shim must be a real
-runtime-rs/Dragonball build. The default Kata 3.30.0 static package on this
-host contains Dragonball kernel artifacts but the Go shim maps Dragonball to
-Kata's mock hypervisor, so `KATA_BACKEND=dragonball` is rejected until a
-runtime-rs/Dragonball build is installed.
+Dragonball has one additional guard: the selected shim must be a real
+runtime-rs/Dragonball build. The Go runtime's Dragonball selector is not a
+valid row for this benchmark.
+`KATA_SANDBOX_MODE=auto` uses the regular single-sandbox add/remove loop for
+QEMU and Cloud Hypervisor, but uses `fresh` mode for Dragonball. In `fresh`
+mode, each iteration starts a new Kata sandbox, measures one add and optional
+remove through `docker update --cpus`/`nerdctl update --cpus`, then tears that
+sandbox down. This avoids Dragonball's repeated re-add failure after a removed
+vCPU while keeping sandbox startup outside the measured interval. Override with
+`KATA_SANDBOX_MODE=single` only if you intentionally want to test repeated
+hotplug inside one sandbox.
 Set `KATA_REQUIRE_DYNAMIC_HOTPLUG=0` only for debugging a custom backend; those
 numbers are not valid hotplug measurements unless the guest online count
 actually changes.
@@ -151,10 +190,30 @@ CPU update command is not the right path for your Kata installation, set
 Example Cloud Hypervisor-backed Kata run:
 
 ```bash
-KATA_BACKEND=clh KATA_FRONTEND=docker \
+KATA_RUNTIME_FLAVOR=go KATA_BACKEND=clh KATA_FRONTEND=docker \
 ITERATIONS=100 WARMUP_ITERATIONS=10 \
 BOOT_CPUS=1 TARGET_CPUS=2 \
   bench/core-realloc/kata-hotplug.sh
+```
+
+Example runtime-rs/Dragonball run:
+
+```bash
+KATA_RUNTIME_FLAVOR=rs KATA_BACKEND=dragonball KATA_FRONTEND=docker \
+ITERATIONS=100 WARMUP_ITERATIONS=10 \
+BOOT_CPUS=1 TARGET_CPUS=2 \
+  bench/core-realloc/kata-hotplug.sh
+```
+
+For a fair runtime-family ablation, run runtime-rs rows together:
+
+```bash
+for backend in dragonball qemu clh; do
+  KATA_RUNTIME_FLAVOR=rs KATA_BACKEND="${backend}" KATA_FRONTEND=docker \
+  ITERATIONS=100 WARMUP_ITERATIONS=10 \
+  BOOT_CPUS=1 TARGET_CPUS=2 \
+    bench/core-realloc/kata-hotplug.sh
+done
 ```
 
 Example:
@@ -174,6 +233,10 @@ results/core-realloc/kata-<backend>-<timestamp>/
   guest.log
   runtime.log
 ```
+
+Fresh-sandbox mode writes parent `samples.csv` and `summary.csv` in the same
+format, plus per-iteration logs under `children/iter-*/` and a `child-runs.txt`
+index.
 
 ## Interpretation
 
