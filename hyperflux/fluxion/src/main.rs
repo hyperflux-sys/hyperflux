@@ -254,7 +254,14 @@ fn main() {
     // All other fields stay at their validated defaults; only these three
     // were identified as the sensitivity axes.
     //
-    //   FLUXION_POLL_US              — poll_interval_us (u64, microseconds)
+    //   FLUXION_POLL_US              — poll_interval_us (u64, microseconds).
+    //                                  Gates the dataplane slow pass (metric
+    //                                  collection + policy + actuation),
+    //                                  mirroring Caladan's
+    //                                  IOKERNEL_POLL_INTERVAL. Setting `0`
+    //                                  disables the gate entirely (every-iter
+    //                                  policy — eval kill switch for A/B
+    //                                  against pre-gate behavior).
     //   FLUXION_GRANT_THRESHOLD_NS   — queue_delay_grant_threshold_ns (u64, ns)
     //   FLUXION_WARMUP_GRACE_MS      — needer_warmup_grace_ms (u64, ms)
     //

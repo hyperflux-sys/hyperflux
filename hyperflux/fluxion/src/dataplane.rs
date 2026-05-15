@@ -13,7 +13,7 @@ use hyperflux_common::{
     packet_default_lane_count,
 };
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
-use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now_fence};
+use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{
     KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxCoreSnapshot, KfluxGrantState,
 };
@@ -489,6 +489,20 @@ pub struct Dataplane {
     /// Last periodic allocation-residency snapshot emission. Kept out of the
     /// hot policy state so snapshots observe scheduling rather than drive it.
     pub last_allocation_snapshot_emit: Option<std::time::Instant>,
+    /// Number of TSC cycles between slow-pass firings (Caladan-style gate).
+    /// Derived once at construction from `OrchestratorConfig::poll_interval_us`
+    /// and the calibrated `host_tsc_khz`. A value of `0` disables the gate
+    /// (every `run_loop` iteration runs the slow pass), preserving the
+    /// pre-gate behavior for A/B comparisons and eval kill-switch use.
+    pub slow_pass_cycles: u64,
+    /// Number of times the slow pass has run. Wraps on overflow.
+    pub slow_pass_executions: u64,
+    /// Number of `run_loop` iterations executed. Wraps on overflow. Always
+    /// `>= slow_pass_executions`; the ratio is the gate's amortization factor.
+    pub fast_pass_executions: u64,
+    /// TSC sample at the last rate-limited slow-pass log emission.
+    /// `0` means no log has fired yet.
+    pub last_slow_pass_log_tsc: u64,
 }
 
 /// Per-harvest context captured when `actuate()` begins and consumed by the
@@ -625,6 +639,15 @@ impl Dataplane {
             "TSC frequency calibrated (one-time)"
         );
 
+        // Caladan-style slow-pass gate (sched.c:785). Convert
+        // `poll_interval_us` to TSC cycles once at startup so the loop's
+        // hot path is a single `wrapping_sub` against a precomputed bound.
+        // `poll_interval_us == 0` disables the gate (every iter runs the
+        // slow pass).
+        let poll_interval_us = config.orchestrator_config.poll_interval_us;
+        let cycles_per_us = host_tsc_khz.get() / 1_000;
+        let slow_pass_cycles = poll_interval_us.saturating_mul(cycles_per_us);
+
         let warm_pool = {
             let pool_config = if std::env::var_os("HF_DISABLE_WARM_POOL").is_some() {
                 WarmPoolConfig::disabled_with_cores(config.vm_cores.len())
@@ -718,6 +741,10 @@ impl Dataplane {
             harvest_sink: None,
             next_harvest_id: 0,
             last_allocation_snapshot_emit: None,
+            slow_pass_cycles,
+            slow_pass_executions: 0,
+            fast_pass_executions: 0,
+            last_slow_pass_log_tsc: 0,
         })
     }
 
@@ -921,10 +948,32 @@ impl Dataplane {
             ctrl_core = self.ctrl_core,
             kflux = self.kflux.is_some(),
             num_vm_cores = self.vm_cores.len(),
+            poll_interval_us = self.orchestrator.config().poll_interval_us,
+            slow_pass_cycles = self.slow_pass_cycles,
+            gate_disabled = self.slow_pass_cycles == 0,
             "Dataplane loop started"
         );
 
+        // Caladan-style two-pass loop. The fast pass (every iter) handles
+        // latency-critical wake delivery and control-fd drainage, mirroring
+        // the per-iter work after `sched_poll`'s slow-pass branch at
+        // `deps/caladan/iokernel/sched.c:809-814`. The slow pass (gated to
+        // every `slow_pass_cycles` TSC cycles) batches metric collection and
+        // policy decisions, mirroring `IOKERNEL_POLL_INTERVAL` at
+        // `sched.c:785` and `IAS_POLL_INTERVAL_US` at `ias.c:651-657`.
+        //
+        // The first iteration unconditionally fires the slow pass via the
+        // `first_iter` short-circuit; this is independent of host uptime and
+        // TSC magnitude. Subsequent iterations gate on
+        // `cur_tsc.wrapping_sub(last_slow_pass_tsc) >= self.slow_pass_cycles`.
+        // TSC wraparound is handled by `wrapping_sub`; the difference fits in
+        // u64 over any realistic uptime.
+        let mut last_slow_pass_tsc: u64 = 0;
+        let mut first_iter = true;
+        let gate_disabled = self.slow_pass_cycles == 0;
+
         loop {
+            // ===== FAST PASS (every iter) =====
             // 1. Process control commands (non-blocking drain)
             self.process_control_commands();
             if self.shutdown_requested {
@@ -941,60 +990,85 @@ impl Dataplane {
             self.process_packet_service_halted_rx_kicks();
             self.process_packet_service_active_rx_kicks();
             self.process_packet_service_wake_requests();
-            self.process_runtime_deadline_wakes();
             self.process_network_wake_events();
 
-            // 2. Clean up stopped VMs
-            self.cleanup_stopped_vms();
-
-            // 3. Retry any bounded donor restore recoveries before normal scheduling.
-            self.retry_pending_donor_restores();
-
-            // 4. Complete or roll back asynchronous kFlux grants.
+            // Complete or roll back asynchronous kFlux grants. Deadline grain
+            // is `KFLUX_ASYNC_GRANT_DEADLINE = 10 ms`, so fast-pass placement
+            // is comfortable.
             self.poll_pending_kflux_grants();
 
-            // 5. Read metrics from all running VMs
-            let metrics = self.collect_metrics();
-            self.emit_allocation_snapshots_if_due(&metrics);
+            self.fast_pass_executions = self.fast_pass_executions.wrapping_add(1);
 
-            // 6. Run orchestrator policy (if we have running VMs)
-            if !metrics.is_empty() {
-                // Rebuild the orchestrator's free-core pool from live VM
-                // state before policy. Zero-core stranded VMs now compete
-                // inside plan_reallocations, matching Caladan's IAS path
-                // instead of bypassing LC congestion handling.
-                // Any core not pinned to an Active/Parking vCPU of a running
-                // VM is fair game for pool activation; this captures the
-                // post-voluntary-park transitions without needing explicit
-                // entry-site instrumentation. Mirrors Caladan's
-                // `ias_idle_cores` bitmap maintenance
-                // (`deps/caladan/iokernel/ias.c:20`, sched.c).
-                self.rebuild_free_core_pool();
-                self.try_fast_rewake_packet_io(&metrics);
+            // ===== SLOW PASS GATE =====
+            let cur_tsc = host_tsc_now();
+            let due = gate_disabled
+                || first_iter
+                || cur_tsc.wrapping_sub(last_slow_pass_tsc) >= self.slow_pass_cycles;
+            if due {
+                first_iter = false;
+                last_slow_pass_tsc = cur_tsc;
+                self.slow_pass_executions = self.slow_pass_executions.wrapping_add(1);
 
-                // Priority 2: Normal reallocation policy. Thread the
-                // per-VM `reserved_cores` bitmaps through so the
-                // idle-distribution pass (`score_vm_for_core`)
-                // can bias free-pool cores back to the VMs that reserved
-                // them — mirroring Caladan's `has_resv * NCPU * 4`
-                // dominant term at `ias.c:506`.
-                let reserved_by_vm: HashMap<usize, &FixedBitSet> = self
-                    .vms
-                    .iter()
-                    .map(|vm| (vm.id, &vm.reserved_cores))
-                    .collect();
-                let decisions = self
-                    .orchestrator
-                    .plan_reallocations_with_reserved(&metrics, &reserved_by_vm);
+                // proc_timer_run analog (Caladan: sched.c:792). Generation-
+                // tracked dedup in `process_runtime_deadline_wakes` tolerates
+                // coarse polling; guests are packet-I/O bound with no sub-10µs
+                // deadline requirement, so slow-pass placement is safe.
+                self.process_runtime_deadline_wakes();
 
-                // 7. Actuate decisions
-                for decision in &decisions {
-                    self.actuate(decision);
+                // Housekeeping that does not need every-iter cadence.
+                self.cleanup_stopped_vms();
+                self.retry_pending_donor_restores();
+
+                // sched_measure_delay analog (Caladan: sched.c:795-798).
+                let metrics = self.collect_metrics();
+                self.emit_allocation_snapshots_if_due(&metrics);
+
+                if !metrics.is_empty() {
+                    // Rebuild the orchestrator's free-core pool from live VM
+                    // state before policy. Zero-core stranded VMs now compete
+                    // inside plan_reallocations, matching Caladan's IAS path
+                    // instead of bypassing LC congestion handling.
+                    // Any core not pinned to an Active/Parking vCPU of a
+                    // running VM is fair game for pool activation; this
+                    // captures the post-voluntary-park transitions without
+                    // needing explicit entry-site instrumentation. Mirrors
+                    // Caladan's `ias_idle_cores` bitmap maintenance
+                    // (`deps/caladan/iokernel/ias.c:20`, sched.c).
+                    self.rebuild_free_core_pool();
+                    // TODO: Caladan runs `sched_detect_io_for_idle_runtime`
+                    // on the fast pass when `nr_procs < PROC_STANDARD_POLL_THRESH`
+                    // (sched.c:799-806). A future patch could factor a
+                    // metrics-free signal path so `try_fast_rewake_packet_io`
+                    // can run every iter for the sparse-tenant regime.
+                    self.try_fast_rewake_packet_io(&metrics);
+
+                    // Priority 2: Normal reallocation policy. Thread the
+                    // per-VM `reserved_cores` bitmaps through so the
+                    // idle-distribution pass (`score_vm_for_core`)
+                    // can bias free-pool cores back to the VMs that reserved
+                    // them — mirroring Caladan's `has_resv * NCPU * 4`
+                    // dominant term at `ias.c:506`.
+                    let reserved_by_vm: HashMap<usize, &FixedBitSet> = self
+                        .vms
+                        .iter()
+                        .map(|vm| (vm.id, &vm.reserved_cores))
+                        .collect();
+                    // ias_*_poll analog (Caladan: ias.c:651-657).
+                    let decisions = self
+                        .orchestrator
+                        .plan_reallocations_with_reserved(&metrics, &reserved_by_vm);
+
+                    for decision in &decisions {
+                        self.actuate(decision);
+                    }
                 }
+
+                self.maybe_log_slow_pass_rate(cur_tsc);
             }
 
             // Yield to avoid consuming 100% CPU when there are no VMs
-            // In production, this should be removed for true busy-polling
+            // In production, this should be removed for true busy-polling.
+            // Orthogonal to the slow-pass gate (idle-CPU guard only).
             if self.vms.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -1008,6 +1082,46 @@ impl Dataplane {
         }
 
         self.shutdown_all_vms_for_teardown();
+        self.log_final_pass_summary();
+    }
+
+    /// Emit a rate-limited `debug!` line showing fast/slow pass execution
+    /// counts and the effective slow-pass period. Called once per slow pass;
+    /// rate-limited to ~1 emission per second of real time so the log stream
+    /// stays usable during long eval runs. The first slow pass always logs
+    /// (because `last_slow_pass_log_tsc` starts at 0), which confirms the
+    /// configured cadence early in the run.
+    fn maybe_log_slow_pass_rate(&mut self, cur_tsc: u64) {
+        let one_second_cycles = self.host_tsc_khz.get().saturating_mul(1_000);
+        if cur_tsc.wrapping_sub(self.last_slow_pass_log_tsc) < one_second_cycles {
+            return;
+        }
+        self.last_slow_pass_log_tsc = cur_tsc;
+        let fast = self.fast_pass_executions;
+        let slow = self.slow_pass_executions;
+        let fast_per_slow = if slow > 0 { fast / slow } else { 0 };
+        debug!(
+            fast_pass_executions = fast,
+            slow_pass_executions = slow,
+            fast_per_slow,
+            slow_pass_cycles = self.slow_pass_cycles,
+            gate_disabled = self.slow_pass_cycles == 0,
+            "Dataplane loop pass rates"
+        );
+    }
+
+    /// Final dataplane-shutdown summary. Emits total fast/slow pass counts so
+    /// eval scripts can confirm the gate fired at the expected rate over the
+    /// whole run.
+    fn log_final_pass_summary(&self) {
+        info!(
+            fast_pass_executions = self.fast_pass_executions,
+            slow_pass_executions = self.slow_pass_executions,
+            slow_pass_cycles = self.slow_pass_cycles,
+            poll_interval_us = self.orchestrator.config().poll_interval_us,
+            gate_disabled = self.slow_pass_cycles == 0,
+            "Dataplane loop terminated"
+        );
     }
 
     #[cfg(feature = "dpdk-net")]

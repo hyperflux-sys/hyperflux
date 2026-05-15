@@ -292,6 +292,13 @@ fn test_dataplane_with_optional_kflux(
         harvest_sink: None,
         next_harvest_id: 0,
         last_allocation_snapshot_emit: None,
+        // Opt out of the slow-pass gate for legacy integration tests so they
+        // continue to see every-iter cadence. The dedicated slow-pass gate
+        // tests construct their own Dataplane with a non-zero value.
+        slow_pass_cycles: 0,
+        slow_pass_executions: 0,
+        fast_pass_executions: 0,
+        last_slow_pass_log_tsc: 0,
     }
 }
 
@@ -5087,4 +5094,106 @@ fn test_adversarial_donor_lock_holding_cooperative_only() {
     );
     // schema_version bumped 1 → 2 for `mechanism: u8`.
     assert!(event.contains("\"schema_version\":2"));
+}
+
+// ============================================================================
+// Slow-pass gate tests — Caladan-style fast/slow pass split
+// (`IOKERNEL_POLL_INTERVAL` analog at `deps/caladan/iokernel/sched.c:785`).
+// ============================================================================
+
+/// SAFETY: identical rationale to `SendableDataplane` in `src/testing.rs`.
+/// The dataplane in these tests has no VMs registered, so the raw-pointer
+/// fields inside `ManagedVm` / `MemoryRegion` are uninitialized; moving
+/// the `Dataplane` to a worker thread is safe.
+struct SendableDataplaneForGate(Dataplane);
+unsafe impl Send for SendableDataplaneForGate {}
+
+fn slow_pass_cycles_for_us(us: u64) -> u64 {
+    let cycles_per_us = TEST_TSC_KHZ / 1_000;
+    us.saturating_mul(cycles_per_us)
+}
+
+fn run_dataplane_for(dp: Dataplane, run_for: Duration) -> Dataplane {
+    let stop = dp.stop_flag.clone();
+    let s = SendableDataplaneForGate(dp);
+    let handle = std::thread::Builder::new()
+        .name("slow-pass-gate-test".into())
+        .spawn(move || {
+            let mut s = s;
+            s.0.run();
+            s
+        })
+        .expect("spawn dataplane worker");
+    std::thread::sleep(run_for);
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("join dataplane worker").0
+}
+
+#[test]
+fn slow_pass_gate_fires_at_configured_rate() {
+    let mut dp = test_dataplane(vec![3, 4], vec![]);
+    // Gate at ~20 ms. With the no-VM 1 ms loop sleep, the fast pass runs
+    // ~once per ms, so over 200 ms we expect ~10 slow-pass firings. The
+    // ratio fast/slow ≈ 20 confirms the gate is actually amortizing.
+    //
+    // Note: `slow_pass_cycles` is computed from `TEST_TSC_KHZ` (3.2 GHz
+    // nominal), but `host_tsc_now()` reads the actual TSC inside the gate.
+    // Real hosts in the 2.5-4 GHz range give an effective gate of 16-25 ms,
+    // so the assertion bounds are loose enough to absorb that.
+    dp.slow_pass_cycles = slow_pass_cycles_for_us(20_000);
+    let dp = run_dataplane_for(dp, Duration::from_millis(200));
+
+    assert!(
+        (5..=20).contains(&dp.slow_pass_executions),
+        "expected ~10 slow passes over 200ms with 20ms gate, got {}",
+        dp.slow_pass_executions
+    );
+    assert!(
+        dp.fast_pass_executions > dp.slow_pass_executions.saturating_mul(2),
+        "fast_pass_executions ({}) should be >> slow_pass_executions ({}); \
+         gate is failing to amortize",
+        dp.fast_pass_executions,
+        dp.slow_pass_executions
+    );
+}
+
+#[test]
+fn slow_pass_gate_disabled_when_zero() {
+    let mut dp = test_dataplane(vec![3, 4], vec![]);
+    dp.slow_pass_cycles = 0; // Kill-switch semantics — gate disabled.
+    let dp = run_dataplane_for(dp, Duration::from_millis(30));
+
+    assert_eq!(
+        dp.slow_pass_executions, dp.fast_pass_executions,
+        "with slow_pass_cycles=0 (gate disabled), every fast pass must \
+         trigger a slow pass (fast={}, slow={})",
+        dp.fast_pass_executions, dp.slow_pass_executions,
+    );
+    assert!(
+        dp.slow_pass_executions > 0,
+        "expected at least one loop iter over 30ms, got slow={} fast={}",
+        dp.slow_pass_executions, dp.fast_pass_executions,
+    );
+}
+
+#[test]
+fn slow_pass_gate_first_iteration_always_fires() {
+    let mut dp = test_dataplane(vec![3, 4], vec![]);
+    // Set the gate to ~100 ms. With the test running only ~10 ms, the only
+    // way a slow pass can fire is via the `first_iter` short-circuit in
+    // `run_loop`. This validates the boot-time-fire invariant.
+    dp.slow_pass_cycles = slow_pass_cycles_for_us(100_000);
+    let dp = run_dataplane_for(dp, Duration::from_millis(10));
+
+    assert!(
+        dp.slow_pass_executions >= 1,
+        "first iter must always fire the slow pass; got slow_pass_executions={}",
+        dp.slow_pass_executions
+    );
+    assert!(
+        dp.slow_pass_executions <= 2,
+        "100ms gate over 10ms run should fire the slow pass at most once \
+         (only via first-iter short-circuit); got {}",
+        dp.slow_pass_executions
+    );
 }

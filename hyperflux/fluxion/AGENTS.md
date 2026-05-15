@@ -45,12 +45,20 @@ Unix socket control server:
 Caladan-style dataplane polling loop:
 - `Dataplane`: Main struct holding managed VMs, orchestrator, kFlux handle, config
 - `Dataplane::new(...) -> hyperflux_vmm::Result<Self>` calibrates the host TSC once through `hyperflux-vmm::host_tsc::calibrated_host_tsc_khz()` and fails startup if calibration fails. The resolved `HostTscKHz` is threaded into `WarmPool` and all `VmConfig` values as `HostTscSource::Fixed`.
-- `run()`: Infinite busy-poll loop mirroring Caladan's `dataplane_loop()`:
-  1. Process control commands (non-blocking `try_recv`)
-  2. Collect metrics from all running VMs via shared memory
-  3. Run orchestrator policy (`plan_reallocations`)
-  4. Actuate decisions (kFlux fast path or `sched_setaffinity` fallback)
-  5. Clean up stopped VMs
+- `run()`: Infinite busy-poll loop mirroring Caladan's `dataplane_loop()` and split into a **fast pass** (every iter) and a **slow pass** (TSC-gated to `OrchestratorConfig::poll_interval_us`), matching `IOKERNEL_POLL_INTERVAL` (`deps/caladan/iokernel/sched.c:785`) and `IAS_POLL_INTERVAL_US` (`deps/caladan/iokernel/ias.c:651-657`):
+  - **Fast pass (every iter)** — latency-critical, control-fd / wake-delivery work that must not be gated:
+    1. Process control commands (non-blocking `try_recv`)
+    2. Update Packet wake activity; drain `PacketService` progress / RX-kick / wake requests; process network wake events
+    3. Poll pending kFlux grants (10 ms deadline grain)
+  - **Slow pass (gated)** — batched metric sampling and policy decisions:
+    1. Process runtime deadline wakes (analog of Caladan's `proc_timer_run`)
+    2. Clean up stopped VMs; retry pending donor restores
+    3. Collect metrics from all running VMs via shared memory; emit allocation snapshots if due
+    4. Rebuild free-core pool; opportunistic Packet fast-rewake (`try_fast_rewake_packet_io`)
+    5. Run orchestrator policy (`plan_reallocations_with_reserved`)
+    6. Actuate decisions (kFlux fast path or `sched_setaffinity` fallback)
+- `FLUXION_POLL_US=0` disables the gate entirely (every-iter policy — eval kill switch for A/B comparison against the pre-gate dataplane). The first slow pass always fires on loop entry regardless of the gate, preserving boot-time-fire.
+- Slow-pass cadence is observable via the rate-limited `Dataplane loop pass rates` debug log and the final `Dataplane loop terminated` info summary at shutdown.
 - `cmd_boot()` has scheduler-owned admission semantics:
   - `cmd_create()` is the guarantee-budget admission point
   - boot arms the VM with zero active cores and returns `BootPending`

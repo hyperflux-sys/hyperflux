@@ -142,8 +142,19 @@ pub struct VmSchedulingConfig {
 /// Policy configuration for the orchestrator.
 #[derive(Debug, Clone)]
 pub struct OrchestratorConfig {
-    /// Poll interval for checking metrics (microseconds).
-    /// Lower = more responsive but higher CPU cost.
+    /// Slow-pass interval for the dataplane policy loop (microseconds).
+    ///
+    /// Gates `collect_metrics` + `plan_reallocations_with_reserved` (and the
+    /// surrounding policy housekeeping) to fire at most every
+    /// `poll_interval_us` microseconds, mirroring Caladan's
+    /// `IOKERNEL_POLL_INTERVAL` (`deps/caladan/iokernel/sched.c:785`) and
+    /// `IAS_POLL_INTERVAL_US` (`deps/caladan/iokernel/ias.c:651-657`).
+    /// Fast-pass work (control commands, packet/network wakes, kFlux grant
+    /// polling) continues to run every dataplane iteration.
+    ///
+    /// Lower = more responsive but higher CPU cost on the dataplane core.
+    /// `0` disables the gate (every-iteration policy, eval kill switch for
+    /// A/B comparison against pre-gate behavior).
     pub poll_interval_us: u64,
 
     /// Queue delay threshold (ns) above which a VM needs more cores.
