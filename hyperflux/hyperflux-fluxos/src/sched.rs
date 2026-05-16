@@ -2185,7 +2185,6 @@ impl Scheduler {
                 crate::net::packet_softirq_schedule_if_pending(
                     crate::net::PacketSoftirqReason::BeforeDequeue,
                     self.vcpu_id,
-                    self.tsc_khz,
                 );
             }
 
@@ -2344,7 +2343,6 @@ impl Scheduler {
                 crate::net::packet_softirq_schedule_if_pending(
                     crate::net::PacketSoftirqReason::BeforeDequeue,
                     self.vcpu_id,
-                    self.tsc_khz,
                 );
                 continue;
             }
@@ -2372,7 +2370,6 @@ impl Scheduler {
                     crate::net::packet_softirq_schedule_if_pending(
                         crate::net::PacketSoftirqReason::ExternalIoBlocked,
                         self.vcpu_id,
-                        self.tsc_khz,
                     );
                     continue;
                 }
@@ -2384,13 +2381,12 @@ impl Scheduler {
                     !self.sleep_head.is_null() && !external_io_yield_with_sleepers_enabled(),
                     crate::net::packet_softirq_due_before_yield(self.vcpu_id),
                 ) {
-                    if crate::net::packet_active_poll_before_yield(self.vcpu_id, self.tsc_khz) {
+                    if crate::net::packet_idle_poll_before_yield(self.vcpu_id, self.tsc_khz) {
                         continue;
                     }
                     if crate::net::packet_softirq_schedule_if_pending(
                         crate::net::PacketSoftirqReason::BeforeYield,
                         self.vcpu_id,
-                        self.tsc_khz,
                     ) {
                         continue;
                     }
@@ -2419,7 +2415,6 @@ impl Scheduler {
                 crate::net::packet_softirq_schedule_if_pending(
                     crate::net::PacketSoftirqReason::Idle,
                     self.vcpu_id,
-                    self.tsc_khz,
                 );
                 continue;
             }

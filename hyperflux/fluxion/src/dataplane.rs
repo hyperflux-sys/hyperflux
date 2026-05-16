@@ -37,7 +37,9 @@ use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 #[cfg(feature = "dpdk-net")]
 use crate::dpdk::{DPDK_BURST, DpdkBackend};
 use crate::managed_vm::{ManagedVm, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmStatus};
-use crate::packet_service::PacketService;
+use crate::packet_service::{
+    DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS, DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES, PacketService,
+};
 use crate::topology::parse_cpu_list_for_pool;
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
 
@@ -56,6 +58,20 @@ fn format_mac(mac: [u8; 6]) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     )
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn env_u8(name: &str, default: u8) -> u8 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u8>().ok())
+        .unwrap_or(default)
 }
 
 fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
@@ -675,9 +691,21 @@ impl Dataplane {
         let packet_halted_rx_kick_enabled = std::env::var("FLUXION_PACKET_HALTED_RX_KICK")
             .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
             .unwrap_or(false);
+        let packet_local_tx_coalesce_target_frames = env_usize(
+            "FLUXION_PACKET_LOCAL_TX_COALESCE_TARGET_FRAMES",
+            DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES,
+        );
+        let packet_local_tx_coalesce_max_polls = env_u8(
+            "FLUXION_PACKET_LOCAL_TX_COALESCE_MAX_POLLS",
+            DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS,
+        );
         let mut packet_service = PacketService::default();
         packet_service
             .set_rx_kick_policy(packet_active_rx_kick_enabled, packet_halted_rx_kick_enabled);
+        packet_service.set_local_tx_coalesce_policy(
+            packet_local_tx_coalesce_target_frames,
+            packet_local_tx_coalesce_max_polls,
+        );
         Ok(Self {
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,

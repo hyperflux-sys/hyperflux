@@ -21,11 +21,13 @@ cmd_arg() {
 }
 
 guest_ip="$(cmd_arg fc_memcached_guest_ip 172.31.250.2)"
+server_ip="$(cmd_arg fc_memcached_server_ip 172.31.250.2)"
 prefix="$(cmd_arg fc_memcached_prefix 30)"
 port="$(cmd_arg fc_memcached_port 11211)"
 cache_mb="$(cmd_arg fc_memcached_cache_mb 64)"
 threads="$(cmd_arg fc_memcached_threads 8)"
 max_connections="$(cmd_arg fc_memcached_max_connections 1024)"
+role="$(cmd_arg fc_memcached_role server)"
 guest_loopback="$(cmd_arg fc_memcached_guest_loopback 0)"
 guest_memcached_cpus="$(cmd_arg fc_memcached_guest_memcached_cpus 0-7)"
 guest_driver_cpus="$(cmd_arg fc_memcached_guest_driver_cpus 8)"
@@ -33,12 +35,14 @@ driver_rate_rps="$(cmd_arg fc_memcached_driver_rate_rps 10000)"
 driver_rate_phases="$(cmd_arg fc_memcached_driver_rate_phases '')"
 driver_duration="$(cmd_arg fc_memcached_driver_duration 10)"
 driver_connections="$(cmd_arg fc_memcached_driver_connections 8)"
+driver_local_port_base="$(cmd_arg fc_memcached_driver_local_port_base '')"
 driver_pipeline_window="$(cmd_arg fc_memcached_driver_pipeline_window 1)"
 driver_profile="$(cmd_arg fc_memcached_driver_profile ycsb-b)"
 driver_keyspace="$(cmd_arg fc_memcached_driver_keyspace 100000)"
 driver_value_bytes="$(cmd_arg fc_memcached_driver_value_bytes 256)"
 driver_warmup_ops="$(cmd_arg fc_memcached_driver_warmup_ops 0)"
 driver_seed="$(cmd_arg fc_memcached_driver_seed 1)"
+backend_label="$(cmd_arg fc_memcached_backend_label firecracker)"
 
 echo "[fc-memcached][guest] cmdline=${cmdline}"
 
@@ -79,6 +83,9 @@ if [ "${guest_loopback}" = "1" ]; then
     driver_status=0
     echo "[fc-memcached][guest] running memcached-driver rate=${driver_rate_rps} duration=${driver_duration}"
     driver_cmd="/usr/bin/memcached-driver --addr 127.0.0.1:${port} --profile ${driver_profile} --keyspace ${driver_keyspace} --value-bytes ${driver_value_bytes} --cache-mb ${cache_mb} --connections ${driver_connections} --pipeline-window ${driver_pipeline_window} --rate-rps ${driver_rate_rps} --duration ${driver_duration} --warmup-ops ${driver_warmup_ops} --seed ${driver_seed} --backend-label firecracker-loopback --out /results/driver"
+    if [ -n "${driver_local_port_base}" ]; then
+        driver_cmd="${driver_cmd} --local-port-base ${driver_local_port_base}"
+    fi
     if [ -n "${driver_rate_phases}" ]; then
         old_ifs="${IFS}"
         IFS=","
@@ -115,7 +122,61 @@ done
 ip addr add "${guest_ip}/${prefix}" dev eth0 2>/dev/null || true
 ip link set eth0 up
 
-echo "[fc-memcached][guest] eth0=${guest_ip}/${prefix} port=${port} cache_mb=${cache_mb} threads=${threads} max_connections=${max_connections}"
+echo "[fc-memcached][guest] role=${role} eth0=${guest_ip}/${prefix} server=${server_ip}:${port} cache_mb=${cache_mb} threads=${threads} max_connections=${max_connections}"
+
+if [ "${role}" = "loadgen" ]; then
+    if [ ! -x /usr/bin/memcached-driver ]; then
+        echo "[fc-memcached][guest][error] /usr/bin/memcached-driver missing from rootfs" >&2
+        poweroff -f
+        exit 1
+    fi
+
+    tries=400
+    while ! nc -w 1 "${server_ip}" "${port}" </dev/null >/dev/null 2>&1; do
+        tries=$((tries - 1))
+        if [ "${tries}" -le 0 ]; then
+            echo "[fc-memcached][guest][error] timed out waiting for server ${server_ip}:${port}" >&2
+            poweroff -f
+            exit 1
+        fi
+        sleep 0.05
+    done
+
+    rm -rf /results/driver 2>/dev/null || true
+    mkdir -p /results/driver
+    driver_status=0
+    echo "[fc-memcached][guest] running two-vm memcached-driver addr=${server_ip}:${port} rate=${driver_rate_rps} duration=${driver_duration}"
+    driver_cmd="/usr/bin/memcached-driver --addr ${server_ip}:${port} --profile ${driver_profile} --keyspace ${driver_keyspace} --value-bytes ${driver_value_bytes} --cache-mb ${cache_mb} --connections ${driver_connections} --pipeline-window ${driver_pipeline_window} --rate-rps ${driver_rate_rps} --duration ${driver_duration} --warmup-ops ${driver_warmup_ops} --seed ${driver_seed} --backend-label ${backend_label} --out /results/driver"
+    if [ -n "${driver_local_port_base}" ]; then
+        driver_cmd="${driver_cmd} --local-port-base ${driver_local_port_base}"
+    fi
+    if [ -n "${driver_rate_phases}" ]; then
+        old_ifs="${IFS}"
+        IFS=","
+        for phase in ${driver_rate_phases}; do
+            [ -n "${phase}" ] || continue
+            driver_cmd="${driver_cmd} --rate-phase ${phase}"
+        done
+        IFS="${old_ifs}"
+    fi
+    # shellcheck disable=SC2086
+    taskset -c "${guest_driver_cpus}" ${driver_cmd} || driver_status="$?"
+
+    echo "[fc-memcached][guest] memcached-driver exit=${driver_status}"
+    if [ -f /results/driver/summary.json ]; then
+        cat /results/driver/summary.json
+    fi
+    sync
+    poweroff -f
+    exit "${driver_status}"
+fi
+
+if [ "${role}" != "server" ]; then
+    echo "[fc-memcached][guest][error] unsupported role=${role}" >&2
+    poweroff -f
+    exit 1
+fi
+
 echo "[fc-memcached][guest] starting upstream memcached"
 
 exec /usr/bin/memcached \

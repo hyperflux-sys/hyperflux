@@ -38,8 +38,7 @@ impl SlabClass {
 
         let pages_per_item = self.size.div_ceil(PAGE_SIZE);
         if pages_per_item > 1 {
-            return crate::page_pool::PAGE_ALLOCATOR
-                .alloc_pages_aligned(pages_per_item, self.size);
+            return crate::page_pool::PAGE_ALLOCATOR.alloc_pages_aligned(pages_per_item, self.size);
         }
 
         let page = crate::page_pool::PAGE_ALLOCATOR.alloc_pages(1);

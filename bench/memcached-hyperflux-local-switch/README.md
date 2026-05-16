@@ -31,7 +31,7 @@ Useful knobs:
 - `LOADGEN_CORES` or the explicit `LOADGEN_MAX_CORES`,
   `LOADGEN_GUARANTEED_CORES`, `LOADGEN_SPINNING_VCPUS`
 - `FLUXION_PACKET_ACTIVE_RX_KICK` and `FLUXION_PACKET_HALTED_RX_KICK`
-  default to `1` here so local-switched frames wake guest Packet waiters.
+  default to `0`; Packet progress is scheduler/softirq-driven by default.
 
 Outputs are written under `results/memcached-hyperflux-local-switch/<timestamp>/`.
 The host drain tool writes the driver-compatible `driver/summary.json` and

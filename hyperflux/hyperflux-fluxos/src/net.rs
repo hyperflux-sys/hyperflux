@@ -60,9 +60,6 @@ static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
 static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
 static PACKET_APP_MISS_KICKS_ENABLED: AtomicU8 = AtomicU8::new(0);
 
-/// Runtime-configured Packet softirq poll hold window, in microseconds.
-static PACKET_ACTIVE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_ACTIVE_POLL_US);
-
 /// Runtime-configured Packet idle-poll window before external-I/O yield.
 static PACKET_IDLE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_IDLE_POLL_US);
 
@@ -231,17 +228,12 @@ struct SharedMemDevice {
     ingress: VecDeque<Vec<u8>>,
 }
 
-/// A single smoltcp poll emits at most one egress packet per socket. Keep a
-/// bounded Caladan-style drain budget so bulk TCP progress batches without
-/// turning idle waits back into runnable spin.
+/// A single smoltcp poll can emit limited egress progress. This is the Packet
+/// softirq's only drain bound: one softirq activation drains a shard until
+/// smoltcp reports no work or this batch cap is reached. If work remains, the
+/// scheduler/worker re-enters the softirq path instead of spinning inside a
+/// separate time window.
 const PACKET_STACK_POLL_BUDGET: usize = 64;
-
-/// Caladan keeps a runtime core active for a tiny polling window before
-/// parking so I/O bursts can complete without one host wake per packet. Keep
-/// the same shape here, but gate it on explicit Packet waiter interest so idle
-/// VMs still cede promptly. The 16us default is calibrated from small-message
-/// Packet TCP: 2us caused avoidable HLT/PIO churn, while 32us over-held.
-const PACKET_ACTIVE_POLL_US: u64 = 16;
 
 /// Optional diagnostic busy-poll window before a vCPU with only Packet waiters
 /// yields to the host. Default off: unconditional spinning regresses sparse LC
@@ -253,11 +245,6 @@ const PACKET_IDLE_POLL_US: u64 = 0;
 /// the normal Running/HLT path for a short post-progress quiet window. Default
 /// off until benchmark data proves a safe workload-agnostic value.
 const PACKET_RESIDENT_HOLD_US: u64 = 0;
-
-/// Keep Packet softirq progress bounded in the scheduler. A call into
-/// `PacketStack::poll()` already contains `PACKET_STACK_POLL_BUDGET`
-/// smoltcp iterations, so this limit is deliberately small.
-const PACKET_SOFTIRQ_POLL_CALL_BUDGET: u64 = 8;
 
 /// smoltcp uses this value to cap TCP advertised windows. Advertising one
 /// packet made bulk transfers run as one-MSS-per-wake despite a 256-slot ring.
@@ -3174,13 +3161,6 @@ fn packet_app_miss_kicks_from_boot_env() -> bool {
         .unwrap_or(true)
 }
 
-fn packet_active_poll_us_from_boot_env() -> u64 {
-    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_ACTIVE_POLL_US")
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.min(100))
-        .unwrap_or(PACKET_ACTIVE_POLL_US)
-}
-
 fn packet_idle_poll_us_from_boot_env() -> u64 {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_IDLE_POLL_US")
         .and_then(|value| value.parse::<u64>().ok())
@@ -3562,13 +3542,12 @@ pub(crate) fn packet_softirq_ensure_lane_worker(vcpu_id: usize) {
 pub(crate) fn packet_softirq_schedule_if_pending(
     reason: PacketSoftirqReason,
     vcpu_id: usize,
-    tsc_khz: u64,
 ) -> bool {
     if !packet_mode_active() || vcpu_id >= PACKET_MAX_SHARDS {
         return false;
     }
     if !packet_softirq_workers_enabled() {
-        return run_packet_softirq(reason, vcpu_id, tsc_khz);
+        return run_packet_softirq(reason, vcpu_id);
     }
 
     packet_softirq_ensure_lane_worker(vcpu_id);
@@ -3585,7 +3564,7 @@ pub(crate) fn packet_softirq_schedule_if_pending(
         || PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].load(Ordering::Acquire)
             != PACKET_SOFTIRQ_WORKER_REGISTERED
     {
-        return run_packet_softirq(reason, vcpu_id, tsc_khz);
+        return run_packet_softirq(reason, vcpu_id);
     }
 
     if PACKET_SOFTIRQ_BUSY[vcpu_id]
@@ -3673,11 +3652,7 @@ fn packet_softirq_worker_entry() {
         loop {
             PACKET_SOFTIRQ_LAST_RUN_TSC[vcpu_id]
                 .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
-            let made_progress = run_packet_softirq(
-                PacketSoftirqReason::Worker,
-                vcpu_id,
-                crate::sched::current_tsc_khz(),
-            );
+            let made_progress = run_packet_softirq(PacketSoftirqReason::Worker, vcpu_id);
             if made_progress {
                 PACKET_SOFTIRQ_LAST_PROGRESS_TSC[vcpu_id]
                     .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
@@ -3716,11 +3691,7 @@ fn packet_softirq_worker_entry() {
     }
 }
 
-pub(crate) fn run_packet_softirq(
-    reason: PacketSoftirqReason,
-    vcpu_id: usize,
-    tsc_khz: u64,
-) -> bool {
+pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) -> bool {
     if !packet_mode_active() {
         return false;
     }
@@ -3760,34 +3731,17 @@ pub(crate) fn run_packet_softirq(
         PacketSoftirqReason::Worker => profile_inc!(softirq_worker_runs),
     }
 
-    let budget_cycles = PACKET_ACTIVE_POLL_US_CONFIG
-        .load(Ordering::Relaxed)
-        .saturating_mul(tsc_khz)
-        .saturating_div(1_000)
-        .max(1);
-    let start = crate::metrics::read_tsc_serialized();
     let mut made_progress = false;
-    let mut poll_calls = 0u64;
     let mut smoltcp_iterations = 0u64;
     let mut budget_exhausted = false;
     let mut lock_contended = false;
-    let mut force_poll = observe_packet_progress(vcpu_id) != 0
+    let should_poll = observe_packet_progress(vcpu_id) != 0
         || external_kick
         || packet_lane_active(vcpu_id)
         || packet_rx_pending_for_lane(vcpu_id)
         || packet_due_timer_for_lane(vcpu_id);
 
-    loop {
-        if !force_poll && !packet_softirq_due_before_yield(vcpu_id) {
-            break;
-        }
-        force_poll = false;
-        if poll_calls >= PACKET_SOFTIRQ_POLL_CALL_BUDGET {
-            budget_exhausted = true;
-            break;
-        }
-
-        poll_calls = poll_calls.saturating_add(1);
+    if should_poll {
         if let Some(outcome) = packet_poll_outcome_for_lane(vcpu_id) {
             made_progress |= outcome.made_progress;
             smoltcp_iterations = smoltcp_iterations.saturating_add(outcome.iterations);
@@ -3795,13 +3749,6 @@ pub(crate) fn run_packet_softirq(
             lock_contended |= outcome.lock_contended;
         }
         observe_packet_progress(vcpu_id);
-
-        if crate::metrics::read_tsc_serialized().saturating_sub(start) >= budget_cycles {
-            if packet_softirq_due_before_yield(vcpu_id) {
-                budget_exhausted = true;
-            }
-            break;
-        }
     }
 
     profile_inc!(softirq_poll_iterations, smoltcp_iterations);
@@ -3832,7 +3779,7 @@ pub(crate) fn run_packet_softirq(
     made_progress
 }
 
-pub(crate) fn packet_active_poll_before_yield(vcpu_id: usize, tsc_khz: u64) -> bool {
+pub(crate) fn packet_idle_poll_before_yield(vcpu_id: usize, tsc_khz: u64) -> bool {
     if !packet_mode_active() {
         return false;
     }
@@ -3853,7 +3800,7 @@ pub(crate) fn packet_active_poll_before_yield(vcpu_id: usize, tsc_khz: u64) -> b
     loop {
         iterations = iterations.saturating_add(1);
         if packet_softirq_due_before_yield(vcpu_id) {
-            let progressed = run_packet_softirq(PacketSoftirqReason::BeforeYield, vcpu_id, tsc_khz);
+            let progressed = run_packet_softirq(PacketSoftirqReason::BeforeYield, vcpu_id);
             made_progress |= progressed;
             if progressed {
                 profile_inc!(active_poll_progress_calls);
@@ -3916,7 +3863,6 @@ pub fn init_net(base: u64, size: u64) {
         packet_app_miss_kicks_from_boot_env() as u8,
         Ordering::Release,
     );
-    PACKET_ACTIVE_POLL_US_CONFIG.store(packet_active_poll_us_from_boot_env(), Ordering::Release);
     PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
     PACKET_RESIDENT_HOLD_US_CONFIG
         .store(packet_resident_hold_us_from_boot_env(), Ordering::Release);

@@ -190,8 +190,8 @@ FLUXION_SERVICE_CORES="${FLUXION_SERVICE_CORES:-}"
 FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
 FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
 FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
-FLUXION_PACKET_ACTIVE_RX_KICK="${FLUXION_PACKET_ACTIVE_RX_KICK:-1}"
-FLUXION_PACKET_HALTED_RX_KICK="${FLUXION_PACKET_HALTED_RX_KICK:-1}"
+FLUXION_PACKET_ACTIVE_RX_KICK="${FLUXION_PACKET_ACTIVE_RX_KICK:-0}"
+FLUXION_PACKET_HALTED_RX_KICK="${FLUXION_PACKET_HALTED_RX_KICK:-0}"
 SERVER_TSC_KHZ="${SERVER_TSC_KHZ:-}"
 
 mkdir -p "${OUT_ROOT}/loadgen-config"
@@ -251,10 +251,44 @@ generate_configs() {
   LOADGEN_TOML="${OUT_ROOT}/loadgen.toml"
   LOADGEN_CFG="${OUT_ROOT}/loadgen-config/run.cfg"
   local guest_env=""
+  local guest_env_entries=()
   if [[ "${GUEST_NET_PROFILE}" == "1" ]]; then
-    guest_env='env = [["HYPERFLUX_NET_PROFILE", "1"]]'
+    guest_env_entries+=('["HYPERFLUX_NET_PROFILE", "1"]')
   elif [[ "${GUEST_NET_PROFILE}" != "0" ]]; then
     die "GUEST_NET_PROFILE=${GUEST_NET_PROFILE} is unsupported; use 0 or 1"
+  fi
+  if [[ -n "${GUEST_PACKET_SOFTIRQ_WORKERS:-}" ]]; then
+    case "${GUEST_PACKET_SOFTIRQ_WORKERS}" in
+      0|1) guest_env_entries+=("[\"HYPERFLUX_PACKET_SOFTIRQ_WORKERS\", \"${GUEST_PACKET_SOFTIRQ_WORKERS}\"]") ;;
+      *) die "GUEST_PACKET_SOFTIRQ_WORKERS=${GUEST_PACKET_SOFTIRQ_WORKERS} is unsupported; use 0 or 1" ;;
+    esac
+  fi
+  if [[ -n "${GUEST_PACKET_APP_MISS_KICKS:-}" ]]; then
+    case "${GUEST_PACKET_APP_MISS_KICKS}" in
+      0|1) guest_env_entries+=("[\"HYPERFLUX_PACKET_APP_MISS_KICKS\", \"${GUEST_PACKET_APP_MISS_KICKS}\"]") ;;
+      *) die "GUEST_PACKET_APP_MISS_KICKS=${GUEST_PACKET_APP_MISS_KICKS} is unsupported; use 0 or 1" ;;
+    esac
+  fi
+  if [[ -n "${GUEST_PACKET_IDLE_POLL_US:-}" ]]; then
+    [[ "${GUEST_PACKET_IDLE_POLL_US}" =~ ^[0-9]+$ ]] \
+      || die "GUEST_PACKET_IDLE_POLL_US=${GUEST_PACKET_IDLE_POLL_US} must be an integer"
+    guest_env_entries+=("[\"HYPERFLUX_PACKET_IDLE_POLL_US\", \"${GUEST_PACKET_IDLE_POLL_US}\"]")
+  fi
+  if [[ -n "${GUEST_PACKET_RESIDENT_HOLD_US:-}" ]]; then
+    [[ "${GUEST_PACKET_RESIDENT_HOLD_US}" =~ ^[0-9]+$ ]] \
+      || die "GUEST_PACKET_RESIDENT_HOLD_US=${GUEST_PACKET_RESIDENT_HOLD_US} must be an integer"
+    guest_env_entries+=("[\"HYPERFLUX_PACKET_RESIDENT_HOLD_US\", \"${GUEST_PACKET_RESIDENT_HOLD_US}\"]")
+  fi
+  if [[ "${#guest_env_entries[@]}" -gt 0 ]]; then
+    local joined=""
+    local entry
+    for entry in "${guest_env_entries[@]}"; do
+      if [[ -n "${joined}" ]]; then
+        joined+=", "
+      fi
+      joined+="${entry}"
+    done
+    guest_env="env = [${joined}]"
   fi
 
   cat >"${SERVER_TOML}" <<EOF
@@ -358,6 +392,8 @@ for fluxion_var in \
   FLUXION_PACKET_RESIDENCY_HOLD_US \
   FLUXION_PACKET_ACTIVE_RX_KICK \
   FLUXION_PACKET_HALTED_RX_KICK \
+  FLUXION_PACKET_LOCAL_TX_COALESCE_TARGET_FRAMES \
+  FLUXION_PACKET_LOCAL_TX_COALESCE_MAX_POLLS \
   FLUXION_PACKET_SAME_CORE_RESUME \
   FLUXION_POLL_US \
   FLUXION_GRANT_THRESHOLD_NS \
@@ -412,7 +448,13 @@ fi
   printf 'fluxion_net_core=%s\n' "${FLUXION_NET_CORE}"
   printf 'fluxion_packet_active_rx_kick=%s\n' "${FLUXION_PACKET_ACTIVE_RX_KICK}"
   printf 'fluxion_packet_halted_rx_kick=%s\n' "${FLUXION_PACKET_HALTED_RX_KICK}"
+  printf 'fluxion_packet_local_tx_coalesce_target_frames=%s\n' "${FLUXION_PACKET_LOCAL_TX_COALESCE_TARGET_FRAMES:-}"
+  printf 'fluxion_packet_local_tx_coalesce_max_polls=%s\n' "${FLUXION_PACKET_LOCAL_TX_COALESCE_MAX_POLLS:-}"
   printf 'guest_net_profile=%s\n' "${GUEST_NET_PROFILE}"
+  printf 'guest_packet_softirq_workers=%s\n' "${GUEST_PACKET_SOFTIRQ_WORKERS:-}"
+  printf 'guest_packet_app_miss_kicks=%s\n' "${GUEST_PACKET_APP_MISS_KICKS:-}"
+  printf 'guest_packet_idle_poll_us=%s\n' "${GUEST_PACKET_IDLE_POLL_US:-}"
+  printf 'guest_packet_resident_hold_us=%s\n' "${GUEST_PACKET_RESIDENT_HOLD_US:-}"
 } >"${OUT_ROOT}/run-metadata.env"
 
 run_root env "${fluxion_env[@]}" "${fluxion_cmd[@]}" \

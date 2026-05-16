@@ -1,14 +1,16 @@
 # Firecracker Memcached Baseline
 
-This benchmark runs upstream memcached inside a Firecracker microVM and drives it
-from the host with the shared `eval/memcached` binary-protocol generator. It is
-intended as the VM-isolated Linux baseline between bare-metal upstream
-memcached and the HyperFlux-native memcached guest.
+This benchmark runs upstream memcached inside Firecracker microVMs and drives it
+with the shared `eval/memcached` binary-protocol generator. The
+HyperFlux local-switch comparator is the two-VM mode in `run-two-vm.sh`: one
+Firecracker VM runs memcached and a second Firecracker VM runs the load
+generator.
 
 The lane does not modify `deps/memcached`. It builds upstream through
 `eval/memcached/scripts/build-upstream.sh`, packages the resulting host-linked
-binary plus dynamic libraries into an ext4 rootfs, boots Firecracker with one
-TAP interface, and runs `memcached-driver` against the guest IP.
+binary plus dynamic libraries into an ext4 rootfs, and boots Firecracker with
+TAP networking. `run.sh` is the legacy one-server-VM lane driven from the host;
+`run-two-vm.sh` is the VM-to-VM lane.
 
 ## Dependency Check
 
@@ -69,6 +71,50 @@ Outputs are written under `results/fc-memcached/<timestamp>/`:
 - `firecracker.stderr.log`
 - `run.env`
 
+## Two-VM Firecracker Mode
+
+Use this mode for comparisons against HyperFlux two-VM local-switch results.
+It boots two independent Firecracker VMs on a private host bridge:
+
+- server VM: upstream memcached, default IP `172.31.251.2`
+- loadgen VM: `memcached-driver`, default IP `172.31.251.3`
+- host bridge: `172.31.251.1/24`
+
+Default host-core placement avoids server/loadgen overlap:
+
+- server vCPUs: host CPUs `16-23`
+- loadgen vCPUs: host CPUs `24-27`
+- Firecracker service threads: host CPUs `8-11`
+
+Example:
+
+```bash
+RATE_RPS=100000 \
+DURATION=30 \
+CONNECTIONS=16 \
+PIPELINE_WINDOW=1 \
+bench/fc-memcached/run-two-vm.sh
+```
+
+Useful overrides:
+
+- `SERVER_FC_VCPUS`, `SERVER_FC_VCPU_CORES`, `SERVER_FC_SERVICE_CORES`
+- `LOADGEN_FC_VCPUS`, `LOADGEN_FC_VCPU_CORES`, `LOADGEN_FC_SERVICE_CORES`
+- `SERVER_IP`, `LOADGEN_IP`, `BRIDGE_NAME`, `SERVER_TAP`, `LOADGEN_TAP`
+- `RATE_RPS`, `DURATION`, `CONNECTIONS`, `PIPELINE_WINDOW`
+- `FC_INSTALL_BRIDGE_FORWARD_RULES=0` to skip temporary `iptables`
+  forwarding rules when the host bridge is already allowed to forward
+
+Outputs are written under `results/fc-memcached-two-vm/<timestamp>/`:
+
+- `driver/summary.json`
+- `driver/raw/latency.csv`
+- `server-firecracker.json`
+- `loadgen-firecracker.json`
+- `server-serial.log`
+- `loadgen-serial.log`
+- `run.env`
+
 ## Guest Loopback Mode
 
 Set `FC_GUEST_LOOPBACK=1` to package `memcached-driver` into the guest and run
@@ -76,6 +122,10 @@ both load generation and upstream memcached over guest `127.0.0.1`. This removes
 the host TAP/virtio-net data path from the measured RTT. The runner still creates
 the TAP device for the Firecracker network device, but the benchmark traffic does
 not use it.
+
+Guest loopback is a single-VM best-case control only. It is not a valid
+two-VM Firecracker baseline for HyperFlux local-switch experiments because the
+load generator and memcached do not cross a VM boundary.
 
 For an 8-vCPU memcached server plus four dedicated load-generator vCPUs:
 

@@ -14,8 +14,10 @@ pub type VmId = usize;
 const MAX_EXTERNAL_TX_QUEUE: usize = 4096;
 const MAX_LOCAL_RX_RETRY_QUEUE: usize = 8192;
 const MAX_TX_DRAIN_ROUNDS_PER_VM: usize = 8;
-const LOCAL_TX_COALESCE_TARGET_FRAMES: u32 = 8;
-const LOCAL_TX_COALESCE_MAX_POLLS: u8 = 4;
+// Caladan loops same-host TX back into RX in the same tx_burst. Keep artificial
+// local-switch deferral disabled by default; env knobs can re-enable it for A/B.
+pub const DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES: usize = 1;
+pub const DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS: u8 = 0;
 const PACKET_FLOW_BUCKETS: usize = 64;
 const PACKET_LANE_STATS: usize = 16;
 const WAKE_REASON_RX: u32 = 1 << 0;
@@ -224,7 +226,6 @@ impl TcpFrameMeta {
     }
 }
 
-#[derive(Default)]
 pub struct PacketService {
     vms: HashMap<VmId, PacketVm>,
     ip_to_vm: HashMap<u32, VmId>,
@@ -237,7 +238,30 @@ pub struct PacketService {
     pending_halted_rx_kicks: HashSet<(VmId, usize)>,
     active_rx_kicks_enabled: bool,
     halted_rx_kicks_enabled: bool,
+    local_tx_coalesce_target_frames: usize,
+    local_tx_coalesce_max_polls: u8,
     stats: PacketServiceStats,
+}
+
+impl Default for PacketService {
+    fn default() -> Self {
+        Self {
+            vms: HashMap::new(),
+            ip_to_vm: HashMap::new(),
+            mac_to_vm: HashMap::new(),
+            external_tx: VecDeque::new(),
+            local_rx_retry: VecDeque::new(),
+            pending_wakes: HashMap::new(),
+            pending_progress: HashMap::new(),
+            pending_active_rx_kicks: HashSet::new(),
+            pending_halted_rx_kicks: HashSet::new(),
+            active_rx_kicks_enabled: false,
+            halted_rx_kicks_enabled: false,
+            local_tx_coalesce_target_frames: DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES,
+            local_tx_coalesce_max_polls: DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS,
+            stats: PacketServiceStats::default(),
+        }
+    }
 }
 
 impl PacketService {
@@ -287,6 +311,16 @@ impl PacketService {
         }
         if !halted_rx_kicks {
             self.pending_halted_rx_kicks.clear();
+        }
+    }
+
+    pub fn set_local_tx_coalesce_policy(&mut self, target_frames: usize, max_polls: u8) {
+        self.local_tx_coalesce_target_frames = target_frames;
+        self.local_tx_coalesce_max_polls = max_polls;
+        if target_frames <= 1 || max_polls == 0 {
+            for vm in self.vms.values_mut() {
+                vm.tx_coalesce_polls = 0;
+            }
         }
     }
 
@@ -454,6 +488,15 @@ impl PacketService {
     }
 
     fn should_defer_vm_tx(&mut self, vm_id: VmId) -> bool {
+        let target_frames = self.local_tx_coalesce_target_frames;
+        let max_polls = self.local_tx_coalesce_max_polls;
+        if target_frames <= 1 || max_polls == 0 {
+            if let Some(vm) = self.vms.get_mut(&vm_id) {
+                vm.tx_coalesce_polls = 0;
+            }
+            return false;
+        }
+
         if !self.vm_has_active_or_pending_lanes(vm_id) {
             if let Some(vm) = self.vms.get_mut(&vm_id) {
                 vm.tx_coalesce_polls = 0;
@@ -474,7 +517,7 @@ impl PacketService {
         let mac_to_vm = &self.mac_to_vm;
         let snapshot = {
             let backend = backend_handle.lock().unwrap();
-            backend.packet_tx_coalesce_snapshot(LOCAL_TX_COALESCE_TARGET_FRAMES as usize, |frame| {
+            backend.packet_tx_coalesce_snapshot(target_frames, |frame| {
                 Self::frame_deferrable_for_active_local(
                     vm_id,
                     frame,
@@ -499,7 +542,7 @@ impl PacketService {
             vm.tx_coalesce_polls = 0;
             return false;
         }
-        if occupancy >= LOCAL_TX_COALESCE_TARGET_FRAMES {
+        if occupancy as usize >= target_frames {
             if vm.tx_coalesce_polls > 0 {
                 self.stats.vm_tx_coalesce_occupancy_flushes = self
                     .stats
@@ -509,7 +552,7 @@ impl PacketService {
             vm.tx_coalesce_polls = 0;
             return false;
         }
-        if vm.tx_coalesce_polls < LOCAL_TX_COALESCE_MAX_POLLS {
+        if vm.tx_coalesce_polls < max_polls {
             vm.tx_coalesce_polls = vm.tx_coalesce_polls.saturating_add(1);
             self.stats.vm_tx_coalesce_deferrals =
                 self.stats.vm_tx_coalesce_deferrals.saturating_add(1);
@@ -1608,6 +1651,9 @@ mod tests {
     use hyperflux_vmm::VmNetConfig;
     use std::sync::{Arc, Mutex};
 
+    const TEST_LOCAL_TX_COALESCE_TARGET_FRAMES: usize = 8;
+    const TEST_LOCAL_TX_COALESCE_MAX_POLLS: u8 = 4;
+
     struct AlignedMem {
         ptr: *mut u8,
         layout: std::alloc::Layout,
@@ -2586,6 +2632,10 @@ mod tests {
     #[test]
     fn active_local_tx_coalesces_until_deadline() {
         let mut service = PacketService::default();
+        service.set_local_tx_coalesce_policy(
+            TEST_LOCAL_TX_COALESCE_TARGET_FRAMES,
+            TEST_LOCAL_TX_COALESCE_MAX_POLLS,
+        );
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
         let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
@@ -2604,7 +2654,7 @@ mod tests {
         let frame = ethernet_frame(mac_b, mac_a, 0x0800, 64);
         write_guest_tx_frames(&mut mem_a, std::slice::from_ref(&frame));
 
-        for _ in 0..LOCAL_TX_COALESCE_MAX_POLLS {
+        for _ in 0..TEST_LOCAL_TX_COALESCE_MAX_POLLS {
             service.poll_once(8);
             assert_eq!(service.stats().vm_tx_frames, 0);
             assert_eq!(tx_ring_tail(&mut mem_a), 0);
@@ -2618,18 +2668,52 @@ mod tests {
         assert_eq!(stats.borrowed_local_frames, 1);
         assert_eq!(
             stats.vm_tx_coalesce_deferrals,
-            LOCAL_TX_COALESCE_MAX_POLLS as u64
+            TEST_LOCAL_TX_COALESCE_MAX_POLLS as u64
         );
         assert_eq!(stats.vm_tx_coalesce_deadline_flushes, 1);
         assert_eq!(stats.vm_tx_coalesce_occupancy_flushes, 0);
         assert_eq!(
             stats.vm_tx_coalesce_max_polls,
-            LOCAL_TX_COALESCE_MAX_POLLS as u64
+            TEST_LOCAL_TX_COALESCE_MAX_POLLS as u64
         );
         assert_eq!(stats.wake_callbacks, 0);
         assert_eq!(stats.rx_wake_callbacks, 0);
         assert_eq!(stats.rx_wake_active_suppressed, 1);
         assert!(sorted_wake_requests(&mut service).is_empty());
+    }
+
+    #[test]
+    fn local_tx_coalescing_can_be_disabled() {
+        let mut service = PacketService::default();
+        let mac_a = [2, 0, 0, 0, 0, 2];
+        let mac_b = [2, 0, 0, 0, 0, 3];
+        let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
+        let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
+        set_wake_interest(&mut mem_b, 1, 0);
+
+        service
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .expect("register source VM");
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .expect("register target VM");
+        service.set_vm_active_for_wake(1, true);
+        service.set_vm_active_for_wake(2, true);
+        service.set_local_tx_coalesce_policy(1, DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS);
+
+        let frame = ethernet_frame(mac_b, mac_a, 0x0800, 64);
+        write_guest_tx_frames(&mut mem_a, std::slice::from_ref(&frame));
+        service.poll_once(8);
+
+        let stats = service.stats();
+        assert_eq!(stats.vm_tx_frames, 1);
+        assert_eq!(stats.local_switch_frames, 1);
+        assert_eq!(stats.borrowed_local_frames, 1);
+        assert_eq!(stats.vm_tx_coalesce_deferrals, 0);
+        assert_eq!(stats.vm_tx_coalesce_deadline_flushes, 0);
+        assert_eq!(stats.vm_tx_coalesce_occupancy_flushes, 0);
+        assert_eq!(stats.vm_tx_coalesce_max_polls, 0);
+        assert_eq!(stats.rx_wake_active_suppressed, 1);
     }
 
     #[test]
@@ -2666,6 +2750,10 @@ mod tests {
     #[test]
     fn active_local_tx_coalescing_ignores_unrelated_inactive_vms() {
         let mut service = PacketService::default();
+        service.set_local_tx_coalesce_policy(
+            TEST_LOCAL_TX_COALESCE_TARGET_FRAMES,
+            TEST_LOCAL_TX_COALESCE_MAX_POLLS,
+        );
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
         let mac_c = [2, 0, 0, 0, 0, 4];
@@ -2842,6 +2930,10 @@ mod tests {
     #[test]
     fn active_local_tx_flushes_immediately_at_batch_target() {
         let mut service = PacketService::default();
+        service.set_local_tx_coalesce_policy(
+            TEST_LOCAL_TX_COALESCE_TARGET_FRAMES,
+            TEST_LOCAL_TX_COALESCE_MAX_POLLS,
+        );
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
         let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
@@ -2862,7 +2954,7 @@ mod tests {
         service.poll_once(8);
         assert_eq!(service.stats().vm_tx_frames, 0);
 
-        let frames: Vec<_> = (0..LOCAL_TX_COALESCE_TARGET_FRAMES)
+        let frames: Vec<_> = (0..TEST_LOCAL_TX_COALESCE_TARGET_FRAMES)
             .map(|idx| ethernet_frame(mac_b, mac_a, 0x0800, 46 + idx as usize))
             .collect();
         write_guest_tx_frames(&mut mem_a, &frames);
@@ -2870,17 +2962,23 @@ mod tests {
         service.poll_once(8);
         let stats = service.stats();
 
-        assert_eq!(stats.vm_tx_frames, LOCAL_TX_COALESCE_TARGET_FRAMES as u64);
+        assert_eq!(
+            stats.vm_tx_frames,
+            TEST_LOCAL_TX_COALESCE_TARGET_FRAMES as u64
+        );
         assert_eq!(
             stats.local_switch_frames,
-            LOCAL_TX_COALESCE_TARGET_FRAMES as u64
+            TEST_LOCAL_TX_COALESCE_TARGET_FRAMES as u64
         );
         assert_eq!(
             stats.borrowed_local_frames,
-            LOCAL_TX_COALESCE_TARGET_FRAMES as u64
+            TEST_LOCAL_TX_COALESCE_TARGET_FRAMES as u64
         );
         assert_eq!(stats.rx_batch_calls, 1);
-        assert_eq!(stats.rx_batch_max, LOCAL_TX_COALESCE_TARGET_FRAMES as u64);
+        assert_eq!(
+            stats.rx_batch_max,
+            TEST_LOCAL_TX_COALESCE_TARGET_FRAMES as u64
+        );
         assert_eq!(stats.vm_tx_coalesce_deferrals, 1);
         assert_eq!(stats.vm_tx_coalesce_deadline_flushes, 0);
         assert_eq!(stats.vm_tx_coalesce_occupancy_flushes, 1);
