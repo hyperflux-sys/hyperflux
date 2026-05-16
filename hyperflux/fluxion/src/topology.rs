@@ -4,7 +4,7 @@
 //! following Caladan's `sched_scan_node()` pattern. Used to auto-select
 //! control and dataplane cores when not specified via CLI flags.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -175,29 +175,103 @@ impl Topology {
     }
 }
 
-/// Parse a CPU list string like "0-3,5,7-9" into a sorted Vec of CPU IDs.
-pub fn parse_cpu_list(s: &str) -> Vec<usize> {
+/// Error returned by the strict Linux-style CPU-list parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpuListParseError {
+    Empty,
+    EmptyToken,
+    InvalidToken(String),
+    InvalidRange(String),
+    DescendingRange { start: usize, end: usize },
+    UnknownCore { core: usize },
+}
+
+impl std::fmt::Display for CpuListParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "CPU list is empty"),
+            Self::EmptyToken => write!(f, "CPU list contains an empty token"),
+            Self::InvalidToken(token) => write!(f, "invalid CPU token '{token}'"),
+            Self::InvalidRange(token) => write!(f, "invalid CPU range '{token}'"),
+            Self::DescendingRange { start, end } => {
+                write!(f, "invalid descending CPU range {start}-{end}")
+            }
+            Self::UnknownCore { core } => write!(f, "CPU {core} is not available"),
+        }
+    }
+}
+
+impl std::error::Error for CpuListParseError {}
+
+/// Parse a Linux-style CPU list string like "0-3,5,7-9" into sorted CPU IDs.
+///
+/// Ranges are inclusive. Unlike [`parse_cpu_list`], malformed input is rejected
+/// instead of silently ignored.
+pub fn parse_cpu_list_strict(s: &str) -> Result<Vec<usize>, CpuListParseError> {
     let s = s.trim();
     if s.is_empty() {
-        return Vec::new();
+        return Err(CpuListParseError::Empty);
     }
 
     let mut result = Vec::new();
     for part in s.split(',') {
         let part = part.trim();
+        if part.is_empty() {
+            return Err(CpuListParseError::EmptyToken);
+        }
         if let Some((start, end)) = part.split_once('-') {
-            if let (Ok(start), Ok(end)) =
-                (start.trim().parse::<usize>(), end.trim().parse::<usize>())
-            {
-                result.extend(start..=end);
+            if start.trim().is_empty() || end.trim().is_empty() {
+                return Err(CpuListParseError::InvalidRange(part.to_string()));
             }
-        } else if let Ok(cpu) = part.parse::<usize>() {
+            let start = start
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| CpuListParseError::InvalidRange(part.to_string()))?;
+            let end = end
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| CpuListParseError::InvalidRange(part.to_string()))?;
+            if start > end {
+                return Err(CpuListParseError::DescendingRange { start, end });
+            }
+            result.extend(start..=end);
+        } else {
+            let cpu = part
+                .parse::<usize>()
+                .map_err(|_| CpuListParseError::InvalidToken(part.to_string()))?;
             result.push(cpu);
         }
     }
     result.sort();
     result.dedup();
-    result
+    if result.is_empty() {
+        return Err(CpuListParseError::Empty);
+    }
+    Ok(result)
+}
+
+/// Parse a CPU list and reject any CPU outside `available_cores`.
+pub fn parse_cpu_list_for_pool(
+    s: &str,
+    available_cores: &[usize],
+) -> Result<Vec<usize>, CpuListParseError> {
+    let parsed = parse_cpu_list_strict(s)?;
+    let available: BTreeSet<usize> = available_cores.iter().copied().collect();
+    for core in &parsed {
+        if !available.contains(core) {
+            return Err(CpuListParseError::UnknownCore { core: *core });
+        }
+    }
+    Ok(parsed)
+}
+
+/// Parse a CPU list string like "0-3,5,7-9" into a sorted Vec of CPU IDs.
+///
+/// Legacy compatibility helper for callsites that intentionally treat invalid
+/// input as an empty list. New user-facing paths should use
+/// [`parse_cpu_list_strict`] or [`parse_cpu_list_for_pool`].
+pub fn parse_cpu_list(s: &str) -> Vec<usize> {
+    parse_cpu_list_strict(s).unwrap_or_default()
 }
 
 /// Read a single integer from a sysfs file.
@@ -268,6 +342,38 @@ mod tests {
     #[test]
     fn test_parse_cpu_list_dedup() {
         assert_eq!(parse_cpu_list("0-2,1-3"), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_parse_cpu_list_strict_rejects_invalid_input() {
+        assert!(matches!(
+            parse_cpu_list_strict(""),
+            Err(CpuListParseError::Empty)
+        ));
+        assert!(matches!(
+            parse_cpu_list_strict("1,,2"),
+            Err(CpuListParseError::EmptyToken)
+        ));
+        assert!(matches!(
+            parse_cpu_list_strict("4-1"),
+            Err(CpuListParseError::DescendingRange { start: 4, end: 1 })
+        ));
+        assert!(matches!(
+            parse_cpu_list_strict("abc"),
+            Err(CpuListParseError::InvalidToken(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_cpu_list_for_pool_rejects_unknown_core() {
+        assert_eq!(
+            parse_cpu_list_for_pool("1-3", &[1, 2, 3, 4]).expect("valid pool list"),
+            vec![1, 2, 3]
+        );
+        assert!(matches!(
+            parse_cpu_list_for_pool("1-3", &[1, 2]),
+            Err(CpuListParseError::UnknownCore { core: 3 })
+        ));
     }
 
     #[test]

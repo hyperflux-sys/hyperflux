@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::thread;
 
 use hyperflux_vmm::AttachedDirSpec;
 use hyperflux_vmm::VmNetConfig;
@@ -40,6 +41,9 @@ pub enum ApiCommand {
         guaranteed_cores: usize,
         #[serde(default)]
         spinning_vcpus: usize,
+        /// Optional Linux-style physical core set this VM may use.
+        #[serde(default)]
+        allowed_cores: Option<String>,
         /// Optional static guest network identity. Omitted means networking is
         /// disabled; set `mode = "packet"` for guest-owned TCP/IP.
         #[serde(default)]
@@ -86,6 +90,12 @@ pub enum ApiCommand {
         vm_id: usize,
         vcpu_id: usize,
         core_id: usize,
+    },
+    /// Set or clear a VM's allowed physical core set.
+    SetCoreSet {
+        vm_id: usize,
+        /// `Some("1-4,7")` applies a Linux-style set; `None` clears it.
+        allowed_cores: Option<String>,
     },
     /// Benchmark helper: deschedule and then schedule a vCPU without letting
     /// the normal dataplane policy loop interleave between the two operations.
@@ -174,9 +184,10 @@ impl ControlServer {
 
     /// Run the control server loop. This blocks forever.
     ///
-    /// Each client connection is handled sequentially (one command per
-    /// connection, like Caladan's control_add_client). This keeps the
-    /// implementation simple and avoids needing async I/O.
+    /// Each accepted client connection gets a small blocking handler thread.
+    /// The dataplane still serializes all VM state changes through `cmd_tx`,
+    /// but a long-lived client connection cannot starve unrelated `hf-ctl`
+    /// commands from being accepted.
     pub fn run(&self) -> std::io::Result<()> {
         // Check for an already-running Fluxion instance via pidfile
         let pidfile_path = self.socket_path.with_extension("pid");
@@ -230,9 +241,12 @@ impl ControlServer {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    if let Err(e) = self.handle_connection(stream) {
-                        warn!(error = %e, "Error handling client connection");
-                    }
+                    let cmd_tx = self.cmd_tx.clone();
+                    thread::spawn(move || {
+                        if let Err(e) = Self::handle_connection(stream, cmd_tx) {
+                            warn!(error = %e, "Error handling client connection");
+                        }
+                    });
                 }
                 Err(e) => {
                     error!(error = %e, "Error accepting connection");
@@ -246,7 +260,10 @@ impl ControlServer {
     /// Handle a single client connection.
     ///
     /// Protocol: client sends one JSON line, server responds with one JSON line.
-    fn handle_connection(&self, stream: std::os::unix::net::UnixStream) -> std::io::Result<()> {
+    fn handle_connection(
+        stream: std::os::unix::net::UnixStream,
+        cmd_tx: mpsc::Sender<InternalCommand>,
+    ) -> std::io::Result<()> {
         let reader = BufReader::new(&stream);
         let mut writer = &stream;
 
@@ -260,7 +277,7 @@ impl ControlServer {
             debug!(cmd = %line, "Received command");
 
             let response = match serde_json::from_str::<ApiCommand>(line) {
-                Ok(cmd) => self.dispatch_command(cmd),
+                Ok(cmd) => Self::dispatch_command(&cmd_tx, cmd),
                 Err(e) => ApiResponse::error(format!("Invalid JSON: {e}")),
             };
 
@@ -276,7 +293,7 @@ impl ControlServer {
     }
 
     /// Send a command to the dataplane and wait for a response.
-    fn dispatch_command(&self, cmd: ApiCommand) -> ApiResponse {
+    fn dispatch_command(cmd_tx: &mpsc::Sender<InternalCommand>, cmd: ApiCommand) -> ApiResponse {
         let (response_tx, response_rx) = mpsc::channel();
 
         let internal = InternalCommand {
@@ -284,7 +301,7 @@ impl ControlServer {
             response_tx,
         };
 
-        if self.cmd_tx.send(internal).is_err() {
+        if cmd_tx.send(internal).is_err() {
             return ApiResponse::error("Dataplane thread is not running");
         }
 
@@ -376,13 +393,27 @@ mod tests {
                 guaranteed_cores,
                 spinning_vcpus,
                 net,
+                allowed_cores,
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::LatencyCritical);
                 assert_eq!(guaranteed_cores, 1);
                 assert_eq!(spinning_vcpus, 0);
+                assert_eq!(allowed_cores, None);
                 assert!(net.is_none());
+            }
+            _ => panic!("Expected Create command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_create_command_with_allowed_cores() {
+        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"allowed_cores":"1-4,7"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Create { allowed_cores, .. } => {
+                assert_eq!(allowed_cores.as_deref(), Some("1-4,7"));
             }
             _ => panic!("Expected Create command"),
         }
@@ -555,6 +586,35 @@ mod tests {
         let json = r#"{"cmd":"shutdown"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         assert!(matches!(cmd, ApiCommand::Shutdown));
+    }
+
+    #[test]
+    fn test_parse_set_core_set_command() {
+        let json = r#"{"cmd":"set_core_set","vm_id":2,"allowed_cores":"2,3"}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::SetCoreSet {
+                vm_id,
+                allowed_cores,
+            } => {
+                assert_eq!(vm_id, 2);
+                assert_eq!(allowed_cores.as_deref(), Some("2,3"));
+            }
+            _ => panic!("Expected SetCoreSet command"),
+        }
+
+        let json = r#"{"cmd":"set_core_set","vm_id":2,"allowed_cores":null}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::SetCoreSet {
+                vm_id,
+                allowed_cores,
+            } => {
+                assert_eq!(vm_id, 2);
+                assert_eq!(allowed_cores, None);
+            }
+            _ => panic!("Expected SetCoreSet command"),
+        }
     }
 
     #[test]

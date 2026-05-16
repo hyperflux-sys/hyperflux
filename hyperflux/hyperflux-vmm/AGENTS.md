@@ -62,6 +62,8 @@ Multi-VM core reallocation policy engine (Caladan-style).
 - `Orchestrator::new(OrchestratorConfig)` - Create with configurable thresholds
 - `read_vm_metrics(vm_id, priority, control)` - Read metrics from a VM's control plane into `VmMetrics`, tagging it with the host-side priority class
 - `plan_reallocations(vm_metrics)` - Run one policy iteration: identify donors/needers, produce `ReallocationDecision`s
+- `plan_reallocations_with_constraints(vm_metrics, reserved_by_vm, allowed_by_vm)` - Same policy path with Fluxion-owned per-VM placement constraints; free-pool and donor grants only target cores allowed by the recipient VM.
+- `replace_reserved_cores(old_reserved, count, candidate_cores)` - Atomically reassign a VM's reserved-floor cores for live placement-constraint changes, rolling back the global reservation bitmap on failure.
 - `record_allocation(vm_id, vcpu_id, core_id)` - Track for hysteresis (with TTL expiry)
 
 **Policy parameters** (`OrchestratorConfig`):

@@ -31,7 +31,7 @@ use control::ControlServer;
 use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
 use hyperflux_common::telemetry::{FileSink, HarvestSink};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
-use topology::{Topology, parse_cpu_list, pin_thread_to_core};
+use topology::{Topology, parse_cpu_list_for_pool, pin_thread_to_core};
 
 /// Fluxion: HyperFlux IoKernel — manages VMs with microsecond-scale core reallocation
 #[derive(Parser, Debug)]
@@ -142,7 +142,17 @@ fn main() {
     info!(num_cpus = topo.cpus.len(), "CPU topology scanned");
 
     // 2. Parse allowed cores (if specified)
-    let allowed_cores: Option<Vec<usize>> = cli.allowed_cores.as_ref().map(|s| parse_cpu_list(s));
+    let online_cores: Vec<usize> = topo.cpus.keys().copied().collect();
+    let allowed_cores: Option<Vec<usize>> = match cli.allowed_cores.as_ref() {
+        Some(value) => match parse_cpu_list_for_pool(value, &online_cores) {
+            Ok(cores) => Some(cores),
+            Err(error) => {
+                eprintln!("fluxion: invalid --allowed-cores '{value}': {error}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
 
     // 3. Determine control, dataplane, and network-reactor cores
     let (ctrl_core, dp_core, net_core) = match (cli.control_core, cli.dataplane_core, cli.net_core)

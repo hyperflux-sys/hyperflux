@@ -29,7 +29,8 @@ Daemon entry point:
 Unix socket control server:
 - `ControlServer`: Listens on a Unix socket (default: `/var/run/fluxion.sock`)
 - Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
-- `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`, `Deschedule`, `Schedule`, `CoreAllocCycle`
+- Accepted connections are handled on per-client blocking threads so long-lived benchmark clients do not prevent separate `hf-ctl` commands from connecting; VM state mutation remains serialized through the dataplane `mpsc` command queue.
+- `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`, `Deschedule`, `Schedule`, `SetCoreSet`, `CoreAllocCycle`
 - `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
 - `Info.packet_service`, `Info.packet_vms`, `Info.runtime_deadlines`, and `Info.runtime_congestion` expose Packet counters, borrowed local-switch frames/bytes, RX batch sizes, external-copy counts, per-VM ring high-water marks, Packet doorbell/suppression counters, drops, invalid descriptors, coalesced RX/TX-space wake requests, active-vCPU wake suppression, zero-core wake demand, runtime timer wake enqueues, Packet RX/TX/timer congestion observations, fast-rewake counters, DPDK-facing byte counters, and optional per-VM guest Packet profile counters for the packet-net harness.
@@ -37,6 +38,8 @@ Unix socket control server:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `spinning_vcpus`: guest voluntary-yield spin floor, injected as `HYPERFLUX_SPINNING_VCPUS` only when nonzero
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)
+  - `allowed_cores`: optional Linux-style per-VM placement constraint (`"1-4,7"`); absent/cleared preserves unconstrained placement
+- `SetCoreSet` applies or clears a per-VM `allowed_cores` constraint on the dataplane thread, reassigning reservations before commit and parking/re-homing active vCPUs that are on now-disallowed cores.
 - `InternalCommand`: wraps `ApiCommand` + oneshot response channel for async dispatch to dataplane
 - Thread-safe via `mpsc` channel (control → dataplane)
 
@@ -70,7 +73,7 @@ Caladan-style dataplane polling loop:
 - Dual-path actuation:
   - kFlux path: stages generation-tagged grants through shared memory; `Activating(core)` reserves the physical core until `complete_gen` promotes the vCPU to `Active(core)`
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
-- VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`, plus benchmark-grade `cmd_deschedule`/`cmd_schedule`/`cmd_core_alloc_cycle` surfaces that wait for host-visible park/wake completion
+- VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`, `cmd_set_core_set`, plus benchmark-grade `cmd_deschedule`/`cmd_schedule`/`cmd_core_alloc_cycle` surfaces that wait for host-visible park/wake completion
 - `cmd_bench_metrics()` reports the canonical cold/warm comparison interval as active create work + host boot-prep work + guest boot work, and includes warm-path provenance so non-canonical warm samples can be bucketed separately
 - Emits coarse `allocation_snapshot` telemetry through the same unified sink as harvest events so colocation analysis can correlate LC latency and BE throughput with actual per-VM active-core residency over time
 - Scans Packet VMs' guest-owned `RuntimeDeadlineBlock` snapshots. A due deadline publishes `RuntimeProgressBlock` Packet timer progress; zero-core VMs are additionally converted into the same scheduler-owned external wake path as Packet RX. Future deadlines do not keep a vCPU active.
@@ -96,7 +99,7 @@ CPU topology scanner (sysfs):
 - `ht_sibling()`: finds hyperthreading sibling
 - `auto_select_cores_with_net()`: picks control + dataplane + net-reactor cores
 - `vm_cores_with_net()`: computes available VM cores (all except control + dataplane + net reactor)
-- `parse_cpu_list()`: parses "0-3,5,7-9" format
+- `parse_cpu_list_for_pool()`: strict Linux-style core-list parser for user-facing global/per-VM core sets; rejects malformed, empty, descending, and out-of-pool lists. `parse_cpu_list()` remains a legacy compatibility helper for sysfs-style best-effort parsing.
 - `pin_thread_to_core()`: wraps `sched_setaffinity`
 
 ## Dependencies

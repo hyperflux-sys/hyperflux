@@ -896,13 +896,21 @@ fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Opt
 }
 
 #[inline]
-fn pick_donor_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Option<usize> {
-    vm.vcpus
+fn pick_donor_vcpu_for_recipient(
+    donor: &VmMetrics,
+    excluded: &HashSet<usize>,
+    allowed_by_vm: &HashMap<usize, &FixedBitSet>,
+    recipient_vm_id: usize,
+) -> Option<(usize, usize)> {
+    donor
+        .vcpus
         .iter()
         .filter(|v| matches!(v.state, VcpuState::Active(_)))
         .filter(|v| !excluded.contains(&v.vcpu_id))
-        .min_by_key(|v| v.runqueue_depth)
-        .map(|v| v.vcpu_id)
+        .filter_map(|v| v.core_id.map(|core_id| (v, core_id)))
+        .filter(|(_, core_id)| core_allowed_for_vm(allowed_by_vm, recipient_vm_id, *core_id))
+        .min_by_key(|(v, _)| v.runqueue_depth)
+        .map(|(v, core_id)| (v.vcpu_id, core_id))
 }
 
 #[inline]
@@ -925,6 +933,31 @@ fn lc_fast_reclaim_recipient_target_met(
 #[inline]
 fn can_receive_with_grants(vm: &VmMetrics, extra_granted: usize, active_limit: usize) -> bool {
     vm.active_core_count + extra_granted < vm.num_vcpus.min(active_limit)
+}
+
+#[inline]
+fn can_receive_with_allowed(
+    vm: &VmMetrics,
+    extra_granted: usize,
+    active_limit: usize,
+    allowed_cores: Option<&FixedBitSet>,
+) -> bool {
+    let allowed_cap = allowed_cores
+        .map(|cores| cores.count_ones(..))
+        .unwrap_or(active_limit);
+    vm.active_core_count + extra_granted < vm.num_vcpus.min(active_limit).min(allowed_cap)
+}
+
+#[inline]
+fn core_allowed_for_vm(
+    allowed_by_vm: &HashMap<usize, &FixedBitSet>,
+    vm_id: usize,
+    core_id: usize,
+) -> bool {
+    match allowed_by_vm.get(&vm_id) {
+        Some(allowed) => core_id < allowed.len() && allowed.contains(core_id),
+        None => true,
+    }
 }
 
 #[inline]
@@ -1524,6 +1557,59 @@ impl Orchestrator {
         Ok(assigned)
     }
 
+    /// Atomically replace one VM's reservation bitmap with a new allocation.
+    ///
+    /// Used by live per-VM core-set updates: the VM's old reservations should
+    /// not block the new candidate scan, but if the new set cannot satisfy the
+    /// requested floor the global reservation bitmap must remain unchanged.
+    pub fn replace_reserved_cores(
+        &self,
+        old_reserved: &FixedBitSet,
+        count: usize,
+        candidate_cores: &[usize],
+    ) -> Result<FixedBitSet, ReservedCoresError> {
+        let mut global = self.ias_reserved_cores.borrow_mut();
+        let original = global.clone();
+        for core in old_reserved.ones() {
+            if core < global.len() {
+                global.remove(core);
+            }
+        }
+
+        let mut assigned = FixedBitSet::with_capacity(ReservedCoresError::CAPACITY);
+        if count == 0 {
+            return Ok(assigned);
+        }
+
+        let mut picks = Vec::with_capacity(count);
+        for &core in candidate_cores {
+            if core >= global.len() {
+                global.grow(core + 1);
+            }
+            if !global.contains(core) && !picks.contains(&core) {
+                picks.push(core);
+                if picks.len() == count {
+                    break;
+                }
+            }
+        }
+        if picks.len() < count {
+            *global = original;
+            return Err(ReservedCoresError::NotEnoughUnreserved {
+                requested: count,
+                available: picks.len(),
+            });
+        }
+        for core in picks {
+            global.insert(core);
+            if core >= assigned.len() {
+                assigned.grow(core + 1);
+            }
+            assigned.insert(core);
+        }
+        Ok(assigned)
+    }
+
     /// Release a VM's reserved bits back to the orchestrator-global bitmap,
     /// clearing each set bit of `vm_reserved` from
     /// [`Self::ias_reserved_cores`]. Mirrors the `bitmap_xor(ias_reserved_cores,
@@ -1595,6 +1681,18 @@ impl Orchestrator {
         &self,
         vm_metrics: &[VmMetrics],
         reserved_by_vm: &HashMap<usize, &FixedBitSet>,
+    ) -> Vec<ReallocationDecision> {
+        self.plan_reallocations_with_constraints(vm_metrics, reserved_by_vm, &HashMap::new())
+    }
+
+    /// Identical to [`Self::plan_reallocations_with_reserved`] but also
+    /// applies per-VM allowed-core placement constraints. A VM absent from
+    /// `allowed_by_vm` is unconstrained and may receive any free/donor core.
+    pub fn plan_reallocations_with_constraints(
+        &self,
+        vm_metrics: &[VmMetrics],
+        reserved_by_vm: &HashMap<usize, &FixedBitSet>,
+        allowed_by_vm: &HashMap<usize, &FixedBitSet>,
     ) -> Vec<ReallocationDecision> {
         let mut decisions = Vec::new();
         let now = Instant::now();
@@ -1679,6 +1777,12 @@ impl Orchestrator {
                         .map(|s| s.len())
                         .unwrap_or(0);
                     self.is_lc_congested_effective(vm, granted)
+                        && can_receive_with_allowed(
+                            vm,
+                            granted,
+                            active_limit,
+                            allowed_by_vm.get(&vm.vm_id).copied(),
+                        )
                         && has_dormant_vcpu_with_grants(vm, &consumed_dormant)
                 });
                 if lc_candidate_exists {
@@ -1696,6 +1800,12 @@ impl Orchestrator {
                                 self.config.queue_delay_grant_threshold_ns,
                                 signal,
                             ) && can_receive_with_grants(vm, granted, active_limit)
+                                && can_receive_with_allowed(
+                                    vm,
+                                    granted,
+                                    active_limit,
+                                    allowed_by_vm.get(&vm.vm_id).copied(),
+                                )
                                 && has_dormant_vcpu_with_grants(vm, &consumed_dormant)
                         })
                         .count() as u64;
@@ -1721,12 +1831,18 @@ impl Orchestrator {
                             )
                         }
                     })
+                    .filter(|vm| core_allowed_for_vm(allowed_by_vm, vm.vm_id, core))
                     .filter(|vm| {
                         let granted = consumed_dormant
                             .get(&vm.vm_id)
                             .map(|s| s.len())
                             .unwrap_or(0);
-                        can_receive_with_grants(vm, granted, active_limit)
+                        can_receive_with_allowed(
+                            vm,
+                            granted,
+                            active_limit,
+                            allowed_by_vm.get(&vm.vm_id).copied(),
+                        )
                     })
                     .filter(|vm| {
                         let consumed = consumed_dormant.get(&vm.vm_id).unwrap_or(&empty_consumed);
@@ -1819,23 +1935,14 @@ impl Orchestrator {
                 }
 
                 // Check hysteresis: don't preempt recently assigned cores
-                let donor_vcpu = match donor.pick_donor_vcpu() {
-                    Some(v) => v,
-                    None => {
-                        donor_idx += 1;
-                        continue;
-                    }
-                };
-
-                // Safely find the vCPU by ID (vcpu_id may not equal Vec index)
-                let core_id = match donor.vcpus.iter().find(|v| v.vcpu_id == donor_vcpu) {
-                    Some(v) => match v.core_id {
-                        Some(c) => c,
-                        None => {
-                            donor_idx += 1;
-                            continue;
-                        }
-                    },
+                let empty_taken = HashSet::new();
+                let (donor_vcpu, core_id) = match pick_donor_vcpu_for_recipient(
+                    donor,
+                    &empty_taken,
+                    allowed_by_vm,
+                    needer.vm_id,
+                ) {
+                    Some(pick) => pick,
                     None => {
                         donor_idx += 1;
                         continue;
@@ -1859,7 +1966,12 @@ impl Orchestrator {
                 };
 
                 // Check max cores constraint for recipient
-                if !can_receive_with_grants(needer, granted, self.config.active_core_limit) {
+                if !can_receive_with_allowed(
+                    needer,
+                    granted,
+                    self.config.active_core_limit,
+                    allowed_by_vm.get(&needer.vm_id).copied(),
+                ) {
                     continue;
                 }
 
@@ -1919,7 +2031,12 @@ impl Orchestrator {
                 if pool_granted_by_vm.contains_key(&needer.vm_id) && !congested_lc {
                     break;
                 }
-                if !can_receive_with_grants(needer, granted, self.config.active_core_limit) {
+                if !can_receive_with_allowed(
+                    needer,
+                    granted,
+                    self.config.active_core_limit,
+                    allowed_by_vm.get(&needer.vm_id).copied(),
+                ) {
                     break;
                 }
                 let empty_consumed = HashSet::new();
@@ -1996,15 +2113,12 @@ impl Orchestrator {
                                 continue;
                             }
                         }
-                        let Some(donor_vcpu) = pick_donor_vcpu_excluding(donor, taken) else {
-                            continue;
-                        };
-                        let Some(core_id) = donor
-                            .vcpus
-                            .iter()
-                            .find(|v| v.vcpu_id == donor_vcpu)
-                            .and_then(|v| v.core_id)
-                        else {
+                        let Some((donor_vcpu, core_id)) = pick_donor_vcpu_for_recipient(
+                            donor,
+                            taken,
+                            allowed_by_vm,
+                            needer.vm_id,
+                        ) else {
                             continue;
                         };
                         if !self.core_meets_min_hold_time(core_id, now) {
@@ -2150,6 +2264,21 @@ mod tests {
             steal_count: 0,
             queue_delay_ns_oldest: inactive_delay,
         }
+    }
+
+    fn fixed_bitset(cores: &[usize]) -> FixedBitSet {
+        let mut bits = FixedBitSet::with_capacity(
+            cores
+                .iter()
+                .copied()
+                .max()
+                .map(|core| core + 1)
+                .unwrap_or(0),
+        );
+        for &core in cores {
+            bits.grow_and_insert(core);
+        }
+        bits
     }
 
     #[test]
@@ -2326,6 +2455,77 @@ mod tests {
 
         let decisions = orch.plan_reallocations(&[donor, needer]);
         assert_eq!(decisions.len(), 0, "Should not exceed active_core_limit");
+    }
+
+    #[test]
+    fn test_pool_allocation_skips_disallowed_core() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(10);
+        orch.return_core_to_pool(11);
+
+        let needer = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 1, 50_000, 1), make_dormant_vcpu(1)],
+        );
+        let allowed = fixed_bitset(&[1, 11]);
+        let allowed_by_vm = HashMap::from([(0, &allowed)]);
+
+        let decisions =
+            orch.plan_reallocations_with_constraints(&[needer], &HashMap::new(), &allowed_by_vm);
+
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].from_pool);
+        assert_eq!(decisions[0].core_id, 11);
+    }
+
+    #[test]
+    fn test_donor_transfer_skips_disallowed_donor_core() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![
+                make_active_vcpu(0, 10, 100, 0),
+                make_active_vcpu(1, 11, 200, 5),
+            ],
+        );
+        let needer = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            2,
+            vec![make_active_vcpu(0, 12, 50_000, 5), make_dormant_vcpu(1)],
+        );
+        let allowed = fixed_bitset(&[11, 12]);
+        let allowed_by_vm = HashMap::from([(1, &allowed)]);
+
+        let decisions = orch.plan_reallocations_with_constraints(
+            &[donor, needer],
+            &HashMap::new(),
+            &allowed_by_vm,
+        );
+
+        assert_eq!(decisions.len(), 1);
+        assert!(!decisions[0].from_pool);
+        assert_eq!(decisions[0].core_id, 11);
+        assert_eq!(decisions[0].donor_vcpu, 1);
     }
 
     #[test]

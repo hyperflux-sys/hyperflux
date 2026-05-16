@@ -146,6 +146,7 @@ fn warmup_grace_blocks_boot_harvests() {
         priority: VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(lc.success, "Create LC VM failed: {:?}", lc.message);
@@ -156,6 +157,7 @@ fn warmup_grace_blocks_boot_harvests() {
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(donor.success, "Create donor VM failed: {:?}", donor.message);

@@ -93,6 +93,9 @@ pub struct VmInfo {
     pub guaranteed_cores: usize,
     pub spinning_vcpus: usize,
     pub max_cores: usize,
+    pub effective_max_cores: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_cores: Option<Vec<usize>>,
     pub num_vcpus: usize,
     pub memory_mb: usize,
     pub elf_path: Option<String>,
@@ -335,6 +338,12 @@ pub struct ManagedVm {
     /// [`RESERVED_CORES_CAPACITY`] so per-tick bitwise intersections against
     /// `free_core_pool` are a constant-time AND over a single cache line.
     pub(crate) reserved_cores: FixedBitSet,
+    /// Optional per-VM placement constraint over physical core IDs.
+    ///
+    /// `None` preserves the historical behavior: Fluxion may place this VM on
+    /// any core in the daemon-wide VM core pool. `Some(bits)` caps all future
+    /// active placement to the set bits.
+    pub(crate) allowed_cores: Option<FixedBitSet>,
 }
 
 impl ManagedVm {
@@ -524,6 +533,7 @@ impl ManagedVm {
             // Pre-sized to `RESERVED_CORES_CAPACITY` so the attach
             // path can `insert` without a grow.
             reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
+            allowed_cores: None,
         })
     }
 
@@ -597,6 +607,7 @@ impl ManagedVm {
             // Attach-time reservation is orchestrator-driven;
             // warm reattaches start with an empty set just like cold ones.
             reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
+            allowed_cores: None,
         })
     }
 
@@ -2007,6 +2018,8 @@ impl ManagedVm {
             guaranteed_cores: self.scheduling.guaranteed_cores,
             spinning_vcpus: self.config.spinning_vcpus,
             max_cores: self.config.num_vcpus,
+            effective_max_cores: self.effective_max_cores(),
+            allowed_cores: self.allowed_core_list(),
             num_vcpus: self.config.num_vcpus,
             memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
             elf_path: self.elf_path.clone(),
@@ -2026,6 +2039,28 @@ impl ManagedVm {
 
     pub fn scheduling(&self) -> VmSchedulingConfig {
         self.scheduling
+    }
+
+    pub(crate) fn allows_core(&self, core_id: usize) -> bool {
+        match self.allowed_cores.as_ref() {
+            Some(allowed) => core_id < allowed.len() && allowed.contains(core_id),
+            None => true,
+        }
+    }
+
+    pub(crate) fn allowed_core_list(&self) -> Option<Vec<usize>> {
+        self.allowed_cores
+            .as_ref()
+            .map(|allowed| allowed.ones().collect())
+    }
+
+    pub(crate) fn effective_max_cores(&self) -> usize {
+        let placement_cap = self
+            .allowed_cores
+            .as_ref()
+            .map(|allowed| allowed.count_ones(..))
+            .unwrap_or(self.config.num_vcpus);
+        self.config.num_vcpus.min(placement_cap)
     }
 
     #[cfg(any(test, feature = "testing"))]

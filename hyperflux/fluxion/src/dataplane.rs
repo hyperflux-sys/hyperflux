@@ -36,8 +36,9 @@ use tracing::{debug, error, info, warn};
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 #[cfg(feature = "dpdk-net")]
 use crate::dpdk::{DPDK_BURST, DpdkBackend};
-use crate::managed_vm::{ManagedVm, VmFaultInfo, VmId, VmStatus};
+use crate::managed_vm::{ManagedVm, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmStatus};
 use crate::packet_service::PacketService;
+use crate::topology::parse_cpu_list_for_pool;
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
 
 fn format_ipv4(addr: u32) -> String {
@@ -1054,9 +1055,16 @@ impl Dataplane {
                         .map(|vm| (vm.id, &vm.reserved_cores))
                         .collect();
                     // ias_*_poll analog (Caladan: ias.c:651-657).
-                    let decisions = self
-                        .orchestrator
-                        .plan_reallocations_with_reserved(&metrics, &reserved_by_vm);
+                    let allowed_by_vm: HashMap<usize, &FixedBitSet> = self
+                        .vms
+                        .iter()
+                        .filter_map(|vm| vm.allowed_cores.as_ref().map(|cores| (vm.id, cores)))
+                        .collect();
+                    let decisions = self.orchestrator.plan_reallocations_with_constraints(
+                        &metrics,
+                        &reserved_by_vm,
+                        &allowed_by_vm,
+                    );
 
                     for decision in &decisions {
                         self.actuate(decision);
@@ -1187,6 +1195,7 @@ impl Dataplane {
                 priority,
                 guaranteed_cores,
                 spinning_vcpus,
+                allowed_cores,
                 net,
             } => self.cmd_create(
                 max_cores,
@@ -1194,6 +1203,7 @@ impl Dataplane {
                 priority,
                 guaranteed_cores,
                 spinning_vcpus,
+                allowed_cores,
                 net,
             ),
             ApiCommand::Boot {
@@ -1219,6 +1229,10 @@ impl Dataplane {
                 vcpu_id,
                 core_id,
             } => self.cmd_schedule(vm_id, vcpu_id, core_id),
+            ApiCommand::SetCoreSet {
+                vm_id,
+                allowed_cores,
+            } => self.cmd_set_core_set(vm_id, allowed_cores),
             ApiCommand::CoreAllocCycle {
                 vm_id,
                 vcpu_id,
@@ -1235,6 +1249,85 @@ impl Dataplane {
         ApiResponse::ok("shutdown requested")
     }
 
+    fn bitset_from_cores(cores: &[usize]) -> FixedBitSet {
+        let capacity = cores
+            .iter()
+            .copied()
+            .max()
+            .map(|core| core + 1)
+            .unwrap_or(0)
+            .max(RESERVED_CORES_CAPACITY);
+        let mut bits = FixedBitSet::with_capacity(capacity);
+        for &core in cores {
+            bits.grow_and_insert(core);
+        }
+        bits
+    }
+
+    fn parse_allowed_cores_spec(
+        &self,
+        allowed_cores: Option<&str>,
+    ) -> Result<Option<FixedBitSet>, String> {
+        let Some(spec) = allowed_cores else {
+            return Ok(None);
+        };
+        let cores = parse_cpu_list_for_pool(spec, &self.vm_cores)
+            .map_err(|error| format!("invalid allowed_cores '{spec}': {error}"))?;
+        Ok(Some(Self::bitset_from_cores(&cores)))
+    }
+
+    fn candidate_cores_for_allowed(&self, allowed_cores: Option<&FixedBitSet>) -> Vec<usize> {
+        self.vm_cores
+            .iter()
+            .copied()
+            .filter(|core| {
+                allowed_cores
+                    .map(|allowed| *core < allowed.len() && allowed.contains(*core))
+                    .unwrap_or(true)
+            })
+            .collect()
+    }
+
+    fn effective_max_cores_for(
+        &self,
+        num_vcpus: usize,
+        allowed_cores: Option<&FixedBitSet>,
+    ) -> usize {
+        let placement_cap = allowed_cores
+            .map(|allowed| allowed.count_ones(..))
+            .unwrap_or(self.vm_cores.len());
+        num_vcpus.min(self.vm_cores.len()).min(placement_cap)
+    }
+
+    fn core_set_warnings(
+        num_vcpus: usize,
+        spinning_vcpus: usize,
+        allowed_cores: Option<&FixedBitSet>,
+        effective_max_cores: usize,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(allowed) = allowed_cores {
+            let allowed_count = allowed.count_ones(..);
+            if allowed_count < num_vcpus {
+                warnings.push(format!(
+                    "allowed_cores contains {allowed_count} cores, so this VM can have at most \
+                     {effective_max_cores} active vCPUs while max_cores is {num_vcpus}"
+                ));
+            }
+        }
+        if spinning_vcpus > effective_max_cores {
+            warnings.push(format!(
+                "spinning_vcpus ({spinning_vcpus}) exceeds effective_max_cores \
+                 ({effective_max_cores}); the guest spin floor may exceed host-placeable capacity"
+            ));
+        }
+        warnings
+    }
+
+    fn allowed_core_list(allowed_cores: Option<&FixedBitSet>) -> Option<Vec<usize>> {
+        allowed_cores.map(|allowed| allowed.ones().collect())
+    }
+
     #[doc(hidden)]
     pub fn cmd_create(
         &mut self,
@@ -1243,6 +1336,7 @@ impl Dataplane {
         priority: VmPriorityClass,
         guaranteed_cores: usize,
         spinning_vcpus: usize,
+        allowed_cores: Option<String>,
         net: Option<hyperflux_vmm::VmNetConfig>,
     ) -> ApiResponse {
         if num_vcpus > self.max_vcpus_per_vm {
@@ -1254,6 +1348,24 @@ impl Dataplane {
                 MAX_SUPPORTED_VCPUS,
             ));
         }
+
+        let allowed_cores = match self.parse_allowed_cores_spec(allowed_cores.as_deref()) {
+            Ok(allowed_cores) => allowed_cores,
+            Err(message) => return ApiResponse::error(message),
+        };
+        let effective_max_cores = self.effective_max_cores_for(num_vcpus, allowed_cores.as_ref());
+        if guaranteed_cores > effective_max_cores {
+            return ApiResponse::error(format!(
+                "guaranteed_cores ({guaranteed_cores}) exceeds effective_max_cores \
+                 ({effective_max_cores}) under the requested core-set constraint"
+            ));
+        }
+        let warnings = Self::core_set_warnings(
+            num_vcpus,
+            spinning_vcpus,
+            allowed_cores.as_ref(),
+            effective_max_cores,
+        );
 
         let scheduling = match Self::normalize_scheduling_config(num_vcpus, guaranteed_cores) {
             Ok(scheduling) => scheduling,
@@ -1286,9 +1398,10 @@ impl Dataplane {
         // `-ENOENT` failure aborts attach with no side-effects. On VM
         // construction failure we release these back to the pool (see the
         // error branches below).
+        let reservation_candidates = self.candidate_cores_for_allowed(allowed_cores.as_ref());
         let reserved_cores = match self
             .orchestrator
-            .acquire_reserved_cores(scheduling.guaranteed_cores, &self.vm_cores)
+            .acquire_reserved_cores(scheduling.guaranteed_cores, &reservation_candidates)
         {
             Ok(bits) => bits,
             Err(e) => {
@@ -1297,6 +1410,7 @@ impl Dataplane {
                 return ApiResponse::error(format!("Failed to create VM: {e}"));
             }
         };
+        let allowed_core_list = Self::allowed_core_list(allowed_cores.as_ref());
 
         if let Some(shell) = self.warm_pool.acquire(config.memory_size, config.num_vcpus) {
             let warm_watermark_bytes = shell.warm_watermark;
@@ -1321,6 +1435,7 @@ impl Dataplane {
                     // (it always does on Ok, but `reserved_cores` is still
                     // live for symmetry with the warm-error fall-through).
                     vm.reserved_cores = reserved_cores.clone();
+                    vm.allowed_cores = allowed_cores.clone();
                     self.vms.push(vm);
                     self.next_vm_id += 1;
                     info!(
@@ -1341,6 +1456,9 @@ impl Dataplane {
                             "num_vcpus": num_vcpus,
                             "guaranteed_cores": scheduling.guaranteed_cores,
                             "spinning_vcpus": spinning_vcpus,
+                            "effective_max_cores": effective_max_cores,
+                            "allowed_cores": allowed_core_list,
+                            "warnings": warnings,
                             "warm": true,
                         }),
                     );
@@ -1366,6 +1484,7 @@ impl Dataplane {
                 // consumer on the cold path; the warm branch above already
                 // handled its own clone+assign.
                 vm.reserved_cores = reserved_cores;
+                vm.allowed_cores = allowed_cores;
                 self.vms.push(vm);
                 self.next_vm_id += 1;
                 info!(
@@ -1385,6 +1504,9 @@ impl Dataplane {
                         "num_vcpus": num_vcpus,
                         "guaranteed_cores": scheduling.guaranteed_cores,
                         "spinning_vcpus": spinning_vcpus,
+                        "effective_max_cores": effective_max_cores,
+                        "allowed_cores": allowed_core_list,
+                        "warnings": warnings,
                     }),
                 )
             }
@@ -1397,6 +1519,146 @@ impl Dataplane {
                 ApiResponse::error(format!("Failed to create VM: {e}"))
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn cmd_set_core_set(&mut self, vm_id: VmId, allowed_cores: Option<String>) -> ApiResponse {
+        let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
+            Some(idx) => idx,
+            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        };
+
+        if self.vms[vm_idx].status == VmStatus::Faulted {
+            return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
+        }
+
+        let new_allowed = match self.parse_allowed_cores_spec(allowed_cores.as_deref()) {
+            Ok(allowed_cores) => allowed_cores,
+            Err(message) => return ApiResponse::error(message),
+        };
+        let num_vcpus = self.vms[vm_idx].config.num_vcpus;
+        let spinning_vcpus = self.vms[vm_idx].config.spinning_vcpus;
+        let guaranteed_cores = self.vms[vm_idx].scheduling().guaranteed_cores;
+        let effective_max_cores = self.effective_max_cores_for(num_vcpus, new_allowed.as_ref());
+        if guaranteed_cores > effective_max_cores {
+            return ApiResponse::error(format!(
+                "guaranteed_cores ({guaranteed_cores}) exceeds effective_max_cores \
+                 ({effective_max_cores}) under the requested core-set constraint"
+            ));
+        }
+
+        let reservation_candidates = self.candidate_cores_for_allowed(new_allowed.as_ref());
+        let old_reserved = self.vms[vm_idx].reserved_cores.clone();
+        let new_reserved = match self.orchestrator.replace_reserved_cores(
+            &old_reserved,
+            guaranteed_cores,
+            &reservation_candidates,
+        ) {
+            Ok(bits) => bits,
+            Err(e) => {
+                error!(
+                    vm_id,
+                    error = %e,
+                    guaranteed_cores,
+                    "Failed to replace reserved cores for VM core-set update"
+                );
+                return ApiResponse::error(format!("Failed to update VM {vm_id} core set: {e}"));
+            }
+        };
+
+        let allowed_core_list = Self::allowed_core_list(new_allowed.as_ref());
+        let mut warnings = Self::core_set_warnings(
+            num_vcpus,
+            spinning_vcpus,
+            new_allowed.as_ref(),
+            effective_max_cores,
+        );
+
+        self.vms[vm_idx].reserved_cores = new_reserved;
+        self.vms[vm_idx].allowed_cores = new_allowed;
+        let (parked_disallowed_vcpus, rehomed_vcpus) =
+            self.converge_vm_to_allowed_core_set(vm_idx, &mut warnings);
+
+        ApiResponse::ok_with_data(
+            format!("Updated VM {vm_id} core set"),
+            serde_json::json!({
+                "vm_id": vm_id,
+                "allowed_cores": allowed_core_list,
+                "effective_max_cores": effective_max_cores,
+                "parked_disallowed_vcpus": parked_disallowed_vcpus,
+                "rehomed_vcpus": rehomed_vcpus,
+                "warnings": warnings,
+            }),
+        )
+    }
+
+    fn converge_vm_to_allowed_core_set(
+        &mut self,
+        vm_idx: usize,
+        warnings: &mut Vec<String>,
+    ) -> (usize, usize) {
+        let vm_id = self.vms[vm_idx].id;
+        let mut active_off_set = Vec::new();
+        for vcpu_id in 0..self.vms[vm_idx].control.num_vcpus() {
+            match self.vms[vm_idx].control.vcpu_state(vcpu_id) {
+                VcpuState::Active(core_id) if !self.vms[vm_idx].allows_core(core_id) => {
+                    active_off_set.push((vcpu_id, core_id));
+                }
+                VcpuState::Activating(core_id) | VcpuState::Parking(core_id)
+                    if !self.vms[vm_idx].allows_core(core_id) =>
+                {
+                    warnings.push(format!(
+                        "VM {vm_id} vCPU {vcpu_id} is in a transitional state on disallowed \
+                         core {core_id}; it will converge on the next scheduler boundary"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let mut parked = Vec::new();
+        for (vcpu_id, core_id) in active_off_set {
+            if !self.request_forced_park_with_yield_retry(vm_idx, vcpu_id, core_id) {
+                warnings.push(format!(
+                    "failed to request park for VM {vm_id} vCPU {vcpu_id} on disallowed core \
+                     {core_id}"
+                ));
+                continue;
+            }
+            match self.wait_for_park_ack(vm_idx, vcpu_id) {
+                Ok(()) => parked.push(vcpu_id),
+                Err(error) => {
+                    self.interrupt_vcpu(vm_idx, vcpu_id);
+                    warnings.push(format!(
+                        "timed out parking VM {vm_id} vCPU {vcpu_id} off disallowed core \
+                         {core_id}: {error:?}"
+                    ));
+                }
+            }
+        }
+
+        self.rebuild_free_core_pool();
+        let parked_count = parked.len();
+        let mut rehomed = 0usize;
+        for vcpu_id in parked {
+            let Some(core_id) = self.find_free_core_for_vm(vm_idx) else {
+                warnings.push(format!(
+                    "VM {vm_id} vCPU {vcpu_id} was parked because no free allowed core is \
+                     currently available"
+                ));
+                continue;
+            };
+            if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+                self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+                rehomed += 1;
+            } else {
+                warnings.push(format!(
+                    "failed to rehome VM {vm_id} vCPU {vcpu_id} onto allowed core {core_id}"
+                ));
+            }
+        }
+        self.rebuild_free_core_pool();
+        (parked_count, rehomed)
     }
 
     fn normalize_scheduling_config(
@@ -1699,6 +1961,7 @@ impl Dataplane {
 
         self.unregister_vm_network(vm_id);
         let mut vm = self.vms.remove(pos);
+        self.orchestrator.release_reserved_cores(&vm.reserved_cores);
         vm.wait_shutdown();
 
         // Return the shell to the warm pool if this VM came from one.
@@ -1713,7 +1976,16 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cmd_list(&self) -> ApiResponse {
-        let vms: Vec<_> = self.vms.iter().map(|vm| vm.info()).collect();
+        let vms: Vec<_> = self
+            .vms
+            .iter()
+            .map(|vm| {
+                let mut info = vm.info();
+                info.effective_max_cores =
+                    self.effective_max_cores_for(vm.config.num_vcpus, vm.allowed_cores.as_ref());
+                info
+            })
+            .collect();
         ApiResponse::ok_with_data(
             format!("{} VM(s)", vms.len()),
             serde_json::to_value(&vms).unwrap_or_default(),
@@ -3152,7 +3424,9 @@ impl Dataplane {
                     .get(&(metric.vm_id, lane))
                     .copied();
                 let core = if let Some(core) = last_core {
-                    if self.orchestrator.try_take_specific_core_from_pool(core) {
+                    if self.vms[vm_idx].allows_core(core)
+                        && self.orchestrator.try_take_specific_core_from_pool(core)
+                    {
                         Some(core)
                     } else {
                         self.runtime_congestion_stats
@@ -3160,10 +3434,10 @@ impl Dataplane {
                             .runtime_congestion_stats
                             .packet_parked_executor_busy_wake_missed_core_busy
                             .saturating_add(1);
-                        self.find_free_core()
+                        self.find_free_core_for_vm(vm_idx)
                     }
                 } else {
-                    self.find_free_core()
+                    self.find_free_core_for_vm(vm_idx)
                 };
 
                 let Some(core) = core else {
@@ -3247,9 +3521,10 @@ impl Dataplane {
                     continue;
                 }
 
-                if !self
-                    .orchestrator
-                    .try_take_specific_core_from_pool(recent.core_id)
+                if !self.vms[vm_idx].allows_core(recent.core_id)
+                    || !self
+                        .orchestrator
+                        .try_take_specific_core_from_pool(recent.core_id)
                 {
                     self.runtime_congestion_stats.fast_rewake_missed_core_busy = self
                         .runtime_congestion_stats
@@ -3324,7 +3599,7 @@ impl Dataplane {
                 continue;
             };
 
-            let Some(core) = self.find_free_core() else {
+            let Some(core) = self.find_free_core_for_vm(vm_idx) else {
                 continue;
             };
 
@@ -3391,6 +3666,10 @@ impl Dataplane {
         if self.vms[recipient_idx].status == VmStatus::Faulted
             || self.vm_has_pending_restore(decision.recipient_vm)
         {
+            return;
+        }
+        if !self.vms[recipient_idx].allows_core(decision.core_id) {
+            self.orchestrator.return_core_to_pool(decision.core_id);
             return;
         }
 
@@ -3467,6 +3746,15 @@ impl Dataplane {
             Some(i) => i,
             None => return,
         };
+        if !self.vms[recipient_idx].allows_core(decision.core_id) {
+            warn!(
+                recipient_vm = decision.recipient_vm,
+                recipient_vcpu = decision.recipient_vcpu,
+                core_id = decision.core_id,
+                "skipping stale reallocation decision outside recipient allowed_cores"
+            );
+            return;
+        }
 
         // Begin harvest-event context. From here, every early
         // return must emit a failure event so every harvest attempt is recorded.
@@ -3782,12 +4070,6 @@ impl Dataplane {
                 None => continue,
             };
 
-            // Find a free core from the VM core pool
-            let core = match self.find_free_core() {
-                Some(c) => c,
-                None => continue,
-            };
-
             // Directly activate without going through plan_reallocations
             if let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_metrics.vm_id) {
                 if self.vms[vm_idx].status == VmStatus::Faulted
@@ -3795,6 +4077,12 @@ impl Dataplane {
                 {
                     continue;
                 }
+                // Find a free core from the VM core pool that satisfies this
+                // VM's placement constraint.
+                let core = match self.find_free_core_for_vm(vm_idx) {
+                    Some(c) => c,
+                    None => continue,
+                };
                 if self.wake_vcpu(vm_idx, inactive_vcpu, core) {
                     // Record for hysteresis so plan_reallocations doesn't immediately
                     // preempt the newly woken core on this same cycle.
@@ -3902,6 +4190,15 @@ impl Dataplane {
     /// assigned to it.
     #[doc(hidden)]
     pub fn find_free_core(&mut self) -> Option<usize> {
+        self.find_free_core_for_allowed(None)
+    }
+
+    fn find_free_core_for_vm(&mut self, vm_idx: usize) -> Option<usize> {
+        let allowed_cores = self.vms[vm_idx].allowed_cores.clone();
+        self.find_free_core_for_allowed(allowed_cores.as_ref())
+    }
+
+    fn find_free_core_for_allowed(&mut self, allowed_cores: Option<&FixedBitSet>) -> Option<usize> {
         self.prune_kflux_core_backoff();
         let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
@@ -3919,6 +4216,12 @@ impl Dataplane {
 
         let cores = self.vm_cores.clone();
         for core in cores {
+            if allowed_cores
+                .map(|allowed| core >= allowed.len() || !allowed.contains(core))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if assigned.contains(&core)
                 || reserved.contains(&core)
                 || pending_kflux_cores.contains(&core)
@@ -3961,6 +4264,11 @@ impl Dataplane {
         if !self.vm_cores.contains(&core_id) {
             return ApiResponse::error(format!("Core {core_id} is not in the VM core pool"));
         }
+        if !self.vms[vm_idx].allows_core(core_id) {
+            return ApiResponse::error(format!(
+                "Core {core_id} is outside VM {vm_id}'s allowed_cores constraint"
+            ));
+        }
         if self.reserved_restore_cores().contains(&core_id) {
             return ApiResponse::error(format!(
                 "Core {core_id} is reserved for pending donor restore"
@@ -4001,6 +4309,11 @@ impl Dataplane {
 
         if !self.vm_cores.contains(&core_id) {
             return ApiResponse::error(format!("Core {core_id} is not in the VM core pool"));
+        }
+        if !self.vms[vm_idx].allows_core(core_id) {
+            return ApiResponse::error(format!(
+                "Core {core_id} is outside VM {vm_id}'s allowed_cores constraint"
+            ));
         }
         if self.reserved_restore_cores().contains(&core_id) {
             return ApiResponse::error(format!(
@@ -4346,6 +4659,16 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn wake_vcpu(&mut self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        if !self.vms[vm_idx].allows_core(core_id) {
+            debug!(
+                vm_id = self.vms[vm_idx].id,
+                vcpu_id,
+                core_id,
+                "wake rejected because core is outside VM allowed_cores constraint"
+            );
+            return false;
+        }
+
         if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
             debug!(
                 vm_id = self.vms[vm_idx].id,
@@ -4790,12 +5113,24 @@ impl Dataplane {
                 continue;
             }
 
-            if self.wake_vcpu(vm_idx, pending.vcpu_id, pending.preferred_core) {
+            let restore_core = if self.vms[vm_idx].allows_core(pending.preferred_core) {
+                Some(pending.preferred_core)
+            } else {
+                self.find_free_core_for_vm(vm_idx)
+            };
+
+            let Some(restore_core) = restore_core else {
+                self.pending_donor_restores[idx].attempts += 1;
+                idx += 1;
+                continue;
+            };
+
+            if self.wake_vcpu(vm_idx, pending.vcpu_id, restore_core) {
                 self.donor_restore_stats.recovered_total += 1;
                 info!(
                     vm_id = pending.vm_id,
                     vcpu_id = pending.vcpu_id,
-                    core_id = pending.preferred_core,
+                    core_id = restore_core,
                     attempts = pending.attempts + 1,
                     "Pending donor restore recovered"
                 );

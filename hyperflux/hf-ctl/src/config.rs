@@ -34,6 +34,8 @@ pub struct VmSpec {
     #[serde(default)]
     pub spinning_vcpus: usize,
     #[serde(default)]
+    pub allowed_cores: Option<String>,
+    #[serde(default)]
     pub attached_dirs: Vec<AttachedDirSpec>,
     #[serde(default)]
     pub net: Option<NetSpec>,
@@ -182,6 +184,7 @@ pub fn merge_cli_overrides(
     priority: Option<&str>,
     guaranteed_cores: Option<usize>,
     spinning_vcpus: Option<usize>,
+    allowed_cores: Option<String>,
     attached_dirs: Option<Vec<AttachedDirSpec>>,
     net: Option<NetSpec>,
 ) {
@@ -206,6 +209,9 @@ pub fn merge_cli_overrides(
     if let Some(spin) = spinning_vcpus {
         spec.spinning_vcpus = spin;
     }
+    if let Some(cores) = allowed_cores {
+        spec.allowed_cores = Some(cores);
+    }
     if let Some(dirs) = attached_dirs {
         spec.attached_dirs = dirs;
     }
@@ -228,6 +234,7 @@ env = [["MODE", "bench"]]
 priority = "latency-critical"
 guaranteed_cores = 1
 spinning_vcpus = 2
+allowed_cores = "1-4,7"
 "#;
         let specs = parse_config(toml).expect("parse single VM");
         assert_eq!(specs.len(), 1);
@@ -240,6 +247,7 @@ spinning_vcpus = 2
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
         assert_eq!(specs[0].spinning_vcpus, 2);
+        assert_eq!(specs[0].allowed_cores.as_deref(), Some("1-4,7"));
         assert!(specs[0].attached_dirs.is_empty());
         assert!(specs[0].net.is_none());
     }
@@ -254,6 +262,7 @@ elf = "app_a"
 priority = "latency-critical"
 guaranteed_cores = 1
 spinning_vcpus = 2
+allowed_cores = "1-4"
 attached_dirs = [{ label = "config", host_path = "/tmp/app-a-config" }]
 
 [[vm]]
@@ -267,6 +276,7 @@ elf = "app_b"
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
         assert_eq!(specs[0].spinning_vcpus, 2);
+        assert_eq!(specs[0].allowed_cores.as_deref(), Some("1-4"));
         assert_eq!(specs[0].attached_dirs.len(), 1);
         assert_eq!(specs[0].attached_dirs[0].label, "config");
         assert_eq!(
@@ -278,6 +288,7 @@ elf = "app_b"
         assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
         assert_eq!(specs[1].spinning_vcpus, 0); // default
+        assert_eq!(specs[1].allowed_cores, None);
         assert!(specs[1].attached_dirs.is_empty());
     }
 
@@ -292,6 +303,7 @@ elf = "app"
         assert_eq!(specs[0].priority, "best_effort");
         assert_eq!(specs[0].guaranteed_cores, 0);
         assert_eq!(specs[0].spinning_vcpus, 0);
+        assert_eq!(specs[0].allowed_cores, None);
     }
 
     #[test]
@@ -304,6 +316,7 @@ elf = "app"
             priority: "best-effort".to_string(),
             guaranteed_cores: 0,
             spinning_vcpus: 0,
+            allowed_cores: None,
             attached_dirs: Vec::new(),
             net: None,
         };
@@ -321,6 +334,7 @@ elf = "app"
             Some("latency-critical"),
             Some(1),
             Some(2),
+            Some("2,3".to_string()),
             Some(attached_dirs.clone()),
             None,
         );
@@ -335,6 +349,7 @@ elf = "app"
         assert_eq!(spec.priority, "latency-critical"); // merge_cli_overrides passes through raw value
         assert_eq!(spec.guaranteed_cores, 1);
         assert_eq!(spec.spinning_vcpus, 2);
+        assert_eq!(spec.allowed_cores.as_deref(), Some("2,3"));
         assert_eq!(spec.attached_dirs, attached_dirs);
         assert!(spec.net.is_none());
     }

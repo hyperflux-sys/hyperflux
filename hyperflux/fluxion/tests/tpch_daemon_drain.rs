@@ -123,6 +123,7 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(create.success, "Create failed: {:?}", create.message);

@@ -201,6 +201,7 @@ fn create_vm(daemon: &FluxionDaemonHandle, max_vcpus: usize, memory_mb: usize) -
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(resp.success, "Create failed: {:?}", resp.message);
@@ -447,6 +448,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(
@@ -535,6 +537,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(vm0.success, "Create VM0 failed");
@@ -546,6 +549,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(vm1.success, "Create VM1 failed");
@@ -664,6 +668,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0, // only 1 core initially
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(
@@ -749,6 +754,7 @@ fn test_daemon_e2e_info_reflects_state() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: None,
     });
     assert!(create_resp.success);

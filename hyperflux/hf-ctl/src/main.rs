@@ -233,6 +233,9 @@ enum Command {
         /// Voluntary-yield spin floor for guest vCPU threads.
         #[arg(long, default_value_t = 0)]
         spinning_vcpus: usize,
+        /// Linux-style physical core set this VM may use, e.g. "1-4,7,9".
+        #[arg(long)]
+        allowed_cores: Option<String>,
         /// Guest networking mode.
         #[arg(long, value_enum)]
         net_mode: Option<NetModeArg>,
@@ -330,6 +333,18 @@ enum Command {
         #[arg(long)]
         core: usize,
     },
+    /// Set or clear a VM's allowed physical core set.
+    SetCoreSet {
+        /// VM ID.
+        #[arg(long)]
+        vm: usize,
+        /// Linux-style physical core set this VM may use, e.g. "1-4,7,9".
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        cores: Option<String>,
+        /// Clear the per-VM core-set constraint.
+        #[arg(long, conflicts_with = "cores")]
+        clear: bool,
+    },
     /// Retrieve buffered serial console output for a VM.
     SerialOutput {
         /// VM ID.
@@ -368,6 +383,9 @@ enum Command {
         /// Voluntary-yield spin floor (overrides config).
         #[arg(long)]
         spinning_vcpus: Option<usize>,
+        /// Linux-style physical core set this VM may use (overrides config).
+        #[arg(long)]
+        allowed_cores: Option<String>,
         /// Host directory exposed to the guest as LABEL. May be repeated.
         #[arg(long = "attach-dir", value_name = "LABEL=PATH", value_parser = parse_attach_dir_arg)]
         attached_dirs: Vec<config::AttachedDirSpec>,
@@ -402,6 +420,7 @@ fn main() {
             priority,
             guaranteed_cores,
             spinning_vcpus,
+            allowed_cores,
             net_mode,
             net_ipv4,
             net_netmask,
@@ -424,6 +443,7 @@ fn main() {
                 "priority": priority,
                 "guaranteed_cores": guaranteed_cores,
                 "spinning_vcpus": spinning_vcpus,
+                "allowed_cores": allowed_cores,
                 "net": net,
             })
         }
@@ -469,6 +489,14 @@ fn main() {
         Command::Schedule { vm, vcpu, core } => {
             json!({"cmd": "schedule", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
         }
+        Command::SetCoreSet { vm, cores, clear } => {
+            let allowed_cores = if *clear {
+                serde_json::Value::Null
+            } else {
+                json!(cores.as_ref().expect("clap requires --cores or --clear"))
+            };
+            json!({"cmd": "set_core_set", "vm_id": vm, "allowed_cores": allowed_cores})
+        }
         Command::SerialOutput { vm } => {
             json!({"cmd": "serial_output", "vm_id": vm})
         }
@@ -491,6 +519,7 @@ fn main() {
         priority,
         guaranteed_cores,
         spinning_vcpus,
+        allowed_cores,
         attached_dirs,
         net_mode,
         net_ipv4,
@@ -516,6 +545,7 @@ fn main() {
             priority.as_ref(),
             *guaranteed_cores,
             *spinning_vcpus,
+            allowed_cores.clone(),
             attached_dirs,
             net_spec_from_cli(
                 *net_mode,
@@ -563,6 +593,8 @@ fn main() {
             }
 
             if let Some(data) = value.get("data") {
+                print_response_warnings(data);
+
                 // For create command, print just the vm_id for scripting
                 if let Command::Create { .. } = &cli.command
                     && success
@@ -586,6 +618,17 @@ fn main() {
         Err(_) => {
             // Raw output fallback
             println!("{response}");
+        }
+    }
+}
+
+fn print_response_warnings(data: &serde_json::Value) {
+    let Some(warnings) = data.get("warnings").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for warning in warnings {
+        if let Some(text) = warning.as_str() {
+            eprintln!("warning: {text}");
         }
     }
 }
@@ -722,6 +765,7 @@ fn handle_run(
     priority: Option<&PriorityArg>,
     guaranteed_cores: Option<usize>,
     spinning_vcpus: Option<usize>,
+    allowed_cores: Option<String>,
     attached_dirs: Option<&[config::AttachedDirSpec]>,
     net: Option<config::NetSpec>,
 ) {
@@ -732,6 +776,7 @@ fn handle_run(
         || priority.is_some()
         || guaranteed_cores.is_some()
         || spinning_vcpus.is_some()
+        || allowed_cores.is_some()
         || attached_dirs.is_some()
         || net.is_some();
 
@@ -762,6 +807,7 @@ fn handle_run(
                 priority.map(|p| p.to_string()).as_deref(),
                 guaranteed_cores,
                 spinning_vcpus,
+                allowed_cores.clone(),
                 attached_dirs.map(|dirs| dirs.to_vec()),
                 net.clone(),
             );
@@ -803,6 +849,7 @@ fn handle_run(
             priority: pri,
             guaranteed_cores: guaranteed_cores.unwrap_or(0),
             spinning_vcpus: spinning_vcpus.unwrap_or(0),
+            allowed_cores,
             attached_dirs: attached_dirs.map(|dirs| dirs.to_vec()).unwrap_or_default(),
             net,
         }]
@@ -821,6 +868,7 @@ fn handle_run(
             "priority": spec.priority,
             "guaranteed_cores": spec.guaranteed_cores,
             "spinning_vcpus": spec.spinning_vcpus,
+            "allowed_cores": spec.allowed_cores.as_ref(),
             "net": build_config_net_json(spec.net.as_ref()),
         });
 
@@ -839,6 +887,9 @@ fn handle_run(
             eprintln!("✗ VM {i} create failed: {msg}");
             report_partial_success(&succeeded);
             process::exit(1);
+        }
+        if let Some(data) = parsed.get("data") {
+            print_response_warnings(data);
         }
 
         let vm_id = match parsed["data"]["vm_id"].as_u64() {
@@ -962,6 +1013,8 @@ mod tests {
             "1",
             "--spinning-vcpus",
             "2",
+            "--allowed-cores",
+            "1-4,7",
         ])
         .expect("parse create command with scheduling flags");
 
@@ -970,11 +1023,13 @@ mod tests {
                 max_cores,
                 guaranteed_cores,
                 spinning_vcpus,
+                allowed_cores,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(guaranteed_cores, 1);
                 assert_eq!(spinning_vcpus, 2);
+                assert_eq!(allowed_cores.as_deref(), Some("1-4,7"));
             }
             _ => panic!("expected create command"),
         }
@@ -1224,6 +1279,42 @@ mod tests {
         assert_eq!(cmd["vm_id"], 1);
         assert_eq!(cmd["vcpu_id"], 0);
         assert_eq!(cmd["core_id"], 3);
+    }
+
+    #[test]
+    fn test_set_core_set_command_json() {
+        let cmd = json!({"cmd": "set_core_set", "vm_id": 1, "allowed_cores": "1-4,7"});
+        assert_eq!(cmd["cmd"], "set_core_set");
+        assert_eq!(cmd["vm_id"], 1);
+        assert_eq!(cmd["allowed_cores"], "1-4,7");
+
+        let clear = json!({"cmd": "set_core_set", "vm_id": 1, "allowed_cores": null});
+        assert!(clear["allowed_cores"].is_null());
+    }
+
+    #[test]
+    fn test_cli_parses_set_core_set() {
+        let cli = Cli::try_parse_from(["hf-ctl", "set-core-set", "--vm", "3", "--cores", "2,4"])
+            .expect("parse set-core-set command");
+        match cli.command {
+            Command::SetCoreSet { vm, cores, clear } => {
+                assert_eq!(vm, 3);
+                assert_eq!(cores.as_deref(), Some("2,4"));
+                assert!(!clear);
+            }
+            _ => panic!("expected SetCoreSet command"),
+        }
+
+        let cli = Cli::try_parse_from(["hf-ctl", "set-core-set", "--vm", "3", "--clear"])
+            .expect("parse set-core-set clear command");
+        match cli.command {
+            Command::SetCoreSet { vm, cores, clear } => {
+                assert_eq!(vm, 3);
+                assert_eq!(cores, None);
+                assert!(clear);
+            }
+            _ => panic!("expected SetCoreSet command"),
+        }
     }
 
     #[test]

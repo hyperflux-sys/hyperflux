@@ -88,6 +88,7 @@ fn try_create_packet_vm_with_cores(
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        allowed_cores: None,
         net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
     })
 }

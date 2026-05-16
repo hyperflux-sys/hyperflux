@@ -22,6 +22,7 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 | `wake`    | Force-activate a dormant vCPU        | `--vm ID --vcpu ID --core ID`    |
 | `deschedule` | Park a vCPU and wait until its core is reclaim-safe | `--vm ID --vcpu ID` |
 | `schedule` | Activate a vCPU and wait until host activation completes | `--vm ID --vcpu ID --core ID` |
+| `set-core-set` | Set or clear a VM's allowed physical core set | `--vm ID --cores LIST` or `--vm ID --clear` |
 
 ## Usage
 
@@ -74,6 +75,8 @@ hf-ctl wake --vm 0 --vcpu 1 --core 7
 # Benchmark-grade lifecycle commands that wait for host-visible completion
 hf-ctl deschedule --vm 0 --vcpu 1
 hf-ctl schedule --vm 0 --vcpu 1 --core 7
+hf-ctl set-core-set --vm 0 --cores 1-4,7
+hf-ctl set-core-set --vm 0 --clear
 
 # Tear down
 hf-ctl destroy --vm 0
@@ -89,6 +92,7 @@ elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
 spinning_vcpus = 1
+allowed_cores = "1-4,7"
 attached_dirs = [{ label = "config", host_path = "/tmp/guest-config" }]
 
 [net]
@@ -108,6 +112,7 @@ elf = "target/x86_64-unknown-none/release/many_threads"
 priority = "latency-critical"
 guaranteed_cores = 1
 spinning_vcpus = 1
+allowed_cores = "1-4"
 attached_dirs = [{ label = "config", host_path = "/tmp/vm0-config" }]
 
 [[vm]]
@@ -128,6 +133,7 @@ Networking defaults to disabled. Networked benchmark VMs must specify Packet ide
 - `--max-cores`: total number of vCPUs (elastic ceiling). This is the canonical VM width parameter.
 - `--guaranteed-cores`: reservation/floor admitted at create time
 - `--spinning-vcpus`: guest resident-vCPU floor for voluntary idle yield only. Defaults to `0`; forced park/preemption still wins.
+- `--allowed-cores`: optional Linux-style per-VM placement constraint, e.g. `1-4,7,9`. It caps active host placement but does not reduce VM width; Fluxion reports `effective_max_cores` and warnings when the set is narrower than `max_cores`.
 
 Startup is scheduler-owned: `boot` arms the VM, then Fluxion admits the first
 active vCPU through the normal allocator path.
