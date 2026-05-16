@@ -32,6 +32,7 @@ wrong mode.
 | [`core-realloc/`](core-realloc/README.md) | Motivation baselines for conventional Cloud Hypervisor and selectable Kata-backend CPU hotplug latency |
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
 | [`thread-spawn/`](thread-spawn/README.md) | Canonical thread-spawn latency suite: pthread, Go, Tokio, and HyperFlux uThread spawn |
+| [`memcached-hyperflux-local-switch/`](memcached-hyperflux-local-switch/README.md) | Two-VM HyperFlux memcached latency with guest loadgen traffic over Packet same-host switching |
 
 ## Thread-spawn comparator units
 

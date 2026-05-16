@@ -9,3 +9,4 @@ name = "memcached_common"
 path = "src/lib.rs"
 
 [dependencies]
+libm = "0.2"

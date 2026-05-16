@@ -10,6 +10,11 @@ name = "memcached_hyperflux"
 path = "src/main.rs"
 test = false
 
+[[bin]]
+name = "memcached_loadgen_hyperflux"
+path = "src/bin/memcached_loadgen_hyperflux.rs"
+test = false
+
 [dependencies]
 hyperflux-fluxos = { path = "../../../hyperflux-fluxos" }
 memcached-common = { path = "../memcached-common" }

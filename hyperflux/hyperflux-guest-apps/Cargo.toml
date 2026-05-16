@@ -222,6 +222,10 @@ name = "heap_cross_vcpu_mixed_pressure"
 path = "examples/heap/heap_cross_vcpu_mixed_pressure.rs"
 
 [[example]]
+name = "heap_slab_live_reuse_integrity"
+path = "examples/heap/heap_slab_live_reuse_integrity.rs"
+
+[[example]]
 name = "heap_fragmentation_resilience"
 path = "examples/heap/heap_fragmentation_resilience.rs"
 

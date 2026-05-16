@@ -5,7 +5,8 @@ the repo.
 
 - `hyperflux/`: Fluxion / `hf-ctl` VM launch TOMLs.
 - `memcached/`: memcached guest/server configuration consumed through
-  `attached_dirs`.
+  `attached_dirs`, including the HyperFlux guest loadgen config used by the
+  two-VM local-switch benchmark.
 
 Paths inside checked-in TOMLs are resolved relative to the TOML file's own
 directory by `hf-ctl run --config`. CLI path arguments still use normal

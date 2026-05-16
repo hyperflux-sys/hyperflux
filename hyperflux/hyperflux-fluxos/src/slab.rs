@@ -27,22 +27,6 @@ impl SlabClass {
     }
 
     pub fn alloc(&self) -> *mut u8 {
-        loop {
-            let head = self.free_list.load(Ordering::Acquire);
-            if head.is_null() {
-                break;
-            }
-
-            let next = unsafe { *(head as *const *mut u8) };
-            if self
-                .free_list
-                .compare_exchange(head, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return head;
-            }
-        }
-
         let _guard = self.lock.lock();
 
         let head = self.free_list.load(Ordering::Acquire);
@@ -54,7 +38,8 @@ impl SlabClass {
 
         let pages_per_item = self.size.div_ceil(PAGE_SIZE);
         if pages_per_item > 1 {
-            return crate::page_pool::PAGE_ALLOCATOR.alloc_pages(pages_per_item);
+            return crate::page_pool::PAGE_ALLOCATOR
+                .alloc_pages_aligned(pages_per_item, self.size);
         }
 
         let page = crate::page_pool::PAGE_ALLOCATOR.alloc_pages(1);
@@ -90,18 +75,10 @@ impl SlabClass {
     }
 
     pub fn free(&self, ptr: *mut u8) {
-        loop {
-            let head = self.free_list.load(Ordering::Acquire);
-            unsafe { *(ptr as *mut *mut u8) = head };
-
-            if self
-                .free_list
-                .compare_exchange(head, ptr, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
-            }
-        }
+        let _guard = self.lock.lock();
+        let head = self.free_list.load(Ordering::Acquire);
+        unsafe { *(ptr as *mut *mut u8) = head };
+        self.free_list.store(ptr, Ordering::Release);
     }
 }
 

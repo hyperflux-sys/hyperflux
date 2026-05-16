@@ -77,6 +77,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "heap_large_page_allocation_oom_signal",
     "heap_multivcpu_allocation_stress",
     "heap_cross_vcpu_mixed_pressure",
+    "heap_slab_live_reuse_integrity",
     "heap_fragmentation_resilience",
     "heap_bootstrap_allocator_path",
     "heap_dealloc_edge_defenses",

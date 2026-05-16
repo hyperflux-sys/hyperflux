@@ -436,6 +436,29 @@ attached_dirs = [{ label = "config", host_path = "../memcached/default" }]
     }
 
     #[test]
+    fn test_checked_in_memcached_local_switch_config_parses() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configs/hyperflux/memcached-local-switch.toml");
+        let specs = load_config(&path).expect("load local-switch memcached config");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].priority, "latency_critical");
+        assert_eq!(specs[0].allowed_cores.as_deref(), Some("16-23"));
+        assert_eq!(
+            specs[0].net.as_ref().and_then(|net| net.ipv4.as_deref()),
+            Some("10.77.0.40")
+        );
+        assert_eq!(specs[1].priority, "latency_critical");
+        assert_eq!(specs[1].max_cores, 4);
+        assert_eq!(specs[1].guaranteed_cores, 4);
+        assert_eq!(specs[1].spinning_vcpus, 4);
+        assert_eq!(specs[1].allowed_cores.as_deref(), Some("24-27"));
+        assert_eq!(
+            specs[1].net.as_ref().and_then(|net| net.ipv4.as_deref()),
+            Some("10.77.0.41")
+        );
+    }
+
+    #[test]
     fn test_parse_rejects_removed_boot_core_fields() {
         let toml = r#"
 max_cores = 1

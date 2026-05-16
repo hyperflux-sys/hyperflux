@@ -1,6 +1,5 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::sync::SpinLock;
 use hyperflux_common::layout::{MAX_HEAP_PAGES, PAGE_SIZE};
 
 /// Maximum bitmap words needed to cover MAX_HEAP_PAGES (1 GB max).
@@ -15,7 +14,6 @@ pub struct PageAllocator {
     /// Actual number of usable heap pages, set once at boot via `init()`.
     /// Before `init()` is called, this is 0 (no allocations possible).
     total_pages: AtomicUsize,
-    multi_page_lock: SpinLock<()>,
     /// Runtime heap base address, set once at boot via `init()`.
     heap_base: AtomicUsize,
 }
@@ -25,7 +23,6 @@ impl PageAllocator {
         Self {
             bitmap: [const { AtomicU64::new(0) }; MAX_BITMAP_WORDS],
             total_pages: AtomicUsize::new(0),
-            multi_page_lock: SpinLock::new(()),
             heap_base: AtomicUsize::new(0),
         }
     }
@@ -61,11 +58,21 @@ impl PageAllocator {
         if count == 0 {
             return core::ptr::null_mut();
         }
+
         if count == 1 {
             self.alloc_single_page()
         } else {
-            self.alloc_contiguous_pages(count)
+            self.alloc_contiguous_pages(count, PAGE_SIZE)
         }
+    }
+
+    pub fn alloc_pages_aligned(&self, count: usize, align_bytes: usize) -> *mut u8 {
+        if count == 0 {
+            return core::ptr::null_mut();
+        }
+
+        let align_bytes = align_bytes.max(PAGE_SIZE);
+        self.alloc_contiguous_pages(count, align_bytes)
     }
 
     pub fn free_pages(&self, addr: *mut u8, count: usize) {
@@ -86,11 +93,7 @@ impl PageAllocator {
             return;
         }
 
-        for i in page_idx..page_idx + count {
-            let word_idx = i / 64;
-            let bit_idx = i % 64;
-            self.bitmap[word_idx].fetch_and(!(1u64 << bit_idx), Ordering::Release);
-        }
+        self.release_page_range(page_idx, count);
     }
 
     fn alloc_single_page(&self) -> *mut u8 {
@@ -131,37 +134,102 @@ impl PageAllocator {
         core::ptr::null_mut()
     }
 
-    fn alloc_contiguous_pages(&self, count: usize) -> *mut u8 {
-        let _guard = self.multi_page_lock.lock();
+    fn alloc_contiguous_pages(&self, count: usize, align_bytes: usize) -> *mut u8 {
         let total_pages = self.total_pages.load(Ordering::Acquire);
-        let mut consecutive = 0;
+        let base = self.heap_base();
+
+        if count > total_pages {
+            return core::ptr::null_mut();
+        }
+
         let mut start_page = 0;
+        while start_page + count <= total_pages {
+            let page_addr = base + start_page * PAGE_SIZE;
+            if align_bytes > PAGE_SIZE && page_addr % align_bytes != 0 {
+                start_page += 1;
+                continue;
+            }
 
-        for page_idx in 0..total_pages {
-            let word_idx = page_idx / 64;
-            let bit_idx = page_idx % 64;
-            let is_free = (self.bitmap[word_idx].load(Ordering::Acquire) & (1u64 << bit_idx)) == 0;
+            let mut run = 0;
+            while run < count && self.page_is_free(start_page + run) {
+                run += 1;
+            }
 
-            if is_free {
-                if consecutive == 0 {
-                    start_page = page_idx;
+            if run == count {
+                if self.try_claim_page_range(start_page, count) {
+                    return (base + start_page * PAGE_SIZE) as *mut u8;
                 }
-                consecutive += 1;
-
-                if consecutive == count {
-                    for i in start_page..start_page + count {
-                        let w = i / 64;
-                        let b = i % 64;
-                        self.bitmap[w].fetch_or(1u64 << b, Ordering::Release);
-                    }
-                    return (self.heap_base() + start_page * PAGE_SIZE) as *mut u8;
-                }
+                start_page += 1;
             } else {
-                consecutive = 0;
+                start_page += run + 1;
             }
         }
 
         core::ptr::null_mut()
+    }
+
+    #[inline]
+    fn page_is_free(&self, page_idx: usize) -> bool {
+        let word_idx = page_idx / 64;
+        let bit_idx = page_idx % 64;
+        (self.bitmap[word_idx].load(Ordering::Acquire) & (1u64 << bit_idx)) == 0
+    }
+
+    fn try_claim_page_range(&self, start_page: usize, count: usize) -> bool {
+        debug_assert!(count > 0);
+
+        let mut claimed = 0;
+        while claimed < count {
+            let page_idx = start_page + claimed;
+            let word_idx = page_idx / 64;
+            let bit_idx = page_idx % 64;
+            let run = (count - claimed).min(64 - bit_idx);
+            let mask = word_mask(bit_idx, run);
+
+            loop {
+                let word = self.bitmap[word_idx].load(Ordering::Acquire);
+                if word & mask != 0 {
+                    self.release_page_range(start_page, claimed);
+                    return false;
+                }
+
+                if self.bitmap[word_idx]
+                    .compare_exchange(word, word | mask, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    claimed += run;
+                    break;
+                }
+            }
+        }
+
+        true
+    }
+
+    fn release_page_range(&self, start_page: usize, count: usize) {
+        let mut released = 0;
+        while released < count {
+            let page_idx = start_page + released;
+            let word_idx = page_idx / 64;
+            let bit_idx = page_idx % 64;
+            let run = (count - released).min(64 - bit_idx);
+            let mask = word_mask(bit_idx, run);
+            self.bitmap[word_idx].fetch_and(!mask, Ordering::Release);
+            released += run;
+        }
+    }
+}
+
+#[inline]
+fn word_mask(bit_idx: usize, len: usize) -> u64 {
+    debug_assert!(len > 0);
+    debug_assert!(bit_idx < 64);
+    debug_assert!(len <= 64 - bit_idx);
+
+    if len == 64 {
+        !0u64
+    } else {
+        ((1u64 << len) - 1) << bit_idx
     }
 }
 

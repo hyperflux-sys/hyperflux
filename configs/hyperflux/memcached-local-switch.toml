@@ -1,0 +1,41 @@
+# Reference two-VM HyperFlux memcached local-switch layout.
+#
+# The benchmark runner writes an effective per-run copy with absolute paths:
+#   bench/memcached-hyperflux-local-switch/run.sh
+#
+# Paths here are relative to this file's directory and are intended as a
+# readable checked-in template, not as the primary launch path.
+
+[[vm]]
+max_cores = 8
+memory = 256
+elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+priority = "latency-critical"
+guaranteed_cores = 8
+spinning_vcpus = 8
+allowed_cores = "16-23"
+attached_dirs = [{ label = "config", host_path = "../memcached/default" }]
+
+[vm.net]
+mode = "packet"
+ipv4 = "10.77.0.40"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:28"
+
+[[vm]]
+max_cores = 4
+memory = 512
+elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_loadgen_hyperflux"
+priority = "latency-critical"
+guaranteed_cores = 4
+spinning_vcpus = 4
+allowed_cores = "24-27"
+attached_dirs = [{ label = "config", host_path = "../memcached/loadgen-local-switch" }]
+
+[vm.net]
+mode = "packet"
+ipv4 = "10.77.0.41"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:29"

@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod loadgen;
 pub mod protocol;
 pub mod store;
 pub mod workload;

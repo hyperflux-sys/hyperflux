@@ -218,6 +218,36 @@ fn test_heap_cross_vcpu_mixed_pressure() {
 }
 
 #[test]
+fn test_heap_slab_live_reuse_integrity() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("heap_slab_live_reuse_integrity") {
+        Some(b) => b,
+        None => {
+            info!("heap_slab_live_reuse_integrity binary not found, skipping test");
+            return;
+        }
+    };
+
+    let output = run_app_all_active(&binary, 8);
+    info!(output = %output.serial_output.replace('\n', "\\n"), "heap_slab_live_reuse_integrity output");
+
+    assert!(
+        output
+            .serial_output
+            .contains("heap_slab_live_reuse_integrity: ok"),
+        "Expected live slab reuse integrity success marker. Got: '{}'",
+        output.serial_output
+    );
+    assert!(
+        matches!(output.shutdown_reason, ShutdownReason::Halted),
+        "Expected clean halt. Got: {:?}, output: '{}'",
+        output.shutdown_reason,
+        output.serial_output
+    );
+}
+
+#[test]
 fn test_heap_fragmentation_resilience() {
     init_tracing();
 

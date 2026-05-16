@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use hyperflux_common::telemetry::{WorkloadMetric, WorkloadMetricSink};
 use memcached_common::protocol::Status;
 use memcached_common::workload::{
-    Operation, OperationKind, WorkloadProfile, XorShift64, default_zipf_theta, key_for_id,
-    value_for_key, warmup_key_count,
+    OperationGenerator, OperationKind, WorkloadProfile, XorShift64, default_zipf_theta, key_for_id,
+    poisson_interval, value_for_key, warmup_key_count,
 };
 use memcached_common::{DEFAULT_KEYSPACE, DEFAULT_SEED, DEFAULT_VALUE_BYTES};
 
@@ -99,95 +99,6 @@ struct PendingOperation {
     submit_at: Instant,
     submit_tsc: u64,
     wire_submit_at: Instant,
-}
-
-#[derive(Debug, Clone)]
-struct HostZipfGenerator {
-    cdf: Vec<f64>,
-}
-
-impl HostZipfGenerator {
-    fn new(keyspace: u64, theta: f64) -> Result<Self, String> {
-        if keyspace == 0 {
-            return Err("zipf keyspace must be > 0".to_string());
-        }
-        if !theta.is_finite() || theta < 0.0 {
-            return Err("zipf theta must be finite and >= 0".to_string());
-        }
-        if keyspace > usize::MAX as u64 {
-            return Err("zipf keyspace exceeds addressable memory".to_string());
-        }
-        let mut cdf = Vec::with_capacity(keyspace as usize);
-        let mut sum = 0.0;
-        for i in 1..=keyspace {
-            sum += if theta == 0.0 {
-                1.0
-            } else {
-                1.0 / (i as f64).powf(theta)
-            };
-        }
-        let mut acc = 0.0;
-        for i in 1..=keyspace {
-            let weight = if theta == 0.0 {
-                1.0
-            } else {
-                1.0 / (i as f64).powf(theta)
-            };
-            acc += weight / sum;
-            cdf.push(acc);
-        }
-        if let Some(last) = cdf.last_mut() {
-            *last = 1.0;
-        }
-        Ok(Self { cdf })
-    }
-
-    fn sample(&self, rng: &mut XorShift64) -> u64 {
-        let x = rng.next_unit();
-        match self
-            .cdf
-            .binary_search_by(|probe| probe.partial_cmp(&x).unwrap())
-        {
-            Ok(i) | Err(i) => i as u64,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct HostOperationGenerator {
-    profile: WorkloadProfile,
-    rng: XorShift64,
-    zipf: HostZipfGenerator,
-}
-
-impl HostOperationGenerator {
-    fn new(
-        profile: WorkloadProfile,
-        keyspace: u64,
-        seed: u64,
-        zipf_theta: f64,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            profile,
-            rng: XorShift64::new(seed),
-            zipf: HostZipfGenerator::new(keyspace, zipf_theta)?,
-        })
-    }
-
-    fn next(&mut self, request_id: u64) -> Operation {
-        let kind = if self.profile == WorkloadProfile::Noop {
-            OperationKind::Noop
-        } else if self.rng.next_unit() < self.profile.set_ratio() {
-            OperationKind::Set
-        } else {
-            OperationKind::Get
-        };
-        Operation {
-            request_id,
-            kind,
-            key_id: self.zipf.sample(&mut self.rng),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -345,12 +256,12 @@ pub fn run_measured(
                     run_start,
                 )
             });
-            let mut op_gen = HostOperationGenerator::new(
+            let mut op_gen = OperationGenerator::new(
                 cfg_t.profile,
                 cfg_t.keyspace,
                 cfg_t.seed ^ (thread_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
                 default_zipf_theta(),
-            )?;
+            );
             let mut rng = XorShift64::new(cfg_t.seed ^ thread_idx as u64 ^ 0xa5a5_5a5a);
             let mut next_send = run_start;
 
@@ -431,10 +342,7 @@ pub fn run_measured(
         .into_inner()
         .map_err(|_| "records mutex poisoned".to_string())?;
     records.sort_by_key(|r| (r.submit_ns, r.request_id));
-    write_latency_csv(cfg, &records)?;
-    let summary = summarize(cfg, &records, elapsed);
-    write_summary_json(cfg, &summary)?;
-    Ok(summary)
+    write_run_outputs(cfg, &records, elapsed)
 }
 
 fn wait_for_pipeline_slot(
@@ -742,9 +650,17 @@ fn rate_for_elapsed(cfg: &DriverConfig, elapsed: Duration) -> Option<f64> {
     None
 }
 
-fn poisson_interval(rate: f64, rng: &mut XorShift64) -> Duration {
-    let u = rng.next_unit().clamp(1e-12, 1.0 - 1e-12);
-    Duration::from_secs_f64(-u.ln() / rate)
+pub fn write_run_outputs(
+    cfg: &DriverConfig,
+    records: &[LatencyRecord],
+    elapsed: Duration,
+) -> Result<RunSummary, String> {
+    fs::create_dir_all(cfg.out_dir.join("raw"))
+        .map_err(|e| format!("create output dir {} failed: {e}", cfg.out_dir.display()))?;
+    write_latency_csv(cfg, records)?;
+    let summary = summarize(cfg, records, elapsed);
+    write_summary_json(cfg, &summary)?;
+    Ok(summary)
 }
 
 fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<(), String> {
@@ -1230,21 +1146,9 @@ mod tests {
     }
 
     #[test]
-    fn host_zipf_is_exact_generalized_and_reproducible() {
-        let zipf = HostZipfGenerator::new(4, 0.99).expect("zipf");
-        let expected_sum: f64 = (1..=4).map(|i| 1.0 / (i as f64).powf(0.99)).sum();
-        assert!((zipf.cdf[0] - (1.0 / expected_sum)).abs() < 1e-12);
-        let mut a = XorShift64::new(9);
-        let mut b = XorShift64::new(9);
-        for _ in 0..100 {
-            assert_eq!(zipf.sample(&mut a), zipf.sample(&mut b));
-        }
-    }
-
-    #[test]
-    fn host_operation_generator_is_deterministic() {
-        let mut a = HostOperationGenerator::new(WorkloadProfile::YcsbB, 128, 7, 0.99).unwrap();
-        let mut b = HostOperationGenerator::new(WorkloadProfile::YcsbB, 128, 7, 0.99).unwrap();
+    fn shared_operation_generator_is_deterministic() {
+        let mut a = OperationGenerator::new(WorkloadProfile::YcsbB, 128, 7, 0.99);
+        let mut b = OperationGenerator::new(WorkloadProfile::YcsbB, 128, 7, 0.99);
         for id in 1..100 {
             assert_eq!(a.next(id), b.next(id));
         }

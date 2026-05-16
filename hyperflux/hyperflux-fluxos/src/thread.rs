@@ -8,11 +8,10 @@ use hyperflux_common::{
     RuntimeCapacitySnapshot,
 };
 
-use crate::percpu::{preempt_is_disabled, rdgsbase};
+use crate::percpu::{preempt_disable, preempt_enable, preempt_is_disabled, rdgsbase};
 use crate::sync::{CancellationToken, Cancelled};
 use crate::tcache::{
-    Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free,
-    tcache_free_preempt_disabled,
+    Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free_preempt_disabled,
 };
 
 pub const THREAD_STACK_SIZE: usize = 128 * 1024;
@@ -315,14 +314,28 @@ impl JoinState {
     }
 
     unsafe fn free(ptr: *mut Self) {
-        let percpu_ptr = rdgsbase();
-        if !percpu_ptr.is_null() {
-            let join_tc = make_join_state_tcache();
-            let percpu = unsafe { &mut *percpu_ptr };
+        if !rdgsbase().is_null() {
             if preempt_is_disabled() {
+                let join_tc = make_join_state_tcache();
+                let percpu_ptr = rdgsbase();
+                let percpu = unsafe { &mut *percpu_ptr };
                 tcache_free_preempt_disabled(&join_tc, &mut percpu.join_state_tcache_local, ptr);
             } else {
-                tcache_free(&join_tc, &mut percpu.join_state_tcache_local, ptr);
+                preempt_disable();
+                let join_tc = make_join_state_tcache();
+                let percpu_ptr = rdgsbase();
+                if !percpu_ptr.is_null() {
+                    let percpu = unsafe { &mut *percpu_ptr };
+                    tcache_free_preempt_disabled(
+                        &join_tc,
+                        &mut percpu.join_state_tcache_local,
+                        ptr,
+                    );
+                    preempt_enable();
+                } else {
+                    preempt_enable();
+                    drop(unsafe { Box::from_raw(ptr) });
+                }
             }
             return;
         }

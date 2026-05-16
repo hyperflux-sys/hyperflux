@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "memcached-driver"
 path = "src/bin/memcached-driver.rs"
 
+[[bin]]
+name = "memcached-loadgen-drain"
+path = "src/bin/memcached-loadgen-drain.rs"
+
 [dependencies]
 hyperflux-common = { path = "../../hyperflux/hyperflux-common" }
 memcached-common = { path = "../../hyperflux/apps/memcached_hyperflux/memcached-common" }

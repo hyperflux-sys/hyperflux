@@ -4,14 +4,22 @@ use core::mem::{align_of, size_of};
 
 use crate::page_pool::PAGE_ALLOCATOR;
 #[cfg(feature = "alloc-slab")]
-use crate::percpu::{PerVcpu, rdgsbase};
+use crate::percpu::{PerVcpu, preempt_disable, preempt_enable, rdgsbase};
 #[cfg(feature = "alloc-slab")]
 use crate::slab::size_to_class;
 #[cfg(feature = "alloc-slab")]
 use crate::slab::{NUM_SIZE_CLASSES, SIZE_CLASSES, slab_alloc, slab_free};
 #[cfg(feature = "alloc-slab")]
-use crate::tcache::{Tcache, TcacheOps, TcacheShared, tcache_alloc, tcache_free};
+use crate::tcache::{
+    Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free_preempt_disabled,
+};
 use hyperflux_common::PAGE_SIZE;
+
+#[cfg(feature = "alloc-slab")]
+#[inline]
+fn slab_layout_size(layout: Layout) -> usize {
+    layout.size().max(layout.align())
+}
 
 #[cfg(feature = "alloc-slab")]
 #[derive(Clone, Copy)]
@@ -108,9 +116,13 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
             return layout.align() as *mut u8;
         }
 
-        let class_idx = match size_to_class(size) {
+        let slab_size = slab_layout_size(layout);
+        let class_idx = match size_to_class(slab_size) {
             Some(idx) => idx,
             None => {
+                if layout.align() > PAGE_SIZE {
+                    return core::ptr::null_mut();
+                }
                 let pages_needed = size.div_ceil(PAGE_SIZE);
                 return PAGE_ALLOCATOR.alloc_pages(pages_needed);
             }
@@ -119,19 +131,26 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
         let percpu = current_percpu_ptr();
         if percpu.is_null() {
             // Bootstrap path: no per-vCPU data yet, go directly to slab
-            return slab_alloc(size);
+            return slab_alloc(slab_size);
         }
 
-        let percpu_ref = unsafe { &mut *percpu };
-        let item = tcache_alloc(
-            &make_heap_tcache(class_idx),
-            &mut percpu_ref.heap_tcache_locals[class_idx],
-        );
+        preempt_disable();
+        let percpu = current_percpu_ptr();
+        let item = if percpu.is_null() {
+            core::ptr::null_mut()
+        } else {
+            let percpu_ref = unsafe { &mut *percpu };
+            tcache_alloc_preempt_disabled(
+                &make_heap_tcache(class_idx),
+                &mut percpu_ref.heap_tcache_locals[class_idx],
+            )
+        };
+        preempt_enable();
         if !item.is_null() {
             return item as *mut u8;
         }
 
-        slab_alloc(size)
+        slab_alloc(slab_size)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -141,9 +160,13 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
             return;
         }
 
-        let class_idx = match size_to_class(size) {
+        let slab_size = slab_layout_size(layout);
+        let class_idx = match size_to_class(slab_size) {
             Some(idx) => idx,
             None => {
+                if layout.align() > PAGE_SIZE {
+                    return;
+                }
                 let pages_needed = size.div_ceil(PAGE_SIZE);
                 PAGE_ALLOCATOR.free_pages(ptr, pages_needed);
                 return;
@@ -152,16 +175,25 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
 
         let percpu = current_percpu_ptr();
         if percpu.is_null() {
-            slab_free(ptr, size);
+            slab_free(ptr, slab_size);
+            return;
+        }
+
+        preempt_disable();
+        let percpu = current_percpu_ptr();
+        if percpu.is_null() {
+            preempt_enable();
+            slab_free(ptr, slab_size);
             return;
         }
 
         let percpu_ref = unsafe { &mut *percpu };
-        tcache_free(
+        tcache_free_preempt_disabled(
             &make_heap_tcache(class_idx),
             &mut percpu_ref.heap_tcache_locals[class_idx],
             ptr.cast::<usize>(),
         );
+        preempt_enable();
     }
 }
 

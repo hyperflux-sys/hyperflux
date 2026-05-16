@@ -1028,9 +1028,17 @@ impl Scheduler {
         }
 
         let mut flushed = false;
+        let mut deferred = ThreadBatch::new();
         while let Some(thread) = self.local_handoff_queue.pop_front() {
+            if unsafe { (*thread).handoff_busy.load(Ordering::Acquire) } {
+                deferred.push_back(thread);
+                continue;
+            }
             self.enqueue(thread);
             flushed = true;
+        }
+        while let Some(thread) = deferred.pop_front() {
+            self.enqueue_local_handoff(thread);
         }
         flushed
     }
@@ -2068,6 +2076,31 @@ impl Scheduler {
         woke_any
     }
 
+    fn unlink_sleep_thread(&mut self, target: *mut Thread) {
+        let mut prev: *mut Thread = ptr::null_mut();
+        let mut current = self.sleep_head;
+
+        while !current.is_null() {
+            let next = unsafe { (*current).sleep_next };
+            if current == target {
+                if prev.is_null() {
+                    self.sleep_head = next;
+                } else {
+                    unsafe {
+                        (*prev).sleep_next = next;
+                    }
+                }
+                unsafe {
+                    (*current).sleep_next = ptr::null_mut();
+                }
+                return;
+            }
+
+            prev = current;
+            current = next;
+        }
+    }
+
     fn park_current_with_deadline(
         &mut self,
         deadline_tsc: Option<u64>,
@@ -2091,14 +2124,32 @@ impl Scheduler {
             (*current)
                 .parked_deadline_tsc
                 .store(deadline_tsc.unwrap_or(0) as usize, Ordering::Release);
-            (*current).set_state(ThreadState::Blocked);
-            self.note_thread_blocked(current, reason);
-
             if deadline_tsc.is_some() {
                 (*current).sleep_next = self.sleep_head;
                 self.sleep_head = current;
             } else {
                 (*current).sleep_next = ptr::null_mut();
+            }
+            self.note_thread_blocked(current, reason);
+
+            // Publish Blocked only after scheduler-owned wait metadata is
+            // installed. A racing unpark that still sees Running leaves a park
+            // permit, which this path consumes and rolls back below.
+            (*current).set_state(ThreadState::Blocked);
+
+            if (*current).consume_park_permit() {
+                assert!(
+                    (*current)
+                        .compare_exchange_state(ThreadState::Blocked, ThreadState::Running)
+                        .is_ok(),
+                    "park permit rollback observed non-blocked current thread"
+                );
+                self.unlink_sleep_thread(current);
+                (*current).park_timed_out.store(false, Ordering::Release);
+                (*current).parked_deadline_tsc.store(0, Ordering::Release);
+                self.note_thread_unblocked(current);
+                crate::interrupts::local_irq_enable();
+                return false;
             }
         }
 
@@ -2152,13 +2203,7 @@ impl Scheduler {
             if let Some(next) = next {
                 crate::interrupts::local_irq_disable();
                 if !Self::try_claim_thread_handoff(next) {
-                    unsafe {
-                        crate::serial_println!(
-                            "WARN: skipped handoff-busy dequeued thread={} state={:?}",
-                            (*next).id,
-                            (*next).state()
-                        );
-                    }
+                    self.enqueue_local_handoff(next);
                     crate::interrupts::local_irq_enable();
                     continue;
                 }

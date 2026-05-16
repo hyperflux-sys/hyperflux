@@ -1,6 +1,7 @@
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::{DEFAULT_SEED, DEFAULT_VALUE_BYTES, DEFAULT_ZIPF_THETA};
 
@@ -105,11 +106,11 @@ impl ZipfGenerator {
         let mut weights = Vec::with_capacity(keyspace as usize);
         let mut sum = 0.0;
         for i in 1..=keyspace {
-            // no_std targets do not expose libm-backed powf. The benchmark
-            // default theta is 0.99, so the harmonic form is a close,
-            // deterministic approximation and keeps the shared generator
-            // usable by both host tooling and guest-adjacent tests.
-            let w = if theta <= 0.0 { 1.0 } else { 1.0 / i as f64 };
+            let w = if theta <= 0.0 {
+                1.0
+            } else {
+                1.0 / libm::pow(i as f64, theta)
+            };
             weights.push(w);
             sum += w;
         }
@@ -192,6 +193,27 @@ pub fn warmup_key_count(keyspace: u64, warmup_ops: u64) -> u64 {
 
 pub fn default_zipf_theta() -> f64 {
     DEFAULT_ZIPF_THETA
+}
+
+pub fn poisson_interval_ns(rate: f64, rng: &mut XorShift64) -> u64 {
+    assert!(rate.is_finite() && rate > 0.0);
+    let u = clamp_open_unit(rng.next_unit());
+    let seconds = -libm::log(u) / rate;
+    (seconds * 1_000_000_000.0).max(0.0).min(u64::MAX as f64) as u64
+}
+
+pub fn poisson_interval(rate: f64, rng: &mut XorShift64) -> Duration {
+    Duration::from_nanos(poisson_interval_ns(rate, rng))
+}
+
+fn clamp_open_unit(value: f64) -> f64 {
+    if value <= 1e-12 {
+        1e-12
+    } else if value >= 1.0 - 1e-12 {
+        1.0 - 1e-12
+    } else {
+        value
+    }
 }
 
 #[cfg(test)]
