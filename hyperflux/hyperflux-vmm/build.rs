@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const FLUXOS_DIR: &str = "hyperflux-fluxos";
@@ -92,7 +92,7 @@ fn main() {
     build_guest_apps(&guest_apps_dir);
 }
 
-fn cargo_build(dir: &PathBuf, args: &[&str], label: &str) -> bool {
+fn cargo_build(dir: &Path, args: &[&str], label: &str) -> bool {
     let status = Command::new("cargo")
         .current_dir(dir)
         .args(args)
@@ -105,7 +105,7 @@ fn cargo_build(dir: &PathBuf, args: &[&str], label: &str) -> bool {
         .env_remove("RUSTC")
         .env_remove("RUSTFLAGS")
         .status()
-        .expect(&format!("Failed to run cargo build for {}", label));
+        .unwrap_or_else(|_| panic!("Failed to run cargo build for {}", label));
 
     if !status.success() {
         panic!("Failed to build {}", label);
@@ -113,7 +113,7 @@ fn cargo_build(dir: &PathBuf, args: &[&str], label: &str) -> bool {
     true
 }
 
-fn build_fluxos(fluxos_dir: &PathBuf) {
+fn build_fluxos(fluxos_dir: &Path) {
     if !fluxos_dir.exists() {
         println!(
             "cargo:warning={} directory not found, skipping build",
@@ -158,7 +158,7 @@ fn build_fluxos(fluxos_dir: &PathBuf) {
     cargo_build(fluxos_dir, &args, "hyperflux-fluxos");
 }
 
-fn build_guest_apps(guest_apps_dir: &PathBuf) {
+fn build_guest_apps(guest_apps_dir: &Path) {
     if !guest_apps_dir.exists() {
         println!(
             "cargo:warning={} directory not found, skipping build",
@@ -202,7 +202,7 @@ fn build_guest_apps(guest_apps_dir: &PathBuf) {
     }
 }
 
-fn verify_guest_app_manifest_examples(guest_apps_dir: &PathBuf) {
+fn verify_guest_app_manifest_examples(guest_apps_dir: &Path) {
     let manifest_path = guest_apps_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("Failed to read {}: {e}", manifest_path.display()));

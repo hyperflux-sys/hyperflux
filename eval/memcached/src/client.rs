@@ -4,9 +4,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::os::fd::FromRawFd;
 use std::time::{Duration, Instant};
 
+use memcached_common::protocol::ResponseTiming;
 use memcached_common::protocol::{
     HEADER_LEN, Opcode, ResponseHeader, Status, build_delete_request, build_get_request,
-    build_noop_request, build_quit_request, build_set_request,
+    build_noop_request, build_quit_request, build_set_request, response_timing_from_body,
 };
 use memcached_common::workload::{Operation, OperationKind, key_for_id, value_for_key};
 
@@ -19,6 +20,7 @@ pub struct ClientResponse {
     pub flags: u32,
     pub value: Vec<u8>,
     pub opaque: u32,
+    pub server_timing: Option<ResponseTiming>,
 }
 
 pub struct MemcachedClient {
@@ -267,13 +269,14 @@ pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientRespo
     let extras_len = header.extras_len as usize;
     let flags = if header.opcode == Opcode::Get as u8
         && header.status == Status::NoError
-        && extras_len == 4
+        && extras_len >= 4
         && body.len() >= 4
     {
         u32::from_be_bytes([body[0], body[1], body[2], body[3]])
     } else {
         0
     };
+    let server_timing = response_timing_from_body(header, &body);
     let value = if body.len() >= extras_len {
         body[extras_len..].to_vec()
     } else {
@@ -285,6 +288,7 @@ pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientRespo
         flags,
         value,
         opaque: header.opaque,
+        server_timing,
     })
 }
 
@@ -345,7 +349,9 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use memcached_common::protocol::build_get_hit_prefix;
+    use memcached_common::protocol::{
+        ResponseTiming, build_get_hit_prefix, build_timed_get_response,
+    };
 
     #[test]
     fn read_response_retries_timeout_after_partial_body() {
@@ -369,6 +375,35 @@ mod tests {
         assert_eq!(rsp.flags, 0xfeed_beef);
         assert_eq!(rsp.opaque, 99);
         assert_eq!(rsp.value, b"value");
+        assert_eq!(rsp.server_timing, None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn read_response_parses_hyperflux_timing_extras() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let timing = ResponseTiming {
+            recv_done_tsc: 10,
+            exec_start_tsc: 20,
+            exec_end_tsc: 30,
+            reply_start_tsc: 40,
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let response =
+                build_timed_get_response(Status::NoError, 77, 0x0102_0304, b"value", timing);
+            stream.write_all(&response).unwrap();
+        });
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let rsp = read_response_from(&mut stream).unwrap();
+
+        assert_eq!(rsp.status, Status::NoError);
+        assert_eq!(rsp.flags, 0x0102_0304);
+        assert_eq!(rsp.opaque, 77);
+        assert_eq!(rsp.value, b"value");
+        assert_eq!(rsp.server_timing, Some(timing));
         server.join().unwrap();
     }
 }

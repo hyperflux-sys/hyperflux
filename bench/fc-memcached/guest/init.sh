@@ -26,10 +26,80 @@ port="$(cmd_arg fc_memcached_port 11211)"
 cache_mb="$(cmd_arg fc_memcached_cache_mb 64)"
 threads="$(cmd_arg fc_memcached_threads 8)"
 max_connections="$(cmd_arg fc_memcached_max_connections 1024)"
+guest_loopback="$(cmd_arg fc_memcached_guest_loopback 0)"
+guest_memcached_cpus="$(cmd_arg fc_memcached_guest_memcached_cpus 0-7)"
+guest_driver_cpus="$(cmd_arg fc_memcached_guest_driver_cpus 8)"
+driver_rate_rps="$(cmd_arg fc_memcached_driver_rate_rps 10000)"
+driver_rate_phases="$(cmd_arg fc_memcached_driver_rate_phases '')"
+driver_duration="$(cmd_arg fc_memcached_driver_duration 10)"
+driver_connections="$(cmd_arg fc_memcached_driver_connections 8)"
+driver_pipeline_window="$(cmd_arg fc_memcached_driver_pipeline_window 1)"
+driver_profile="$(cmd_arg fc_memcached_driver_profile ycsb-b)"
+driver_keyspace="$(cmd_arg fc_memcached_driver_keyspace 100000)"
+driver_value_bytes="$(cmd_arg fc_memcached_driver_value_bytes 256)"
+driver_warmup_ops="$(cmd_arg fc_memcached_driver_warmup_ops 0)"
+driver_seed="$(cmd_arg fc_memcached_driver_seed 1)"
 
 echo "[fc-memcached][guest] cmdline=${cmdline}"
 
 ip link set lo up 2>/dev/null || true
+
+if [ "${guest_loopback}" = "1" ]; then
+    echo "[fc-memcached][guest] guest-loopback=1 memcached_cpus=${guest_memcached_cpus} driver_cpus=${guest_driver_cpus}"
+    echo "[fc-memcached][guest] starting upstream memcached on 127.0.0.1:${port}"
+    taskset -c "${guest_memcached_cpus}" /usr/bin/memcached \
+        -u root \
+        -l 127.0.0.1 \
+        -p "${port}" \
+        -U 0 \
+        -m "${cache_mb}" \
+        -c "${max_connections}" \
+        -t "${threads}" &
+    memcached_pid="$!"
+
+    tries=200
+    while ! nc -w 1 127.0.0.1 "${port}" </dev/null >/dev/null 2>&1; do
+        if ! kill -0 "${memcached_pid}" 2>/dev/null; then
+            echo "[fc-memcached][guest][error] memcached exited before accepting loopback connections" >&2
+            poweroff -f
+            exit 1
+        fi
+        tries=$((tries - 1))
+        if [ "${tries}" -le 0 ]; then
+            echo "[fc-memcached][guest][error] timed out waiting for loopback memcached" >&2
+            kill "${memcached_pid}" 2>/dev/null || true
+            poweroff -f
+            exit 1
+        fi
+        sleep 0.05
+    done
+
+    rm -rf /results/driver 2>/dev/null || true
+    mkdir -p /results/driver
+    driver_status=0
+    echo "[fc-memcached][guest] running memcached-driver rate=${driver_rate_rps} duration=${driver_duration}"
+    driver_cmd="/usr/bin/memcached-driver --addr 127.0.0.1:${port} --profile ${driver_profile} --keyspace ${driver_keyspace} --value-bytes ${driver_value_bytes} --cache-mb ${cache_mb} --connections ${driver_connections} --pipeline-window ${driver_pipeline_window} --rate-rps ${driver_rate_rps} --duration ${driver_duration} --warmup-ops ${driver_warmup_ops} --seed ${driver_seed} --backend-label firecracker-loopback --out /results/driver"
+    if [ -n "${driver_rate_phases}" ]; then
+        old_ifs="${IFS}"
+        IFS=","
+        for phase in ${driver_rate_phases}; do
+            [ -n "${phase}" ] || continue
+            driver_cmd="${driver_cmd} --rate-phase ${phase}"
+        done
+        IFS="${old_ifs}"
+    fi
+    # shellcheck disable=SC2086
+    taskset -c "${guest_driver_cpus}" ${driver_cmd} || driver_status="$?"
+
+    echo "[fc-memcached][guest] memcached-driver exit=${driver_status}"
+    if [ -f /results/driver/summary.json ]; then
+        cat /results/driver/summary.json
+    fi
+    kill "${memcached_pid}" 2>/dev/null || true
+    sync
+    poweroff -f
+    exit "${driver_status}"
+fi
 
 tries=100
 while ! ip link show eth0 >/dev/null 2>&1; do
@@ -56,4 +126,3 @@ exec /usr/bin/memcached \
     -m "${cache_mb}" \
     -c "${max_connections}" \
     -t "${threads}"
-

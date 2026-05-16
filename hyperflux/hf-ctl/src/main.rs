@@ -564,13 +564,12 @@ fn main() {
 
             if let Some(data) = value.get("data") {
                 // For create command, print just the vm_id for scripting
-                if let Command::Create { .. } = &cli.command {
-                    if success {
-                        if let Some(vm_id) = data.get("vm_id") {
-                            println!("{vm_id}");
-                            return;
-                        }
-                    }
+                if let Command::Create { .. } = &cli.command
+                    && success
+                    && let Some(vm_id) = data.get("vm_id")
+                {
+                    println!("{vm_id}");
+                    return;
                 }
 
                 // Pretty-print data
@@ -686,11 +685,10 @@ fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
     // Read response
     let reader = BufReader::new(&stream);
     let mut response = String::new();
-    for line in reader.lines() {
+    if let Some(line) = reader.lines().next() {
         match line {
             Ok(line) => {
                 response = line;
-                break; // We expect exactly one response line
             }
             Err(e) => {
                 eprintln!("Error: failed to read response: {e}");

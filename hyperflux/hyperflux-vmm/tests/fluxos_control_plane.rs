@@ -224,15 +224,14 @@ impl InteractiveVm {
                                     if let Some(observed_seq) = control
                                         .needs_explicit_wake(vcpu.id())
                                         .then(|| control.wake_completion_seq(vcpu.id()))
-                                    {
-                                        if Self::wait_for_explicit_wake(
+                                        && Self::wait_for_explicit_wake(
                                             vcpu.id(),
                                             observed_seq,
                                             &shutdown,
                                             &control,
-                                        ) {
-                                            continue;
-                                        }
+                                        )
+                                    {
+                                        continue;
                                     }
                                     if shutdown.load(Ordering::Acquire) {
                                         break;

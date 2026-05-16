@@ -226,8 +226,8 @@ fn write_pattern_file(path: &Path, size: usize) {
     let mut written = 0usize;
     while written < size {
         let chunk = (size - written).min(buf.len());
-        for i in 0..chunk {
-            buf[i] = expected_byte((written + i) as u64);
+        for (i, byte) in buf.iter_mut().enumerate().take(chunk) {
+            *byte = expected_byte((written + i) as u64);
         }
         f.write_all(&buf[..chunk]).expect("write pattern");
         written += chunk;

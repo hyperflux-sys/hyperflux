@@ -43,6 +43,7 @@ impl<T> SpinLock<T> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         crate::interrupts::local_irq_disable();
         if self
@@ -109,6 +110,7 @@ impl RawSpinLock {
         }
     }
 
+    #[allow(dead_code)]
     pub fn lock(&self) {
         loop {
             crate::interrupts::local_irq_disable();
@@ -128,6 +130,7 @@ impl RawSpinLock {
         }
     }
 
+    #[allow(dead_code)]
     pub fn unlock(&self) {
         crate::interrupts::local_irq_disable();
         self.locked.store(false, Ordering::Release);
@@ -322,6 +325,12 @@ impl CancellationToken {
             (*thread).set_cancel_waiting(false);
             (*thread).cancel_next = ptr::null_mut();
         }
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1142,6 +1151,12 @@ impl<T> Once<T> {
                 _ => self.waiters.wait(),
             }
         }
+    }
+}
+
+impl<T> Default for Once<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

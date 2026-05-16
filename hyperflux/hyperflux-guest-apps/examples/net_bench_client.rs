@@ -84,10 +84,11 @@ fn payload_sizes() -> Vec<usize> {
     };
     let mut out = Vec::new();
     for value in raw.split(',') {
-        if let Ok(size) = value.parse::<usize>() {
-            if size > 0 && size <= CHUNK_MAX {
-                out.push(size);
-            }
+        if let Ok(size) = value.parse::<usize>()
+            && size > 0
+            && size <= CHUNK_MAX
+        {
+            out.push(size);
         }
     }
     if out.is_empty() {

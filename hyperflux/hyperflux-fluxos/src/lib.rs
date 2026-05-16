@@ -67,7 +67,7 @@ pub unsafe fn __fluxos_clear_bss() {
     }
 
     let start = core::ptr::addr_of!(__bss_start) as *mut u8;
-    let end = core::ptr::addr_of!(__bss_end) as *const u8;
+    let end = core::ptr::addr_of!(__bss_end);
     let len = end as usize - start as usize;
     unsafe {
         core::ptr::write_bytes(start, 0, len);

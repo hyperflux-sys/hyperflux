@@ -180,23 +180,23 @@ impl ControlServer {
     pub fn run(&self) -> std::io::Result<()> {
         // Check for an already-running Fluxion instance via pidfile
         let pidfile_path = self.socket_path.with_extension("pid");
-        if let Ok(old_pid_str) = std::fs::read_to_string(&pidfile_path) {
-            if let Ok(old_pid) = old_pid_str.trim().parse::<i32>() {
-                // Check if the process is still alive (signal 0 = existence test)
-                let alive = unsafe { libc::kill(old_pid, 0) } == 0;
-                if alive {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        format!(
-                            "Another Fluxion instance is running (PID {old_pid}). \
-                             Remove {} to force start.",
-                            pidfile_path.display()
-                        ),
-                    ));
-                }
-                // Stale pidfile — remove it
-                info!(old_pid, "Removing stale pidfile from crashed instance");
+        if let Ok(old_pid_str) = std::fs::read_to_string(&pidfile_path)
+            && let Ok(old_pid) = old_pid_str.trim().parse::<i32>()
+        {
+            // Check if the process is still alive (signal 0 = existence test)
+            let alive = unsafe { libc::kill(old_pid, 0) } == 0;
+            if alive {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "Another Fluxion instance is running (PID {old_pid}). \
+                         Remove {} to force start.",
+                        pidfile_path.display()
+                    ),
+                ));
             }
+            // Stale pidfile — remove it
+            info!(old_pid, "Removing stale pidfile from crashed instance");
         }
 
         // Write our PID

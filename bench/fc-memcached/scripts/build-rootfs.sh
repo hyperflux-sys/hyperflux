@@ -11,6 +11,7 @@ OUT="${1:-${BENCH_DIR}/target/rootfs.ext4}"
 ROOT="${BENCH_DIR}/target/rootfs-root"
 ROOTFS_MB="${FC_MEMCACHED_ROOTFS_MB:-256}"
 MEMCACHED_BIN="${MEMCACHED_UPSTREAM_BIN:-}"
+MEMCACHED_DRIVER_BIN="${MEMCACHED_DRIVER_BIN:-}"
 
 die() {
   echo "[fc-memcached][rootfs] ERROR: $*" >&2
@@ -66,7 +67,7 @@ chmod +x "${ROOT}/init"
 
 cp -L "${BUSYBOX}" "${ROOT}/bin/busybox"
 chmod +x "${ROOT}/bin/busybox"
-for applet in sh mount mkdir cat uname poweroff reboot sleep sync ip ifconfig route nc; do
+for applet in sh mount mkdir rm cat uname poweroff reboot sleep sync ip ifconfig route nc taskset; do
   ln -sf busybox "${ROOT}/bin/${applet}"
 done
 ln -sf /bin/busybox "${ROOT}/sbin/poweroff"
@@ -74,6 +75,11 @@ ln -sf /bin/busybox "${ROOT}/sbin/reboot"
 
 cp "${MEMCACHED_BIN}" "${ROOT}/usr/bin/memcached"
 chmod +x "${ROOT}/usr/bin/memcached"
+if [[ -n "${MEMCACHED_DRIVER_BIN}" ]]; then
+  [[ -x "${MEMCACHED_DRIVER_BIN}" ]] || die "memcached driver binary not executable: ${MEMCACHED_DRIVER_BIN}"
+  cp "${MEMCACHED_DRIVER_BIN}" "${ROOT}/usr/bin/memcached-driver"
+  chmod +x "${ROOT}/usr/bin/memcached-driver"
+fi
 
 cat >"${ROOT}/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
@@ -90,6 +96,9 @@ EOF
 
 copy_elf_deps "${BUSYBOX}"
 copy_elf_deps "${MEMCACHED_BIN}"
+if [[ -n "${MEMCACHED_DRIVER_BIN}" ]]; then
+  copy_elf_deps "${MEMCACHED_DRIVER_BIN}"
+fi
 for nss in /lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux-gnu/libnss_files.so.2; do
   [[ -f "${nss}" ]] && copy_with_parents "${nss}"
 done
@@ -100,4 +109,3 @@ truncate -s "${ROOTFS_MB}M" "${OUT}"
 mkfs.ext4 -q -F -d "${ROOT}" "${OUT}"
 
 printf '%s\n' "${OUT}"
-

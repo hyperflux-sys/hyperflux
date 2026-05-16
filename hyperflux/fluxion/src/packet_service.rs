@@ -570,15 +570,6 @@ impl PacketService {
                 for vm_id in targets {
                     by_target.entry(vm_id).or_default().push(frame);
                 }
-            } else if is_multicast(dst_mac) {
-                self.stats.external_rx_ignored_frames =
-                    self.stats.external_rx_ignored_frames.saturating_add(1);
-                self.stats.external_rx_ignored_bytes = self
-                    .stats
-                    .external_rx_ignored_bytes
-                    .saturating_add(frame.len() as u64);
-                self.stats.last_ignored_dst_mac = dst_mac;
-                self.stats.last_ignored_ethertype = ethertype;
             } else {
                 self.stats.external_rx_ignored_frames =
                     self.stats.external_rx_ignored_frames.saturating_add(1);
@@ -1109,7 +1100,7 @@ impl PacketService {
                         self.deliver_rx_batch(vm_id, lane, &batch[..slots], count_borrowed_local);
                     }
                     for frame in &batch[slots..] {
-                        self.enqueue_local_rx_retry(vm_id, lane, *frame, count_borrowed_local);
+                        self.enqueue_local_rx_retry(vm_id, lane, frame, count_borrowed_local);
                     }
                     self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX, Some(lane));
                     self.request_wake(vm_id, WAKE_REASON_RX, Some(lane));
@@ -1750,6 +1741,7 @@ mod tests {
         tcp_ipv4_frame_with_payload(dst, src, src_ip, dst_ip, src_port, dst_port, 0, &[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tcp_ipv4_frame_with_payload(
         dst: [u8; 6],
         src: [u8; 6],
@@ -2610,7 +2602,7 @@ mod tests {
         service.set_vm_active_for_wake(2, true);
 
         let frame = ethernet_frame(mac_b, mac_a, 0x0800, 64);
-        write_guest_tx_frames(&mut mem_a, &[frame.clone()]);
+        write_guest_tx_frames(&mut mem_a, std::slice::from_ref(&frame));
 
         for _ in 0..LOCAL_TX_COALESCE_MAX_POLLS {
             service.poll_once(8);

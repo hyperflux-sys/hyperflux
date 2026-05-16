@@ -146,25 +146,14 @@ pub fn capture_tsc_offset(vcpu_fd: &VcpuFd) -> Result<i64, std::io::Error> {
         reserved: 0,
         data: 0,
     }])
-    .map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("failed to create Msrs: {e:?}"),
-        )
-    })?;
+    .map_err(|e| std::io::Error::other(format!("failed to create Msrs: {e:?}")))?;
 
-    let nmsrs = vcpu_fd.get_msrs(&mut msrs).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("KVM_GET_MSRS failed: {e}"),
-        )
-    })?;
+    let nmsrs = vcpu_fd
+        .get_msrs(&mut msrs)
+        .map_err(|e| std::io::Error::other(format!("KVM_GET_MSRS failed: {e}")))?;
 
     if nmsrs == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "KVM_GET_MSRS returned 0 MSRs",
-        ));
+        return Err(std::io::Error::other("KVM_GET_MSRS returned 0 MSRs"));
     }
 
     let guest_tsc = msrs.as_slice()[0].data;

@@ -69,6 +69,40 @@ Outputs are written under `results/fc-memcached/<timestamp>/`:
 - `firecracker.stderr.log`
 - `run.env`
 
+## Guest Loopback Mode
+
+Set `FC_GUEST_LOOPBACK=1` to package `memcached-driver` into the guest and run
+both load generation and upstream memcached over guest `127.0.0.1`. This removes
+the host TAP/virtio-net data path from the measured RTT. The runner still creates
+the TAP device for the Firecracker network device, but the benchmark traffic does
+not use it.
+
+For an 8-vCPU memcached server plus four dedicated load-generator vCPUs:
+
+```bash
+FC_GUEST_LOOPBACK=1 \
+FC_MEMORY_MB=4096 \
+FC_MEMCACHED_ROOTFS_MB=1024 \
+FC_VCPUS=12 \
+THREADS=8 \
+FC_CORES=16-29 \
+FC_VCPU_CORES=16-27 \
+FC_SERVICE_CORES=28-29 \
+GUEST_MEMCACHED_CPUS=0-7 \
+GUEST_DRIVER_CPUS=8-11 \
+CONNECTIONS=16 \
+PIPELINE_WINDOW=1 \
+RATE_RPS=100000 \
+DURATION=30 \
+bench/fc-memcached/run.sh
+```
+
+`GUEST_MEMCACHED_CPUS` and `GUEST_DRIVER_CPUS` are guest CPU IDs. They map onto
+physical cores through `FC_VCPU_CORES`; in the example above, memcached runs on
+physical cores 16-23 and the load generator runs on physical cores 24-27.
+Guest-loopback summaries and raw latency CSVs are extracted from the writable
+rootfs with `debugfs` after the guest halts.
+
 ## Networking
 
 The runner creates a private host-only TAP link:

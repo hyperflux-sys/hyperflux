@@ -442,11 +442,13 @@ fn install_kflux_interrupt_cleanup() {
         .expect("register kFlux test interrupt cleanup signals");
 
         std::thread::spawn(move || {
-            for signal in signals.forever() {
-                if KFLUX_TEST_MODULE_ACTIVE.load(Ordering::Acquire) {
-                    if let Err(error) = cleanup_kflux_test_module(KFLUX_MODULE_NAME) {
-                        eprintln!("warning: failed to clean up kFlux module after signal {signal}: {error}");
-                    }
+            if let Some(signal) = signals.forever().next() {
+                if KFLUX_TEST_MODULE_ACTIVE.load(Ordering::Acquire)
+                    && let Err(error) = cleanup_kflux_test_module(KFLUX_MODULE_NAME)
+                {
+                    eprintln!(
+                        "warning: failed to clean up kFlux module after signal {signal}: {error}"
+                    );
                 }
                 std::process::exit(128 + signal);
             }
@@ -478,6 +480,7 @@ fn cleanup_kflux_test_module(module_name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::zombie_processes)]
 fn spawn_kflux_cleanup_watchdog(parent_pid: u32, module_name: &str) -> u32 {
     let script = "parent=\"$1\"; module=\"$2\"; while kill -0 \"$parent\" 2>/dev/null; do sleep 1; done; if lsmod | grep -q \"^${module}[[:space:]]\"; then sudo -n rmmod \"$module\" >/dev/null 2>&1 || true; fi";
     let child = Command::new("setsid")
@@ -5172,7 +5175,8 @@ fn slow_pass_gate_disabled_when_zero() {
     assert!(
         dp.slow_pass_executions > 0,
         "expected at least one loop iter over 30ms, got slow={} fast={}",
-        dp.slow_pass_executions, dp.fast_pass_executions,
+        dp.slow_pass_executions,
+        dp.fast_pass_executions,
     );
 }
 

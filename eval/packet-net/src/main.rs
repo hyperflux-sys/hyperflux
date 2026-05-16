@@ -1101,6 +1101,7 @@ fn create_packet_vm_inproc_with_resources(
         memory_mb: 64,
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores,
+        spinning_vcpus: 0,
         net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
     });
     response_vm_id(response)
@@ -1255,6 +1256,7 @@ fn create_packet_vm_socket_with_guarantee(
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
             guaranteed_cores,
+            spinning_vcpus: 0,
             net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
         },
         Duration::from_secs(30),

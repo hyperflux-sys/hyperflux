@@ -32,7 +32,7 @@ fn main() {
         let loaded = vm.load_elf(&bytes)?;
         vm.setup_vcpus(loaded.entry_point)?;
         vm.activate_on_core(0, 0);
-        Ok(vm.run()?)
+        vm.run()
     })();
 
     let output = match result {

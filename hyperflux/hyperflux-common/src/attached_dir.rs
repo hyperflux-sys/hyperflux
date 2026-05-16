@@ -428,7 +428,7 @@ mod tests {
     fn test_op_constants_are_distinct_and_in_valid_range() {
         let ops = [OP_OPEN_DIR, OP_OPEN, OP_READ, OP_CLOSE];
         for &op in &ops {
-            assert!(op >= 1 && op <= 4, "op {op} out of valid range 1..=4");
+            assert!((1..=4).contains(&op), "op {op} out of valid range 1..=4");
         }
         // All four must be distinct
         for i in 0..ops.len() {

@@ -65,11 +65,13 @@ impl VCpu {
         setup_long_mode_sregs(&mut sregs, pml4_addr, GDT_ADDR);
         self.vcpu_fd.set_sregs(&sregs)?;
 
-        let mut regs = kvm_regs::default();
-        regs.rip = entry_point;
-        regs.rsp = stack_top;
-        regs.rbp = stack_top;
-        regs.rflags = 0x202;
+        let regs = kvm_regs {
+            rip: entry_point,
+            rsp: stack_top,
+            rbp: stack_top,
+            rflags: 0x202,
+            ..Default::default()
+        };
         self.vcpu_fd.set_regs(&regs)?;
 
         Ok(())

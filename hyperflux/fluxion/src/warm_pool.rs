@@ -244,6 +244,12 @@ impl PersistentVcpuThread {
     }
 }
 
+impl Default for PersistentVcpuThread {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for PersistentVcpuThread {
     fn drop(&mut self) {
         self.request_shutdown();
@@ -261,6 +267,7 @@ impl Drop for PersistentVcpuThread {
 /// 3. Reports TID via channel
 /// 4. Calls `vcpu_thread_main` (runs KVM_RUN until park_signal or shutdown)
 /// 5. Clears wake_flag and loops back to park
+#[allow(clippy::too_many_arguments)]
 fn persistent_vcpu_loop(
     mut vcpu: hyperflux_vmm::vcpu::VCpu,
     kflux: Option<Arc<KfluxHandle>>,
@@ -386,11 +393,11 @@ fn persistent_vcpu_loop(
                 // The warmup guest reads one byte per 4KB page (triggering EPT
                 // population by KVM) then HLTs. No ControlPlane interaction.
                 let warmup_state = warmup_reset.lock().unwrap().take();
-                if let Some((reset_state, entry_point, stack_top)) = warmup_state {
-                    if let Err(e) = reset_state.apply(&vcpu, entry_point, stack_top) {
-                        tracing::warn!(vcpu_id = vcpu.id(), error = %e, "warmup register reset failed");
-                        continue;
-                    }
+                if let Some((reset_state, entry_point, stack_top)) = warmup_state
+                    && let Err(e) = reset_state.apply(&vcpu, entry_point, stack_top)
+                {
+                    tracing::warn!(vcpu_id = vcpu.id(), error = %e, "warmup register reset failed");
+                    continue;
                 }
 
                 loop {
@@ -811,30 +818,29 @@ impl WarmPool {
         }
 
         // Evict lowest-watermark shell if at capacity
-        if self.shells.len() >= self.max_shells {
-            if let Some(min_idx) = self
+        if self.shells.len() >= self.max_shells
+            && let Some(min_idx) = self
                 .shells
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, s)| s.warm_watermark)
                 .map(|(i, _)| i)
-            {
-                // Only evict if the returning shell has a higher watermark
-                if shell.warm_watermark > self.shells[min_idx].warm_watermark {
-                    debug!(
-                        evicted_watermark = %format!("{:#x}", self.shells[min_idx].warm_watermark),
-                        new_watermark = %format!("{:#x}", shell.warm_watermark),
-                        "Evicting lowest-watermark shell to make room"
-                    );
-                    self.shells.remove(min_idx);
-                } else {
-                    // Returning shell has lower watermark than everything in pool; drop it
-                    debug!(
-                        dropped_watermark = %format!("{:#x}", shell.warm_watermark),
-                        "Dropping returned shell (pool full, lower watermark)"
-                    );
-                    return;
-                }
+        {
+            // Only evict if the returning shell has a higher watermark
+            if shell.warm_watermark > self.shells[min_idx].warm_watermark {
+                debug!(
+                    evicted_watermark = %format!("{:#x}", self.shells[min_idx].warm_watermark),
+                    new_watermark = %format!("{:#x}", shell.warm_watermark),
+                    "Evicting lowest-watermark shell to make room"
+                );
+                self.shells.remove(min_idx);
+            } else {
+                // Returning shell has lower watermark than everything in pool; drop it
+                debug!(
+                    dropped_watermark = %format!("{:#x}", shell.warm_watermark),
+                    "Dropping returned shell (pool full, lower watermark)"
+                );
+                return;
             }
         }
 

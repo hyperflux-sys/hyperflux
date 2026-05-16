@@ -46,6 +46,7 @@ pub unsafe extern "C" fn context_switch(_from: *mut ThreadContext, _to: *const T
 }
 
 #[unsafe(naked)]
+#[allow(dead_code)]
 pub unsafe extern "C" fn context_switch_initial(_to: *const ThreadContext) -> ! {
     core::arch::naked_asm!(
         "mov rsp, [rdi + {rsp_offset}]",

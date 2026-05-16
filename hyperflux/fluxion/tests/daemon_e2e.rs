@@ -31,8 +31,6 @@ use fluxion::control::ApiCommand;
 use fluxion::dataplane::ActuationBackend;
 use fluxion::managed_vm::ManagedVm;
 use fluxion::testing::FluxionDaemonHandle;
-use libc;
-use serde_json;
 
 static SIGUSR1_INIT: Once = Once::new();
 static TEST_TRACING_INIT: Once = Once::new();
@@ -44,7 +42,7 @@ static KFLUX_MODULE_INIT: Once = Once::new();
 
 /// Returns true if live kFlux integration tests are enabled.
 fn kflux_integration_enabled() -> bool {
-    std::env::var("HF_KFLUX_INTEGRATION").map_or(false, |v| v == "1")
+    std::env::var("HF_KFLUX_INTEGRATION").is_ok_and(|v| v == "1")
 }
 
 fn install_sigusr1_handler() {
@@ -208,13 +206,11 @@ fn create_vm(daemon: &FluxionDaemonHandle, max_vcpus: usize, memory_mb: usize) -
     assert!(resp.success, "Create failed: {:?}", resp.message);
 
     // Parse VM ID from response data
-    let vm_id = resp
-        .data
+    resp.data
         .as_ref()
         .and_then(|d| d.get("vm_id"))
         .and_then(|v| v.as_u64())
-        .expect("response should contain vm_id") as usize;
-    vm_id
+        .expect("response should contain vm_id") as usize
 }
 
 /// Block until the `List` response shows the expected VM count.
@@ -222,10 +218,10 @@ fn wait_for_vm_count(daemon: &FluxionDaemonHandle, count: usize, timeout: Durati
     let deadline = Instant::now() + timeout;
     loop {
         let resp = daemon.send_cmd(&ApiCommand::List);
-        if let Some(data) = resp.data.as_ref().and_then(|d| d.as_array()) {
-            if data.len() == count {
-                return;
-            }
+        if let Some(data) = resp.data.as_ref().and_then(|d| d.as_array())
+            && data.len() == count
+        {
+            return;
         }
         assert!(
             Instant::now() < deadline,
@@ -588,7 +584,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
             || m0
                 .message
                 .as_deref()
-                .map_or(false, |m| m.contains("not found")),
+                .is_some_and(|m| m.contains("not found")),
         "Metrics VM0 failed unexpectedly: {:?}",
         m0.message
     );
@@ -601,7 +597,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
             || m1
                 .message
                 .as_deref()
-                .map_or(false, |m| m.contains("not found")),
+                .is_some_and(|m| m.contains("not found")),
         "Metrics VM1 failed unexpectedly: {:?}",
         m1.message
     );

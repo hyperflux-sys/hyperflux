@@ -62,7 +62,7 @@ fn test_pin_to_multiple_cores_sequentially() {
 
     // Pin to each available core sequentially
     for core_id in 0..num_cpus {
-        VCpu::pin_to_core(core_id).expect(&format!("Should pin to core {}", core_id));
+        VCpu::pin_to_core(core_id).unwrap_or_else(|_| panic!("Should pin to core {}", core_id));
 
         let affinity = VCpu::get_current_affinity().expect("get affinity");
         assert_eq!(

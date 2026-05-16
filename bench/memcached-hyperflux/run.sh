@@ -134,6 +134,7 @@ FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
 FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
 FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
 HOST_AFFINITY_CORES="${HOST_AFFINITY_CORES:-}"
+SERVER_TSC_KHZ="${SERVER_TSC_KHZ:-}"
 
 mkdir -p "${OUT_ROOT}"
 
@@ -290,6 +291,22 @@ for _ in $(seq 1 100); do
 done
 [[ -S "${FLUXION_SOCKET}" ]] || die "fluxion did not open ${FLUXION_SOCKET}"
 
+server_tsc_khz="${SERVER_TSC_KHZ}"
+if [[ -n "${server_tsc_khz}" && ! "${server_tsc_khz}" =~ ^[0-9]+$ ]]; then
+  die "SERVER_TSC_KHZ must be a positive integer kHz value"
+fi
+if [[ -n "${server_tsc_khz}" && "${server_tsc_khz}" -le 0 ]]; then
+  die "SERVER_TSC_KHZ must be > 0"
+fi
+if [[ -z "${server_tsc_khz}" ]]; then
+  note "querying Fluxion calibrated TSC frequency for server timing conversion"
+  if ! server_tsc_khz="$(detect_tsc_khz 2>"${OUT_ROOT}/hf-ctl-tsc-freq.err")"; then
+    sed 's/^/[hf-ctl tsc-freq] /' "${OUT_ROOT}/hf-ctl-tsc-freq.err" >&2 || true
+    die "could not query Fluxion TSC frequency"
+  fi
+fi
+printf 'server_tsc_khz=%s\n' "${server_tsc_khz}" >>"${OUT_ROOT}/run-metadata.env"
+
 note "creating and booting memcached VM from ${CONFIG}"
 run_cmd=(
   "${REPO_ROOT}/hyperflux/target/release/hf-ctl"
@@ -342,6 +359,7 @@ driver_cmd=(
   --warmup-ops "${WARMUP_OPS}" \
   --seed "${SEED}" \
   --backend-label hyperflux \
+  --server-tsc-khz "${server_tsc_khz}" \
   --out "${DRIVER_OUT}"
 )
 if [[ -n "${LOCAL_PORT_BASE}" ]]; then

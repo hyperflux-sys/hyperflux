@@ -173,7 +173,7 @@ pub fn setup_identity_page_tables(memory: &mut MemoryRegion, max_phys_addr: u64)
     let pd_offset = (PD_ADDR - guest_phys_addr) as usize;
     let pt_base_offset = (PT_ADDR - guest_phys_addr) as usize;
 
-    let total_pd_entries = ((max_phys_addr + HUGE_PAGE_SIZE - 1) / HUGE_PAGE_SIZE) as usize;
+    let total_pd_entries = max_phys_addr.div_ceil(HUGE_PAGE_SIZE) as usize;
 
     // PML4[0] → PDPT
     let pml4_entry = PDPT_ADDR | PAGE_PRESENT | PAGE_RW;
@@ -401,7 +401,7 @@ mod tests {
         let pt_addr = stack_pde & PTE_ADDR_MASK;
         assert_eq!(
             pt_addr,
-            PT_ADDR + 1 * PAGE_SIZE as u64,
+            PT_ADDR + PAGE_SIZE as u64,
             "PD[2] should map to PT[1]"
         );
 

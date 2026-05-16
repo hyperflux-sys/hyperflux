@@ -92,7 +92,7 @@ pub mod runtime {
             .map(|bytes| BootConfigEnvEntry::from_bytes(bytes.try_into().unwrap()))
     }
 
-    fn slice_utf8<'a>(config: &'a [u8], offset: u32, len: u32) -> Option<&'a str> {
+    fn slice_utf8(config: &[u8], offset: u32, len: u32) -> Option<&str> {
         let start = offset as usize;
         let end = start + len as usize;
         let bytes = config.get(start..end)?;

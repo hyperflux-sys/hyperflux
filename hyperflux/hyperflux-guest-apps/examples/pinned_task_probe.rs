@@ -28,10 +28,10 @@ fn movable_worker() {
             hint::spin_loop();
         }
         steps = steps.wrapping_add(4096);
-        if steps % 2_097_152 == 0 {
+        if steps.is_multiple_of(2_097_152) {
             emit_test_probe_event(TestProbeEvent::MovableProgress);
         }
-        if steps % 32_768 == 0 {
+        if steps.is_multiple_of(32_768) {
             yield_now();
         }
         if read_tsc_serialized().saturating_sub(start_tsc) >= MOVABLE_RUN_CYCLES {

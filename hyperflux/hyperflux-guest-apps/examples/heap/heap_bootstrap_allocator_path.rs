@@ -52,8 +52,7 @@ pub extern "C" fn _start() -> ! {
     } else {
         hyperflux_common::layout::heap_pool_end(boot_info.memory_size)
     };
-    hyperflux_fluxos::fluxos::experimental::heap::PAGE_ALLOCATOR
-        .init(stack_pool_start, heap_end);
+    hyperflux_fluxos::fluxos::experimental::heap::PAGE_ALLOCATOR.init(stack_pool_start, heap_end);
     let stack_start = if boot_info.stack_start == 0 {
         hyperflux_common::STACK_TOP as usize
     } else {

@@ -104,11 +104,7 @@ impl NetRegionLayout {
     pub const fn new(memory_size: u64, packet_lane_count: u16) -> Self {
         let packet_lane_count = packet_lane_count_for_layout(packet_lane_count) as u16;
         let size = net_region_size_for_lanes(packet_lane_count);
-        let base = if memory_size >= size {
-            memory_size - size
-        } else {
-            0
-        };
+        let base = memory_size.saturating_sub(size);
         Self {
             base,
             size,
@@ -1436,6 +1432,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn test_offsets_are_monotonic() {
         assert!(NET_REGION_HEADER_OFFSET < NET_DEVICE_CONFIG_OFFSET);
         assert!(NET_DEVICE_CONFIG_OFFSET < NET_DEVICE_STATUS_OFFSET);

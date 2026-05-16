@@ -91,9 +91,10 @@ fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming:
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum VcpuState {
     /// vCPU is not active, no core assigned.
+    #[default]
     Dormant,
     /// vCPU is active and pinned to the given physical core.
     Active(usize),
@@ -144,12 +145,6 @@ pub enum TransitionError {
     /// constructed under `#[cfg(feature = "cooperative-only")]` code paths.
     /// See `docs/reference/cooperative-only-ablation.md` §3.
     ForcedPreemptDisabled,
-}
-
-impl Default for VcpuState {
-    fn default() -> Self {
-        VcpuState::Dormant
-    }
 }
 
 impl VcpuState {
@@ -247,6 +242,7 @@ struct WakeCompletionWaiter {
 }
 
 impl ControlPlane {
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn new(num_vcpus: usize, memory_base: *mut u8) -> Self {
         let control_region = unsafe { memory_base.add(CONTROL_PLANE_BASE as usize) };
         let runtime_capacity_region =

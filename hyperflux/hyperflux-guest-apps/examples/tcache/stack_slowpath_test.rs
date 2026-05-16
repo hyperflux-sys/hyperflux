@@ -26,14 +26,8 @@ hyperflux_fluxos::entry!(main);
 const WAVE_SIZE: usize = 36;
 const MIN_REUSED_STACKS: usize = 24;
 
-static WAVE1_ADDRS: [AtomicUsize; WAVE_SIZE] = {
-    const INIT: AtomicUsize = AtomicUsize::new(0);
-    [INIT; WAVE_SIZE]
-};
-static WAVE2_ADDRS: [AtomicUsize; WAVE_SIZE] = {
-    const INIT: AtomicUsize = AtomicUsize::new(0);
-    [INIT; WAVE_SIZE]
-};
+static WAVE1_ADDRS: [AtomicUsize; WAVE_SIZE] = [const { AtomicUsize::new(0) }; WAVE_SIZE];
+static WAVE2_ADDRS: [AtomicUsize; WAVE_SIZE] = [const { AtomicUsize::new(0) }; WAVE_SIZE];
 static WAVE1_INDEX: AtomicUsize = AtomicUsize::new(0);
 static WAVE2_INDEX: AtomicUsize = AtomicUsize::new(0);
 
@@ -69,13 +63,13 @@ fn main() {
     let w2_count = WAVE2_INDEX.load(Ordering::SeqCst);
 
     let mut reused = 0usize;
-    for i in 0..w2_count {
-        let w2 = WAVE2_ADDRS[i].load(Ordering::SeqCst);
+    for w2_addr in WAVE2_ADDRS.iter().take(w2_count) {
+        let w2 = w2_addr.load(Ordering::SeqCst);
         if w2 == 0 {
             continue;
         }
-        for j in 0..w1_count {
-            if WAVE1_ADDRS[j].load(Ordering::SeqCst) == w2 {
+        for w1_addr in WAVE1_ADDRS.iter().take(w1_count) {
+            if w1_addr.load(Ordering::SeqCst) == w2 {
                 reused += 1;
                 break;
             }

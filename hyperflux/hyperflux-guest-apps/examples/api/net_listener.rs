@@ -12,12 +12,9 @@ const ACTIVE_PORTS: [u16; 4] = [32114, 32124, 32134, 32144];
 fn main() {
     let mut bind_only = None;
     for port in BIND_ONLY_PORTS {
-        match TcpListener::bind(port, 1) {
-            Ok(listener) => {
-                bind_only = Some(listener);
-                break;
-            }
-            Err(_) => {}
+        if let Ok(listener) = TcpListener::bind(port, 1) {
+            bind_only = Some(listener);
+            break;
         }
     }
     let bind_only = bind_only.expect("TcpListener::bind should work");
@@ -25,12 +22,9 @@ fn main() {
 
     let mut listener = None;
     for port in ACTIVE_PORTS {
-        match tcp_listen(port, 1) {
-            Ok(bound_listener) => {
-                listener = Some(bound_listener);
-                break;
-            }
-            Err(_) => {}
+        if let Ok(bound_listener) = tcp_listen(port, 1) {
+            listener = Some(bound_listener);
+            break;
         }
     }
     let listener = listener.expect("tcp_listen should work");

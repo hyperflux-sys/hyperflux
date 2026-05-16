@@ -967,9 +967,11 @@ impl NetBackend {
         }
 
         let Some(meta) = self.packet_lane_meta(lane) else {
-            let mut stats = PacketTxDrainStats::default();
-            stats.invalid_desc = 1;
-            stats.drops = 1;
+            let stats = PacketTxDrainStats {
+                invalid_desc: 1,
+                drops: 1,
+                ..Default::default()
+            };
             self.increment_status_counter(|status| {
                 status.tx_drops = status.tx_drops.saturating_add(1);
                 status.tx_invalid_desc = status.tx_invalid_desc.saturating_add(1);

@@ -44,6 +44,7 @@ pub struct DriverConfig {
     pub seed: u64,
     pub backend_label: String,
     pub out_dir: PathBuf,
+    pub server_tsc_khz: Option<u64>,
 }
 
 impl Default for DriverConfig {
@@ -64,6 +65,7 @@ impl Default for DriverConfig {
             seed: DEFAULT_SEED,
             backend_label: "linux".to_string(),
             out_dir: PathBuf::from("results/memcached"),
+            server_tsc_khz: None,
         }
     }
 }
@@ -79,6 +81,12 @@ pub struct LatencyRecord {
     pub rtt_ns: u64,
     pub pipeline_wait_ns: u64,
     pub wire_rtt_ns: u64,
+    pub server_recv_done_tsc: u64,
+    pub server_exec_start_tsc: u64,
+    pub server_exec_end_tsc: u64,
+    pub server_reply_start_tsc: u64,
+    pub server_recv_to_reply_start_cycles: u64,
+    pub server_exec_cycles: u64,
     pub status: Status,
     pub bytes: usize,
 }
@@ -229,6 +237,24 @@ pub struct RunSummary {
     pub pipeline_wait_p95_ns: u64,
     pub pipeline_wait_p99_ns: u64,
     pub pipeline_wait_p999_ns: u64,
+    pub server_tsc_khz: Option<u64>,
+    pub server_timing_samples: u64,
+    pub server_recv_to_reply_start_p50_cycles: u64,
+    pub server_recv_to_reply_start_p95_cycles: u64,
+    pub server_recv_to_reply_start_p99_cycles: u64,
+    pub server_recv_to_reply_start_p999_cycles: u64,
+    pub server_exec_p50_cycles: u64,
+    pub server_exec_p95_cycles: u64,
+    pub server_exec_p99_cycles: u64,
+    pub server_exec_p999_cycles: u64,
+    pub server_recv_to_reply_start_p50_ns: u64,
+    pub server_recv_to_reply_start_p95_ns: u64,
+    pub server_recv_to_reply_start_p99_ns: u64,
+    pub server_recv_to_reply_start_p999_ns: u64,
+    pub server_exec_p50_ns: u64,
+    pub server_exec_p95_ns: u64,
+    pub server_exec_p99_ns: u64,
+    pub server_exec_p999_ns: u64,
 }
 
 pub fn run_workload(
@@ -573,6 +599,25 @@ fn record_completed_response(
         .duration_since(pending.wire_submit_at)
         .as_nanos() as u64;
     let bytes = rsp.value.len();
+    let (
+        server_recv_done_tsc,
+        server_exec_start_tsc,
+        server_exec_end_tsc,
+        server_reply_start_tsc,
+        server_recv_to_reply_start_cycles,
+        server_exec_cycles,
+    ) = if let Some(timing) = rsp.server_timing {
+        (
+            timing.recv_done_tsc,
+            timing.exec_start_tsc,
+            timing.exec_end_tsc,
+            timing.reply_start_tsc,
+            timing.reply_start_tsc.saturating_sub(timing.recv_done_tsc),
+            timing.exec_end_tsc.saturating_sub(timing.exec_start_tsc),
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0)
+    };
 
     if let Some(sink) = sink {
         let metric = WorkloadMetric {
@@ -580,9 +625,9 @@ fn record_completed_response(
             query_id: pending.request_id as u32,
             rtt_ns,
             submit_tsc: pending.submit_tsc,
-            exec_start_tsc: 0,
-            exec_end_tsc: 0,
-            reply_tsc: complete_tsc,
+            exec_start_tsc: server_exec_start_tsc,
+            exec_end_tsc: server_exec_end_tsc,
+            reply_tsc: server_reply_start_tsc,
         };
         sink.emit_metric(complete_tsc, &metric)
             .map_err(|e| format!("emit workload metric failed: {e}"))?;
@@ -598,6 +643,12 @@ fn record_completed_response(
         rtt_ns,
         pipeline_wait_ns,
         wire_rtt_ns,
+        server_recv_done_tsc,
+        server_exec_start_tsc,
+        server_exec_end_tsc,
+        server_reply_start_tsc,
+        server_recv_to_reply_start_cycles,
+        server_exec_cycles,
         status: rsp.status,
         bytes,
     };
@@ -646,6 +697,9 @@ fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
     }
     if cfg.duration.is_zero() {
         return Err("duration must be > 0".to_string());
+    }
+    if matches!(cfg.server_tsc_khz, Some(0)) {
+        return Err("server_tsc_khz must be > 0 when provided".to_string());
     }
     Ok(())
 }
@@ -699,13 +753,13 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "request_id,op,key_id,submit_ns,wire_submit_ns,complete_ns,rtt_ns,pipeline_wait_ns,wire_rtt_ns,status,bytes"
+        "request_id,op,key_id,submit_ns,wire_submit_ns,complete_ns,rtt_ns,pipeline_wait_ns,wire_rtt_ns,server_recv_done_tsc,server_exec_start_tsc,server_exec_end_tsc,server_reply_start_tsc,server_recv_to_reply_start_cycles,server_recv_to_reply_start_ns,server_exec_cycles,server_exec_ns,status,bytes"
     )
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     for r in records {
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.request_id,
             r.op.as_str(),
             r.key_id,
@@ -715,6 +769,14 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
             r.rtt_ns,
             r.pipeline_wait_ns,
             r.wire_rtt_ns,
+            r.server_recv_done_tsc,
+            r.server_exec_start_tsc,
+            r.server_exec_end_tsc,
+            r.server_reply_start_tsc,
+            r.server_recv_to_reply_start_cycles,
+            cycles_to_ns(r.server_recv_to_reply_start_cycles, cfg.server_tsc_khz),
+            r.server_exec_cycles,
+            cycles_to_ns(r.server_exec_cycles, cfg.server_tsc_khz),
             r.status.as_str(),
             r.bytes
         )
@@ -730,6 +792,34 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
     wire_latencies.sort_unstable();
     let mut pipeline_waits: Vec<u64> = records.iter().map(|r| r.pipeline_wait_ns).collect();
     pipeline_waits.sort_unstable();
+    let server_timing_samples = records
+        .iter()
+        .filter(|r| r.server_reply_start_tsc != 0 && r.server_recv_done_tsc != 0)
+        .count() as u64;
+    let mut server_recv_to_reply_start_cycles: Vec<u64> = records
+        .iter()
+        .filter_map(|r| {
+            (r.server_recv_to_reply_start_cycles > 0).then_some(r.server_recv_to_reply_start_cycles)
+        })
+        .collect();
+    server_recv_to_reply_start_cycles.sort_unstable();
+    let mut server_exec_cycles: Vec<u64> = records
+        .iter()
+        .filter_map(|r| (r.server_exec_cycles > 0).then_some(r.server_exec_cycles))
+        .collect();
+    server_exec_cycles.sort_unstable();
+    let mut server_recv_to_reply_start_ns: Vec<u64> = server_recv_to_reply_start_cycles
+        .iter()
+        .map(|cycles| cycles_to_ns(*cycles, cfg.server_tsc_khz))
+        .filter(|ns| *ns > 0)
+        .collect();
+    server_recv_to_reply_start_ns.sort_unstable();
+    let mut server_exec_ns: Vec<u64> = server_exec_cycles
+        .iter()
+        .map(|cycles| cycles_to_ns(*cycles, cfg.server_tsc_khz))
+        .filter(|ns| *ns > 0)
+        .collect();
+    server_exec_ns.sort_unstable();
     let mut status_counts = BTreeMap::new();
     let mut op_counts = BTreeMap::new();
     let mut errors = 0u64;
@@ -774,7 +864,35 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         pipeline_wait_p95_ns: percentile(&pipeline_waits, 0.95),
         pipeline_wait_p99_ns: percentile(&pipeline_waits, 0.99),
         pipeline_wait_p999_ns: percentile(&pipeline_waits, 0.999),
+        server_tsc_khz: cfg.server_tsc_khz,
+        server_timing_samples,
+        server_recv_to_reply_start_p50_cycles: percentile(&server_recv_to_reply_start_cycles, 0.50),
+        server_recv_to_reply_start_p95_cycles: percentile(&server_recv_to_reply_start_cycles, 0.95),
+        server_recv_to_reply_start_p99_cycles: percentile(&server_recv_to_reply_start_cycles, 0.99),
+        server_recv_to_reply_start_p999_cycles: percentile(
+            &server_recv_to_reply_start_cycles,
+            0.999,
+        ),
+        server_exec_p50_cycles: percentile(&server_exec_cycles, 0.50),
+        server_exec_p95_cycles: percentile(&server_exec_cycles, 0.95),
+        server_exec_p99_cycles: percentile(&server_exec_cycles, 0.99),
+        server_exec_p999_cycles: percentile(&server_exec_cycles, 0.999),
+        server_recv_to_reply_start_p50_ns: percentile(&server_recv_to_reply_start_ns, 0.50),
+        server_recv_to_reply_start_p95_ns: percentile(&server_recv_to_reply_start_ns, 0.95),
+        server_recv_to_reply_start_p99_ns: percentile(&server_recv_to_reply_start_ns, 0.99),
+        server_recv_to_reply_start_p999_ns: percentile(&server_recv_to_reply_start_ns, 0.999),
+        server_exec_p50_ns: percentile(&server_exec_ns, 0.50),
+        server_exec_p95_ns: percentile(&server_exec_ns, 0.95),
+        server_exec_p99_ns: percentile(&server_exec_ns, 0.99),
+        server_exec_p999_ns: percentile(&server_exec_ns, 0.999),
     }
+}
+
+fn cycles_to_ns(cycles: u64, tsc_khz: Option<u64>) -> u64 {
+    let Some(tsc_khz) = tsc_khz.filter(|freq| *freq > 0) else {
+        return 0;
+    };
+    ((cycles as u128).saturating_mul(1_000_000) / tsc_khz as u128) as u64
 }
 
 fn percentile(sorted: &[u64], q: f64) -> u64 {
@@ -867,14 +985,128 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(
         w,
-        "  \"pipeline_wait_p999_ns\": {}",
+        "  \"pipeline_wait_p999_ns\": {},",
         summary.pipeline_wait_p999_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_tsc_khz\": {},",
+        optional_u64(summary.server_tsc_khz)
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_timing_samples\": {},",
+        summary.server_timing_samples
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p50_cycles\": {},",
+        summary.server_recv_to_reply_start_p50_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p95_cycles\": {},",
+        summary.server_recv_to_reply_start_p95_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p99_cycles\": {},",
+        summary.server_recv_to_reply_start_p99_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p999_cycles\": {},",
+        summary.server_recv_to_reply_start_p999_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p50_cycles\": {},",
+        summary.server_exec_p50_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p95_cycles\": {},",
+        summary.server_exec_p95_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p99_cycles\": {},",
+        summary.server_exec_p99_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p999_cycles\": {},",
+        summary.server_exec_p999_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p50_ns\": {},",
+        summary.server_recv_to_reply_start_p50_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p95_ns\": {},",
+        summary.server_recv_to_reply_start_p95_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p99_ns\": {},",
+        summary.server_recv_to_reply_start_p99_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_recv_to_reply_start_p999_ns\": {},",
+        summary.server_recv_to_reply_start_p999_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p50_ns\": {},",
+        summary.server_exec_p50_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p95_ns\": {},",
+        summary.server_exec_p95_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p99_ns\": {},",
+        summary.server_exec_p99_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_exec_p999_ns\": {}",
+        summary.server_exec_p999_ns
     )
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "}}").map_err(|e| format!("write {} failed: {e}", path.display()))?;
 
     let _ = cfg;
     Ok(())
+}
+
+fn optional_u64(value: Option<u64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".to_string())
 }
 
 fn write_rate_phases<W: Write>(w: &mut W, phases: &[RatePhase]) -> std::io::Result<()> {
@@ -963,6 +1195,41 @@ mod tests {
     }
 
     #[test]
+    fn summarize_converts_server_timing_cycles() {
+        let cfg = DriverConfig {
+            server_tsc_khz: Some(1_000_000),
+            ..DriverConfig::default()
+        };
+        let records = vec![LatencyRecord {
+            request_id: 1,
+            op: OperationKind::Get,
+            key_id: 7,
+            submit_ns: 0,
+            wire_submit_ns: 10,
+            complete_ns: 100,
+            rtt_ns: 100,
+            pipeline_wait_ns: 10,
+            wire_rtt_ns: 90,
+            server_recv_done_tsc: 10_000,
+            server_exec_start_tsc: 11_000,
+            server_exec_end_tsc: 12_500,
+            server_reply_start_tsc: 13_000,
+            server_recv_to_reply_start_cycles: 3_000,
+            server_exec_cycles: 1_500,
+            status: Status::NoError,
+            bytes: 32,
+        }];
+
+        let summary = summarize(&cfg, &records, Duration::from_millis(1));
+
+        assert_eq!(summary.server_timing_samples, 1);
+        assert_eq!(summary.server_recv_to_reply_start_p99_cycles, 3_000);
+        assert_eq!(summary.server_recv_to_reply_start_p99_ns, 3_000);
+        assert_eq!(summary.server_exec_p99_cycles, 1_500);
+        assert_eq!(summary.server_exec_p99_ns, 1_500);
+    }
+
+    #[test]
     fn host_zipf_is_exact_generalized_and_reproducible() {
         let zipf = HostZipfGenerator::new(4, 0.99).expect("zipf");
         let expected_sum: f64 = (1..=4).map(|i| 1.0 / (i as f64).powf(0.99)).sum();
@@ -1012,6 +1279,15 @@ mod tests {
         assert_eq!(summary.errors, 0);
         assert!(out_dir.join("raw/latency.csv").exists());
         assert!(out_dir.join("summary.json").exists());
+        let latency_csv =
+            std::fs::read_to_string(out_dir.join("raw/latency.csv")).expect("read latency csv");
+        let header = latency_csv.lines().next().expect("latency csv header");
+        assert!(header.contains("server_recv_to_reply_start_ns"));
+        assert!(header.contains("server_exec_ns"));
+        let summary_json =
+            std::fs::read_to_string(out_dir.join("summary.json")).expect("read summary json");
+        assert!(summary_json.contains("\"server_tsc_khz\": null"));
+        assert!(summary_json.contains("\"server_timing_samples\": 0"));
 
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(&addr);

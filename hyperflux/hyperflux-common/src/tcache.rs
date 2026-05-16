@@ -363,6 +363,7 @@ mod tests {
         id: usize,
     }
 
+    #[allow(clippy::vec_box)]
     struct BackendState {
         owned: Vec<Box<TestItem>>,
         available: Vec<*mut u8>,

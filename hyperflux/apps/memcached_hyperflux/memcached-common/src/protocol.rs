@@ -3,6 +3,8 @@ use alloc::vec::Vec;
 pub const HEADER_LEN: usize = 24;
 pub const REQUEST_MAGIC: u8 = 0x80;
 pub const RESPONSE_MAGIC: u8 = 0x81;
+pub const GET_FLAGS_EXTRAS_LEN: usize = 4;
+pub const RESPONSE_TIMING_EXTRAS_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -124,6 +126,36 @@ pub struct ResponseHeader {
     pub total_body_len: u32,
     pub opaque: u32,
     pub cas: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResponseTiming {
+    pub recv_done_tsc: u64,
+    pub exec_start_tsc: u64,
+    pub exec_end_tsc: u64,
+    pub reply_start_tsc: u64,
+}
+
+impl ResponseTiming {
+    pub fn encode(self, out: &mut [u8]) {
+        assert!(out.len() >= RESPONSE_TIMING_EXTRAS_LEN);
+        out[0..8].copy_from_slice(&self.recv_done_tsc.to_be_bytes());
+        out[8..16].copy_from_slice(&self.exec_start_tsc.to_be_bytes());
+        out[16..24].copy_from_slice(&self.exec_end_tsc.to_be_bytes());
+        out[24..32].copy_from_slice(&self.reply_start_tsc.to_be_bytes());
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < RESPONSE_TIMING_EXTRAS_LEN {
+            return None;
+        }
+        Some(Self {
+            recv_done_tsc: u64::from_be_bytes(bytes[0..8].try_into().ok()?),
+            exec_start_tsc: u64::from_be_bytes(bytes[8..16].try_into().ok()?),
+            exec_end_tsc: u64::from_be_bytes(bytes[16..24].try_into().ok()?),
+            reply_start_tsc: u64::from_be_bytes(bytes[24..32].try_into().ok()?),
+        })
+    }
 }
 
 impl ResponseHeader {
@@ -335,6 +367,70 @@ pub fn build_get_response(status: Status, opaque: u32, flags: u32, value: &[u8])
     }
 }
 
+pub fn build_timed_response(
+    opcode: u8,
+    status: Status,
+    opaque: u32,
+    timing: ResponseTiming,
+) -> Vec<u8> {
+    let mut extras = [0u8; RESPONSE_TIMING_EXTRAS_LEN];
+    timing.encode(&mut extras);
+    build_response(opcode, status, opaque, &extras, &[], &[])
+}
+
+pub fn build_timed_get_response(
+    status: Status,
+    opaque: u32,
+    flags: u32,
+    value: &[u8],
+    timing: ResponseTiming,
+) -> Vec<u8> {
+    if status == Status::NoError {
+        let mut extras = [0u8; GET_FLAGS_EXTRAS_LEN + RESPONSE_TIMING_EXTRAS_LEN];
+        extras[0..GET_FLAGS_EXTRAS_LEN].copy_from_slice(&flags.to_be_bytes());
+        timing.encode(&mut extras[GET_FLAGS_EXTRAS_LEN..]);
+        build_response(Opcode::Get as u8, status, opaque, &extras, &[], value)
+    } else {
+        build_timed_response(Opcode::Get as u8, status, opaque, timing)
+    }
+}
+
+pub fn response_timing_extra_offset(header: ResponseHeader) -> Option<usize> {
+    let status = header.status;
+    let extras_len = header.extras_len as usize;
+    if header.opcode == Opcode::Get as u8
+        && status == Status::NoError
+        && extras_len == GET_FLAGS_EXTRAS_LEN + RESPONSE_TIMING_EXTRAS_LEN
+    {
+        return Some(GET_FLAGS_EXTRAS_LEN);
+    }
+    (extras_len == RESPONSE_TIMING_EXTRAS_LEN).then_some(0)
+}
+
+pub fn response_timing_from_body(header: ResponseHeader, body: &[u8]) -> Option<ResponseTiming> {
+    let offset = response_timing_extra_offset(header)?;
+    ResponseTiming::decode(body.get(offset..offset + RESPONSE_TIMING_EXTRAS_LEN)?)
+}
+
+pub fn overwrite_response_timing(response: &mut [u8], timing: ResponseTiming) -> bool {
+    if response.len() < HEADER_LEN {
+        return false;
+    }
+    let Ok(header) = ResponseHeader::decode(&response[..HEADER_LEN]) else {
+        return false;
+    };
+    let Some(offset) = response_timing_extra_offset(header) else {
+        return false;
+    };
+    let start = HEADER_LEN + offset;
+    let end = start + RESPONSE_TIMING_EXTRAS_LEN;
+    let Some(slice) = response.get_mut(start..end) else {
+        return false;
+    };
+    timing.encode(slice);
+    true
+}
+
 pub fn build_get_hit_prefix(opaque: u32, flags: u32, value_len: usize) -> [u8; HEADER_LEN + 4] {
     let total = 4usize
         .checked_add(value_len)
@@ -418,6 +514,50 @@ mod tests {
         assert_eq!(header.extras_len, 0);
         assert_eq!(header.total_body_len, 0);
         assert_eq!(rsp.len(), HEADER_LEN);
+    }
+
+    #[test]
+    fn timed_get_hit_preserves_value_offset_and_decodes_timing() {
+        let timing = ResponseTiming {
+            recv_done_tsc: 10,
+            exec_start_tsc: 20,
+            exec_end_tsc: 30,
+            reply_start_tsc: 40,
+        };
+        let rsp = build_timed_get_response(Status::NoError, 7, 0xfeed_beef, b"value", timing);
+        let header = ResponseHeader::decode(&rsp[..HEADER_LEN]).unwrap();
+        assert_eq!(header.extras_len as usize, 36);
+        assert_eq!(header.total_body_len, 41);
+        assert_eq!(
+            &rsp[HEADER_LEN..HEADER_LEN + 4],
+            &0xfeed_beefu32.to_be_bytes()
+        );
+        assert_eq!(
+            response_timing_from_body(header, &rsp[HEADER_LEN..]).unwrap(),
+            timing
+        );
+        assert_eq!(&rsp[HEADER_LEN + header.extras_len as usize..], b"value");
+    }
+
+    #[test]
+    fn timed_response_can_be_patched_before_send() {
+        let initial = ResponseTiming {
+            recv_done_tsc: 1,
+            exec_start_tsc: 2,
+            exec_end_tsc: 3,
+            reply_start_tsc: 0,
+        };
+        let patched = ResponseTiming {
+            reply_start_tsc: 4,
+            ..initial
+        };
+        let mut rsp = build_timed_response(Opcode::Set as u8, Status::NoError, 9, initial);
+        assert!(overwrite_response_timing(&mut rsp, patched));
+        let header = ResponseHeader::decode(&rsp[..HEADER_LEN]).unwrap();
+        assert_eq!(
+            response_timing_from_body(header, &rsp[HEADER_LEN..]).unwrap(),
+            patched
+        );
     }
 
     #[test]

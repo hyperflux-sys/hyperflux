@@ -50,12 +50,14 @@ fn init_tracing() {
 /// test assertions can inspect the full record.  Each entry is
 /// `(wall_clock_instant, event)` so tests can reason about timing.
 struct CaptureSink {
-    events: Arc<Mutex<Vec<(Instant, HarvestEvent)>>>,
+    events: CaptureEvents,
 }
+
+type CaptureEvents = Arc<Mutex<Vec<(Instant, HarvestEvent)>>>;
 
 impl CaptureSink {
     /// Returns the sink and a shared handle to the captured events.
-    fn new() -> (Self, Arc<Mutex<Vec<(Instant, HarvestEvent)>>>) {
+    fn new() -> (Self, CaptureEvents) {
         let events = Arc::new(Mutex::new(Vec::new()));
         (
             Self {

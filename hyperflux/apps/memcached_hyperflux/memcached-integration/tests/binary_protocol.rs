@@ -354,8 +354,12 @@ fn run_host_client() -> Result<(), String> {
                 assert_get_value_is_one_of(&header, &body, &[short_value, long_value])?;
             }
             Status::KeyNotFound => {
-                if !body.is_empty() {
-                    return Err("GET miss returned a non-empty body".to_string());
+                let extras_len = header.extras_len as usize;
+                if body.len() != extras_len {
+                    return Err(format!(
+                        "GET miss returned value bytes: body_len={} extras_len={extras_len}",
+                        body.len()
+                    ));
                 }
             }
             other => return Err(format!("unexpected churn GET status: {}", other.as_str())),

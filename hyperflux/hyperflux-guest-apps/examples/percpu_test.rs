@@ -10,15 +10,13 @@ fn main() {
     serial_println!("percpu_test boot on vCPU {}", current_vcpu_id());
 
     let mut handles = [None, None, None];
-    for i in 0..3 {
+    for slot in &mut handles {
         let handle = spawn(worker).expect("failed to spawn worker");
-        handles[i] = Some(handle);
+        *slot = Some(handle);
     }
 
-    for handle in handles {
-        if let Some(h) = handle {
-            h.join();
-        }
+    for h in handles.into_iter().flatten() {
+        h.join();
     }
 
     serial_println!("percpu_test complete");

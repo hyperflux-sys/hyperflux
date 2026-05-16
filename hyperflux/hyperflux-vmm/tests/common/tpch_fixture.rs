@@ -432,10 +432,8 @@ pub fn q6_reference(cols: &TpchColumns) -> u128 {
         let qty = cols.quantity[i];
         let ep = cols.extendedprice[i];
         let disc = cols.discount[i];
-        if sd >= Q6_DATE_LO
-            && sd < Q6_DATE_HI
-            && disc >= Q6_DISCOUNT_LO
-            && disc <= Q6_DISCOUNT_HI
+        if (Q6_DATE_LO..Q6_DATE_HI).contains(&sd)
+            && (Q6_DISCOUNT_LO..=Q6_DISCOUNT_HI).contains(&disc)
             && qty < Q6_QUANTITY_MAX
         {
             sum += (ep as u128) * (disc as u128);

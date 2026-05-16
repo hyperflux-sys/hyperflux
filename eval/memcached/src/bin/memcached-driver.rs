@@ -52,6 +52,13 @@ fn real_main() -> Result<(), String> {
             "--warmup-ops" => cfg.warmup_ops = parse_value(&mut args, "--warmup-ops")?,
             "--seed" => cfg.seed = parse_value(&mut args, "--seed")?,
             "--backend-label" => cfg.backend_label = next_value(&mut args, "--backend-label")?,
+            "--server-tsc-khz" => {
+                let value: u64 = parse_value(&mut args, "--server-tsc-khz")?;
+                if value == 0 {
+                    return Err("--server-tsc-khz must be > 0".to_string());
+                }
+                cfg.server_tsc_khz = Some(value);
+            }
             "--out" => cfg.out_dir = PathBuf::from(next_value(&mut args, "--out")?),
             other => return Err(format!("unknown argument {other}; use --help")),
         }
@@ -59,7 +66,7 @@ fn real_main() -> Result<(), String> {
 
     let summary = run_workload(&cfg, None, None)?;
     println!(
-        "memcached-driver: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns wire_p99={}ns pipeline_wait_p99={}ns errors={}",
+        "memcached-driver: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns wire_p99={}ns pipeline_wait_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} errors={}",
         summary.backend_label,
         summary.profile.as_str(),
         summary.total_ops,
@@ -67,6 +74,9 @@ fn real_main() -> Result<(), String> {
         summary.p99_ns,
         summary.wire_p99_ns,
         summary.pipeline_wait_p99_ns,
+        summary.server_recv_to_reply_start_p99_ns,
+        summary.server_exec_p99_ns,
+        summary.server_timing_samples,
         summary.errors
     );
     Ok(())
@@ -92,6 +102,7 @@ fn print_help() {
            --warmup-ops N               warmup SETs; 0 means keyspace [default: 0]\n\
            --seed N                     deterministic seed [default: 1]\n\
            --backend-label LABEL        linux|hyperflux metadata [default: linux]\n\
+           --server-tsc-khz N           convert HyperFlux server timing cycles to ns\n\
            --out DIR                    output directory [default: results/memcached]"
     );
 }

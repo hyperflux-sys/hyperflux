@@ -108,6 +108,7 @@ pub fn preempt_is_disabled() -> bool {
     unsafe { &*ptr }.preempt_count > 0
 }
 
+#[allow(dead_code)]
 pub fn request_forced_preempt() {
     let ptr = rdgsbase();
     if ptr.is_null() {
@@ -136,6 +137,7 @@ pub fn forced_preempt_pending() -> bool {
     unsafe { &*ptr }.preempt_pending.load(Ordering::Acquire)
 }
 
+#[allow(dead_code)]
 pub fn enter_preempt_handler() -> bool {
     let ptr = rdgsbase();
     if ptr.is_null() {

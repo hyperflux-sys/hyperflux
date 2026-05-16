@@ -172,6 +172,7 @@ fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
 }
 
 /// Merge CLI overrides onto a VmSpec (CLI wins where provided).
+#[allow(clippy::too_many_arguments)]
 pub fn merge_cli_overrides(
     spec: &mut VmSpec,
     max_cores: Option<usize>,

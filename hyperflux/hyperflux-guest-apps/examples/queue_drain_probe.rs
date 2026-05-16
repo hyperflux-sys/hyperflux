@@ -5,7 +5,6 @@ use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);
 
-const NUM_THREADS: usize = 8;
 const WORKER_ITERS: usize = 64;
 
 fn main() {

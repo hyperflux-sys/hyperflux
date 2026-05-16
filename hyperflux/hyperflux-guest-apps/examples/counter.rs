@@ -15,10 +15,10 @@ fn main() {
     serial_println!("counter: starting on vCPU {}", current_vcpu_id());
 
     let mut handles = [None, None, None, None];
-    for i in 0..NUM_THREADS {
+    for (i, slot) in handles.iter_mut().enumerate().take(NUM_THREADS) {
         let handle = spawn(counter_thread).expect("failed to spawn thread");
         serial_println!("counter: spawned thread {}", i);
-        handles[i] = Some(handle);
+        *slot = Some(handle);
     }
 
     for (i, handle) in handles.into_iter().enumerate() {

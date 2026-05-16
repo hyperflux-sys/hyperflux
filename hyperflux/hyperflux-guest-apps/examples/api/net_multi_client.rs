@@ -20,8 +20,8 @@ fn connect_first(ports: &[u16]) -> TcpStream {
 }
 
 fn main() {
-    let mut stream_a = connect_first(&STREAM_A_PORTS);
-    let mut stream_b = connect_first(&STREAM_B_PORTS);
+    let stream_a = connect_first(&STREAM_A_PORTS);
+    let stream_b = connect_first(&STREAM_B_PORTS);
 
     let mut buf = [0u8; 32];
 

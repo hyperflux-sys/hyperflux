@@ -190,7 +190,7 @@ pub const MAX_VCPUS: usize = 256;
 pub const DEFAULT_VM_MEMORY_SIZE: u64 = 0x4_000_000;
 /// Maximum supported VM memory size (1 GB).
 /// Limited by single PD with 512 × 2MB huge page entries.
-pub const MAX_SUPPORTED_MEMORY: u64 = 0x4_000_0000;
+pub const MAX_SUPPORTED_MEMORY: u64 = 0x4000_0000;
 
 pub const STACK_FRACTION: usize = 4;
 pub const MAX_STACK_PT_PAGES: usize =
@@ -972,6 +972,7 @@ impl BootInfo {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub const fn new_with_net_layout(
         memory_size: u64,
         num_vcpus: u16,
@@ -1229,8 +1230,11 @@ mod tests {
 
     #[test]
     fn test_boot_info_fits_between_pt_and_gdt() {
-        assert!(BOOT_INFO_ADDR >= PT_END);
-        assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
+        let boot_info_addr = BOOT_INFO_ADDR;
+        let pt_end = PT_END;
+        let gdt_addr = GDT_ADDR;
+        assert!(boot_info_addr >= pt_end);
+        assert!(boot_info_addr + PAGE_SIZE as u64 <= gdt_addr);
     }
 
     #[test]

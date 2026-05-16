@@ -1134,6 +1134,7 @@ impl Orchestrator {
     /// [`crate::metrics::vcpu_queue_delay_ns`]). `host_tsc_now()` is sampled
     /// ONCE per call, outside the per-vCPU loop, to keep the TSC read cost
     /// down.
+    #[allow(clippy::too_many_arguments)]
     pub fn read_vm_metrics(
         &self,
         vm_id: usize,
@@ -1259,10 +1260,10 @@ impl Orchestrator {
                 );
             } else if !has_headroom || !has_demand {
                 congested.remove(&vm.vm_id);
-            } else if let Some(state) = congested.get(&vm.vm_id) {
-                if now.duration_since(state.last_pressure_at) >= LC_CONGESTION_CLEAR_GRACE {
-                    congested.remove(&vm.vm_id);
-                }
+            } else if let Some(state) = congested.get(&vm.vm_id)
+                && now.duration_since(state.last_pressure_at) >= LC_CONGESTION_CLEAR_GRACE
+            {
+                congested.remove(&vm.vm_id);
             }
         }
     }
@@ -3508,9 +3509,9 @@ mod tests {
         );
 
         let t0 = Instant::now();
-        orch.refresh_lc_congestion_state(&[high_pressure_lc.clone()], t0);
+        orch.refresh_lc_congestion_state(std::slice::from_ref(&high_pressure_lc), t0);
         orch.refresh_lc_congestion_state(
-            &[low_pressure_lc.clone()],
+            std::slice::from_ref(&low_pressure_lc),
             t0 + LC_CONGESTION_CLEAR_GRACE.saturating_sub(Duration::from_nanos(1)),
         );
         assert!(
@@ -3519,7 +3520,7 @@ mod tests {
         );
 
         orch.refresh_lc_congestion_state(
-            &[low_pressure_lc.clone()],
+            std::slice::from_ref(&low_pressure_lc),
             t0 + LC_CONGESTION_CLEAR_GRACE,
         );
         assert!(

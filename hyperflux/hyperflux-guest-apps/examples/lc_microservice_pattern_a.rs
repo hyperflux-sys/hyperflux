@@ -39,7 +39,7 @@
 //!
 //! - Request (8 bytes LE): `iterations: u32` + `request_id: u32`.
 //! - Reply (40 bytes LE): 5 × u64 in order:
-//!     `[request_id, accept_tsc, compute_start_tsc, compute_end_tsc, reply_done_tsc]`
+//!   `[request_id, accept_tsc, compute_start_tsc, compute_end_tsc, reply_done_tsc]`
 //!   where `accept_tsc` is now captured per-request when the reader
 //!   observes the header (not when the connection was accepted — see
 //!   docstring on `connection_reader_loop`). Downstream consumers use

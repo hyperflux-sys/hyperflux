@@ -166,6 +166,12 @@ impl StackAllocator {
     }
 }
 
+impl Default for StackAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub static STACK_ALLOCATOR: StackAllocator = StackAllocator::new();
 pub static FREE_STACK_POOL: FreeStackPool = FreeStackPool::new();
 
@@ -173,6 +179,7 @@ pub fn make_stack_tcache() -> Tcache<'static, StackTcacheNode, FreeStackPool, ST
     Tcache::new(&FREE_STACK_POOL, &STACK_TCACHE_SHARED)
 }
 
+#[allow(dead_code)]
 pub fn stack_free(stack_ptr: *mut u8) {
     FREE_STACK_POOL.push(stack_ptr);
 }

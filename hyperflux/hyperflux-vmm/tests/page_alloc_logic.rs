@@ -19,7 +19,7 @@ use hyperflux_common::layout::{heap_pool_end, heap_pool_start};
 // Mirrors the production code in hyperflux-fluxos/src/page_pool.rs exactly.
 // ---------------------------------------------------------------------------
 
-const MAX_BITMAP_WORDS: usize = (MAX_HEAP_PAGES + 63) / 64;
+const MAX_BITMAP_WORDS: usize = MAX_HEAP_PAGES.div_ceil(64);
 
 struct TestPageAllocator {
     bitmap: Vec<AtomicU64>,
@@ -56,7 +56,7 @@ impl TestPageAllocator {
     fn alloc_page(&self) -> Option<usize> {
         let total_pages = self.total_pages.load(Ordering::Acquire);
         let base = self.heap_base();
-        let bitmap_words = (total_pages + 63) / 64;
+        let bitmap_words = total_pages.div_ceil(64);
 
         for word_idx in 0..bitmap_words {
             loop {
@@ -318,7 +318,7 @@ fn test_bitmap_beyond_total_pages_is_not_marked() {
         "total_pages must match the layout-derived expectation",
     );
 
-    let first_full_beyond_word = (total_pages + 63) / 64;
+    let first_full_beyond_word = total_pages.div_ceil(64);
 
     for word_idx in first_full_beyond_word..MAX_BITMAP_WORDS {
         let word = alloc.bitmap_word(word_idx);

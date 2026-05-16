@@ -399,10 +399,10 @@ pub(crate) fn wait_with_cancel(
         "cancel-aware waits require a running guest thread"
     );
 
-    if let Some(token) = token {
-        if token.is_cancelled() || !token.register_waiter(current) {
-            return WaitOutcome::Cancelled;
-        }
+    if let Some(token) = token
+        && (token.is_cancelled() || !token.register_waiter(current))
+    {
+        return WaitOutcome::Cancelled;
     }
 
     let timed_out = crate::sched::park_current(timeout);

@@ -988,7 +988,7 @@ impl PacketShard {
         backlog: usize,
         waiters: Arc<PacketListenerWaiters>,
     ) -> Result<u32, NetError> {
-        let backlog = backlog.max(1).min(PACKET_LISTEN_BACKLOG_CAP);
+        let backlog = backlog.clamp(1, PACKET_LISTEN_BACKLOG_CAP);
         let listener_id = self.next_listener_id;
         self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
         let mut handles = Vec::with_capacity(backlog);
@@ -1113,7 +1113,7 @@ struct PacketRuntime {
 
 impl PacketRuntime {
     fn new(config: PacketNetConfig) -> Self {
-        let shard_count = config.shard_count.max(1).min(PACKET_MAX_SHARDS);
+        let shard_count = config.shard_count.clamp(1, PACKET_MAX_SHARDS);
         let mut shards = Vec::with_capacity(shard_count);
         for shard_id in 0..shard_count {
             shards.push(Mutex::new(PacketShard::new(
@@ -1323,8 +1323,7 @@ impl PacketRuntime {
 
         let mut frame = Some(frame);
         let mut result = PacketDispatchResult::Dispatched;
-        for idx in 0..target_count {
-            let shard_id = targets[idx];
+        for (idx, &shard_id) in targets.iter().take(target_count).enumerate() {
             let data = if idx + 1 == target_count {
                 frame.take().unwrap_or_default()
             } else {
@@ -1394,9 +1393,7 @@ impl PacketRuntime {
                 .entry(key)
                 .or_insert_with(|| hash_flow_key(key) as usize % self.shard_count)
         } else {
-            let shard_id =
-                self.next_unhashable_shard.fetch_add(1, Ordering::Relaxed) % self.shard_count;
-            shard_id
+            self.next_unhashable_shard.fetch_add(1, Ordering::Relaxed) % self.shard_count
         };
         targets[0] = shard_id;
         1
@@ -1883,11 +1880,15 @@ fn packet_tx_space_needed_for_lane(vcpu_id: usize) -> bool {
 
 fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
     let mut min_deadline = u64::MAX;
-    for shard_id in 0..shard_count.min(PACKET_MAX_SHARDS) {
+    for (shard_id, deadline) in PACKET_SHARD_TIMER_DEADLINES
+        .iter()
+        .enumerate()
+        .take(shard_count.min(PACKET_MAX_SHARDS))
+    {
         if packet_shard_tx_full(shard_id) {
             continue;
         }
-        let deadline = PACKET_SHARD_TIMER_DEADLINES[shard_id].load(Ordering::Acquire);
+        let deadline = deadline.load(Ordering::Acquire);
         if deadline != 0 {
             min_deadline = min_deadline.min(deadline);
         }
@@ -2072,36 +2073,34 @@ fn packet_buf_ptr(buf_idx: u32) -> *mut u8 {
 }
 
 #[inline]
-fn ring_slots_base<T>(header: *mut NetQueueHeader) -> usize {
+fn ring_slots_base(header: *mut NetQueueHeader) -> usize {
     header as usize + core::mem::size_of::<NetQueueHeader>()
 }
 
 #[inline]
 fn command_slot(index: u32) -> *mut NetCommand {
     let header = command_ring_header();
-    (ring_slots_base::<NetCommand>(header) + index as usize * core::mem::size_of::<NetCommand>())
+    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetCommand>())
         as *mut NetCommand
 }
 
 #[inline]
 fn completion_slot(index: u32) -> *mut NetCompletion {
     let header = completion_ring_header();
-    (ring_slots_base::<NetCompletion>(header)
-        + index as usize * core::mem::size_of::<NetCompletion>()) as *mut NetCompletion
+    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetCompletion>())
+        as *mut NetCompletion
 }
 
 #[inline]
 fn tx_desc_slot(index: u32) -> *mut NetDesc {
     let header = tx_ring_header();
-    (ring_slots_base::<NetDesc>(header) + index as usize * core::mem::size_of::<NetDesc>())
-        as *mut NetDesc
+    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetDesc>()) as *mut NetDesc
 }
 
 #[inline]
 fn rx_desc_slot(index: u32) -> *mut NetDesc {
     let header = rx_ring_header();
-    (ring_slots_base::<NetDesc>(header) + index as usize * core::mem::size_of::<NetDesc>())
-        as *mut NetDesc
+    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetDesc>()) as *mut NetDesc
 }
 
 #[inline]

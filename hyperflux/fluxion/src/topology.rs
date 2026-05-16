@@ -211,8 +211,8 @@ fn find_numa_node(cpu_dir: &Path) -> Option<usize> {
         let entry = entry.ok()?;
         let name = entry.file_name();
         let name = name.to_str()?;
-        if name.starts_with("node") {
-            return name[4..].parse().ok();
+        if let Some(stripped) = name.strip_prefix("node") {
+            return stripped.parse().ok();
         }
     }
     None

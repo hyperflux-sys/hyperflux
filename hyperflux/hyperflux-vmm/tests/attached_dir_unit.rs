@@ -624,7 +624,7 @@ fn test_gpa_at_heap_end_minus_1_len_1_accepted() {
     // Sanity: the last valid byte of the heap should succeed.
     let d = TempDir::new("gpa-ok");
     // File must be at least 1 byte
-    fs::write(d.path().join("ok.bin"), &[42u8]).unwrap();
+    fs::write(d.path().join("ok.bin"), [42u8]).unwrap();
     let mut h = harness_with_dir(&d);
     let fh = open_file(&mut h, "/ok.bin");
 

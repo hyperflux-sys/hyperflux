@@ -422,6 +422,7 @@ impl ManagedVm {
         pressure.rx_busy_lane_mask & lane_bit != 0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_same_core_packet_resume(
         vcpu_id: usize,
         control: &ControlPlane,
@@ -841,7 +842,6 @@ impl ManagedVm {
             let packet_same_core_resume_attempts = packet_same_core_resume_attempts.clone();
             let packet_same_core_resume_taken = packet_same_core_resume_taken.clone();
             let packet_same_core_resume_missed = packet_same_core_resume_missed.clone();
-            let packet_same_core_resume_enabled = packet_same_core_resume_enabled;
             let net = net.clone();
             let attached_dir = attached_dir.clone();
             let tid_tx = tid_tx.clone();
@@ -916,10 +916,10 @@ impl ManagedVm {
                         return;
                     }
 
-                    if let Some(gate) = cold_admission_gate.as_ref() {
-                        if !gate.wait_until_admitted(&shutdown) {
-                            return;
-                        }
+                    if let Some(gate) = cold_admission_gate.as_ref()
+                        && !gate.wait_until_admitted(&shutdown)
+                    {
+                        return;
                     }
 
                     // Cold path: park_signal is always false (never parks).
@@ -1368,6 +1368,7 @@ impl ManagedVm {
     ///
     /// The `control` parameter is `Arc<ControlPlane>` — all methods are `&self`,
     /// so no Mutex is needed for vCPU threads to report status changes.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn vcpu_thread_main(
         vm_id: usize,
         vcpu: &mut hyperflux_vmm::vcpu::VCpu,
@@ -1415,8 +1416,8 @@ impl ManagedVm {
 
             match vcpu.run() {
                 Ok(VcpuRunResult::Halt) => {
-                    if let Some(observed_seq) = Self::handle_halt_shared_yield(&control, vcpu_id) {
-                        if Self::wait_for_explicit_wake(
+                    if let Some(observed_seq) = Self::handle_halt_shared_yield(&control, vcpu_id)
+                        && Self::wait_for_explicit_wake(
                             vcpu_id,
                             observed_seq,
                             &shutdown,
@@ -1429,9 +1430,9 @@ impl ManagedVm {
                             &packet_same_core_resume_taken,
                             &packet_same_core_resume_missed,
                             packet_same_core_resume_enabled,
-                        ) {
-                            continue;
-                        }
+                        )
+                    {
+                        continue;
                     }
 
                     if let Some(observed_seq) = control
@@ -1556,6 +1557,7 @@ impl ManagedVm {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wait_for_explicit_wake(
         vcpu_id: usize,
         observed_seq: u64,
@@ -1942,7 +1944,7 @@ impl ManagedVm {
             let mut wait_loops = 0u32;
             while !self.persistent_threads.iter().all(|t| t.is_parked()) {
                 wait_loops += 1;
-                if wait_loops % snapshot_interval_loops == 0 {
+                if wait_loops.is_multiple_of(snapshot_interval_loops) {
                     warn!(
                         vm_id = self.id,
                         wait_loops, "warm shutdown still waiting for threads to park"
@@ -1972,7 +1974,7 @@ impl ManagedVm {
         {
             self.nudge_vcpu_threads_for_shutdown();
             wait_loops += 1;
-            if wait_loops % snapshot_interval_loops == 0 {
+            if wait_loops.is_multiple_of(snapshot_interval_loops) {
                 self.log_shutdown_wait_snapshot(wait_loops, shutdown_started_at);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));

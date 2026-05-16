@@ -229,7 +229,7 @@ fn pool_activation_is_not_pair_cooldown_gated() {
     orch.return_core_to_pool(8);
 
     let needer = lc_needer(0);
-    let d1 = orch.plan_reallocations(&[needer.clone()]);
+    let d1 = orch.plan_reallocations(std::slice::from_ref(&needer));
     assert_eq!(d1.len(), 1);
     assert!(d1[0].from_pool);
 

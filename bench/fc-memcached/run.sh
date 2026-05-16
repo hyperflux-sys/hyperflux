@@ -82,6 +82,10 @@ FC_SERVICE_CORES="${FC_SERVICE_CORES:-}"
 DRIVER_AFFINITY_CORES="${DRIVER_AFFINITY_CORES:-}"
 FC_BOOT_TIMEOUT_SECONDS="${FC_BOOT_TIMEOUT_SECONDS:-60}"
 FC_REBUILD_ROOTFS="${FC_REBUILD_ROOTFS:-1}"
+FC_GUEST_LOOPBACK="${FC_GUEST_LOOPBACK:-0}"
+FC_GUEST_LOOPBACK_TIMEOUT_SECONDS="${FC_GUEST_LOOPBACK_TIMEOUT_SECONDS:-240}"
+GUEST_MEMCACHED_CPUS="${GUEST_MEMCACHED_CPUS:-0-7}"
+GUEST_DRIVER_CPUS="${GUEST_DRIVER_CPUS:-8}"
 
 PORT="${PORT:-11211}"
 DRIVER_ADDR="${DRIVER_ADDR:-${GUEST_IP}:${PORT}}"
@@ -161,6 +165,9 @@ write_run_env() {
     printf 'firecracker_cores=%s\n' "${FC_CORES}"
     printf 'firecracker_vcpu_cores=%s\n' "${FC_VCPU_CORES:-disabled}"
     printf 'firecracker_service_cores=%s\n' "${FC_SERVICE_CORES:-disabled}"
+    printf 'firecracker_guest_loopback=%s\n' "${FC_GUEST_LOOPBACK}"
+    printf 'guest_memcached_cpus=%s\n' "${GUEST_MEMCACHED_CPUS}"
+    printf 'guest_driver_cpus=%s\n' "${GUEST_DRIVER_CPUS}"
     printf 'driver_affinity_cores=%s\n' "${DRIVER_AFFINITY_CORES:-disabled}"
     printf 'tap_name=%s\n' "${TAP_NAME}"
     printf 'tap_tuning_preset=%s\n' "${TAP_TUNING_PRESET}"
@@ -185,6 +192,19 @@ write_firecracker_config() {
   boot_args+=" fc_memcached_cache_mb=${CACHE_MB}"
   boot_args+=" fc_memcached_threads=${THREADS}"
   boot_args+=" fc_memcached_max_connections=${MAX_CONNECTIONS}"
+  boot_args+=" fc_memcached_guest_loopback=${FC_GUEST_LOOPBACK}"
+  boot_args+=" fc_memcached_guest_memcached_cpus=${GUEST_MEMCACHED_CPUS}"
+  boot_args+=" fc_memcached_guest_driver_cpus=${GUEST_DRIVER_CPUS}"
+  boot_args+=" fc_memcached_driver_rate_rps=${RATE_RPS}"
+  boot_args+=" fc_memcached_driver_rate_phases=${RATE_PHASES}"
+  boot_args+=" fc_memcached_driver_duration=${DURATION}"
+  boot_args+=" fc_memcached_driver_connections=${CONNECTIONS}"
+  boot_args+=" fc_memcached_driver_pipeline_window=${PIPELINE_WINDOW}"
+  boot_args+=" fc_memcached_driver_profile=${PROFILE}"
+  boot_args+=" fc_memcached_driver_keyspace=${KEYSPACE}"
+  boot_args+=" fc_memcached_driver_value_bytes=${VALUE_BYTES}"
+  boot_args+=" fc_memcached_driver_warmup_ops=${WARMUP_OPS}"
+  boot_args+=" fc_memcached_driver_seed=${SEED}"
 
   cat >"${CONFIG}" <<EOF
 {
@@ -348,14 +368,20 @@ note "building upstream memcached"
 UPSTREAM_BIN="$("${REPO_ROOT}/eval/memcached/scripts/build-upstream.sh" 2>"${OUT_ROOT}/build-upstream.log")"
 [[ -x "${UPSTREAM_BIN}" ]] || die "build did not produce an executable memcached binary: ${UPSTREAM_BIN}"
 
-if [[ ! -r "${ROOTFS}" || "${FC_REBUILD_ROOTFS}" == "1" ]]; then
-  note "building Firecracker rootfs at ${ROOTFS}"
-  MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}" "${SCRIPT_DIR}/scripts/build-rootfs.sh" "${ROOTFS}" >"${OUT_ROOT}/rootfs.path"
-fi
-[[ -r "${ROOTFS}" ]] || die "rootfs is not readable: ${ROOTFS}"
-
 note "building shared memcached driver"
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
+DRIVER_BIN="${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
+[[ -x "${DRIVER_BIN}" ]] || die "driver build did not produce ${DRIVER_BIN}"
+
+if [[ ! -r "${ROOTFS}" || "${FC_REBUILD_ROOTFS}" == "1" ]]; then
+  note "building Firecracker rootfs at ${ROOTFS}"
+  rootfs_env=(MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}")
+  if [[ "${FC_GUEST_LOOPBACK}" == "1" ]]; then
+    rootfs_env+=(MEMCACHED_DRIVER_BIN="${DRIVER_BIN}")
+  fi
+  env "${rootfs_env[@]}" "${SCRIPT_DIR}/scripts/build-rootfs.sh" "${ROOTFS}" >"${OUT_ROOT}/rootfs.path"
+fi
+[[ -r "${ROOTFS}" ]] || die "rootfs is not readable: ${ROOTFS}"
 
 if tcp_open "${GUEST_IP}" "${PORT}"; then
   die "TCP ${DRIVER_ADDR} is already listening before Firecracker boot"
@@ -374,6 +400,56 @@ FIRECRACKER_PID=$!
 set -e
 
 pin_firecracker_threads
+
+if [[ "${FC_GUEST_LOOPBACK}" == "1" ]]; then
+  note "waiting for in-guest loopback driver to finish"
+  loopback_deadline=$((SECONDS + FC_GUEST_LOOPBACK_TIMEOUT_SECONDS))
+  while kill -0 "${FIRECRACKER_PID}" >/dev/null 2>&1; do
+    fc_state="$(ps -p "${FIRECRACKER_PID}" -o stat= 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -z "${fc_state}" || "${fc_state}" == Z* ]]; then
+      break
+    fi
+    if grep -q 'reboot: System halted' "${SERIAL_LOG}" 2>/dev/null; then
+      break
+    fi
+    if (( SECONDS >= loopback_deadline )); then
+      sed 's/^/[firecracker-serial] /' "${SERIAL_LOG}" >&2 || true
+      sed 's/^/[firecracker-stderr] /' "${FIRECRACKER_STDERR}" >&2 || true
+      die "timed out waiting for in-guest loopback driver after ${FC_GUEST_LOOPBACK_TIMEOUT_SECONDS}s"
+    fi
+    sleep 1
+  done
+  if kill -0 "${FIRECRACKER_PID}" >/dev/null 2>&1; then
+    kill "${FIRECRACKER_PID}" >/dev/null 2>&1 || true
+  fi
+  wait "${FIRECRACKER_PID}" >/dev/null 2>&1 || true
+  FIRECRACKER_PID=""
+
+  mkdir -p "${DRIVER_OUT}/raw"
+  if ! command -v debugfs >/dev/null 2>&1; then
+    die "debugfs required to extract guest-loopback results from ${ROOTFS}"
+  fi
+  debugfs -R "dump /results/driver/summary.json ${DRIVER_OUT}/summary.json" "${ROOTFS}" \
+    >"${OUT_ROOT}/debugfs-summary.log" 2>&1 || {
+      sed 's/^/[firecracker-serial] /' "${SERIAL_LOG}" >&2 || true
+      sed 's/^/[debugfs] /' "${OUT_ROOT}/debugfs-summary.log" >&2 || true
+      die "failed to extract guest-loopback summary from rootfs"
+    }
+  debugfs -R "dump /results/driver/raw/latency.csv ${DRIVER_OUT}/raw/latency.csv" "${ROOTFS}" \
+    >"${OUT_ROOT}/debugfs-latency.log" 2>&1 || true
+
+  if [[ ! -s "${DRIVER_OUT}/summary.json" ]]; then
+    sed 's/^/[firecracker-serial] /' "${SERIAL_LOG}" >&2 || true
+    sed 's/^/[debugfs] /' "${OUT_ROOT}/debugfs-summary.log" >&2 || true
+    die "guest-loopback driver did not produce summary.json"
+  fi
+  if ! grep -q '"errors": 0' "${DRIVER_OUT}/summary.json"; then
+    die "guest-loopback driver reported nonzero errors; see ${DRIVER_OUT}/summary.json"
+  fi
+
+  note "result directory: ${OUT_ROOT}"
+  exit 0
+fi
 
 wait_for_tcp "${GUEST_IP}" "${PORT}" || {
   sed 's/^/[firecracker-serial] /' "${SERIAL_LOG}" >&2 || true

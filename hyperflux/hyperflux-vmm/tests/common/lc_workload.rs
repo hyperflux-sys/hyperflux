@@ -92,7 +92,7 @@ pub fn write_artifact(
 
     let mut s = String::new();
     s.push_str("{\n");
-    s.push_str(&format!("  \"schema_version\": 1,\n"));
+    s.push_str("  \"schema_version\": 1,\n");
     s.push_str(&format!("  \"subdir\": \"{}\",\n", subdir));
     s.push_str(&format!("  \"tag\": \"{}\",\n", tag));
     s.push_str(&format!("  \"pattern\": \"{}\",\n", pattern));

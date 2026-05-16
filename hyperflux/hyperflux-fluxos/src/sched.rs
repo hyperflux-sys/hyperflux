@@ -5,30 +5,30 @@ use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicPtr, AtomicU16, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicUsize, Ordering, compiler_fence,
 };
 use core::time::Duration;
 
 use hyperflux_common::{
-    ControlCommand, ControlStatus, VcpuControlTiming, CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE,
-    CONTROL_PORT, GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET,
-    PAGE_SIZE,
+    CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
+    GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
+    VcpuControlTiming,
 };
 
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
-    exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
-    take_forced_preempt, this_vcpu_id, PerVcpu,
+    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
+    take_forced_preempt, this_vcpu_id,
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::ensure_page_not_present;
-use crate::stack_pool::{StackTcacheNode, STACK_ALLOCATOR};
+use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::sync::SpinLock;
 use crate::tcache::{tcache_alloc_preempt_disabled, tcache_free_preempt_disabled};
 use crate::thread::{
-    num_configured_vcpus, read_runtime_capacity_snapshot, JoinHandle, JoinState, SpawnError,
-    Thread, ThreadBlockReason, ThreadContext, ThreadPlacement, ThreadResumeKind, ThreadState,
-    THREAD_STACK_SIZE,
+    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadBlockReason, ThreadContext,
+    ThreadPlacement, ThreadResumeKind, ThreadState, num_configured_vcpus,
+    read_runtime_capacity_snapshot,
 };
 use crate::thread_alloc::make_thread_tcache;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
@@ -134,8 +134,7 @@ fn hlt_yield_notify_enabled() -> bool {
 
     let explicit_hlt = crate::fluxos::runtime::internal_env_var("HYPERFLUX_HLT_YIELD_NOTIFY");
     let yield_notify = crate::fluxos::runtime::internal_env_var("HYPERFLUX_YIELD_NOTIFY");
-    let enabled =
-        hlt_yield_notify_enabled_from_env(explicit_hlt.as_deref(), yield_notify.as_deref());
+    let enabled = hlt_yield_notify_enabled_from_env(explicit_hlt, yield_notify);
     HLT_YIELD_NOTIFY.store(
         if enabled {
             HLT_YIELD_NOTIFY_ENABLED
@@ -156,7 +155,6 @@ fn external_io_yield_with_sleepers_enabled() -> bool {
 
     let enabled =
         crate::fluxos::runtime::internal_env_var("HYPERFLUX_EXTERNAL_IO_YIELD_WITH_SLEEPERS")
-            .as_deref()
             .is_some_and(env_bool_enabled);
     EXTERNAL_IO_YIELD_WITH_SLEEPERS.store(
         if enabled {
@@ -561,6 +559,7 @@ impl RunQueue {
         self.total_len
     }
 
+    #[allow(dead_code)]
     fn avg_queue_delay_tsc(&self, now_tsc: u64) -> u64 {
         if self.total_len == 0 {
             return 0;

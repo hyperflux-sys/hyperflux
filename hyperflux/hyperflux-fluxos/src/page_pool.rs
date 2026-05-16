@@ -4,7 +4,7 @@ use crate::sync::SpinLock;
 use hyperflux_common::layout::{MAX_HEAP_PAGES, PAGE_SIZE};
 
 /// Maximum bitmap words needed to cover MAX_HEAP_PAGES (1 GB max).
-const MAX_BITMAP_WORDS: usize = (MAX_HEAP_PAGES + 63) / 64;
+const MAX_BITMAP_WORDS: usize = MAX_HEAP_PAGES.div_ceil(64);
 
 pub struct PageAllocator {
     /// Bitmap of allocated pages. Bit = 1 means allocated.
@@ -95,7 +95,7 @@ impl PageAllocator {
 
     fn alloc_single_page(&self) -> *mut u8 {
         let total_pages = self.total_pages.load(Ordering::Acquire);
-        let bitmap_words = (total_pages + 63) / 64;
+        let bitmap_words = total_pages.div_ceil(64);
 
         for word_idx in 0..bitmap_words {
             loop {
@@ -162,6 +162,12 @@ impl PageAllocator {
         }
 
         core::ptr::null_mut()
+    }
+}
+
+impl Default for PageAllocator {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

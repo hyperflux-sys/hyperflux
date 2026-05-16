@@ -66,16 +66,15 @@
 //!
 //! - Request (8 bytes LE): `iterations: u32` + `request_id: u32`.
 //! - Reply (56 bytes LE): 7 × u64 in order:
-//!     1. `request_id_u64`
-//!     2. `accept_tsc`         — TSC at reader receipt of this request header
-//!                               (was: listener.accept() return — same under
-//!                                one-shot connections, now per-request under
-//!                                persistent connections)
-//!     3. `enqueue_tsc`        — TSC immediately before channel push
-//!     4. `dequeue_tsc`        — TSC immediately after channel pop
-//!     5. `compute_start_tsc`  — TSC immediately before synthetic_compute
-//!     6. `compute_end_tsc`    — TSC immediately after synthetic_compute
-//!     7. `reply_done_tsc`     — TSC immediately before final stream.send
+//!   1. `request_id_u64`
+//!   2. `accept_tsc`         — TSC at reader receipt of this request header
+//!      (was: listener.accept() return — same under one-shot connections,
+//!      now per-request under persistent connections)
+//!   3. `enqueue_tsc`        — TSC immediately before channel push
+//!   4. `dequeue_tsc`        — TSC immediately after channel pop
+//!   5. `compute_start_tsc`  — TSC immediately before synthetic_compute
+//!   6. `compute_end_tsc`    — TSC immediately after synthetic_compute
+//!   7. `reply_done_tsc`     — TSC immediately before final stream.send
 
 #![no_std]
 #![no_main]
@@ -425,6 +424,7 @@ fn connection_reader_loop(
     }
 }
 
+#[allow(clippy::arc_with_non_send_sync)]
 fn main() {
     serial_println!("lc_microservice_pattern_b: starting");
 

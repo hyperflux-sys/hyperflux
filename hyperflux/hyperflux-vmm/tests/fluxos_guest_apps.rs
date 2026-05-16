@@ -428,7 +428,7 @@ fn lc_microservice_calibrate_smoke() {
         // should land between 0.5 and 10 cycles/iter at any reasonable clock.
         let cpi = entry.p50 as f64 / entry.iter as f64;
         assert!(
-            cpi >= 0.5 && cpi <= 10.0,
+            (0.5..=10.0).contains(&cpi),
             "cycles_per_iter out of bounds [0.5, 10.0] for iter={}: p50={} cpi={}",
             entry.iter,
             entry.p50,
@@ -454,7 +454,7 @@ fn lc_microservice_calibrate_smoke() {
     let commit = Command::new("git")
         .arg("rev-parse")
         .arg("HEAD")
-        .current_dir(&*repo_root)
+        .current_dir(repo_root)
         .output()
         .ok()
         .and_then(|o| {
@@ -685,7 +685,7 @@ fn lc_spawn_cost_smoke() {
     let commit = Command::new("git")
         .arg("rev-parse")
         .arg("HEAD")
-        .current_dir(&*repo_root)
+        .current_dir(repo_root)
         .output()
         .ok()
         .and_then(|o| {

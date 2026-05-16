@@ -8,13 +8,15 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
 use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println, spawn_closure};
 mod concurrent_store;
 use concurrent_store::{ConcurrentStore, StoreGet};
+use memcached_common::protocol::ResponseTiming;
 use memcached_common::protocol::{
-    HEADER_LEN, Opcode, ProtocolError, Request, RequestHeader, Status, build_get_hit_prefix,
-    build_get_response, build_response, parse_request,
+    HEADER_LEN, Opcode, ProtocolError, Request, RequestHeader, Status, build_response,
+    build_timed_get_response, build_timed_response, overwrite_response_timing, parse_request,
 };
 use memcached_common::store::{HASHPOWER_DEFAULT, ITEM_LOCK_POWER_DEFAULT, murmur3_32};
 use memcached_common::{
@@ -144,6 +146,7 @@ fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
         if !recv_exact(&stream, &mut body) {
             return;
         }
+        let recv_done_tsc = read_tsc_serialized();
 
         let request = match parse_request(header, &body) {
             Ok(request) => request,
@@ -161,18 +164,56 @@ fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
             }
         };
 
+        let exec_start_tsc = read_tsc_serialized();
         match request {
             Request::Get { key } => {
                 let hash = murmur3_32(key, 0);
                 match state.store.get(key, hash) {
                     StoreGet::Hit { flags, value } => {
-                        if !send_get_hit(&stream, header.opaque, flags, value.as_ref()) {
+                        let exec_end_tsc = read_tsc_serialized();
+                        let mut rsp = build_timed_get_response(
+                            Status::NoError,
+                            header.opaque,
+                            flags,
+                            value.as_ref(),
+                            ResponseTiming {
+                                recv_done_tsc,
+                                exec_start_tsc,
+                                exec_end_tsc,
+                                reply_start_tsc: 0,
+                            },
+                        );
+                        if !send_timed_response(
+                            &stream,
+                            &mut rsp,
+                            recv_done_tsc,
+                            exec_start_tsc,
+                            exec_end_tsc,
+                        ) {
                             return;
                         }
                     }
                     StoreGet::Miss => {
-                        let rsp = build_get_response(Status::KeyNotFound, header.opaque, 0, &[]);
-                        if !send_all(&stream, &rsp) {
+                        let exec_end_tsc = read_tsc_serialized();
+                        let mut rsp = build_timed_get_response(
+                            Status::KeyNotFound,
+                            header.opaque,
+                            0,
+                            &[],
+                            ResponseTiming {
+                                recv_done_tsc,
+                                exec_start_tsc,
+                                exec_end_tsc,
+                                reply_start_tsc: 0,
+                            },
+                        );
+                        if !send_timed_response(
+                            &stream,
+                            &mut rsp,
+                            recv_done_tsc,
+                            exec_start_tsc,
+                            exec_end_tsc,
+                        ) {
                             return;
                         }
                     }
@@ -186,55 +227,118 @@ fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
             } => {
                 let hash = murmur3_32(key, 0);
                 let status = state.store.set(key, value, flags, expiration, hash);
-                let rsp = build_response(header.opcode, status, header.opaque, &[], &[], &[]);
-                if !send_all(&stream, &rsp) {
+                let exec_end_tsc = read_tsc_serialized();
+                let mut rsp = build_timed_response(
+                    header.opcode,
+                    status,
+                    header.opaque,
+                    ResponseTiming {
+                        recv_done_tsc,
+                        exec_start_tsc,
+                        exec_end_tsc,
+                        reply_start_tsc: 0,
+                    },
+                );
+                if !send_timed_response(
+                    &stream,
+                    &mut rsp,
+                    recv_done_tsc,
+                    exec_start_tsc,
+                    exec_end_tsc,
+                ) {
                     return;
                 }
             }
             Request::Delete { key } => {
                 let hash = murmur3_32(key, 0);
                 let status = state.store.delete(key, hash);
-                let rsp =
-                    build_response(Opcode::Delete as u8, status, header.opaque, &[], &[], &[]);
-                if !send_all(&stream, &rsp) {
+                let exec_end_tsc = read_tsc_serialized();
+                let mut rsp = build_timed_response(
+                    Opcode::Delete as u8,
+                    status,
+                    header.opaque,
+                    ResponseTiming {
+                        recv_done_tsc,
+                        exec_start_tsc,
+                        exec_end_tsc,
+                        reply_start_tsc: 0,
+                    },
+                );
+                if !send_timed_response(
+                    &stream,
+                    &mut rsp,
+                    recv_done_tsc,
+                    exec_start_tsc,
+                    exec_end_tsc,
+                ) {
                     return;
                 }
             }
             Request::Noop => {
-                let rsp = build_response(
+                let exec_end_tsc = read_tsc_serialized();
+                let mut rsp = build_timed_response(
                     Opcode::Noop as u8,
                     Status::NoError,
                     header.opaque,
-                    &[],
-                    &[],
-                    &[],
+                    ResponseTiming {
+                        recv_done_tsc,
+                        exec_start_tsc,
+                        exec_end_tsc,
+                        reply_start_tsc: 0,
+                    },
                 );
-                if !send_all(&stream, &rsp) {
+                if !send_timed_response(
+                    &stream,
+                    &mut rsp,
+                    recv_done_tsc,
+                    exec_start_tsc,
+                    exec_end_tsc,
+                ) {
                     return;
                 }
             }
             Request::Quit => {
-                let rsp = build_response(
+                let exec_end_tsc = read_tsc_serialized();
+                let mut rsp = build_timed_response(
                     Opcode::Quit as u8,
                     Status::NoError,
                     header.opaque,
-                    &[],
-                    &[],
-                    &[],
+                    ResponseTiming {
+                        recv_done_tsc,
+                        exec_start_tsc,
+                        exec_end_tsc,
+                        reply_start_tsc: 0,
+                    },
                 );
-                let _ = send_all(&stream, &rsp);
+                let _ = send_timed_response(
+                    &stream,
+                    &mut rsp,
+                    recv_done_tsc,
+                    exec_start_tsc,
+                    exec_end_tsc,
+                );
                 return;
             }
             Request::Unknown => {
-                let rsp = build_response(
+                let exec_end_tsc = read_tsc_serialized();
+                let mut rsp = build_timed_response(
                     header.opcode,
                     Status::UnknownCommand,
                     header.opaque,
-                    &[],
-                    &[],
-                    &[],
+                    ResponseTiming {
+                        recv_done_tsc,
+                        exec_start_tsc,
+                        exec_end_tsc,
+                        reply_start_tsc: 0,
+                    },
                 );
-                if !send_all(&stream, &rsp) {
+                if !send_timed_response(
+                    &stream,
+                    &mut rsp,
+                    recv_done_tsc,
+                    exec_start_tsc,
+                    exec_end_tsc,
+                ) {
                     return;
                 }
             }
@@ -273,10 +377,22 @@ fn send_all(stream: &TcpStream, mut buf: &[u8]) -> bool {
     true
 }
 
-fn send_get_hit(stream: &TcpStream, opaque: u32, flags: u32, value: &[u8]) -> bool {
-    let prefix = build_get_hit_prefix(opaque, flags, value.len());
-    let mut response = Vec::with_capacity(prefix.len() + value.len());
-    response.extend_from_slice(&prefix);
-    response.extend_from_slice(value);
-    send_all(stream, &response)
+fn send_timed_response(
+    stream: &TcpStream,
+    response: &mut [u8],
+    recv_done_tsc: u64,
+    exec_start_tsc: u64,
+    exec_end_tsc: u64,
+) -> bool {
+    let reply_start_tsc = read_tsc_serialized();
+    let _ = overwrite_response_timing(
+        response,
+        ResponseTiming {
+            recv_done_tsc,
+            exec_start_tsc,
+            exec_end_tsc,
+            reply_start_tsc,
+        },
+    );
+    send_all(stream, response)
 }

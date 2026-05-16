@@ -95,7 +95,7 @@ fn calibrate_host_tsc_khz() -> Result<HostTscKHz, HostTscCalibrationError> {
         for sample in &mut samples {
             *sample = measure_host_tsc_khz(CALIBRATION_WINDOW)?.get();
         }
-        return select_stable_median(samples);
+        select_stable_median(samples)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

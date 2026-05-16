@@ -22,12 +22,9 @@ fn main() {
 
     let mut wrapper = None;
     for port in WRAPPER_PORTS {
-        match tcp_connect(SocketAddrV4::new(ip, port)) {
-            Ok(stream) => {
-                wrapper = Some(stream);
-                break;
-            }
-            Err(_) => {}
+        if let Ok(stream) = tcp_connect(SocketAddrV4::new(ip, port)) {
+            wrapper = Some(stream);
+            break;
         }
     }
     let wrapper = wrapper.expect("tcp_connect should succeed");
@@ -49,12 +46,9 @@ fn main() {
 
     let mut raw = None;
     for port in RAW_PORTS {
-        match TcpStream::connect_raw(0x7F00_0001, port) {
-            Ok(stream) => {
-                raw = Some(stream);
-                break;
-            }
-            Err(_) => {}
+        if let Ok(stream) = TcpStream::connect_raw(0x7F00_0001, port) {
+            raw = Some(stream);
+            break;
         }
     }
     let raw = raw.expect("connect_raw should succeed");

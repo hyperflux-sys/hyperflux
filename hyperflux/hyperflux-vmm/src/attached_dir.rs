@@ -79,7 +79,7 @@ pub fn validate_label(label: &str) -> Result<(), AttachedDirConfigError> {
             _ => return Err(AttachedDirConfigError::InvalidLabel(label.to_string())),
         }
     }
-    if RESERVED_LABELS.iter().any(|r| *r == label) {
+    if RESERVED_LABELS.contains(&label) {
         return Err(AttachedDirConfigError::ReservedLabel(label.to_string()));
     }
     Ok(())

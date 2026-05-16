@@ -1488,19 +1488,17 @@ impl Dataplane {
         // before any vCPU thread starts. Empty vec (legacy default)
         // short-circuits the rebuild so no-op Boots stay byte-for-byte
         // equivalent to the legacy code path.
-        if !attached_dirs.is_empty() {
-            if let Err(e) = self.vms[vm_idx].vm.set_attached_dirs(attached_dirs) {
-                return ApiResponse::error(format!(
-                    "Failed to apply attached_dirs for VM {vm_id}: {e}"
-                ));
-            }
+        if !attached_dirs.is_empty()
+            && let Err(e) = self.vms[vm_idx].vm.set_attached_dirs(attached_dirs)
+        {
+            return ApiResponse::error(format!(
+                "Failed to apply attached_dirs for VM {vm_id}: {e}"
+            ));
         }
-        if !args.is_empty() || !env.is_empty() {
-            if let Err(e) = self.vms[vm_idx].set_boot_config(args, env) {
-                return ApiResponse::error(format!(
-                    "Failed to apply boot config for VM {vm_id}: {e}"
-                ));
-            }
+        if (!args.is_empty() || !env.is_empty())
+            && let Err(e) = self.vms[vm_idx].set_boot_config(args, env)
+        {
+            return ApiResponse::error(format!("Failed to apply boot config for VM {vm_id}: {e}"));
         }
 
         let scheduling = self.vms[vm_idx].scheduling();
@@ -2193,7 +2191,7 @@ impl Dataplane {
             );
         }
         let core_policy = serde_json::to_value(self.orchestrator.policy_counters())
-            .unwrap_or_else(|_| serde_json::Value::Null);
+            .unwrap_or(serde_json::Value::Null);
         let now = std::time::Instant::now();
         let active_kflux_core_backoffs = self
             .kflux_core_backoff_until
@@ -2811,6 +2809,7 @@ impl Dataplane {
         self.host_tsc_delta_ns(guest_now, snapshot.next_deadline_guest_tsc)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn congestion_from_packet_snapshot(
         &mut self,
         pressure: PacketQueuePressureSnapshot,
@@ -2867,7 +2866,7 @@ impl Dataplane {
             signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE, u64::MAX - 1);
         }
 
-        let visible_mask = Self::visible_packet_lane_mask(pressure.lane_count as usize);
+        let visible_mask = Self::visible_packet_lane_mask(pressure.lane_count);
         let mut parked_executor_busy_lane_mask = 0u64;
         let active_rx_mask =
             pressure.rx_busy_lane_mask & visible_mask & active_or_pending_lane_mask;
@@ -4483,9 +4482,7 @@ impl Dataplane {
             let Some(hook) = &self.test_hooks.kflux_activate else {
                 return None;
             };
-            let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
-                return None;
-            };
+            let &tid = self.vms[vm_idx].vcpu_tids.get(vcpu_id)?;
             return hook(tid, core_id).then_some(KfluxCommand {
                 core_id,
                 generation: 0,
@@ -4503,7 +4500,7 @@ impl Dataplane {
 
         #[cfg(any(test, feature = "testing"))]
         {
-            return self.test_hooks.force_kflux;
+            self.test_hooks.force_kflux
         }
 
         #[cfg(not(any(test, feature = "testing")))]
