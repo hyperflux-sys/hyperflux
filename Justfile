@@ -227,6 +227,10 @@ bench-core-realloc-cloud-hypervisor:
 bench-core-realloc-kata:
   {{ repo_root }}/bench/core-realloc/kata-hotplug.sh
 
+# Run HyperFlux vCPU schedule/deschedule core-allocation benchmark.
+bench-core-realloc-hyperflux:
+  {{ repo_root }}/bench/core-realloc/hyperflux-core-alloc.sh
+
 # Install Cloud Hypervisor release binaries under /opt for hotplug benchmarks.
 install-cloud-hypervisor:
   {{ repo_root }}/bench/core-realloc/install-cloud-hypervisor.sh

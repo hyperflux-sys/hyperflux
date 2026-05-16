@@ -72,9 +72,24 @@ pub enum ApiCommand {
     Info,
     /// Request safe parking of a vCPU.
     Park { vm_id: usize, vcpu_id: usize },
+    /// Park a vCPU and wait until the host can reclaim its core.
+    Deschedule { vm_id: usize, vcpu_id: usize },
     /// Force-activate a dormant vCPU on a specific physical core.
     /// Used to wake a VM that has reached 0 active cores and cannot self-activate.
     Wake {
+        vm_id: usize,
+        vcpu_id: usize,
+        core_id: usize,
+    },
+    /// Activate a vCPU on a physical core and wait until activation completes.
+    Schedule {
+        vm_id: usize,
+        vcpu_id: usize,
+        core_id: usize,
+    },
+    /// Benchmark helper: deschedule and then schedule a vCPU without letting
+    /// the normal dataplane policy loop interleave between the two operations.
+    CoreAllocCycle {
         vm_id: usize,
         vcpu_id: usize,
         core_id: usize,
@@ -576,6 +591,19 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_deschedule_command() {
+        let json = r#"{"cmd":"deschedule","vm_id":0,"vcpu_id":2}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Deschedule { vm_id, vcpu_id } => {
+                assert_eq!(vm_id, 0);
+                assert_eq!(vcpu_id, 2);
+            }
+            _ => panic!("Expected Deschedule command"),
+        }
+    }
+
+    #[test]
     fn test_parse_wake_command() {
         let json = r#"{"cmd":"wake","vm_id":1,"vcpu_id":0,"core_id":3}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
@@ -590,6 +618,42 @@ mod tests {
                 assert_eq!(core_id, 3);
             }
             _ => panic!("Expected Wake command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_schedule_command() {
+        let json = r#"{"cmd":"schedule","vm_id":1,"vcpu_id":0,"core_id":3}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::Schedule {
+                vm_id,
+                vcpu_id,
+                core_id,
+            } => {
+                assert_eq!(vm_id, 1);
+                assert_eq!(vcpu_id, 0);
+                assert_eq!(core_id, 3);
+            }
+            _ => panic!("Expected Schedule command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_core_alloc_cycle_command() {
+        let json = r#"{"cmd":"core_alloc_cycle","vm_id":1,"vcpu_id":0,"core_id":3}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::CoreAllocCycle {
+                vm_id,
+                vcpu_id,
+                core_id,
+            } => {
+                assert_eq!(vm_id, 1);
+                assert_eq!(vcpu_id, 0);
+                assert_eq!(core_id, 3);
+            }
+            _ => panic!("Expected CoreAllocCycle command"),
         }
     }
 

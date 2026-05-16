@@ -297,12 +297,33 @@ enum Command {
         #[arg(long)]
         vcpu: usize,
     },
+    /// Park a vCPU and wait until its core is reclaim-safe.
+    Deschedule {
+        /// VM ID.
+        #[arg(long)]
+        vm: usize,
+        /// vCPU ID to deschedule.
+        #[arg(long)]
+        vcpu: usize,
+    },
     /// Force-activate a dormant vCPU on a specific core (wake a 0-core VM).
     Wake {
         /// VM ID.
         #[arg(long)]
         vm: usize,
         /// vCPU ID to activate.
+        #[arg(long)]
+        vcpu: usize,
+        /// Physical core to pin the vCPU to.
+        #[arg(long)]
+        core: usize,
+    },
+    /// Activate a vCPU on a core and wait until host activation completes.
+    Schedule {
+        /// VM ID.
+        #[arg(long)]
+        vm: usize,
+        /// vCPU ID to schedule.
         #[arg(long)]
         vcpu: usize,
         /// Physical core to pin the vCPU to.
@@ -439,8 +460,14 @@ fn main() {
         Command::Park { vm, vcpu } => {
             json!({"cmd": "park", "vm_id": vm, "vcpu_id": vcpu})
         }
+        Command::Deschedule { vm, vcpu } => {
+            json!({"cmd": "deschedule", "vm_id": vm, "vcpu_id": vcpu})
+        }
         Command::Wake { vm, vcpu, core } => {
             json!({"cmd": "wake", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
+        }
+        Command::Schedule { vm, vcpu, core } => {
+            json!({"cmd": "schedule", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
         }
         Command::SerialOutput { vm } => {
             json!({"cmd": "serial_output", "vm_id": vm})
@@ -1176,9 +1203,26 @@ mod tests {
     }
 
     #[test]
+    fn test_deschedule_command_json() {
+        let cmd = json!({"cmd": "deschedule", "vm_id": 0, "vcpu_id": 2});
+        assert_eq!(cmd["cmd"], "deschedule");
+        assert_eq!(cmd["vm_id"], 0);
+        assert_eq!(cmd["vcpu_id"], 2);
+    }
+
+    #[test]
     fn test_wake_command_json() {
         let cmd = json!({"cmd": "wake", "vm_id": 1, "vcpu_id": 0, "core_id": 3});
         assert_eq!(cmd["cmd"], "wake");
+        assert_eq!(cmd["vm_id"], 1);
+        assert_eq!(cmd["vcpu_id"], 0);
+        assert_eq!(cmd["core_id"], 3);
+    }
+
+    #[test]
+    fn test_schedule_command_json() {
+        let cmd = json!({"cmd": "schedule", "vm_id": 1, "vcpu_id": 0, "core_id": 3});
+        assert_eq!(cmd["cmd"], "schedule");
         assert_eq!(cmd["vm_id"], 1);
         assert_eq!(cmd["vcpu_id"], 0);
         assert_eq!(cmd["core_id"], 3);
@@ -1198,6 +1242,32 @@ mod tests {
         match cli.command {
             Command::BenchMetrics { vm } => assert_eq!(vm, 3),
             _ => panic!("expected BenchMetrics command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parses_deschedule_and_schedule() {
+        let cli = Cli::try_parse_from(["hf-ctl", "deschedule", "--vm", "2", "--vcpu", "1"])
+            .expect("parse deschedule command");
+        match cli.command {
+            Command::Deschedule { vm, vcpu } => {
+                assert_eq!(vm, 2);
+                assert_eq!(vcpu, 1);
+            }
+            _ => panic!("expected Deschedule command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "hf-ctl", "schedule", "--vm", "2", "--vcpu", "1", "--core", "7",
+        ])
+        .expect("parse schedule command");
+        match cli.command {
+            Command::Schedule { vm, vcpu, core } => {
+                assert_eq!(vm, 2);
+                assert_eq!(vcpu, 1);
+                assert_eq!(core, 7);
+            }
+            _ => panic!("expected Schedule command"),
         }
     }
 }

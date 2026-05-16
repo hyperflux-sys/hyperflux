@@ -20,6 +20,8 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 | `tsc-freq` | Print calibrated host TSC frequency in Hz | (none)                      |
 | `park`    | Request safe parking of a vCPU       | `--vm ID --vcpu ID`              |
 | `wake`    | Force-activate a dormant vCPU        | `--vm ID --vcpu ID --core ID`    |
+| `deschedule` | Park a vCPU and wait until its core is reclaim-safe | `--vm ID --vcpu ID` |
+| `schedule` | Activate a vCPU and wait until host activation completes | `--vm ID --vcpu ID --core ID` |
 
 ## Usage
 
@@ -68,6 +70,10 @@ hf-ctl park --vm 0 --vcpu 2
 
 # Manually wake a dormant vCPU on a chosen core
 hf-ctl wake --vm 0 --vcpu 1 --core 7
+
+# Benchmark-grade lifecycle commands that wait for host-visible completion
+hf-ctl deschedule --vm 0 --vcpu 1
+hf-ctl schedule --vm 0 --vcpu 1 --core 7
 
 # Tear down
 hf-ctl destroy --vm 0

@@ -1208,11 +1208,22 @@ impl Dataplane {
             ApiCommand::Metrics { vm_id } => self.cmd_metrics(vm_id),
             ApiCommand::Info => self.cmd_info(),
             ApiCommand::Park { vm_id, vcpu_id } => self.cmd_park(vm_id, vcpu_id),
+            ApiCommand::Deschedule { vm_id, vcpu_id } => self.cmd_deschedule(vm_id, vcpu_id),
             ApiCommand::Wake {
                 vm_id,
                 vcpu_id,
                 core_id,
             } => self.cmd_wake(vm_id, vcpu_id, core_id),
+            ApiCommand::Schedule {
+                vm_id,
+                vcpu_id,
+                core_id,
+            } => self.cmd_schedule(vm_id, vcpu_id, core_id),
+            ApiCommand::CoreAllocCycle {
+                vm_id,
+                vcpu_id,
+                core_id,
+            } => self.cmd_core_alloc_cycle(vm_id, vcpu_id, core_id),
             ApiCommand::SerialOutput { vm_id } => self.cmd_serial_output(vm_id),
             ApiCommand::BenchMetrics { vm_id } => self.cmd_bench_metrics(vm_id),
             ApiCommand::Shutdown => self.cmd_shutdown(),
@@ -2261,6 +2272,71 @@ impl Dataplane {
                 vm.control.vcpu_state(vcpu_id)
             )),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn cmd_deschedule(&mut self, vm_id: VmId, vcpu_id: usize) -> ApiResponse {
+        let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
+            Some(idx) => idx,
+            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        };
+
+        if self.vms[vm_idx].status == VmStatus::Faulted {
+            return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
+        }
+
+        if !self.vms[vm_idx].is_running() {
+            return ApiResponse::error(format!("VM {vm_id} is not running"));
+        }
+
+        if vcpu_id >= self.vms[vm_idx].config.num_vcpus {
+            return ApiResponse::error(format!(
+                "vCPU {vcpu_id} does not exist (VM has {} vCPUs)",
+                self.vms[vm_idx].config.num_vcpus
+            ));
+        }
+
+        let started_tsc = host_tsc_now_fence();
+        if let Err(e) = self.vms[vm_idx].request_forced_park(vcpu_id) {
+            return ApiResponse::error(format!(
+                "Cannot deschedule VM {vm_id} vCPU {vcpu_id} from {:?}: {e:?}",
+                self.vms[vm_idx].control.vcpu_state(vcpu_id)
+            ));
+        }
+
+        if let Err(park_err) = self.wait_for_park_ack(vm_idx, vcpu_id) {
+            return ApiResponse::error(format!(
+                "Timed out descheduling VM {vm_id} vCPU {vcpu_id}: {park_err:?}; state={:?}",
+                self.vms[vm_idx].control.vcpu_state(vcpu_id)
+            ));
+        }
+
+        let release_ok = if self.kflux.is_some() {
+            self.wait_for_kflux_parked(vm_idx, vcpu_id, hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT)
+        } else {
+            self.unpin_vcpu_from_vm_pool(vm_idx, vcpu_id)
+        };
+
+        let finished_tsc = host_tsc_now_fence();
+        let elapsed_ns = self.host_tsc_delta_ns(finished_tsc, started_tsc);
+        if !release_ok {
+            return ApiResponse::error(format!(
+                "VM {vm_id} vCPU {vcpu_id} reached ParkAck but did not release its host core"
+            ));
+        }
+
+        ApiResponse::ok_with_data(
+            format!("Descheduled VM {vm_id} vCPU {vcpu_id}"),
+            serde_json::json!({
+                "elapsed_ns": elapsed_ns,
+                "start_tsc": started_tsc,
+                "end_tsc": finished_tsc,
+                "host_tsc_khz": self.host_tsc_khz.get(),
+                "timing_source": "host_tsc_now_fence",
+                "state": format!("{:?}", self.vms[vm_idx].control.vcpu_state(vcpu_id)),
+                "kflux": self.kflux.is_some(),
+            }),
+        )
     }
 
     /// Collect metrics from all running VMs.
@@ -3902,6 +3978,110 @@ impl Dataplane {
         }
     }
 
+    #[doc(hidden)]
+    pub fn cmd_schedule(&mut self, vm_id: VmId, vcpu_id: usize, core_id: usize) -> ApiResponse {
+        let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
+            Some(idx) => idx,
+            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        };
+
+        if self.vms[vm_idx].status == VmStatus::Faulted {
+            return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
+        }
+
+        if !self.vms[vm_idx].is_schedulable() {
+            return ApiResponse::error(format!("VM {vm_id} is not schedulable"));
+        }
+
+        if vcpu_id >= self.vms[vm_idx].config.num_vcpus {
+            return ApiResponse::error(format!(
+                "vCPU {vcpu_id} does not exist (VM has {} vCPUs)",
+                self.vms[vm_idx].config.num_vcpus
+            ));
+        }
+
+        if !self.vm_cores.contains(&core_id) {
+            return ApiResponse::error(format!("Core {core_id} is not in the VM core pool"));
+        }
+        if self.reserved_restore_cores().contains(&core_id) {
+            return ApiResponse::error(format!(
+                "Core {core_id} is reserved for pending donor restore"
+            ));
+        }
+
+        let started_tsc = host_tsc_now_fence();
+        let observed_seq = self.vms[vm_idx].control.wake_completion_seq(vcpu_id);
+        if !self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+            let state = self.vms[vm_idx].control.vcpu_state(vcpu_id);
+            return ApiResponse::error(format!(
+                "Cannot schedule VM {vm_id} vCPU {vcpu_id} from state {state:?} on core {core_id}"
+            ));
+        }
+
+        if !self.wait_for_wake_activation(
+            vm_idx,
+            vcpu_id,
+            observed_seq,
+            hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT,
+        ) {
+            return ApiResponse::error(format!(
+                "Timed out scheduling VM {vm_id} vCPU {vcpu_id} on core {core_id}; state={:?}",
+                self.vms[vm_idx].control.vcpu_state(vcpu_id)
+            ));
+        }
+
+        let finished_tsc = host_tsc_now_fence();
+        ApiResponse::ok_with_data(
+            format!("Scheduled VM {vm_id} vCPU {vcpu_id} on core {core_id}"),
+            serde_json::json!({
+                "elapsed_ns": self.host_tsc_delta_ns(finished_tsc, started_tsc),
+                "start_tsc": started_tsc,
+                "end_tsc": finished_tsc,
+                "host_tsc_khz": self.host_tsc_khz.get(),
+                "timing_source": "host_tsc_now_fence",
+                "state": format!("{:?}", self.vms[vm_idx].control.vcpu_state(vcpu_id)),
+                "core_id": core_id,
+                "kflux": self.kflux.is_some(),
+            }),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn cmd_core_alloc_cycle(
+        &mut self,
+        vm_id: VmId,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> ApiResponse {
+        let deschedule = self.cmd_deschedule(vm_id, vcpu_id);
+        if !deschedule.success {
+            return deschedule;
+        }
+        let schedule = self.cmd_schedule(vm_id, vcpu_id, core_id);
+        if !schedule.success {
+            return schedule;
+        }
+
+        let deschedule_data = deschedule.data.unwrap_or_default();
+        let schedule_data = schedule.data.unwrap_or_default();
+        let deschedule_ns = deschedule_data
+            .get("elapsed_ns")
+            .and_then(serde_json::Value::as_u64);
+        let schedule_ns = schedule_data
+            .get("elapsed_ns")
+            .and_then(serde_json::Value::as_u64);
+
+        ApiResponse::ok_with_data(
+            format!("Cycled VM {vm_id} vCPU {vcpu_id} on core {core_id}"),
+            serde_json::json!({
+                "deschedule_ns": deschedule_ns,
+                "schedule_ns": schedule_ns,
+                "deschedule": deschedule_data,
+                "schedule": schedule_data,
+            }),
+        )
+    }
+
     fn stage_wake(
         &mut self,
         vm_idx: usize,
@@ -4002,6 +4182,75 @@ impl Dataplane {
             Ok(())
         } else {
             Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id))
+        }
+    }
+
+    fn wait_for_kflux_parked(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let Some(kflux) = self.kflux.as_ref() else {
+            return true;
+        };
+        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+            return false;
+        };
+        if tid <= 0 {
+            return false;
+        }
+
+        let deadline = std::time::Instant::now() + timeout;
+        let mut spins = 0u32;
+        loop {
+            if matches!(kflux.is_parked_tid(tid), Ok(true)) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+        }
+    }
+
+    fn wait_for_wake_activation(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        observed_seq: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut spins = 0u32;
+        loop {
+            if self.vms[vm_idx].control.wake_completion_seq(vcpu_id) != observed_seq
+                && matches!(
+                    self.vms[vm_idx].control.vcpu_state(vcpu_id),
+                    VcpuState::Active(_)
+                )
+            {
+                return true;
+            }
+
+            if self.kflux.is_some() {
+                self.poll_pending_kflux_grants();
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
         }
     }
 

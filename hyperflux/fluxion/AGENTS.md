@@ -29,7 +29,7 @@ Daemon entry point:
 Unix socket control server:
 - `ControlServer`: Listens on a Unix socket (default: `/var/run/fluxion.sock`)
 - Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
-- `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`
+- `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`, `Deschedule`, `Schedule`, `CoreAllocCycle`
 - `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
 - `Info.packet_service`, `Info.packet_vms`, `Info.runtime_deadlines`, and `Info.runtime_congestion` expose Packet counters, borrowed local-switch frames/bytes, RX batch sizes, external-copy counts, per-VM ring high-water marks, Packet doorbell/suppression counters, drops, invalid descriptors, coalesced RX/TX-space wake requests, active-vCPU wake suppression, zero-core wake demand, runtime timer wake enqueues, Packet RX/TX/timer congestion observations, fast-rewake counters, DPDK-facing byte counters, and optional per-VM guest Packet profile counters for the packet-net harness.
@@ -70,7 +70,7 @@ Caladan-style dataplane polling loop:
 - Dual-path actuation:
   - kFlux path: stages generation-tagged grants through shared memory; `Activating(core)` reserves the physical core until `complete_gen` promotes the vCPU to `Active(core)`
   - `actuate_via_affinity()`: uses `sched_setaffinity` syscall as fallback
-- VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`
+- VM lifecycle commands: `cmd_create`, `cmd_boot`, `cmd_destroy`, `cmd_list`, `cmd_metrics`, `cmd_info`, `cmd_park`, `cmd_wake`, plus benchmark-grade `cmd_deschedule`/`cmd_schedule`/`cmd_core_alloc_cycle` surfaces that wait for host-visible park/wake completion
 - `cmd_bench_metrics()` reports the canonical cold/warm comparison interval as active create work + host boot-prep work + guest boot work, and includes warm-path provenance so non-canonical warm samples can be bucketed separately
 - Emits coarse `allocation_snapshot` telemetry through the same unified sink as harvest events so colocation analysis can correlate LC latency and BE throughput with actual per-VM active-core residency over time
 - Scans Packet VMs' guest-owned `RuntimeDeadlineBlock` snapshots. A due deadline publishes `RuntimeProgressBlock` Packet timer progress; zero-core VMs are additionally converted into the same scheduler-owned external wake path as Packet RX. Future deadlines do not keep a vCPU active.

@@ -5,7 +5,8 @@ and VM-backed-container stacks. These numbers motivate why HyperFlux measures
 core reallocation in microseconds instead of treating guest-ACPI hotplug as the
 allocation primitive.
 
-This directory currently contains two comparator lanes:
+This directory contains the conventional hotplug baselines plus the HyperFlux
+mechanism lane:
 
 | Script | What it measures |
 |---|---|
@@ -13,6 +14,7 @@ This directory currently contains two comparator lanes:
 | `install-kata.sh` | Installs the Kata static release under `/opt/kata-<version>/`, optional Kata runtime-rs under `/opt/kata-rs-<version>/`, and per-backend shim wrappers for both runtime families. |
 | `cloud-hypervisor-hotplug.sh` | Cloud Hypervisor `--cpus boot=...,max=...` plus `/vm.resize` CPU add/remove latency, with guest-visible CPU online state observed through a serial initramfs probe. |
 | `kata-hotplug.sh` | Kata CPU update latency through Docker or nerdctl, with selectable Kata runtime family and hypervisor backend observed from inside the Kata sandbox container. |
+| `hyperflux-core-alloc.sh` | HyperFlux vCPU schedule/deschedule latency through Fluxion's control socket, using `park_timing_probe` and the selected Fluxion actuation backend. |
 
 The scripts report two timings:
 
@@ -21,6 +23,63 @@ The scripts report two timings:
 
 For end-to-end cost, use `guest_visible_ns`: it includes the control-plane
 call, VMM/runtime work, guest notification, and guest CPU-online path.
+
+For the HyperFlux lane, `total_ns` is the dataplane-side transition interval
+reported by Fluxion from fenced host-TSC reads converted with Fluxion's
+calibrated `host_tsc_khz`. Operation names map `remove` to
+HyperFlux deschedule (park request through reclaim-safe host release) and
+`add` to HyperFlux schedule (wake request through completed host activation).
+The persistent Unix-socket round trip is recorded in the row detail as
+`cycle_api_ns` and is excluded from `total_ns`.
+
+## HyperFlux
+
+The HyperFlux lane measures the mechanism that replaces commodity CPU hotplug:
+a vCPU is explicitly de-scheduled, then scheduled again on a selected physical
+core. The benchmark boots a small `park_timing_probe` guest, activates vCPU 0
+and the target vCPU, then loops:
+
+1. `deschedule`: request forced park, wait for guest `ParkAck`, and wait for
+   the host core to be releasable (`kFlux` parked waiter or affinity unpin).
+2. `schedule`: activate the target vCPU on the chosen core and wait until the
+   host-side wake completes.
+
+The measured loop uses a single Fluxion `core_alloc_cycle` request per
+iteration, so the normal dataplane policy loop cannot auto-wake the VM between
+the measured remove and add phases. The client records the two dataplane
+intervals separately as `remove` and `add` rows.
+
+Run the default kFlux-backed measurement:
+
+```bash
+just bench-core-realloc-hyperflux
+```
+
+Custom configuration:
+
+```bash
+ACTUATION_BACKEND=kflux \
+ITERATIONS=100 WARMUP_ITERATIONS=10 \
+VCPUS=1 TARGET_VCPU=0 SPINNING_VCPUS=1 MEMORY_MB=64 \
+  bench/core-realloc/hyperflux-core-alloc.sh
+```
+
+Set `ACTUATION_BACKEND=affinity` to measure the `sched_setaffinity` fallback.
+Set `FLUXION_ALLOWED_CORES=2-7` to pin Fluxion's control/dataplane/net and VM
+core pool selection to a known CPU set. If `BOOT_CORE` or `WAKE_CORE` is unset,
+the client chooses cores from `hf-ctl info`/Fluxion `vm_cores`.
+`SPINNING_VCPUS=1` is the default for this microbenchmark so the idle probe
+stays resident between forced deschedule samples; forced park still wins.
+
+Outputs:
+
+```text
+results/core-realloc/hyperflux-<backend>-<timestamp>/
+  run.env
+  selected.env
+  samples.csv
+  summary.csv
+```
 
 ## Cloud Hypervisor
 
@@ -240,16 +299,15 @@ index.
 
 ## Interpretation
 
-These are not HyperFlux dataplane measurements. They are intentionally
-conventional hotplug baselines:
+Cloud Hypervisor and Kata are conventional hotplug baselines:
 
 - Cloud Hypervisor exercises VMM resize plus guest CPU online.
 - Kata exercises container-runtime update plus the selected sandbox VM backend's
   CPU resize path.
-- HyperFlux core transfers should be compared against these only as a motivation/timescale
-  gap, not as an apples-to-apples implementation of HyperFlux's forced-preempt
-  donor-to-recipient transfer.
+- HyperFlux exercises Fluxion's vCPU lifecycle mechanism directly. Compare it
+  to CH/Kata as a timescale gap, but interpret the `add`/`remove`
+  rows as schedule/deschedule, not ACPI CPU online/offline.
 
 Related:
 
-- `bench/park-wake/` measures HyperFlux's lower-level park/wake mechanism.
+- `bench/park-wake/` records the older standalone park/wake benchmark sketch.

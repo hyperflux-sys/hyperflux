@@ -318,8 +318,19 @@ ensure_fluxion() {
         build_cargo_binary fluxion || return 1
     fi
 
+    local fluxion_args=("--socket" "${socket}")
+    if [[ -n "${FLUXION_ACTUATION_BACKEND:-}" ]]; then
+        fluxion_args+=("--actuation-backend" "${FLUXION_ACTUATION_BACKEND}")
+    fi
+    if [[ -n "${FLUXION_ALLOWED_CORES:-}" ]]; then
+        fluxion_args+=("--allowed-cores" "${FLUXION_ALLOWED_CORES}")
+    fi
+    if [[ -n "${FLUXION_TELEMETRY_OUTPUT:-}" ]]; then
+        fluxion_args+=("--telemetry-output" "${FLUXION_TELEMETRY_OUTPUT}")
+    fi
+
     printf '[bench] starting fluxion daemon (requires sudo)...\n'
-    sudo --preserve-env=HF_DISABLE_WARM_POOL "${fluxion_bin}" --socket "${socket}" &
+    sudo --preserve-env=HF_DISABLE_WARM_POOL "${fluxion_bin}" "${fluxion_args[@]}" &
     BENCH_FLUXION_PID=$!
 
     # Wait until the daemon is actually listening, not just until the socket
