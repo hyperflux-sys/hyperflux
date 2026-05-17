@@ -1,6 +1,8 @@
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 use hyperflux_common::{NET_PACKET_BUF_SIZE, NetError};
@@ -39,6 +41,7 @@ const TCP_CLOSED_REAP_US: u64 = 250_000;
 const TCP_FAST_RETRANSMIT_THRESH: u8 = 3;
 const TCP_OOO_MAX_CHUNKS: usize = 2048;
 const TCP_RX_INLINE_CAP: usize = 256;
+const TCP_MBUF_FREE_CAP: usize = 512;
 const ARP_RETRY_US: u64 = 200_000;
 
 #[derive(Clone, Copy)]
@@ -121,7 +124,8 @@ struct TcpOptions {
     wscale: Option<u8>,
 }
 
-struct RawTcpFrame<'a> {
+#[derive(Clone, Copy, Debug)]
+struct TcpFrameSpec {
     dst_mac: MacAddr,
     remote_ip: u32,
     local_port: u16,
@@ -130,8 +134,19 @@ struct RawTcpFrame<'a> {
     ack: u32,
     flags: u16,
     window: u16,
-    payload: &'a [u8],
     syn_options: Option<TcpOptions>,
+    payload: PendingPayload,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PendingPayload {
+    Empty,
+    Unacked {
+        conn_id: u32,
+        seq: u32,
+        offset: usize,
+        len: usize,
+    },
 }
 
 struct ResetPacket {
@@ -169,37 +184,84 @@ enum TcpState {
 
 #[derive(Debug)]
 struct RxChunk {
-    data: RxChunkData,
+    data: RxPayload,
     offset: usize,
 }
 
 #[derive(Debug)]
-enum RxChunkData {
+struct Mbuf {
+    bytes: Box<[u8; NET_PACKET_BUF_SIZE]>,
+}
+
+impl Mbuf {
+    fn new() -> Self {
+        Self {
+            bytes: Box::new([0u8; NET_PACKET_BUF_SIZE]),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MbufPayload {
+    mbuf: Mbuf,
+    offset: usize,
+    len: usize,
+}
+
+impl MbufPayload {
+    fn as_slice(&self) -> &[u8] {
+        &self.mbuf.bytes[self.offset..self.offset + self.len]
+    }
+
+    fn trim_front(&mut self, count: usize) {
+        let take = count.min(self.len);
+        self.offset += take;
+        self.len -= take;
+    }
+}
+
+#[derive(Debug)]
+enum RxPayload {
     Inline {
+        offset: usize,
         len: usize,
         bytes: [u8; TCP_RX_INLINE_CAP],
     },
-    Heap(Vec<u8>),
+    Mbuf(MbufPayload),
 }
 
-impl RxChunkData {
+impl RxPayload {
     fn from_slice(data: &[u8]) -> Self {
-        if data.len() <= TCP_RX_INLINE_CAP {
-            let mut bytes = [0u8; TCP_RX_INLINE_CAP];
-            bytes[..data.len()].copy_from_slice(data);
-            Self::Inline {
-                len: data.len(),
-                bytes,
-            }
-        } else {
-            Self::Heap(data.to_vec())
+        debug_assert!(data.len() <= TCP_RX_INLINE_CAP);
+        let len = data.len().min(TCP_RX_INLINE_CAP);
+        let mut bytes = [0u8; TCP_RX_INLINE_CAP];
+        bytes[..len].copy_from_slice(&data[..len]);
+        Self::Inline {
+            offset: 0,
+            len,
+            bytes,
         }
     }
 
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Inline { len, bytes } => &bytes[..*len],
-            Self::Heap(data) => data.as_slice(),
+            Self::Inline { offset, len, bytes } => &bytes[*offset..*offset + *len],
+            Self::Mbuf(payload) => payload.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn trim_front(&mut self, count: usize) {
+        match self {
+            Self::Inline { offset, len, .. } => {
+                let take = count.min(*len);
+                *offset += take;
+                *len -= take;
+            }
+            Self::Mbuf(payload) => payload.trim_front(count),
         }
     }
 }
@@ -207,7 +269,7 @@ impl RxChunkData {
 #[derive(Debug)]
 struct OutOfOrderSegment {
     seq: u32,
-    data: Vec<u8>,
+    data: RxPayload,
     fin: bool,
 }
 
@@ -223,8 +285,40 @@ struct TxSegment {
     seq: u32,
     len: usize,
     flags: u16,
-    payload: Vec<u8>,
+    payload: Option<MbufPayload>,
     last_sent_us: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetransmitSegment {
+    segment_seq: u32,
+    seq: u32,
+    flags: u16,
+    offset: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxFrameEmit {
+    Published,
+    Full,
+    Invalid,
+}
+
+#[derive(Debug)]
+enum PendingFrame {
+    Tcp(TcpFrameSpec),
+    TcpOwned {
+        spec: TcpFrameSpec,
+        payload: MbufPayload,
+    },
+    ArpReply {
+        dst_mac: MacAddr,
+        dst_ip: u32,
+    },
+    ArpRequest {
+        target_ip: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -336,8 +430,9 @@ pub(crate) struct FluxTcpStack {
     conns: BTreeMap<u32, TcpConn>,
     flows: BTreeMap<FlowKey, u32>,
     arp: BTreeMap<u32, MacAddr>,
-    pending_tx: VecDeque<Vec<u8>>,
+    pending_tx: VecDeque<PendingFrame>,
     timer_scan_ids: Vec<u32>,
+    free_mbufs: Vec<Mbuf>,
     next_listener_id: u32,
     next_conn_id: u32,
     next_iss: u32,
@@ -358,6 +453,7 @@ impl FluxTcpStack {
             arp: BTreeMap::new(),
             pending_tx: VecDeque::new(),
             timer_scan_ids: Vec::new(),
+            free_mbufs: Vec::new(),
             next_listener_id: 1,
             next_conn_id: 1,
             tx_full: false,
@@ -546,8 +642,8 @@ impl FluxTcpStack {
             if seg_len == 0 {
                 break;
             }
-            let payload = data[written..written + seg_len].to_vec();
-            self.send_data_segment(&mut conn, payload, now_us);
+            let payload = self.copy_mbuf_payload(&data[written..written + seg_len]);
+            self.send_data_segment(conn_id, &mut conn, payload, now_us);
             written += seg_len;
         }
         self.conns.insert(conn_id, conn);
@@ -594,8 +690,10 @@ impl FluxTcpStack {
             front.offset += take;
             copied += take;
             conn.rx_bytes = conn.rx_bytes.saturating_sub(take);
-            if front.offset == chunk_len {
-                conn.rxq.pop_front();
+            if front.offset == chunk_len
+                && let Some(chunk) = conn.rxq.pop_front()
+            {
+                self.recycle_rx_payload(chunk.data);
             }
         }
         if copied != 0 {
@@ -690,8 +788,21 @@ impl FluxTcpStack {
                     }
                 }
             }
-            for (seq, flags, payload) in retransmit {
-                self.queue_tcp_frame(&conn, seq, conn.rcv_nxt, flags | TCP_ACK, &payload);
+            for item in retransmit {
+                if item.len == 0 {
+                    self.queue_tcp_frame(&conn, item.seq, conn.rcv_nxt, item.flags | TCP_ACK, &[]);
+                } else {
+                    self.queue_tcp_frame_unacked(
+                        conn_id,
+                        &conn,
+                        item.seq,
+                        conn.rcv_nxt,
+                        item.flags | TCP_ACK,
+                        item.segment_seq,
+                        item.offset,
+                        item.len,
+                    );
+                }
                 note_ack_advertised(&mut conn);
                 made_progress = true;
             }
@@ -701,6 +812,7 @@ impl FluxTcpStack {
                 && now_us >= conn.close_ready_us
             {
                 self.flows.remove(&conn.flow_key());
+                self.recycle_conn_payloads(conn);
                 made_progress = true;
             } else {
                 self.conns.insert(conn_id, conn);
@@ -709,15 +821,30 @@ impl FluxTcpStack {
         made_progress
     }
 
-    pub(crate) fn flush_tx(&mut self, mut emit: impl FnMut(&[u8]) -> bool) -> bool {
+    pub(crate) fn flush_tx(
+        &mut self,
+        mut emit: impl FnMut(&mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit,
+    ) -> bool {
         let mut made_progress = false;
-        while let Some(frame) = self.pending_tx.front() {
-            if !emit(frame) {
-                self.tx_full = true;
-                return made_progress;
+        while self.pending_tx.front().is_some() {
+            let mut fill = |buf: &mut [u8]| self.write_front_pending_frame(buf);
+            match emit(&mut fill) {
+                TxFrameEmit::Published => {
+                    if let Some(frame) = self.pending_tx.pop_front() {
+                        self.recycle_pending_frame(frame);
+                    }
+                    made_progress = true;
+                }
+                TxFrameEmit::Invalid => {
+                    if let Some(frame) = self.pending_tx.pop_front() {
+                        self.recycle_pending_frame(frame);
+                    }
+                }
+                TxFrameEmit::Full => {
+                    self.tx_full = true;
+                    return made_progress;
+                }
             }
-            self.pending_tx.pop_front();
-            made_progress = true;
         }
         self.tx_full = false;
         made_progress
@@ -951,6 +1078,7 @@ impl FluxTcpStack {
                 conn.mss = normalize_mss(view.tcp.options.mss.unwrap_or(conn.mss), default_mss);
                 if view.tcp.flags & TCP_ACK != 0 {
                     self.apply_ack(
+                        conn_id,
                         &mut conn,
                         view.tcp.seq,
                         view.tcp.ack,
@@ -1029,6 +1157,7 @@ impl FluxTcpStack {
         }
 
         self.apply_ack(
+            conn_id,
             &mut conn,
             view.tcp.seq,
             view.tcp.ack,
@@ -1070,7 +1199,7 @@ impl FluxTcpStack {
             return;
         }
 
-        let ingest = ingest_rx_segment(conn, view.tcp.seq, payload, fin);
+        let ingest = self.ingest_rx_segment(conn, view.tcp.seq, payload, fin);
 
         if ingest.fin_consumed {
             conn.rx_closed = true;
@@ -1101,16 +1230,32 @@ impl FluxTcpStack {
         }
     }
 
-    fn send_data_segment(&mut self, conn: &mut TcpConn, payload: Vec<u8>, now_us: u64) {
+    fn send_data_segment(
+        &mut self,
+        conn_id: u32,
+        conn: &mut TcpConn,
+        payload: MbufPayload,
+        now_us: u64,
+    ) {
         let seq = conn.snd_nxt;
-        conn.snd_nxt = conn.snd_nxt.wrapping_add(payload.len() as u32);
-        self.queue_tcp_frame(conn, seq, conn.rcv_nxt, TCP_ACK | TCP_PSH, &payload);
+        let payload_len = payload.len;
+        conn.snd_nxt = conn.snd_nxt.wrapping_add(payload_len as u32);
+        self.queue_tcp_frame_unacked(
+            conn_id,
+            conn,
+            seq,
+            conn.rcv_nxt,
+            TCP_ACK | TCP_PSH,
+            seq,
+            0,
+            payload_len,
+        );
         note_ack_advertised(conn);
         conn.unacked.push_back(TxSegment {
             seq,
-            len: payload.len(),
+            len: payload_len,
             flags: TCP_ACK | TCP_PSH,
-            payload,
+            payload: Some(payload),
             last_sent_us: now_us,
         });
     }
@@ -1127,7 +1272,7 @@ impl FluxTcpStack {
                 seq,
                 len: 0,
                 flags,
-                payload: Vec::new(),
+                payload: None,
                 last_sent_us: now_us,
             });
         }
@@ -1137,7 +1282,60 @@ impl FluxTcpStack {
         let Some(dst_mac) = conn.remote_mac else {
             return;
         };
-        self.queue_tcp_frame_raw(RawTcpFrame {
+        if payload.is_empty() {
+            self.queue_tcp_frame_spec(TcpFrameSpec {
+                dst_mac,
+                remote_ip: conn.remote_ip,
+                local_port: conn.local_port,
+                remote_port: conn.remote_port,
+                seq,
+                ack,
+                flags,
+                window: conn.advertised_window(),
+                syn_options: (flags & TCP_SYN != 0).then_some(TcpOptions {
+                    mss: Some(self.default_mss()),
+                    wscale: conn.wscale_enabled.then_some(conn.rcv_wscale),
+                }),
+                payload: PendingPayload::Empty,
+            });
+        } else {
+            let payload = self.copy_mbuf_payload(payload);
+            self.pending_tx.push_back(PendingFrame::TcpOwned {
+                spec: TcpFrameSpec {
+                    dst_mac,
+                    remote_ip: conn.remote_ip,
+                    local_port: conn.local_port,
+                    remote_port: conn.remote_port,
+                    seq,
+                    ack,
+                    flags,
+                    window: conn.advertised_window(),
+                    syn_options: (flags & TCP_SYN != 0).then_some(TcpOptions {
+                        mss: Some(self.default_mss()),
+                        wscale: conn.wscale_enabled.then_some(conn.rcv_wscale),
+                    }),
+                    payload: PendingPayload::Empty,
+                },
+                payload,
+            });
+        }
+    }
+
+    fn queue_tcp_frame_unacked(
+        &mut self,
+        conn_id: u32,
+        conn: &TcpConn,
+        seq: u32,
+        ack: u32,
+        flags: u16,
+        payload_seq: u32,
+        offset: usize,
+        len: usize,
+    ) {
+        let Some(dst_mac) = conn.remote_mac else {
+            return;
+        };
+        self.queue_tcp_frame_spec(TcpFrameSpec {
             dst_mac,
             remote_ip: conn.remote_ip,
             local_port: conn.local_port,
@@ -1146,72 +1344,68 @@ impl FluxTcpStack {
             ack,
             flags,
             window: conn.advertised_window(),
-            payload,
             syn_options: (flags & TCP_SYN != 0).then_some(TcpOptions {
                 mss: Some(self.default_mss()),
                 wscale: conn.wscale_enabled.then_some(conn.rcv_wscale),
             }),
+            payload: PendingPayload::Unacked {
+                conn_id,
+                seq: payload_seq,
+                offset,
+                len,
+            },
         });
     }
 
-    fn queue_tcp_frame_raw(&mut self, raw: RawTcpFrame<'_>) {
-        let options = raw.syn_options.map_or(0, |opts| {
-            opts.mss.map_or(0, |_| TCP_MSS_OPTION_LEN)
-                + opts.wscale.map_or(0, |_| TCP_WSCALE_OPTION_LEN)
-        });
-        let tcp_len = TCP_HEADER_LEN + options + raw.payload.len();
-        let ip_len = IPV4_HEADER_LEN + tcp_len;
-        if ETH_HEADER_LEN + ip_len > NET_PACKET_BUF_SIZE {
-            return;
-        }
-        let mut frame = vec![0u8; ETH_HEADER_LEN + ip_len];
-        frame[0..6].copy_from_slice(&raw.dst_mac);
-        frame[6..12].copy_from_slice(&self.config.mac);
-        write_u16(&mut frame[12..14], ETH_TYPE_IPV4);
+    fn queue_tcp_frame_spec(&mut self, spec: TcpFrameSpec) {
+        self.pending_tx.push_back(PendingFrame::Tcp(spec));
+    }
 
-        let ip = ETH_HEADER_LEN;
-        frame[ip] = 0x45;
-        frame[ip + 1] = 0;
-        write_u16(&mut frame[ip + 2..ip + 4], ip_len as u16);
-        write_u16(&mut frame[ip + 4..ip + 6], 0);
-        write_u16(&mut frame[ip + 6..ip + 8], 0x4000);
-        frame[ip + 8] = 64;
-        frame[ip + 9] = IP_PROTO_TCP;
-        frame[ip + 12..ip + 16].copy_from_slice(&self.config.ipv4.to_be_bytes());
-        frame[ip + 16..ip + 20].copy_from_slice(&raw.remote_ip.to_be_bytes());
-        let ip_sum = checksum(&frame[ip..ip + IPV4_HEADER_LEN]);
-        write_u16(&mut frame[ip + 10..ip + 12], ip_sum);
+    fn write_front_pending_frame(&self, out: &mut [u8]) -> Option<usize> {
+        let frame = self.pending_tx.front()?;
+        self.write_pending_frame(frame, out)
+    }
 
-        let tcp = ip + IPV4_HEADER_LEN;
-        write_u16(&mut frame[tcp..tcp + 2], raw.local_port);
-        write_u16(&mut frame[tcp + 2..tcp + 4], raw.remote_port);
-        write_u32(&mut frame[tcp + 4..tcp + 8], raw.seq);
-        write_u32(&mut frame[tcp + 8..tcp + 12], raw.ack);
-        frame[tcp + 12] = (((TCP_HEADER_LEN + options) / 4) as u8) << 4;
-        frame[tcp + 13] = (raw.flags & 0xff) as u8;
-        write_u16(&mut frame[tcp + 14..tcp + 16], raw.window);
-        if let Some(opts) = raw.syn_options {
-            let mut opt = tcp + 20;
-            if let Some(wscale) = opts.wscale {
-                frame[opt] = 1;
-                frame[opt + 1] = 3;
-                frame[opt + 2] = 3;
-                frame[opt + 3] = wscale.min(14);
-                opt += TCP_WSCALE_OPTION_LEN;
+    fn write_pending_frame(&self, frame: &PendingFrame, out: &mut [u8]) -> Option<usize> {
+        match frame {
+            PendingFrame::Tcp(spec) => {
+                let payload = self.pending_payload_slice(spec.payload)?;
+                write_tcp_frame(self.config, spec, payload, out)
             }
-            if let Some(mss) = opts.mss {
-                frame[opt] = 2;
-                frame[opt + 1] = 4;
-                write_u16(
-                    &mut frame[opt + 2..opt + 4],
-                    mss.min(u16::MAX as usize) as u16,
-                );
+            PendingFrame::TcpOwned { spec, payload } => {
+                write_tcp_frame(self.config, spec, payload.as_slice(), out)
+            }
+            PendingFrame::ArpReply { dst_mac, dst_ip } => {
+                write_arp_frame(self.config, Some(*dst_mac), *dst_ip, ARP_OP_REPLY, out)
+            }
+            PendingFrame::ArpRequest { target_ip } => {
+                write_arp_frame(self.config, None, *target_ip, ARP_OP_REQUEST, out)
             }
         }
-        frame[tcp + TCP_HEADER_LEN + options..].copy_from_slice(raw.payload);
-        let tcp_sum = tcp_checksum(self.config.ipv4, raw.remote_ip, &frame[tcp..tcp + tcp_len]);
-        write_u16(&mut frame[tcp + 16..tcp + 18], tcp_sum);
-        self.pending_tx.push_back(frame);
+    }
+
+    fn recycle_pending_frame(&mut self, frame: PendingFrame) {
+        if let PendingFrame::TcpOwned { payload, .. } = frame {
+            self.recycle_tx_payload(Some(payload));
+        }
+    }
+
+    fn pending_payload_slice(&self, payload: PendingPayload) -> Option<&[u8]> {
+        match payload {
+            PendingPayload::Empty => Some(&[]),
+            PendingPayload::Unacked {
+                conn_id,
+                seq,
+                offset,
+                len,
+            } => {
+                let conn = self.conns.get(&conn_id)?;
+                let segment = conn.unacked.iter().find(|segment| segment.seq == seq)?;
+                let payload = segment.payload.as_ref()?.as_slice();
+                let end = offset.checked_add(len)?;
+                (end <= payload.len()).then_some(&payload[offset..end])
+            }
+        }
     }
 
     fn queue_reset_for_view(&mut self, view: &TcpPacketView) {
@@ -1240,7 +1434,7 @@ impl FluxTcpStack {
     }
 
     fn queue_reset_raw(&mut self, reset: ResetPacket) {
-        self.queue_tcp_frame_raw(RawTcpFrame {
+        self.queue_tcp_frame_spec(TcpFrameSpec {
             dst_mac: reset.remote_mac,
             remote_ip: reset.remote_ip,
             local_port: reset.local_port,
@@ -1249,47 +1443,25 @@ impl FluxTcpStack {
             ack: reset.ack,
             flags: reset.flags,
             window: 0,
-            payload: &[],
             syn_options: None,
+            payload: PendingPayload::Empty,
         });
     }
 
     fn queue_arp_reply(&mut self, dst_mac: MacAddr, dst_ip: u32) {
-        let mut frame = vec![0u8; ARP_FRAME_LEN];
-        frame[0..6].copy_from_slice(&dst_mac);
-        frame[6..12].copy_from_slice(&self.config.mac);
-        write_u16(&mut frame[12..14], ETH_TYPE_ARP);
-        write_u16(&mut frame[14..16], ARP_HTYPE_ETHERNET);
-        write_u16(&mut frame[16..18], ARP_PTYPE_IPV4);
-        frame[18] = 6;
-        frame[19] = 4;
-        write_u16(&mut frame[20..22], ARP_OP_REPLY);
-        frame[22..28].copy_from_slice(&self.config.mac);
-        frame[28..32].copy_from_slice(&self.config.ipv4.to_be_bytes());
-        frame[32..38].copy_from_slice(&dst_mac);
-        frame[38..42].copy_from_slice(&dst_ip.to_be_bytes());
-        self.pending_tx.push_back(frame);
+        self.pending_tx
+            .push_back(PendingFrame::ArpReply { dst_mac, dst_ip });
     }
 
     fn send_arp_request(&mut self, remote_ip: u32) {
         let target_ip = self.next_hop_ip(remote_ip);
-        let mut frame = vec![0u8; ARP_FRAME_LEN];
-        frame[0..6].copy_from_slice(&[0xff; 6]);
-        frame[6..12].copy_from_slice(&self.config.mac);
-        write_u16(&mut frame[12..14], ETH_TYPE_ARP);
-        write_u16(&mut frame[14..16], ARP_HTYPE_ETHERNET);
-        write_u16(&mut frame[16..18], ARP_PTYPE_IPV4);
-        frame[18] = 6;
-        frame[19] = 4;
-        write_u16(&mut frame[20..22], ARP_OP_REQUEST);
-        frame[22..28].copy_from_slice(&self.config.mac);
-        frame[28..32].copy_from_slice(&self.config.ipv4.to_be_bytes());
-        frame[38..42].copy_from_slice(&target_ip.to_be_bytes());
-        self.pending_tx.push_back(frame);
+        self.pending_tx
+            .push_back(PendingFrame::ArpRequest { target_ip });
     }
 
     fn apply_ack(
         &mut self,
+        conn_id: u32,
         conn: &mut TcpConn,
         seq: u32,
         ack: u32,
@@ -1313,7 +1485,9 @@ impl FluxTcpStack {
                 if seq_after(end, ack) {
                     break;
                 }
-                conn.unacked.pop_front();
+                if let Some(segment) = conn.unacked.pop_front() {
+                    self.recycle_tx_payload(segment.payload);
+                }
             }
             if conn.remote_window > conn.tx_inflight_bytes() {
                 conn.zero_wnd_probe_deadline_us = 0;
@@ -1329,8 +1503,27 @@ impl FluxTcpStack {
                     segment.last_sent_us = now_us;
                     retransmit_payload(segment, conn.snd_una)
                 });
-                if let Some((seq, flags, payload)) = retransmit {
-                    self.queue_tcp_frame(conn, seq, conn.rcv_nxt, flags | TCP_ACK, &payload);
+                if let Some(item) = retransmit {
+                    if item.len == 0 {
+                        self.queue_tcp_frame(
+                            conn,
+                            item.seq,
+                            conn.rcv_nxt,
+                            item.flags | TCP_ACK,
+                            &[],
+                        );
+                    } else {
+                        self.queue_tcp_frame_unacked(
+                            conn_id,
+                            conn,
+                            item.seq,
+                            conn.rcv_nxt,
+                            item.flags | TCP_ACK,
+                            item.segment_seq,
+                            item.offset,
+                            item.len,
+                        );
+                    }
                     note_ack_advertised(conn);
                 }
             }
@@ -1381,6 +1574,76 @@ impl FluxTcpStack {
 
     fn max_tcp_payload(&self) -> usize {
         NET_PACKET_BUF_SIZE.saturating_sub(ETH_HEADER_LEN + IPV4_HEADER_LEN + TCP_HEADER_LEN)
+    }
+
+    fn alloc_mbuf(&mut self) -> Mbuf {
+        self.free_mbufs.pop().unwrap_or_else(Mbuf::new)
+    }
+
+    fn recycle_mbuf(&mut self, mbuf: Mbuf) {
+        if self.free_mbufs.len() < TCP_MBUF_FREE_CAP {
+            self.free_mbufs.push(mbuf);
+        }
+    }
+
+    fn copy_mbuf_payload(&mut self, data: &[u8]) -> MbufPayload {
+        debug_assert!(data.len() <= NET_PACKET_BUF_SIZE);
+        let mut mbuf = self.alloc_mbuf();
+        mbuf.bytes[..data.len()].copy_from_slice(data);
+        MbufPayload {
+            mbuf,
+            offset: 0,
+            len: data.len(),
+        }
+    }
+
+    fn copy_rx_payload(&mut self, data: &[u8]) -> RxPayload {
+        if data.len() <= TCP_RX_INLINE_CAP {
+            RxPayload::from_slice(data)
+        } else {
+            RxPayload::Mbuf(self.copy_mbuf_payload(data))
+        }
+    }
+
+    fn recycle_rx_payload(&mut self, payload: RxPayload) {
+        if let RxPayload::Mbuf(payload) = payload {
+            self.recycle_mbuf(payload.mbuf);
+        }
+    }
+
+    fn recycle_tx_payload(&mut self, payload: Option<MbufPayload>) {
+        if let Some(payload) = payload {
+            self.recycle_mbuf(payload.mbuf);
+        }
+    }
+
+    fn recycle_conn_payloads(&mut self, mut conn: TcpConn) {
+        while let Some(chunk) = conn.rxq.pop_front() {
+            self.recycle_rx_payload(chunk.data);
+        }
+        while let Some(segment) = conn.rx_ooo.pop_front() {
+            self.recycle_rx_payload(segment.data);
+        }
+        while let Some(segment) = conn.unacked.pop_front() {
+            self.recycle_tx_payload(segment.payload);
+        }
+    }
+
+    #[cfg(test)]
+    fn pop_pending_tx_frame_for_test(&mut self) -> Option<Vec<u8>> {
+        let mut frame = vec![0u8; NET_PACKET_BUF_SIZE];
+        let len = self.write_front_pending_frame(&mut frame)?;
+        let pending = self.pending_tx.pop_front()?;
+        self.recycle_pending_frame(pending);
+        frame.truncate(len);
+        Some(frame)
+    }
+
+    #[cfg(test)]
+    fn clear_pending_tx_for_test(&mut self) {
+        while let Some(frame) = self.pending_tx.pop_front() {
+            self.recycle_pending_frame(frame);
+        }
     }
 }
 
@@ -1441,11 +1704,115 @@ fn should_send_window_update_ack(conn: &TcpConn) -> bool {
     seq_gte(current_edge, threshold_edge)
 }
 
+fn tcp_options_len(options: Option<TcpOptions>) -> usize {
+    options.map_or(0, |opts| {
+        opts.mss.map_or(0, |_| TCP_MSS_OPTION_LEN)
+            + opts.wscale.map_or(0, |_| TCP_WSCALE_OPTION_LEN)
+    })
+}
+
+fn write_tcp_frame(
+    config: StackConfig,
+    spec: &TcpFrameSpec,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let options = tcp_options_len(spec.syn_options);
+    let tcp_len = TCP_HEADER_LEN + options + payload.len();
+    let ip_len = IPV4_HEADER_LEN + tcp_len;
+    let frame_len = ETH_HEADER_LEN + ip_len;
+    if frame_len > NET_PACKET_BUF_SIZE || out.len() < frame_len {
+        return None;
+    }
+    let frame = &mut out[..frame_len];
+    frame[0..6].copy_from_slice(&spec.dst_mac);
+    frame[6..12].copy_from_slice(&config.mac);
+    write_u16(&mut frame[12..14], ETH_TYPE_IPV4);
+
+    let ip = ETH_HEADER_LEN;
+    frame[ip] = 0x45;
+    frame[ip + 1] = 0;
+    write_u16(&mut frame[ip + 2..ip + 4], ip_len as u16);
+    write_u16(&mut frame[ip + 4..ip + 6], 0);
+    write_u16(&mut frame[ip + 6..ip + 8], 0x4000);
+    frame[ip + 8] = 64;
+    frame[ip + 9] = IP_PROTO_TCP;
+    write_u16(&mut frame[ip + 10..ip + 12], 0);
+    frame[ip + 12..ip + 16].copy_from_slice(&config.ipv4.to_be_bytes());
+    frame[ip + 16..ip + 20].copy_from_slice(&spec.remote_ip.to_be_bytes());
+    let ip_sum = checksum(&frame[ip..ip + IPV4_HEADER_LEN]);
+    write_u16(&mut frame[ip + 10..ip + 12], ip_sum);
+
+    let tcp = ip + IPV4_HEADER_LEN;
+    write_u16(&mut frame[tcp..tcp + 2], spec.local_port);
+    write_u16(&mut frame[tcp + 2..tcp + 4], spec.remote_port);
+    write_u32(&mut frame[tcp + 4..tcp + 8], spec.seq);
+    write_u32(&mut frame[tcp + 8..tcp + 12], spec.ack);
+    frame[tcp + 12] = (((TCP_HEADER_LEN + options) / 4) as u8) << 4;
+    frame[tcp + 13] = (spec.flags & 0xff) as u8;
+    write_u16(&mut frame[tcp + 14..tcp + 16], spec.window);
+    write_u16(&mut frame[tcp + 16..tcp + 18], 0);
+    write_u16(&mut frame[tcp + 18..tcp + 20], 0);
+    if let Some(opts) = spec.syn_options {
+        let mut opt = tcp + TCP_HEADER_LEN;
+        if let Some(wscale) = opts.wscale {
+            frame[opt] = 1;
+            frame[opt + 1] = 3;
+            frame[opt + 2] = 3;
+            frame[opt + 3] = wscale.min(14);
+            opt += TCP_WSCALE_OPTION_LEN;
+        }
+        if let Some(mss) = opts.mss {
+            frame[opt] = 2;
+            frame[opt + 1] = 4;
+            write_u16(
+                &mut frame[opt + 2..opt + 4],
+                mss.min(u16::MAX as usize) as u16,
+            );
+        }
+    }
+    frame[tcp + TCP_HEADER_LEN + options..frame_len].copy_from_slice(payload);
+    let tcp_sum = tcp_checksum(config.ipv4, spec.remote_ip, &frame[tcp..tcp + tcp_len]);
+    write_u16(&mut frame[tcp + 16..tcp + 18], tcp_sum);
+    Some(frame_len)
+}
+
+fn write_arp_frame(
+    config: StackConfig,
+    dst_mac: Option<MacAddr>,
+    target_ip: u32,
+    operation: u16,
+    out: &mut [u8],
+) -> Option<usize> {
+    if out.len() < ARP_FRAME_LEN {
+        return None;
+    }
+    let frame = &mut out[..ARP_FRAME_LEN];
+    let dst = dst_mac.unwrap_or([0xff; 6]);
+    frame[0..6].copy_from_slice(&dst);
+    frame[6..12].copy_from_slice(&config.mac);
+    write_u16(&mut frame[12..14], ETH_TYPE_ARP);
+    write_u16(&mut frame[14..16], ARP_HTYPE_ETHERNET);
+    write_u16(&mut frame[16..18], ARP_PTYPE_IPV4);
+    frame[18] = 6;
+    frame[19] = 4;
+    write_u16(&mut frame[20..22], operation);
+    frame[22..28].copy_from_slice(&config.mac);
+    frame[28..32].copy_from_slice(&config.ipv4.to_be_bytes());
+    if let Some(dst_mac) = dst_mac {
+        frame[32..38].copy_from_slice(&dst_mac);
+    } else {
+        frame[32..38].copy_from_slice(&[0; 6]);
+    }
+    frame[38..42].copy_from_slice(&target_ip.to_be_bytes());
+    Some(ARP_FRAME_LEN)
+}
+
 fn tcp_segment_len(flags: u16, payload_len: usize) -> usize {
     payload_len + usize::from(flags & TCP_SYN != 0) + usize::from(flags & TCP_FIN != 0)
 }
 
-fn retransmit_payload(segment: &TxSegment, snd_una: u32) -> Option<(u32, u16, Vec<u8>)> {
+fn retransmit_payload(segment: &TxSegment, snd_una: u32) -> Option<RetransmitSegment> {
     let end = segment
         .seq
         .wrapping_add(segment.len as u32)
@@ -1455,12 +1822,25 @@ fn retransmit_payload(segment: &TxSegment, snd_una: u32) -> Option<(u32, u16, Ve
     }
     if segment.len != 0 && seq_after(snd_una, segment.seq) {
         let skip = snd_una.wrapping_sub(segment.seq) as usize;
-        if skip >= segment.payload.len() {
+        let payload = segment.payload.as_ref()?.as_slice();
+        if skip >= payload.len() {
             return None;
         }
-        return Some((snd_una, segment.flags, segment.payload[skip..].to_vec()));
+        return Some(RetransmitSegment {
+            segment_seq: segment.seq,
+            seq: snd_una,
+            flags: segment.flags,
+            offset: skip,
+            len: payload.len() - skip,
+        });
     }
-    Some((segment.seq, segment.flags, segment.payload.clone()))
+    Some(RetransmitSegment {
+        segment_seq: segment.seq,
+        seq: segment.seq,
+        flags: segment.flags,
+        offset: 0,
+        len: segment.payload.as_ref().map_or(0, |payload| payload.len),
+    })
 }
 
 fn is_acceptable(conn: &TcpConn, seq: u32, len: usize, flags: u16) -> bool {
@@ -1485,141 +1865,152 @@ fn seq_in_window(seq: u32, start: u32, window: u32) -> bool {
     window != 0 && seq_lte(start, seq) && seq_before(seq, start.wrapping_add(window))
 }
 
-fn ingest_rx_segment(conn: &mut TcpConn, seq: u32, payload: &[u8], fin: bool) -> RxIngest {
-    let mut result = RxIngest::default();
-    if payload.is_empty() && !fin {
-        return result;
-    }
+impl FluxTcpStack {
+    fn ingest_rx_segment(
+        &mut self,
+        conn: &mut TcpConn,
+        seq: u32,
+        payload: &[u8],
+        fin: bool,
+    ) -> RxIngest {
+        let mut result = RxIngest::default();
+        if payload.is_empty() && !fin {
+            return result;
+        }
 
-    if seq_after(seq, conn.rcv_nxt) {
-        result.immediate_ack = true;
-        insert_ooo(conn, seq, payload, fin);
-        return result;
-    }
-
-    if !payload.is_empty() {
-        let payload_end = seq.wrapping_add(payload.len() as u32);
-        if seq_lte(payload_end, conn.rcv_nxt) {
+        if seq_after(seq, conn.rcv_nxt) {
             result.immediate_ack = true;
-        } else {
-            let skip = if seq_before(seq, conn.rcv_nxt) {
-                conn.rcv_nxt.wrapping_sub(seq) as usize
-            } else {
-                0
-            };
-            let accepted = append_rx_data(conn, &payload[skip..]);
-            result.accepted_text |= accepted != 0;
-            if accepted < payload.len().saturating_sub(skip) {
+            self.insert_ooo(conn, seq, payload, fin);
+            return result;
+        }
+
+        if !payload.is_empty() {
+            let payload_end = seq.wrapping_add(payload.len() as u32);
+            if seq_lte(payload_end, conn.rcv_nxt) {
                 result.immediate_ack = true;
-                return result;
+            } else {
+                let skip = if seq_before(seq, conn.rcv_nxt) {
+                    conn.rcv_nxt.wrapping_sub(seq) as usize
+                } else {
+                    0
+                };
+                let accepted = self.append_rx_data(conn, &payload[skip..]);
+                result.accepted_text |= accepted != 0;
+                if accepted < payload.len().saturating_sub(skip) {
+                    result.immediate_ack = true;
+                    return result;
+                }
             }
         }
-    }
 
-    let fin_seq = seq.wrapping_add(payload.len() as u32);
-    if fin {
-        if fin_seq == conn.rcv_nxt {
-            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-            result.fin_consumed = true;
-        } else if seq_after(fin_seq, conn.rcv_nxt) {
-            result.immediate_ack = true;
-            insert_ooo(conn, fin_seq, &[], true);
-            return result;
-        } else {
-            result.immediate_ack = true;
+        let fin_seq = seq.wrapping_add(payload.len() as u32);
+        if fin {
+            if fin_seq == conn.rcv_nxt {
+                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                result.fin_consumed = true;
+            } else if seq_after(fin_seq, conn.rcv_nxt) {
+                result.immediate_ack = true;
+                self.insert_ooo(conn, fin_seq, &[], true);
+                return result;
+            } else {
+                result.immediate_ack = true;
+            }
         }
+
+        self.drain_ooo(conn, &mut result);
+        result
     }
 
-    drain_ooo(conn, &mut result);
-    result
-}
-
-fn append_rx_data(conn: &mut TcpConn, data: &[u8]) -> usize {
-    let room = conn
-        .receive_room()
-        .min(TCP_MAX_RX_QUEUED.saturating_sub(conn.rx_bytes));
-    let take = data.len().min(room);
-    if take == 0 {
-        return 0;
+    fn append_rx_data(&mut self, conn: &mut TcpConn, data: &[u8]) -> usize {
+        let room = conn
+            .receive_room()
+            .min(TCP_MAX_RX_QUEUED.saturating_sub(conn.rx_bytes));
+        let take = data.len().min(room);
+        if take == 0 {
+            return 0;
+        }
+        conn.rxq.push_back(RxChunk {
+            data: self.copy_rx_payload(&data[..take]),
+            offset: 0,
+        });
+        conn.rx_bytes += take;
+        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(take as u32);
+        take
     }
-    conn.rxq.push_back(RxChunk {
-        data: RxChunkData::from_slice(&data[..take]),
-        offset: 0,
-    });
-    conn.rx_bytes += take;
-    conn.rcv_nxt = conn.rcv_nxt.wrapping_add(take as u32);
-    take
-}
 
-fn insert_ooo(conn: &mut TcpConn, seq: u32, payload: &[u8], fin: bool) -> bool {
-    if conn.rx_ooo.len() >= TCP_OOO_MAX_CHUNKS
-        || conn.rx_ooo_bytes.saturating_add(payload.len()) > TCP_MAX_RX_QUEUED
-    {
-        return false;
-    }
-    let end = seq
-        .wrapping_add(payload.len() as u32)
-        .wrapping_add(usize::from(fin) as u32);
-    for existing in conn.rx_ooo.iter() {
-        let existing_end = existing
-            .seq
-            .wrapping_add(existing.data.len() as u32)
-            .wrapping_add(usize::from(existing.fin) as u32);
-        if seq_lte(existing.seq, seq) && seq_lte(end, existing_end) {
+    fn insert_ooo(&mut self, conn: &mut TcpConn, seq: u32, payload: &[u8], fin: bool) -> bool {
+        if conn.rx_ooo.len() >= TCP_OOO_MAX_CHUNKS
+            || conn.rx_ooo_bytes.saturating_add(payload.len()) > TCP_MAX_RX_QUEUED
+        {
             return false;
         }
+        let end = seq
+            .wrapping_add(payload.len() as u32)
+            .wrapping_add(usize::from(fin) as u32);
+        for existing in conn.rx_ooo.iter() {
+            let existing_end = existing
+                .seq
+                .wrapping_add(existing.data.len() as u32)
+                .wrapping_add(usize::from(existing.fin) as u32);
+            if seq_lte(existing.seq, seq) && seq_lte(end, existing_end) {
+                return false;
+            }
+        }
+        let insert_at = conn
+            .rx_ooo
+            .iter()
+            .position(|existing| seq_before(seq, existing.seq))
+            .unwrap_or(conn.rx_ooo.len());
+        conn.rx_ooo.insert(
+            insert_at,
+            OutOfOrderSegment {
+                seq,
+                data: self.copy_rx_payload(payload),
+                fin,
+            },
+        );
+        conn.rx_ooo_bytes += payload.len();
+        true
     }
-    let insert_at = conn
-        .rx_ooo
-        .iter()
-        .position(|existing| seq_before(seq, existing.seq))
-        .unwrap_or(conn.rx_ooo.len());
-    conn.rx_ooo.insert(
-        insert_at,
-        OutOfOrderSegment {
-            seq,
-            data: payload.to_vec(),
-            fin,
-        },
-    );
-    conn.rx_ooo_bytes += payload.len();
-    true
-}
 
-fn drain_ooo(conn: &mut TcpConn, result: &mut RxIngest) {
-    while let Some(mut segment) = conn.rx_ooo.pop_front() {
-        conn.rx_ooo_bytes = conn.rx_ooo_bytes.saturating_sub(segment.data.len());
-        let data_end = segment.seq.wrapping_add(segment.data.len() as u32);
-        if seq_lte(data_end, conn.rcv_nxt) {
+    fn drain_ooo(&mut self, conn: &mut TcpConn, result: &mut RxIngest) {
+        while let Some(mut segment) = conn.rx_ooo.pop_front() {
+            conn.rx_ooo_bytes = conn.rx_ooo_bytes.saturating_sub(segment.data.len());
+            let data_len = segment.data.len();
+            let data_end = segment.seq.wrapping_add(data_len as u32);
+            if seq_lte(data_end, conn.rcv_nxt) {
+                if segment.fin && data_end == conn.rcv_nxt {
+                    conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                    result.fin_consumed = true;
+                }
+                self.recycle_rx_payload(segment.data);
+                continue;
+            }
+            if seq_after(segment.seq, conn.rcv_nxt) {
+                conn.rx_ooo_bytes += segment.data.len();
+                conn.rx_ooo.push_front(segment);
+                break;
+            }
+
+            let skip = conn.rcv_nxt.wrapping_sub(segment.seq) as usize;
+            if skip != 0 {
+                segment.data.trim_front(skip);
+                segment.seq = conn.rcv_nxt;
+            }
+            let accepted = self.append_rx_data(conn, segment.data.as_slice());
+            result.accepted_text |= accepted != 0;
+            if accepted < segment.data.len() {
+                segment.data.trim_front(accepted);
+                segment.seq = conn.rcv_nxt;
+                conn.rx_ooo_bytes += segment.data.len();
+                conn.rx_ooo.push_front(segment);
+                break;
+            }
             if segment.fin && data_end == conn.rcv_nxt {
                 conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
                 result.fin_consumed = true;
             }
-            continue;
-        }
-        if seq_after(segment.seq, conn.rcv_nxt) {
-            conn.rx_ooo_bytes += segment.data.len();
-            conn.rx_ooo.push_front(segment);
-            break;
-        }
-
-        let skip = conn.rcv_nxt.wrapping_sub(segment.seq) as usize;
-        if skip != 0 {
-            segment.data = segment.data[skip..].to_vec();
-            segment.seq = conn.rcv_nxt;
-        }
-        let accepted = append_rx_data(conn, &segment.data);
-        result.accepted_text |= accepted != 0;
-        if accepted < segment.data.len() {
-            segment.data = segment.data[accepted..].to_vec();
-            segment.seq = conn.rcv_nxt;
-            conn.rx_ooo_bytes += segment.data.len();
-            conn.rx_ooo.push_front(segment);
-            break;
-        }
-        if segment.fin && data_end == conn.rcv_nxt {
-            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-            result.fin_consumed = true;
+            self.recycle_rx_payload(segment.data);
         }
     }
 }
@@ -1951,7 +2342,9 @@ mod tests {
             stack.listeners.get(&listener).unwrap().backlog_available,
             backlog - 1
         );
-        let syn_ack = stack.pending_tx.pop_front().expect("SYN/ACK emitted");
+        let syn_ack = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("SYN/ACK emitted");
         let syn_ack_view = parse_tcp_packet(&syn_ack).expect("parse SYN/ACK");
         assert_eq!(
             syn_ack_view.tcp.flags & (TCP_SYN | TCP_ACK),
@@ -2022,7 +2415,9 @@ mod tests {
             tcp_test_frame_with_options(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460), Some(7), 1024);
         assert!(stack.process_frame(&syn, 10));
 
-        let syn_ack = stack.pending_tx.pop_front().expect("SYN/ACK emitted");
+        let syn_ack = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("SYN/ACK emitted");
         let syn_ack_view = parse_tcp_packet(&syn_ack).expect("parse SYN/ACK");
         assert_eq!(syn_ack_view.tcp.options.mss, Some(1460));
         assert_eq!(
@@ -2071,7 +2466,7 @@ mod tests {
     fn first_in_order_payload_uses_delayed_ack_timer() {
         let mut stack = FluxTcpStack::new(config());
         let (_listener, _conn, server_next) = establish_passive(&mut stack, 1);
-        stack.pending_tx.clear();
+        stack.clear_pending_tx_for_test();
 
         let data = tcp_test_frame(
             CLIENT_ISN + 1,
@@ -2081,11 +2476,13 @@ mod tests {
             None,
         );
         assert!(stack.process_frame(&data, 30));
-        assert!(stack.pending_tx.is_empty());
+        assert!(!stack.pending_tx());
         assert_eq!(stack.next_timer_delay_us(30), Some(TCP_ACK_DELAY_US));
 
         assert!(stack.poll_timers(30 + TCP_ACK_DELAY_US));
-        let ack = stack.pending_tx.pop_front().expect("delayed ACK emitted");
+        let ack = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("delayed ACK emitted");
         let ack_view = parse_tcp_packet(&ack).expect("parse ACK");
         assert_eq!(ack_view.tcp.flags & TCP_ACK, TCP_ACK);
         assert_eq!(ack_view.tcp.ack, CLIENT_ISN + 5);
@@ -2095,7 +2492,7 @@ mod tests {
     fn read_does_not_ack_small_request_when_response_can_piggyback() {
         let mut stack = FluxTcpStack::new(config());
         let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
-        stack.pending_tx.clear();
+        stack.clear_pending_tx_for_test();
 
         let request = b"GET / HTTP/1.1\r\n\r\n";
         let data = tcp_test_frame(
@@ -2106,13 +2503,13 @@ mod tests {
             None,
         );
         assert!(stack.process_frame(&data, 30));
-        assert!(stack.pending_tx.is_empty());
+        assert!(!stack.pending_tx());
         assert_eq!(stack.next_timer_delay_us(30), Some(TCP_ACK_DELAY_US));
 
         let mut out = [0u8; 64];
         let read = stack.try_recv(conn, &mut out, 40).unwrap().unwrap();
         assert_eq!(&out[..read], request);
-        assert!(stack.pending_tx.is_empty());
+        assert!(!stack.pending_tx());
         assert_eq!(stack.next_timer_delay_us(40), Some(TCP_ACK_DELAY_US - 10));
 
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
@@ -2120,7 +2517,9 @@ mod tests {
             stack.try_send(conn, response, 45).unwrap().unwrap(),
             response.len()
         );
-        let reply = stack.pending_tx.pop_front().expect("response emitted");
+        let reply = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("response emitted");
         let reply_view = parse_tcp_packet(&reply).expect("parse response");
         assert_eq!(reply_view.tcp.flags & TCP_ACK, TCP_ACK);
         assert_eq!(reply_view.tcp.ack, CLIENT_ISN + 1 + request.len() as u32);
@@ -2137,17 +2536,57 @@ mod tests {
             stack.try_send(conn, &payload, 50).unwrap().unwrap(),
             payload.len()
         );
-        stack.pending_tx.clear();
+        stack.clear_pending_tx_for_test();
 
         let dup_ack = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK, &[], None);
         assert!(stack.process_frame(&dup_ack, 60));
         assert!(stack.process_frame(&dup_ack, 61));
         assert!(stack.process_frame(&dup_ack, 62));
 
-        let retransmit = stack.pending_tx.pop_front().expect("fast retransmit");
+        let retransmit = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("fast retransmit");
         let view = parse_tcp_packet(&retransmit).expect("parse retransmit");
         assert_eq!(view.tcp.seq, server_next);
         assert_eq!(view.payload_len, payload.len());
+    }
+
+    #[test]
+    fn fast_retransmit_after_partial_ack_uses_remaining_payload() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let payload = [0x4cu8; 512];
+        assert_eq!(
+            stack.try_send(conn, &payload, 50).unwrap().unwrap(),
+            payload.len()
+        );
+        stack.clear_pending_tx_for_test();
+
+        let half = payload.len() / 2;
+        let partial_ack = tcp_test_frame(
+            CLIENT_ISN + 1,
+            server_next + half as u32,
+            TCP_ACK,
+            &[],
+            None,
+        );
+        assert!(stack.process_frame(&partial_ack, 60));
+        stack.clear_pending_tx_for_test();
+
+        for now in 61..64 {
+            assert!(stack.process_frame(&partial_ack, now));
+        }
+
+        let retransmit = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("partial fast retransmit");
+        let view = parse_tcp_packet(&retransmit).expect("parse retransmit");
+        assert_eq!(view.tcp.seq, server_next + half as u32);
+        assert_eq!(view.payload_len, half);
+        assert_eq!(
+            &retransmit[view.payload_offset..view.payload_offset + view.payload_len],
+            &payload[half..]
+        );
     }
 
     #[test]
@@ -2165,7 +2604,9 @@ mod tests {
             Some(TCP_ZERO_WINDOW_PROBE_US)
         );
         assert!(stack.poll_timers(70 + TCP_ZERO_WINDOW_PROBE_US));
-        let probe = stack.pending_tx.pop_front().expect("zero-window probe");
+        let probe = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("zero-window probe");
         let view = parse_tcp_packet(&probe).expect("parse probe");
         assert_eq!(view.tcp.seq, server_next.wrapping_sub(1));
         assert_eq!(view.payload_len, 0);
@@ -2177,7 +2618,7 @@ mod tests {
         let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
         assert_eq!(stack.close(conn, 50).unwrap().local_port, SERVER_PORT);
         assert_eq!(stack.conns.get(&conn).unwrap().state, TcpState::FinWait1);
-        stack.pending_tx.clear();
+        stack.clear_pending_tx_for_test();
 
         let fin = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK | TCP_FIN, &[], None);
         assert!(stack.process_frame(&fin, 60));
@@ -2194,12 +2635,16 @@ mod tests {
         let conn = stack
             .connect(REMOTE_IP, SERVER_PORT, CLIENT_PORT, 10)
             .unwrap();
-        let arp = stack.pending_tx.pop_front().expect("ARP request emitted");
+        let arp = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("ARP request emitted");
         assert_eq!(read_u16(&arp[12..14]), ETH_TYPE_ARP);
         assert!(!stack.ready_state(conn).unwrap().connect);
 
         assert!(stack.process_frame(&arp_reply(), 20));
-        let syn = stack.pending_tx.pop_front().expect("SYN emitted after ARP");
+        let syn = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("SYN emitted after ARP");
         let syn_view = parse_tcp_packet(&syn).expect("parse SYN");
         assert_eq!(syn_view.tcp.flags & TCP_SYN, TCP_SYN);
     }
@@ -2211,7 +2656,7 @@ mod tests {
         let payload = [0x5au8; 4096];
         let written = stack.try_send(conn, &payload, 50).unwrap().unwrap();
         assert_eq!(written, payload.len());
-        assert!(!stack.pending_tx.is_empty());
+        assert!(stack.pending_tx());
         assert_eq!(
             stack.conns.get(&conn).unwrap().tx_inflight_bytes(),
             payload.len()

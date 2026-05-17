@@ -39,7 +39,7 @@ mod packet_stack;
 
 use packet_stack::{
     ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack,
-    ReadyState as StackReadyState, StackConfig, hash_flow_key, tcp_flow_key,
+    ReadyState as StackReadyState, StackConfig, TxFrameEmit, hash_flow_key, tcp_flow_key,
 };
 
 /// Dynamic net region base address, set once during `init_net`.
@@ -364,10 +364,14 @@ impl SharedMemRxToken {
 }
 
 impl SharedMemTxToken {
-    fn publish(self, frame: &[u8]) {
-        let tx_len = frame.len().min(NET_PACKET_BUF_SIZE);
-        let buf = unsafe { core::slice::from_raw_parts_mut(self.data, tx_len) };
-        buf.copy_from_slice(&frame[..tx_len]);
+    fn publish_fill(self, fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit {
+        let buf = unsafe { core::slice::from_raw_parts_mut(self.data, NET_PACKET_BUF_SIZE) };
+        let Some(tx_len) = fill(buf) else {
+            return TxFrameEmit::Invalid;
+        };
+        if tx_len == 0 || tx_len > NET_PACKET_BUF_SIZE {
+            return TxFrameEmit::Invalid;
+        }
         publish_packet_tx_slot(
             self.ring,
             self.desc_slot,
@@ -377,6 +381,7 @@ impl SharedMemTxToken {
             self.buf_idx,
             tx_len,
         );
+        TxFrameEmit::Published
     }
 }
 
@@ -630,7 +635,7 @@ impl PacketShard {
             let shard_id = self.shard_id;
             progressed |= self
                 .stack
-                .flush_tx(|frame| publish_packet_frame(shard_id, frame));
+                .flush_tx(|fill| publish_packet_frame_fill(shard_id, fill));
             if !progressed {
                 hit_iteration_budget = false;
                 break;
@@ -1880,19 +1885,21 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
     })
 }
 
-fn publish_packet_frame(queue_id: usize, frame: &[u8]) -> bool {
-    if frame.is_empty() || frame.len() > NET_PACKET_BUF_SIZE {
+fn publish_packet_frame_fill(
+    queue_id: usize,
+    fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+) -> TxFrameEmit {
+    let Some(token) = reserve_packet_tx_token(queue_id) else {
+        return TxFrameEmit::Full;
+    };
+    let result = token.publish_fill(fill);
+    if result == TxFrameEmit::Invalid {
         increment_device_status(|status| {
             status.tx_drops = status.tx_drops.saturating_add(1);
             status.last_error = NetError::InvalidArg as u32;
         });
-        return false;
     }
-    let Some(token) = reserve_packet_tx_token(queue_id) else {
-        return false;
-    };
-    token.publish(frame);
-    true
+    result
 }
 
 fn publish_packet_tx_slot(

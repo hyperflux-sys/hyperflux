@@ -78,7 +78,7 @@ Guest (FluxOS net.rs)                    Host (reactor / PacketService)
 ```
 
 **Data path:**
-1. `Packet` runs a FluxOS-owned Caladan-style Ethernet/ARP/IPv4/TCP stack. RX/TX tokens borrow fixed shared packet buffers directly, with no temporary packet `Vec` in the normal token path.
+1. `Packet` runs a FluxOS-owned Caladan-style Ethernet/ARP/IPv4/TCP stack. TX queues compact frame descriptors and renders directly into reserved shared packet buffers; accepted RX payloads are copied out of host-visible RX slots into inline storage or guest-owned mbufs before the RX tail advances.
 2. Packet TX is host-polled: FluxOS publishes Ethernet-frame descriptors and does not ring the per-frame `NET_DOORBELL_PORT`.
 3. Fluxion's PacketService drains VM TX rings, performs same-host local switching, or forwards owned copies to the optional DPDK backend.
 4. Packet blocking APIs park on readiness events; runtime TCP timers are published through `RuntimeDeadlineBlock`, and host RX/TX/timer progress is consumed through scheduler-owned Packet softirq work instead of runnable fake pressure.
