@@ -30,11 +30,12 @@
 //!   bind 9093 (listener uThread, t=0)
 //!   connect(9093) ───────────▶ accept() returns stream
 //!   send [STOP_DRAIN_OPCODE] ▶ recv_exact(1B), set stop_flag
+//!                              listener snapshots and drains metrics
 //!                              workers break out after at least one
 //!                              completed metric exists
-//!                              worker_0 joins peers and drains metrics
 //!   ◀── DrainHeader (32B) ─── (schema_version = 2)
 //!   ◀── PerQueryMetric × R ── (32B each)
+//!   send [DRAIN_ACK_OPCODE] ▶ listener exits
 //!   close ◀── stream drop ─── main returns; VM halts
 //! ```
 
@@ -56,14 +57,47 @@ use hyperflux_fluxos::sync::Mutex;
 use hyperflux_fluxos::{JoinHandle, serial_println, spawn_closure};
 
 use tpch_common::{
-    DrainHeader, PerQueryMetric, Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1, SELFLOOP_DRAIN_MAGIC,
-    SELFLOOP_DRAIN_SCHEMA_VERSION, STOP_DRAIN_OPCODE, recv_exact,
+    DRAIN_ACK_OPCODE, DrainHeader, PerQueryMetric, Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1,
+    SELFLOOP_DRAIN_MAGIC, SELFLOOP_DRAIN_SCHEMA_VERSION, STOP_DRAIN_OPCODE, recv_exact,
 };
 use tpch_q1::{Dataset, load_dataset, scan_chunk};
 
 hyperflux_fluxos::entry!(main);
 
 const DRAIN_SEND_CHUNK_BYTES: usize = 16 * 1024;
+const MAX_DRAIN_RECORDS: usize = 64 * 1024;
+
+struct MetricLog {
+    records: Vec<PerQueryMetric>,
+    sample_stride: u32,
+}
+
+impl MetricLog {
+    fn new() -> Self {
+        Self {
+            records: Vec::with_capacity(MAX_DRAIN_RECORDS),
+            sample_stride: 1,
+        }
+    }
+
+    fn push(&mut self, metric: PerQueryMetric) {
+        let seq = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(metric.seq)) };
+        let stride = self.sample_stride.max(1);
+        if seq % stride == 0 {
+            self.records.push(metric);
+        }
+
+        if self.records.len() >= MAX_DRAIN_RECORDS {
+            let next_stride = self.sample_stride.saturating_mul(2).max(2);
+            self.records.retain(|record| {
+                let record_seq =
+                    unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(record.seq)) };
+                record_seq % next_stride == 0
+            });
+            self.sample_stride = next_stride;
+        }
+    }
+}
 
 // ── Shared state ──────────────────────────────────────────────────────────────
 
@@ -74,9 +108,8 @@ struct SharedState {
     /// Number of worker uThreads = configured vCPUs at boot.
     n_workers: usize,
 
-    /// Metric log shared by all independent workers.
-    /// Pre-sized to 256 K records (~8 MB).
-    metric_log: Mutex<Vec<PerQueryMetric>>,
+    /// Bounded metric sample shared by all independent workers.
+    metric_log: Mutex<MetricLog>,
 
     /// Stop flag. Set with `Release` by listener; read with `Acquire` by each
     /// worker at partition boundaries.
@@ -84,10 +117,6 @@ struct SharedState {
 
     /// Monotonic per-partition sequence number.
     seq_counter: AtomicU32,
-
-    /// Stream handed off from listener uThread → worker_0 once the host
-    /// sends the stop opcode. `None` until then.
-    pending_drain_stream: Mutex<Option<TcpStream>>,
 
     /// Set after any uThread successfully writes the drain packet.
     drain_sent: AtomicBool,
@@ -102,12 +131,9 @@ impl SharedState {
         Self {
             ds,
             n_workers,
-            // Pre-reserve 256 K records (~8 MB) — covers 120 s × 2 K qps with
-            // zero realloc.
-            metric_log: Mutex::new(Vec::with_capacity(256 * 1024)),
+            metric_log: Mutex::new(MetricLog::new()),
             stop_flag: AtomicBool::new(false),
             seq_counter: AtomicU32::new(0),
-            pending_drain_stream: Mutex::new(None),
             drain_sent: AtomicBool::new(false),
             start_tsc,
         }
@@ -194,7 +220,7 @@ fn send_drain_metrics(log: &[PerQueryMetric], stream: &TcpStream, origin: &str) 
 
 fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> bool {
     let log = shared.metric_log.lock();
-    let record_count = log.len() as u32;
+    let record_count = log.records.len() as u32;
     let total_wall_tsc = read_tsc_serialized().wrapping_sub(shared.start_tsc);
 
     let hdr = DrainHeader {
@@ -210,7 +236,25 @@ fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> 
         return false;
     }
 
-    if !send_drain_metrics(&log, stream, origin) {
+    if !send_drain_metrics(&log.records, stream, origin) {
+        return false;
+    }
+
+    let mut ack = [0u8; 1];
+    if !recv_exact(stream, &mut ack) {
+        serial_println!(
+            "tpch_q1_continuous: drain ack recv failed from {} after {} records",
+            origin,
+            record_count
+        );
+        return false;
+    }
+    if ack[0] != DRAIN_ACK_OPCODE {
+        serial_println!(
+            "tpch_q1_continuous: drain ack rejected from {}: {:#x}",
+            origin,
+            ack[0]
+        );
         return false;
     }
 
@@ -229,9 +273,9 @@ fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> 
 ///
 /// 1. `accept()` — blocks until host connects.
 /// 2. `recv_exact(1)` — reads the 1-byte opcode.
-/// 3. If opcode == [`STOP_DRAIN_OPCODE`], set `stop_flag` and stash the
-///    stream for the post-worker drain. Otherwise close + exit.
-/// 4. Exit. Worker_0 joins peer workers before writing the drain snapshot.
+/// 3. If opcode == [`STOP_DRAIN_OPCODE`], set `stop_flag` and write the drain
+///    snapshot immediately. Otherwise close + exit.
+/// 4. Exit. Workers observe the stop flag and finish their local exit paths.
 fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
     serial_println!(
         "tpch_q1_continuous: listener bound on :{} — awaiting host connect",
@@ -265,7 +309,8 @@ fn listener_body(listener: TcpListener, shared: Arc<SharedState>) {
     // workers' Acquire load at the next partition boundary.
     shared.stop_flag.store(true, Ordering::Release);
 
-    *shared.pending_drain_stream.lock() = Some(stream);
+    send_drain_packet(&shared, &stream, "listener");
+    drop(stream);
     // Listener exits — its job is done.
 }
 
@@ -311,27 +356,14 @@ fn worker_body(shared: Arc<SharedState>, worker_id: usize) {
 
 // ── Drain phase (worker_0 / main thread, post-join) ───────────────────────────
 
-/// Write the v2 drain packet (header + every metric record) on the stream
-/// the listener stashed. No-op if the listener never received a stop opcode
-/// (defensive — should not happen in normal scenarios).
+/// Defensive completion check for the listener-owned drain path.
 fn drain_to_host(shared: &SharedState) {
     if shared.drain_sent.load(Ordering::Acquire) {
         serial_println!("tpch_q1_continuous: drain already completed");
         return;
     }
 
-    let stream = match shared.pending_drain_stream.lock().take() {
-        Some(s) => s,
-        None => {
-            serial_println!(
-                "tpch_q1_continuous: drain skipped — no pending stream (listener never set stop)"
-            );
-            return;
-        }
-    };
-
-    send_drain_packet(shared, &stream, "worker_0");
-    drop(stream); // explicit, for clarity
+    serial_println!("tpch_q1_continuous: drain skipped — listener never completed drain");
 }
 
 // ── Entry ─────────────────────────────────────────────────────────────────────
@@ -377,7 +409,7 @@ fn main() {
     // 6. Spawn the listener uThread BEFORE workers so it is guaranteed
     //    ready to accept the host's opcode while the workers scan.
     let shared_for_listener = Arc::clone(&shared);
-    let _listener_handle = spawn_closure(Box::new(move || {
+    let listener_handle = spawn_closure(Box::new(move || {
         listener_body(listener, shared_for_listener);
     }))
     .expect("spawn listener uThread");
@@ -402,7 +434,11 @@ fn main() {
         h.join();
     }
 
-    // 10. Drain phase: write v2 header + metrics on the stashed stream.
+    // 10. The listener owns the host stream; wait for it to finish before
+    // returning from main, otherwise VM shutdown can truncate the drain packet.
+    listener_handle.join();
+
+    // 11. Drain phase: listener should already have written v2 header + metrics.
     drain_to_host(&shared);
 
     serial_println!("tpch_q1_continuous: exiting");

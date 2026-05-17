@@ -22,7 +22,7 @@
 //! `raw/INCOMPLETE` sentinel so downstream tooling can tell the
 //! snapshot is unusable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -888,6 +888,14 @@ fn run_full_drivers(
     }
 
     // ── Step 6: raise stop flag, join drivers ─────────────────────
+    let pause_resp = daemon.send_cmd(&ApiCommand::SetPolicyPaused { paused: true });
+    if !pause_resp.success {
+        eprintln!(
+            "[scenarios] WARN: failed to pause Fluxion policy before post-run drain guard: {:?}",
+            pause_resp.message
+        );
+    }
+    ensure_post_run_drain_cores(&daemon, &handles);
     stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut driver_results: Vec<(String, Result<(), String>)> = Vec::with_capacity(handles.len());
     let mut booted_vm_ids: Vec<usize> = Vec::new();
@@ -937,6 +945,339 @@ fn run_full_drivers(
         phase_clock.windows,
         fluxion_core_config,
     ))
+}
+
+#[derive(Debug, Clone)]
+struct DrainCoreMetric {
+    vm_id: usize,
+    priority: String,
+    guaranteed_cores: usize,
+    num_vcpus: usize,
+    vcpus: Vec<DrainCoreVcpu>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DrainCoreVcpu {
+    vcpu_id: usize,
+    core_id: Option<usize>,
+    state: DrainCoreVcpuState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainCoreVcpuState {
+    Dormant,
+    Active,
+    Activating,
+    Parking,
+    Parked,
+    Yielded,
+    Unknown,
+}
+
+impl DrainCoreMetric {
+    fn active_count(&self) -> usize {
+        self.vcpus
+            .iter()
+            .filter(|vcpu| vcpu.state == DrainCoreVcpuState::Active)
+            .count()
+    }
+
+    fn explicit_wake_waiter(&self, skipped_vcpus: &HashSet<usize>) -> Option<usize> {
+        self.vcpus
+            .iter()
+            .find(|vcpu| vcpu.state.needs_post_run_wake() && !skipped_vcpus.contains(&vcpu.vcpu_id))
+            .map(|vcpu| vcpu.vcpu_id)
+    }
+}
+
+impl DrainCoreVcpuState {
+    fn needs_post_run_wake(self) -> bool {
+        matches!(self, Self::Dormant | Self::Parked | Self::Yielded)
+    }
+}
+
+fn ensure_post_run_drain_cores(
+    daemon: &DaemonTransport,
+    handles: &[(String, Option<usize>, JoinHandle<Result<(), WorkloadError>>)],
+) {
+    let mut targets: Vec<(String, usize)> = handles
+        .iter()
+        .filter_map(|(slot_id, vm_id, handle)| {
+            vm_id
+                .filter(|_| !handle.is_finished())
+                .map(|id| (slot_id.clone(), id))
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+
+    targets.sort_by_key(|(slot_id, _)| if slot_id == "be" { 0 } else { 1 });
+
+    let vm_cores = fetch_vm_core_pool(daemon);
+    for (slot_id, target_vm_id) in targets {
+        let mut attempts = 0usize;
+        let mut skipped_donors = HashSet::new();
+        let mut skipped_cores = HashSet::new();
+        let mut skipped_target_vcpus = HashSet::new();
+        loop {
+            attempts += 1;
+            let Some(metrics) = fetch_drain_core_metrics(daemon) else {
+                eprintln!(
+                    "[scenarios] WARN: unable to query metrics before post-run drain core guard"
+                );
+                return;
+            };
+            let Some(target) = metrics.iter().find(|m| m.vm_id == target_vm_id) else {
+                break;
+            };
+            let active = target.active_count();
+            let desired_active = post_run_drain_desired_active(&slot_id, target);
+            if desired_active == 0 || active >= desired_active {
+                break;
+            }
+            if attempts > target.num_vcpus.saturating_mul(2).max(2) {
+                eprintln!(
+                    "[scenarios] WARN: post-run drain core guard exhausted attempts for vm_id={} slot={}",
+                    target_vm_id, slot_id
+                );
+                break;
+            }
+            let Some(target_vcpu_id) = target.explicit_wake_waiter(&skipped_target_vcpus) else {
+                eprintln!(
+                    "[scenarios] WARN: VM {} slot={} needs {} active post-run vCPUs but has no explicit-wake waiter",
+                    target_vm_id, slot_id, desired_active
+                );
+                break;
+            };
+
+            if let Some(core_id) = find_unassigned_core(&vm_cores, &metrics, &skipped_cores) {
+                let resp = daemon.send_cmd(&ApiCommand::Schedule {
+                    vm_id: target_vm_id,
+                    vcpu_id: target_vcpu_id,
+                    core_id,
+                });
+                if resp.success {
+                    eprintln!(
+                        "[scenarios] post-run drain core guard: scheduled vm_id={} slot={} vcpu_id={} on core {} (active {}/{})",
+                        target_vm_id,
+                        slot_id,
+                        target_vcpu_id,
+                        core_id,
+                        active + 1,
+                        desired_active
+                    );
+                } else {
+                    eprintln!(
+                        "[scenarios] WARN: post-run drain core guard failed for vm_id={} slot={} vcpu_id={} core={}: {:?}",
+                        target_vm_id, slot_id, target_vcpu_id, core_id, resp.message
+                    );
+                    skipped_cores.insert(core_id);
+                    let message = resp.message.as_deref().unwrap_or_default();
+                    let retry_core_only =
+                        message.starts_with("Core ") || message.contains("pending kFlux grant");
+                    if !retry_core_only {
+                        skipped_target_vcpus.insert(target_vcpu_id);
+                    }
+                    continue;
+                }
+            } else if transfer_post_run_core(
+                daemon,
+                target_vm_id,
+                target_vcpu_id,
+                &metrics,
+                &mut skipped_donors,
+            ) {
+                eprintln!(
+                    "[scenarios] post-run drain core guard: transferred donor core to vm_id={} slot={} vcpu_id={} (active {}/{})",
+                    target_vm_id,
+                    slot_id,
+                    target_vcpu_id,
+                    active + 1,
+                    desired_active
+                );
+            } else {
+                eprintln!(
+                    "[scenarios] WARN: no core available for post-run drain guard on VM {} slot={}",
+                    target_vm_id, slot_id
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn post_run_drain_desired_active(slot_id: &str, target: &DrainCoreMetric) -> usize {
+    if slot_id == "be" {
+        return target.num_vcpus.min(4);
+    }
+    if target.active_count() == 0 { 1 } else { 0 }
+}
+
+fn fetch_vm_core_pool(daemon: &DaemonTransport) -> Vec<usize> {
+    let resp = daemon.send_cmd(&ApiCommand::Info);
+    if !resp.success {
+        eprintln!(
+            "[scenarios] WARN: Info failed before post-run drain core guard: {:?}",
+            resp.message
+        );
+        return Vec::new();
+    }
+    resp.data
+        .as_ref()
+        .and_then(|data| data.get("vm_cores"))
+        .and_then(serde_json::Value::as_array)
+        .map(|cores| {
+            cores
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .map(|core| core as usize)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn fetch_drain_core_metrics(daemon: &DaemonTransport) -> Option<Vec<DrainCoreMetric>> {
+    let resp = daemon.send_cmd(&ApiCommand::Metrics { vm_id: None });
+    if !resp.success {
+        eprintln!(
+            "[scenarios] WARN: Metrics failed before post-run drain core guard: {:?}",
+            resp.message
+        );
+        return None;
+    }
+    let data = resp.data.as_ref()?.as_array()?;
+    let mut out = Vec::with_capacity(data.len());
+    for item in data {
+        let vm_id = item.get("vm_id")?.as_u64()? as usize;
+        let priority = item
+            .get("priority")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let guaranteed_cores = item
+            .get("guaranteed_cores")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let num_vcpus = item
+            .get("num_vcpus")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let vcpus = item
+            .get("vcpus")
+            .and_then(serde_json::Value::as_array)
+            .map(|vcpus| {
+                vcpus
+                    .iter()
+                    .filter_map(|vcpu| {
+                        Some(DrainCoreVcpu {
+                            vcpu_id: vcpu.get("vcpu_id")?.as_u64()? as usize,
+                            core_id: vcpu
+                                .get("core_id")
+                                .and_then(serde_json::Value::as_u64)
+                                .map(|core| core as usize),
+                            state: parse_drain_vcpu_state(vcpu.get("state")),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(DrainCoreMetric {
+            vm_id,
+            priority,
+            guaranteed_cores,
+            num_vcpus,
+            vcpus,
+        });
+    }
+    Some(out)
+}
+
+fn parse_drain_vcpu_state(value: Option<&serde_json::Value>) -> DrainCoreVcpuState {
+    let Some(value) = value else {
+        return DrainCoreVcpuState::Unknown;
+    };
+    let label = if let Some(label) = value.as_str() {
+        label
+    } else if let Some(object) = value.as_object() {
+        object.keys().next().map(String::as_str).unwrap_or("")
+    } else {
+        ""
+    };
+    match label {
+        "Dormant" => DrainCoreVcpuState::Dormant,
+        "Active" => DrainCoreVcpuState::Active,
+        "Activating" => DrainCoreVcpuState::Activating,
+        "Parking" => DrainCoreVcpuState::Parking,
+        "Parked" => DrainCoreVcpuState::Parked,
+        "Yielded" => DrainCoreVcpuState::Yielded,
+        _ => DrainCoreVcpuState::Unknown,
+    }
+}
+
+fn find_unassigned_core(
+    vm_cores: &[usize],
+    metrics: &[DrainCoreMetric],
+    skipped_cores: &HashSet<usize>,
+) -> Option<usize> {
+    if vm_cores.is_empty() {
+        return None;
+    }
+    let assigned: HashSet<usize> = metrics
+        .iter()
+        .flat_map(|m| m.vcpus.iter().filter_map(|v| v.core_id))
+        .collect();
+    vm_cores
+        .iter()
+        .copied()
+        .find(|core| !assigned.contains(core) && !skipped_cores.contains(core))
+}
+
+fn transfer_post_run_core(
+    daemon: &DaemonTransport,
+    target_vm_id: usize,
+    target_vcpu_id: usize,
+    metrics: &[DrainCoreMetric],
+    skipped_donors: &mut HashSet<(usize, usize)>,
+) -> bool {
+    let mut donors: Vec<_> = metrics
+        .iter()
+        .filter(|m| m.vm_id != target_vm_id && m.active_count() > 0)
+        .flat_map(|m| {
+            m.vcpus
+                .iter()
+                .filter(move |v| v.state == DrainCoreVcpuState::Active)
+                .filter(|v| !skipped_donors.contains(&(m.vm_id, v.vcpu_id)))
+                .filter_map(move |v| v.core_id.map(|core_id| (m, v.vcpu_id, core_id)))
+        })
+        .collect();
+    donors.sort_by_key(|(m, _, _)| {
+        let priority_rank = if m.priority == "best_effort" { 0 } else { 1 };
+        let above_floor = usize::from(m.active_count() <= m.guaranteed_cores);
+        (above_floor, priority_rank)
+    });
+
+    for (donor, donor_vcpu_id, core_id) in donors {
+        skipped_donors.insert((donor.vm_id, donor_vcpu_id));
+        let resp = daemon.send_cmd(&ApiCommand::CoreTransfer {
+            donor_vm: donor.vm_id,
+            donor_vcpu: donor_vcpu_id,
+            recipient_vm: target_vm_id,
+            recipient_vcpu: target_vcpu_id,
+        });
+        if resp.success {
+            eprintln!(
+                "[scenarios] post-run drain core guard: transferred core {} from vm_id={} vcpu_id={}",
+                core_id, donor.vm_id, donor_vcpu_id
+            );
+            return true;
+        }
+        eprintln!(
+            "[scenarios] WARN: post-run drain core guard could not transfer from vm_id={} vcpu_id={}: {:?}",
+            donor.vm_id, donor_vcpu_id, resp.message
+        );
+    }
+    false
 }
 
 fn dump_vm_serial_on_driver_error(daemon: &DaemonTransport, slot_id: &str, vm_id: usize) {

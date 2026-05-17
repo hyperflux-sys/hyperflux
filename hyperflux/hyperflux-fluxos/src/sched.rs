@@ -2179,13 +2179,15 @@ impl Scheduler {
             self.handle_control_plane();
             let _ = self.service_timeouts();
             crate::net::packet_softirq_ensure_lane_worker(self.vcpu_id);
-            if !crate::net::packet_softirq_workers_active()
-                && crate::net::packet_softirq_needed(self.vcpu_id)
-            {
-                crate::net::packet_softirq_schedule_if_pending(
+            if crate::net::packet_softirq_needed(self.vcpu_id) {
+                let workers_active = crate::net::packet_softirq_workers_active();
+                if crate::net::packet_softirq_schedule_if_pending(
                     crate::net::PacketSoftirqReason::BeforeDequeue,
                     self.vcpu_id,
-                );
+                ) && workers_active
+                {
+                    continue;
+                }
             }
 
             if self.park_requested {

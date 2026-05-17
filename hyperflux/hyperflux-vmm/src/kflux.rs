@@ -60,6 +60,8 @@ pub const KFLUX_STATUS_CANCELLED: u32 = 6;
 // IOCTL command numbers (using _IO encoding: type << 8 | nr)
 const KFLUX_IOC_START: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 1;
 const KFLUX_IOC_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 2;
+const KFLUX_IOC_INTR: libc::c_ulong =
+    (1 << 30) | (16 << 16) | ((KFLUX_MAGIC as libc::c_ulong) << 8) | 3;
 const KFLUX_IOC_GET_API_VER: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 4;
 #[allow(dead_code)]
 const KFLUX_IOC_GETTID: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 5;
@@ -125,6 +127,12 @@ pub enum KfluxParkResult {
     CoreGranted(i32),
     ShutdownAbort,
     InterruptedNoGrant,
+}
+
+#[repr(C)]
+struct KfluxIntrReq {
+    len: u64,
+    mask: *const libc::c_void,
 }
 
 /// Handle to the kFlux kernel module.
@@ -332,6 +340,50 @@ impl KfluxHandle {
         })
     }
 
+    /// Interrupt managed cores so the kFlux idle handler rechecks shared memory.
+    ///
+    /// Normal activation is still generation-counter driven. This mirrors
+    /// Caladan's batched `KSCHED_IOC_INTR` escape hatch for the rare case where
+    /// userspace has published a command but the target core has not consumed
+    /// the generation yet.
+    pub fn interrupt_cores(&self, cores: &[usize]) -> Result<()> {
+        let Some(max_core) = cores.iter().copied().max() else {
+            return Ok(());
+        };
+        if max_core >= KFLUX_MAX_CORES {
+            return Err(Error::InvalidConfig(format!(
+                "core_id {} exceeds maximum {}",
+                max_core,
+                KFLUX_MAX_CORES - 1
+            )));
+        }
+
+        let len = ((max_core / 8) + 1).next_multiple_of(std::mem::size_of::<u64>());
+        let mut mask = vec![0u8; len];
+        for &core in cores {
+            mask[core / 8] |= 1u8 << (core % 8);
+        }
+
+        let req = KfluxIntrReq {
+            len: len as u64,
+            mask: mask.as_ptr().cast(),
+        };
+        let ret = unsafe {
+            libc::ioctl(
+                self.dev_file.as_raw_fd(),
+                KFLUX_IOC_INTR,
+                (&req as *const KfluxIntrReq) as libc::c_ulong,
+            )
+        };
+        if ret < 0 {
+            return Err(Error::InvalidConfig(format!(
+                "KFLUX_IOC_INTR failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
     /// Check if a command on a core has been processed by the kernel.
     ///
     /// Compares the kernel's last_gen with the userspace gen.
@@ -440,9 +492,10 @@ impl KfluxHandle {
 
     /// Attach the calling thread to kFlux and block until a core is granted.
     ///
-    /// Cold vCPU threads call this before their first `KVM_RUN`, giving the
-    /// host a chance to observe the kernel waiter state before issuing the
-    /// first grant.
+    /// Cold vCPU threads call this before their first `KVM_RUN`. The host may
+    /// issue the first grant before the thread reaches this ioctl; kFlux records
+    /// that as `PENDING_WAITER` in shared memory and completes it when the
+    /// waiter arrives.
     pub fn start(&self) -> Result<KfluxParkResult> {
         self.wait_for_grant(KFLUX_IOC_START, "KFLUX_IOC_START")
     }

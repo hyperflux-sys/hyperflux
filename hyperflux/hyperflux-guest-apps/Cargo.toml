@@ -158,6 +158,10 @@ name = "packet_wait_pressure_client"
 path = "examples/packet_wait_pressure_client.rs"
 
 [[example]]
+name = "tpch_packet_drain_client"
+path = "examples/tpch_packet_drain_client.rs"
+
+[[example]]
 name = "net_bench_server"
 path = "examples/net_bench_server.rs"
 

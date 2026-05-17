@@ -69,12 +69,35 @@ pub const DEFAULT_RECOVERY_GRACE_S: f64 = 3.0;
 /// `HARVEST_THROUGHPUT_SAMPLE_COUNT = 8`).
 pub const MAX_DURING_BUCKETS: usize = 8;
 
+/// Minimum expected interval-equivalent work in an interval-backed throughput bucket.
+///
+/// Microsecond-scale harvests are shorter than low-QPS BE query intervals, so
+/// a fixed 1 ms bucket can round to zero even when the donor keeps making
+/// steady progress. Use a small adaptive window for interval metrics so the throughput check
+/// reflects throughput retention instead of sparse sampling phase.
+const MIN_INTERVAL_EXPECTED_SAMPLES: f64 = 4.0;
+
 /// Minimum point-sample bucket-width in cycles = ~125 µs at `tsc_freq`
 /// (`tsc_freq / 8000`). Interval-backed driver metrics use a wider 1 ms
 /// minimum in `derive_one`, matching the recovery resolution and avoiding
 /// sparse completion-sample artifacts.
 fn min_bucket_width_cycles(tsc_freq_hz: u64) -> u64 {
     (tsc_freq_hz / 8000).max(1)
+}
+
+fn interval_bucket_width_cycles(tsc_freq_hz: u64, donor_throughput_pre: u32) -> u64 {
+    let one_ms = (tsc_freq_hz / 1_000).max(1);
+    if donor_throughput_pre == 0 {
+        return one_ms;
+    }
+
+    let adaptive_seconds = MIN_INTERVAL_EXPECTED_SAMPLES / donor_throughput_pre as f64;
+    let adaptive_cycles = (adaptive_seconds * tsc_freq_hz as f64).ceil();
+    if !adaptive_cycles.is_finite() || adaptive_cycles <= 0.0 {
+        one_ms
+    } else {
+        one_ms.max(adaptive_cycles.min(u64::MAX as f64) as u64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -465,13 +488,6 @@ fn derive_one(
     donor_intervals.sort_unstable_by_key(|iv| iv.start_tsc);
 
     let use_intervals = !donor_intervals.is_empty();
-    let min_bw = if use_intervals {
-        (tsc_freq_hz / 1_000).max(1)
-    } else {
-        min_bucket_width_cycles(tsc_freq_hz)
-    };
-    let during_end = h.harvest_end_tsc.max(during_start.saturating_add(min_bw));
-
     let donor_throughput_pre = if use_intervals {
         throughput_round_f64(
             interval_equivalent_count(&donor_intervals, pre_start, pre_end),
@@ -494,6 +510,13 @@ fn derive_one(
             post_duration_s,
         )
     };
+
+    let min_bw = if use_intervals {
+        interval_bucket_width_cycles(tsc_freq_hz, donor_throughput_pre)
+    } else {
+        min_bucket_width_cycles(tsc_freq_hz)
+    };
+    let during_end = h.harvest_end_tsc.max(during_start.saturating_add(min_bw));
 
     // 8-bucket histogram across [during_start, during_end].
     let during_cycles = during_end.saturating_sub(during_start);
@@ -1527,6 +1550,54 @@ mod tests {
             ev.recovery_point_tsc <= harvest_end + period,
             "expected interval-backed recovery within 1 ms, got delta {}",
             ev.recovery_point_tsc.saturating_sub(harvest_end),
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tpch_interval_metrics_use_adaptive_window_for_low_qps() {
+        let d = fresh_dir("tpch-interval-low-qps");
+        write_manifest(&d, Some(TEST_TSC_FREQ));
+
+        let harvest_start: u64 = 10_000_000_000;
+        let harvest_end: u64 = harvest_start + 10_000;
+        let period = TEST_TSC_FREQ / 400; // 2.5 ms, 400 qps.
+        let first_host_start = harvest_start - TEST_TSC_FREQ;
+        let mut lines = String::new();
+
+        for i in 0..800u64 {
+            let exec_start = i * period;
+            let exec_end = exec_start + period;
+            let host_end = first_host_start + (i + 1) * period;
+            let _ = writeln!(
+                lines,
+                r#"{{"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":{host_end},"target":"q1","query_id":{i},"rtt_ns":0,"submit_tsc":{exec_start},"exec_start_tsc":{exec_start},"exec_end_tsc":{exec_end},"reply_tsc":{exec_end}}}"#,
+            );
+        }
+
+        let _ = writeln!(
+            lines,
+            r#"{{"kind":"harvest_event","schema_version":1,"rdtsc_at_emit":1,"harvest_id":1,"harvest_start_tsc":{hs},"harvest_end_tsc":{he},"recovery_point_tsc":18446744073709551615,"donor_vm_id":1,"recipient_vm_id":0,"donor_throughput_pre":0,"donor_throughput_post":0,"stall_count":0,"donor_throughput_during":[0,0,0,0,0,0,0,0],"cores_transferred":1}}"#,
+            hs = harvest_start,
+            he = harvest_end,
+        );
+        write_telemetry(&d, &lines);
+
+        let events = derive_enriched_events(&d).expect("derive");
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert!(
+            (ev.donor_throughput_pre as i64 - 400).abs() <= 1,
+            "pre throughput {} !~= 400",
+            ev.donor_throughput_pre,
+        );
+        assert!(
+            ev.donor_throughput_during
+                .iter()
+                .all(|sample| *sample >= 350),
+            "during samples too low for low-QPS interval workload: {:?}",
+            ev.donor_throughput_during,
         );
 
         let _ = fs::remove_dir_all(&d);

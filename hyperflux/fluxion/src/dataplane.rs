@@ -279,7 +279,7 @@ pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
 const ALLOCATION_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const KFLUX_ASYNC_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
-const KFLUX_ACCEPTED_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+const KFLUX_ASYNC_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
@@ -328,8 +328,9 @@ pub struct PendingKfluxGrant {
     pub core_id: usize,
     pub previous_state: VcpuState,
     pub command: KfluxCommand,
+    pub submitted_at: std::time::Instant,
     pub deadline: std::time::Instant,
-    pub accepted_at: Option<std::time::Instant>,
+    pub kicked: bool,
 }
 
 #[derive(Default)]
@@ -394,6 +395,8 @@ pub struct Dataplane {
     pub kflux_core_backoff_until: HashMap<usize, std::time::Instant>,
     /// Async kFlux grants that timed out before the target waiter consumed them.
     pub kflux_async_grant_timeouts: u64,
+    /// Accepted kFlux grants retried because the target waiter had not parked yet.
+    pub kflux_waiter_not_ready_deferrals: u64,
     /// Candidate core skips caused by [`Self::kflux_core_backoff_until`].
     pub kflux_core_backoff_blocks: u64,
     /// Aggregate observability for donor restore recovery/fault outcomes.
@@ -486,6 +489,9 @@ pub struct Dataplane {
     /// Set by the control-plane Shutdown command so production daemons can
     /// unwind owned resources instead of being killed by orchestration scripts.
     pub shutdown_requested: bool,
+    /// When true, explicit control-plane commands keep running but the normal
+    /// slow-pass reallocation policy does not emit automatic core moves.
+    pub policy_paused: bool,
     #[cfg(any(test, feature = "testing"))]
     pub test_hooks: DataplaneTestHooks,
     /// Test-only stop flag. Set to `true` to break out of `run()`.
@@ -718,6 +724,7 @@ impl Dataplane {
             pending_kflux_grants: Vec::new(),
             kflux_core_backoff_until: HashMap::new(),
             kflux_async_grant_timeouts: 0,
+            kflux_waiter_not_ready_deferrals: 0,
             kflux_core_backoff_blocks: 0,
             donor_restore_stats: DonorRestoreStats::default(),
             cmd_rx,
@@ -762,6 +769,7 @@ impl Dataplane {
             #[cfg(feature = "dpdk-net")]
             packet_external_tx_scratch: Vec::with_capacity(DPDK_BURST),
             shutdown_requested: false,
+            policy_paused: false,
             #[cfg(any(test, feature = "testing"))]
             test_hooks: DataplaneTestHooks::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -1052,7 +1060,7 @@ impl Dataplane {
                 let metrics = self.collect_metrics();
                 self.emit_allocation_snapshots_if_due(&metrics);
 
-                if !metrics.is_empty() {
+                if !metrics.is_empty() && !self.policy_paused {
                     // Rebuild the orchestrator's free-core pool from live VM
                     // state before policy. Zero-core stranded VMs now compete
                     // inside plan_reallocations, matching Caladan's IAS path
@@ -1266,6 +1274,13 @@ impl Dataplane {
                 vcpu_id,
                 core_id,
             } => self.cmd_core_alloc_cycle(vm_id, vcpu_id, core_id),
+            ApiCommand::CoreTransfer {
+                donor_vm,
+                donor_vcpu,
+                recipient_vm,
+                recipient_vcpu,
+            } => self.cmd_core_transfer(donor_vm, donor_vcpu, recipient_vm, recipient_vcpu),
+            ApiCommand::SetPolicyPaused { paused } => self.cmd_set_policy_paused(paused),
             ApiCommand::SerialOutput { vm_id } => self.cmd_serial_output(vm_id),
             ApiCommand::BenchMetrics { vm_id } => self.cmd_bench_metrics(vm_id),
             ApiCommand::Shutdown => self.cmd_shutdown(),
@@ -1275,6 +1290,18 @@ impl Dataplane {
     fn cmd_shutdown(&mut self) -> ApiResponse {
         self.shutdown_requested = true;
         ApiResponse::ok("shutdown requested")
+    }
+
+    fn cmd_set_policy_paused(&mut self, paused: bool) -> ApiResponse {
+        self.policy_paused = paused;
+        ApiResponse::ok_with_data(
+            if paused {
+                "policy paused"
+            } else {
+                "policy resumed"
+            },
+            serde_json::json!({ "policy_paused": self.policy_paused }),
+        )
     }
 
     fn bitset_from_cores(cores: &[usize]) -> FixedBitSet {
@@ -2042,8 +2069,9 @@ impl Dataplane {
         for vm in target_vms {
             if vm.is_schedulable() {
                 // VMs still inside the warmup grace
-                // window are tagged so plan_reallocations skips them as
-                // needers. `unwrap_or(true)` safely treats a VM with no
+                // window are tagged so plan_reallocations skips elastic
+                // admission beyond the guaranteed floor while startup metrics
+                // settle. `unwrap_or(true)` safely treats a VM with no
                 // running_since timestamp as warming up.
                 let startup_pending = vm.status == VmStatus::BootPending;
                 let is_warming_up = !startup_pending
@@ -2500,6 +2528,7 @@ impl Dataplane {
             .count();
         let kflux = serde_json::json!({
             "async_grant_timeouts": self.kflux_async_grant_timeouts,
+            "waiter_not_ready_deferrals": self.kflux_waiter_not_ready_deferrals,
             "core_backoff_blocks": self.kflux_core_backoff_blocks,
             "active_core_backoffs": active_kflux_core_backoffs,
             "pending_async_grants": self.pending_kflux_grants.len(),
@@ -2514,6 +2543,7 @@ impl Dataplane {
                 "host_tsc_khz": host_tsc_khz,
                 "host_tsc_freq_hz": host_tsc_freq_hz,
                 "kflux_available": self.kflux.is_some(),
+                "policy_paused": self.policy_paused,
                 "warm_pool_enabled": self.warm_pool.is_enabled(),
                 "num_vm_cores": self.vm_cores.len(),
                 "vm_cores": self.vm_cores,
@@ -2594,6 +2624,19 @@ impl Dataplane {
             ));
         }
 
+        let kflux_release_core = if self.kflux.is_some() {
+            match self.vms[vm_idx].control.core_assignment(vcpu_id) {
+                Some(core_id) => Some(core_id),
+                None => {
+                    return ApiResponse::error(format!(
+                        "Cannot deschedule VM {vm_id} vCPU {vcpu_id} without an assigned core"
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
         let started_tsc = host_tsc_now_fence();
         if let Err(e) = self.vms[vm_idx].request_forced_park(vcpu_id) {
             return ApiResponse::error(format!(
@@ -2610,7 +2653,10 @@ impl Dataplane {
         }
 
         let release_ok = if self.kflux.is_some() {
-            self.wait_for_kflux_parked(vm_idx, vcpu_id, hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT)
+            self.wait_for_kflux_core_released(
+                kflux_release_core.expect("kFlux release core captured above"),
+                hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT,
+            )
         } else {
             self.unpin_vcpu_from_vm_pool(vm_idx, vcpu_id)
         };
@@ -2643,8 +2689,10 @@ impl Dataplane {
         let host_now_tsc = host_tsc_now_fence();
         // Boot-transient pressure suppression. A VM
         // within its warmup grace window after status→Running is tagged
-        // `is_warming_up=true`, causing `plan_reallocations` to skip it from
-        // the needers set only (donor eligibility unaffected).
+        // `is_warming_up=true`, causing `plan_reallocations` to skip elastic
+        // admission beyond the guaranteed floor while startup metrics settle.
+        // Donor eligibility stays governed by the normal pressure and
+        // reclaim-safety checks.
         let warmup_grace =
             std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm_idx in 0..self.vms.len() {
@@ -3815,7 +3863,6 @@ impl Dataplane {
                 recipient_idx,
                 decision.recipient_vcpu,
                 decision.core_id,
-                staged_previous,
             ) {
                 Some(command) => command,
                 None => {
@@ -4348,6 +4395,9 @@ impl Dataplane {
                 "Core {core_id} is reserved for pending donor restore"
             ));
         }
+        if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
+            return ApiResponse::error(format!("Core {core_id} already has a pending kFlux grant"));
+        }
 
         let started_tsc = host_tsc_now_fence();
         let observed_seq = self.vms[vm_idx].control.wake_completion_seq(vcpu_id);
@@ -4358,12 +4408,12 @@ impl Dataplane {
             ));
         }
 
-        if !self.wait_for_wake_activation(
-            vm_idx,
-            vcpu_id,
-            observed_seq,
-            hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT,
-        ) {
+        let wake_timeout = if self.kflux.is_some() {
+            KFLUX_ASYNC_GRANT_DEADLINE
+        } else {
+            hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT
+        };
+        if !self.wait_for_wake_activation(vm_idx, vcpu_id, observed_seq, wake_timeout) {
             return ApiResponse::error(format!(
                 "Timed out scheduling VM {vm_id} vCPU {vcpu_id} on core {core_id}; state={:?}",
                 self.vms[vm_idx].control.vcpu_state(vcpu_id)
@@ -4418,6 +4468,107 @@ impl Dataplane {
                 "schedule_ns": schedule_ns,
                 "deschedule": deschedule_data,
                 "schedule": schedule_data,
+            }),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn cmd_core_transfer(
+        &mut self,
+        donor_vm: VmId,
+        donor_vcpu: usize,
+        recipient_vm: VmId,
+        recipient_vcpu: usize,
+    ) -> ApiResponse {
+        let donor_idx = match self.vms.iter().position(|vm| vm.id == donor_vm) {
+            Some(idx) => idx,
+            None => return ApiResponse::error(format!("Donor VM {donor_vm} not found")),
+        };
+        let recipient_idx = match self.vms.iter().position(|vm| vm.id == recipient_vm) {
+            Some(idx) => idx,
+            None => return ApiResponse::error(format!("Recipient VM {recipient_vm} not found")),
+        };
+
+        if self.vms[donor_idx].status == VmStatus::Faulted {
+            return ApiResponse::error(format!("Donor VM {donor_vm} is faulted"));
+        }
+        if self.vms[recipient_idx].status == VmStatus::Faulted {
+            return ApiResponse::error(format!("Recipient VM {recipient_vm} is faulted"));
+        }
+        if !self.vms[donor_idx].is_running() {
+            return ApiResponse::error(format!("Donor VM {donor_vm} is not running"));
+        }
+        if !self.vms[recipient_idx].is_running() {
+            return ApiResponse::error(format!("Recipient VM {recipient_vm} is not running"));
+        }
+        if donor_vcpu >= self.vms[donor_idx].config.num_vcpus {
+            return ApiResponse::error(format!(
+                "Donor vCPU {donor_vcpu} does not exist (VM has {} vCPUs)",
+                self.vms[donor_idx].config.num_vcpus
+            ));
+        }
+        if recipient_vcpu >= self.vms[recipient_idx].config.num_vcpus {
+            return ApiResponse::error(format!(
+                "Recipient vCPU {recipient_vcpu} does not exist (VM has {} vCPUs)",
+                self.vms[recipient_idx].config.num_vcpus
+            ));
+        }
+
+        let core_id = match self.vms[donor_idx].control.vcpu_state(donor_vcpu) {
+            VcpuState::Active(core_id) => core_id,
+            state => {
+                return ApiResponse::error(format!(
+                    "Donor VM {donor_vm} vCPU {donor_vcpu} is not active: {state:?}"
+                ));
+            }
+        };
+        if !self.vms[recipient_idx].allows_core(core_id) {
+            return ApiResponse::error(format!(
+                "Recipient VM {recipient_vm} cannot run on donor core {core_id}"
+            ));
+        }
+        let recipient_state_before = self.vms[recipient_idx].control.vcpu_state(recipient_vcpu);
+        if !(recipient_state_before == VcpuState::Dormant
+            || recipient_state_before.needs_explicit_wake())
+        {
+            return ApiResponse::error(format!(
+                "Recipient VM {recipient_vm} vCPU {recipient_vcpu} is not wakeable: {recipient_state_before:?}"
+            ));
+        }
+
+        let started_tsc = host_tsc_now_fence();
+        let decision = hyperflux_vmm::orchestrator::ReallocationDecision::harvest(
+            donor_vm,
+            donor_vcpu,
+            recipient_vm,
+            recipient_vcpu,
+            core_id,
+        );
+        self.actuate(&decision);
+        let finished_tsc = host_tsc_now_fence();
+
+        let recipient_state_after = self.vms[recipient_idx].control.vcpu_state(recipient_vcpu);
+        let donor_state_after = self.vms[donor_idx].control.vcpu_state(donor_vcpu);
+        if recipient_state_after != VcpuState::Active(core_id) {
+            return ApiResponse::error(format!(
+                "Timed out transferring donor VM {donor_vm} vCPU {donor_vcpu} core {core_id} to recipient VM {recipient_vm} vCPU {recipient_vcpu}; recipient_state={recipient_state_after:?} donor_state={donor_state_after:?}"
+            ));
+        }
+
+        ApiResponse::ok_with_data(
+            format!(
+                "Transferred core {core_id} from VM {donor_vm} vCPU {donor_vcpu} to VM {recipient_vm} vCPU {recipient_vcpu}"
+            ),
+            serde_json::json!({
+                "elapsed_ns": self.host_tsc_delta_ns(finished_tsc, started_tsc),
+                "start_tsc": started_tsc,
+                "end_tsc": finished_tsc,
+                "host_tsc_khz": self.host_tsc_khz.get(),
+                "timing_source": "host_tsc_now_fence",
+                "core_id": core_id,
+                "donor_state": format!("{:?}", donor_state_after),
+                "recipient_state": format!("{:?}", recipient_state_after),
+                "kflux": self.kflux.is_some(),
             }),
         )
     }
@@ -4525,26 +4676,19 @@ impl Dataplane {
         }
     }
 
-    fn wait_for_kflux_parked(
-        &self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        timeout: std::time::Duration,
-    ) -> bool {
+    fn wait_for_kflux_core_released(&self, core_id: usize, timeout: std::time::Duration) -> bool {
         let Some(kflux) = self.kflux.as_ref() else {
             return true;
         };
-        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
-            return false;
-        };
-        if tid <= 0 {
-            return false;
-        }
 
+        // This is the benchmark/control-plane completion wait for deschedule.
+        // It observes kFlux's mmap'd core slot instead of querying per-thread
+        // parked state via ioctl, keeping the measured path shared-memory-only.
         let deadline = std::time::Instant::now() + timeout;
         let mut spins = 0u32;
         loop {
-            if matches!(kflux.is_parked_tid(tid), Ok(true)) {
+            let snapshot = kflux.snapshot(core_id);
+            if snapshot.busy == 0 && snapshot.generation == snapshot.complete_gen {
                 return true;
             }
             if std::time::Instant::now() >= deadline {
@@ -4716,8 +4860,13 @@ impl Dataplane {
             if self.kflux.is_none() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
                 self.interrupt_vcpu(vm_idx, vcpu_id);
-                self.vms[vm_idx].mark_scheduler_admitted();
             }
+            // Scheduler-owned boot admission is established when the first
+            // wake is successfully staged. In the kFlux path, the guest can run
+            // and voluntarily yield before the dataplane observes grant
+            // completion; keeping the VM in BootPending during that window
+            // causes repeated startup pool activations.
+            self.vms[vm_idx].mark_scheduler_admitted();
             true
         } else {
             self.rollback_staged_wake(vm_idx, vcpu_id, core_id, previous);
@@ -4802,11 +4951,10 @@ impl Dataplane {
     }
 
     fn prestage_kflux_handoff_wake(
-        &self,
+        &mut self,
         vm_idx: usize,
         vcpu_id: usize,
         core_id: usize,
-        _previous: VcpuState,
     ) -> Option<KfluxCommand> {
         if self.kflux.is_some() {
             match self.vms[vm_idx].try_stage_kflux_waiter_on_core(
@@ -5021,14 +5169,16 @@ impl Dataplane {
         let vm_id = self.vms[vm_idx].id;
         self.pending_kflux_grants
             .retain(|grant| !(grant.vm_id == vm_id && grant.vcpu_id == vcpu_id));
+        let submitted_at = std::time::Instant::now();
         self.pending_kflux_grants.push(PendingKfluxGrant {
             vm_id,
             vcpu_id,
             core_id,
             previous_state,
             command,
-            deadline: std::time::Instant::now() + KFLUX_ASYNC_GRANT_DEADLINE,
-            accepted_at: None,
+            submitted_at,
+            deadline: submitted_at + KFLUX_ASYNC_GRANT_DEADLINE,
+            kicked: false,
         });
     }
 
@@ -5051,6 +5201,36 @@ impl Dataplane {
                     self.pending_kflux_grants.remove(idx);
                 }
                 KfluxGrantState::Pending if now < pending.deadline => {
+                    if !self.pending_kflux_grants[idx].kicked
+                        && now.duration_since(pending.submitted_at) >= KFLUX_ASYNC_GRANT_KICK_AFTER
+                        && let Some(kflux) = self.kflux.as_ref()
+                    {
+                        let snapshot = kflux.snapshot(pending.core_id);
+                        if snapshot.last_gen < pending.command.generation
+                            && snapshot.complete_gen < pending.command.generation
+                        {
+                            if let Err(error) = kflux.interrupt_cores(&[pending.core_id]) {
+                                debug!(
+                                    vm_id = pending.vm_id,
+                                    vcpu_id = pending.vcpu_id,
+                                    core_id = pending.core_id,
+                                    generation = pending.command.generation,
+                                    %error,
+                                    "failed to kick stale kFlux core for pending grant"
+                                );
+                            } else {
+                                debug!(
+                                    vm_id = pending.vm_id,
+                                    vcpu_id = pending.vcpu_id,
+                                    core_id = pending.core_id,
+                                    generation = pending.command.generation,
+                                    slot = ?snapshot,
+                                    "kicked stale kFlux core for pending grant"
+                                );
+                            }
+                            self.pending_kflux_grants[idx].kicked = true;
+                        }
+                    }
                     idx += 1;
                 }
                 KfluxGrantState::Pending => {
@@ -5061,14 +5241,29 @@ impl Dataplane {
                     if let Some(snapshot) = slot_snapshot
                         && Self::kflux_grant_accepted(snapshot, pending.command)
                     {
-                        let accepted_at = pending.accepted_at.unwrap_or(now);
-                        if now.duration_since(accepted_at) < KFLUX_ACCEPTED_GRANT_DEADLINE {
-                            self.pending_kflux_grants[idx].accepted_at = Some(accepted_at);
-                            self.pending_kflux_grants[idx].deadline =
-                                now + KFLUX_ASYNC_GRANT_DEADLINE;
-                            idx += 1;
-                            continue;
-                        }
+                        self.kflux_waiter_not_ready_deferrals =
+                            self.kflux_waiter_not_ready_deferrals.saturating_add(1);
+                        debug!(
+                            vm_id = pending.vm_id,
+                            vcpu_id = pending.vcpu_id,
+                            core_id = pending.core_id,
+                            generation = pending.command.generation,
+                            slot = ?slot_snapshot,
+                            "kFlux pending-waiter grant cancelled for retry"
+                        );
+                        let _ = self.vms[vm_idx].cancel_kflux_activation(
+                            pending.vcpu_id,
+                            pending.core_id,
+                            "pending kFlux waiter retry",
+                        );
+                        self.rollback_staged_wake(
+                            vm_idx,
+                            pending.vcpu_id,
+                            pending.core_id,
+                            pending.previous_state,
+                        );
+                        self.pending_kflux_grants.remove(idx);
+                        continue;
                     }
 
                     self.kflux_async_grant_timeouts =
@@ -5079,9 +5274,6 @@ impl Dataplane {
                         vcpu_id = pending.vcpu_id,
                         core_id = pending.core_id,
                         generation = pending.command.generation,
-                        accepted_for_ms = pending
-                            .accepted_at
-                            .map(|accepted_at| now.duration_since(accepted_at).as_millis() as u64),
                         slot = ?slot_snapshot,
                         backoff_ms = KFLUX_GRANT_TIMEOUT_CORE_BACKOFF.as_millis() as u64,
                         "kFlux grant timed out; backing off core and cancelling staged wake"

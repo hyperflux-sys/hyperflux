@@ -104,6 +104,18 @@ pub enum ApiCommand {
         vcpu_id: usize,
         core_id: usize,
     },
+    /// Benchmark helper: transfer a donor core to a recipient vCPU through
+    /// the normal Caladan-style park/handoff path in one dataplane command.
+    CoreTransfer {
+        donor_vm: usize,
+        donor_vcpu: usize,
+        recipient_vm: usize,
+        recipient_vcpu: usize,
+    },
+    /// Pause or resume the normal slow-pass reallocation policy. Explicit
+    /// control-plane commands still run; used by benchmark teardown/drain
+    /// guards that need deterministic core residency after the measured phase.
+    SetPolicyPaused { paused: bool },
     /// Retrieve buffered serial console output for a VM.
     SerialOutput { vm_id: usize },
     /// Get benchmark probe metrics from guest metrics region.
@@ -714,6 +726,36 @@ mod tests {
                 assert_eq!(core_id, 3);
             }
             _ => panic!("Expected CoreAllocCycle command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_core_transfer_command() {
+        let json = r#"{"cmd":"core_transfer","donor_vm":2,"donor_vcpu":1,"recipient_vm":3,"recipient_vcpu":4}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::CoreTransfer {
+                donor_vm,
+                donor_vcpu,
+                recipient_vm,
+                recipient_vcpu,
+            } => {
+                assert_eq!(donor_vm, 2);
+                assert_eq!(donor_vcpu, 1);
+                assert_eq!(recipient_vm, 3);
+                assert_eq!(recipient_vcpu, 4);
+            }
+            _ => panic!("Expected CoreTransfer command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_set_policy_paused_command() {
+        let json = r#"{"cmd":"set_policy_paused","paused":true}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::SetPolicyPaused { paused } => assert!(paused),
+            _ => panic!("Expected SetPolicyPaused command"),
         }
     }
 

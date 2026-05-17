@@ -118,7 +118,7 @@ CONNECTIONS="${CONNECTIONS:-64}"
 RATE_RPS="${RATE_RPS:-1000}"
 RATE_PHASES="${RATE_PHASES:-}"
 DURATION="${DURATION:-10}"
-WARMUP_SECONDS="${WARMUP_SECONDS:-0}"
+WARMUP_SECONDS="${WARMUP_SECONDS:-3}"
 VM_MAX_CORES="${VM_MAX_CORES:-}"
 VM_GUARANTEED_CORES="${VM_GUARANTEED_CORES:-}"
 VM_SPINNING_VCPUS="${VM_SPINNING_VCPUS:-}"
@@ -226,6 +226,21 @@ fluxion_env=(
 if [[ -n "${RUST_LOG:-}" ]]; then
   fluxion_env+=("RUST_LOG=${RUST_LOG}")
 fi
+for fluxion_var in \
+  HF_DISABLE_WARM_POOL \
+  FLUXION_PACKET_RESIDENCY \
+  FLUXION_PACKET_RESIDENCY_HOLD_US \
+  FLUXION_PACKET_ACTIVE_RX_KICK \
+  FLUXION_PACKET_HALTED_RX_KICK \
+  FLUXION_PACKET_SAME_CORE_RESUME \
+  FLUXION_POLL_US \
+  FLUXION_GRANT_THRESHOLD_NS \
+  FLUXION_WARMUP_GRACE_MS
+do
+  if [[ -n "${!fluxion_var:-}" ]]; then
+    fluxion_env+=("${fluxion_var}=${!fluxion_var}")
+  fi
+done
 fluxion_cmd=(
   "${REPO_ROOT}/hyperflux/target/release/fluxion"
   --socket "${FLUXION_SOCKET}"

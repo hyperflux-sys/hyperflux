@@ -29,14 +29,51 @@ use hyperflux_fluxos::sync::{Barrier, Mutex};
 use hyperflux_fluxos::{JoinHandle, serial_println, spawn_closure, yield_now};
 
 use tpch_common::{
-    DrainHeader, PerQueryMetric, Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1, SELFLOOP_DRAIN_MAGIC,
-    SELFLOOP_DRAIN_SCHEMA_VERSION, STOP_DRAIN_OPCODE, recv_exact,
+    DRAIN_ACK_OPCODE, DrainHeader, PerQueryMetric, Q1_SELFLOOP_DRAIN_PORT, QUERY_KIND_Q1,
+    SELFLOOP_DRAIN_MAGIC, SELFLOOP_DRAIN_SCHEMA_VERSION, STOP_DRAIN_OPCODE, recv_exact,
 };
 use tpch_q1::{AggAccum, Dataset, N_GROUPS, load_dataset, merge_into, scan_chunk};
 
 hyperflux_fluxos::entry!(main);
 
 const DRAIN_SEND_CHUNK_BYTES: usize = 16 * 1024;
+const MAX_DRAIN_RECORDS: usize = 64 * 1024;
+
+struct MetricLog {
+    records: Vec<PerQueryMetric>,
+    sample_stride: u32,
+}
+
+impl MetricLog {
+    fn new() -> Self {
+        Self {
+            records: Vec::with_capacity(MAX_DRAIN_RECORDS),
+            sample_stride: 1,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    fn push(&mut self, metric: PerQueryMetric) {
+        let seq = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(metric.seq)) };
+        let stride = self.sample_stride.max(1);
+        if seq % stride == 0 {
+            self.records.push(metric);
+        }
+
+        if self.records.len() >= MAX_DRAIN_RECORDS {
+            let next_stride = self.sample_stride.saturating_mul(2).max(2);
+            self.records.retain(|record| {
+                let record_seq =
+                    unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(record.seq)) };
+                record_seq % next_stride == 0
+            });
+            self.sample_stride = next_stride;
+        }
+    }
+}
 
 struct SharedState {
     ds: Arc<Dataset>,
@@ -44,13 +81,12 @@ struct SharedState {
     start_barrier: Barrier,
     end_barrier: Barrier,
     partials: Mutex<Vec<[AggAccum; N_GROUPS]>>,
-    metric_log: Mutex<Vec<PerQueryMetric>>,
+    metric_log: Mutex<MetricLog>,
     stop_flag: AtomicBool,
     round_stop: AtomicBool,
     seq_counter: AtomicU32,
     current_submit_tsc: AtomicU64,
     current_exec_start_tsc: AtomicU64,
-    pending_drain_stream: Mutex<Option<TcpStream>>,
     drain_sent: AtomicBool,
     start_tsc: u64,
 }
@@ -66,13 +102,12 @@ impl SharedState {
             start_barrier: Barrier::new(n_workers),
             end_barrier: Barrier::new(n_workers),
             partials: Mutex::new(partials),
-            metric_log: Mutex::new(Vec::with_capacity(256 * 1024)),
+            metric_log: Mutex::new(MetricLog::new()),
             stop_flag: AtomicBool::new(false),
             round_stop: AtomicBool::new(false),
             seq_counter: AtomicU32::new(0),
             current_submit_tsc: AtomicU64::new(0),
             current_exec_start_tsc: AtomicU64::new(0),
-            pending_drain_stream: Mutex::new(None),
             drain_sent: AtomicBool::new(false),
             start_tsc,
         }
@@ -151,7 +186,7 @@ fn send_drain_metrics(log: &[PerQueryMetric], stream: &TcpStream, origin: &str) 
 
 fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> bool {
     let log = shared.metric_log.lock();
-    let record_count = log.len() as u32;
+    let record_count = log.records.len() as u32;
     let total_wall_tsc = read_tsc_serialized().wrapping_sub(shared.start_tsc);
 
     let hdr = DrainHeader {
@@ -167,7 +202,25 @@ fn send_drain_packet(shared: &SharedState, stream: &TcpStream, origin: &str) -> 
         return false;
     }
 
-    if !send_drain_metrics(&log, stream, origin) {
+    if !send_drain_metrics(&log.records, stream, origin) {
+        return false;
+    }
+
+    let mut ack = [0u8; 1];
+    if !recv_exact(stream, &mut ack) {
+        serial_println!(
+            "tpch_q1_continuous_query: drain ack recv failed from {} after {} records",
+            origin,
+            record_count
+        );
+        return false;
+    }
+    if ack[0] != DRAIN_ACK_OPCODE {
+        serial_println!(
+            "tpch_q1_continuous_query: drain ack rejected from {}: {:#x}",
+            origin,
+            ack[0]
+        );
         return false;
     }
 
@@ -208,7 +261,8 @@ fn stop_listener_body(listener: TcpListener, shared: Arc<SharedState>) {
 
         serial_println!("tpch_q1_continuous_query: STOP opcode received");
         shared.stop_flag.store(true, Ordering::Release);
-        *shared.pending_drain_stream.lock() = Some(stream);
+        send_drain_packet(&shared, &stream, "listener");
+        drop(stream);
         return;
     }
 }
@@ -277,15 +331,7 @@ fn drain_to_host(shared: &SharedState) {
         return;
     }
 
-    let stream = match shared.pending_drain_stream.lock().take() {
-        Some(s) => s,
-        None => {
-            serial_println!("tpch_q1_continuous_query: drain skipped - no pending stream");
-            return;
-        }
-    };
-
-    send_drain_packet(shared, &stream, "worker_0");
+    serial_println!("tpch_q1_continuous_query: drain skipped - listener never completed drain");
 }
 
 fn main() {

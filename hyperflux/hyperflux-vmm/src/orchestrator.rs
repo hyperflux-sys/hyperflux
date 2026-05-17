@@ -351,7 +351,9 @@ pub struct VmMetrics {
     pub total_steal_count: u64,
     /// True when the VM is still within its needer-warmup grace window. Set by
     /// `read_vm_metrics` based on the ManagedVm's Running-transition timestamp.
-    /// Orchestrator uses this to skip the VM from the needers set only.
+    /// Orchestrator uses this to skip elastic admission beyond the guaranteed
+    /// floor while startup metrics settle; donor eligibility is still
+    /// determined by the normal pressure and reclaim-safety checks.
     pub is_warming_up: bool,
     /// Host-side wake intent for work that is not visible in the guest
     /// runqueue metrics yet, such as a net-reactor packet for a zero-core VM.
@@ -581,6 +583,9 @@ impl VmMetrics {
     pub fn needs_cores(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
         if self.startup_pending {
             return self.active_core_count == 0;
+        }
+        if self.is_warming_up {
+            return false;
         }
 
         if (self.external_wake_pending || self.runtime_congestion.has_executor_work)
@@ -860,6 +865,10 @@ fn wants_more_effective(
     }
     if vm.startup_pending {
         return effective_active == 0;
+    }
+    if vm.is_warming_up {
+        let warmup_floor = vm.guaranteed_cores.min(vm.num_vcpus);
+        return effective_active < warmup_floor;
     }
     if (vm.external_wake_pending || vm.runtime_congestion.has_executor_work)
         && effective_active == 0
@@ -2842,8 +2851,6 @@ mod tests {
     /// Build a minimal VmMetrics with one active vCPU + one dormant vCPU,
     /// configurable priority / guaranteed / runqueue. The active vCPU has
     /// real queue-delay pressure so it satisfies pressure-gated `wants_more`.
-    /// Synthetic Phase 2 tests mark the VM as warming up so Phase 1 skips it and
-    /// Phase 2 scoring remains the path under test.
     fn c2_vm(
         vm_id: usize,
         priority: VmPriorityClass,
@@ -2851,7 +2858,7 @@ mod tests {
         active_core: usize,
         runqueue: u32,
     ) -> VmMetrics {
-        let mut metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        VmMetrics::from_vcpus_with_priority_and_scheduling(
             vm_id,
             priority,
             VmSchedulingConfig { guaranteed_cores },
@@ -2860,9 +2867,7 @@ mod tests {
                 make_active_vcpu(0, active_core, 50_000, runqueue),
                 make_dormant_vcpu(1),
             ],
-        );
-        metrics.is_warming_up = true;
-        metrics
+        )
     }
 
     /// Two wants-more VMs, equal reservation (none), differ only in
@@ -2900,8 +2905,8 @@ mod tests {
         });
         orch.return_core_to_pool(7);
 
-        let vm_a = c2_vm(0, VmPriorityClass::BestEffort, 0, 20, 2);
-        let vm_b = c2_vm(1, VmPriorityClass::BestEffort, 0, 21, 2);
+        let vm_a = c2_vm(0, VmPriorityClass::BestEffort, 1, 20, 2);
+        let vm_b = c2_vm(1, VmPriorityClass::BestEffort, 1, 21, 2);
 
         // VM 1 reserved core 7; VM 0 reserved nothing.
         let mut reserved_b = FixedBitSet::with_capacity(64);
@@ -2966,7 +2971,7 @@ mod tests {
         // to grow toward floor → burst term = n_cores - max(1-2,0) =
         // n_cores). VM 1 has guaranteed=0 (already 1 above floor → burst
         // term = n_cores - 1). VM 0 should score higher by 1.
-        let mut below_floor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        let below_floor = VmMetrics::from_vcpus_with_priority_and_scheduling(
             0,
             VmPriorityClass::BestEffort,
             VmSchedulingConfig {
@@ -2975,8 +2980,7 @@ mod tests {
             2,
             vec![make_active_vcpu(0, 10, 50_000, 4), make_dormant_vcpu(1)],
         );
-        below_floor.is_warming_up = true;
-        let mut above_floor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        let above_floor = VmMetrics::from_vcpus_with_priority_and_scheduling(
             1,
             VmPriorityClass::BestEffort,
             VmSchedulingConfig {
@@ -2985,7 +2989,6 @@ mod tests {
             2,
             vec![make_active_vcpu(0, 11, 50_000, 4), make_dormant_vcpu(1)],
         );
-        above_floor.is_warming_up = true;
 
         let decisions =
             orch.plan_reallocations_with_reserved(&[below_floor, above_floor], &HashMap::new());
@@ -3017,6 +3020,57 @@ mod tests {
             "distribute must be a no-op on an empty pool"
         );
         assert_eq!(orch.free_core_pool_len(), 0);
+    }
+
+    #[test]
+    fn test_warming_vm_can_top_up_to_guaranteed_floor() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(9);
+
+        let mut warming = c2_vm(0, VmPriorityClass::LatencyCritical, 2, 5, 4);
+        warming.is_warming_up = true;
+
+        assert!(
+            wants_more(&warming, 10_000, QueueDelaySignal::OldestReadyMax),
+            "warmup VM below its guaranteed floor may use free pool cores"
+        );
+        let decisions = orch.plan_reallocations_with_reserved(&[warming], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert!(
+            decisions[0].from_pool,
+            "warmup floor top-up must not harvest from donors"
+        );
+        assert_eq!(orch.free_core_pool_len(), 0);
+    }
+
+    #[test]
+    fn test_warming_vm_does_not_consume_pool_beyond_guaranteed_floor() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        orch.return_core_to_pool(9);
+
+        let mut warming = c2_vm(0, VmPriorityClass::LatencyCritical, 1, 5, 4);
+        warming.is_warming_up = true;
+
+        assert!(
+            !wants_more(&warming, 10_000, QueueDelaySignal::OldestReadyMax),
+            "warmup VM at its guaranteed floor must not request elastic headroom"
+        );
+        let decisions = orch.plan_reallocations_with_reserved(&[warming], &HashMap::new());
+        assert!(
+            decisions.is_empty(),
+            "warmup VM must not receive a pool core beyond its floor"
+        );
+        assert_eq!(
+            orch.free_core_pool_len(),
+            1,
+            "pool core must remain available once the floor is satisfied"
+        );
     }
 
     // ───────────────────────────────────────────────────────────────

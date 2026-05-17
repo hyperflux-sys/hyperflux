@@ -226,6 +226,7 @@ if [[ -n "${RUST_LOG:-}" ]]; then
   fluxion_env+=("RUST_LOG=${RUST_LOG}")
 fi
 for fluxion_var in \
+  HF_DISABLE_WARM_POOL \
   FLUXION_PACKET_RESIDENCY \
   FLUXION_PACKET_RESIDENCY_HOLD_US \
   FLUXION_PACKET_ACTIVE_RX_KICK \

@@ -482,6 +482,7 @@ static int kflux_abort_park(pid_t tid) {
 
 static int kflux_is_parked(pid_t tid) {
   struct task_struct *t;
+  unsigned long flags;
   bool is_parked;
 
   if (tid <= 0)
@@ -494,7 +495,10 @@ static int kflux_is_parked(pid_t tid) {
     return -ESRCH;
   }
 
-  is_parked = (READ_ONCE(t->flags) & PF_KFLUX_PARKED) != 0;
+  raw_spin_lock_irqsave(&t->pi_lock, flags);
+  is_parked = (READ_ONCE(t->flags) & PF_KFLUX_PARKED) != 0 &&
+              !t->on_cpu && t->__state != TASK_WAKING && !task_is_running(t);
+  raw_spin_unlock_irqrestore(&t->pi_lock, flags);
   rcu_read_unlock();
   return is_parked ? 1 : 0;
 }
@@ -684,25 +688,45 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
   s = &kflux_shm[cpu];
 
   /*
-   * Check if we entered idle with a task still running
-   * (like Caladan's ksched_idle lines 215-223).
-   * If the task is exiting, clean it up.
+   * A remote vCPU can enter KFLUX_IOC_PARK on its old core and arm a pending
+   * grant on this target core via smp_call_function_single(). If this CPU is
+   * now idle, drain that grant before consulting p->running_task: the tracked
+   * task may be a stale owner from the previous activation, and letting it win
+   * this branch strands the pending grant until userspace times it out.
+   */
+  if (kflux_run_pending_grant_local(p, cpu)) {
+    WRITE_ONCE(s->busy, p->running_task != NULL);
+    put_cpu();
+    return index;
+  }
+
+  /*
+   * Check if we entered idle with a task still tracked. Caladan can assume the
+   * iokernel schedules only cores it has already observed idle. Fluxion also
+   * exposes explicit Schedule commands for benchmark drain/recovery paths, so a
+   * stale tracked task must not strand a newer generation. If a command is
+   * already pending, process it locally before returning to the idle loop.
    */
   if (unlikely(p->running_task)) {
     if (p->running_task->flags & PF_EXITING) {
       kflux_cleanup_core(p);
     } else {
-      /* Task is still alive — brief wait then exit idle */
-      kflux_mwait_on_addr(&s->gen, 0, s->gen);
+      gen = smp_load_acquire(&s->gen);
+      if (gen == p->last_gen) {
+        WRITE_ONCE(s->busy, 1);
+        gen = kflux_mwait_on_addr(&s->gen, 0, p->last_gen);
+      }
+      if (gen != p->last_gen) {
+        p->last_gen = gen;
+        kflux_dispatch_cmd(s, p, cpu);
+        WRITE_ONCE(s->busy, p->running_task != NULL);
+        smp_store_release(&s->last_gen, gen);
+        if (!irqs_disabled())
+          raw_local_irq_disable();
+      }
       put_cpu();
       return index;
     }
-  }
-
-  if (kflux_run_pending_grant_local(p, cpu)) {
-    WRITE_ONCE(s->busy, p->running_task != NULL);
-    put_cpu();
-    return index;
   }
 
   /* Mark the core as idle if a new request isn't already waiting */

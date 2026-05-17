@@ -18,7 +18,8 @@
 //! - [`PerQueryMetric`]: per-query timing record (32 bytes, `#[repr(C, packed)]`).
 //! - [`DrainHeader`]: drain packet header (32 bytes, `#[repr(C, packed)]`).
 //!   Wire layout (v2): host sends 1-byte opcode → guest writes `DrainHeader`
-//!   followed by `record_count × PerQueryMetric` → guest closes stream.
+//!   followed by `record_count × PerQueryMetric` → host sends 1-byte ACK →
+//!   guest closes stream.
 //!
 //! ## Run-config parser
 //!
@@ -100,6 +101,11 @@ pub const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 2;
 /// writes the [`DrainHeader`]. v2 protocol only
 /// (`SELFLOOP_DRAIN_SCHEMA_VERSION == 2`).
 pub const STOP_DRAIN_OPCODE: u8 = 0x01;
+
+/// Host→guest acknowledgement opcode sent after the host has read the complete
+/// drain packet. The guest waits for this byte before closing the Packet TCP
+/// stream so large drains are not truncated by a close with queued data.
+pub const DRAIN_ACK_OPCODE: u8 = 0x02;
 
 // ── Mode B wire types ─────────────────────────────────────────────────────────
 

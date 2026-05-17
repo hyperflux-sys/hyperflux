@@ -63,6 +63,13 @@ const Q1_DRAIN_PORT: u16 = 9093;
 /// `DrainHeader`.
 const STOP_DRAIN_OPCODE: u8 = 0x01;
 
+/// Host→guest acknowledgement after the full drain packet has been read.
+///
+/// Mirrors `tpch_common::DRAIN_ACK_OPCODE` without pulling the no_std guest
+/// crate into the scenario runner. New Packet guests wait for this byte before
+/// closing the TCP stream so large drains are not truncated by queued data.
+const DRAIN_ACK_OPCODE: u8 = 0x02;
+
 /// Per-record read timeout applied to the drain stream after connect.
 const DRAIN_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -181,9 +188,10 @@ impl Workload for TpchWorkload {
 
         // Schema v2: the guest listener binds 9093 at boot and
         // blocks on accept() for the entire scenario. Host owns the
-        // stop decision: when `ctx.stop_flag` rises or the
-        // `ctx.duration` budget expires, we connect, send a 1-byte
-        // STOP_DRAIN_OPCODE, then read the drain packet.
+        // stop decision: the orchestrator raises `ctx.stop_flag` after the
+        // measured window and after any post-run drain-capacity guard has run.
+        // Only then do we connect, send a 1-byte STOP_DRAIN_OPCODE, and read
+        // the drain packet.
         //
         // `ctx.duration + grace` is the upper bound on "how long the
         // host has to issue Stop"; the guest itself does not have a
@@ -218,7 +226,15 @@ impl Workload for TpchWorkload {
                 }
 
                 match read_drain(&mut stream) {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        if let Err(e) = stream.write_all(&[DRAIN_ACK_OPCODE]) {
+                            eprintln!(
+                                "[tpch] vm={} drain ack write failed after successful read: {}",
+                                ctx.scenario_vm_id, e
+                            );
+                        }
+                        r
+                    }
                     Err(e) => {
                         let msg = format!("vm={} drain read error: {}", ctx.scenario_vm_id, e);
                         eprintln!("[tpch] {msg}");
@@ -289,27 +305,31 @@ fn continuous_binary_name(mode: TpchContinuousMode) -> &'static str {
     }
 }
 
-/// Wait until the host decides to stop (either `stop_flag` rises or the
-/// scenario `duration` elapses), then connect to the drain port.
+/// Wait until the orchestrator raises `stop_flag`, then connect to the drain
+/// port.
 ///
 /// `connect_budget` is the upper bound on total wall time spent waiting
 /// + connecting. Returns `None` if the budget elapses before a
 /// connection is established.
 fn connect_when_stop(
     stop_flag: &std::sync::atomic::AtomicBool,
-    duration_deadline: Instant,
+    _duration_deadline: Instant,
     budget_deadline: Instant,
     host: &str,
 ) -> Option<std::net::TcpStream> {
-    // Phase 1: wait for the host-side stop signal or the duration
-    // budget to elapse. This replaces the schema-v1 "wait for guest to
-    // open its listener" loop — in schema v2 the listener is already up.
+    // Phase 1: wait for the orchestrator's stop signal. The orchestrator uses
+    // the gap between the measured deadline and this flag to restore enough
+    // executor capacity for post-run drains; connecting before that reopens a
+    // listener-starvation race.
     let poll_tick = Duration::from_millis(50);
-    while Instant::now() < duration_deadline {
+    while Instant::now() < budget_deadline {
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
         thread::sleep(poll_tick);
+    }
+    if !stop_flag.load(Ordering::Relaxed) {
+        return None;
     }
 
     // Phase 2: connect to the guest listener. It has been up since ~boot

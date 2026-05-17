@@ -52,7 +52,6 @@ const KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION: Duration = Duration::from_millis(1
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(any(test, feature = "testing")))]
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION;
-const KFLUX_COLD_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -762,10 +761,11 @@ impl ManagedVm {
         self.control = Arc::new(vm_control);
         self.kflux = kflux;
 
-        // Spawn vCPU threads. The cold kFlux path attaches each thread into
-        // the kernel waiter state before the first KVM_RUN; the fallback path
-        // uses host-side admission gates so zero-core boot cannot run guest
-        // code before the scheduler's first grant.
+        // Spawn vCPU threads. The cold kFlux path releases each thread toward
+        // KFLUX_IOC_START before the first KVM_RUN; an early scheduler grant is
+        // represented as PENDING_WAITER by kFlux until the waiter arrives. The
+        // fallback path uses host-side admission gates so zero-core boot cannot
+        // run guest code before the scheduler's first grant.
         let guest_admit_tsc = {
             if !self.persistent_threads.is_empty() {
                 self.boot_warm()
@@ -972,61 +972,6 @@ impl ManagedVm {
             if vcpu_id < self.vcpu_tids.len() {
                 self.vcpu_tids[vcpu_id] = tid;
             }
-        }
-
-        if self.kflux.is_some() {
-            // ── Phase 2: release every cold thread into the kernel waiter ──
-            //
-            // Do not return BootPending until every cold vCPU thread has
-            // actually reached KFLUX_IOC_START. kFlux can represent an early
-            // grant as PENDING_WAITER, but relying on that at cold boot makes
-            // first admission depend on target-core idle timing. Waiting here
-            // keeps the scheduler contract simple: once a VM is schedulable,
-            // every staged cold grant targets a real parked waiter.
-            barrier.wait();
-
-            let kflux = self.kflux.as_ref().expect("kFlux checked above");
-            let deadline = Instant::now() + KFLUX_COLD_WAITER_READY_TIMEOUT;
-            loop {
-                let mut not_ready = Vec::new();
-                for (vcpu_id, &tid) in self.vcpu_tids.iter().enumerate() {
-                    if tid <= 0 {
-                        not_ready.push((vcpu_id, tid, "invalid tid"));
-                        continue;
-                    }
-                    match kflux.is_parked_tid(tid) {
-                        Ok(true) => {}
-                        Ok(false) => not_ready.push((vcpu_id, tid, "not parked")),
-                        Err(_) => not_ready.push((vcpu_id, tid, "query failed")),
-                    }
-                }
-
-                if not_ready.is_empty() {
-                    break;
-                }
-
-                if Instant::now() >= deadline {
-                    self.shutdown.store(true, Ordering::Release);
-                    for &tid in &self.vcpu_tids {
-                        if tid > 0 {
-                            let _ = kflux.abort_park(tid);
-                        }
-                    }
-                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
-                        "timed out waiting for cold kFlux vCPU waiters to park: {not_ready:?}"
-                    )));
-                }
-
-                std::thread::sleep(Duration::from_micros(50));
-            }
-
-            debug!(
-                vm_id = self.id,
-                tids = ?self.vcpu_tids,
-                "vCPU threads attached to kFlux waiters for scheduler admission"
-            );
-
-            return Ok(0);
         }
 
         debug!(

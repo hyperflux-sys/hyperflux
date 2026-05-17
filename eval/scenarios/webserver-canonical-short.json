@@ -21,7 +21,7 @@
       "compute_iters": 32000,
       "wrk_threads": 4,
       "connections": 64,
-      "warmup_seconds": 0,
+      "warmup_seconds": 3,
       "load": {
         "shape": "step_function",
         "rate_low_qps": 5000,

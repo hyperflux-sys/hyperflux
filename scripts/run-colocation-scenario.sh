@@ -919,9 +919,22 @@ run_one() {
     "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}"
     "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
   )
-  if [[ -n "${HF_DISABLE_WARM_POOL:-}" ]]; then
-    packet_env+=("HF_DISABLE_WARM_POOL=${HF_DISABLE_WARM_POOL}")
-  fi
+  local env_name
+  for env_name in \
+    RUST_LOG \
+    HF_DISABLE_WARM_POOL \
+    FLUXION_PACKET_RESIDENCY \
+    FLUXION_PACKET_RESIDENCY_HOLD_US \
+    FLUXION_PACKET_ACTIVE_RX_KICK \
+    FLUXION_PACKET_HALTED_RX_KICK \
+    FLUXION_PACKET_SAME_CORE_RESUME \
+    FLUXION_POLL_US \
+    FLUXION_GRANT_THRESHOLD_NS \
+    FLUXION_WARMUP_GRACE_MS; do
+    if [[ -n "${!env_name:-}" ]]; then
+      packet_env+=("${env_name}=${!env_name}")
+    fi
+  done
   local -a fluxion_launch_cmd=(env "${packet_env[@]}" "${fluxion_cmd[@]}")
   if [[ -n "$FLUXION_SERVICE_CORES" ]]; then
     fluxion_launch_cmd=(taskset -c "$FLUXION_SERVICE_CORES" "${fluxion_launch_cmd[@]}")
@@ -1024,14 +1037,16 @@ run_one() {
   local snapshot_telemetry="${newest}/raw/telemetry.jsonl"
   local harvest_count=0
   local allocation_count=0
-  if [[ -s "$fluxion_jsonl" ]]; then
-    harvest_count=$(grep -c '"kind":"harvest_event"' "$fluxion_jsonl" 2>/dev/null || echo 0)
-    allocation_count=$(grep -c '"kind":"allocation_snapshot"' "$fluxion_jsonl" 2>/dev/null || echo 0)
-    cat "$fluxion_jsonl" >> "$snapshot_telemetry"
-  fi
-  echo "[colocation-scenario] $label: merged $harvest_count harvest_event and $allocation_count allocation_snapshot records into $snapshot_telemetry"
+	  if [[ -s "$fluxion_jsonl" ]]; then
+	    harvest_count=$(grep -c '"kind":"harvest_event"' "$fluxion_jsonl" 2>/dev/null || echo 0)
+	    allocation_count=$(grep -c '"kind":"allocation_snapshot"' "$fluxion_jsonl" 2>/dev/null || echo 0)
+	    cat "$fluxion_jsonl" >> "$snapshot_telemetry"
+	  fi
+	  echo "[colocation-scenario] $label: merged $harvest_count harvest_event and $allocation_count allocation_snapshot records into $snapshot_telemetry"
+	  cp "$fluxion_log" "${newest}/raw/fluxion-${run_tag}.log" 2>/dev/null || true
+	  cp "$fluxion_jsonl" "${newest}/raw/fluxion-${run_tag}.jsonl" 2>/dev/null || true
 
-  # Offline-derive donor_throughput_{pre,during,post},
+	  # Offline-derive donor_throughput_{pre,during,post},
   # allocation-scaled retained fractions, and post-release recovery
   # anchors from correlated workload_metric + allocation_snapshot records.
   # The evaluator prefers derived/harvest-enriched.jsonl when present, so

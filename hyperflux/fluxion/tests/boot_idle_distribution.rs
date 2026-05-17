@@ -111,11 +111,11 @@ fn cfg_no_cooldown() -> OrchestratorConfig {
 /// - LC (vm_id=0): `vcpus_max=8, guaranteed=4`, Active on cores {0-3} with
 ///   queue_delay=50_000 ns (above the 10 µs grant threshold),
 ///   `total_runqueue_depth=5`.
-/// - BE (vm_id=1): `vcpus_max=8, guaranteed=0`, Active on core 20 with
+/// - BE (vm_id=1): `vcpus_max=8, guaranteed=1`, Active on core 20 with
 ///   queue_delay=50_000 ns, `total_runqueue_depth=8`.
 ///
-/// The synthetic VMs are marked warming so Phase 1 is skipped and Phase 2
-/// evaluates `score_vm_for_core` for each pool core:
+/// The synthetic VMs are post-warmup so Phase 2 evaluates `score_vm_for_core`
+/// for each pool core:
 ///   LC score = `is_lc * n_cores * 2 + burst_score` = 32 + 16 = 48 (n_cores=16)
 ///   BE score = `burst_score` = 16 − 1 = 15
 /// LC wins every round. Expected outcome: LC Active 4 → 7, BE stays at 1.
@@ -126,7 +126,7 @@ fn test_e2e_lc_wins_idle_distribution() {
 
     // LC: 4 active vCPUs on reserved cores {0-3}, 4 dormant vCPUs {4-7}.
     // queue_delay=50 µs > 10 µs threshold, so it has real admission pressure.
-    let mut lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    let lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
@@ -144,14 +144,15 @@ fn test_e2e_lc_wins_idle_distribution() {
             dormant(7),
         ],
     );
-    lc_vm.is_warming_up = true;
 
     // BE: 1 active vCPU on core 20 (away from pool-core IDs), 7 dormant.
-    let mut be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    // `guaranteed=1` keeps the fixture focused on free-pool distribution; the
+    // BE has no surplus donor core for the later preempt phase.
+    let be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
-            guaranteed_cores: 0,
+            guaranteed_cores: 1,
         },
         8, // num_vcpus
         vec![
@@ -165,7 +166,6 @@ fn test_e2e_lc_wins_idle_distribution() {
             dormant(7),
         ],
     );
-    be_vm.is_warming_up = true;
 
     // ── Pre-conditions ────────────────────────────────────────────────────────
     assert!(
@@ -364,7 +364,8 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
 ///
 /// Setup (optional scenario):
 /// - LC (vm_id=0): `reserved={0,1,2,3}`, `active=1` on core 0,
-///   `guaranteed=2`, `runqueue_depth=3`, queue_delay above threshold.
+///   `guaranteed=2`, `runqueue_depth=3`, queue-delay pressure, and one dormant
+///   vCPU. Once it receives core 1, it has no remaining dormant headroom.
 /// - BE (vm_id=1): `reserved={4,5,6,7}`, `active=1` on core 4,
 ///   `guaranteed=1`, `runqueue_depth=5`, queue_delay above threshold.
 /// - Free pool = {1, 5}  ← core 1 ∈ LC-reserved; core 5 ∈ BE-reserved.
@@ -385,20 +386,21 @@ fn test_e2e_mixed_priority_reserved_affinity() {
     let orch = Orchestrator::new(cfg_no_cooldown());
     orch.set_free_pool([1usize, 5]);
 
-    // LC: 1 active vCPU on its first reserved core (0), dormant vCPUs 1-3.
-    let mut lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    // LC: 1 active vCPU on its first reserved core (0), one dormant vCPU.
+    // This lets LC consume its own reserved core 1, then leaves no LC dormant
+    // headroom so BE's reserved core 5 can be tested independently.
+    let lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 2,
         },
-        4, // num_vcpus
-        vec![active(0, 0, 50_000, 3), dormant(1), dormant(2), dormant(3)],
+        2, // num_vcpus
+        vec![active(0, 0, 50_000, 3), dormant(1)],
     );
-    lc_vm.is_warming_up = true;
 
     // BE: 1 active vCPU on its first reserved core (4), dormant vCPUs 1-3.
-    let mut be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+    let be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
@@ -407,7 +409,6 @@ fn test_e2e_mixed_priority_reserved_affinity() {
         4, // num_vcpus
         vec![active(0, 4, 50_000, 5), dormant(1), dormant(2), dormant(3)],
     );
-    be_vm.is_warming_up = true;
 
     let lc_reserved = reserved(&[0, 1, 2, 3]);
     let be_reserved = reserved(&[4, 5, 6, 7]);
