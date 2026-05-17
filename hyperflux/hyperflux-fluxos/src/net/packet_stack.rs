@@ -38,6 +38,7 @@ const TCP_TIME_WAIT_US: u64 = 2_000_000;
 const TCP_CLOSED_REAP_US: u64 = 250_000;
 const TCP_FAST_RETRANSMIT_THRESH: u8 = 3;
 const TCP_OOO_MAX_CHUNKS: usize = 2048;
+const TCP_RX_INLINE_CAP: usize = 256;
 const ARP_RETRY_US: u64 = 200_000;
 
 #[derive(Clone, Copy)]
@@ -168,8 +169,39 @@ enum TcpState {
 
 #[derive(Debug)]
 struct RxChunk {
-    data: Vec<u8>,
+    data: RxChunkData,
     offset: usize,
+}
+
+#[derive(Debug)]
+enum RxChunkData {
+    Inline {
+        len: usize,
+        bytes: [u8; TCP_RX_INLINE_CAP],
+    },
+    Heap(Vec<u8>),
+}
+
+impl RxChunkData {
+    fn from_slice(data: &[u8]) -> Self {
+        if data.len() <= TCP_RX_INLINE_CAP {
+            let mut bytes = [0u8; TCP_RX_INLINE_CAP];
+            bytes[..data.len()].copy_from_slice(data);
+            Self::Inline {
+                len: data.len(),
+                bytes,
+            }
+        } else {
+            Self::Heap(data.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..*len],
+            Self::Heap(data) => data.as_slice(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -210,6 +242,8 @@ struct TcpConn {
     snd_wl1: u32,
     snd_wl2: u32,
     rcv_nxt: u32,
+    tx_last_ack: u32,
+    tx_last_win: usize,
     remote_window: usize,
     snd_wscale: u8,
     rcv_wscale: u8,
@@ -303,6 +337,7 @@ pub(crate) struct FluxTcpStack {
     flows: BTreeMap<FlowKey, u32>,
     arp: BTreeMap<u32, MacAddr>,
     pending_tx: VecDeque<Vec<u8>>,
+    timer_scan_ids: Vec<u32>,
     next_listener_id: u32,
     next_conn_id: u32,
     next_iss: u32,
@@ -322,6 +357,7 @@ impl FluxTcpStack {
             flows: BTreeMap::new(),
             arp: BTreeMap::new(),
             pending_tx: VecDeque::new(),
+            timer_scan_ids: Vec::new(),
             next_listener_id: 1,
             next_conn_id: 1,
             tx_full: false,
@@ -415,6 +451,8 @@ impl FluxTcpStack {
             snd_wl1: 0,
             snd_wl2: iss,
             rcv_nxt: 0,
+            tx_last_ack: 0,
+            tx_last_win: 0,
             remote_window: u16::MAX as usize,
             snd_wscale: 0,
             rcv_wscale: tcp_scale_window(TCP_RECV_WINDOW),
@@ -544,23 +582,26 @@ impl FluxTcpStack {
             let Some(front) = conn.rxq.front_mut() else {
                 break;
             };
-            let available = front.data.len().saturating_sub(front.offset);
+            let chunk = front.data.as_slice();
+            let chunk_len = chunk.len();
+            let available = chunk_len.saturating_sub(front.offset);
             if available == 0 {
                 conn.rxq.pop_front();
                 continue;
             }
             let take = (buf.len() - copied).min(available);
-            buf[copied..copied + take]
-                .copy_from_slice(&front.data[front.offset..front.offset + take]);
+            buf[copied..copied + take].copy_from_slice(&chunk[front.offset..front.offset + take]);
             front.offset += take;
             copied += take;
             conn.rx_bytes = conn.rx_bytes.saturating_sub(take);
-            if front.offset == front.data.len() {
+            if front.offset == chunk_len {
                 conn.rxq.pop_front();
             }
         }
         if copied != 0 {
-            self.send_control(&mut conn, TCP_ACK, None, now_us);
+            if should_send_window_update_ack(&conn) {
+                self.send_control(&mut conn, TCP_ACK, None, now_us);
+            }
         }
         self.conns.insert(conn_id, conn);
         Ok(Some(copied))
@@ -602,8 +643,10 @@ impl FluxTcpStack {
 
     pub(crate) fn poll_timers(&mut self, now_us: u64) -> bool {
         let mut made_progress = false;
-        let ids: Vec<u32> = self.conns.keys().copied().collect();
-        for conn_id in ids {
+        self.timer_scan_ids.clear();
+        self.timer_scan_ids.extend(self.conns.keys().copied());
+        for idx in 0..self.timer_scan_ids.len() {
+            let conn_id = self.timer_scan_ids[idx];
             let Some(mut conn) = self.conns.remove(&conn_id) else {
                 continue;
             };
@@ -633,6 +676,7 @@ impl FluxTcpStack {
                     TCP_ACK,
                     &[],
                 );
+                note_ack_advertised(&mut conn);
                 conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
                 made_progress = true;
             }
@@ -648,6 +692,7 @@ impl FluxTcpStack {
             }
             for (seq, flags, payload) in retransmit {
                 self.queue_tcp_frame(&conn, seq, conn.rcv_nxt, flags | TCP_ACK, &payload);
+                note_ack_advertised(&mut conn);
                 made_progress = true;
             }
 
@@ -833,6 +878,8 @@ impl FluxTcpStack {
             snd_wl1: view.tcp.seq,
             snd_wl2: iss,
             rcv_nxt: view.tcp.seq.wrapping_add(1),
+            tx_last_ack: 0,
+            tx_last_win: 0,
             remote_window: (view.tcp.window as usize) << snd_wscale,
             snd_wscale,
             rcv_wscale,
@@ -1058,6 +1105,7 @@ impl FluxTcpStack {
         let seq = conn.snd_nxt;
         conn.snd_nxt = conn.snd_nxt.wrapping_add(payload.len() as u32);
         self.queue_tcp_frame(conn, seq, conn.rcv_nxt, TCP_ACK | TCP_PSH, &payload);
+        note_ack_advertised(conn);
         conn.unacked.push_back(TxSegment {
             seq,
             len: payload.len(),
@@ -1070,6 +1118,9 @@ impl FluxTcpStack {
     fn send_control(&mut self, conn: &mut TcpConn, flags: u16, _mss: Option<usize>, now_us: u64) {
         let seq = conn.snd_nxt;
         self.queue_tcp_frame(conn, seq, conn.rcv_nxt, flags, &[]);
+        if flags & TCP_ACK != 0 {
+            note_ack_advertised(conn);
+        }
         if flags & (TCP_SYN | TCP_FIN) != 0 {
             conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
             conn.unacked.push_back(TxSegment {
@@ -1280,6 +1331,7 @@ impl FluxTcpStack {
                 });
                 if let Some((seq, flags, payload)) = retransmit {
                     self.queue_tcp_frame(conn, seq, conn.rcv_nxt, flags | TCP_ACK, &payload);
+                    note_ack_advertised(conn);
                 }
             }
         } else {
@@ -1369,6 +1421,24 @@ fn tcp_scale_window(mut max_window: usize) -> u8 {
 
 fn normalize_mss(peer_mss: usize, local_mss: usize) -> usize {
     peer_mss.clamp(TCP_MIN_MSS, local_mss)
+}
+
+fn note_ack_advertised(conn: &mut TcpConn) {
+    conn.tx_last_ack = conn.rcv_nxt;
+    conn.tx_last_win = conn.receive_room();
+    conn.delayed_ack_deadline_us = 0;
+    conn.delayed_ack_count = 0;
+}
+
+fn should_send_window_update_ack(conn: &TcpConn) -> bool {
+    let current_edge = conn
+        .rcv_nxt
+        .wrapping_add(conn.receive_room().min(u32::MAX as usize) as u32);
+    let previous_edge = conn
+        .tx_last_ack
+        .wrapping_add(conn.tx_last_win.min(u32::MAX as usize) as u32);
+    let threshold_edge = previous_edge.wrapping_add((TCP_RECV_WINDOW / 4) as u32);
+    seq_gte(current_edge, threshold_edge)
 }
 
 fn tcp_segment_len(flags: u16, payload_len: usize) -> usize {
@@ -1473,7 +1543,7 @@ fn append_rx_data(conn: &mut TcpConn, data: &[u8]) -> usize {
         return 0;
     }
     conn.rxq.push_back(RxChunk {
-        data: data[..take].to_vec(),
+        data: RxChunkData::from_slice(&data[..take]),
         offset: 0,
     });
     conn.rx_bytes += take;
@@ -1702,6 +1772,10 @@ fn seq_before(a: u32, b: u32) -> bool {
 
 fn seq_lte(a: u32, b: u32) -> bool {
     !seq_after(a, b)
+}
+
+fn seq_gte(a: u32, b: u32) -> bool {
+    !seq_before(a, b)
 }
 
 fn tcp_checksum(src_ip: u32, dst_ip: u32, tcp_segment: &[u8]) -> u16 {
@@ -2015,6 +2089,43 @@ mod tests {
         let ack_view = parse_tcp_packet(&ack).expect("parse ACK");
         assert_eq!(ack_view.tcp.flags & TCP_ACK, TCP_ACK);
         assert_eq!(ack_view.tcp.ack, CLIENT_ISN + 5);
+    }
+
+    #[test]
+    fn read_does_not_ack_small_request_when_response_can_piggyback() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        stack.pending_tx.clear();
+
+        let request = b"GET / HTTP/1.1\r\n\r\n";
+        let data = tcp_test_frame(
+            CLIENT_ISN + 1,
+            server_next,
+            TCP_ACK | TCP_PSH,
+            request,
+            None,
+        );
+        assert!(stack.process_frame(&data, 30));
+        assert!(stack.pending_tx.is_empty());
+        assert_eq!(stack.next_timer_delay_us(30), Some(TCP_ACK_DELAY_US));
+
+        let mut out = [0u8; 64];
+        let read = stack.try_recv(conn, &mut out, 40).unwrap().unwrap();
+        assert_eq!(&out[..read], request);
+        assert!(stack.pending_tx.is_empty());
+        assert_eq!(stack.next_timer_delay_us(40), Some(TCP_ACK_DELAY_US - 10));
+
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+        assert_eq!(
+            stack.try_send(conn, response, 45).unwrap().unwrap(),
+            response.len()
+        );
+        let reply = stack.pending_tx.pop_front().expect("response emitted");
+        let reply_view = parse_tcp_packet(&reply).expect("parse response");
+        assert_eq!(reply_view.tcp.flags & TCP_ACK, TCP_ACK);
+        assert_eq!(reply_view.tcp.ack, CLIENT_ISN + 1 + request.len() as u32);
+        assert_eq!(reply_view.payload_len, response.len());
+        assert_eq!(stack.next_timer_delay_us(45), Some(TCP_RETRANSMIT_US));
     }
 
     #[test]

@@ -588,6 +588,8 @@ struct PacketShard {
     stack: FluxTcpStack,
     streams: BTreeMap<u32, PacketStreamState>,
     listeners: BTreeMap<u32, PacketListener>,
+    stream_scan_ids: Vec<u32>,
+    listener_scan_ids: Vec<u32>,
     next_ephemeral_port: u16,
 }
 
@@ -607,6 +609,8 @@ impl PacketShard {
             }),
             streams: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            stream_scan_ids: Vec::new(),
+            listener_scan_ids: Vec::new(),
             next_ephemeral_port: 49152u16.saturating_add(shard_id as u16),
         }
     }
@@ -647,8 +651,10 @@ impl PacketShard {
             profile_inc!(poll_budget_exhausted);
         }
         let mut signals = PacketDeferredSignals::default();
-        self.signal_readiness(&mut signals);
-        self.signal_listener_accepts(&mut signals);
+        if made_progress {
+            self.signal_readiness(&mut signals);
+            self.signal_listener_accepts(&mut signals);
+        }
         self.refresh_timer_deadline();
         PacketPollReport {
             outcome: PacketPollOutcome {
@@ -696,8 +702,10 @@ impl PacketShard {
     }
 
     fn signal_readiness(&mut self, signals: &mut PacketDeferredSignals) {
-        let stream_ids: Vec<_> = self.streams.keys().copied().collect();
-        for stream_id in stream_ids {
+        self.stream_scan_ids.clear();
+        self.stream_scan_ids.extend(self.streams.keys().copied());
+        for idx in 0..self.stream_scan_ids.len() {
+            let stream_id = self.stream_scan_ids[idx];
             let Some((previous, waiters)) = self
                 .streams
                 .get(&stream_id)
@@ -728,8 +736,11 @@ impl PacketShard {
     }
 
     fn signal_listener_accepts(&mut self, signals: &mut PacketDeferredSignals) {
-        let listener_ids: Vec<_> = self.listeners.keys().copied().collect();
-        for listener_id in listener_ids {
+        self.listener_scan_ids.clear();
+        self.listener_scan_ids
+            .extend(self.listeners.keys().copied());
+        for idx in 0..self.listener_scan_ids.len() {
+            let listener_id = self.listener_scan_ids[idx];
             let ready = self.stack.listener_has_accepted(listener_id);
             let Some(listener) = self.listeners.get_mut(&listener_id) else {
                 continue;
