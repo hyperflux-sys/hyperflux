@@ -72,6 +72,11 @@ pub struct VmConfig {
     /// is surfaced early instead of silently clamped.
     #[serde(default)]
     pub guaranteed_cores: Option<usize>,
+    /// Guest resident-vCPU floor for voluntary idle yield. This is separate
+    /// from host-side `guaranteed_cores`: forced park/preemption can still
+    /// reclaim cores, but idle LC servers can keep a warm executor floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spinning_vcpus: Option<usize>,
     /// Optional import path for a HyperFlux VM TOML. This is an escape
     /// hatch for ad hoc runs; canonical scenarios should prefer the
     /// explicit VM-level fields below so the benchmark manifest shows the
@@ -157,6 +162,20 @@ pub enum WorkloadKind {
         #[serde(default = "default_memcached_seed")]
         seed: u64,
     },
+    WebserverLc {
+        #[serde(default)]
+        endpoint: WebserverEndpoint,
+        #[serde(default = "default_webserver_compute_iters")]
+        compute_iters: u32,
+        #[serde(default = "default_webserver_load")]
+        load: LoadShape,
+        #[serde(default = "default_webserver_wrk_threads")]
+        wrk_threads: u32,
+        #[serde(default = "default_webserver_connections")]
+        connections: u32,
+        #[serde(default)]
+        warmup_seconds: u64,
+    },
     AdversarialDonor {
         variant: AdversarialVariant,
     },
@@ -201,6 +220,25 @@ fn default_memcached_seed() -> u64 {
 }
 
 fn default_memcached_load() -> LoadShape {
+    LoadShape::Poisson {
+        mean_qps: 10_000.0,
+        seed: 1,
+    }
+}
+
+fn default_webserver_compute_iters() -> u32 {
+    webserver_common::DEFAULT_COMPUTE_ITERS
+}
+
+fn default_webserver_wrk_threads() -> u32 {
+    4
+}
+
+fn default_webserver_connections() -> u32 {
+    64
+}
+
+fn default_webserver_load() -> LoadShape {
     LoadShape::Poisson {
         mean_qps: 10_000.0,
         seed: 1,
@@ -283,6 +321,38 @@ impl MemcachedProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WebserverEndpoint {
+    Plaintext,
+    Json,
+    #[default]
+    Compute,
+    Healthz,
+}
+
+impl WebserverEndpoint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plaintext => "plaintext",
+            Self::Json => "json",
+            Self::Compute => "compute",
+            Self::Healthz => "healthz",
+        }
+    }
+
+    pub fn to_common(self, compute_iters: u32) -> webserver_common::Endpoint {
+        match self {
+            Self::Plaintext => webserver_common::Endpoint::Plaintext,
+            Self::Json => webserver_common::Endpoint::Json,
+            Self::Compute => webserver_common::Endpoint::Compute {
+                iters: compute_iters,
+            },
+            Self::Healthz => webserver_common::Endpoint::Health,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AdversarialVariant {
@@ -347,7 +417,8 @@ impl Scenario {
             .iter()
             .find_map(|vm| match &vm.workload {
                 WorkloadKind::LcMicroservice { load, .. }
-                | WorkloadKind::MemcachedLc { load, .. } => {
+                | WorkloadKind::MemcachedLc { load, .. }
+                | WorkloadKind::WebserverLc { load, .. } => {
                     Some(load.effective_phase_plan(self.duration_s))
                 }
                 _ => None,
@@ -832,15 +903,17 @@ impl Scenario {
                     });
                 }
             }
-            if matches!(vm.workload, WorkloadKind::MemcachedLc { .. })
-                && vm.hyperflux_config.is_none()
+            if matches!(
+                vm.workload,
+                WorkloadKind::MemcachedLc { .. } | WorkloadKind::WebserverLc { .. }
+            ) && vm.hyperflux_config.is_none()
                 && vm.guest_elf.is_none()
                 && vm.guest_elf_by_lc_pattern.is_empty()
             {
                 return Err(ScenarioError::Validation {
                     key: format!("vms[id={}].guest_elf", vm.id),
                     reason:
-                        "memcached_lc requires a VM-level guest_elf, guest_elf_by_lc_pattern, or hyperflux_config"
+                        "memcached_lc/webserver_lc requires a VM-level guest_elf, guest_elf_by_lc_pattern, or hyperflux_config"
                             .into(),
                 });
             }
@@ -854,7 +927,9 @@ impl Scenario {
             .filter(|v| {
                 matches!(
                     v.workload,
-                    WorkloadKind::LcMicroservice { .. } | WorkloadKind::MemcachedLc { .. }
+                    WorkloadKind::LcMicroservice { .. }
+                        | WorkloadKind::MemcachedLc { .. }
+                        | WorkloadKind::WebserverLc { .. }
                 )
             })
             .count();
@@ -862,7 +937,7 @@ impl Scenario {
             return Err(ScenarioError::Validation {
                 key: "vms[*].workload".into(),
                 reason: format!(
-                    "expected exactly 1 LC VM (lc_microservice or memcached_lc), found {} (single-LC analysis)",
+                    "expected exactly 1 LC VM (lc_microservice, memcached_lc, or webserver_lc), found {} (single-LC analysis)",
                     lc_count
                 ),
             });
@@ -983,6 +1058,33 @@ impl Scenario {
                     }
                     validate_load_shape(&vm.id, load, self.duration_s)?;
                 }
+                WorkloadKind::WebserverLc {
+                    compute_iters,
+                    load,
+                    wrk_threads,
+                    connections,
+                    ..
+                } => {
+                    if *compute_iters == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].compute_iters", vm.id),
+                            reason: "webserver_lc compute_iters must be > 0".into(),
+                        });
+                    }
+                    if *wrk_threads == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].wrk_threads", vm.id),
+                            reason: "webserver_lc wrk_threads must be > 0".into(),
+                        });
+                    }
+                    if *connections == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].connections", vm.id),
+                            reason: "webserver_lc connections must be > 0".into(),
+                        });
+                    }
+                    validate_load_shape(&vm.id, load, self.duration_s)?;
+                }
                 WorkloadKind::AdversarialDonor { .. } => {}
             }
         }
@@ -999,6 +1101,17 @@ impl Scenario {
                         reason: format!(
                             "guaranteed_cores ({}) exceeds vcpus_max ({})",
                             g, vm.vcpus_max
+                        ),
+                    });
+                }
+            }
+            if let Some(spin) = vm.spinning_vcpus {
+                if spin > vm.vcpus_max {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].spinning_vcpus", vm.id),
+                        reason: format!(
+                            "spinning_vcpus ({}) exceeds vcpus_max ({})",
+                            spin, vm.vcpus_max
                         ),
                     });
                 }
@@ -1050,6 +1163,8 @@ mod tests {
         include_str!("../colocation-canonical-short-query_large_phase_pattern_c.json");
     const MEMCACHED_SHORT: &str = include_str!("../memcached-canonical-short.json");
     const MEMCACHED_CANONICAL: &str = include_str!("../memcached-canonical.json");
+    const WEBSERVER_SHORT: &str = include_str!("../webserver-canonical-short.json");
+    const WEBSERVER_CANONICAL: &str = include_str!("../webserver-canonical.json");
 
     #[test]
     fn canonical_parses() {
@@ -1256,6 +1371,35 @@ mod tests {
                 _ => panic!("lc VM must be memcached_lc"),
             }
             assert_eq!(s.effective_phase_plan().phases[1].name, "burst");
+        }
+    }
+
+    #[test]
+    fn webserver_scenario_files_parse() {
+        for (raw, name, duration) in [
+            (WEBSERVER_SHORT, "webserver-canonical-short", 30),
+            (WEBSERVER_CANONICAL, "webserver-canonical", 120),
+        ] {
+            let s: Scenario = serde_json::from_str(raw).expect("webserver JSON must parse");
+            s.validate().expect("webserver scenario must validate");
+            assert_eq!(s.name, name);
+            assert_eq!(s.duration_s, duration);
+            let lc = s.vms.iter().find(|v| v.id == "lc").expect("lc VM");
+            match &lc.workload {
+                WorkloadKind::WebserverLc {
+                    endpoint,
+                    compute_iters,
+                    wrk_threads,
+                    connections,
+                    ..
+                } => {
+                    assert_eq!(*endpoint, WebserverEndpoint::Compute);
+                    assert_eq!(*compute_iters, webserver_common::DEFAULT_COMPUTE_ITERS);
+                    assert_eq!(*wrk_threads, 4);
+                    assert_eq!(*connections, 64);
+                }
+                _ => panic!("lc VM must be webserver_lc"),
+            }
         }
     }
 

@@ -60,3 +60,5 @@ eval-lc-common = { path = "../lc-common" }
 tpch-dataset-gen = { path = "../tpch" }
 eval-memcached = { path = "../memcached" }
 memcached-common = { path = "../../hyperflux/apps/memcached_hyperflux/memcached-common" }
+eval-webserver = { path = "../webserver" }
+webserver-common = { path = "../../hyperflux/apps/webserver/webserver-common" }

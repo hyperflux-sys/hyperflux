@@ -12,7 +12,7 @@
 # networking harness.
 #
 # Usage:
-#   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full]
+#   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full|webserver-short|webserver-full]
 #
 #     short — runs eval/scenarios/colocation-canonical-short.json
 #             (4 × 30 s = ~3–4 min, used for smoke + acceptance)
@@ -28,6 +28,10 @@
 #             (4 × 30 s = ~3–4 min, HyperFlux-native memcached LC smoke)
 #     memcached-full — runs eval/scenarios/memcached-canonical.json
 #             (4 × 120 s = ~10–12 min, HyperFlux-native memcached LC gate)
+#     webserver-short — runs eval/scenarios/webserver-canonical-short.json
+#             (4 × 30 s = ~3–4 min, HyperFlux-native HTTP/1.1 LC smoke)
+#     webserver-full — runs eval/scenarios/webserver-canonical.json
+#             (4 × 120 s = ~10–12 min, HyperFlux-native HTTP/1.1 LC gate)
 #
 # Optional:
 #   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-scenario.sh large-phase-query
@@ -145,8 +149,18 @@ case "$VARIANT" in
     SCENARIO_NAME="memcached-canonical"
     TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
     ;;
+  webserver-short)
+    CONFIG="eval/scenarios/webserver-canonical-short.json"
+    SCENARIO_NAME="webserver-canonical-short"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    ;;
+  webserver-full)
+    CONFIG="eval/scenarios/webserver-canonical.json"
+    SCENARIO_NAME="webserver-canonical"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
+    ;;
   *)
-    echo "${LOG_PREFIX} usage: $0 [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full]" >&2
+    echo "${LOG_PREFIX} usage: $0 [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full|webserver-short|webserver-full]" >&2
     exit 2
     ;;
 esac
@@ -228,6 +242,10 @@ COLOCATION_HOST_CORES_RESOLVED=""
 
 PKG_CONFIG_PATH_FOR_DPDK=""
 DPDK_LIB_DIR=""
+NEEDS_WEBSERVER_GUEST=0
+if [[ -r "$CONFIG" ]] && grep -q '"workload"[[:space:]]*:[[:space:]]*"webserver_lc"' "$CONFIG"; then
+  NEEDS_WEBSERVER_GUEST=1
+fi
 
 run_root() {
   if [[ "${EUID}" -eq 0 ]]; then
@@ -773,6 +791,7 @@ snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
 tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
 kflux_test_mode=${COLOCATION_KFLUX_TEST_MODE}
 guest_env_override=${COLOCATION_GUEST_ENV:-}
+needs_webserver_guest=${NEEDS_WEBSERVER_GUEST}
 EOF
 fi
 
@@ -826,6 +845,14 @@ echo "[colocation-scenario] building selected TPC-H Q1 guest ELF ($TPCH_Q1_CONTI
 echo "[colocation-scenario] building HyperFlux-native memcached guest ELF..."
 cargo build --manifest-path hyperflux/apps/memcached_hyperflux/Cargo.toml \
   -p memcached-hyperflux --release --target x86_64-unknown-none >/dev/null
+
+if [[ "$NEEDS_WEBSERVER_GUEST" == "1" ]]; then
+  echo "[colocation-scenario] building HyperFlux-native webserver guest ELF + wrk2 driver..."
+  ( cd hyperflux/apps/webserver && \
+    cargo build -p webserver-hyperflux --release --target x86_64-unknown-none ) >/dev/null
+  cargo build --manifest-path eval/webserver/Cargo.toml --release >/dev/null
+  eval/webserver/scripts/build-wrk2.sh --build >/dev/null
+fi
 
 if [[ ! -x "$FLUXION_BIN" ]]; then
   echo "[colocation-scenario] ERROR: fluxion binary missing at $FLUXION_BIN" >&2

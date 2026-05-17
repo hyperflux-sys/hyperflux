@@ -1015,12 +1015,14 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
 /// that kind emit. See `eval/scenarios/src/workloads/*.rs` adapters:
 /// - `lc_microservice` emits `lc_a` / `lc_b` / `lc_c` (Pattern A / B / C).
 /// - `memcached_lc` emits `memcached_lc`.
+/// - `webserver_lc` uses wrk2 aggregate histograms and emits no per-request workload metrics.
 /// - `tpch_continuous` emits `q1`, `q6`, …
 /// - `adversarial_donor` emits no workload metrics.
 fn workload_kind_target_prefixes(kind: &str) -> Vec<String> {
     match kind {
         "lc_microservice" => vec!["lc_".into()],
         "memcached_lc" => vec!["memcached_lc".into()],
+        "webserver_lc" => Vec::new(),
         "tpch_continuous" => vec!["q".into()],
         _ => Vec::new(),
     }

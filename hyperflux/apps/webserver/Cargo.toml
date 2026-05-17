@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "webserver-common",
+    "webserver-hyperflux",
+    "webserver-linux",
+]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"

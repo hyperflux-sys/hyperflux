@@ -1,0 +1,16 @@
+[package]
+name = "eval-webserver"
+version = "0.1.0"
+edition = "2024"
+description = "wrk2-backed driver for the shared HyperFlux HTTP LC workload"
+
+[lib]
+name = "eval_webserver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "webserver-wrk2-driver"
+path = "src/bin/webserver-wrk2-driver.rs"
+
+[dependencies]
+webserver-common = { path = "../../hyperflux/apps/webserver/webserver-common" }

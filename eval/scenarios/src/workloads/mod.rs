@@ -139,6 +139,7 @@ pub mod lc;
 pub mod memcached;
 pub mod noop;
 pub mod tpch;
+pub mod webserver;
 
 /// Implemented by per-workload adapters under
 /// `eval/scenarios/src/workloads/`. Each adapter owns the
@@ -412,6 +413,10 @@ impl WorkloadFactory for DefaultFactory {
             }
             WorkloadKind::MemcachedLc { .. } => {
                 let adapter = memcached::MemcachedWorkload::from_vm(vm)?;
+                Ok(Box::new(adapter))
+            }
+            WorkloadKind::WebserverLc { .. } => {
+                let adapter = webserver::WebserverWorkload::from_vm(vm)?;
                 Ok(Box::new(adapter))
             }
             WorkloadKind::AdversarialDonor { variant } => {

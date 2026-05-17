@@ -33,6 +33,9 @@ wrong mode.
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
 | [`thread-spawn/`](thread-spawn/README.md) | Canonical thread-spawn latency suite: pthread, Go, Tokio, and HyperFlux uThread spawn |
 | [`memcached-hyperflux-local-switch/`](memcached-hyperflux-local-switch/README.md) | Two-VM HyperFlux memcached latency with guest loadgen traffic over Packet same-host switching |
+| `webserver-linux/` | Direct Linux baseline for the shared minimal HTTP/1.1 LC workload, driven by host wrk2 |
+| `webserver-hyperflux/` | HyperFlux-native minimal HTTP/1.1 LC workload over Packet AF_PACKET, driven by host wrk2 |
+| `fc-webserver/` | Firecracker VM baseline running the same Linux webserver binary, driven by host wrk2 |
 
 ## Thread-spawn comparator units
 

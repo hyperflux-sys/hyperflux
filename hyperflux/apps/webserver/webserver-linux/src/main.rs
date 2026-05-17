@@ -1,0 +1,145 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+
+use webserver_common::{
+    RunConfig, build_error_response, build_response, find_header_end, parse_request, parse_run_cfg,
+};
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("webserver-linux: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn real_main() -> Result<(), String> {
+    let mut cfg = RunConfig::default();
+    let mut bind_addr = "0.0.0.0".to_string();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_help();
+                return Ok(());
+            }
+            "--addr" => bind_addr = next_value(&mut args, "--addr")?,
+            "--port" => cfg.port = parse_value(&mut args, "--port")?,
+            "--max-connections" => {
+                cfg.max_connections = parse_value(&mut args, "--max-connections")?
+            }
+            "--default-compute-iters" => {
+                cfg.default_compute_iters = parse_value(&mut args, "--default-compute-iters")?
+            }
+            "--max-header-bytes" => {
+                cfg.max_header_bytes = parse_value(&mut args, "--max-header-bytes")?
+            }
+            "--config" => {
+                let path = next_value(&mut args, "--config")?;
+                let bytes =
+                    std::fs::read(&path).map_err(|e| format!("read config {path} failed: {e}"))?;
+                cfg = parse_run_cfg(&bytes).map_err(|e| format!("parse config {path}: {e}"))?;
+            }
+            other => return Err(format!("unknown argument {other}; use --help")),
+        }
+    }
+
+    let listener = TcpListener::bind((bind_addr.as_str(), cfg.port))
+        .map_err(|e| format!("bind {}:{} failed: {e}", bind_addr, cfg.port))?;
+    eprintln!(
+        "webserver-linux: listening {}:{} max_connections={} default_compute_iters={}",
+        bind_addr, cfg.port, cfg.max_connections, cfg.default_compute_iters
+    );
+    let cfg = Arc::new(cfg);
+    let mut handles = Vec::new();
+    for stream in listener.incoming().take(cfg.max_connections) {
+        let stream = stream.map_err(|e| format!("accept failed: {e}"))?;
+        let cfg_for_conn = cfg.clone();
+        handles.push(thread::spawn(move || {
+            let _ = serve_connection(stream, *cfg_for_conn);
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+fn serve_connection(mut stream: TcpStream, cfg: RunConfig) -> Result<(), String> {
+    loop {
+        let Some(header) = read_request_header(&mut stream, cfg.max_header_bytes)? else {
+            return Ok(());
+        };
+        match parse_request(&header, cfg) {
+            Ok(request) => {
+                let response = build_response(request.endpoint, request.keep_alive);
+                stream
+                    .write_all(&response)
+                    .map_err(|e| format!("send response failed: {e}"))?;
+                if !request.keep_alive {
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                let response = build_error_response(error.status(), false);
+                let _ = stream.write_all(&response);
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn read_request_header(
+    stream: &mut TcpStream,
+    max_header_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut header = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if header.len() >= max_header_bytes {
+            return Ok(None);
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("read request failed: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        header.extend_from_slice(&chunk[..n]);
+        if let Some(end) = find_header_end(&header) {
+            header.truncate(end);
+            return Ok(Some(header));
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "Usage: webserver-linux [OPTIONS]\n\
+         \n\
+         Options:\n\
+           --addr ADDR                  bind address [default: 0.0.0.0]\n\
+           --port PORT                  listen port [default: 8080]\n\
+           --max-connections N          accepted connection cap [default: 4096]\n\
+           --default-compute-iters N    /compute default iterations [default: 32000]\n\
+           --max-header-bytes N         request header cap [default: 8192]\n\
+           --config PATH                key=value run.cfg; overrides prior options"
+    );
+}
+
+fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_value<T>(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let value = next_value(args, flag)?;
+    value
+        .parse::<T>()
+        .map_err(|e| format!("invalid {flag} value {value}: {e}"))
+}

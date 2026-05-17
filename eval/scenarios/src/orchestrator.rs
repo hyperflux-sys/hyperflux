@@ -973,6 +973,7 @@ struct HyperfluxVmBootConfig {
     max_cores: usize,
     memory_mb: usize,
     guaranteed_cores: usize,
+    spinning_vcpus: usize,
     priority: Option<String>,
     elf_path: PathBuf,
     attached_dirs: Vec<AttachedDirSpec>,
@@ -988,6 +989,8 @@ struct HyperfluxVmToml {
     priority: Option<String>,
     #[serde(default)]
     guaranteed_cores: usize,
+    #[serde(default)]
+    spinning_vcpus: usize,
     #[serde(default)]
     attached_dirs: Vec<HyperfluxAttachedDirToml>,
     #[serde(default)]
@@ -1113,6 +1116,7 @@ fn load_hyperflux_vm_config(path: &Path) -> Result<HyperfluxVmBootConfig, Orches
         max_cores: raw.max_cores,
         memory_mb: raw.memory,
         guaranteed_cores: raw.guaranteed_cores,
+        spinning_vcpus: raw.spinning_vcpus,
         priority: raw.priority,
         elf_path: resolve_config_relative_path(&base_dir, &raw.elf),
         attached_dirs,
@@ -1147,6 +1151,15 @@ fn validate_vm_matches_imported_boot_config(
             expected_guaranteed,
             boot.source.display(),
             boot.guaranteed_cores
+        ));
+    }
+    let expected_spinning = effective_spinning_vcpus(vm);
+    if expected_spinning != boot.spinning_vcpus {
+        mismatches.push(format!(
+            "spinning_vcpus={} but {} has spinning_vcpus={}",
+            expected_spinning,
+            boot.source.display(),
+            boot.spinning_vcpus
         ));
     }
     if let Some(priority) = &boot.priority {
@@ -1200,6 +1213,10 @@ fn effective_guaranteed_cores(vm: &VmConfig) -> usize {
         VmRole::LatencyCritical => vm.vcpus_max,
         VmRole::BestEffort => 0,
     })
+}
+
+fn effective_spinning_vcpus(vm: &VmConfig) -> usize {
+    vm.spinning_vcpus.unwrap_or(0)
 }
 
 fn parse_guest_env_override(raw: &str) -> Result<BTreeMap<String, String>, OrchestratorError> {
@@ -1415,7 +1432,7 @@ fn maybe_create_and_boot(
         memory_mb,
         priority,
         guaranteed_cores,
-        spinning_vcpus: 0,
+        spinning_vcpus: effective_spinning_vcpus(vm),
         allowed_cores: None,
         net: packet_assignment.map(|assignment| {
             HostVmNetConfig::packet(
@@ -2015,6 +2032,7 @@ fn workload_kind_str(wk: &WorkloadKind) -> &'static str {
         WorkloadKind::LcMicroservice { .. } => "lc_microservice",
         WorkloadKind::TpchContinuous { .. } => "tpch_continuous",
         WorkloadKind::MemcachedLc { .. } => "memcached_lc",
+        WorkloadKind::WebserverLc { .. } => "webserver_lc",
         WorkloadKind::AdversarialDonor { .. } => "adversarial_donor",
     }
 }

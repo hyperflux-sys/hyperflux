@@ -1,0 +1,13 @@
+[package]
+name = "webserver-hyperflux"
+version = "0.1.0"
+edition = "2024"
+description = "FluxOS-native HTTP LC benchmark server"
+
+[[bin]]
+name = "webserver_hyperflux"
+path = "src/main.rs"
+
+[dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos" }
+webserver-common = { path = "../webserver-common" }

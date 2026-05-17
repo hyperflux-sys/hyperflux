@@ -1,0 +1,9 @@
+[package]
+name = "webserver-common"
+version = "0.1.0"
+edition = "2024"
+description = "Shared no_std HTTP workload semantics for HyperFlux webserver benchmarks"
+
+[lib]
+name = "webserver_common"
+path = "src/lib.rs"

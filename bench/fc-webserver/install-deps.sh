@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Dependency checker/installer for the Firecracker shared webserver baseline.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+MODE="check"
+
+usage() {
+  cat <<'EOF'
+Usage: bench/fc-webserver/install-deps.sh [--check|--install]
+
+Checks or installs host dependencies for the Firecracker shared webserver
+baseline. The installer currently supports apt-get based Ubuntu/Debian hosts.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) MODE="check"; shift ;;
+    --install) MODE="install"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "[fc-webserver][deps] ERROR: unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+
+SUDO=()
+if [[ "${EUID}" -ne 0 ]]; then
+  SUDO=(sudo)
+fi
+
+run_root() {
+  "${SUDO[@]}" "$@"
+}
+
+if [[ "${MODE}" == "install" ]]; then
+  command -v apt-get >/dev/null 2>&1 || {
+    echo "[fc-webserver][deps] ERROR: --install currently supports apt-get hosts" >&2
+    exit 1
+  }
+  run_root apt-get update
+  run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    build-essential busybox cpio gzip e2fsprogs iproute2 util-linux curl git libc-bin ethtool
+fi
+
+missing=0
+
+check_cmd() {
+  local cmd="$1"
+  local hint="$2"
+  if command -v "${cmd}" >/dev/null 2>&1; then
+    echo "[fc-webserver][deps] ok: ${cmd}"
+  else
+    echo "[fc-webserver][deps] missing: ${cmd} (${hint})" >&2
+    missing=1
+  fi
+}
+
+check_cmd cargo "build webserver and wrk2 driver"
+check_cmd make "build wrk2"
+check_cmd busybox "guest rootfs userspace"
+check_cmd mkfs.ext4 "build ext4 rootfs"
+check_cmd ldd "collect dynamic library dependencies"
+check_cmd ip "create and configure TAP device"
+check_cmd tc "inspect and tune TAP qdisc"
+check_cmd ethtool "inspect and tune TAP offload features"
+check_cmd taskset "pin Firecracker and driver"
+check_cmd timeout "bound TCP readiness probes"
+check_cmd curl "download Firecracker kernel if missing"
+
+FIRECRACKER_BIN="${FIRECRACKER_BIN:-${REPO_ROOT}/bench/firecracker-assets/bin/firecracker}"
+if [[ -x "${FIRECRACKER_BIN}" ]]; then
+  echo "[fc-webserver][deps] ok: Firecracker binary ${FIRECRACKER_BIN}"
+else
+  echo "[fc-webserver][deps] missing: Firecracker binary ${FIRECRACKER_BIN}" >&2
+  echo "[fc-webserver][deps] hint: bench/firecracker-assets/build-firecracker.sh" >&2
+  missing=1
+fi
+
+FIRECRACKER_KERNEL="${FIRECRACKER_KERNEL:-${REPO_ROOT}/bench/firecracker-assets/vmlinux}"
+if [[ -r "${FIRECRACKER_KERNEL}" ]]; then
+  echo "[fc-webserver][deps] ok: Firecracker kernel ${FIRECRACKER_KERNEL}"
+else
+  echo "[fc-webserver][deps] missing: Firecracker kernel ${FIRECRACKER_KERNEL}" >&2
+  echo "[fc-webserver][deps] hint: bench/firecracker-assets/download-kernel.sh" >&2
+  missing=1
+fi
+
+if [[ -r /dev/kvm ]]; then
+  echo "[fc-webserver][deps] ok: /dev/kvm"
+else
+  echo "[fc-webserver][deps] missing: readable /dev/kvm" >&2
+  missing=1
+fi
+
+if [[ "${MODE}" == "install" ]]; then
+  if [[ ! -x "${FIRECRACKER_BIN}" && "${FIRECRACKER_BIN}" == "${REPO_ROOT}/bench/firecracker-assets/bin/firecracker" ]]; then
+    "${REPO_ROOT}/bench/firecracker-assets/build-firecracker.sh"
+  fi
+  if [[ ! -r "${FIRECRACKER_KERNEL}" && "${FIRECRACKER_KERNEL}" == "${REPO_ROOT}/bench/firecracker-assets/vmlinux" ]]; then
+    FIRECRACKER_KERNEL_OUT="${FIRECRACKER_KERNEL}" "${REPO_ROOT}/bench/firecracker-assets/download-kernel.sh"
+  fi
+fi
+
+if [[ "${missing}" -ne 0 ]]; then
+  echo "[fc-webserver][deps] dependency check failed" >&2
+  exit 1
+fi
+
+echo "[fc-webserver][deps] dependency check passed"

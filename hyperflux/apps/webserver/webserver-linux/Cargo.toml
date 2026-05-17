@@ -1,0 +1,12 @@
+[package]
+name = "webserver-linux"
+version = "0.1.0"
+edition = "2024"
+description = "Linux HTTP LC benchmark server using shared HyperFlux webserver semantics"
+
+[[bin]]
+name = "webserver-linux"
+path = "src/main.rs"
+
+[dependencies]
+webserver-common = { path = "../webserver-common" }

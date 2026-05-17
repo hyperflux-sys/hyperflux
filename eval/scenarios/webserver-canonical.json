@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "name": "webserver-canonical",
+  "description": "Full HyperFlux-native HTTP/1.1 LC colocation scenario. 1 webserver LC VM (8 max cores, 4 guaranteed) + 1 TPC-H Q1/Q6 BE VM + 1 adversarial compute-bound donor VM, driven by host-side wrk2 against the shared minimal HTTP workload.",
+  "duration_s": 120,
+  "actuation_mode": "affinity",
+  "lc_pattern": "a",
+  "snapshot_root": "results/webserver-canonical",
+  "vms": [
+    {
+      "id": "lc",
+      "role": "latency_critical",
+      "vcpus_max": 8,
+      "memory_mb": 256,
+      "guaranteed_cores": 4,
+      "spinning_vcpus": 4,
+      "guest_elf": "hyperflux/apps/webserver/target/x86_64-unknown-none/release/webserver_hyperflux",
+      "attached_dirs": [{ "label": "config", "host_path": "configs/webserver/default" }],
+      "workload": "webserver_lc",
+      "endpoint": "compute",
+      "compute_iters": 32000,
+      "wrk_threads": 4,
+      "connections": 64,
+      "warmup_seconds": 0,
+      "load": {
+        "shape": "step_function",
+        "rate_low_qps": 5000,
+        "rate_high_qps": 32000,
+        "t_low_pre_s": 30,
+        "t_burst_s": 20,
+        "t_low_post_s": 30,
+        "t_tail_s": 40,
+        "seed": 1
+      }
+    },
+    {
+      "id": "be",
+      "role": "best_effort",
+      "vcpus_max": 8,
+      "memory_mb": 1024,
+      "guaranteed_cores": 0,
+      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous",
+      "workload": "tpch_continuous",
+      "queries": ["q1", "q6"],
+      "sf": 1.0,
+      "dataset_dir_override": null
+    },
+    {
+      "id": "adv",
+      "role": "best_effort",
+      "vcpus_max": 4,
+      "memory_mb": 32,
+      "guaranteed_cores": 0,
+      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/adversarial_donor_compute",
+      "workload": "adversarial_donor",
+      "variant": "compute_bound"
+    }
+  ],
+  "telemetry": {
+    "file_name": "telemetry.jsonl",
+    "emit_workload_metrics": true,
+    "emit_harvest_events": true
+  }
+}
