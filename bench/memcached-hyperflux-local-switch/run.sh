@@ -258,12 +258,14 @@ generate_configs() {
     die "GUEST_NET_PROFILE=${GUEST_NET_PROFILE} is unsupported; use 0 or 1"
   fi
   if [[ -n "${GUEST_PACKET_SOFTIRQ_WORKERS:-}" ]]; then
+    # Legacy diagnostic knob only. Canonical Packet runs keep softirq workers on.
     case "${GUEST_PACKET_SOFTIRQ_WORKERS}" in
       0|1) guest_env_entries+=("[\"HYPERFLUX_PACKET_SOFTIRQ_WORKERS\", \"${GUEST_PACKET_SOFTIRQ_WORKERS}\"]") ;;
       *) die "GUEST_PACKET_SOFTIRQ_WORKERS=${GUEST_PACKET_SOFTIRQ_WORKERS} is unsupported; use 0 or 1" ;;
     esac
   fi
   if [[ -n "${GUEST_PACKET_APP_MISS_KICKS:-}" ]]; then
+    # Legacy diagnostic knob only. Canonical Packet runs keep app-miss kicks off.
     case "${GUEST_PACKET_APP_MISS_KICKS}" in
       0|1) guest_env_entries+=("[\"HYPERFLUX_PACKET_APP_MISS_KICKS\", \"${GUEST_PACKET_APP_MISS_KICKS}\"]") ;;
       *) die "GUEST_PACKET_APP_MISS_KICKS=${GUEST_PACKET_APP_MISS_KICKS} is unsupported; use 0 or 1" ;;

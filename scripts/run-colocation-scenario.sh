@@ -50,9 +50,9 @@
 #   COLOCATION_GUEST_ENV=HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0 \
 #   COLOCATION_RUN_MATRIX=kflux:a scripts/run-colocation-scenario.sh memcached-short
 #             overlays comma-separated KEY=VALUE guest boot env on every VM.
-#             Scenario JSON `vms[].env` is preferred for canonical,
-#             measurement configurations; this override is for A/B probes such
-#             as comparing against the legacy inline Packet polling fallback.
+#             Packet benchmarks already run with softirq workers enabled and
+#             app-miss kicks disabled; this override is only for legacy
+#             diagnostic A/B probes such as the inline Packet polling fallback.
 #
 #   COLOCATION_HOST_CORES=14-31 scripts/run-colocation-scenario.sh memcached-short
 #             pins host-side helper work such as the scenario runner and client

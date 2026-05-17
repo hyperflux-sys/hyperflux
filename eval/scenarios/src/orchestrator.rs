@@ -174,6 +174,12 @@ const PACKET_WORKLOAD_NETMASK: u32 = 0xffff_ff00;
 const PACKET_WORKLOAD_GATEWAY: u32 = 0;
 const DEFAULT_PACKET_WORKLOAD_BASE_OCTET: u8 = 40;
 const PACKET_WORKLOAD_MIN_MEMORY_MB: usize = 128;
+// Canonical Packet benchmark runtime: softirq workers on, legacy app-miss
+// kicks off. Per-run guest env overlays remain available only for diagnostics.
+const PACKET_CANONICAL_GUEST_ENV: [(&str, &str); 2] = [
+    ("HYPERFLUX_PACKET_SOFTIRQ_WORKERS", "1"),
+    ("HYPERFLUX_PACKET_APP_MISS_KICKS", "0"),
+];
 const SCENARIO_PHASE_ZERO_DELAY: Duration = Duration::from_secs(1);
 const WORKLOAD_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1648,6 +1654,12 @@ fn build_vm_boot_env(
     for (key, value) in runner_guest_env_override()? {
         insert_guest_env(&mut env, key, value, "COLOCATION_GUEST_ENV")?;
     }
+    if packet_assignment.is_some() {
+        for (key, value) in PACKET_CANONICAL_GUEST_ENV {
+            env.entry(key.to_string())
+                .or_insert_with(|| value.to_string());
+        }
+    }
     if packet_profile {
         insert_guest_env(&mut env, "HYPERFLUX_NET_PROFILE", "1", "Packet profile")?;
     }
@@ -2523,6 +2535,32 @@ mod tests {
             .expect_err("automatic packet profile conflict should fail")
             .to_string();
         assert!(err.contains("HYPERFLUX_NET_PROFILE"), "{err}");
+    }
+
+    #[test]
+    fn packet_boot_env_inserts_canonical_progress_knobs() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../webserver-canonical-short.json"))
+                .expect("webserver scenario parses");
+        let lc = scenario.vms.iter().find(|vm| vm.id == "lc").expect("lc VM");
+        let assignment =
+            packet_assignment_for_slot(DEFAULT_PACKET_WORKLOAD_BASE_OCTET, 0).expect("assignment");
+        let env = build_vm_boot_env(lc, Some(&assignment), true).expect("boot env");
+        let env: BTreeMap<_, _> = env.into_iter().collect();
+
+        assert_eq!(
+            env.get("HYPERFLUX_PACKET_SOFTIRQ_WORKERS"),
+            Some(&"1".to_string())
+        );
+        assert_eq!(
+            env.get("HYPERFLUX_PACKET_APP_MISS_KICKS"),
+            Some(&"0".to_string())
+        );
+        assert_eq!(env.get("HYPERFLUX_NET_PROFILE"), Some(&"1".to_string()));
+        assert_eq!(
+            env.get("COLOCATION_PACKET_GUEST_IP"),
+            Some(&"10.77.0.40".to_string())
+        );
     }
 
     #[test]

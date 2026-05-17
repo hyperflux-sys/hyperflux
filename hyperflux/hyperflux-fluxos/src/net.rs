@@ -52,10 +52,13 @@ static NET_MODE: AtomicU8 = AtomicU8::new(NetMode::Disabled as u8);
 /// Packet profiling is opt-in because these counters sit on hot RX/TX paths.
 static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
 
-/// Caladan-style parked Packet softirq worker path. This is the default Packet
-/// progress mechanism; set `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` only for
-/// diagnostics against the legacy inline scheduler-polling fallback.
+/// Caladan-style parked Packet softirq worker path. This is the canonical
+/// Packet progress mechanism for benchmarks; `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0`
+/// is a legacy diagnostic fallback to inline scheduler polling.
 static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
+/// Legacy app-miss worker kick gate. Keep disabled for benchmark runs: host
+/// RX/timer progress plus scheduler-owned softirq workers are the canonical
+/// Caladan-shaped path, while app-miss kicks add redundant wake traffic.
 static PACKET_APP_MISS_KICKS_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 /// Runtime-configured Packet idle-poll window before external-I/O yield.
@@ -2786,7 +2789,7 @@ fn packet_softirq_workers_from_boot_env() -> bool {
 fn packet_app_miss_kicks_from_boot_env() -> bool {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_APP_MISS_KICKS")
         .map(|value| !matches!(value, "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"))
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 fn packet_idle_poll_us_from_boot_env() -> u64 {
