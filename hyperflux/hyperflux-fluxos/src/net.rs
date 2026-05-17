@@ -7,7 +7,7 @@
 //! - one TX descriptor ring backed by fixed packet buffers
 //! - one RX descriptor ring backed by fixed packet buffers
 //!
-//! Packet mode uses smoltcp plus Caladan-style readiness waits: blocking TCP
+//! Packet mode uses a FluxOS-owned Caladan-style TCP/IP stack: blocking TCP
 //! operations park guest uThreads on per-socket events, while `try_*` calls poll
 //! once and return without parking. New benchmark workloads should use Packet.
 
@@ -15,7 +15,6 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr;
@@ -33,16 +32,15 @@ use hyperflux_common::{
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
     packet_default_lane_count, packet_vcpu_owns_logical_lane,
 };
-use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp;
-use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{
-    ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
-    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
-};
 
 use crate::sync::{Condvar, Mutex};
+
+mod packet_stack;
+
+use packet_stack::{
+    ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack,
+    ReadyState as StackReadyState, StackConfig, hash_flow_key, tcp_flow_key,
+};
 
 /// Dynamic net region base address, set once during `init_net`.
 static NET_BASE: AtomicU64 = AtomicU64::new(0);
@@ -223,14 +221,12 @@ struct PacketNetConfig {
 
 struct SharedMemDevice {
     shard_id: usize,
-    mtu: u16,
     direct_rx: bool,
     ingress: VecDeque<Vec<u8>>,
 }
 
-/// A single smoltcp poll can emit limited egress progress. This is the Packet
-/// softirq's only drain bound: one softirq activation drains a shard until
-/// smoltcp reports no work or this batch cap is reached. If work remains, the
+/// Per-shard stack batch cap. One softirq activation drains a shard until the
+/// stack reports no work or this cap is reached. If work remains, the
 /// scheduler/worker re-enters the softirq path instead of spinning inside a
 /// separate time window.
 const PACKET_STACK_POLL_BUDGET: usize = 64;
@@ -246,20 +242,10 @@ const PACKET_IDLE_POLL_US: u64 = 0;
 /// off until benchmark data proves a safe workload-agnostic value.
 const PACKET_RESIDENT_HOLD_US: u64 = 0;
 
-/// smoltcp uses this value to cap TCP advertised windows. Advertising one
-/// packet made bulk transfers run as one-MSS-per-wake despite a 256-slot ring.
-const PACKET_DEVICE_MAX_BURST: usize = (NET_DESC_RING_LEN as usize) / 2;
-
-/// Keep enough TCP data in flight to amortize zero-core wake and same-host
-/// switching latency. 16 KiB made bulk throughput sensitive to one wake cycle.
-const PACKET_TCP_BUFFER_BYTES: usize = 256 * 1024;
-
-/// smoltcp exposes listening via TCP sockets; allocating one 256 KiB RX/TX pair
-/// for every guest-requested backlog entry would let application-level backlog
-/// hints consume gigabytes inside small VMs. Keep the Packet listener's actual
-/// socket pool bounded and let host/client retries absorb larger admission
-/// bursts until we add a lighter-weight SYN backlog.
-const PACKET_LISTEN_BACKLOG_CAP: usize = 64;
+/// Application-requested backlog is an admission hint, not a buffer allocation
+/// multiplier. The custom stack stores it as credits and allocates connection
+/// state only after a valid SYN consumes one credit.
+const PACKET_LISTEN_BACKLOG_CAP: usize = 4096;
 const PACKET_MAX_SHARDS: usize = PACKET_RUNTIME_MAX_LANES;
 const PACKET_SHARD_INGRESS_CAP: usize = 512;
 const PACKET_RX_DISPATCH_BUDGET: usize = NET_DESC_RING_LEN as usize;
@@ -278,11 +264,11 @@ const fn packet_per_shard_listen_backlog(backlog: usize, shard_count: usize) -> 
     if per_shard == 0 { 1 } else { per_shard }
 }
 
-const _: () = assert!(packet_per_shard_listen_backlog(4096, 8) == 8);
+const _: () = assert!(packet_per_shard_listen_backlog(4096, 8) == 512);
 const _: () = assert!(packet_per_shard_listen_backlog(4096, 8) * 8 == PACKET_LISTEN_BACKLOG_CAP);
 const _: () = assert!(packet_per_shard_listen_backlog(8, 8) == 1);
 const _: () = assert!(packet_per_shard_listen_backlog(0, 8) == 1);
-const _: () = assert!(packet_per_shard_listen_backlog(4096, 1) == 64);
+const _: () = assert!(packet_per_shard_listen_backlog(4096, 1) == 4096);
 const PACKET_HANDLE_LOCAL_MASK: u32 = (1u32 << PACKET_HANDLE_LOCAL_BITS) - 1;
 
 struct SharedMemRxToken {
@@ -313,43 +299,10 @@ struct SharedMemTxToken {
     data: *mut u8,
 }
 
-impl Device for SharedMemDevice {
-    type RxToken<'a>
-        = PacketRxToken
-    where
-        Self: 'a;
-    type TxToken<'a>
-        = SharedMemTxToken
-    where
-        Self: 'a;
-
-    fn receive(
-        &mut self,
-        _timestamp: SmolInstant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let tx = reserve_packet_tx_token(self.shard_id)?;
-        let rx = self.reserve_rx_token()?;
-        Some((rx, tx))
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        reserve_packet_tx_token(self.shard_id)
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.max_transmission_unit = self.mtu as usize + 14;
-        caps.max_burst_size = Some(PACKET_DEVICE_MAX_BURST);
-        caps.medium = Medium::Ethernet;
-        caps
-    }
-}
-
 impl SharedMemDevice {
-    fn new(shard_id: usize, mtu: u16, direct_rx: bool) -> Self {
+    fn new(shard_id: usize, direct_rx: bool) -> Self {
         Self {
             shard_id,
-            mtu,
             direct_rx,
             ingress: VecDeque::new(),
         }
@@ -386,11 +339,8 @@ impl SharedMemDevice {
     }
 }
 
-impl RxToken for PacketRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
+impl PacketRxToken {
+    fn consume<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
         match self {
             PacketRxToken::Shared(rx) => rx.consume(f),
             PacketRxToken::Queued(rx) => rx.consume(f),
@@ -398,20 +348,14 @@ impl RxToken for PacketRxToken {
     }
 }
 
-impl RxToken for QueuedRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
+impl QueuedRxToken {
+    fn consume<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
         f(&self.data)
     }
 }
 
-impl RxToken for SharedMemRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
+impl SharedMemRxToken {
+    fn consume<R>(mut self, f: impl FnOnce(&[u8]) -> R) -> R {
         let data = unsafe { core::slice::from_raw_parts(self.data, self.len) };
         let result = f(data);
         self.release();
@@ -419,14 +363,11 @@ impl RxToken for SharedMemRxToken {
     }
 }
 
-impl TxToken for SharedMemTxToken {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let tx_len = len.min(NET_PACKET_BUF_SIZE);
+impl SharedMemTxToken {
+    fn publish(self, frame: &[u8]) {
+        let tx_len = frame.len().min(NET_PACKET_BUF_SIZE);
         let buf = unsafe { core::slice::from_raw_parts_mut(self.data, tx_len) };
-        let result = f(buf);
+        buf.copy_from_slice(&frame[..tx_len]);
         publish_packet_tx_slot(
             self.ring,
             self.desc_slot,
@@ -436,7 +377,6 @@ impl TxToken for SharedMemTxToken {
             self.buf_idx,
             tx_len,
         );
-        result
     }
 }
 
@@ -617,25 +557,12 @@ impl PacketDeferredSignals {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct PacketStreamReady {
-    rx: bool,
-    tx: bool,
-    connect: bool,
-    closed: bool,
-}
-
 struct PacketStreamState {
-    handle: SocketHandle,
     waiters: Arc<PacketStreamWaiters>,
-    ready: PacketStreamReady,
+    ready: StackReadyState,
 }
 
 struct PacketListener {
-    port: u16,
-    backlog: usize,
-    listen_handles: Vec<SocketHandle>,
-    accepted: VecDeque<SocketHandle>,
     waiters: Arc<PacketListenerWaiters>,
     accept_ready: bool,
 }
@@ -654,58 +581,32 @@ struct PacketPollReport {
     signals: PacketDeferredSignals,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct PacketFlowKey {
-    local_port: u16,
-    remote_ip: u32,
-    remote_port: u16,
-}
-
 struct PacketShard {
     shard_id: usize,
     shard_count: usize,
     device: SharedMemDevice,
-    iface: Interface,
-    sockets: SocketSet<'static>,
+    stack: FluxTcpStack,
     streams: BTreeMap<u32, PacketStreamState>,
     listeners: BTreeMap<u32, PacketListener>,
-    next_stream_id: u32,
-    next_listener_id: u32,
     next_ephemeral_port: u16,
 }
 
 impl PacketShard {
     fn new(config: PacketNetConfig, shard_id: usize, shard_count: usize, direct_rx: bool) -> Self {
-        let mut device = SharedMemDevice::new(shard_id, config.mtu, direct_rx);
-        let mut smol_config =
-            SmolConfig::new(HardwareAddress::Ethernet(EthernetAddress(config.mac)));
-        smol_config.random_seed =
-            crate::metrics::read_tsc_serialized() ^ ((shard_id as u64 + 1) << 32);
-        let mut iface = Interface::new(smol_config, &mut device, smol_now());
-        let ipv4 = ipv4_from_u32(config.ipv4);
-        let netmask = ipv4_from_u32(config.netmask);
-        let cidr = smoltcp::wire::Ipv4Cidr::from_netmask(ipv4, netmask)
-            .map(IpCidr::Ipv4)
-            .unwrap_or_else(|_| IpCidr::new(IpAddress::Ipv4(ipv4), 24));
-        iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(cidr);
-        });
-        if config.gateway != 0 {
-            let _ = iface
-                .routes_mut()
-                .add_default_ipv4_route(ipv4_from_u32(config.gateway));
-        }
-
         Self {
             shard_id,
             shard_count: shard_count.max(1),
-            device,
-            iface,
-            sockets: SocketSet::new(Vec::new()),
+            device: SharedMemDevice::new(shard_id, direct_rx),
+            stack: FluxTcpStack::new(StackConfig {
+                mac: config.mac,
+                ipv4: config.ipv4,
+                netmask: config.netmask,
+                gateway: config.gateway,
+                mtu: config.mtu,
+                shard_id,
+            }),
             streams: BTreeMap::new(),
             listeners: BTreeMap::new(),
-            next_stream_id: 1,
-            next_listener_id: 1,
             next_ephemeral_port: 49152u16.saturating_add(shard_id as u16),
         }
     }
@@ -716,21 +617,27 @@ impl PacketShard {
         let mut hit_iteration_budget = true;
         for _ in 0..PACKET_STACK_POLL_BUDGET {
             iterations = iterations.saturating_add(1);
-            match self
-                .iface
-                .poll(smol_now(), &mut self.device, &mut self.sockets)
-            {
-                PollResult::None => {
-                    hit_iteration_budget = false;
-                    break;
-                }
-                PollResult::SocketStateChanged => made_progress = true,
+            let now_us = packet_now_us();
+            let mut progressed = false;
+            if let Some(rx) = self.device.reserve_rx_token() {
+                progressed |= rx.consume(|frame| self.stack.process_frame(frame, now_us));
             }
+            progressed |= self.stack.poll_timers(now_us);
+            let shard_id = self.shard_id;
+            progressed |= self
+                .stack
+                .flush_tx(|frame| publish_packet_frame(shard_id, frame));
+            if !progressed {
+                hit_iteration_budget = false;
+                break;
+            }
+            made_progress = true;
         }
         let budget_exhausted = hit_iteration_budget
             && (self.device.ingress_pending()
                 || (self.device.direct_rx && packet_lane_rx_pending(self.shard_id))
-                || self.has_due_runtime_timer());
+                || self.has_due_runtime_timer()
+                || self.stack.pending_tx());
         profile_inc!(poll_calls);
         profile_inc!(poll_iterations, iterations);
         if made_progress {
@@ -741,7 +648,7 @@ impl PacketShard {
         }
         let mut signals = PacketDeferredSignals::default();
         self.signal_readiness(&mut signals);
-        self.drain_listener_accepts(&mut signals);
+        self.signal_listener_accepts(&mut signals);
         self.refresh_timer_deadline();
         PacketPollReport {
             outcome: PacketPollOutcome {
@@ -754,36 +661,8 @@ impl PacketShard {
         }
     }
 
-    fn poll_delay_us(&mut self) -> Option<u64> {
-        self.iface
-            .poll_delay(smol_now(), &self.sockets)
-            .map(|delay| delay.total_micros())
-    }
-
-    fn socket_has_runtime_timer(socket: &tcp::Socket) -> bool {
-        !matches!(socket.state(), tcp::State::Closed | tcp::State::Listen)
-    }
-
-    fn has_runtime_timer_interest(&self) -> bool {
-        self.streams.values().any(|stream| {
-            Self::socket_has_runtime_timer(self.sockets.get::<tcp::Socket>(stream.handle))
-        }) || self.listeners.values().any(|listener| {
-            listener
-                .listen_handles
-                .iter()
-                .chain(listener.accepted.iter())
-                .any(|handle| {
-                    Self::socket_has_runtime_timer(self.sockets.get::<tcp::Socket>(*handle))
-                })
-        })
-    }
-
     fn runtime_poll_delay_us(&mut self) -> Option<u64> {
-        if self.has_runtime_timer_interest() {
-            self.poll_delay_us()
-        } else {
-            None
-        }
+        self.stack.next_timer_delay_us(packet_now_us())
     }
 
     fn has_due_runtime_timer(&mut self) -> bool {
@@ -812,28 +691,23 @@ impl PacketShard {
         }
     }
 
-    fn stream_ready(&self, handle: SocketHandle) -> PacketStreamReady {
-        let socket = self.sockets.get::<tcp::Socket>(handle);
-        let active = socket.is_active();
-        PacketStreamReady {
-            rx: socket.can_recv() || !active,
-            tx: socket.can_send() && active,
-            connect: socket.state() == tcp::State::Established || !active,
-            closed: !active,
-        }
+    fn stream_ready(&self, stream_id: u32) -> Result<StackReadyState, NetError> {
+        self.stack.ready_state(stream_id)
     }
 
     fn signal_readiness(&mut self, signals: &mut PacketDeferredSignals) {
         let stream_ids: Vec<_> = self.streams.keys().copied().collect();
         for stream_id in stream_ids {
-            let Some((handle, previous, waiters)) = self
+            let Some((previous, waiters)) = self
                 .streams
                 .get(&stream_id)
-                .map(|stream| (stream.handle, stream.ready, Arc::clone(&stream.waiters)))
+                .map(|stream| (stream.ready, Arc::clone(&stream.waiters)))
             else {
                 continue;
             };
-            let ready = self.stream_ready(handle);
+            let Ok(ready) = self.stream_ready(stream_id) else {
+                continue;
+            };
             if let Some(stream) = self.streams.get_mut(&stream_id) {
                 stream.ready = ready;
             }
@@ -853,58 +727,26 @@ impl PacketShard {
         }
     }
 
-    fn drain_listener_accepts(&mut self, signals: &mut PacketDeferredSignals) {
+    fn signal_listener_accepts(&mut self, signals: &mut PacketDeferredSignals) {
         let listener_ids: Vec<_> = self.listeners.keys().copied().collect();
         for listener_id in listener_ids {
-            loop {
-                let established = {
-                    let Some(listener) = self.listeners.get(&listener_id) else {
-                        break;
-                    };
-                    listener.listen_handles.iter().position(|handle| {
-                        self.sockets.get::<tcp::Socket>(*handle).state() == tcp::State::Established
-                    })
-                };
-                let Some(pos) = established else {
-                    break;
-                };
-
-                let Some(listener) = self.listeners.get_mut(&listener_id) else {
-                    break;
-                };
-                let should_signal = listener.accepted.is_empty();
-                let handle = listener.listen_handles.remove(pos);
-                listener.accepted.push_back(handle);
-                listener.accept_ready = true;
-                if should_signal {
-                    signals.listener_accept(Arc::clone(&listener.waiters));
-                }
+            let ready = self.stack.listener_has_accepted(listener_id);
+            let Some(listener) = self.listeners.get_mut(&listener_id) else {
+                continue;
+            };
+            if ready && !listener.accept_ready {
+                signals.listener_accept(Arc::clone(&listener.waiters));
             }
+            listener.accept_ready = ready;
         }
     }
 
-    fn add_tcp_socket(&mut self) -> SocketHandle {
-        let rx_buffer = tcp::SocketBuffer::new(vec![0u8; PACKET_TCP_BUFFER_BYTES]);
-        let tx_buffer = tcp::SocketBuffer::new(vec![0u8; PACKET_TCP_BUFFER_BYTES]);
-        let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
-        // HyperFlux Packet is a low-latency shared-memory/DPDK path. smoltcp's
-        // default 10ms delayed ACK and Nagle settings are reasonable for tiny
-        // embedded links, but they badly distort Linux-host TCP pacing in the
-        // AF_PACKET path.
-        socket.set_ack_delay(None);
-        socket.set_nagle_enabled(false);
-        self.sockets.add(socket)
-    }
-
-    fn alloc_stream_id(&mut self, handle: SocketHandle) -> u32 {
-        let id = self.next_stream_id;
-        self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+    fn register_stream(&mut self, id: u32) -> u32 {
         self.streams.insert(
             id,
             PacketStreamState {
-                handle,
                 waiters: Arc::new(PacketStreamWaiters::new()),
-                ready: PacketStreamReady::default(),
+                ready: StackReadyState::default(),
             },
         );
         id
@@ -922,18 +764,13 @@ impl PacketShard {
     }
 
     fn connect(&mut self, addr: SocketAddrV4, local_port: u16) -> Result<u32, NetError> {
-        let handle = self.add_tcp_socket();
-        let remote = IpEndpoint::new(
-            IpAddress::Ipv4(ipv4_from_u32(addr.ip().into_u32())),
+        let id = self.stack.connect(
+            addr.ip().into_u32(),
             addr.port(),
-        );
-        {
-            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-            socket
-                .connect(self.iface.context(), remote, local_port)
-                .map_err(|_| NetError::NetworkUnreachable)?;
-        }
-        Ok(self.alloc_stream_id(handle))
+            local_port,
+            packet_now_us(),
+        )?;
+        Ok(self.register_stream(id))
     }
 
     fn alloc_ephemeral_port_for_reply_lane(
@@ -960,15 +797,6 @@ impl PacketShard {
         self.alloc_ephemeral_port()
     }
 
-    fn add_listen_socket(&mut self, port: u16) -> Result<SocketHandle, NetError> {
-        let handle = self.add_tcp_socket();
-        self.sockets
-            .get_mut::<tcp::Socket>(handle)
-            .listen(port)
-            .map_err(|_| NetError::AddrInUse)?;
-        Ok(handle)
-    }
-
     fn listen(
         &mut self,
         port: u16,
@@ -976,44 +804,15 @@ impl PacketShard {
         waiters: Arc<PacketListenerWaiters>,
     ) -> Result<u32, NetError> {
         let backlog = backlog.clamp(1, PACKET_LISTEN_BACKLOG_CAP);
-        let listener_id = self.next_listener_id;
-        self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
-        let mut handles = Vec::with_capacity(backlog);
-        for _ in 0..backlog {
-            handles.push(self.add_listen_socket(port)?);
-        }
+        let listener_id = self.stack.listen(port, backlog)?;
         self.listeners.insert(
             listener_id,
             PacketListener {
-                port,
-                backlog,
-                listen_handles: handles,
-                accepted: VecDeque::new(),
                 waiters,
                 accept_ready: false,
             },
         );
         Ok(listener_id)
-    }
-
-    fn refill_listener(&mut self, listener_id: u32) {
-        let (port, target) = match self.listeners.get(&listener_id) {
-            Some(listener) => (
-                listener.port,
-                listener
-                    .backlog
-                    .saturating_sub(listener.listen_handles.len() + listener.accepted.len()),
-            ),
-            None => return,
-        };
-        for _ in 0..target {
-            let Ok(new_handle) = self.add_listen_socket(port) else {
-                break;
-            };
-            if let Some(listener) = self.listeners.get_mut(&listener_id) {
-                listener.listen_handles.push(new_handle);
-            }
-        }
     }
 
     fn try_accept(
@@ -1022,27 +821,15 @@ impl PacketShard {
     ) -> Result<(Option<u32>, PacketDeferredSignals), NetError> {
         let mut signals = PacketDeferredSignals::default();
         signals.extend(self.poll_report().signals);
-        let handle = {
-            let Some(listener) = self.listeners.get_mut(&listener_id) else {
-                return Err(NetError::BadConnId);
-            };
-            let Some(handle) = listener.accepted.pop_front() else {
-                return Ok((None, signals));
-            };
-            listener.accept_ready = !listener.accepted.is_empty();
-            handle
+        let Some(stream_id) = self.stack.try_accept(listener_id)? else {
+            return Ok((None, signals));
         };
-        self.refill_listener(listener_id);
-        let stream_id = self.alloc_stream_id(handle);
+        if let Some(listener) = self.listeners.get_mut(&listener_id) {
+            listener.accept_ready = self.stack.listener_has_accepted(listener_id);
+        }
+        self.register_stream(stream_id);
         self.refresh_timer_deadline();
         Ok((Some(stream_id), signals))
-    }
-
-    fn stream_handle(&self, stream_id: u32) -> Result<SocketHandle, NetError> {
-        self.streams
-            .get(&stream_id)
-            .map(|stream| stream.handle)
-            .ok_or(NetError::BadConnId)
     }
 
     fn stream_waiters(&self, stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
@@ -1054,7 +841,7 @@ impl PacketShard {
 
     fn close_stream(&mut self, stream_id: u32) -> Option<Arc<PacketStreamWaiters>> {
         if let Some(stream) = self.streams.remove(&stream_id) {
-            self.sockets.get_mut::<tcp::Socket>(stream.handle).close();
+            let _ = self.stack.close(stream_id, packet_now_us());
             self.refresh_timer_deadline();
             return Some(stream.waiters);
         }
@@ -1063,12 +850,7 @@ impl PacketShard {
 
     fn close_listener(&mut self, listener_id: u32) -> Option<Arc<PacketListenerWaiters>> {
         if let Some(listener) = self.listeners.remove(&listener_id) {
-            for handle in listener.listen_handles {
-                self.sockets.get_mut::<tcp::Socket>(handle).close();
-            }
-            for handle in listener.accepted {
-                self.sockets.get_mut::<tcp::Socket>(handle).close();
-            }
+            let _ = self.stack.close_listener(listener_id);
             self.refresh_timer_deadline();
             return Some(listener.waiters);
         }
@@ -1285,23 +1067,6 @@ impl PacketRuntime {
     }
 
     fn dispatch_frame(&self, frame: Vec<u8>) -> PacketDispatchResult {
-        if let Some(cache_update) =
-            arp_request_cache_update(&frame, self.config.ipv4, self.config.mac)
-        {
-            let mut result = self.push_frame_to_shard(0, frame);
-            for shard_id in 1..self.shard_count {
-                let shard_result = self.push_frame_to_shard(shard_id, cache_update.clone());
-                if shard_result == PacketDispatchResult::Contended {
-                    result = PacketDispatchResult::Contended;
-                }
-            }
-            profile_inc!(
-                rx_dispatch_arp_fanout,
-                self.shard_count.saturating_sub(1) as u64
-            );
-            return result;
-        }
-
         let mut targets = [usize::MAX; PACKET_MAX_SHARDS];
         let target_count = self.route_frame(&frame, &mut targets);
         if target_count == 0 {
@@ -1358,7 +1123,9 @@ impl PacketRuntime {
     }
 
     fn route_frame(&self, frame: &[u8], targets: &mut [usize; PACKET_MAX_SHARDS]) -> usize {
-        if let Some(route) = classify_arp_route(frame, self.config.ipv4, self.shard_count) {
+        if let Some(route) =
+            FluxTcpStack::classify_arp_route(frame, self.config.ipv4, self.shard_count)
+        {
             match route {
                 PacketArpRoute::Owner => {
                     targets[0] = 0;
@@ -1410,16 +1177,7 @@ impl PacketRuntime {
     }
 
     fn stream_flow_key_from_shard(shard: &PacketShard, local_id: u32) -> Option<PacketFlowKey> {
-        let handle = shard.streams.get(&local_id)?.handle;
-        let socket = shard.sockets.get::<tcp::Socket>(handle);
-        let local = socket.local_endpoint()?;
-        let remote = socket.remote_endpoint()?;
-        let IpAddress::Ipv4(remote_ip) = remote.addr;
-        Some(PacketFlowKey {
-            local_port: local.port,
-            remote_ip: ipv4_to_u32(remote_ip),
-            remote_port: remote.port,
-        })
+        shard.stack.flow_key(local_id)
     }
 
     fn listen(&self, port: u16, backlog: usize) -> Result<u32, NetError> {
@@ -1511,13 +1269,12 @@ impl PacketRuntime {
             .ok_or(NetError::BadConnId)
     }
 
-    fn stream_ready_state(&self, stream_id: u32) -> Result<PacketStreamReady, NetError> {
+    fn stream_ready_state(&self, stream_id: u32) -> Result<StackReadyState, NetError> {
         let (shard_id, local_id) = self.decode_handle(stream_id)?;
         let (ready, signals) = {
             let mut shard = self.shards[shard_id].lock();
             let signals = shard.poll_report().signals;
-            let handle = shard.stream_handle(local_id)?;
-            (shard.stream_ready(handle), signals)
+            (shard.stream_ready(local_id)?, signals)
         };
         signals.fire();
         publish_packet_timer_deadline_from_shards(self.shard_count);
@@ -1528,22 +1285,10 @@ impl PacketRuntime {
         let (shard_id, local_id) = self.decode_handle(stream_id)?;
         let (result, signals, schedule_worker) = {
             let mut shard = self.shards[shard_id].lock();
-            let handle = shard.stream_handle(local_id)?;
             let waiters = shard.stream_waiters(local_id)?;
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut written = {
-                let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
-                if socket.can_send() {
-                    Some(
-                        socket
-                            .send_slice(data)
-                            .map_err(|_| NetError::ConnectionRefused)?,
-                    )
-                } else {
-                    None
-                }
-            };
+            let mut written = shard.stack.try_send(local_id, data, packet_now_us())?;
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
@@ -1552,14 +1297,7 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
-                    if socket.can_send() {
-                        written = Some(
-                            socket
-                                .send_slice(data)
-                                .map_err(|_| NetError::ConnectionRefused)?,
-                        );
-                    }
+                    written = shard.stack.try_send(local_id, data, packet_now_us())?;
                 }
             }
             if let Some(written) = written {
@@ -1567,7 +1305,7 @@ impl PacketRuntime {
                     profile_inc!(try_send_bytes, written as u64);
                 }
                 signals.extend(shard.poll_report().signals);
-                if shard.sockets.get::<tcp::Socket>(handle).can_send() {
+                if shard.stream_ready(local_id)?.tx {
                     signals.stream_tx(waiters);
                 }
                 ((written > 0).then_some(written), signals, schedule_worker)
@@ -1588,24 +1326,10 @@ impl PacketRuntime {
         let (shard_id, local_id) = self.decode_handle(stream_id)?;
         let (result, signals, schedule_worker) = {
             let mut shard = self.shards[shard_id].lock();
-            let handle = shard.stream_handle(local_id)?;
             let waiters = shard.stream_waiters(local_id)?;
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut recv_result = {
-                let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
-                if socket.can_recv() {
-                    Some(
-                        socket
-                            .recv_slice(buf)
-                            .map_err(|_| NetError::ConnectionRefused)?,
-                    )
-                } else if !socket.is_active() {
-                    Some(0)
-                } else {
-                    None
-                }
-            };
+            let mut recv_result = shard.stack.try_recv(local_id, buf, packet_now_us())?;
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
@@ -1614,18 +1338,7 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    let socket = shard.sockets.get_mut::<tcp::Socket>(handle);
-                    recv_result = if socket.can_recv() {
-                        Some(
-                            socket
-                                .recv_slice(buf)
-                                .map_err(|_| NetError::ConnectionRefused)?,
-                        )
-                    } else if !socket.is_active() {
-                        Some(0)
-                    } else {
-                        None
-                    };
+                    recv_result = shard.stack.try_recv(local_id, buf, packet_now_us())?;
                 }
             }
             if let Some(read) = recv_result {
@@ -1634,7 +1347,7 @@ impl PacketRuntime {
                 }
                 if read > 0 {
                     signals.extend(shard.poll_report().signals);
-                    if shard.sockets.get::<tcp::Socket>(handle).can_recv() {
+                    if shard.stream_ready(local_id)?.rx {
                         signals.stream_rx(waiters);
                     }
                 }
@@ -1682,116 +1395,6 @@ impl PacketRuntime {
             publish_packet_timer_deadline_from_shards(self.shard_count);
         }
     }
-}
-
-enum PacketArpRoute {
-    Owner,
-    Fanout,
-}
-
-fn ipv4_to_u32(addr: Ipv4Address) -> u32 {
-    u32::from_be_bytes(addr.octets())
-}
-
-fn classify_arp_route(frame: &[u8], local_ip: u32, shard_count: usize) -> Option<PacketArpRoute> {
-    if shard_count <= 1 {
-        return None;
-    }
-    let eth = EthernetFrame::new_checked(frame).ok()?;
-    if eth.ethertype() != EthernetProtocol::Arp {
-        return None;
-    }
-    let packet = ArpPacket::new_checked(eth.payload()).ok()?;
-    let repr = ArpRepr::parse(&packet).ok()?;
-    let ArpRepr::EthernetIpv4 {
-        operation,
-        target_protocol_addr,
-        ..
-    } = repr
-    else {
-        return None;
-    };
-    match operation {
-        ArpOperation::Request if ipv4_to_u32(target_protocol_addr) == local_ip => {
-            Some(PacketArpRoute::Owner)
-        }
-        ArpOperation::Reply => Some(PacketArpRoute::Fanout),
-        _ => None,
-    }
-}
-
-fn arp_request_cache_update(frame: &[u8], local_ip: u32, local_mac: [u8; 6]) -> Option<Vec<u8>> {
-    if frame.len() < 42 {
-        return None;
-    }
-    let eth = EthernetFrame::new_checked(frame).ok()?;
-    if eth.ethertype() != EthernetProtocol::Arp {
-        return None;
-    }
-    let packet = ArpPacket::new_checked(eth.payload()).ok()?;
-    let repr = ArpRepr::parse(&packet).ok()?;
-    let ArpRepr::EthernetIpv4 {
-        operation,
-        target_protocol_addr,
-        ..
-    } = repr
-    else {
-        return None;
-    };
-    if operation != ArpOperation::Request || ipv4_to_u32(target_protocol_addr) != local_ip {
-        return None;
-    }
-
-    let mut reply = frame.to_vec();
-    reply[0..6].copy_from_slice(&local_mac);
-    reply[20..22].copy_from_slice(&2u16.to_be_bytes());
-    reply[32..38].copy_from_slice(&local_mac);
-    reply[38..42].copy_from_slice(&local_ip.to_be_bytes());
-    Some(reply)
-}
-
-fn tcp_flow_key(frame: &[u8], local_ip: u32) -> Option<PacketFlowKey> {
-    let eth = EthernetFrame::new_checked(frame).ok()?;
-    if eth.ethertype() != EthernetProtocol::Ipv4 {
-        return None;
-    }
-    let ipv4 = Ipv4Packet::new_checked(eth.payload()).ok()?;
-    if ipv4.next_header() != IpProtocol::Tcp {
-        return None;
-    }
-    let src_ip = ipv4_to_u32(ipv4.src_addr());
-    let dst_ip = ipv4_to_u32(ipv4.dst_addr());
-    let tcp = TcpPacket::new_checked(ipv4.payload()).ok()?;
-    if dst_ip == local_ip {
-        return Some(PacketFlowKey {
-            local_port: tcp.dst_port(),
-            remote_ip: src_ip,
-            remote_port: tcp.src_port(),
-        });
-    }
-    if src_ip == local_ip {
-        return Some(PacketFlowKey {
-            local_port: tcp.src_port(),
-            remote_ip: dst_ip,
-            remote_port: tcp.dst_port(),
-        });
-    }
-    None
-}
-
-fn hash_flow_key(key: PacketFlowKey) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in key
-        .local_port
-        .to_be_bytes()
-        .into_iter()
-        .chain(key.remote_ip.to_be_bytes())
-        .chain(key.remote_port.to_be_bytes())
-    {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 fn packet_service_tcp_hash(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16) -> u64 {
@@ -2174,19 +1777,11 @@ fn port_out_u16(port: u16, value: u16) {
     }
 }
 
-fn smol_now() -> SmolInstant {
+fn packet_now_us() -> u64 {
     let khz = crate::sched::current_tsc_khz().max(1);
-    let millis = crate::metrics::read_tsc_serialized().saturating_div(khz);
-    SmolInstant::from_millis(millis as i64)
-}
-
-fn ipv4_from_u32(value: u32) -> Ipv4Address {
-    Ipv4Address::new(
-        ((value >> 24) & 0xff) as u8,
-        ((value >> 16) & 0xff) as u8,
-        ((value >> 8) & 0xff) as u8,
-        (value & 0xff) as u8,
-    )
+    crate::metrics::read_tsc_serialized()
+        .saturating_mul(1_000)
+        .saturating_div(khz)
 }
 
 fn reserve_packet_rx_token(lane_id: usize) -> Option<SharedMemRxToken> {
@@ -2272,6 +1867,21 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
         buf_idx,
         data: packet_buf_ptr(buf_idx),
     })
+}
+
+fn publish_packet_frame(queue_id: usize, frame: &[u8]) -> bool {
+    if frame.is_empty() || frame.len() > NET_PACKET_BUF_SIZE {
+        increment_device_status(|status| {
+            status.tx_drops = status.tx_drops.saturating_add(1);
+            status.last_error = NetError::InvalidArg as u32;
+        });
+        return false;
+    }
+    let Some(token) = reserve_packet_tx_token(queue_id) else {
+        return false;
+    };
+    token.publish(frame);
+    true
 }
 
 fn publish_packet_tx_slot(
@@ -2602,8 +2212,8 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
     let mut sent = 0;
     let mut remaining = data;
     while !remaining.is_empty() {
-        // Let smoltcp's TCP segmenter batch the byte stream into MSS-sized
-        // frames. The shared packet-buffer size only constrains emitted
+        // The stack accepts application bytes into bounded MSS-sized packet
+        // queues. The shared packet-buffer size only constrains emitted
         // Ethernet frames, not the amount of application data accepted here.
         loop {
             match packet_stream_try_send(stream_id, remaining)? {
@@ -3732,7 +3342,7 @@ pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) ->
     }
 
     let mut made_progress = false;
-    let mut smoltcp_iterations = 0u64;
+    let mut stack_iterations = 0u64;
     let mut budget_exhausted = false;
     let mut lock_contended = false;
     let should_poll = observe_packet_progress(vcpu_id) != 0
@@ -3744,14 +3354,14 @@ pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) ->
     if should_poll {
         if let Some(outcome) = packet_poll_outcome_for_lane(vcpu_id) {
             made_progress |= outcome.made_progress;
-            smoltcp_iterations = smoltcp_iterations.saturating_add(outcome.iterations);
+            stack_iterations = stack_iterations.saturating_add(outcome.iterations);
             budget_exhausted |= outcome.budget_exhausted;
             lock_contended |= outcome.lock_contended;
         }
         observe_packet_progress(vcpu_id);
     }
 
-    profile_inc!(softirq_poll_iterations, smoltcp_iterations);
+    profile_inc!(softirq_poll_iterations, stack_iterations);
     if budget_exhausted {
         profile_inc!(softirq_budget_exhausted);
         if matches!(reason, PacketSoftirqReason::Worker) {

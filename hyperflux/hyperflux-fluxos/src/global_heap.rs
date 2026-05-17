@@ -220,9 +220,9 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
 }
 
 #[cfg(feature = "alloc-slab")]
-#[global_allocator]
+#[cfg_attr(not(test), global_allocator)]
 pub static HEAP_ALLOCATOR: FluxHeapAllocator = FluxHeapAllocator;
 
 #[cfg(all(feature = "alloc-buddy", not(feature = "alloc-slab")))]
-#[global_allocator]
+#[cfg_attr(not(test), global_allocator)]
 pub static HEAP_ALLOCATOR: FluxHeapAllocator = FluxHeapAllocator;
