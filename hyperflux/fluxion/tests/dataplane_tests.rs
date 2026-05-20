@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use fluxion::dataplane::{
     Dataplane, DataplaneTestHooks, DonorRestoreStats, MAX_PENDING_DONOR_RESTORE_RETRIES,
-    PendingDonorRestore, RecentYield, RuntimeCongestionStats,
+    PendingDonorRestore, PendingKfluxGrant, PendingKfluxGrantStage, RecentYield,
+    RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmStatus};
 use fluxion::packet_service::PacketService;
@@ -22,7 +23,7 @@ use hyperflux_common::{
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{
-    KFLUX_API_VERSION, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER, KfluxGrantState,
+    KFLUX_API_VERSION, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxGrantState,
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::orchestrator::{
@@ -239,6 +240,10 @@ fn test_dataplane_with_optional_kflux(
         pending_kflux_grants: Vec::new(),
         kflux_core_backoff_until: HashMap::new(),
         kflux_async_grant_timeouts: 0,
+        kflux_cancel_timeouts: 0,
+        kflux_late_activate_after_cancel: 0,
+        kflux_backend_faults: 0,
+        kflux_quarantined_cores: std::collections::HashSet::new(),
         kflux_waiter_not_ready_deferrals: 0,
         kflux_core_backoff_blocks: 0,
         donor_restore_stats: DonorRestoreStats::default(),
@@ -3050,6 +3055,213 @@ fn test_rebuild_free_core_pool_skips_active_kflux_backoff_core() {
     );
     assert_eq!(dataplane.orchestrator.free_core_pool_len(), 2);
     assert_eq!(dataplane.kflux_core_backoff_blocks, 1);
+}
+
+fn install_kflux_state_hook(
+    dataplane: &mut Dataplane,
+    states: Arc<Mutex<HashMap<u32, KfluxGrantState>>>,
+) {
+    dataplane.test_hooks.kflux_grant_state = Some(Arc::new(move |command| {
+        states
+            .lock()
+            .unwrap()
+            .get(&command.generation)
+            .copied()
+            .unwrap_or(KfluxGrantState::Pending)
+    }));
+}
+
+fn stage_test_kflux_activation(
+    dataplane: &mut Dataplane,
+    core_id: usize,
+    command: KfluxCommand,
+    expired: bool,
+) {
+    let previous = dataplane.vms[0]
+        .control
+        .wake_on_core(0, core_id)
+        .expect("stage wake");
+    let now = Instant::now();
+    let (submitted_at, deadline) = if expired {
+        (
+            now - Duration::from_millis(20),
+            now - Duration::from_millis(1),
+        )
+    } else {
+        (now, now + Duration::from_secs(1))
+    };
+    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+        vm_id: dataplane.vms[0].id,
+        vcpu_id: 0,
+        core_id,
+        previous_state: previous,
+        stage: PendingKfluxGrantStage::Activating {
+            command,
+            submitted_at,
+            deadline,
+            kicked: false,
+        },
+    });
+}
+
+#[test]
+fn test_kflux_activate_timeout_tracks_cancel_before_rollback() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([(1, KfluxGrantState::Pending)])));
+    install_kflux_state_hook(&mut dataplane, states.clone());
+    dataplane.test_hooks.kflux_cancel = Some(Arc::new(|_, core| {
+        Some(KfluxCommand {
+            core_id: core,
+            generation: 2,
+        })
+    }));
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| None));
+
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        true,
+    );
+
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert_eq!(dataplane.kflux_async_grant_timeouts, 1);
+    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Activating(3)
+    );
+    match dataplane.pending_kflux_grants[0].stage {
+        PendingKfluxGrantStage::Cancelling {
+            activate_command,
+            cancel_command,
+            ..
+        } => {
+            assert_eq!(activate_command.generation, 1);
+            assert_eq!(cancel_command.generation, 2);
+        }
+        other => panic!("expected cancel-pending kFlux transaction, got {other:?}"),
+    }
+
+    states.lock().unwrap().insert(2, KfluxGrantState::Cancelled);
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_kflux_late_activation_during_cancel_is_reconciled() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([(1, KfluxGrantState::Pending)])));
+    install_kflux_state_hook(&mut dataplane, states.clone());
+    dataplane.test_hooks.kflux_cancel = Some(Arc::new(|_, core| {
+        Some(KfluxCommand {
+            core_id: core,
+            generation: 2,
+        })
+    }));
+
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        true,
+    );
+    dataplane.test_poll_pending_kflux_grants();
+
+    states.lock().unwrap().insert(1, KfluxGrantState::Complete);
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
+    assert_eq!(dataplane.kflux_late_activate_after_cancel, 1);
+}
+
+#[test]
+fn test_kflux_cancel_ok_means_activation_already_running() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([(1, KfluxGrantState::Pending)])));
+    install_kflux_state_hook(&mut dataplane, states.clone());
+    dataplane.test_hooks.kflux_cancel = Some(Arc::new(|_, core| {
+        Some(KfluxCommand {
+            core_id: core,
+            generation: 2,
+        })
+    }));
+
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        true,
+    );
+    dataplane.test_poll_pending_kflux_grants();
+
+    states.lock().unwrap().insert(2, KfluxGrantState::Complete);
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
+    assert_eq!(dataplane.kflux_late_activate_after_cancel, 1);
+}
+
+#[test]
+fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([
+        (1, KfluxGrantState::Pending),
+        (2, KfluxGrantState::Pending),
+    ])));
+    install_kflux_state_hook(&mut dataplane, states);
+
+    let previous = dataplane.vms[0]
+        .control
+        .wake_on_core(0, 3)
+        .expect("stage wake");
+    let now = Instant::now();
+    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+        vm_id: dataplane.vms[0].id,
+        vcpu_id: 0,
+        core_id: 3,
+        previous_state: previous,
+        stage: PendingKfluxGrantStage::Cancelling {
+            activate_command: KfluxCommand {
+                core_id: 3,
+                generation: 1,
+            },
+            cancel_command: KfluxCommand {
+                core_id: 3,
+                generation: 2,
+            },
+            submitted_at: now - Duration::from_millis(20),
+            deadline: now - Duration::from_millis(1),
+            kicked: true,
+        },
+    });
+
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.kflux_cancel_timeouts, 1);
+    assert_eq!(dataplane.kflux_backend_faults, 1);
+    assert!(dataplane.kflux_quarantined_cores.contains(&3));
+    assert_eq!(dataplane.vms[0].status, VmStatus::Faulted);
+    assert_eq!(dataplane.find_free_core(), None);
 }
 
 #[test]

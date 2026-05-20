@@ -1216,19 +1216,18 @@ impl ManagedVm {
         vcpu_id: usize,
         core_id: usize,
         context: &str,
-    ) -> hyperflux_vmm::Result<()> {
+    ) -> hyperflux_vmm::Result<Option<KfluxCommand>> {
         let Some(kflux) = self.kflux.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
-            return Ok(());
+            return Ok(None);
         };
         if tid <= 0 {
-            return Ok(());
+            return Ok(None);
         }
         let _ = context;
-        kflux.cancel_pending_activate(tid, core_id)?;
-        Ok(())
+        Ok(Some(kflux.cancel_pending_activate(tid, core_id)?))
     }
 
     pub(crate) fn wait_for_kflux_grant_complete(

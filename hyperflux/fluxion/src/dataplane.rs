@@ -337,6 +337,8 @@ const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
 const ALLOCATION_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const KFLUX_ASYNC_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
 const KFLUX_ASYNC_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
+const KFLUX_CANCEL_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+const KFLUX_CANCEL_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
@@ -346,6 +348,14 @@ const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
 type PoolAffinityHook = Arc<dyn Fn(i32, &[usize]) -> bool + Send + Sync>;
 #[cfg(any(test, feature = "testing"))]
 type CoreAffinityHook = Arc<dyn Fn(i32, usize) -> bool + Send + Sync>;
+#[cfg(any(test, feature = "testing"))]
+type KfluxGrantStateHook = Arc<dyn Fn(KfluxCommand) -> KfluxGrantState + Send + Sync>;
+#[cfg(any(test, feature = "testing"))]
+type KfluxCancelHook = Arc<dyn Fn(i32, usize) -> Option<KfluxCommand> + Send + Sync>;
+#[cfg(any(test, feature = "testing"))]
+type KfluxSnapshotHook = Arc<dyn Fn(usize) -> Option<KfluxCoreSnapshot> + Send + Sync>;
+#[cfg(any(test, feature = "testing"))]
+type KfluxInterruptHook = Arc<dyn Fn(&[usize]) -> bool + Send + Sync>;
 
 #[cfg(any(test, feature = "testing"))]
 #[derive(Default)]
@@ -357,6 +367,10 @@ pub struct DataplaneTestHooks {
     pub core_affinity: Option<CoreAffinityHook>,
     pub force_kflux: bool,
     pub kflux_activate: Option<CoreAffinityHook>,
+    pub kflux_grant_state: Option<KfluxGrantStateHook>,
+    pub kflux_cancel: Option<KfluxCancelHook>,
+    pub kflux_snapshot: Option<KfluxSnapshotHook>,
+    pub kflux_interrupt: Option<KfluxInterruptHook>,
 }
 
 #[derive(Debug, Clone)]
@@ -379,15 +393,41 @@ pub struct PendingDonorRestore {
 
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
+pub enum PendingKfluxGrantStage {
+    Activating {
+        command: KfluxCommand,
+        submitted_at: std::time::Instant,
+        deadline: std::time::Instant,
+        kicked: bool,
+    },
+    Cancelling {
+        activate_command: KfluxCommand,
+        cancel_command: KfluxCommand,
+        submitted_at: std::time::Instant,
+        deadline: std::time::Instant,
+        kicked: bool,
+    },
+}
+
+impl PendingKfluxGrantStage {
+    fn command_generation(self) -> u32 {
+        match self {
+            Self::Activating { command, .. } => command.generation,
+            Self::Cancelling {
+                activate_command, ..
+            } => activate_command.generation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
 pub struct PendingKfluxGrant {
     pub vm_id: VmId,
     pub vcpu_id: usize,
     pub core_id: usize,
     pub previous_state: VcpuState,
-    pub command: KfluxCommand,
-    pub submitted_at: std::time::Instant,
-    pub deadline: std::time::Instant,
-    pub kicked: bool,
+    pub stage: PendingKfluxGrantStage,
 }
 
 #[derive(Default)]
@@ -452,6 +492,14 @@ pub struct Dataplane {
     pub kflux_core_backoff_until: HashMap<usize, std::time::Instant>,
     /// Async kFlux grants that timed out before the target waiter consumed them.
     pub kflux_async_grant_timeouts: u64,
+    /// kFlux cancel generations that did not terminalize within the recovery window.
+    pub kflux_cancel_timeouts: u64,
+    /// Activations that completed after Fluxion had already moved the transaction to cancel.
+    pub kflux_late_activate_after_cancel: u64,
+    /// Backend transaction faults that required VM/core quarantine.
+    pub kflux_backend_faults: u64,
+    /// kFlux cores removed from allocation after an unrecovered backend fault.
+    pub kflux_quarantined_cores: HashSet<usize>,
     /// Accepted kFlux grants retried because the target waiter had not parked yet.
     pub kflux_waiter_not_ready_deferrals: u64,
     /// Candidate core skips caused by [`Self::kflux_core_backoff_until`].
@@ -859,6 +907,10 @@ impl Dataplane {
             pending_kflux_grants: Vec::new(),
             kflux_core_backoff_until: HashMap::new(),
             kflux_async_grant_timeouts: 0,
+            kflux_cancel_timeouts: 0,
+            kflux_late_activate_after_cancel: 0,
+            kflux_backend_faults: 0,
+            kflux_quarantined_cores: HashSet::new(),
             kflux_waiter_not_ready_deferrals: 0,
             kflux_core_backoff_blocks: 0,
             donor_restore_stats: DonorRestoreStats::default(),
@@ -2760,8 +2812,14 @@ impl Dataplane {
             .values()
             .filter(|deadline| **deadline > now)
             .count();
+        let mut quarantined_cores: Vec<_> = self.kflux_quarantined_cores.iter().copied().collect();
+        quarantined_cores.sort_unstable();
         let kflux = serde_json::json!({
             "async_grant_timeouts": self.kflux_async_grant_timeouts,
+            "cancel_timeouts": self.kflux_cancel_timeouts,
+            "late_activate_after_cancel": self.kflux_late_activate_after_cancel,
+            "backend_faults": self.kflux_backend_faults,
+            "quarantined_cores": quarantined_cores,
             "waiter_not_ready_deferrals": self.kflux_waiter_not_ready_deferrals,
             "core_backoff_blocks": self.kflux_core_backoff_blocks,
             "active_core_backoffs": active_kflux_core_backoffs,
@@ -4173,6 +4231,7 @@ impl Dataplane {
         now: std::time::Instant,
     ) -> bool {
         if !self.vms[vm_idx].allows_core(core_id)
+            || self.kflux_quarantined_cores.contains(&core_id)
             || self
                 .pending_donor_restores
                 .iter()
@@ -5105,6 +5164,7 @@ impl Dataplane {
                 let assignable = !assigned.contains(c)
                     && !reserved.contains(c)
                     && !pending_kflux_cores.contains(c)
+                    && !self.kflux_quarantined_cores.contains(c)
                     && self.kflux_core_slot_is_idle(*c);
                 if assignable && self.core_in_kflux_backoff_at(*c, now) {
                     skipped_backoff = skipped_backoff.saturating_add(1);
@@ -5187,6 +5247,7 @@ impl Dataplane {
             if assigned.contains(&core)
                 || reserved.contains(&core)
                 || pending_kflux_cores.contains(&core)
+                || self.kflux_quarantined_cores.contains(&core)
                 || !self.kflux_core_slot_is_idle(core)
             {
                 continue;
@@ -6075,11 +6136,245 @@ impl Dataplane {
             vcpu_id,
             core_id,
             previous_state,
-            command,
-            submitted_at,
-            deadline: submitted_at + KFLUX_ASYNC_GRANT_DEADLINE,
-            kicked: false,
+            stage: PendingKfluxGrantStage::Activating {
+                command,
+                submitted_at,
+                deadline: submitted_at + KFLUX_ASYNC_GRANT_DEADLINE,
+                kicked: false,
+            },
         });
+    }
+
+    fn kflux_grant_state_for(&self, vm_idx: usize, command: KfluxCommand) -> KfluxGrantState {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hook) = &self.test_hooks.kflux_grant_state {
+            return hook(command);
+        }
+
+        self.vms[vm_idx].kflux_grant_state(command)
+    }
+
+    fn kflux_snapshot_for(&self, core_id: usize) -> Option<KfluxCoreSnapshot> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hook) = &self.test_hooks.kflux_snapshot {
+            return hook(core_id);
+        }
+
+        self.kflux.as_ref().map(|kflux| kflux.snapshot(core_id))
+    }
+
+    fn interrupt_kflux_cores(&self, cores: &[usize]) -> Result<(), String> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hook) = &self.test_hooks.kflux_interrupt {
+            return hook(cores)
+                .then_some(())
+                .ok_or_else(|| format!("test kFlux interrupt hook rejected cores {:?}", cores));
+        }
+
+        let Some(kflux) = self.kflux.as_ref() else {
+            return Ok(());
+        };
+        kflux
+            .interrupt_cores(cores)
+            .map_err(|error| error.to_string())
+    }
+
+    fn cancel_pending_kflux_activation(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        context: &str,
+    ) -> hyperflux_vmm::Result<Option<KfluxCommand>> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hook) = &self.test_hooks.kflux_cancel {
+            let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
+                return Ok(None);
+            };
+            if tid <= 0 {
+                return Ok(None);
+            }
+            return Ok(hook(tid, core_id));
+        }
+
+        self.vms[vm_idx].cancel_kflux_activation(vcpu_id, core_id, context)
+    }
+
+    fn maybe_kick_kflux_command(
+        &mut self,
+        idx: usize,
+        command: KfluxCommand,
+        submitted_at: std::time::Instant,
+        kick_after: std::time::Duration,
+        now: std::time::Instant,
+        reason: &'static str,
+    ) -> bool {
+        if now.duration_since(submitted_at) < kick_after {
+            return false;
+        }
+
+        let Some(snapshot) = self.kflux_snapshot_for(command.core_id) else {
+            return false;
+        };
+        if snapshot.last_gen >= command.generation || snapshot.complete_gen >= command.generation {
+            return false;
+        }
+
+        if let Err(error) = self.interrupt_kflux_cores(&[command.core_id]) {
+            debug!(
+                core_id = command.core_id,
+                generation = command.generation,
+                %error,
+                reason,
+                "failed to kick stale kFlux core"
+            );
+        } else {
+            debug!(
+                core_id = command.core_id,
+                generation = command.generation,
+                slot = ?snapshot,
+                reason,
+                "kicked stale kFlux core"
+            );
+        }
+
+        match &mut self.pending_kflux_grants[idx].stage {
+            PendingKfluxGrantStage::Activating { kicked, .. }
+            | PendingKfluxGrantStage::Cancelling { kicked, .. } => {
+                *kicked = true;
+            }
+        }
+        true
+    }
+
+    fn complete_pending_kflux_activation(
+        &mut self,
+        vm_idx: usize,
+        pending: PendingKfluxGrant,
+        late_after_cancel: bool,
+    ) {
+        if late_after_cancel {
+            self.kflux_late_activate_after_cancel =
+                self.kflux_late_activate_after_cancel.saturating_add(1);
+        }
+
+        if self.vms[vm_idx]
+            .control
+            .complete_backend_grant_on_core(pending.vcpu_id, pending.core_id)
+        {
+            self.orchestrator
+                .record_allocation(pending.vm_id, pending.vcpu_id, pending.core_id);
+            self.nudge_vcpu_after_wake(vm_idx, pending.vcpu_id, pending.previous_state);
+            self.vms[vm_idx].mark_scheduler_admitted();
+        } else {
+            warn!(
+                vm_id = pending.vm_id,
+                vcpu_id = pending.vcpu_id,
+                core_id = pending.core_id,
+                state = ?self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
+                late_after_cancel,
+                "kFlux grant completed but host state could not be reconciled"
+            );
+        }
+    }
+
+    fn rollback_pending_kflux_wake(&self, vm_idx: usize, pending: PendingKfluxGrant) {
+        self.rollback_staged_wake(
+            vm_idx,
+            pending.vcpu_id,
+            pending.core_id,
+            pending.previous_state,
+        );
+    }
+
+    fn fault_kflux_backend_transaction(
+        &mut self,
+        vm_idx: usize,
+        pending: PendingKfluxGrant,
+        reason: &'static str,
+    ) {
+        self.kflux_backend_faults = self.kflux_backend_faults.saturating_add(1);
+        self.kflux_quarantined_cores.insert(pending.core_id);
+
+        error!(
+            vm_id = pending.vm_id,
+            vcpu_id = pending.vcpu_id,
+            core_id = pending.core_id,
+            generation = pending.stage.command_generation(),
+            reason,
+            "Faulting VM after kFlux backend transaction failed to terminalize"
+        );
+
+        let vm = &mut self.vms[vm_idx];
+        vm.mark_faulted(VmFaultInfo {
+            kind: "kflux_backend_transaction_failed",
+            message: format!(
+                "kFlux backend transaction for vCPU {} on core {} did not terminalize: {}",
+                pending.vcpu_id, pending.core_id, reason
+            ),
+            vcpu_id: pending.vcpu_id,
+            preferred_core: pending.core_id,
+            retry_count: 0,
+        });
+        vm.quarantine();
+    }
+
+    fn transition_kflux_activation_to_cancel(
+        &mut self,
+        idx: usize,
+        vm_idx: usize,
+        pending: PendingKfluxGrant,
+        activate_command: KfluxCommand,
+        now: std::time::Instant,
+        reason: &'static str,
+    ) -> bool {
+        match self.cancel_pending_kflux_activation(vm_idx, pending.vcpu_id, pending.core_id, reason)
+        {
+            Ok(Some(cancel_command)) => {
+                self.backoff_kflux_core(pending.core_id, now);
+                self.pending_kflux_grants[idx].stage = PendingKfluxGrantStage::Cancelling {
+                    activate_command,
+                    cancel_command,
+                    submitted_at: now,
+                    deadline: now + KFLUX_CANCEL_GRANT_DEADLINE,
+                    kicked: false,
+                };
+                true
+            }
+            Ok(None) => {
+                warn!(
+                    vm_id = pending.vm_id,
+                    vcpu_id = pending.vcpu_id,
+                    core_id = pending.core_id,
+                    reason,
+                    "kFlux activation could not be cancelled because no cancel command was published"
+                );
+                self.fault_kflux_backend_transaction(
+                    vm_idx,
+                    pending,
+                    "kFlux cancel command was not published",
+                );
+                self.pending_kflux_grants.remove(idx);
+                false
+            }
+            Err(error) => {
+                warn!(
+                    vm_id = pending.vm_id,
+                    vcpu_id = pending.vcpu_id,
+                    core_id = pending.core_id,
+                    reason,
+                    %error,
+                    "kFlux activation cancel publish failed"
+                );
+                self.fault_kflux_backend_transaction(
+                    vm_idx,
+                    pending,
+                    "kFlux cancel command publish failed",
+                );
+                self.pending_kflux_grants.remove(idx);
+                false
+            }
+        }
     }
 
     fn poll_pending_kflux_grants(&mut self) {
@@ -6092,137 +6387,134 @@ impl Dataplane {
                 continue;
             };
 
-            match self.vms[vm_idx].kflux_grant_state(pending.command) {
-                KfluxGrantState::Complete => {
-                    if self.vms[vm_idx]
-                        .control
-                        .complete_backend_grant_on_core(pending.vcpu_id, pending.core_id)
-                    {
-                        self.orchestrator.record_allocation(
-                            pending.vm_id,
-                            pending.vcpu_id,
-                            pending.core_id,
-                        );
-                        self.nudge_vcpu_after_wake(vm_idx, pending.vcpu_id, pending.previous_state);
-                        self.vms[vm_idx].mark_scheduler_admitted();
-                    } else {
+            match pending.stage {
+                PendingKfluxGrantStage::Activating {
+                    command,
+                    submitted_at,
+                    deadline,
+                    kicked,
+                } => match self.kflux_grant_state_for(vm_idx, command) {
+                    KfluxGrantState::Complete => {
+                        self.complete_pending_kflux_activation(vm_idx, pending, false);
+                        self.pending_kflux_grants.remove(idx);
+                    }
+                    KfluxGrantState::Pending if now < deadline => {
+                        if !kicked {
+                            self.maybe_kick_kflux_command(
+                                idx,
+                                command,
+                                submitted_at,
+                                KFLUX_ASYNC_GRANT_KICK_AFTER,
+                                now,
+                                "pending kFlux activation",
+                            );
+                        }
+                        idx += 1;
+                    }
+                    KfluxGrantState::Pending => {
+                        let slot_snapshot = self.kflux_snapshot_for(pending.core_id);
+                        let reason = if let Some(snapshot) = slot_snapshot
+                            && Self::kflux_grant_accepted(snapshot, command)
+                        {
+                            self.kflux_waiter_not_ready_deferrals =
+                                self.kflux_waiter_not_ready_deferrals.saturating_add(1);
+                            debug!(
+                                vm_id = pending.vm_id,
+                                vcpu_id = pending.vcpu_id,
+                                core_id = pending.core_id,
+                                generation = command.generation,
+                                slot = ?slot_snapshot,
+                                "kFlux pending-waiter activation moving to tracked cancel"
+                            );
+                            "pending kFlux waiter retry"
+                        } else {
+                            self.kflux_async_grant_timeouts =
+                                self.kflux_async_grant_timeouts.saturating_add(1);
+                            warn!(
+                                vm_id = pending.vm_id,
+                                vcpu_id = pending.vcpu_id,
+                                core_id = pending.core_id,
+                                generation = command.generation,
+                                slot = ?slot_snapshot,
+                                backoff_ms = KFLUX_GRANT_TIMEOUT_CORE_BACKOFF.as_millis() as u64,
+                                "kFlux grant timed out; moving activation to tracked cancel"
+                            );
+                            "pending kFlux grant timeout"
+                        };
+
+                        if self.transition_kflux_activation_to_cancel(
+                            idx, vm_idx, pending, command, now, reason,
+                        ) {
+                            idx += 1;
+                        }
+                    }
+                    KfluxGrantState::Cancelled | KfluxGrantState::Failed(_) => {
                         warn!(
                             vm_id = pending.vm_id,
                             vcpu_id = pending.vcpu_id,
                             core_id = pending.core_id,
-                            state = ?self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
-                            "kFlux grant completed but host state could not be reconciled"
+                            generation = command.generation,
+                            state = ?self.kflux_grant_state_for(vm_idx, command),
+                            "kFlux grant failed; rolling back staged wake"
                         );
-                    }
-                    self.pending_kflux_grants.remove(idx);
-                }
-                KfluxGrantState::Pending if now < pending.deadline => {
-                    if !self.pending_kflux_grants[idx].kicked
-                        && now.duration_since(pending.submitted_at) >= KFLUX_ASYNC_GRANT_KICK_AFTER
-                        && let Some(kflux) = self.kflux.as_ref()
-                    {
-                        let snapshot = kflux.snapshot(pending.core_id);
-                        if snapshot.last_gen < pending.command.generation
-                            && snapshot.complete_gen < pending.command.generation
-                        {
-                            if let Err(error) = kflux.interrupt_cores(&[pending.core_id]) {
-                                debug!(
-                                    vm_id = pending.vm_id,
-                                    vcpu_id = pending.vcpu_id,
-                                    core_id = pending.core_id,
-                                    generation = pending.command.generation,
-                                    %error,
-                                    "failed to kick stale kFlux core for pending grant"
-                                );
-                            } else {
-                                debug!(
-                                    vm_id = pending.vm_id,
-                                    vcpu_id = pending.vcpu_id,
-                                    core_id = pending.core_id,
-                                    generation = pending.command.generation,
-                                    slot = ?snapshot,
-                                    "kicked stale kFlux core for pending grant"
-                                );
-                            }
-                            self.pending_kflux_grants[idx].kicked = true;
-                        }
-                    }
-                    idx += 1;
-                }
-                KfluxGrantState::Pending => {
-                    let slot_snapshot = self
-                        .kflux
-                        .as_ref()
-                        .map(|kflux| kflux.snapshot(pending.core_id));
-                    if let Some(snapshot) = slot_snapshot
-                        && Self::kflux_grant_accepted(snapshot, pending.command)
-                    {
-                        self.kflux_waiter_not_ready_deferrals =
-                            self.kflux_waiter_not_ready_deferrals.saturating_add(1);
-                        debug!(
-                            vm_id = pending.vm_id,
-                            vcpu_id = pending.vcpu_id,
-                            core_id = pending.core_id,
-                            generation = pending.command.generation,
-                            slot = ?slot_snapshot,
-                            "kFlux pending-waiter grant cancelled for retry"
-                        );
-                        let _ = self.vms[vm_idx].cancel_kflux_activation(
-                            pending.vcpu_id,
-                            pending.core_id,
-                            "pending kFlux waiter retry",
-                        );
-                        self.rollback_staged_wake(
-                            vm_idx,
-                            pending.vcpu_id,
-                            pending.core_id,
-                            pending.previous_state,
-                        );
+                        self.rollback_pending_kflux_wake(vm_idx, pending);
                         self.pending_kflux_grants.remove(idx);
-                        continue;
+                    }
+                },
+                PendingKfluxGrantStage::Cancelling {
+                    activate_command,
+                    cancel_command,
+                    submitted_at,
+                    deadline,
+                    kicked,
+                } => {
+                    match self.kflux_grant_state_for(vm_idx, activate_command) {
+                        KfluxGrantState::Complete => {
+                            self.complete_pending_kflux_activation(vm_idx, pending, true);
+                            self.pending_kflux_grants.remove(idx);
+                            continue;
+                        }
+                        KfluxGrantState::Failed(_) => {
+                            self.rollback_pending_kflux_wake(vm_idx, pending);
+                            self.pending_kflux_grants.remove(idx);
+                            continue;
+                        }
+                        KfluxGrantState::Cancelled | KfluxGrantState::Pending => {}
                     }
 
-                    self.kflux_async_grant_timeouts =
-                        self.kflux_async_grant_timeouts.saturating_add(1);
-                    self.backoff_kflux_core(pending.core_id, now);
-                    warn!(
-                        vm_id = pending.vm_id,
-                        vcpu_id = pending.vcpu_id,
-                        core_id = pending.core_id,
-                        generation = pending.command.generation,
-                        slot = ?slot_snapshot,
-                        backoff_ms = KFLUX_GRANT_TIMEOUT_CORE_BACKOFF.as_millis() as u64,
-                        "kFlux grant timed out; backing off core and cancelling staged wake"
-                    );
-                    let _ = self.vms[vm_idx].cancel_kflux_activation(
-                        pending.vcpu_id,
-                        pending.core_id,
-                        "pending kFlux grant timeout",
-                    );
-                    self.rollback_staged_wake(
-                        vm_idx,
-                        pending.vcpu_id,
-                        pending.core_id,
-                        pending.previous_state,
-                    );
-                    self.pending_kflux_grants.remove(idx);
-                }
-                KfluxGrantState::Cancelled | KfluxGrantState::Failed(_) => {
-                    warn!(
-                        vm_id = pending.vm_id,
-                        vcpu_id = pending.vcpu_id,
-                        core_id = pending.core_id,
-                        generation = pending.command.generation,
-                        state = ?self.vms[vm_idx].kflux_grant_state(pending.command),
-                        "kFlux grant failed; rolling back staged wake"
-                    );
-                    self.rollback_staged_wake(
-                        vm_idx,
-                        pending.vcpu_id,
-                        pending.core_id,
-                        pending.previous_state,
-                    );
-                    self.pending_kflux_grants.remove(idx);
+                    match self.kflux_grant_state_for(vm_idx, cancel_command) {
+                        KfluxGrantState::Complete => {
+                            self.complete_pending_kflux_activation(vm_idx, pending, true);
+                            self.pending_kflux_grants.remove(idx);
+                        }
+                        KfluxGrantState::Cancelled | KfluxGrantState::Failed(_) => {
+                            self.rollback_pending_kflux_wake(vm_idx, pending);
+                            self.pending_kflux_grants.remove(idx);
+                        }
+                        KfluxGrantState::Pending if now < deadline => {
+                            if !kicked {
+                                self.maybe_kick_kflux_command(
+                                    idx,
+                                    cancel_command,
+                                    submitted_at,
+                                    KFLUX_CANCEL_GRANT_KICK_AFTER,
+                                    now,
+                                    "pending kFlux cancel",
+                                );
+                            }
+                            idx += 1;
+                        }
+                        KfluxGrantState::Pending => {
+                            self.kflux_cancel_timeouts =
+                                self.kflux_cancel_timeouts.saturating_add(1);
+                            self.fault_kflux_backend_transaction(
+                                vm_idx,
+                                pending,
+                                "kFlux cancel command timed out",
+                            );
+                            self.pending_kflux_grants.remove(idx);
+                        }
+                    }
                 }
             }
         }

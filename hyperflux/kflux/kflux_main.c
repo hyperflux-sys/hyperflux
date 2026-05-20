@@ -250,12 +250,14 @@ static void kflux_remove_pending_grant(struct kflux_pending_grant *grant) {
 }
 
 static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
+                                         struct kflux_percpu *p,
                                          unsigned int core, pid_t tid,
                                          unsigned int cancel_gen) {
   struct kflux_pending_grant *grant, *tmp;
   LIST_HEAD(release_list);
   unsigned long flags;
   bool found = false;
+  bool already_running = false;
 
   spin_lock_irqsave(&kflux_pending_lock, flags);
   list_for_each_entry_safe(grant, tmp, &kflux_pending_grants, node) {
@@ -279,7 +281,18 @@ static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
 
   kflux_release_pending_list(&release_list);
 
-  WRITE_ONCE(shm->status, KFLUX_STATUS_CANCELLED);
+  /*
+   * Caladan's iokernel keeps a core dispatch in `wait` until the backend
+   * generation is known to have terminalized. HyperFlux can race a cancel with
+   * a target thread that just consumed the original pending grant. If no
+   * pending grant was found but the requested tid is now the local running
+   * task, report OK for the cancel generation so Fluxion reconciles the late
+   * activation instead of rolling back a running vCPU.
+   */
+  already_running = tid > 0 && p->running_task &&
+                    task_pid_nr(p->running_task) == tid;
+  WRITE_ONCE(shm->status,
+             already_running ? KFLUX_STATUS_OK : KFLUX_STATUS_CANCELLED);
   WRITE_ONCE(shm->pending_tid, 0);
   smp_store_release(&shm->complete_gen, cancel_gen);
 
@@ -521,7 +534,7 @@ static void kflux_dispatch_cmd(struct kflux_shm_core *shm,
     kflux_do_deactivate(shm, p);
     break;
   case KFLUX_ACT_CANCEL:
-    kflux_cancel_pending_for_slot(shm, core, READ_ONCE(shm->vcpu_tid), gen);
+    kflux_cancel_pending_for_slot(shm, p, core, READ_ONCE(shm->vcpu_tid), gen);
     break;
   case KFLUX_ACT_IDLE:
   default:
