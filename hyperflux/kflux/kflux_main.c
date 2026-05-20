@@ -222,10 +222,27 @@ kflux_take_pending_for_current(struct task_struct *task) {
   list_for_each_entry(grant, &kflux_pending_grants, node) {
     if (grant->task != task)
       continue;
-    if (grant->cancelled) {
-      spin_unlock_irqrestore(&kflux_pending_lock, flags);
-      return NULL;
-    }
+    if (grant->cancelled || grant->armed)
+      continue;
+    grant->armed = true;
+    spin_unlock_irqrestore(&kflux_pending_lock, flags);
+    return grant;
+  }
+  spin_unlock_irqrestore(&kflux_pending_lock, flags);
+  return NULL;
+}
+
+static struct kflux_pending_grant *
+kflux_take_pending_for_core(unsigned int core) {
+  struct kflux_pending_grant *grant;
+  unsigned long flags;
+
+  spin_lock_irqsave(&kflux_pending_lock, flags);
+  list_for_each_entry(grant, &kflux_pending_grants, node) {
+    if (grant->target_core != core)
+      continue;
+    if (grant->cancelled || grant->armed)
+      continue;
     grant->armed = true;
     spin_unlock_irqrestore(&kflux_pending_lock, flags);
     return grant;
@@ -309,6 +326,57 @@ static void kflux_cleanup_core(struct kflux_percpu *p) {
   if (p->running_task) {
     put_task_struct(p->running_task);
     p->running_task = NULL;
+  }
+}
+
+static unsigned int kflux_waiter_bucket(pid_t tid) {
+  u32 h = (u32)tid * 2654435761U;
+
+  return h % KFLUX_MAX_CORES;
+}
+
+static void kflux_publish_parked_waiter(pid_t tid) {
+  unsigned int start, i, idx;
+  struct kflux_shm_core *bucket;
+  s32 old;
+
+  if (unlikely(!kflux_shm || tid <= 0))
+    return;
+
+  start = kflux_waiter_bucket(tid);
+  for (i = 0; i < KFLUX_MAX_CORES; i++) {
+    idx = (start + i) % KFLUX_MAX_CORES;
+    bucket = &kflux_shm[idx];
+    old = READ_ONCE(bucket->parked_tid);
+    if (old == tid) {
+      WRITE_ONCE(bucket->parked_epoch, READ_ONCE(bucket->parked_epoch) + 1);
+      return;
+    }
+    if (old != 0)
+      continue;
+    if (cmpxchg(&bucket->parked_tid, 0, tid) == 0) {
+      WRITE_ONCE(bucket->parked_epoch, READ_ONCE(bucket->parked_epoch) + 1);
+      return;
+    }
+  }
+}
+
+static void kflux_clear_parked_waiter(pid_t tid) {
+  unsigned int start, i, idx;
+  struct kflux_shm_core *bucket;
+
+  if (unlikely(!kflux_shm || tid <= 0))
+    return;
+
+  start = kflux_waiter_bucket(tid);
+  for (i = 0; i < KFLUX_MAX_CORES; i++) {
+    idx = (start + i) % KFLUX_MAX_CORES;
+    bucket = &kflux_shm[idx];
+    if (READ_ONCE(bucket->parked_tid) == tid &&
+        cmpxchg(&bucket->parked_tid, tid, 0) == tid) {
+      WRITE_ONCE(bucket->parked_epoch, READ_ONCE(bucket->parked_epoch) + 1);
+      return;
+    }
   }
 }
 
@@ -598,6 +666,11 @@ static bool kflux_run_pending_grant_local(struct kflux_percpu *p,
                                           unsigned int core) {
   struct kflux_pending_grant *grant = p->pending_grant;
   int ret;
+
+  if (!grant) {
+    grant = kflux_take_pending_for_core(core);
+    p->pending_grant = grant;
+  }
 
   if (!grant)
     return false;
@@ -968,6 +1041,7 @@ park:
   /* Sleep until woken by kflux_do_activate */
   __set_current_state(TASK_INTERRUPTIBLE);
   mark_task_parked(current);
+  kflux_publish_parked_waiter(task_pid_nr(current));
   {
     bool cpu_released = false;
     struct kflux_pending_grant *grant = kflux_take_pending_for_current(current);
@@ -977,11 +1051,13 @@ park:
         int ret = kflux_complete_pending_grant_local(grant, p, cpu);
 
         if (ret == 0) {
+          kflux_clear_parked_waiter(task_pid_nr(current));
           __set_current_state(TASK_RUNNING);
           put_cpu();
           return cpu;
         }
 
+        kflux_clear_parked_waiter(task_pid_nr(current));
         __set_current_state(TASK_RUNNING);
         put_cpu();
         return -EINTR;
@@ -993,6 +1069,7 @@ park:
         WRITE_ONCE(grant->shm->pending_tid, 0);
         smp_store_release(&grant->shm->complete_gen, grant->gen);
         kflux_remove_pending_grant(grant);
+        kflux_clear_parked_waiter(task_pid_nr(current));
         __set_current_state(TASK_RUNNING);
         put_cpu();
         return -EINTR;
@@ -1009,6 +1086,7 @@ park:
         WRITE_ONCE(grant->shm->pending_tid, 0);
         smp_store_release(&grant->shm->complete_gen, grant->gen);
         kflux_remove_pending_grant(grant);
+        kflux_clear_parked_waiter(task_pid_nr(current));
         __set_current_state(TASK_RUNNING);
         return -EINTR;
       }
@@ -1020,6 +1098,7 @@ park:
 
   schedule();
   __set_current_state(TASK_RUNNING);
+  kflux_clear_parked_waiter(task_pid_nr(current));
 
   /*
    * Post-wakeup recheck (Caladan finish_wake pattern, ksched_main.c:261).
@@ -1124,6 +1203,7 @@ static const struct file_operations kflux_fops = {
  */
 static int kflux_init_shm(void) {
   unsigned long total_size;
+  int i;
 
   total_size = sizeof(struct kflux_shm_core) * KFLUX_MAX_CORES;
 
@@ -1134,6 +1214,14 @@ static int kflux_init_shm(void) {
   }
 
   memset(kflux_shm, 0, total_size);
+  /*
+   * A zero-filled slot would otherwise look schedulable to Fluxion before the
+   * local CPU has ever run kflux_idle(). Caladan only schedules cores after the
+   * kernel side has published availability, so keep every slot busy until its
+   * owning CPU explicitly clears it from the idle path.
+   */
+  for (i = 0; i < KFLUX_MAX_CORES; i++)
+    WRITE_ONCE(kflux_shm[i].busy, 1);
 
   pr_info("kflux: allocated %lu bytes for shared memory (vmalloc_user)\n",
           total_size);

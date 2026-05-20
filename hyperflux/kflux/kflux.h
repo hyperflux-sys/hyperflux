@@ -20,7 +20,7 @@
 #define KFLUX_MINOR 0
 
 /* API version — bump when the shared memory layout changes */
-#define KFLUX_API_VERSION 3
+#define KFLUX_API_VERSION 4
 
 /* Maximum number of cores kFlux can manage */
 #define KFLUX_MAX_CORES 256
@@ -64,9 +64,20 @@ struct kflux_shm_core {
   unsigned int status;   /* Result: KFLUX_STATUS_* */
   unsigned int complete_gen; /* Last fully completed generation */
   __s32 pending_tid;         /* TID for an accepted-but-pending grant */
+  /*
+   * Parked-waiter hash bucket.
+   *
+   * Caladan has one idle kthread per core, so a per-core parked owner is
+   * enough. HyperFlux parks arbitrary vCPU host threads; several can enter
+   * KFLUX_IOC_START/PARK on the same Linux CPU before sleeping. Treat these
+   * fields as a global TID-keyed waiter table spread across the existing
+   * cache-line slots, not as "waiter parked on this CPU".
+   */
+  __s32 parked_tid;          /* TID currently occupying this waiter bucket */
+  unsigned int parked_epoch; /* Incremented on parked_tid transitions */
 
   /* Reserved for future extensions (cache-line padding) */
-  unsigned long rsv[3];
+  unsigned long rsv[2];
 } __attribute__((aligned(64)));
 
 /*

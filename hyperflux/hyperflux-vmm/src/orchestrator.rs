@@ -194,11 +194,12 @@ pub struct OrchestratorConfig {
     /// disables pair-level cooldown entirely.
     pub cooldown_ms: u64,
 
-    /// Short retry guard used only when an actively congested LC bypasses
-    /// [`Self::cooldown_ms`] to reclaim surplus BE cores. This keeps LC
-    /// reacquisition from being visibly limited by the 500 ms anti-oscillation
-    /// window while avoiding one failed preemption attempt per poll tick when
-    /// the same donor cannot yet acknowledge a park request.
+    /// Short retry guard reserved for high-pressure LC fast-reclaim attempts.
+    ///
+    /// Normal LC reclaim from non-LC surplus follows Caladan IAS priority
+    /// semantics and bypasses [`Self::cooldown_ms`] once the LC exceeds the
+    /// configured grant threshold. This knob is intentionally not that gate; it
+    /// only bounds repeated high-pressure retry behavior.
     pub lc_fast_reclaim_retry_cooldown_ms: u64,
 
     /// Extra active cores beyond a latency-critical VM's guaranteed floor that
@@ -558,13 +559,14 @@ impl VmMetrics {
     }
 
     #[inline]
-    pub fn is_lc_congested_for_fast_reclaim(
+    pub fn has_current_lc_reclaim_pressure(
         &self,
         threshold_ns: u64,
         signal: QueueDelaySignal,
     ) -> bool {
         self.priority.is_lc()
             && !self.startup_pending
+            && !self.is_warming_up
             && self.active_core_count < self.num_vcpus
             && self.has_runtime_executor_work()
             && (self.runtime_grant_pressure_ns(signal) > threshold_ns
@@ -1346,6 +1348,22 @@ impl Orchestrator {
             || vm.has_inactive_runnable_pressure(threshold)
     }
 
+    fn has_current_lc_reclaim_pressure(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
+        if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+            return false;
+        }
+        if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
+            return false;
+        }
+        if !vm.has_runtime_executor_work() {
+            return false;
+        }
+        let threshold = self.config.queue_delay_grant_threshold_ns;
+        let signal = self.config.queue_delay_signal;
+        vm.runtime_grant_pressure_ns(signal) > threshold
+            || vm.has_inactive_runnable_pressure(threshold)
+    }
+
     /// Pick the least-disruptive donor for `needer` under the preempt
     /// mechanism. Eligibility is purely structural: any VM with
     /// `donatable_cores > 0` whose priority permits preemption and whose
@@ -1368,11 +1386,11 @@ impl Orchestrator {
     /// donor — matches the legacy Phase 3 shape where the policy yields
     /// this tick and retries next tick.
     ///
-    /// Caladan-style LC protection: an actively congested LC recipient uses
-    /// the short LC fast-reclaim retry guard instead of the full directed
-    /// pair cooldown when reclaiming surplus BE cores. The structural donor
-    /// floor, priority gate, and min-hold check still apply; only the
-    /// anti-oscillation cooldown is relaxed.
+    /// Caladan-style LC protection: an LC recipient with current grant-threshold
+    /// pressure bypasses the full directed pair cooldown when reclaiming
+    /// surplus BE cores. The structural donor floor, priority gate, and
+    /// min-hold check still apply; only the anti-oscillation cooldown is
+    /// relaxed.
     #[cfg(test)]
     pub(crate) fn select_donor_for_needer<'a>(
         &self,
@@ -1397,13 +1415,13 @@ impl Orchestrator {
             })
             .filter(|d| needer.can_receive_preempted_core_from(d))
             .filter(|d| {
-                let lc_fast_reclaim = needer.is_lc_congested_for_fast_reclaim(
+                let lc_reclaim_pressure = needer.has_current_lc_reclaim_pressure(
                     self.config.queue_delay_grant_threshold_ns,
                     signal,
                 ) && !d.priority.is_lc();
                 let pair_key = (d.vm_id, needer.vm_id);
                 match pair_cooldowns.get(&pair_key) {
-                    Some(_) if lc_fast_reclaim => true,
+                    Some(_) if lc_reclaim_pressure => true,
                     Some(&ts) => now.duration_since(ts) >= pair_cooldown,
                     None => true,
                 }
@@ -2023,9 +2041,9 @@ impl Orchestrator {
         }
 
         // Preempt path (default): donor eligibility is purely structural
-        // (`donatable_cores > 0`). Congested LC recipients may keep claiming
-        // cores from surplus donors in the same pass until they run out of
-        // dormant vCPUs, reach their ceiling, or no donor can safely give.
+        // (`donatable_cores > 0`). LC recipients with grant-threshold pressure
+        // may reclaim surplus non-LC cores through pair cooldown; the stronger
+        // fast-reclaim pressure still controls same-pass multi-core harvests.
         let mut used_donors: HashSet<usize> = HashSet::new();
         let mut donor_taken: HashMap<usize, HashSet<usize>> = HashMap::new();
         let mut harvest_granted_by_vm: HashMap<usize, usize> = HashMap::new();
@@ -2036,6 +2054,7 @@ impl Orchestrator {
                     .map(|s| s.len())
                     .unwrap_or(0);
                 let congested_lc = self.is_lc_congested_effective(needer, granted);
+                let lc_reclaim_pressure = self.has_current_lc_reclaim_pressure(needer, granted);
                 let lc_fast_reclaim = self.has_current_lc_fast_reclaim_pressure(needer, granted);
                 if pool_granted_by_vm.contains_key(&needer.vm_id) && !congested_lc {
                     break;
@@ -2108,7 +2127,8 @@ impl Orchestrator {
                         }
                         let pair_key = (donor.vm_id, needer.vm_id);
                         if let Some(&cooldown_start) = pair_cooldowns.get(&pair_key) {
-                            let bypass_pair_cooldown = lc_fast_reclaim && !donor.priority.is_lc();
+                            let bypass_pair_cooldown =
+                                lc_reclaim_pressure && !donor.priority.is_lc();
                             if !bypass_pair_cooldown
                                 && now.duration_since(cooldown_start) < pair_cooldown
                             {
@@ -4003,7 +4023,7 @@ mod tests {
         assert_eq!(
             second.len(),
             2,
-            "active LC congestion should not wait for the directed BE->LC cooldown"
+            "current LC pressure should not wait for the directed BE->LC cooldown"
         );
         assert_eq!(second[0].donor_vm, 1);
         assert_eq!(second[0].recipient_vm, 0);
@@ -4054,7 +4074,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sticky_lc_congestion_does_not_bypass_pair_cooldown_without_fast_pressure() {
+    fn test_lc_grant_threshold_pressure_bypasses_pair_cooldown_for_be_donor() {
         let orch = Orchestrator::new(OrchestratorConfig {
             cooldown_ms: 60_000,
             min_hold_time: Duration::ZERO,
@@ -4085,7 +4105,7 @@ mod tests {
         assert_eq!(first[0].donor_vm, 1);
         assert_eq!(first[0].recipient_vm, 0);
 
-        let low_pressure_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        let grant_threshold_lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
             0,
             VmPriorityClass::LatencyCritical,
             VmSchedulingConfig {
@@ -4095,19 +4115,19 @@ mod tests {
             vec![make_active_vcpu(0, 10, 80_000, 1), make_dormant_vcpu(1)],
         );
         let second =
-            orch.plan_reallocations_with_reserved(&[donor, low_pressure_lc], &HashMap::new());
-        assert!(
-            second.is_empty(),
-            "sticky LC congestion should preserve LC priority but not bypass pair cooldown without fast-reclaim pressure"
+            orch.plan_reallocations_with_reserved(&[donor, grant_threshold_lc], &HashMap::new());
+        assert_eq!(
+            second.len(),
+            1,
+            "Caladan-style LC reclaim should bypass BE->LC cooldown at normal grant-threshold pressure"
         );
-        assert!(
-            orch.policy_counters().pair_cooldown_blocks > 0,
-            "policy counter should prove the stale sticky state was cooldown-limited"
-        );
+        assert_eq!(second[0].donor_vm, 1);
+        assert_eq!(second[0].recipient_vm, 0);
+        assert_eq!(orch.policy_counters().pair_cooldown_blocks, 0);
         assert_eq!(
             orch.policy_counters().lc_pair_cooldown_blocks,
             0,
-            "only fast LC pressure should count as an LC cooldown block"
+            "LC reclaim from BE surplus should not be counted as cooldown-limited"
         );
     }
 

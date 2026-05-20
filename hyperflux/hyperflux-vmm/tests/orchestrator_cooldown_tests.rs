@@ -15,8 +15,9 @@
 //! The scenario uses the same synthetic-VmMetrics factory pattern as
 //! `orchestrator_policy_tests.rs` and `orchestrator_guaranteed_floor_tests.rs`:
 //! two VMs (best-effort donor and best-effort needer) with static metrics.
-//! Latency-critical reclaim intentionally bypasses this directed-pair cooldown
-//! on the fast path and is covered by orchestrator unit tests.
+//! Latency-critical reclaim from non-LC surplus intentionally bypasses this
+//! directed-pair cooldown once current grant-threshold pressure is visible; that
+//! priority path is covered by orchestrator unit tests.
 //!
 //! **Clock precision note**: sleeps include a ~20 ms margin to avoid flakiness
 //! on slow CI. `cooldown_ms = 500` is the default; the test uses a shorter

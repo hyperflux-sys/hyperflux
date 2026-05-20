@@ -104,6 +104,8 @@ pub struct SharedVcpuState {
     pub packet_same_core_resume_taken: Arc<AtomicU64>,
     pub packet_same_core_resume_missed: Arc<AtomicU64>,
     pub packet_same_core_resume_enabled: bool,
+    /// Host-side proof that this vCPU's owner thread is in the kFlux waiter.
+    pub kflux_waiter_ready: Arc<AtomicBool>,
 }
 
 /// Thread-safe holder for per-boot shared state. `boot_warm` replaces the
@@ -125,6 +127,8 @@ pub struct PersistentVcpuThread {
     /// Thread-owned wake acknowledgement counter. Incremented only after the
     /// thread actually leaves its parked wait.
     pub wake_generation: Arc<AtomicU64>,
+    /// True only while this host thread is inside the kFlux waiter path.
+    pub kflux_waiter_ready: Arc<AtomicBool>,
     /// Per-thread condvar for selective wake (not a shared barrier).
     pub wake_condvar: Arc<(Mutex<()>, Condvar)>,
     /// Shared park signal — set by destroy to make thread exit KVM_RUN loop.
@@ -151,6 +155,7 @@ impl PersistentVcpuThread {
             wake_flag: Arc::new(AtomicBool::new(false)),
             parked: Arc::new(AtomicBool::new(false)),
             wake_generation: Arc::new(AtomicU64::new(0)),
+            kflux_waiter_ready: Arc::new(AtomicBool::new(false)),
             wake_condvar: Arc::new((Mutex::new(()), Condvar::new())),
             park_signal: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -212,7 +217,7 @@ impl PersistentVcpuThread {
 
         loop {
             let ready = if let Some(kflux) = &self.kflux {
-                self.is_parked() && kflux.is_parked_tid(self.tid)?
+                self.is_parked() && self.is_kflux_waiter_ready() && kflux.tid_waiter_ready(self.tid)
             } else {
                 self.is_parked()
             };
@@ -241,6 +246,10 @@ impl PersistentVcpuThread {
     /// that `PF_KFLUX_PARKED` is already visible in the kernel.
     pub fn is_parked(&self) -> bool {
         self.parked.load(Ordering::Acquire)
+    }
+
+    pub fn is_kflux_waiter_ready(&self) -> bool {
+        self.kflux_waiter_ready.load(Ordering::Acquire)
     }
 }
 
@@ -274,6 +283,7 @@ fn persistent_vcpu_loop(
     wake_flag: Arc<AtomicBool>,
     parked: Arc<AtomicBool>,
     wake_generation: Arc<AtomicU64>,
+    kflux_waiter_ready: Arc<AtomicBool>,
     wake_condvar: Arc<(Mutex<()>, Condvar)>,
     park_signal: Arc<AtomicBool>,
     thread_shutdown: Arc<AtomicBool>,
@@ -292,6 +302,7 @@ fn persistent_vcpu_loop(
         parked.store(true, Ordering::Release);
 
         if let Some(ref kflux) = kflux {
+            let _ready = KfluxWaiterReadyGuard::new(&kflux_waiter_ready);
             match kflux.park() {
                 Ok(KfluxParkResult::CoreGranted(_)) => {}
                 Ok(KfluxParkResult::ShutdownAbort) | Ok(KfluxParkResult::InterruptedNoGrant) => {
@@ -350,6 +361,7 @@ fn persistent_vcpu_loop(
                 packet_same_core_resume_taken: s.packet_same_core_resume_taken.clone(),
                 packet_same_core_resume_missed: s.packet_same_core_resume_missed.clone(),
                 packet_same_core_resume_enabled: s.packet_same_core_resume_enabled,
+                kflux_waiter_ready: s.kflux_waiter_ready.clone(),
             })
         };
 
@@ -385,6 +397,7 @@ fn persistent_vcpu_loop(
                     state.packet_same_core_resume_taken,
                     state.packet_same_core_resume_missed,
                     state.packet_same_core_resume_enabled,
+                    state.kflux_waiter_ready,
                     park_signal.clone(),
                 );
             }
@@ -412,6 +425,23 @@ fn persistent_vcpu_loop(
                 }
             }
         }
+    }
+}
+
+struct KfluxWaiterReadyGuard<'a> {
+    ready: &'a AtomicBool,
+}
+
+impl<'a> KfluxWaiterReadyGuard<'a> {
+    fn new(ready: &'a AtomicBool) -> Self {
+        ready.store(true, Ordering::Release);
+        Self { ready }
+    }
+}
+
+impl Drop for KfluxWaiterReadyGuard<'_> {
+    fn drop(&mut self) {
+        self.ready.store(false, Ordering::Release);
     }
 }
 
@@ -677,6 +707,7 @@ impl WarmPool {
             let wake_flag = thread.wake_flag.clone();
             let parked = thread.parked.clone();
             let wake_generation = thread.wake_generation.clone();
+            let kflux_waiter_ready = thread.kflux_waiter_ready.clone();
             let wake_condvar = thread.wake_condvar.clone();
             let park_signal = thread.park_signal.clone();
             let thread_shutdown = thread.shutdown.clone();
@@ -696,6 +727,7 @@ impl WarmPool {
                         wake_flag,
                         parked,
                         wake_generation,
+                        kflux_waiter_ready,
                         wake_condvar,
                         park_signal,
                         thread_shutdown,

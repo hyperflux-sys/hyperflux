@@ -23,7 +23,8 @@ use hyperflux_common::{
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{
-    KFLUX_API_VERSION, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxGrantState,
+    KFLUX_API_VERSION, KFLUX_STATUS_BUSY, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER,
+    KfluxCommand, KfluxCoreSnapshot, KfluxGrantState,
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::orchestrator::{
@@ -131,6 +132,9 @@ fn test_vm_with_vcpus_and_net(
     vm.control = Arc::new(ControlPlane::new(config.num_vcpus, memory.as_mut_ptr()));
     vm.status = VmStatus::Running;
     vm.vcpu_tids = vec![tid; config.num_vcpus];
+    for vcpu_id in 0..config.num_vcpus {
+        vm.test_set_kflux_waiter_ready(vcpu_id, true);
+    }
 
     TestVmFixture {
         vm,
@@ -989,6 +993,57 @@ fn test_wake_vcpu_rolls_back_state_on_actuation_failure() {
 
     assert!(!dataplane.wake_vcpu(0, 0, 2));
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_kflux_wake_requires_host_waiter_ready_before_activation() {
+    let fixture = test_vm(0, 101);
+    let mut dataplane = test_dataplane(vec![2], vec![fixture.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    let activations = Arc::new(Mutex::new(0usize));
+    let observed_activations = activations.clone();
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |_, _| {
+        *observed_activations.lock().unwrap() += 1;
+        true
+    }));
+
+    dataplane.vms[0].test_set_kflux_waiter_ready(0, false);
+    assert!(!dataplane.wake_vcpu(0, 0, 2));
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(*activations.lock().unwrap(), 0);
+    assert_eq!(dataplane.kflux_waiter_not_ready_deferrals, 1);
+
+    dataplane.vms[0].test_set_kflux_waiter_ready(0, true);
+    assert!(dataplane.wake_vcpu(0, 0, 2));
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(2));
+    assert_eq!(*activations.lock().unwrap(), 1);
+}
+
+#[test]
+fn test_kflux_handoff_defers_before_harvest_when_recipient_waiter_not_ready() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    let activations = Arc::new(Mutex::new(0usize));
+    let observed_activations = activations.clone();
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |_, _| {
+        *observed_activations.lock().unwrap() += 1;
+        true
+    }));
+
+    dataplane.vms[1].test_set_kflux_waiter_ready(0, false);
+    dataplane.actuate(&successful_transfer_decision());
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(*activations.lock().unwrap(), 0);
+    assert_eq!(dataplane.kflux_waiter_not_ready_deferrals, 1);
 }
 
 #[test]
@@ -3140,10 +3195,12 @@ fn test_kflux_activate_timeout_tracks_cancel_before_rollback() {
         PendingKfluxGrantStage::Cancelling {
             activate_command,
             cancel_command,
+            activate_accepted_at_cancel,
             ..
         } => {
             assert_eq!(activate_command.generation, 1);
             assert_eq!(cancel_command.generation, 2);
+            assert!(!activate_accepted_at_cancel);
         }
         other => panic!("expected cancel-pending kFlux transaction, got {other:?}"),
     }
@@ -3220,6 +3277,136 @@ fn test_kflux_cancel_ok_means_activation_already_running() {
 }
 
 #[test]
+fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([
+        (1, KfluxGrantState::Pending),
+        (2, KfluxGrantState::Pending),
+    ])));
+    install_kflux_state_hook(&mut dataplane, states);
+    dataplane.test_hooks.kflux_cancel = Some(Arc::new(|_, core| {
+        Some(KfluxCommand {
+            core_id: core,
+            generation: 2,
+        })
+    }));
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
+        Some(KfluxCoreSnapshot {
+            generation: 1,
+            last_gen: 0,
+            complete_gen: 0,
+            busy: 1,
+            status: KFLUX_STATUS_BUSY,
+            pending_tid: 4242,
+            parked_tid: 0,
+            parked_epoch: 0,
+        })
+    }));
+
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        true,
+    );
+    dataplane.test_poll_pending_kflux_grants();
+
+    let now = Instant::now();
+    match &mut dataplane.pending_kflux_grants[0].stage {
+        PendingKfluxGrantStage::Cancelling {
+            activate_accepted_at_cancel,
+            submitted_at,
+            deadline,
+            ..
+        } => {
+            assert!(!*activate_accepted_at_cancel);
+            *submitted_at = now - Duration::from_millis(20);
+            *deadline = now - Duration::from_millis(1);
+        }
+        other => panic!("expected cancel-pending kFlux transaction, got {other:?}"),
+    }
+
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.kflux_cancel_timeouts, 1);
+    assert_eq!(dataplane.kflux_backend_faults, 0);
+    assert!(!dataplane.kflux_quarantined_cores.contains(&3));
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+}
+
+#[test]
+fn test_kflux_pending_waiter_timeout_stays_activating_without_cancel() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([(1, KfluxGrantState::Pending)])));
+    install_kflux_state_hook(&mut dataplane, states);
+    let cancel_called = Arc::new(AtomicBool::new(false));
+    let cancel_called_hook = cancel_called.clone();
+    dataplane.test_hooks.kflux_cancel = Some(Arc::new(move |_, _| {
+        cancel_called_hook.store(true, Ordering::SeqCst);
+        Some(KfluxCommand {
+            core_id: 3,
+            generation: 2,
+        })
+    }));
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
+        Some(KfluxCoreSnapshot {
+            generation: 1,
+            last_gen: 0,
+            complete_gen: 0,
+            busy: 1,
+            status: KFLUX_STATUS_PENDING_WAITER,
+            pending_tid: 4242,
+            parked_tid: 0,
+            parked_epoch: 0,
+        })
+    }));
+
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        true,
+    );
+    let before_poll = Instant::now();
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+    match dataplane.pending_kflux_grants[0].stage {
+        PendingKfluxGrantStage::Activating {
+            command,
+            submitted_at,
+            deadline,
+            kicked,
+            ..
+        } => {
+            assert_eq!(command.generation, 1);
+            assert!(submitted_at >= before_poll);
+            assert!(deadline > Instant::now());
+            assert!(!kicked);
+        }
+        other => panic!("expected accepted pending waiter to remain activating, got {other:?}"),
+    }
+
+    assert!(!cancel_called.load(Ordering::SeqCst));
+    assert_eq!(dataplane.kflux_waiter_not_ready_deferrals, 1);
+    assert_eq!(dataplane.kflux_async_grant_timeouts, 0);
+    assert_eq!(dataplane.kflux_cancel_timeouts, 0);
+    assert_eq!(dataplane.kflux_backend_faults, 0);
+    assert!(!dataplane.kflux_quarantined_cores.contains(&3));
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
+}
+
+#[test]
 fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
     let fixture = test_vm(0, 4242);
     let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
@@ -3248,6 +3435,7 @@ fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
                 core_id: 3,
                 generation: 2,
             },
+            activate_accepted_at_cancel: true,
             submitted_at: now - Duration::from_millis(20),
             deadline: now - Duration::from_millis(1),
             kicked: true,

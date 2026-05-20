@@ -168,6 +168,23 @@ impl ColdAdmissionGate {
     }
 }
 
+struct KfluxWaiterReadyGuard<'a> {
+    ready: &'a AtomicBool,
+}
+
+impl<'a> KfluxWaiterReadyGuard<'a> {
+    fn new(ready: &'a AtomicBool) -> Self {
+        ready.store(true, Ordering::Release);
+        Self { ready }
+    }
+}
+
+impl Drop for KfluxWaiterReadyGuard<'_> {
+    fn drop(&mut self) {
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
@@ -299,6 +316,13 @@ pub struct ManagedVm {
     pub serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
     /// kFlux handle for vCPU parking (None if kernel module not loaded).
     kflux: Option<Arc<KfluxHandle>>,
+    /// Per-vCPU host-side readiness bit for the kFlux waiter path.
+    ///
+    /// This is the shared-memory equivalent of Caladan's idle-kthread list:
+    /// Fluxion may publish an ACTIVATE only after the target host thread has
+    /// actually entered the blocking kFlux wait boundary. It intentionally
+    /// avoids the old hot-path `is_parked_tid` ioctl probe.
+    kflux_waiter_ready: Vec<Arc<AtomicBool>>,
     /// Test-only trace of how each explicit wake boundary completed.
     explicit_wake_trace: ExplicitWakeTrace,
     /// Packet same-core resume attempts made at the explicit-yield boundary.
@@ -348,6 +372,12 @@ pub struct ManagedVm {
 }
 
 impl ManagedVm {
+    fn new_kflux_waiter_ready_flags(num_vcpus: usize) -> Vec<Arc<AtomicBool>> {
+        (0..num_vcpus)
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect()
+    }
+
     fn packet_same_core_resume_enabled_from_env() -> bool {
         // Legacy diagnostic fast path. The benchmark path keeps all Packet
         // resumes under Fluxion's global core-owner accounting; reactivating a
@@ -550,6 +580,7 @@ impl ManagedVm {
             vcpu_handles: Vec::new(),
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
+            kflux_waiter_ready: Self::new_kflux_waiter_ready_flags(num_vcpus),
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
             packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
             packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
@@ -608,6 +639,14 @@ impl ManagedVm {
         let control = Arc::new(ControlPlane::empty());
         let reset_state = shell.reset_state.clone();
         let persistent_threads = shell.persistent_threads;
+        let kflux_waiter_ready = (0..num_vcpus)
+            .map(|vcpu_id| {
+                persistent_threads
+                    .get(vcpu_id)
+                    .map(|thread| thread.kflux_waiter_ready.clone())
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+            })
+            .collect();
 
         Ok(Self {
             id,
@@ -626,6 +665,7 @@ impl ManagedVm {
             vcpu_handles: Vec::new(),
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
+            kflux_waiter_ready,
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
             packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
             packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
@@ -855,6 +895,7 @@ impl ManagedVm {
         let serial_output = self.serial_output.clone();
         let kflux = self.kflux.clone();
         let forced_preemption = self.forced_preemption.clone();
+        let kflux_waiter_ready = self.kflux_waiter_ready.clone();
         let explicit_wake_trace = self.explicit_wake_trace.clone();
         let packet_same_core_resume_attempts = self.packet_same_core_resume_attempts.clone();
         let packet_same_core_resume_taken = self.packet_same_core_resume_taken.clone();
@@ -882,6 +923,7 @@ impl ManagedVm {
             let serial_output = serial_output.clone();
             let kflux = kflux.clone();
             let forced_preemption = forced_preemption.clone();
+            let kflux_waiter_ready = kflux_waiter_ready[vcpu_id].clone();
             let explicit_wake_trace = explicit_wake_trace.clone();
             let packet_same_core_resume_attempts = packet_same_core_resume_attempts.clone();
             let packet_same_core_resume_taken = packet_same_core_resume_taken.clone();
@@ -915,6 +957,7 @@ impl ManagedVm {
                             if matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_)) {
                                 break;
                             }
+                            let _ready = KfluxWaiterReadyGuard::new(&kflux_waiter_ready);
                             match kflux.start() {
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(core)) => {
                                     let core_id = usize::try_from(core).ok();
@@ -986,6 +1029,7 @@ impl ManagedVm {
                         packet_same_core_resume_taken,
                         packet_same_core_resume_missed,
                         packet_same_core_resume_enabled,
+                        kflux_waiter_ready,
                         park_signal,
                     );
                 })
@@ -1063,6 +1107,7 @@ impl ManagedVm {
                 packet_same_core_resume_taken: self.packet_same_core_resume_taken.clone(),
                 packet_same_core_resume_missed: self.packet_same_core_resume_missed.clone(),
                 packet_same_core_resume_enabled: self.packet_same_core_resume_enabled,
+                kflux_waiter_ready: self.kflux_waiter_ready[vcpu_id].clone(),
             });
         }
         drop(ready_tx);
@@ -1085,6 +1130,32 @@ impl ManagedVm {
 
     pub(crate) fn has_persistent_thread(&self, vcpu_id: usize) -> bool {
         self.warm_origin && self.persistent_threads.get(vcpu_id).is_some()
+    }
+
+    pub(crate) fn kflux_waiter_ready(&self, vcpu_id: usize) -> bool {
+        let host_thread_at_wait_boundary = self
+            .kflux_waiter_ready
+            .get(vcpu_id)
+            .is_some_and(|ready| ready.load(Ordering::Acquire));
+        if !host_thread_at_wait_boundary {
+            return false;
+        }
+
+        let Some(kflux) = self.kflux.as_ref() else {
+            return true;
+        };
+        let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
+            return false;
+        };
+        kflux.tid_waiter_ready(tid)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_set_kflux_waiter_ready(&self, vcpu_id: usize, ready: bool) {
+        if let Some(flag) = self.kflux_waiter_ready.get(vcpu_id) {
+            flag.store(ready, Ordering::Release);
+        }
     }
 
     pub(crate) fn has_pending_cold_admission_gate(&self, vcpu_id: usize) -> bool {
@@ -1132,6 +1203,13 @@ impl ManagedVm {
         }
 
         if self.kflux.is_some() {
+            if !self.kflux_waiter_ready(vcpu_id) {
+                debug!(
+                    vm_id = self.id,
+                    vcpu_id, core_id, "persistent kFlux waiter not ready for hot-path wake yet"
+                );
+                return false;
+            }
             match self.try_grant_kflux_waiter_on_core(vcpu_id, core_id, "warm dormant wake") {
                 Ok(true) => return true,
                 Ok(false) => {
@@ -1306,6 +1384,9 @@ impl ManagedVm {
         core_id: usize,
         context: &str,
     ) -> hyperflux_vmm::Result<bool> {
+        if !self.kflux_waiter_ready(vcpu_id) {
+            return Ok(false);
+        }
         let command = self.stage_kflux_activation(vcpu_id, core_id, context)?;
         self.wait_for_kflux_grant_complete(command, context)?;
         Ok(true)
@@ -1317,6 +1398,9 @@ impl ManagedVm {
         core_id: usize,
         context: &str,
     ) -> hyperflux_vmm::Result<Option<KfluxCommand>> {
+        if !self.kflux_waiter_ready(vcpu_id) {
+            return Ok(None);
+        }
         self.stage_kflux_activation(vcpu_id, core_id, context)
             .map(Some)
     }
@@ -1375,6 +1459,7 @@ impl ManagedVm {
         packet_same_core_resume_taken: Arc<AtomicU64>,
         packet_same_core_resume_missed: Arc<AtomicU64>,
         packet_same_core_resume_enabled: bool,
+        kflux_waiter_ready: Arc<AtomicBool>,
         park_signal: Arc<AtomicBool>,
     ) {
         let vcpu_id = vcpu.id();
@@ -1426,6 +1511,7 @@ impl ManagedVm {
                             &packet_same_core_resume_taken,
                             &packet_same_core_resume_missed,
                             packet_same_core_resume_enabled,
+                            &kflux_waiter_ready,
                         )
                     {
                         continue;
@@ -1453,6 +1539,7 @@ impl ManagedVm {
                             &packet_same_core_resume_taken,
                             &packet_same_core_resume_missed,
                             packet_same_core_resume_enabled,
+                            &kflux_waiter_ready,
                         ) {
                             continue;
                         }
@@ -1500,6 +1587,7 @@ impl ManagedVm {
                                 &packet_same_core_resume_taken,
                                 &packet_same_core_resume_missed,
                                 packet_same_core_resume_enabled,
+                                &kflux_waiter_ready,
                             );
                         }
                     } else if port == ATTACHED_DIR_PORT {
@@ -1571,6 +1659,7 @@ impl ManagedVm {
         packet_same_core_resume_taken: &AtomicU64,
         packet_same_core_resume_missed: &AtomicU64,
         packet_same_core_resume_enabled: bool,
+        kflux_waiter_ready: &AtomicBool,
     ) -> bool {
         #[cfg(any(test, feature = "testing"))]
         record_explicit_wake_outcome(explicit_wake_trace, vcpu_id, ExplicitWakeOutcome::Pending);
@@ -1656,6 +1745,17 @@ impl ManagedVm {
                     packet_same_core_resume_missed,
                     packet_same_core_resume_enabled,
                 ) {
+                    return true;
+                }
+
+                let _ready = KfluxWaiterReadyGuard::new(kflux_waiter_ready);
+                if Self::explicit_wake_already_completed(control, vcpu_id, observed_seq) {
+                    #[cfg(any(test, feature = "testing"))]
+                    record_explicit_wake_outcome(
+                        explicit_wake_trace,
+                        vcpu_id,
+                        ExplicitWakeOutcome::KfluxWakeAlreadyCompleted,
+                    );
                     return true;
                 }
 

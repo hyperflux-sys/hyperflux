@@ -403,6 +403,7 @@ pub enum PendingKfluxGrantStage {
     Cancelling {
         activate_command: KfluxCommand,
         cancel_command: KfluxCommand,
+        activate_accepted_at_cancel: bool,
         submitted_at: std::time::Instant,
         deadline: std::time::Instant,
         kicked: bool,
@@ -2101,11 +2102,23 @@ impl Dataplane {
     /// Used by scheduler-owned admission paths to find a quiescent vCPU to
     /// activate for pending guest work.
     fn next_inactive_vcpu(&self, vm_idx: usize) -> Option<usize> {
-        (0..self.vms[vm_idx].config.num_vcpus).find(|&vcpu_id| {
-            let control = &self.vms[vm_idx].control;
-            control.vcpu_state(vcpu_id) == VcpuState::Dormant
-                || control.needs_explicit_wake(vcpu_id)
-        })
+        (0..self.vms[vm_idx].config.num_vcpus)
+            .find(|&vcpu_id| self.vcpu_wakeable_now(vm_idx, vcpu_id))
+    }
+
+    fn vcpu_has_wakeable_state(&self, vm_idx: usize, vcpu_id: usize) -> bool {
+        let control = &self.vms[vm_idx].control;
+        control.vcpu_state(vcpu_id) == VcpuState::Dormant || control.needs_explicit_wake(vcpu_id)
+    }
+
+    fn vcpu_wakeable_now(&self, vm_idx: usize, vcpu_id: usize) -> bool {
+        if !self.vcpu_has_wakeable_state(vm_idx, vcpu_id) {
+            return false;
+        }
+        if self.uses_kflux_path() {
+            return self.vms[vm_idx].kflux_waiter_ready(vcpu_id);
+        }
+        true
     }
 
     fn preferred_or_next_inactive_vcpu(
@@ -2115,13 +2128,9 @@ impl Dataplane {
     ) -> Option<usize> {
         if let Some(vcpu_id) = preferred_vcpu
             && vcpu_id < self.vms[vm_idx].config.num_vcpus
+            && self.vcpu_wakeable_now(vm_idx, vcpu_id)
         {
-            let control = &self.vms[vm_idx].control;
-            if control.vcpu_state(vcpu_id) == VcpuState::Dormant
-                || control.needs_explicit_wake(vcpu_id)
-            {
-                return Some(vcpu_id);
-            }
+            return Some(vcpu_id);
         }
         self.next_inactive_vcpu(vm_idx)
     }
@@ -4759,6 +4768,24 @@ impl Dataplane {
             return;
         }
 
+        if self.uses_kflux_path()
+            && self.vcpu_has_wakeable_state(recipient_idx, decision.recipient_vcpu)
+            && !self.vms[recipient_idx].kflux_waiter_ready(decision.recipient_vcpu)
+        {
+            self.kflux_waiter_not_ready_deferrals =
+                self.kflux_waiter_not_ready_deferrals.saturating_add(1);
+            debug!(
+                recipient_vm = decision.recipient_vm,
+                recipient_vcpu = decision.recipient_vcpu,
+                core_id = decision.core_id,
+                state = ?self.vms[recipient_idx]
+                    .control
+                    .vcpu_state(decision.recipient_vcpu),
+                "deferring kFlux handoff until recipient host thread is in waiter"
+            );
+            return;
+        }
+
         // Begin harvest-event context. From here, every early
         // return must emit a failure event so every harvest attempt is recorded.
         let harvest_ctx = self.begin_harvest(decision);
@@ -5200,10 +5227,17 @@ impl Dataplane {
         snapshot.busy == 0 && snapshot.generation == snapshot.complete_gen
     }
 
-    fn kflux_grant_accepted(snapshot: KfluxCoreSnapshot, command: KfluxCommand) -> bool {
-        snapshot.last_gen == command.generation
-            && snapshot.status == KFLUX_STATUS_PENDING_WAITER
+    fn kflux_activation_pending_waiter(snapshot: KfluxCoreSnapshot, command: KfluxCommand) -> bool {
+        snapshot.status == KFLUX_STATUS_PENDING_WAITER
+            && snapshot.pending_tid > 0
             && snapshot.complete_gen < command.generation
+            && snapshot.generation >= command.generation
+    }
+
+    fn kflux_activation_accepted(snapshot: KfluxCoreSnapshot, command: KfluxCommand) -> bool {
+        snapshot.last_gen == command.generation
+            || snapshot.complete_gen == command.generation
+            || Self::kflux_activation_pending_waiter(snapshot, command)
     }
 
     /// Find an unassigned core from the VM core pool.
@@ -5799,6 +5833,22 @@ impl Dataplane {
             return false;
         }
 
+        if self.uses_kflux_path()
+            && self.vcpu_has_wakeable_state(vm_idx, vcpu_id)
+            && !self.vms[vm_idx].kflux_waiter_ready(vcpu_id)
+        {
+            self.kflux_waiter_not_ready_deferrals =
+                self.kflux_waiter_not_ready_deferrals.saturating_add(1);
+            debug!(
+                vm_id = self.vms[vm_idx].id,
+                vcpu_id,
+                core_id,
+                state = ?self.vms[vm_idx].control.vcpu_state(vcpu_id),
+                "kFlux wake deferred until target host thread enters waiter"
+            );
+            return false;
+        }
+
         let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
             Some(previous) => previous,
             None => return false,
@@ -5858,6 +5908,10 @@ impl Dataplane {
         core_id: usize,
         previous: VcpuState,
     ) -> bool {
+        if self.uses_kflux_path() && !self.vms[vm_idx].kflux_waiter_ready(vcpu_id) {
+            return false;
+        }
+
         if self.kflux.is_some() {
             match self.vms[vm_idx].stage_kflux_activation(vcpu_id, core_id, "kFlux staged wake") {
                 Ok(command) => {
@@ -5904,6 +5958,10 @@ impl Dataplane {
         vcpu_id: usize,
         core_id: usize,
     ) -> Option<KfluxCommand> {
+        if self.uses_kflux_path() && !self.vms[vm_idx].kflux_waiter_ready(vcpu_id) {
+            return None;
+        }
+
         if self.kflux.is_some() {
             match self.vms[vm_idx].try_stage_kflux_waiter_on_core(
                 vcpu_id,
@@ -6325,6 +6383,7 @@ impl Dataplane {
         vm_idx: usize,
         pending: PendingKfluxGrant,
         activate_command: KfluxCommand,
+        activate_accepted_at_cancel: bool,
         now: std::time::Instant,
         reason: &'static str,
     ) -> bool {
@@ -6335,6 +6394,7 @@ impl Dataplane {
                 self.pending_kflux_grants[idx].stage = PendingKfluxGrantStage::Cancelling {
                     activate_command,
                     cancel_command,
+                    activate_accepted_at_cancel,
                     submitted_at: now,
                     deadline: now + KFLUX_CANCEL_GRANT_DEADLINE,
                     kicked: false,
@@ -6413,9 +6473,9 @@ impl Dataplane {
                     }
                     KfluxGrantState::Pending => {
                         let slot_snapshot = self.kflux_snapshot_for(pending.core_id);
-                        let reason = if let Some(snapshot) = slot_snapshot
-                            && Self::kflux_grant_accepted(snapshot, command)
-                        {
+                        if slot_snapshot.is_some_and(|snapshot| {
+                            Self::kflux_activation_pending_waiter(snapshot, command)
+                        }) {
                             self.kflux_waiter_not_ready_deferrals =
                                 self.kflux_waiter_not_ready_deferrals.saturating_add(1);
                             debug!(
@@ -6424,9 +6484,17 @@ impl Dataplane {
                                 core_id = pending.core_id,
                                 generation = command.generation,
                                 slot = ?slot_snapshot,
-                                "kFlux pending-waiter activation moving to tracked cancel"
+                                "kFlux pending-waiter activation still waiting for target vCPU park"
                             );
-                            "pending kFlux waiter retry"
+                            self.pending_kflux_grants[idx].stage =
+                                PendingKfluxGrantStage::Activating {
+                                    command,
+                                    submitted_at: now,
+                                    deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
+                                    kicked: false,
+                                };
+                            idx += 1;
+                            continue;
                         } else {
                             self.kflux_async_grant_timeouts =
                                 self.kflux_async_grant_timeouts.saturating_add(1);
@@ -6439,11 +6507,18 @@ impl Dataplane {
                                 backoff_ms = KFLUX_GRANT_TIMEOUT_CORE_BACKOFF.as_millis() as u64,
                                 "kFlux grant timed out; moving activation to tracked cancel"
                             );
-                            "pending kFlux grant timeout"
-                        };
+                        }
 
                         if self.transition_kflux_activation_to_cancel(
-                            idx, vm_idx, pending, command, now, reason,
+                            idx,
+                            vm_idx,
+                            pending,
+                            command,
+                            slot_snapshot.is_some_and(|snapshot| {
+                                Self::kflux_activation_accepted(snapshot, command)
+                            }),
+                            now,
+                            "pending kFlux grant timeout",
                         ) {
                             idx += 1;
                         }
@@ -6464,6 +6539,7 @@ impl Dataplane {
                 PendingKfluxGrantStage::Cancelling {
                     activate_command,
                     cancel_command,
+                    activate_accepted_at_cancel,
                     submitted_at,
                     deadline,
                     kicked,
@@ -6507,11 +6583,28 @@ impl Dataplane {
                         KfluxGrantState::Pending => {
                             self.kflux_cancel_timeouts =
                                 self.kflux_cancel_timeouts.saturating_add(1);
-                            self.fault_kflux_backend_transaction(
-                                vm_idx,
-                                pending,
-                                "kFlux cancel command timed out",
-                            );
+                            let activation_accepted_after_cancel = self
+                                .kflux_snapshot_for(pending.core_id)
+                                .is_some_and(|snapshot| {
+                                    Self::kflux_activation_accepted(snapshot, activate_command)
+                                });
+                            if activate_accepted_at_cancel || activation_accepted_after_cancel {
+                                self.fault_kflux_backend_transaction(
+                                    vm_idx,
+                                    pending,
+                                    "kFlux cancel command timed out after activation was accepted",
+                                );
+                            } else {
+                                warn!(
+                                    vm_id = pending.vm_id,
+                                    vcpu_id = pending.vcpu_id,
+                                    core_id = pending.core_id,
+                                    activate_generation = activate_command.generation,
+                                    cancel_generation = cancel_command.generation,
+                                    "kFlux cancel timed out for an unaccepted activation; abandoning staged wake"
+                                );
+                                self.rollback_pending_kflux_wake(vm_idx, pending);
+                            }
                             self.pending_kflux_grants.remove(idx);
                         }
                     }

@@ -26,7 +26,7 @@ const KFLUX_DEVICE: &str = "/dev/kflux";
 const KFLUX_MAGIC: u32 = 0xF1;
 
 /// Expected API version of the loaded kFlux module.
-pub const KFLUX_API_VERSION: i32 = 3;
+pub const KFLUX_API_VERSION: i32 = 4;
 
 /// Maximum cores supported (must match KFLUX_MAX_CORES in kflux.h)
 const KFLUX_MAX_CORES: usize = 256;
@@ -89,9 +89,12 @@ pub struct KfluxShmCore {
     pub status: AtomicU32,
     pub complete_gen: AtomicU32,
     pub pending_tid: AtomicI32,
+    // Global parked-waiter hash bucket, not ownership of this CPU slot.
+    pub parked_tid: AtomicI32,
+    pub parked_epoch: AtomicU32,
 
-    // Reserved (4 bytes implicit padding + 3 × u64 = 28 bytes → 64 total)
-    pub _rsv: [u64; 3],
+    // Reserved (4 bytes implicit padding + 2 × u64 = 20 bytes → 64 total)
+    pub _rsv: [u64; 2],
 }
 
 /// Read-only snapshot of a kFlux core slot for tests and diagnostics.
@@ -103,6 +106,8 @@ pub struct KfluxCoreSnapshot {
     pub busy: u32,
     pub status: u32,
     pub pending_tid: i32,
+    pub parked_tid: i32,
+    pub parked_epoch: u32,
 }
 
 /// Generation-tagged command written into a core slot.
@@ -412,6 +417,9 @@ impl KfluxHandle {
                 other => KfluxGrantState::Failed(other),
             };
         }
+        if complete_gen > command.generation {
+            return KfluxGrantState::Cancelled;
+        }
 
         if status == KFLUX_STATUS_CANCELLED {
             return KfluxGrantState::Cancelled;
@@ -446,7 +454,25 @@ impl KfluxHandle {
             busy: shm.busy.load(Ordering::Acquire),
             status: shm.status.load(Ordering::Acquire),
             pending_tid: shm.pending_tid.load(Ordering::Acquire),
+            parked_tid: shm.parked_tid.load(Ordering::Acquire),
+            parked_epoch: shm.parked_epoch.load(Ordering::Acquire),
         }
+    }
+
+    /// Shared-memory parked-waiter check.
+    ///
+    /// This is the fast-path replacement for the diagnostic
+    /// `KFLUX_IOC_IS_PARKED` ioctl. kFlux publishes `parked_tid` only after
+    /// the target thread has crossed the kernel `mark_task_parked()` boundary.
+    /// kFlux stores this in a TID-keyed waiter table spread across the core
+    /// slots because several vCPU threads can enter park/start on the same
+    /// Linux CPU before sleeping.
+    pub fn tid_waiter_ready(&self, tid: i32) -> bool {
+        if tid <= 0 {
+            return false;
+        }
+        (0..KFLUX_MAX_CORES)
+            .any(|core_id| self.core_shm(core_id).parked_tid.load(Ordering::Acquire) == tid)
     }
 
     /// Wait for a command to complete on a core, with spin-polling.
@@ -694,7 +720,7 @@ mod tests {
 
     #[test]
     fn test_api_version_constant() {
-        assert_eq!(KFLUX_API_VERSION, 3);
+        assert_eq!(KFLUX_API_VERSION, 4);
     }
 
     #[test]
@@ -709,7 +735,9 @@ mod tests {
             status: AtomicU32::new(KFLUX_STATUS_OK),
             complete_gen: AtomicU32::new(7),
             pending_tid: AtomicI32::new(0),
-            _rsv: [0; 3],
+            parked_tid: AtomicI32::new(4321),
+            parked_epoch: AtomicU32::new(9),
+            _rsv: [0; 2],
         };
 
         let snapshot = KfluxCoreSnapshot {
@@ -719,6 +747,8 @@ mod tests {
             busy: shm.busy.load(Ordering::Acquire),
             status: shm.status.load(Ordering::Acquire),
             pending_tid: shm.pending_tid.load(Ordering::Acquire),
+            parked_tid: shm.parked_tid.load(Ordering::Acquire),
+            parked_epoch: shm.parked_epoch.load(Ordering::Acquire),
         };
 
         assert_eq!(
@@ -730,8 +760,21 @@ mod tests {
                 busy: 0,
                 status: KFLUX_STATUS_OK,
                 pending_tid: 0,
+                parked_tid: 4321,
+                parked_epoch: 9,
             }
         );
+    }
+
+    #[test]
+    fn test_tid_waiter_ready_scans_shared_parked_waiter_table() {
+        let handle = test_handle_with_mmap();
+        assert!(!handle.tid_waiter_ready(77));
+        handle.core_shm(4).parked_tid.store(77, Ordering::Release);
+        handle.core_shm(5).parked_tid.store(78, Ordering::Release);
+        assert!(handle.tid_waiter_ready(77));
+        assert!(handle.tid_waiter_ready(78));
+        assert!(!handle.tid_waiter_ready(79));
     }
 
     #[test]
@@ -793,6 +836,23 @@ mod tests {
         assert_eq!(handle.grant_state(original), KfluxGrantState::Cancelled);
         assert_eq!(handle.grant_state(cancel), KfluxGrantState::Cancelled);
         assert!(handle.is_complete(3));
+    }
+
+    #[test]
+    fn test_later_complete_generation_terminalizes_superseded_command() {
+        let handle = test_handle_with_mmap();
+        let original = handle.stage_activate(1234, 3).expect("stage activate");
+        let later = handle
+            .stage_activate(5678, 3)
+            .expect("stage later activate");
+        let shm = handle.core_shm(3);
+
+        shm.last_gen.store(later.generation, Ordering::Release);
+        shm.status.store(KFLUX_STATUS_OK, Ordering::Release);
+        shm.complete_gen.store(later.generation, Ordering::Release);
+
+        assert_eq!(handle.grant_state(original), KfluxGrantState::Cancelled);
+        assert_eq!(handle.grant_state(later), KfluxGrantState::Complete);
     }
 
     #[test]
