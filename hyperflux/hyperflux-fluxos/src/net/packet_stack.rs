@@ -1490,22 +1490,6 @@ impl FluxTcpStack {
             }
             listener.backlog_available -= 1;
         }
-        let alloc = {
-            let mut maps = self.maps.lock();
-            if maps.flows.contains_key(&key) {
-                None
-            } else {
-                Some((maps.alloc_conn_id(), maps.alloc_iss()))
-            }
-        };
-        let Some((conn_id, iss)) = alloc else {
-            let mut listener = listener_ref.lock();
-            listener.backlog_available = listener
-                .backlog_available
-                .saturating_add(1)
-                .min(listener.backlog_total);
-            return true;
-        };
         let mss = normalize_mss(
             view.tcp.options.mss.unwrap_or_else(|| self.default_mss()),
             self.default_mss(),
@@ -1517,48 +1501,65 @@ impl FluxTcpStack {
         } else {
             0
         };
-        let mut conn = TcpConn {
-            listener_id: Some(listener_id),
-            local_port: view.tcp.dst_port,
-            remote_ip: view.ip.src,
-            remote_port: view.tcp.src_port,
-            remote_mac: Some(view.eth.src),
-            state: TcpState::SynReceived,
-            iss,
-            irs: view.tcp.seq,
-            snd_una: iss,
-            snd_nxt: iss,
-            snd_wl1: view.tcp.seq,
-            snd_wl2: iss,
-            rcv_nxt: view.tcp.seq.wrapping_add(1),
-            tx_last_ack: 0,
-            tx_last_win: 0,
-            remote_window: (view.tcp.window as usize) << snd_wscale,
-            snd_wscale,
-            rcv_wscale,
-            wscale_enabled,
-            mss,
-            rxq: VecDeque::new(),
-            rx_ooo: VecDeque::new(),
-            rx_ooo_bytes: 0,
-            rx_bytes: 0,
-            unacked: VecDeque::new(),
-            rx_closed: false,
-            close_ready_us: 0,
-            last_arp_us: 0,
-            delayed_ack_deadline_us: 0,
-            delayed_ack_count: 0,
-            zero_wnd_probe_deadline_us: 0,
-            dup_ack_count: 0,
-            next_timer_deadline_us: 0,
+        let conn_ref = {
+            let mut maps = self.maps.lock();
+            if maps.flows.contains_key(&key) {
+                let mut listener = listener_ref.lock();
+                listener.backlog_available = listener
+                    .backlog_available
+                    .saturating_add(1)
+                    .min(listener.backlog_total);
+                return true;
+            }
+            let conn_id = maps.alloc_conn_id();
+            let iss = maps.alloc_iss();
+            let conn = TcpConn {
+                listener_id: Some(listener_id),
+                local_port: view.tcp.dst_port,
+                remote_ip: view.ip.src,
+                remote_port: view.tcp.src_port,
+                remote_mac: Some(view.eth.src),
+                state: TcpState::SynReceived,
+                iss,
+                irs: view.tcp.seq,
+                snd_una: iss,
+                snd_nxt: iss,
+                snd_wl1: view.tcp.seq,
+                snd_wl2: iss,
+                rcv_nxt: view.tcp.seq.wrapping_add(1),
+                tx_last_ack: 0,
+                tx_last_win: 0,
+                remote_window: (view.tcp.window as usize) << snd_wscale,
+                snd_wscale,
+                rcv_wscale,
+                wscale_enabled,
+                mss,
+                rxq: VecDeque::new(),
+                rx_ooo: VecDeque::new(),
+                rx_ooo_bytes: 0,
+                rx_bytes: 0,
+                unacked: VecDeque::new(),
+                rx_closed: false,
+                close_ready_us: 0,
+                last_arp_us: 0,
+                delayed_ack_deadline_us: 0,
+                delayed_ack_count: 0,
+                zero_wnd_probe_deadline_us: 0,
+                dup_ack_count: 0,
+                next_timer_deadline_us: 0,
+            };
+            let conn_ref = Arc::new(SpinLock::new(conn));
+            // Caladan attaches the passive-open 5-tuple before publishing the
+            // SYN-ACK. Keep the same ordering so duplicate RX delivery cannot
+            // allocate a second half-open connection for the same SYN.
+            maps.flows.insert(key, conn_id);
+            maps.conns.insert(conn_id, Arc::clone(&conn_ref));
+            conn_ref
         };
+
+        let mut conn = conn_ref.lock();
         self.send_control(&mut conn, TCP_SYN | TCP_ACK, Some(mss), now_us);
-        let conn_ref = Arc::new(SpinLock::new(conn));
-        let mut maps = self.maps.lock();
-        maps.flows.insert(key, conn_id);
-        maps.conns.insert(conn_id, Arc::clone(&conn_ref));
-        drop(maps);
-        self.update_conn_timer_deadline(&mut conn_ref.lock());
+        self.update_conn_timer_deadline(&mut conn);
         true
     }
 
@@ -3001,6 +3002,57 @@ mod tests {
         let (_listener, conn, _server_next) = establish_passive(&mut stack, 1);
         assert!(stack.ready_state(conn).unwrap().connect);
         assert!(stack.ready_state(conn).unwrap().tx);
+    }
+
+    #[test]
+    fn duplicate_passive_syn_reuses_existing_half_open_flow() {
+        let stack = FluxTcpStack::new(config());
+        let listener = stack.listen(SERVER_PORT, 2).unwrap();
+        let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
+        assert!(stack.process_frame(&syn, 10));
+        assert_eq!(conn_count(&stack), 1);
+        assert_eq!(listener_backlog_available(&stack, listener), 1);
+
+        let syn_ack = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("SYN/ACK emitted");
+        let syn_ack_view = parse_tcp_packet(&syn_ack).expect("parse SYN/ACK");
+        assert_eq!(
+            syn_ack_view.tcp.flags & (TCP_SYN | TCP_ACK),
+            TCP_SYN | TCP_ACK
+        );
+        let server_isn = syn_ack_view.tcp.seq;
+
+        assert!(stack.process_frame(&syn, 11));
+        assert_eq!(
+            conn_count(&stack),
+            1,
+            "duplicate SYN must not allocate another half-open connection"
+        );
+        assert_eq!(
+            listener_backlog_available(&stack, listener),
+            1,
+            "duplicate SYN must return the speculative backlog credit"
+        );
+        while let Some(frame) = stack.pop_pending_tx_frame_for_test() {
+            let view = parse_tcp_packet(&frame).expect("parse duplicate-SYN response");
+            if view.tcp.flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK) {
+                assert_eq!(
+                    view.tcp.seq, server_isn,
+                    "duplicate SYN retransmit must reuse the attached ISS"
+                );
+            }
+        }
+
+        let ack = tcp_test_frame(CLIENT_ISN + 1, server_isn + 1, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&ack, 20));
+        assert!(stack.listener_has_accepted(listener));
+        let conn = stack
+            .try_accept(listener)
+            .unwrap()
+            .expect("accepted stream");
+        assert_eq!(listener_backlog_available(&stack, listener), 2);
+        assert!(stack.ready_state(conn).unwrap().connect);
     }
 
     #[test]

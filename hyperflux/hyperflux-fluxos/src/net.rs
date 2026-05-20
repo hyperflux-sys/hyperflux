@@ -255,7 +255,6 @@ struct PacketNetConfig {
 
 struct SharedMemDevice {
     shard_id: usize,
-    direct_rx: bool,
     ingress: VecDeque<Vec<u8>>,
 }
 
@@ -306,23 +305,18 @@ const _: () = assert!(packet_per_shard_listen_backlog(8, 8) == 1);
 const _: () = assert!(packet_per_shard_listen_backlog(0, 8) == 1);
 const _: () = assert!(packet_per_shard_listen_backlog(4096, 1) == 4096);
 const PACKET_HANDLE_LOCAL_MASK: u32 = (1u32 << PACKET_HANDLE_LOCAL_BITS) - 1;
+const PACKET_RX_OWNER_FREE: u8 = 0;
+const PACKET_RX_OWNER_BUSY: u8 = 1;
 
-struct SharedMemRxToken {
-    ring: *mut NetQueueHeader,
-    tail: u32,
-    size: u32,
-    data: *const u8,
-    len: usize,
-    released: bool,
-}
-
-struct QueuedRxToken {
+struct PacketRxFrame {
     data: Vec<u8>,
 }
 
-enum PacketRxToken {
-    Shared(SharedMemRxToken),
-    Queued(QueuedRxToken),
+enum PacketRxPoll {
+    Frame(PacketRxFrame),
+    Empty,
+    Busy,
+    ConsumedInvalid,
 }
 
 struct SharedMemTxToken {
@@ -357,6 +351,23 @@ struct PacketTxPublishPermit<'a> {
     released: bool,
 }
 
+/// Single-consumer guard for a logical Packet RX lane.
+///
+/// Caladan's runtime RX path consumes one kthread-local queue with a single
+/// softirq owner. FluxOS direct Packet RX can be polled by multiple uThreads
+/// after work stealing, so the lane owner recreates that invariant explicitly:
+/// exactly one poller may copy a shared RX descriptor and advance the lane
+/// tail at a time, and that claim window is non-preemptible.
+struct PacketRxLaneOwner {
+    lane_id: usize,
+    state: AtomicU8,
+}
+
+struct PacketRxConsumePermit<'a> {
+    owner: &'a PacketRxLaneOwner,
+    released: bool,
+}
+
 impl PacketTxLaneOwner {
     const fn new(lane_id: usize) -> Self {
         Self {
@@ -370,7 +381,7 @@ impl PacketTxLaneOwner {
     }
 
     fn try_begin_publish(&self) -> Option<PacketTxPublishPermit<'_>> {
-        packet_tx_preempt_disable();
+        packet_lane_preempt_disable();
         match self.state.compare_exchange(
             PACKET_TX_OWNER_FREE,
             PACKET_TX_OWNER_BUSY,
@@ -382,7 +393,7 @@ impl PacketTxLaneOwner {
                 released: false,
             }),
             Err(_) => {
-                packet_tx_preempt_enable();
+                packet_lane_preempt_enable();
                 None
             }
         }
@@ -407,45 +418,89 @@ impl Drop for PacketTxPublishPermit<'_> {
             .state
             .store(PACKET_TX_OWNER_FREE, Ordering::Release);
         self.released = true;
-        packet_tx_preempt_enable();
+        packet_lane_preempt_enable();
+    }
+}
+
+impl PacketRxLaneOwner {
+    const fn new(lane_id: usize) -> Self {
+        Self {
+            lane_id,
+            state: AtomicU8::new(PACKET_RX_OWNER_FREE),
+        }
+    }
+
+    fn try_begin_consume(&self) -> Option<PacketRxConsumePermit<'_>> {
+        packet_lane_preempt_disable();
+        match self.state.compare_exchange(
+            PACKET_RX_OWNER_FREE,
+            PACKET_RX_OWNER_BUSY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Some(PacketRxConsumePermit {
+                owner: self,
+                released: false,
+            }),
+            Err(_) => {
+                packet_lane_preempt_enable();
+                None
+            }
+        }
+    }
+
+    fn try_pop_frame(&self) -> PacketRxPoll {
+        let Some(_permit) = self.try_begin_consume() else {
+            return PacketRxPoll::Busy;
+        };
+        pop_packet_rx_frame(self.lane_id)
+    }
+}
+
+impl Drop for PacketRxConsumePermit<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.owner
+            .state
+            .store(PACKET_RX_OWNER_FREE, Ordering::Release);
+        self.released = true;
+        packet_lane_preempt_enable();
     }
 }
 
 #[inline]
-fn packet_tx_preempt_disable() {
+fn packet_lane_preempt_disable() {
     crate::interrupts::local_irq_disable();
     crate::percpu::preempt_disable();
     crate::interrupts::local_irq_enable();
 }
 
 #[inline]
-fn packet_tx_preempt_enable() {
+fn packet_lane_preempt_enable() {
     crate::interrupts::local_irq_disable();
     crate::percpu::preempt_enable();
     crate::interrupts::local_irq_enable();
 }
 
 impl SharedMemDevice {
-    fn new(shard_id: usize, direct_rx: bool) -> Self {
+    fn new(shard_id: usize) -> Self {
         Self {
             shard_id,
-            direct_rx,
             ingress: VecDeque::new(),
         }
     }
 
-    fn reserve_rx_token(&mut self) -> Option<PacketRxToken> {
+    fn pop_queued_rx_frame(&mut self) -> PacketRxPoll {
         if let Some(data) = self.ingress.pop_front() {
             if self.shard_id < PACKET_MAX_SHARDS {
                 PACKET_SHARD_INGRESS_QUEUED[self.shard_id]
                     .store(self.ingress.len() as u64, Ordering::Release);
             }
-            return Some(PacketRxToken::Queued(QueuedRxToken { data }));
+            return PacketRxPoll::Frame(PacketRxFrame { data });
         }
-        if self.direct_rx {
-            return reserve_packet_rx_token(self.shard_id).map(PacketRxToken::Shared);
-        }
-        None
+        PacketRxPoll::Empty
     }
 
     fn push_ingress(&mut self, frame: Vec<u8>) -> bool {
@@ -465,27 +520,9 @@ impl SharedMemDevice {
     }
 }
 
-impl PacketRxToken {
-    fn consume<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        match self {
-            PacketRxToken::Shared(rx) => rx.consume(f),
-            PacketRxToken::Queued(rx) => rx.consume(f),
-        }
-    }
-}
-
-impl QueuedRxToken {
+impl PacketRxFrame {
     fn consume<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
         f(&self.data)
-    }
-}
-
-impl SharedMemRxToken {
-    fn consume<R>(mut self, f: impl FnOnce(&[u8]) -> R) -> R {
-        let data = unsafe { core::slice::from_raw_parts(self.data, self.len) };
-        let result = f(data);
-        self.release();
-        result
     }
 }
 
@@ -508,30 +545,6 @@ impl SharedMemTxToken {
             tx_len,
         );
         TxFrameEmit::Published
-    }
-}
-
-impl SharedMemRxToken {
-    fn as_slice(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.data, self.len) }
-    }
-
-    fn release(&mut self) {
-        if self.released {
-            return;
-        }
-        let next_tail = (self.tail + 1) & (self.size - 1);
-        atomic::fence(Ordering::Release);
-        unsafe {
-            ptr::write_volatile(&mut (*self.ring).tail, next_tail);
-        }
-        self.released = true;
-    }
-}
-
-impl Drop for SharedMemRxToken {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -910,7 +923,9 @@ struct PacketPollReport {
 struct PacketShard {
     shard_id: usize,
     shard_count: usize,
+    direct_rx: bool,
     device: SpinLock<SharedMemDevice>,
+    rx_owner: PacketRxLaneOwner,
     tx_owner: PacketTxLaneOwner,
     stack: FluxTcpStack,
     state: SpinLock<PacketShardState>,
@@ -929,7 +944,9 @@ impl PacketShard {
         Self {
             shard_id,
             shard_count: shard_count.max(1),
-            device: SpinLock::new(SharedMemDevice::new(shard_id, direct_rx)),
+            direct_rx,
+            device: SpinLock::new(SharedMemDevice::new(shard_id)),
+            rx_owner: PacketRxLaneOwner::new(shard_id),
             tx_owner: PacketTxLaneOwner::new(shard_id),
             stack: FluxTcpStack::new(StackConfig {
                 mac: config.mac,
@@ -953,22 +970,38 @@ impl PacketShard {
         let mut made_progress = false;
         let mut iterations = 0u64;
         let mut hit_iteration_budget = true;
+        let mut lock_contended = false;
         let mut timer_progress = false;
         let mut signals = PacketDeferredSignals::default();
         for _ in 0..PACKET_STACK_POLL_BUDGET {
             iterations = iterations.saturating_add(1);
             let now_us = packet_now_us();
             let mut progressed = false;
-            let rx = { self.device.lock().reserve_rx_token() };
-            if let Some(rx) = rx {
-                progressed |= rx.consume(|frame| {
-                    let (frame_progress, tcp_progress) =
-                        self.stack.process_frame_progress(frame, now_us);
-                    if tcp_progress.has_readiness() {
-                        self.signal_tcp_progress(tcp_progress, &mut signals);
-                    }
-                    frame_progress
-                });
+            let rx = if self.direct_rx {
+                self.rx_owner.try_pop_frame()
+            } else {
+                self.device.lock().pop_queued_rx_frame()
+            };
+            match rx {
+                PacketRxPoll::Frame(frame) => {
+                    progressed |= frame.consume(|frame| {
+                        let (frame_progress, tcp_progress) =
+                            self.stack.process_frame_progress(frame, now_us);
+                        if tcp_progress.has_readiness() {
+                            self.signal_tcp_progress(tcp_progress, &mut signals);
+                        }
+                        frame_progress
+                    });
+                }
+                PacketRxPoll::ConsumedInvalid => {
+                    progressed = true;
+                }
+                PacketRxPoll::Busy => {
+                    lock_contended = true;
+                    hit_iteration_budget = false;
+                    break;
+                }
+                PacketRxPoll::Empty => {}
             }
             let timers = self.stack.poll_timers(now_us);
             timer_progress |= timers;
@@ -981,10 +1014,9 @@ impl PacketShard {
             made_progress = true;
         }
         let ingress_pending = self.device.lock().ingress_pending();
-        let direct_rx = self.device.lock().direct_rx;
         let budget_exhausted = hit_iteration_budget
             && (ingress_pending
-                || (direct_rx && packet_lane_rx_pending(self.shard_id))
+                || (self.direct_rx && packet_lane_rx_pending(self.shard_id))
                 || self.has_due_runtime_timer()
                 || self.stack.pending_tx());
         profile_inc!(poll_calls);
@@ -1005,7 +1037,7 @@ impl PacketShard {
                 made_progress,
                 iterations,
                 budget_exhausted,
-                lock_contended: false,
+                lock_contended,
             },
             signals,
         }
@@ -1494,17 +1526,23 @@ impl PacketRuntime {
 
         let mut dispatched = false;
         let mut frames = 0u64;
+        let Some(rx_owner) = self.shards.first().map(|shard| &shard.rx_owner) else {
+            PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
+            return false;
+        };
         for _ in 0..PACKET_RX_DISPATCH_BUDGET {
-            let Some(token) = reserve_packet_rx_token(0) else {
-                break;
-            };
-            let frame = token.as_slice().to_vec();
-            match self.dispatch_frame(frame) {
-                PacketDispatchResult::Dispatched => {
+            match rx_owner.try_pop_frame() {
+                PacketRxPoll::Frame(frame) => match self.dispatch_frame(frame.data) {
+                    PacketDispatchResult::Dispatched => {
+                        dispatched = true;
+                        frames = frames.saturating_add(1);
+                    }
+                    PacketDispatchResult::Dropped => {}
+                },
+                PacketRxPoll::ConsumedInvalid => {
                     dispatched = true;
-                    frames = frames.saturating_add(1);
                 }
-                PacketDispatchResult::Dropped => {}
+                PacketRxPoll::Empty | PacketRxPoll::Busy => break,
             }
         }
         PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
@@ -2240,18 +2278,24 @@ fn packet_now_us() -> u64 {
         .saturating_div(khz)
 }
 
-fn reserve_packet_rx_token(lane_id: usize) -> Option<SharedMemRxToken> {
-    let meta = packet_lane_meta(lane_id)?;
+/// Consume one shared-memory RX descriptor for a Packet lane.
+///
+/// Callers must hold that lane's `PacketRxLaneOwner`; this function copies the
+/// frame into guest-owned memory before advancing the shared RX tail.
+fn pop_packet_rx_frame(lane_id: usize) -> PacketRxPoll {
+    let Some(meta) = packet_lane_meta(lane_id) else {
+        return PacketRxPoll::Empty;
+    };
     let ring = packet_lane_rx_ring_header(meta);
     let head = unsafe { ptr::read_volatile(&(*ring).head) };
     let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
     let size = unsafe { ptr::read_volatile(&(*ring).size) };
     if size == 0 || !size.is_power_of_two() || head >= size || tail >= size {
-        return None;
+        return PacketRxPoll::Empty;
     }
     if head == tail {
         profile_inc!(rx_token_empty);
-        return None;
+        return PacketRxPoll::Empty;
     }
     let occupancy = head.wrapping_sub(tail) & (size - 1);
     profile_max!(rx_ring_high_water_guest, occupancy as u64);
@@ -2271,17 +2315,23 @@ fn reserve_packet_rx_token(lane_id: usize) -> Option<SharedMemRxToken> {
             status.last_error = NetError::InvalidArg as u32;
         });
         profile_inc!(rx_token_invalid_desc);
-        return None;
+        return PacketRxPoll::ConsumedInvalid;
+    }
+
+    let mut data = Vec::with_capacity(len);
+    unsafe {
+        data.set_len(len);
+        if len != 0 {
+            ptr::copy_nonoverlapping(packet_buf_ptr(desc.buf_idx), data.as_mut_ptr(), len);
+        }
+    }
+    let next_tail = (tail + 1) & (size - 1);
+    atomic::fence(Ordering::Release);
+    unsafe {
+        ptr::write_volatile(&mut (*ring).tail, next_tail);
     }
     profile_inc!(rx_frames_consumed);
-    Some(SharedMemRxToken {
-        ring,
-        tail,
-        size,
-        data: packet_buf_ptr(desc.buf_idx),
-        len,
-        released: false,
-    })
+    PacketRxPoll::Frame(PacketRxFrame { data })
 }
 
 fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
@@ -4151,6 +4201,49 @@ mod tests {
     use alloc::collections::VecDeque;
     use alloc::vec;
 
+    static NET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Copy)]
+    #[repr(align(64))]
+    #[allow(dead_code)]
+    struct AlignedNetBlock([u8; 64]);
+
+    struct NetTestRegionReset;
+
+    impl Drop for NetTestRegionReset {
+        fn drop(&mut self) {
+            NET_BASE.store(0, Ordering::Release);
+            NET_SIZE.store(0, Ordering::Release);
+        }
+    }
+
+    fn with_packet_test_region(lane_count: u16, f: impl FnOnce()) {
+        let _guard = NET_TEST_LOCK.lock();
+        let size = hyperflux_common::net_region_size_for_lanes(lane_count) as usize;
+        let blocks = size.div_ceil(core::mem::size_of::<AlignedNetBlock>());
+        let mut mem = vec![AlignedNetBlock([0u8; 64]); blocks];
+        NET_BASE.store(mem.as_mut_ptr() as *mut u8 as u64, Ordering::Release);
+        NET_SIZE.store(size as u64, Ordering::Release);
+        let _reset = NetTestRegionReset;
+
+        unsafe {
+            ptr::write_volatile(
+                region_header(),
+                NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, lane_count),
+            );
+            for lane in 0..lane_count as usize {
+                let meta = NetPacketLane::new_with_lane_count(lane as u16, lane_count);
+                ptr::write_volatile(packet_lane_ptr(lane), meta);
+                ptr::write_volatile(
+                    packet_lane_rx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+            }
+        }
+
+        f();
+    }
+
     #[test]
     fn recv_preserves_unread_packet_bytes() {
         let mut queue = VecDeque::new();
@@ -4219,5 +4312,76 @@ mod tests {
             owner.try_begin_publish().is_some(),
             "lane ownership is reusable after publisher drops"
         );
+    }
+
+    #[test]
+    fn packet_rx_lane_owner_allows_one_consumer_at_a_time() {
+        let owner = PacketRxLaneOwner::new(0);
+        let first = owner.try_begin_consume().expect("first consumer owns lane");
+
+        assert!(
+            owner.try_begin_consume().is_none(),
+            "second consumer must not share a lane RX tail"
+        );
+
+        drop(first);
+        assert!(
+            owner.try_begin_consume().is_some(),
+            "lane ownership is reusable after consumer drops"
+        );
+    }
+
+    #[test]
+    fn packet_rx_owner_copies_frame_and_advances_tail_once() {
+        with_packet_test_region(1, || {
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            let ring = packet_lane_rx_ring_header(meta);
+            let payload = [0xde, 0xad, 0xbe, 0xef, 0x42];
+
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    packet_buf_ptr(meta.rx_packet_base_idx),
+                    payload.len(),
+                );
+                ptr::write_volatile(
+                    packet_lane_rx_packet_desc_slot(meta, 0),
+                    NetPacketDesc {
+                        buf_idx: meta.rx_packet_base_idx,
+                        len: payload.len() as u16,
+                        queue_id: 0,
+                        ..NetPacketDesc::empty()
+                    },
+                );
+                ptr::write_volatile(&mut (*ring).head, 1);
+                ptr::write_volatile(&mut (*ring).tail, 0);
+            }
+
+            let owner = PacketRxLaneOwner::new(0);
+            let held = owner.try_begin_consume().expect("first consumer owns lane");
+            assert!(matches!(owner.try_pop_frame(), PacketRxPoll::Busy));
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 0);
+            drop(held);
+
+            let frame = match owner.try_pop_frame() {
+                PacketRxPoll::Frame(frame) => frame,
+                PacketRxPoll::Empty => panic!("expected RX frame"),
+                PacketRxPoll::Busy => panic!("unexpected owner contention"),
+                PacketRxPoll::ConsumedInvalid => panic!("unexpected invalid descriptor"),
+            };
+            assert_eq!(frame.data.as_slice(), &payload);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 1);
+
+            unsafe {
+                ptr::write_bytes(packet_buf_ptr(meta.rx_packet_base_idx), 0xaa, payload.len());
+            }
+            assert_eq!(
+                frame.data.as_slice(),
+                &payload,
+                "RX frame must be guest-owned"
+            );
+            assert!(matches!(owner.try_pop_frame(), PacketRxPoll::Empty));
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 1);
+        });
     }
 }
