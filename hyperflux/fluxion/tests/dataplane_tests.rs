@@ -259,6 +259,16 @@ fn test_dataplane_with_optional_kflux(
         packet_residency_enabled: true,
         packet_residency_hold: Duration::from_micros(500),
         packet_lane_leases: HashMap::new(),
+        packet_active_preempt_last_tsc: HashMap::new(),
+        app_active_preempt_last_tsc: HashMap::new(),
+        runtime_timeshare_work_since_tsc: HashMap::new(),
+        runtime_timeshare_preempt_last_tsc: HashMap::new(),
+        runtime_timeshare_preempt_pending: HashMap::new(),
+        runtime_timeshare_preempt_enabled: false,
+        runtime_timeshare_preempt_quantum_us: 100,
+        runtime_timeshare_yield_generation_enabled: true,
+        packet_active_stale_preempt_enabled: false,
+        app_active_stale_preempt_enabled: false,
         packet_active_rx_kick_enabled: false,
         packet_halted_rx_kick_enabled: false,
         runtime_timer_due_observations: 0,
@@ -3725,6 +3735,45 @@ fn test_packet_fast_rewake_reuses_recent_yield_core() {
 }
 
 #[test]
+fn test_packet_fast_rewake_pending_io_runs_without_metrics() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+    assert_eq!(packet.vm.control.vcpu_state(0), VcpuState::Yielded);
+
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.recent_yields.insert(
+        (1, 0),
+        RecentYield {
+            vcpu_id: 0,
+            core_id: 7,
+            observed_at: Instant::now(),
+        },
+    );
+    dataplane
+        .pending_network_wakes
+        .insert((1, Some(0)), Some(0));
+
+    dataplane.try_fast_rewake_pending_packet_io();
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_eligible, 1);
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
+    assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
+    assert!(!dataplane.recent_yields.contains_key(&(1, 0)));
+}
+
+#[test]
 fn test_packet_fast_rewake_accepts_tx_waiter_with_active_lease() {
     let packet = test_packet_vm(1, 202);
     packet.vm.control.activate_on_core(0, 7);
@@ -3857,8 +3906,10 @@ fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
     {
         let backend = packet.vm.net_backend();
         let mut backend = backend.lock().expect("packet backend lock");
-        let stats = backend.push_packet_rx_batch_to_lane(1, [frame.as_slice()]);
-        assert_eq!(stats.delivered_frames, 1);
+        let active_lane_stats = backend.push_packet_rx_batch_to_lane(0, [frame.as_slice()]);
+        assert_eq!(active_lane_stats.delivered_frames, 1);
+        let inactive_lane_stats = backend.push_packet_rx_batch_to_lane(1, [frame.as_slice()]);
+        assert_eq!(inactive_lane_stats.delivered_frames, 1);
     }
 
     let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);

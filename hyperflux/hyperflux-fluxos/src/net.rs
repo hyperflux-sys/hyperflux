@@ -30,16 +30,18 @@ use hyperflux_common::{
     NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader, NetWakeInterest,
     PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
-    packet_default_lane_count, packet_vcpu_owns_logical_lane,
+    packet_default_lane_count, packet_progress_owner_for_logical_lane,
+    packet_vcpu_owns_logical_lane,
 };
 
-use crate::sync::{Condvar, Mutex};
+use crate::sync::{Mutex, SpinLock};
 
 mod packet_stack;
 
 use packet_stack::{
     ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack,
-    ReadyState as StackReadyState, StackConfig, TxFrameEmit, hash_flow_key, tcp_flow_key,
+    ReadyState as StackReadyState, StackConfig, TcpConnHandle, TcpProgress, TxFrameEmit,
+    hash_flow_key, tcp_flow_key,
 };
 
 /// Dynamic net region base address, set once during `init_net`.
@@ -93,14 +95,7 @@ static PACKET_RUNTIME_PTR: AtomicPtr<PacketRuntime> = AtomicPtr::new(ptr::null_m
 /// Single-owner guard for the shared RX dispatcher.
 static PACKET_RX_DISPATCH_OWNER: AtomicU8 = AtomicU8::new(0);
 
-/// Per-shard single-owner guards for scheduler-owned Packet softirq progress.
-static PACKET_SHARD_SOFTIRQ_OWNERS: [AtomicU8; PACKET_MAX_SHARDS] =
-    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
-
-/// Last host-published progress sequences observed by FluxOS.
-static PACKET_PROGRESS_RX_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
-static PACKET_PROGRESS_TX_SPACE_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
-static PACKET_PROGRESS_TIMER_SEQ_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Last per-logical-lane host-published progress sequences observed by FluxOS.
 static PACKET_PROGRESS_LANE_RX_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
     [const { AtomicU64::new(0) }; RUNTIME_PROGRESS_LANE_COUNT];
 static PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
@@ -124,6 +119,9 @@ static PACKET_SOFTIRQ_WORKER_STATE: [AtomicU8; PACKET_MAX_SHARDS] =
     [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
 static PACKET_SOFTIRQ_THREAD_PTRS: [AtomicPtr<crate::thread::Thread>; PACKET_MAX_SHARDS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; PACKET_MAX_SHARDS];
+/// Per-runtime-vCPU softirq ownership. This is the Caladan-style `kthread`
+/// busy bit: it coalesces wakeups for one runnable Packet worker without
+/// serializing unrelated logical TCP lanes across active-mask remaps.
 static PACKET_SOFTIRQ_BUSY: [AtomicU8; PACKET_MAX_SHARDS] =
     [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
 static PACKET_SOFTIRQ_PARKED: [AtomicU8; PACKET_MAX_SHARDS] =
@@ -234,10 +232,12 @@ struct SharedMemDevice {
 /// separate time window.
 const PACKET_STACK_POLL_BUDGET: usize = 64;
 
-/// Optional diagnostic busy-poll window before a vCPU with only Packet waiters
-/// yields to the host. Default off: unconditional spinning regresses sparse LC
-/// traffic and must be enabled only for controlled A/B runs.
-const PACKET_IDLE_POLL_US: u64 = 0;
+/// Caladan-style scheduler poll window before a vCPU with only Packet waiters
+/// yields to the host. Caladan uses a short bare-metal poll before ceding; in
+/// HyperFlux this bound is calibrated to the VM park/wake cost so near-arrival
+/// network progress is handled in-guest instead of falling off the open-loop
+/// service-rate cliff.
+const PACKET_IDLE_POLL_US: u64 = 100;
 
 /// Optional diagnostic resident-hold window before a vCPU with only Packet
 /// waiters yields to the host. Unlike active polling, this keeps the vCPU in
@@ -415,25 +415,34 @@ impl Drop for SharedMemRxToken {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PacketDispatchResult {
     Dispatched,
-    Contended,
     Dropped,
 }
 
+struct PacketWaitState {
+    generation: u64,
+    head: *mut crate::thread::Thread,
+    tail: *mut crate::thread::Thread,
+}
+
+unsafe impl Send for PacketWaitState {}
+
 struct PacketWaitEvent {
-    generation: Mutex<u64>,
-    condvar: Condvar,
+    state: SpinLock<PacketWaitState>,
 }
 
 impl PacketWaitEvent {
     const fn new() -> Self {
         Self {
-            generation: Mutex::new(0),
-            condvar: Condvar::new(),
+            state: SpinLock::new(PacketWaitState {
+                generation: 0,
+                head: ptr::null_mut(),
+                tail: ptr::null_mut(),
+            }),
         }
     }
 
     fn snapshot(&self) -> u64 {
-        *self.generation.lock()
+        self.state.lock().generation
     }
 
     fn signal(&self) {
@@ -445,26 +454,188 @@ impl PacketWaitEvent {
     }
 
     fn signal_with_notify_all(&self, notify_all: bool) {
-        let mut generation = self.generation.lock();
-        *generation = generation.wrapping_add(1);
         if notify_all {
-            self.condvar.notify_all();
-        } else {
-            self.condvar.notify_one();
+            let waiters = {
+                let mut state = self.state.lock();
+                state.generation = state.generation.wrapping_add(1);
+                packet_wait_pop_all(&mut state)
+            };
+            packet_wait_wake_list(waiters);
+            profile_inc!(readiness_wake_signals);
+            profile_inc!(readiness_wake_all_signals);
+            return;
+        }
+
+        let mut woken = false;
+        loop {
+            let waiter = {
+                let mut state = self.state.lock();
+                if !woken {
+                    state.generation = state.generation.wrapping_add(1);
+                    woken = true;
+                }
+                packet_wait_pop_one(&mut state)
+            };
+            if waiter.is_null() || packet_wait_wake_one(waiter) {
+                break;
+            }
         }
         profile_inc!(readiness_wake_signals);
-        if notify_all {
-            profile_inc!(readiness_wake_all_signals);
-        } else {
-            profile_inc!(readiness_wake_one_signals);
-        }
+        profile_inc!(readiness_wake_one_signals);
     }
 
     fn wait_for_change(&self, observed: u64) {
-        let mut generation = self.generation.lock();
-        while *generation == observed {
-            generation = self.condvar.wait_external_io(generation);
+        let current = crate::sched::current_thread_ptr();
+        assert!(
+            !current.is_null(),
+            "PacketWaitEvent::wait_for_change() requires a running guest thread"
+        );
+
+        loop {
+            let should_park = {
+                let mut state = self.state.lock();
+                if state.generation != observed {
+                    return;
+                }
+                unsafe {
+                    if (*current).consume_park_permit() {
+                        return;
+                    }
+                    (*current).set_wait_queue_waiting(true);
+                }
+                packet_wait_push(&mut state, current);
+                true
+            };
+
+            if should_park {
+                let _ = crate::sched::park_current_external_io(None);
+                let still_linked = unsafe { (*current).take_wait_queue_waiting() };
+                if still_linked {
+                    // Normal Packet wakeups pop the waiter before unparking it.
+                    // Only a stale permit or unusual owner-window return leaves
+                    // the thread linked here.
+                    self.unlink_waiter(current);
+                }
+            }
         }
+    }
+
+    fn prepare_wait_locked(&self) -> Option<*mut crate::thread::Thread> {
+        let current = crate::sched::current_thread_ptr();
+        assert!(
+            !current.is_null(),
+            "PacketWaitEvent::prepare_wait_locked() requires a running guest thread"
+        );
+
+        let mut state = self.state.lock();
+        unsafe {
+            if (*current).consume_park_permit() {
+                return None;
+            }
+            (*current).set_wait_queue_waiting(true);
+        }
+        packet_wait_push(&mut state, current);
+        Some(current)
+    }
+
+    fn park_registered(&self, current: *mut crate::thread::Thread) {
+        if current.is_null() {
+            return;
+        }
+        let _ = crate::sched::park_current_external_io(None);
+        let still_linked = unsafe { (*current).take_wait_queue_waiting() };
+        if still_linked {
+            self.unlink_waiter(current);
+        }
+    }
+
+    fn unlink_waiter(&self, thread: *mut crate::thread::Thread) {
+        let mut state = self.state.lock();
+        let _ = packet_wait_remove(&mut state, thread);
+    }
+}
+
+fn packet_wait_wake_one(thread: *mut crate::thread::Thread) -> bool {
+    if thread.is_null() {
+        return false;
+    }
+    unsafe {
+        (*thread).wait_next = ptr::null_mut();
+    }
+    let registered = unsafe { (*thread).take_wait_queue_waiting() };
+    let blocked = unsafe { (*thread).state() == crate::thread::ThreadState::Blocked };
+    (registered || blocked) && crate::sched::unpark_thread(thread)
+}
+
+fn packet_wait_push(state: &mut PacketWaitState, thread: *mut crate::thread::Thread) {
+    unsafe {
+        (*thread).wait_next = ptr::null_mut();
+    }
+    if state.tail.is_null() {
+        state.head = thread;
+        state.tail = thread;
+        return;
+    }
+    unsafe {
+        (*state.tail).wait_next = thread;
+    }
+    state.tail = thread;
+}
+
+fn packet_wait_pop_one(state: &mut PacketWaitState) -> *mut crate::thread::Thread {
+    let thread = state.head;
+    if thread.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        state.head = (*thread).wait_next;
+        if state.head.is_null() {
+            state.tail = ptr::null_mut();
+        }
+        (*thread).wait_next = ptr::null_mut();
+    }
+    thread
+}
+
+fn packet_wait_pop_all(state: &mut PacketWaitState) -> *mut crate::thread::Thread {
+    let head = state.head;
+    state.head = ptr::null_mut();
+    state.tail = ptr::null_mut();
+    head
+}
+
+fn packet_wait_remove(state: &mut PacketWaitState, thread: *mut crate::thread::Thread) -> bool {
+    let mut prev: *mut crate::thread::Thread = ptr::null_mut();
+    let mut current = state.head;
+    while !current.is_null() {
+        let next = unsafe { (*current).wait_next };
+        if current == thread {
+            if prev.is_null() {
+                state.head = next;
+            } else {
+                unsafe {
+                    (*prev).wait_next = next;
+                }
+            }
+            if state.tail == current {
+                state.tail = prev;
+            }
+            unsafe {
+                (*current).wait_next = ptr::null_mut();
+            }
+            return true;
+        }
+        prev = current;
+        current = next;
+    }
+    false
+}
+
+fn packet_wait_wake_list(mut thread: *mut crate::thread::Thread) {
+    while !thread.is_null() {
+        let next = unsafe { (*thread).wait_next };
+        let _ = packet_wait_wake_one(thread);
+        thread = next;
     }
 }
 
@@ -491,6 +662,15 @@ impl PacketStreamWaiters {
         self.connect_ready.signal_all();
         self.closed.signal_all();
     }
+}
+
+#[derive(Clone)]
+struct PacketStreamHandle {
+    stream_id: u32,
+    shard_id: usize,
+    local_id: u32,
+    waiters: Arc<PacketStreamWaiters>,
+    conn: TcpConnHandle,
 }
 
 struct PacketListenerWaiters {
@@ -566,6 +746,7 @@ impl PacketDeferredSignals {
 }
 
 struct PacketStreamState {
+    handle: TcpConnHandle,
     waiters: Arc<PacketStreamWaiters>,
     ready: StackReadyState,
 }
@@ -573,6 +754,20 @@ struct PacketStreamState {
 struct PacketListener {
     waiters: Arc<PacketListenerWaiters>,
     accept_ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacketStreamWaitKind {
+    Rx,
+    Tx,
+    Connect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacketPreparedWait {
+    Ready,
+    Closed,
+    Park(*mut crate::thread::Thread),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -592,8 +787,12 @@ struct PacketPollReport {
 struct PacketShard {
     shard_id: usize,
     shard_count: usize,
-    device: SharedMemDevice,
+    device: SpinLock<SharedMemDevice>,
     stack: FluxTcpStack,
+    state: SpinLock<PacketShardState>,
+}
+
+struct PacketShardState {
     streams: BTreeMap<u32, PacketStreamState>,
     listeners: BTreeMap<u32, PacketListener>,
     stream_scan_ids: Vec<u32>,
@@ -606,7 +805,7 @@ impl PacketShard {
         Self {
             shard_id,
             shard_count: shard_count.max(1),
-            device: SharedMemDevice::new(shard_id, direct_rx),
+            device: SpinLock::new(SharedMemDevice::new(shard_id, direct_rx)),
             stack: FluxTcpStack::new(StackConfig {
                 mac: config.mac,
                 ipv4: config.ipv4,
@@ -615,26 +814,40 @@ impl PacketShard {
                 mtu: config.mtu,
                 shard_id,
             }),
-            streams: BTreeMap::new(),
-            listeners: BTreeMap::new(),
-            stream_scan_ids: Vec::new(),
-            listener_scan_ids: Vec::new(),
-            next_ephemeral_port: 49152u16.saturating_add(shard_id as u16),
+            state: SpinLock::new(PacketShardState {
+                streams: BTreeMap::new(),
+                listeners: BTreeMap::new(),
+                stream_scan_ids: Vec::new(),
+                listener_scan_ids: Vec::new(),
+                next_ephemeral_port: 49152u16.saturating_add(shard_id as u16),
+            }),
         }
     }
 
-    fn poll_report(&mut self) -> PacketPollReport {
+    fn poll_report(&self) -> PacketPollReport {
         let mut made_progress = false;
         let mut iterations = 0u64;
         let mut hit_iteration_budget = true;
+        let mut timer_progress = false;
+        let mut signals = PacketDeferredSignals::default();
         for _ in 0..PACKET_STACK_POLL_BUDGET {
             iterations = iterations.saturating_add(1);
             let now_us = packet_now_us();
             let mut progressed = false;
-            if let Some(rx) = self.device.reserve_rx_token() {
-                progressed |= rx.consume(|frame| self.stack.process_frame(frame, now_us));
+            let rx = { self.device.lock().reserve_rx_token() };
+            if let Some(rx) = rx {
+                progressed |= rx.consume(|frame| {
+                    let (frame_progress, tcp_progress) =
+                        self.stack.process_frame_progress(frame, now_us);
+                    if tcp_progress.has_readiness() {
+                        self.signal_tcp_progress(tcp_progress, &mut signals);
+                    }
+                    frame_progress
+                });
             }
-            progressed |= self.stack.poll_timers(now_us);
+            let timers = self.stack.poll_timers(now_us);
+            timer_progress |= timers;
+            progressed |= timers;
             let shard_id = self.shard_id;
             progressed |= self
                 .stack
@@ -645,9 +858,11 @@ impl PacketShard {
             }
             made_progress = true;
         }
+        let ingress_pending = self.device.lock().ingress_pending();
+        let direct_rx = self.device.lock().direct_rx;
         let budget_exhausted = hit_iteration_budget
-            && (self.device.ingress_pending()
-                || (self.device.direct_rx && packet_lane_rx_pending(self.shard_id))
+            && (ingress_pending
+                || (direct_rx && packet_lane_rx_pending(self.shard_id))
                 || self.has_due_runtime_timer()
                 || self.stack.pending_tx());
         profile_inc!(poll_calls);
@@ -658,8 +873,7 @@ impl PacketShard {
         if budget_exhausted {
             profile_inc!(poll_budget_exhausted);
         }
-        let mut signals = PacketDeferredSignals::default();
-        if made_progress {
+        if timer_progress {
             self.signal_readiness(&mut signals);
             self.signal_listener_accepts(&mut signals);
         }
@@ -675,56 +889,109 @@ impl PacketShard {
         }
     }
 
-    fn runtime_poll_delay_us(&mut self) -> Option<u64> {
-        self.stack.next_timer_delay_us(packet_now_us())
+    fn flush_tx_after_app_io(&self) {
+        let shard_id = self.shard_id;
+        let _ = self
+            .stack
+            .flush_tx(|fill| publish_packet_frame_fill(shard_id, fill));
+        self.refresh_timer_deadline();
     }
 
-    fn has_due_runtime_timer(&mut self) -> bool {
+    fn runtime_poll_deadline_tsc(&self) -> Option<u64> {
+        let khz = crate::sched::current_tsc_khz().max(1);
+        self.stack
+            .next_timer_deadline_us()
+            .map(|deadline_us| deadline_us.saturating_mul(khz).saturating_div(1_000))
+    }
+
+    fn has_due_runtime_timer(&self) -> bool {
         if packet_shard_tx_full(self.shard_id) {
             return false;
         }
-        self.runtime_poll_delay_us() == Some(0)
+        self.runtime_poll_deadline_tsc()
+            .is_some_and(|deadline| deadline <= crate::metrics::read_tsc_serialized())
     }
 
-    fn refresh_timer_deadline(&mut self) {
+    fn refresh_timer_deadline(&self) {
         let deadline = if packet_shard_tx_full(self.shard_id) {
             0
         } else {
-            self.runtime_poll_delay_us()
-                .map(|delay_us| {
-                    let now_tsc = crate::metrics::read_tsc_serialized();
-                    let delay_cycles = delay_us
-                        .saturating_mul(crate::sched::current_tsc_khz().max(1))
-                        .saturating_div(1_000);
-                    now_tsc.saturating_add(delay_cycles)
-                })
-                .unwrap_or(0)
+            self.runtime_poll_deadline_tsc().unwrap_or(0)
         };
         if self.shard_id < PACKET_MAX_SHARDS {
             PACKET_SHARD_TIMER_DEADLINES[self.shard_id].store(deadline, Ordering::Release);
         }
     }
 
-    fn stream_ready(&self, stream_id: u32) -> Result<StackReadyState, NetError> {
-        self.stack.ready_state(stream_id)
+    fn stream_ready_for_handle(&self, handle: &TcpConnHandle) -> Result<StackReadyState, NetError> {
+        self.stack.ready_state_for_handle(handle)
     }
 
-    fn signal_readiness(&mut self, signals: &mut PacketDeferredSignals) {
-        self.stream_scan_ids.clear();
-        self.stream_scan_ids.extend(self.streams.keys().copied());
-        for idx in 0..self.stream_scan_ids.len() {
-            let stream_id = self.stream_scan_ids[idx];
-            let Some((previous, waiters)) = self
-                .streams
-                .get(&stream_id)
-                .map(|stream| (stream.ready, Arc::clone(&stream.waiters)))
-            else {
+    fn prepare_stream_wait(
+        &self,
+        _stream_id: u32,
+        handle: &TcpConnHandle,
+        waiters: &PacketStreamWaiters,
+        kind: PacketStreamWaitKind,
+    ) -> Result<PacketPreparedWait, NetError> {
+        Ok(self
+            .stack
+            .with_ready_state_for_handle(handle, |ready| match kind {
+                PacketStreamWaitKind::Rx if ready.rx => PacketPreparedWait::Ready,
+                PacketStreamWaitKind::Tx if ready.tx => PacketPreparedWait::Ready,
+                PacketStreamWaitKind::Connect if ready.connect => PacketPreparedWait::Ready,
+                PacketStreamWaitKind::Connect if ready.closed => PacketPreparedWait::Closed,
+                PacketStreamWaitKind::Rx | PacketStreamWaitKind::Tx if ready.closed => {
+                    PacketPreparedWait::Ready
+                }
+                PacketStreamWaitKind::Rx => waiters
+                    .rx_ready
+                    .prepare_wait_locked()
+                    .map_or(PacketPreparedWait::Ready, PacketPreparedWait::Park),
+                PacketStreamWaitKind::Tx => waiters
+                    .tx_ready
+                    .prepare_wait_locked()
+                    .map_or(PacketPreparedWait::Ready, PacketPreparedWait::Park),
+                PacketStreamWaitKind::Connect => waiters
+                    .connect_ready
+                    .prepare_wait_locked()
+                    .map_or(PacketPreparedWait::Ready, PacketPreparedWait::Park),
+            }))
+    }
+
+    fn refresh_stream_ready_for_handle(
+        &self,
+        stream_id: u32,
+        handle: &TcpConnHandle,
+    ) -> Result<(), NetError> {
+        let ready = self.stream_ready_for_handle(handle)?;
+        if let Some(stream) = self.state.lock().streams.get_mut(&stream_id) {
+            stream.ready = ready;
+            Ok(())
+        } else {
+            Err(NetError::BadConnId)
+        }
+    }
+
+    fn signal_readiness(&self, signals: &mut PacketDeferredSignals) {
+        let mut stream_ids = {
+            let mut state = self.state.lock();
+            let mut ids = core::mem::take(&mut state.stream_scan_ids);
+            ids.clear();
+            ids.extend(state.streams.keys().copied());
+            ids
+        };
+        for &stream_id in &stream_ids {
+            let Some((previous, waiters)) = self.stream_snapshot(stream_id) else {
                 continue;
             };
-            let Ok(ready) = self.stream_ready(stream_id) else {
+            let Ok(handle) = self.stream_handle(stream_id) else {
                 continue;
             };
-            if let Some(stream) = self.streams.get_mut(&stream_id) {
+            let Ok(ready) = self.stream_ready_for_handle(&handle) else {
+                continue;
+            };
+            if let Some(stream) = self.state.lock().streams.get_mut(&stream_id) {
                 stream.ready = ready;
             }
             if ready.closed && !previous.closed {
@@ -741,16 +1008,59 @@ impl PacketShard {
                 signals.stream_connect(waiters);
             }
         }
+        let mut state = self.state.lock();
+        state.stream_scan_ids.clear();
+        core::mem::swap(&mut state.stream_scan_ids, &mut stream_ids);
     }
 
-    fn signal_listener_accepts(&mut self, signals: &mut PacketDeferredSignals) {
-        self.listener_scan_ids.clear();
-        self.listener_scan_ids
-            .extend(self.listeners.keys().copied());
-        for idx in 0..self.listener_scan_ids.len() {
-            let listener_id = self.listener_scan_ids[idx];
+    fn signal_tcp_progress(&self, progress: TcpProgress, signals: &mut PacketDeferredSignals) {
+        if let Some(conn_id) = progress.conn_id {
+            let mut state = self.state.lock();
+            if let Some(stream) = state.streams.get_mut(&conn_id) {
+                stream.ready = progress.ready;
+                let waiters = Arc::clone(&stream.waiters);
+                drop(state);
+                if progress.closed {
+                    signals.stream_all(waiters);
+                    return;
+                }
+                if progress.rx_ready {
+                    signals.stream_rx(Arc::clone(&waiters));
+                }
+                if progress.tx_ready {
+                    signals.stream_tx(Arc::clone(&waiters));
+                }
+                if progress.connect_ready {
+                    signals.stream_connect(waiters);
+                }
+            }
+        }
+
+        if progress.accept_ready
+            && let Some(listener_id) = progress.listener_id
+        {
+            let mut state = self.state.lock();
+            if let Some(listener) = state.listeners.get_mut(&listener_id) {
+                if !listener.accept_ready {
+                    signals.listener_accept(Arc::clone(&listener.waiters));
+                }
+                listener.accept_ready = true;
+            }
+        }
+    }
+
+    fn signal_listener_accepts(&self, signals: &mut PacketDeferredSignals) {
+        let mut listener_ids = {
+            let mut state = self.state.lock();
+            let mut ids = core::mem::take(&mut state.listener_scan_ids);
+            ids.clear();
+            ids.extend(state.listeners.keys().copied());
+            ids
+        };
+        for &listener_id in &listener_ids {
             let ready = self.stack.listener_has_accepted(listener_id);
-            let Some(listener) = self.listeners.get_mut(&listener_id) else {
+            let mut state = self.state.lock();
+            let Some(listener) = state.listeners.get_mut(&listener_id) else {
                 continue;
             };
             if ready && !listener.accept_ready {
@@ -758,23 +1068,40 @@ impl PacketShard {
             }
             listener.accept_ready = ready;
         }
+        let mut state = self.state.lock();
+        state.listener_scan_ids.clear();
+        core::mem::swap(&mut state.listener_scan_ids, &mut listener_ids);
     }
 
-    fn register_stream(&mut self, id: u32) -> u32 {
-        self.streams.insert(
+    fn stream_snapshot(
+        &self,
+        stream_id: u32,
+    ) -> Option<(StackReadyState, Arc<PacketStreamWaiters>)> {
+        self.state
+            .lock()
+            .streams
+            .get(&stream_id)
+            .map(|stream| (stream.ready, Arc::clone(&stream.waiters)))
+    }
+
+    fn register_stream(&self, id: u32) -> Result<u32, NetError> {
+        let handle = self.stack.conn_handle(id).ok_or(NetError::BadConnId)?;
+        self.state.lock().streams.insert(
             id,
             PacketStreamState {
+                handle,
                 waiters: Arc::new(PacketStreamWaiters::new()),
                 ready: StackReadyState::default(),
             },
         );
-        id
+        Ok(id)
     }
 
-    fn alloc_ephemeral_port(&mut self) -> u16 {
-        let port = self.next_ephemeral_port;
-        let next = self.next_ephemeral_port as usize + self.shard_count;
-        self.next_ephemeral_port = if next > 65535 {
+    fn alloc_ephemeral_port(&self) -> u16 {
+        let mut state = self.state.lock();
+        let port = state.next_ephemeral_port;
+        let next = state.next_ephemeral_port as usize + self.shard_count;
+        state.next_ephemeral_port = if next > 65535 {
             49152u16.saturating_add(self.shard_id as u16)
         } else {
             next as u16
@@ -782,18 +1109,18 @@ impl PacketShard {
         port
     }
 
-    fn connect(&mut self, addr: SocketAddrV4, local_port: u16) -> Result<u32, NetError> {
+    fn connect(&self, addr: SocketAddrV4, local_port: u16) -> Result<u32, NetError> {
         let id = self.stack.connect(
             addr.ip().into_u32(),
             addr.port(),
             local_port,
             packet_now_us(),
         )?;
-        Ok(self.register_stream(id))
+        self.register_stream(id)
     }
 
     fn alloc_ephemeral_port_for_reply_lane(
-        &mut self,
+        &self,
         local_ip: u32,
         remote_ip: u32,
         remote_port: u16,
@@ -817,14 +1144,14 @@ impl PacketShard {
     }
 
     fn listen(
-        &mut self,
+        &self,
         port: u16,
         backlog: usize,
         waiters: Arc<PacketListenerWaiters>,
     ) -> Result<u32, NetError> {
         let backlog = backlog.clamp(1, PACKET_LISTEN_BACKLOG_CAP);
         let listener_id = self.stack.listen(port, backlog)?;
-        self.listeners.insert(
+        self.state.lock().listeners.insert(
             listener_id,
             PacketListener {
                 waiters,
@@ -835,7 +1162,7 @@ impl PacketShard {
     }
 
     fn try_accept(
-        &mut self,
+        &self,
         listener_id: u32,
     ) -> Result<(Option<u32>, PacketDeferredSignals), NetError> {
         let mut signals = PacketDeferredSignals::default();
@@ -843,32 +1170,46 @@ impl PacketShard {
         let Some(stream_id) = self.stack.try_accept(listener_id)? else {
             return Ok((None, signals));
         };
-        if let Some(listener) = self.listeners.get_mut(&listener_id) {
+        if let Some(listener) = self.state.lock().listeners.get_mut(&listener_id) {
             listener.accept_ready = self.stack.listener_has_accepted(listener_id);
         }
-        self.register_stream(stream_id);
+        self.register_stream(stream_id)?;
         self.refresh_timer_deadline();
         Ok((Some(stream_id), signals))
     }
 
-    fn stream_waiters(&self, stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
-        self.streams
+    fn stream_handle(&self, stream_id: u32) -> Result<TcpConnHandle, NetError> {
+        self.state
+            .lock()
+            .streams
             .get(&stream_id)
-            .map(|stream| Arc::clone(&stream.waiters))
+            .map(|stream| stream.handle.clone())
             .ok_or(NetError::BadConnId)
     }
 
-    fn close_stream(&mut self, stream_id: u32) -> Option<Arc<PacketStreamWaiters>> {
-        if let Some(stream) = self.streams.remove(&stream_id) {
-            let _ = self.stack.close(stream_id, packet_now_us());
+    fn stream_endpoint(
+        &self,
+        stream_id: u32,
+    ) -> Result<(Arc<PacketStreamWaiters>, TcpConnHandle), NetError> {
+        self.state
+            .lock()
+            .streams
+            .get(&stream_id)
+            .map(|stream| (Arc::clone(&stream.waiters), stream.handle.clone()))
+            .ok_or(NetError::BadConnId)
+    }
+
+    fn close_stream(&self, stream_id: u32) -> Option<Arc<PacketStreamWaiters>> {
+        if let Some(stream) = self.state.lock().streams.remove(&stream_id) {
+            let _ = self.stack.close_handle(&stream.handle, packet_now_us());
             self.refresh_timer_deadline();
             return Some(stream.waiters);
         }
         None
     }
 
-    fn close_listener(&mut self, listener_id: u32) -> Option<Arc<PacketListenerWaiters>> {
-        if let Some(listener) = self.listeners.remove(&listener_id) {
+    fn close_listener(&self, listener_id: u32) -> Option<Arc<PacketListenerWaiters>> {
+        if let Some(listener) = self.state.lock().listeners.remove(&listener_id) {
             let _ = self.stack.close_listener(listener_id);
             self.refresh_timer_deadline();
             return Some(listener.waiters);
@@ -892,7 +1233,7 @@ struct PacketRuntime {
     config: PacketNetConfig,
     shard_count: usize,
     direct_rx: bool,
-    shards: Vec<Mutex<PacketShard>>,
+    shards: Vec<PacketShard>,
     listeners: Mutex<PacketListenerTable>,
     next_connect_shard: AtomicUsize,
     next_unhashable_shard: AtomicUsize,
@@ -904,12 +1245,7 @@ impl PacketRuntime {
         let shard_count = config.shard_count.clamp(1, PACKET_MAX_SHARDS);
         let mut shards = Vec::with_capacity(shard_count);
         for shard_id in 0..shard_count {
-            shards.push(Mutex::new(PacketShard::new(
-                config,
-                shard_id,
-                shard_count,
-                true,
-            )));
+            shards.push(PacketShard::new(config, shard_id, shard_count, true));
         }
         Self {
             config,
@@ -960,13 +1296,10 @@ impl PacketRuntime {
     }
 
     fn poll_shard(&self, shard_id: usize) -> PacketPollOutcome {
-        let Some(shard_lock) = self.shards.get(shard_id) else {
+        let Some(shard) = self.shards.get(shard_id) else {
             return PacketPollOutcome::default();
         };
-        let report = {
-            let mut shard = shard_lock.lock();
-            shard.poll_report()
-        };
+        let report = shard.poll_report();
         let outcome = report.outcome;
         report.signals.fire();
         publish_packet_timer_deadline_from_shards(self.shard_count);
@@ -974,15 +1307,8 @@ impl PacketRuntime {
     }
 
     fn try_poll_shard(&self, shard_id: usize) -> Option<PacketPollOutcome> {
-        let shard_lock = self.shards.get(shard_id)?;
-        let report = {
-            let Some(mut shard) = shard_lock.try_lock() else {
-                profile_inc!(softirq_owner_contention);
-                profile_inc!(softirq_shard_lock_contention);
-                return None;
-            };
-            shard.poll_report()
-        };
+        let shard = self.shards.get(shard_id)?;
+        let report = shard.poll_report();
         let outcome = report.outcome;
         report.signals.fire();
         Some(outcome)
@@ -1021,17 +1347,6 @@ impl PacketRuntime {
         mask
     }
 
-    fn assigned_due_timer(&self, vcpu_id: usize, active_lane_mask: u64) -> bool {
-        for shard_id in 0..self.shard_count {
-            if packet_vcpu_owns_logical_lane(self.shard_count, active_lane_mask, vcpu_id, shard_id)
-                && packet_shard_timer_due(shard_id)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     fn has_pending_ingress(&self, shard_id: usize) -> bool {
         PACKET_SHARD_INGRESS_QUEUED
             .get(shard_id)
@@ -1066,14 +1381,6 @@ impl PacketRuntime {
                     frames = frames.saturating_add(1);
                 }
                 PacketDispatchResult::Dropped => {}
-                PacketDispatchResult::Contended => {
-                    // Keep the RX descriptor live so a later softirq pass can
-                    // retry without dropping the packet. This mirrors the
-                    // nonblocking Caladan softirq shape: do not park the
-                    // scheduler/softirq path behind an application-held shard.
-                    core::mem::forget(token);
-                    break;
-                }
             }
         }
         PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
@@ -1101,9 +1408,7 @@ impl PacketRuntime {
                 frame.as_ref().cloned().unwrap_or_default()
             };
             let shard_result = self.push_frame_to_shard(shard_id, data);
-            if shard_result == PacketDispatchResult::Contended {
-                result = PacketDispatchResult::Contended;
-            } else if shard_result == PacketDispatchResult::Dropped
+            if shard_result == PacketDispatchResult::Dropped
                 && result == PacketDispatchResult::Dispatched
             {
                 result = PacketDispatchResult::Dropped;
@@ -1113,7 +1418,7 @@ impl PacketRuntime {
     }
 
     fn push_frame_to_shard(&self, shard_id: usize, frame: Vec<u8>) -> PacketDispatchResult {
-        let Some(shard_lock) = self.shards.get(shard_id) else {
+        let Some(shard) = self.shards.get(shard_id) else {
             increment_device_status(|status| {
                 status.rx_drops = status.rx_drops.saturating_add(1);
                 status.last_error = NetError::BadConnId as u32;
@@ -1121,12 +1426,7 @@ impl PacketRuntime {
             profile_inc!(rx_dispatch_drops);
             return PacketDispatchResult::Dropped;
         };
-        let Some(mut shard) = shard_lock.try_lock() else {
-            profile_inc!(softirq_owner_contention);
-            profile_inc!(softirq_shard_lock_contention);
-            return PacketDispatchResult::Contended;
-        };
-        let pushed = shard.device.push_ingress(frame);
+        let pushed = shard.device.lock().push_ingress(frame);
         if !pushed {
             increment_device_status(|status| {
                 status.rx_drops = status.rx_drops.saturating_add(1);
@@ -1175,7 +1475,7 @@ impl PacketRuntime {
     fn connect(&self, addr: SocketAddrV4) -> Result<u32, NetError> {
         let shard_id = self.next_connect_shard.fetch_add(1, Ordering::Relaxed) % self.shard_count;
         let (local_id, key, signals) = {
-            let mut shard = self.shards[shard_id].lock();
+            let shard = &self.shards[shard_id];
             let local_port = shard.alloc_ephemeral_port_for_reply_lane(
                 self.config.ipv4,
                 addr.ip().into_u32(),
@@ -1210,17 +1510,18 @@ impl PacketRuntime {
         let waiters = Arc::new(PacketListenerWaiters::new());
         let mut local_ids = Vec::with_capacity(self.shard_count);
         for shard_id in 0..self.shard_count {
-            let result =
-                self.shards[shard_id]
-                    .lock()
-                    .listen(port, per_shard_backlog, Arc::clone(&waiters));
+            let result = {
+                let shard = &self.shards[shard_id];
+                shard.listen(port, per_shard_backlog, Arc::clone(&waiters))
+            };
             match result {
                 Ok(local_id) => local_ids.push((shard_id, local_id)),
                 Err(err) => {
                     for (rollback_shard, rollback_id) in local_ids {
-                        let _ = self.shards[rollback_shard]
-                            .lock()
-                            .close_listener(rollback_id);
+                        let _ = {
+                            let shard = &self.shards[rollback_shard];
+                            shard.close_listener(rollback_id)
+                        };
                     }
                     return Err(err);
                 }
@@ -1252,7 +1553,7 @@ impl PacketRuntime {
             let idx = (start + offset) % local_ids.len();
             let (shard_id, local_id) = local_ids[idx];
             let (accepted, key, signals) = {
-                let mut shard = self.shards[shard_id].lock();
+                let shard = &self.shards[shard_id];
                 let (accepted, signals) = shard.try_accept(local_id)?;
                 let key = accepted.and_then(|local_stream_id| {
                     Self::stream_flow_key_from_shard(&shard, local_stream_id)
@@ -1274,9 +1575,16 @@ impl PacketRuntime {
         Ok(None)
     }
 
-    fn stream_waiters(&self, stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
+    fn stream_handle(&self, stream_id: u32) -> Result<PacketStreamHandle, NetError> {
         let (shard_id, local_id) = self.decode_handle(stream_id)?;
-        self.shards[shard_id].lock().stream_waiters(local_id)
+        let (waiters, conn) = self.shards[shard_id].stream_endpoint(local_id)?;
+        Ok(PacketStreamHandle {
+            stream_id,
+            shard_id,
+            local_id,
+            waiters,
+            conn,
+        })
     }
 
     fn listener_waiters(&self, listener_id: u32) -> Result<Arc<PacketListenerWaiters>, NetError> {
@@ -1288,26 +1596,41 @@ impl PacketRuntime {
             .ok_or(NetError::BadConnId)
     }
 
-    fn stream_ready_state(&self, stream_id: u32) -> Result<StackReadyState, NetError> {
-        let (shard_id, local_id) = self.decode_handle(stream_id)?;
+    fn stream_ready_state(&self, handle: &PacketStreamHandle) -> Result<StackReadyState, NetError> {
         let (ready, signals) = {
-            let mut shard = self.shards[shard_id].lock();
+            let shard = &self.shards[handle.shard_id];
             let signals = shard.poll_report().signals;
-            (shard.stream_ready(local_id)?, signals)
+            (shard.stream_ready_for_handle(&handle.conn)?, signals)
         };
         signals.fire();
         publish_packet_timer_deadline_from_shards(self.shard_count);
         Ok(ready)
     }
 
-    fn try_send(&self, stream_id: u32, data: &[u8]) -> Result<Option<usize>, NetError> {
-        let (shard_id, local_id) = self.decode_handle(stream_id)?;
+    fn prepare_stream_wait(
+        &self,
+        handle: &PacketStreamHandle,
+        kind: PacketStreamWaitKind,
+    ) -> Result<PacketPreparedWait, NetError> {
+        let shard = self
+            .shards
+            .get(handle.shard_id)
+            .ok_or(NetError::BadConnId)?;
+        shard.prepare_stream_wait(handle.local_id, &handle.conn, &handle.waiters, kind)
+    }
+
+    fn try_send(
+        &self,
+        handle: &PacketStreamHandle,
+        data: &[u8],
+    ) -> Result<Option<usize>, NetError> {
         let (result, signals, schedule_worker) = {
-            let mut shard = self.shards[shard_id].lock();
-            let waiters = shard.stream_waiters(local_id)?;
+            let shard = &self.shards[handle.shard_id];
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut written = shard.stack.try_send(local_id, data, packet_now_us())?;
+            let mut written = shard
+                .stack
+                .try_send_handle(&handle.conn, data, packet_now_us())?;
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
@@ -1316,17 +1639,21 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    written = shard.stack.try_send(local_id, data, packet_now_us())?;
+                    written = shard
+                        .stack
+                        .try_send_handle(&handle.conn, data, packet_now_us())?;
                 }
             }
             if let Some(written) = written {
                 if written > 0 {
                     profile_inc!(try_send_bytes, written as u64);
                 }
-                signals.extend(shard.poll_report().signals);
-                if shard.stream_ready(local_id)?.tx {
-                    signals.stream_tx(waiters);
-                }
+                // Caladan's write path transmits from the connection path and
+                // leaves network/timer progress to softirqs. Avoid the full
+                // Packet poll here; it scans RX, timers, and readiness for the
+                // whole shard on every HTTP response.
+                shard.flush_tx_after_app_io();
+                shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
                 ((written > 0).then_some(written), signals, schedule_worker)
             } else {
                 profile_inc!(try_send_would_block);
@@ -1335,20 +1662,25 @@ impl PacketRuntime {
         };
         signals.fire();
         if schedule_worker {
-            packet_softirq_schedule_target_lane_after_app_miss(shard_id);
+            packet_softirq_schedule_target_lane_after_app_miss(handle.shard_id);
         }
         publish_packet_timer_deadline_from_shards(self.shard_count);
         Ok(result)
     }
 
-    fn try_recv(&self, stream_id: u32, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
-        let (shard_id, local_id) = self.decode_handle(stream_id)?;
+    fn try_recv(
+        &self,
+        handle: &PacketStreamHandle,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, NetError> {
         let (result, signals, schedule_worker) = {
-            let mut shard = self.shards[shard_id].lock();
-            let waiters = shard.stream_waiters(local_id)?;
+            let shard = &self.shards[handle.shard_id];
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut recv_result = shard.stack.try_recv(local_id, buf, packet_now_us())?;
+            let mut recv_result =
+                shard
+                    .stack
+                    .try_recv_handle(&handle.conn, buf, packet_now_us())?;
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
@@ -1357,7 +1689,10 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    recv_result = shard.stack.try_recv(local_id, buf, packet_now_us())?;
+                    recv_result =
+                        shard
+                            .stack
+                            .try_recv_handle(&handle.conn, buf, packet_now_us())?;
                 }
             }
             if let Some(read) = recv_result {
@@ -1365,10 +1700,12 @@ impl PacketRuntime {
                     profile_inc!(try_recv_bytes, read as u64);
                 }
                 if read > 0 {
-                    signals.extend(shard.poll_report().signals);
-                    if shard.stream_ready(local_id)?.rx {
-                        signals.stream_rx(waiters);
-                    }
+                    // Reads can enqueue a window-update ACK, but they should
+                    // not run full shard progress. Caladan only ACKs/window
+                    // updates from the connection path and lets softirqs own
+                    // broader RX/timer/readiness progress.
+                    shard.flush_tx_after_app_io();
+                    shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
                 }
                 (Some(read), signals, schedule_worker)
             } else {
@@ -1378,7 +1715,7 @@ impl PacketRuntime {
         };
         signals.fire();
         if schedule_worker {
-            packet_softirq_schedule_target_lane_after_app_miss(shard_id);
+            packet_softirq_schedule_target_lane_after_app_miss(handle.shard_id);
         }
         publish_packet_timer_deadline_from_shards(self.shard_count);
         Ok(result)
@@ -1387,7 +1724,7 @@ impl PacketRuntime {
     fn close_stream(&self, stream_id: u32) {
         if let Ok((shard_id, local_id)) = self.decode_handle(stream_id) {
             let (key, waiters, signals) = {
-                let mut shard = self.shards[shard_id].lock();
+                let shard = &self.shards[shard_id];
                 let key = Self::stream_flow_key_from_shard(&shard, local_id);
                 let waiters = shard.close_stream(local_id);
                 let signals = shard.poll_report().signals;
@@ -1408,7 +1745,10 @@ impl PacketRuntime {
         let group = self.listeners.lock().listeners.remove(&listener_id);
         if let Some(group) = group {
             for (shard_id, local_id) in group.local_ids {
-                let _ = self.shards[shard_id].lock().close_listener(local_id);
+                let _ = {
+                    let shard = &self.shards[shard_id];
+                    shard.close_listener(local_id)
+                };
             }
             group.waiters.signal_all();
             publish_packet_timer_deadline_from_shards(self.shard_count);
@@ -1458,33 +1798,6 @@ fn packet_shard_tx_full(shard_id: usize) -> bool {
     PACKET_SHARD_TX_FULL
         .get(shard_id)
         .is_some_and(|full| full.load(Ordering::Acquire) != 0)
-}
-
-fn packet_any_shard_tx_full() -> bool {
-    PACKET_SHARD_TX_FULL
-        .iter()
-        .any(|full| full.load(Ordering::Acquire) != 0)
-}
-
-fn packet_tx_space_needed_for_lane(vcpu_id: usize) -> bool {
-    if !packet_mode_active() {
-        return false;
-    }
-    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
-    let Ok(runtime) = packet_runtime() else {
-        return false;
-    };
-    if runtime.shard_count == 1 {
-        return packet_shard_tx_full(0);
-    }
-    for shard_id in 0..runtime.shard_count {
-        if packet_vcpu_owns_logical_lane(runtime.shard_count, active_lane_mask, vcpu_id, shard_id)
-            && packet_shard_tx_full(shard_id)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
@@ -2176,24 +2489,19 @@ fn with_packet_runtime<R>(
     f(packet_runtime()?)
 }
 
-fn packet_stream_waiters(stream_id: u32) -> Result<Arc<PacketStreamWaiters>, NetError> {
-    with_packet_runtime(|runtime| runtime.stream_waiters(stream_id))
-}
-
 fn packet_listener_waiters(listener_id: u32) -> Result<Arc<PacketListenerWaiters>, NetError> {
     with_packet_runtime(|runtime| runtime.listener_waiters(listener_id))
 }
 
 fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
-    let (stream_id, waiters) = with_packet_runtime(|runtime| {
+    let handle = with_packet_runtime(|runtime| {
         let stream_id = runtime.connect(addr)?;
-        let waiters = runtime.stream_waiters(stream_id)?;
-        Ok((stream_id, waiters))
+        runtime.stream_handle(stream_id)
     })?;
 
     loop {
         let result = with_packet_runtime(|runtime| {
-            let ready = runtime.stream_ready_state(stream_id)?;
+            let ready = runtime.stream_ready_state(&handle)?;
             if ready.connect && !ready.closed {
                 Ok(Some(()))
             } else if ready.closed {
@@ -2203,33 +2511,44 @@ fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
             }
         })?;
         if result.is_some() {
-            return Ok(TcpStream::packet(stream_id));
+            return Ok(TcpStream::packet(handle));
         }
 
         let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
-        let observed = waiters.connect_ready.snapshot();
-        let result = with_packet_runtime(|runtime| {
-            let ready = runtime.stream_ready_state(stream_id)?;
-            if ready.connect && !ready.closed {
-                Ok(Some(()))
-            } else if ready.closed {
-                Err(NetError::ConnectionRefused)
-            } else {
-                Ok(None)
+        if packet_softirq_progress_stream_before_block(
+            PacketSoftirqReason::ExternalIoBlocked,
+            handle.stream_id,
+        ) {
+            let result = with_packet_runtime(|runtime| {
+                let ready = runtime.stream_ready_state(&handle)?;
+                if ready.connect && !ready.closed {
+                    Ok(Some(()))
+                } else if ready.closed {
+                    Err(NetError::ConnectionRefused)
+                } else {
+                    Ok(None)
+                }
+            })?;
+            if result.is_some() {
+                return Ok(TcpStream::packet(handle));
             }
-        })?;
-        if result.is_some() {
-            return Ok(TcpStream::packet(stream_id));
         }
-        waiters.connect_ready.wait_for_change(observed);
+        match with_packet_runtime(|runtime| {
+            runtime.prepare_stream_wait(&handle, PacketStreamWaitKind::Connect)
+        })? {
+            PacketPreparedWait::Ready => continue,
+            PacketPreparedWait::Closed => return Err(NetError::ConnectionRefused),
+            PacketPreparedWait::Park(thread) => {
+                handle.waiters.connect_ready.park_registered(thread)
+            }
+        }
     }
 }
 
-fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
+fn packet_stream_send(handle: &PacketStreamHandle, data: &[u8]) -> Result<usize, NetError> {
     if data.is_empty() {
         return Ok(0);
     }
-    let waiters = packet_stream_waiters(stream_id)?;
     let mut sent = 0;
     let mut remaining = data;
     while !remaining.is_empty() {
@@ -2237,7 +2556,7 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
         // queues. The shared packet-buffer size only constrains emitted
         // Ethernet frames, not the amount of application data accepted here.
         loop {
-            match packet_stream_try_send(stream_id, remaining)? {
+            match packet_stream_try_send(handle, remaining)? {
                 Some(written) => {
                     sent += written;
                     remaining = &remaining[written..];
@@ -2246,16 +2565,22 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
                 None => {
                     let _interest =
                         PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
-                    let observed = waiters.tx_ready.snapshot();
-                    match packet_stream_try_send(stream_id, remaining)? {
-                        Some(written) => {
-                            sent += written;
-                            remaining = &remaining[written..];
-                            break;
-                        }
-                        None => {
-                            profile_inc!(send_waits);
-                            waiters.tx_ready.wait_for_change(observed);
+                    if packet_softirq_progress_stream_before_block(
+                        PacketSoftirqReason::ExternalIoBlocked,
+                        handle.stream_id,
+                    ) && let Some(written) = packet_stream_try_send(handle, remaining)?
+                    {
+                        sent += written;
+                        remaining = &remaining[written..];
+                        break;
+                    }
+                    profile_inc!(send_waits);
+                    match with_packet_runtime(|runtime| {
+                        runtime.prepare_stream_wait(handle, PacketStreamWaitKind::Tx)
+                    })? {
+                        PacketPreparedWait::Ready | PacketPreparedWait::Closed => continue,
+                        PacketPreparedWait::Park(thread) => {
+                            handle.waiters.tx_ready.park_registered(thread)
                         }
                     }
                 }
@@ -2265,30 +2590,40 @@ fn packet_stream_send(stream_id: u32, data: &[u8]) -> Result<usize, NetError> {
     Ok(sent)
 }
 
-fn packet_stream_try_send(stream_id: u32, data: &[u8]) -> Result<Option<usize>, NetError> {
+fn packet_stream_try_send(
+    handle: &PacketStreamHandle,
+    data: &[u8],
+) -> Result<Option<usize>, NetError> {
     if data.is_empty() {
         return Ok(Some(0));
     }
     profile_inc!(try_send_calls);
-    with_packet_runtime(|runtime| runtime.try_send(stream_id, data))
+    with_packet_runtime(|runtime| runtime.try_send(handle, data))
 }
 
-fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError> {
+fn packet_stream_recv(handle: &PacketStreamHandle, buf: &mut [u8]) -> Result<usize, NetError> {
     if buf.is_empty() {
         return Ok(0);
     }
-    let waiters = packet_stream_waiters(stream_id)?;
     loop {
-        match packet_stream_try_recv(stream_id, buf)? {
+        match packet_stream_try_recv(handle, buf)? {
             Some(read) => return Ok(read),
             None => {
                 let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX);
-                let observed = waiters.rx_ready.snapshot();
-                match packet_stream_try_recv(stream_id, buf)? {
-                    Some(read) => return Ok(read),
-                    None => {
-                        profile_inc!(recv_waits);
-                        waiters.rx_ready.wait_for_change(observed);
+                if packet_softirq_progress_stream_before_block(
+                    PacketSoftirqReason::ExternalIoBlocked,
+                    handle.stream_id,
+                ) && let Some(read) = packet_stream_try_recv(handle, buf)?
+                {
+                    return Ok(read);
+                }
+                profile_inc!(recv_waits);
+                match with_packet_runtime(|runtime| {
+                    runtime.prepare_stream_wait(handle, PacketStreamWaitKind::Rx)
+                })? {
+                    PacketPreparedWait::Ready | PacketPreparedWait::Closed => continue,
+                    PacketPreparedWait::Park(thread) => {
+                        handle.waiters.rx_ready.park_registered(thread)
                     }
                 }
             }
@@ -2296,12 +2631,15 @@ fn packet_stream_recv(stream_id: u32, buf: &mut [u8]) -> Result<usize, NetError>
     }
 }
 
-fn packet_stream_try_recv(stream_id: u32, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
+fn packet_stream_try_recv(
+    handle: &PacketStreamHandle,
+    buf: &mut [u8],
+) -> Result<Option<usize>, NetError> {
     if buf.is_empty() {
         return Ok(Some(0));
     }
     profile_inc!(try_recv_calls);
-    with_packet_runtime(|runtime| runtime.try_recv(stream_id, buf))
+    with_packet_runtime(|runtime| runtime.try_recv(handle, buf))
 }
 
 fn packet_stream_close(stream_id: u32) {
@@ -2320,9 +2658,11 @@ fn packet_listener_bind(port: u16, backlog: u32) -> Result<TcpListener, NetError
 
 fn packet_listener_try_accept(listener_id: u32) -> Result<Option<TcpStream>, NetError> {
     with_packet_runtime(|runtime| {
-        runtime
-            .try_accept(listener_id)
-            .map(|stream_id| stream_id.map(TcpStream::packet))
+        runtime.try_accept(listener_id).and_then(|stream_id| {
+            stream_id
+                .map(|stream_id| runtime.stream_handle(stream_id).map(TcpStream::packet))
+                .transpose()
+        })
     })
 }
 
@@ -2336,7 +2676,16 @@ fn packet_listener_accept(listener_id: u32) -> Result<TcpStream, NetError> {
                 let observed = waiters.accept_ready.snapshot();
                 match packet_listener_try_accept(listener_id)? {
                     Some(stream) => return Ok(stream),
-                    None => waiters.accept_ready.wait_for_change(observed),
+                    None => {
+                        if packet_softirq_schedule_listener_if_pending(
+                            PacketSoftirqReason::ExternalIoBlocked,
+                            listener_id,
+                        ) && let Some(stream) = packet_listener_try_accept(listener_id)?
+                        {
+                            return Ok(stream);
+                        }
+                        waiters.accept_ready.wait_for_change(observed);
+                    }
                 }
             }
         }
@@ -2413,10 +2762,9 @@ impl From<(u32, u16)> for SocketAddrV4 {
     }
 }
 
-#[derive(Clone, Copy)]
 enum TcpStreamInner {
     HostSocket { conn_id: u32 },
-    Packet { stream_id: u32 },
+    Packet(PacketStreamHandle),
 }
 
 pub struct TcpStream {
@@ -2430,9 +2778,9 @@ impl TcpStream {
         }
     }
 
-    fn packet(stream_id: u32) -> Self {
+    fn packet(handle: PacketStreamHandle) -> Self {
         Self {
-            inner: TcpStreamInner::Packet { stream_id },
+            inner: TcpStreamInner::Packet(handle),
         }
     }
 
@@ -2459,8 +2807,8 @@ impl TcpStream {
     }
 
     pub fn send(&self, data: &[u8]) -> Result<usize, NetError> {
-        if let TcpStreamInner::Packet { stream_id } = self.inner {
-            return packet_stream_send(stream_id, data);
+        if let TcpStreamInner::Packet(handle) = &self.inner {
+            return packet_stream_send(handle, data);
         }
         if data.is_empty() {
             return Ok(0);
@@ -2487,14 +2835,15 @@ impl TcpStream {
     }
 
     pub fn try_send(&self, data: &[u8]) -> Result<Option<usize>, NetError> {
-        if let TcpStreamInner::Packet { stream_id } = self.inner {
-            return packet_stream_try_send(stream_id, data);
+        if let TcpStreamInner::Packet(handle) = &self.inner {
+            return packet_stream_try_send(handle, data);
         }
         if data.is_empty() {
             return Ok(Some(0));
         }
-        let TcpStreamInner::HostSocket { conn_id } = self.inner else {
-            return Err(NetError::BadConnId);
+        let conn_id = match &self.inner {
+            TcpStreamInner::HostSocket { conn_id } => *conn_id,
+            TcpStreamInner::Packet(_) => return Err(NetError::BadConnId),
         };
 
         let _guard = TX_LOCK.lock();
@@ -2539,8 +2888,8 @@ impl TcpStream {
     }
 
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError> {
-        if let TcpStreamInner::Packet { stream_id } = self.inner {
-            return packet_stream_recv(stream_id, buf);
+        if let TcpStreamInner::Packet(handle) = &self.inner {
+            return packet_stream_recv(handle, buf);
         }
         if buf.is_empty() {
             return Ok(0);
@@ -2557,16 +2906,17 @@ impl TcpStream {
     }
 
     pub fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
-        if let TcpStreamInner::Packet { stream_id } = self.inner {
-            return packet_stream_try_recv(stream_id, buf);
+        if let TcpStreamInner::Packet(handle) = &self.inner {
+            return packet_stream_try_recv(handle, buf);
         }
         if buf.is_empty() {
             return Ok(Some(0));
         }
 
         pump_rx();
-        let TcpStreamInner::HostSocket { conn_id } = self.inner else {
-            return Err(NetError::BadConnId);
+        let conn_id = match &self.inner {
+            TcpStreamInner::HostSocket { conn_id } => *conn_id,
+            TcpStreamInner::Packet(_) => return Err(NetError::BadConnId),
         };
         let index = conn_index(conn_id)?;
         let mut state_guard = NET_STATE.lock();
@@ -2579,21 +2929,22 @@ impl TcpStream {
     }
 
     pub fn conn_id(&self) -> u32 {
-        match self.inner {
-            TcpStreamInner::HostSocket { conn_id } => conn_id,
-            TcpStreamInner::Packet { stream_id } => stream_id,
+        match &self.inner {
+            TcpStreamInner::HostSocket { conn_id } => *conn_id,
+            TcpStreamInner::Packet(handle) => handle.stream_id,
         }
     }
 }
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
-        if let TcpStreamInner::Packet { stream_id } = self.inner {
-            packet_stream_close(stream_id);
+        if let TcpStreamInner::Packet(handle) = &self.inner {
+            packet_stream_close(handle.stream_id);
             return;
         }
-        let TcpStreamInner::HostSocket { conn_id } = self.inner else {
-            return;
+        let conn_id = match &self.inner {
+            TcpStreamInner::HostSocket { conn_id } => *conn_id,
+            TcpStreamInner::Packet(_) => return,
         };
         clear_rx_queue(conn_id);
         let _ = (|| -> Result<(), NetError> {
@@ -2802,7 +3153,9 @@ fn packet_idle_poll_us_from_boot_env() -> u64 {
 fn packet_resident_hold_us_from_boot_env() -> u64 {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_RESIDENT_HOLD_US")
         .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.min(1_000))
+        // Keep runaway values from pinning a vCPU indefinitely, but allow the
+        // host benchmark policy to test millisecond-scale post-progress holds.
+        .map(|value| value.min(10_000))
         .unwrap_or(PACKET_RESIDENT_HOLD_US)
 }
 
@@ -2821,6 +3174,14 @@ fn packet_poll_outcome_for_lane(vcpu_id: usize) -> Option<PacketPollOutcome> {
     with_packet_runtime(|runtime| Ok(runtime.poll_assigned_shards(vcpu_id, active_lane_mask))).ok()
 }
 
+fn packet_assigned_logical_lane_mask_with(
+    runtime: &PacketRuntime,
+    vcpu_id: usize,
+    active_lane_mask: u64,
+) -> u64 {
+    runtime.assigned_lane_mask(vcpu_id, active_lane_mask)
+}
+
 fn packet_assigned_logical_lane_mask(vcpu_id: usize) -> u64 {
     if !packet_mode_active() {
         return 0;
@@ -2828,8 +3189,18 @@ fn packet_assigned_logical_lane_mask(vcpu_id: usize) -> u64 {
     let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
     packet_runtime()
         .ok()
-        .map(|runtime| runtime.assigned_lane_mask(vcpu_id, active_lane_mask))
+        .map(|runtime| packet_assigned_logical_lane_mask_with(runtime, vcpu_id, active_lane_mask))
         .unwrap_or(0)
+}
+
+fn packet_softirq_context(vcpu_id: usize) -> Option<(&'static PacketRuntime, u64)> {
+    if !packet_mode_active() {
+        return None;
+    }
+    let runtime = packet_runtime().ok()?;
+    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
+    let assigned = packet_assigned_logical_lane_mask_with(runtime, vcpu_id, active_lane_mask);
+    Some((runtime, assigned))
 }
 
 fn packet_lane_rx_pending(lane_id: usize) -> bool {
@@ -2841,19 +3212,12 @@ fn packet_lane_rx_pending(lane_id: usize) -> bool {
     })
 }
 
-fn packet_rx_pending_for_lane(vcpu_id: usize) -> bool {
-    if !packet_mode_active() {
+fn packet_rx_pending_for_assigned(runtime: &PacketRuntime, assigned: u64) -> bool {
+    if assigned == 0 {
         return false;
-    }
-    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
-    let Ok(runtime) = packet_runtime() else {
-        return false;
-    };
-    if runtime.shard_count == 1 {
-        return packet_lane_rx_pending(0) || runtime.has_pending_ingress(0);
     }
     for shard_id in 0..runtime.shard_count {
-        if packet_vcpu_owns_logical_lane(runtime.shard_count, active_lane_mask, vcpu_id, shard_id)
+        if assigned & (1u64 << shard_id) != 0
             && (runtime.has_pending_ingress(shard_id) || packet_lane_rx_pending(shard_id))
         {
             return true;
@@ -2862,106 +3226,71 @@ fn packet_rx_pending_for_lane(vcpu_id: usize) -> bool {
     false
 }
 
-fn packet_due_timer_for_lane(vcpu_id: usize) -> bool {
-    if !packet_mode_active() {
+fn packet_due_timer_for_assigned(assigned: u64) -> bool {
+    if assigned == 0 {
         return false;
     }
-    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
-    with_packet_runtime(|runtime| Ok(runtime.assigned_due_timer(vcpu_id, active_lane_mask)))
-        .unwrap_or(false)
-}
-
-fn packet_lane_active(vcpu_id: usize) -> bool {
-    vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
-        && (PACKET_SOFTIRQ_ACTIVE_LANES.load(Ordering::Acquire)
-            & packet_assigned_logical_lane_mask(vcpu_id))
-            != 0
-}
-
-fn packet_lane_progress_available(vcpu_id: usize) -> bool {
-    vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
-        && crate::runtime_progress::lane_snapshot(vcpu_id).is_some()
-}
-
-fn packet_assigned_shard_id(vcpu_id: usize) -> usize {
-    packet_assigned_logical_lane_mask(vcpu_id)
-        .trailing_zeros()
-        .min((PACKET_MAX_SHARDS - 1) as u32) as usize
-}
-
-fn observe_global_packet_progress() -> u64 {
-    let Some(snapshot) = crate::runtime_progress::snapshot() else {
-        return 0;
-    };
-
-    let mut observed_mask = 0u64;
-    if snapshot.packet_rx_seq != PACKET_PROGRESS_RX_SEQ_SEEN.load(Ordering::Acquire) {
-        PACKET_PROGRESS_RX_SEQ_SEEN.store(snapshot.packet_rx_seq, Ordering::Release);
-        observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
-    }
-    if snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire) {
-        PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.store(snapshot.packet_tx_space_seq, Ordering::Release);
-        if packet_any_shard_tx_full() {
-            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+    for shard_id in 0..PACKET_MAX_SHARDS {
+        if assigned & (1u64 << shard_id) != 0 && packet_shard_timer_due(shard_id) {
+            return true;
         }
     }
-    if snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire) {
-        PACKET_PROGRESS_TIMER_SEQ_SEEN.store(snapshot.packet_timer_seq, Ordering::Release);
-        observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
-    }
-
-    if observed_mask != 0 {
-        record_packet_recent_progress(0, observed_mask);
-        profile_inc!(softirq_progress_calls);
-        if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
-            profile_inc!(softirq_progress_rx);
-        }
-        if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE != 0 {
-            profile_inc!(softirq_progress_tx_space);
-        }
-        if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_TIMER != 0 {
-            profile_inc!(softirq_progress_timer);
-        }
-    }
-
-    observed_mask
+    false
 }
 
-fn observe_packet_progress(vcpu_id: usize) -> u64 {
-    if vcpu_id < RUNTIME_PROGRESS_LANE_COUNT
-        && let Some(snapshot) = crate::runtime_progress::lane_snapshot(vcpu_id)
-    {
+fn packet_lane_active_assigned(assigned: u64) -> bool {
+    assigned != 0 && (PACKET_SOFTIRQ_ACTIVE_LANES.load(Ordering::Acquire) & assigned) != 0
+}
+
+fn packet_lane_progress_available_assigned(assigned: u64) -> bool {
+    for logical_lane in 0..PACKET_MAX_SHARDS.min(RUNTIME_PROGRESS_LANE_COUNT) {
+        if assigned & (1u64 << logical_lane) != 0
+            && crate::runtime_progress::lane_snapshot(logical_lane).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn observe_packet_progress_assigned(assigned: u64) -> u64 {
+    if assigned != 0 {
         let mut observed_mask = 0u64;
-        if snapshot.packet_rx_seq
-            != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
-        {
-            PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id]
-                .store(snapshot.packet_rx_seq, Ordering::Release);
-            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
-        }
-        if snapshot.packet_tx_space_seq
-            != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
-        {
-            PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id]
-                .store(snapshot.packet_tx_space_seq, Ordering::Release);
-            if packet_tx_space_needed_for_lane(vcpu_id) {
-                observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+        for logical_lane in 0..PACKET_MAX_SHARDS.min(RUNTIME_PROGRESS_LANE_COUNT) {
+            if assigned & (1u64 << logical_lane) == 0 {
+                continue;
             }
-        }
-        if snapshot.packet_timer_seq
-            != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
-        {
-            PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id]
-                .store(snapshot.packet_timer_seq, Ordering::Release);
-            observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+            let Some(snapshot) = crate::runtime_progress::lane_snapshot(logical_lane) else {
+                continue;
+            };
+            if snapshot.packet_rx_seq
+                != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+            {
+                PACKET_PROGRESS_LANE_RX_SEQ_SEEN[logical_lane]
+                    .store(snapshot.packet_rx_seq, Ordering::Release);
+                observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
+            }
+            if snapshot.packet_tx_space_seq
+                != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+            {
+                PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane]
+                    .store(snapshot.packet_tx_space_seq, Ordering::Release);
+                if packet_shard_tx_full(logical_lane) {
+                    observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+                }
+            }
+            if snapshot.packet_timer_seq
+                != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+            {
+                PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[logical_lane]
+                    .store(snapshot.packet_timer_seq, Ordering::Release);
+                observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+            }
         }
 
         if observed_mask != 0 {
-            record_packet_recent_progress(vcpu_id, observed_mask);
-            let lane_mask = packet_assigned_logical_lane_mask(vcpu_id);
-            if lane_mask != 0 {
-                PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(lane_mask, Ordering::AcqRel);
-            }
+            record_packet_recent_progress(assigned, observed_mask);
+            PACKET_SOFTIRQ_ACTIVE_LANES.fetch_or(assigned, Ordering::AcqRel);
             profile_inc!(softirq_progress_calls);
             profile_inc!(softirq_lane_progress_observations);
             if observed_mask & RUNTIME_PROGRESS_SOURCE_PACKET_RX != 0 {
@@ -2978,18 +3307,21 @@ fn observe_packet_progress(vcpu_id: usize) -> u64 {
         return observed_mask;
     }
 
-    observe_global_packet_progress()
+    0
 }
 
-fn record_packet_recent_progress(vcpu_id: usize, observed_mask: u64) {
+fn record_packet_recent_progress(assigned_lane_mask: u64, observed_mask: u64) {
     if observed_mask & (RUNTIME_PROGRESS_SOURCE_PACKET_RX | RUNTIME_PROGRESS_SOURCE_PACKET_TIMER)
         == 0
     {
         return;
     }
-    let shard_id = packet_assigned_shard_id(vcpu_id);
-    PACKET_SHARD_RECENT_PROGRESS_TSC[shard_id]
-        .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
+    let now = crate::metrics::read_tsc_serialized();
+    for logical_lane in 0..PACKET_MAX_SHARDS {
+        if assigned_lane_mask & (1u64 << logical_lane) != 0 {
+            PACKET_SHARD_RECENT_PROGRESS_TSC[logical_lane].store(now, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3001,73 +3333,65 @@ pub(crate) enum PacketSoftirqReason {
     Worker,
 }
 
-fn global_packet_progress_source_mask_changed() -> u64 {
-    let Some(snapshot) = crate::runtime_progress::snapshot() else {
+fn assigned_packet_progress_source_mask_changed_assigned(assigned: u64) -> u64 {
+    if assigned == 0 {
         return 0;
     };
 
     let mut mask = 0u64;
-    if snapshot.packet_rx_seq != PACKET_PROGRESS_RX_SEQ_SEEN.load(Ordering::Acquire) {
-        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
-    }
-    if snapshot.packet_tx_space_seq != PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.load(Ordering::Acquire) {
-        if packet_any_shard_tx_full() {
-            mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
-        } else {
-            PACKET_PROGRESS_TX_SPACE_SEQ_SEEN
-                .store(snapshot.packet_tx_space_seq, Ordering::Release);
+    for logical_lane in 0..PACKET_MAX_SHARDS.min(RUNTIME_PROGRESS_LANE_COUNT) {
+        if assigned & (1u64 << logical_lane) == 0 {
+            continue;
         }
-    }
-    if snapshot.packet_timer_seq != PACKET_PROGRESS_TIMER_SEQ_SEEN.load(Ordering::Acquire) {
-        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+        let Some(snapshot) = crate::runtime_progress::lane_snapshot(logical_lane) else {
+            continue;
+        };
+        if snapshot.packet_rx_seq
+            != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+        {
+            mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
+        }
+        if snapshot.packet_tx_space_seq
+            != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+        {
+            if packet_shard_tx_full(logical_lane) {
+                mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
+            } else {
+                PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane]
+                    .store(snapshot.packet_tx_space_seq, Ordering::Release);
+            }
+        }
+        if snapshot.packet_timer_seq
+            != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+        {
+            mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
+        }
     }
     mask
 }
 
-fn lane_packet_progress_source_mask_changed(vcpu_id: usize) -> u64 {
-    let Some(snapshot) = crate::runtime_progress::lane_snapshot(vcpu_id) else {
-        return global_packet_progress_source_mask_changed();
-    };
-
+fn packet_softirq_source_mask_for_assigned(runtime: &PacketRuntime, assigned: u64) -> u64 {
     let mut mask = 0u64;
-    if snapshot.packet_rx_seq != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[vcpu_id].load(Ordering::Acquire) {
+    if packet_rx_pending_for_assigned(runtime, assigned) {
         mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
     }
-    if snapshot.packet_tx_space_seq
-        != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
-    {
-        if packet_tx_space_needed_for_lane(vcpu_id) {
-            mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
-        } else {
-            PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[vcpu_id]
-                .store(snapshot.packet_tx_space_seq, Ordering::Release);
-        }
-    }
-    if snapshot.packet_timer_seq
-        != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[vcpu_id].load(Ordering::Acquire)
-    {
+    if packet_due_timer_for_assigned(assigned) {
         mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
     }
-    mask
+    mask | assigned_packet_progress_source_mask_changed_assigned(assigned)
 }
 
 fn packet_softirq_source_mask_for_lane(vcpu_id: usize) -> u64 {
-    if !packet_mode_active() {
-        return 0;
-    }
-
-    let mut mask = 0u64;
-    if packet_rx_pending_for_lane(vcpu_id) {
-        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
-    }
-    if packet_due_timer_for_lane(vcpu_id) {
-        mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
-    }
-    mask | lane_packet_progress_source_mask_changed(vcpu_id)
+    packet_softirq_context(vcpu_id).map_or(0, |(runtime, assigned)| {
+        packet_softirq_source_mask_for_assigned(runtime, assigned)
+    })
 }
 
 fn packet_softirq_due_for_lane(vcpu_id: usize) -> bool {
-    let source_due = packet_softirq_source_mask_for_lane(vcpu_id) != 0;
+    let Some((runtime, assigned)) = packet_softirq_context(vcpu_id) else {
+        return false;
+    };
+    let source_due = packet_softirq_source_mask_for_assigned(runtime, assigned) != 0;
     if packet_softirq_workers_enabled() {
         if vcpu_id < PACKET_MAX_SHARDS && PACKET_SOFTIRQ_BUSY[vcpu_id].load(Ordering::Acquire) != 0
         {
@@ -3075,7 +3399,7 @@ fn packet_softirq_due_for_lane(vcpu_id: usize) -> bool {
         }
         source_due
     } else {
-        packet_lane_active(vcpu_id) || source_due
+        packet_lane_active_assigned(assigned) || source_due
     }
 }
 
@@ -3146,6 +3470,9 @@ pub(crate) fn packet_softirq_ensure_lane_worker(vcpu_id: usize) {
     if !packet_softirq_workers_enabled() || !packet_mode_active() || vcpu_id >= PACKET_MAX_SHARDS {
         return;
     }
+    if crate::sched::get_vcpu_id() != vcpu_id {
+        return;
+    }
     if !packet_softirq_worker_lane_is_valid(vcpu_id) {
         return;
     }
@@ -3214,11 +3541,85 @@ pub(crate) fn packet_softirq_schedule_if_pending(
     true
 }
 
-fn packet_softirq_schedule_target_lane_after_app_miss(vcpu_id: usize) -> bool {
-    if !packet_app_miss_kicks_enabled() {
+fn packet_softirq_owner_for_logical_lane(logical_lane: usize) -> Option<usize> {
+    if !packet_mode_active() {
+        return None;
+    }
+    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
+    let runtime = packet_runtime().ok()?;
+    Some(packet_progress_owner_for_logical_lane(
+        runtime.shard_count,
+        active_lane_mask,
+        logical_lane,
+    ))
+}
+
+fn packet_softirq_schedule_logical_lane_if_pending(
+    reason: PacketSoftirqReason,
+    logical_lane: usize,
+) -> bool {
+    let Some(owner_vcpu) = packet_softirq_owner_for_logical_lane(logical_lane) else {
+        return false;
+    };
+    packet_softirq_schedule_if_pending(reason, owner_vcpu)
+}
+
+fn packet_softirq_progress_stream_before_block(
+    reason: PacketSoftirqReason,
+    stream_id: u32,
+) -> bool {
+    let Ok(runtime) = packet_runtime() else {
+        return false;
+    };
+    let Ok((logical_lane, _)) = runtime.decode_handle(stream_id) else {
+        return false;
+    };
+    let Some(owner_vcpu) = packet_softirq_owner_for_logical_lane(logical_lane) else {
+        return false;
+    };
+    if owner_vcpu == crate::sched::get_vcpu_id()
+        && packet_softirq_source_mask_for_lane(owner_vcpu) != 0
+    {
+        let progressed = run_packet_softirq(reason, owner_vcpu);
+        if progressed || packet_softirq_source_mask_for_lane(owner_vcpu) == 0 {
+            return progressed;
+        }
+    }
+    packet_softirq_schedule_logical_lane_if_pending(reason, logical_lane)
+}
+
+fn packet_softirq_schedule_listener_if_pending(
+    reason: PacketSoftirqReason,
+    listener_id: u32,
+) -> bool {
+    let Ok(runtime) = packet_runtime() else {
+        return false;
+    };
+    if !runtime
+        .listeners
+        .lock()
+        .listeners
+        .contains_key(&listener_id)
+    {
         return false;
     }
-    packet_softirq_kick_lane_worker(vcpu_id)
+    let shard_count = runtime.shard_count;
+    let mut scheduled = false;
+    for logical_lane in 0..shard_count {
+        scheduled |= packet_softirq_schedule_logical_lane_if_pending(reason, logical_lane);
+    }
+    scheduled
+}
+
+fn packet_softirq_schedule_target_lane_after_app_miss(vcpu_id: usize) -> bool {
+    // Legacy diagnostic only. Benchmark defaults keep app-miss kicks disabled:
+    // the app should park and let host-published Packet progress wake the
+    // runtime through the normal softirq path, matching Caladan's separation
+    // between blocking application code and runtime network progress.
+    if packet_app_miss_kicks_enabled() {
+        return packet_softirq_kick_lane_worker(vcpu_id);
+    }
+    false
 }
 
 fn packet_softirq_kick_lane_worker(vcpu_id: usize) -> bool {
@@ -3323,34 +3724,27 @@ fn packet_softirq_worker_entry() {
 }
 
 pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) -> bool {
-    if !packet_mode_active() {
+    let Some((runtime, assigned_lane_mask)) = packet_softirq_context(vcpu_id) else {
+        return false;
+    };
+    let external_kick = packet_softirq_take_external_wake(vcpu_id);
+    if assigned_lane_mask == 0 {
+        if external_kick && vcpu_id < PACKET_MAX_SHARDS {
+            PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].store(0, Ordering::Release);
+        }
+        profile_inc!(softirq_not_targeted_skips);
         return false;
     }
-    let external_kick = packet_softirq_take_external_wake(vcpu_id);
-    if packet_lane_progress_available(vcpu_id)
-        && !packet_lane_active(vcpu_id)
-        && !packet_rx_pending_for_lane(vcpu_id)
-        && !packet_due_timer_for_lane(vcpu_id)
+    if packet_lane_progress_available_assigned(assigned_lane_mask)
+        && !packet_lane_active_assigned(assigned_lane_mask)
+        && !packet_rx_pending_for_assigned(runtime, assigned_lane_mask)
+        && !packet_due_timer_for_assigned(assigned_lane_mask)
         && !external_kick
-        && packet_softirq_source_mask_for_lane(vcpu_id) == 0
+        && packet_softirq_source_mask_for_assigned(runtime, assigned_lane_mask) == 0
     {
         profile_inc!(softirq_not_targeted_skips);
         return false;
     }
-    let shard_owner_id = packet_assigned_shard_id(vcpu_id);
-    let owner = &PACKET_SHARD_SOFTIRQ_OWNERS[shard_owner_id.min(PACKET_MAX_SHARDS - 1)];
-    if owner
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        profile_inc!(softirq_owner_contention);
-        profile_inc!(softirq_lane_owner_contention);
-        if matches!(reason, PacketSoftirqReason::Worker) {
-            profile_inc!(softirq_worker_owner_contention);
-        }
-        return false;
-    }
-
     profile_inc!(softirq_runs);
     match reason {
         PacketSoftirqReason::BeforeDequeue => profile_inc!(softirq_before_dequeue_runs),
@@ -3366,11 +3760,11 @@ pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) ->
     let mut stack_iterations = 0u64;
     let mut budget_exhausted = false;
     let mut lock_contended = false;
-    let should_poll = observe_packet_progress(vcpu_id) != 0
+    let should_poll = observe_packet_progress_assigned(assigned_lane_mask) != 0
         || external_kick
-        || packet_lane_active(vcpu_id)
-        || packet_rx_pending_for_lane(vcpu_id)
-        || packet_due_timer_for_lane(vcpu_id);
+        || packet_lane_active_assigned(assigned_lane_mask)
+        || packet_rx_pending_for_assigned(runtime, assigned_lane_mask)
+        || packet_due_timer_for_assigned(assigned_lane_mask);
 
     if should_poll {
         if let Some(outcome) = packet_poll_outcome_for_lane(vcpu_id) {
@@ -3379,7 +3773,7 @@ pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) ->
             budget_exhausted |= outcome.budget_exhausted;
             lock_contended |= outcome.lock_contended;
         }
-        observe_packet_progress(vcpu_id);
+        observe_packet_progress_assigned(assigned_lane_mask);
     }
 
     profile_inc!(softirq_poll_iterations, stack_iterations);
@@ -3390,22 +3784,18 @@ pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) ->
         }
     }
 
-    owner.store(0, Ordering::Release);
-    let still_due = if packet_lane_progress_available(vcpu_id) {
-        packet_due_timer_for_lane(vcpu_id)
+    let still_due = if packet_lane_progress_available_assigned(assigned_lane_mask) {
+        packet_due_timer_for_assigned(assigned_lane_mask)
     } else {
         has_due_timer()
     };
     if vcpu_id < 64
         && !lock_contended
-        && packet_softirq_source_mask_for_lane(vcpu_id) == 0
-        && !packet_rx_pending_for_lane(vcpu_id)
+        && packet_softirq_source_mask_for_assigned(runtime, assigned_lane_mask) == 0
+        && !packet_rx_pending_for_assigned(runtime, assigned_lane_mask)
         && !still_due
     {
-        let clear_mask = packet_assigned_logical_lane_mask(vcpu_id);
-        if clear_mask != 0 {
-            PACKET_SOFTIRQ_ACTIVE_LANES.fetch_and(!clear_mask, Ordering::AcqRel);
-        }
+        PACKET_SOFTIRQ_ACTIVE_LANES.fetch_and(!assigned_lane_mask, Ordering::AcqRel);
     }
     made_progress
 }
@@ -3464,8 +3854,14 @@ pub(crate) fn packet_resident_hold_before_yield(vcpu_id: usize, tsc_khz: u64) ->
     if hold_us == 0 {
         return false;
     }
-    let shard_id = packet_assigned_shard_id(vcpu_id);
-    let last_progress = PACKET_SHARD_RECENT_PROGRESS_TSC[shard_id].load(Ordering::Acquire);
+    let assigned = packet_assigned_logical_lane_mask(vcpu_id);
+    let mut last_progress = 0u64;
+    for logical_lane in 0..PACKET_MAX_SHARDS {
+        if assigned & (1u64 << logical_lane) != 0 {
+            last_progress = last_progress
+                .max(PACKET_SHARD_RECENT_PROGRESS_TSC[logical_lane].load(Ordering::Acquire));
+        }
+    }
     if last_progress == 0 {
         return false;
     }
@@ -3582,9 +3978,6 @@ pub fn init_net(base: u64, size: u64) {
     PACKET_RUNTIME_PTR.store(packet_ptr, Ordering::Release);
     PACKET_SOFTIRQ_ACTIVE_LANES.store(0, Ordering::Release);
     PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
-    for owner in PACKET_SHARD_SOFTIRQ_OWNERS.iter() {
-        owner.store(0, Ordering::Release);
-    }
     for deadline in PACKET_SHARD_TIMER_DEADLINES.iter() {
         deadline.store(0, Ordering::Release);
     }
@@ -3594,9 +3987,6 @@ pub fn init_net(base: u64, size: u64) {
     for full in PACKET_SHARD_TX_FULL.iter() {
         full.store(0, Ordering::Release);
     }
-    PACKET_PROGRESS_RX_SEQ_SEEN.store(0, Ordering::Release);
-    PACKET_PROGRESS_TX_SPACE_SEQ_SEEN.store(0, Ordering::Release);
-    PACKET_PROGRESS_TIMER_SEQ_SEEN.store(0, Ordering::Release);
     for lane in 0..RUNTIME_PROGRESS_LANE_COUNT {
         PACKET_PROGRESS_LANE_RX_SEQ_SEEN[lane].store(0, Ordering::Release);
         PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[lane].store(0, Ordering::Release);

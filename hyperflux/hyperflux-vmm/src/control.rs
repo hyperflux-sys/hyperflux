@@ -9,10 +9,11 @@ use hyperflux_common::{
     RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RUNTIME_PROGRESS_ABI_VERSION,
     RUNTIME_PROGRESS_BASE, RUNTIME_PROGRESS_LANE_ABI_VERSION, RUNTIME_PROGRESS_LANE_BASE,
     RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
-    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, RuntimeCapacityBlock, RuntimeCapacitySnapshot,
-    RuntimeDeadlineBlock, RuntimeDeadlineSnapshot, RuntimeProgressBlock, RuntimeProgressLaneBlock,
-    RuntimeProgressLaneSnapshot, RuntimeProgressSnapshot, VcpuControlBlock, VcpuControlMetrics,
-    VcpuControlTiming,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, RUNTIME_YIELD_ABI_VERSION, RUNTIME_YIELD_BASE,
+    RuntimeCapacityBlock, RuntimeCapacitySnapshot, RuntimeDeadlineBlock, RuntimeDeadlineSnapshot,
+    RuntimeProgressBlock, RuntimeProgressLaneBlock, RuntimeProgressLaneSnapshot,
+    RuntimeProgressSnapshot, RuntimeYieldBlock, RuntimeYieldLaneSnapshot, VcpuControlBlock,
+    VcpuControlMetrics, VcpuControlTiming,
 };
 use tracing::warn;
 
@@ -232,6 +233,8 @@ pub struct ControlPlane {
     runtime_progress_region: *mut RuntimeProgressBlock,
     /// Raw pointer to the host-owned lane-scoped runtime-progress block in VM memory.
     runtime_progress_lane_region: *mut RuntimeProgressLaneBlock,
+    /// Raw pointer to the shared runtime-yield request block in VM memory.
+    runtime_yield_region: *mut RuntimeYieldBlock,
     /// Number of vCPUs managed.
     num_vcpus: usize,
 }
@@ -254,6 +257,8 @@ impl ControlPlane {
         let runtime_progress_lane_region = unsafe {
             memory_base.add(RUNTIME_PROGRESS_LANE_BASE as usize) as *mut RuntimeProgressLaneBlock
         };
+        let runtime_yield_region =
+            unsafe { memory_base.add(RUNTIME_YIELD_BASE as usize) as *mut RuntimeYieldBlock };
 
         for i in 0..num_vcpus {
             let block = unsafe {
@@ -266,6 +271,7 @@ impl ControlPlane {
             *runtime_deadline_region = RuntimeDeadlineBlock::new();
             *runtime_progress_region = RuntimeProgressBlock::new();
             *runtime_progress_lane_region = RuntimeProgressLaneBlock::new();
+            *runtime_yield_region = RuntimeYieldBlock::new();
         }
 
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
@@ -291,6 +297,7 @@ impl ControlPlane {
             runtime_deadline_region,
             runtime_progress_region,
             runtime_progress_lane_region,
+            runtime_yield_region,
             num_vcpus,
         }
     }
@@ -308,6 +315,7 @@ impl ControlPlane {
             runtime_deadline_region: std::ptr::null_mut(),
             runtime_progress_region: std::ptr::null_mut(),
             runtime_progress_lane_region: std::ptr::null_mut(),
+            runtime_yield_region: std::ptr::null_mut(),
             num_vcpus: 0,
         }
     }
@@ -347,6 +355,11 @@ impl ControlPlane {
         if !self.runtime_progress_lane_region.is_null() {
             unsafe {
                 *self.runtime_progress_lane_region = RuntimeProgressLaneBlock::new();
+            }
+        }
+        if !self.runtime_yield_region.is_null() {
+            unsafe {
+                *self.runtime_yield_region = RuntimeYieldBlock::new();
             }
         }
         self.refresh_runtime_capacity();
@@ -432,6 +445,15 @@ impl ControlPlane {
         }
         let block = unsafe { &*self.runtime_progress_lane_region };
         (block.abi_version == RUNTIME_PROGRESS_LANE_ABI_VERSION).then_some(block)
+    }
+
+    #[inline(always)]
+    fn try_get_runtime_yield_block(&self) -> Option<&RuntimeYieldBlock> {
+        if self.runtime_yield_region.is_null() {
+            return None;
+        }
+        let block = unsafe { &*self.runtime_yield_region };
+        (block.abi_version == RUNTIME_YIELD_ABI_VERSION).then_some(block)
     }
 
     /// Write a command byte to a vCPU's control block in shared memory.
@@ -942,7 +964,7 @@ impl ControlPlane {
 
     pub fn try_read_runtime_deadline_snapshot(&self) -> Option<RuntimeDeadlineSnapshot> {
         self.try_get_runtime_deadline_block()
-            .map(RuntimeDeadlineBlock::stable_snapshot)
+            .and_then(RuntimeDeadlineBlock::try_stable_snapshot)
     }
 
     pub fn read_runtime_progress_snapshot(&self) -> RuntimeProgressSnapshot {
@@ -951,7 +973,7 @@ impl ControlPlane {
 
     pub fn try_read_runtime_progress_snapshot(&self) -> Option<RuntimeProgressSnapshot> {
         self.try_get_runtime_progress_block()
-            .map(RuntimeProgressBlock::stable_snapshot)
+            .and_then(RuntimeProgressBlock::try_stable_snapshot)
     }
 
     pub fn read_runtime_progress_lane_snapshot(
@@ -967,7 +989,7 @@ impl ControlPlane {
         lane_id: usize,
     ) -> Option<RuntimeProgressLaneSnapshot> {
         self.try_get_runtime_progress_lane_block()
-            .and_then(|block| block.stable_lane_snapshot(lane_id))
+            .and_then(|block| block.try_stable_lane_snapshot(lane_id))
     }
 
     pub fn publish_runtime_progress(&self, source_mask: u64) {
@@ -994,6 +1016,31 @@ impl ControlPlane {
             return false;
         };
         Self::publish_runtime_progress_lane_locked(block, source_mask, lane_id)
+    }
+
+    /// Publish a Caladan-style runtime-yield request for one vCPU lane.
+    ///
+    /// Returns `Some(true)` when the caller should inject a forced-preempt
+    /// interrupt, `Some(false)` when a request for the current guest scheduler
+    /// generation is already pending, and `None` for invalid lanes or missing
+    /// ABI support.
+    pub fn request_runtime_yield(&self, vcpu_id: usize) -> Option<bool> {
+        if vcpu_id >= self.num_vcpus {
+            return None;
+        }
+        self.try_get_runtime_yield_block()
+            .and_then(|block| block.request_yield_for_lane(vcpu_id))
+    }
+
+    pub fn read_runtime_yield_lane_snapshot(
+        &self,
+        vcpu_id: usize,
+    ) -> Option<RuntimeYieldLaneSnapshot> {
+        if vcpu_id >= self.num_vcpus {
+            return None;
+        }
+        self.try_get_runtime_yield_block()
+            .and_then(|block| block.lane_snapshot(vcpu_id))
     }
 
     /// Get the number of vCPUs managed by this control plane.
@@ -1074,14 +1121,18 @@ impl ControlPlane {
         self.wake_completions[vcpu_id].load(Ordering::Acquire)
     }
 
-    pub fn complete_wake(&self, vcpu_id: usize) {
-        if let VcpuState::Activating(core_id) = self.vcpu_state(vcpu_id) {
-            self.set_state(vcpu_id, VcpuState::Active(core_id));
-        }
+    fn signal_wake_completed(&self, vcpu_id: usize) {
         self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
         if let Some(waiter) = self.wake_waiters.get(vcpu_id) {
             waiter.cvar.notify_all();
         }
+    }
+
+    pub fn complete_wake(&self, vcpu_id: usize) {
+        if let VcpuState::Activating(core_id) = self.vcpu_state(vcpu_id) {
+            self.set_state(vcpu_id, VcpuState::Active(core_id));
+        }
+        self.signal_wake_completed(vcpu_id);
     }
 
     pub fn complete_backend_wake(&self, vcpu_id: usize) -> bool {
@@ -1093,13 +1144,49 @@ impl ControlPlane {
             VcpuState::Activating(core_id),
             VcpuState::Active(core_id),
         ) {
-            self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
-            if let Some(waiter) = self.wake_waiters.get(vcpu_id) {
-                waiter.cvar.notify_all();
-            }
+            self.signal_wake_completed(vcpu_id);
             return true;
         }
         false
+    }
+
+    /// Complete a backend grant on the actual core reported by the backend.
+    ///
+    /// kFlux can accept a grant before the target vCPU reaches its parked waiter.
+    /// Fluxion may then roll the optimistic `Activating` state back to
+    /// `Yielded`/`Parked` and retry. If the original grant later completes, the
+    /// kernel-side handoff is real and must be reconciled rather than ignored,
+    /// otherwise the vCPU can consume a core while the host state machine still
+    /// believes it is quiesced. Reconciliation republishes the normal Activate
+    /// command so FluxOS clears its parked-draining state on re-entry.
+    pub fn complete_backend_grant_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
+        loop {
+            match self.vcpu_state(vcpu_id) {
+                VcpuState::Active(active_core_id) => {
+                    if active_core_id != core_id {
+                        self.set_state(vcpu_id, VcpuState::Active(core_id));
+                    }
+                    return true;
+                }
+                VcpuState::Activating(staged_core_id) => {
+                    if self.compare_exchange_state(
+                        vcpu_id,
+                        VcpuState::Activating(staged_core_id),
+                        VcpuState::Active(core_id),
+                    ) {
+                        self.signal_wake_completed(vcpu_id);
+                        return true;
+                    }
+                }
+                VcpuState::Parked | VcpuState::Yielded => {
+                    if self.wake_on_core(vcpu_id, core_id).is_err() {
+                        return false;
+                    }
+                    return self.complete_backend_wake(vcpu_id);
+                }
+                VcpuState::Dormant | VcpuState::Parking(_) => return false,
+            }
+        }
     }
 
     /// Resume a vCPU that just voluntarily yielded without waiting for an
@@ -1111,15 +1198,10 @@ impl ControlPlane {
     /// wake wait. It preserves the normal wake-completion sequence so the
     /// vCPU thread leaves the same boundary as an ordinary host wake.
     pub fn resume_yielded_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
-        if !self.compare_exchange_state(vcpu_id, VcpuState::Yielded, VcpuState::Active(core_id)) {
+        if self.vcpu_state(vcpu_id) != VcpuState::Yielded {
             return false;
         }
-        self.write_command(vcpu_id, ControlCommand::None);
-        self.wake_completions[vcpu_id].fetch_add(1, Ordering::AcqRel);
-        if let Some(waiter) = self.wake_waiters.get(vcpu_id) {
-            waiter.cvar.notify_all();
-        }
-        true
+        self.wake_on_core(vcpu_id, core_id).is_ok() && self.complete_backend_wake(vcpu_id)
     }
 
     /// Block the caller while this vCPU remains in the explicit wait-for-wake
@@ -1415,6 +1497,57 @@ mod tests {
             runtime_progress_lane(&cp, 0),
             Some(RuntimeProgressLaneSnapshot::default())
         );
+        unsafe {
+            assert_eq!(
+                (*cp.runtime_yield_region).abi_version,
+                RUNTIME_YIELD_ABI_VERSION
+            );
+        }
+    }
+
+    #[test]
+    fn test_runtime_yield_request_suppresses_duplicate_generation() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let block = unsafe { &*cp.runtime_yield_region };
+
+        assert!(block.publish_running_generation(1, 9, 100));
+        assert_eq!(cp.request_runtime_yield(1), Some(true));
+        assert_eq!(cp.request_runtime_yield(1), Some(false));
+
+        assert!(block.publish_running_generation(1, 10, 200));
+        assert_eq!(cp.request_runtime_yield(1), Some(true));
+        assert_eq!(cp.request_runtime_yield(2), None);
+    }
+
+    #[test]
+    fn test_runtime_yield_lane_snapshot_tracks_runner_state() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(2, memory.as_mut_ptr());
+        let block = unsafe { &*cp.runtime_yield_region };
+
+        assert!(block.publish_scheduler_generation(1, 11));
+        let idle = cp.read_runtime_yield_lane_snapshot(1).unwrap();
+        assert_eq!(idle.scheduler_generation, 11);
+        assert!(!idle.is_running());
+
+        assert!(block.publish_running_generation(1, 12, 9_000));
+        let running = cp.read_runtime_yield_lane_snapshot(1).unwrap();
+        assert_eq!(running.scheduler_generation, 12);
+        assert_eq!(running.current_run_start_tsc, 9_000);
+        assert!(running.is_running());
+        assert_eq!(cp.read_runtime_yield_lane_snapshot(2), None);
+    }
+
+    #[test]
+    fn test_runtime_yield_request_ignores_version_mismatch() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        unsafe {
+            (*cp.runtime_yield_region).abi_version = RUNTIME_YIELD_ABI_VERSION + 1;
+        }
+
+        assert_eq!(cp.request_runtime_yield(0), None);
     }
 
     #[test]
@@ -1605,6 +1738,20 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_deadline_try_read_returns_none_while_guest_writer_active() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        unsafe {
+            (*cp.runtime_deadline_region).raw_generation.store(
+                RuntimeDeadlineBlock::encode_generation(5, true),
+                Ordering::Release,
+            );
+        }
+
+        assert_eq!(cp.try_read_runtime_deadline_snapshot(), None);
+    }
+
+    #[test]
     fn test_runtime_progress_publish_updates_source_sequences() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -1691,11 +1838,39 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_progress_try_read_returns_none_while_writer_active() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        unsafe {
+            (*cp.runtime_progress_region).raw_generation.store(
+                RuntimeProgressBlock::encode_generation(7, true),
+                Ordering::Release,
+            );
+        }
+
+        assert_eq!(cp.try_read_runtime_progress_snapshot(), None);
+    }
+
+    #[test]
     fn test_runtime_progress_lane_try_read_ignores_version_mismatch() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
         unsafe {
             (*cp.runtime_progress_lane_region).abi_version = RUNTIME_PROGRESS_LANE_ABI_VERSION + 1;
+        }
+
+        assert_eq!(cp.try_read_runtime_progress_lane_snapshot(0), None);
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_try_read_returns_none_while_writer_active() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        unsafe {
+            (*cp.runtime_progress_lane_region).raw_generation.store(
+                RuntimeProgressLaneBlock::encode_generation(9, true),
+                Ordering::Release,
+            );
         }
 
         assert_eq!(cp.try_read_runtime_progress_lane_snapshot(0), None);
@@ -2266,7 +2441,12 @@ mod tests {
         assert!(cp.resume_yielded_on_core(0, 4));
         let completed_seq = cp.wake_completion_seq(0);
         assert_eq!(cp.state(0), VcpuState::Active(4));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
         assert!(completed_seq > observed_seq);
+
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("resumed vCPU should clear activate command");
+        assert_eq!(cp.check_command(0), ControlCommand::None);
 
         assert!(!cp.resume_yielded_on_core(0, 4));
         assert_eq!(cp.wake_completion_seq(0), completed_seq);
@@ -2294,6 +2474,69 @@ mod tests {
         assert!(!cp.complete_backend_wake(0));
         assert_eq!(cp.wake_completion_seq(0), completed_seq);
         assert_eq!(cp.state(0), VcpuState::Active(4));
+    }
+
+    #[test]
+    fn test_backend_grant_reconciles_yielded_state() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        assert!(cp.complete_backend_grant_on_core(0, 6));
+
+        assert_eq!(cp.state(0), VcpuState::Active(6));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+        assert!(cp.wake_completion_seq(0) > observed_seq);
+
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("reconciled vCPU should clear activate command");
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+    }
+
+    #[test]
+    fn test_backend_grant_reconciles_parked_state() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.request_park(0);
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("park transition");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        assert!(cp.complete_backend_grant_on_core(0, 7));
+
+        assert_eq!(cp.state(0), VcpuState::Active(7));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+        assert!(cp.wake_completion_seq(0) > observed_seq);
+
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("reconciled vCPU should clear activate command");
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+    }
+
+    #[test]
+    fn test_backend_grant_reconciles_active_core_mismatch() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        assert!(cp.complete_backend_grant_on_core(0, 6));
+
+        assert_eq!(cp.state(0), VcpuState::Active(6));
+        assert_eq!(cp.wake_completion_seq(0), observed_seq);
     }
 
     #[test]

@@ -93,8 +93,8 @@ impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         crate::interrupts::local_irq_disable();
         self.lock.locked.store(false, Ordering::Release);
-        crate::interrupts::local_irq_enable();
         crate::percpu::preempt_enable();
+        crate::interrupts::local_irq_enable();
     }
 }
 
@@ -134,8 +134,8 @@ impl RawSpinLock {
     pub fn unlock(&self) {
         crate::interrupts::local_irq_disable();
         self.locked.store(false, Ordering::Release);
-        crate::interrupts::local_irq_enable();
         crate::percpu::preempt_enable();
+        crate::interrupts::local_irq_enable();
     }
 
     #[allow(dead_code)]
@@ -763,6 +763,7 @@ impl Condvar {
         mutex.lock()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn wait_external_io<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         let mutex = guard.mutex;
         let current = crate::sched::current_thread_ptr();

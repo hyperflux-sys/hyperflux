@@ -50,9 +50,13 @@
 #   COLOCATION_GUEST_ENV=HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0 \
 #   COLOCATION_RUN_MATRIX=kflux:a scripts/run-colocation-scenario.sh memcached-short
 #             overlays comma-separated KEY=VALUE guest boot env on every VM.
-#             Packet benchmarks already run with softirq workers enabled and
-#             app-miss kicks disabled; this override is only for legacy
-#             diagnostic A/B probes such as the inline Packet polling fallback.
+#             Packet benchmarks already run with softirq workers enabled,
+#             app-miss kicks disabled, broad active RX kicks disabled, and
+#             legacy halted-lane RX kicks disabled. Fluxion's legacy same-core
+#             Packet resume is disabled by default; no-spin Packet progress
+#             uses explicit Yield boundaries plus scheduler-owned softirq work.
+#             This override is only for legacy diagnostic A/B probes such as
+#             the inline Packet polling fallback.
 #
 #   COLOCATION_HOST_CORES=14-31 scripts/run-colocation-scenario.sh memcached-short
 #             pins host-side helper work such as the scenario runner and client
@@ -925,6 +929,10 @@ run_one() {
     HF_DISABLE_WARM_POOL \
     FLUXION_PACKET_RESIDENCY \
     FLUXION_PACKET_RESIDENCY_HOLD_US \
+    FLUXION_RUNTIME_TIMESHARE_PREEMPT \
+    FLUXION_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US \
+    FLUXION_PACKET_ACTIVE_STALE_PREEMPT \
+    FLUXION_APP_ACTIVE_STALE_PREEMPT \
     FLUXION_PACKET_ACTIVE_RX_KICK \
     FLUXION_PACKET_HALTED_RX_KICK \
     FLUXION_PACKET_SAME_CORE_RESUME \

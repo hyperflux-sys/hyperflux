@@ -9,6 +9,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 
+const RUNTIME_SEQLOCK_SNAPSHOT_RETRIES: usize = 64;
+
 /// Fixed base address for per-vCPU control blocks in infrastructure zone (PD[0]).
 pub const CONTROL_PLANE_BASE: u64 = 0x000F_0000;
 
@@ -77,6 +79,26 @@ pub const RUNTIME_PROGRESS_LANE_BLOCK_SIZE: usize = 64 + RUNTIME_PROGRESS_LANE_C
 /// Shared ABI version for the lane-scoped runtime-progress block layout.
 pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
 
+/// Fixed base address for the host-requested runtime-yield block.
+pub const RUNTIME_YIELD_BASE: u64 =
+    RUNTIME_PROGRESS_LANE_BASE + RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64;
+
+/// Number of vCPU lanes provisioned by the runtime-yield ABI.
+pub const RUNTIME_YIELD_LANE_COUNT: usize = 64;
+
+/// Size of the runtime-yield block.
+pub const RUNTIME_YIELD_BLOCK_SIZE: usize = 64 + RUNTIME_YIELD_LANE_COUNT * 24;
+
+/// Shared ABI version for the runtime-yield block layout.
+pub const RUNTIME_YIELD_ABI_VERSION: u32 = 2;
+
+/// Sentinel used before a runtime-yield request is armed.
+pub const RUNTIME_YIELD_NONE: u64 = u64::MAX;
+
+/// Sentinel published while a vCPU is in the scheduler rather than running a
+/// uThread.
+pub const RUNTIME_YIELD_NO_RUNNER_TSC: u64 = u64::MAX;
+
 /// Derive the default Packet lane count from the configured VM vCPU count.
 ///
 /// This mirrors Caladan's model where network queues are a property of runtime
@@ -106,7 +128,11 @@ pub const fn packet_lane_count_clamped(lane_count: usize) -> usize {
 #[inline]
 pub const fn packet_lane_mask(lane_count: usize) -> u64 {
     let lane_count = packet_lane_count_clamped(lane_count);
-    (1u64 << lane_count) - 1
+    if lane_count >= RUNTIME_PROGRESS_LANE_COUNT {
+        u64::MAX
+    } else {
+        (1u64 << lane_count) - 1
+    }
 }
 
 #[inline]
@@ -153,7 +179,23 @@ pub const fn packet_progress_owner_for_logical_lane(
     if active_count == 0 {
         return logical_lane;
     }
-    packet_lane_for_active_ordinal(visible_active_mask, logical_lane % active_count)
+
+    let mut lane = 0usize;
+    let mut active_ordinal = 0usize;
+    while lane < lane_count {
+        if visible_active_mask & (1u64 << lane) == 0 {
+            if lane == logical_lane {
+                return packet_lane_for_active_ordinal(visible_active_mask, active_ordinal);
+            }
+            active_ordinal += 1;
+            if active_ordinal == active_count {
+                active_ordinal = 0;
+            }
+        }
+        lane += 1;
+    }
+
+    logical_lane
 }
 
 #[inline]
@@ -583,8 +625,12 @@ impl RuntimeDeadlineBlock {
         (raw_generation & 1) != 0
     }
 
-    pub fn stable_snapshot(&self) -> RuntimeDeadlineSnapshot {
-        loop {
+    /// Try to read a bounded seqlock snapshot.
+    ///
+    /// Host dataplanes use this for guest-owned publications so a guest that is
+    /// parked or preempted mid-write cannot spin the host forever.
+    pub fn try_stable_snapshot(&self) -> Option<RuntimeDeadlineSnapshot> {
+        for _ in 0..RUNTIME_SEQLOCK_SNAPSHOT_RETRIES {
             let raw_before = self.raw_generation.load(Ordering::Acquire);
             if Self::raw_generation_in_progress(raw_before) {
                 core::hint::spin_loop();
@@ -601,17 +647,26 @@ impl RuntimeDeadlineBlock {
 
             let raw_after = self.raw_generation.load(Ordering::Acquire);
             if raw_before == raw_after && !Self::raw_generation_in_progress(raw_after) {
-                return RuntimeDeadlineSnapshot {
+                return Some(RuntimeDeadlineSnapshot {
                     next_deadline_guest_tsc,
                     source_mask,
                     armed_count,
                     fired_count,
                     cleared_count,
                     generation: Self::decode_generation(raw_after),
-                };
+                });
             }
 
             core::hint::spin_loop();
+        }
+        None
+    }
+
+    pub fn stable_snapshot(&self) -> RuntimeDeadlineSnapshot {
+        loop {
+            if let Some(snapshot) = self.try_stable_snapshot() {
+                return snapshot;
+            }
         }
     }
 }
@@ -669,8 +724,12 @@ impl RuntimeProgressBlock {
         (raw_generation & 1) != 0
     }
 
-    pub fn stable_snapshot(&self) -> RuntimeProgressSnapshot {
-        loop {
+    /// Try to read a bounded seqlock snapshot.
+    ///
+    /// This keeps host pollers robust if a writer is interrupted while the
+    /// generation word is marked in progress.
+    pub fn try_stable_snapshot(&self) -> Option<RuntimeProgressSnapshot> {
+        for _ in 0..RUNTIME_SEQLOCK_SNAPSHOT_RETRIES {
             let raw_before = self.raw_generation.load(Ordering::Acquire);
             if Self::raw_generation_in_progress(raw_before) {
                 core::hint::spin_loop();
@@ -687,17 +746,26 @@ impl RuntimeProgressBlock {
 
             let raw_after = self.raw_generation.load(Ordering::Acquire);
             if raw_before == raw_after && !Self::raw_generation_in_progress(raw_after) {
-                return RuntimeProgressSnapshot {
+                return Some(RuntimeProgressSnapshot {
                     source_mask,
                     packet_rx_seq,
                     packet_tx_space_seq,
                     packet_timer_seq,
                     publish_count,
                     generation: Self::decode_generation(raw_after),
-                };
+                });
             }
 
             core::hint::spin_loop();
+        }
+        None
+    }
+
+    pub fn stable_snapshot(&self) -> RuntimeProgressSnapshot {
+        loop {
+            if let Some(snapshot) = self.try_stable_snapshot() {
+                return snapshot;
+            }
         }
     }
 }
@@ -780,9 +848,10 @@ impl RuntimeProgressLaneBlock {
         (raw_generation & 1) != 0
     }
 
-    pub fn stable_lane_snapshot(&self, lane_id: usize) -> Option<RuntimeProgressLaneSnapshot> {
+    /// Try to read a bounded seqlock snapshot for one lane.
+    pub fn try_stable_lane_snapshot(&self, lane_id: usize) -> Option<RuntimeProgressLaneSnapshot> {
         let lane = self.lanes.get(lane_id)?;
-        loop {
+        for _ in 0..RUNTIME_SEQLOCK_SNAPSHOT_RETRIES {
             let raw_before = self.raw_generation.load(Ordering::Acquire);
             if Self::raw_generation_in_progress(raw_before) {
                 core::hint::spin_loop();
@@ -809,10 +878,168 @@ impl RuntimeProgressLaneBlock {
 
             core::hint::spin_loop();
         }
+        None
+    }
+
+    pub fn stable_lane_snapshot(&self, lane_id: usize) -> Option<RuntimeProgressLaneSnapshot> {
+        self.lanes.get(lane_id)?;
+        loop {
+            if let Some(snapshot) = self.try_stable_lane_snapshot(lane_id) {
+                return Some(snapshot);
+            }
+        }
     }
 }
 
 impl Default for RuntimeProgressLaneBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Per-lane runtime-yield generation state.
+///
+/// The guest publishes `scheduler_generation` whenever it changes runtime
+/// execution generation, and publishes `current_run_start_tsc` when the current
+/// generation represents a running uThread. The host requests a time-share yield
+/// by copying the current generation into `yield_request_generation` and
+/// injecting one preempt interrupt. Until the guest advances the generation,
+/// duplicate host requests are suppressed. This mirrors Caladan's
+/// `yield_rcu_gen == rcu_gen` rule without putting an ioctl or syscall in the
+/// scheduler loop.
+#[repr(C)]
+pub struct RuntimeYieldLane {
+    pub yield_request_generation: AtomicU64,
+    pub scheduler_generation: AtomicU64,
+    pub current_run_start_tsc: AtomicU64,
+}
+
+impl RuntimeYieldLane {
+    pub const fn new() -> Self {
+        Self {
+            yield_request_generation: AtomicU64::new(RUNTIME_YIELD_NONE),
+            scheduler_generation: AtomicU64::new(0),
+            current_run_start_tsc: AtomicU64::new(RUNTIME_YIELD_NO_RUNNER_TSC),
+        }
+    }
+}
+
+impl Default for RuntimeYieldLane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Shared runtime-yield request block.
+#[repr(C, align(64))]
+pub struct RuntimeYieldBlock {
+    pub request_count: AtomicU64,
+    pub suppressed_pending_count: AtomicU64,
+    pub abi_version: u32,
+    pub lane_count: u32,
+    pub flags: u32,
+    pub reserved: [u8; 36],
+    pub lanes: [RuntimeYieldLane; RUNTIME_YIELD_LANE_COUNT],
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeYieldLaneSnapshot {
+    pub yield_request_generation: u64,
+    pub scheduler_generation: u64,
+    pub current_run_start_tsc: u64,
+}
+
+impl RuntimeYieldLaneSnapshot {
+    #[inline]
+    pub const fn is_running(self) -> bool {
+        self.current_run_start_tsc != RUNTIME_YIELD_NO_RUNNER_TSC
+    }
+}
+
+impl RuntimeYieldBlock {
+    pub const fn new() -> Self {
+        Self {
+            request_count: AtomicU64::new(0),
+            suppressed_pending_count: AtomicU64::new(0),
+            abi_version: RUNTIME_YIELD_ABI_VERSION,
+            lane_count: RUNTIME_YIELD_LANE_COUNT as u32,
+            flags: 0,
+            reserved: [0u8; 36],
+            lanes: [const { RuntimeYieldLane::new() }; RUNTIME_YIELD_LANE_COUNT],
+        }
+    }
+
+    pub fn publish_scheduler_generation(&self, lane_id: usize, generation: u64) -> bool {
+        let Some(lane) = self.lanes.get(lane_id) else {
+            return false;
+        };
+        lane.current_run_start_tsc
+            .store(RUNTIME_YIELD_NO_RUNNER_TSC, Ordering::Release);
+        lane.scheduler_generation
+            .store(generation, Ordering::Release);
+        true
+    }
+
+    pub fn publish_running_generation(
+        &self,
+        lane_id: usize,
+        generation: u64,
+        run_start_tsc: u64,
+    ) -> bool {
+        let Some(lane) = self.lanes.get(lane_id) else {
+            return false;
+        };
+        lane.current_run_start_tsc
+            .store(run_start_tsc, Ordering::Release);
+        lane.scheduler_generation
+            .store(generation, Ordering::Release);
+        true
+    }
+
+    pub fn lane_snapshot(&self, lane_id: usize) -> Option<RuntimeYieldLaneSnapshot> {
+        let lane = self.lanes.get(lane_id)?;
+        let scheduler_generation = lane.scheduler_generation.load(Ordering::Acquire);
+        let current_run_start_tsc = lane.current_run_start_tsc.load(Ordering::Acquire);
+        let yield_request_generation = lane.yield_request_generation.load(Ordering::Acquire);
+        Some(RuntimeYieldLaneSnapshot {
+            yield_request_generation,
+            scheduler_generation,
+            current_run_start_tsc,
+        })
+    }
+
+    /// Publish a host yield request for the lane's current guest scheduler
+    /// generation.
+    ///
+    /// Returns `true` only when the caller should inject a preempt interrupt.
+    /// A `false` return means a request for the current scheduler generation is
+    /// already pending and the host should wait for the guest to advance.
+    pub fn request_yield_for_lane(&self, lane_id: usize) -> Option<bool> {
+        let lane = self.lanes.get(lane_id)?;
+        let scheduler_generation = lane.scheduler_generation.load(Ordering::Acquire);
+        if lane.current_run_start_tsc.load(Ordering::Acquire) == RUNTIME_YIELD_NO_RUNNER_TSC {
+            return Some(false);
+        }
+        if lane.yield_request_generation.load(Ordering::Acquire) == scheduler_generation {
+            self.suppressed_pending_count
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(false);
+        }
+
+        lane.yield_request_generation
+            .store(scheduler_generation, Ordering::Release);
+        self.request_count.fetch_add(1, Ordering::Relaxed);
+        Some(true)
+    }
+
+    pub fn yield_requested_for_generation(&self, lane_id: usize, generation: u64) -> bool {
+        self.lanes
+            .get(lane_id)
+            .is_some_and(|lane| lane.yield_request_generation.load(Ordering::Acquire) == generation)
+    }
+}
+
+impl Default for RuntimeYieldBlock {
     fn default() -> Self {
         Self::new()
     }
@@ -1004,6 +1231,10 @@ pub const fn runtime_progress_lane_block_addr() -> u64 {
     RUNTIME_PROGRESS_LANE_BASE
 }
 
+pub const fn runtime_yield_block_addr() -> u64 {
+    RUNTIME_YIELD_BASE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,6 +1303,20 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_yield_block_size() {
+        assert_eq!(
+            core::mem::size_of::<RuntimeYieldBlock>(),
+            RUNTIME_YIELD_BLOCK_SIZE
+        );
+        assert_eq!(RUNTIME_YIELD_BLOCK_SIZE, 1600);
+    }
+
+    #[test]
+    fn test_runtime_yield_block_alignment() {
+        assert_eq!(core::mem::align_of::<RuntimeYieldBlock>(), 64);
+    }
+
+    #[test]
     fn test_packet_default_lane_count_tracks_vcpu_lanes() {
         assert_eq!(packet_default_lane_count(0), 1);
         assert_eq!(packet_default_lane_count(1), 1);
@@ -1083,6 +1328,13 @@ mod tests {
     }
 
     #[test]
+    fn test_packet_lane_mask_handles_full_lane_space() {
+        assert_eq!(packet_lane_mask(63), (1u64 << 63) - 1);
+        assert_eq!(packet_lane_mask(64), u64::MAX);
+        assert_eq!(packet_lane_mask(65), u64::MAX);
+    }
+
+    #[test]
     fn test_packet_lane_owner_keeps_active_logical_lane() {
         assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 0), 0);
         assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 2), 2);
@@ -1090,10 +1342,20 @@ mod tests {
 
     #[test]
     fn test_packet_lane_owner_remaps_inactive_lanes_to_active_vcpus() {
-        assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 1), 2);
+        assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 1), 0);
         assert_eq!(packet_progress_owner_for_logical_lane(4, 0b0101, 3), 2);
-        assert!(packet_vcpu_owns_logical_lane(4, 0b0101, 2, 1));
+        assert!(packet_vcpu_owns_logical_lane(4, 0b0101, 0, 1));
         assert!(!packet_vcpu_owns_logical_lane(4, 0b0101, 1, 1));
+    }
+
+    #[test]
+    fn test_packet_lane_owner_round_robins_only_inactive_lanes() {
+        assert_eq!(packet_progress_owner_for_logical_lane(6, 0b101010, 0), 1);
+        assert_eq!(packet_progress_owner_for_logical_lane(6, 0b101010, 2), 3);
+        assert_eq!(packet_progress_owner_for_logical_lane(6, 0b101010, 4), 5);
+        assert_eq!(packet_progress_owner_for_logical_lane(6, 0b101010, 1), 1);
+        assert_eq!(packet_progress_owner_for_logical_lane(6, 0b101010, 3), 3);
+        assert_eq!(packet_progress_owner_for_logical_lane(6, 0b101010, 5), 5);
     }
 
     #[test]
@@ -1172,6 +1434,46 @@ mod tests {
             runtime_progress_lane_block_addr(),
             RUNTIME_PROGRESS_BASE + RUNTIME_PROGRESS_BLOCK_SIZE as u64
         );
+    }
+
+    #[test]
+    fn test_runtime_yield_block_addr() {
+        assert_eq!(
+            runtime_yield_block_addr(),
+            RUNTIME_PROGRESS_LANE_BASE + RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn test_runtime_yield_request_coalesces_until_scheduler_advances() {
+        let block = RuntimeYieldBlock::new();
+        assert!(block.publish_running_generation(2, 7, 100));
+        assert_eq!(block.request_yield_for_lane(2), Some(true));
+        assert!(block.yield_requested_for_generation(2, 7));
+        assert_eq!(block.request_yield_for_lane(2), Some(false));
+
+        assert!(block.publish_running_generation(2, 8, 200));
+        assert_eq!(block.request_yield_for_lane(2), Some(true));
+        assert!(block.yield_requested_for_generation(2, 8));
+        assert_eq!(block.request_count.load(Ordering::Relaxed), 2);
+        assert_eq!(block.suppressed_pending_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_runtime_yield_snapshot_tracks_runner_state() {
+        let block = RuntimeYieldBlock::new();
+        assert!(block.publish_scheduler_generation(3, 4));
+        let idle = block.lane_snapshot(3).unwrap();
+        assert_eq!(idle.scheduler_generation, 4);
+        assert!(!idle.is_running());
+        assert_eq!(block.request_yield_for_lane(3), Some(false));
+
+        assert!(block.publish_running_generation(3, 5, 9_000));
+        let running = block.lane_snapshot(3).unwrap();
+        assert_eq!(running.scheduler_generation, 5);
+        assert_eq!(running.current_run_start_tsc, 9_000);
+        assert!(running.is_running());
+        assert_eq!(block.request_yield_for_lane(3), Some(true));
     }
 
     #[test]
@@ -1373,6 +1675,17 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_deadline_try_stable_snapshot_returns_none_while_writer_active() {
+        let block = RuntimeDeadlineBlock::new();
+        block.raw_generation.store(
+            RuntimeDeadlineBlock::encode_generation(3, true),
+            Ordering::Release,
+        );
+
+        assert_eq!(block.try_stable_snapshot(), None);
+    }
+
+    #[test]
     fn test_runtime_progress_generation_encoding() {
         let raw = RuntimeProgressBlock::encode_generation(13, true);
         assert_eq!(RuntimeProgressBlock::decode_generation(raw), 13);
@@ -1421,6 +1734,17 @@ mod tests {
                 generation: 5,
             }
         );
+    }
+
+    #[test]
+    fn test_runtime_progress_try_stable_snapshot_returns_none_while_writer_active() {
+        let block = RuntimeProgressBlock::new();
+        block.raw_generation.store(
+            RuntimeProgressBlock::encode_generation(7, true),
+            Ordering::Release,
+        );
+
+        assert_eq!(block.try_stable_snapshot(), None);
     }
 
     #[test]
@@ -1491,5 +1815,16 @@ mod tests {
                 generation: 7,
             })
         );
+    }
+
+    #[test]
+    fn test_runtime_progress_lane_try_snapshot_returns_none_while_writer_active() {
+        let block = RuntimeProgressLaneBlock::new();
+        block.raw_generation.store(
+            RuntimeProgressLaneBlock::encode_generation(9, true),
+            Ordering::Release,
+        );
+
+        assert_eq!(block.try_stable_lane_snapshot(0), None);
     }
 }

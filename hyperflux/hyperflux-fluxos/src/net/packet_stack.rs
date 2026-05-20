@@ -2,10 +2,13 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 use hyperflux_common::{NET_PACKET_BUF_SIZE, NetError};
+
+use crate::sync::SpinLock;
 
 pub(crate) type MacAddr = [u8; 6];
 
@@ -41,6 +44,7 @@ const TCP_CLOSED_REAP_US: u64 = 250_000;
 const TCP_FAST_RETRANSMIT_THRESH: u8 = 3;
 const TCP_OOO_MAX_CHUNKS: usize = 2048;
 const TCP_RX_INLINE_CAP: usize = 256;
+const TCP_TX_INLINE_CAP: usize = 256;
 const TCP_MBUF_FREE_CAP: usize = 512;
 const ARP_RETRY_US: u64 = 200_000;
 
@@ -61,12 +65,65 @@ pub(crate) struct FlowKey {
     pub(crate) remote_port: u16,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReadyState {
     pub(crate) rx: bool,
     pub(crate) tx: bool,
     pub(crate) connect: bool,
     pub(crate) closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TcpProgress {
+    pub(crate) conn_id: Option<u32>,
+    pub(crate) listener_id: Option<u32>,
+    pub(crate) ready: ReadyState,
+    pub(crate) rx_ready: bool,
+    pub(crate) tx_ready: bool,
+    pub(crate) connect_ready: bool,
+    pub(crate) closed: bool,
+    pub(crate) accept_ready: bool,
+}
+
+impl TcpProgress {
+    fn conn_transition(conn_id: u32, before: ReadyState, after: ReadyState) -> Self {
+        Self {
+            conn_id: Some(conn_id),
+            ready: after,
+            rx_ready: after.rx && !before.rx,
+            tx_ready: after.tx && !before.tx,
+            connect_ready: after.connect && !before.connect,
+            closed: after.closed && !before.closed,
+            ..Self::default()
+        }
+    }
+
+    fn listener_accept(listener_id: u32) -> Self {
+        Self {
+            listener_id: Some(listener_id),
+            accept_ready: true,
+            ..Self::default()
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if self.conn_id.is_none() {
+            self.conn_id = other.conn_id;
+            self.ready = other.ready;
+        }
+        if self.listener_id.is_none() {
+            self.listener_id = other.listener_id;
+        }
+        self.rx_ready |= other.rx_ready;
+        self.tx_ready |= other.tx_ready;
+        self.connect_ready |= other.connect_ready;
+        self.closed |= other.closed;
+        self.accept_ready |= other.accept_ready;
+    }
+
+    pub(crate) fn has_readiness(&self) -> bool {
+        self.rx_ready || self.tx_ready || self.connect_ready || self.closed || self.accept_ready
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +181,7 @@ struct TcpOptions {
     wscale: Option<u8>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TcpFrameSpec {
     dst_mac: MacAddr,
     remote_ip: u32,
@@ -138,15 +195,9 @@ struct TcpFrameSpec {
     payload: PendingPayload,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum PendingPayload {
     Empty,
-    Unacked {
-        conn_id: u32,
-        seq: u32,
-        offset: usize,
-        len: usize,
-    },
 }
 
 struct ResetPacket {
@@ -161,11 +212,15 @@ struct ResetPacket {
 
 #[derive(Debug)]
 struct Listener {
-    port: u16,
     backlog_total: usize,
     backlog_available: usize,
     accepted: VecDeque<u32>,
     closed: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct TcpConnHandle {
+    inner: Arc<SpinLock<TcpConn>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,9 +256,9 @@ impl Mbuf {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct MbufPayload {
-    mbuf: Mbuf,
+    mbuf: Arc<Mbuf>,
     offset: usize,
     len: usize,
 }
@@ -266,6 +321,36 @@ impl RxPayload {
     }
 }
 
+#[derive(Clone, Debug)]
+enum TxPayload {
+    Inline {
+        len: usize,
+        bytes: [u8; TCP_TX_INLINE_CAP],
+    },
+    Mbuf(MbufPayload),
+}
+
+impl TxPayload {
+    fn from_slice(data: &[u8]) -> Self {
+        debug_assert!(data.len() <= TCP_TX_INLINE_CAP);
+        let len = data.len().min(TCP_TX_INLINE_CAP);
+        let mut bytes = [0u8; TCP_TX_INLINE_CAP];
+        bytes[..len].copy_from_slice(&data[..len]);
+        Self::Inline { len, bytes }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..*len],
+            Self::Mbuf(payload) => payload.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 #[derive(Debug)]
 struct OutOfOrderSegment {
     seq: u32,
@@ -285,17 +370,15 @@ struct TxSegment {
     seq: u32,
     len: usize,
     flags: u16,
-    payload: Option<MbufPayload>,
+    payload: Option<TxPayload>,
     last_sent_us: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct RetransmitSegment {
-    segment_seq: u32,
     seq: u32,
     flags: u16,
-    offset: usize,
-    len: usize,
+    payload: Option<TxPayload>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,7 +393,7 @@ enum PendingFrame {
     Tcp(TcpFrameSpec),
     TcpOwned {
         spec: TcpFrameSpec,
-        payload: MbufPayload,
+        payload: TxPayload,
     },
     ArpReply {
         dst_mac: MacAddr,
@@ -355,6 +438,7 @@ struct TcpConn {
     delayed_ack_count: u8,
     zero_wnd_probe_deadline_us: u64,
     dup_ack_count: u8,
+    next_timer_deadline_us: u64,
 }
 
 impl TcpConn {
@@ -425,84 +509,334 @@ impl TcpConn {
 
 pub(crate) struct FluxTcpStack {
     config: StackConfig,
-    listeners: BTreeMap<u32, Listener>,
+    maps: SpinLock<FluxTcpMaps>,
+    arp: SpinLock<BTreeMap<u32, MacAddr>>,
+    timers: SpinLock<TimerCache>,
+    tx: SpinLock<TxQueue>,
+    mbufs: SpinLock<MbufPool>,
+}
+
+// Caladan keeps transport lookup state separate from each TCP connection and
+// listener queue. FluxOS follows that shape: this lock protects only indexes and
+// ID allocation. TCP work runs after cloning the per-connection/listener handle.
+struct FluxTcpMaps {
+    listeners: BTreeMap<u32, Arc<SpinLock<Listener>>>,
     listeners_by_port: BTreeMap<u16, u32>,
-    conns: BTreeMap<u32, TcpConn>,
+    conns: BTreeMap<u32, Arc<SpinLock<TcpConn>>>,
     flows: BTreeMap<FlowKey, u32>,
-    arp: BTreeMap<u32, MacAddr>,
-    pending_tx: VecDeque<PendingFrame>,
-    timer_scan_ids: Vec<u32>,
-    free_mbufs: Vec<Mbuf>,
+    timer_scan_conns: Vec<(u32, Arc<SpinLock<TcpConn>>)>,
+    conn_scan_refs: Vec<Arc<SpinLock<TcpConn>>>,
     next_listener_id: u32,
     next_conn_id: u32,
     next_iss: u32,
+}
+
+struct TimerCache {
+    next_deadline_us: u64,
+    dirty: bool,
+    generation: u64,
+}
+
+struct TxQueue {
+    pending_tx: VecDeque<PendingFrame>,
     tx_full: bool,
+}
+
+struct MbufPool {
+    free_mbufs: Vec<Arc<Mbuf>>,
 }
 
 impl FluxTcpStack {
     pub(crate) fn new(config: StackConfig) -> Self {
         Self {
+            config,
+            maps: SpinLock::new(FluxTcpMaps::new(config)),
+            arp: SpinLock::new(BTreeMap::new()),
+            timers: SpinLock::new(TimerCache::new()),
+            tx: SpinLock::new(TxQueue::new()),
+            mbufs: SpinLock::new(MbufPool::new()),
+        }
+    }
+
+    pub(crate) fn listen(&self, port: u16, backlog: usize) -> Result<u32, NetError> {
+        self.listen_inner(port, backlog)
+    }
+
+    pub(crate) fn close_listener(&self, listener_id: u32) -> Result<(), NetError> {
+        self.close_listener_inner(listener_id)
+    }
+
+    pub(crate) fn listener_has_accepted(&self, listener_id: u32) -> bool {
+        self.listener_has_accepted_inner(listener_id)
+    }
+
+    pub(crate) fn try_accept(&self, listener_id: u32) -> Result<Option<u32>, NetError> {
+        self.try_accept_inner(listener_id)
+    }
+
+    pub(crate) fn connect(
+        &self,
+        remote_ip: u32,
+        remote_port: u16,
+        local_port: u16,
+        now_us: u64,
+    ) -> Result<u32, NetError> {
+        self.connect_inner(remote_ip, remote_port, local_port, now_us)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn ready_state(&self, conn_id: u32) -> Result<ReadyState, NetError> {
+        self.ready_state_inner(conn_id)
+    }
+
+    pub(crate) fn flow_key(&self, conn_id: u32) -> Option<FlowKey> {
+        self.flow_key_inner(conn_id)
+    }
+
+    pub(crate) fn conn_handle(&self, conn_id: u32) -> Option<TcpConnHandle> {
+        self.conn_ref(conn_id).map(|inner| TcpConnHandle { inner })
+    }
+
+    pub(crate) fn ready_state_for_handle(
+        &self,
+        handle: &TcpConnHandle,
+    ) -> Result<ReadyState, NetError> {
+        Ok(Self::ready_state_for_conn(&handle.inner.lock()))
+    }
+
+    pub(crate) fn with_ready_state_for_handle<R>(
+        &self,
+        handle: &TcpConnHandle,
+        f: impl FnOnce(ReadyState) -> R,
+    ) -> R {
+        let conn = handle.inner.lock();
+        f(Self::ready_state_for_conn(&conn))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_send(
+        &self,
+        conn_id: u32,
+        data: &[u8],
+        now_us: u64,
+    ) -> Result<Option<usize>, NetError> {
+        self.try_send_inner(conn_id, data, now_us)
+    }
+
+    pub(crate) fn try_send_handle(
+        &self,
+        handle: &TcpConnHandle,
+        data: &[u8],
+        now_us: u64,
+    ) -> Result<Option<usize>, NetError> {
+        self.try_send_conn(&handle.inner, data, now_us)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_recv(
+        &self,
+        conn_id: u32,
+        buf: &mut [u8],
+        now_us: u64,
+    ) -> Result<Option<usize>, NetError> {
+        self.try_recv_inner(conn_id, buf, now_us)
+    }
+
+    pub(crate) fn try_recv_handle(
+        &self,
+        handle: &TcpConnHandle,
+        buf: &mut [u8],
+        now_us: u64,
+    ) -> Result<Option<usize>, NetError> {
+        self.try_recv_conn(&handle.inner, buf, now_us)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close(&self, conn_id: u32, now_us: u64) -> Option<FlowKey> {
+        self.close_inner(conn_id, now_us)
+    }
+
+    pub(crate) fn close_handle(&self, handle: &TcpConnHandle, now_us: u64) -> Option<FlowKey> {
+        self.close_conn(&handle.inner, now_us)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn process_frame(&self, frame: &[u8], now_us: u64) -> bool {
+        self.process_frame_inner(frame, now_us)
+    }
+
+    pub(crate) fn process_frame_progress(&self, frame: &[u8], now_us: u64) -> (bool, TcpProgress) {
+        self.process_frame_inner_progress(frame, now_us)
+    }
+
+    pub(crate) fn poll_timers(&self, now_us: u64) -> bool {
+        self.poll_timers_inner(now_us)
+    }
+
+    pub(crate) fn flush_tx(
+        &self,
+        emit: impl FnMut(&mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit,
+    ) -> bool {
+        self.flush_tx_inner(emit)
+    }
+
+    pub(crate) fn pending_tx(&self) -> bool {
+        self.tx.lock().pending_tx()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_timer_delay_us(&self, now_us: u64) -> Option<u64> {
+        self.next_timer_delay_us_inner(now_us)
+    }
+
+    pub(crate) fn next_timer_deadline_us(&self) -> Option<u64> {
+        self.cached_next_timer_deadline_us()
+    }
+
+    pub(crate) fn classify_arp_route(
+        frame: &[u8],
+        local_ip: u32,
+        shard_count: usize,
+    ) -> Option<ArpRoute> {
+        FluxTcpStack::classify_arp_route_inner(frame, local_ip, shard_count)
+    }
+
+    #[cfg(test)]
+    fn pop_pending_tx_frame_for_test(&self) -> Option<Vec<u8>> {
+        self.pop_pending_tx_frame_for_test_inner()
+    }
+
+    #[cfg(test)]
+    fn clear_pending_tx_for_test(&self) {
+        self.clear_pending_tx_for_test_inner()
+    }
+}
+
+impl FluxTcpMaps {
+    fn new(config: StackConfig) -> Self {
+        Self {
             next_iss: 0x8000_0000u32
                 ^ config.ipv4
                 ^ ((config.shard_id as u32).wrapping_mul(0x9e37_79b9)),
-            config,
             listeners: BTreeMap::new(),
             listeners_by_port: BTreeMap::new(),
             conns: BTreeMap::new(),
             flows: BTreeMap::new(),
-            arp: BTreeMap::new(),
-            pending_tx: VecDeque::new(),
-            timer_scan_ids: Vec::new(),
-            free_mbufs: Vec::new(),
+            timer_scan_conns: Vec::new(),
+            conn_scan_refs: Vec::new(),
             next_listener_id: 1,
             next_conn_id: 1,
+        }
+    }
+
+    fn alloc_listener_id(&mut self) -> u32 {
+        let id = self.next_listener_id;
+        self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_conn_id(&mut self) -> u32 {
+        let id = self.next_conn_id;
+        self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_iss(&mut self) -> u32 {
+        let iss = self.next_iss;
+        self.next_iss = self.next_iss.wrapping_add(0x0001_0001);
+        iss
+    }
+}
+
+impl TimerCache {
+    fn new() -> Self {
+        Self {
+            next_deadline_us: 0,
+            dirty: false,
+            generation: 0,
+        }
+    }
+}
+
+impl TxQueue {
+    fn new() -> Self {
+        Self {
+            pending_tx: VecDeque::new(),
             tx_full: false,
         }
     }
 
-    pub(crate) fn listen(&mut self, port: u16, backlog: usize) -> Result<u32, NetError> {
-        if port == 0 || self.listeners_by_port.contains_key(&port) {
+    fn pending_tx(&self) -> bool {
+        !self.pending_tx.is_empty()
+    }
+}
+
+impl MbufPool {
+    fn new() -> Self {
+        Self {
+            free_mbufs: Vec::new(),
+        }
+    }
+}
+
+impl FluxTcpStack {
+    fn listen_inner(&self, port: u16, backlog: usize) -> Result<u32, NetError> {
+        let mut maps = self.maps.lock();
+        if port == 0 || maps.listeners_by_port.contains_key(&port) {
             return Err(NetError::AddrInUse);
         }
-        let id = self.alloc_listener_id();
+        let id = maps.alloc_listener_id();
         let backlog = backlog.max(1);
-        self.listeners.insert(
+        maps.listeners.insert(
             id,
-            Listener {
-                port,
+            Arc::new(SpinLock::new(Listener {
                 backlog_total: backlog,
                 backlog_available: backlog,
                 accepted: VecDeque::new(),
                 closed: false,
-            },
+            })),
         );
-        self.listeners_by_port.insert(port, id);
+        maps.listeners_by_port.insert(port, id);
         Ok(id)
     }
 
-    pub(crate) fn close_listener(&mut self, listener_id: u32) -> Result<(), NetError> {
-        let Some(listener) = self.listeners.remove(&listener_id) else {
-            return Err(NetError::BadConnId);
+    fn close_listener_inner(&self, listener_id: u32) -> Result<(), NetError> {
+        let listener = {
+            let mut maps = self.maps.lock();
+            let Some(listener) = maps.listeners.remove(&listener_id) else {
+                return Err(NetError::BadConnId);
+            };
+            maps.listeners_by_port.retain(|_, id| *id != listener_id);
+            listener
         };
-        self.listeners_by_port.remove(&listener.port);
-        for conn_id in listener.accepted {
-            if let Some(conn) = self.conns.get_mut(&conn_id) {
-                conn.listener_id = None;
-            }
+        let accepted = {
+            let mut listener = listener.lock();
+            listener.closed = true;
+            listener.accepted.iter().copied().collect::<Vec<_>>()
+        };
+        let conns = {
+            let maps = self.maps.lock();
+            accepted
+                .iter()
+                .filter_map(|conn_id| maps.conns.get(conn_id).cloned())
+                .collect::<Vec<_>>()
+        };
+        for conn in conns {
+            conn.lock().listener_id = None;
         }
         Ok(())
     }
 
-    pub(crate) fn listener_has_accepted(&self, listener_id: u32) -> bool {
-        self.listeners
-            .get(&listener_id)
-            .is_some_and(|listener| !listener.accepted.is_empty())
+    fn listener_has_accepted_inner(&self, listener_id: u32) -> bool {
+        self.listener_ref(listener_id)
+            .is_some_and(|listener| !listener.lock().accepted.is_empty())
     }
 
-    pub(crate) fn try_accept(&mut self, listener_id: u32) -> Result<Option<u32>, NetError> {
-        let Some(listener) = self.listeners.get_mut(&listener_id) else {
+    fn try_accept_inner(&self, listener_id: u32) -> Result<Option<u32>, NetError> {
+        let Some(listener) = self.listener_ref(listener_id) else {
             return Err(NetError::BadConnId);
         };
+        let mut listener = listener.lock();
         let Some(conn_id) = listener.accepted.pop_front() else {
             return Ok(None);
         };
@@ -513,8 +847,8 @@ impl FluxTcpStack {
         Ok(Some(conn_id))
     }
 
-    pub(crate) fn connect(
-        &mut self,
+    fn connect_inner(
+        &self,
         remote_ip: u32,
         remote_port: u16,
         local_port: u16,
@@ -528,17 +862,19 @@ impl FluxTcpStack {
             remote_ip,
             remote_port,
         };
-        if self.flows.contains_key(&key) {
-            return Err(NetError::AddrInUse);
-        }
-        let conn_id = self.alloc_conn_id();
-        let iss = self.alloc_iss();
-        let mut conn = TcpConn {
+        let (conn_id, iss) = {
+            let mut maps = self.maps.lock();
+            if maps.flows.contains_key(&key) {
+                return Err(NetError::AddrInUse);
+            }
+            (maps.alloc_conn_id(), maps.alloc_iss())
+        };
+        let conn = TcpConn {
             listener_id: None,
             local_port,
             remote_ip,
             remote_port,
-            remote_mac: self.arp.get(&remote_ip).copied(),
+            remote_mac: self.arp.lock().get(&remote_ip).copied(),
             state: TcpState::SynSent,
             iss,
             irs: 0,
@@ -566,47 +902,71 @@ impl FluxTcpStack {
             delayed_ack_count: 0,
             zero_wnd_probe_deadline_us: 0,
             dup_ack_count: 0,
+            next_timer_deadline_us: 0,
         };
+        let conn_ref = Arc::new(SpinLock::new(conn));
+        let mut maps = self.maps.lock();
+        if maps.flows.contains_key(&key) {
+            return Err(NetError::AddrInUse);
+        }
+        maps.flows.insert(key, conn_id);
+        maps.conns.insert(conn_id, Arc::clone(&conn_ref));
+        drop(maps);
+        let mut conn = conn_ref.lock();
         if conn.remote_mac.is_some() {
             self.send_control(&mut conn, TCP_SYN, None, now_us);
         } else {
             self.send_arp_request(remote_ip);
             conn.last_arp_us = now_us;
         }
-        self.flows.insert(key, conn_id);
-        self.conns.insert(conn_id, conn);
+        self.update_conn_timer_deadline(&mut conn);
         Ok(conn_id)
     }
 
-    pub(crate) fn ready_state(&self, conn_id: u32) -> Result<ReadyState, NetError> {
-        let Some(conn) = self.conns.get(&conn_id) else {
+    fn ready_state_inner(&self, conn_id: u32) -> Result<ReadyState, NetError> {
+        let Some(conn) = self.conn_ref(conn_id) else {
             return Err(NetError::BadConnId);
         };
+        let conn = conn.lock();
+        Ok(Self::ready_state_for_conn(&conn))
+    }
+
+    fn flow_key_inner(&self, conn_id: u32) -> Option<FlowKey> {
+        self.conn_ref(conn_id).map(|conn| conn.lock().flow_key())
+    }
+
+    fn ready_state_for_conn(conn: &TcpConn) -> ReadyState {
         let active = conn.is_active();
-        Ok(ReadyState {
+        ReadyState {
             rx: conn.rx_available() || conn.rx_closed || !active,
             tx: conn.can_send(),
             connect: conn.connect_ready(),
             closed: !active,
-        })
+        }
     }
 
-    pub(crate) fn flow_key(&self, conn_id: u32) -> Option<FlowKey> {
-        self.conns.get(&conn_id).map(TcpConn::flow_key)
-    }
-
-    pub(crate) fn try_send(
-        &mut self,
+    fn try_send_inner(
+        &self,
         conn_id: u32,
+        data: &[u8],
+        now_us: u64,
+    ) -> Result<Option<usize>, NetError> {
+        let Some(conn) = self.conn_ref(conn_id) else {
+            return Err(NetError::BadConnId);
+        };
+        self.try_send_conn(&conn, data, now_us)
+    }
+
+    fn try_send_conn(
+        &self,
+        conn: &Arc<SpinLock<TcpConn>>,
         data: &[u8],
         now_us: u64,
     ) -> Result<Option<usize>, NetError> {
         if data.is_empty() {
             return Ok(Some(0));
         }
-        let Some(mut conn) = self.conns.remove(&conn_id) else {
-            return Err(NetError::BadConnId);
-        };
+        let mut conn = conn.lock();
         if !conn.can_send() {
             if conn.remote_mac.is_some()
                 && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
@@ -615,7 +975,7 @@ impl FluxTcpStack {
             {
                 conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
             }
-            self.conns.insert(conn_id, conn);
+            self.update_conn_timer_deadline(&mut conn);
             return Ok(None);
         }
         let inflight = conn.tx_inflight_bytes();
@@ -630,7 +990,7 @@ impl FluxTcpStack {
             if conn.zero_wnd_probe_deadline_us == 0 {
                 conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
             }
-            self.conns.insert(conn_id, conn);
+            self.update_conn_timer_deadline(&mut conn);
             return Ok(None);
         }
 
@@ -642,25 +1002,34 @@ impl FluxTcpStack {
             if seg_len == 0 {
                 break;
             }
-            let payload = self.copy_mbuf_payload(&data[written..written + seg_len]);
-            self.send_data_segment(conn_id, &mut conn, payload, now_us);
+            let payload = self.copy_tx_payload(&data[written..written + seg_len]);
+            self.send_data_segment(&mut conn, payload, now_us);
             written += seg_len;
         }
-        self.conns.insert(conn_id, conn);
+        self.update_conn_timer_deadline(&mut conn);
         Ok((written != 0).then_some(written))
     }
 
-    pub(crate) fn try_recv(
-        &mut self,
+    fn try_recv_inner(
+        &self,
         conn_id: u32,
         buf: &mut [u8],
         now_us: u64,
     ) -> Result<Option<usize>, NetError> {
-        let Some(mut conn) = self.conns.remove(&conn_id) else {
+        let Some(conn) = self.conn_ref(conn_id) else {
             return Err(NetError::BadConnId);
         };
+        self.try_recv_conn(&conn, buf, now_us)
+    }
+
+    fn try_recv_conn(
+        &self,
+        conn: &Arc<SpinLock<TcpConn>>,
+        buf: &mut [u8],
+        now_us: u64,
+    ) -> Result<Option<usize>, NetError> {
+        let mut conn = conn.lock();
         if buf.is_empty() {
-            self.conns.insert(conn_id, conn);
             return Ok(Some(0));
         }
         if conn.rx_bytes == 0 {
@@ -669,30 +1038,34 @@ impl FluxTcpStack {
             } else {
                 Ok(None)
             };
-            self.conns.insert(conn_id, conn);
             return result;
         }
 
         let mut copied = 0usize;
         while copied < buf.len() {
-            let Some(front) = conn.rxq.front_mut() else {
-                break;
+            let (take, pop_front) = {
+                let Some(front) = conn.rxq.front_mut() else {
+                    break;
+                };
+                let chunk = front.data.as_slice();
+                let chunk_len = chunk.len();
+                let available = chunk_len.saturating_sub(front.offset);
+                if available == 0 {
+                    (0, true)
+                } else {
+                    let take = (buf.len() - copied).min(available);
+                    buf[copied..copied + take]
+                        .copy_from_slice(&chunk[front.offset..front.offset + take]);
+                    front.offset += take;
+                    (take, front.offset == chunk_len)
+                }
             };
-            let chunk = front.data.as_slice();
-            let chunk_len = chunk.len();
-            let available = chunk_len.saturating_sub(front.offset);
-            if available == 0 {
-                conn.rxq.pop_front();
-                continue;
+            if take == 0 && !pop_front {
+                break;
             }
-            let take = (buf.len() - copied).min(available);
-            buf[copied..copied + take].copy_from_slice(&chunk[front.offset..front.offset + take]);
-            front.offset += take;
             copied += take;
             conn.rx_bytes = conn.rx_bytes.saturating_sub(take);
-            if front.offset == chunk_len
-                && let Some(chunk) = conn.rxq.pop_front()
-            {
+            if pop_front && let Some(chunk) = conn.rxq.pop_front() {
                 self.recycle_rx_payload(chunk.data);
             }
         }
@@ -700,13 +1073,18 @@ impl FluxTcpStack {
             if should_send_window_update_ack(&conn) {
                 self.send_control(&mut conn, TCP_ACK, None, now_us);
             }
+            self.update_conn_timer_deadline(&mut conn);
         }
-        self.conns.insert(conn_id, conn);
         Ok(Some(copied))
     }
 
-    pub(crate) fn close(&mut self, conn_id: u32, now_us: u64) -> Option<FlowKey> {
-        let mut conn = self.conns.remove(&conn_id)?;
+    fn close_inner(&self, conn_id: u32, now_us: u64) -> Option<FlowKey> {
+        let conn = self.conn_ref(conn_id)?;
+        self.close_conn(&conn, now_us)
+    }
+
+    fn close_conn(&self, conn: &Arc<SpinLock<TcpConn>>, now_us: u64) -> Option<FlowKey> {
+        let mut conn = conn.lock();
         let key = conn.flow_key();
         match conn.state {
             TcpState::SynSent | TcpState::SynReceived | TcpState::Established => {
@@ -724,30 +1102,149 @@ impl FluxTcpStack {
             | TcpState::TimeWait => {}
             TcpState::Closed => {}
         }
-        self.conns.insert(conn_id, conn);
+        self.update_conn_timer_deadline(&mut conn);
         Some(key)
     }
 
-    pub(crate) fn process_frame(&mut self, frame: &[u8], now_us: u64) -> bool {
-        let Some(eth) = parse_ethernet(frame) else {
-            return false;
-        };
-        match eth.ethertype {
-            ETH_TYPE_ARP => self.process_arp(frame, now_us),
-            ETH_TYPE_IPV4 => self.process_ipv4_tcp(frame, now_us),
-            _ => false,
+    fn conn_ref(&self, conn_id: u32) -> Option<Arc<SpinLock<TcpConn>>> {
+        self.maps.lock().conns.get(&conn_id).cloned()
+    }
+
+    fn listener_ref(&self, listener_id: u32) -> Option<Arc<SpinLock<Listener>>> {
+        self.maps.lock().listeners.get(&listener_id).cloned()
+    }
+
+    fn conn_id_for_flow(&self, key: &FlowKey) -> Option<u32> {
+        self.maps.lock().flows.get(key).copied()
+    }
+
+    fn update_conn_timer_deadline(&self, conn: &mut TcpConn) {
+        let old_deadline = conn.next_timer_deadline_us;
+        let new_deadline = conn_next_timer_deadline_us(conn);
+        if old_deadline == new_deadline {
+            return;
+        }
+        conn.next_timer_deadline_us = new_deadline;
+
+        let mut timers = self.timers.lock();
+        timers.generation = timers.generation.wrapping_add(1);
+        if !timers.dirty
+            && old_deadline != 0
+            && old_deadline == timers.next_deadline_us
+            && (new_deadline == 0 || new_deadline > old_deadline)
+        {
+            timers.dirty = true;
+        }
+        if new_deadline != 0
+            && (timers.next_deadline_us == 0 || new_deadline < timers.next_deadline_us)
+        {
+            timers.next_deadline_us = new_deadline;
         }
     }
 
-    pub(crate) fn poll_timers(&mut self, now_us: u64) -> bool {
+    fn timer_cache_generation(&self) -> u64 {
+        self.timers.lock().generation
+    }
+
+    fn finish_timer_scan(&self, scan_generation: u64, next_deadline_us: u64) {
+        let mut timers = self.timers.lock();
+        if timers.generation == scan_generation {
+            timers.next_deadline_us = next_deadline_us;
+            timers.dirty = false;
+        } else {
+            timers.dirty = true;
+            if next_deadline_us != 0
+                && (timers.next_deadline_us == 0 || next_deadline_us < timers.next_deadline_us)
+            {
+                timers.next_deadline_us = next_deadline_us;
+            }
+        }
+        timers.generation = timers.generation.wrapping_add(1);
+    }
+
+    fn cached_next_timer_deadline_us(&self) -> Option<u64> {
+        let (deadline, dirty, generation) = {
+            let timers = self.timers.lock();
+            (timers.next_deadline_us, timers.dirty, timers.generation)
+        };
+        if !dirty {
+            return (deadline != 0).then_some(deadline);
+        }
+        self.rebuild_timer_cache(generation)
+    }
+
+    fn rebuild_timer_cache(&self, scan_generation: u64) -> Option<u64> {
+        let conns = {
+            let mut maps = self.maps.lock();
+            let mut conns = core::mem::take(&mut maps.conn_scan_refs);
+            conns.clear();
+            conns.extend(maps.conns.values().cloned());
+            conns
+        };
+
+        let mut min_deadline = 0;
+        for conn in &conns {
+            let mut conn = conn.lock();
+            let deadline = conn_next_timer_deadline_us(&conn);
+            conn.next_timer_deadline_us = deadline;
+            min_deadline = min_nonzero_deadline(min_deadline, deadline);
+        }
+
+        let mut maps = self.maps.lock();
+        maps.conn_scan_refs.clear();
+        maps.conn_scan_refs.extend(conns);
+        drop(maps);
+
+        self.finish_timer_scan(scan_generation, min_deadline);
+        let timers = self.timers.lock();
+        let deadline = if timers.dirty {
+            min_nonzero_deadline(min_deadline, timers.next_deadline_us)
+        } else {
+            timers.next_deadline_us
+        };
+        (deadline != 0).then_some(deadline)
+    }
+
+    #[allow(dead_code)]
+    fn process_frame_inner(&self, frame: &[u8], now_us: u64) -> bool {
+        self.process_frame_inner_progress(frame, now_us).0
+    }
+
+    fn process_frame_inner_progress(&self, frame: &[u8], now_us: u64) -> (bool, TcpProgress) {
+        let Some(eth) = parse_ethernet(frame) else {
+            return (false, TcpProgress::default());
+        };
+        match eth.ethertype {
+            ETH_TYPE_ARP => (self.process_arp(frame, now_us), TcpProgress::default()),
+            ETH_TYPE_IPV4 => self.process_ipv4_tcp(frame, now_us),
+            _ => (false, TcpProgress::default()),
+        }
+    }
+
+    fn poll_timers_inner(&self, now_us: u64) -> bool {
+        let Some(deadline) = self.cached_next_timer_deadline_us() else {
+            return false;
+        };
+        if deadline > now_us {
+            return false;
+        }
+
         let mut made_progress = false;
-        self.timer_scan_ids.clear();
-        self.timer_scan_ids.extend(self.conns.keys().copied());
-        for idx in 0..self.timer_scan_ids.len() {
-            let conn_id = self.timer_scan_ids[idx];
-            let Some(mut conn) = self.conns.remove(&conn_id) else {
-                continue;
-            };
+        let scan_generation = self.timer_cache_generation();
+        let mut next_deadline_us = 0;
+        let scan = {
+            let mut maps = self.maps.lock();
+            let mut scan = core::mem::take(&mut maps.timer_scan_conns);
+            scan.clear();
+            scan.extend(
+                maps.conns
+                    .iter()
+                    .map(|(conn_id, conn)| (*conn_id, Arc::clone(conn))),
+            );
+            scan
+        };
+        for (conn_id, conn_ref) in &scan {
+            let mut conn = conn_ref.lock();
             if conn.remote_mac.is_none() {
                 if now_us.saturating_sub(conn.last_arp_us) >= ARP_RETRY_US {
                     let remote_ip = conn.remote_ip;
@@ -755,7 +1252,9 @@ impl FluxTcpStack {
                     conn.last_arp_us = now_us;
                     made_progress = true;
                 }
-                self.conns.insert(conn_id, conn);
+                let deadline = conn_next_timer_deadline_us(&conn);
+                conn.next_timer_deadline_us = deadline;
+                next_deadline_us = min_nonzero_deadline(next_deadline_us, deadline);
                 continue;
             }
 
@@ -780,28 +1279,26 @@ impl FluxTcpStack {
             }
 
             let mut retransmit = Vec::new();
+            let snd_una = conn.snd_una;
             for segment in conn.unacked.iter_mut() {
                 if now_us.saturating_sub(segment.last_sent_us) >= TCP_RETRANSMIT_US {
                     segment.last_sent_us = now_us;
-                    if let Some(item) = retransmit_payload(segment, conn.snd_una) {
+                    if let Some(item) = self.retransmit_payload(segment, snd_una) {
                         retransmit.push(item);
                     }
                 }
             }
             for item in retransmit {
-                if item.len == 0 {
-                    self.queue_tcp_frame(&conn, item.seq, conn.rcv_nxt, item.flags | TCP_ACK, &[]);
-                } else {
-                    self.queue_tcp_frame_unacked(
-                        conn_id,
+                if let Some(payload) = item.payload {
+                    self.queue_tcp_frame_owned_payload(
                         &conn,
                         item.seq,
                         conn.rcv_nxt,
                         item.flags | TCP_ACK,
-                        item.segment_seq,
-                        item.offset,
-                        item.len,
+                        payload,
                     );
+                } else {
+                    self.queue_tcp_frame(&conn, item.seq, conn.rcv_nxt, item.flags | TCP_ACK, &[]);
                 }
                 note_ack_advertised(&mut conn);
                 made_progress = true;
@@ -811,74 +1308,68 @@ impl FluxTcpStack {
                 && conn.close_ready_us != 0
                 && now_us >= conn.close_ready_us
             {
-                self.flows.remove(&conn.flow_key());
-                self.recycle_conn_payloads(conn);
+                let key = conn.flow_key();
+                self.recycle_conn_payloads(&mut conn);
+                drop(conn);
+                let mut maps = self.maps.lock();
+                maps.flows.remove(&key);
+                maps.conns.remove(conn_id);
                 made_progress = true;
-            } else {
-                self.conns.insert(conn_id, conn);
+                continue;
             }
+
+            let deadline = conn_next_timer_deadline_us(&conn);
+            conn.next_timer_deadline_us = deadline;
+            next_deadline_us = min_nonzero_deadline(next_deadline_us, deadline);
         }
+        let mut maps = self.maps.lock();
+        maps.timer_scan_conns.clear();
+        maps.timer_scan_conns.extend(scan);
+        drop(maps);
+        self.finish_timer_scan(scan_generation, next_deadline_us);
         made_progress
     }
 
-    pub(crate) fn flush_tx(
-        &mut self,
+    fn flush_tx_inner(
+        &self,
         mut emit: impl FnMut(&mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit,
     ) -> bool {
         let mut made_progress = false;
-        while self.pending_tx.front().is_some() {
-            let mut fill = |buf: &mut [u8]| self.write_front_pending_frame(buf);
+        loop {
+            let Some(frame) = ({
+                let mut tx = self.tx.lock();
+                tx.pending_tx.pop_front()
+            }) else {
+                self.tx.lock().tx_full = false;
+                return made_progress;
+            };
+
+            let mut fill = |buf: &mut [u8]| self.write_pending_frame(&frame, buf);
             match emit(&mut fill) {
                 TxFrameEmit::Published => {
-                    if let Some(frame) = self.pending_tx.pop_front() {
-                        self.recycle_pending_frame(frame);
-                    }
+                    self.recycle_pending_frame(frame);
                     made_progress = true;
                 }
                 TxFrameEmit::Invalid => {
-                    if let Some(frame) = self.pending_tx.pop_front() {
-                        self.recycle_pending_frame(frame);
-                    }
+                    self.recycle_pending_frame(frame);
                 }
                 TxFrameEmit::Full => {
-                    self.tx_full = true;
+                    let mut tx = self.tx.lock();
+                    tx.pending_tx.push_front(frame);
+                    tx.tx_full = true;
                     return made_progress;
                 }
             }
         }
-        self.tx_full = false;
-        made_progress
     }
 
-    pub(crate) fn pending_tx(&self) -> bool {
-        !self.pending_tx.is_empty()
+    #[cfg(test)]
+    fn next_timer_delay_us_inner(&self, now_us: u64) -> Option<u64> {
+        self.cached_next_timer_deadline_us()
+            .map(|deadline| deadline.saturating_sub(now_us))
     }
 
-    pub(crate) fn next_timer_delay_us(&self, now_us: u64) -> Option<u64> {
-        let mut next: Option<u64> = None;
-        for conn in self.conns.values() {
-            if conn.remote_mac.is_none() {
-                next = min_deadline(next, conn.last_arp_us.saturating_add(ARP_RETRY_US));
-            }
-            if conn.delayed_ack_deadline_us != 0 {
-                next = min_deadline(next, conn.delayed_ack_deadline_us);
-            }
-            if conn.zero_wnd_probe_deadline_us != 0 {
-                next = min_deadline(next, conn.zero_wnd_probe_deadline_us);
-            }
-            for segment in conn.unacked.iter() {
-                next = min_deadline(next, segment.last_sent_us.saturating_add(TCP_RETRANSMIT_US));
-            }
-            if matches!(conn.state, TcpState::TimeWait | TcpState::Closed)
-                && conn.close_ready_us != 0
-            {
-                next = min_deadline(next, conn.close_ready_us);
-            }
-        }
-        next.map(|deadline| deadline.saturating_sub(now_us))
-    }
-
-    pub(crate) fn classify_arp_route(
+    fn classify_arp_route_inner(
         frame: &[u8],
         local_ip: u32,
         shard_count: usize,
@@ -898,7 +1389,7 @@ impl FluxTcpStack {
         }
     }
 
-    fn process_arp(&mut self, frame: &[u8], _now_us: u64) -> bool {
+    fn process_arp(&self, frame: &[u8], now_us: u64) -> bool {
         let Some(arp) = parse_arp(frame) else {
             return false;
         };
@@ -909,21 +1400,18 @@ impl FluxTcpStack {
                 true
             }
             ARP_OP_REPLY => {
-                let ids: Vec<u32> = self
-                    .conns
-                    .iter()
-                    .filter_map(|(id, conn)| {
-                        (conn.remote_ip == arp.sender_ip && conn.remote_mac.is_none())
-                            .then_some(*id)
-                    })
-                    .collect();
-                for conn_id in ids {
-                    if let Some(mut conn) = self.conns.remove(&conn_id) {
+                let conns = {
+                    let maps = self.maps.lock();
+                    maps.conns.values().cloned().collect::<Vec<_>>()
+                };
+                for conn in conns {
+                    let mut conn = conn.lock();
+                    if conn.remote_ip == arp.sender_ip && conn.remote_mac.is_none() {
                         conn.remote_mac = Some(arp.sender_mac);
                         if conn.state == TcpState::SynSent && conn.snd_nxt == conn.iss {
-                            self.send_control(&mut conn, TCP_SYN, None, _now_us);
+                            self.send_control(&mut conn, TCP_SYN, None, now_us);
                         }
-                        self.conns.insert(conn_id, conn);
+                        self.update_conn_timer_deadline(&mut conn);
                     }
                 }
                 true
@@ -932,12 +1420,12 @@ impl FluxTcpStack {
         }
     }
 
-    fn process_ipv4_tcp(&mut self, frame: &[u8], now_us: u64) -> bool {
+    fn process_ipv4_tcp(&self, frame: &[u8], now_us: u64) -> (bool, TcpProgress) {
         let Some(view) = parse_tcp_packet(frame) else {
-            return false;
+            return (false, TcpProgress::default());
         };
         if view.ip.dst != self.config.ipv4 {
-            return false;
+            return (false, TcpProgress::default());
         }
         self.learn_arp(view.ip.src, view.eth.src);
         let key = FlowKey {
@@ -945,41 +1433,61 @@ impl FluxTcpStack {
             remote_ip: view.ip.src,
             remote_port: view.tcp.src_port,
         };
-        if let Some(conn_id) = self.flows.get(&key).copied() {
+        if let Some(conn_id) = self.conn_id_for_flow(&key) {
             return self.process_conn_packet(conn_id, frame, view, now_us);
         }
         if view.tcp.flags & TCP_SYN != 0 && view.tcp.flags & TCP_ACK == 0 {
-            return self.process_listener_syn(frame, view, key, now_us);
+            return (
+                self.process_listener_syn(view, key, now_us),
+                TcpProgress::default(),
+            );
         }
         if view.tcp.flags & TCP_RST == 0 {
             self.queue_reset_for_view(&view);
         }
-        true
+        (true, TcpProgress::default())
     }
 
-    fn process_listener_syn(
-        &mut self,
-        _frame: &[u8],
-        view: TcpPacketView,
-        key: FlowKey,
-        now_us: u64,
-    ) -> bool {
-        let Some(listener_id) = self.listeners_by_port.get(&view.tcp.dst_port).copied() else {
+    fn process_listener_syn(&self, view: TcpPacketView, key: FlowKey, now_us: u64) -> bool {
+        let Some(listener_id) = self
+            .maps
+            .lock()
+            .listeners_by_port
+            .get(&view.tcp.dst_port)
+            .copied()
+        else {
             self.queue_reset_for_view(&view);
             return true;
         };
         if view.payload_len != 0 {
             return true;
         }
-        let Some(listener) = self.listeners.get_mut(&listener_id) else {
+        let Some(listener_ref) = self.listener_ref(listener_id) else {
             return false;
         };
-        if listener.closed || listener.backlog_available == 0 {
-            return true;
+        {
+            let mut listener = listener_ref.lock();
+            if listener.closed || listener.backlog_available == 0 {
+                return true;
+            }
+            listener.backlog_available -= 1;
         }
-        listener.backlog_available -= 1;
-        let conn_id = self.alloc_conn_id();
-        let iss = self.alloc_iss();
+        let alloc = {
+            let mut maps = self.maps.lock();
+            if maps.flows.contains_key(&key) {
+                None
+            } else {
+                Some((maps.alloc_conn_id(), maps.alloc_iss()))
+            }
+        };
+        let Some((conn_id, iss)) = alloc else {
+            let mut listener = listener_ref.lock();
+            listener.backlog_available = listener
+                .backlog_available
+                .saturating_add(1)
+                .min(listener.backlog_total);
+            return true;
+        };
         let mss = normalize_mss(
             view.tcp.options.mss.unwrap_or_else(|| self.default_mss()),
             self.default_mss(),
@@ -1024,32 +1532,50 @@ impl FluxTcpStack {
             delayed_ack_count: 0,
             zero_wnd_probe_deadline_us: 0,
             dup_ack_count: 0,
+            next_timer_deadline_us: 0,
         };
         self.send_control(&mut conn, TCP_SYN | TCP_ACK, Some(mss), now_us);
-        self.flows.insert(key, conn_id);
-        self.conns.insert(conn_id, conn);
+        let conn_ref = Arc::new(SpinLock::new(conn));
+        let mut maps = self.maps.lock();
+        maps.flows.insert(key, conn_id);
+        maps.conns.insert(conn_id, Arc::clone(&conn_ref));
+        drop(maps);
+        self.update_conn_timer_deadline(&mut conn_ref.lock());
         true
     }
 
     fn process_conn_packet(
-        &mut self,
+        &self,
         conn_id: u32,
         frame: &[u8],
         view: TcpPacketView,
         now_us: u64,
-    ) -> bool {
-        let Some(mut conn) = self.conns.remove(&conn_id) else {
-            return false;
+    ) -> (bool, TcpProgress) {
+        let Some(conn_ref) = self.conn_ref(conn_id) else {
+            return (false, TcpProgress::default());
         };
+        let mut conn = conn_ref.lock();
+        let before = Self::ready_state_for_conn(&conn);
+        let mut progress = TcpProgress::default();
         conn.remote_mac = Some(view.eth.src);
+        macro_rules! finish {
+            ($value:expr) => {{
+                progress.merge(TcpProgress::conn_transition(
+                    conn_id,
+                    before,
+                    Self::ready_state_for_conn(&conn),
+                ));
+                self.update_conn_timer_deadline(&mut conn);
+                return ($value, progress);
+            }};
+        }
 
         if conn.state == TcpState::SynSent {
             if view.tcp.flags & TCP_ACK != 0
                 && (seq_lte(view.tcp.ack, conn.iss) || seq_after(view.tcp.ack, conn.snd_nxt))
             {
                 self.queue_reset_for_view(&view);
-                self.conns.insert(conn_id, conn);
-                return true;
+                finish!(true);
             }
             if view.tcp.flags & TCP_RST != 0 {
                 if view.tcp.flags & TCP_ACK != 0
@@ -1060,8 +1586,7 @@ impl FluxTcpStack {
                     conn.rx_closed = true;
                     conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
                 }
-                self.conns.insert(conn_id, conn);
-                return true;
+                finish!(true);
             }
             if view.tcp.flags & TCP_SYN != 0 {
                 conn.irs = view.tcp.seq;
@@ -1078,7 +1603,6 @@ impl FluxTcpStack {
                 conn.mss = normalize_mss(view.tcp.options.mss.unwrap_or(conn.mss), default_mss);
                 if view.tcp.flags & TCP_ACK != 0 {
                     self.apply_ack(
-                        conn_id,
                         &mut conn,
                         view.tcp.seq,
                         view.tcp.ack,
@@ -1092,25 +1616,21 @@ impl FluxTcpStack {
                     self.send_control(&mut conn, TCP_ACK, None, now_us);
                 }
             }
-            self.conns.insert(conn_id, conn);
-            return true;
+            finish!(true);
         }
-
         let seg_len = tcp_segment_len(view.tcp.flags, view.payload_len);
         if !is_acceptable(&conn, view.tcp.seq, seg_len, view.tcp.flags) {
             if view.tcp.flags & TCP_RST == 0 {
                 self.send_control(&mut conn, TCP_ACK, None, now_us);
             }
-            self.conns.insert(conn_id, conn);
-            return true;
+            finish!(true);
         }
 
         if view.tcp.flags & TCP_RST != 0 {
             conn.state = TcpState::Closed;
             conn.rx_closed = true;
             conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
-            self.conns.insert(conn_id, conn);
-            return true;
+            finish!(true);
         }
 
         if view.tcp.flags & TCP_SYN != 0 {
@@ -1118,19 +1638,16 @@ impl FluxTcpStack {
             conn.state = TcpState::Closed;
             conn.rx_closed = true;
             conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
-            self.conns.insert(conn_id, conn);
-            return true;
+            finish!(true);
         }
 
         if view.tcp.flags & TCP_ACK == 0 {
-            self.conns.insert(conn_id, conn);
-            return true;
+            finish!(true);
         }
 
         if seq_after(view.tcp.ack, conn.snd_nxt) {
             self.send_control(&mut conn, TCP_ACK, None, now_us);
-            self.conns.insert(conn_id, conn);
-            return true;
+            finish!(true);
         }
 
         if matches!(conn.state, TcpState::SynReceived) {
@@ -1144,20 +1661,21 @@ impl FluxTcpStack {
                     ack: 0,
                     flags: TCP_RST,
                 });
-                self.conns.insert(conn_id, conn);
-                return true;
+                finish!(true);
             }
             conn.state = TcpState::Established;
             if let Some(listener_id) = conn.listener_id
-                && let Some(listener) = self.listeners.get_mut(&listener_id)
-                && !listener.accepted.contains(&conn_id)
+                && let Some(listener) = self.listener_ref(listener_id)
             {
-                listener.accepted.push_back(conn_id);
+                let mut listener = listener.lock();
+                if !listener.accepted.contains(&conn_id) {
+                    listener.accepted.push_back(conn_id);
+                    progress.merge(TcpProgress::listener_accept(listener_id));
+                }
             }
         }
 
         self.apply_ack(
-            conn_id,
             &mut conn,
             view.tcp.seq,
             view.tcp.ack,
@@ -1182,12 +1700,11 @@ impl FluxTcpStack {
         ) {
             self.process_payload_and_fin(&mut conn, frame, view, now_us);
         }
-        self.conns.insert(conn_id, conn);
-        true
+        finish!(true);
     }
 
     fn process_payload_and_fin(
-        &mut self,
+        &self,
         conn: &mut TcpConn,
         frame: &[u8],
         view: TcpPacketView,
@@ -1230,25 +1747,16 @@ impl FluxTcpStack {
         }
     }
 
-    fn send_data_segment(
-        &mut self,
-        conn_id: u32,
-        conn: &mut TcpConn,
-        payload: MbufPayload,
-        now_us: u64,
-    ) {
+    fn send_data_segment(&self, conn: &mut TcpConn, payload: TxPayload, now_us: u64) {
         let seq = conn.snd_nxt;
-        let payload_len = payload.len;
+        let payload_len = payload.len();
         conn.snd_nxt = conn.snd_nxt.wrapping_add(payload_len as u32);
-        self.queue_tcp_frame_unacked(
-            conn_id,
+        self.queue_tcp_frame_owned_payload(
             conn,
             seq,
             conn.rcv_nxt,
             TCP_ACK | TCP_PSH,
-            seq,
-            0,
-            payload_len,
+            payload.clone(),
         );
         note_ack_advertised(conn);
         conn.unacked.push_back(TxSegment {
@@ -1260,7 +1768,7 @@ impl FluxTcpStack {
         });
     }
 
-    fn send_control(&mut self, conn: &mut TcpConn, flags: u16, _mss: Option<usize>, now_us: u64) {
+    fn send_control(&self, conn: &mut TcpConn, flags: u16, _mss: Option<usize>, now_us: u64) {
         let seq = conn.snd_nxt;
         self.queue_tcp_frame(conn, seq, conn.rcv_nxt, flags, &[]);
         if flags & TCP_ACK != 0 {
@@ -1278,7 +1786,7 @@ impl FluxTcpStack {
         }
     }
 
-    fn queue_tcp_frame(&mut self, conn: &TcpConn, seq: u32, ack: u32, flags: u16, payload: &[u8]) {
+    fn queue_tcp_frame(&self, conn: &TcpConn, seq: u32, ack: u32, flags: u16, payload: &[u8]) {
         let Some(dst_mac) = conn.remote_mac else {
             return;
         };
@@ -1299,43 +1807,38 @@ impl FluxTcpStack {
                 payload: PendingPayload::Empty,
             });
         } else {
-            let payload = self.copy_mbuf_payload(payload);
-            self.pending_tx.push_back(PendingFrame::TcpOwned {
-                spec: TcpFrameSpec {
-                    dst_mac,
-                    remote_ip: conn.remote_ip,
-                    local_port: conn.local_port,
-                    remote_port: conn.remote_port,
-                    seq,
-                    ack,
-                    flags,
-                    window: conn.advertised_window(),
-                    syn_options: (flags & TCP_SYN != 0).then_some(TcpOptions {
-                        mss: Some(self.default_mss()),
-                        wscale: conn.wscale_enabled.then_some(conn.rcv_wscale),
-                    }),
-                    payload: PendingPayload::Empty,
-                },
-                payload,
-            });
+            self.queue_tcp_frame_payload(conn, seq, ack, flags, payload);
         }
     }
 
-    fn queue_tcp_frame_unacked(
-        &mut self,
-        conn_id: u32,
+    fn queue_tcp_frame_payload(
+        &self,
         conn: &TcpConn,
         seq: u32,
         ack: u32,
         flags: u16,
-        payload_seq: u32,
-        offset: usize,
-        len: usize,
+        payload: &[u8],
+    ) {
+        if conn.remote_mac.is_none() {
+            return;
+        }
+        let payload = self.copy_tx_payload(payload);
+        self.queue_tcp_frame_owned_payload(conn, seq, ack, flags, payload);
+    }
+
+    fn queue_tcp_frame_owned_payload(
+        &self,
+        conn: &TcpConn,
+        seq: u32,
+        ack: u32,
+        flags: u16,
+        payload: TxPayload,
     ) {
         let Some(dst_mac) = conn.remote_mac else {
+            self.recycle_tx_payload(Some(payload));
             return;
         };
-        self.queue_tcp_frame_spec(TcpFrameSpec {
+        let spec = TcpFrameSpec {
             dst_mac,
             remote_ip: conn.remote_ip,
             local_port: conn.local_port,
@@ -1348,28 +1851,22 @@ impl FluxTcpStack {
                 mss: Some(self.default_mss()),
                 wscale: conn.wscale_enabled.then_some(conn.rcv_wscale),
             }),
-            payload: PendingPayload::Unacked {
-                conn_id,
-                seq: payload_seq,
-                offset,
-                len,
-            },
-        });
+            payload: PendingPayload::Empty,
+        };
+        self.tx
+            .lock()
+            .pending_tx
+            .push_back(PendingFrame::TcpOwned { spec, payload });
     }
 
-    fn queue_tcp_frame_spec(&mut self, spec: TcpFrameSpec) {
-        self.pending_tx.push_back(PendingFrame::Tcp(spec));
-    }
-
-    fn write_front_pending_frame(&self, out: &mut [u8]) -> Option<usize> {
-        let frame = self.pending_tx.front()?;
-        self.write_pending_frame(frame, out)
+    fn queue_tcp_frame_spec(&self, spec: TcpFrameSpec) {
+        self.tx.lock().pending_tx.push_back(PendingFrame::Tcp(spec));
     }
 
     fn write_pending_frame(&self, frame: &PendingFrame, out: &mut [u8]) -> Option<usize> {
         match frame {
             PendingFrame::Tcp(spec) => {
-                let payload = self.pending_payload_slice(spec.payload)?;
+                let payload = pending_payload_slice(&spec.payload);
                 write_tcp_frame(self.config, spec, payload, out)
             }
             PendingFrame::TcpOwned { spec, payload } => {
@@ -1384,31 +1881,13 @@ impl FluxTcpStack {
         }
     }
 
-    fn recycle_pending_frame(&mut self, frame: PendingFrame) {
+    fn recycle_pending_frame(&self, frame: PendingFrame) {
         if let PendingFrame::TcpOwned { payload, .. } = frame {
             self.recycle_tx_payload(Some(payload));
         }
     }
 
-    fn pending_payload_slice(&self, payload: PendingPayload) -> Option<&[u8]> {
-        match payload {
-            PendingPayload::Empty => Some(&[]),
-            PendingPayload::Unacked {
-                conn_id,
-                seq,
-                offset,
-                len,
-            } => {
-                let conn = self.conns.get(&conn_id)?;
-                let segment = conn.unacked.iter().find(|segment| segment.seq == seq)?;
-                let payload = segment.payload.as_ref()?.as_slice();
-                let end = offset.checked_add(len)?;
-                (end <= payload.len()).then_some(&payload[offset..end])
-            }
-        }
-    }
-
-    fn queue_reset_for_view(&mut self, view: &TcpPacketView) {
+    fn queue_reset_for_view(&self, view: &TcpPacketView) {
         let seg_len = tcp_segment_len(view.tcp.flags, view.payload_len);
         if view.tcp.flags & TCP_ACK != 0 {
             self.queue_reset_raw(ResetPacket {
@@ -1433,7 +1912,7 @@ impl FluxTcpStack {
         }
     }
 
-    fn queue_reset_raw(&mut self, reset: ResetPacket) {
+    fn queue_reset_raw(&self, reset: ResetPacket) {
         self.queue_tcp_frame_spec(TcpFrameSpec {
             dst_mac: reset.remote_mac,
             remote_ip: reset.remote_ip,
@@ -1448,20 +1927,23 @@ impl FluxTcpStack {
         });
     }
 
-    fn queue_arp_reply(&mut self, dst_mac: MacAddr, dst_ip: u32) {
-        self.pending_tx
+    fn queue_arp_reply(&self, dst_mac: MacAddr, dst_ip: u32) {
+        self.tx
+            .lock()
+            .pending_tx
             .push_back(PendingFrame::ArpReply { dst_mac, dst_ip });
     }
 
-    fn send_arp_request(&mut self, remote_ip: u32) {
+    fn send_arp_request(&self, remote_ip: u32) {
         let target_ip = self.next_hop_ip(remote_ip);
-        self.pending_tx
+        self.tx
+            .lock()
+            .pending_tx
             .push_back(PendingFrame::ArpRequest { target_ip });
     }
 
     fn apply_ack(
-        &mut self,
-        conn_id: u32,
+        &self,
         conn: &mut TcpConn,
         seq: u32,
         ack: u32,
@@ -1501,27 +1983,24 @@ impl FluxTcpStack {
                 conn.dup_ack_count = 0;
                 let retransmit = conn.unacked.front_mut().and_then(|segment| {
                     segment.last_sent_us = now_us;
-                    retransmit_payload(segment, conn.snd_una)
+                    self.retransmit_payload(segment, conn.snd_una)
                 });
                 if let Some(item) = retransmit {
-                    if item.len == 0 {
+                    if let Some(payload) = item.payload {
+                        self.queue_tcp_frame_owned_payload(
+                            conn,
+                            item.seq,
+                            conn.rcv_nxt,
+                            item.flags | TCP_ACK,
+                            payload,
+                        );
+                    } else {
                         self.queue_tcp_frame(
                             conn,
                             item.seq,
                             conn.rcv_nxt,
                             item.flags | TCP_ACK,
                             &[],
-                        );
-                    } else {
-                        self.queue_tcp_frame_unacked(
-                            conn_id,
-                            conn,
-                            item.seq,
-                            conn.rcv_nxt,
-                            item.flags | TCP_ACK,
-                            item.segment_seq,
-                            item.offset,
-                            item.len,
                         );
                     }
                     note_ack_advertised(conn);
@@ -1532,28 +2011,10 @@ impl FluxTcpStack {
         }
     }
 
-    fn learn_arp(&mut self, ip: u32, mac: MacAddr) {
+    fn learn_arp(&self, ip: u32, mac: MacAddr) {
         if ip != 0 && mac != [0; 6] {
-            self.arp.insert(ip, mac);
+            self.arp.lock().insert(ip, mac);
         }
-    }
-
-    fn alloc_listener_id(&mut self) -> u32 {
-        let id = self.next_listener_id;
-        self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
-        id
-    }
-
-    fn alloc_conn_id(&mut self) -> u32 {
-        let id = self.next_conn_id;
-        self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
-        id
-    }
-
-    fn alloc_iss(&mut self) -> u32 {
-        let iss = self.next_iss;
-        self.next_iss = self.next_iss.wrapping_add(0x0001_0001);
-        iss
     }
 
     fn next_hop_ip(&self, remote_ip: u32) -> u32 {
@@ -1576,20 +2037,26 @@ impl FluxTcpStack {
         NET_PACKET_BUF_SIZE.saturating_sub(ETH_HEADER_LEN + IPV4_HEADER_LEN + TCP_HEADER_LEN)
     }
 
-    fn alloc_mbuf(&mut self) -> Mbuf {
-        self.free_mbufs.pop().unwrap_or_else(Mbuf::new)
+    fn alloc_mbuf(&self) -> Arc<Mbuf> {
+        self.mbufs
+            .lock()
+            .free_mbufs
+            .pop()
+            .unwrap_or_else(|| Arc::new(Mbuf::new()))
     }
 
-    fn recycle_mbuf(&mut self, mbuf: Mbuf) {
-        if self.free_mbufs.len() < TCP_MBUF_FREE_CAP {
-            self.free_mbufs.push(mbuf);
+    fn recycle_mbuf(&self, mbuf: Arc<Mbuf>) {
+        let mut mbufs = self.mbufs.lock();
+        if mbufs.free_mbufs.len() < TCP_MBUF_FREE_CAP {
+            mbufs.free_mbufs.push(mbuf);
         }
     }
 
-    fn copy_mbuf_payload(&mut self, data: &[u8]) -> MbufPayload {
+    fn copy_mbuf_payload(&self, data: &[u8]) -> MbufPayload {
         debug_assert!(data.len() <= NET_PACKET_BUF_SIZE);
         let mut mbuf = self.alloc_mbuf();
-        mbuf.bytes[..data.len()].copy_from_slice(data);
+        let unique = Arc::get_mut(&mut mbuf).expect("pooled mbuf must be uniquely owned");
+        unique.bytes[..data.len()].copy_from_slice(data);
         MbufPayload {
             mbuf,
             offset: 0,
@@ -1597,7 +2064,13 @@ impl FluxTcpStack {
         }
     }
 
-    fn copy_rx_payload(&mut self, data: &[u8]) -> RxPayload {
+    fn recycle_mbuf_payload(&self, payload: MbufPayload) {
+        if Arc::strong_count(&payload.mbuf) == 1 {
+            self.recycle_mbuf(payload.mbuf);
+        }
+    }
+
+    fn copy_rx_payload(&self, data: &[u8]) -> RxPayload {
         if data.len() <= TCP_RX_INLINE_CAP {
             RxPayload::from_slice(data)
         } else {
@@ -1605,19 +2078,27 @@ impl FluxTcpStack {
         }
     }
 
-    fn recycle_rx_payload(&mut self, payload: RxPayload) {
+    fn recycle_rx_payload(&self, payload: RxPayload) {
         if let RxPayload::Mbuf(payload) = payload {
-            self.recycle_mbuf(payload.mbuf);
+            self.recycle_mbuf_payload(payload);
         }
     }
 
-    fn recycle_tx_payload(&mut self, payload: Option<MbufPayload>) {
-        if let Some(payload) = payload {
-            self.recycle_mbuf(payload.mbuf);
+    fn copy_tx_payload(&self, data: &[u8]) -> TxPayload {
+        if data.len() <= TCP_TX_INLINE_CAP {
+            TxPayload::from_slice(data)
+        } else {
+            TxPayload::Mbuf(self.copy_mbuf_payload(data))
         }
     }
 
-    fn recycle_conn_payloads(&mut self, mut conn: TcpConn) {
+    fn recycle_tx_payload(&self, payload: Option<TxPayload>) {
+        if let Some(TxPayload::Mbuf(payload)) = payload {
+            self.recycle_mbuf_payload(payload);
+        }
+    }
+
+    fn recycle_conn_payloads(&self, conn: &mut TcpConn) {
         while let Some(chunk) = conn.rxq.pop_front() {
             self.recycle_rx_payload(chunk.data);
         }
@@ -1629,19 +2110,50 @@ impl FluxTcpStack {
         }
     }
 
+    fn retransmit_payload(&self, segment: &TxSegment, snd_una: u32) -> Option<RetransmitSegment> {
+        let end = segment
+            .seq
+            .wrapping_add(segment.len as u32)
+            .wrapping_add(((segment.flags & (TCP_SYN | TCP_FIN)) != 0) as u32);
+        if seq_lte(end, snd_una) {
+            return None;
+        }
+        if segment.len != 0 && seq_after(snd_una, segment.seq) {
+            let skip = snd_una.wrapping_sub(segment.seq) as usize;
+            let payload = segment.payload.as_ref()?.as_slice();
+            if skip >= payload.len() {
+                return None;
+            }
+            return Some(RetransmitSegment {
+                seq: snd_una,
+                flags: segment.flags,
+                payload: Some(self.copy_tx_payload(&payload[skip..])),
+            });
+        }
+        Some(RetransmitSegment {
+            seq: segment.seq,
+            flags: segment.flags,
+            payload: segment
+                .payload
+                .as_ref()
+                .map(|payload| self.copy_tx_payload(payload.as_slice())),
+        })
+    }
+
     #[cfg(test)]
-    fn pop_pending_tx_frame_for_test(&mut self) -> Option<Vec<u8>> {
+    fn pop_pending_tx_frame_for_test_inner(&self) -> Option<Vec<u8>> {
         let mut frame = vec![0u8; NET_PACKET_BUF_SIZE];
-        let len = self.write_front_pending_frame(&mut frame)?;
-        let pending = self.pending_tx.pop_front()?;
+        let pending = self.tx.lock().pending_tx.pop_front()?;
+        let len = self.write_pending_frame(&pending, &mut frame)?;
         self.recycle_pending_frame(pending);
         frame.truncate(len);
         Some(frame)
     }
 
     #[cfg(test)]
-    fn clear_pending_tx_for_test(&mut self) {
-        while let Some(frame) = self.pending_tx.pop_front() {
+    fn clear_pending_tx_for_test_inner(&self) {
+        let mut tx = self.tx.lock();
+        while let Some(frame) = tx.pending_tx.pop_front() {
             self.recycle_pending_frame(frame);
         }
     }
@@ -1666,11 +2178,29 @@ pub(crate) fn tcp_flow_key(frame: &[u8], local_ip: u32) -> Option<FlowKey> {
     None
 }
 
-fn min_deadline(current: Option<u64>, candidate: u64) -> Option<u64> {
-    Some(match current {
-        Some(current) => current.min(candidate),
-        None => candidate,
-    })
+fn min_nonzero_deadline(current: u64, candidate: u64) -> u64 {
+    match (current, candidate) {
+        (0, 0) => 0,
+        (0, candidate) => candidate,
+        (current, 0) => current,
+        (current, candidate) => current.min(candidate),
+    }
+}
+
+fn conn_next_timer_deadline_us(conn: &TcpConn) -> u64 {
+    let mut next = 0;
+    if conn.remote_mac.is_none() {
+        next = min_nonzero_deadline(next, conn.last_arp_us.saturating_add(ARP_RETRY_US));
+    }
+    next = min_nonzero_deadline(next, conn.delayed_ack_deadline_us);
+    next = min_nonzero_deadline(next, conn.zero_wnd_probe_deadline_us);
+    for segment in conn.unacked.iter() {
+        next = min_nonzero_deadline(next, segment.last_sent_us.saturating_add(TCP_RETRANSMIT_US));
+    }
+    if matches!(conn.state, TcpState::TimeWait | TcpState::Closed) && conn.close_ready_us != 0 {
+        next = min_nonzero_deadline(next, conn.close_ready_us);
+    }
+    next
 }
 
 fn tcp_scale_window(mut max_window: usize) -> u8 {
@@ -1812,35 +2342,10 @@ fn tcp_segment_len(flags: u16, payload_len: usize) -> usize {
     payload_len + usize::from(flags & TCP_SYN != 0) + usize::from(flags & TCP_FIN != 0)
 }
 
-fn retransmit_payload(segment: &TxSegment, snd_una: u32) -> Option<RetransmitSegment> {
-    let end = segment
-        .seq
-        .wrapping_add(segment.len as u32)
-        .wrapping_add(((segment.flags & (TCP_SYN | TCP_FIN)) != 0) as u32);
-    if seq_lte(end, snd_una) {
-        return None;
+fn pending_payload_slice(payload: &PendingPayload) -> &[u8] {
+    match payload {
+        PendingPayload::Empty => &[],
     }
-    if segment.len != 0 && seq_after(snd_una, segment.seq) {
-        let skip = snd_una.wrapping_sub(segment.seq) as usize;
-        let payload = segment.payload.as_ref()?.as_slice();
-        if skip >= payload.len() {
-            return None;
-        }
-        return Some(RetransmitSegment {
-            segment_seq: segment.seq,
-            seq: snd_una,
-            flags: segment.flags,
-            offset: skip,
-            len: payload.len() - skip,
-        });
-    }
-    Some(RetransmitSegment {
-        segment_seq: segment.seq,
-        seq: segment.seq,
-        flags: segment.flags,
-        offset: 0,
-        len: segment.payload.as_ref().map_or(0, |payload| payload.len),
-    })
 }
 
 fn is_acceptable(conn: &TcpConn, seq: u32, len: usize, flags: u16) -> bool {
@@ -1867,7 +2372,7 @@ fn seq_in_window(seq: u32, start: u32, window: u32) -> bool {
 
 impl FluxTcpStack {
     fn ingest_rx_segment(
-        &mut self,
+        &self,
         conn: &mut TcpConn,
         seq: u32,
         payload: &[u8],
@@ -1921,7 +2426,7 @@ impl FluxTcpStack {
         result
     }
 
-    fn append_rx_data(&mut self, conn: &mut TcpConn, data: &[u8]) -> usize {
+    fn append_rx_data(&self, conn: &mut TcpConn, data: &[u8]) -> usize {
         let room = conn
             .receive_room()
             .min(TCP_MAX_RX_QUEUED.saturating_sub(conn.rx_bytes));
@@ -1938,7 +2443,7 @@ impl FluxTcpStack {
         take
     }
 
-    fn insert_ooo(&mut self, conn: &mut TcpConn, seq: u32, payload: &[u8], fin: bool) -> bool {
+    fn insert_ooo(&self, conn: &mut TcpConn, seq: u32, payload: &[u8], fin: bool) -> bool {
         if conn.rx_ooo.len() >= TCP_OOO_MAX_CHUNKS
             || conn.rx_ooo_bytes.saturating_add(payload.len()) > TCP_MAX_RX_QUEUED
         {
@@ -1973,7 +2478,7 @@ impl FluxTcpStack {
         true
     }
 
-    fn drain_ooo(&mut self, conn: &mut TcpConn, result: &mut RxIngest) {
+    fn drain_ooo(&self, conn: &mut TcpConn, result: &mut RxIngest) {
         while let Some(mut segment) = conn.rx_ooo.pop_front() {
             conn.rx_ooo_bytes = conn.rx_ooo_bytes.saturating_sub(segment.data.len());
             let data_len = segment.data.len();
@@ -2333,15 +2838,80 @@ mod tests {
         frame
     }
 
+    fn conn_count(stack: &FluxTcpStack) -> usize {
+        stack.maps.lock().conns.len()
+    }
+
+    fn listener_backlog_available(stack: &FluxTcpStack, listener: u32) -> usize {
+        stack
+            .maps
+            .lock()
+            .listeners
+            .get(&listener)
+            .unwrap()
+            .lock()
+            .backlog_available
+    }
+
+    fn conn_rx_bytes(stack: &FluxTcpStack, conn: u32) -> usize {
+        stack.maps.lock().conns.get(&conn).unwrap().lock().rx_bytes
+    }
+
+    fn conn_rx_ooo_len(stack: &FluxTcpStack, conn: u32) -> usize {
+        stack
+            .maps
+            .lock()
+            .conns
+            .get(&conn)
+            .unwrap()
+            .lock()
+            .rx_ooo
+            .len()
+    }
+
+    fn conn_remote_window(stack: &FluxTcpStack, conn: u32) -> usize {
+        stack
+            .maps
+            .lock()
+            .conns
+            .get(&conn)
+            .unwrap()
+            .lock()
+            .remote_window
+    }
+
+    fn conn_state(stack: &FluxTcpStack, conn: u32) -> TcpState {
+        stack.maps.lock().conns.get(&conn).unwrap().lock().state
+    }
+
+    fn conn_tx_inflight_bytes(stack: &FluxTcpStack, conn: u32) -> usize {
+        stack
+            .maps
+            .lock()
+            .conns
+            .get(&conn)
+            .unwrap()
+            .lock()
+            .tx_inflight_bytes()
+    }
+
+    fn first_conn_wscale_snapshot(stack: &FluxTcpStack) -> (u8, usize, u8) {
+        let maps = stack.maps.lock();
+        let conn = maps
+            .conns
+            .values()
+            .next()
+            .expect("pending connection")
+            .lock();
+        (conn.snd_wscale, conn.remote_window, conn.rcv_wscale)
+    }
+
     fn establish_passive(stack: &mut FluxTcpStack, backlog: usize) -> (u32, u32, u32) {
         let listener = stack.listen(SERVER_PORT, backlog).unwrap();
         let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
         assert!(stack.process_frame(&syn, 10));
-        assert_eq!(stack.conns.len(), 1);
-        assert_eq!(
-            stack.listeners.get(&listener).unwrap().backlog_available,
-            backlog - 1
-        );
+        assert_eq!(conn_count(stack), 1);
+        assert_eq!(listener_backlog_available(stack, listener), backlog - 1);
         let syn_ack = stack
             .pop_pending_tx_frame_for_test()
             .expect("SYN/ACK emitted");
@@ -2359,23 +2929,17 @@ mod tests {
             .try_accept(listener)
             .unwrap()
             .expect("accepted stream");
-        assert_eq!(
-            stack.listeners.get(&listener).unwrap().backlog_available,
-            backlog
-        );
+        assert_eq!(listener_backlog_available(stack, listener), backlog);
         (listener, conn, server_isn + 1)
     }
 
     #[test]
     fn listen_does_not_preallocate_connections() {
-        let mut stack = FluxTcpStack::new(config());
+        let stack = FluxTcpStack::new(config());
         let listener = stack.listen(8080, 4096).unwrap();
         assert_eq!(listener, 1);
-        assert_eq!(stack.conns.len(), 0);
-        assert_eq!(
-            stack.listeners.get(&listener).unwrap().backlog_available,
-            4096
-        );
+        assert_eq!(conn_count(&stack), 0);
+        assert_eq!(listener_backlog_available(&stack, listener), 4096);
     }
 
     #[test]
@@ -2399,17 +2963,17 @@ mod tests {
             None,
         );
         assert!(stack.process_frame(&data, 30));
-        assert_eq!(stack.conns.get(&conn).unwrap().rx_bytes, payload.len());
+        assert_eq!(conn_rx_bytes(&stack, conn), payload.len());
 
         let mut out = [0u8; 64];
         let read = stack.try_recv(conn, &mut out, 40).unwrap().unwrap();
         assert_eq!(&out[..read], payload);
-        assert_eq!(stack.conns.get(&conn).unwrap().rx_bytes, 0);
+        assert_eq!(conn_rx_bytes(&stack, conn), 0);
     }
 
     #[test]
     fn synack_negotiates_window_scale_when_peer_offers_it() {
-        let mut stack = FluxTcpStack::new(config());
+        let stack = FluxTcpStack::new(config());
         let listener = stack.listen(SERVER_PORT, 1).unwrap();
         let syn =
             tcp_test_frame_with_options(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460), Some(7), 1024);
@@ -2425,11 +2989,11 @@ mod tests {
             Some(tcp_scale_window(TCP_RECV_WINDOW))
         );
 
-        let conn = stack.conns.values().next().expect("pending connection");
-        assert_eq!(conn.snd_wscale, 7);
-        assert_eq!(conn.remote_window, 1024usize << 7);
-        assert_eq!(conn.rcv_wscale, tcp_scale_window(TCP_RECV_WINDOW));
-        assert_eq!(stack.listeners.get(&listener).unwrap().backlog_available, 0);
+        let (snd_wscale, remote_window, rcv_wscale) = first_conn_wscale_snapshot(&stack);
+        assert_eq!(snd_wscale, 7);
+        assert_eq!(remote_window, 1024usize << 7);
+        assert_eq!(rcv_wscale, tcp_scale_window(TCP_RECV_WINDOW));
+        assert_eq!(listener_backlog_available(&stack, listener), 0);
     }
 
     #[test]
@@ -2444,8 +3008,8 @@ mod tests {
             None,
         );
         assert!(stack.process_frame(&second, 30));
-        assert_eq!(stack.conns.get(&conn).unwrap().rx_bytes, 0);
-        assert_eq!(stack.conns.get(&conn).unwrap().rx_ooo.len(), 1);
+        assert_eq!(conn_rx_bytes(&stack, conn), 0);
+        assert_eq!(conn_rx_ooo_len(&stack, conn), 1);
 
         let first = tcp_test_frame(
             CLIENT_ISN + 1,
@@ -2455,7 +3019,7 @@ mod tests {
             None,
         );
         assert!(stack.process_frame(&first, 40));
-        assert_eq!(stack.conns.get(&conn).unwrap().rx_ooo.len(), 0);
+        assert_eq!(conn_rx_ooo_len(&stack, conn), 0);
 
         let mut out = [0u8; 16];
         let read = stack.try_recv(conn, &mut out, 50).unwrap().unwrap();
@@ -2478,6 +3042,7 @@ mod tests {
         assert!(stack.process_frame(&data, 30));
         assert!(!stack.pending_tx());
         assert_eq!(stack.next_timer_delay_us(30), Some(TCP_ACK_DELAY_US));
+        assert_eq!(stack.next_timer_deadline_us(), Some(30 + TCP_ACK_DELAY_US));
 
         assert!(stack.poll_timers(30 + TCP_ACK_DELAY_US));
         let ack = stack
@@ -2511,6 +3076,7 @@ mod tests {
         assert_eq!(&out[..read], request);
         assert!(!stack.pending_tx());
         assert_eq!(stack.next_timer_delay_us(40), Some(TCP_ACK_DELAY_US - 10));
+        assert_eq!(stack.next_timer_deadline_us(), Some(30 + TCP_ACK_DELAY_US));
 
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
         assert_eq!(
@@ -2596,7 +3162,7 @@ mod tests {
         let zero =
             tcp_test_frame_with_options(CLIENT_ISN + 2, server_next, TCP_ACK, &[], None, None, 0);
         assert!(stack.process_frame(&zero, 60));
-        assert_eq!(stack.conns.get(&conn).unwrap().remote_window, 0);
+        assert_eq!(conn_remote_window(&stack, conn), 0);
 
         assert!(stack.try_send(conn, b"x", 70).unwrap().is_none());
         assert_eq!(
@@ -2617,21 +3183,25 @@ mod tests {
         let mut stack = FluxTcpStack::new(config());
         let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
         assert_eq!(stack.close(conn, 50).unwrap().local_port, SERVER_PORT);
-        assert_eq!(stack.conns.get(&conn).unwrap().state, TcpState::FinWait1);
+        assert_eq!(conn_state(&stack, conn), TcpState::FinWait1);
         stack.clear_pending_tx_for_test();
 
         let fin = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK | TCP_FIN, &[], None);
         assert!(stack.process_frame(&fin, 60));
-        assert_eq!(stack.conns.get(&conn).unwrap().state, TcpState::Closing);
+        assert_eq!(conn_state(&stack, conn), TcpState::Closing);
 
         let ack = tcp_test_frame(CLIENT_ISN + 2, server_next + 1, TCP_ACK, &[], None);
         assert!(stack.process_frame(&ack, 70));
-        assert_eq!(stack.conns.get(&conn).unwrap().state, TcpState::TimeWait);
+        assert_eq!(conn_state(&stack, conn), TcpState::TimeWait);
+        assert_eq!(stack.next_timer_delay_us(70), Some(TCP_TIME_WAIT_US));
+        assert!(stack.poll_timers(70 + TCP_TIME_WAIT_US));
+        assert_eq!(conn_count(&stack), 0);
+        assert_eq!(stack.next_timer_delay_us(70 + TCP_TIME_WAIT_US), None);
     }
 
     #[test]
     fn active_connect_resolves_arp_before_emitting_syn() {
-        let mut stack = FluxTcpStack::new(config());
+        let stack = FluxTcpStack::new(config());
         let conn = stack
             .connect(REMOTE_IP, SERVER_PORT, CLIENT_PORT, 10)
             .unwrap();
@@ -2657,10 +3227,7 @@ mod tests {
         let written = stack.try_send(conn, &payload, 50).unwrap().unwrap();
         assert_eq!(written, payload.len());
         assert!(stack.pending_tx());
-        assert_eq!(
-            stack.conns.get(&conn).unwrap().tx_inflight_bytes(),
-            payload.len()
-        );
+        assert_eq!(conn_tx_inflight_bytes(&stack, conn), payload.len());
 
         let ack = tcp_test_frame(
             CLIENT_ISN + 1,
@@ -2670,7 +3237,16 @@ mod tests {
             None,
         );
         assert!(stack.process_frame(&ack, 60));
-        assert_eq!(stack.conns.get(&conn).unwrap().tx_inflight_bytes(), 0);
+        assert_eq!(conn_tx_inflight_bytes(&stack, conn), 0);
+        let first = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("pending data frame survives ACK");
+        let view = parse_tcp_packet(&first).expect("parse pending data");
+        assert!(view.payload_len > 0);
+        assert_eq!(
+            &first[view.payload_offset..view.payload_offset + view.payload_len],
+            &payload[..view.payload_len]
+        );
     }
 
     #[test]

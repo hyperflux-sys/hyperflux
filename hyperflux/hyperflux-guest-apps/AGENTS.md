@@ -23,7 +23,7 @@ hyperflux-guest-apps/
     ├── print_exit.rs       # Spawn + join single thread
     ├── counter.rs          # 4 threads, AtomicU32 increment to 40
     ├── simple_boot.rs      # FluxOS boot test (single vCPU)
-    ├── blocked_idle_probe.rs # Scheduler blocked-idle ActiveHalt/spin-floor probe
+    ├── blocked_idle_probe.rs # Scheduler blocked-idle explicit-yield/spin-floor probe
     ├── simple_halt.rs      # VMM infrastructure test (raw _start)
     ├── api/                 # FluxOS API contract fixtures
     │   ├── thread_advisory.rs # Stable thread/runtime/advisory coverage
@@ -71,7 +71,7 @@ hyperflux-guest-apps/
 | `api_net_listener` | `entry!(main)` | `TcpListener::bind`, `tcp_listen`, `try_accept`, `accept`, guest-server I/O, and explicit close |
 | `pinned_task_probe` | `entry!(main)` | Probe binary for hard-pinned-thread locality, stranding, and wake-after-park behavior |
 | `simple_boot` | `entry!(main)` | Minimal FluxOS boot test |
-| `blocked_idle_probe` | `entry!(main)` | Probe for blocked-thread idle waits, legacy `ActiveHalt`, and spinning-vCPU veto behavior |
+| `blocked_idle_probe` | `entry!(main)` | Probe for blocked-thread idle waits, explicit-yield, and spinning-vCPU veto behavior |
 | `simple_halt` | raw `_start` | VMM infrastructure test (no FluxOS scheduler) |
 | `percpu_test` | `entry!(main)` | Multi-vCPU identification |
 | `work_stealing` | `entry!(main)` | Cross-vCPU work stealing |

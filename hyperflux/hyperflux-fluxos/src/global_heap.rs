@@ -1,10 +1,8 @@
 use core::alloc::{GlobalAlloc, Layout};
-#[cfg(feature = "alloc-slab")]
-use core::mem::{align_of, size_of};
 
 use crate::page_pool::PAGE_ALLOCATOR;
 #[cfg(feature = "alloc-slab")]
-use crate::percpu::{PerVcpu, preempt_disable, preempt_enable, rdgsbase};
+use crate::percpu::{current_percpu_ptr_checked, preempt_disable, preempt_enable};
 #[cfg(feature = "alloc-slab")]
 use crate::slab::size_to_class;
 #[cfg(feature = "alloc-slab")]
@@ -81,33 +79,6 @@ pub fn make_heap_tcache(class_idx: usize) -> Tcache<'static, usize, HeapSlabBack
 pub struct FluxHeapAllocator;
 
 #[cfg(feature = "alloc-slab")]
-#[inline]
-fn current_percpu_ptr() -> *mut PerVcpu {
-    let percpu = rdgsbase();
-    if percpu.is_null() {
-        return core::ptr::null_mut();
-    }
-
-    let addr = percpu as usize;
-    let heap_end = crate::page_pool::PAGE_ALLOCATOR.heap_pool_end();
-    if addr < crate::page_pool::PAGE_ALLOCATOR.heap_base() || addr + size_of::<PerVcpu>() > heap_end
-    {
-        return core::ptr::null_mut();
-    }
-
-    if (addr & (align_of::<PerVcpu>() - 1)) != 0 {
-        return core::ptr::null_mut();
-    }
-
-    let self_ptr = unsafe { (*percpu).self_ptr };
-    if !core::ptr::eq(self_ptr, percpu) {
-        return core::ptr::null_mut();
-    }
-
-    percpu
-}
-
-#[cfg(feature = "alloc-slab")]
 unsafe impl GlobalAlloc for FluxHeapAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let size = layout.size();
@@ -128,14 +99,8 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
             }
         };
 
-        let percpu = current_percpu_ptr();
-        if percpu.is_null() {
-            // Bootstrap path: no per-vCPU data yet, go directly to slab
-            return slab_alloc(slab_size);
-        }
-
         preempt_disable();
-        let percpu = current_percpu_ptr();
+        let percpu = current_percpu_ptr_checked();
         let item = if percpu.is_null() {
             core::ptr::null_mut()
         } else {
@@ -173,14 +138,8 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
             }
         };
 
-        let percpu = current_percpu_ptr();
-        if percpu.is_null() {
-            slab_free(ptr, slab_size);
-            return;
-        }
-
         preempt_disable();
-        let percpu = current_percpu_ptr();
+        let percpu = current_percpu_ptr_checked();
         if percpu.is_null() {
             preempt_enable();
             slab_free(ptr, slab_size);

@@ -77,15 +77,17 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 
 #[inline]
 pub fn local_irq_disable() {
+    #[cfg(not(test))]
     unsafe {
-        asm!("cli", options(nomem, nostack, preserves_flags));
+        asm!("cli", options(nostack));
     }
 }
 
 #[inline]
 pub fn local_irq_enable() {
+    #[cfg(not(test))]
     unsafe {
-        asm!("sti", options(nomem, nostack, preserves_flags));
+        asm!("sti", options(nostack));
     }
 }
 

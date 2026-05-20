@@ -147,9 +147,9 @@ Provides common definitions for memory layout, page table structures, control pl
 - `queue_delay_ns` is explicitly defined in nanoseconds but remains zero until live publication is wired
 - `extension_bytes` is a version-gated budget, not scratch space
 - `RuntimeCapacityBlock` is host-owned. The guest reads stable snapshots via the raw generation seqlock word and must not write this block.
-- `RuntimeDeadlineBlock` is guest-owned. The host reads stable snapshots via the raw generation seqlock word; `RUNTIME_DEADLINE_NONE` means no armed runtime timer, and source bit 0 is Packet TCP/smoltcp.
+- `RuntimeDeadlineBlock` is guest-owned. The host reads bounded fallible snapshots via the raw generation seqlock word; `RUNTIME_DEADLINE_NONE` means no armed runtime timer, and source bit 0 is Packet TCP/smoltcp. Host dataplanes must treat an in-progress writer as a skipped sample, never an unbounded spin.
 - `RuntimeProgressBlock` is host-owned. Fluxion publishes source-specific sequence counters for Packet RX, TX-space, and timer progress; FluxOS consumes them as scheduler-owned runtime work, not runnable app work.
-- `RuntimeProgressLaneBlock` is host-owned. Fluxion publishes per-lane Packet RX, TX-space, and timer progress sequences; FluxOS uses these lane sequences to run Packet softirq work on the mapped scheduler lane instead of waking or contending on every vCPU.
+- `RuntimeProgressLaneBlock` is host-owned. Fluxion publishes per-lane Packet RX, TX-space, and timer progress sequences; FluxOS uses these lane sequences to run Packet softirq work on the mapped scheduler lane instead of waking or contending on every vCPU. Fallible host reads also return `None` while the seqlock writer is active.
 
 **Metrics timing markers:**
 - Guest timing stays raw: `MetricsProbe.tsc` is guest-owned raw guest TSC captured at probe time

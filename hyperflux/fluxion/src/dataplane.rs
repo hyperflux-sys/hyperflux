@@ -2,6 +2,7 @@
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
 use fixedbitset::FixedBitSet;
+use hyperflux_common::metrics::tsc_to_ns;
 use hyperflux_common::net::NetDeviceProfile;
 use hyperflux_common::telemetry::{
     ALLOCATION_SNAPSHOT_SCHEMA_VERSION, AllocationSnapshot, HARVEST_RECOVERY_PENDING, HarvestEvent,
@@ -10,7 +11,7 @@ use hyperflux_common::telemetry::{
 use hyperflux_common::{
     ControlCommand, ControlStatus, MAX_SUPPORTED_VCPUS, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
-    packet_default_lane_count,
+    packet_default_lane_count, packet_progress_owner_for_logical_lane,
 };
 use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now, host_tsc_now_fence};
@@ -25,7 +26,7 @@ use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, PolicyCounters, RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE,
     RUNTIME_CONGESTION_SOURCE_PACKET_RX, RUNTIME_CONGESTION_SOURCE_PACKET_TIMER,
     RUNTIME_CONGESTION_SOURCE_PACKET_TX_BACKPRESSURE, RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER,
-    RuntimeCongestionSignal, VmMetrics, VmPriorityClass, VmSchedulingConfig,
+    RuntimeCongestionSignal, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
 use std::collections::{HashMap, HashSet};
@@ -42,6 +43,9 @@ use crate::packet_service::{
 };
 use crate::topology::parse_cpu_list_for_pool;
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
+
+#[cfg(feature = "dpdk-net")]
+const DEFAULT_PACKET_EXTERNAL_TX_DRAIN_BURSTS_PER_PASS: usize = 1;
 
 fn format_ipv4(addr: u32) -> String {
     format!(
@@ -71,6 +75,23 @@ fn env_u8(name: &str, default: u8) -> u8 {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse::<u8>().ok())
+        .unwrap_or(default)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_env_bool_enabled(value: &str) -> bool {
+    value != "0" && !value.eq_ignore_ascii_case("false")
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .map(|value| parse_env_bool_enabled(&value))
         .unwrap_or(default)
 }
 
@@ -155,47 +176,81 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
 }
 
 fn runtime_congestion_stats_json(stats: RuntimeCongestionStats) -> serde_json::Value {
-    serde_json::json!({
-        "observations": stats.observations,
-        "packet_rx_observations": stats.packet_rx_observations,
-        "packet_tx_backpressure_observations": stats.packet_tx_backpressure_observations,
-        "packet_tx_waiter_observations": stats.packet_tx_waiter_observations,
-        "packet_timer_due_observations": stats.packet_timer_due_observations,
-        "external_wake_observations": stats.external_wake_observations,
-        "packet_inactive_lane_observations": stats.packet_inactive_lane_observations,
-        "packet_inactive_rx_observations": stats.packet_inactive_rx_observations,
-        "packet_inactive_timer_observations": stats.packet_inactive_timer_observations,
-        "packet_rx_max_delay_ns": stats.packet_rx_max_delay_ns,
-        "packet_tx_max_delay_ns": stats.packet_tx_max_delay_ns,
-        "packet_timer_max_delay_ns": stats.packet_timer_max_delay_ns,
-        "fast_rewake_eligible": stats.fast_rewake_eligible,
-        "fast_rewake_taken": stats.fast_rewake_taken,
-        "fast_rewake_missed_no_recent_yield": stats.fast_rewake_missed_no_recent_yield,
-        "fast_rewake_missed_core_busy": stats.fast_rewake_missed_core_busy,
-        "fast_rewake_missed_not_packet": stats.fast_rewake_missed_not_packet,
-        "active_suppressed_wake_stale_clears": stats.active_suppressed_wake_stale_clears,
-        "wake_transition_rejected_total": stats.wake_transition_rejected_total,
-        "wake_transition_rejected_active": stats.wake_transition_rejected_active,
-        "wake_transition_rejected_activating": stats.wake_transition_rejected_activating,
-        "wake_transition_rejected_other": stats.wake_transition_rejected_other,
-        "packet_pool_wake_grants": stats.packet_pool_wake_grants,
-        "packet_lane_lease_extensions": stats.packet_lane_lease_extensions,
-        "packet_lane_lease_expirations": stats.packet_lane_lease_expirations,
-        "packet_lane_lease_active": stats.packet_lane_lease_active,
-        "packet_parked_executor_busy_observations": stats.packet_parked_executor_busy_observations,
-        "packet_parked_executor_busy_wake_attempts": stats.packet_parked_executor_busy_wake_attempts,
-        "packet_parked_executor_busy_wake_taken": stats.packet_parked_executor_busy_wake_taken,
-        "packet_parked_executor_busy_wake_missed_core_busy": stats.packet_parked_executor_busy_wake_missed_core_busy,
-        "packet_parked_executor_busy_lane_active_suppressed": stats.packet_parked_executor_busy_lane_active_suppressed,
-        "packet_active_rx_kick_enabled": stats.packet_active_rx_kick_enabled,
-        "packet_active_rx_kick_requests": stats.packet_active_rx_kick_requests,
-        "packet_active_rx_kicks_sent": stats.packet_active_rx_kicks_sent,
-        "packet_active_rx_kicks_skipped": stats.packet_active_rx_kicks_skipped,
-        "packet_halted_rx_kick_enabled": stats.packet_halted_rx_kick_enabled,
-        "packet_halted_rx_kick_requests": stats.packet_halted_rx_kick_requests,
-        "packet_halted_rx_kicks_sent": stats.packet_halted_rx_kicks_sent,
-        "packet_halted_rx_kicks_skipped": stats.packet_halted_rx_kicks_skipped,
-    })
+    let mut map = serde_json::Map::new();
+    macro_rules! field {
+        ($name:ident) => {
+            map.insert(
+                stringify!($name).to_string(),
+                serde_json::Value::from(stats.$name),
+            );
+        };
+    }
+
+    field!(observations);
+    field!(packet_rx_observations);
+    field!(packet_tx_backpressure_observations);
+    field!(packet_tx_waiter_observations);
+    field!(packet_timer_due_observations);
+    field!(external_wake_observations);
+    field!(packet_inactive_lane_observations);
+    field!(packet_inactive_rx_observations);
+    field!(packet_inactive_timer_observations);
+    field!(packet_rx_max_delay_ns);
+    field!(packet_tx_max_delay_ns);
+    field!(packet_timer_max_delay_ns);
+    field!(fast_rewake_eligible);
+    field!(fast_rewake_taken);
+    field!(fast_rewake_missed_no_recent_yield);
+    field!(fast_rewake_missed_core_busy);
+    field!(fast_rewake_missed_not_packet);
+    field!(active_suppressed_wake_stale_clears);
+    field!(wake_transition_rejected_total);
+    field!(wake_transition_rejected_active);
+    field!(wake_transition_rejected_activating);
+    field!(wake_transition_rejected_other);
+    field!(packet_pool_wake_grants);
+    field!(packet_lane_lease_extensions);
+    field!(packet_lane_lease_expirations);
+    field!(packet_lane_lease_active);
+    field!(packet_parked_executor_busy_observations);
+    field!(packet_parked_executor_busy_wake_attempts);
+    field!(packet_parked_executor_busy_wake_taken);
+    field!(packet_parked_executor_busy_wake_missed_core_busy);
+    field!(packet_parked_executor_busy_lane_active_suppressed);
+    field!(packet_active_stale_preempt_candidates);
+    field!(packet_active_stale_preempt_not_ready);
+    field!(packet_active_stale_preempt_requests);
+    field!(packet_active_stale_preempt_sent);
+    field!(packet_active_stale_preempt_rate_limited);
+    field!(packet_active_stale_preempt_enabled);
+    field!(runtime_timeshare_preempt_enabled);
+    field!(runtime_timeshare_preempt_quantum_us);
+    field!(runtime_timeshare_yield_generation_enabled);
+    field!(runtime_timeshare_preempt_candidates);
+    field!(runtime_timeshare_preempt_not_ready);
+    field!(runtime_timeshare_preempt_requests);
+    field!(runtime_timeshare_preempt_sent);
+    field!(runtime_timeshare_preempt_rate_limited);
+    field!(runtime_timeshare_preempt_outstanding);
+    field!(runtime_timeshare_preempt_completions);
+    field!(runtime_timeshare_preempt_completion_sum_ns);
+    field!(runtime_timeshare_preempt_completion_max_ns);
+    field!(app_active_stale_preempt_candidates);
+    field!(app_active_stale_preempt_not_ready);
+    field!(app_active_stale_preempt_requests);
+    field!(app_active_stale_preempt_sent);
+    field!(app_active_stale_preempt_rate_limited);
+    field!(app_active_stale_preempt_enabled);
+    field!(packet_active_rx_kick_enabled);
+    field!(packet_active_rx_kick_requests);
+    field!(packet_active_rx_kicks_sent);
+    field!(packet_active_rx_kicks_skipped);
+    field!(packet_halted_rx_kick_enabled);
+    field!(packet_halted_rx_kick_requests);
+    field!(packet_halted_rx_kicks_sent);
+    field!(packet_halted_rx_kicks_skipped);
+
+    serde_json::Value::Object(map)
 }
 
 fn policy_snapshot_from_counters(counters: PolicyCounters) -> PolicySnapshot {
@@ -436,6 +491,32 @@ pub struct Dataplane {
     /// Packet lane leases extended by real queue progress, timer deadlines, or
     /// external wakes. Waiters alone do not extend these leases.
     pub packet_lane_leases: HashMap<PacketLaneKey, std::time::Instant>,
+    /// Last guest-visible preemption request sent for stale active Packet RX.
+    pub packet_active_preempt_last_tsc: HashMap<PacketLaneKey, u64>,
+    /// Last guest-visible preemption request sent for stale active app queues.
+    pub app_active_preempt_last_tsc: HashMap<PacketLaneKey, u64>,
+    /// First host observation of pending runtime work on an active vCPU.
+    pub runtime_timeshare_work_since_tsc: HashMap<PacketLaneKey, u64>,
+    /// Last Caladan-style timeshare yield request sent to an active vCPU.
+    pub runtime_timeshare_preempt_last_tsc: HashMap<PacketLaneKey, u64>,
+    /// Outstanding generation-tagged time-share requests, used only for
+    /// request-to-scheduler-boundary latency accounting.
+    pub runtime_timeshare_preempt_pending: HashMap<PacketLaneKey, (u64, u64)>,
+    /// Caladan-style active-uThread timesharing: when runtime work is pending
+    /// and a vCPU stays in guest code past a quantum, request a guest yield.
+    pub runtime_timeshare_preempt_enabled: bool,
+    /// Runtime timeshare quantum in microseconds.
+    pub runtime_timeshare_preempt_quantum_us: u64,
+    /// Caladan-style yield-generation coalescing for runtime timeshare
+    /// interrupts. HyperFlux still delivers the accepted request through KVM, so
+    /// completion latency is tracked explicitly.
+    pub runtime_timeshare_yield_generation_enabled: bool,
+    /// Diagnostic host interrupt for stale active Packet lanes. Canonical
+    /// Packet progress stays guest-scheduler/softirq owned.
+    pub packet_active_stale_preempt_enabled: bool,
+    /// Diagnostic host interrupt for stale active app queues. Canonical LC
+    /// scaling uses published queue delay and normal core grants.
+    pub app_active_stale_preempt_enabled: bool,
     /// Diagnostic vCPU kick for Packet RX delivered to an already-active lane.
     pub packet_active_rx_kick_enabled: bool,
     /// Virtual-NIC style vCPU kick for Packet RX delivered to a lane that
@@ -486,6 +567,9 @@ pub struct Dataplane {
     /// external transmit burst.
     #[cfg(feature = "dpdk-net")]
     pub packet_external_tx_scratch: Vec<GuestPacketFrame>,
+    /// Number of DPDK TX bursts Fluxion may drain per fast pass.
+    #[cfg(feature = "dpdk-net")]
+    pub packet_external_tx_drain_bursts_per_pass: usize,
     /// Set by the control-plane Shutdown command so production daemons can
     /// unwind owned resources instead of being killed by orchestration scripts.
     pub shutdown_requested: bool,
@@ -571,6 +655,13 @@ fn vm_status_label(status: VmStatus) -> &'static str {
 
 const PACKET_FAST_REWAKE_WINDOW_US: u64 = 50;
 const DEFAULT_PACKET_RESIDENCY_HOLD_US: u64 = 500;
+const PACKET_ACTIVE_STALE_PREEMPT_THRESHOLD_NS: u64 = 50_000;
+const PACKET_ACTIVE_STALE_PREEMPT_COOLDOWN_US: u64 = 100;
+const APP_ACTIVE_STALE_PREEMPT_THRESHOLD_NS: u64 = 50_000;
+const APP_ACTIVE_STALE_PREEMPT_COOLDOWN_US: u64 = 100;
+// Caladan defaults `runtime_quantum_us` to 100us and gates preemption on the
+// guest-published current-uthread run time, not host-observed pending-work age.
+const DEFAULT_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US: u64 = 100;
 
 type PacketLaneKey = (VmId, usize);
 type PacketWakeKey = (VmId, Option<usize>);
@@ -608,6 +699,30 @@ pub struct RuntimeCongestionStats {
     pub packet_parked_executor_busy_wake_taken: u64,
     pub packet_parked_executor_busy_wake_missed_core_busy: u64,
     pub packet_parked_executor_busy_lane_active_suppressed: u64,
+    pub packet_active_stale_preempt_candidates: u64,
+    pub packet_active_stale_preempt_not_ready: u64,
+    pub packet_active_stale_preempt_requests: u64,
+    pub packet_active_stale_preempt_sent: u64,
+    pub packet_active_stale_preempt_rate_limited: u64,
+    pub packet_active_stale_preempt_enabled: bool,
+    pub runtime_timeshare_preempt_enabled: bool,
+    pub runtime_timeshare_preempt_quantum_us: u64,
+    pub runtime_timeshare_yield_generation_enabled: bool,
+    pub runtime_timeshare_preempt_candidates: u64,
+    pub runtime_timeshare_preempt_not_ready: u64,
+    pub runtime_timeshare_preempt_requests: u64,
+    pub runtime_timeshare_preempt_sent: u64,
+    pub runtime_timeshare_preempt_rate_limited: u64,
+    pub runtime_timeshare_preempt_outstanding: u64,
+    pub runtime_timeshare_preempt_completions: u64,
+    pub runtime_timeshare_preempt_completion_sum_ns: u64,
+    pub runtime_timeshare_preempt_completion_max_ns: u64,
+    pub app_active_stale_preempt_candidates: u64,
+    pub app_active_stale_preempt_not_ready: u64,
+    pub app_active_stale_preempt_requests: u64,
+    pub app_active_stale_preempt_sent: u64,
+    pub app_active_stale_preempt_rate_limited: u64,
+    pub app_active_stale_preempt_enabled: bool,
     pub packet_active_rx_kick_enabled: bool,
     pub packet_active_rx_kick_requests: u64,
     pub packet_active_rx_kicks_sent: u64,
@@ -691,12 +806,24 @@ impl Dataplane {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(DEFAULT_PACKET_RESIDENCY_HOLD_US),
         );
-        let packet_active_rx_kick_enabled = std::env::var("FLUXION_PACKET_ACTIVE_RX_KICK")
-            .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
-            .unwrap_or(false);
-        let packet_halted_rx_kick_enabled = std::env::var("FLUXION_PACKET_HALTED_RX_KICK")
-            .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
-            .unwrap_or(false);
+        // Keep broad host interrupts off the runnable-guest dataplane. Caladan
+        // runs network progress through runtime softirq workers and scheduler
+        // watchdog/yield points; it does not use the iokernel to interrupt
+        // active application lanes for every stale packet-progress observation.
+        // These knobs remain as explicit diagnostics for race isolation only.
+        let runtime_timeshare_preempt_enabled = env_bool("FLUXION_RUNTIME_TIMESHARE_PREEMPT", true);
+        let runtime_timeshare_preempt_quantum_us = env_u64(
+            "FLUXION_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US",
+            DEFAULT_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US,
+        )
+        .max(1);
+        let runtime_timeshare_yield_generation_enabled =
+            env_bool("FLUXION_RUNTIME_TIMESHARE_YIELD_GEN", true);
+        let packet_active_stale_preempt_enabled =
+            env_bool("FLUXION_PACKET_ACTIVE_STALE_PREEMPT", false);
+        let app_active_stale_preempt_enabled = env_bool("FLUXION_APP_ACTIVE_STALE_PREEMPT", false);
+        let packet_active_rx_kick_enabled = env_bool("FLUXION_PACKET_ACTIVE_RX_KICK", false);
+        let packet_halted_rx_kick_enabled = env_bool("FLUXION_PACKET_HALTED_RX_KICK", false);
         let packet_local_tx_coalesce_target_frames = env_usize(
             "FLUXION_PACKET_LOCAL_TX_COALESCE_TARGET_FRAMES",
             DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES,
@@ -705,6 +832,12 @@ impl Dataplane {
             "FLUXION_PACKET_LOCAL_TX_COALESCE_MAX_POLLS",
             DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS,
         );
+        #[cfg(feature = "dpdk-net")]
+        let packet_external_tx_drain_bursts_per_pass = env_usize(
+            "FLUXION_PACKET_EXTERNAL_TX_DRAIN_BURSTS_PER_PASS",
+            DEFAULT_PACKET_EXTERNAL_TX_DRAIN_BURSTS_PER_PASS,
+        )
+        .clamp(1, 16);
         let mut packet_service = PacketService::default();
         packet_service
             .set_rx_kick_policy(packet_active_rx_kick_enabled, packet_halted_rx_kick_enabled);
@@ -736,6 +869,11 @@ impl Dataplane {
             net_wake_rx: config.net_wake_rx,
             pending_network_wakes: HashMap::new(),
             runtime_congestion_stats: RuntimeCongestionStats {
+                runtime_timeshare_preempt_enabled,
+                runtime_timeshare_preempt_quantum_us,
+                runtime_timeshare_yield_generation_enabled,
+                packet_active_stale_preempt_enabled,
+                app_active_stale_preempt_enabled,
                 packet_active_rx_kick_enabled,
                 packet_halted_rx_kick_enabled,
                 ..RuntimeCongestionStats::default()
@@ -746,6 +884,16 @@ impl Dataplane {
             packet_residency_enabled,
             packet_residency_hold,
             packet_lane_leases: HashMap::new(),
+            packet_active_preempt_last_tsc: HashMap::new(),
+            app_active_preempt_last_tsc: HashMap::new(),
+            runtime_timeshare_work_since_tsc: HashMap::new(),
+            runtime_timeshare_preempt_last_tsc: HashMap::new(),
+            runtime_timeshare_preempt_pending: HashMap::new(),
+            runtime_timeshare_preempt_enabled,
+            runtime_timeshare_preempt_quantum_us,
+            runtime_timeshare_yield_generation_enabled,
+            packet_active_stale_preempt_enabled,
+            app_active_stale_preempt_enabled,
             packet_active_rx_kick_enabled,
             packet_halted_rx_kick_enabled,
             runtime_timer_due_observations: 0,
@@ -768,6 +916,8 @@ impl Dataplane {
             dpdk_backend: config.dpdk_backend,
             #[cfg(feature = "dpdk-net")]
             packet_external_tx_scratch: Vec::with_capacity(DPDK_BURST),
+            #[cfg(feature = "dpdk-net")]
+            packet_external_tx_drain_bursts_per_pass,
             shutdown_requested: false,
             policy_paused: false,
             #[cfg(any(test, feature = "testing"))]
@@ -1027,6 +1177,7 @@ impl Dataplane {
             self.process_packet_service_halted_rx_kicks();
             self.process_packet_service_active_rx_kicks();
             self.process_packet_service_wake_requests();
+            self.try_fast_rewake_pending_packet_io();
             self.process_network_wake_events();
 
             // Complete or roll back asynchronous kFlux grants. Deadline grain
@@ -1072,11 +1223,11 @@ impl Dataplane {
                     // Caladan's `ias_idle_cores` bitmap maintenance
                     // (`deps/caladan/iokernel/ias.c:20`, sched.c).
                     self.rebuild_free_core_pool();
-                    // TODO: Caladan runs `sched_detect_io_for_idle_runtime`
-                    // on the fast pass when `nr_procs < PROC_STANDARD_POLL_THRESH`
-                    // (sched.c:799-806). A future patch could factor a
-                    // metrics-free signal path so `try_fast_rewake_packet_io`
-                    // can run every iter for the sparse-tenant regime.
+                    // Caladan detects I/O for idle runtimes outside the slow
+                    // metric branch (`sched.c:799-806`). The metrics-free
+                    // Packet path above handles the same sparse-tenant fast
+                    // rewake; this slow-pass path keeps metric-only parked
+                    // executor repair and counter coverage.
                     self.try_fast_rewake_packet_io(&metrics);
 
                     // Priority 2: Normal reallocation policy. Thread the
@@ -1182,19 +1333,31 @@ impl Dataplane {
             });
         }
 
-        self.packet_external_tx_scratch.clear();
-        self.packet_service
-            .drain_external_tx_into(DPDK_BURST, &mut self.packet_external_tx_scratch);
-        if self.packet_external_tx_scratch.is_empty() {
-            return;
-        }
-        let Some(dpdk) = self.dpdk_backend.as_mut() else {
-            return;
-        };
-        let sent = dpdk.tx_burst(&self.packet_external_tx_scratch);
-        if sent < self.packet_external_tx_scratch.len() {
+        // Keep this scheduler-friendly by default. Caladan drains TX overflow
+        // from runtime network kthreads; Fluxion currently drains host-facing
+        // Packet TX on the scheduler dataplane thread, so one NIC burst per fast
+        // pass avoids hiding core-allocation work behind AF_PACKET/DPDK pressure.
+        for _ in 0..self.packet_external_tx_drain_bursts_per_pass {
+            self.packet_external_tx_scratch.clear();
             self.packet_service
-                .requeue_external_tx_front(self.packet_external_tx_scratch.drain(sent..).collect());
+                .drain_external_tx_into(DPDK_BURST, &mut self.packet_external_tx_scratch);
+            if self.packet_external_tx_scratch.is_empty() {
+                return;
+            }
+            let Some(dpdk) = self.dpdk_backend.as_mut() else {
+                return;
+            };
+            let attempted = self.packet_external_tx_scratch.len();
+            let sent = dpdk.tx_burst(&self.packet_external_tx_scratch);
+            if sent < attempted {
+                self.packet_service.requeue_external_tx_front(
+                    self.packet_external_tx_scratch.drain(sent..).collect(),
+                );
+                break;
+            }
+            if attempted < DPDK_BURST {
+                break;
+            }
         }
         self.packet_external_tx_scratch.clear();
     }
@@ -2517,6 +2680,75 @@ impl Dataplane {
                 "packet_residency_hold_us".to_string(),
                 serde_json::Value::from(self.packet_residency_hold.as_micros() as u64),
             );
+            map.insert(
+                "packet_active_stale_preempt_candidates".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .packet_active_stale_preempt_candidates,
+                ),
+            );
+            map.insert(
+                "packet_active_stale_preempt_not_ready".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .packet_active_stale_preempt_not_ready,
+                ),
+            );
+            map.insert(
+                "packet_active_stale_preempt_requests".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .packet_active_stale_preempt_requests,
+                ),
+            );
+            map.insert(
+                "packet_active_stale_preempt_sent".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .packet_active_stale_preempt_sent,
+                ),
+            );
+            map.insert(
+                "packet_active_stale_preempt_rate_limited".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .packet_active_stale_preempt_rate_limited,
+                ),
+            );
+            map.insert(
+                "app_active_stale_preempt_candidates".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .app_active_stale_preempt_candidates,
+                ),
+            );
+            map.insert(
+                "app_active_stale_preempt_not_ready".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .app_active_stale_preempt_not_ready,
+                ),
+            );
+            map.insert(
+                "app_active_stale_preempt_requests".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .app_active_stale_preempt_requests,
+                ),
+            );
+            map.insert(
+                "app_active_stale_preempt_sent".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats.app_active_stale_preempt_sent,
+                ),
+            );
+            map.insert(
+                "app_active_stale_preempt_rate_limited".to_string(),
+                serde_json::Value::from(
+                    self.runtime_congestion_stats
+                        .app_active_stale_preempt_rate_limited,
+                ),
+            );
         }
         let core_policy = serde_json::to_value(self.orchestrator.policy_counters())
             .unwrap_or(serde_json::Value::Null);
@@ -2687,6 +2919,7 @@ impl Dataplane {
     fn collect_metrics(&mut self) -> Vec<VmMetrics> {
         let mut metrics = Vec::new();
         let host_now_tsc = host_tsc_now_fence();
+        self.observe_runtime_timeshare_preempt_completions(host_now_tsc);
         // Boot-transient pressure suppression. A VM
         // within its warmup grace window after status→Running is tagged
         // `is_warming_up=true`, causing `plan_reallocations` to skip elastic
@@ -2721,6 +2954,12 @@ impl Dataplane {
                 let congestion =
                     self.packet_congestion_for_vm(vm_idx, host_now_tsc, external_wake_pending);
                 metric.set_runtime_congestion(congestion);
+                if self.runtime_timeshare_preempt_enabled {
+                    self.request_app_timeshare_preempts(vm_idx, &metric, host_now_tsc);
+                }
+                if self.app_active_stale_preempt_enabled {
+                    self.request_stale_active_app_preempts(vm_idx, &metric, host_now_tsc);
+                }
                 self.observe_recent_yield(&metric);
                 metrics.push(metric);
             }
@@ -2781,6 +3020,10 @@ impl Dataplane {
         self.last_active_core_by_vcpu
             .retain(|(id, _), _| *id != vm_id);
         self.last_yield_count_by_vcpu
+            .retain(|(id, _), _| *id != vm_id);
+        self.packet_active_preempt_last_tsc
+            .retain(|(id, _), _| *id != vm_id);
+        self.app_active_preempt_last_tsc
             .retain(|(id, _), _| *id != vm_id);
     }
 
@@ -3121,6 +3364,319 @@ impl Dataplane {
         )
     }
 
+    fn stale_active_app_preempt_candidate(
+        metric: &VmMetrics,
+        vcpu: &VcpuMetrics,
+        threshold_ns: u64,
+    ) -> bool {
+        metric.priority.is_lc()
+            && matches!(vcpu.state, VcpuState::Active(_))
+            && vcpu.runqueue_depth > 0
+            && vcpu.queue_delay_ns_oldest >= threshold_ns
+    }
+
+    fn runtime_timeshare_quantum_cycles(&self) -> u64 {
+        self.runtime_timeshare_preempt_quantum_us
+            .saturating_mul(self.host_tsc_khz.get())
+            .saturating_div(1_000)
+            .max(1)
+    }
+
+    fn runtime_timeshare_quantum_ns(&self) -> u64 {
+        self.runtime_timeshare_preempt_quantum_us
+            .saturating_mul(1_000)
+            .max(1)
+    }
+
+    fn runtime_current_uthread_elapsed_ns(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        host_now_tsc: u64,
+    ) -> Option<u64> {
+        let snapshot = self.vms[vm_idx]
+            .control
+            .read_runtime_yield_lane_snapshot(vcpu_id)?;
+        if !snapshot.is_running() {
+            return None;
+        }
+        let tsc_offset = self.vms[vm_idx]
+            .vm
+            .tsc_offsets()
+            .get(vcpu_id)
+            .copied()
+            .unwrap_or(0);
+        let guest_now = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
+        let elapsed_cycles = guest_now.saturating_sub(snapshot.current_run_start_tsc);
+        Some(tsc_to_ns(elapsed_cycles, self.host_tsc_khz.get()))
+    }
+
+    fn observe_runtime_timeshare_preempt_completions(&mut self, host_now_tsc: u64) {
+        if self.runtime_timeshare_preempt_pending.is_empty() {
+            return;
+        }
+
+        let pending: Vec<_> = self
+            .runtime_timeshare_preempt_pending
+            .iter()
+            .map(|(key, value)| (*key, *value))
+            .collect();
+        for ((vm_id, vcpu_id), (requested_generation, requested_tsc)) in pending {
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
+                self.runtime_timeshare_preempt_pending
+                    .remove(&(vm_id, vcpu_id));
+                continue;
+            };
+            let Some(snapshot) = self.vms[vm_idx]
+                .control
+                .read_runtime_yield_lane_snapshot(vcpu_id)
+            else {
+                self.runtime_timeshare_preempt_pending
+                    .remove(&(vm_id, vcpu_id));
+                continue;
+            };
+            if snapshot.scheduler_generation == requested_generation {
+                continue;
+            }
+
+            self.runtime_timeshare_preempt_pending
+                .remove(&(vm_id, vcpu_id));
+            let completion_ns = self.host_tsc_delta_ns(host_now_tsc, requested_tsc);
+            self.runtime_congestion_stats
+                .runtime_timeshare_preempt_completions = self
+                .runtime_congestion_stats
+                .runtime_timeshare_preempt_completions
+                .saturating_add(1);
+            self.runtime_congestion_stats
+                .runtime_timeshare_preempt_completion_sum_ns = self
+                .runtime_congestion_stats
+                .runtime_timeshare_preempt_completion_sum_ns
+                .saturating_add(completion_ns);
+            self.runtime_congestion_stats
+                .runtime_timeshare_preempt_completion_max_ns = self
+                .runtime_congestion_stats
+                .runtime_timeshare_preempt_completion_max_ns
+                .max(completion_ns);
+        }
+    }
+
+    fn request_runtime_timeshare_preempt(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        host_now_tsc: u64,
+    ) {
+        if !self.runtime_timeshare_preempt_enabled {
+            return;
+        }
+
+        self.runtime_congestion_stats
+            .runtime_timeshare_preempt_candidates = self
+            .runtime_congestion_stats
+            .runtime_timeshare_preempt_candidates
+            .saturating_add(1);
+
+        if !Self::active_preempt_ready(&self.vms[vm_idx], vcpu_id) {
+            self.runtime_congestion_stats
+                .runtime_timeshare_preempt_not_ready = self
+                .runtime_congestion_stats
+                .runtime_timeshare_preempt_not_ready
+                .saturating_add(1);
+            return;
+        }
+
+        let key = (self.vms[vm_idx].id, vcpu_id);
+        let quantum_cycles = self.runtime_timeshare_quantum_cycles();
+        if let Some(elapsed_ns) =
+            self.runtime_current_uthread_elapsed_ns(vm_idx, vcpu_id, host_now_tsc)
+        {
+            if elapsed_ns < self.runtime_timeshare_quantum_ns() {
+                self.runtime_congestion_stats
+                    .runtime_timeshare_preempt_rate_limited = self
+                    .runtime_congestion_stats
+                    .runtime_timeshare_preempt_rate_limited
+                    .saturating_add(1);
+                return;
+            }
+        } else if self.runtime_timeshare_yield_generation_enabled {
+            self.runtime_congestion_stats
+                .runtime_timeshare_preempt_not_ready = self
+                .runtime_congestion_stats
+                .runtime_timeshare_preempt_not_ready
+                .saturating_add(1);
+            return;
+        } else {
+            let since = *self
+                .runtime_timeshare_work_since_tsc
+                .entry(key)
+                .or_insert(host_now_tsc);
+            if host_now_tsc.saturating_sub(since) < quantum_cycles {
+                self.runtime_congestion_stats
+                    .runtime_timeshare_preempt_rate_limited = self
+                    .runtime_congestion_stats
+                    .runtime_timeshare_preempt_rate_limited
+                    .saturating_add(1);
+                return;
+            }
+        }
+
+        self.runtime_congestion_stats
+            .runtime_timeshare_preempt_requests = self
+            .runtime_congestion_stats
+            .runtime_timeshare_preempt_requests
+            .saturating_add(1);
+        let requested_generation = if self.runtime_timeshare_yield_generation_enabled {
+            self.vms[vm_idx]
+                .control
+                .read_runtime_yield_lane_snapshot(vcpu_id)
+                .map(|snapshot| snapshot.scheduler_generation)
+        } else {
+            None
+        };
+        if !self.runtime_timeshare_yield_generation_enabled
+            && self
+                .runtime_timeshare_preempt_last_tsc
+                .get(&key)
+                .is_some_and(|last| host_now_tsc.saturating_sub(*last) < quantum_cycles)
+        {
+            self.runtime_congestion_stats
+                .runtime_timeshare_preempt_rate_limited = self
+                .runtime_congestion_stats
+                .runtime_timeshare_preempt_rate_limited
+                .saturating_add(1);
+            return;
+        }
+
+        if self.runtime_timeshare_yield_generation_enabled {
+            match self.vms[vm_idx].control.request_runtime_yield(vcpu_id) {
+                Some(true) | None => {}
+                Some(false) => {
+                    self.runtime_congestion_stats
+                        .runtime_timeshare_preempt_outstanding = self
+                        .runtime_congestion_stats
+                        .runtime_timeshare_preempt_outstanding
+                        .saturating_add(1);
+                    return;
+                }
+            }
+        }
+
+        if self.vms[vm_idx].request_forced_preempt(vcpu_id) {
+            self.runtime_timeshare_work_since_tsc
+                .insert(key, host_now_tsc);
+            self.runtime_timeshare_preempt_last_tsc
+                .insert(key, host_now_tsc);
+            if let Some(generation) = requested_generation {
+                self.runtime_timeshare_preempt_pending
+                    .insert(key, (generation, host_now_tsc));
+            }
+            self.runtime_congestion_stats.runtime_timeshare_preempt_sent = self
+                .runtime_congestion_stats
+                .runtime_timeshare_preempt_sent
+                .saturating_add(1);
+        }
+    }
+
+    fn request_app_timeshare_preempts(
+        &mut self,
+        vm_idx: usize,
+        metric: &VmMetrics,
+        host_now_tsc: u64,
+    ) {
+        if !metric.priority.is_lc() {
+            return;
+        }
+        for vcpu in &metric.vcpus {
+            if matches!(vcpu.state, VcpuState::Active(_)) && vcpu.runqueue_depth > 0 {
+                self.request_runtime_timeshare_preempt(vm_idx, vcpu.vcpu_id, host_now_tsc);
+            }
+        }
+    }
+
+    fn request_packet_timeshare_preempts(
+        &mut self,
+        vm_idx: usize,
+        active_lane_mask: u64,
+        host_now_tsc: u64,
+    ) {
+        let mut mask = active_lane_mask;
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if lane < self.vms[vm_idx].control.num_vcpus() {
+                self.request_runtime_timeshare_preempt(vm_idx, lane, host_now_tsc);
+            }
+        }
+    }
+
+    fn request_stale_active_app_preempts(
+        &mut self,
+        vm_idx: usize,
+        metric: &VmMetrics,
+        host_now_tsc: u64,
+    ) {
+        if !self.app_active_stale_preempt_enabled {
+            return;
+        }
+        if !metric.priority.is_lc() {
+            return;
+        }
+
+        let threshold = APP_ACTIVE_STALE_PREEMPT_THRESHOLD_NS
+            .max(self.orchestrator.config().queue_delay_grant_threshold_ns);
+        let cooldown_cycles = APP_ACTIVE_STALE_PREEMPT_COOLDOWN_US
+            .saturating_mul(self.host_tsc_khz.get())
+            .saturating_div(1_000)
+            .max(1);
+        let vm_id = self.vms[vm_idx].id;
+
+        for vcpu in &metric.vcpus {
+            if !Self::stale_active_app_preempt_candidate(metric, vcpu, threshold) {
+                continue;
+            }
+            self.runtime_congestion_stats
+                .app_active_stale_preempt_candidates = self
+                .runtime_congestion_stats
+                .app_active_stale_preempt_candidates
+                .saturating_add(1);
+            if !Self::active_preempt_ready(&self.vms[vm_idx], vcpu.vcpu_id) {
+                self.runtime_congestion_stats
+                    .app_active_stale_preempt_not_ready = self
+                    .runtime_congestion_stats
+                    .app_active_stale_preempt_not_ready
+                    .saturating_add(1);
+                continue;
+            }
+
+            self.runtime_congestion_stats
+                .app_active_stale_preempt_requests = self
+                .runtime_congestion_stats
+                .app_active_stale_preempt_requests
+                .saturating_add(1);
+            let key = (vm_id, vcpu.vcpu_id);
+            if self
+                .app_active_preempt_last_tsc
+                .get(&key)
+                .is_some_and(|last| host_now_tsc.saturating_sub(*last) < cooldown_cycles)
+            {
+                self.runtime_congestion_stats
+                    .app_active_stale_preempt_rate_limited = self
+                    .runtime_congestion_stats
+                    .app_active_stale_preempt_rate_limited
+                    .saturating_add(1);
+                continue;
+            }
+
+            if self.vms[vm_idx].request_forced_preempt(vcpu.vcpu_id) {
+                self.app_active_preempt_last_tsc.insert(key, host_now_tsc);
+                self.runtime_congestion_stats.app_active_stale_preempt_sent = self
+                    .runtime_congestion_stats
+                    .app_active_stale_preempt_sent
+                    .saturating_add(1);
+            }
+        }
+    }
+
     fn visible_packet_lane_mask(lane_count: usize) -> u64 {
         if lane_count >= 64 {
             u64::MAX
@@ -3129,6 +3685,131 @@ impl Dataplane {
         } else {
             (1u64 << lane_count) - 1
         }
+    }
+
+    fn packet_progress_owner_mask(
+        lane_count: usize,
+        executor_lane_mask: u64,
+        logical_lane_mask: u64,
+    ) -> u64 {
+        let visible_mask = Self::visible_packet_lane_mask(lane_count);
+        let mut owner_mask = 0u64;
+        let mut mask = logical_lane_mask & visible_mask;
+        while mask != 0 {
+            let logical_lane = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let owner = packet_progress_owner_for_logical_lane(
+                lane_count,
+                executor_lane_mask & visible_mask,
+                logical_lane,
+            );
+            if owner < 64 {
+                owner_mask |= 1u64 << owner;
+            }
+        }
+        owner_mask
+    }
+
+    fn packet_parallel_lane_demand_mask(
+        lane_count: usize,
+        executor_lane_mask: u64,
+        logical_lane_mask: u64,
+    ) -> u64 {
+        let visible_mask = Self::visible_packet_lane_mask(lane_count);
+        let executor_lane_mask = executor_lane_mask & visible_mask;
+        let logical_lane_mask = logical_lane_mask & visible_mask;
+        if logical_lane_mask.count_ones() <= executor_lane_mask.count_ones() {
+            return 0;
+        }
+        logical_lane_mask & !executor_lane_mask
+    }
+
+    fn request_stale_active_packet_preempts(
+        &mut self,
+        vm_idx: usize,
+        active_rx_mask: u64,
+        packet_rx_delay_ns: u64,
+        host_now_tsc: u64,
+    ) {
+        if !self.packet_active_stale_preempt_enabled {
+            return;
+        }
+        let threshold = PACKET_ACTIVE_STALE_PREEMPT_THRESHOLD_NS
+            .max(self.orchestrator.config().queue_delay_grant_threshold_ns);
+        if active_rx_mask == 0 || packet_rx_delay_ns < threshold {
+            return;
+        }
+
+        let cooldown_cycles = PACKET_ACTIVE_STALE_PREEMPT_COOLDOWN_US
+            .saturating_mul(self.host_tsc_khz.get())
+            .saturating_div(1_000)
+            .max(1);
+        let vm_id = self.vms[vm_idx].id;
+        let mut mask = active_rx_mask;
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if lane >= self.vms[vm_idx].control.num_vcpus() {
+                continue;
+            }
+            self.runtime_congestion_stats
+                .packet_active_stale_preempt_candidates = self
+                .runtime_congestion_stats
+                .packet_active_stale_preempt_candidates
+                .saturating_add(1);
+            if !Self::packet_active_preempt_ready(&self.vms[vm_idx], lane) {
+                self.runtime_congestion_stats
+                    .packet_active_stale_preempt_not_ready = self
+                    .runtime_congestion_stats
+                    .packet_active_stale_preempt_not_ready
+                    .saturating_add(1);
+                continue;
+            }
+
+            self.runtime_congestion_stats
+                .packet_active_stale_preempt_requests = self
+                .runtime_congestion_stats
+                .packet_active_stale_preempt_requests
+                .saturating_add(1);
+            let key = (vm_id, lane);
+            if self
+                .packet_active_preempt_last_tsc
+                .get(&key)
+                .is_some_and(|last| host_now_tsc.saturating_sub(*last) < cooldown_cycles)
+            {
+                self.runtime_congestion_stats
+                    .packet_active_stale_preempt_rate_limited = self
+                    .runtime_congestion_stats
+                    .packet_active_stale_preempt_rate_limited
+                    .saturating_add(1);
+                continue;
+            }
+
+            if self.vms[vm_idx].request_forced_preempt(lane) {
+                self.packet_active_preempt_last_tsc
+                    .insert(key, host_now_tsc);
+                self.runtime_congestion_stats
+                    .packet_active_stale_preempt_sent = self
+                    .runtime_congestion_stats
+                    .packet_active_stale_preempt_sent
+                    .saturating_add(1);
+                self.runtime_congestion_stats
+                    .active_suppressed_wake_stale_clears = self
+                    .runtime_congestion_stats
+                    .active_suppressed_wake_stale_clears
+                    .saturating_add(1);
+            }
+        }
+    }
+
+    fn active_preempt_ready(vm: &ManagedVm, vcpu_id: usize) -> bool {
+        matches!(vm.control.vcpu_state(vcpu_id), VcpuState::Active(_))
+            && vm.control.check_status(vcpu_id) == ControlStatus::Running
+            && vm.control.check_command(vcpu_id) == ControlCommand::None
+    }
+
+    fn packet_active_preempt_ready(vm: &ManagedVm, vcpu_id: usize) -> bool {
+        Self::active_preempt_ready(vm, vcpu_id)
     }
 
     fn packet_runtime_timer_delay_ns(&self, vm_idx: usize, host_now_tsc: u64) -> u64 {
@@ -3160,12 +3841,14 @@ impl Dataplane {
     #[allow(clippy::too_many_arguments)]
     fn congestion_from_packet_snapshot(
         &mut self,
+        vm_idx: usize,
         pressure: PacketQueuePressureSnapshot,
         rx_waiters: u32,
         tx_waiters: u32,
         timer_delay_ns: u64,
         external_wake_pending: bool,
-        active_or_pending_lane_mask: u64,
+        active_lane_mask: u64,
+        pending_lane_mask: u64,
         timer_lane: Option<usize>,
         host_now_tsc: u64,
     ) -> RuntimeCongestionSignal {
@@ -3215,20 +3898,66 @@ impl Dataplane {
         }
 
         let visible_mask = Self::visible_packet_lane_mask(pressure.lane_count);
+        let executor_lane_mask = (active_lane_mask | pending_lane_mask) & visible_mask;
+        let rx_executor_lane_mask = Self::packet_progress_owner_mask(
+            pressure.lane_count,
+            executor_lane_mask,
+            pressure.rx_busy_lane_mask,
+        );
         let mut parked_executor_busy_lane_mask = 0u64;
-        let active_rx_mask =
-            pressure.rx_busy_lane_mask & visible_mask & active_or_pending_lane_mask;
+        let active_rx_mask = rx_executor_lane_mask & executor_lane_mask;
         if active_rx_mask != 0 {
             self.runtime_congestion_stats
                 .packet_parked_executor_busy_lane_active_suppressed = self
                 .runtime_congestion_stats
                 .packet_parked_executor_busy_lane_active_suppressed
                 .saturating_add(1);
+            if self.runtime_timeshare_preempt_enabled && signal.packet_rx_delay_ns > 0 {
+                self.request_packet_timeshare_preempts(
+                    vm_idx,
+                    active_rx_mask & active_lane_mask,
+                    host_now_tsc,
+                );
+            }
+            if self.packet_active_stale_preempt_enabled {
+                self.request_stale_active_packet_preempts(
+                    vm_idx,
+                    active_rx_mask & active_lane_mask,
+                    signal.packet_rx_delay_ns,
+                    host_now_tsc,
+                );
+            }
         }
-        let inactive_rx_mask =
-            pressure.rx_busy_lane_mask & visible_mask & !active_or_pending_lane_mask;
+        let inactive_rx_mask = rx_executor_lane_mask & !executor_lane_mask & visible_mask;
         if inactive_rx_mask != 0 {
             parked_executor_busy_lane_mask |= inactive_rx_mask;
+            let delay = self.parked_packet_lane_delay_ns(signal.packet_rx_delay_ns);
+            signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, delay);
+            self.runtime_congestion_stats
+                .packet_inactive_lane_observations = self
+                .runtime_congestion_stats
+                .packet_inactive_lane_observations
+                .saturating_add(1);
+            self.runtime_congestion_stats
+                .packet_inactive_rx_observations = self
+                .runtime_congestion_stats
+                .packet_inactive_rx_observations
+                .saturating_add(1);
+        }
+
+        let parallel_rx_mask = Self::packet_parallel_lane_demand_mask(
+            pressure.lane_count,
+            executor_lane_mask,
+            pressure.rx_busy_lane_mask,
+        ) & !parked_executor_busy_lane_mask;
+        if parallel_rx_mask != 0 {
+            // Liveness can remap an inactive logical RX lane onto an already
+            // active executor, but that remap must not hide parallelism demand.
+            // Caladan's iokernel tracks pending runtime work separately from
+            // core ownership; mirror that by asking the policy to wake/harvest
+            // toward busy Packet lanes when the active executor set is smaller
+            // than the busy RX lane set.
+            parked_executor_busy_lane_mask |= parallel_rx_mask;
             let delay = self.parked_packet_lane_delay_ns(signal.packet_rx_delay_ns);
             signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, delay);
             self.runtime_congestion_stats
@@ -3246,7 +3975,7 @@ impl Dataplane {
         if let Some(lane) = timer_lane.filter(|lane| *lane < 64) {
             let lane_bit = 1u64 << lane;
             if timer_delay_ns > 0 {
-                if active_or_pending_lane_mask & lane_bit == 0 {
+                if executor_lane_mask & lane_bit == 0 {
                     parked_executor_busy_lane_mask |= lane_bit;
                     let delay = self.parked_packet_lane_delay_ns(timer_delay_ns);
                     signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, delay);
@@ -3269,13 +3998,10 @@ impl Dataplane {
                 }
             }
 
-            if tx_waiters > 0
-                && pressure.tx_occupancy > 0
-                && active_or_pending_lane_mask & lane_bit == 0
-            {
+            if tx_waiters > 0 && pressure.tx_occupancy > 0 && executor_lane_mask & lane_bit == 0 {
                 parked_executor_busy_lane_mask |= lane_bit;
             }
-            if external_wake_pending && active_or_pending_lane_mask & lane_bit == 0 {
+            if external_wake_pending && executor_lane_mask & lane_bit == 0 {
                 parked_executor_busy_lane_mask |= lane_bit;
             }
         }
@@ -3375,7 +4101,6 @@ impl Dataplane {
         let pressure = pressure.unwrap_or_default();
         let (active_lane_mask, pending_lane_mask, _) =
             Self::vm_packet_progress_lane_masks(&self.vms[vm_idx]);
-        let active_or_pending_lane_mask = active_lane_mask | pending_lane_mask;
         let timer_lane = self.preferred_packet_progress_lane(vm_idx);
         if pressure.rx_occupancy > 0
             || pressure.tx_occupancy > 0
@@ -3388,12 +4113,14 @@ impl Dataplane {
             );
         }
         self.congestion_from_packet_snapshot(
+            vm_idx,
             pressure,
             rx_waiters,
             tx_waiters,
             timer_delay_ns,
             external_wake_pending,
-            active_or_pending_lane_mask,
+            active_lane_mask,
+            pending_lane_mask,
             timer_lane,
             host_now_tsc,
         )
@@ -3434,6 +4161,145 @@ impl Dataplane {
                     },
                 );
             }
+        }
+    }
+
+    fn fast_rewake_core_available(
+        &self,
+        vm_idx: usize,
+        core_id: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        if !self.vms[vm_idx].allows_core(core_id)
+            || self
+                .pending_donor_restores
+                .iter()
+                .any(|pending| pending.preferred_core == core_id)
+            || self
+                .pending_kflux_grants
+                .iter()
+                .any(|grant| grant.core_id == core_id)
+            || self.core_in_kflux_backoff_at(core_id, now)
+            || !self.kflux_core_slot_is_idle(core_id)
+        {
+            return false;
+        }
+
+        !self
+            .vms
+            .iter()
+            .filter(|vm| vm.retains_assigned_cores())
+            .any(|vm| {
+                (0..vm.control.num_vcpus())
+                    .any(|vcpu_id| vm.control.core_assignment(vcpu_id) == Some(core_id))
+            })
+    }
+
+    fn packet_fast_rewake_candidate(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<(VmId, usize, RecentYield)> {
+        self.recent_yields
+            .iter()
+            .find_map(|((vm_id, lane), recent)| {
+                let lease_active = self
+                    .packet_lane_leases
+                    .get(&(*vm_id, *lane))
+                    .is_some_and(|expires_at| *expires_at > now);
+                let pending_wake = self
+                    .pending_network_wakes
+                    .contains_key(&(*vm_id, Some(*lane)))
+                    || self.pending_network_wakes.contains_key(&(*vm_id, None));
+                (lease_active || pending_wake).then_some((*vm_id, *lane, *recent))
+            })
+    }
+
+    fn has_packet_fast_rewake_work(&self, now: std::time::Instant) -> bool {
+        !self.pending_network_wakes.is_empty()
+            || self
+                .packet_lane_leases
+                .values()
+                .any(|expires_at| *expires_at > now)
+    }
+
+    #[doc(hidden)]
+    pub fn try_fast_rewake_pending_packet_io(&mut self) {
+        let now = std::time::Instant::now();
+        let rewake_window = self.packet_residency_window();
+        self.recent_yields
+            .retain(|_, recent| now.duration_since(recent.observed_at) <= rewake_window);
+        self.prune_packet_lane_leases();
+
+        if self.recent_yields.is_empty() || !self.has_packet_fast_rewake_work(now) {
+            return;
+        }
+
+        let Some((vm_id, lane, recent)) = self.packet_fast_rewake_candidate(now) else {
+            return;
+        };
+
+        self.runtime_congestion_stats.fast_rewake_eligible = self
+            .runtime_congestion_stats
+            .fast_rewake_eligible
+            .saturating_add(1);
+
+        let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
+            self.recent_yields.remove(&(vm_id, lane));
+            self.packet_lane_leases.remove(&(vm_id, lane));
+            self.runtime_congestion_stats.packet_lane_lease_active =
+                self.packet_lane_leases.len() as u64;
+            return;
+        };
+
+        if self.vms[vm_idx].status == VmStatus::Faulted
+            || self.vm_has_pending_restore(vm_id)
+            || recent.vcpu_id >= self.vms[vm_idx].control.num_vcpus()
+            || !self.vms[vm_idx]
+                .control
+                .vcpu_state(recent.vcpu_id)
+                .needs_explicit_wake()
+        {
+            return;
+        }
+
+        if !self.fast_rewake_core_available(vm_idx, recent.core_id, now) {
+            self.runtime_congestion_stats.fast_rewake_missed_core_busy = self
+                .runtime_congestion_stats
+                .fast_rewake_missed_core_busy
+                .saturating_add(1);
+            return;
+        }
+
+        // Caladan rewakes the yielded kthread on its last core. Refresh the
+        // local pool edge here so this fast path is not gated by the slow
+        // `rebuild_free_core_pool` pass.
+        self.orchestrator.return_core_to_pool(recent.core_id);
+        if !self
+            .orchestrator
+            .try_take_specific_core_from_pool(recent.core_id)
+        {
+            self.runtime_congestion_stats.fast_rewake_missed_core_busy = self
+                .runtime_congestion_stats
+                .fast_rewake_missed_core_busy
+                .saturating_add(1);
+            return;
+        }
+
+        if self.wake_vcpu(vm_idx, recent.vcpu_id, recent.core_id) {
+            self.orchestrator
+                .record_allocation(vm_id, recent.vcpu_id, recent.core_id);
+            self.remove_pending_network_wake_key(vm_id, Some(lane));
+            self.remove_pending_network_wake_key(vm_id, None);
+            self.recent_yields.remove(&(vm_id, lane));
+            self.packet_lane_leases.remove(&(vm_id, lane));
+            self.runtime_congestion_stats.packet_lane_lease_active =
+                self.packet_lane_leases.len() as u64;
+            self.runtime_congestion_stats.fast_rewake_taken = self
+                .runtime_congestion_stats
+                .fast_rewake_taken
+                .saturating_add(1);
+        } else {
+            self.orchestrator.return_core_to_pool(recent.core_id);
         }
     }
 
@@ -3970,9 +4836,28 @@ impl Dataplane {
                 self.emit_harvest_failure(&harvest_ctx, "kflux_staged_wake_incomplete");
                 return;
             }
-            self.vms[recipient_idx]
+            if !self.vms[recipient_idx]
                 .control
-                .complete_backend_wake(decision.recipient_vcpu);
+                .complete_backend_grant_on_core(decision.recipient_vcpu, decision.core_id)
+            {
+                warn!(
+                    recipient_vm = decision.recipient_vm,
+                    recipient_vcpu = decision.recipient_vcpu,
+                    core_id = decision.core_id,
+                    state = ?self.vms[recipient_idx]
+                        .control
+                        .vcpu_state(decision.recipient_vcpu),
+                    "kFlux staged wake completed but host state could not be reconciled"
+                );
+                self.emit_harvest_failure(&harvest_ctx, "kflux_grant_reconcile_failed");
+                return;
+            }
+            self.nudge_vcpu_after_wake(recipient_idx, decision.recipient_vcpu, staged_previous);
+            self.orchestrator.record_allocation(
+                decision.recipient_vm,
+                decision.recipient_vcpu,
+                decision.core_id,
+            );
             self.vms[recipient_idx].mark_scheduler_admitted();
         } else {
             // ── Affinity fallback: no shm to pre-stage ──
@@ -4859,7 +5744,7 @@ impl Dataplane {
         if self.actuate_staged_wake(vm_idx, vcpu_id, core_id, previous) {
             if self.kflux.is_none() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
-                self.interrupt_vcpu(vm_idx, vcpu_id);
+                self.nudge_vcpu_after_wake(vm_idx, vcpu_id, previous);
             }
             // Scheduler-owned boot admission is established when the first
             // wake is successfully staged. In the kFlux path, the guest can run
@@ -5022,6 +5907,19 @@ impl Dataplane {
         };
 
         self.set_tid_affinity_to_core(tid, core_id)
+    }
+
+    fn nudge_vcpu_after_wake(&self, vm_idx: usize, vcpu_id: usize, previous: VcpuState) {
+        // A host SIGUSR1 only breaks the owner thread out of KVM_RUN; it does
+        // not make a guest that voluntarily reached HLT execute again. When
+        // an explicit Yield/Park wake completes, pair the host nudge with the
+        // same guest-visible forced-preempt vector used by park preemption so
+        // the guest scheduler consumes the pending Activate command promptly.
+        if previous.needs_explicit_wake() && self.vms[vm_idx].request_forced_preempt(vcpu_id) {
+            return;
+        }
+
+        self.interrupt_vcpu(vm_idx, vcpu_id);
     }
 
     fn interrupt_vcpu(&self, vm_idx: usize, vcpu_id: usize) {
@@ -5194,10 +6092,26 @@ impl Dataplane {
 
             match self.vms[vm_idx].kflux_grant_state(pending.command) {
                 KfluxGrantState::Complete => {
-                    self.vms[vm_idx]
+                    if self.vms[vm_idx]
                         .control
-                        .complete_backend_wake(pending.vcpu_id);
-                    self.vms[vm_idx].mark_scheduler_admitted();
+                        .complete_backend_grant_on_core(pending.vcpu_id, pending.core_id)
+                    {
+                        self.orchestrator.record_allocation(
+                            pending.vm_id,
+                            pending.vcpu_id,
+                            pending.core_id,
+                        );
+                        self.nudge_vcpu_after_wake(vm_idx, pending.vcpu_id, pending.previous_state);
+                        self.vms[vm_idx].mark_scheduler_admitted();
+                    } else {
+                        warn!(
+                            vm_id = pending.vm_id,
+                            vcpu_id = pending.vcpu_id,
+                            core_id = pending.core_id,
+                            state = ?self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
+                            "kFlux grant completed but host state could not be reconciled"
+                        );
+                    }
                     self.pending_kflux_grants.remove(idx);
                 }
                 KfluxGrantState::Pending if now < pending.deadline => {
@@ -5528,6 +6442,15 @@ mod tests {
         assert!(err.contains("max_cores"), "{err}");
     }
 
+    #[test]
+    fn parse_env_bool_enabled_accepts_falsey_overrides() {
+        assert!(!parse_env_bool_enabled("0"));
+        assert!(!parse_env_bool_enabled("false"));
+        assert!(!parse_env_bool_enabled("FALSE"));
+        assert!(parse_env_bool_enabled("1"));
+        assert!(parse_env_bool_enabled("true"));
+    }
+
     fn packet_vm_fixture(num_vcpus: usize) -> PacketVmFixture {
         let mut memory = AlignedMemory::new(0x20_0000);
         let mut config = VmConfig {
@@ -5572,5 +6495,123 @@ mod tests {
             0
         );
         assert!(!Dataplane::vm_has_packet_progress_executor(&fixture.vm));
+    }
+
+    #[test]
+    fn packet_progress_owner_mask_remaps_logical_lanes_to_executors() {
+        assert_eq!(
+            Dataplane::packet_progress_owner_mask(4, 0b0101, 0b0010),
+            0b0001
+        );
+        assert_eq!(
+            Dataplane::packet_progress_owner_mask(4, 0b0101, 0b1000),
+            0b0100
+        );
+        assert_eq!(
+            Dataplane::packet_progress_owner_mask(4, 0b0101, 0b1010),
+            0b0101
+        );
+        assert_eq!(Dataplane::packet_progress_owner_mask(4, 0, 0b1000), 0b1000);
+    }
+
+    #[test]
+    fn packet_parallel_lane_demand_preserves_busy_inactive_lanes() {
+        assert_eq!(
+            Dataplane::packet_parallel_lane_demand_mask(8, 0b0001_1111, 0b1111_1111),
+            0b1110_0000
+        );
+        assert_eq!(
+            Dataplane::packet_parallel_lane_demand_mask(8, 0b0000_1111, 0b1100_0000),
+            0,
+            "active executors already outnumber busy logical lanes"
+        );
+        assert_eq!(
+            Dataplane::packet_parallel_lane_demand_mask(4, 0b0001, 0b1_1110),
+            0b1110,
+            "lane_count must cap the visible Packet lane space"
+        );
+    }
+
+    #[test]
+    fn packet_active_preempt_requires_guest_running_after_activate() {
+        let fixture = packet_vm_fixture(1);
+
+        fixture.vm.control.wake_on_core(0, 5).expect("stage wake");
+        assert!(
+            fixture.vm.control.complete_backend_wake(0),
+            "backend grant moves host state to Active before the guest consumes Activate"
+        );
+        assert_eq!(fixture.vm.control.vcpu_state(0), VcpuState::Active(5));
+        assert_eq!(
+            fixture.vm.control.check_command(0),
+            ControlCommand::Activate
+        );
+        assert!(
+            !Dataplane::packet_active_preempt_ready(&fixture.vm, 0),
+            "forced preempt must not be injected before FluxOS has installed per-vCPU runtime state"
+        );
+
+        fixture
+            .vm
+            .control
+            .handle_guest_status(0, ControlStatus::Running)
+            .expect("guest running should consume Activate");
+        unsafe {
+            std::ptr::write_volatile(
+                fixture
+                    ._memory
+                    .ptr
+                    .add(hyperflux_common::CONTROL_PLANE_BASE as usize + 1),
+                ControlStatus::Running as u8,
+            );
+        }
+
+        assert_eq!(fixture.vm.control.check_command(0), ControlCommand::None);
+        assert!(Dataplane::packet_active_preempt_ready(&fixture.vm, 0));
+    }
+
+    #[test]
+    fn stale_active_app_preempt_candidate_requires_lc_active_queue_pressure() {
+        let scheduling = VmSchedulingConfig {
+            guaranteed_cores: 1,
+        };
+        let pressured = VcpuMetrics {
+            vcpu_id: 0,
+            state: VcpuState::Active(4),
+            core_id: Some(4),
+            runqueue_depth: 1,
+            queue_delay_ns: 0,
+            inactive_queue_delay_ns: 0,
+            yield_count: 0,
+            steal_count: 0,
+            queue_delay_ns_oldest: 75_000,
+        };
+        let lc_metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            scheduling,
+            1,
+            vec![pressured.clone()],
+        );
+        assert!(Dataplane::stale_active_app_preempt_candidate(
+            &lc_metric, &pressured, 50_000
+        ));
+
+        let be_metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::BestEffort,
+            scheduling,
+            1,
+            vec![pressured.clone()],
+        );
+        assert!(!Dataplane::stale_active_app_preempt_candidate(
+            &be_metric, &pressured, 50_000
+        ));
+
+        let mut idle = pressured;
+        idle.runqueue_depth = 0;
+        assert!(!Dataplane::stale_active_app_preempt_candidate(
+            &lc_metric, &idle, 50_000
+        ));
     }
 }

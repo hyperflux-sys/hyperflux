@@ -14,6 +14,7 @@ SOCKET_DIR=""
 FLUXION_PID=""
 VM_ID=""
 PACKET_LINKS_CREATED=0
+TCPDUMP_PID=""
 
 note() {
   echo "${LOG_PREFIX} $*" >&2
@@ -86,8 +87,26 @@ stop_fluxion() {
   FLUXION_PID=""
 }
 
+stop_tcpdump() {
+  local pid="${TCPDUMP_PID}"
+  [[ -n "${pid}" ]] || return 0
+  sudo -n kill -INT "${pid}" >/dev/null 2>&1 || sudo kill -INT "${pid}" >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5; do
+    if ! pid_exists "${pid}"; then
+      break
+    fi
+    sleep 0.2
+  done
+  if pid_exists "${pid}"; then
+    kill_pid "${pid}"
+  fi
+  wait "${pid}" 2>/dev/null || true
+  TCPDUMP_PID=""
+}
+
 cleanup() {
   local rc=$?
+  stop_tcpdump
   if [[ -n "${VM_ID}" ]]; then
     "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" destroy --vm "${VM_ID}" >/dev/null 2>&1 || true
   fi
@@ -130,6 +149,8 @@ FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
 FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
 FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
 HOST_AFFINITY_CORES="${HOST_AFFINITY_CORES:-}"
+WEBSERVER_CAPTURE_SERIAL="${WEBSERVER_CAPTURE_SERIAL:-0}"
+WEBSERVER_TCPDUMP="${WEBSERVER_TCPDUMP:-0}"
 
 mkdir -p "${OUT_ROOT}"
 
@@ -230,8 +251,14 @@ for fluxion_var in \
   HF_DISABLE_WARM_POOL \
   FLUXION_PACKET_RESIDENCY \
   FLUXION_PACKET_RESIDENCY_HOLD_US \
+  FLUXION_RUNTIME_TIMESHARE_PREEMPT \
+  FLUXION_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US \
+  FLUXION_RUNTIME_TIMESHARE_YIELD_GEN \
+  FLUXION_PACKET_ACTIVE_STALE_PREEMPT \
+  FLUXION_APP_ACTIVE_STALE_PREEMPT \
   FLUXION_PACKET_ACTIVE_RX_KICK \
   FLUXION_PACKET_HALTED_RX_KICK \
+  FLUXION_PACKET_EXTERNAL_TX_DRAIN_BURSTS_PER_PASS \
   FLUXION_PACKET_SAME_CORE_RESUME \
   FLUXION_POLL_US \
   FLUXION_GRANT_THRESHOLD_NS \
@@ -309,6 +336,15 @@ VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n 's/.*VM \([0-9][0-9]*\) created.
 [[ "${VM_ID}" =~ ^[0-9]+$ ]] || die "could not parse VM id from hf-ctl run output; see ${OUT_ROOT}/hf-ctl-run.log"
 
 note "running wrk2 driver against ${DRIVER_ADDR}"
+if [[ "${WEBSERVER_TCPDUMP}" != "0" && "${WEBSERVER_TCPDUMP,,}" != "false" ]]; then
+  command -v tcpdump >/dev/null || die "tcpdump is required when WEBSERVER_TCPDUMP=${WEBSERVER_TCPDUMP}"
+  note "capturing host-side Packet traffic on ${PACKET_HOST_IFACE}"
+  run_root tcpdump -i "${PACKET_HOST_IFACE}" -s 192 -w "${OUT_ROOT}/packet-host.pcap" \
+    "tcp and host 10.77.0.40 and port 8080" \
+    >"${OUT_ROOT}/tcpdump.stdout" 2>"${OUT_ROOT}/tcpdump.stderr" &
+  TCPDUMP_PID=$!
+  sleep 0.2
+fi
 driver_cmd=(
   "${REPO_ROOT}/eval/webserver/target/release/webserver-wrk2-driver"
   --addr "${DRIVER_ADDR}"
@@ -329,9 +365,15 @@ if [[ -n "${HOST_AFFINITY_CORES}" ]]; then
 else
   "${driver_cmd[@]}" || driver_status=$?
 fi
+stop_tcpdump
 
 "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
   metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-metrics.json" 2>"${OUT_ROOT}/hf-ctl-metrics.err" || true
+if [[ "${WEBSERVER_CAPTURE_SERIAL}" != "0" && "${WEBSERVER_CAPTURE_SERIAL,,}" != "false" ]]; then
+  "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
+    serial-output --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-serial.json" 2>"${OUT_ROOT}/hf-ctl-serial.err" \
+    || true
+fi
 "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
   info >"${OUT_ROOT}/hf-ctl-info.json" 2>"${OUT_ROOT}/hf-ctl-info.err" || true
 

@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +10,10 @@ use webserver_common::DEFAULT_PORT;
 
 use super::{Workload, WorkloadContext, WorkloadError};
 use crate::config::{LoadShape, VmConfig, WebserverEndpoint, WorkloadKind};
+
+const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_READY_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(100);
+const SERVER_READY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 pub struct WebserverWorkload {
     endpoint: WebserverEndpoint,
@@ -93,6 +98,7 @@ impl Workload for WebserverWorkload {
         }
 
         let cfg = self.driver_config(ctx);
+        wait_for_server_ready(&cfg.addr)?;
         if self.warmup_seconds > 0 {
             let warmup = self.warmup_config(&cfg, ctx);
             run_wrk2(&warmup).map_err(WorkloadError::Other)?;
@@ -114,6 +120,33 @@ impl Workload for WebserverWorkload {
         );
         Ok(())
     }
+}
+
+fn wait_for_server_ready(addr: &str) -> Result<(), WorkloadError> {
+    let socket: SocketAddr = addr
+        .parse()
+        .map_err(|e| WorkloadError::Other(format!("invalid webserver address {addr}: {e}")))?;
+    let deadline = Instant::now() + SERVER_READY_TIMEOUT;
+    let mut last_error = None;
+    while Instant::now() < deadline {
+        match TcpStream::connect_timeout(&socket, SERVER_READY_ATTEMPT_TIMEOUT) {
+            Ok(stream) => {
+                drop(stream);
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(error);
+                thread::sleep(SERVER_READY_RETRY_INTERVAL);
+            }
+        }
+    }
+    Err(WorkloadError::Other(format!(
+        "webserver readiness connect {addr} failed before {:?}: {}",
+        SERVER_READY_TIMEOUT,
+        last_error
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no attempts made".to_string())
+    )))
 }
 
 fn fallback_rate(load: &LoadShape) -> f64 {

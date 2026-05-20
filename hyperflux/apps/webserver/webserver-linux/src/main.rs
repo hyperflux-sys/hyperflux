@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::thread;
 
 use webserver_common::{
-    RunConfig, build_error_response, build_response, find_header_end, parse_request, parse_run_cfg,
+    RunConfig, build_error_response_into, build_response_into, find_header_end, parse_request,
+    parse_run_cfg,
 };
 
 fn main() {
@@ -67,13 +68,16 @@ fn real_main() -> Result<(), String> {
 }
 
 fn serve_connection(mut stream: TcpStream, cfg: RunConfig) -> Result<(), String> {
+    let mut header = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let mut response = Vec::with_capacity(256);
     loop {
-        let Some(header) = read_request_header(&mut stream, cfg.max_header_bytes)? else {
+        if !read_request_header(&mut stream, cfg.max_header_bytes, &mut header, &mut chunk)? {
             return Ok(());
-        };
+        }
         match parse_request(&header, cfg) {
             Ok(request) => {
-                let response = build_response(request.endpoint, request.keep_alive);
+                build_response_into(request.endpoint, request.keep_alive, &mut response);
                 stream
                     .write_all(&response)
                     .map_err(|e| format!("send response failed: {e}"))?;
@@ -82,7 +86,7 @@ fn serve_connection(mut stream: TcpStream, cfg: RunConfig) -> Result<(), String>
                 }
             }
             Err(error) => {
-                let response = build_error_response(error.status(), false);
+                build_error_response_into(error.status(), false, &mut response);
                 let _ = stream.write_all(&response);
                 return Ok(());
             }
@@ -93,23 +97,24 @@ fn serve_connection(mut stream: TcpStream, cfg: RunConfig) -> Result<(), String>
 fn read_request_header(
     stream: &mut TcpStream,
     max_header_bytes: usize,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut header = Vec::with_capacity(512);
-    let mut chunk = [0u8; 512];
+    header: &mut Vec<u8>,
+    chunk: &mut [u8; 512],
+) -> Result<bool, String> {
+    header.clear();
     loop {
         if header.len() >= max_header_bytes {
-            return Ok(None);
+            return Ok(false);
         }
         let n = stream
-            .read(&mut chunk)
+            .read(chunk)
             .map_err(|e| format!("read request failed: {e}"))?;
         if n == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         header.extend_from_slice(&chunk[..n]);
         if let Some(end) = find_header_end(&header) {
             header.truncate(end);
-            return Ok(Some(header));
+            return Ok(true);
         }
     }
 }

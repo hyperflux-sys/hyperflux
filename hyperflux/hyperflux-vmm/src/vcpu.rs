@@ -1,7 +1,7 @@
 use kvm_bindings::{KVM_MP_STATE_RUNNABLE, kvm_interrupt, kvm_mp_state, kvm_regs, kvm_sregs};
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::regs::setup_long_mode_sregs;
 use crate::{Error, Result};
@@ -13,18 +13,83 @@ const KVM_INTERRUPT_IOCTL: libc::c_ulong = 0x4004ae86;
 
 pub struct ForcedPreemption {
     pending: Vec<AtomicBool>,
+    counters: Vec<ForcedPreemptionCounters>,
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct ForcedPreemptionStats {
+    pub vcpu_id: usize,
+    pub requests: u64,
+    pub new_requests: u64,
+    pub coalesced_requests: u64,
+    pub pending_observations: u64,
+    pub interrupt_window_requests: u64,
+    pub injected_interrupts: u64,
+    pub injection_failures: u64,
+    pub clears: u64,
+}
+
+struct ForcedPreemptionCounters {
+    requests: AtomicU64,
+    new_requests: AtomicU64,
+    coalesced_requests: AtomicU64,
+    pending_observations: AtomicU64,
+    interrupt_window_requests: AtomicU64,
+    injected_interrupts: AtomicU64,
+    injection_failures: AtomicU64,
+    clears: AtomicU64,
+}
+
+impl ForcedPreemptionCounters {
+    fn new() -> Self {
+        Self {
+            requests: AtomicU64::new(0),
+            new_requests: AtomicU64::new(0),
+            coalesced_requests: AtomicU64::new(0),
+            pending_observations: AtomicU64::new(0),
+            interrupt_window_requests: AtomicU64::new(0),
+            injected_interrupts: AtomicU64::new(0),
+            injection_failures: AtomicU64::new(0),
+            clears: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self, vcpu_id: usize) -> ForcedPreemptionStats {
+        ForcedPreemptionStats {
+            vcpu_id,
+            requests: self.requests.load(Ordering::Relaxed),
+            new_requests: self.new_requests.load(Ordering::Relaxed),
+            coalesced_requests: self.coalesced_requests.load(Ordering::Relaxed),
+            pending_observations: self.pending_observations.load(Ordering::Relaxed),
+            interrupt_window_requests: self.interrupt_window_requests.load(Ordering::Relaxed),
+            injected_interrupts: self.injected_interrupts.load(Ordering::Relaxed),
+            injection_failures: self.injection_failures.load(Ordering::Relaxed),
+            clears: self.clears.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl ForcedPreemption {
     pub fn new(num_vcpus: usize) -> Self {
         Self {
             pending: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
+            counters: (0..num_vcpus)
+                .map(|_| ForcedPreemptionCounters::new())
+                .collect(),
         }
     }
 
     pub fn request(&self, vcpu_id: usize) {
         if let Some(slot) = self.pending.get(vcpu_id) {
-            slot.store(true, Ordering::Release);
+            let already_pending = slot.swap(true, Ordering::AcqRel);
+            if let Some(counters) = self.counters.get(vcpu_id) {
+                counters.requests.fetch_add(1, Ordering::Relaxed);
+                if already_pending {
+                    counters.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counters.new_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -37,7 +102,46 @@ impl ForcedPreemption {
     pub fn clear(&self, vcpu_id: usize) {
         if let Some(slot) = self.pending.get(vcpu_id) {
             slot.store(false, Ordering::Release);
+            if let Some(counters) = self.counters.get(vcpu_id) {
+                counters.clears.fetch_add(1, Ordering::Relaxed);
+            }
         }
+    }
+
+    pub fn record_pending_observation(&self, vcpu_id: usize) {
+        if let Some(counters) = self.counters.get(vcpu_id) {
+            counters
+                .pending_observations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_interrupt_window_request(&self, vcpu_id: usize) {
+        if let Some(counters) = self.counters.get(vcpu_id) {
+            counters
+                .interrupt_window_requests
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_injected_interrupt(&self, vcpu_id: usize) {
+        if let Some(counters) = self.counters.get(vcpu_id) {
+            counters.injected_interrupts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_injection_failure(&self, vcpu_id: usize) {
+        if let Some(counters) = self.counters.get(vcpu_id) {
+            counters.injection_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn stats(&self) -> Vec<ForcedPreemptionStats> {
+        self.counters
+            .iter()
+            .enumerate()
+            .map(|(vcpu_id, counters)| counters.snapshot(vcpu_id))
+            .collect()
     }
 }
 
@@ -310,4 +414,31 @@ pub enum VcpuRunResult {
     Interrupted,
     Retry,
     Unknown(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ForcedPreemption;
+
+    #[test]
+    fn forced_preemption_stats_separate_new_and_coalesced_requests() {
+        let forced = ForcedPreemption::new(1);
+
+        forced.request(0);
+        forced.request(0);
+        forced.record_pending_observation(0);
+        forced.record_interrupt_window_request(0);
+        forced.record_injected_interrupt(0);
+        forced.clear(0);
+
+        let stats = forced.stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].requests, 2);
+        assert_eq!(stats[0].new_requests, 1);
+        assert_eq!(stats[0].coalesced_requests, 1);
+        assert_eq!(stats[0].pending_observations, 1);
+        assert_eq!(stats[0].interrupt_window_requests, 1);
+        assert_eq!(stats[0].injected_interrupts, 1);
+        assert_eq!(stats[0].clears, 1);
+    }
 }

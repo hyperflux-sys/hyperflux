@@ -173,34 +173,73 @@ pub fn parse_request(header: &[u8], cfg: RunConfig) -> Result<ParsedRequest, Req
 }
 
 pub fn build_response(endpoint: Endpoint, keep_alive: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    build_response_into(endpoint, keep_alive, &mut out);
+    out
+}
+
+pub fn build_response_into(endpoint: Endpoint, keep_alive: bool, out: &mut Vec<u8>) {
+    out.clear();
     match endpoint {
         Endpoint::Plaintext => {
-            build_static_response(HttpStatus::Ok, "text/plain", PLAINTEXT_BODY, keep_alive)
+            build_static_response_into(
+                HttpStatus::Ok,
+                "text/plain",
+                PLAINTEXT_BODY,
+                keep_alive,
+                out,
+            );
         }
         Endpoint::Json => {
-            build_static_response(HttpStatus::Ok, "application/json", JSON_BODY, keep_alive)
-        }
-        Endpoint::Health => build_static_response(HttpStatus::Ok, "text/plain", HEALTH_BODY, false),
-        Endpoint::Compute { iters } => {
-            let result = compute_kernel(iters);
-            let body = format!("{{\"result\":{},\"iters\":{}}}", result, iters);
-            build_static_response(
+            build_static_response_into(
                 HttpStatus::Ok,
                 "application/json",
-                body.as_bytes(),
+                JSON_BODY,
+                keep_alive,
+                out,
+            );
+        }
+        Endpoint::Health => {
+            build_static_response_into(HttpStatus::Ok, "text/plain", HEALTH_BODY, false, out);
+        }
+        Endpoint::Compute { iters } => {
+            let result = compute_kernel(iters);
+            let body_len = b"{\"result\":".len()
+                + decimal_len_u64(result)
+                + b",\"iters\":".len()
+                + decimal_len_u64(iters as u64)
+                + b"}".len();
+            append_response_header(
+                out,
+                HttpStatus::Ok,
+                "application/json",
+                body_len,
                 keep_alive,
             )
+            .expect("Vec write cannot fail");
+            out.extend_from_slice(b"{\"result\":");
+            append_decimal_u64(out, result);
+            out.extend_from_slice(b",\"iters\":");
+            append_decimal_u64(out, iters as u64);
+            out.extend_from_slice(b"}");
         }
     }
 }
 
 pub fn build_error_response(status: HttpStatus, keep_alive: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    build_error_response_into(status, keep_alive, &mut out);
+    out
+}
+
+pub fn build_error_response_into(status: HttpStatus, keep_alive: bool, out: &mut Vec<u8>) {
+    out.clear();
     let body = match status {
         HttpStatus::BadRequest => b"bad request\n".as_slice(),
         HttpStatus::NotFound => b"not found\n".as_slice(),
         HttpStatus::Ok => b"ok\n".as_slice(),
     };
-    build_static_response(status, "text/plain", body, keep_alive)
+    build_static_response_into(status, "text/plain", body, keep_alive, out);
 }
 
 #[inline(never)]
@@ -214,25 +253,69 @@ pub fn compute_kernel(iters: u32) -> u64 {
     a ^ b
 }
 
-fn build_static_response(
+fn build_static_response_into(
     status: HttpStatus,
     content_type: &str,
     body: &[u8],
     keep_alive: bool,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
+    append_response_header(out, status, content_type, body.len(), keep_alive)
+        .expect("Vec write cannot fail");
+    out.extend_from_slice(body);
+}
+
+fn append_response_header(
+    out: &mut Vec<u8>,
+    status: HttpStatus,
+    content_type: &str,
+    content_len: usize,
+    keep_alive: bool,
+) -> core::fmt::Result {
+    use core::fmt::Write;
+
     let connection = if keep_alive { "keep-alive" } else { "close" };
-    let header = format!(
+    write!(
+        VecWriter(out),
         "HTTP/1.1 {} {}\r\nServer: hyperflux-webserver\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
         status.code(),
         status.reason(),
         content_type,
-        body.len(),
+        content_len,
         connection
-    );
-    let mut out = Vec::with_capacity(header.len() + body.len());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(body);
-    out
+    )
+}
+
+struct VecWriter<'a>(&'a mut Vec<u8>);
+
+impl core::fmt::Write for VecWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn decimal_len_u64(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn append_decimal_u64(out: &mut Vec<u8>, mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[idx..]);
 }
 
 fn route_target(target: &str, cfg: RunConfig) -> Option<Endpoint> {
@@ -384,5 +467,20 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(text.contains("Content-Length: 14\r\n"));
         assert!(text.ends_with("Hello, World!\n"));
+    }
+
+    #[test]
+    fn build_response_into_matches_allocating_api() {
+        let endpoints = [
+            Endpoint::Plaintext,
+            Endpoint::Json,
+            Endpoint::Health,
+            Endpoint::Compute { iters: 123 },
+        ];
+        let mut out = Vec::new();
+        for endpoint in endpoints {
+            build_response_into(endpoint, true, &mut out);
+            assert_eq!(out, build_response(endpoint, true));
+        }
     }
 }

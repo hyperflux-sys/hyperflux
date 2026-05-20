@@ -2194,11 +2194,16 @@ impl Orchestrator {
     pub fn record_allocation(&mut self, vm_id: usize, vcpu_id: usize, core_id: usize) {
         let now = Instant::now();
 
-        // Remove previous allocation for this core AND prune expired entries.
+        // Remove previous allocation for this core or vCPU, then prune expired
+        // entries. A vCPU can be rehomed by a late kFlux grant; retaining the
+        // old vCPU/core record leaves the hold-time map inconsistent with the
+        // real owner.
         // Entries older than 10x min_hold_time are stale and can be removed.
         let prune_threshold = self.config.min_hold_time * 10;
         self.core_allocations.retain(|a| {
-            a.core_id != core_id && now.duration_since(a.assigned_at) < prune_threshold
+            a.core_id != core_id
+                && !(a.vm_id == vm_id && a.vcpu_id == vcpu_id)
+                && now.duration_since(a.assigned_at) < prune_threshold
         });
 
         self.core_allocations.push(CoreAllocation {
@@ -2626,6 +2631,18 @@ mod tests {
 
         assert_eq!(orch.allocations().len(), 1);
         assert_eq!(orch.allocations()[0].vm_id, 1);
+    }
+
+    #[test]
+    fn test_record_allocation_replaces_same_vcpu_on_new_core() {
+        let mut orch = Orchestrator::with_defaults();
+        orch.record_allocation(0, 0, 5);
+        orch.record_allocation(0, 0, 6);
+
+        assert_eq!(orch.allocations().len(), 1);
+        assert_eq!(orch.allocations()[0].vm_id, 0);
+        assert_eq!(orch.allocations()[0].vcpu_id, 0);
+        assert_eq!(orch.allocations()[0].core_id, 6);
     }
 
     // ───────────────────────────────────────────────────────────────

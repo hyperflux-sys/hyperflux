@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use hyperflux_common::{
-    RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
-    packet_logical_lane_for_hash, packet_progress_owner_for_logical_lane,
+    NET_PACKET_LANE_RING_LEN, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, packet_logical_lane_for_hash,
+    packet_progress_owner_for_logical_lane,
 };
 use hyperflux_vmm::net_backend::{
     GuestPacketFrame, GuestPacketRef, NetBackendHandle, NetWakeCallback, PacketRxBatchStats,
@@ -19,6 +20,10 @@ const MAX_TX_DRAIN_ROUNDS_PER_VM: usize = 8;
 pub const DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES: usize = 1;
 pub const DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS: u8 = 0;
 const PACKET_FLOW_BUCKETS: usize = 64;
+const PACKET_LANE_INLINE_CAP: usize = 64;
+const PACKET_FRAME_BATCH_INLINE_CAP: usize = 32;
+const PACKET_TARGET_INLINE_CAP: usize = 64;
+const PACKET_VM_INLINE_CAP: usize = 256;
 const PACKET_LANE_STATS: usize = 16;
 const WAKE_REASON_RX: u32 = 1 << 0;
 const WAKE_REASON_TX_SPACE: u32 = 1 << 1;
@@ -156,6 +161,230 @@ enum LocalRxAttempt {
     Dropped,
 }
 
+#[derive(Clone, Copy)]
+struct RxLaneSet {
+    lanes: [usize; PACKET_LANE_INLINE_CAP],
+    len: usize,
+}
+
+impl RxLaneSet {
+    fn new() -> Self {
+        Self {
+            lanes: [0; PACKET_LANE_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    fn one(lane: usize) -> Self {
+        let mut set = Self::new();
+        set.push(lane);
+        set
+    }
+
+    fn push(&mut self, lane: usize) {
+        if self.len < self.lanes.len() {
+            self.lanes[self.len] = lane;
+            self.len += 1;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lanes[..self.len].iter().copied()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineFrameBatch<'a> {
+    frames: [&'a [u8]; PACKET_FRAME_BATCH_INLINE_CAP],
+    len: usize,
+}
+
+impl<'a> InlineFrameBatch<'a> {
+    fn new() -> Self {
+        Self {
+            frames: [&[]; PACKET_FRAME_BATCH_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, frame: &'a [u8]) -> bool {
+        if self.len >= self.frames.len() {
+            return false;
+        }
+        self.frames[self.len] = frame;
+        self.len += 1;
+        true
+    }
+
+    fn as_slice(&self) -> &[&'a [u8]] {
+        &self.frames[..self.len]
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+struct InlineLaneFrameBatches<'a> {
+    batches: [InlineFrameBatch<'a>; PACKET_LANE_INLINE_CAP],
+    lane_count: usize,
+}
+
+impl<'a> InlineLaneFrameBatches<'a> {
+    fn new(lane_count: usize) -> Self {
+        Self {
+            batches: [InlineFrameBatch::new(); PACKET_LANE_INLINE_CAP],
+            lane_count: lane_count.min(PACKET_LANE_INLINE_CAP),
+        }
+    }
+
+    fn push(&mut self, lane: usize, frame: &'a [u8]) -> bool {
+        lane < self.lane_count && self.batches[lane].push(frame)
+    }
+
+    fn batch(&self, lane: usize) -> &[&'a [u8]] {
+        self.batches[lane].as_slice()
+    }
+
+    fn clear_lane(&mut self, lane: usize) {
+        self.batches[lane].clear();
+    }
+
+    fn lane_count(&self) -> usize {
+        self.lane_count
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineLaneSet {
+    lanes: [Option<usize>; PACKET_LANE_INLINE_CAP],
+    len: usize,
+}
+
+impl InlineLaneSet {
+    fn new() -> Self {
+        Self {
+            lanes: [None; PACKET_LANE_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    fn push_unique(&mut self, lane: Option<usize>) {
+        if self.lanes[..self.len].contains(&lane) || self.len >= self.lanes.len() {
+            return;
+        }
+        self.lanes[self.len] = lane;
+        self.len += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+        self.lanes[..self.len].iter().copied()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineVmSet {
+    vms: [VmId; PACKET_VM_INLINE_CAP],
+    len: usize,
+    overflowed: bool,
+}
+
+impl InlineVmSet {
+    fn new() -> Self {
+        Self {
+            vms: [0; PACKET_VM_INLINE_CAP],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    fn push_unique(&mut self, vm_id: VmId) {
+        if self.vms[..self.len].contains(&vm_id) {
+            return;
+        }
+        if self.len >= self.vms.len() {
+            self.overflowed = true;
+            return;
+        }
+        self.vms[self.len] = vm_id;
+        self.len += 1;
+    }
+
+    fn contains(&self, vm_id: VmId) -> bool {
+        self.overflowed || self.vms[..self.len].contains(&vm_id)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = VmId> + '_ {
+        self.vms[..self.len].iter().copied()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetBatchPush {
+    Queued,
+    BatchFull(usize),
+    TargetsFull,
+}
+
+struct InlineTargetBatches<'a> {
+    targets: [VmId; PACKET_TARGET_INLINE_CAP],
+    batches: [InlineFrameBatch<'a>; PACKET_TARGET_INLINE_CAP],
+    len: usize,
+}
+
+impl<'a> InlineTargetBatches<'a> {
+    fn new() -> Self {
+        Self {
+            targets: [0; PACKET_TARGET_INLINE_CAP],
+            batches: [InlineFrameBatch::new(); PACKET_TARGET_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, target: VmId, frame: &'a [u8]) -> TargetBatchPush {
+        if let Some(index) = self.targets[..self.len]
+            .iter()
+            .position(|existing| *existing == target)
+        {
+            return if self.batches[index].push(frame) {
+                TargetBatchPush::Queued
+            } else {
+                TargetBatchPush::BatchFull(index)
+            };
+        }
+
+        if self.len >= self.targets.len() {
+            return TargetBatchPush::TargetsFull;
+        }
+
+        let index = self.len;
+        self.targets[index] = target;
+        self.batches[index].push(frame);
+        self.len += 1;
+        TargetBatchPush::Queued
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn target(&self, index: usize) -> VmId {
+        self.targets[index]
+    }
+
+    fn batch(&self, index: usize) -> &[&'a [u8]] {
+        self.batches[index].as_slice()
+    }
+
+    fn clear_batch(&mut self, index: usize) {
+        self.batches[index].clear();
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PendingWake {
     reasons: u32,
@@ -240,6 +469,7 @@ pub struct PacketService {
     halted_rx_kicks_enabled: bool,
     local_tx_coalesce_target_frames: usize,
     local_tx_coalesce_max_polls: u8,
+    vm_poll_order: Vec<VmId>,
     stats: PacketServiceStats,
 }
 
@@ -259,6 +489,7 @@ impl Default for PacketService {
             halted_rx_kicks_enabled: false,
             local_tx_coalesce_target_frames: DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES,
             local_tx_coalesce_max_polls: DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS,
+            vm_poll_order: Vec::new(),
             stats: PacketServiceStats::default(),
         }
     }
@@ -411,8 +642,10 @@ impl PacketService {
         self.stats.poll_calls = self.stats.poll_calls.saturating_add(1);
         let retry_budget = budget_per_vm.saturating_mul(self.vms.len().max(1));
         self.flush_local_rx_retry(retry_budget);
-        let vm_ids: Vec<_> = self.vms.keys().copied().collect();
-        for vm_id in vm_ids {
+        self.vm_poll_order.clear();
+        self.vm_poll_order.extend(self.vms.keys().copied());
+        for idx in 0..self.vm_poll_order.len() {
+            let vm_id = self.vm_poll_order[idx];
             let Some(backend_handle) = self.vms.get(&vm_id).map(|vm| vm.backend.clone()) else {
                 continue;
             };
@@ -427,15 +660,13 @@ impl PacketService {
             let mut remaining_budget = budget_per_vm.saturating_mul(lane_count);
             let mut rounds = 0usize;
             while remaining_budget > 0 && rounds < MAX_TX_DRAIN_ROUNDS_PER_VM {
-                let mut tx_progress_lanes = Vec::new();
+                let mut tx_progress_lanes = InlineLaneSet::new();
                 let (drain_stats, has_tx_interest, wake_snapshot_valid) = {
                     let mut backend = backend_handle.lock().unwrap();
                     let drain_stats =
                         backend.drain_packet_tx_borrowed(remaining_budget, |frames| {
-                            push_unique(
-                                &mut tx_progress_lanes,
-                                self.select_tx_space_lane_for_refs(vm_id, frames),
-                            );
+                            tx_progress_lanes
+                                .push_unique(self.select_tx_space_lane_for_refs(vm_id, frames));
                             self.route_borrowed_batch(vm_id, frames);
                         });
                     let wake_interest =
@@ -472,12 +703,17 @@ impl PacketService {
                     }
                     _ => {}
                 }
-                for tx_progress_lane in tx_progress_lanes {
-                    self.request_progress(
-                        vm_id,
-                        RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
-                        tx_progress_lane,
-                    );
+                let tx_space_progress_needed = has_tx_interest
+                    || wake_snapshot_valid != Some(true)
+                    || drain_stats.ring_high_water >= NET_PACKET_LANE_RING_LEN.saturating_sub(1);
+                for tx_progress_lane in tx_progress_lanes.iter() {
+                    if tx_space_progress_needed {
+                        self.request_progress(
+                            vm_id,
+                            RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+                            tx_progress_lane,
+                        );
+                    }
                     if has_tx_interest {
                         self.request_wake(vm_id, WAKE_REASON_TX_SPACE, tx_progress_lane);
                     }
@@ -507,13 +743,12 @@ impl PacketService {
         let Some(backend_handle) = self.vms.get(&vm_id).map(|vm| vm.backend.clone()) else {
             return false;
         };
-        let active_or_pending_vms: HashSet<VmId> = self
-            .vms
-            .iter()
-            .filter_map(|(target_vm_id, vm)| {
-                ((vm.active_lane_mask | vm.pending_lane_mask) != 0).then_some(*target_vm_id)
-            })
-            .collect();
+        let mut active_or_pending_vms = InlineVmSet::new();
+        for (target_vm_id, vm) in &self.vms {
+            if (vm.active_lane_mask | vm.pending_lane_mask) != 0 {
+                active_or_pending_vms.push_unique(*target_vm_id);
+            }
+        }
         let mac_to_vm = &self.mac_to_vm;
         let snapshot = {
             let backend = backend_handle.lock().unwrap();
@@ -573,7 +808,7 @@ impl PacketService {
         source_vm: VmId,
         frame: &[u8],
         mac_to_vm: &HashMap<[u8; 6], VmId>,
-        active_or_pending_vms: &HashSet<VmId>,
+        active_or_pending_vms: &InlineVmSet,
     ) -> bool {
         let dst_mac = ethernet_dst(frame);
         if is_broadcast(dst_mac) || is_multicast(dst_mac) {
@@ -582,7 +817,7 @@ impl PacketService {
         let Some(target_vm) = dst_mac.and_then(|mac| mac_to_vm.get(&mac).copied()) else {
             return false;
         };
-        target_vm != source_vm && active_or_pending_vms.contains(&target_vm)
+        target_vm != source_vm && active_or_pending_vms.contains(target_vm)
     }
 
     pub fn enqueue_external_rx(&mut self, frame: &[u8]) {
@@ -590,7 +825,15 @@ impl PacketService {
     }
 
     pub fn enqueue_external_rx_batch<'a>(&mut self, frames: impl IntoIterator<Item = &'a [u8]>) {
-        let mut by_target: HashMap<VmId, Vec<&'a [u8]>> = HashMap::new();
+        let mut frames = frames.into_iter();
+        if frames.size_hint().1 == Some(1) {
+            if let Some(frame) = frames.next() {
+                self.enqueue_external_rx_one(frame);
+            }
+            return;
+        }
+
+        let mut by_target = InlineTargetBatches::new();
         for frame in frames {
             let dst_mac = ethernet_dst(frame);
             let ethertype = ethernet_ethertype(frame);
@@ -605,13 +848,16 @@ impl PacketService {
             if let Some(vm_id) = target {
                 self.stats.external_rx_delivered_frames =
                     self.stats.external_rx_delivered_frames.saturating_add(1);
-                by_target.entry(vm_id).or_default().push(frame);
+                self.queue_external_rx_target_batch(&mut by_target, vm_id, frame);
             } else if is_broadcast(dst_mac) {
                 self.stats.external_rx_broadcast_frames =
                     self.stats.external_rx_broadcast_frames.saturating_add(1);
-                let targets: Vec<_> = self.vms.keys().copied().collect();
-                for vm_id in targets {
-                    by_target.entry(vm_id).or_default().push(frame);
+                let mut targets = InlineVmSet::new();
+                for vm_id in self.vms.keys().copied() {
+                    targets.push_unique(vm_id);
+                }
+                for vm_id in targets.iter() {
+                    self.queue_external_rx_target_batch(&mut by_target, vm_id, frame);
                 }
             } else {
                 self.stats.external_rx_ignored_frames =
@@ -625,9 +871,70 @@ impl PacketService {
             }
         }
 
-        for (vm_id, frames) in by_target {
-            self.deliver_external_batch_to_vm(vm_id, &frames);
+        for index in 0..by_target.len() {
+            self.deliver_external_batch_to_vm(by_target.target(index), by_target.batch(index));
         }
+    }
+
+    fn queue_external_rx_target_batch<'a>(
+        &mut self,
+        by_target: &mut InlineTargetBatches<'a>,
+        vm_id: VmId,
+        frame: &'a [u8],
+    ) {
+        match by_target.push(vm_id, frame) {
+            TargetBatchPush::Queued => {}
+            TargetBatchPush::BatchFull(index) => {
+                let target = by_target.target(index);
+                self.deliver_external_batch_to_vm(target, by_target.batch(index));
+                by_target.clear_batch(index);
+                let _ = by_target.push(vm_id, frame);
+            }
+            TargetBatchPush::TargetsFull => {
+                self.deliver_external_one_to_vm(vm_id, frame);
+            }
+        }
+    }
+
+    fn enqueue_external_rx_one(&mut self, frame: &[u8]) {
+        let dst_mac = ethernet_dst(frame);
+        let ethertype = ethernet_ethertype(frame);
+        self.stats.external_rx_frames = self.stats.external_rx_frames.saturating_add(1);
+        self.stats.external_rx_bytes = self
+            .stats
+            .external_rx_bytes
+            .saturating_add(frame.len() as u64);
+        self.stats.last_external_rx_dst_mac = dst_mac;
+        self.stats.last_external_rx_ethertype = ethertype;
+
+        if let Some(vm_id) = dst_mac.and_then(|mac| self.mac_to_vm.get(&mac).copied()) {
+            self.stats.external_rx_delivered_frames =
+                self.stats.external_rx_delivered_frames.saturating_add(1);
+            self.deliver_external_one_to_vm(vm_id, frame);
+            return;
+        }
+
+        if is_broadcast(dst_mac) {
+            self.stats.external_rx_broadcast_frames =
+                self.stats.external_rx_broadcast_frames.saturating_add(1);
+            let mut targets = InlineVmSet::new();
+            for vm_id in self.vms.keys().copied() {
+                targets.push_unique(vm_id);
+            }
+            for vm_id in targets.iter() {
+                self.deliver_external_one_to_vm(vm_id, frame);
+            }
+            return;
+        }
+
+        self.stats.external_rx_ignored_frames =
+            self.stats.external_rx_ignored_frames.saturating_add(1);
+        self.stats.external_rx_ignored_bytes = self
+            .stats
+            .external_rx_ignored_bytes
+            .saturating_add(frame.len() as u64);
+        self.stats.last_ignored_dst_mac = dst_mac;
+        self.stats.last_ignored_ethertype = ethertype;
     }
 
     pub fn pop_external_tx(&mut self) -> Option<GuestPacketFrame> {
@@ -708,13 +1015,9 @@ impl PacketService {
             return;
         }
         let lane = logical_lane.and_then(|logical_lane| {
-            self.vms.get(&vm_id).map(|vm| {
-                packet_progress_owner_for_logical_lane(
-                    vm.lane_count,
-                    vm.active_lane_mask,
-                    logical_lane,
-                )
-            })
+            self.vms
+                .get(&vm_id)
+                .map(|vm| Self::progress_owner_for_logical_lane(vm, logical_lane))
         });
         let entry = self.pending_progress.entry((vm_id, lane)).or_insert(0);
         let previous = *entry;
@@ -758,6 +1061,14 @@ impl PacketService {
         self.vms
             .get(&vm_id)
             .is_some_and(|vm| (vm.active_lane_mask | vm.pending_lane_mask) != 0)
+    }
+
+    fn progress_owner_for_logical_lane(vm: &PacketVm, logical_lane: usize) -> usize {
+        packet_progress_owner_for_logical_lane(
+            vm.lane_count,
+            vm.active_lane_mask | vm.pending_lane_mask,
+            logical_lane,
+        )
     }
 
     fn wake_suppression(
@@ -823,13 +1134,9 @@ impl PacketService {
 
     fn request_wake(&mut self, vm_id: VmId, reason: u32, logical_lane: Option<usize>) {
         let preferred_vcpu = logical_lane.and_then(|logical_lane| {
-            self.vms.get(&vm_id).map(|vm| {
-                packet_progress_owner_for_logical_lane(
-                    vm.lane_count,
-                    vm.active_lane_mask,
-                    logical_lane,
-                )
-            })
+            self.vms
+                .get(&vm_id)
+                .map(|vm| Self::progress_owner_for_logical_lane(vm, logical_lane))
         });
         let wake_lane = preferred_vcpu.or(logical_lane);
         if let Some(suppression) = self.wake_suppression(vm_id, wake_lane) {
@@ -929,11 +1236,11 @@ impl PacketService {
         self.stats.vm_tx_frames = self.stats.vm_tx_frames.saturating_add(frames.len() as u64);
         self.stats.vm_tx_bytes = self.stats.vm_tx_bytes.saturating_add(tx_bytes);
 
-        let mut local_targets = Vec::new();
+        let mut local_targets = InlineVmSet::new();
         for frame in frames {
             let dst_mac = ethernet_dst(frame.data);
             if let Some(target_vm) = self.local_unicast_target(source_vm, dst_mac) {
-                push_unique(&mut local_targets, target_vm);
+                local_targets.push_unique(target_vm);
                 self.stats.local_switch_frames = self.stats.local_switch_frames.saturating_add(1);
                 self.stats.local_switch_bytes = self
                     .stats
@@ -943,14 +1250,10 @@ impl PacketService {
             }
 
             if is_broadcast(dst_mac) {
-                let targets: Vec<_> = self
-                    .vms
-                    .keys()
-                    .copied()
-                    .filter(|vm_id| *vm_id != source_vm)
-                    .collect();
-                for target in targets {
-                    push_unique(&mut local_targets, target);
+                for target in self.vms.keys().copied() {
+                    if target != source_vm {
+                        local_targets.push_unique(target);
+                    }
                 }
                 self.enqueue_external_tx_borrowed(*frame);
                 continue;
@@ -959,7 +1262,7 @@ impl PacketService {
             self.enqueue_external_tx_borrowed(*frame);
         }
 
-        for target_vm in local_targets {
+        for target_vm in local_targets.iter() {
             self.deliver_borrowed_batch_to_vm(source_vm, target_vm, frames);
         }
     }
@@ -986,19 +1289,28 @@ impl PacketService {
         target_vm: VmId,
         frames: &[GuestPacketRef<'_>],
     ) {
-        let selected: Vec<_> = frames
-            .iter()
-            .copied()
-            .filter(|frame| self.frame_targets_vm(source_vm, target_vm, *frame))
-            .collect();
-        if selected.is_empty() {
-            return;
+        let mut selected = InlineFrameBatch::new();
+        for frame in frames.iter().copied() {
+            if !self.frame_targets_vm(source_vm, target_vm, frame) {
+                continue;
+            }
+            if !selected.push(frame.data) {
+                self.deliver_frame_slices_to_vm_lanes(
+                    target_vm,
+                    selected.as_slice().iter().copied(),
+                    true,
+                );
+                selected.clear();
+                let _ = selected.push(frame.data);
+            }
         }
-        self.deliver_frame_slices_to_vm_lanes(
-            target_vm,
-            selected.iter().map(|frame| frame.data),
-            true,
-        );
+        if !selected.is_empty() {
+            self.deliver_frame_slices_to_vm_lanes(
+                target_vm,
+                selected.as_slice().iter().copied(),
+                true,
+            );
+        }
     }
 
     fn enqueue_external_tx_borrowed(&mut self, frame: GuestPacketRef<'_>) {
@@ -1084,50 +1396,138 @@ impl PacketService {
         self.deliver_frame_slices_to_vm_lanes(vm_id, frames.iter().copied(), false);
     }
 
+    fn deliver_external_one_to_vm(&mut self, vm_id: VmId, frame: &[u8]) {
+        self.deliver_one_frame_slice_to_vm_lanes(vm_id, frame, false);
+    }
+
     fn deliver_frame_slices_to_vm_lanes<'a>(
         &mut self,
         vm_id: VmId,
         frames: impl IntoIterator<Item = &'a [u8]>,
         count_borrowed_local: bool,
     ) {
-        let frames: Vec<&'a [u8]> = frames.into_iter().collect();
-        if frames.is_empty() {
-            return;
-        }
-        if count_borrowed_local {
-            self.deliver_local_frame_slices_to_vm_lanes(vm_id, &frames);
-            return;
-        }
         let Some((backend_handle, lane_count)) = self
             .vms
             .get(&vm_id)
             .map(|vm| (vm.backend.clone(), vm.lane_count.max(1)))
         else {
-            let dropped_bytes = frames
-                .iter()
-                .fold(0u64, |acc, frame| acc.saturating_add(frame.len() as u64));
-            self.stats.dropped_frames = self
-                .stats
-                .dropped_frames
-                .saturating_add(frames.len() as u64);
+            let mut dropped_frames = 0u64;
+            let mut dropped_bytes = 0u64;
+            for frame in frames {
+                dropped_frames = dropped_frames.saturating_add(1);
+                dropped_bytes = dropped_bytes.saturating_add(frame.len() as u64);
+            }
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(dropped_frames);
             self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
             return;
         };
 
-        let mut lane_batches = vec![Vec::new(); lane_count];
+        let mut lane_batches = InlineLaneFrameBatches::new(lane_count);
         for frame in frames {
-            for lane in self.rx_lanes_for_frame(vm_id, frame) {
-                if lane < lane_count {
-                    lane_batches[lane].push(frame);
+            for lane in self.rx_lanes_for_frame(vm_id, frame).iter() {
+                if lane >= lane_batches.lane_count() {
+                    continue;
+                }
+                if !lane_batches.push(lane, frame) {
+                    self.flush_lane_frame_batch_with_backpressure(
+                        vm_id,
+                        lane,
+                        lane_batches.batch(lane),
+                        count_borrowed_local,
+                        &backend_handle,
+                    );
+                    lane_batches.clear_lane(lane);
+                    let _ = lane_batches.push(lane, frame);
                 }
             }
         }
-        if lane_batches.iter().all(Vec::is_empty) {
+
+        for lane in 0..lane_batches.lane_count() {
+            if lane_batches.batches[lane].is_empty() {
+                continue;
+            }
+            self.flush_lane_frame_batch_with_backpressure(
+                vm_id,
+                lane,
+                lane_batches.batch(lane),
+                count_borrowed_local,
+                &backend_handle,
+            );
+        }
+    }
+
+    fn flush_lane_frame_batch_with_backpressure(
+        &mut self,
+        vm_id: VmId,
+        lane: usize,
+        batch: &[&[u8]],
+        count_borrowed_local: bool,
+        backend_handle: &NetBackendHandle,
+    ) {
+        if batch.is_empty() {
             return;
         }
+        let available = {
+            let backend = backend_handle.lock().unwrap();
+            backend.packet_rx_lane_available_slots(lane)
+        };
+        match available {
+            Some(slots) if slots >= batch.len() => {
+                self.deliver_rx_batch_with_backend(
+                    vm_id,
+                    lane,
+                    batch,
+                    count_borrowed_local,
+                    backend_handle,
+                );
+            }
+            Some(slots) => {
+                if slots > 0 {
+                    self.deliver_rx_batch_with_backend(
+                        vm_id,
+                        lane,
+                        &batch[..slots],
+                        count_borrowed_local,
+                        backend_handle,
+                    );
+                }
+                for frame in &batch[slots..] {
+                    self.enqueue_local_rx_retry(vm_id, lane, frame, count_borrowed_local);
+                }
+                self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX, Some(lane));
+                self.request_wake(vm_id, WAKE_REASON_RX, Some(lane));
+            }
+            None => {
+                self.deliver_rx_batch_with_backend(
+                    vm_id,
+                    lane,
+                    batch,
+                    count_borrowed_local,
+                    backend_handle,
+                );
+            }
+        }
+    }
 
-        for (lane, batch) in lane_batches.iter().enumerate() {
-            if batch.is_empty() {
+    fn deliver_one_frame_slice_to_vm_lanes(
+        &mut self,
+        vm_id: VmId,
+        frame: &[u8],
+        count_borrowed_local: bool,
+    ) {
+        let Some((backend_handle, lane_count)) = self
+            .vms
+            .get(&vm_id)
+            .map(|vm| (vm.backend.clone(), vm.lane_count.max(1)))
+        else {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(frame.len() as u64);
+            return;
+        };
+
+        let lanes = self.rx_lanes_for_frame(vm_id, frame);
+        for lane in lanes.iter() {
+            if lane >= lane_count {
                 continue;
             }
             let available = {
@@ -1135,72 +1535,13 @@ impl PacketService {
                 backend.packet_rx_lane_available_slots(lane)
             };
             match available {
-                Some(slots) if slots >= batch.len() => {
-                    self.deliver_rx_batch(vm_id, lane, batch, count_borrowed_local);
-                }
-                Some(slots) => {
-                    if slots > 0 {
-                        self.deliver_rx_batch(vm_id, lane, &batch[..slots], count_borrowed_local);
-                    }
-                    for frame in &batch[slots..] {
-                        self.enqueue_local_rx_retry(vm_id, lane, frame, count_borrowed_local);
-                    }
+                Some(0) => {
+                    self.enqueue_local_rx_retry(vm_id, lane, frame, count_borrowed_local);
                     self.request_progress(vm_id, RUNTIME_PROGRESS_SOURCE_PACKET_RX, Some(lane));
                     self.request_wake(vm_id, WAKE_REASON_RX, Some(lane));
                 }
-                None => {
-                    self.deliver_rx_batch(vm_id, lane, batch, count_borrowed_local);
-                }
-            }
-        }
-    }
-
-    fn deliver_local_frame_slices_to_vm_lanes(&mut self, vm_id: VmId, frames: &[&[u8]]) {
-        let Some((backend_handle, lane_count)) = self
-            .vms
-            .get(&vm_id)
-            .map(|vm| (vm.backend.clone(), vm.lane_count.max(1)))
-        else {
-            let dropped_bytes = frames
-                .iter()
-                .fold(0u64, |acc, frame| acc.saturating_add(frame.len() as u64));
-            self.stats.dropped_frames = self
-                .stats
-                .dropped_frames
-                .saturating_add(frames.len() as u64);
-            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
-            return;
-        };
-
-        let mut lane_batches = vec![Vec::new(); lane_count];
-        for frame in frames {
-            for lane in self.rx_lanes_for_frame(vm_id, frame) {
-                if lane >= lane_count {
-                    continue;
-                }
-                lane_batches[lane].push(*frame);
-            }
-        }
-
-        for (lane, batch) in lane_batches.iter().enumerate() {
-            if batch.is_empty() {
-                continue;
-            }
-            let can_batch = {
-                let backend = backend_handle.lock().unwrap();
-                backend
-                    .packet_rx_lane_available_slots(lane)
-                    .is_some_and(|slots| slots >= batch.len())
-            };
-            if can_batch {
-                self.deliver_rx_batch(vm_id, lane, batch, true);
-                continue;
-            }
-
-            for frame in batch {
-                match self.attempt_local_rx_delivery(vm_id, lane, frame, true) {
-                    LocalRxAttempt::Delivered | LocalRxAttempt::Dropped => {}
-                    LocalRxAttempt::Full => self.enqueue_local_rx_retry(vm_id, lane, frame, true),
+                Some(_) | None => {
+                    self.deliver_rx_batch(vm_id, lane, &[frame], count_borrowed_local);
                 }
             }
         }
@@ -1222,6 +1563,23 @@ impl PacketService {
             self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(dropped_bytes);
             return;
         };
+        self.deliver_rx_batch_with_backend(
+            vm_id,
+            lane,
+            batch,
+            count_borrowed_local,
+            &backend_handle,
+        );
+    }
+
+    fn deliver_rx_batch_with_backend(
+        &mut self,
+        vm_id: VmId,
+        lane: usize,
+        batch: &[&[u8]],
+        count_borrowed_local: bool,
+        backend_handle: &NetBackendHandle,
+    ) {
         let (result, has_rx_interest, wake_snapshot_valid) = {
             let mut backend = backend_handle.lock().unwrap();
             let result = backend.push_packet_rx_batch_to_lane(lane, batch.iter().copied());
@@ -1454,29 +1812,33 @@ impl PacketService {
         }
     }
 
-    fn rx_lanes_for_frame(&mut self, vm_id: VmId, frame: &[u8]) -> Vec<usize> {
+    fn rx_lanes_for_frame(&mut self, vm_id: VmId, frame: &[u8]) -> RxLaneSet {
         let Some((lane_count, flow_table)) = self
             .vms
             .get(&vm_id)
             .map(|vm| (vm.lane_count.max(1), vm.flow_table))
         else {
-            return Vec::new();
+            return RxLaneSet::new();
         };
         if ethernet_ethertype(frame) == Some(0x0806) {
             self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
             if arp_operation(frame) == Some(2) {
-                return (0..lane_count).collect();
+                let mut lanes = RxLaneSet::new();
+                for lane in 0..lane_count {
+                    lanes.push(lane);
+                }
+                return lanes;
             }
-            return vec![0];
+            return RxLaneSet::one(0);
         }
         if let Some(meta) = tcp_ipv4_frame_meta(frame) {
             self.stats.flow_hashable_frames = self.stats.flow_hashable_frames.saturating_add(1);
-            return vec![self.rx_lane_for_tcp_flow(vm_id, meta, lane_count, flow_table)];
+            return RxLaneSet::one(self.rx_lane_for_tcp_flow(vm_id, meta, lane_count, flow_table));
         }
         if !frame.is_empty() {
             self.stats.flow_unhashable_frames = self.stats.flow_unhashable_frames.saturating_add(1);
         }
-        vec![0]
+        RxLaneSet::one(0)
     }
 
     fn rx_lane_for_tcp_flow(
@@ -1542,12 +1904,6 @@ fn ethernet_dst(frame: &[u8]) -> Option<[u8; 6]> {
 fn ethernet_src(frame: &[u8]) -> Option<[u8; 6]> {
     let src = frame.get(6..12)?;
     Some([src[0], src[1], src[2], src[3], src[4], src[5]])
-}
-
-fn push_unique<T: Copy + Eq>(targets: &mut Vec<T>, value: T) {
-    if !targets.contains(&value) {
-        targets.push(value);
-    }
 }
 
 fn ethernet_ethertype(frame: &[u8]) -> Option<u16> {
@@ -2074,6 +2430,29 @@ mod tests {
     }
 
     #[test]
+    fn wake_suppression_remaps_inactive_logical_lanes_to_active_owners() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 3];
+        let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
+
+        service
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .expect("register VM");
+        service.set_rx_kick_policy(true, false);
+        service.set_vm_active_lanes(2, 4, 0b0101);
+
+        service.request_wake(2, WAKE_REASON_RX, Some(1));
+        service.request_wake(2, WAKE_REASON_RX, Some(3));
+
+        let stats = service.stats();
+        assert_eq!(stats.rx_wake_active_suppressed, 2);
+        assert_eq!(stats.active_rx_kick_requests, 2);
+        assert_eq!(stats.rx_wake_callbacks, 0);
+        assert!(sorted_wake_request_details(&mut service).is_empty());
+        assert_eq!(sorted_active_rx_kicks(&mut service), vec![(2, 0), (2, 2)]);
+    }
+
+    #[test]
     fn halted_active_lane_requests_halted_rx_kick() {
         let mut service = PacketService::default();
         let mac = [2, 0, 0, 0, 0, 3];
@@ -2114,11 +2493,9 @@ mod tests {
 
         let stats = service.stats();
         assert_eq!(stats.rx_wake_pending_suppressed, 1);
-        assert_eq!(stats.tx_space_wake_callbacks, 1);
-        let wakes = sorted_wake_request_details(&mut service);
-        assert_eq!(wakes.len(), 1);
-        assert_eq!(wakes[0].lane, Some(3));
-        assert_eq!(wakes[0].preferred_vcpu, Some(3));
+        assert_eq!(stats.tx_space_wake_pending_suppressed, 1);
+        assert_eq!(stats.tx_space_wake_callbacks, 0);
+        assert!(sorted_wake_request_details(&mut service).is_empty());
     }
 
     #[test]
@@ -2346,10 +2723,34 @@ mod tests {
     }
 
     #[test]
+    fn draining_guest_tx_without_waiter_suppresses_tx_space_progress() {
+        let mut service = PacketService::default();
+        let mac = [2, 0, 0, 0, 0, 2];
+        let (mut mem, backend) = packet_backend(packet_config(0x0a00_0002, mac));
+
+        service
+            .register_vm(1, packet_config(0x0a00_0002, mac), backend, None)
+            .expect("register VM");
+
+        let frame = ethernet_frame([9, 9, 9, 9, 9, 9], mac, 0x0800, 46);
+        write_guest_tx_frames(&mut mem, &[frame]);
+
+        service.poll_once(8);
+
+        assert_eq!(service.stats().vm_tx_frames, 1);
+        assert_eq!(service.stats().progress_tx_space_requests, 0);
+        assert_eq!(service.stats().tx_space_wake_callbacks, 0);
+        assert_eq!(service.stats().tx_space_wake_suppressed, 1);
+        assert!(sorted_progress_requests(&mut service).is_empty());
+        assert!(sorted_wake_requests(&mut service).is_empty());
+    }
+
+    #[test]
     fn draining_multiple_guest_tx_lanes_publishes_tx_space_for_each_lane() {
         let mut service = PacketService::default();
         let mac = [2, 0, 0, 0, 0, 2];
         let (mut mem, backend) = packet_backend(packet_config(0x0a00_0002, mac));
+        set_wake_interest(&mut mem, 0, 1);
 
         service
             .register_vm(1, packet_config(0x0a00_0002, mac), backend, None)

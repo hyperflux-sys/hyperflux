@@ -12,13 +12,14 @@ use core::time::Duration;
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
     GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
+    RUNTIME_YIELD_ABI_VERSION, RUNTIME_YIELD_BASE, RUNTIME_YIELD_NONE, RuntimeYieldBlock,
     VcpuControlTiming,
 };
 
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
-    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu, rdgsbase,
-    take_forced_preempt, this_vcpu_id,
+    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu,
+    preempt_count_of, rdgsbase, reset_preempt_count, take_forced_preempt, this_vcpu_id,
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::ensure_page_not_present;
@@ -46,6 +47,7 @@ const SPINNING_VCPUS_UNINIT: usize = usize::MAX;
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
 static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static SPINNING_VCPUS_CONFIG: AtomicUsize = AtomicUsize::new(SPINNING_VCPUS_UNINIT);
 static RESIDENT_VCPUS: AtomicUsize = AtomicUsize::new(0);
 // Fatal-path stack ownership diagnostics. This registry is compiled only for
@@ -86,20 +88,16 @@ enum IdleWaitReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdleWaitAction {
     VoluntaryYield,
-    ActiveHalt,
 }
 
-fn idle_wait_action_for_reason(reason: IdleWaitReason, spinning_vcpus: usize) -> IdleWaitAction {
-    if spinning_vcpus > 0 {
-        return IdleWaitAction::VoluntaryYield;
-    }
-
-    match reason {
-        IdleWaitReason::PlainIdle => IdleWaitAction::VoluntaryYield,
-        IdleWaitReason::PacketResidentHold | IdleWaitReason::BlockedThreads => {
-            IdleWaitAction::ActiveHalt
-        }
-    }
+fn idle_wait_action_for_reason(_reason: IdleWaitReason, _spinning_vcpus: usize) -> IdleWaitAction {
+    // The managed VMM exits on guest HLT, so a guest-published ActiveHalt is
+    // only a transient status pulse unless the host implements an extra halt
+    // wait path. Treat all idle waits as explicit yield boundaries instead;
+    // the spin-floor guard inside voluntary_yield() preserves configured warm
+    // executors, while no-spin Packet guests expose inactive lanes to Fluxion's
+    // normal wake/grant path.
+    IdleWaitAction::VoluntaryYield
 }
 
 fn env_bool_enabled(value: &str) -> bool {
@@ -157,6 +155,27 @@ fn external_io_yield_with_sleepers_enabled() -> bool {
         crate::fluxos::runtime::internal_env_var("HYPERFLUX_EXTERNAL_IO_YIELD_WITH_SLEEPERS")
             .is_some_and(env_bool_enabled);
     EXTERNAL_IO_YIELD_WITH_SLEEPERS.store(
+        if enabled {
+            HLT_YIELD_NOTIFY_ENABLED
+        } else {
+            HLT_YIELD_NOTIFY_DISABLED
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
+fn runtime_yield_generation_enabled() -> bool {
+    match RUNTIME_YIELD_GEN.load(Ordering::Acquire) {
+        HLT_YIELD_NOTIFY_ENABLED => return true,
+        HLT_YIELD_NOTIFY_DISABLED => return false,
+        _ => {}
+    }
+
+    let enabled = crate::fluxos::runtime::internal_env_var("HYPERFLUX_RUNTIME_YIELD_GEN")
+        .map(env_bool_enabled)
+        .unwrap_or(true);
+    RUNTIME_YIELD_GEN.store(
         if enabled {
             HLT_YIELD_NOTIFY_ENABLED
         } else {
@@ -239,6 +258,18 @@ fn should_yield_for_external_io_waiters_policy(
         && external_io_blocked > 0
         && (!has_sleepers || yield_with_sleepers)
         && !packet_progress_due
+}
+
+fn should_defer_ready_resume_to_local_handoff(
+    post_switch_to_local_handoff: bool,
+    resumed_from_async_interrupt: bool,
+    returned_from_async_interrupt: bool,
+    ready_work_waiting: bool,
+) -> bool {
+    ready_work_waiting
+        && (post_switch_to_local_handoff
+            || resumed_from_async_interrupt
+            || returned_from_async_interrupt)
 }
 
 #[repr(u8)]
@@ -753,6 +784,7 @@ pub struct Scheduler {
     metrics: SpinLock<SchedulerMetricsState>,
     park_request_observed_tsc: u64,
     resident_accounted: bool,
+    runtime_yield_generation: u64,
     tsc_khz: u64,
     dead_quarantine: [DeadThreadQuarantineEntry; DEAD_THREAD_QUARANTINE_LEN],
     dead_quarantine_next: usize,
@@ -782,6 +814,7 @@ impl Scheduler {
             metrics: SpinLock::new(SchedulerMetricsState::new()),
             park_request_observed_tsc: 0,
             resident_accounted: false,
+            runtime_yield_generation: 1,
             tsc_khz: 0,
             dead_quarantine: [DeadThreadQuarantineEntry::empty(); DEAD_THREAD_QUARANTINE_LEN],
             dead_quarantine_next: 0,
@@ -846,6 +879,7 @@ impl Scheduler {
         self.post_switch_to_local_handoff = false;
         self.metrics = SpinLock::new(SchedulerMetricsState::new());
         self.park_request_observed_tsc = 0;
+        self.runtime_yield_generation = 1;
 
         if !self.runtime_stack_base.is_null() {
             self.init_runtime_stack_context(self.runtime_stack_base);
@@ -878,6 +912,44 @@ impl Scheduler {
     fn init_tsc_khz(&mut self) {
         let addr = METRICS_BASE + self.vcpu_id as u64 * METRICS_BLOCK_SIZE as u64 + 24;
         self.tsc_khz = unsafe { ptr::read_volatile(addr as *const u64) };
+    }
+
+    fn runtime_yield_block() -> Option<&'static RuntimeYieldBlock> {
+        let block = unsafe { &*(RUNTIME_YIELD_BASE as *const RuntimeYieldBlock) };
+        (block.abi_version == RUNTIME_YIELD_ABI_VERSION).then_some(block)
+    }
+
+    fn publish_runtime_yield_idle_generation(&self) {
+        if !runtime_yield_generation_enabled() {
+            return;
+        }
+        if let Some(block) = Self::runtime_yield_block() {
+            block.publish_scheduler_generation(self.vcpu_id, self.runtime_yield_generation);
+        }
+    }
+
+    fn advance_runtime_yield_generation(&mut self) {
+        if !runtime_yield_generation_enabled() {
+            return;
+        }
+        let mut next = self.runtime_yield_generation.wrapping_add(1);
+        if next == 0 || next == RUNTIME_YIELD_NONE {
+            next = 1;
+        }
+        self.runtime_yield_generation = next;
+    }
+
+    fn publish_runtime_yield_running_generation(&self, run_start_tsc: u64) {
+        if !runtime_yield_generation_enabled() {
+            return;
+        }
+        if let Some(block) = Self::runtime_yield_block() {
+            block.publish_running_generation(
+                self.vcpu_id,
+                self.runtime_yield_generation,
+                run_start_tsc,
+            );
+        }
     }
 
     fn metric_snapshot(&self, movable: &RunQueue, pinned: &RunQueue, now_tsc: u64) -> (u32, u64) {
@@ -1390,16 +1462,9 @@ impl Scheduler {
         emit_test_probe_event(TestProbeEvent::WakeObserved);
     }
 
-    fn active_halt_once(&self) {
-        self.write_status_fast(ControlStatus::ActiveHalt);
-        unsafe { asm!("hlt") };
-        self.write_status_fast(ControlStatus::Running);
-    }
-
     fn idle_wait(&mut self, reason: IdleWaitReason) {
         match idle_wait_action_for_reason(reason, spinning_vcpus_config()) {
             IdleWaitAction::VoluntaryYield => self.voluntary_yield(),
-            IdleWaitAction::ActiveHalt => self.active_halt_once(),
         }
     }
 
@@ -2227,7 +2292,11 @@ impl Scheduler {
 
                 self.current = next;
                 self.write_status_fast(ControlStatus::Running);
+                self.advance_runtime_yield_generation();
+                self.publish_runtime_yield_running_generation(read_tsc());
 
+                let resumed_from_async_interrupt =
+                    unsafe { (*next).resume_kind == ThreadResumeKind::AsyncInterrupt };
                 unsafe {
                     Self::validate_runnable_context(next, (*next).resume_kind);
                     match (*next).resume_kind {
@@ -2245,6 +2314,15 @@ impl Scheduler {
                         }
                     }
                 }
+
+                // Caladan's iokernel suppresses duplicate yield requests until
+                // the runtime's current-thread generation advances. Publish the
+                // same scheduler-boundary generation here after a uThread has
+                // returned to FluxOS, whether cooperatively or by forced
+                // preempt, so Fluxion can request at most one interrupt for a
+                // still-running generation.
+                self.advance_runtime_yield_generation();
+                self.publish_runtime_yield_idle_generation();
 
                 // Keep the handoff owner visible until local state accounting
                 // is complete. Remote unparks treat current/post-switch threads
@@ -2295,13 +2373,23 @@ impl Scheduler {
                                 self.quarantine_dead_thread(current);
                             }
                             ThreadState::Ready => {
-                                if post_switch_to_local_handoff
-                                    && (self.has_queued_work()
-                                        || !self.local_handoff_queue.is_empty())
-                                {
+                                let ready_work_waiting =
+                                    self.has_queued_work() || !self.local_handoff_queue.is_empty();
+                                let returned_from_async_interrupt =
+                                    (*current).resume_kind == ThreadResumeKind::AsyncInterrupt;
+                                // A forced-preempted app thread must not jump
+                                // ahead of already-ready local work. Packet
+                                // stale-active preempts rely on this to let a
+                                // queued softirq worker run before the compute
+                                // thread resumes.
+                                if should_defer_ready_resume_to_local_handoff(
+                                    post_switch_to_local_handoff,
+                                    resumed_from_async_interrupt,
+                                    returned_from_async_interrupt,
+                                    ready_work_waiting,
+                                ) {
                                     self.enqueue_local_handoff(current);
-                                } else if (*current).resume_kind == ThreadResumeKind::AsyncInterrupt
-                                {
+                                } else if returned_from_async_interrupt {
                                     self.enqueue_preempted(current);
                                 } else {
                                     self.enqueue(current);
@@ -2496,7 +2584,7 @@ pub fn init_scheduler(vcpu_id: usize) {
             .init_runtime_stack()
             .expect("failed to allocate scheduler runtime stack");
         percpu.thread_count = 0;
-        percpu.preempt_count = 0;
+        reset_preempt_count(percpu);
         percpu.preempt_pending.store(false, Ordering::Release);
         percpu
             .preempt_handler_active
@@ -2508,7 +2596,7 @@ pub fn init_scheduler(vcpu_id: usize) {
             crate::percpu::set_percpu(percpu_ptr);
             percpu.scheduler.reset_for_reentry();
             percpu.thread_count = 0;
-            percpu.preempt_count = 0;
+            reset_preempt_count(percpu);
             percpu.preempt_pending.store(false, Ordering::Release);
             percpu
                 .preempt_handler_active
@@ -2518,6 +2606,7 @@ pub fn init_scheduler(vcpu_id: usize) {
 
     let percpu = get_percpu();
     percpu.scheduler.init_tsc_khz();
+    percpu.scheduler.publish_runtime_yield_idle_generation();
     init_interrupts();
 }
 
@@ -2783,7 +2872,7 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
 pub fn service_deferred_forced_preempt() {
     crate::interrupts::local_irq_disable();
     let percpu = get_percpu();
-    if percpu.preempt_count != 0 || !forced_preempt_pending() {
+    if preempt_count_of(percpu) != 0 || !forced_preempt_pending() {
         crate::interrupts::local_irq_enable();
         return;
     }
@@ -3355,14 +3444,14 @@ mod sched_oldest_ready_tests {
     }
 
     #[test]
-    fn idle_wait_policy_preserves_legacy_active_halt_without_spin_floor() {
+    fn idle_wait_policy_uses_explicit_yield_without_spin_floor() {
         assert_eq!(
             idle_wait_action_for_reason(IdleWaitReason::PacketResidentHold, 0),
-            IdleWaitAction::ActiveHalt
+            IdleWaitAction::VoluntaryYield
         );
         assert_eq!(
             idle_wait_action_for_reason(IdleWaitReason::BlockedThreads, 0),
-            IdleWaitAction::ActiveHalt
+            IdleWaitAction::VoluntaryYield
         );
     }
 
@@ -3378,6 +3467,29 @@ mod sched_oldest_ready_tests {
                 IdleWaitAction::VoluntaryYield
             );
         }
+    }
+
+    #[test]
+    fn async_interrupt_resume_defers_behind_ready_work() {
+        assert!(should_defer_ready_resume_to_local_handoff(
+            false, true, false, true
+        ));
+        assert!(!should_defer_ready_resume_to_local_handoff(
+            false, true, false, false
+        ));
+        assert!(!should_defer_ready_resume_to_local_handoff(
+            false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn direct_async_interrupt_return_defers_behind_ready_work() {
+        assert!(should_defer_ready_resume_to_local_handoff(
+            false, false, true, true
+        ));
+        assert!(!should_defer_ready_resume_to_local_handoff(
+            false, false, true, false
+        ));
     }
 
     #[test]

@@ -137,6 +137,12 @@ path. `just dpdk-check` verifies the local `libdpdk.pc`, and
 `just bench-packet-live` builds/uses the repo-local DPDK unless an override env
 var points at another install.
 
+Packet external TX is drained on Fluxion's scheduler dataplane thread. Keep the
+default at one DPDK burst per fast pass unless a live A/B run proves otherwise:
+unlike Caladan's runtime network-kthread overflow drain, a multi-burst loop here
+can delay allocation work and worsen LC tail latency under AF_PACKET/DPDK
+backpressure.
+
 ## Key Design Decisions
 
 1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/request publication rather than mutating VM state directly. Packet wake publication is scheduler-owned: PacketService coalesces RX/TX-space wake demand per VM, and the dataplane admits those requests through the normal external-wake path. Packet TX is polled rather than doorbell-driven.

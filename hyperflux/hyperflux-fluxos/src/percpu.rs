@@ -1,5 +1,7 @@
 use core::arch::asm;
-use core::mem::size_of;
+#[cfg(not(test))]
+use core::mem::offset_of;
+use core::mem::{align_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,6 +12,9 @@ use crate::sched::Scheduler;
 use crate::stack_pool::StackTcacheNode;
 use crate::tcache::TcacheLocal;
 use crate::thread::{JoinState, Thread};
+
+#[cfg(not(test))]
+const PREEMPT_COUNT_OFFSET: usize = offset_of!(PerVcpu, preempt_count);
 
 #[repr(C)]
 pub struct PerVcpu {
@@ -64,6 +69,57 @@ pub fn rdgsbase() -> *mut PerVcpu {
     ptr as *mut PerVcpu
 }
 
+#[inline]
+fn valid_percpu_ptr(percpu_ptr: *mut PerVcpu) -> bool {
+    if percpu_ptr.is_null() {
+        return false;
+    }
+
+    let addr = percpu_ptr as usize;
+    let heap_base = PAGE_ALLOCATOR.heap_base();
+    let heap_end = PAGE_ALLOCATOR.heap_pool_end();
+    if heap_base == 0 || addr < heap_base || addr.saturating_add(size_of::<PerVcpu>()) > heap_end {
+        return false;
+    }
+
+    if (addr & (align_of::<PerVcpu>() - 1)) != 0 {
+        return false;
+    }
+
+    let self_ptr = unsafe { ptr::read(ptr::addr_of!((*percpu_ptr).self_ptr)) };
+    ptr::eq(self_ptr, percpu_ptr)
+}
+
+#[inline]
+pub(crate) fn current_percpu_ptr_checked() -> *mut PerVcpu {
+    let ptr = rdgsbase();
+    if valid_percpu_ptr(ptr) {
+        ptr
+    } else {
+        ptr::null_mut()
+    }
+}
+
+#[inline]
+fn read_preempt_count(ptr: *const PerVcpu) -> u32 {
+    unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).preempt_count)) }
+}
+
+#[inline]
+fn write_preempt_count(ptr: *mut PerVcpu, value: u32) {
+    unsafe { ptr::write_volatile(ptr::addr_of_mut!((*ptr).preempt_count), value) };
+}
+
+#[inline]
+pub(crate) fn preempt_count_of(percpu: &PerVcpu) -> u32 {
+    read_preempt_count(percpu as *const PerVcpu)
+}
+
+#[inline]
+pub(crate) fn reset_preempt_count(percpu: &mut PerVcpu) {
+    write_preempt_count(percpu as *mut PerVcpu, 0);
+}
+
 pub unsafe fn set_percpu(percpu: *mut PerVcpu) {
     unsafe { wrgsbase(percpu) }
 }
@@ -79,33 +135,86 @@ pub fn this_vcpu_id() -> usize {
 }
 
 pub fn preempt_disable() {
+    #[cfg(not(test))]
     let ptr = rdgsbase();
+    #[cfg(test)]
+    let ptr = current_percpu_ptr_checked();
+
     if ptr.is_null() {
         return;
     }
-    let percpu = unsafe { &mut *ptr };
-    percpu.preempt_count = percpu.preempt_count.saturating_add(1);
+
+    #[cfg(not(test))]
+    unsafe {
+        asm!(
+            "add dword ptr gs:[{preempt_count}], 1",
+            preempt_count = const PREEMPT_COUNT_OFFSET,
+            options(nostack)
+        );
+    }
+
+    #[cfg(test)]
+    {
+        let count = read_preempt_count(ptr);
+        write_preempt_count(ptr, count.saturating_add(1));
+    }
 }
 
+#[track_caller]
 pub fn preempt_enable() {
+    #[cfg(not(test))]
     let ptr = rdgsbase();
+    #[cfg(test)]
+    let ptr = current_percpu_ptr_checked();
+
     if ptr.is_null() {
         return;
     }
-    let percpu = unsafe { &mut *ptr };
-    assert!(percpu.preempt_count > 0, "preempt_enable underflow");
-    percpu.preempt_count -= 1;
-    if percpu.preempt_count == 0 {
+    let count = read_preempt_count(ptr);
+    if count == 0 {
+        let caller = core::panic::Location::caller();
+        panic!(
+            "preempt_enable underflow at {}:{}",
+            caller.file(),
+            caller.line()
+        );
+    }
+
+    #[cfg(not(test))]
+    let zero: u8;
+    #[cfg(not(test))]
+    unsafe {
+        asm!(
+            "sub dword ptr gs:[{preempt_count}], 1",
+            "sete {zero}",
+            preempt_count = const PREEMPT_COUNT_OFFSET,
+            zero = out(reg_byte) zero,
+            options(nostack)
+        );
+    }
+
+    #[cfg(test)]
+    let zero = {
+        let next = count - 1;
+        write_preempt_count(ptr, next);
+        u8::from(next == 0)
+    };
+
+    if zero != 0 {
         crate::sched::service_deferred_forced_preempt();
     }
 }
 
 pub fn preempt_is_disabled() -> bool {
+    #[cfg(not(test))]
     let ptr = rdgsbase();
+    #[cfg(test)]
+    let ptr = current_percpu_ptr_checked();
+
     if ptr.is_null() {
         return false;
     }
-    unsafe { &*ptr }.preempt_count > 0
+    read_preempt_count(ptr) > 0
 }
 
 #[allow(dead_code)]
