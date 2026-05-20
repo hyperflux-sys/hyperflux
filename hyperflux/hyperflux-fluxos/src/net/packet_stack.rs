@@ -385,7 +385,12 @@ struct RetransmitSegment {
 pub(crate) enum TxFrameEmit {
     Published,
     Full,
+    Busy,
     Invalid,
+}
+
+pub(crate) trait TxFramePublisher {
+    fn publish_frame(&mut self, fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit;
 }
 
 #[derive(Debug)]
@@ -673,11 +678,8 @@ impl FluxTcpStack {
         self.poll_timers_inner(now_us)
     }
 
-    pub(crate) fn flush_tx(
-        &self,
-        emit: impl FnMut(&mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit,
-    ) -> bool {
-        self.flush_tx_inner(emit)
+    pub(crate) fn flush_tx(&self, publisher: &mut dyn TxFramePublisher) -> bool {
+        self.flush_tx_inner(publisher)
     }
 
     pub(crate) fn pending_tx(&self) -> bool {
@@ -1280,10 +1282,21 @@ impl FluxTcpStack {
 
             let mut retransmit = Vec::new();
             let snd_una = conn.snd_una;
+            let local_port = conn.local_port;
+            let remote_port = conn.remote_port;
+            let ack = conn.rcv_nxt;
             for segment in conn.unacked.iter_mut() {
                 if now_us.saturating_sub(segment.last_sent_us) >= TCP_RETRANSMIT_US {
                     segment.last_sent_us = now_us;
                     if let Some(item) = self.retransmit_payload(segment, snd_una) {
+                        crate::net::profile_tcp_retransmit_timer(
+                            local_port,
+                            remote_port,
+                            item.seq,
+                            ack,
+                            item.flags | TCP_ACK,
+                            item.payload.as_ref().map_or(0, |payload| payload.len()),
+                        );
                         retransmit.push(item);
                     }
                 }
@@ -1330,22 +1343,32 @@ impl FluxTcpStack {
         made_progress
     }
 
-    fn flush_tx_inner(
-        &self,
-        mut emit: impl FnMut(&mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit,
-    ) -> bool {
+    fn flush_tx_inner(&self, publisher: &mut dyn TxFramePublisher) -> bool {
         let mut made_progress = false;
         loop {
-            let Some(frame) = ({
+            let (result, frame) = {
                 let mut tx = self.tx.lock();
-                tx.pending_tx.pop_front()
-            }) else {
-                self.tx.lock().tx_full = false;
-                return made_progress;
+                let Some(frame) = tx.pending_tx.pop_front() else {
+                    tx.tx_full = false;
+                    return made_progress;
+                };
+                let mut fill = |buf: &mut [u8]| self.write_pending_frame(&frame, buf);
+                match publisher.publish_frame(&mut fill) {
+                    TxFrameEmit::Published => (TxFrameEmit::Published, frame),
+                    TxFrameEmit::Invalid => (TxFrameEmit::Invalid, frame),
+                    TxFrameEmit::Full => {
+                        tx.pending_tx.push_front(frame);
+                        tx.tx_full = true;
+                        return made_progress;
+                    }
+                    TxFrameEmit::Busy => {
+                        tx.pending_tx.push_front(frame);
+                        return made_progress;
+                    }
+                }
             };
 
-            let mut fill = |buf: &mut [u8]| self.write_pending_frame(&frame, buf);
-            match emit(&mut fill) {
+            match result {
                 TxFrameEmit::Published => {
                     self.recycle_pending_frame(frame);
                     made_progress = true;
@@ -1353,12 +1376,7 @@ impl FluxTcpStack {
                 TxFrameEmit::Invalid => {
                     self.recycle_pending_frame(frame);
                 }
-                TxFrameEmit::Full => {
-                    let mut tx = self.tx.lock();
-                    tx.pending_tx.push_front(frame);
-                    tx.tx_full = true;
-                    return made_progress;
-                }
+                TxFrameEmit::Full | TxFrameEmit::Busy => unreachable!(),
             }
         }
     }
@@ -2750,6 +2768,41 @@ mod tests {
     const CLIENT_PORT: u16 = 49152;
     const CLIENT_ISN: u32 = 1000;
 
+    #[derive(Default)]
+    struct TestPublisher {
+        busy_once: bool,
+        frames: Vec<Vec<u8>>,
+    }
+
+    impl TestPublisher {
+        fn busy_once() -> Self {
+            Self {
+                busy_once: true,
+                frames: Vec::new(),
+            }
+        }
+    }
+
+    impl TxFramePublisher for TestPublisher {
+        fn publish_frame(
+            &mut self,
+            fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+        ) -> TxFrameEmit {
+            if self.busy_once {
+                self.busy_once = false;
+                return TxFrameEmit::Busy;
+            }
+
+            let mut frame = vec![0u8; NET_PACKET_BUF_SIZE];
+            let Some(len) = fill(&mut frame) else {
+                return TxFrameEmit::Invalid;
+            };
+            frame.truncate(len);
+            self.frames.push(frame);
+            TxFrameEmit::Published
+        }
+    }
+
     fn config() -> StackConfig {
         StackConfig {
             mac: LOCAL_MAC,
@@ -3246,6 +3299,44 @@ mod tests {
         assert_eq!(
             &first[view.payload_offset..view.payload_offset + view.payload_len],
             &payload[..view.payload_len]
+        );
+    }
+
+    #[test]
+    fn flush_tx_busy_preserves_pending_order() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, _server_next) = establish_passive(&mut stack, 1);
+        stack.clear_pending_tx_for_test();
+
+        let first_payload = b"first";
+        let second_payload = b"second";
+        assert_eq!(
+            stack.try_send(conn, first_payload, 50).unwrap().unwrap(),
+            first_payload.len()
+        );
+        assert_eq!(
+            stack.try_send(conn, second_payload, 51).unwrap().unwrap(),
+            second_payload.len()
+        );
+
+        let mut busy = TestPublisher::busy_once();
+        assert!(!stack.flush_tx(&mut busy));
+        assert!(busy.frames.is_empty());
+        assert!(stack.pending_tx());
+
+        let mut publisher = TestPublisher::default();
+        assert!(stack.flush_tx(&mut publisher));
+        assert_eq!(publisher.frames.len(), 2);
+
+        let first = parse_tcp_packet(&publisher.frames[0]).expect("parse first pending frame");
+        assert_eq!(
+            &publisher.frames[0][first.payload_offset..first.payload_offset + first.payload_len],
+            first_payload
+        );
+        let second = parse_tcp_packet(&publisher.frames[1]).expect("parse second pending frame");
+        assert_eq!(
+            &publisher.frames[1][second.payload_offset..second.payload_offset + second.payload_len],
+            second_payload
         );
     }
 

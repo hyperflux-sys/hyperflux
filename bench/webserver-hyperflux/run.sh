@@ -104,9 +104,30 @@ stop_tcpdump() {
   TCPDUMP_PID=""
 }
 
+dump_packet_link_stats() {
+  [[ "${WEBSERVER_CAPTURE_LINK_STATS:-0}" == "1" ]] || return 0
+  [[ "${PACKET_LINKS_CREATED}" -eq 1 ]] || return 0
+  {
+    echo "=== ip -s -s link show ${PACKET_HOST_IFACE} ==="
+    run_root ip -s -s link show "${PACKET_HOST_IFACE}" || true
+    echo
+    echo "=== ip -s -s link show ${PACKET_DPDK_IFACE} ==="
+    run_root ip -s -s link show "${PACKET_DPDK_IFACE}" || true
+    if command -v tc >/dev/null; then
+      echo
+      echo "=== tc -s qdisc show dev ${PACKET_HOST_IFACE} ==="
+      run_root tc -s qdisc show dev "${PACKET_HOST_IFACE}" || true
+      echo
+      echo "=== tc -s qdisc show dev ${PACKET_DPDK_IFACE} ==="
+      run_root tc -s qdisc show dev "${PACKET_DPDK_IFACE}" || true
+    fi
+  } >"${OUT_ROOT}/packet-link-stats.txt" 2>&1
+}
+
 cleanup() {
   local rc=$?
   stop_tcpdump
+  dump_packet_link_stats
   if [[ -n "${VM_ID}" ]]; then
     "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" destroy --vm "${VM_ID}" >/dev/null 2>&1 || true
   fi

@@ -124,6 +124,8 @@ fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
     field!(tx_token_ring_full);
     field!(tx_token_invalid_ring);
     field!(tx_frames_published);
+    field!(tcp_retransmit_timer_segments);
+    field!(tcp_retransmit_timer_bytes);
     field!(tx_ring_high_water_guest);
     field!(rx_ring_high_water_guest);
     field!(try_send_calls);

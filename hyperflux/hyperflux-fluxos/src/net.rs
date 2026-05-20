@@ -41,7 +41,7 @@ mod packet_stack;
 use packet_stack::{
     ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack,
     ReadyState as StackReadyState, StackConfig, TcpConnHandle, TcpProgress, TxFrameEmit,
-    hash_flow_key, tcp_flow_key,
+    TxFramePublisher, hash_flow_key, tcp_flow_key,
 };
 
 /// Dynamic net region base address, set once during `init_net`.
@@ -53,6 +53,8 @@ static NET_MODE: AtomicU8 = AtomicU8::new(NetMode::Disabled as u8);
 
 /// Packet profiling is opt-in because these counters sit on hot RX/TX paths.
 static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
+static PACKET_RETRANSMIT_TRACE_LIMIT: AtomicU64 = AtomicU64::new(0);
+static PACKET_RETRANSMIT_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Caladan-style parked Packet softirq worker path. This is the canonical
 /// Packet progress mechanism for benchmarks; `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0`
@@ -139,6 +141,8 @@ const PACKET_SOFTIRQ_WORKER_ABSENT: u8 = 0;
 const PACKET_SOFTIRQ_WORKER_SPAWNING: u8 = 1;
 const PACKET_SOFTIRQ_WORKER_REGISTERED: u8 = 2;
 const PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE: u64 = 1 << 63;
+const PACKET_TX_OWNER_FREE: u8 = 0;
+const PACKET_TX_OWNER_BUSY: u8 = 1;
 
 macro_rules! profile_inc {
     ($field:ident) => {
@@ -165,6 +169,35 @@ macro_rules! profile_max {
             }
         }
     }};
+}
+
+pub(crate) fn profile_tcp_retransmit_timer(
+    local_port: u16,
+    remote_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u16,
+    payload_len: usize,
+) {
+    profile_inc!(tcp_retransmit_timer_segments);
+    profile_inc!(tcp_retransmit_timer_bytes, payload_len as u64);
+    let limit = PACKET_RETRANSMIT_TRACE_LIMIT.load(Ordering::Relaxed);
+    if limit == 0 {
+        return;
+    }
+    let idx = PACKET_RETRANSMIT_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if idx < limit {
+        crate::serial_println!(
+            "packet_tcp_retransmit idx={} local_port={} remote_port={} seq={} ack={} flags=0x{:x} payload_len={}",
+            idx,
+            local_port,
+            remote_port,
+            seq,
+            ack,
+            flags,
+            payload_len
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +333,96 @@ struct SharedMemTxToken {
     queue_id: u16,
     buf_idx: u32,
     data: *mut u8,
+}
+
+/// Single-producer guard for a logical Packet TX lane.
+///
+/// Caladan's runtime TX path can increment its queue head without atomics
+/// because the current kthread owns that TX queue with preemption disabled.
+/// FluxOS has multiple uThreads that can flush the same logical Packet lane,
+/// so the lane owner recreates the same semantic explicitly: exactly one
+/// publisher may reserve/fill/advance a shared TX-ring slot at a time, and the
+/// publication window is non-preemptible.
+struct PacketTxLaneOwner {
+    lane_id: usize,
+    state: AtomicU8,
+}
+
+struct PacketTxLanePublisher<'a> {
+    owner: &'a PacketTxLaneOwner,
+}
+
+struct PacketTxPublishPermit<'a> {
+    owner: &'a PacketTxLaneOwner,
+    released: bool,
+}
+
+impl PacketTxLaneOwner {
+    const fn new(lane_id: usize) -> Self {
+        Self {
+            lane_id,
+            state: AtomicU8::new(PACKET_TX_OWNER_FREE),
+        }
+    }
+
+    fn publisher(&self) -> PacketTxLanePublisher<'_> {
+        PacketTxLanePublisher { owner: self }
+    }
+
+    fn try_begin_publish(&self) -> Option<PacketTxPublishPermit<'_>> {
+        packet_tx_preempt_disable();
+        match self.state.compare_exchange(
+            PACKET_TX_OWNER_FREE,
+            PACKET_TX_OWNER_BUSY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Some(PacketTxPublishPermit {
+                owner: self,
+                released: false,
+            }),
+            Err(_) => {
+                packet_tx_preempt_enable();
+                None
+            }
+        }
+    }
+}
+
+impl TxFramePublisher for PacketTxLanePublisher<'_> {
+    fn publish_frame(&mut self, fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit {
+        let Some(_permit) = self.owner.try_begin_publish() else {
+            return TxFrameEmit::Busy;
+        };
+        publish_packet_frame_fill(self.owner.lane_id, fill)
+    }
+}
+
+impl Drop for PacketTxPublishPermit<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.owner
+            .state
+            .store(PACKET_TX_OWNER_FREE, Ordering::Release);
+        self.released = true;
+        packet_tx_preempt_enable();
+    }
+}
+
+#[inline]
+fn packet_tx_preempt_disable() {
+    crate::interrupts::local_irq_disable();
+    crate::percpu::preempt_disable();
+    crate::interrupts::local_irq_enable();
+}
+
+#[inline]
+fn packet_tx_preempt_enable() {
+    crate::interrupts::local_irq_disable();
+    crate::percpu::preempt_enable();
+    crate::interrupts::local_irq_enable();
 }
 
 impl SharedMemDevice {
@@ -788,6 +911,7 @@ struct PacketShard {
     shard_id: usize,
     shard_count: usize,
     device: SpinLock<SharedMemDevice>,
+    tx_owner: PacketTxLaneOwner,
     stack: FluxTcpStack,
     state: SpinLock<PacketShardState>,
 }
@@ -806,6 +930,7 @@ impl PacketShard {
             shard_id,
             shard_count: shard_count.max(1),
             device: SpinLock::new(SharedMemDevice::new(shard_id, direct_rx)),
+            tx_owner: PacketTxLaneOwner::new(shard_id),
             stack: FluxTcpStack::new(StackConfig {
                 mac: config.mac,
                 ipv4: config.ipv4,
@@ -848,10 +973,7 @@ impl PacketShard {
             let timers = self.stack.poll_timers(now_us);
             timer_progress |= timers;
             progressed |= timers;
-            let shard_id = self.shard_id;
-            progressed |= self
-                .stack
-                .flush_tx(|fill| publish_packet_frame_fill(shard_id, fill));
+            progressed |= self.flush_tx_owned();
             if !progressed {
                 hit_iteration_budget = false;
                 break;
@@ -890,11 +1012,13 @@ impl PacketShard {
     }
 
     fn flush_tx_after_app_io(&self) {
-        let shard_id = self.shard_id;
-        let _ = self
-            .stack
-            .flush_tx(|fill| publish_packet_frame_fill(shard_id, fill));
+        let _ = self.flush_tx_owned();
         self.refresh_timer_deadline();
+    }
+
+    fn flush_tx_owned(&self) -> bool {
+        let mut publisher = self.tx_owner.publisher();
+        self.stack.flush_tx(&mut publisher)
     }
 
     fn runtime_poll_deadline_tsc(&self) -> Option<u64> {
@@ -2205,6 +2329,7 @@ fn publish_packet_frame_fill(
     queue_id: usize,
     fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
 ) -> TxFrameEmit {
+    debug_assert!(crate::percpu::preempt_is_disabled());
     let Some(token) = reserve_packet_tx_token(queue_id) else {
         return TxFrameEmit::Full;
     };
@@ -3131,6 +3256,24 @@ fn packet_profile_from_boot_env() -> bool {
         .unwrap_or(false)
 }
 
+fn packet_retransmit_trace_limit_from_boot_env() -> u64 {
+    if let Some(value) =
+        crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_TRACE_RETRANSMIT_LIMIT")
+        && let Ok(limit) = value.parse::<u64>()
+    {
+        return limit;
+    }
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_NET_TRACE_RETRANSMIT")
+        .map(|value| {
+            if matches!(value, "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON") {
+                2048
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+}
+
 fn packet_softirq_workers_from_boot_env() -> bool {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_SOFTIRQ_WORKERS")
         .map(|value| !matches!(value, "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"))
@@ -3882,6 +4025,11 @@ pub fn init_net(base: u64, size: u64) {
     NET_SIZE.store(size, Ordering::Release);
     let packet_config = packet_config_from_boot_env();
     PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
+    PACKET_RETRANSMIT_TRACE_LIMIT.store(
+        packet_retransmit_trace_limit_from_boot_env(),
+        Ordering::Release,
+    );
+    PACKET_RETRANSMIT_TRACE_COUNT.store(0, Ordering::Release);
     PACKET_SOFTIRQ_WORKERS_ENABLED.store(
         packet_softirq_workers_from_boot_env() as u8,
         Ordering::Release,
@@ -4052,5 +4200,24 @@ mod tests {
 
         let mut buf = [0u8; 1];
         assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), None);
+    }
+
+    #[test]
+    fn packet_tx_lane_owner_allows_one_publisher_at_a_time() {
+        let owner = PacketTxLaneOwner::new(0);
+        let first = owner
+            .try_begin_publish()
+            .expect("first publisher owns lane");
+
+        assert!(
+            owner.try_begin_publish().is_none(),
+            "second publisher must not share a lane TX head"
+        );
+
+        drop(first);
+        assert!(
+            owner.try_begin_publish().is_some(),
+            "lane ownership is reusable after publisher drops"
+        );
     }
 }
