@@ -264,6 +264,14 @@ fn is_stale_guest_binary(
         package_dir.join("src"),
         guest_apps_dir.join("tpch_common").join("Cargo.toml"),
         guest_apps_dir.join("tpch_common").join("src"),
+        hyperflux_dir
+            .parent()
+            .unwrap_or(hyperflux_dir)
+            .join("eval/tpch/tpch-q1-common"),
+        hyperflux_dir
+            .parent()
+            .unwrap_or(hyperflux_dir)
+            .join("eval/tpch/src/fluxos"),
         hyperflux_dir.join("hyperflux-fluxos").join("Cargo.toml"),
         hyperflux_dir.join("hyperflux-fluxos").join("src"),
         hyperflux_dir.join("hyperflux-common").join("Cargo.toml"),
@@ -283,7 +291,7 @@ fn newest_mtime(path: &Path) -> Option<SystemTime> {
         return None;
     }
 
-    let mut newest = metadata.modified().ok();
+    let mut newest = None;
     for entry in fs::read_dir(path).ok()?.flatten() {
         if let Some(mtime) = newest_mtime(&entry.path())
             && newest.is_none_or(|current| mtime > current)

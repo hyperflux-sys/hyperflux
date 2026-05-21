@@ -3,7 +3,7 @@
   "name": "colocation-canonical-short-query-pattern-c",
   "description": "Short colocation variant using LC Pattern C: four persistent pipelined connections with spawn-per-request guest workers. 12s warmup + 30s measured (10s baseline + 10s burst + 10s baseline), SF-0.01, Q1 only.",
   "duration_s": 42,
-  "actuation_mode": "affinity",
+  "actuation_mode": "kflux",
   "lc_pattern": "c",
   "snapshot_root": "results/colocation-canonical-short-query-pattern-c",
   "vms": [

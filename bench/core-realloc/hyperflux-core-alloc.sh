@@ -33,10 +33,10 @@ ACTUATION_BACKEND="${ACTUATION_BACKEND:-kflux}"
 BENCH_CARGO_TARGET_DIR="${BENCH_CARGO_TARGET_DIR:-${REPO_ROOT}/hyperflux/target/bench-core-realloc-hyperflux}"
 
 case "${ACTUATION_BACKEND}" in
-  auto|affinity|kflux)
+  affinity|kflux)
     ;;
   *)
-    hotplug_die "ACTUATION_BACKEND must be auto, affinity, or kflux"
+    hotplug_die "ACTUATION_BACKEND must be kflux or affinity"
     ;;
 esac
 

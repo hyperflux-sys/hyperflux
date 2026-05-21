@@ -3,7 +3,7 @@
   "name": "webserver-canonical",
   "description": "Full HyperFlux-native HTTP/1.1 LC colocation scenario. 1 webserver LC VM (8 max cores, 4 guaranteed) + 1 TPC-H Q1/Q6 BE VM + 1 adversarial compute-bound donor VM, driven by host-side wrk2 against the shared minimal HTTP workload.",
   "duration_s": 120,
-  "actuation_mode": "affinity",
+  "actuation_mode": "kflux",
   "lc_pattern": "a",
   "snapshot_root": "results/webserver-canonical",
   "vms": [

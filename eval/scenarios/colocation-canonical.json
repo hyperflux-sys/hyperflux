@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "name": "colocation-canonical",
-  "description": "Canonical colocation scenario. 1 LC microservice VM (latency_critical recipient) + 1 TPC-H Q1+Q6 BE VM (continuous parallel, N-worker barrier loop; host-driven stop via drain v2) + 1 adversarial compute-bound donor VM, colocated under one Fluxion daemon. 120s step-function LC load (30s @ 1k qps -> 20s @ 8k qps -> 30s @ 1k qps -> 40s @ 1k qps tail). Runs 4 times per gate: {affinity, kflux} x {Pattern A, Pattern B}. Rates assume 62-core Intel Xeon Gold 6530; tune rate_high_qps if the host core budget is smaller.",
+  "description": "Canonical colocation scenario. 1 LC microservice VM (latency_critical recipient) + 1 TPC-H Q1+Q6 BE VM (continuous parallel, N-worker barrier loop; host-driven stop via drain v2) + 1 adversarial compute-bound donor VM, colocated under one Fluxion daemon. 120s step-function LC load (30s @ 1k qps -> 20s @ 8k qps -> 30s @ 1k qps -> 40s @ 1k qps tail). Evaluation default is kFlux actuation; affinity is fallback/debug only. Rates assume 62-core Intel Xeon Gold 6530; tune rate_high_qps if the host core budget is smaller.",
   "duration_s": 120,
-  "actuation_mode": "affinity",
+  "actuation_mode": "kflux",
   "lc_pattern": "a",
   "snapshot_root": "results/colocation-canonical",
   "vms": [

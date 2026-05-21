@@ -1,4 +1,4 @@
-# eval/tpch — TPC-H Lineitem Dataset Generator
+# eval/tpch — TPC-H Dataset, Apps, and Driver
 
 Produces column-oriented binary files for the 7 `lineitem` fields consumed by
 TPC-H Q1 and Q6.
@@ -22,6 +22,55 @@ cargo run --manifest-path eval/tpch/Cargo.toml -- \
 # Run tests
 cargo test --manifest-path eval/tpch/Cargo.toml
 ```
+
+---
+
+## Q1 app layout
+
+The Q1 implementation is split so FluxOS and Linux/Firecracker share the same
+kernel and wire protocol:
+
+| Path | Purpose |
+|------|---------|
+| `tpch-q1-common/` | no_std shared Q1 scan kernel, partitioning, reduction, and TCP request/reply layout |
+| `src/fluxos/q1_runtime.rs` | FluxOS dataset loading plus movable-uThread fan-out |
+| `src/fluxos/q1_server.rs` | FluxOS TCP server implementation used by the `tpch_q1` guest crate |
+| `src/bin/tpch_q1_firecracker.rs` | Linux/Firecracker TCP server using std filesystem, std TCP, and std threads |
+| `src/bin/driver.rs` | Host load generator for fixed-iteration or target-RPS Poisson arrivals |
+
+Both FluxOS and Linux/Firecracker Q1 servers run one request by spawning one
+worker per configured/max vCPU, partitioning the dataset across those workers,
+reducing the partial aggregates, and returning the same 264-byte Q1 reply.
+Only the system APIs differ: FluxOS uses `attached_dir`, Packet TCP, TSC, and
+movable uThreads; Linux/Firecracker uses files, std TCP, TSC, and std threads.
+
+### Linux/Firecracker Q1 server
+
+```bash
+cargo run --manifest-path eval/tpch/Cargo.toml --release \
+  --bin tpch-q1-firecracker -- \
+  --dataset eval/tpch/dataset/sf-0.01 \
+  --listen 0.0.0.0:9091 \
+  --workers 8
+```
+
+### Target-RPS driver
+
+```bash
+cargo run --manifest-path eval/tpch/Cargo.toml --release \
+  --bin tpch-driver -- \
+  --scenario eval/scenarios/tpch-smoke.json \
+  --rate-rps 100 \
+  --duration-sec 30 \
+  --connections 4 \
+  --seed 1 \
+  --telemetry-log /tmp/tpch-q1-telemetry.jsonl
+```
+
+`--rate-rps` enables open-loop load. The driver samples aggregate inter-arrivals
+from an exponential distribution with rate `rate_rps` and dispatches requests
+round-robin across persistent TCP connection workers. Without `--rate-rps`, the
+driver keeps the legacy fixed-iteration behavior from the scenario JSON.
 
 ---
 

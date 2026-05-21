@@ -32,7 +32,12 @@ path = "src/bin/reference_run.rs"
 name = "tpch-selfloop-driver"
 path = "src/bin/selfloop_driver.rs"
 
+[[bin]]
+name = "tpch-q1-firecracker"
+path = "src/bin/tpch_q1_firecracker.rs"
+
 [dependencies]
 serde        = { version = "1", features = ["derive"] }
 serde_json   = "1"
 hdrhistogram = "7"
+tpch-q1-common = { path = "tpch-q1-common" }

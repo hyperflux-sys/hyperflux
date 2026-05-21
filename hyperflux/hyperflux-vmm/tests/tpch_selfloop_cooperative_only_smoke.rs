@@ -135,7 +135,7 @@ fn tpch_selfloop_cooperative_only_smoke() {
         "tpch_selfloop_cooperative_only_smoke FAILED: {N_QUERIES} Q1 self-loop queries took \
          {:?} (budget {QUERY_BUDGET_MS} ms under cooperative-only).\n\
          scan_chunk MUST call yield_now() every YIELD_EVERY=4096 rows (cooperative-yield invariant).\n\
-         DO NOT increase the timeout — fix the yield in tpch_q1/src/lib.rs scan_chunk().",
+         DO NOT increase the timeout — fix the yield in eval/tpch/src/fluxos/q1_runtime.rs scan_chunk().",
         query_elapsed
     );
 

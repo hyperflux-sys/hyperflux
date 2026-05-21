@@ -23,6 +23,11 @@ Startup-oriented scripts also validate the warm-pool mode of any already-running
 Fluxion daemon and fail closed on a mismatch instead of silently reusing the
 wrong mode.
 
+kFlux is the default and expected actuation backend for benchmark and
+evaluation runs. The affinity backend remains available only as an explicit
+fallback/debug path via per-script options such as `--actuation affinity` or
+`FLUXION_ACTUATION_BACKEND=affinity`.
+
 ## Benchmarks
 
 | Directory | What it measures |
@@ -33,6 +38,7 @@ wrong mode.
 | [`park-wake/`](park-wake/README.md) | Round-trip latency to park a vCPU and wake it onto a new physical core |
 | [`thread-spawn/`](thread-spawn/README.md) | Canonical thread-spawn latency suite: pthread, Go, Tokio, and HyperFlux uThread spawn |
 | [`memcached-hyperflux-local-switch/`](memcached-hyperflux-local-switch/README.md) | Two-VM HyperFlux memcached latency with guest loadgen traffic over Packet same-host switching |
+| [`mini-colocation/`](mini-colocation/README.md) | Small one-LC/one-BE wrapper for Firecracker-alone LC runs, HyperFlux LC+TPC-H colocation, and load sweeps |
 | `webserver-linux/` | Direct Linux baseline for the shared minimal HTTP/1.1 LC workload, driven by host wrk2 |
 | `webserver-hyperflux/` | HyperFlux-native minimal HTTP/1.1 LC workload over Packet AF_PACKET, driven by host wrk2 |
 | `fc-webserver/` | Firecracker VM baseline running the same Linux webserver binary, driven by host wrk2 |

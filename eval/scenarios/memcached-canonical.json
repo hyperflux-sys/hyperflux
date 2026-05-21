@@ -3,7 +3,7 @@
   "name": "memcached-canonical",
   "description": "Full HyperFlux-native memcached LC colocation scenario. 1 memcached LC VM (8 max cores, 4 guaranteed) + 1 TPC-H Q1/Q6 BE VM + 1 adversarial compute-bound donor VM, driven through the shared eval/memcached binary-protocol generator.",
   "duration_s": 120,
-  "actuation_mode": "affinity",
+  "actuation_mode": "kflux",
   "lc_pattern": "a",
   "snapshot_root": "results/memcached-canonical",
   "vms": [

@@ -3,7 +3,7 @@
 # eval/scenarios/scripts/sweep-policy.sh — policy tunables sweep.
 #
 # Runs a sensitivity sweep over three OrchestratorConfig tunables using the
-# colocation-canonical-short (30 s) Pattern B affinity run.  Pattern B was
+# colocation-canonical-short (30 s) Pattern B kFlux run.  Pattern B was
 # chosen because Pattern A 30 s consistently produces ZERO real harvests
 # (the 30-second window does not give the LC VM enough
 # queue-pressure accumulation post-warmup-grace).  Pattern B produces ≥1 real
@@ -35,7 +35,8 @@
 #
 # Prerequisites:
 #   - /dev/kvm access (use `sg kvm -c "..."` if needed)
-#   - kflux module NOT required — sweep uses affinity actuation only
+#   - kflux module required — evaluation sweeps fail closed instead of
+#     silently falling back to affinity
 #   - Packet mode requires passwordless sudo for the veth pair and repo-local DPDK
 #   - TPCH_DATASET_DIR env var or default eval/tpch/dataset/sf-0.01 present
 #
@@ -68,6 +69,9 @@ done
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$REPO_ROOT"
 
+# shellcheck source=../../../bench/lib/common.sh
+source "${REPO_ROOT}/bench/lib/common.sh"
+
 FLUXION_BIN="hyperflux/target/release/fluxion"
 RUNNER_BIN="eval/scenarios/target/release/colocation-runner"
 DERIVE_BIN="eval/scenarios/target/release/snapshot-derive"
@@ -76,7 +80,7 @@ DPDK_BUILD_SCRIPT="hyperflux/scripts/build-dpdk.sh"
 
 SCENARIO_CONFIG="eval/scenarios/colocation-canonical-short.json"
 SCENARIO_NAME="colocation-canonical-short"
-ACTUATION="affinity"
+ACTUATION="kflux"
 LC_PATTERN="b"   # Pattern B: 30s consistently produces ≥1 real harvest
 SWEEP_NET_MODE="${SWEEP_NET_MODE:-packet}"
 SWEEP_PACKET_HOST_IFACE="${SWEEP_PACKET_HOST_IFACE:-hf-sweep-host}"
@@ -169,7 +173,7 @@ echo "config_hash,poll_us,grant_ns,warmup_ms,real_harvests,stranded,stall_pass,t
 echo "[sweep-policy] sweep run: $STAMP"
 echo "[sweep-policy] output:    $SWEEP_DIR"
 echo "[sweep-policy] axes: poll_us∈{50,100,200}  grant_ns∈{5000,10000,50000}  warmup_ms∈{1000,2000,3000}"
-echo "[sweep-policy] pattern: ${ACTUATION}-${LC_PATTERN}  (Pattern B, 30s, affinity)"
+echo "[sweep-policy] pattern: ${ACTUATION}-${LC_PATTERN}  (Pattern B, 30s, kFlux)"
 echo "[sweep-policy] net mode:  ${SWEEP_NET_MODE}"
 
 # ── 1. build ──────────────────────────────────────────────────────────────────
@@ -231,12 +235,17 @@ stop_fluxion() {
 
 cleanup() {
   stop_fluxion
+  unload_kflux
   if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
     run_root ip link del "$SWEEP_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
   fi
   rm -rf "$SOCKET_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+if [[ "$ACTUATION" == "kflux" ]]; then
+  ensure_kflux
+fi
 
 RUN_IDX=0
 BEST_CONFIG_HASH=""
@@ -259,6 +268,7 @@ for poll_us in 50 100 200; do
         "$FLUXION_BIN"
         --socket "$SOCKET_PATH"
         --telemetry-output "$FLUXION_JSONL"
+        --actuation-backend "$ACTUATION"
       )
       if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
         fluxion_cmd+=(--dpdk-af-packet-iface "$SWEEP_PACKET_DPDK_IFACE")

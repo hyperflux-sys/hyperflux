@@ -318,10 +318,8 @@ ensure_fluxion() {
         build_cargo_binary fluxion || return 1
     fi
 
-    local fluxion_args=("--socket" "${socket}")
-    if [[ -n "${FLUXION_ACTUATION_BACKEND:-}" ]]; then
-        fluxion_args+=("--actuation-backend" "${FLUXION_ACTUATION_BACKEND}")
-    fi
+    local actuation_backend="${FLUXION_ACTUATION_BACKEND:-kflux}"
+    local fluxion_args=("--socket" "${socket}" "--actuation-backend" "${actuation_backend}")
     if [[ -n "${FLUXION_ALLOWED_CORES:-}" ]]; then
         fluxion_args+=("--allowed-cores" "${FLUXION_ALLOWED_CORES}")
     fi

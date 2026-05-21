@@ -17,7 +17,7 @@
 //! cargo run --manifest-path eval/scenarios/Cargo.toml --release \
 //!     --bin colocation-runner -- \
 //!     --config eval/scenarios/colocation-canonical.json \
-//!     --actuation affinity --lc-pattern a \
+//!     --actuation kflux --lc-pattern a \
 //!     --fluxion-socket /tmp/fluxion.sock
 //!
 //! ```
@@ -41,8 +41,8 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: PathBuf,
 
-    /// Override the scenario's `actuation_mode` field. Affinity is
-    /// always safe; kflux requires the kernel module to be loaded.
+    /// Override the scenario's `actuation_mode` field. kFlux is the
+    /// evaluation default; affinity is fallback/debug only.
     #[arg(long, value_enum)]
     actuation: Option<ActuationModeArg>,
 

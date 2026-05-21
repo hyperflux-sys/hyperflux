@@ -25,6 +25,7 @@ test = false
 hyperflux-fluxos = { path = "../../hyperflux-fluxos" }
 hyperflux-common = { path = "../../hyperflux-common", default-features = false }
 tpch_common      = { path = "../tpch_common", features = ["guest-runtime"] }
+tpch-q1-common   = { path = "../../../eval/tpch/tpch-q1-common" }
 
 [profile.release]
 panic = "abort"

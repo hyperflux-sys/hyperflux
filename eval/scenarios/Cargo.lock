@@ -843,7 +843,12 @@ dependencies = [
  "hdrhistogram",
  "serde",
  "serde_json",
+ "tpch-q1-common",
 ]
+
+[[package]]
+name = "tpch-q1-common"
+version = "0.1.0"
 
 [[package]]
 name = "tracing"

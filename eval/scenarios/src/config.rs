@@ -919,25 +919,20 @@ impl Scenario {
             }
         }
 
-        // Rule 6: exactly one lc_microservice VM per scenario (colocation
-        // single-LC analysis assumption).
+        // Rule 6: exactly one latency-critical VM per scenario (colocation
+        // single-LC analysis assumption). LC semantics are determined by
+        // role, then per-workload validation below rejects closed-loop donor
+        // adapters such as `tpch_continuous` in that role.
         let lc_count = self
             .vms
             .iter()
-            .filter(|v| {
-                matches!(
-                    v.workload,
-                    WorkloadKind::LcMicroservice { .. }
-                        | WorkloadKind::MemcachedLc { .. }
-                        | WorkloadKind::WebserverLc { .. }
-                )
-            })
+            .filter(|v| v.role == VmRole::LatencyCritical)
             .count();
         if lc_count != 1 {
             return Err(ScenarioError::Validation {
-                key: "vms[*].workload".into(),
+                key: "vms[*].role".into(),
                 reason: format!(
-                    "expected exactly 1 LC VM (lc_microservice, memcached_lc, or webserver_lc), found {} (single-LC analysis)",
+                    "expected exactly 1 latency_critical VM, found {} (single-LC analysis)",
                     lc_count
                 ),
             });
@@ -996,6 +991,14 @@ impl Scenario {
                     }
                 },
                 WorkloadKind::TpchContinuous { queries, sf, .. } => {
+                    if vm.role == VmRole::LatencyCritical {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].workload", vm.id),
+                            reason:
+                                "tpch_continuous is a closed-loop BE donor workload; use an open-loop TPC-H LC adapter for latency_critical mode"
+                                    .into(),
+                        });
+                    }
                     if queries.is_empty() {
                         return Err(ScenarioError::Validation {
                             key: format!("vms[id={}].queries", vm.id),
@@ -1191,7 +1194,7 @@ mod tests {
           "name": "memcached-smoke",
           "description": "memcached lc smoke",
           "duration_s": 3,
-          "actuation_mode": "affinity",
+          "actuation_mode": "kflux",
           "lc_pattern": "a",
           "snapshot_root": "results/memcached-smoke",
           "vms": [
@@ -1247,7 +1250,7 @@ mod tests {
           "name": "memcached-pipeline-smoke",
           "description": "memcached lc pipeline smoke",
           "duration_s": 3,
-          "actuation_mode": "affinity",
+          "actuation_mode": "kflux",
           "lc_pattern": "a",
           "snapshot_root": "results/memcached-pipeline-smoke",
           "vms": [
@@ -1287,7 +1290,7 @@ mod tests {
           "name": "memcached-missing-boot",
           "description": "memcached lc missing boot source",
           "duration_s": 3,
-          "actuation_mode": "affinity",
+          "actuation_mode": "kflux",
           "lc_pattern": "a",
           "snapshot_root": "results/memcached-missing-boot",
           "vms": [
@@ -1410,7 +1413,7 @@ mod tests {
           "name": "env-smoke",
           "description": "",
           "duration_s": 1,
-          "actuation_mode": "affinity",
+          "actuation_mode": "kflux",
           "lc_pattern": "a",
           "snapshot_root": "results/env-smoke",
           "vms": [
@@ -1459,7 +1462,7 @@ mod tests {
           "name": "env-bad",
           "description": "",
           "duration_s": 1,
-          "actuation_mode": "affinity",
+          "actuation_mode": "kflux",
           "lc_pattern": "a",
           "snapshot_root": "results/env-bad",
           "vms": [
@@ -1565,6 +1568,63 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tpch_continuous_as_latency_critical() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "tpch-lc-smoke",
+          "description": "tpch continuous as the measured LC VM",
+          "duration_s": 3,
+          "actuation_mode": "kflux",
+          "lc_pattern": "a",
+          "snapshot_root": "results/tpch-lc-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 8,
+              "memory_mb": 1024,
+              "guaranteed_cores": 4,
+              "spinning_vcpus": 0,
+              "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous",
+              "workload": "tpch_continuous",
+              "mode": "query_barrier",
+              "queries": ["q1"],
+              "sf": 0.01,
+              "dataset_dir_override": null
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 8,
+              "memory_mb": 1024,
+              "guaranteed_cores": 0,
+              "spinning_vcpus": 0,
+              "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous",
+              "workload": "tpch_continuous",
+              "mode": "query_barrier",
+              "queries": ["q1"],
+              "sf": 0.01,
+              "dataset_dir_override": null
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("tpch lc JSON must parse");
+        let err = s.validate().expect_err("tpch continuous LC must fail");
+        match err {
+            ScenarioError::Validation { key, reason } => {
+                assert!(key.contains("workload"));
+                assert!(reason.contains("closed-loop BE donor"));
+            }
+            _ => panic!("expected Validation error"),
+        }
+    }
+
+    #[test]
     fn rejects_step_sum_mismatch() {
         let mut s: Scenario = serde_json::from_str(SHORT).unwrap();
         // Corrupt t_low_pre_s to break invariant 3.
@@ -1648,7 +1708,7 @@ mod tests {
         s.vms.remove(0); // drop the lc VM
         let err = s.validate().unwrap_err();
         match err {
-            ScenarioError::Validation { key, .. } => assert!(key.contains("workload")),
+            ScenarioError::Validation { key, .. } => assert!(key.contains("role")),
             _ => panic!("expected Validation error"),
         }
     }
@@ -1695,7 +1755,7 @@ mod tests {
           "name": "omit",
           "description": "",
           "duration_s": 1,
-          "actuation_mode": "affinity",
+          "actuation_mode": "kflux",
           "lc_pattern": "a",
           "snapshot_root": "results/omit",
           "vms": [
@@ -1739,7 +1799,7 @@ mod tests {
           "name": "override-smoke",
           "description": "",
           "duration_s": 1,
-          "actuation_mode": "affinity",
+          "actuation_mode": "kflux",
           "lc_pattern": "a",
           "snapshot_root": "results/override-smoke",
           "vms": [

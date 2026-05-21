@@ -148,7 +148,7 @@ fn tpch_cooperative_only_smoke() {
          (budget {QUERY_BUDGET_MS} ms under cooperative-only). \
          tpch_q1 MUST call yield_now() every YIELD_EVERY=4096 rows \
          (cooperative-yield invariant). DO NOT increase the timeout — fix the yield in \
-         hyperflux-guest-apps/tpch_q1/src/main.rs scan_chunk().",
+         eval/tpch/src/fluxos/q1_runtime.rs scan_chunk().",
         query_elapsed,
     );
 
