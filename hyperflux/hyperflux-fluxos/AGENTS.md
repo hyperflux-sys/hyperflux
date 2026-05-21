@@ -109,7 +109,7 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 - `spawn_head()` / `spawn_batch()` — power-user scheduling helpers
 - `JoinHandle::{join,is_finished,try_join,join_timeout,detach}` — blocking plus polling/timed lifecycle helpers; `join()` remains the consuming path
 - `JoinHandle::{join_cancelable,join_timeout_cancelable}` — cooperative cancellation-aware join helpers
-- `yield_now()` / `yield_to_ready()` — cooperative fairness hints; `yield_to_ready()` places the caller behind already-ready local work through a private same-vCPU handoff queue that is flushed before parking
+- `yield_now()` / `yield_to_ready()` — cooperative fairness hints; `yield_to_ready()` places the caller behind already-ready local work; by default deferred-ready threads re-enter the normal run queue for Caladan-style queue-delay visibility and work stealing, while `HYPERFLUX_LOCAL_HANDOFF_QUEUE=1` restores the private same-vCPU handoff queue
 - `park()` / `park_timeout()` / `park_cancelable()` / `park_timeout_cancelable()` / `UnparkHandle::unpark()` — low-level blocked-thread primitives used by `sync` and `time`
 - `fluxos::runtime::configured_vcpus()` — boot-time configured guest vCPU count
 - `fluxos::runtime::capacity()` / `wait_for_capacity_change()` — live host-published capacity snapshot (active/quiesced/generation)

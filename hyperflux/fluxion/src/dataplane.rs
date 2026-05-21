@@ -30,6 +30,7 @@ use hyperflux_vmm::orchestrator::{
 };
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -627,6 +628,14 @@ pub struct Dataplane {
     /// When true, explicit control-plane commands keep running but the normal
     /// slow-pass reallocation policy does not emit automatic core moves.
     pub policy_paused: bool,
+    /// Diagnostic-only TPC-H allocation profile logging. Enabled by
+    /// `HF_TPCH_ALLOC_PROFILE=1`; canonical runs leave this disabled.
+    pub tpch_alloc_profile_enabled: bool,
+    /// Slow-pass interval for diagnostic TPC-H allocation profile lines.
+    pub tpch_alloc_profile_every: u64,
+    /// High-volume wake/grant trace for diagnostic TPC-H runs. Enabled only by
+    /// `HF_TPCH_WAKE_PROFILE=1` because it perturbs allocator timing heavily.
+    pub tpch_wake_profile_enabled: bool,
     #[cfg(any(test, feature = "testing"))]
     pub test_hooks: DataplaneTestHooks,
     /// Test-only stop flag. Set to `true` to break out of `run()`.
@@ -701,6 +710,17 @@ fn vm_status_label(status: VmStatus) -> &'static str {
         VmStatus::Running => "running",
         VmStatus::Faulted => "faulted",
         VmStatus::Stopped => "stopped",
+    }
+}
+
+fn vcpu_state_profile_label(state: VcpuState) -> &'static str {
+    match state {
+        VcpuState::Dormant => "dormant",
+        VcpuState::Active(_) => "active",
+        VcpuState::Activating(_) => "activating",
+        VcpuState::Parking(_) => "parking",
+        VcpuState::Parked => "parked",
+        VcpuState::Yielded => "yielded",
     }
 }
 
@@ -875,6 +895,9 @@ impl Dataplane {
         let app_active_stale_preempt_enabled = env_bool("FLUXION_APP_ACTIVE_STALE_PREEMPT", false);
         let packet_active_rx_kick_enabled = env_bool("FLUXION_PACKET_ACTIVE_RX_KICK", false);
         let packet_halted_rx_kick_enabled = env_bool("FLUXION_PACKET_HALTED_RX_KICK", false);
+        let tpch_alloc_profile_enabled = env_bool("HF_TPCH_ALLOC_PROFILE", false);
+        let tpch_alloc_profile_every = env_u64("HF_TPCH_ALLOC_PROFILE_EVERY", 100).max(1);
+        let tpch_wake_profile_enabled = env_bool("HF_TPCH_WAKE_PROFILE", false);
         let packet_local_tx_coalesce_target_frames = env_usize(
             "FLUXION_PACKET_LOCAL_TX_COALESCE_TARGET_FRAMES",
             DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES,
@@ -975,6 +998,9 @@ impl Dataplane {
             packet_external_tx_drain_bursts_per_pass,
             shutdown_requested: false,
             policy_paused: false,
+            tpch_alloc_profile_enabled,
+            tpch_alloc_profile_every,
+            tpch_wake_profile_enabled,
             #[cfg(any(test, feature = "testing"))]
             test_hooks: DataplaneTestHooks::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -1165,6 +1191,70 @@ impl Dataplane {
         }
     }
 
+    fn emit_tpch_alloc_profile_if_due(&self, metrics: &[VmMetrics]) {
+        if !self.tpch_alloc_profile_enabled || metrics.is_empty() {
+            return;
+        }
+
+        let tick = self.slow_pass_executions;
+        if tick > 20 && tick % self.tpch_alloc_profile_every != 0 {
+            return;
+        }
+
+        let config = self.orchestrator.config();
+        for metric in metrics {
+            let mut vcpu_summary = String::new();
+            for vcpu in &metric.vcpus {
+                let _ = write!(
+                    &mut vcpu_summary,
+                    "{}:{}:c{}:rq{}:q{}:oq{}:iq{}:y{}:s{};",
+                    vcpu.vcpu_id,
+                    vcpu_state_profile_label(vcpu.state),
+                    vcpu.core_id.unwrap_or(usize::MAX),
+                    vcpu.runqueue_depth,
+                    vcpu.queue_delay_ns,
+                    vcpu.queue_delay_ns_oldest,
+                    vcpu.inactive_queue_delay_ns,
+                    vcpu.yield_count,
+                    vcpu.steal_count
+                );
+            }
+
+            let needs_cores = metric.needs_cores(
+                config.queue_delay_grant_threshold_ns,
+                config.queue_delay_signal,
+            );
+            let grant_pressure_ns = metric.grant_pressure_ns(config.queue_delay_signal);
+            info!(
+                target: "tpch_profile",
+                kind = "HF_TPCH_ALLOC_PROFILE",
+                tick,
+                vm_id = metric.vm_id,
+                priority = %metric.priority,
+                startup_pending = metric.startup_pending,
+                warming = metric.is_warming_up,
+                guaranteed = metric.guaranteed_cores,
+                active = metric.active_core_count,
+                num_vcpus = metric.num_vcpus,
+                rq = metric.total_runqueue_depth,
+                avgq = metric.avg_queue_delay_ns,
+                maxq = metric.max_queue_delay_ns,
+                inactiveq = metric.max_inactive_queue_delay_ns,
+                threshold_ns = config.queue_delay_grant_threshold_ns,
+                queue_delay_signal = ?config.queue_delay_signal,
+                grant_pressure_ns,
+                needs_cores,
+                runtime_source_mask = metric.runtime_congestion.source_mask,
+                runtime_grant_ns = metric.runtime_congestion.max_grant_delay_ns,
+                pending_kflux_grants = self.pending_kflux_grants.len(),
+                yields = metric.total_yield_count,
+                steals = metric.total_steal_count,
+                vcpus = %vcpu_summary,
+                "HF_TPCH_ALLOC_PROFILE"
+            );
+        }
+    }
+
     /// The main polling loop. Runs on the dataplane core until a Shutdown
     /// command is received.
     ///
@@ -1265,6 +1355,7 @@ impl Dataplane {
                 // sched_measure_delay analog (Caladan: sched.c:795-798).
                 let metrics = self.collect_metrics();
                 self.emit_allocation_snapshots_if_due(&metrics);
+                self.emit_tpch_alloc_profile_if_due(&metrics);
 
                 if !metrics.is_empty() && !self.policy_paused {
                     // Rebuild the orchestrator's free-core pool from live VM
@@ -4685,6 +4776,20 @@ impl Dataplane {
             return;
         }
 
+        if self.tpch_wake_profile_enabled {
+            info!(
+                target: "tpch_profile",
+                kind = "HF_TPCH_POOL_ACTIVATION_ATTEMPT",
+                tick = self.slow_pass_executions,
+                recipient_vm = decision.recipient_vm,
+                recipient_vcpu = decision.recipient_vcpu,
+                core_id = decision.core_id,
+                state = ?self.vms[recipient_idx].control.vcpu_state(decision.recipient_vcpu),
+                waiter_ready = self.vms[recipient_idx].kflux_waiter_ready(decision.recipient_vcpu),
+                "HF_TPCH_POOL_ACTIVATION_ATTEMPT"
+            );
+        }
+
         if self.wake_vcpu(recipient_idx, decision.recipient_vcpu, decision.core_id) {
             self.orchestrator.record_allocation(
                 decision.recipient_vm,
@@ -4701,6 +4806,30 @@ impl Dataplane {
                 recipient_vcpu = decision.recipient_vcpu,
                 core_id = decision.core_id,
                 "Pool activation complete"
+            );
+            if self.tpch_wake_profile_enabled {
+                info!(
+                    target: "tpch_profile",
+                    kind = "HF_TPCH_POOL_ACTIVATION_OK",
+                    tick = self.slow_pass_executions,
+                    recipient_vm = decision.recipient_vm,
+                    recipient_vcpu = decision.recipient_vcpu,
+                    core_id = decision.core_id,
+                    state = ?self.vms[recipient_idx].control.vcpu_state(decision.recipient_vcpu),
+                    "HF_TPCH_POOL_ACTIVATION_OK"
+                );
+            }
+        } else if self.tpch_wake_profile_enabled {
+            info!(
+                target: "tpch_profile",
+                kind = "HF_TPCH_POOL_ACTIVATION_FAIL",
+                tick = self.slow_pass_executions,
+                recipient_vm = decision.recipient_vm,
+                recipient_vcpu = decision.recipient_vcpu,
+                core_id = decision.core_id,
+                state = ?self.vms[recipient_idx].control.vcpu_state(decision.recipient_vcpu),
+                waiter_ready = self.vms[recipient_idx].kflux_waiter_ready(decision.recipient_vcpu),
+                "HF_TPCH_POOL_ACTIVATION_FAIL"
             );
         }
         // On wake failure, no harvest event to emit — no donor was
@@ -6189,6 +6318,19 @@ impl Dataplane {
         self.pending_kflux_grants
             .retain(|grant| !(grant.vm_id == vm_id && grant.vcpu_id == vcpu_id));
         let submitted_at = std::time::Instant::now();
+        if self.tpch_wake_profile_enabled {
+            info!(
+                target: "tpch_profile",
+                kind = "HF_TPCH_KFLUX_GRANT_SUBMIT",
+                tick = self.slow_pass_executions,
+                vm_id,
+                vcpu_id,
+                core_id,
+                previous_state = ?previous_state,
+                generation = command.generation,
+                "HF_TPCH_KFLUX_GRANT_SUBMIT"
+            );
+        }
         self.pending_kflux_grants.push(PendingKfluxGrant {
             vm_id,
             vcpu_id,
@@ -6320,6 +6462,19 @@ impl Dataplane {
             .control
             .complete_backend_grant_on_core(pending.vcpu_id, pending.core_id)
         {
+            if self.tpch_wake_profile_enabled {
+                info!(
+                    target: "tpch_profile",
+                    kind = "HF_TPCH_KFLUX_GRANT_COMPLETE",
+                    tick = self.slow_pass_executions,
+                    vm_id = pending.vm_id,
+                    vcpu_id = pending.vcpu_id,
+                    core_id = pending.core_id,
+                    late_after_cancel,
+                    state = ?self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
+                    "HF_TPCH_KFLUX_GRANT_COMPLETE"
+                );
+            }
             self.orchestrator
                 .record_allocation(pending.vm_id, pending.vcpu_id, pending.core_id);
             self.nudge_vcpu_after_wake(vm_idx, pending.vcpu_id, pending.previous_state);

@@ -42,6 +42,8 @@ fallback/debug path via per-script options such as `--actuation affinity` or
 | `webserver-linux/` | Direct Linux baseline for the shared minimal HTTP/1.1 LC workload, driven by host wrk2 |
 | `webserver-hyperflux/` | HyperFlux-native minimal HTTP/1.1 LC workload over Packet AF_PACKET, driven by host wrk2 |
 | `fc-webserver/` | Firecracker VM baseline running the same Linux webserver binary, driven by host wrk2 |
+| `hyperflux-x264/` | HyperFlux-native best-effort x264-like encode workload over Packet AF_PACKET, driven by the closed-loop x264 driver |
+| `fc-x264/` | Firecracker VM baseline running the same x264 Linux server, driven by the closed-loop x264 driver |
 
 ## Thread-spawn comparator units
 

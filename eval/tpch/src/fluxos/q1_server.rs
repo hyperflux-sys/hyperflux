@@ -8,7 +8,7 @@ use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
 use hyperflux_fluxos::serial_println;
 use tpch_common::recv_exact;
-use tpch_q1::{Dataset, execute_q1, load_dataset};
+use tpch_q1::{Dataset, execute_q1_for_request, load_dataset};
 use tpch_q1_common::{
     Q1_PORT, Q1_REPLY_LEN, Q1_REQUEST_LEN, SHUTDOWN_SENTINEL, build_q1_reply, parse_q1_request,
 };
@@ -29,7 +29,7 @@ fn handle_stream(stream: TcpStream, ds: Arc<Dataset>, shutdown: Arc<AtomicBool>)
         }
 
         let exec_start_tsc = read_tsc_serialized();
-        let groups = execute_q1(&ds);
+        let groups = execute_q1_for_request(&ds, req.query_id);
         let exec_end_tsc = read_tsc_serialized();
         let reply_tsc = read_tsc_serialized();
 

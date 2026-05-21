@@ -670,8 +670,10 @@ pub fn yield_now() {
 ///
 /// This is useful for poll-style waits that want to hand off to runnable peers
 /// without making the yielding thread compete in the normal run queues before
-/// those peers have had a chance to run. Internally this uses a private
-/// same-vCPU handoff queue that is flushed before parking.
+/// those peers have had a chance to run. By default, deferred-ready threads
+/// re-enter the normal run queue so queue delay accounting and stealing can see
+/// them; `HYPERFLUX_LOCAL_HANDOFF_QUEUE=1` restores the private same-vCPU
+/// handoff queue.
 pub fn yield_to_ready() {
     crate::sched::yield_to_ready();
 }

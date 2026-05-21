@@ -22,7 +22,7 @@ pub use tpch_q1_common::{
 mod q1_runtime;
 
 #[cfg(not(test))]
-pub use q1_runtime::{Arc, execute_q1, load_dataset, scan_chunk};
+pub use q1_runtime::{Arc, execute_q1, execute_q1_for_request, load_dataset, scan_chunk};
 
 #[cfg(test)]
 pub use tpch_q1_common::scan_chunk;

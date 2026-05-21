@@ -311,10 +311,17 @@ if [[ -n "${FLUXION_SERVICE_CORES}" ]]; then
   fluxion_cmd=(taskset -c "${FLUXION_SERVICE_CORES}" "${fluxion_cmd[@]}")
 fi
 
-run_root env \
+fluxion_env=(
   "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}" \
-  "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
-  "${fluxion_cmd[@]}" >"${FLUXION_LOG}" 2>&1 &
+  "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
+)
+for env_name in RUST_LOG HF_TPCH_ALLOC_PROFILE HF_TPCH_ALLOC_PROFILE_EVERY HF_TPCH_WAKE_PROFILE; do
+  if [[ -n "${!env_name:-}" ]]; then
+    fluxion_env+=("${env_name}=${!env_name}")
+  fi
+done
+
+run_root env "${fluxion_env[@]}" "${fluxion_cmd[@]}" >"${FLUXION_LOG}" 2>&1 &
 FLUXION_PID=$!
 
 for _ in $(seq 1 100); do

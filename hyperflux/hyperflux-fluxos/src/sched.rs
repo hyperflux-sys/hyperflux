@@ -48,6 +48,7 @@ static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
 static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+static LOCAL_HANDOFF_QUEUE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static SPINNING_VCPUS_CONFIG: AtomicUsize = AtomicUsize::new(SPINNING_VCPUS_UNINIT);
 static RESIDENT_VCPUS: AtomicUsize = AtomicUsize::new(0);
 // Fatal-path stack ownership diagnostics. This registry is compiled only for
@@ -186,6 +187,26 @@ fn runtime_yield_generation_enabled() -> bool {
     enabled
 }
 
+fn local_handoff_queue_enabled() -> bool {
+    match LOCAL_HANDOFF_QUEUE.load(Ordering::Acquire) {
+        HLT_YIELD_NOTIFY_ENABLED => return true,
+        HLT_YIELD_NOTIFY_DISABLED => return false,
+        _ => {}
+    }
+
+    let enabled = crate::fluxos::runtime::internal_env_var("HYPERFLUX_LOCAL_HANDOFF_QUEUE")
+        .is_some_and(env_bool_enabled);
+    LOCAL_HANDOFF_QUEUE.store(
+        if enabled {
+            HLT_YIELD_NOTIFY_ENABLED
+        } else {
+            HLT_YIELD_NOTIFY_DISABLED
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
 fn spinning_vcpus_from_env_value(value: Option<&str>, configured_vcpus: usize) -> usize {
     let Some(value) = value else {
         return 0;
@@ -260,14 +281,14 @@ fn should_yield_for_external_io_waiters_policy(
         && !packet_progress_due
 }
 
-fn should_defer_ready_resume_to_local_handoff(
-    post_switch_to_local_handoff: bool,
+fn should_defer_ready_resume(
+    post_switch_defer_ready: bool,
     resumed_from_async_interrupt: bool,
     returned_from_async_interrupt: bool,
     ready_work_waiting: bool,
 ) -> bool {
     ready_work_waiting
-        && (post_switch_to_local_handoff
+        && (post_switch_defer_ready
             || resumed_from_async_interrupt
             || returned_from_async_interrupt)
 }
@@ -780,7 +801,7 @@ pub struct Scheduler {
     // private until a park boundary flushes it; it is for short same-vCPU
     // handoff/lifecycle cases, not a general run queue.
     local_handoff_queue: ThreadBatch,
-    post_switch_to_local_handoff: bool,
+    post_switch_defer_ready: bool,
     metrics: SpinLock<SchedulerMetricsState>,
     park_request_observed_tsc: u64,
     resident_accounted: bool,
@@ -810,7 +831,7 @@ impl Scheduler {
             park_requested: false,
             parked_draining: AtomicBool::new(false),
             local_handoff_queue: ThreadBatch::new(),
-            post_switch_to_local_handoff: false,
+            post_switch_defer_ready: false,
             metrics: SpinLock::new(SchedulerMetricsState::new()),
             park_request_observed_tsc: 0,
             resident_accounted: false,
@@ -876,7 +897,7 @@ impl Scheduler {
         self.park_requested = false;
         self.parked_draining.store(false, Ordering::Release);
         self.local_handoff_queue = ThreadBatch::new();
-        self.post_switch_to_local_handoff = false;
+        self.post_switch_defer_ready = false;
         self.metrics = SpinLock::new(SchedulerMetricsState::new());
         self.park_request_observed_tsc = 0;
         self.runtime_yield_generation = 1;
@@ -1092,6 +1113,17 @@ impl Scheduler {
             (*thread).next = ptr::null_mut();
         }
         self.local_handoff_queue.push_back(thread);
+    }
+
+    fn enqueue_deferred_ready(&mut self, thread: *mut Thread) {
+        if local_handoff_queue_enabled() {
+            self.enqueue_local_handoff(thread);
+        } else {
+            // Caladan-style default: publish deferred-ready threads through the
+            // normal run queue so queue delay accounting and work stealing see
+            // them immediately.
+            self.enqueue(thread);
+        }
     }
 
     fn flush_local_handoffs(&mut self) -> bool {
@@ -2338,8 +2370,8 @@ impl Scheduler {
 
                 if !current.is_null() {
                     Self::finish_thread_handoff(current);
-                    let post_switch_to_local_handoff = self.post_switch_to_local_handoff;
-                    self.post_switch_to_local_handoff = false;
+                    let post_switch_defer_ready = self.post_switch_defer_ready;
+                    self.post_switch_defer_ready = false;
                     // Snapshot the self-published post-switch state while the
                     // owner pointer is still visible, then clear ownership
                     // before handling Blocked. Unparks that arrive after this
@@ -2382,13 +2414,13 @@ impl Scheduler {
                                 // stale-active preempts rely on this to let a
                                 // queued softirq worker run before the compute
                                 // thread resumes.
-                                if should_defer_ready_resume_to_local_handoff(
-                                    post_switch_to_local_handoff,
+                                if should_defer_ready_resume(
+                                    post_switch_defer_ready,
                                     resumed_from_async_interrupt,
                                     returned_from_async_interrupt,
                                     ready_work_waiting,
                                 ) {
-                                    self.enqueue_local_handoff(current);
+                                    self.enqueue_deferred_ready(current);
                                 } else if returned_from_async_interrupt {
                                     self.enqueue_preempted(current);
                                 } else {
@@ -2529,7 +2561,7 @@ impl Scheduler {
                 (*current).set_state(ThreadState::Ready);
             }
             self.post_switch_current = current;
-            self.post_switch_to_local_handoff = defer_behind_ready;
+            self.post_switch_defer_ready = defer_behind_ready;
             self.current = ptr::null_mut();
 
             unsafe {
@@ -2697,7 +2729,7 @@ fn try_unpark_thread_on_current_vcpu(
 
     sched.note_thread_unblocked(thread);
     if use_local_handoff {
-        sched.enqueue_local_handoff(thread);
+        sched.enqueue_deferred_ready(thread);
     } else if enqueue_front {
         sched.enqueue_preempted(thread);
     } else {
@@ -3471,25 +3503,15 @@ mod sched_oldest_ready_tests {
 
     #[test]
     fn async_interrupt_resume_defers_behind_ready_work() {
-        assert!(should_defer_ready_resume_to_local_handoff(
-            false, true, false, true
-        ));
-        assert!(!should_defer_ready_resume_to_local_handoff(
-            false, true, false, false
-        ));
-        assert!(!should_defer_ready_resume_to_local_handoff(
-            false, false, false, true
-        ));
+        assert!(should_defer_ready_resume(false, true, false, true));
+        assert!(!should_defer_ready_resume(false, true, false, false));
+        assert!(!should_defer_ready_resume(false, false, false, true));
     }
 
     #[test]
     fn direct_async_interrupt_return_defers_behind_ready_work() {
-        assert!(should_defer_ready_resume_to_local_handoff(
-            false, false, true, true
-        ));
-        assert!(!should_defer_ready_resume_to_local_handoff(
-            false, false, true, false
-        ));
+        assert!(should_defer_ready_resume(false, false, true, true));
+        assert!(!should_defer_ready_resume(false, false, true, false));
     }
 
     #[test]

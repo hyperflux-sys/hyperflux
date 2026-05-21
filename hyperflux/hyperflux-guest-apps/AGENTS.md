@@ -119,7 +119,7 @@ fn worker() {
 | `spawn_pinned(fn())` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned thread bound to the current guest vCPU |
 | `spawn_pinned_closure(Box<dyn FnOnce()>)` | `hyperflux_fluxos::thread` or crate root | Spawn a hard-pinned closure bound to the current guest vCPU |
 | `yield_now()` | `hyperflux_fluxos::thread` or crate root | Cooperative fairness hint for runnable work |
-| `yield_to_ready()` | `hyperflux_fluxos::thread` or crate root | Cooperative yield that runs already-ready local work before resuming the caller through a private same-vCPU handoff queue |
+| `yield_to_ready()` | `hyperflux_fluxos::thread` or crate root | Cooperative yield that runs already-ready local work before resuming the caller; default deferred-ready placement uses the normal run queue, and `HYPERFLUX_LOCAL_HANDOFF_QUEUE=1` restores the private same-vCPU handoff queue |
 | `park()` / `park_timeout()` | `hyperflux_fluxos::thread` | Low-level blocked-thread power APIs |
 | `JoinHandle::join()` | `hyperflux_fluxos::thread` | Block until thread completes |
 | `current()` / `UnparkHandle::unpark()` | `hyperflux_fluxos::thread` | Current-thread inspection and explicit wake handles |
