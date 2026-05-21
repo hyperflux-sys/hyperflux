@@ -40,6 +40,46 @@ die()  { printf '%s ERROR: %s\n' "$LOG_PREFIX" "$*" >&2; exit 1; }
 pass() { printf '%s PASS: %s\n' "$LOG_PREFIX" "$*" >&2; }
 fail() { printf '%s FAIL: %s\n' "$LOG_PREFIX" "$*" >&2; }
 
+# --- pure helpers ----------------------------------------------------------
+
+# parse_cpulist "0-3,8" -> "0 1 2 3 8"
+parse_cpulist() {
+  local spec="$1" part lo hi i
+  local -a parts out=()
+  IFS=',' read -r -a parts <<< "$spec"
+  for part in "${parts[@]}"; do
+    if [[ "$part" == *-* ]]; then
+      lo="${part%-*}"; hi="${part#*-}"
+      for (( i=lo; i<=hi; i++ )); do out+=("$i"); done
+    else
+      out+=("$part")
+    fi
+  done
+  printf '%s' "${out[*]}"
+}
+
+# cpulist_to_hexmask "16-31,48-63" -> kernel smp_affinity hex (high word first)
+cpulist_to_hexmask() {
+  local list="$1"
+  local -a cpus words
+  read -r -a cpus <<< "$(parse_cpulist "$list")"
+  local c maxbit=0
+  for c in "${cpus[@]}"; do (( c > maxbit )) && maxbit=$c; done
+  local i nwords=$(( maxbit / 32 + 1 ))
+  for (( i=0; i<nwords; i++ )); do words[i]=0; done
+  local w b
+  for c in "${cpus[@]}"; do
+    w=$(( c / 32 )); b=$(( c % 32 ))
+    words[w]=$(( words[w] | (1 << b) ))
+  done
+  local hex=''
+  for (( i=nwords-1; i>=0; i-- )); do
+    hex="${hex}$(printf '%08x' "${words[i]}")"
+    (( i > 0 )) && hex="${hex},"
+  done
+  printf '%s' "$hex"
+}
+
 usage() {
   cat <<'EOF'
 Usage:
