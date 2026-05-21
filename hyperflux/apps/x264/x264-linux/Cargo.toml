@@ -1,0 +1,12 @@
+[package]
+name = "x264-linux"
+version = "0.1.0"
+edition = "2024"
+description = "Linux/Firecracker best-effort x264 encode benchmark server"
+
+[[bin]]
+name = "x264-linux"
+path = "src/main.rs"
+
+[dependencies]
+x264-common = { path = "../x264-common" }

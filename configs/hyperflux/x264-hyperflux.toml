@@ -1,0 +1,24 @@
+# HyperFlux-native x264 best-effort VM configuration.
+#
+# Build first:
+#   cd hyperflux/apps/x264
+#   cargo build -p x264-hyperflux --release --target x86_64-unknown-none
+#
+# Launch through a running Fluxion daemon:
+#   hyperflux/target/release/hf-ctl --socket /tmp/fluxion.sock run \
+#     --config configs/hyperflux/x264-hyperflux.toml
+
+max_cores = 8
+memory = 512
+elf = "../../hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux"
+priority = "best-effort"
+guaranteed_cores = 1
+spinning_vcpus = 0
+attached_dirs = [{ label = "config", host_path = "../x264/default" }]
+
+[net]
+mode = "packet"
+ipv4 = "10.77.0.50"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:64"

@@ -1,0 +1,16 @@
+[package]
+name = "eval-x264"
+version = "0.1.0"
+edition = "2024"
+description = "Closed-loop x264 best-effort workload driver"
+
+[lib]
+name = "eval_x264"
+path = "src/lib.rs"
+
+[[bin]]
+name = "x264-driver"
+path = "src/bin/x264-driver.rs"
+
+[dependencies]
+x264-common = { path = "../../hyperflux/apps/x264/x264-common" }

@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "x264-common",
+    "x264-hyperflux",
+    "x264-linux",
+]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.dev]
+panic = "abort"

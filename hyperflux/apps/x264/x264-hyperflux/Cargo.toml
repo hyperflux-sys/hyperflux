@@ -1,0 +1,15 @@
+[package]
+name = "x264-hyperflux"
+version = "0.1.0"
+edition = "2024"
+description = "FluxOS-native best-effort x264 encode benchmark server"
+build = "build.rs"
+
+[[bin]]
+name = "x264_hyperflux"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos" }
+x264-common = { path = "../x264-common" }
