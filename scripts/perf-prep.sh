@@ -144,6 +144,86 @@ set_sysctl() {
   fi
 }
 
+# --- Phase 1: assert boot invariants (read-only) ---------------------------
+ASSERT_FAILS=0
+
+assert_rdtsc() {
+  if [[ "$PERFPREP_SKIP_RDTSC" == "1" ]]; then
+    warn "RDTSC probe skipped (PERFPREP_SKIP_RDTSC=1)"; return 0
+  fi
+  local probe="${REPO_ROOT}/hyperflux/scripts/check-rdtsc-exiting.sh"
+  if [[ ! -x "$probe" ]]; then
+    warn "RDTSC probe not found at ${probe}"; return 0
+  fi
+  if bash "$probe" >/dev/null 2>&1; then
+    pass "RDTSC passthrough OK"
+  else
+    fail "RDTSC is VMExit-trapped — TSC-based numbers would be meaningless"
+    ASSERT_FAILS=$((ASSERT_FAILS+1))
+  fi
+}
+
+assert_cstates() {
+  if cmdline_has_token "processor.max_cstate=1" && cmdline_has_token "intel_idle.max_cstate=0"; then
+    pass "deep C-states disabled via cmdline"
+  else
+    warn "C-state limits not on cmdline (add processor.max_cstate=1 intel_idle.max_cstate=0)"
+  fi
+}
+
+# assert_isolcpus_covered MEASURE ISOLCPUS_LIST
+assert_isolcpus_covered() {
+  local measure="$1" isol="${2:-}"
+  if [[ -z "$isol" ]]; then
+    warn "isolcpus is empty; measurement cores ${measure} are NOT isolated"
+    warn "for hard isolation add to GRUB: isolcpus=${measure} nohz_full=${measure} rcu_nocbs=${measure}"
+    return 0
+  fi
+  if cores_subset "$measure" "$isol"; then
+    pass "isolcpus covers measurement cores (${measure})"
+  else
+    warn "isolcpus=${isol} does NOT cover measurement cores ${measure}"
+    warn "for hard isolation add to GRUB: isolcpus=${measure} nohz_full=${measure} rcu_nocbs=${measure}"
+  fi
+  return 0
+}
+
+# Read current isolcpus list from cmdline (empty if unset)
+current_isolcpus() {
+  local tok
+  for tok in ${PERFPREP_CMDLINE:-$(cat /proc/cmdline 2>/dev/null || true)}; do
+    [[ "$tok" == isolcpus=* ]] && { printf '%s' "${tok#isolcpus=}"; return 0; }
+  done
+  printf ''
+}
+
+assert_topology() {
+  local node0 sib0
+  node0="$(cat /sys/devices/system/node/node0/cpulist 2>/dev/null || true)"
+  sib0="$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null || true)"
+  if [[ "$node0" == "0-15,32-47" && "$sib0" == "0,32" ]]; then
+    pass "topology matches expected SNC=2 layout (node0=${node0}, sib(cpu0)=${sib0})"
+  else
+    fail "topology mismatch (node0=${node0}, sib(cpu0)=${sib0}); script tuned for Xeon Gold 6530"
+    ASSERT_FAILS=$((ASSERT_FAILS+1))
+  fi
+}
+
+assert_kvm() {
+  # /sys/module is authoritative and needs no external tool or PATH entry.
+  if [[ -d /sys/module/kvm_intel ]]; then pass "kvm_intel loaded"
+  else warn "kvm_intel not loaded"; fi
+}
+
+phase_assert() {
+  note "Phase 1: asserting boot invariants"
+  assert_rdtsc
+  assert_cstates
+  assert_isolcpus_covered "$MEASURE_CORES" "$(current_isolcpus)"
+  assert_topology
+  assert_kvm
+}
+
 usage() {
   cat <<'EOF'
 Usage:

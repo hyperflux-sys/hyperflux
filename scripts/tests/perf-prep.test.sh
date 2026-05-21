@@ -62,5 +62,15 @@ out="$(PERFPREP_DRYRUN=1 set_knob "governor" "$KNOB" "performance" 2>&1)"
 assert_eq "dry-run no write" "schedutil" "$(cat "$KNOB")"
 assert_contains "dry-run prints intent" "$out" "WOULD set governor"
 
+# --- Phase 1 asserts ---
+assert_isolcpus_covered "0-7" "0-15,32-47" && r=0 || r=1
+assert_eq "isolcpus not covered -> warn(0 rc)" "0" "$r"   # WARN never fails
+ISO="$(assert_isolcpus_covered "0-15,32-47" "0-15" 2>&1)"
+assert_contains "isolcpus warn text" "$ISO" "isolcpus"
+
+PERFPREP_CMDLINE="processor.max_cstate=1 intel_idle.max_cstate=0" \
+  assert_cstates && r=0 || r=1
+assert_eq "cstate present -> pass" "0" "$r"
+
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]
