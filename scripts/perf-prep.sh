@@ -282,6 +282,58 @@ enforce_scalars() {
   drop_caches_once
 }
 
+enforce_irqs() {
+  note "Phase 2b: steering IRQs and writeback to housekeeping cores"
+  local mask irqdir irqnum aff prior def
+  mask="$(cpulist_to_hexmask "$HOUSEKEEP_CORES")"
+
+  # default affinity for future IRQs
+  def="${PERFPREP_IRQ_DIR}/default_smp_affinity"
+  if [[ -w "$def" ]]; then
+    if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+      note "WOULD set default_smp_affinity = ${mask}"
+    else
+      state_record "knob" "$def" "$(cat "$def" 2>/dev/null || true)"
+      if printf '%s' "$mask" > "$def" 2>/dev/null; then pass "default IRQ affinity -> ${mask}"
+      else warn "default_smp_affinity not writable"; fi
+    fi
+  fi
+
+  # per-IRQ affinity (skip managed/per-CPU IRQs that reject writes)
+  for irqdir in "${PERFPREP_IRQ_DIR}"/[0-9]*; do
+    aff="${irqdir}/smp_affinity"
+    [[ -e "$aff" ]] || continue
+    irqnum="${irqdir##*/}"
+    if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+      [[ -w "$aff" ]] && note "WOULD steer irq ${irqnum} -> ${mask}"
+      continue
+    fi
+    [[ -w "$aff" ]] || continue
+    prior="$(cat "$aff" 2>/dev/null || true)"
+    if printf '%s' "$mask" > "$aff" 2>/dev/null; then
+      state_record "irq" "$irqnum" "$prior"
+    fi
+  done
+  pass "IRQ steering applied (movable IRQs -> ${HOUSEKEEP_CORES})"
+
+  # writeback workqueue cpumask
+  if [[ -w "$PERFPREP_WB_CPUMASK" ]]; then
+    set_knob "writeback wq cpumask" "$PERFPREP_WB_CPUMASK" "$mask"
+  fi
+}
+
+enforce_irqbalance() {
+  local was=0
+  if "$PERFPREP_SYSTEMCTL" is-active irqbalance >/dev/null 2>&1; then was=1; fi
+  if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+    note "WOULD stop+mask irqbalance (was_active=${was})"; return 0
+  fi
+  state_record "irqbalance" "-" "$was"
+  "$PERFPREP_SYSTEMCTL" stop irqbalance >/dev/null 2>&1 || true
+  "$PERFPREP_SYSTEMCTL" mask irqbalance >/dev/null 2>&1 || true
+  pass "irqbalance stopped and masked (was_active=${was})"
+}
+
 usage() {
   cat <<'EOF'
 Usage:

@@ -88,5 +88,22 @@ assert_eq "no freq lock when disabled" "" "$(printf '%s' "$out" | grep 'scaling_
 out="$(PERFPREP_DRYRUN=1 THP_MODE=madvise enforce_scalars 2>&1)"
 assert_contains "thp madvise honored" "$out" "transparent_hugepage/enabled = madvise"
 
+# --- IRQ steering + writeback ---
+IRQROOT="$(mktemp -d)"; trap 'rm -rf "$TMPSTATE" "$IRQROOT"' EXIT
+mkdir -p "$IRQROOT/24" "$IRQROOT/25"
+printf '0000ffff,0000ffff' > "$IRQROOT/24/smp_affinity"
+printf '00000000,00000003' > "$IRQROOT/25/smp_affinity"
+chmod 0444 "$IRQROOT/25/smp_affinity"
+printf '00000000,00000000' > "$IRQROOT/default_smp_affinity"
+WB="$IRQROOT/wb_cpumask"; printf '0000ffff,0000ffff' > "$WB"
+
+state_init
+PERFPREP_DRYRUN=0 PERFPREP_IRQ_DIR="$IRQROOT" PERFPREP_WB_CPUMASK="$WB" \
+  HOUSEKEEP_CORES='16-31,48-63' enforce_irqs >/dev/null 2>&1 || true
+assert_eq "irq24 steered to node1" "ffff0000,ffff0000" "$(cat "$IRQROOT/24/smp_affinity")"
+assert_eq "writeback steered"      "ffff0000,ffff0000" "$(cat "$WB")"
+assert_eq "default steered"        "ffff0000,ffff0000" "$(cat "$IRQROOT/default_smp_affinity")"
+assert_contains "irq24 prior recorded" "$(cat "$TMPSTATE/state.tsv")" $'irq\t24\t0000ffff,0000ffff'
+
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]
