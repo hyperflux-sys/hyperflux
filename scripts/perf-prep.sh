@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# perf-prep.sh — Prepare this host for controlled performance measurement.
+#
+# Subcommands: prepare (default) | check | restore | report
+#
+# `set -e` is enabled only on the execution path (bottom guard) so the script
+# can be sourced by the test harness without aborting on the first non-zero.
+#
+# SC2034: the config block below is this script's declared knob surface; some
+# globals are consumed only by functions/flags added further down the file.
+# shellcheck disable=SC2034
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# --- env-overridable config (production defaults) ---------------------------
+PERFPREP_DRYRUN="${PERFPREP_DRYRUN:-0}"
+PERFPREP_STATE_DIR="${PERFPREP_STATE_DIR:-/run/hyperflux-perfprep}"
+PERFPREP_RESULTS_DIR="${PERFPREP_RESULTS_DIR:-${REPO_ROOT}/results/perfprep}"
+PERFPREP_IRQ_DIR="${PERFPREP_IRQ_DIR:-/proc/irq}"
+PERFPREP_WB_CPUMASK="${PERFPREP_WB_CPUMASK:-/sys/bus/workqueue/devices/writeback/cpumask}"
+PERFPREP_SYSTEMCTL="${PERFPREP_SYSTEMCTL:-systemctl}"
+PERFPREP_SKIP_RDTSC="${PERFPREP_SKIP_RDTSC:-0}"
+PERFPREP_VERSION="1"
+
+# Defaults overridable by flags
+MEASURE_CORES="0-15,32-47"      # NUMA node0
+HOUSEKEEP_CORES="16-31,48-63"   # NUMA node1
+FREQ_LOCK=1
+THP_MODE="never"
+STOP_SERVICES=0
+FORCE=0
+ASSUME_YES=0
+
+LOG_PREFIX="[perf-prep]"
+note() { printf '%s %s\n' "$LOG_PREFIX" "$*" >&2; }
+warn() { printf '%s WARN: %s\n' "$LOG_PREFIX" "$*" >&2; }
+die()  { printf '%s ERROR: %s\n' "$LOG_PREFIX" "$*" >&2; exit 1; }
+pass() { printf '%s PASS: %s\n' "$LOG_PREFIX" "$*" >&2; }
+fail() { printf '%s FAIL: %s\n' "$LOG_PREFIX" "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/perf-prep.sh [prepare] [options]   Apply measurement tuning (default)
+  scripts/perf-prep.sh check                 Audit only (read-only); non-zero on FAIL
+  scripts/perf-prep.sh restore               Roll back to the prepare snapshot
+  scripts/perf-prep.sh report                Emit current-state report only
+
+Options (prepare):
+  --cores LIST     Measurement CPU list (default: 0-15,32-47 = NUMA node0)
+  --no-freq-lock   Do not pin scaling_min_freq = scaling_max_freq
+  --thp MODE       never (default) | madvise
+  --stop-services  Stop+snapshot noisy units (restored on `restore`)
+  --force          Overwrite an existing prepare snapshot
+  --yes            Non-interactive
+  -h, --help       Show this help
+EOF
+}
+
+main() {
+  usage >&2
+}
+
+# Run main only when executed, not when sourced (keeps tests side-effect free).
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  set -e
+  main "$@"
+fi
