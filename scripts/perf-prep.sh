@@ -351,6 +351,61 @@ enforce_services() {
   done
 }
 
+# --- restore ---------------------------------------------------------------
+do_restore() {
+  local sf; sf="$(STATE_FILE)"
+  [[ -f "$sf" ]] || die "no snapshot at ${sf}; nothing to restore"
+  note "restoring from ${sf}"
+  # Replay LIFO so later changes are undone before earlier ones.
+  local -a lines=()
+  mapfile -t lines < "$sf"
+  local i type key val aff
+  for (( i=${#lines[@]}-1; i>=0; i-- )); do
+    IFS=$'\t' read -r type key val <<< "${lines[i]}"
+    [[ -n "${type:-}" ]] || continue
+    case "$type" in
+      knob)
+        if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+          note "WOULD restore knob ${key} = ${val}"
+        elif [[ -w "$key" ]]; then
+          printf '%s' "$val" > "$key" 2>/dev/null || warn "cannot restore ${key}"
+        else
+          warn "cannot restore ${key} (not writable)"
+        fi ;;
+      sysctl)
+        if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+          note "WOULD restore sysctl ${key} = ${val}"
+        else
+          sysctl -q -w "${key}=${val}" 2>/dev/null || warn "cannot restore sysctl ${key}"
+        fi ;;
+      irq)
+        aff="${PERFPREP_IRQ_DIR}/${key}/smp_affinity"
+        if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+          note "WOULD restore irq ${key} = ${val}"
+        elif [[ -w "$aff" ]]; then
+          printf '%s' "$val" > "$aff" 2>/dev/null || true
+        fi ;;
+      service)
+        if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+          note "WOULD restart ${key} (was_active=${val})"
+        elif [[ "$val" == "1" ]]; then
+          "$PERFPREP_SYSTEMCTL" start "$key" >/dev/null 2>&1 || true
+        fi ;;
+      irqbalance)
+        if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+          note "WOULD unmask irqbalance (was_active=${val})"
+        else
+          "$PERFPREP_SYSTEMCTL" unmask irqbalance >/dev/null 2>&1 || true
+          if [[ "$val" == "1" ]]; then "$PERFPREP_SYSTEMCTL" start irqbalance >/dev/null 2>&1 || true; fi
+        fi ;;
+    esac
+  done
+  if [[ "$PERFPREP_DRYRUN" != "1" ]]; then
+    rm -rf "$PERFPREP_STATE_DIR"
+    pass "restore complete; snapshot cleared"
+  fi
+}
+
 usage() {
   cat <<'EOF'
 Usage:

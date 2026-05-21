@@ -121,5 +121,26 @@ assert_contains "service stopped via systemctl" "$(cat "$SC_LOG")" "stop"
 PERFPREP_SYSTEMCTL=fake_systemctl STOP_SERVICES=0 enforce_services
 assert_eq "no service action when disabled" "" "$(cat "$SC_LOG")"
 
+# --- restore ---
+state_init
+RK="$IRQROOT/gov2"; printf 'performance' > "$RK"
+{
+  printf 'knob\t%s\tschedutil\n' "$RK"
+  printf 'sysctl\tkernel.nmi_watchdog\t1\n'
+  printf 'irq\t99\t0000ffff,0000ffff\n'
+  printf 'irqbalance\t-\t0\n'
+} >> "$TMPSTATE/state.tsv"
+
+out="$(PERFPREP_DRYRUN=1 PERFPREP_IRQ_DIR="$IRQROOT" do_restore 2>&1)"
+assert_contains "restore replays knob"    "$out" "$RK"
+assert_contains "restore replays sysctl"  "$out" "kernel.nmi_watchdog"
+assert_contains "restore replays irq"     "$out" "irq 99"
+
+state_init
+printf 'performance' > "$RK"
+printf 'knob\t%s\tschedutil\n' "$RK" >> "$TMPSTATE/state.tsv"
+PERFPREP_DRYRUN=0 PERFPREP_SYSTEMCTL=fake_systemctl PERFPREP_IRQ_DIR="$IRQROOT" do_restore >/dev/null 2>&1 || true
+assert_eq "restore wrote prior knob" "schedutil" "$(cat "$RK")"
+
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]
