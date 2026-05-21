@@ -25,6 +25,14 @@ die() {
   exit 1
 }
 
+reject_packet_idle_poll_override() {
+  local raw="${1:-}"
+  if [[ "${raw}" == *"HYPERFLUX_PACKET_IDLE_POLL_US="* \
+        && "${ALLOW_PACKET_IDLE_POLL_OVERRIDE:-0}" != "1" ]]; then
+    die "canonical webserver experiments use the FluxOS default HYPERFLUX_PACKET_IDLE_POLL_US; set ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for labeled sensitivity A/B runs"
+  fi
+}
+
 pid_exists() {
   local pid="$1"
   [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null
@@ -164,6 +172,7 @@ VM_GUARANTEED_CORES="${VM_GUARANTEED_CORES:-}"
 VM_SPINNING_VCPUS="${VM_SPINNING_VCPUS:-}"
 VM_ALLOWED_CORES="${VM_ALLOWED_CORES:-}"
 GUEST_ENV="${GUEST_ENV:-}"
+reject_packet_idle_poll_override "${GUEST_ENV}"
 FLUXION_ALLOWED_CORES="${FLUXION_ALLOWED_CORES:-}"
 FLUXION_SERVICE_CORES="${FLUXION_SERVICE_CORES:-}"
 FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"

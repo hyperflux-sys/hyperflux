@@ -57,6 +57,10 @@
 #             uses explicit Yield boundaries plus scheduler-owned softirq work.
 #             This override is only for legacy diagnostic A/B probes such as
 #             the inline Packet polling fallback.
+#             Canonical experiments must leave HYPERFLUX_PACKET_IDLE_POLL_US
+#             unset and use the FluxOS source default; set
+#             COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for a run
+#             explicitly labeled as an idle-poll sensitivity A/B.
 #
 #   COLOCATION_HOST_CORES=14-31 scripts/run-colocation-scenario.sh memcached-short
 #             pins host-side helper work such as the scenario runner and client
@@ -111,6 +115,14 @@ note() {
 die() {
   echo "${LOG_PREFIX} ERROR: $*" >&2
   exit 1
+}
+
+reject_packet_idle_poll_override() {
+  local raw="${1:-}"
+  if [[ "${raw}" == *"HYPERFLUX_PACKET_IDLE_POLL_US="* \
+        && "${COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE:-0}" != "1" ]]; then
+    die "canonical colocation experiments use the FluxOS default HYPERFLUX_PACKET_IDLE_POLL_US; set COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for labeled sensitivity A/B runs"
+  fi
 }
 
 read_scenario_json_string() {
@@ -747,6 +759,8 @@ cleanup() {
 trap cleanup EXIT
 
 # ── 1. resolve run matrix + core pool ─────────────────────────────────
+reject_packet_idle_poll_override "${COLOCATION_GUEST_ENV:-}"
+
 declare -a SNAPSHOT_DIRS=()
 declare -a RUN_LABELS=()
 declare -a SELECTED_RUNS=()

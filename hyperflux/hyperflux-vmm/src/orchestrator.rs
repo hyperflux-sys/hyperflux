@@ -23,7 +23,6 @@ use hyperflux_common::telemetry::HarvestMechanism;
 
 use crate::control::{ControlPlane, VcpuState};
 
-const LC_CONGESTION_CLEAR_GRACE: Duration = Duration::from_millis(5);
 const LC_FAST_RECLAIM_PRESSURE_NS: u64 = 500_000;
 
 pub const RUNTIME_CONGESTION_SOURCE_APP_RUNQUEUE: u64 = 1 << 0;
@@ -828,11 +827,6 @@ impl PolicyCounters {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LcCongestionState {
-    last_pressure_at: Instant,
-}
-
 /// Does the given VM "want more" idle-pool cores on the current tick?
 ///
 /// This is Caladan-aligned admission, not eager fill: a VM below its elastic
@@ -1126,14 +1120,14 @@ pub struct Orchestrator {
     /// `FixedBitSet::grow_and_insert`, so the orchestrator does not need to
     /// know `managed_host_cores` at construction time.
     ias_reserved_cores: RefCell<FixedBitSet>,
-    /// Persistent Caladan-style LC congestion state.
+    /// Caladan-style current LC congestion set.
     ///
-    /// A VM enters when the current metrics show LC queue pressure and exits
-    /// when runnable demand clears, it has no headroom, or pressure stays
-    /// below threshold for [`LC_CONGESTION_CLEAR_GRACE`]. This keeps burst
-    /// absorption sticky across noisy samples without letting low-rate phases
-    /// borrow BE cores indefinitely.
-    congested_lc_vms: RefCell<HashMap<usize, LcCongestionState>>,
+    /// A VM is present only while the latest policy sample shows queue-delay
+    /// pressure or parked-executor pressure. Caladan's IAS path clears
+    /// congestion immediately on a below-threshold `notify_congested()` sample;
+    /// keeping this state current instead of timed/sticky avoids converting
+    /// sparse Packet microbursts into durable core demand.
+    congested_lc_vms: RefCell<HashSet<usize>>,
     /// Cumulative policy observability counters.
     policy_counters: RefCell<PolicyCounters>,
 }
@@ -1155,7 +1149,7 @@ impl Orchestrator {
             // "orchestrator does not know managed_host_cores at construction
             // time" model.
             ias_reserved_cores: RefCell::new(FixedBitSet::new()),
-            congested_lc_vms: RefCell::new(HashMap::new()),
+            congested_lc_vms: RefCell::new(HashSet::new()),
             policy_counters: RefCell::new(PolicyCounters::default()),
         }
     }
@@ -1279,13 +1273,13 @@ impl Orchestrator {
             .add_assign_saturating(delta);
     }
 
-    fn refresh_lc_congestion_state(&self, vm_metrics: &[VmMetrics], now: Instant) {
+    fn refresh_lc_congestion_state(&self, vm_metrics: &[VmMetrics]) {
         let signal = self.config.queue_delay_signal;
         let threshold = self.config.queue_delay_grant_threshold_ns;
         let active_limit = self.config.active_core_limit;
         let live_ids: HashSet<usize> = vm_metrics.iter().map(|vm| vm.vm_id).collect();
         let mut congested = self.congested_lc_vms.borrow_mut();
-        congested.retain(|vm_id, _| live_ids.contains(vm_id));
+        congested.retain(|vm_id| live_ids.contains(vm_id));
         for vm in vm_metrics {
             if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
                 congested.remove(&vm.vm_id);
@@ -1296,17 +1290,8 @@ impl Orchestrator {
             let pressure = vm.runtime_grant_pressure_ns(signal) > threshold
                 || vm.has_inactive_runnable_pressure(threshold);
             if has_headroom && has_demand && pressure {
-                congested.insert(
-                    vm.vm_id,
-                    LcCongestionState {
-                        last_pressure_at: now,
-                    },
-                );
-            } else if !has_headroom || !has_demand {
-                congested.remove(&vm.vm_id);
-            } else if let Some(state) = congested.get(&vm.vm_id)
-                && now.duration_since(state.last_pressure_at) >= LC_CONGESTION_CLEAR_GRACE
-            {
+                congested.insert(vm.vm_id);
+            } else {
                 congested.remove(&vm.vm_id);
             }
         }
@@ -1326,7 +1311,7 @@ impl Orchestrator {
         let signal = self.config.queue_delay_signal;
         vm.runtime_grant_pressure_ns(signal) > threshold
             || vm.has_inactive_runnable_pressure(threshold)
-            || self.congested_lc_vms.borrow().contains_key(&vm.vm_id)
+            || self.congested_lc_vms.borrow().contains(&vm.vm_id)
     }
 
     fn has_current_lc_fast_reclaim_pressure(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
@@ -1734,9 +1719,9 @@ impl Orchestrator {
         self.pair_cooldowns
             .borrow_mut()
             .retain(|_, ts| now.duration_since(*ts) < pair_cooldown);
-        self.refresh_lc_congestion_state(vm_metrics, now);
+        self.refresh_lc_congestion_state(vm_metrics);
         let congested_lc_ids: HashSet<usize> =
-            self.congested_lc_vms.borrow().keys().copied().collect();
+            self.congested_lc_vms.borrow().iter().copied().collect();
         let lc_congested_observations = vm_metrics
             .iter()
             .filter(|vm| congested_lc_ids.contains(&vm.vm_id))
@@ -3705,7 +3690,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lc_congestion_persists_while_demand_remains() {
+    fn test_lc_congestion_clears_when_pressure_drops_even_if_work_remains() {
         let orch = Orchestrator::new(OrchestratorConfig {
             cooldown_ms: 0,
             ..Default::default()
@@ -3760,14 +3745,14 @@ mod tests {
         assert_eq!(decisions.len(), 1);
         assert!(decisions[0].from_pool);
         assert_eq!(
-            decisions[0].recipient_vm, 0,
-            "HyperFlux keeps LC congestion sticky while demand remains because queue-delay samples can transiently clear between policy ticks"
+            decisions[0].recipient_vm, 1,
+            "Caladan-style LC congestion clears on the first below-threshold sample; low-delay Packet work alone must not keep suppressing BE recovery"
         );
         assert_eq!(orch.policy_counters().pool_to_non_lc_while_lc_congested, 0);
     }
 
     #[test]
-    fn test_lc_congestion_clears_after_pressure_grace() {
+    fn test_lc_congestion_state_is_current_not_timed_sticky() {
         let orch = Orchestrator::new(OrchestratorConfig {
             cooldown_ms: 0,
             ..Default::default()
@@ -3799,24 +3784,16 @@ mod tests {
             ],
         );
 
-        let t0 = Instant::now();
-        orch.refresh_lc_congestion_state(std::slice::from_ref(&high_pressure_lc), t0);
-        orch.refresh_lc_congestion_state(
-            std::slice::from_ref(&low_pressure_lc),
-            t0 + LC_CONGESTION_CLEAR_GRACE.saturating_sub(Duration::from_nanos(1)),
-        );
+        orch.refresh_lc_congestion_state(std::slice::from_ref(&high_pressure_lc));
         assert!(
             orch.is_lc_congested_effective(&low_pressure_lc, 0),
-            "LC congestion should tolerate a short below-threshold sample"
+            "high-pressure sample should mark the LC congested"
         );
 
-        orch.refresh_lc_congestion_state(
-            std::slice::from_ref(&low_pressure_lc),
-            t0 + LC_CONGESTION_CLEAR_GRACE,
-        );
+        orch.refresh_lc_congestion_state(std::slice::from_ref(&low_pressure_lc));
         assert!(
             !orch.is_lc_congested_effective(&low_pressure_lc, 0),
-            "LC congestion must clear once pressure remains absent for the grace window"
+            "LC congestion must clear immediately once the current sample is below threshold"
         );
     }
 

@@ -269,7 +269,7 @@ const PACKET_STACK_POLL_BUDGET: usize = 64;
 /// HyperFlux this bound is calibrated to the VM park/wake cost so near-arrival
 /// network progress is handled in-guest instead of falling off the open-loop
 /// service-rate cliff.
-const PACKET_IDLE_POLL_US: u64 = 100;
+const PACKET_IDLE_POLL_US: u64 = 10;
 
 /// Optional diagnostic resident-hold window before a vCPU with only Packet
 /// waiters yields to the host. Unlike active polling, this keeps the vCPU in

@@ -272,6 +272,8 @@ generate_configs() {
     esac
   fi
   if [[ -n "${GUEST_PACKET_IDLE_POLL_US:-}" ]]; then
+    [[ "${ALLOW_PACKET_IDLE_POLL_OVERRIDE:-0}" == "1" ]] \
+      || die "canonical local-switch experiments use the FluxOS default HYPERFLUX_PACKET_IDLE_POLL_US; set ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for labeled sensitivity A/B runs"
     [[ "${GUEST_PACKET_IDLE_POLL_US}" =~ ^[0-9]+$ ]] \
       || die "GUEST_PACKET_IDLE_POLL_US=${GUEST_PACKET_IDLE_POLL_US} must be an integer"
     guest_env_entries+=("[\"HYPERFLUX_PACKET_IDLE_POLL_US\", \"${GUEST_PACKET_IDLE_POLL_US}\"]")
