@@ -28,6 +28,25 @@ evaluation runs. The affinity backend remains available only as an explicit
 fallback/debug path via per-script options such as `--actuation affinity` or
 `FLUXION_ACTUATION_BACKEND=affinity`.
 
+## Host preparation
+
+Before a measurement session, put the host into a deterministic, low-jitter
+state and capture a reproducibility snapshot with `scripts/perf-prep.sh`:
+
+```bash
+scripts/perf-prep.sh check        # audit only (read-only); non-zero on FAIL
+sudo scripts/perf-prep.sh prepare # apply tuning; snapshots prior state
+# ... run benchmarks ...
+sudo scripts/perf-prep.sh restore # roll back to the pre-prepare snapshot
+```
+
+`prepare` pins the governor to `performance`, keeps turbo off, locks frequency,
+disables the NMI watchdog and NUMA balancing, sets THP to `never`, steers IRQs
+and the writeback workqueue onto NUMA node1 (housekeeping), and asserts RDTSC
+passthrough and the C-state cmdline before mutating. Every report is written to
+`results/perfprep/`. Design and rationale:
+see the comments in `scripts/perf-prep.sh`.
+
 ## Benchmarks
 
 | Directory | What it measures |

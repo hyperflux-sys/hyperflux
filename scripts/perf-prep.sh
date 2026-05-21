@@ -406,6 +406,100 @@ do_restore() {
   fi
 }
 
+# --- Phase 3: report -------------------------------------------------------
+do_report() {
+  mkdir -p "$PERFPREP_RESULTS_DIR"
+  local stamp; stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  local report_path="${PERFPREP_RESULTS_DIR}/${stamp}.md"
+  local rdtsc="(skipped)"
+  if [[ "$PERFPREP_SKIP_RDTSC" != "1" ]]; then
+    rdtsc="$(bash "${REPO_ROOT}/hyperflux/scripts/check-rdtsc-exiting.sh" 2>&1 | tail -n1 || true)"
+  fi
+  {
+    printf '# perf-prep machine state — %s\n\n' "$stamp"
+    printf -- '- Git commit: %s\n' "$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    printf -- '- Kernel: %s\n' "$(uname -r)"
+    printf -- '- %s\n' "$(lscpu 2>/dev/null | grep -m1 'Model name' | sed 's/  */ /g')"
+    printf -- '- Microcode: %s\n' "$(grep -m1 microcode /proc/cpuinfo 2>/dev/null | awk '{print $3}')"
+    printf -- '- governor(cpu0): %s\n' "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
+    printf -- '- no_turbo: %s\n' "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null)"
+    printf -- '- SMT: %s\n' "$(cat /sys/devices/system/cpu/smt/control 2>/dev/null)"
+    printf -- '- NUMA node0: %s | node1: %s\n' "$(cat /sys/devices/system/node/node0/cpulist 2>/dev/null)" "$(cat /sys/devices/system/node/node1/cpulist 2>/dev/null)"
+    printf -- '- isolcpus: %s\n' "$(current_isolcpus)"
+    printf -- '- THP: %s\n' "$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
+    printf -- '- nmi_watchdog: %s | numa_balancing: %s | perf_event_paranoid: %s\n' \
+      "$(sysctl -n kernel.nmi_watchdog 2>/dev/null)" \
+      "$(sysctl -n kernel.numa_balancing 2>/dev/null)" \
+      "$(sysctl -n kernel.perf_event_paranoid 2>/dev/null)"
+    printf -- '- cmdline: %s\n' "$(cat /proc/cmdline 2>/dev/null)"
+    printf -- '- RDTSC: %s\n' "$rdtsc"
+    printf -- '- measurement cores: %s | housekeeping: %s\n' "$MEASURE_CORES" "$HOUSEKEEP_CORES"
+  } | tee "$report_path"
+  note "report written to ${report_path}"
+}
+
+# --- subcommand drivers ----------------------------------------------------
+do_check() {
+  ASSERT_FAILS=0
+  phase_assert
+  do_report >/dev/null
+  if [[ "$ASSERT_FAILS" -gt 0 ]]; then die "check FAILED (${ASSERT_FAILS} hard failures)"; fi
+  note "check passed (warnings may apply)"
+}
+
+do_prepare() {
+  if [[ -f "${PERFPREP_STATE_DIR}/meta.env" && "$FORCE" != "1" ]]; then
+    die "snapshot already exists at ${PERFPREP_STATE_DIR}; run 'restore' first or pass --force"
+  fi
+  ASSERT_FAILS=0
+  phase_assert
+  [[ "$ASSERT_FAILS" -eq 0 ]] || die "boot-invariant FAIL; aborting before mutation"
+  if [[ "$PERFPREP_DRYRUN" != "1" && "$ASSUME_YES" != "1" ]]; then
+    note "About to apply measurement tuning to cores ${MEASURE_CORES}. Continue? [y/N]"
+    local reply=""
+    read -r reply || true
+    [[ "$reply" =~ ^[Yy] ]] || die "aborted by user"
+  fi
+  # Only persist a snapshot for a real run; a dry-run must not create state
+  # that would later make a real prepare refuse ("snapshot already exists").
+  if [[ "$PERFPREP_DRYRUN" != "1" ]]; then
+    state_init
+    {
+      printf 'prepared_at=%s\n' "$(date -u +%Y%m%dT%H%M%SZ)"
+      printf 'measurement_cores=%s\n' "$MEASURE_CORES"
+      printf 'version=%s\n' "$PERFPREP_VERSION"
+    } > "${PERFPREP_STATE_DIR}/meta.env"
+  fi
+  enforce_scalars
+  enforce_irqs
+  enforce_irqbalance
+  enforce_services
+  do_report
+  note "prepare complete; restore with: scripts/perf-prep.sh restore"
+}
+
+parse_args() {
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --cores) MEASURE_CORES="$2"; shift 2 ;;
+      --no-freq-lock) FREQ_LOCK=0; shift ;;
+      --thp) case "$2" in never|madvise) THP_MODE="$2";; *) die "--thp must be never|madvise";; esac; shift 2 ;;
+      --stop-services) STOP_SERVICES=1; shift ;;
+      --force) FORCE=1; shift ;;
+      --yes) ASSUME_YES=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option '$1' (see --help)" ;;
+    esac
+  done
+}
+
+require_root_or_reexec() {
+  [[ "$PERFPREP_DRYRUN" == "1" ]] && return 0
+  [[ "$(id -u)" -eq 0 ]] && return 0
+  note "re-executing under sudo"
+  exec sudo --preserve-env=PERFPREP_DRYRUN,PERFPREP_STATE_DIR,PERFPREP_RESULTS_DIR,PERFPREP_SKIP_RDTSC "$0" "$@"
+}
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -426,7 +520,14 @@ EOF
 }
 
 main() {
-  usage >&2
+  local sub="prepare"
+  if [[ "${1:-}" =~ ^(prepare|check|restore|report)$ ]]; then sub="$1"; shift; fi
+  case "$sub" in
+    check)   parse_args "$@"; do_check ;;
+    report)  parse_args "$@"; do_report ;;
+    restore) require_root_or_reexec "$@"; do_restore ;;
+    prepare) parse_args "$@"; require_root_or_reexec "$@"; do_prepare ;;
+  esac
 }
 
 # Run main only when executed, not when sourced (keeps tests side-effect free).

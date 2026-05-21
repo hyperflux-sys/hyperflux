@@ -142,5 +142,28 @@ printf 'knob\t%s\tschedutil\n' "$RK" >> "$TMPSTATE/state.tsv"
 PERFPREP_DRYRUN=0 PERFPREP_SYSTEMCTL=fake_systemctl PERFPREP_IRQ_DIR="$IRQROOT" do_restore >/dev/null 2>&1 || true
 assert_eq "restore wrote prior knob" "schedutil" "$(cat "$RK")"
 
+# --- parse_args + report + idempotency ---
+parse_args --cores 0-7 --no-freq-lock --thp madvise --stop-services --force --yes
+assert_eq "args cores"   "0-7"     "$MEASURE_CORES"
+assert_eq "args freq"    "0"       "$FREQ_LOCK"
+assert_eq "args thp"     "madvise" "$THP_MODE"
+assert_eq "args stopsvc" "1"       "$STOP_SERVICES"
+assert_eq "args force"   "1"       "$FORCE"
+
+( parse_args --thp bogus ) 2>/dev/null && r=0 || r=1
+assert_eq "bad thp rejected" "1" "$r"
+
+# Consumed by the sourced script's do_report (shellcheck can't trace it).
+# shellcheck disable=SC2034
+PERFPREP_RESULTS_DIR="$IRQROOT/res"
+rpt="$(PERFPREP_SKIP_RDTSC=1 do_report 2>/dev/null)"
+assert_contains "report has CPU model" "$rpt" "Model name"
+assert_contains "report has governor"  "$rpt" "governor"
+assert_eq "report file exists" "1" "$([[ -n "$(ls "$IRQROOT/res"/*.md 2>/dev/null)" ]] && echo 1 || echo 0)"
+
+state_init; printf 'prepared_at=x\n' > "$TMPSTATE/meta.env"
+( FORCE=0 PERFPREP_DRYRUN=1 PERFPREP_SKIP_RDTSC=1 do_prepare ) 2>/dev/null && r=0 || r=1
+assert_eq "prepare refuses without --force" "1" "$r"
+
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]
