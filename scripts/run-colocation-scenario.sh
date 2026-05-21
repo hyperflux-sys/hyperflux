@@ -113,6 +113,28 @@ die() {
   exit 1
 }
 
+read_scenario_json_string() {
+  local config="$1"
+  local key="$2"
+  python3 - "$config" "$key" <<'PY'
+import json
+import pathlib
+import sys
+
+config = pathlib.Path(sys.argv[1])
+key = sys.argv[2]
+try:
+    value = json.loads(config.read_text()).get(key)
+except Exception as exc:
+    print(f"failed to read {config}: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(value, str) or not value:
+    print(f"{config}: missing non-empty string field {key!r}", file=sys.stderr)
+    sys.exit(1)
+print(value)
+PY
+}
+
 # ── argument parsing ──────────────────────────────────────────────────
 VARIANT="${1:-${COLOCATION_VARIANT:-short}}"
 DEFAULT_RUN_MATRIX="affinity:a affinity:b kflux:a kflux:b"
@@ -185,6 +207,14 @@ TPCH_Q1_CONTINUOUS_BIN="${COLOCATION_TPCH_Q1_BIN:-$TPCH_Q1_CONTINUOUS_BIN}"
 # ── repo-root setup ───────────────────────────────────────────────────
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+RUNNER_SCENARIO_NAME="$(read_scenario_json_string "$CONFIG" name)" ||
+  die "failed to read scenario name from $CONFIG"
+RUNNER_SNAPSHOT_ROOT="$(read_scenario_json_string "$CONFIG" snapshot_root)" ||
+  die "failed to read snapshot_root from $CONFIG"
+if [[ "$RUNNER_SCENARIO_NAME" != "$SCENARIO_NAME" ]]; then
+  note "wrapper label ${SCENARIO_NAME} differs from runner scenario ${RUNNER_SCENARIO_NAME}; snapshot discovery will follow the runner scenario name"
+fi
 
 DPDK_BUILD_SCRIPT="hyperflux/scripts/build-dpdk.sh"
 KFLUX_KO="hyperflux/kflux/kflux.ko"
@@ -378,13 +408,14 @@ resolve_host_affinity_cores() {
 
 find_latest_snapshot() {
   local root="$1"
+  local scenario_name="$2"
   local newest=""
   while IFS= read -r candidate; do
     [[ "${candidate}" =~ /[0-9]{8}T[0-9]{6}Z$ ]] || continue
     if [[ -z "${newest}" || "${candidate}" -nt "${newest}" ]]; then
       newest="${candidate}"
     fi
-  done < <(find "${root}/${SCENARIO_NAME}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+  done < <(find "${root}/${scenario_name}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
   [[ -n "${newest}" ]] || return 1
   printf '%s\n' "${newest}"
 }
@@ -779,6 +810,7 @@ if [[ -n "$COLOCATION_SUMMARY_ROOT" ]]; then
 variant=${VARIANT}
 scenario_config=${CONFIG}
 scenario_name=${SCENARIO_NAME}
+runner_scenario_name=${RUNNER_SCENARIO_NAME}
 run_matrix=${RUN_MATRIX_RAW}
 run_filter=${COLOCATION_RUN_FILTER:-}
 net_mode=${COLOCATION_NET_MODE}
@@ -970,9 +1002,9 @@ run_one() {
   echo "[colocation-scenario] fluxion ready (PID $FLUXION_PID)"
   ensure_colocation_tsc_freq_from_fluxion "$socket_path"
 
-  local snapshot_search_root="${COLOCATION_SNAPSHOT_ROOT:-results/$SCENARIO_NAME}"
+  local snapshot_search_root="${COLOCATION_SNAPSHOT_ROOT:-$RUNNER_SNAPSHOT_ROOT}"
   local before
-  before=$(find_latest_snapshot "$snapshot_search_root" || true)
+  before=$(find_latest_snapshot "$snapshot_search_root" "$RUNNER_SCENARIO_NAME" || true)
   local runner_rc=0
   local -a runner_cmd=(
     "$RUNNER_BIN"
@@ -1025,7 +1057,7 @@ run_one() {
   fi
 
   local newest
-  newest=$(find_latest_snapshot "$snapshot_search_root" || true)
+  newest=$(find_latest_snapshot "$snapshot_search_root" "$RUNNER_SCENARIO_NAME" || true)
   if [[ -z "$newest" || "$newest" == "$before" ]]; then
     echo "[colocation-scenario] ERROR: no new snapshot dir produced for $label" >&2
     return 1
