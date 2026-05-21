@@ -80,6 +80,24 @@ cpulist_to_hexmask() {
   printf '%s' "$hex"
 }
 
+# cores_subset SUB SUPER -> 0 if every CPU in SUB is in SUPER
+cores_subset() {
+  local s sub super
+  sub="$(parse_cpulist "$1")"
+  super=" $(parse_cpulist "$2") "
+  for s in $sub; do
+    [[ "$super" == *" $s "* ]] || return 1
+  done
+  return 0
+}
+
+# cmdline_has_token TOKEN [CMDLINE] -> 0 if whole-word TOKEN present
+cmdline_has_token() {
+  local token="$1"
+  local cmdline="${2:-${PERFPREP_CMDLINE:-$(cat /proc/cmdline 2>/dev/null || true)}}"
+  [[ " $cmdline " == *" $token "* ]]
+}
+
 usage() {
   cat <<'EOF'
 Usage:

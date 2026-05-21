@@ -32,5 +32,17 @@ assert_eq "hexmask node0" "0000ffff,0000ffff" "$(cpulist_to_hexmask '0-15,32-47'
 assert_eq "hexmask node1" "ffff0000,ffff0000" "$(cpulist_to_hexmask '16-31,48-63')"
 assert_eq "hexmask cpu0"  "00000001"          "$(cpulist_to_hexmask '0')"
 
+# --- subset + cmdline token ---
+cores_subset "10,42" "0-15,32-47" && r=0 || r=1
+assert_eq "subset true"  "0" "$r"
+cores_subset "10,42" "0-7" && r=0 || r=1
+assert_eq "subset false" "1" "$r"
+
+CMD="BOOT_IMAGE=/x ro quiet processor.max_cstate=1 intel_idle.max_cstate=0 isolcpus=10,42"
+cmdline_has_token "intel_idle.max_cstate=0" "$CMD" && r=0 || r=1
+assert_eq "cmdline token present" "0" "$r"
+cmdline_has_token "nosmt" "$CMD" && r=0 || r=1
+assert_eq "cmdline token absent"  "1" "$r"
+
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]
