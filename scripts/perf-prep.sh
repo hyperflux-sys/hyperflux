@@ -224,6 +224,64 @@ phase_assert() {
   assert_kvm
 }
 
+# --- Phase 2: enforce runtime knobs ----------------------------------------
+enforce_governor() {
+  local cpu gov
+  for gov in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+    [[ -e "$gov" ]] || continue
+    cpu="${gov%/cpufreq/scaling_governor}"; cpu="${cpu##*/cpu}"
+    set_knob "governor cpu${cpu}" "$gov" "performance"
+  done
+}
+
+enforce_turbo() {
+  local p=/sys/devices/system/cpu/intel_pstate/no_turbo
+  if [[ -e "$p" ]]; then set_knob "turbo (no_turbo)" "$p" "1"
+  else warn "intel_pstate/no_turbo not present"; fi
+}
+
+enforce_freq_lock() {
+  [[ "$FREQ_LOCK" == "1" ]] || { note "frequency lock disabled (--no-freq-lock)"; return 0; }
+  local minf maxf base
+  for minf in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_min_freq; do
+    [[ -e "$minf" ]] || continue
+    base="${minf%/scaling_min_freq}"; maxf="${base}/scaling_max_freq"
+    [[ -r "$maxf" ]] || continue
+    set_knob "freq lock ${base##*/}" "$minf" "$(cat "$maxf")"
+  done
+}
+
+enforce_thp() {
+  local e=/sys/kernel/mm/transparent_hugepage/enabled
+  local d=/sys/kernel/mm/transparent_hugepage/defrag
+  [[ -e "$e" ]] && set_knob "transparent_hugepage/enabled" "$e" "$THP_MODE"
+  if [[ "$THP_MODE" == "never" && -e "$d" ]]; then
+    set_knob "transparent_hugepage/defrag" "$d" "never"
+  fi
+}
+
+drop_caches_once() {
+  if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+    note "WOULD drop_caches=3 and compact_memory=1"; return 0
+  fi
+  sync
+  if printf '3' > /proc/sys/vm/drop_caches 2>/dev/null; then pass "dropped page caches"
+  else warn "drop_caches failed"; fi
+  if printf '1' > /proc/sys/vm/compact_memory 2>/dev/null; then pass "compacted memory"; fi
+}
+
+enforce_scalars() {
+  note "Phase 2a: enforcing scalar knobs"
+  enforce_governor
+  enforce_turbo
+  enforce_freq_lock
+  set_sysctl "NMI watchdog" "kernel.nmi_watchdog" "0"
+  set_sysctl "NUMA balancing" "kernel.numa_balancing" "0"
+  enforce_thp
+  set_sysctl "perf paranoid" "kernel.perf_event_paranoid" "1"
+  drop_caches_once
+}
+
 usage() {
   cat <<'EOF'
 Usage:

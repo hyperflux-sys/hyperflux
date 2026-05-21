@@ -72,5 +72,21 @@ PERFPREP_CMDLINE="processor.max_cstate=1 intel_idle.max_cstate=0" \
   assert_cstates && r=0 || r=1
 assert_eq "cstate present -> pass" "0" "$r"
 
+# --- Phase 2 scalar knobs (dry-run) ---
+out="$(PERFPREP_DRYRUN=1 FREQ_LOCK=1 THP_MODE=never enforce_scalars 2>&1)"
+assert_contains "enforce governor"   "$out" "scaling_governor = performance"
+assert_contains "enforce no_turbo"   "$out" "no_turbo = 1"
+assert_contains "enforce freq lock"  "$out" "scaling_min_freq"
+assert_contains "enforce watchdog"   "$out" "nmi_watchdog = 0"
+assert_contains "enforce numa_bal"   "$out" "numa_balancing = 0"
+assert_contains "enforce thp never"  "$out" "transparent_hugepage/enabled = never"
+assert_contains "enforce paranoid"   "$out" "perf_event_paranoid = 1"
+
+out="$(PERFPREP_DRYRUN=1 FREQ_LOCK=0 enforce_scalars 2>&1)"
+assert_eq "no freq lock when disabled" "" "$(printf '%s' "$out" | grep 'scaling_min_freq' || true)"
+
+out="$(PERFPREP_DRYRUN=1 THP_MODE=madvise enforce_scalars 2>&1)"
+assert_contains "thp madvise honored" "$out" "transparent_hugepage/enabled = madvise"
+
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]
