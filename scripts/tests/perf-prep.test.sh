@@ -47,6 +47,8 @@ assert_eq "cmdline token absent"  "1" "$r"
 # --- state layer + set_knob/set_sysctl ---
 TMPSTATE="$(mktemp -d)"
 trap 'rm -rf "$TMPSTATE"' EXIT
+# Consumed by the sourced script's state_init/STATE_FILE (shellcheck can't trace it).
+# shellcheck disable=SC2034
 PERFPREP_STATE_DIR="$TMPSTATE"
 
 KNOB="$TMPSTATE/governor"
@@ -104,6 +106,20 @@ assert_eq "irq24 steered to node1" "ffff0000,ffff0000" "$(cat "$IRQROOT/24/smp_a
 assert_eq "writeback steered"      "ffff0000,ffff0000" "$(cat "$WB")"
 assert_eq "default steered"        "ffff0000,ffff0000" "$(cat "$IRQROOT/default_smp_affinity")"
 assert_contains "irq24 prior recorded" "$(cat "$TMPSTATE/state.tsv")" $'irq\t24\t0000ffff,0000ffff'
+
+# --- opt-in --stop-services ---
+SC_LOG="$IRQROOT/sc.log"; : > "$SC_LOG"
+fake_systemctl() { printf '%s\n' "$*" >> "$SC_LOG"; case "$1" in is-active) return 0;; esac; }
+export -f fake_systemctl
+
+state_init
+PERFPREP_DRYRUN=0 PERFPREP_SYSTEMCTL=fake_systemctl STOP_SERVICES=1 enforce_services
+assert_contains "service snapshot recorded" "$(cat "$TMPSTATE/state.tsv")" $'service\t'
+assert_contains "service stopped via systemctl" "$(cat "$SC_LOG")" "stop"
+
+: > "$SC_LOG"; state_init
+PERFPREP_SYSTEMCTL=fake_systemctl STOP_SERVICES=0 enforce_services
+assert_eq "no service action when disabled" "" "$(cat "$SC_LOG")"
 
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]

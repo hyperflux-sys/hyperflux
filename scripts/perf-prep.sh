@@ -334,6 +334,23 @@ enforce_irqbalance() {
   pass "irqbalance stopped and masked (was_active=${was})"
 }
 
+PERFPREP_NOISY_UNITS=(unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer snapd.refresh.timer man-db.timer)
+
+enforce_services() {
+  [[ "$STOP_SERVICES" == "1" ]] || return 0
+  note "Phase 2c: stopping opt-in noisy services"
+  local unit was
+  for unit in "${PERFPREP_NOISY_UNITS[@]}"; do
+    was=0
+    "$PERFPREP_SYSTEMCTL" is-active "$unit" >/dev/null 2>&1 && was=1
+    [[ "$was" == "1" ]] || continue
+    if [[ "$PERFPREP_DRYRUN" == "1" ]]; then note "WOULD stop ${unit}"; continue; fi
+    state_record "service" "$unit" "$was"
+    "$PERFPREP_SYSTEMCTL" stop "$unit" >/dev/null 2>&1 || true
+    pass "stopped ${unit}"
+  done
+}
+
 usage() {
   cat <<'EOF'
 Usage:
