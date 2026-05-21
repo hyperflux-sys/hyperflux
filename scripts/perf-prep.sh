@@ -98,6 +98,52 @@ cmdline_has_token() {
   [[ " $cmdline " == *" $token "* ]]
 }
 
+# --- state snapshot layer --------------------------------------------------
+
+STATE_FILE() { printf '%s/state.tsv' "$PERFPREP_STATE_DIR"; }
+
+state_init() {
+  mkdir -p "$PERFPREP_STATE_DIR"
+  : > "$(STATE_FILE)"
+}
+
+state_record() { # type key value
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$(STATE_FILE)"
+}
+
+# set_knob LABEL PATH VALUE — snapshot prior, then write (dry-run aware)
+set_knob() {
+  local label="$1" path="$2" value="$3" prior=""
+  [[ -r "$path" ]] && prior="$(cat "$path" 2>/dev/null || true)"
+  if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+    printf '%s WOULD set %s: %s = %s (prior=%s)\n' "$LOG_PREFIX" "$label" "$path" "$value" "$prior" >&2
+    return 0
+  fi
+  if [[ ! -w "$path" ]]; then warn "skip ${label}: ${path} not writable"; return 0; fi
+  state_record "knob" "$path" "$prior"
+  if printf '%s' "$value" > "$path" 2>/dev/null; then
+    pass "${label} = ${value} (was ${prior})"
+  else
+    warn "could not set ${label} (${path})"
+  fi
+}
+
+# set_sysctl LABEL KEY VALUE — snapshot prior, then sysctl -w (dry-run aware)
+set_sysctl() {
+  local label="$1" key="$2" value="$3" prior=""
+  prior="$(sysctl -n "$key" 2>/dev/null || true)"
+  if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
+    printf '%s WOULD set %s: %s = %s (prior=%s)\n' "$LOG_PREFIX" "$label" "$key" "$value" "$prior" >&2
+    return 0
+  fi
+  state_record "sysctl" "$key" "$prior"
+  if sysctl -q -w "${key}=${value}" 2>/dev/null; then
+    pass "${label} (${key}) = ${value} (was ${prior})"
+  else
+    warn "could not set ${label} (${key})"
+  fi
+}
+
 usage() {
   cat <<'EOF'
 Usage:

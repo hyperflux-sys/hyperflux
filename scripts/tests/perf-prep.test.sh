@@ -44,5 +44,23 @@ assert_eq "cmdline token present" "0" "$r"
 cmdline_has_token "nosmt" "$CMD" && r=0 || r=1
 assert_eq "cmdline token absent"  "1" "$r"
 
+# --- state layer + set_knob/set_sysctl ---
+TMPSTATE="$(mktemp -d)"
+trap 'rm -rf "$TMPSTATE"' EXIT
+PERFPREP_STATE_DIR="$TMPSTATE"
+
+KNOB="$TMPSTATE/governor"
+printf 'schedutil' > "$KNOB"
+
+state_init
+PERFPREP_DRYRUN=0 set_knob "governor" "$KNOB" "performance"
+assert_eq "knob written"        "performance" "$(cat "$KNOB")"
+assert_contains "state recorded prior" "$(cat "$TMPSTATE/state.tsv")" $'knob\t'"$KNOB"$'\tschedutil'
+
+printf 'schedutil' > "$KNOB"
+out="$(PERFPREP_DRYRUN=1 set_knob "governor" "$KNOB" "performance" 2>&1)"
+assert_eq "dry-run no write" "schedutil" "$(cat "$KNOB")"
+assert_contains "dry-run prints intent" "$out" "WOULD set governor"
+
 printf '\n%d passed, %d failed\n' "$PASSES" "$FAILS"
 [[ "$FAILS" -eq 0 ]]
