@@ -256,7 +256,12 @@ fn unix_connect_bound_ipv4(remote: SocketAddrV4, local_port: u16) -> std::io::Re
 
 pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientResponse> {
     let mut header_bytes = [0u8; HEADER_LEN];
-    read_exact_retry_timeouts(stream, &mut header_bytes, RESPONSE_FRAME_TIMEOUT)?;
+    read_exact_retry_timeouts(
+        stream,
+        &mut header_bytes,
+        RESPONSE_FRAME_TIMEOUT,
+        ResponseReadContext::header(),
+    )?;
     let header = ResponseHeader::decode(&header_bytes).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -264,7 +269,12 @@ pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientRespo
         )
     })?;
     let mut body = vec![0u8; header.total_body_len as usize];
-    read_exact_retry_timeouts(stream, &mut body, RESPONSE_FRAME_TIMEOUT)?;
+    read_exact_retry_timeouts(
+        stream,
+        &mut body,
+        RESPONSE_FRAME_TIMEOUT,
+        ResponseReadContext::body(header),
+    )?;
 
     let extras_len = header.extras_len as usize;
     let flags = if header.opcode == Opcode::Get as u8
@@ -292,18 +302,66 @@ pub fn read_response_from(stream: &mut TcpStream) -> std::io::Result<ClientRespo
     })
 }
 
+#[derive(Clone, Copy)]
+struct ResponseReadContext {
+    part: &'static str,
+    header: Option<ResponseHeader>,
+}
+
+impl ResponseReadContext {
+    fn header() -> Self {
+        Self {
+            part: "header",
+            header: None,
+        }
+    }
+
+    fn body(header: ResponseHeader) -> Self {
+        Self {
+            part: "body",
+            header: Some(header),
+        }
+    }
+
+    fn describe(self, bytes_read: usize, remaining: usize, timeout: Duration) -> String {
+        let timeout_s = timeout.as_secs_f64();
+        match self.header {
+            Some(header) => format!(
+                "memcached response {} opaque={} opcode=0x{:02x} status={:?} total_body_len={} bytes_read={} remaining={} frame_timeout_s={timeout_s:.3}",
+                self.part,
+                header.opaque,
+                header.opcode,
+                header.status,
+                header.total_body_len,
+                bytes_read,
+                remaining,
+            ),
+            None => format!(
+                "memcached response {} bytes_read={} remaining={} frame_timeout_s={timeout_s:.3}",
+                self.part, bytes_read, remaining,
+            ),
+        }
+    }
+}
+
 fn read_exact_retry_timeouts(
     stream: &mut TcpStream,
     mut buf: &mut [u8],
     frame_timeout: Duration,
+    context: ResponseReadContext,
 ) -> std::io::Result<()> {
     let deadline = Instant::now() + frame_timeout;
+    let original_len = buf.len();
     while !buf.is_empty() {
         match stream.read(buf) {
             Ok(0) => {
+                let bytes_read = original_len.saturating_sub(buf.len());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "connection closed while reading memcached response",
+                    format!(
+                        "connection closed while reading {}",
+                        context.describe(bytes_read, buf.len(), frame_timeout)
+                    ),
                 ));
             }
             Ok(n) => {
@@ -315,11 +373,12 @@ fn read_exact_retry_timeouts(
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if Instant::now() >= deadline {
+                    let bytes_read = original_len.saturating_sub(buf.len());
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!(
-                            "timed out assembling memcached response frame with {} bytes remaining",
-                            buf.len()
+                            "timed out assembling {}",
+                            context.describe(bytes_read, buf.len(), frame_timeout)
                         ),
                     ));
                 }

@@ -14,7 +14,10 @@ use crate::tcache::{
     Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free_preempt_disabled,
 };
 
-pub const THREAD_STACK_SIZE: usize = 128 * 1024;
+// x264 and Packet-heavy paths can take forced-preempt interrupts while already
+// deep in Rust encode/network frames. Keep enough headroom for the saved async
+// frame and scheduler handoff so a normal yield does not enter the guard page.
+pub const THREAD_STACK_SIZE: usize = 256 * 1024;
 const CAPACITY_WAIT_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
 static RUNTIME_CONFIGURED_VCPUS: AtomicUsize = AtomicUsize::new(0);
@@ -757,6 +760,7 @@ pub(crate) struct Thread {
     pub park_permit: AtomicBool,
     pub park_timed_out: AtomicBool,
     pub wait_queue_waiting: AtomicBool,
+    pub wait_queue_owner: AtomicUsize,
     pub cancel_waiting: AtomicBool,
     pub block_reason: AtomicU8,
     pub parked_deadline_tsc: AtomicUsize,
@@ -808,10 +812,34 @@ impl Thread {
 
     pub(crate) fn set_wait_queue_waiting(&self, waiting: bool) {
         self.wait_queue_waiting.store(waiting, Ordering::Release);
+        if !waiting {
+            self.wait_queue_owner.store(0, Ordering::Release);
+        }
     }
 
     pub(crate) fn take_wait_queue_waiting(&self) -> bool {
-        self.wait_queue_waiting.swap(false, Ordering::AcqRel)
+        let waiting = self.wait_queue_waiting.swap(false, Ordering::AcqRel);
+        if waiting {
+            self.wait_queue_owner.store(0, Ordering::Release);
+        }
+        waiting
+    }
+
+    pub(crate) fn set_wait_queue_waiting_for(&self, owner: usize) {
+        self.wait_queue_owner.store(owner, Ordering::Release);
+        self.wait_queue_waiting.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_wait_queue_waiting_for(&self, owner: usize) -> bool {
+        if self
+            .wait_queue_owner
+            .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.wait_queue_waiting.store(false, Ordering::Release);
+        true
     }
 
     pub(crate) fn set_cancel_waiting(&self, waiting: bool) {
@@ -832,5 +860,56 @@ impl Thread {
 
     pub(crate) fn placement(&self) -> ThreadPlacement {
         ThreadPlacement::from(self.placement.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_thread() -> Thread {
+        Thread {
+            id: 1,
+            context: ThreadContext::new(),
+            async_context: AsyncThreadContext::new(),
+            resume_kind: ThreadResumeKind::Cooperative,
+            state: AtomicU8::new(ThreadState::Running.as_u8()),
+            handoff_busy: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
+            runnable_tsc: 0,
+            stack_base: ptr::null_mut(),
+            stack_size: 0,
+            join_state: ptr::null_mut(),
+            park_permit: AtomicBool::new(false),
+            park_timed_out: AtomicBool::new(false),
+            wait_queue_waiting: AtomicBool::new(false),
+            wait_queue_owner: AtomicUsize::new(0),
+            cancel_waiting: AtomicBool::new(false),
+            block_reason: AtomicU8::new(ThreadBlockReason::Generic.as_u8()),
+            parked_deadline_tsc: AtomicUsize::new(0),
+            task_class: AtomicU8::new(TaskClass::Default.as_u8()),
+            parallelism_hint: AtomicUsize::new(0),
+            placement: AtomicU8::new(ThreadPlacement::Movable.as_u8()),
+            pinned_vcpu: AtomicUsize::new(0),
+            next: ptr::null_mut(),
+            wait_next: ptr::null_mut(),
+            cancel_next: ptr::null_mut(),
+            sleep_next: ptr::null_mut(),
+            home_vcpu_hint: AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn wait_queue_owner_prevents_cross_event_take() {
+        let thread = test_thread();
+        thread.set_wait_queue_waiting_for(0xabc);
+
+        assert!(!thread.take_wait_queue_waiting_for(0xdef));
+        assert!(thread.wait_queue_waiting.load(Ordering::Acquire));
+        assert_eq!(thread.wait_queue_owner.load(Ordering::Acquire), 0xabc);
+
+        assert!(thread.take_wait_queue_waiting_for(0xabc));
+        assert!(!thread.wait_queue_waiting.load(Ordering::Acquire));
+        assert_eq!(thread.wait_queue_owner.load(Ordering::Acquire), 0);
     }
 }

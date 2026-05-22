@@ -23,6 +23,7 @@ const THREAD_ASYNC_FXSAVE_OFFSET: usize =
     offset_of!(Thread, async_context) + offset_of!(AsyncThreadContext, fxsave);
 const THREAD_STACK_BASE_OFFSET: usize = offset_of!(Thread, stack_base);
 const THREAD_STACK_SIZE_OFFSET: usize = offset_of!(Thread, stack_size);
+const PREEMPT_STACK_TOP_OFFSET: usize = offset_of!(PerVcpu, preempt_stack_top);
 const ASYNC_INTERRUPT_FRAME_BYTES: usize = (15 + 3) * 8;
 
 #[repr(C, packed)]
@@ -175,6 +176,9 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         "jne 4f",
         "cmp dword ptr gs:[{preempt_count}], 0",
         "jne 4f",
+        "mov rdx, gs:[{preempt_stack_top}]",
+        "test rdx, rdx",
+        "jz 3f",
         "mov rbx, [rax + {stack_base}]",
         "test rbx, rbx",
         "jz 3f",
@@ -191,6 +195,9 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         "fxsave64 [rax + {fxsave}]",
         "mov [rax + {stack_ptr}], rsp",
         "mov rdi, rax",
+        "mov rdx, gs:[{preempt_stack_top}]",
+        "mov rsp, rdx",
+        "and rsp, -16",
         "call {dispatch}",
         "ud2",
         "4:",
@@ -225,6 +232,7 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         fxsave = const THREAD_ASYNC_FXSAVE_OFFSET,
         stack_base = const THREAD_STACK_BASE_OFFSET,
         stack_size = const THREAD_STACK_SIZE_OFFSET,
+        preempt_stack_top = const PREEMPT_STACK_TOP_OFFSET,
         guard_size = const PAGE_SIZE,
         async_frame_bytes = const ASYNC_INTERRUPT_FRAME_BYTES,
         dispatch = sym complete_forced_preempt,

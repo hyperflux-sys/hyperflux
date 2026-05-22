@@ -596,13 +596,14 @@ impl PacketWaitEvent {
     }
 
     fn signal_with_notify_all(&self, notify_all: bool) {
+        let owner = self.owner_key();
         if notify_all {
             let waiters = {
                 let mut state = self.state.lock();
                 state.generation = state.generation.wrapping_add(1);
                 packet_wait_pop_all(&mut state)
             };
-            packet_wait_wake_list(waiters);
+            packet_wait_wake_list(owner, waiters);
             profile_inc!(readiness_wake_signals);
             profile_inc!(readiness_wake_all_signals);
             return;
@@ -618,7 +619,7 @@ impl PacketWaitEvent {
                 }
                 packet_wait_pop_one(&mut state)
             };
-            if waiter.is_null() || packet_wait_wake_one(waiter) {
+            if waiter.is_null() || packet_wait_wake_one(owner, waiter) {
                 break;
             }
         }
@@ -628,6 +629,7 @@ impl PacketWaitEvent {
 
     fn wait_for_change(&self, observed: u64) {
         let current = crate::sched::current_thread_ptr();
+        let owner = self.owner_key();
         assert!(
             !current.is_null(),
             "PacketWaitEvent::wait_for_change() requires a running guest thread"
@@ -643,7 +645,7 @@ impl PacketWaitEvent {
                     if (*current).consume_park_permit() {
                         return;
                     }
-                    (*current).set_wait_queue_waiting(true);
+                    (*current).set_wait_queue_waiting_for(owner);
                 }
                 packet_wait_push(&mut state, current);
                 true
@@ -651,7 +653,7 @@ impl PacketWaitEvent {
 
             if should_park {
                 let _ = crate::sched::park_current_external_io(None);
-                let still_linked = unsafe { (*current).take_wait_queue_waiting() };
+                let still_linked = unsafe { (*current).take_wait_queue_waiting_for(owner) };
                 if still_linked {
                     // Normal Packet wakeups pop the waiter before unparking it.
                     // Only a stale permit or unusual owner-window return leaves
@@ -662,19 +664,24 @@ impl PacketWaitEvent {
         }
     }
 
-    fn prepare_wait_locked(&self) -> Option<*mut crate::thread::Thread> {
+    fn prepare_wait_after_snapshot(&self, observed: u64) -> Option<*mut crate::thread::Thread> {
+        let owner = self.owner_key();
+        let mut state = self.state.lock();
+        if state.generation != observed {
+            return None;
+        }
+
         let current = crate::sched::current_thread_ptr();
         assert!(
             !current.is_null(),
-            "PacketWaitEvent::prepare_wait_locked() requires a running guest thread"
+            "PacketWaitEvent::prepare_wait_after_snapshot() requires a running guest thread"
         );
 
-        let mut state = self.state.lock();
         unsafe {
             if (*current).consume_park_permit() {
                 return None;
             }
-            (*current).set_wait_queue_waiting(true);
+            (*current).set_wait_queue_waiting_for(owner);
         }
         packet_wait_push(&mut state, current);
         Some(current)
@@ -685,7 +692,7 @@ impl PacketWaitEvent {
             return;
         }
         let _ = crate::sched::park_current_external_io(None);
-        let still_linked = unsafe { (*current).take_wait_queue_waiting() };
+        let still_linked = unsafe { (*current).take_wait_queue_waiting_for(self.owner_key()) };
         if still_linked {
             self.unlink_waiter(current);
         }
@@ -695,18 +702,21 @@ impl PacketWaitEvent {
         let mut state = self.state.lock();
         let _ = packet_wait_remove(&mut state, thread);
     }
+
+    fn owner_key(&self) -> usize {
+        self as *const Self as usize
+    }
 }
 
-fn packet_wait_wake_one(thread: *mut crate::thread::Thread) -> bool {
+fn packet_wait_wake_one(owner: usize, thread: *mut crate::thread::Thread) -> bool {
     if thread.is_null() {
         return false;
     }
     unsafe {
         (*thread).wait_next = ptr::null_mut();
     }
-    let registered = unsafe { (*thread).take_wait_queue_waiting() };
-    let blocked = unsafe { (*thread).state() == crate::thread::ThreadState::Blocked };
-    (registered || blocked) && crate::sched::unpark_thread(thread)
+    let registered = unsafe { (*thread).take_wait_queue_waiting_for(owner) };
+    registered && crate::sched::unpark_thread(thread)
 }
 
 fn packet_wait_push(state: &mut PacketWaitState, thread: *mut crate::thread::Thread) {
@@ -773,10 +783,10 @@ fn packet_wait_remove(state: &mut PacketWaitState, thread: *mut crate::thread::T
     false
 }
 
-fn packet_wait_wake_list(mut thread: *mut crate::thread::Thread) {
+fn packet_wait_wake_list(owner: usize, mut thread: *mut crate::thread::Thread) {
     while !thread.is_null() {
         let next = unsafe { (*thread).wait_next };
-        let _ = packet_wait_wake_one(thread);
+        let _ = packet_wait_wake_one(owner, thread);
         thread = next;
     }
 }
@@ -1096,6 +1106,12 @@ impl PacketShard {
         waiters: &PacketStreamWaiters,
         kind: PacketStreamWaitKind,
     ) -> Result<PacketPreparedWait, NetError> {
+        let wait_event = match kind {
+            PacketStreamWaitKind::Rx => &waiters.rx_ready,
+            PacketStreamWaitKind::Tx => &waiters.tx_ready,
+            PacketStreamWaitKind::Connect => &waiters.connect_ready,
+        };
+        let observed = wait_event.snapshot();
         Ok(self
             .stack
             .with_ready_state_for_handle(handle, |ready| match kind {
@@ -1106,17 +1122,10 @@ impl PacketShard {
                 PacketStreamWaitKind::Rx | PacketStreamWaitKind::Tx if ready.closed => {
                     PacketPreparedWait::Ready
                 }
-                PacketStreamWaitKind::Rx => waiters
-                    .rx_ready
-                    .prepare_wait_locked()
-                    .map_or(PacketPreparedWait::Ready, PacketPreparedWait::Park),
-                PacketStreamWaitKind::Tx => waiters
-                    .tx_ready
-                    .prepare_wait_locked()
-                    .map_or(PacketPreparedWait::Ready, PacketPreparedWait::Park),
-                PacketStreamWaitKind::Connect => waiters
-                    .connect_ready
-                    .prepare_wait_locked()
+                PacketStreamWaitKind::Rx
+                | PacketStreamWaitKind::Tx
+                | PacketStreamWaitKind::Connect => wait_event
+                    .prepare_wait_after_snapshot(observed)
                     .map_or(PacketPreparedWait::Ready, PacketPreparedWait::Park),
             }))
     }
@@ -4315,6 +4324,16 @@ mod tests {
 
         let mut buf = [0u8; 1];
         assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), None);
+    }
+
+    #[test]
+    fn packet_wait_prepare_rechecks_after_racing_signal() {
+        let event = PacketWaitEvent::new();
+        let observed = event.snapshot();
+
+        event.signal();
+
+        assert_eq!(event.prepare_wait_after_snapshot(observed), None);
     }
 
     #[test]

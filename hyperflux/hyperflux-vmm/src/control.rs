@@ -133,6 +133,18 @@ pub enum GuestStatusAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupersedeParkResult {
+    ParkRequestArmed,
+    LateParkAckAccepted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendGrantCompletion {
+    Active,
+    SelfQuiesced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionError {
     IllegalTransition {
         from: VcpuState,
@@ -700,6 +712,12 @@ impl ControlPlane {
         self.stale_park_status_budget[vcpu_id].load(Ordering::Acquire) > 0
     }
 
+    fn arm_park_request(&self, vcpu_id: usize, core_id: usize) {
+        self.set_state(vcpu_id, VcpuState::Parking(core_id));
+        self.write_status(vcpu_id, ControlStatus::Idle);
+        self.write_command(vcpu_id, ControlCommand::ParkRequest);
+    }
+
     // --- Per-vCPU atomic state operations ---
 
     /// Request a vCPU to park. Transitions Active → Parking.
@@ -722,10 +740,37 @@ impl ControlPlane {
                         LifecycleOp::RequestPark,
                     ));
                 }
-                self.set_state(vcpu_id, VcpuState::Parking(core_id));
-                self.write_status(vcpu_id, ControlStatus::Idle);
-                self.write_command(vcpu_id, ControlCommand::ParkRequest);
+                self.arm_park_request(vcpu_id, core_id);
                 Ok(())
+            }
+            state => Err(Self::illegal_transition(state, LifecycleOp::RequestPark)),
+        }
+    }
+
+    /// Replace an unconsumed scheduler-owned Activate with a fresh ParkRequest.
+    ///
+    /// This is deliberately narrower than [`Self::try_request_park`]. Normal
+    /// callers must not overwrite an Activate published by `cancel_park()` or a
+    /// parked wake before the guest has observed it. The scheduler can use this
+    /// method only when a later forced-preempt decision supersedes that Activate
+    /// at the same vCPU lifecycle boundary.
+    pub fn supersede_pending_activate_with_park(
+        &self,
+        vcpu_id: usize,
+    ) -> std::result::Result<SupersedeParkResult, TransitionError> {
+        match self.vcpu_state(vcpu_id) {
+            VcpuState::Active(core_id)
+                if self.check_command(vcpu_id) == ControlCommand::Activate
+                    && self.has_pending_cancel_or_parked_wake(vcpu_id) =>
+            {
+                if self.poll_park_status(vcpu_id) {
+                    self.set_state(vcpu_id, VcpuState::Parked);
+                    self.write_command(vcpu_id, ControlCommand::None);
+                    self.stale_park_status_budget[vcpu_id].store(0, Ordering::Release);
+                    return Ok(SupersedeParkResult::LateParkAckAccepted);
+                }
+                self.arm_park_request(vcpu_id, core_id);
+                Ok(SupersedeParkResult::ParkRequestArmed)
             }
             state => Err(Self::illegal_transition(state, LifecycleOp::RequestPark)),
         }
@@ -1150,16 +1195,48 @@ impl ControlPlane {
         false
     }
 
+    pub fn complete_backend_grant_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
+        matches!(
+            self.complete_backend_grant_on_core_result(vcpu_id, core_id),
+            Some(BackendGrantCompletion::Active)
+        )
+    }
+
     /// Complete a backend grant on the actual core reported by the backend.
     ///
-    /// kFlux can accept a grant before the target vCPU reaches its parked waiter.
-    /// Fluxion may then roll the optimistic `Activating` state back to
-    /// `Yielded`/`Parked` and retry. If the original grant later completes, the
-    /// kernel-side handoff is real and must be reconciled rather than ignored,
-    /// otherwise the vCPU can consume a core while the host state machine still
-    /// believes it is quiesced. Reconciliation republishes the normal Activate
-    /// command so FluxOS clears its parked-draining state on re-entry.
-    pub fn complete_backend_grant_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
+    /// kFlux completion means the backend handoff reached a terminal state, not
+    /// necessarily that the vCPU is still running by the time Fluxion observes it.
+    /// Under short LC bursts a vCPU can consume the grant, process work, and cede
+    /// again before the dataplane poll catches up. Treat that as a successful
+    /// self-quiesced grant instead of republishing another Activate over the
+    /// quiesce boundary.
+    pub fn complete_backend_grant_on_core_result(
+        &self,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> Option<BackendGrantCompletion> {
+        loop {
+            match self.vcpu_state(vcpu_id) {
+                VcpuState::Active(_) | VcpuState::Activating(_) => {
+                    return self
+                        .complete_staged_backend_grant_on_core(vcpu_id, core_id)
+                        .then_some(BackendGrantCompletion::Active);
+                }
+                VcpuState::Parked | VcpuState::Yielded => {
+                    if self.check_status(vcpu_id) == ControlStatus::Running {
+                        self.set_state(vcpu_id, VcpuState::Active(core_id));
+                        self.write_command(vcpu_id, ControlCommand::None);
+                        self.signal_wake_completed(vcpu_id);
+                        return Some(BackendGrantCompletion::Active);
+                    }
+                    return Some(BackendGrantCompletion::SelfQuiesced);
+                }
+                VcpuState::Dormant | VcpuState::Parking(_) => return None,
+            }
+        }
+    }
+
+    fn complete_staged_backend_grant_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
         loop {
             match self.vcpu_state(vcpu_id) {
                 VcpuState::Active(active_core_id) => {
@@ -1178,13 +1255,12 @@ impl ControlPlane {
                         return true;
                     }
                 }
-                VcpuState::Parked | VcpuState::Yielded => {
-                    if self.wake_on_core(vcpu_id, core_id).is_err() {
-                        return false;
-                    }
-                    return self.complete_backend_wake(vcpu_id);
+                VcpuState::Parked
+                | VcpuState::Yielded
+                | VcpuState::Dormant
+                | VcpuState::Parking(_) => {
+                    return false;
                 }
-                VcpuState::Dormant | VcpuState::Parking(_) => return false,
             }
         }
     }
@@ -2225,6 +2301,79 @@ mod tests {
     }
 
     #[test]
+    fn test_supersede_pending_activate_with_park_rearms_after_cancel() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 7);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
+        cp.try_request_park(0).expect("park request");
+        cp.cancel_park(0).expect("cancel park");
+
+        assert!(
+            cp.try_request_park(0).is_err(),
+            "ordinary park request must preserve the pending cancel Activate"
+        );
+        assert_eq!(
+            cp.supersede_pending_activate_with_park(0)
+                .expect("scheduler-owned supersede should rearm park"),
+            SupersedeParkResult::ParkRequestArmed
+        );
+
+        assert_eq!(cp.state(0), VcpuState::Parking(7));
+        assert_eq!(cp.check_status(0), ControlStatus::Idle);
+        assert_eq!(cp.check_command(0), ControlCommand::ParkRequest);
+
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("superseded park request should accept ParkAck");
+        assert_eq!(cp.state(0), VcpuState::Parked);
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+    }
+
+    #[test]
+    fn test_supersede_pending_activate_accepts_late_park_ack_after_cancel() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 7);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
+        cp.try_request_park(0).expect("park request");
+        cp.cancel_park(0).expect("cancel park");
+        write_guest_status(&cp, 0, ControlStatus::ParkAck);
+
+        assert_eq!(
+            cp.supersede_pending_activate_with_park(0)
+                .expect("scheduler-owned supersede should accept late ParkAck"),
+            SupersedeParkResult::LateParkAckAccepted
+        );
+        assert_eq!(cp.state(0), VcpuState::Parked);
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+        assert!(
+            cp.supersede_pending_activate_with_park(0).is_err(),
+            "accepted late ParkAck must consume the stale cancel window"
+        );
+    }
+
+    #[test]
+    fn test_supersede_pending_activate_with_park_rejects_plain_active() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 7);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
+
+        assert!(
+            cp.supersede_pending_activate_with_park(0).is_err(),
+            "supersede is only valid for a pending scheduler-owned Activate"
+        );
+        assert_eq!(cp.state(0), VcpuState::Active(7));
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+    }
+
+    #[test]
     fn test_bounded_wait_timeout_rolls_back_to_active() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -2477,7 +2626,7 @@ mod tests {
     }
 
     #[test]
-    fn test_backend_grant_reconciles_yielded_state() {
+    fn test_backend_grant_accepts_self_quiesced_yielded_state() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
@@ -2488,19 +2637,42 @@ mod tests {
             .expect("yield transition");
         let observed_seq = cp.wake_completion_seq(0);
 
-        assert!(cp.complete_backend_grant_on_core(0, 6));
+        assert_eq!(
+            cp.complete_backend_grant_on_core_result(0, 6),
+            Some(BackendGrantCompletion::SelfQuiesced)
+        );
 
-        assert_eq!(cp.state(0), VcpuState::Active(6));
-        assert_eq!(cp.check_command(0), ControlCommand::Activate);
-        assert!(cp.wake_completion_seq(0) > observed_seq);
-
-        cp.handle_guest_status(0, ControlStatus::Running)
-            .expect("reconciled vCPU should clear activate command");
+        assert_eq!(cp.state(0), VcpuState::Yielded);
         assert_eq!(cp.check_command(0), ControlCommand::None);
+        assert_eq!(cp.wake_completion_seq(0), observed_seq);
     }
 
     #[test]
-    fn test_backend_grant_reconciles_parked_state() {
+    fn test_backend_grant_accepts_guest_running_race_after_staged_wake() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+
+        cp.wake_on_core(0, 6).expect("stage yielded wake");
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest may consume Activate before backend poll reconciles");
+        let completed_seq = cp.wake_completion_seq(0);
+
+        assert!(
+            cp.complete_staged_backend_grant_on_core(0, 6),
+            "backend poll must accept a wake already completed by the guest"
+        );
+        assert_eq!(cp.state(0), VcpuState::Active(6));
+        assert_eq!(cp.wake_completion_seq(0), completed_seq);
+    }
+
+    #[test]
+    fn test_backend_grant_accepts_self_quiesced_parked_state() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
@@ -2512,15 +2684,14 @@ mod tests {
             .expect("park transition");
         let observed_seq = cp.wake_completion_seq(0);
 
-        assert!(cp.complete_backend_grant_on_core(0, 7));
+        assert_eq!(
+            cp.complete_backend_grant_on_core_result(0, 7),
+            Some(BackendGrantCompletion::SelfQuiesced)
+        );
 
-        assert_eq!(cp.state(0), VcpuState::Active(7));
-        assert_eq!(cp.check_command(0), ControlCommand::Activate);
-        assert!(cp.wake_completion_seq(0) > observed_seq);
-
-        cp.handle_guest_status(0, ControlStatus::Running)
-            .expect("reconciled vCPU should clear activate command");
+        assert_eq!(cp.state(0), VcpuState::Parked);
         assert_eq!(cp.check_command(0), ControlCommand::None);
+        assert_eq!(cp.wake_completion_seq(0), observed_seq);
     }
 
     #[test]

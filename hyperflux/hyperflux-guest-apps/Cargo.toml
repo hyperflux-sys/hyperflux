@@ -198,6 +198,10 @@ name = "stack_churn_stress_test"
 path = "examples/tcache/stack_churn_stress_test.rs"
 
 [[example]]
+name = "closure_stack_churn_preempt_test"
+path = "examples/tcache/closure_stack_churn_preempt_test.rs"
+
+[[example]]
 name = "heap_size_class_boundaries"
 path = "examples/heap/heap_size_class_boundaries.rs"
 

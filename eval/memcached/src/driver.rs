@@ -464,6 +464,10 @@ fn read_connection_responses(
     sink: Option<Arc<dyn WorkloadMetricSink>>,
     run_start: Instant,
 ) -> Result<(), String> {
+    let local_addr = reader
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     loop {
         if !wait_for_pending_response(thread_idx, &state)? {
             return Ok(());
@@ -481,7 +485,22 @@ fn read_connection_responses(
                 if guard.sender_done && guard.pending.is_empty() {
                     return Ok(());
                 }
-                let error = format!("connection {thread_idx} read response failed: {e}");
+                let pending = guard
+                    .pending
+                    .front()
+                    .map(|pending| {
+                        format!(
+                            "pending_request_id={} pending_op={:?} pending_key_id={} pending_count={}",
+                            pending.request_id,
+                            pending.op,
+                            pending.key_id,
+                            guard.pending.len()
+                        )
+                    })
+                    .unwrap_or_else(|| "pending_count=0".to_string());
+                let error = format!(
+                    "connection {thread_idx} local_addr={local_addr} read response failed: {e}; {pending}"
+                );
                 guard.error = Some(error.clone());
                 cvar.notify_all();
                 return Err(error);

@@ -18,7 +18,7 @@ use fluxion::managed_vm::{
 };
 use fluxion::packet_service::PacketService;
 use hyperflux_common::{
-    ControlStatus, RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE,
+    ControlCommand, ControlStatus, RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE,
     RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RUNTIME_PROGRESS_BASE, RuntimeDeadlineBlock,
     RuntimeProgressBlock,
 };
@@ -252,6 +252,7 @@ fn test_dataplane_with_optional_kflux(
         kflux_backend_faults: 0,
         kflux_quarantined_cores: std::collections::HashSet::new(),
         kflux_waiter_not_ready_deferrals: 0,
+        kflux_unaccepted_command_deferrals: 0,
         kflux_core_backoff_blocks: 0,
         donor_restore_stats: DonorRestoreStats::default(),
         cmd_rx: rx,
@@ -939,6 +940,7 @@ fn wake_live_kflux_waiter(
         vm.control.vcpu_state(vcpu_id),
         serial_text(vm)
     );
+    let forced_requests_before = vm.info().forced_preemption[vcpu_id].requests;
     let slot_before = kflux.snapshot(core_id);
     vm.control
         .wake_on_core(vcpu_id, core_id)
@@ -990,6 +992,12 @@ fn wake_live_kflux_waiter(
     assert_eq!(
         slot_after.status, KFLUX_STATUS_OK,
         "kFlux reported a non-OK status while waking vCPU {}",
+        vcpu_id
+    );
+    assert_eq!(
+        vm.info().forced_preemption[vcpu_id].requests,
+        forced_requests_before,
+        "explicit kFlux wake must not queue a forced-preempt interrupt for vCPU {}",
         vcpu_id
     );
 }
@@ -2661,44 +2669,137 @@ fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
 }
 
 #[test]
-fn test_actuate_retries_yielded_donor_before_parking_for_affinity_and_kflux() {
-    for use_kflux in [false, true] {
-        let donor = test_vm(0, 101);
-        let recipient = test_vm(1, 202);
-        donor
-            .vm
-            .control
-            .publish_wake_on_core(0, 1)
-            .expect("activate donor");
-        donor
-            .vm
-            .control
-            .handle_guest_status(0, hyperflux_common::ControlStatus::Yield)
-            .expect("move donor into yielded wait boundary");
-        let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-        dataplane.test_hooks.park_wait_result = Some(true);
+fn test_actuate_retries_yielded_donor_before_parking_for_affinity() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    donor
+        .vm
+        .control
+        .handle_guest_status(0, hyperflux_common::ControlStatus::Running)
+        .expect("clear initial activate command");
+    donor
+        .vm
+        .control
+        .handle_guest_status(0, hyperflux_common::ControlStatus::Yield)
+        .expect("move donor into yielded wait boundary");
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.park_wait_result = Some(true);
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-        if use_kflux {
-            dataplane.test_hooks.force_kflux = true;
-            dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
-        } else {
-            dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
-            dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-        }
+    dataplane.actuate(&successful_transfer_decision());
 
-        dataplane.actuate(&successful_transfer_decision());
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Parked,
+        "affinity fallback must re-run a yielded donor to obtain a ParkAck"
+    );
+    assert_eq!(
+        dataplane.vms[1].control.vcpu_state(0),
+        VcpuState::Active(1),
+        "recipient should receive the transferred core after yielded donor retry"
+    );
+}
 
-        assert_eq!(
-            dataplane.vms[0].control.vcpu_state(0),
-            VcpuState::Parked,
-            "yielded donor should be reactivated and parked in both actuation modes"
-        );
-        assert_eq!(
-            dataplane.vms[1].control.vcpu_state(0),
-            VcpuState::Active(1),
-            "recipient should still receive the transferred core after yielded donor retry"
-        );
-    }
+#[test]
+fn test_actuate_kflux_uses_yielded_donor_as_handoff_boundary() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    donor
+        .vm
+        .control
+        .handle_guest_status(0, hyperflux_common::ControlStatus::Running)
+        .expect("clear initial activate command");
+    donor
+        .vm
+        .control
+        .handle_guest_status(0, hyperflux_common::ControlStatus::Yield)
+        .expect("move donor into yielded wait boundary");
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.park_wait_result = Some(false);
+    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
+    let observed_activations = Arc::clone(&kflux_activations);
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
+        observed_activations.lock().unwrap().push((tid, core));
+        true
+    }));
+
+    dataplane.actuate(&successful_transfer_decision());
+
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Yielded,
+        "kFlux handoff should not wake a yielded donor just to synthesize ParkAck"
+    );
+    assert_eq!(
+        dataplane.vms[1].control.vcpu_state(0),
+        VcpuState::Active(1),
+        "recipient should receive the staged kFlux handoff"
+    );
+    assert_eq!(
+        *kflux_activations.lock().unwrap(),
+        vec![(202, 1)],
+        "yielded donor rollback/self-reactivation should not be used on the success path"
+    );
+}
+
+#[test]
+fn test_actuate_kflux_supersedes_cancelled_donor_activate() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    donor
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("clear initial activate command");
+    donor.vm.control.try_request_park(0).expect("park donor");
+    donor.vm.control.cancel_park(0).expect("cancel donor park");
+    assert_eq!(donor.vm.control.vcpu_state(0), VcpuState::Active(1));
+    assert_eq!(donor.vm.control.check_command(0), ControlCommand::Activate);
+
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.park_wait_result = Some(true);
+    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
+    let observed_activations = Arc::clone(&kflux_activations);
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
+        observed_activations.lock().unwrap().push((tid, core));
+        true
+    }));
+
+    dataplane.actuate(&successful_transfer_decision());
+
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Parked,
+        "kFlux handoff should rearm ParkRequest instead of spinning on cancelled Activate"
+    );
+    assert_eq!(
+        dataplane.vms[1].control.vcpu_state(0),
+        VcpuState::Active(1),
+        "recipient should receive the transferred core after superseded donor park"
+    );
+    assert_eq!(
+        *kflux_activations.lock().unwrap(),
+        vec![(202, 1)],
+        "successful retry should not need donor self-activation rollback"
+    );
 }
 
 #[test]
@@ -2724,6 +2825,15 @@ fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+    let donor_preempt = dataplane.vms[0].info().forced_preemption[0];
+    assert!(
+        donor_preempt.requests >= 1,
+        "timeout path should have requested donor forced preempt"
+    );
+    assert!(
+        donor_preempt.clears >= 1,
+        "timeout rollback must clear stale donor forced-preempt requests"
+    );
     assert_eq!(
         *kflux_activations.lock().unwrap(),
         vec![(202, 1), (101, 1)],
@@ -3254,6 +3364,51 @@ fn test_kflux_late_activation_during_cancel_is_reconciled() {
 }
 
 #[test]
+fn test_kflux_completed_explicit_wake_does_not_request_forced_preempt() {
+    let fixture = test_vm(0, 4242);
+    fixture
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate test vCPU");
+    fixture
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest should consume initial Activate");
+    fixture
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("yield transition");
+
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([(1, KfluxGrantState::Complete)])));
+    install_kflux_state_hook(&mut dataplane, states);
+
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        false,
+    );
+
+    let forced_requests_before = dataplane.vms[0].info().forced_preemption[0].requests;
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
+    assert_eq!(
+        dataplane.vms[0].info().forced_preemption[0].requests,
+        forced_requests_before,
+        "completed explicit wake must not inject a reclaim-only forced-preempt interrupt"
+    );
+}
+
+#[test]
 fn test_kflux_cancel_ok_means_activation_already_running() {
     let fixture = test_vm(0, 4242);
     let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
@@ -3300,18 +3455,9 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
             generation: 2,
         })
     }));
-    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
-        Some(KfluxCoreSnapshot {
-            generation: 1,
-            last_gen: 0,
-            complete_gen: 0,
-            busy: 1,
-            status: KFLUX_STATUS_BUSY,
-            pending_tid: 4242,
-            parked_tid: 0,
-            parked_epoch: 0,
-        })
-    }));
+    let snapshot = Arc::new(Mutex::new(None));
+    let snapshot_hook = snapshot.clone();
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(move |_| *snapshot_hook.lock().unwrap()));
 
     stage_test_kflux_activation(
         &mut dataplane,
@@ -3323,6 +3469,17 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
         true,
     );
     dataplane.test_poll_pending_kflux_grants();
+
+    *snapshot.lock().unwrap() = Some(KfluxCoreSnapshot {
+        generation: 1,
+        last_gen: 0,
+        complete_gen: 0,
+        busy: 1,
+        status: KFLUX_STATUS_BUSY,
+        pending_tid: 4242,
+        parked_tid: 0,
+        parked_epoch: 0,
+    });
 
     let now = Instant::now();
     match &mut dataplane.pending_kflux_grants[0].stage {
@@ -3413,6 +3570,169 @@ fn test_kflux_pending_waiter_timeout_stays_activating_without_cancel() {
     assert_eq!(dataplane.kflux_backend_faults, 0);
     assert!(!dataplane.kflux_quarantined_cores.contains(&3));
     assert_eq!(dataplane.vms[0].status, VmStatus::Running);
+}
+
+#[test]
+fn test_kflux_unaccepted_current_activation_extends_without_cancel() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([(1, KfluxGrantState::Pending)])));
+    install_kflux_state_hook(&mut dataplane, states);
+    let cancel_called = Arc::new(AtomicBool::new(false));
+    let cancel_called_hook = cancel_called.clone();
+    dataplane.test_hooks.kflux_cancel = Some(Arc::new(move |_, _| {
+        cancel_called_hook.store(true, Ordering::SeqCst);
+        Some(KfluxCommand {
+            core_id: 3,
+            generation: 2,
+        })
+    }));
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
+        Some(KfluxCoreSnapshot {
+            generation: 1,
+            last_gen: 0,
+            complete_gen: 0,
+            busy: 0,
+            status: KFLUX_STATUS_BUSY,
+            pending_tid: 4242,
+            parked_tid: 0,
+            parked_epoch: 0,
+        })
+    }));
+    let interrupt_called = Arc::new(AtomicBool::new(false));
+    let interrupt_called_hook = interrupt_called.clone();
+    dataplane.test_hooks.kflux_interrupt = Some(Arc::new(move |cores| {
+        assert_eq!(cores, &[3]);
+        interrupt_called_hook.store(true, Ordering::SeqCst);
+        true
+    }));
+
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        true,
+    );
+    let before_poll = Instant::now();
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+    match dataplane.pending_kflux_grants[0].stage {
+        PendingKfluxGrantStage::Activating {
+            command,
+            submitted_at,
+            deadline,
+            kicked,
+            ..
+        } => {
+            assert_eq!(command.generation, 1);
+            assert!(submitted_at >= before_poll);
+            assert!(deadline > Instant::now());
+            assert!(kicked);
+        }
+        other => panic!("expected unaccepted activation to remain activating, got {other:?}"),
+    }
+
+    assert!(interrupt_called.load(Ordering::SeqCst));
+    assert!(!cancel_called.load(Ordering::SeqCst));
+    assert_eq!(dataplane.kflux_unaccepted_command_deferrals, 1);
+    assert_eq!(dataplane.kflux_async_grant_timeouts, 0);
+    assert_eq!(dataplane.kflux_cancel_timeouts, 0);
+    assert_eq!(dataplane.kflux_backend_faults, 0);
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Activating(3)
+    );
+}
+
+#[test]
+fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let states = Arc::new(Mutex::new(HashMap::from([
+        (1, KfluxGrantState::Pending),
+        (2, KfluxGrantState::Pending),
+    ])));
+    install_kflux_state_hook(&mut dataplane, states);
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
+        Some(KfluxCoreSnapshot {
+            generation: 2,
+            last_gen: 1,
+            complete_gen: 1,
+            busy: 0,
+            status: KFLUX_STATUS_BUSY,
+            pending_tid: 4242,
+            parked_tid: 0,
+            parked_epoch: 0,
+        })
+    }));
+    let interrupt_called = Arc::new(AtomicBool::new(false));
+    let interrupt_called_hook = interrupt_called.clone();
+    dataplane.test_hooks.kflux_interrupt = Some(Arc::new(move |cores| {
+        assert_eq!(cores, &[3]);
+        interrupt_called_hook.store(true, Ordering::SeqCst);
+        true
+    }));
+
+    let previous = dataplane.vms[0]
+        .control
+        .wake_on_core(0, 3)
+        .expect("stage wake");
+    let now = Instant::now();
+    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+        vm_id: dataplane.vms[0].id,
+        vcpu_id: 0,
+        core_id: 3,
+        previous_state: previous,
+        stage: PendingKfluxGrantStage::Cancelling {
+            activate_command: KfluxCommand {
+                core_id: 3,
+                generation: 1,
+            },
+            cancel_command: KfluxCommand {
+                core_id: 3,
+                generation: 2,
+            },
+            activate_accepted_at_cancel: false,
+            submitted_at: now - Duration::from_millis(20),
+            deadline: now - Duration::from_millis(1),
+            kicked: true,
+        },
+    });
+
+    let before_poll = Instant::now();
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+    match dataplane.pending_kflux_grants[0].stage {
+        PendingKfluxGrantStage::Cancelling {
+            activate_command,
+            cancel_command,
+            submitted_at,
+            deadline,
+            kicked,
+            ..
+        } => {
+            assert_eq!(activate_command.generation, 1);
+            assert_eq!(cancel_command.generation, 2);
+            assert!(submitted_at >= before_poll);
+            assert!(deadline > Instant::now());
+            assert!(kicked);
+        }
+        other => panic!("expected unaccepted cancel to remain cancelling, got {other:?}"),
+    }
+
+    assert!(interrupt_called.load(Ordering::SeqCst));
+    assert_eq!(dataplane.kflux_unaccepted_command_deferrals, 1);
+    assert_eq!(dataplane.kflux_cancel_timeouts, 0);
+    assert_eq!(dataplane.kflux_backend_faults, 0);
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Activating(3)
+    );
 }
 
 #[test]

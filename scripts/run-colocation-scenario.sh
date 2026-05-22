@@ -911,8 +911,12 @@ fi
 
 if [[ "$NEEDS_X264_GUEST" == "1" ]]; then
   echo "[colocation-scenario] building HyperFlux-native x264 guest ELF..."
+  x264_feature_args=()
+  if [[ -n "${X264_HYPERFLUX_FEATURES:-}" ]]; then
+    x264_feature_args=(--features "${X264_HYPERFLUX_FEATURES}")
+  fi
   ( cd hyperflux/apps/x264 && \
-    cargo build -p x264-hyperflux --release --target x86_64-unknown-none ) >/dev/null
+    cargo build -p x264-hyperflux --release --target x86_64-unknown-none "${x264_feature_args[@]}" ) >/dev/null
 fi
 
 if [[ ! -x "$FLUXION_BIN" ]]; then

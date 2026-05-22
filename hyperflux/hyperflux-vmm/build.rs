@@ -71,6 +71,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "stack_slowpath_test",
     "concurrent_alloc_test",
     "stack_churn_stress_test",
+    "closure_stack_churn_preempt_test",
     "heap_size_class_boundaries",
     "heap_allocation_reuse_stability",
     "heap_alignment_requirements",

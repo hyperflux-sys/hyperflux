@@ -38,6 +38,7 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
+const PREEMPT_STACK_SIZE: usize = 64 * 1024;
 const ASYNC_SAVED_GPR_COUNT: u64 = 15;
 #[cfg(any(feature = "debug", feature = "stack-diag"))]
 const THREAD_REGISTRY_CAPACITY: usize = 8192;
@@ -861,6 +862,7 @@ pub struct Scheduler {
     next_thread_id: usize,
     scheduler_context: ThreadContext,
     runtime_stack_base: *mut u8,
+    preempt_stack_base: *mut u8,
     boot_context: ThreadContext,
     boot_pending: bool,
     park_requested: bool,
@@ -897,6 +899,7 @@ impl Scheduler {
             next_thread_id: 0,
             scheduler_context: ThreadContext::new(),
             runtime_stack_base: ptr::null_mut(),
+            preempt_stack_base: ptr::null_mut(),
             boot_context: ThreadContext::new(),
             boot_pending: false,
             park_requested: false,
@@ -918,6 +921,10 @@ impl Scheduler {
 
     fn runtime_stack_layout() -> Result<Layout, ()> {
         Layout::from_size_align(RUNTIME_STACK_SIZE, PAGE_SIZE).map_err(|_| ())
+    }
+
+    fn preempt_stack_layout() -> Result<Layout, ()> {
+        Layout::from_size_align(PREEMPT_STACK_SIZE, PAGE_SIZE).map_err(|_| ())
     }
 
     fn init_runtime_stack_context(&mut self, stack_base: *mut u8) {
@@ -946,6 +953,15 @@ impl Scheduler {
         };
     }
 
+    fn init_preempt_stack_context(&mut self, stack_base: *mut u8) {
+        unsafe {
+            core::ptr::write_bytes(stack_base, 0, PREEMPT_STACK_SIZE);
+        }
+
+        self.preempt_stack_base = stack_base;
+        get_percpu().preempt_stack_top = unsafe { stack_base.add(PREEMPT_STACK_SIZE) };
+    }
+
     fn init_runtime_stack(&mut self) -> Result<(), ()> {
         let layout = Self::runtime_stack_layout()?;
         let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
@@ -953,6 +969,13 @@ impl Scheduler {
             return Err(());
         }
         self.init_runtime_stack_context(stack_base);
+
+        let layout = Self::preempt_stack_layout()?;
+        let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
+        if stack_base.is_null() {
+            return Err(());
+        }
+        self.init_preempt_stack_context(stack_base);
         Ok(())
     }
 
@@ -977,6 +1000,9 @@ impl Scheduler {
 
         if !self.runtime_stack_base.is_null() {
             self.init_runtime_stack_context(self.runtime_stack_base);
+        }
+        if !self.preempt_stack_base.is_null() {
+            self.init_preempt_stack_context(self.preempt_stack_base);
         }
     }
 
@@ -1373,6 +1399,7 @@ impl Scheduler {
                     park_permit: AtomicBool::new(false),
                     park_timed_out: AtomicBool::new(false),
                     wait_queue_waiting: AtomicBool::new(false),
+                    wait_queue_owner: AtomicUsize::new(0),
                     cancel_waiting: AtomicBool::new(false),
                     block_reason: AtomicU8::new(ThreadBlockReason::Generic.as_u8()),
                     parked_deadline_tsc: core::sync::atomic::AtomicUsize::new(0),
@@ -1840,14 +1867,31 @@ impl Scheduler {
                     stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
                 );
                 (*thread).stack_base = ptr::null_mut();
+                (*thread).stack_size = 0;
             }
 
+            // Thread objects are intrusive wait/run-queue nodes, and several
+            // FluxOS wait paths deliberately tolerate stale queue entries after
+            // timeout/cancel races. Returning the descriptor itself to the
+            // tcache creates an ABA hazard: a stale pointer can become a
+            // different live thread while the old stack is being retired. This
+            // mirrors Caladan's thread_running discipline by making a retired
+            // descriptor permanently non-runnable for this VM lifetime; only
+            // its stack is recycled.
             Self::unregister_thread_allocation(thread);
-            tcache_free_preempt_disabled(
-                &make_thread_tcache(),
-                &mut percpu.thread_tcache_local,
-                thread,
-            );
+            (*thread).set_state(ThreadState::Dead);
+            (*thread).handoff_busy.store(false, Ordering::Release);
+            (*thread).queued.store(false, Ordering::Release);
+            (*thread).park_permit.store(false, Ordering::Release);
+            (*thread).park_timed_out.store(false, Ordering::Release);
+            (*thread).wait_queue_waiting.store(false, Ordering::Release);
+            (*thread).wait_queue_owner.store(0, Ordering::Release);
+            (*thread).cancel_waiting.store(false, Ordering::Release);
+            (*thread).parked_deadline_tsc.store(0, Ordering::Release);
+            (*thread).next = ptr::null_mut();
+            (*thread).wait_next = ptr::null_mut();
+            (*thread).cancel_next = ptr::null_mut();
+            (*thread).sleep_next = ptr::null_mut();
         }
     }
 
@@ -1936,6 +1980,15 @@ impl Scheduler {
         }
         let lo = self.runtime_stack_base as u64;
         let hi = lo.saturating_add(RUNTIME_STACK_SIZE as u64);
+        rsp >= lo && rsp <= hi
+    }
+
+    fn rsp_in_preempt_stack(&self, rsp: u64) -> bool {
+        if self.preempt_stack_base.is_null() {
+            return false;
+        }
+        let lo = self.preempt_stack_base as u64;
+        let hi = lo.saturating_add(PREEMPT_STACK_SIZE as u64);
         rsp >= lo && rsp <= hi
     }
 
@@ -2200,6 +2253,24 @@ impl Scheduler {
         unsafe {
             (*thread).handoff_busy.store(false, Ordering::Release);
         }
+    }
+
+    fn consume_blocked_park_permit(&mut self, thread: *mut Thread) -> bool {
+        unsafe {
+            if !(*thread).consume_park_permit() {
+                return false;
+            }
+            if (*thread)
+                .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
+                .is_err()
+            {
+                return false;
+            }
+            (*thread).park_timed_out.store(false, Ordering::Release);
+            (*thread).parked_deadline_tsc.store(0, Ordering::Release);
+        }
+        self.note_thread_unblocked(thread);
+        true
     }
 
     fn better_steal_candidate(
@@ -2537,6 +2608,7 @@ impl Scheduler {
 
     pub fn scheduler_loop(&mut self) -> ! {
         loop {
+            Self::mark_preempt_owner_scheduler();
             self.mark_resident();
             self.handle_control_plane();
             let _ = self.service_timeouts();
@@ -2713,25 +2785,20 @@ impl Scheduler {
                                 }
                             }
                             ThreadState::Blocked => {
-                                if (*current).consume_park_permit() {
-                                    if (*current)
-                                        .compare_exchange_state(
-                                            ThreadState::Blocked,
-                                            ThreadState::Ready,
-                                        )
-                                        .is_err()
-                                    {
-                                        Self::finish_thread_handoff(current);
-                                        crate::interrupts::local_irq_enable();
-                                        continue;
-                                    }
-                                    (*current).park_timed_out.store(false, Ordering::Release);
-                                    (*current).parked_deadline_tsc.store(0, Ordering::Release);
-                                    self.note_thread_unblocked(current);
+                                if self.consume_blocked_park_permit(current) {
                                     Self::finish_thread_handoff(current);
                                     self.enqueue(current);
                                 } else {
                                     Self::finish_thread_handoff(current);
+                                    // A wake can arrive after the permit check
+                                    // above but before handoff ownership is
+                                    // released. Remote unparks intentionally
+                                    // leave only park_permit while handoff_busy
+                                    // is true, so re-check after publishing
+                                    // that the descriptor can now be enqueued.
+                                    if self.consume_blocked_park_permit(current) {
+                                        self.enqueue(current);
+                                    }
                                 }
                             }
                             ThreadState::Running => {
@@ -3093,7 +3160,8 @@ fn unpark_thread_with_policy(
         // a just-switched thread is represented by the thread object, not by
         // unsynchronized reads of another kthread's scheduler fields. The park
         // permit above is enough for the owner to complete the wakeup when it
-        // reaches post-switch accounting.
+        // reaches post-switch accounting; the owner also re-checks after
+        // releasing handoff ownership to close the final blocked-handoff race.
         if unsafe { (*thread).handoff_busy.load(Ordering::Acquire) } {
             return true;
         }
@@ -3236,7 +3304,8 @@ pub fn service_deferred_forced_preempt() {
     let current = percpu.scheduler.current;
     if !percpu.scheduler.current_stack_matches_thread(current) {
         let rsp = Scheduler::current_rsp();
-        if percpu.scheduler.rsp_in_runtime_stack(rsp) {
+        if percpu.scheduler.rsp_in_runtime_stack(rsp) || percpu.scheduler.rsp_in_preempt_stack(rsp)
+        {
             let _ = take_forced_preempt();
             #[cfg(feature = "stack-diag")]
             percpu
@@ -3322,6 +3391,7 @@ unsafe fn prepare_thread_context(
         (*thread).park_permit.store(false, Ordering::Release);
         (*thread).park_timed_out.store(false, Ordering::Release);
         (*thread).wait_queue_waiting.store(false, Ordering::Release);
+        (*thread).wait_queue_owner.store(0, Ordering::Release);
         (*thread).cancel_waiting.store(false, Ordering::Release);
         (*thread).set_block_reason(ThreadBlockReason::Generic);
         (*thread).parked_deadline_tsc.store(0, Ordering::Release);
@@ -3528,7 +3598,7 @@ mod sched_oldest_ready_tests {
         ThreadResumeKind, ThreadState,
     };
     use alloc::boxed::Box;
-    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
     fn mk_thread(runnable_tsc: u64, placement: ThreadPlacement) -> *mut Thread {
         let boxed = Box::new(Thread {
@@ -3546,6 +3616,7 @@ mod sched_oldest_ready_tests {
             park_permit: AtomicBool::new(false),
             park_timed_out: AtomicBool::new(false),
             wait_queue_waiting: AtomicBool::new(false),
+            wait_queue_owner: AtomicUsize::new(0),
             cancel_waiting: AtomicBool::new(false),
             block_reason: AtomicU8::new(ThreadBlockReason::Generic.as_u8()),
             parked_deadline_tsc: AtomicUsize::new(0),
@@ -3566,6 +3637,41 @@ mod sched_oldest_ready_tests {
         let m = movable.head_ready_tsc().unwrap_or(u64::MAX);
         let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
         m.min(p)
+    }
+
+    #[test]
+    fn blocked_handoff_rechecks_permit_after_finish() {
+        let mut sched = Scheduler::new(0);
+        let thread = mk_thread(0, ThreadPlacement::Movable);
+        unsafe {
+            (*thread).set_state(ThreadState::Blocked);
+            (*thread).set_block_reason(ThreadBlockReason::ExternalIo);
+            (*thread).handoff_busy.store(true, Ordering::Release);
+        }
+        sched.blocked_threads.store(1, Ordering::Release);
+        sched
+            .external_io_blocked_threads
+            .store(1, Ordering::Release);
+
+        assert!(
+            !sched.consume_blocked_park_permit(thread),
+            "no permit was present before releasing handoff"
+        );
+        Scheduler::finish_thread_handoff(thread);
+        unsafe {
+            (*thread).park_permit.store(true, Ordering::Release);
+        }
+        assert!(
+            sched.consume_blocked_park_permit(thread),
+            "permit published during handoff release must make the thread ready"
+        );
+
+        unsafe {
+            assert_eq!((*thread).state(), ThreadState::Ready);
+            assert!(!(*thread).handoff_busy.load(Ordering::Acquire));
+        }
+        assert_eq!(sched.blocked_threads.load(Ordering::Acquire), 0);
+        assert_eq!(sched.external_io_blocked_threads.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -3869,14 +3975,22 @@ unsafe fn mark_current_thread_dead() {
     if !sched.current.is_null() {
         let current = sched.current;
 
-        unsafe {
-            sched.assert_current_stack_matches_thread(current, "thread_exit");
-            JoinState::mark_done((*current).join_state);
-            (*current).set_state(ThreadState::Dead);
-        }
+        sched.assert_current_stack_matches_thread(current, "thread_exit");
+
+        // Publish the uThread-to-scheduler handoff before waking a join waiter.
+        // JoinState::mark_done() can enqueue that waiter through spinlocks that
+        // deliberately reopen local IRQs while preemption is disabled. If the
+        // current pointer still names this exiting thread in that window, a
+        // forced-preempt interrupt can save into a descriptor that is already on
+        // its death path. Caladan keeps this handoff non-preemptible; mirror that
+        // by making the switching ownership visible first.
         Scheduler::mark_preempt_owner_switching_to_scheduler();
         sched.post_switch_current = current;
         sched.current = ptr::null_mut();
+        unsafe {
+            (*current).set_state(ThreadState::Dead);
+            JoinState::mark_done((*current).join_state);
+        }
 
         unsafe {
             let to = &sched.scheduler_context as *const ThreadContext;

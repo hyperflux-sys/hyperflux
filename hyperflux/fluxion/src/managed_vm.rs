@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
 use hyperflux_common::{
-    CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, attached_dir::ATTACHED_DIR_PORT,
-    packet_progress_owner_for_logical_lane,
+    CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
+    attached_dir::ATTACHED_DIR_PORT, packet_progress_owner_for_logical_lane,
 };
-use hyperflux_vmm::control::{ControlPlane, GuestStatusAction, VcpuState};
+use hyperflux_vmm::control::{ControlPlane, GuestStatusAction, SupersedeParkResult, VcpuState};
 use hyperflux_vmm::host_tsc::host_tsc_now_fence;
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState, KfluxHandle, KfluxParkResult};
 use hyperflux_vmm::metrics::{StartupHostTimestamps, StartupMode, WarmPoolHitTier};
@@ -1504,6 +1504,11 @@ impl ManagedVm {
             }
             if forced_preemption.is_pending(vcpu_id) {
                 forced_preemption.record_pending_observation(vcpu_id);
+                if !Self::forced_preempt_delivery_is_coherent(&control, vcpu_id) {
+                    forced_preemption.clear(vcpu_id);
+                    vcpu.request_interrupt_window(false);
+                    continue;
+                }
                 if vcpu.interrupt_window_ready() {
                     if let Err(error) = vcpu.inject_forced_preempt_interrupt() {
                         forced_preemption.record_injection_failure(vcpu_id);
@@ -1536,7 +1541,6 @@ impl ManagedVm {
                             &control,
                             kflux.as_ref(),
                             &explicit_wake_trace,
-                            &forced_preemption,
                             &net,
                             &mut packet_resume_cache,
                             &packet_same_core_resume_attempts,
@@ -1566,7 +1570,6 @@ impl ManagedVm {
                             &control,
                             kflux.as_ref(),
                             &explicit_wake_trace,
-                            &forced_preemption,
                             &net,
                             &mut packet_resume_cache,
                             &packet_same_core_resume_attempts,
@@ -1616,7 +1619,6 @@ impl ManagedVm {
                                 &control,
                                 kflux.as_ref(),
                                 &explicit_wake_trace,
-                                &forced_preemption,
                                 &net,
                                 &mut packet_resume_cache,
                                 &packet_same_core_resume_attempts,
@@ -1694,6 +1696,20 @@ impl ManagedVm {
         }
     }
 
+    fn forced_preempt_delivery_is_coherent(control: &ControlPlane, vcpu_id: usize) -> bool {
+        match control.vcpu_state(vcpu_id) {
+            VcpuState::Parking(_) => control.check_command(vcpu_id) == ControlCommand::ParkRequest,
+            VcpuState::Active(_) => {
+                control.check_command(vcpu_id) == ControlCommand::None
+                    && control.check_status(vcpu_id) == ControlStatus::Running
+            }
+            VcpuState::Dormant
+            | VcpuState::Activating(_)
+            | VcpuState::Parked
+            | VcpuState::Yielded => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn wait_for_explicit_wake(
         vm_id: VmId,
@@ -1704,7 +1720,6 @@ impl ManagedVm {
         kflux: Option<&Arc<KfluxHandle>>,
         #[cfg(any(test, feature = "testing"))] explicit_wake_trace: &ExplicitWakeTrace,
         #[cfg(not(any(test, feature = "testing")))] _explicit_wake_trace: &ExplicitWakeTrace,
-        forced_preemption: &Arc<ForcedPreemption>,
         net: &NetBackendHandle,
         packet_resume_cache: &mut PacketYieldResumeProgressCache,
         packet_same_core_resume_attempts: &AtomicU64,
@@ -1844,7 +1859,11 @@ impl ManagedVm {
                         );
                         #[cfg(not(any(test, feature = "testing")))]
                         let _ = core;
-                        forced_preemption.request(vcpu_id);
+                        // A kFlux CoreGranted result completes an explicit
+                        // wake from a parked/yielded boundary. Forced-preempt
+                        // delivery is only for reclaiming a running vCPU; doing
+                        // it here can inject into FluxOS scheduler/boot-stack
+                        // code immediately after the wake handoff.
                         return true;
                     }
                     Ok(KfluxParkResult::ShutdownAbort) => {
@@ -2037,6 +2056,20 @@ impl ManagedVm {
         Ok(())
     }
 
+    pub fn request_forced_park_superseding_activate(
+        &self,
+        vcpu_id: usize,
+    ) -> std::result::Result<SupersedeParkResult, TransitionError> {
+        let result = self.control.supersede_pending_activate_with_park(vcpu_id)?;
+        if result == SupersedeParkResult::LateParkAckAccepted {
+            return Ok(result);
+        }
+        #[cfg(not(feature = "cooperative-only"))]
+        self.forced_preemption.request(vcpu_id);
+        self.signal_vcpu_thread(vcpu_id);
+        Ok(result)
+    }
+
     pub fn request_forced_preempt(&self, vcpu_id: usize) -> bool {
         if vcpu_id >= self.vcpu_tids.len() {
             return false;
@@ -2051,6 +2084,10 @@ impl ManagedVm {
         {
             false
         }
+    }
+
+    pub(crate) fn clear_forced_preempt(&self, vcpu_id: usize) {
+        self.forced_preemption.clear(vcpu_id);
     }
 
     /// Request shutdown of all vCPU threads.
@@ -2335,6 +2372,7 @@ impl Drop for ManagedVm {
 mod tests {
     use super::*;
     use hyperflux_common::ControlStatus;
+    use hyperflux_common::control::{CONTROL_BLOCK_SIZE, VcpuControlBlock};
     use hyperflux_vmm::vm::VmNetConfig;
 
     struct AlignedMemory {
@@ -2374,6 +2412,17 @@ mod tests {
         TestControlPlane {
             _memory: memory,
             control,
+        }
+    }
+
+    fn write_guest_status(fixture: &TestControlPlane, vcpu_id: usize, status: ControlStatus) {
+        unsafe {
+            let block_ptr = fixture
+                ._memory
+                .ptr
+                .add(CONTROL_PLANE_BASE as usize + vcpu_id * CONTROL_BLOCK_SIZE)
+                as *mut VcpuControlBlock;
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*block_ptr).status), status as u8);
         }
     }
 
@@ -2438,6 +2487,52 @@ mod tests {
             0,
             observed_seq
         ));
+    }
+
+    #[test]
+    fn forced_preempt_delivery_requires_coherent_control_state() {
+        let fixture = test_control_plane();
+
+        fixture
+            .control
+            .publish_wake_on_core(0, 3)
+            .expect("publish initial wake");
+        fixture
+            .control
+            .handle_guest_status(0, ControlStatus::Running)
+            .expect("guest enters running state");
+        write_guest_status(&fixture, 0, ControlStatus::Running);
+
+        assert!(ManagedVm::forced_preempt_delivery_is_coherent(
+            &fixture.control,
+            0
+        ));
+
+        fixture.control.try_request_park(0).expect("request park");
+        assert!(ManagedVm::forced_preempt_delivery_is_coherent(
+            &fixture.control,
+            0
+        ));
+
+        fixture.control.cancel_park(0).expect("cancel park");
+        assert_eq!(fixture.control.check_command(0), ControlCommand::Activate);
+        assert!(
+            !ManagedVm::forced_preempt_delivery_is_coherent(&fixture.control, 0),
+            "a timed-out park rollback must not allow stale forced-preempt delivery"
+        );
+
+        fixture
+            .control
+            .handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes cancel Activate");
+        fixture
+            .control
+            .handle_guest_status(0, ControlStatus::Yield)
+            .expect("guest yields");
+        assert!(
+            !ManagedVm::forced_preempt_delivery_is_coherent(&fixture.control, 0),
+            "explicit wake boundaries are not forced-preempt injection points"
+        );
     }
 
     #[test]

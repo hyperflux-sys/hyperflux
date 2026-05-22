@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus, GUEST_CODE_START};
+use hyperflux_common::{
+    CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus, GUEST_CODE_START,
+};
 use hyperflux_vmm::control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, TransitionError};
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, ReallocationDecision, VmPriorityClass, VmSchedulingConfig,
@@ -76,6 +78,20 @@ struct InteractiveVm {
 }
 
 impl InteractiveVm {
+    fn forced_preempt_delivery_is_coherent(control: &ControlPlane, vcpu_id: usize) -> bool {
+        match control.vcpu_state(vcpu_id) {
+            VcpuState::Parking(_) => control.check_command(vcpu_id) == ControlCommand::ParkRequest,
+            VcpuState::Active(_) => {
+                control.check_command(vcpu_id) == ControlCommand::None
+                    && control.check_status(vcpu_id) == ControlStatus::Running
+            }
+            VcpuState::Dormant
+            | VcpuState::Activating(_)
+            | VcpuState::Parked
+            | VcpuState::Yielded => false,
+        }
+    }
+
     fn publish_wake(&self, vcpu_id: usize, core_id: usize) {
         self.control
             .publish_wake_on_core(vcpu_id, core_id)
@@ -186,6 +202,11 @@ impl InteractiveVm {
                             }
 
                             if forced_preemption.is_pending(vcpu.id()) {
+                                if !Self::forced_preempt_delivery_is_coherent(&control, vcpu.id()) {
+                                    forced_preemption.clear(vcpu.id());
+                                    vcpu.request_interrupt_window(false);
+                                    continue;
+                                }
                                 let ready = vcpu.interrupt_window_ready();
                                 if !ready {
                                     vcpu.request_interrupt_window(true);
@@ -1013,6 +1034,140 @@ fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
     );
     let output = vm.finish();
     assert!(output.contains("FluxOS booted successfully"));
+}
+
+#[test]
+fn test_fluxos_closure_stack_churn_survives_forced_preempt_cycles() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("closure_stack_churn_preempt_test") {
+        Some(b) => b,
+        None => {
+            info!("closure_stack_churn_preempt_test binary not found, skipping test");
+            return;
+        }
+    };
+
+    let cores = available_vm_cores(4);
+    let active_vcpus = [(0, cores[0]), (1, cores[1]), (2, cores[2]), (3, cores[3])];
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 4,
+            memory_size: 0x20000000,
+            spinning_vcpus: 4,
+            ..VmConfig::default()
+        },
+        &active_vcpus,
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture
+                .serial_text()
+                .contains("closure_stack_churn_preempt_test: starting")
+        }),
+        "closure churn probe did not start. States: {:?}, serial: '{}'",
+        (0..4)
+            .map(|vcpu_id| vm.control.vcpu_state(vcpu_id))
+            .collect::<Vec<_>>(),
+        vm.serial_text()
+    );
+
+    let mut forced_park_cycles = 0usize;
+    for cycle in 0..64 {
+        if vm
+            .serial_text()
+            .contains("CLOSURE_STACK_CHURN_PREEMPT_PASS")
+        {
+            break;
+        }
+
+        let vcpu_id = cycle % 4;
+        let core_id = cores[vcpu_id];
+        match vm.control.vcpu_state(vcpu_id) {
+            VcpuState::Active(_) if vm.control.check_status(vcpu_id) != ControlStatus::Idle => {
+                vm.request_forced_park(vcpu_id)
+                    .expect("forced park request during closure churn");
+                if !vm
+                    .control
+                    .bounded_wait_park_ack(vcpu_id, Duration::from_millis(50))
+                {
+                    let status = vm.control.check_status(vcpu_id);
+                    let serial = vm.serial_text();
+                    if status == ControlStatus::Idle && !serial.contains("FATAL:") {
+                        if matches!(
+                            vm.control.vcpu_state(vcpu_id),
+                            VcpuState::Parked | VcpuState::Yielded
+                        ) {
+                            vm.publish_wake(vcpu_id, core_id);
+                        }
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    panic!(
+                        "closure churn donor failed to acknowledge forced park. vCPU={} state={:?} status={:?} serial: '{}'",
+                        vcpu_id,
+                        vm.control.vcpu_state(vcpu_id),
+                        vm.control.check_status(vcpu_id),
+                        vm.serial_text()
+                    );
+                }
+                vm.publish_wake(vcpu_id, core_id);
+                forced_park_cycles += 1;
+            }
+            VcpuState::Active(_) => {
+                std::thread::yield_now();
+            }
+            VcpuState::Parked | VcpuState::Yielded => {
+                vm.publish_wake(vcpu_id, core_id);
+            }
+            VcpuState::Parking(_) | VcpuState::Activating(_) | VcpuState::Dormant => {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    assert!(
+        forced_park_cycles >= 8
+            || vm
+                .serial_text()
+                .contains("CLOSURE_STACK_CHURN_PREEMPT_PASS"),
+        "closure churn preempt regression did not exercise enough park cycles. cycles={} states={:?} serial='{}'",
+        forced_park_cycles,
+        (0..4)
+            .map(|vcpu_id| vm.control.vcpu_state(vcpu_id))
+            .collect::<Vec<_>>(),
+        vm.serial_text()
+    );
+
+    assert!(
+        vm.wait_until(Duration::from_secs(15), |fixture| {
+            fixture
+                .serial_text()
+                .contains("CLOSURE_STACK_CHURN_PREEMPT_PASS")
+        }),
+        "closure churn probe did not finish after forced-preempt cycles. States: {:?}, metrics: {:?}, serial: '{}'",
+        (0..4)
+            .map(|vcpu_id| vm.control.vcpu_state(vcpu_id))
+            .collect::<Vec<_>>(),
+        (0..4)
+            .map(|vcpu_id| vm.control.read_metrics_snapshot(vcpu_id))
+            .collect::<Vec<_>>(),
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    assert!(
+        !output.contains("FATAL:"),
+        "closure churn forced-preempt regression hit a FluxOS fatal path. Output: '{}'",
+        output
+    );
+    assert!(
+        output.contains("CLOSURE_STACK_CHURN_PREEMPT_PASS"),
+        "closure churn probe should pass. Output: '{}'",
+        output
+    );
 }
 
 #[test]

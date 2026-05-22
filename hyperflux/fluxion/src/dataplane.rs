@@ -13,10 +13,11 @@ use hyperflux_common::{
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
     packet_default_lane_count, packet_progress_owner_for_logical_lane,
 };
-use hyperflux_vmm::control::{LifecycleOp, TransitionError, VcpuState};
+use hyperflux_vmm::control::{BackendGrantCompletion, LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{
-    KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxCoreSnapshot, KfluxGrantState,
+    KFLUX_STATUS_BUSY, KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxCoreSnapshot,
+    KfluxGrantState,
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 #[cfg(feature = "dpdk-net")]
@@ -348,6 +349,12 @@ const KFLUX_ASYNC_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::f
 const KFLUX_CANCEL_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
 const KFLUX_CANCEL_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+// kFlux forced-park completion can include one KVM interrupt-window round trip.
+// Caladan leaves the cede request pending until the kthread reaches the yield
+// boundary; HyperFlux must not cancel the ParkRequest at the first 1 ms poll
+// tick or the guest can repeatedly miss the reclaim command under compute-heavy
+// BE work.
+const KFLUX_PARK_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
     std::time::Duration::from_millis(1);
@@ -447,6 +454,12 @@ pub struct DonorRestoreStats {
     pub fault_total: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KfluxDonorHandoff {
+    ParkAckRequired,
+    AlreadyQuiesced,
+}
+
 /// Configuration for the dataplane.
 pub struct DataplaneConfig {
     /// Orchestrator configuration.
@@ -511,6 +524,9 @@ pub struct Dataplane {
     pub kflux_quarantined_cores: HashSet<usize>,
     /// Accepted kFlux grants retried because the target waiter had not parked yet.
     pub kflux_waiter_not_ready_deferrals: u64,
+    /// Current kFlux commands retried because the target core had not consumed
+    /// the published generation yet.
+    pub kflux_unaccepted_command_deferrals: u64,
     /// Candidate core skips caused by [`Self::kflux_core_backoff_until`].
     pub kflux_core_backoff_blocks: u64,
     /// Aggregate observability for donor restore recovery/fault outcomes.
@@ -917,7 +933,7 @@ impl Dataplane {
         let runtime_timeshare_yield_generation_enabled =
             env_bool("FLUXION_RUNTIME_TIMESHARE_YIELD_GEN", true);
         let packet_active_stale_preempt_enabled =
-            env_bool("FLUXION_PACKET_ACTIVE_STALE_PREEMPT", false);
+            env_bool("FLUXION_PACKET_ACTIVE_STALE_PREEMPT", true);
         let app_active_stale_preempt_enabled = env_bool("FLUXION_APP_ACTIVE_STALE_PREEMPT", false);
         let packet_active_rx_kick_enabled = env_bool("FLUXION_PACKET_ACTIVE_RX_KICK", false);
         let packet_halted_rx_kick_enabled = env_bool("FLUXION_PACKET_HALTED_RX_KICK", false);
@@ -963,6 +979,7 @@ impl Dataplane {
             kflux_backend_faults: 0,
             kflux_quarantined_cores: HashSet::new(),
             kflux_waiter_not_ready_deferrals: 0,
+            kflux_unaccepted_command_deferrals: 0,
             kflux_core_backoff_blocks: 0,
             donor_restore_stats: DonorRestoreStats::default(),
             cmd_rx,
@@ -3068,6 +3085,7 @@ impl Dataplane {
             "backend_faults": self.kflux_backend_faults,
             "quarantined_cores": quarantined_cores,
             "waiter_not_ready_deferrals": self.kflux_waiter_not_ready_deferrals,
+            "unaccepted_command_deferrals": self.kflux_unaccepted_command_deferrals,
             "core_backoff_blocks": self.kflux_core_backoff_blocks,
             "active_core_backoffs": active_kflux_core_backoffs,
             "pending_async_grants": self.pending_kflux_grants.len(),
@@ -5220,33 +5238,47 @@ impl Dataplane {
                 }
             };
 
-            // 3. Request the donor to park. Guest will ACK → park bridge fires
-            //    → kflux_park() → self-dispatches the pre-staged ACTIVATE.
-            if !self.request_forced_park_with_yield_retry(
+            // 3. Request the donor to park if it is still active. If the donor
+            //    already reached Yielded/Parked after policy took its snapshot,
+            //    leave it at that explicit wake boundary: its next
+            //    KFLUX_IOC_PARK is the Caladan-style self-dispatch point for
+            //    the pre-staged ACTIVATE above. Waking it here only creates a
+            //    stale park/re-yield loop and does not provide a ParkAck.
+            let donor_handoff = match self.request_kflux_donor_handoff(
                 donor_idx,
                 decision.donor_vcpu,
                 decision.core_id,
             ) {
-                self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
-                let _ = self.vms[recipient_idx].cancel_kflux_activation(
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    "kFlux park request rejected",
-                );
-                self.rollback_staged_wake(
-                    recipient_idx,
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    staged_previous,
-                );
-                // Donor park request rejected.
-                self.emit_harvest_failure(&harvest_ctx, "kflux_park_request_rejected");
-                return;
-            }
+                Some(handoff) => handoff,
+                None => {
+                    self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+                    let _ = self.vms[recipient_idx].cancel_kflux_activation(
+                        decision.recipient_vcpu,
+                        decision.core_id,
+                        "kFlux park request rejected",
+                    );
+                    self.rollback_staged_wake(
+                        recipient_idx,
+                        decision.recipient_vcpu,
+                        decision.core_id,
+                        staged_previous,
+                    );
+                    // Donor park request rejected.
+                    self.emit_harvest_failure(&harvest_ctx, "kflux_park_request_rejected");
+                    return;
+                }
+            };
 
-            // 4. Spin-wait for guest ACK (timeout: bounded by the configured
-            //    ParkAck wait window).
-            let park_ack_result = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
+            // 4. Spin-wait for guest ACK only when this transaction actually
+            //    issued a ParkRequest. A yielded/parked donor has already
+            //    crossed the guest scheduler boundary, so the backend grant
+            //    completion below is the transfer proof.
+            let park_ack_result = match donor_handoff {
+                KfluxDonorHandoff::ParkAckRequired => {
+                    self.wait_for_park_ack(donor_idx, decision.donor_vcpu)
+                }
+                KfluxDonorHandoff::AlreadyQuiesced => Ok(()),
+            };
 
             if let Err(park_err) = park_ack_result {
                 warn!(
@@ -5312,29 +5344,61 @@ impl Dataplane {
                 self.emit_harvest_failure(&harvest_ctx, "kflux_staged_wake_incomplete");
                 return;
             }
-            if !self.vms[recipient_idx]
+            match self.vms[recipient_idx]
                 .control
-                .complete_backend_grant_on_core(decision.recipient_vcpu, decision.core_id)
+                .complete_backend_grant_on_core_result(decision.recipient_vcpu, decision.core_id)
             {
-                warn!(
-                    recipient_vm = decision.recipient_vm,
-                    recipient_vcpu = decision.recipient_vcpu,
-                    core_id = decision.core_id,
-                    state = ?self.vms[recipient_idx]
+                Some(BackendGrantCompletion::Active) => {
+                    self.nudge_vcpu_after_wake(
+                        recipient_idx,
+                        decision.recipient_vcpu,
+                        staged_previous,
+                    );
+                    self.orchestrator.record_allocation(
+                        decision.recipient_vm,
+                        decision.recipient_vcpu,
+                        decision.core_id,
+                    );
+                    self.vms[recipient_idx].mark_scheduler_admitted();
+                }
+                Some(BackendGrantCompletion::SelfQuiesced) => {
+                    debug!(
+                        recipient_vm = decision.recipient_vm,
+                        recipient_vcpu = decision.recipient_vcpu,
+                        core_id = decision.core_id,
+                        "kFlux staged wake completed and recipient self-quiesced before host poll"
+                    );
+                    self.vms[recipient_idx].mark_scheduler_admitted();
+                }
+                None if matches!(
+                    self.vms[recipient_idx]
                         .control
                         .vcpu_state(decision.recipient_vcpu),
-                    "kFlux staged wake completed but host state could not be reconciled"
-                );
-                self.emit_harvest_failure(&harvest_ctx, "kflux_grant_reconcile_failed");
-                return;
+                    VcpuState::Parked | VcpuState::Yielded
+                ) =>
+                {
+                    debug!(
+                        recipient_vm = decision.recipient_vm,
+                        recipient_vcpu = decision.recipient_vcpu,
+                        core_id = decision.core_id,
+                        "kFlux staged wake raced with recipient self-quiesce after reconciliation"
+                    );
+                    self.vms[recipient_idx].mark_scheduler_admitted();
+                }
+                None => {
+                    warn!(
+                        recipient_vm = decision.recipient_vm,
+                        recipient_vcpu = decision.recipient_vcpu,
+                        core_id = decision.core_id,
+                        state = ?self.vms[recipient_idx]
+                            .control
+                            .vcpu_state(decision.recipient_vcpu),
+                        "kFlux staged wake completed but host state could not be reconciled"
+                    );
+                    self.emit_harvest_failure(&harvest_ctx, "kflux_grant_reconcile_failed");
+                    return;
+                }
             }
-            self.nudge_vcpu_after_wake(recipient_idx, decision.recipient_vcpu, staged_previous);
-            self.orchestrator.record_allocation(
-                decision.recipient_vm,
-                decision.recipient_vcpu,
-                decision.core_id,
-            );
-            self.vms[recipient_idx].mark_scheduler_admitted();
         } else {
             // ── Affinity fallback: no shm to pre-stage ──
             //
@@ -5641,6 +5705,16 @@ impl Dataplane {
             && snapshot.pending_tid > 0
             && snapshot.complete_gen < command.generation
             && snapshot.generation >= command.generation
+    }
+
+    fn kflux_command_unaccepted_current(
+        snapshot: KfluxCoreSnapshot,
+        command: KfluxCommand,
+    ) -> bool {
+        snapshot.generation == command.generation
+            && snapshot.last_gen < command.generation
+            && snapshot.complete_gen < command.generation
+            && snapshot.status == KFLUX_STATUS_BUSY
     }
 
     fn kflux_activation_accepted(snapshot: KfluxCoreSnapshot, command: KfluxCommand) -> bool {
@@ -6048,6 +6122,7 @@ impl Dataplane {
                 return Ok(());
             }
             let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
             return Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id));
         }
 
@@ -6055,9 +6130,17 @@ impl Dataplane {
         let timeout = self
             .test_hooks
             .park_wait_timeout
-            .unwrap_or(hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT);
+            .unwrap_or(if self.kflux.is_some() {
+                KFLUX_PARK_ACK_TIMEOUT
+            } else {
+                hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT
+            });
         #[cfg(not(any(test, feature = "testing")))]
-        let timeout = hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT;
+        let timeout = if self.kflux.is_some() {
+            KFLUX_PARK_ACK_TIMEOUT
+        } else {
+            hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT
+        };
 
         if self.vms[vm_idx]
             .control
@@ -6065,6 +6148,7 @@ impl Dataplane {
         {
             Ok(())
         } else {
+            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
             Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id))
         }
     }
@@ -6162,6 +6246,18 @@ impl Dataplane {
                 }) if self.vms[vm_idx].control.check_command(vcpu_id)
                     == ControlCommand::Activate =>
                 {
+                    if self.vms[vm_idx]
+                        .request_forced_park_superseding_activate(vcpu_id)
+                        .is_ok()
+                    {
+                        debug!(
+                            vm_id = self.vms[vm_idx].id,
+                            vcpu_id,
+                            core_id,
+                            "donor ParkRequest superseded pending Activate from cancelled park"
+                        );
+                        return true;
+                    }
                     self.interrupt_vcpu(vm_idx, vcpu_id);
                     std::thread::yield_now();
                 }
@@ -6186,6 +6282,84 @@ impl Dataplane {
             "donor stayed yielded across repeated park retries"
         );
         false
+    }
+
+    fn request_kflux_donor_handoff(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+    ) -> Option<KfluxDonorHandoff> {
+        for _attempt in 0..DONOR_YIELDED_PARK_RETRY_ATTEMPTS {
+            let current = self.vms[vm_idx].control.vcpu_state(vcpu_id);
+            if current.is_voluntary_idle() || current.is_reclaim_safe_for_transfer() {
+                debug!(
+                    vm_id = self.vms[vm_idx].id,
+                    vcpu_id,
+                    core_id,
+                    ?current,
+                    "kFlux donor already quiesced after staged handoff; skipping ParkAck wait"
+                );
+                return Some(KfluxDonorHandoff::AlreadyQuiesced);
+            }
+
+            match self.vms[vm_idx].request_forced_park(vcpu_id) {
+                Ok(()) => return Some(KfluxDonorHandoff::ParkAckRequired),
+                Err(TransitionError::IllegalTransition {
+                    from,
+                    op: LifecycleOp::RequestPark,
+                }) if from.is_voluntary_idle() || from.is_reclaim_safe_for_transfer() => {
+                    debug!(
+                        vm_id = self.vms[vm_idx].id,
+                        vcpu_id,
+                        core_id,
+                        ?from,
+                        "kFlux donor quiesced while requesting handoff; skipping ParkAck wait"
+                    );
+                    return Some(KfluxDonorHandoff::AlreadyQuiesced);
+                }
+                Err(TransitionError::IllegalTransition {
+                    from: VcpuState::Active(_),
+                    op: LifecycleOp::RequestPark,
+                }) if self.vms[vm_idx].control.check_command(vcpu_id)
+                    == ControlCommand::Activate =>
+                {
+                    if self.vms[vm_idx]
+                        .request_forced_park_superseding_activate(vcpu_id)
+                        .is_ok()
+                    {
+                        debug!(
+                            vm_id = self.vms[vm_idx].id,
+                            vcpu_id,
+                            core_id,
+                            "kFlux donor ParkRequest superseded pending Activate from cancelled handoff"
+                        );
+                        return Some(KfluxDonorHandoff::ParkAckRequired);
+                    }
+                    self.interrupt_vcpu(vm_idx, vcpu_id);
+                    std::thread::yield_now();
+                }
+                Err(error) => {
+                    warn!(
+                        vm_id = self.vms[vm_idx].id,
+                        vcpu_id,
+                        core_id,
+                        ?error,
+                        "kFlux donor park request rejected"
+                    );
+                    return None;
+                }
+            }
+        }
+
+        warn!(
+            vm_id = self.vms[vm_idx].id,
+            vcpu_id,
+            core_id,
+            attempts = DONOR_YIELDED_PARK_RETRY_ATTEMPTS,
+            "kFlux donor did not reach a stable handoff state across repeated park retries"
+        );
+        None
     }
 
     fn restore_kflux_core_owner(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {
@@ -6441,16 +6615,13 @@ impl Dataplane {
         self.set_tid_affinity_to_core(tid, core_id)
     }
 
-    fn nudge_vcpu_after_wake(&self, vm_idx: usize, vcpu_id: usize, previous: VcpuState) {
-        // A host SIGUSR1 only breaks the owner thread out of KVM_RUN; it does
-        // not make a guest that voluntarily reached HLT execute again. When
-        // an explicit Yield/Park wake completes, pair the host nudge with the
-        // same guest-visible forced-preempt vector used by park preemption so
-        // the guest scheduler consumes the pending Activate command promptly.
-        if previous.needs_explicit_wake() && self.vms[vm_idx].request_forced_preempt(vcpu_id) {
-            return;
-        }
-
+    fn nudge_vcpu_after_wake(&self, vm_idx: usize, vcpu_id: usize, _previous: VcpuState) {
+        // Explicit wake is an admission boundary, not a reclaim boundary.
+        // Forced-preempt delivery is reserved for taking a running vCPU off a
+        // core; injecting it after a wake can enter FluxOS before the runtime
+        // has reached a coherent scheduler frame. The backend wake itself
+        // releases kFlux/affinity waiters, and this host signal only breaks a
+        // thread out of KVM_RUN if it is already running there.
         self.interrupt_vcpu(vm_idx, vcpu_id);
     }
 
@@ -6740,36 +6911,66 @@ impl Dataplane {
                 self.kflux_late_activate_after_cancel.saturating_add(1);
         }
 
-        if self.vms[vm_idx]
+        match self.vms[vm_idx]
             .control
-            .complete_backend_grant_on_core(pending.vcpu_id, pending.core_id)
+            .complete_backend_grant_on_core_result(pending.vcpu_id, pending.core_id)
         {
-            if self.tpch_wake_profile_enabled {
-                info!(
-                    target: "tpch_profile",
-                    kind = "HF_TPCH_KFLUX_GRANT_COMPLETE",
-                    tick = self.slow_pass_executions,
+            Some(BackendGrantCompletion::Active) => {
+                if self.tpch_wake_profile_enabled {
+                    info!(
+                        target: "tpch_profile",
+                        kind = "HF_TPCH_KFLUX_GRANT_COMPLETE",
+                        tick = self.slow_pass_executions,
+                        vm_id = pending.vm_id,
+                        vcpu_id = pending.vcpu_id,
+                        core_id = pending.core_id,
+                        late_after_cancel,
+                        state = ?self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
+                        "HF_TPCH_KFLUX_GRANT_COMPLETE"
+                    );
+                }
+                self.orchestrator.record_allocation(
+                    pending.vm_id,
+                    pending.vcpu_id,
+                    pending.core_id,
+                );
+                self.nudge_vcpu_after_wake(vm_idx, pending.vcpu_id, pending.previous_state);
+                self.vms[vm_idx].mark_scheduler_admitted();
+            }
+            Some(BackendGrantCompletion::SelfQuiesced) => {
+                debug!(
                     vm_id = pending.vm_id,
                     vcpu_id = pending.vcpu_id,
                     core_id = pending.core_id,
                     late_after_cancel,
+                    "kFlux grant completed and vCPU self-quiesced before host poll"
+                );
+                self.vms[vm_idx].mark_scheduler_admitted();
+            }
+            None if matches!(
+                self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
+                VcpuState::Parked | VcpuState::Yielded
+            ) =>
+            {
+                debug!(
+                    vm_id = pending.vm_id,
+                    vcpu_id = pending.vcpu_id,
+                    core_id = pending.core_id,
+                    late_after_cancel,
+                    "kFlux grant raced with vCPU self-quiesce after reconciliation"
+                );
+                self.vms[vm_idx].mark_scheduler_admitted();
+            }
+            None => {
+                warn!(
+                    vm_id = pending.vm_id,
+                    vcpu_id = pending.vcpu_id,
+                    core_id = pending.core_id,
                     state = ?self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
-                    "HF_TPCH_KFLUX_GRANT_COMPLETE"
+                    late_after_cancel,
+                    "kFlux grant completed but host state could not be reconciled"
                 );
             }
-            self.orchestrator
-                .record_allocation(pending.vm_id, pending.vcpu_id, pending.core_id);
-            self.nudge_vcpu_after_wake(vm_idx, pending.vcpu_id, pending.previous_state);
-            self.vms[vm_idx].mark_scheduler_admitted();
-        } else {
-            warn!(
-                vm_id = pending.vm_id,
-                vcpu_id = pending.vcpu_id,
-                core_id = pending.core_id,
-                state = ?self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
-                late_after_cancel,
-                "kFlux grant completed but host state could not be reconciled"
-            );
         }
     }
 
@@ -6932,6 +7133,43 @@ impl Dataplane {
                                 };
                             idx += 1;
                             continue;
+                        } else if slot_snapshot.is_some_and(|snapshot| {
+                            Self::kflux_command_unaccepted_current(snapshot, command)
+                        }) {
+                            self.kflux_unaccepted_command_deferrals =
+                                self.kflux_unaccepted_command_deferrals.saturating_add(1);
+                            let kicked = match self.interrupt_kflux_cores(&[pending.core_id]) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    debug!(
+                                        vm_id = pending.vm_id,
+                                        vcpu_id = pending.vcpu_id,
+                                        core_id = pending.core_id,
+                                        generation = command.generation,
+                                        slot = ?slot_snapshot,
+                                        %error,
+                                        "failed to kick unaccepted current kFlux activation"
+                                    );
+                                    false
+                                }
+                            };
+                            debug!(
+                                vm_id = pending.vm_id,
+                                vcpu_id = pending.vcpu_id,
+                                core_id = pending.core_id,
+                                generation = command.generation,
+                                slot = ?slot_snapshot,
+                                "kFlux activation generation is still current but unconsumed; extending instead of cancelling"
+                            );
+                            self.pending_kflux_grants[idx].stage =
+                                PendingKfluxGrantStage::Activating {
+                                    command,
+                                    submitted_at: now,
+                                    deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
+                                    kicked,
+                                };
+                            idx += 1;
+                            continue;
                         } else {
                             self.kflux_async_grant_timeouts =
                                 self.kflux_async_grant_timeouts.saturating_add(1);
@@ -7018,6 +7256,48 @@ impl Dataplane {
                             idx += 1;
                         }
                         KfluxGrantState::Pending => {
+                            let cancel_slot_snapshot = self.kflux_snapshot_for(pending.core_id);
+                            if cancel_slot_snapshot.is_some_and(|snapshot| {
+                                Self::kflux_command_unaccepted_current(snapshot, cancel_command)
+                            }) {
+                                self.kflux_unaccepted_command_deferrals =
+                                    self.kflux_unaccepted_command_deferrals.saturating_add(1);
+                                let kicked = match self.interrupt_kflux_cores(&[pending.core_id]) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        debug!(
+                                            vm_id = pending.vm_id,
+                                            vcpu_id = pending.vcpu_id,
+                                            core_id = pending.core_id,
+                                            cancel_generation = cancel_command.generation,
+                                            slot = ?cancel_slot_snapshot,
+                                            %error,
+                                            "failed to kick unaccepted current kFlux cancel"
+                                        );
+                                        false
+                                    }
+                                };
+                                debug!(
+                                    vm_id = pending.vm_id,
+                                    vcpu_id = pending.vcpu_id,
+                                    core_id = pending.core_id,
+                                    activate_generation = activate_command.generation,
+                                    cancel_generation = cancel_command.generation,
+                                    slot = ?cancel_slot_snapshot,
+                                    "kFlux cancel generation is still current but unconsumed; extending instead of abandoning"
+                                );
+                                self.pending_kflux_grants[idx].stage =
+                                    PendingKfluxGrantStage::Cancelling {
+                                        activate_command,
+                                        cancel_command,
+                                        activate_accepted_at_cancel,
+                                        submitted_at: now,
+                                        deadline: now + KFLUX_CANCEL_GRANT_DEADLINE,
+                                        kicked,
+                                    };
+                                idx += 1;
+                                continue;
+                            }
                             self.kflux_cancel_timeouts =
                                 self.kflux_cancel_timeouts.saturating_add(1);
                             let activation_accepted_after_cancel = self

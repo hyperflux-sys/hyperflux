@@ -1065,6 +1065,8 @@ fn ensure_post_run_drain_cores(
                     core_id,
                 });
                 if resp.success {
+                    skipped_target_vcpus.insert(target_vcpu_id);
+                    skipped_cores.insert(core_id);
                     eprintln!(
                         "[scenarios] post-run drain core guard: scheduled vm_id={} slot={} vcpu_id={} on core {} (active {}/{})",
                         target_vm_id,
@@ -1095,6 +1097,7 @@ fn ensure_post_run_drain_cores(
                 &metrics,
                 &mut skipped_donors,
             ) {
+                skipped_target_vcpus.insert(target_vcpu_id);
                 eprintln!(
                     "[scenarios] post-run drain core guard: transferred donor core to vm_id={} slot={} vcpu_id={} (active {}/{})",
                     target_vm_id,
@@ -1118,7 +1121,7 @@ fn post_run_drain_desired_active(slot_id: &str, target: &DrainCoreMetric) -> usi
     if slot_id == "be" {
         return target.num_vcpus.min(4);
     }
-    if target.active_count() == 0 { 1 } else { 0 }
+    target.num_vcpus.min(target.guaranteed_cores.max(1))
 }
 
 fn fetch_vm_core_pool(daemon: &DaemonTransport) -> Vec<usize> {
@@ -2754,5 +2757,112 @@ mod tests {
             classify_packet_workload_delta(&delta),
             "guest-runtime-limited"
         );
+    }
+
+    #[test]
+    fn post_run_drain_desired_active_uses_lc_guarantee_floor() {
+        let lc_target = drain_metric_with_states(
+            0,
+            "latency_critical",
+            4,
+            8,
+            &[DrainCoreVcpuState::Yielded; 8],
+        );
+        assert_eq!(post_run_drain_desired_active("lc", &lc_target), 4);
+
+        let zero_floor_lc =
+            drain_metric_with_states(0, "latency_critical", 0, 8, &[DrainCoreVcpuState::Yielded]);
+        assert_eq!(post_run_drain_desired_active("lc", &zero_floor_lc), 1);
+
+        let capped_lc = drain_metric_with_states(
+            0,
+            "latency_critical",
+            16,
+            8,
+            &[DrainCoreVcpuState::Yielded; 8],
+        );
+        assert_eq!(post_run_drain_desired_active("lc", &capped_lc), 8);
+    }
+
+    #[test]
+    fn post_run_drain_desired_active_caps_be_drain_to_four() {
+        let be_target =
+            drain_metric_with_states(1, "best_effort", 0, 8, &[DrainCoreVcpuState::Yielded; 8]);
+        assert_eq!(post_run_drain_desired_active("be", &be_target), 4);
+
+        let narrow_be =
+            drain_metric_with_states(1, "best_effort", 0, 2, &[DrainCoreVcpuState::Yielded; 2]);
+        assert_eq!(post_run_drain_desired_active("be", &narrow_be), 2);
+    }
+
+    #[test]
+    fn explicit_wake_waiter_skips_successfully_attempted_vcpus() {
+        let metric = drain_metric_with_states(
+            0,
+            "latency_critical",
+            4,
+            4,
+            &[
+                DrainCoreVcpuState::Yielded,
+                DrainCoreVcpuState::Yielded,
+                DrainCoreVcpuState::Yielded,
+                DrainCoreVcpuState::Active,
+            ],
+        );
+
+        let skipped = HashSet::from([0]);
+        assert_eq!(metric.explicit_wake_waiter(&skipped), Some(1));
+
+        let skipped = HashSet::from([0, 1, 2]);
+        assert_eq!(metric.explicit_wake_waiter(&skipped), None);
+    }
+
+    #[test]
+    fn post_run_drain_core_selection_skips_in_flight_schedule_cores() {
+        let metric = drain_metric_with_states(
+            0,
+            "latency_critical",
+            4,
+            8,
+            &[DrainCoreVcpuState::Yielded; 8],
+        );
+        let metrics = vec![metric];
+
+        let skipped = HashSet::new();
+        assert_eq!(
+            find_unassigned_core(&[3, 4, 5, 6], &metrics, &skipped),
+            Some(3)
+        );
+
+        let skipped = HashSet::from([3]);
+        assert_eq!(
+            find_unassigned_core(&[3, 4, 5, 6], &metrics, &skipped),
+            Some(4)
+        );
+    }
+
+    fn drain_metric_with_states(
+        vm_id: usize,
+        priority: &str,
+        guaranteed_cores: usize,
+        num_vcpus: usize,
+        states: &[DrainCoreVcpuState],
+    ) -> DrainCoreMetric {
+        DrainCoreMetric {
+            vm_id,
+            priority: priority.to_string(),
+            guaranteed_cores,
+            num_vcpus,
+            vcpus: states
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(vcpu_id, state)| DrainCoreVcpu {
+                    vcpu_id,
+                    core_id: (state == DrainCoreVcpuState::Active).then_some(vcpu_id),
+                    state,
+                })
+                .collect(),
+        }
     }
 }
