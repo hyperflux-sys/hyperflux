@@ -670,6 +670,9 @@ fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
             return Err("rate phase rate_rps must be finite and > 0".to_string());
         }
     }
+    if !cfg.rate_phases.is_empty() && !cfg.rate_phases.iter().any(|phase| phase.measured) {
+        return Err("at least one rate phase must be measured".to_string());
+    }
     if cfg.duration.is_zero() {
         return Err("duration must be > 0".to_string());
     }
@@ -698,6 +701,17 @@ fn effective_duration(cfg: &DriverConfig) -> Duration {
     } else {
         cfg.rate_phases
             .iter()
+            .fold(Duration::ZERO, |acc, phase| acc + phase.duration)
+    }
+}
+
+fn measured_duration(cfg: &DriverConfig) -> Duration {
+    if cfg.rate_phases.is_empty() {
+        cfg.duration
+    } else {
+        cfg.rate_phases
+            .iter()
+            .filter(|phase| phase.measured)
             .fold(Duration::ZERO, |acc, phase| acc + phase.duration)
     }
 }
@@ -769,18 +783,26 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
 }
 
 fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -> RunSummary {
-    let mut latencies: Vec<u64> = records.iter().map(|r| r.rtt_ns).collect();
+    let measured_records: Vec<&LatencyRecord> = records
+        .iter()
+        .filter(|record| record_is_measured(cfg, record))
+        .collect();
+    let mut latencies: Vec<u64> = measured_records.iter().map(|r| r.rtt_ns).collect();
     latencies.sort_unstable();
-    let mut wire_latencies: Vec<u64> = records.iter().map(|r| r.wire_rtt_ns).collect();
+    let mut wire_latencies: Vec<u64> = measured_records.iter().map(|r| r.wire_rtt_ns).collect();
     wire_latencies.sort_unstable();
-    let mut pipeline_waits: Vec<u64> = records.iter().map(|r| r.pipeline_wait_ns).collect();
+    let mut pipeline_waits: Vec<u64> = measured_records
+        .iter()
+        .map(|r| r.pipeline_wait_ns)
+        .collect();
     pipeline_waits.sort_unstable();
-    let server_timing_samples = records
+    let server_timing_samples = measured_records
         .iter()
         .filter(|r| r.server_reply_start_tsc != 0 && r.server_recv_done_tsc != 0)
         .count() as u64;
     let mut server_recv_to_reply_start_cycles: Vec<u64> = records
         .iter()
+        .filter(|r| record_is_measured(cfg, r))
         .filter_map(|r| {
             (r.server_recv_to_reply_start_cycles > 0).then_some(r.server_recv_to_reply_start_cycles)
         })
@@ -788,6 +810,7 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
     server_recv_to_reply_start_cycles.sort_unstable();
     let mut server_exec_cycles: Vec<u64> = records
         .iter()
+        .filter(|r| record_is_measured(cfg, r))
         .filter_map(|r| (r.server_exec_cycles > 0).then_some(r.server_exec_cycles))
         .collect();
     server_exec_cycles.sort_unstable();
@@ -806,7 +829,7 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
     let mut status_counts = BTreeMap::new();
     let mut op_counts = BTreeMap::new();
     let mut errors = 0u64;
-    for r in records {
+    for r in &measured_records {
         *status_counts
             .entry(r.status.as_str().to_string())
             .or_insert(0) += 1;
@@ -817,7 +840,12 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
             errors += 1;
         }
     }
-    let elapsed_s = elapsed.as_secs_f64().max(1e-9);
+    let measured_s = measured_duration(cfg).as_secs_f64().max(1e-9);
+    let elapsed_s = if cfg.rate_phases.is_empty() {
+        elapsed.as_secs_f64().max(1e-9)
+    } else {
+        measured_s
+    };
     RunSummary {
         backend_label: cfg.backend_label.clone(),
         profile: cfg.profile,
@@ -829,9 +857,9 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         local_port_base: cfg.local_port_base,
         pipeline_window: cfg.pipeline_window,
         rate_rps: cfg.rate_rps,
-        duration_s: effective_duration(cfg).as_secs_f64(),
-        total_ops: records.len() as u64,
-        throughput_ops_s: records.len() as f64 / elapsed_s,
+        duration_s: measured_duration(cfg).as_secs_f64(),
+        total_ops: measured_records.len() as u64,
+        throughput_ops_s: measured_records.len() as f64 / elapsed_s,
         errors,
         status_counts,
         op_counts,
@@ -869,6 +897,21 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         server_exec_p99_ns: percentile(&server_exec_ns, 0.99),
         server_exec_p999_ns: percentile(&server_exec_ns, 0.999),
     }
+}
+
+fn record_is_measured(cfg: &DriverConfig, record: &LatencyRecord) -> bool {
+    if cfg.rate_phases.is_empty() {
+        return true;
+    }
+    let mut cursor_ns = 0u128;
+    for phase in &cfg.rate_phases {
+        let end_ns = cursor_ns.saturating_add(phase.duration.as_nanos());
+        if record.submit_ns >= cursor_ns && record.submit_ns < end_ns {
+            return phase.measured;
+        }
+        cursor_ns = end_ns;
+    }
+    false
 }
 
 fn cycles_to_ns(cycles: u64, tsc_khz: Option<u64>) -> u64 {
@@ -1210,6 +1253,64 @@ mod tests {
         assert_eq!(summary.server_recv_to_reply_start_p99_ns, 3_000);
         assert_eq!(summary.server_exec_p99_cycles, 1_500);
         assert_eq!(summary.server_exec_p99_ns, 1_500);
+    }
+
+    #[test]
+    fn summarize_excludes_unmeasured_rate_phases() {
+        let cfg = DriverConfig {
+            rate_phases: vec![
+                RatePhase {
+                    name: "warmup".to_string(),
+                    duration: Duration::from_secs(1),
+                    rate_rps: 1000.0,
+                    measured: false,
+                },
+                RatePhase {
+                    name: "measured".to_string(),
+                    duration: Duration::from_secs(1),
+                    rate_rps: 1000.0,
+                    measured: true,
+                },
+            ],
+            ..DriverConfig::default()
+        };
+        let mut records = Vec::new();
+        for (idx, (submit_ns, rtt_ns)) in [
+            (100_000_000u128, 10_000_000u64),
+            (200_000_000u128, 20_000_000u64),
+            (1_100_000_000u128, 100_000u64),
+            (1_200_000_000u128, 200_000u64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            records.push(LatencyRecord {
+                request_id: idx as u64 + 1,
+                op: OperationKind::Get,
+                key_id: 7,
+                submit_ns,
+                wire_submit_ns: submit_ns,
+                complete_ns: submit_ns + rtt_ns as u128,
+                rtt_ns,
+                pipeline_wait_ns: 0,
+                wire_rtt_ns: rtt_ns,
+                server_recv_done_tsc: 0,
+                server_exec_start_tsc: 0,
+                server_exec_end_tsc: 0,
+                server_reply_start_tsc: 0,
+                server_recv_to_reply_start_cycles: 0,
+                server_exec_cycles: 0,
+                status: Status::NoError,
+                bytes: 32,
+            });
+        }
+
+        let summary = summarize(&cfg, &records, Duration::from_secs(2));
+
+        assert_eq!(summary.duration_s, 1.0);
+        assert_eq!(summary.total_ops, 2);
+        assert_eq!(summary.throughput_ops_s, 2.0);
+        assert_eq!(summary.p99_ns, 200_000);
     }
 
     #[test]

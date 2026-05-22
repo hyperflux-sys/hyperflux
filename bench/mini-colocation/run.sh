@@ -34,9 +34,11 @@ Options:
   --rate-low QPS         HyperFlux/fc-static low-phase open-loop LC load [default: 5000]
   --rate-high QPS        HyperFlux/fc-static burst open-loop LC load [default: app-specific]
   --duration SEC         Total duration [default: 30]
+  --warmup SEC           Unmeasured warmup phase before pre/burst/post [default: 0]
   --pre SEC              HyperFlux/fc-static pre-burst duration [default: duration/3]
   --burst SEC            HyperFlux/fc-static burst duration [default: duration/3]
   --post SEC             HyperFlux/fc-static post-burst duration [default: remainder]
+  --be-phase MODE        BE driver schedule: full|burst [default: full]
   --actuation MODE       HyperFlux actuation, kflux|affinity [default: kflux]
   --out-root DIR         Output root [default: results/mini-colocation/<timestamp>]
   --dry-run              Generate manifests/scenarios but do not run workloads
@@ -74,10 +76,12 @@ RATE_RPS=""
 RATE_LOW_QPS="5000"
 RATE_HIGH_QPS=""
 DURATION="30"
+WARMUP_S="0"
 PRE_S=""
 BURST_S=""
 POST_S=""
 ACTUATION="kflux"
+BE_PHASE="full"
 OUT_ROOT=""
 DRY_RUN=0
 
@@ -97,12 +101,16 @@ while [[ "$#" -gt 0 ]]; do
       RATE_HIGH_QPS="${2:-}"; shift 2 ;;
     --duration)
       DURATION="${2:-}"; shift 2 ;;
+    --warmup)
+      WARMUP_S="${2:-}"; shift 2 ;;
     --pre)
       PRE_S="${2:-}"; shift 2 ;;
     --burst)
       BURST_S="${2:-}"; shift 2 ;;
     --post)
       POST_S="${2:-}"; shift 2 ;;
+    --be-phase)
+      BE_PHASE="${2:-}"; shift 2 ;;
     --actuation)
       ACTUATION="${2:-}"; shift 2 ;;
     --out-root)
@@ -130,7 +138,12 @@ case "${ACTUATION}" in
   affinity|kflux) ;;
   *) die "--actuation must be affinity or kflux" ;;
 esac
+case "${BE_PHASE}" in
+  full|burst) ;;
+  *) die "--be-phase must be full or burst" ;;
+esac
 [[ "${DURATION}" =~ ^[1-9][0-9]*$ ]] || die "--duration must be a positive integer"
+[[ "${WARMUP_S}" =~ ^[0-9]+$ ]] || die "--warmup must be a non-negative integer"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/results/mini-colocation/${STAMP}}"
@@ -157,6 +170,8 @@ write_manifest() {
     printf 'rate_low_qps=%s\n' "${RATE_LOW_QPS}"
     printf 'rate_high_qps=%s\n' "${RATE_HIGH_QPS}"
     printf 'duration_s=%s\n' "${DURATION}"
+    printf 'warmup_s=%s\n' "${WARMUP_S}"
+    printf 'be_phase=%s\n' "${BE_PHASE}"
     printf 'actuation=%s\n' "${ACTUATION}"
     printf 'out_root=%s\n' "${OUT_ROOT}"
     if [[ "${MODE}" == "fc-alone" ]]; then
@@ -210,15 +225,33 @@ phase_split() {
   if [[ -n "${PRE_S}" || -n "${BURST_S}" || -n "${POST_S}" ]]; then
     [[ -n "${PRE_S}" && -n "${BURST_S}" && -n "${POST_S}" ]] \
       || die "--pre, --burst, and --post must be supplied together"
-    local total=$((PRE_S + BURST_S + POST_S))
-    [[ "${total}" -eq "${DURATION}" ]] || die "--pre + --burst + --post must equal --duration"
+    local total=$((WARMUP_S + PRE_S + BURST_S + POST_S))
+    [[ "${total}" -eq "${DURATION}" ]] || die "--warmup + --pre + --burst + --post must equal --duration"
     return
   fi
-  PRE_S=$((DURATION / 3))
-  BURST_S=$((DURATION / 3))
-  POST_S=$((DURATION - PRE_S - BURST_S))
+  local measured_duration=$((DURATION - WARMUP_S))
+  [[ "${measured_duration}" -ge 3 ]] || die "--duration - --warmup must be at least 3 seconds for default phase split"
+  PRE_S=$((measured_duration / 3))
+  BURST_S=$((measured_duration / 3))
+  POST_S=$((measured_duration - PRE_S - BURST_S))
   [[ "${PRE_S}" -gt 0 && "${BURST_S}" -gt 0 && "${POST_S}" -gt 0 ]] \
     || die "--duration must be at least 3 seconds for default phase split"
+}
+
+lc_rate_phases_spec() {
+  local phases=""
+  if [[ "${WARMUP_S}" -gt 0 ]]; then
+    phases="warmup:${WARMUP_S}:${RATE_LOW_QPS}:false"
+  fi
+  if [[ -n "${phases}" ]]; then
+    phases+=","
+  fi
+  phases+="pre:${PRE_S}:${RATE_LOW_QPS}:true,burst:${BURST_S}:${RATE_HIGH_QPS}:true,post:${POST_S}:${RATE_LOW_QPS}:true"
+  printf '%s\n' "${phases}"
+}
+
+be_active_start_s() {
+  printf '%s\n' "$((WARMUP_S + PRE_S))"
 }
 
 guest_cpu_range() {
@@ -399,7 +432,8 @@ run_fc_static() {
   local barrier_dir="${run_dir}/barrier"
   local lc_ready="${barrier_dir}/lc.ready"
   local be_ready="${barrier_dir}/be.ready"
-  local start_file="${barrier_dir}/start"
+  local lc_start_file="${barrier_dir}/lc.start"
+  local be_start_file="${barrier_dir}/be.start"
   local shared_vcpus="${MINI_FC_STATIC_VCPUS:-8}"
   local shared_cores="${MINI_FC_STATIC_CORES:-0-7}"
   local shared_vcpu_cores="${MINI_FC_STATIC_VCPU_CORES:-${shared_cores}}"
@@ -407,12 +441,14 @@ run_fc_static() {
   local driver_pool lc_driver_cores be_driver_cores
   local driver_masks_text
   local -a driver_masks=()
-  local lc_rate_phases="pre:${PRE_S}:${RATE_LOW_QPS}:true,burst:${BURST_S}:${RATE_HIGH_QPS}:true,post:${POST_S}:${RATE_LOW_QPS}:true"
+  local lc_rate_phases
+  lc_rate_phases="$(lc_rate_phases_spec)"
   local ready_timeout="${MINI_FC_STATIC_READY_TIMEOUT_SECONDS:-180}"
   local lc_connections="${MEMCACHED_CONNECTIONS:-${LC_CONNECTIONS:-${CONNECTIONS:-64}}}"
   local be_connections="${X264_CONNECTIONS:-4}"
   local lc_memory_mb="${MINI_FC_STATIC_LC_MEMORY_MB:-512}"
   local be_memory_mb="${MINI_FC_STATIC_BE_MEMORY_MB:-512}"
+  local be_duration="${DURATION}"
   driver_masks_text="$(resolve_fc_static_driver_masks "${shared_vcpu_cores}")"
   mapfile -t driver_masks <<<"${driver_masks_text}"
   driver_pool="${driver_masks[0]:-}"
@@ -423,7 +459,10 @@ run_fc_static() {
   [[ "${ready_timeout}" =~ ^[1-9][0-9]*$ ]] || die "MINI_FC_STATIC_READY_TIMEOUT_SECONDS must be a positive integer"
 
   mkdir -p "${barrier_dir}"
-  rm -f "${lc_ready}" "${be_ready}" "${start_file}"
+  rm -f "${lc_ready}" "${be_ready}" "${lc_start_file}" "${be_start_file}"
+  if [[ "${BE_PHASE}" == "burst" ]]; then
+    be_duration="${BURST_S}"
+  fi
   write_fc_static_env "${run_dir}/fc-static.env" "${run_dir}" "${shared_vcpus}" "${shared_cores}" "${shared_vcpu_cores}" "${guest_cpus}" "${lc_rate_phases}" "${driver_pool}" "${lc_driver_cores}" "${be_driver_cores}"
 
   note "fc-static shared allocation: LC and BE each get ${shared_vcpus} vCPUs pinned over the same cores ${shared_vcpu_cores}"
@@ -431,7 +470,7 @@ run_fc_static() {
   note "fc-static LC driver affinity: ${lc_driver_cores:-disabled}"
   note "fc-static BE driver affinity: ${be_driver_cores:-disabled}"
   note "LC memcached phases: ${lc_rate_phases}"
-  note "BE x264 closed-loop connections=${be_connections}, workers=${X264_WORKERS:-${shared_vcpus}}"
+  note "BE x264 closed-loop connections=${be_connections}, workers=${X264_WORKERS:-${shared_vcpus}}, phase=${BE_PHASE}, duration=${be_duration}s"
 
   if [[ "${DRY_RUN}" == "1" ]]; then
     note "dry-run complete: ${run_dir}/fc-static.env"
@@ -448,7 +487,7 @@ run_fc_static() {
     FC_SERVICE_CORES="${MINI_FC_STATIC_SERVICE_CORES:-}" \
     DRIVER_AFFINITY_CORES="${lc_driver_cores}" \
     FC_READY_FILE="${lc_ready}" \
-    FC_START_FILE="${start_file}" \
+    FC_START_FILE="${lc_start_file}" \
     FC_START_TIMEOUT_SECONDS="${MINI_FC_STATIC_START_TIMEOUT_SECONDS:-240}" \
     RATE_RPS="${RATE_HIGH_QPS}" \
     RATE_PHASES="${lc_rate_phases}" \
@@ -476,9 +515,9 @@ run_fc_static() {
     FC_SERVICE_CORES="${MINI_FC_STATIC_SERVICE_CORES:-}" \
     DRIVER_AFFINITY_CORES="${be_driver_cores}" \
     FC_READY_FILE="${be_ready}" \
-    FC_START_FILE="${start_file}" \
+    FC_START_FILE="${be_start_file}" \
     FC_START_TIMEOUT_SECONDS="${MINI_FC_STATIC_START_TIMEOUT_SECONDS:-240}" \
-    DURATION="${DURATION}" \
+    DURATION="${be_duration}" \
     CONNECTIONS="${be_connections}" \
     WIDTH="${X264_WIDTH:-352}" \
     HEIGHT="${X264_HEIGHT:-288}" \
@@ -499,8 +538,13 @@ run_fc_static() {
     return 1
   fi
 
-  date +%s >"${start_file}"
-  note "released Firecracker static start barrier: ${start_file}"
+  date +%s >"${lc_start_file}"
+  note "released Firecracker static LC start barrier: ${lc_start_file}"
+  if [[ "${BE_PHASE}" == "burst" ]]; then
+    sleep "$(be_active_start_s)"
+  fi
+  date +%s >"${be_start_file}"
+  note "released Firecracker static BE start barrier: ${be_start_file}"
 
   lc_rc=0
   be_rc=0
@@ -571,11 +615,16 @@ EOF
 
 scenario_load_json() {
   if [[ "${RATE_LOW_QPS}" == "${RATE_HIGH_QPS}" ]]; then
+    local warmup_phase=""
+    if [[ "${WARMUP_S}" -gt 0 ]]; then
+      warmup_phase="{ \"name\": \"warmup\", \"duration_s\": ${WARMUP_S}, \"rate_qps\": ${RATE_LOW_QPS}, \"measured\": false, \"lc_pressure\": false },"
+    fi
     cat <<EOF
 {
         "shape": "phased_step_function",
         "seed": ${SEED:-1},
         "phases": [
+          ${warmup_phase}
           { "name": "pre", "duration_s": ${PRE_S}, "rate_qps": ${RATE_LOW_QPS}, "measured": true, "lc_pressure": false },
           { "name": "burst", "duration_s": ${BURST_S}, "rate_qps": ${RATE_HIGH_QPS}, "measured": true, "lc_pressure": true },
           { "name": "post", "duration_s": ${POST_S}, "rate_qps": ${RATE_LOW_QPS}, "measured": true, "lc_pressure": false }
@@ -637,11 +686,17 @@ EOF
       "qp": ${X264_QP:-26},
       "search_range": ${X264_SEARCH_RANGE:-16},
       "seed": ${X264_SEED:-1},
-      "max_connections": ${X264_MAX_CONNECTIONS:-4096}
+      "max_connections": ${X264_MAX_CONNECTIONS:-4096}$(scenario_be_phase_json)
     }
 EOF
       ;;
   esac
+}
+
+scenario_be_phase_json() {
+  if [[ "${BE_PHASE}" == "burst" ]]; then
+    printf ',\n      "active_start_s": %s,\n      "active_duration_s": %s' "$(be_active_start_s)" "${BURST_S}"
+  fi
 }
 
 write_hyperflux_scenario() {

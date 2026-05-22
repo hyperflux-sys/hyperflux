@@ -161,6 +161,10 @@ pub enum WorkloadKind {
         seed: u64,
         #[serde(default = "default_x264_max_connections")]
         max_connections: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_start_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_duration_s: Option<u64>,
     },
     MemcachedLc {
         #[serde(default)]
@@ -1083,6 +1087,8 @@ impl Scenario {
                     search_range,
                     connections,
                     max_connections,
+                    active_start_s,
+                    active_duration_s,
                     ..
                 } => {
                     if vm.role == VmRole::LatencyCritical {
@@ -1145,6 +1151,34 @@ impl Scenario {
                                 "x264_be max_connections must leave room for readiness plus driver connections"
                                     .into(),
                         });
+                    }
+                    match (active_start_s, active_duration_s) {
+                        (Some(start), Some(duration)) => {
+                            if *duration == 0 {
+                                return Err(ScenarioError::Validation {
+                                    key: format!("vms[id={}].active_duration_s", vm.id),
+                                    reason: "x264_be active_duration_s must be > 0".into(),
+                                });
+                            }
+                            if start.saturating_add(*duration) > self.duration_s {
+                                return Err(ScenarioError::Validation {
+                                    key: format!("vms[id={}].active_start_s", vm.id),
+                                    reason: format!(
+                                        "x264_be active window {}+{} exceeds duration_s={}",
+                                        start, duration, self.duration_s
+                                    ),
+                                });
+                            }
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(ScenarioError::Validation {
+                                key: format!("vms[id={}].active_start_s", vm.id),
+                                reason:
+                                    "x264_be active_start_s and active_duration_s must be supplied together"
+                                        .into(),
+                            });
+                        }
                     }
                 }
                 WorkloadKind::MemcachedLc {
@@ -1468,6 +1502,58 @@ mod tests {
                 assert_eq!(*connections, 4);
                 assert_eq!(*workers, 8);
                 assert_eq!(*max_connections, x264_common::DEFAULT_MAX_CONNECTIONS);
+            }
+            _ => panic!("be VM must be x264_be"),
+        }
+    }
+
+    #[test]
+    fn x264_be_accepts_burst_active_window() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "x264-burst-window",
+          "description": "x264 burst-active smoke",
+          "duration_s": 30,
+          "actuation_mode": "kflux",
+          "lc_pattern": "a",
+          "snapshot_root": "/tmp/hf",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 8,
+              "memory_mb": 256,
+              "workload": "memcached_lc",
+              "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 8,
+              "memory_mb": 512,
+              "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
+              "workload": "x264_be",
+              "active_start_s": 10,
+              "active_duration_s": 10
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("x264 JSON must parse");
+        s.validate().expect("x264 active window must validate");
+        let be = s.vms.iter().find(|v| v.id == "be").expect("be VM");
+        match &be.workload {
+            WorkloadKind::X264Be {
+                active_start_s,
+                active_duration_s,
+                ..
+            } => {
+                assert_eq!(*active_start_s, Some(10));
+                assert_eq!(*active_duration_s, Some(10));
             }
             _ => panic!("be VM must be x264_be"),
         }

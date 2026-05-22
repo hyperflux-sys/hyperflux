@@ -30,6 +30,8 @@ pub struct X264Workload {
     workers: usize,
     seed: u64,
     max_connections: usize,
+    active_start: Duration,
+    active_duration: Option<Duration>,
 }
 
 impl X264Workload {
@@ -44,6 +46,8 @@ impl X264Workload {
             workers,
             seed,
             max_connections,
+            active_start_s,
+            active_duration_s,
         } = &vm.workload
         else {
             return Err(WorkloadError::Other(
@@ -69,6 +73,8 @@ impl X264Workload {
             workers: *workers,
             seed: *seed,
             max_connections: (*max_connections).max((*connections).saturating_add(1)),
+            active_start: Duration::from_secs(active_start_s.unwrap_or(0)),
+            active_duration: active_duration_s.map(Duration::from_secs),
         })
     }
 
@@ -88,7 +94,11 @@ impl X264Workload {
     fn driver_config(&self, ctx: &WorkloadContext) -> DriverConfig {
         DriverConfig {
             addr: format!("{}:{}", ctx.network_target_host, DEFAULT_PORT),
-            duration: ctx.duration,
+            duration: self.active_duration.unwrap_or_else(|| {
+                ctx.duration
+                    .checked_sub(self.active_start)
+                    .unwrap_or(Duration::ZERO)
+            }),
             connections: self.connections,
             width: self.width,
             height: self.height,
@@ -139,9 +149,19 @@ impl Workload for X264Workload {
         let cfg = self.driver_config(ctx);
         wait_for_server_ready(&cfg.addr)?;
         ctx.mark_ready();
-        let Some(_anchor) = ctx.wait_for_phase_start() else {
+        let Some(anchor) = ctx.wait_for_phase_start() else {
             return Ok(());
         };
+        if !self.active_start.is_zero() {
+            let active_start = anchor.instant + self.active_start;
+            while Instant::now() < active_start && !ctx.stop_flag.load(Ordering::Relaxed) {
+                let remaining = active_start.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+        }
+        if cfg.duration.is_zero() || ctx.stop_flag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let (summary, records) =
             run_closed_loop_with_records(&cfg).map_err(WorkloadError::Other)?;
         if let Some(sink) = ctx.telemetry_sink.as_ref() {
