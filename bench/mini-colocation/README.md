@@ -128,8 +128,15 @@ ones include `FIRECRACKER_BIN`, `FIRECRACKER_KERNEL`, `TPCH_DATASET_DIR`,
 For `fc-static`, `MINI_FC_STATIC_CORES` and `MINI_FC_STATIC_VCPU_CORES`
 control the shared host core mask used by both VMs. `MINI_FC_STATIC_VCPUS`
 controls each VM's vCPU count; it does not divide the core mask between VMs.
-Use `MEMCACHED_CONNECTIONS` for the LC driver if you do not want the generic
-`CONNECTIONS` value to apply to memcached.
+Memcached LC defaults are normalized by the wrapper across `fc-alone`,
+`fc-static`, and `hyperflux`: 64 driver connections, pipeline window 1,
+YCSB-B, 100000 keys, 256-byte values, 64 MiB cache, seed 1, and 4096 server
+connections where the Firecracker runner needs an explicit server limit. Use
+`MEMCACHED_CONNECTIONS` for the LC driver if you do not want the generic
+`CONNECTIONS` value to apply to memcached; use `MEMCACHED_THREADS` to override
+Firecracker memcached server threads. HyperFlux memcached scenarios generate a
+per-run `run.cfg` so `CACHE_MB` and `MEMCACHED_MAX_CONNECTIONS`/`MAX_CONNECTIONS`
+stay aligned with the Firecracker rows.
 
 For Firecracker driver pinning:
 - `MINI_FC_ALONE_DRIVER_CORES=<list>` overrides the `fc-alone` host loadgen
