@@ -1393,11 +1393,6 @@ impl Orchestrator {
             .filter(|d| d.vm_id != needer.vm_id)
             .filter(|d| !used_donors.contains(&d.vm_id))
             .filter(|d| d.donatable_cores() > 0)
-            .filter(|d| {
-                !d.has_packet_donor_protection_pressure(
-                    self.config.queue_delay_reclaim_threshold_ns,
-                )
-            })
             .filter(|d| needer.can_receive_preempted_core_from(d))
             .filter(|d| {
                 let lc_reclaim_pressure = needer.has_current_lc_reclaim_pressure(
@@ -2026,8 +2021,12 @@ impl Orchestrator {
         }
 
         // Preempt path (default): donor eligibility is purely structural
-        // (`donatable_cores > 0`). LC recipients with grant-threshold pressure
-        // may reclaim surplus non-LC cores through pair cooldown; the stronger
+        // (`donatable_cores > 0`). Packet/runtime pressure on a BE donor is a
+        // demand and ordering signal, not donor protection against LC reclaim;
+        // this matches Caladan IAS, where RX/timer backlog marks the owning
+        // runtime congested but `ias_can_preempt_core()` still lets LC preempt
+        // non-reserved BE cores. LC recipients with grant-threshold pressure may
+        // reclaim surplus non-LC cores through pair cooldown; the stronger
         // fast-reclaim pressure still controls same-pass multi-core harvests.
         let mut used_donors: HashSet<usize> = HashSet::new();
         let mut donor_taken: HashMap<usize, HashSet<usize>> = HashMap::new();
@@ -2080,13 +2079,6 @@ impl Orchestrator {
                         let simulated_donatable =
                             simulated_active.saturating_sub(donor.guaranteed_cores);
                         if simulated_donatable == 0 {
-                            policy_delta.donor_floor_blocks =
-                                policy_delta.donor_floor_blocks.saturating_add(1);
-                            continue;
-                        }
-                        if donor.has_packet_donor_protection_pressure(
-                            self.config.queue_delay_reclaim_threshold_ns,
-                        ) {
                             policy_delta.donor_floor_blocks =
                                 policy_delta.donor_floor_blocks.saturating_add(1);
                             continue;
@@ -3313,7 +3305,7 @@ mod tests {
     }
 
     #[test]
-    fn test_packet_tx_backpressure_protects_donor_without_creating_needer() {
+    fn test_packet_tx_backpressure_does_not_block_lc_reclaim() {
         let orch = Orchestrator::new(OrchestratorConfig {
             cooldown_ms: 0,
             queue_delay_reclaim_threshold_ns: 1_000,
@@ -3346,10 +3338,13 @@ mod tests {
             vec![make_active_vcpu(0, 2, 20_000, 4), make_dormant_vcpu(1)],
         );
         let decisions = orch.plan_reallocations_with_reserved(&[donor, needer], &HashMap::new());
-        assert!(
-            decisions.is_empty(),
-            "packet-backpressured donor should not be harvested as the only donor"
+        assert_eq!(
+            decisions.len(),
+            1,
+            "packet-backpressured BE donor should remain harvestable by a congested LC"
         );
+        assert_eq!(decisions[0].donor_vm, 0);
+        assert_eq!(decisions[0].recipient_vm, 1);
     }
 
     #[test]

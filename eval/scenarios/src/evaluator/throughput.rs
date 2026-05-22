@@ -1,4 +1,4 @@
-//! Throughput Lower Bound During Harvest (Policy Bound).
+//! Best-Effort Donor Throughput Diagnostic.
 //!
 //! For each active-loan window, checks that the donor's observed throughput
 //! during the window satisfies the allocation-scaled bound:
@@ -14,7 +14,10 @@
 //! - `τ_during(W)` = mean of `donor_throughput_during[..]` samples
 //! - `ε` = empirical noise budget (default 10 % of baseline)
 //!
-//! **Pass criterion:** ≥ 95 % of harvest windows satisfy the bound.
+//! The retained-throughput lower bound is diagnostic only. The gate targets LC
+//! protection while BE donors are explicitly best-effort, so a donor throughput
+//! collapse is reported through `bound_pass`, `violation_count`, and
+//! `violations`, but it does not fail the gate verdict.
 //!
 //! # Total-cores source
 //!
@@ -31,7 +34,7 @@ use crate::evaluator::HarvestEventRecord;
 
 /// Noise budget: fraction of baseline within which a throughput-bound violation is forgiven.
 pub const THROUGHPUT_NOISE_BUDGET: f64 = 0.10;
-/// Minimum fraction of windows that must satisfy the bound for an overall pass.
+/// Minimum fraction of windows that must satisfy the historical throughput bound.
 pub const THROUGHPUT_PASS_THRESHOLD: f64 = 0.95;
 
 /// Per-harvest-window throughput analysis record.
@@ -65,7 +68,11 @@ pub struct ThroughputResult {
     pub harvest_windows_analyzed: usize,
     /// Number of windows where the throughput bound was violated.
     pub violation_count: usize,
-    /// `true` iff `within_bound_fraction >= 0.95` (or vacuous).
+    /// `true` iff the historical retained-throughput bound is satisfied.
+    pub bound_pass: bool,
+    /// Whether this result is reported as diagnostic rather than gating the verdict.
+    pub diagnostic_only: bool,
+    /// Gate-facing pass bit. Always true because this check is diagnostic-only.
     pub pass: bool,
     /// Human-readable note.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +94,8 @@ pub fn evaluate(events: &[HarvestEventRecord], vm_total_cores: &HashMap<u32, u8>
             worst_case_dip_pct: None,
             harvest_windows_analyzed: 0,
             violation_count: 0,
+            bound_pass: true,
+            diagnostic_only: true,
             pass: true,
             note: Some("no harvest events in this run".into()),
             violations: vec![],
@@ -159,26 +168,32 @@ pub fn evaluate(events: &[HarvestEventRecord], vm_total_cores: &HashMap<u32, u8>
         .iter()
         .map(|w| w.dip_pct)
         .fold(f64::NEG_INFINITY, f64::max);
-    let pass = within_bound_fraction >= THROUGHPUT_PASS_THRESHOLD;
+    let bound_pass = within_bound_fraction >= THROUGHPUT_PASS_THRESHOLD;
 
     let violations: Vec<ThroughputWindowResult> = windows.into_iter().filter(|w| !w.within_bound).collect();
 
-    let note = if total_cores_inferred {
-        Some(
+    let mut notes = vec![
+        "The retained-throughput bound is diagnostic only for best-effort donors; \
+         it does not gate the colocation verdict"
+            .to_string(),
+    ];
+    if total_cores_inferred {
+        notes.push(
             "N (total donor cores) not in manifest for some events; \
              fell back to cores_transferred+1 — bound may be over-conservative"
                 .into(),
-        )
-    } else {
-        None
-    };
+        );
+    }
+    let note = Some(notes.join("; "));
 
     ThroughputResult {
         within_bound_fraction: Some(within_bound_fraction),
         worst_case_dip_pct: Some(worst_case_dip_pct),
         harvest_windows_analyzed: events.len(),
         violation_count,
-        pass,
+        bound_pass,
+        diagnostic_only: true,
+        pass: true,
         note,
         violations,
         total_cores_inferred,
@@ -225,6 +240,8 @@ mod tests {
         // observed mean ≈ 891 → within bound
         assert_eq!(result.harvest_windows_analyzed, 2);
         assert_eq!(result.violation_count, 0);
+        assert!(result.bound_pass);
+        assert!(result.diagnostic_only);
         assert!(result.pass);
         assert!(!result.total_cores_inferred);
     }
@@ -237,13 +254,17 @@ mod tests {
         // retained = 7/8 = 0.875; bound = 875; noise = 100; threshold = 775
         // observed mean ≈ 177 → violates bound
         assert_eq!(result.violation_count, 1);
-        assert!(!result.pass);
+        assert!(!result.bound_pass);
+        assert!(result.diagnostic_only);
+        assert!(result.pass);
     }
 
     #[test]
     fn throughput_vacuous_no_harvest_events() {
         let result = evaluate(&[], &HashMap::new());
         assert_eq!(result.harvest_windows_analyzed, 0);
+        assert!(result.bound_pass);
+        assert!(result.diagnostic_only);
         assert!(result.pass);
         assert!(result.note.as_deref() == Some("no harvest events in this run"));
     }
@@ -261,6 +282,7 @@ mod tests {
         let events = parse_harvest_events(THROUGHPUT_ALLOCATION_SCALED_FIXTURE);
         let result = evaluate(&events, &cores_map());
         assert_eq!(result.violation_count, 0);
+        assert!(result.bound_pass);
         assert!(result.pass);
         let within = result.within_bound_fraction.expect("fraction");
         assert_eq!(within, 1.0);

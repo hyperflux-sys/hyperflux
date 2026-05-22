@@ -16,8 +16,7 @@ use hyperflux_fluxos::{
 };
 use x264_common::{
     EncodeReply, EncodeRequest, EncodeStats, REQUEST_LEN, RunConfig, SHUTDOWN_SENTINEL,
-    build_reply, encode_partition_with_yield, merge_stats, parse_request, parse_run_cfg,
-    worker_count,
+    build_reply, encode_partition, merge_stats, parse_request, parse_run_cfg, worker_count,
 };
 
 hyperflux_fluxos::entry!(main);
@@ -51,12 +50,8 @@ fn main() {
     let mut handles = Vec::new();
     let mut accepted = 0usize;
     while accepted < cfg.max_connections && !shutdown.load(Ordering::Acquire) {
-        let stream = match listener.try_accept() {
-            Ok(Some(stream)) => stream,
-            Ok(None) => {
-                hyperflux_fluxos::yield_now();
-                continue;
-            }
+        let stream = match listener.accept() {
+            Ok(stream) => stream,
             Err(e) => {
                 serial_println!("x264_hyperflux: accept failed: {:?}", e);
                 break;
@@ -141,9 +136,7 @@ fn execute_parallel(req: EncodeRequest, cfg: RunConfig) -> EncodeStats {
     for worker_id in 0..workers {
         let slot_ptr = &mut slots[worker_id] as *mut EncodeStats as usize;
         let handle = spawn_closure(Box::new(move || {
-            let stats = encode_partition_with_yield(req, worker_id, workers, || {
-                hyperflux_fluxos::yield_now();
-            });
+            let stats = encode_partition(req, worker_id, workers);
             unsafe {
                 *(slot_ptr as *mut EncodeStats) = stats;
             }

@@ -3,6 +3,6 @@ pub mod drain;
 pub mod driver;
 
 pub use driver::{
-    DriverConfig, LatencyRecord, RatePhase, RunSummary, run_measured, run_workload, warmup,
-    write_run_outputs,
+    DriverConfig, LatencyRecord, PreparedRun, RatePhase, RunSummary, prepare_measured,
+    run_measured, run_prepared, run_workload, warmup, write_run_outputs,
 };

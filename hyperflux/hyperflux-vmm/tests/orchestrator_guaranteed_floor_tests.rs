@@ -24,7 +24,9 @@
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
-    Orchestrator, OrchestratorConfig, VcpuMetrics, VmMetrics, VmPriorityClass, VmSchedulingConfig,
+    Orchestrator, OrchestratorConfig, RUNTIME_CONGESTION_SOURCE_PACKET_RX,
+    RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, RuntimeCongestionSignal, VcpuMetrics, VmMetrics,
+    VmPriorityClass, VmSchedulingConfig,
 };
 
 /// Build an active vCPU with the given queue delay and runqueue depth.
@@ -105,6 +107,29 @@ fn lc_needer() -> VmMetrics {
     )
 }
 
+/// Zero-active LC needer driven only by Packet work. This models the
+/// memcached+x264 failure case: the LC VM has inbound Packet work but no active
+/// executor yet.
+fn zero_core_packet_lc_needer() -> VmMetrics {
+    let mut vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        0,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 1,
+        },
+        1,
+        vec![dormant(0)],
+    );
+    let mut signal = RuntimeCongestionSignal {
+        packet_rx_occupancy: 1,
+        packet_rx_delay_ns: 2_000_000,
+        ..RuntimeCongestionSignal::default()
+    };
+    signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 2_000_000);
+    vm.set_runtime_congestion(signal);
+    vm
+}
+
 /// `cooldown_ms = 0` removes the pair-level cooldown so the
 /// `guaranteed_cores`-vs-`active_core_count` check is the only gate left.
 fn cfg_no_cooldown() -> OrchestratorConfig {
@@ -162,4 +187,37 @@ fn donor_above_floor_donates_down_to_guarantee() {
         "donor with active=3, guaranteed=2 must allow one harvest down to its floor; got {dec:?}"
     );
     assert_eq!(dec[0].donor_vm, 2);
+}
+
+/// Packet pressure on a BE donor must not become a second runtime floor. The
+/// donor still sorts as high-disruption through `runtime_donor_pressure_ns`,
+/// but Caladan-style priority means a congested LC may reclaim surplus BE cores
+/// even when the BE has Packet RX/timer work.
+#[test]
+fn packet_pressured_zero_guarantee_be_remains_harvestable_for_zero_core_lc() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+    let mut be = donor(2, 8, 0, 8);
+    let mut signal = RuntimeCongestionSignal {
+        packet_rx_occupancy: 4,
+        packet_rx_delay_ns: 2_000_000,
+        packet_timer_delay_ns: 1_000_000,
+        ..RuntimeCongestionSignal::default()
+    };
+    signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 2_000_000);
+    signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, 1_000_000);
+    be.set_runtime_congestion(signal);
+
+    assert!(
+        be.has_packet_donor_protection_pressure(1_000),
+        "test must exercise the Packet donor-pressure predicate that used to block harvest"
+    );
+
+    let dec = orch.plan_reallocations(&[be, zero_core_packet_lc_needer()]);
+    assert_eq!(
+        dec.len(),
+        1,
+        "Packet-pressured BE with guaranteed_cores=0 must remain harvestable by zero-core LC; got {dec:?}"
+    );
+    assert_eq!(dec[0].donor_vm, 2);
+    assert_eq!(dec[0].recipient_vm, 0);
 }

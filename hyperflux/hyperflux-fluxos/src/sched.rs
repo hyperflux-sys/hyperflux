@@ -2369,7 +2369,6 @@ impl Scheduler {
                 };
 
                 if !current.is_null() {
-                    Self::finish_thread_handoff(current);
                     let post_switch_defer_ready = self.post_switch_defer_ready;
                     self.post_switch_defer_ready = false;
                     // Snapshot the self-published post-switch state while the
@@ -2387,6 +2386,7 @@ impl Scheduler {
                     unsafe {
                         match state {
                             ThreadState::Dead => {
+                                Self::finish_thread_handoff(current);
                                 let percpu = get_percpu();
                                 percpu.thread_count = percpu.thread_count.saturating_sub(1);
                                 (*current).queued.store(false, Ordering::Release);
@@ -2420,10 +2420,13 @@ impl Scheduler {
                                     returned_from_async_interrupt,
                                     ready_work_waiting,
                                 ) {
+                                    Self::finish_thread_handoff(current);
                                     self.enqueue_deferred_ready(current);
                                 } else if returned_from_async_interrupt {
+                                    Self::finish_thread_handoff(current);
                                     self.enqueue_preempted(current);
                                 } else {
+                                    Self::finish_thread_handoff(current);
                                     self.enqueue(current);
                                 }
                             }
@@ -2436,15 +2439,21 @@ impl Scheduler {
                                         )
                                         .is_err()
                                     {
+                                        Self::finish_thread_handoff(current);
                                         continue;
                                     }
                                     (*current).park_timed_out.store(false, Ordering::Release);
                                     (*current).parked_deadline_tsc.store(0, Ordering::Release);
                                     self.note_thread_unblocked(current);
+                                    Self::finish_thread_handoff(current);
                                     self.enqueue(current);
+                                } else {
+                                    Self::finish_thread_handoff(current);
                                 }
                             }
-                            ThreadState::Running => {}
+                            ThreadState::Running => {
+                                Self::finish_thread_handoff(current);
+                            }
                         }
                     }
                 }
@@ -2715,7 +2724,10 @@ fn try_unpark_thread_on_current_vcpu(
         return None;
     }
 
-    if sched.current == thread || sched.post_switch_current == thread {
+    if sched.current == thread
+        || sched.post_switch_current == thread
+        || unsafe { (*thread).handoff_busy.load(Ordering::Acquire) }
+    {
         return Some(true);
     }
 
@@ -2775,16 +2787,17 @@ fn unpark_thread_with_policy(
         if blocked_owner < MAX_SUPPORTED_VCPUS {
             let owner_ptr = SCHEDULERS[blocked_owner].load(Ordering::SeqCst);
             if !owner_ptr.is_null() {
-                unsafe {
-                    if (*owner_ptr).scheduler.current == thread {
-                        return true;
-                    }
-                    if (*owner_ptr).scheduler.post_switch_current == thread {
-                        return true;
-                    }
-                    owner_ptr_for_count = owner_ptr;
-                }
+                owner_ptr_for_count = owner_ptr;
             }
+        }
+
+        // Match Caladan's per-thread `thread_running` discipline: ownership of
+        // a just-switched thread is represented by the thread object, not by
+        // unsynchronized reads of another kthread's scheduler fields. The park
+        // permit above is enough for the owner to complete the wakeup when it
+        // reaches post-switch accounting.
+        if unsafe { (*thread).handoff_busy.load(Ordering::Acquire) } {
+            return true;
         }
 
         let target_vcpu = unsafe {
@@ -2932,9 +2945,23 @@ pub fn service_deferred_forced_preempt() {
             return;
         }
 
-        percpu
-            .scheduler
-            .assert_current_stack_matches_thread(current, "deferred_forced_preempt");
+        // The interrupt entry path only saves async context when the hardware
+        // frame is on the recorded current thread's stack. Deferred service
+        // must keep the same rule: if the pending bit is observed from a
+        // different stack, dropping this request is safer than corrupting a
+        // thread context. Fluxion can re-request preemption on the next stale
+        // generation if the vCPU is still running.
+        let _ = take_forced_preempt();
+        unsafe {
+            crate::serial_println!(
+                "WARN: ignored deferred forced-preempt on non-current stack vcpu={} thread={} rsp={:#x}",
+                percpu.vcpu_id,
+                (*current).id,
+                rsp
+            );
+        }
+        crate::interrupts::local_irq_enable();
+        return;
     }
 
     let _ = take_forced_preempt();

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eval_memcached::{DriverConfig, RatePhase, run_measured, warmup};
+use eval_memcached::{DriverConfig, RatePhase, prepare_measured, run_prepared, warmup};
 use hyperflux_vmm::AttachedDirSpec;
 use memcached_common::DEFAULT_PORT;
 use memcached_common::workload::WorkloadProfile;
@@ -107,12 +107,13 @@ impl Workload for MemcachedWorkload {
             );
             return Err(WorkloadError::Other(error));
         }
+        let prepared = prepare_measured(&cfg).map_err(WorkloadError::Other)?;
         ctx.mark_ready();
         let Some(_anchor) = ctx.wait_for_phase_start() else {
             return Ok(());
         };
-        let summary = run_measured(
-            &cfg,
+        let summary = run_prepared(
+            prepared,
             ctx.telemetry_sink.clone(),
             Some(Arc::clone(&ctx.stop_flag)),
         )

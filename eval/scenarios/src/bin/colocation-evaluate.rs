@@ -1,7 +1,8 @@
-//! `colocation-evaluate` — colocation gate evaluator: computes the four donor-harm checks.
+//! `colocation-evaluate` — colocation gate evaluator: three gates plus a throughput diagnostic.
 //!
 //! Reads a snapshot directory (produced by `colocation-runner`), computes the
-//! four donor-harm sub-guarantees from `raw/telemetry.jsonl`, writes
+//! stranded-work, recovery and attribution gates plus the BE-throughput diagnostic from
+//! `raw/telemetry.jsonl`, writes
 //! `derived/colocation_result.json`, and prints a one-line verdict to stdout.
 //!
 //! # Usage
@@ -39,10 +40,11 @@ use eval_scenarios::evaluator::{
     evaluate_aggregate, evaluate_snapshot, write_colocation_aggregate_result, write_colocation_result,
 };
 
-/// Colocation gate evaluator: compute the four donor-harm checks from a snapshot directory.
+/// Colocation gate evaluator: compute the gating checks and throughput diagnostic for a snapshot.
 ///
-/// Reads raw/telemetry.jsonl from the snapshot, computes all four donor-harm
-/// sub-guarantees, writes derived/colocation_result.json, and prints the verdict.
+/// Reads raw/telemetry.jsonl from the snapshot, computes the LC-facing gates
+/// plus the donor-throughput diagnostic, writes derived/colocation_result.json, and
+/// prints the verdict.
 #[derive(Debug, Parser)]
 #[command(name = "colocation-evaluate", about, version)]
 struct Cli {
@@ -57,7 +59,7 @@ struct Cli {
     /// Aggregate mode: evaluate all listed snapshot directories together.
     ///
     /// Aggregate verdict is fail if all snapshots had zero harvest events
-    /// (policy never triggered), or if any individual snapshot failed any check.
+    /// (policy never triggered), or if any individual snapshot failed a gating check.
     #[arg(long)]
     aggregate: bool,
 
@@ -175,7 +177,13 @@ fn main() -> ExitCode {
         let real = result.real_harvest_events;
         let stranded = result.stranded_wake_events;
         let stall_pass = if result.stall.pass { "✓" } else { "✗" };
-        let throughput_pass = if result.throughput.pass { "✓" } else { "✗" };
+        let throughput_pass = if result.throughput.diagnostic_only {
+            "~"
+        } else if result.throughput.pass {
+            "✓"
+        } else {
+            "✗"
+        };
         let recovery_pass = if result.recovery.pass { "✓" } else { "✗" };
         let attribution_pass = if result.attribution.pass { "✓" } else { "✗" };
 
@@ -183,11 +191,17 @@ fn main() -> ExitCode {
         let stall_detail = format!("stalls={}", result.stall.stall_count_total);
 
         // Donor-throughput fraction (or "vacuous" if no events).
-        let throughput_detail = result
+        let mut throughput_detail = result
             .throughput
             .within_bound_fraction
             .map(|f| format!("within_bound={:.1}%", f * 100.0))
             .unwrap_or_else(|| "vacuous".into());
+        if result.throughput.diagnostic_only {
+            throughput_detail.push_str(",diagnostic");
+            if !result.throughput.bound_pass {
+                throughput_detail.push_str(",bound_fail");
+            }
+        }
 
         // Recovery p99 (or "vacuous" / "cycles-only").
         let mut recovery_detail = match (result.recovery.p99_recovery_us, result.recovery.p99_recovery_cycles) {

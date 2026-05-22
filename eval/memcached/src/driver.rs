@@ -168,6 +168,11 @@ pub struct RunSummary {
     pub server_exec_p999_ns: u64,
 }
 
+pub struct PreparedRun {
+    cfg: DriverConfig,
+    clients: Vec<MemcachedClient>,
+}
+
 pub fn run_workload(
     cfg: &DriverConfig,
     sink: Option<Arc<dyn WorkloadMetricSink>>,
@@ -200,41 +205,84 @@ pub fn warmup(cfg: &DriverConfig) -> Result<(), String> {
     Ok(())
 }
 
+pub fn prepare_measured(cfg: &DriverConfig) -> Result<PreparedRun, String> {
+    validate_config(cfg)?;
+    fs::create_dir_all(cfg.out_dir.join("raw"))
+        .map_err(|e| format!("create output dir {} failed: {e}", cfg.out_dir.display()))?;
+
+    let mut handles = Vec::with_capacity(cfg.connections);
+    for thread_idx in 0..cfg.connections {
+        let cfg_t = cfg.clone();
+        handles.push(thread::spawn(
+            move || -> Result<(usize, MemcachedClient), String> {
+                let local_port = local_port_for_connection(&cfg_t, thread_idx)?;
+                let client = MemcachedClient::connect_with_local_port(
+                    &cfg_t.addr,
+                    Duration::from_secs(10),
+                    local_port,
+                )
+                .map_err(|e| {
+                    let binding = local_port
+                        .map(|port| format!(" from local port {port}"))
+                        .unwrap_or_default();
+                    format!("driver connect {}{} failed: {e}", cfg_t.addr, binding)
+                })?;
+                Ok((thread_idx, client))
+            },
+        ));
+    }
+
+    let mut clients = Vec::with_capacity(cfg.connections);
+    clients.resize_with(cfg.connections, || None);
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok((thread_idx, client))) => clients[thread_idx] = Some(client),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("memcached connection thread panicked".to_string()),
+        }
+    }
+    let clients = clients
+        .into_iter()
+        .enumerate()
+        .map(|(thread_idx, client)| {
+            client.ok_or_else(|| format!("connection {thread_idx} was not initialized"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(PreparedRun {
+        cfg: cfg.clone(),
+        clients,
+    })
+}
+
 pub fn run_measured(
     cfg: &DriverConfig,
     sink: Option<Arc<dyn WorkloadMetricSink>>,
     stop_flag: Option<Arc<AtomicBool>>,
 ) -> Result<RunSummary, String> {
-    validate_config(cfg)?;
-    fs::create_dir_all(cfg.out_dir.join("raw"))
-        .map_err(|e| format!("create output dir {} failed: {e}", cfg.out_dir.display()))?;
+    run_prepared(prepare_measured(cfg)?, sink, stop_flag)
+}
 
+pub fn run_prepared(
+    prepared: PreparedRun,
+    sink: Option<Arc<dyn WorkloadMetricSink>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+) -> Result<RunSummary, String> {
+    let cfg = prepared.cfg;
     let run_start = Instant::now();
-    let measured_duration = effective_duration(cfg);
+    let measured_duration = effective_duration(&cfg);
     let run_deadline = run_start + measured_duration;
     let records = Arc::new(Mutex::new(Vec::new()));
     let next_request_id = Arc::new(AtomicU64::new(1));
     let mut handles = Vec::new();
 
-    for thread_idx in 0..cfg.connections {
+    for (thread_idx, mut client) in prepared.clients.into_iter().enumerate() {
         let cfg_t = cfg.clone();
         let records_t = records.clone();
         let sink_t = sink.clone();
         let stop_t = stop_flag.clone();
         let next_id_t = next_request_id.clone();
         handles.push(thread::spawn(move || -> Result<(), String> {
-            let local_port = local_port_for_connection(&cfg_t, thread_idx)?;
-            let mut client = MemcachedClient::connect_with_local_port(
-                &cfg_t.addr,
-                Duration::from_secs(10),
-                local_port,
-            )
-            .map_err(|e| {
-                let binding = local_port
-                    .map(|port| format!(" from local port {port}"))
-                    .unwrap_or_default();
-                format!("driver connect {}{} failed: {e}", cfg_t.addr, binding)
-            })?;
             let mut reader = client
                 .try_clone_stream()
                 .map_err(|e| format!("clone driver stream failed: {e}"))?;
@@ -342,7 +390,7 @@ pub fn run_measured(
         .into_inner()
         .map_err(|_| "records mutex poisoned".to_string())?;
     records.sort_by_key(|r| (r.submit_ns, r.request_id));
-    write_run_outputs(cfg, &records, elapsed)
+    write_run_outputs(&cfg, &records, elapsed)
 }
 
 fn wait_for_pipeline_slot(

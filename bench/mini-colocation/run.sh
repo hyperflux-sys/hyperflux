@@ -538,16 +538,7 @@ scenario_lc_json() {
       "pipeline_window_per_connection": ${PIPELINE_WINDOW:-1},
       "warmup_ops": ${WARMUP_OPS:-0},
       "seed": ${SEED:-1},
-      "load": {
-        "shape": "step_function",
-        "rate_low_qps": ${RATE_LOW_QPS},
-        "rate_high_qps": ${RATE_HIGH_QPS},
-        "t_low_pre_s": ${PRE_S},
-        "t_burst_s": ${BURST_S},
-        "t_low_post_s": ${POST_S},
-        "t_tail_s": 0,
-        "seed": ${SEED:-1}
-      }
+      "load": $(scenario_load_json)
     }
 EOF
       ;;
@@ -568,7 +559,32 @@ EOF
       "wrk_threads": ${THREADS:-4},
       "connections": ${CONNECTIONS:-64},
       "warmup_seconds": ${WARMUP_SECONDS:-3},
-      "load": {
+      "load": $(scenario_load_json)
+    }
+EOF
+      ;;
+    tpch)
+      die "tpch as LC must be host-driven/open-loop. The current tpch_continuous adapter is closed-loop BE-only; add a tpch_lc adapter before running this cell."
+      ;;
+  esac
+}
+
+scenario_load_json() {
+  if [[ "${RATE_LOW_QPS}" == "${RATE_HIGH_QPS}" ]]; then
+    cat <<EOF
+{
+        "shape": "phased_step_function",
+        "seed": ${SEED:-1},
+        "phases": [
+          { "name": "pre", "duration_s": ${PRE_S}, "rate_qps": ${RATE_LOW_QPS}, "measured": true, "lc_pressure": false },
+          { "name": "burst", "duration_s": ${BURST_S}, "rate_qps": ${RATE_HIGH_QPS}, "measured": true, "lc_pressure": true },
+          { "name": "post", "duration_s": ${POST_S}, "rate_qps": ${RATE_LOW_QPS}, "measured": true, "lc_pressure": false }
+        ]
+      }
+EOF
+  else
+    cat <<EOF
+{
         "shape": "step_function",
         "rate_low_qps": ${RATE_LOW_QPS},
         "rate_high_qps": ${RATE_HIGH_QPS},
@@ -578,13 +594,8 @@ EOF
         "t_tail_s": 0,
         "seed": ${SEED:-1}
       }
-    }
 EOF
-      ;;
-    tpch)
-      die "tpch as LC must be host-driven/open-loop. The current tpch_continuous adapter is closed-loop BE-only; add a tpch_lc adapter before running this cell."
-      ;;
-  esac
+  fi
 }
 
 scenario_be_json() {
@@ -691,9 +702,7 @@ run_hyperflux() {
 
   if [[ "${rc}" -ne 0 ]]; then
     note "HyperFlux runner exited ${rc}; benchmark artifacts, if any, are under ${scenario_dir}"
-    if [[ "${MINI_STRICT:-0}" == "1" ]]; then
-      return "${rc}"
-    fi
+    return "${rc}"
   fi
 }
 

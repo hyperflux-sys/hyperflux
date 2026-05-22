@@ -1,4 +1,4 @@
-//! Colocation gate evaluator — computes the four donor-harm checks from a snapshot directory.
+//! Colocation gate evaluator — three gates plus a throughput diagnostic from a snapshot directory.
 //!
 //! # TSC-domain safety
 //!
@@ -27,7 +27,7 @@
 //!
 //! Sub-modules:
 //! - [`stall`] — no stranded work (mechanism guarantee; pass = total stall_count == 0)
-//! - [`throughput`] — throughput lower-bound during harvest (policy bound; pass ≥ 95 %)
+//! - [`throughput`] — best-effort donor throughput diagnostic (non-gating)
 //! - [`recovery`] — bounded post-release recovery (zero post-return
 //!   non-recovery events, plus robust donor-throughput recovery when available
 //!   or p99 latency fallback)
@@ -171,7 +171,8 @@ pub struct ColocationAggregateResult {
 /// Reads `manifest.json` (optional; used for TSC freq + vm core counts),
 /// reads telemetry (preferring `derived/harvest-enriched.jsonl` when present,
 /// falling back to `raw/telemetry.jsonl`), partitions into real vs stranded-wake
-/// events, computes the four checks, and returns a [`ColocationResult`].
+/// events, computes the gating checks plus the throughput diagnostic, and returns a
+/// [`ColocationResult`].
 /// Also writes `derived/colocation_result.json` into the snapshot directory.
 pub fn evaluate_snapshot(snapshot_dir: &Path, tsc_freq_override: Option<u64>) -> ColocationResult {
     let ctx = load_snapshot_context(snapshot_dir, tsc_freq_override);
@@ -191,7 +192,10 @@ pub fn evaluate_snapshot(snapshot_dir: &Path, tsc_freq_override: Option<u64>) ->
     let recovery = recovery::evaluate(&real_events, tsc_freq);
     let attribution = attribution::evaluate(&real_events);
 
-    let colocation_verdict = if stall.pass && throughput.pass && recovery.pass && attribution.pass {
+    // Donor throughput is kept as a diagnostic, but BE workloads do not
+    // receive throughput guarantees. The gate covers only LC protection/mechanism
+    // checks: stranded work, recovery, and attribution.
+    let colocation_verdict = if stall.pass && recovery.pass && attribution.pass {
         "pass".into()
     } else {
         "fail".into()
@@ -216,7 +220,7 @@ pub fn evaluate_snapshot(snapshot_dir: &Path, tsc_freq_override: Option<u64>) ->
 /// Evaluate multiple snapshot directories and produce an aggregate result.
 ///
 /// Aggregate-level pass rule:
-/// - Individual snapshot pass/fail per the standard four-check criteria.
+/// - Individual snapshot pass/fail per gating criteria; donor throughput is diagnostic.
 /// - If **all** snapshots had zero **real** harvest events → aggregate verdict is
 ///   `fail` with reason `"no real harvest events across N runs — policy did not
 ///   trigger"`. Stranded-only runs must not spuriously pass.
@@ -578,6 +582,14 @@ mod tests {
 {"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":0,"target":"lc_a","query_id":1,"rtt_ns":5000,"submit_tsc":999,"exec_start_tsc":100,"exec_end_tsc":200,"reply_tsc":210}
 "#;
 
+    /// Fabricated real harvest where donor throughput collapses, but LC-facing
+    /// mechanism/recovery/attribution checks are clean. The diagnostic should report the
+    /// collapse without failing the gate.
+    const THROUGHPUT_DIAGNOSTIC_FAIL_JSONL: &str = r#"
+{"kind":"harvest_event","schema_version":1,"rdtsc_at_emit":1000,"harvest_id":1,"harvest_start_tsc":1000000,"harvest_end_tsc":1001000,"recovery_point_tsc":1001500,"donor_vm_id":2,"recipient_vm_id":5,"donor_throughput_pre":1200,"donor_throughput_post":200,"stall_count":0,"donor_throughput_during":[200,180,175,170,172,173,174,175],"cores_transferred":1}
+{"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":0,"target":"lc_a","query_id":1,"rtt_ns":5000,"submit_tsc":999,"exec_start_tsc":100,"exec_end_tsc":200,"reply_tsc":210}
+"#;
+
     /// Stranded-wake sentinel event (donor_vm_id = u32::MAX, cores_transferred = 0).
     /// Represents wake_stranded_vms emission with no real harvest.
     const STRANDED_ONLY_JSONL: &str = r#"
@@ -634,6 +646,37 @@ mod tests {
         assert_eq!(result.real_harvest_events, 1);
         assert_eq!(result.stranded_wake_events, 0);
         assert_eq!(result.colocation_verdict, "pass");
+
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn evaluate_snapshot_throughput_diagnostic_does_not_fail_colocation() {
+        let tmp =
+            std::env::temp_dir().join(format!("colocation-test-throughput-diagnostic-{}", std::process::id()));
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "host_topology": { "tsc_frequency_hz_if_known": 3_000_000_000u64 },
+            "vm_ids": [{ "scenario_id": "be", "daemon_vm_id": 2, "workload_kind": "tpch" }],
+            "experiment_config": { "vms": [{ "id": "be", "vcpus_max": 8 }] }
+        });
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        write_fixture(&tmp, THROUGHPUT_DIAGNOSTIC_FAIL_JSONL);
+
+        let result = evaluate_snapshot(&tmp, None);
+
+        assert_eq!(result.harvest_events_total, 1);
+        assert_eq!(result.real_harvest_events, 1);
+        assert_eq!(result.colocation_verdict, "pass");
+        assert_eq!(result.throughput.violation_count, 1);
+        assert!(!result.throughput.bound_pass);
+        assert!(result.throughput.diagnostic_only);
+        assert!(result.throughput.pass);
 
         fs::remove_dir_all(&tmp).ok();
     }

@@ -148,6 +148,7 @@ impl Workload for X264Workload {
             emit_metrics(sink, &records)?;
         }
         log_summary(ctx, &summary);
+        validate_summary(ctx, &summary)?;
         Ok(())
     }
 }
@@ -237,6 +238,22 @@ fn log_summary(ctx: &WorkloadContext, summary: &RunSummary) {
         summary.p99_ns,
         summary.errors
     );
+}
+
+fn validate_summary(ctx: &WorkloadContext, summary: &RunSummary) -> Result<(), WorkloadError> {
+    if summary.successful_requests == 0 {
+        return Err(WorkloadError::Other(format!(
+            "x264 vm={} completed zero successful requests",
+            ctx.scenario_vm_id
+        )));
+    }
+    if summary.errors != 0 {
+        return Err(WorkloadError::Other(format!(
+            "x264 vm={} reported {} driver errors",
+            ctx.scenario_vm_id, summary.errors
+        )));
+    }
+    Ok(())
 }
 
 fn find_x264_elf() -> Option<PathBuf> {
