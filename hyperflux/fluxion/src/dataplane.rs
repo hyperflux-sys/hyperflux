@@ -215,6 +215,11 @@ fn runtime_congestion_stats_json(stats: RuntimeCongestionStats) -> serde_json::V
     field!(packet_lane_lease_extensions);
     field!(packet_lane_lease_expirations);
     field!(packet_lane_lease_active);
+    field!(packet_core_lease_extensions);
+    field!(packet_core_lease_expirations);
+    field!(packet_core_lease_active);
+    field!(packet_core_lease_excluded_free_cores);
+    field!(fast_rewake_taken_from_core_lease);
     field!(packet_parked_executor_busy_observations);
     field!(packet_parked_executor_busy_wake_attempts);
     field!(packet_parked_executor_busy_wake_taken);
@@ -543,6 +548,9 @@ pub struct Dataplane {
     /// Packet lane leases extended by real queue progress, timer deadlines, or
     /// external wakes. Waiters alone do not extend these leases.
     pub packet_lane_leases: HashMap<PacketLaneKey, std::time::Instant>,
+    /// LC Packet lanes whose just-yielded core is temporarily retained for
+    /// same-core packet recall instead of being exposed to BE pool allocation.
+    pub packet_core_leases: HashMap<PacketLaneKey, PacketCoreLease>,
     /// Last guest-visible preemption request sent for stale active Packet RX.
     pub packet_active_preempt_last_tsc: HashMap<PacketLaneKey, u64>,
     /// Last guest-visible preemption request sent for stale active app queues.
@@ -725,7 +733,7 @@ fn vcpu_state_profile_label(state: VcpuState) -> &'static str {
 }
 
 const PACKET_FAST_REWAKE_WINDOW_US: u64 = 50;
-const DEFAULT_PACKET_RESIDENCY_HOLD_US: u64 = 500;
+const DEFAULT_PACKET_RESIDENCY_HOLD_US: u64 = 5_000;
 const PACKET_ACTIVE_STALE_PREEMPT_THRESHOLD_NS: u64 = 50_000;
 const PACKET_ACTIVE_STALE_PREEMPT_COOLDOWN_US: u64 = 100;
 const APP_ACTIVE_STALE_PREEMPT_THRESHOLD_NS: u64 = 50_000;
@@ -765,6 +773,11 @@ pub struct RuntimeCongestionStats {
     pub packet_lane_lease_extensions: u64,
     pub packet_lane_lease_expirations: u64,
     pub packet_lane_lease_active: u64,
+    pub packet_core_lease_extensions: u64,
+    pub packet_core_lease_expirations: u64,
+    pub packet_core_lease_active: u64,
+    pub packet_core_lease_excluded_free_cores: u64,
+    pub fast_rewake_taken_from_core_lease: u64,
     pub packet_parked_executor_busy_observations: u64,
     pub packet_parked_executor_busy_wake_attempts: u64,
     pub packet_parked_executor_busy_wake_taken: u64,
@@ -809,6 +822,13 @@ pub struct RecentYield {
     pub vcpu_id: usize,
     pub core_id: usize,
     pub observed_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PacketCoreLease {
+    pub vcpu_id: usize,
+    pub core_id: usize,
+    pub expires_at: std::time::Instant,
 }
 
 impl Dataplane {
@@ -962,6 +982,7 @@ impl Dataplane {
             packet_residency_enabled,
             packet_residency_hold,
             packet_lane_leases: HashMap::new(),
+            packet_core_leases: HashMap::new(),
             packet_active_preempt_last_tsc: HashMap::new(),
             app_active_preempt_last_tsc: HashMap::new(),
             runtime_timeshare_work_since_tsc: HashMap::new(),
@@ -2248,6 +2269,78 @@ impl Dataplane {
         }
     }
 
+    fn vm_allows_packet_core_lease(&self, vm_id: VmId) -> bool {
+        self.vms.iter().any(|vm| {
+            vm.id == vm_id
+                && vm.priority.is_lc()
+                && vm.config.net.mode == hyperflux_vmm::VmNetMode::Packet
+        })
+    }
+
+    fn extend_packet_core_lease_from_recent_yield(
+        &mut self,
+        vm_id: VmId,
+        lane: usize,
+        expires_at: std::time::Instant,
+    ) {
+        if !self.packet_residency_enabled || !self.vm_allows_packet_core_lease(vm_id) {
+            return;
+        }
+        let key = (vm_id, lane);
+        let Some(recent) = self.recent_yields.get(&key).copied() else {
+            return;
+        };
+        let lease = PacketCoreLease {
+            vcpu_id: recent.vcpu_id,
+            core_id: recent.core_id,
+            expires_at,
+        };
+        self.packet_core_leases.insert(key, lease);
+        self.runtime_congestion_stats.packet_core_lease_extensions = self
+            .runtime_congestion_stats
+            .packet_core_lease_extensions
+            .saturating_add(1);
+        self.runtime_congestion_stats.packet_core_lease_active =
+            self.packet_core_leases.len() as u64;
+    }
+
+    fn packet_lane_recall_deadline(
+        &self,
+        vm_id: VmId,
+        lane: usize,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let lane_deadline = self
+            .packet_lane_leases
+            .get(&(vm_id, lane))
+            .copied()
+            .filter(|expires_at| *expires_at > now);
+        let pending_deadline = (self
+            .pending_network_wakes
+            .contains_key(&(vm_id, Some(lane)))
+            || self.pending_network_wakes.contains_key(&(vm_id, None)))
+        .then_some(now + self.packet_residency_hold);
+
+        match (lane_deadline, pending_deadline) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn refresh_packet_core_lease_for_yield(
+        &mut self,
+        vm_id: VmId,
+        lane: usize,
+        now: std::time::Instant,
+    ) {
+        let Some(expires_at) = self.packet_lane_recall_deadline(vm_id, lane, now) else {
+            return;
+        };
+        self.extend_packet_core_lease_from_recent_yield(vm_id, lane, expires_at);
+    }
+
     fn extend_packet_lane_lease(&mut self, vm_id: VmId, lane: Option<usize>) {
         if !self.packet_residency_enabled {
             return;
@@ -2257,6 +2350,7 @@ impl Dataplane {
         };
         let expires_at = std::time::Instant::now() + self.packet_residency_hold;
         self.packet_lane_leases.insert((vm_id, lane), expires_at);
+        self.extend_packet_core_lease_from_recent_yield(vm_id, lane, expires_at);
         self.runtime_congestion_stats.packet_lane_lease_extensions = self
             .runtime_congestion_stats
             .packet_lane_lease_extensions
@@ -2266,11 +2360,12 @@ impl Dataplane {
     }
 
     fn prune_packet_lane_leases(&mut self) {
+        let now = std::time::Instant::now();
         if self.packet_lane_leases.is_empty() {
             self.runtime_congestion_stats.packet_lane_lease_active = 0;
+            self.prune_packet_core_leases_at(now);
             return;
         }
-        let now = std::time::Instant::now();
         let before = self.packet_lane_leases.len();
         self.packet_lane_leases
             .retain(|_, expires_at| *expires_at > now);
@@ -2283,6 +2378,36 @@ impl Dataplane {
         }
         self.runtime_congestion_stats.packet_lane_lease_active =
             self.packet_lane_leases.len() as u64;
+
+        self.prune_packet_core_leases_at(now);
+    }
+
+    fn prune_packet_core_leases_at(&mut self, now: std::time::Instant) {
+        if self.packet_core_leases.is_empty() {
+            self.runtime_congestion_stats.packet_core_lease_active = 0;
+            return;
+        }
+        let before = self.packet_core_leases.len();
+        self.packet_core_leases
+            .retain(|_, lease| lease.expires_at > now);
+        let expired = before.saturating_sub(self.packet_core_leases.len()) as u64;
+        if expired > 0 {
+            self.runtime_congestion_stats.packet_core_lease_expirations = self
+                .runtime_congestion_stats
+                .packet_core_lease_expirations
+                .saturating_add(expired);
+        }
+        self.runtime_congestion_stats.packet_core_lease_active =
+            self.packet_core_leases.len() as u64;
+    }
+
+    fn clear_packet_lane_residency(&mut self, vm_id: VmId, lane: usize) {
+        self.packet_lane_leases.remove(&(vm_id, lane));
+        self.packet_core_leases.remove(&(vm_id, lane));
+        self.runtime_congestion_stats.packet_lane_lease_active =
+            self.packet_lane_leases.len() as u64;
+        self.runtime_congestion_stats.packet_core_lease_active =
+            self.packet_core_leases.len() as u64;
     }
 
     fn pending_network_wake_for_vm(&self, vm_id: VmId) -> bool {
@@ -2303,10 +2428,14 @@ impl Dataplane {
     fn clear_packet_residency_for_vm(&mut self, vm_id: VmId) {
         self.packet_lane_leases
             .retain(|(lease_vm_id, _), _| *lease_vm_id != vm_id);
+        self.packet_core_leases
+            .retain(|(lease_vm_id, _), _| *lease_vm_id != vm_id);
         self.recent_yields
             .retain(|(yield_vm_id, _), _| *yield_vm_id != vm_id);
         self.runtime_congestion_stats.packet_lane_lease_active =
             self.packet_lane_leases.len() as u64;
+        self.runtime_congestion_stats.packet_core_lease_active =
+            self.packet_core_leases.len() as u64;
     }
 
     fn insert_pending_network_wake(
@@ -2321,6 +2450,10 @@ impl Dataplane {
         let entry = self.pending_network_wakes.entry(key).or_insert(None);
         if preferred_vcpu.is_some() {
             *entry = preferred_vcpu;
+        }
+        if let Some(lane) = lane.filter(|lane| *lane < 64) {
+            let expires_at = std::time::Instant::now() + self.packet_residency_hold;
+            self.extend_packet_core_lease_from_recent_yield(vm_id, lane, expires_at);
         }
         inserted
     }
@@ -4320,6 +4453,9 @@ impl Dataplane {
                         observed_at: now,
                     },
                 );
+                if vcpu.vcpu_id < 64 {
+                    self.refresh_packet_core_lease_for_yield(metric.vm_id, vcpu.vcpu_id, now);
+                }
             }
         }
     }
@@ -4354,6 +4490,89 @@ impl Dataplane {
                 (0..vm.control.num_vcpus())
                     .any(|vcpu_id| vm.control.core_assignment(vcpu_id) == Some(core_id))
             })
+    }
+
+    fn packet_core_leased_to_other(
+        &self,
+        core_id: usize,
+        owner: PacketLaneKey,
+        now: std::time::Instant,
+    ) -> bool {
+        self.packet_core_leases
+            .iter()
+            .any(|(key, lease)| *key != owner && lease.core_id == core_id && lease.expires_at > now)
+    }
+
+    fn packet_core_reserved_by_lease(&self, core_id: usize, now: std::time::Instant) -> bool {
+        self.packet_core_leases
+            .values()
+            .any(|lease| lease.core_id == core_id && lease.expires_at > now)
+    }
+
+    fn fast_rewake_core_available_for_lane(
+        &self,
+        vm_idx: usize,
+        owner: PacketLaneKey,
+        core_id: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        !self.packet_core_leased_to_other(core_id, owner, now)
+            && self.fast_rewake_core_available(vm_idx, core_id, now)
+    }
+
+    fn take_packet_rewake_core(
+        &mut self,
+        vm_idx: usize,
+        key: PacketLaneKey,
+        recent: RecentYield,
+        now: std::time::Instant,
+    ) -> Option<(usize, bool)> {
+        if let Some(lease) = self.packet_core_leases.get(&key).copied()
+            && lease.vcpu_id == recent.vcpu_id
+            && lease.core_id == recent.core_id
+            && lease.expires_at > now
+            && self.fast_rewake_core_available_for_lane(vm_idx, key, lease.core_id, now)
+        {
+            return Some((lease.core_id, true));
+        }
+
+        if !self.fast_rewake_core_available_for_lane(vm_idx, key, recent.core_id, now) {
+            return None;
+        }
+
+        // Caladan rewakes the yielded kthread on its last core. Refresh the
+        // local pool edge here so this fast path is not gated by the slow
+        // `rebuild_free_core_pool` pass.
+        self.orchestrator.return_core_to_pool(recent.core_id);
+        self.orchestrator
+            .try_take_specific_core_from_pool(recent.core_id)
+            .then_some((recent.core_id, false))
+    }
+
+    fn finish_packet_rewake_success(
+        &mut self,
+        vm_id: VmId,
+        lane: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        from_core_lease: bool,
+    ) {
+        self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+        self.remove_pending_network_wake_key(vm_id, Some(lane));
+        self.remove_pending_network_wake_key(vm_id, None);
+        self.recent_yields.remove(&(vm_id, lane));
+        self.clear_packet_lane_residency(vm_id, lane);
+        self.runtime_congestion_stats.fast_rewake_taken = self
+            .runtime_congestion_stats
+            .fast_rewake_taken
+            .saturating_add(1);
+        if from_core_lease {
+            self.runtime_congestion_stats
+                .fast_rewake_taken_from_core_lease = self
+                .runtime_congestion_stats
+                .fast_rewake_taken_from_core_lease
+                .saturating_add(1);
+        }
     }
 
     fn packet_fast_rewake_candidate(
@@ -4406,9 +4625,7 @@ impl Dataplane {
 
         let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
             self.recent_yields.remove(&(vm_id, lane));
-            self.packet_lane_leases.remove(&(vm_id, lane));
-            self.runtime_congestion_stats.packet_lane_lease_active =
-                self.packet_lane_leases.len() as u64;
+            self.clear_packet_lane_residency(vm_id, lane);
             return;
         };
 
@@ -4423,44 +4640,26 @@ impl Dataplane {
             return;
         }
 
-        if !self.fast_rewake_core_available(vm_idx, recent.core_id, now) {
+        let Some((core_id, from_core_lease)) =
+            self.take_packet_rewake_core(vm_idx, (vm_id, lane), recent, now)
+        else {
             self.runtime_congestion_stats.fast_rewake_missed_core_busy = self
                 .runtime_congestion_stats
                 .fast_rewake_missed_core_busy
                 .saturating_add(1);
             return;
-        }
+        };
 
-        // Caladan rewakes the yielded kthread on its last core. Refresh the
-        // local pool edge here so this fast path is not gated by the slow
-        // `rebuild_free_core_pool` pass.
-        self.orchestrator.return_core_to_pool(recent.core_id);
-        if !self
-            .orchestrator
-            .try_take_specific_core_from_pool(recent.core_id)
-        {
-            self.runtime_congestion_stats.fast_rewake_missed_core_busy = self
-                .runtime_congestion_stats
-                .fast_rewake_missed_core_busy
-                .saturating_add(1);
-            return;
-        }
-
-        if self.wake_vcpu(vm_idx, recent.vcpu_id, recent.core_id) {
-            self.orchestrator
-                .record_allocation(vm_id, recent.vcpu_id, recent.core_id);
-            self.remove_pending_network_wake_key(vm_id, Some(lane));
-            self.remove_pending_network_wake_key(vm_id, None);
-            self.recent_yields.remove(&(vm_id, lane));
-            self.packet_lane_leases.remove(&(vm_id, lane));
-            self.runtime_congestion_stats.packet_lane_lease_active =
-                self.packet_lane_leases.len() as u64;
-            self.runtime_congestion_stats.fast_rewake_taken = self
-                .runtime_congestion_stats
-                .fast_rewake_taken
-                .saturating_add(1);
-        } else {
-            self.orchestrator.return_core_to_pool(recent.core_id);
+        if self.wake_vcpu(vm_idx, recent.vcpu_id, core_id) {
+            self.finish_packet_rewake_success(
+                vm_id,
+                lane,
+                recent.vcpu_id,
+                core_id,
+                from_core_lease,
+            );
+        } else if !from_core_lease {
+            self.orchestrator.return_core_to_pool(core_id);
         }
     }
 
@@ -4522,12 +4721,24 @@ impl Dataplane {
                     continue;
                 }
 
+                let key = (metric.vm_id, lane);
+                let leased_or_recent_core = self
+                    .recent_yields
+                    .get(&key)
+                    .copied()
+                    .and_then(|recent| self.take_packet_rewake_core(vm_idx, key, recent, now));
+                let mut from_core_lease = leased_or_recent_core
+                    .map(|(_, from_core_lease)| from_core_lease)
+                    .unwrap_or(false);
                 let last_core = self
                     .last_active_core_by_vcpu
                     .get(&(metric.vm_id, lane))
                     .copied();
-                let core = if let Some(core) = last_core {
+                let core = if let Some((core, _)) = leased_or_recent_core {
+                    Some(core)
+                } else if let Some(core) = last_core {
                     if self.vms[vm_idx].allows_core(core)
+                        && !self.packet_core_reserved_by_lease(core, now)
                         && self.orchestrator.try_take_specific_core_from_pool(core)
                     {
                         Some(core)
@@ -4537,6 +4748,7 @@ impl Dataplane {
                             .runtime_congestion_stats
                             .packet_parked_executor_busy_wake_missed_core_busy
                             .saturating_add(1);
+                        from_core_lease = false;
                         self.find_free_core_for_vm(vm_idx)
                     }
                 } else {
@@ -4553,20 +4765,19 @@ impl Dataplane {
                 };
 
                 if self.wake_vcpu(vm_idx, lane, core) {
-                    self.orchestrator
-                        .record_allocation(metric.vm_id, lane, core);
-                    self.remove_pending_network_wake_key(metric.vm_id, Some(lane));
-                    self.remove_pending_network_wake_key(metric.vm_id, None);
-                    self.recent_yields.remove(&(metric.vm_id, lane));
-                    self.packet_lane_leases.remove(&(metric.vm_id, lane));
-                    self.runtime_congestion_stats.packet_lane_lease_active =
-                        self.packet_lane_leases.len() as u64;
+                    self.finish_packet_rewake_success(
+                        metric.vm_id,
+                        lane,
+                        lane,
+                        core,
+                        from_core_lease,
+                    );
                     self.runtime_congestion_stats
                         .packet_parked_executor_busy_wake_taken = self
                         .runtime_congestion_stats
                         .packet_parked_executor_busy_wake_taken
                         .saturating_add(1);
-                } else if last_core == Some(core) {
+                } else if last_core == Some(core) && !from_core_lease {
                     self.orchestrator.return_core_to_pool(core);
                 }
             }
@@ -4624,36 +4835,26 @@ impl Dataplane {
                     continue;
                 }
 
-                if !self.vms[vm_idx].allows_core(recent.core_id)
-                    || !self
-                        .orchestrator
-                        .try_take_specific_core_from_pool(recent.core_id)
-                {
+                let Some((core_id, from_core_lease)) =
+                    self.take_packet_rewake_core(vm_idx, (metric.vm_id, lane), recent, now)
+                else {
                     self.runtime_congestion_stats.fast_rewake_missed_core_busy = self
                         .runtime_congestion_stats
                         .fast_rewake_missed_core_busy
                         .saturating_add(1);
                     continue;
-                }
+                };
 
-                if self.wake_vcpu(vm_idx, recent.vcpu_id, recent.core_id) {
-                    self.orchestrator.record_allocation(
+                if self.wake_vcpu(vm_idx, recent.vcpu_id, core_id) {
+                    self.finish_packet_rewake_success(
                         metric.vm_id,
+                        lane,
                         recent.vcpu_id,
-                        recent.core_id,
+                        core_id,
+                        from_core_lease,
                     );
-                    self.remove_pending_network_wake_key(metric.vm_id, Some(lane));
-                    self.remove_pending_network_wake_key(metric.vm_id, None);
-                    self.recent_yields.remove(&(metric.vm_id, lane));
-                    self.packet_lane_leases.remove(&(metric.vm_id, lane));
-                    self.runtime_congestion_stats.packet_lane_lease_active =
-                        self.packet_lane_leases.len() as u64;
-                    self.runtime_congestion_stats.fast_rewake_taken = self
-                        .runtime_congestion_stats
-                        .fast_rewake_taken
-                        .saturating_add(1);
-                } else {
-                    self.orchestrator.return_core_to_pool(recent.core_id);
+                } else if !from_core_lease {
+                    self.orchestrator.return_core_to_pool(core_id);
                 }
             }
         }
@@ -4710,6 +4911,9 @@ impl Dataplane {
                 self.orchestrator
                     .record_allocation(vm_id, inactive_vcpu, core);
                 self.remove_pending_network_wake_key(vm_id, lane);
+                if inactive_vcpu < 64 {
+                    self.clear_packet_lane_residency(vm_id, inactive_vcpu);
+                }
                 self.runtime_congestion_stats.packet_pool_wake_grants = self
                     .runtime_congestion_stats
                     .packet_pool_wake_grants
@@ -4797,6 +5001,9 @@ impl Dataplane {
                 decision.core_id,
             );
             self.clear_pending_network_wakes_for_vm(decision.recipient_vm);
+            if decision.recipient_vcpu < 64 {
+                self.clear_packet_lane_residency(decision.recipient_vm, decision.recipient_vcpu);
+            }
             self.runtime_congestion_stats.packet_pool_wake_grants = self
                 .runtime_congestion_stats
                 .packet_pool_wake_grants
@@ -5185,6 +5392,9 @@ impl Dataplane {
             decision.core_id,
         );
         self.clear_pending_network_wakes_for_vm(decision.recipient_vm);
+        if decision.recipient_vcpu < 64 {
+            self.clear_packet_lane_residency(decision.recipient_vm, decision.recipient_vcpu);
+        }
         self.maybe_warn_on_slow_reallocation(decision, started.elapsed());
 
         // Emit the completed harvest event. One core per
@@ -5297,6 +5507,7 @@ impl Dataplane {
     #[doc(hidden)]
     pub fn rebuild_free_core_pool(&mut self) {
         self.prune_kflux_core_backoff();
+        self.prune_packet_lane_leases();
         let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
         let pending_kflux_cores = self.pending_kflux_cores();
@@ -5312,6 +5523,7 @@ impl Dataplane {
             .collect();
 
         let mut skipped_backoff = 0u64;
+        let mut skipped_packet_lease = 0u64;
         let free: Vec<usize> = self
             .vm_cores
             .iter()
@@ -5321,9 +5533,20 @@ impl Dataplane {
                     && !reserved.contains(c)
                     && !pending_kflux_cores.contains(c)
                     && !self.kflux_quarantined_cores.contains(c)
+                    && !self.packet_core_reserved_by_lease(*c, now)
                     && self.kflux_core_slot_is_idle(*c);
                 if assignable && self.core_in_kflux_backoff_at(*c, now) {
                     skipped_backoff = skipped_backoff.saturating_add(1);
+                    return false;
+                }
+                if !assigned.contains(c)
+                    && !reserved.contains(c)
+                    && !pending_kflux_cores.contains(c)
+                    && !self.kflux_quarantined_cores.contains(c)
+                    && self.packet_core_reserved_by_lease(*c, now)
+                    && self.kflux_core_slot_is_idle(*c)
+                {
+                    skipped_packet_lease = skipped_packet_lease.saturating_add(1);
                     return false;
                 }
                 assignable
@@ -5332,6 +5555,11 @@ impl Dataplane {
         self.kflux_core_backoff_blocks = self
             .kflux_core_backoff_blocks
             .saturating_add(skipped_backoff);
+        self.runtime_congestion_stats
+            .packet_core_lease_excluded_free_cores = self
+            .runtime_congestion_stats
+            .packet_core_lease_excluded_free_cores
+            .saturating_add(skipped_packet_lease);
         self.orchestrator.set_free_pool(free);
     }
 
@@ -5385,6 +5613,7 @@ impl Dataplane {
 
     fn find_free_core_for_allowed(&mut self, allowed_cores: Option<&FixedBitSet>) -> Option<usize> {
         self.prune_kflux_core_backoff();
+        self.prune_packet_lane_leases();
         let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
         let pending_kflux_cores = self.pending_kflux_cores();
@@ -5411,6 +5640,7 @@ impl Dataplane {
                 || reserved.contains(&core)
                 || pending_kflux_cores.contains(&core)
                 || self.kflux_quarantined_cores.contains(&core)
+                || self.packet_core_reserved_by_lease(core, now)
                 || !self.kflux_core_slot_is_idle(core)
             {
                 continue;

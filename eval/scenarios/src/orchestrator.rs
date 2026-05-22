@@ -180,6 +180,7 @@ const PACKET_CANONICAL_GUEST_ENV: [(&str, &str); 2] = [
     ("HYPERFLUX_PACKET_SOFTIRQ_WORKERS", "1"),
     ("HYPERFLUX_PACKET_APP_MISS_KICKS", "0"),
 ];
+const LC_PACKET_RESIDENT_HOLD_US: &str = "5000";
 const SCENARIO_PHASE_ZERO_DELAY: Duration = Duration::from_secs(1);
 const WORKLOAD_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1659,6 +1660,10 @@ fn build_vm_boot_env(
             env.entry(key.to_string())
                 .or_insert_with(|| value.to_string());
         }
+        if vm.role == VmRole::LatencyCritical {
+            env.entry("HYPERFLUX_PACKET_RESIDENT_HOLD_US".to_string())
+                .or_insert_with(|| LC_PACKET_RESIDENT_HOLD_US.to_string());
+        }
     }
     if packet_profile {
         insert_guest_env(&mut env, "HYPERFLUX_NET_PROFILE", "1", "Packet profile")?;
@@ -2557,10 +2562,22 @@ mod tests {
             env.get("HYPERFLUX_PACKET_APP_MISS_KICKS"),
             Some(&"0".to_string())
         );
+        assert_eq!(
+            env.get("HYPERFLUX_PACKET_RESIDENT_HOLD_US"),
+            Some(&LC_PACKET_RESIDENT_HOLD_US.to_string())
+        );
         assert_eq!(env.get("HYPERFLUX_NET_PROFILE"), Some(&"1".to_string()));
         assert_eq!(
             env.get("COLOCATION_PACKET_GUEST_IP"),
             Some(&"10.77.0.40".to_string())
+        );
+
+        let be = scenario.vms.iter().find(|vm| vm.id == "be").expect("be VM");
+        let env = build_vm_boot_env(be, Some(&assignment), true).expect("boot env");
+        let env: BTreeMap<_, _> = env.into_iter().collect();
+        assert!(
+            !env.contains_key("HYPERFLUX_PACKET_RESIDENT_HOLD_US"),
+            "BE Packet guests should not retain LC resident-hold leases"
         );
     }
 

@@ -89,9 +89,13 @@ enum IdleWaitReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdleWaitAction {
     VoluntaryYield,
+    ResidentHold,
 }
 
-fn idle_wait_action_for_reason(_reason: IdleWaitReason, _spinning_vcpus: usize) -> IdleWaitAction {
+fn idle_wait_action_for_reason(reason: IdleWaitReason, _spinning_vcpus: usize) -> IdleWaitAction {
+    if matches!(reason, IdleWaitReason::PacketResidentHold) {
+        return IdleWaitAction::ResidentHold;
+    }
     // The managed VMM exits on guest HLT, so a guest-published ActiveHalt is
     // only a transient status pulse unless the host implements an extra halt
     // wait path. Treat all idle waits as explicit yield boundaries instead;
@@ -1497,6 +1501,10 @@ impl Scheduler {
     fn idle_wait(&mut self, reason: IdleWaitReason) {
         match idle_wait_action_for_reason(reason, spinning_vcpus_config()) {
             IdleWaitAction::VoluntaryYield => self.voluntary_yield(),
+            IdleWaitAction::ResidentHold => {
+                self.write_status_fast(ControlStatus::Running);
+                core::hint::spin_loop();
+            }
         }
     }
 
@@ -3503,10 +3511,10 @@ mod sched_oldest_ready_tests {
     }
 
     #[test]
-    fn idle_wait_policy_uses_explicit_yield_without_spin_floor() {
+    fn idle_wait_policy_holds_packet_resident_without_spin_floor() {
         assert_eq!(
             idle_wait_action_for_reason(IdleWaitReason::PacketResidentHold, 0),
-            IdleWaitAction::VoluntaryYield
+            IdleWaitAction::ResidentHold
         );
         assert_eq!(
             idle_wait_action_for_reason(IdleWaitReason::BlockedThreads, 0),
@@ -3515,17 +3523,17 @@ mod sched_oldest_ready_tests {
     }
 
     #[test]
-    fn idle_wait_policy_routes_all_voluntary_waits_through_spin_floor() {
-        for reason in [
-            IdleWaitReason::PlainIdle,
-            IdleWaitReason::PacketResidentHold,
-            IdleWaitReason::BlockedThreads,
-        ] {
+    fn idle_wait_policy_routes_plain_waits_through_spin_floor() {
+        for reason in [IdleWaitReason::PlainIdle, IdleWaitReason::BlockedThreads] {
             assert_eq!(
                 idle_wait_action_for_reason(reason, 1),
                 IdleWaitAction::VoluntaryYield
             );
         }
+        assert_eq!(
+            idle_wait_action_for_reason(IdleWaitReason::PacketResidentHold, 1),
+            IdleWaitAction::ResidentHold
+        );
     }
 
     #[test]

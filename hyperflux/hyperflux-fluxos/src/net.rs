@@ -71,6 +71,12 @@ static PACKET_IDLE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_IDLE_POLL_U
 /// Runtime-configured Packet resident-hold window before external-I/O yield.
 static PACKET_RESIDENT_HOLD_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_RESIDENT_HOLD_US);
 
+/// Temporary VM-local Packet resident owner. This keeps one runtime vCPU
+/// resident after recent packet progress, Caladan-style, instead of letting
+/// every quiet logical lane independently retain a core.
+static PACKET_RESIDENT_HOLD_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PACKET_RESIDENT_HOLD_OWNER_TSC: AtomicU64 = AtomicU64::new(0);
+
 /// Serialize command submission and completion waits.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -3375,17 +3381,6 @@ fn packet_assigned_logical_lane_mask_with(
     runtime.assigned_lane_mask(vcpu_id, active_lane_mask)
 }
 
-fn packet_assigned_logical_lane_mask(vcpu_id: usize) -> u64 {
-    if !packet_mode_active() {
-        return 0;
-    }
-    let active_lane_mask = crate::thread::read_runtime_capacity_snapshot().active_mask;
-    packet_runtime()
-        .ok()
-        .map(|runtime| packet_assigned_logical_lane_mask_with(runtime, vcpu_id, active_lane_mask))
-        .unwrap_or(0)
-}
-
 fn packet_softirq_context(vcpu_id: usize) -> Option<(&'static PacketRuntime, u64)> {
     if !packet_mode_active() {
         return None;
@@ -4047,19 +4042,44 @@ pub(crate) fn packet_resident_hold_before_yield(vcpu_id: usize, tsc_khz: u64) ->
     if hold_us == 0 {
         return false;
     }
-    let assigned = packet_assigned_logical_lane_mask(vcpu_id);
+    let hold_cycles = hold_us.saturating_mul(tsc_khz).saturating_div(1_000);
+    if hold_cycles == 0 {
+        return false;
+    }
+
     let mut last_progress = 0u64;
     for logical_lane in 0..PACKET_MAX_SHARDS {
-        if assigned & (1u64 << logical_lane) != 0 {
-            last_progress = last_progress
-                .max(PACKET_SHARD_RECENT_PROGRESS_TSC[logical_lane].load(Ordering::Acquire));
-        }
+        last_progress = last_progress
+            .max(PACKET_SHARD_RECENT_PROGRESS_TSC[logical_lane].load(Ordering::Acquire));
     }
     if last_progress == 0 {
         return false;
     }
-    let hold_cycles = hold_us.saturating_mul(tsc_khz).saturating_div(1_000);
-    crate::metrics::read_tsc_serialized().saturating_sub(last_progress) <= hold_cycles
+    let now = crate::metrics::read_tsc_serialized();
+    if now.saturating_sub(last_progress) > hold_cycles {
+        PACKET_RESIDENT_HOLD_OWNER.store(usize::MAX, Ordering::Release);
+        PACKET_RESIDENT_HOLD_OWNER_TSC.store(0, Ordering::Release);
+        return false;
+    }
+
+    loop {
+        let owner = PACKET_RESIDENT_HOLD_OWNER.load(Ordering::Acquire);
+        let owner_tsc = PACKET_RESIDENT_HOLD_OWNER_TSC.load(Ordering::Acquire);
+        if owner == vcpu_id {
+            PACKET_RESIDENT_HOLD_OWNER_TSC.store(now, Ordering::Release);
+            return true;
+        }
+        if owner != usize::MAX && now.saturating_sub(owner_tsc) <= hold_cycles {
+            return false;
+        }
+        if PACKET_RESIDENT_HOLD_OWNER
+            .compare_exchange(owner, vcpu_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            PACKET_RESIDENT_HOLD_OWNER_TSC.store(now, Ordering::Release);
+            return true;
+        }
+    }
 }
 
 pub(crate) fn has_due_timer() -> bool {
@@ -4091,6 +4111,8 @@ pub fn init_net(base: u64, size: u64) {
     PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
     PACKET_RESIDENT_HOLD_US_CONFIG
         .store(packet_resident_hold_us_from_boot_env(), Ordering::Release);
+    PACKET_RESIDENT_HOLD_OWNER.store(usize::MAX, Ordering::Release);
+    PACKET_RESIDENT_HOLD_OWNER_TSC.store(0, Ordering::Release);
     let mode = match packet_config.is_some() {
         true => NetMode::Packet,
         false => NetMode::Disabled,

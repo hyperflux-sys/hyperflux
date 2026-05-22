@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use fluxion::dataplane::{
     Dataplane, DataplaneTestHooks, DonorRestoreStats, MAX_PENDING_DONOR_RESTORE_RETRIES,
-    PendingDonorRestore, PendingKfluxGrant, PendingKfluxGrantStage, RecentYield,
+    PacketCoreLease, PendingDonorRestore, PendingKfluxGrant, PendingKfluxGrantStage, RecentYield,
     RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmStatus};
@@ -271,6 +271,7 @@ fn test_dataplane_with_optional_kflux(
         packet_residency_enabled: true,
         packet_residency_hold: Duration::from_micros(500),
         packet_lane_leases: HashMap::new(),
+        packet_core_leases: HashMap::new(),
         packet_active_preempt_last_tsc: HashMap::new(),
         app_active_preempt_last_tsc: HashMap::new(),
         runtime_timeshare_work_since_tsc: HashMap::new(),
@@ -4174,6 +4175,137 @@ fn test_packet_fast_rewake_pending_io_runs_without_metrics() {
     assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
     assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert!(!dataplane.recent_yields.contains_key(&(1, 0)));
+}
+
+#[test]
+fn test_packet_fast_rewake_uses_lc_core_lease_without_pool_entry() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+    assert_eq!(packet.vm.control.vcpu_state(0), VcpuState::Yielded);
+
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane.vms[0].priority = VmPriorityClass::LatencyCritical;
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    let expires_at = Instant::now() + Duration::from_secs(5);
+    dataplane.recent_yields.insert(
+        (1, 0),
+        RecentYield {
+            vcpu_id: 0,
+            core_id: 7,
+            observed_at: Instant::now(),
+        },
+    );
+    dataplane.packet_core_leases.insert(
+        (1, 0),
+        PacketCoreLease {
+            vcpu_id: 0,
+            core_id: 7,
+            expires_at,
+        },
+    );
+    dataplane
+        .pending_network_wakes
+        .insert((1, Some(0)), Some(0));
+
+    dataplane.try_fast_rewake_pending_packet_io();
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .fast_rewake_taken_from_core_lease,
+        1
+    );
+    assert!(!dataplane.packet_core_leases.contains_key(&(1, 0)));
+    assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
+}
+
+#[test]
+fn test_lc_packet_core_lease_excludes_recent_core_from_free_pool() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+    dataplane.vms[0].priority = VmPriorityClass::LatencyCritical;
+    dataplane.packet_core_leases.insert(
+        (1, 0),
+        PacketCoreLease {
+            vcpu_id: 0,
+            core_id: 7,
+            expires_at: Instant::now() + Duration::from_secs(5),
+        },
+    );
+
+    dataplane.rebuild_free_core_pool();
+
+    assert_eq!(dataplane.find_free_core(), Some(8));
+    assert_eq!(dataplane.orchestrator.free_core_pool_len(), 1);
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_core_lease_excluded_free_cores,
+        1
+    );
+}
+
+#[test]
+fn test_expired_packet_core_lease_returns_core_to_free_pool() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane.packet_core_leases.insert(
+        (1, 0),
+        PacketCoreLease {
+            vcpu_id: 0,
+            core_id: 7,
+            expires_at: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("instant subtraction within range"),
+        },
+    );
+
+    dataplane.rebuild_free_core_pool();
+
+    assert_eq!(dataplane.find_free_core(), Some(7));
+    assert!(!dataplane.packet_core_leases.contains_key(&(1, 0)));
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_core_lease_expirations,
+        1
+    );
 }
 
 #[test]

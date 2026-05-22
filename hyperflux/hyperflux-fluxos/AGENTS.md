@@ -138,6 +138,7 @@ Packet mode is host-polled: FluxOS publishes TX descriptors without ringing the 
 Packet softirq workers are the canonical benchmark path. `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` is only a legacy diagnostic fallback to inline scheduler polling, and `HYPERFLUX_PACKET_APP_MISS_KICKS=1` is only a legacy diagnostic path; canonical runs keep app-miss kicks disabled.
 
 Before a Packet VM voluntarily yields with only external I/O waiters, FluxOS follows Caladan's scheduler-poll rule: it runs or schedules lane-aware Packet progress, then polls for a calibrated pre-yield window (`HYPERFLUX_PACKET_IDLE_POLL_US`, default 10 us) so near-arrival RX/timer progress is handled in guest rather than forcing a VM park/wake round trip. The Packet stack poll budget still bounds each softirq drain; the time window only bounds the final idle wait before yielding to the host.
+LC Packet guests may also use `HYPERFLUX_PACKET_RESIDENT_HOLD_US` to keep one temporary VM-local Packet owner resident after recent Packet progress before publishing `Yield`; this is a dynamic Caladan-style residency window, not a permanent `HYPERFLUX_SPINNING_VCPUS` floor.
 
 See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 
