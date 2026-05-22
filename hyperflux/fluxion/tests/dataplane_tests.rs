@@ -13,7 +13,9 @@ use fluxion::dataplane::{
     PacketCoreLease, PendingDonorRestore, PendingKfluxGrant, PendingKfluxGrantStage, RecentYield,
     RuntimeCongestionStats,
 };
-use fluxion::managed_vm::{ExplicitWakeOutcome, ManagedVm, VmFaultInfo, VmId, VmStatus};
+use fluxion::managed_vm::{
+    ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, VmFaultInfo, VmId, VmStatus,
+};
 use fluxion::packet_service::PacketService;
 use hyperflux_common::{
     ControlStatus, RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE,
@@ -222,6 +224,7 @@ fn test_dataplane_with_optional_kflux(
     kflux: Option<Arc<KfluxHandle>>,
 ) -> Dataplane {
     let (_tx, rx) = mpsc::channel();
+    let (packet_same_core_resume_tx, packet_same_core_resume_rx) = mpsc::channel();
     // The kflux path uses pre-staged ACTIVATE so the donor responds faster;
     // keep it close to the 1ms production target with a small CI margin.
     // The affinity path has no pre-staging, so loaded guests need more slack
@@ -258,6 +261,8 @@ fn test_dataplane_with_optional_kflux(
         net_reactor: None,
         net_wake_tx: None,
         net_wake_rx: None,
+        packet_same_core_resume_tx,
+        packet_same_core_resume_rx,
         packet_service: PacketService::default(),
         pending_network_wakes: HashMap::new(),
         runtime_congestion_stats: RuntimeCongestionStats::default(),
@@ -4175,6 +4180,41 @@ fn test_packet_fast_rewake_pending_io_runs_without_metrics() {
     assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
     assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert!(!dataplane.recent_yields.contains_key(&(1, 0)));
+}
+
+#[test]
+fn test_packet_same_core_resume_event_reconciles_allocator_accounting() {
+    let packet = test_packet_vm(1, 202);
+    packet.vm.control.activate_on_core(0, 7);
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Running)
+        .expect("guest running clears activate command");
+    packet
+        .vm
+        .control
+        .handle_guest_status(0, ControlStatus::Yield)
+        .expect("guest yield is accepted");
+    assert!(packet.vm.control.resume_yielded_on_core(0, 7));
+
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane
+        .packet_same_core_resume_tx
+        .send(PacketSameCoreResumeEvent {
+            vm_id: 1,
+            vcpu_id: 0,
+            core_id: 7,
+        })
+        .expect("send same-core resume event");
+
+    dataplane.process_packet_same_core_resume_events();
+    dataplane.rebuild_free_core_pool();
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.orchestrator.allocation_count(), 1);
+    assert_eq!(dataplane.find_free_core(), None);
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
 }
 
 #[test]

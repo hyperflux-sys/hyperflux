@@ -38,7 +38,9 @@ use tracing::{debug, error, info, warn};
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
 #[cfg(feature = "dpdk-net")]
 use crate::dpdk::{DPDK_BURST, DpdkBackend};
-use crate::managed_vm::{ManagedVm, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmStatus};
+use crate::managed_vm::{
+    ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmStatus,
+};
 use crate::packet_service::{
     DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS, DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES, PacketService,
 };
@@ -530,6 +532,10 @@ pub struct Dataplane {
     pub net_wake_tx: Option<mpsc::Sender<VmId>>,
     /// Receiver for inbound network wake requests.
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
+    /// Sender installed in vCPU threads for Caladan-style same-core resume events.
+    pub packet_same_core_resume_tx: mpsc::Sender<PacketSameCoreResumeEvent>,
+    /// Receiver drained by the dataplane before allocator policy runs.
+    pub packet_same_core_resume_rx: mpsc::Receiver<PacketSameCoreResumeEvent>,
     /// VMs with pending network-driven wake requests, keyed by optional Packet lane.
     pub pending_network_wakes: HashMap<PacketWakeKey, Option<usize>>,
     /// Runtime congestion observations derived from app, Packet, and timer queues.
@@ -939,6 +945,7 @@ impl Dataplane {
             packet_local_tx_coalesce_target_frames,
             packet_local_tx_coalesce_max_polls,
         );
+        let (packet_same_core_resume_tx, packet_same_core_resume_rx) = mpsc::channel();
         Ok(Self {
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
@@ -965,6 +972,8 @@ impl Dataplane {
             net_reactor: config.net_reactor,
             net_wake_tx: config.net_wake_tx,
             net_wake_rx: config.net_wake_rx,
+            packet_same_core_resume_tx,
+            packet_same_core_resume_rx,
             pending_network_wakes: HashMap::new(),
             runtime_congestion_stats: RuntimeCongestionStats {
                 runtime_timeshare_preempt_enabled,
@@ -1343,6 +1352,7 @@ impl Dataplane {
             self.process_packet_service_halted_rx_kicks();
             self.process_packet_service_active_rx_kicks();
             self.process_packet_service_wake_requests();
+            self.process_packet_same_core_resume_events();
             self.try_fast_rewake_pending_packet_io();
             self.process_network_wake_events();
 
@@ -1821,6 +1831,9 @@ impl Dataplane {
                     // live for symmetry with the warm-error fall-through).
                     vm.reserved_cores = reserved_cores.clone();
                     vm.allowed_cores = allowed_cores.clone();
+                    vm.set_packet_same_core_resume_tx(Some(
+                        self.packet_same_core_resume_tx.clone(),
+                    ));
                     self.vms.push(vm);
                     self.next_vm_id += 1;
                     info!(
@@ -1870,6 +1883,7 @@ impl Dataplane {
                 // handled its own clone+assign.
                 vm.reserved_cores = reserved_cores;
                 vm.allowed_cores = allowed_cores;
+                vm.set_packet_same_core_resume_tx(Some(self.packet_same_core_resume_tx.clone()));
                 self.vms.push(vm);
                 self.next_vm_id += 1;
                 info!(
@@ -4572,6 +4586,44 @@ impl Dataplane {
                 .runtime_congestion_stats
                 .fast_rewake_taken_from_core_lease
                 .saturating_add(1);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn process_packet_same_core_resume_events(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(event) = self.packet_same_core_resume_rx.try_recv() {
+            events.push(event);
+        }
+
+        for event in events {
+            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == event.vm_id) else {
+                continue;
+            };
+            if event.vcpu_id >= self.vms[vm_idx].control.num_vcpus() {
+                continue;
+            }
+            if !matches!(
+                self.vms[vm_idx].control.vcpu_state(event.vcpu_id),
+                VcpuState::Active(core_id) if core_id == event.core_id
+            ) {
+                continue;
+            }
+
+            let key = (event.vm_id, event.vcpu_id);
+            let from_core_lease = self
+                .packet_core_leases
+                .get(&key)
+                .is_some_and(|lease| lease.core_id == event.core_id);
+            self.last_active_core_by_vcpu
+                .insert((event.vm_id, event.vcpu_id), event.core_id);
+            self.finish_packet_rewake_success(
+                event.vm_id,
+                event.vcpu_id,
+                event.vcpu_id,
+                event.core_id,
+                from_core_lease,
+            );
         }
     }
 

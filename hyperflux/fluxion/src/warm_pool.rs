@@ -21,7 +21,7 @@ use hyperflux_vmm::vm::{Vm, VmConfig};
 use hyperflux_vmm::{AttachedDirState, ForcedPreemption, HostTscKHz, HostTscSource};
 use tracing::{debug, info, warn};
 
-use crate::managed_vm::{ExplicitWakeTrace, ManagedVm};
+use crate::managed_vm::{ExplicitWakeTrace, ManagedVm, PacketSameCoreResumeEvent};
 
 const PERSISTENT_THREAD_WAKE_RETRY_SLICE: Duration = Duration::from_micros(25);
 const PERSISTENT_THREAD_WAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,6 +104,7 @@ pub struct SharedVcpuState {
     pub packet_same_core_resume_taken: Arc<AtomicU64>,
     pub packet_same_core_resume_missed: Arc<AtomicU64>,
     pub packet_same_core_resume_enabled: bool,
+    pub packet_same_core_resume_tx: Option<std::sync::mpsc::Sender<PacketSameCoreResumeEvent>>,
     /// Host-side proof that this vCPU's owner thread is in the kFlux waiter.
     pub kflux_waiter_ready: Arc<AtomicBool>,
 }
@@ -361,6 +362,7 @@ fn persistent_vcpu_loop(
                 packet_same_core_resume_taken: s.packet_same_core_resume_taken.clone(),
                 packet_same_core_resume_missed: s.packet_same_core_resume_missed.clone(),
                 packet_same_core_resume_enabled: s.packet_same_core_resume_enabled,
+                packet_same_core_resume_tx: s.packet_same_core_resume_tx.clone(),
                 kflux_waiter_ready: s.kflux_waiter_ready.clone(),
             })
         };
@@ -397,6 +399,7 @@ fn persistent_vcpu_loop(
                     state.packet_same_core_resume_taken,
                     state.packet_same_core_resume_missed,
                     state.packet_same_core_resume_enabled,
+                    state.packet_same_core_resume_tx,
                     state.kflux_waiter_ready,
                     park_signal.clone(),
                 );
