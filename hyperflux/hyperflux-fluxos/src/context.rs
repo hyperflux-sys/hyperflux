@@ -45,6 +45,45 @@ pub unsafe extern "C" fn context_switch(_from: *mut ThreadContext, _to: *const T
     )
 }
 
+/// Saves the current context and jumps to `to` without reenabling local IRQs.
+/// Used for uThread-to-scheduler handoff, where the scheduler must repair
+/// stack ownership before forced-preempt delivery can observe the vCPU again.
+#[unsafe(naked)]
+pub unsafe extern "C" fn context_switch_noirq(
+    _from: *mut ThreadContext,
+    _to: *const ThreadContext,
+) {
+    core::arch::naked_asm!(
+        "mov [rdi + {rsp_offset}], rsp",
+        "mov [rdi + {rbx_offset}], rbx",
+        "mov [rdi + {rbp_offset}], rbp",
+        "mov [rdi + {r12_offset}], r12",
+        "mov [rdi + {r13_offset}], r13",
+        "mov [rdi + {r14_offset}], r14",
+        "mov [rdi + {r15_offset}], r15",
+        "lea rax, [rip + 2f]",
+        "mov [rdi + {rip_offset}], rax",
+        "mov rsp, [rsi + {rsp_offset}]",
+        "mov rbx, [rsi + {rbx_offset}]",
+        "mov rbp, [rsi + {rbp_offset}]",
+        "mov r12, [rsi + {r12_offset}]",
+        "mov r13, [rsi + {r13_offset}]",
+        "mov r14, [rsi + {r14_offset}]",
+        "mov r15, [rsi + {r15_offset}]",
+        "jmp [rsi + {rip_offset}]",
+        "2:",
+        "ret",
+        rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
+        rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
+        rbp_offset = const THREAD_CONTEXT_RBP_OFFSET,
+        r12_offset = const THREAD_CONTEXT_R12_OFFSET,
+        r13_offset = const THREAD_CONTEXT_R13_OFFSET,
+        r14_offset = const THREAD_CONTEXT_R14_OFFSET,
+        r15_offset = const THREAD_CONTEXT_R15_OFFSET,
+        rip_offset = const THREAD_CONTEXT_RIP_OFFSET,
+    )
+}
+
 #[unsafe(naked)]
 #[allow(dead_code)]
 pub unsafe extern "C" fn context_switch_initial(_to: *const ThreadContext) -> ! {
@@ -70,6 +109,7 @@ pub unsafe extern "C" fn context_switch_initial(_to: *const ThreadContext) -> ! 
 }
 
 #[unsafe(naked)]
+#[allow(dead_code)]
 pub unsafe extern "C" fn context_switch_nosave(_to: *const ThreadContext) -> ! {
     core::arch::naked_asm!(
         "mov rsp, [rdi + {rsp_offset}]",
@@ -80,6 +120,31 @@ pub unsafe extern "C" fn context_switch_nosave(_to: *const ThreadContext) -> ! {
         "mov r14, [rdi + {r14_offset}]",
         "mov r15, [rdi + {r15_offset}]",
         "sti",
+        "jmp [rdi + {rip_offset}]",
+        rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
+        rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,
+        rbp_offset = const THREAD_CONTEXT_RBP_OFFSET,
+        r12_offset = const THREAD_CONTEXT_R12_OFFSET,
+        r13_offset = const THREAD_CONTEXT_R13_OFFSET,
+        r14_offset = const THREAD_CONTEXT_R14_OFFSET,
+        r15_offset = const THREAD_CONTEXT_R15_OFFSET,
+        rip_offset = const THREAD_CONTEXT_RIP_OFFSET,
+    )
+}
+
+/// One-way jump to `to` without reenabling local IRQs.
+/// Used when the current uThread context must not be resumed, such as forced
+/// preempt completion and thread exit.
+#[unsafe(naked)]
+pub unsafe extern "C" fn context_switch_nosave_noirq(_to: *const ThreadContext) -> ! {
+    core::arch::naked_asm!(
+        "mov rsp, [rdi + {rsp_offset}]",
+        "mov rbx, [rdi + {rbx_offset}]",
+        "mov rbp, [rdi + {rbp_offset}]",
+        "mov r12, [rdi + {r12_offset}]",
+        "mov r13, [rdi + {r13_offset}]",
+        "mov r14, [rdi + {r14_offset}]",
+        "mov r15, [rdi + {r15_offset}]",
         "jmp [rdi + {rip_offset}]",
         rsp_offset = const THREAD_CONTEXT_RSP_OFFSET,
         rbx_offset = const THREAD_CONTEXT_RBX_OFFSET,

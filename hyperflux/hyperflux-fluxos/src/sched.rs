@@ -18,8 +18,10 @@ use hyperflux_common::{
 
 use crate::interrupts::init_interrupts;
 use crate::percpu::{
-    PerVcpu, exit_preempt_handler, forced_preempt_pending, get_percpu, init_percpu,
-    preempt_count_of, rdgsbase, reset_preempt_count, take_forced_preempt, this_vcpu_id,
+    PREEMPT_OWNER_SCHEDULER, PREEMPT_OWNER_SWITCHING_TO_SCHEDULER,
+    PREEMPT_OWNER_SWITCHING_TO_THREAD, PREEMPT_OWNER_THREAD, PerVcpu, exit_preempt_handler,
+    forced_preempt_pending, get_percpu, init_percpu, preempt_count_of, rdgsbase,
+    reset_preempt_count, take_forced_preempt, this_vcpu_id,
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::ensure_page_not_present;
@@ -37,8 +39,10 @@ use hyperflux_common::MAX_SUPPORTED_VCPUS;
 const RUN_QUEUE_CAPACITY: usize = 32;
 const RUNTIME_STACK_SIZE: usize = 64 * 1024;
 const ASYNC_SAVED_GPR_COUNT: u64 = 15;
-#[cfg(feature = "debug")]
+#[cfg(any(feature = "debug", feature = "stack-diag"))]
 const THREAD_REGISTRY_CAPACITY: usize = 8192;
+#[cfg(feature = "stack-diag")]
+const STACK_DIAG_RING_LEN: usize = 128;
 const DEAD_THREAD_QUARANTINE_LEN: usize = 8;
 const HLT_YIELD_NOTIFY_UNINIT: u8 = 0;
 const HLT_YIELD_NOTIFY_DISABLED: u8 = 1;
@@ -54,9 +58,70 @@ static RESIDENT_VCPUS: AtomicUsize = AtomicUsize::new(0);
 // Fatal-path stack ownership diagnostics. This registry is compiled only for
 // explicit diagnostic builds so normal benchmark runs do not pay its spawn/free
 // overhead.
-#[cfg(feature = "debug")]
+#[cfg(any(feature = "debug", feature = "stack-diag"))]
 static THREAD_REGISTRY: [AtomicPtr<Thread>; THREAD_REGISTRY_CAPACITY] =
     [const { AtomicPtr::new(ptr::null_mut()) }; THREAD_REGISTRY_CAPACITY];
+
+#[cfg(feature = "stack-diag")]
+#[derive(Clone, Copy)]
+struct StackDiagEvent {
+    seq: u64,
+    tsc: u64,
+    code: u16,
+    vcpu: u16,
+    thread_id: usize,
+    thread_ptr: usize,
+    rsp: u64,
+    stack_lo: u64,
+    stack_hi: u64,
+    state: u8,
+    resume: u8,
+    queued: u8,
+    handoff_busy: u8,
+    current_ptr: usize,
+    post_switch_ptr: usize,
+}
+
+#[cfg(feature = "stack-diag")]
+impl StackDiagEvent {
+    const fn empty() -> Self {
+        Self {
+            seq: 0,
+            tsc: 0,
+            code: 0,
+            vcpu: 0,
+            thread_id: 0,
+            thread_ptr: 0,
+            rsp: 0,
+            stack_lo: 0,
+            stack_hi: 0,
+            state: 0,
+            resume: 0,
+            queued: 0,
+            handoff_busy: 0,
+            current_ptr: 0,
+            post_switch_ptr: 0,
+        }
+    }
+}
+
+#[cfg(feature = "stack-diag")]
+struct StackDiagRing {
+    next: usize,
+    seq: u64,
+    events: [StackDiagEvent; STACK_DIAG_RING_LEN],
+}
+
+#[cfg(feature = "stack-diag")]
+impl StackDiagRing {
+    const fn new() -> Self {
+        Self {
+            next: 0,
+            seq: 0,
+            events: [StackDiagEvent::empty(); STACK_DIAG_RING_LEN],
+        }
+    }
+}
 
 struct SchedulerPreemptGuard;
 
@@ -814,6 +879,8 @@ pub struct Scheduler {
     dead_quarantine: [DeadThreadQuarantineEntry; DEAD_THREAD_QUARANTINE_LEN],
     dead_quarantine_next: usize,
     dead_quarantine_len: usize,
+    #[cfg(feature = "stack-diag")]
+    stack_diag: StackDiagRing,
 }
 
 impl Scheduler {
@@ -844,6 +911,8 @@ impl Scheduler {
             dead_quarantine: [DeadThreadQuarantineEntry::empty(); DEAD_THREAD_QUARANTINE_LEN],
             dead_quarantine_next: 0,
             dead_quarantine_len: 0,
+            #[cfg(feature = "stack-diag")]
+            stack_diag: StackDiagRing::new(),
         }
     }
 
@@ -909,6 +978,33 @@ impl Scheduler {
         if !self.runtime_stack_base.is_null() {
             self.init_runtime_stack_context(self.runtime_stack_base);
         }
+    }
+
+    #[inline(always)]
+    fn set_preempt_owner_state(state: u8) {
+        get_percpu()
+            .preempt_owner_state
+            .store(state, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn mark_preempt_owner_scheduler() {
+        Self::set_preempt_owner_state(PREEMPT_OWNER_SCHEDULER);
+    }
+
+    #[inline(always)]
+    fn mark_preempt_owner_switching_to_scheduler() {
+        Self::set_preempt_owner_state(PREEMPT_OWNER_SWITCHING_TO_SCHEDULER);
+    }
+
+    #[inline(always)]
+    fn mark_preempt_owner_switching_to_thread() {
+        Self::set_preempt_owner_state(PREEMPT_OWNER_SWITCHING_TO_THREAD);
+    }
+
+    #[inline(always)]
+    fn mark_preempt_owner_thread() {
+        Self::set_preempt_owner_state(PREEMPT_OWNER_THREAD);
     }
 
     fn note_thread_blocked(&self, thread: *mut Thread, reason: ThreadBlockReason) {
@@ -1682,7 +1778,7 @@ impl Scheduler {
         rsp >= lo && rsp <= hi
     }
 
-    #[cfg(feature = "debug")]
+    #[cfg(any(feature = "debug", feature = "stack-diag"))]
     fn register_thread_allocation(thread: *mut Thread) {
         for slot in THREAD_REGISTRY.iter() {
             let current = slot.load(Ordering::Acquire);
@@ -1703,11 +1799,11 @@ impl Scheduler {
         );
     }
 
-    #[cfg(not(feature = "debug"))]
+    #[cfg(not(any(feature = "debug", feature = "stack-diag")))]
     #[inline(always)]
     fn register_thread_allocation(_thread: *mut Thread) {}
 
-    #[cfg(feature = "debug")]
+    #[cfg(any(feature = "debug", feature = "stack-diag"))]
     fn unregister_thread_allocation(thread: *mut Thread) {
         for slot in THREAD_REGISTRY.iter() {
             if slot.load(Ordering::Acquire) == thread {
@@ -1722,7 +1818,7 @@ impl Scheduler {
         }
     }
 
-    #[cfg(not(feature = "debug"))]
+    #[cfg(not(any(feature = "debug", feature = "stack-diag")))]
     #[inline(always)]
     fn unregister_thread_allocation(_thread: *mut Thread) {}
 
@@ -1731,6 +1827,8 @@ impl Scheduler {
             return;
         }
 
+        #[cfg(feature = "stack-diag")]
+        self.record_stack_diag("release_dead", thread, Self::current_rsp());
         let _guard = SchedulerPreemptGuard::new();
         let percpu = get_percpu();
         unsafe {
@@ -1758,6 +1856,8 @@ impl Scheduler {
             return;
         }
 
+        #[cfg(feature = "stack-diag")]
+        self.record_stack_diag("quarantine_dead", thread, Self::current_rsp());
         let slot = self.dead_quarantine_next;
         if self.dead_quarantine_len == DEAD_THREAD_QUARANTINE_LEN {
             self.release_dead_thread(self.dead_quarantine[slot].thread);
@@ -1779,7 +1879,7 @@ impl Scheduler {
         self.dead_quarantine_len = 0;
     }
 
-    #[cfg(feature = "debug")]
+    #[cfg(any(feature = "debug", feature = "stack-diag"))]
     fn registered_thread_for_rsp(rsp: u64) -> *mut Thread {
         for slot in THREAD_REGISTRY.iter() {
             let thread = slot.load(Ordering::Acquire);
@@ -1790,7 +1890,7 @@ impl Scheduler {
         ptr::null_mut()
     }
 
-    #[cfg(feature = "debug")]
+    #[cfg(any(feature = "debug", feature = "stack-diag"))]
     fn print_thread_runtime_owners(thread: *mut Thread) {
         for vcpu_id in 0..num_configured_vcpus().min(MAX_SUPPORTED_VCPUS) {
             let percpu = SCHEDULERS[vcpu_id].load(Ordering::SeqCst);
@@ -1839,11 +1939,162 @@ impl Scheduler {
         rsp >= lo && rsp <= hi
     }
 
-    fn assert_current_stack_matches_thread(&self, thread: *mut Thread, reason: &str) {
+    #[cfg(feature = "stack-diag")]
+    fn stack_diag_code(reason: &str) -> u16 {
+        match reason {
+            "park_current" => 1,
+            "yield_current" => 2,
+            "thread_exit" => 3,
+            "fatal" => 4,
+            "switch_to" => 5,
+            "switch_return" => 6,
+            "deferred_preempt_noncurrent" => 7,
+            "deferred_preempt_scheduler_stack" => 8,
+            "quarantine_dead" => 9,
+            "release_dead" => 10,
+            _ => 0,
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn record_stack_diag(&mut self, reason: &str, thread: *mut Thread, rsp: u64) {
+        let idx = self.stack_diag.next % STACK_DIAG_RING_LEN;
+        self.stack_diag.next = (idx + 1) % STACK_DIAG_RING_LEN;
+        self.stack_diag.seq = self.stack_diag.seq.wrapping_add(1);
+
+        let (thread_id, stack_lo, stack_hi, state, resume, queued, handoff_busy) =
+            if thread.is_null() {
+                (usize::MAX, 0, 0, 0xff, 0xff, 0xff, 0xff)
+            } else {
+                unsafe {
+                    let (lo, hi) = Self::stack_bounds(thread);
+                    (
+                        (*thread).id,
+                        lo,
+                        hi,
+                        (*thread).state.load(Ordering::Acquire),
+                        (*thread).resume_kind as u8,
+                        (*thread).queued.load(Ordering::Acquire) as u8,
+                        (*thread).handoff_busy.load(Ordering::Acquire) as u8,
+                    )
+                }
+            };
+
+        self.stack_diag.events[idx] = StackDiagEvent {
+            seq: self.stack_diag.seq,
+            tsc: read_tsc(),
+            code: Self::stack_diag_code(reason),
+            vcpu: self.vcpu_id as u16,
+            thread_id,
+            thread_ptr: thread as usize,
+            rsp,
+            stack_lo,
+            stack_hi,
+            state,
+            resume,
+            queued,
+            handoff_busy,
+            current_ptr: self.current as usize,
+            post_switch_ptr: self.post_switch_current as usize,
+        };
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn dump_stack_diag(&self) {
+        crate::serial_println!(
+            "STACK_DIAG: dump vcpu={} next={} seq={}",
+            self.vcpu_id,
+            self.stack_diag.next,
+            self.stack_diag.seq
+        );
+        let start = self.stack_diag.next;
+        for offset in 0..STACK_DIAG_RING_LEN {
+            let idx = (start + offset) % STACK_DIAG_RING_LEN;
+            let ev = self.stack_diag.events[idx];
+            if ev.seq == 0 {
+                continue;
+            }
+            crate::serial_println!(
+                "STACK_DIAG: seq={} tsc={} code={} vcpu={} thread={} ptr={:#x} rsp={:#x} stack=[{:#x},{:#x}] state={} resume={} queued={} handoff={} current={:#x} post={:#x}",
+                ev.seq,
+                ev.tsc,
+                ev.code,
+                ev.vcpu,
+                ev.thread_id,
+                ev.thread_ptr,
+                ev.rsp,
+                ev.stack_lo,
+                ev.stack_hi,
+                ev.state,
+                ev.resume,
+                ev.queued,
+                ev.handoff_busy,
+                ev.current_ptr,
+                ev.post_switch_ptr
+            );
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn dump_stack_owner_candidate(label: &str, vcpu: usize, thread: *mut Thread, rsp: u64) {
+        if thread.is_null() || !Self::rsp_in_thread_stack(thread, rsp) {
+            return;
+        }
+        unsafe {
+            let (lo, hi) = Self::stack_bounds(thread);
+            crate::serial_println!(
+                "STACK_DIAG: owner_candidate label={} vcpu={} thread={} ptr={:#x} stack=[{:#x},{:#x}] state={:?} resume={:?} queued={} handoff={} home_vcpu={} placement={:?}",
+                label,
+                vcpu,
+                (*thread).id,
+                thread as usize,
+                lo,
+                hi,
+                (*thread).state(),
+                (*thread).resume_kind,
+                (*thread).queued.load(Ordering::Acquire),
+                (*thread).handoff_busy.load(Ordering::Acquire),
+                (*thread).home_vcpu_hint.load(Ordering::Acquire),
+                (*thread).placement()
+            );
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn dump_stack_owner_candidates(rsp: u64) {
+        for (vcpu, slot) in SCHEDULERS.iter().enumerate() {
+            let percpu = slot.load(Ordering::Acquire);
+            if percpu.is_null() {
+                continue;
+            }
+            let sched = unsafe { &(*percpu).scheduler };
+            Self::dump_stack_owner_candidate("current", vcpu, sched.current, rsp);
+            Self::dump_stack_owner_candidate(
+                "post_switch_current",
+                vcpu,
+                sched.post_switch_current,
+                rsp,
+            );
+            for idx in 0..DEAD_THREAD_QUARANTINE_LEN {
+                Self::dump_stack_owner_candidate(
+                    "dead_quarantine",
+                    vcpu,
+                    sched.dead_quarantine[idx].thread,
+                    rsp,
+                );
+            }
+        }
+    }
+
+    fn assert_current_stack_matches_thread(&mut self, thread: *mut Thread, reason: &str) {
         let rsp = Self::current_rsp();
+        #[cfg(feature = "stack-diag")]
+        self.record_stack_diag(reason, thread, rsp);
         if Self::rsp_in_thread_stack(thread, rsp) {
             return;
         }
+        #[cfg(feature = "stack-diag")]
+        self.record_stack_diag("fatal", thread, rsp);
 
         let (stack_lo, stack_hi) = Self::stack_bounds(thread);
         let runtime_lo = self.runtime_stack_base as u64;
@@ -1862,7 +2113,7 @@ impl Scheduler {
                 (*thread).state()
             );
         }
-        #[cfg(feature = "debug")]
+        #[cfg(any(feature = "debug", feature = "stack-diag"))]
         {
             let owner = Self::registered_thread_for_rsp(rsp);
             if !owner.is_null() {
@@ -1886,7 +2137,12 @@ impl Scheduler {
                 crate::serial_println!("FATAL: rsp does not belong to any registered thread stack");
             }
         }
-        #[cfg(not(feature = "debug"))]
+        #[cfg(feature = "stack-diag")]
+        {
+            self.dump_stack_diag();
+            Self::dump_stack_owner_candidates(rsp);
+        }
+        #[cfg(not(any(feature = "debug", feature = "stack-diag")))]
         {
             crate::serial_println!(
                 "FATAL: stack-owner registry disabled; rebuild FluxOS with --features debug for owner details"
@@ -2258,13 +2514,14 @@ impl Scheduler {
             }
         }
 
+        Self::mark_preempt_owner_switching_to_scheduler();
         self.post_switch_current = current;
         self.current = ptr::null_mut();
 
         unsafe {
             let from = &mut (*current).context as *mut ThreadContext;
             let to = &self.scheduler_context as *const ThreadContext;
-            crate::context::context_switch(from, to);
+            crate::context::context_switch_noirq(from, to);
         }
 
         unsafe {
@@ -2331,9 +2588,12 @@ impl Scheduler {
                 }
 
                 self.current = next;
+                Self::mark_preempt_owner_switching_to_thread();
                 self.write_status_fast(ControlStatus::Running);
                 self.advance_runtime_yield_generation();
                 self.publish_runtime_yield_running_generation(read_tsc());
+                #[cfg(feature = "stack-diag")]
+                self.record_stack_diag("switch_to", next, Self::current_rsp());
 
                 let resumed_from_async_interrupt =
                     unsafe { (*next).resume_kind == ThreadResumeKind::AsyncInterrupt };
@@ -2343,6 +2603,7 @@ impl Scheduler {
                         ThreadResumeKind::Cooperative => {
                             let from = &mut self.scheduler_context as *mut ThreadContext;
                             let to = &(*next).context as *const ThreadContext;
+                            Self::mark_preempt_owner_thread();
                             crate::context::context_switch(from, to);
                         }
                         ThreadResumeKind::AsyncInterrupt => {
@@ -2350,6 +2611,7 @@ impl Scheduler {
                             let from = &mut self.scheduler_context as *mut ThreadContext;
                             let to =
                                 &(*next).async_context as *const crate::thread::AsyncThreadContext;
+                            Self::mark_preempt_owner_thread();
                             crate::context::context_switch_to_async(from, to);
                         }
                     }
@@ -2363,6 +2625,17 @@ impl Scheduler {
                 // still-running generation.
                 self.advance_runtime_yield_generation();
                 self.publish_runtime_yield_idle_generation();
+                #[cfg(feature = "stack-diag")]
+                {
+                    let owner = if !self.post_switch_current.is_null() {
+                        self.post_switch_current
+                    } else if !self.current.is_null() {
+                        self.current
+                    } else {
+                        ptr::null_mut()
+                    };
+                    self.record_stack_diag("switch_return", owner, Self::current_rsp());
+                }
 
                 // Keep the handoff owner visible until local state accounting
                 // is complete. Remote unparks treat current/post-switch threads
@@ -2391,6 +2664,7 @@ impl Scheduler {
                     if self.current == current {
                         self.current = ptr::null_mut();
                     }
+                    Self::mark_preempt_owner_scheduler();
                     unsafe {
                         match state {
                             ThreadState::Dead => {
@@ -2448,6 +2722,7 @@ impl Scheduler {
                                         .is_err()
                                     {
                                         Self::finish_thread_handoff(current);
+                                        crate::interrupts::local_irq_enable();
                                         continue;
                                     }
                                     (*current).park_timed_out.store(false, Ordering::Release);
@@ -2465,6 +2740,9 @@ impl Scheduler {
                         }
                     }
                 }
+
+                Self::mark_preempt_owner_scheduler();
+                crate::interrupts::local_irq_enable();
 
                 let parked_batch = self.steal_parked_batch();
                 if !parked_batch.is_empty() {
@@ -2577,6 +2855,7 @@ impl Scheduler {
             unsafe {
                 (*current).set_state(ThreadState::Ready);
             }
+            Self::mark_preempt_owner_switching_to_scheduler();
             self.post_switch_current = current;
             self.post_switch_defer_ready = defer_behind_ready;
             self.current = ptr::null_mut();
@@ -2584,12 +2863,17 @@ impl Scheduler {
             unsafe {
                 let from = &mut (*current).context as *mut ThreadContext;
                 let to = &self.scheduler_context as *const ThreadContext;
-                crate::context::context_switch(from, to);
+                crate::context::context_switch_noirq(from, to);
             }
             return;
         }
 
-        self.enter_scheduler_from_boot(true);
+        // A guest-thread yield must have a coherent current thread. If a
+        // scheduler-owned path reaches here, switching through boot_context can
+        // jump back to a stale boot stack. Treat it as an already-scheduled
+        // boundary and leave interrupt delivery enabled for the scheduler.
+        Self::mark_preempt_owner_scheduler();
+        crate::interrupts::local_irq_enable();
     }
 
     pub fn yield_current(&mut self) {
@@ -2636,6 +2920,9 @@ pub fn init_scheduler(vcpu_id: usize) {
         reset_preempt_count(percpu);
         percpu.preempt_pending.store(false, Ordering::Release);
         percpu
+            .preempt_owner_state
+            .store(PREEMPT_OWNER_SCHEDULER, Ordering::Release);
+        percpu
             .preempt_handler_active
             .store(false, Ordering::Release);
     } else {
@@ -2647,6 +2934,9 @@ pub fn init_scheduler(vcpu_id: usize) {
             percpu.thread_count = 0;
             reset_preempt_count(percpu);
             percpu.preempt_pending.store(false, Ordering::Release);
+            percpu
+                .preempt_owner_state
+                .store(PREEMPT_OWNER_SCHEDULER, Ordering::Release);
             percpu
                 .preempt_handler_active
                 .store(false, Ordering::Release);
@@ -2910,13 +3200,14 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
         (*thread).resume_kind = ThreadResumeKind::AsyncInterrupt;
         (*thread).set_state(ThreadState::Ready);
     }
+    Scheduler::mark_preempt_owner_switching_to_scheduler();
     sched.post_switch_current = thread;
     sched.current = ptr::null_mut();
     let _ = take_forced_preempt();
     exit_preempt_handler();
     let to = &sched.scheduler_context as *const ThreadContext;
     unsafe {
-        crate::context::context_switch_nosave(to);
+        crate::context::context_switch_nosave_noirq(to);
         #[allow(unreachable_code)]
         core::hint::unreachable_unchecked();
     }
@@ -2926,6 +3217,12 @@ pub fn service_deferred_forced_preempt() {
     crate::interrupts::local_irq_disable();
     let percpu = get_percpu();
     if preempt_count_of(percpu) != 0 || !forced_preempt_pending() {
+        crate::interrupts::local_irq_enable();
+        return;
+    }
+
+    if percpu.preempt_owner_state.load(Ordering::Acquire) != PREEMPT_OWNER_THREAD {
+        let _ = take_forced_preempt();
         crate::interrupts::local_irq_enable();
         return;
     }
@@ -2941,6 +3238,10 @@ pub fn service_deferred_forced_preempt() {
         let rsp = Scheduler::current_rsp();
         if percpu.scheduler.rsp_in_runtime_stack(rsp) {
             let _ = take_forced_preempt();
+            #[cfg(feature = "stack-diag")]
+            percpu
+                .scheduler
+                .record_stack_diag("deferred_preempt_scheduler_stack", current, rsp);
             unsafe {
                 crate::serial_println!(
                     "WARN: ignored deferred forced-preempt on scheduler stack vcpu={} thread={} rsp={:#x}",
@@ -2960,6 +3261,10 @@ pub fn service_deferred_forced_preempt() {
         // thread context. Fluxion can re-request preemption on the next stale
         // generation if the vCPU is still running.
         let _ = take_forced_preempt();
+        #[cfg(feature = "stack-diag")]
+        percpu
+            .scheduler
+            .record_stack_diag("deferred_preempt_noncurrent", current, rsp);
         unsafe {
             crate::serial_println!(
                 "WARN: ignored deferred forced-preempt on non-current stack vcpu={} thread={} rsp={:#x}",
@@ -3569,12 +3874,13 @@ unsafe fn mark_current_thread_dead() {
             JoinState::mark_done((*current).join_state);
             (*current).set_state(ThreadState::Dead);
         }
+        Scheduler::mark_preempt_owner_switching_to_scheduler();
         sched.post_switch_current = current;
         sched.current = ptr::null_mut();
 
         unsafe {
             let to = &sched.scheduler_context as *const ThreadContext;
-            crate::context::context_switch_nosave(to);
+            crate::context::context_switch_nosave_noirq(to);
         }
     }
 

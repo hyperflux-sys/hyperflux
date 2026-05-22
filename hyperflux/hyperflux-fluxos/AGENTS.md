@@ -165,12 +165,16 @@ See `hyperflux-common/AGENTS.md` for the queue-group ABI details.
 
 Context primitives in `context.rs`:
 - `context_switch(from, to)`: Saves callee-saved registers to `from`, restores from `to`. Two-way: returns when someone switches back.
+- `context_switch_noirq(from, to)`: Same save/restore shape as `context_switch`, but leaves local IRQs disabled. Use this for uThread-to-scheduler handoff so forced-preempt delivery cannot observe half-repaired stack ownership.
 - `context_switch_initial(to)`: One-way jump to `to`'s saved context. Never returns.
 - `context_switch_nosave(to)`: Restores context from `to` without saving current state. Used for returning to the scheduler.
+- `context_switch_nosave_noirq(to)`: One-way scheduler/runtime-stack jump that leaves local IRQs disabled. Used for forced-preempt completion and thread exit.
 - `context_switch_to_async(from, to)`: Saves the scheduler continuation and resumes an interrupt-preempted thread via `iretq`.
 - `restore_async_context(to)`: Restores an async trap frame and returns to the interrupted instruction stream.
 
 Thread entry: `thread_entry_wrapper` reads the entry function pointer from r12 (set during spawn), calls it, then calls `mark_current_thread_dead()`.
+
+Forced-preempt delivery is additionally gated by per-vCPU preempt ownership (`Scheduler`, `Thread`, `SwitchingToScheduler`, `SwitchingToThread`). The interrupt entry path may async-save only in the coherent `Thread` state with the interrupted frame on the current thread stack; scheduler and handoff windows drop the request and rely on Fluxion to retry if the generation is still stale.
 
 ## Control Plane
 

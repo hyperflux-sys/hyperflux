@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use hyperflux_common::{FORCED_PREEMPT_VECTOR, PAGE_SIZE};
 
-use crate::percpu::PerVcpu;
+use crate::percpu::{PREEMPT_OWNER_THREAD, PerVcpu};
 use crate::sched::{Scheduler, complete_forced_preempt};
 use crate::thread::{AsyncThreadContext, Thread};
 
@@ -16,6 +16,7 @@ const CURRENT_THREAD_OFFSET: usize =
 const PREEMPT_COUNT_OFFSET: usize = offset_of!(PerVcpu, preempt_count);
 const PREEMPT_PENDING_OFFSET: usize = offset_of!(PerVcpu, preempt_pending);
 const PREEMPT_HANDLER_ACTIVE_OFFSET: usize = offset_of!(PerVcpu, preempt_handler_active);
+const PREEMPT_OWNER_STATE_OFFSET: usize = offset_of!(PerVcpu, preempt_owner_state);
 const THREAD_ASYNC_STACK_PTR_OFFSET: usize =
     offset_of!(Thread, async_context) + offset_of!(AsyncThreadContext, stack_ptr);
 const THREAD_ASYNC_FXSAVE_OFFSET: usize =
@@ -167,22 +168,24 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         "cld",
         "mov rax, gs:[{current_thread}]",
         "test rax, rax",
-        "jz 2f",
+        "jz 3f",
+        "cmp byte ptr gs:[{owner_state}], {owner_thread}",
+        "jne 3f",
         "cmp byte ptr gs:[{handler_active}], 0",
-        "jne 2f",
+        "jne 4f",
         "cmp dword ptr gs:[{preempt_count}], 0",
-        "jne 2f",
+        "jne 4f",
         "mov rbx, [rax + {stack_base}]",
         "test rbx, rbx",
-        "jz 2f",
+        "jz 3f",
         "mov rcx, [rax + {stack_size}]",
         "add rcx, rbx",
         "add rbx, {guard_size}",
         "cmp rsp, rbx",
-        "jb 2f",
+        "jb 3f",
         "lea rdx, [rsp + {async_frame_bytes}]",
         "cmp rdx, rcx",
-        "ja 2f",
+        "ja 3f",
         "mov byte ptr gs:[{handler_active}], 1",
         "mov byte ptr gs:[{preempt_pending}], 0",
         "fxsave64 [rax + {fxsave}]",
@@ -190,8 +193,12 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         "mov rdi, rax",
         "call {dispatch}",
         "ud2",
-        "2:",
+        "4:",
         "mov byte ptr gs:[{preempt_pending}], 1",
+        "jmp 5f",
+        "3:",
+        "mov byte ptr gs:[{preempt_pending}], 0",
+        "5:",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -212,6 +219,8 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         preempt_count = const PREEMPT_COUNT_OFFSET,
         preempt_pending = const PREEMPT_PENDING_OFFSET,
         handler_active = const PREEMPT_HANDLER_ACTIVE_OFFSET,
+        owner_state = const PREEMPT_OWNER_STATE_OFFSET,
+        owner_thread = const PREEMPT_OWNER_THREAD,
         stack_ptr = const THREAD_ASYNC_STACK_PTR_OFFSET,
         fxsave = const THREAD_ASYNC_FXSAVE_OFFSET,
         stack_base = const THREAD_STACK_BASE_OFFSET,
@@ -220,4 +229,92 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         async_frame_bytes = const ASYNC_INTERRUPT_FRAME_BYTES,
         dispatch = sym complete_forced_preempt,
     )
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForcedPreemptEntryAction {
+    Save,
+    Defer,
+    Drop,
+}
+
+#[cfg(test)]
+fn forced_preempt_entry_action(
+    current_present: bool,
+    owner_state: u8,
+    handler_active: bool,
+    preempt_count: u32,
+    stack_base_present: bool,
+    interrupted_frame_on_current_stack: bool,
+) -> ForcedPreemptEntryAction {
+    if !current_present || owner_state != PREEMPT_OWNER_THREAD {
+        return ForcedPreemptEntryAction::Drop;
+    }
+    if handler_active || preempt_count != 0 {
+        return ForcedPreemptEntryAction::Defer;
+    }
+    if !stack_base_present || !interrupted_frame_on_current_stack {
+        return ForcedPreemptEntryAction::Drop;
+    }
+    ForcedPreemptEntryAction::Save
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::percpu::{
+        PREEMPT_OWNER_SCHEDULER, PREEMPT_OWNER_SWITCHING_TO_SCHEDULER,
+        PREEMPT_OWNER_SWITCHING_TO_THREAD,
+    };
+
+    #[test]
+    fn forced_preempt_saves_only_for_running_thread_stack() {
+        assert_eq!(
+            forced_preempt_entry_action(true, PREEMPT_OWNER_THREAD, false, 0, true, true),
+            ForcedPreemptEntryAction::Save
+        );
+    }
+
+    #[test]
+    fn forced_preempt_drops_scheduler_and_handoff_windows() {
+        for owner in [
+            PREEMPT_OWNER_SCHEDULER,
+            PREEMPT_OWNER_SWITCHING_TO_SCHEDULER,
+            PREEMPT_OWNER_SWITCHING_TO_THREAD,
+        ] {
+            assert_eq!(
+                forced_preempt_entry_action(true, owner, false, 0, true, true),
+                ForcedPreemptEntryAction::Drop
+            );
+        }
+        assert_eq!(
+            forced_preempt_entry_action(false, PREEMPT_OWNER_THREAD, false, 0, true, true),
+            ForcedPreemptEntryAction::Drop
+        );
+    }
+
+    #[test]
+    fn forced_preempt_defers_only_for_coherent_preempt_disabled_thread() {
+        assert_eq!(
+            forced_preempt_entry_action(true, PREEMPT_OWNER_THREAD, false, 1, true, true),
+            ForcedPreemptEntryAction::Defer
+        );
+        assert_eq!(
+            forced_preempt_entry_action(true, PREEMPT_OWNER_THREAD, true, 0, true, true),
+            ForcedPreemptEntryAction::Defer
+        );
+    }
+
+    #[test]
+    fn forced_preempt_drops_non_thread_stack_instead_of_poisoning_next_thread() {
+        assert_eq!(
+            forced_preempt_entry_action(true, PREEMPT_OWNER_THREAD, false, 0, true, false),
+            ForcedPreemptEntryAction::Drop
+        );
+        assert_eq!(
+            forced_preempt_entry_action(true, PREEMPT_OWNER_THREAD, false, 0, false, true),
+            ForcedPreemptEntryAction::Drop
+        );
+    }
 }

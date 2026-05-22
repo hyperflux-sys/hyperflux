@@ -3,7 +3,7 @@ use core::arch::asm;
 use core::mem::offset_of;
 use core::mem::{align_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use hyperflux_common::{PAGE_SIZE, VcpuControlBlock};
 
@@ -16,6 +16,11 @@ use crate::thread::{JoinState, Thread};
 #[cfg(not(test))]
 const PREEMPT_COUNT_OFFSET: usize = offset_of!(PerVcpu, preempt_count);
 
+pub(crate) const PREEMPT_OWNER_SCHEDULER: u8 = 0;
+pub(crate) const PREEMPT_OWNER_THREAD: u8 = 1;
+pub(crate) const PREEMPT_OWNER_SWITCHING_TO_SCHEDULER: u8 = 2;
+pub(crate) const PREEMPT_OWNER_SWITCHING_TO_THREAD: u8 = 3;
+
 #[repr(C)]
 pub struct PerVcpu {
     pub(crate) vcpu_id: usize,
@@ -27,6 +32,7 @@ pub struct PerVcpu {
     pub(crate) preempt_count: u32,
     pub(crate) preempt_pending: AtomicBool,
     pub(crate) preempt_handler_active: AtomicBool,
+    pub(crate) preempt_owner_state: AtomicU8,
     #[cfg(feature = "alloc-slab")]
     pub(crate) heap_tcache_locals: [TcacheLocal<usize>; crate::slab::NUM_SIZE_CLASSES],
     pub(crate) join_state_tcache_local: TcacheLocal<JoinState>,
@@ -46,6 +52,7 @@ impl PerVcpu {
             preempt_count: 0,
             preempt_pending: AtomicBool::new(false),
             preempt_handler_active: AtomicBool::new(false),
+            preempt_owner_state: AtomicU8::new(PREEMPT_OWNER_SCHEDULER),
             #[cfg(feature = "alloc-slab")]
             heap_tcache_locals: [const { TcacheLocal::new() }; crate::slab::NUM_SIZE_CLASSES],
             join_state_tcache_local: TcacheLocal::new(),
