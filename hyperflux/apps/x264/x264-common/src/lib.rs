@@ -9,6 +9,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 use alloc::vec;
 use core::str;
@@ -226,7 +228,7 @@ impl EncodeStats {
         self.sad = self.sad.saturating_add(other.sad);
         self.satd = self.satd.saturating_add(other.satd);
         self.encoded_bits = self.encoded_bits.saturating_add(other.encoded_bits);
-        self.encoded_bytes = (self.encoded_bits + 7) / 8;
+        self.encoded_bytes = self.encoded_bits.div_ceil(8);
         self.checksum = mix64(self.checksum ^ other.checksum);
     }
 }
@@ -384,7 +386,7 @@ where
     let mut yielded_at = 0u64;
     for frame_idx in first_frame..last_frame {
         generate_luma(&mut src, width, height, frame_idx as u32, req.seed);
-        let intra = frame_idx == 0 || frame_idx as u32 % KEYINT == 0;
+        let intra = frame_idx == 0 || (frame_idx as u32).is_multiple_of(KEYINT);
         encode_frame(
             req,
             frame_idx as u32,
@@ -400,7 +402,7 @@ where
         core::mem::swap(&mut prev, &mut recon);
         stats.frames = stats.frames.saturating_add(1);
     }
-    stats.encoded_bytes = (stats.encoded_bits + 7) / 8;
+    stats.encoded_bytes = stats.encoded_bits.div_ceil(8);
     stats
 }
 
@@ -420,6 +422,7 @@ pub fn partition_bounds(total: usize, workers: usize, worker_id: usize) -> (usiz
     (start, end)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_frame<F>(
     req: EncodeRequest,
     frame_idx: u32,
@@ -458,6 +461,7 @@ fn encode_frame<F>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_macroblock(
     req: EncodeRequest,
     frame_idx: u32,
@@ -604,6 +608,7 @@ fn search_inter_16x16(
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inter_cost(
     src: &[u8],
     prev: &[u8],
@@ -718,7 +723,7 @@ fn fill_intra_prediction(
                 _ => {
                     let a = top[col] as u16;
                     let b = left[row] as u16;
-                    ((a + b + 1) / 2) as u8
+                    (a + b).div_ceil(2) as u8
                 }
             };
         }
@@ -733,6 +738,7 @@ struct BlockStats {
     checksum: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_luma_4x4(
     src: &[u8],
     recon: &mut [u8],
@@ -990,7 +996,7 @@ fn normalize_dimension(v: u16) -> u16 {
 }
 
 fn qstep_from_qp(qp: u8) -> i32 {
-    let base = [10, 11, 13, 14, 16, 18][(qp % 6) as usize] as i32;
+    let base = [10, 11, 13, 14, 16, 18][(qp % 6) as usize];
     let shift = (qp / 6).min(8);
     base << shift
 }

@@ -5,6 +5,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=../lib/cpu-affinity.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[fc-x264]"
 FIRECRACKER_PID=""
@@ -55,6 +58,9 @@ FC_CORES="${FC_CORES:-0-7}"
 FC_VCPU_CORES="${FC_VCPU_CORES:-}"
 FC_SERVICE_CORES="${FC_SERVICE_CORES:-}"
 FC_BOOT_TIMEOUT_SECONDS="${FC_BOOT_TIMEOUT_SECONDS:-60}"
+FC_READY_FILE="${FC_READY_FILE:-}"
+FC_START_FILE="${FC_START_FILE:-}"
+FC_START_TIMEOUT_SECONDS="${FC_START_TIMEOUT_SECONDS:-120}"
 FC_REBUILD_ROOTFS="${FC_REBUILD_ROOTFS:-1}"
 GUEST_SERVER_CPUS="${GUEST_SERVER_CPUS:-0-7}"
 
@@ -70,7 +76,7 @@ SEARCH_RANGE="${SEARCH_RANGE:-16}"
 SEED="${SEED:-1}"
 WORKERS="${WORKERS:-${FC_VCPUS}}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-4096}"
-DRIVER_AFFINITY_CORES="${DRIVER_AFFINITY_CORES:-}"
+DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${FC_VCPU_CORES:-${FC_CORES}}")"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}"
 
@@ -81,6 +87,7 @@ require_cmd() {
 tcp_open() {
   local host="$1"
   local port="$2"
+  # shellcheck disable=SC2016
   timeout 0.2 bash -c 'exec 3<>"/dev/tcp/${1}/${2}"' _ "${host}" "${port}" >/dev/null 2>&1
 }
 
@@ -100,6 +107,37 @@ wait_for_tcp() {
     sleep 0.05
   done
   return 1
+}
+
+signal_ready_and_wait_for_start() {
+  if [[ -n "${FC_READY_FILE}" ]]; then
+    mkdir -p "$(dirname "${FC_READY_FILE}")"
+    {
+      printf 'ready_at_epoch=%s\n' "$(date +%s)"
+      printf 'firecracker_pid=%s\n' "${FIRECRACKER_PID}"
+      printf 'driver_addr=%s\n' "${DRIVER_ADDR}"
+    } >"${FC_READY_FILE}"
+    note "wrote ready barrier ${FC_READY_FILE}"
+  fi
+
+  if [[ -z "${FC_START_FILE}" ]]; then
+    return 0
+  fi
+
+  note "waiting for start barrier ${FC_START_FILE}"
+  local deadline=$((SECONDS + FC_START_TIMEOUT_SECONDS))
+  while (( SECONDS < deadline )); do
+    if [[ -e "${FC_START_FILE}" ]]; then
+      return 0
+    fi
+    if [[ -n "${FIRECRACKER_PID}" ]] && ! kill -0 "${FIRECRACKER_PID}" >/dev/null 2>&1; then
+      sed 's/^/[firecracker-serial] /' "${SERIAL_LOG}" >&2 || true
+      sed 's/^/[firecracker-stderr] /' "${FIRECRACKER_STDERR}" >&2 || true
+      die "Firecracker exited before start barrier"
+    fi
+    sleep 0.05
+  done
+  die "timed out waiting for start barrier ${FC_START_FILE}"
 }
 
 expand_cpu_list() {
@@ -187,6 +225,9 @@ write_run_env() {
     printf 'firecracker_cores=%s\n' "${FC_CORES}"
     printf 'firecracker_vcpu_cores=%s\n' "${FC_VCPU_CORES:-disabled}"
     printf 'firecracker_service_cores=%s\n' "${FC_SERVICE_CORES:-disabled}"
+    printf 'firecracker_ready_file=%s\n' "${FC_READY_FILE:-disabled}"
+    printf 'firecracker_start_file=%s\n' "${FC_START_FILE:-disabled}"
+    printf 'firecracker_start_timeout_seconds=%s\n' "${FC_START_TIMEOUT_SECONDS}"
     printf 'guest_server_cpus=%s\n' "${GUEST_SERVER_CPUS}"
     printf 'driver_affinity_cores=%s\n' "${DRIVER_AFFINITY_CORES:-disabled}"
     printf 'tap_name=%s\n' "${TAP_NAME}"
@@ -295,6 +336,8 @@ wait_for_tcp "${GUEST_IP}" "${PORT}" || {
   sed 's/^/[firecracker-stderr] /' "${FIRECRACKER_STDERR}" >&2 || true
   die "timed out waiting for x264 at ${DRIVER_ADDR}"
 }
+
+signal_ready_and_wait_for_start
 
 note "running closed-loop driver duration=${DURATION}s connections=${CONNECTIONS}"
 driver_cmd=(

@@ -1040,6 +1040,7 @@ fn load_context(snapshot_dir: &Path) -> DeriverContext {
 /// - `memcached_lc` emits `memcached_lc`.
 /// - `webserver_lc` uses wrk2 aggregate histograms and emits no per-request workload metrics.
 /// - `tpch_continuous` emits `q1`, `q6`, …
+/// - `x264_be` emits `x264_be`.
 /// - `adversarial_donor` emits no workload metrics.
 fn workload_kind_target_prefixes(kind: &str) -> Vec<String> {
     match kind {
@@ -1047,6 +1048,7 @@ fn workload_kind_target_prefixes(kind: &str) -> Vec<String> {
         "memcached_lc" => vec!["memcached_lc".into()],
         "webserver_lc" => Vec::new(),
         "tpch_continuous" => vec!["q".into()],
+        "x264_be" => vec!["x264_be".into()],
         _ => Vec::new(),
     }
 }

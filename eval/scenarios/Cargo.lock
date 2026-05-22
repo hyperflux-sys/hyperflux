@@ -226,6 +226,7 @@ dependencies = [
  "eval-memcached",
  "eval-snapshots",
  "eval-webserver",
+ "eval-x264",
  "fluxion",
  "hyperflux-common",
  "hyperflux-vmm",
@@ -235,6 +236,7 @@ dependencies = [
  "toml",
  "tpch-dataset-gen",
  "webserver-common",
+ "x264-common",
 ]
 
 [[package]]
@@ -251,6 +253,13 @@ name = "eval-webserver"
 version = "0.1.0"
 dependencies = [
  "webserver-common",
+]
+
+[[package]]
+name = "eval-x264"
+version = "0.1.0"
+dependencies = [
+ "x264-common",
 ]
 
 [[package]]
@@ -1118,6 +1127,10 @@ dependencies = [
  "unicode-xid",
  "wasmparser",
 ]
+
+[[package]]
+name = "x264-common"
+version = "0.1.0"
 
 [[package]]
 name = "zmij"

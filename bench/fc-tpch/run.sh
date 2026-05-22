@@ -5,6 +5,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=../lib/cpu-affinity.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[fc-tpch]"
 FIRECRACKER_PID=""
@@ -66,7 +69,7 @@ RATE_RPS="${RATE_RPS:-100}"
 DURATION="${DURATION:-10}"
 CONNECTIONS="${CONNECTIONS:-4}"
 SEED="${SEED:-1}"
-DRIVER_AFFINITY_CORES="${DRIVER_AFFINITY_CORES:-}"
+DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${FC_VCPU_CORES:-${FC_CORES}}")"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}"
 
@@ -77,6 +80,7 @@ require_cmd() {
 tcp_open() {
   local host="$1"
   local port="$2"
+  # shellcheck disable=SC2016
   timeout 0.2 bash -c 'exec 3<>"/dev/tcp/${1}/${2}"' _ "${host}" "${port}" >/dev/null 2>&1
 }
 

@@ -9,6 +9,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
+# `perf-prep.sh prepare` runs as root, but the probe build should use the
+# invoking user's Rust toolchain. On this host, sudo's secure_path can resolve
+# an older distro Cargo that cannot parse edition 2024 manifests.
+if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${HF_RDTSC_PROBE_AS_USER:-0}" != "1" ]]; then
+    USER_HOME="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"
+    if [[ -n "${USER_HOME}" && -x "${USER_HOME}/.cargo/bin/cargo" ]]; then
+        exec sudo -u "${SUDO_USER}" -H env \
+            HF_RDTSC_PROBE_AS_USER=1 \
+            HF_SIMULATE_TRAP="${HF_SIMULATE_TRAP:-0}" \
+            RDTSC_CHECK_TIMEOUT="${RDTSC_CHECK_TIMEOUT:-15s}" \
+            SKIP_BUILD="${SKIP_BUILD:-0}" \
+            PATH="${USER_HOME}/.cargo/bin:${PATH}" \
+            bash "$0" "$@"
+    fi
+fi
+
 PROBE="${REPO_ROOT}/hyperflux/hyperflux-guest-apps/rdtsc_trap_probe/target/x86_64-unknown-none/release/rdtsc_trap_probe"
 RUNNER="${REPO_ROOT}/hyperflux/target/release/examples/bench_elf_runner"
 

@@ -5,6 +5,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=../lib/cpu-affinity.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[mini-colocation]"
 
@@ -24,16 +27,16 @@ Usage:
 
 Apps:
   LC: memcached, webserver; tpch/tcph recognized but blocked until open-loop LC adapter lands
-  BE: tpch (tcph alias accepted)
+  BE: tpch (tcph alias accepted), x264
 
 Options:
   --rate QPS             Open-loop LC offered load for fc-alone [default: app-specific]
-  --rate-low QPS         HyperFlux low-phase open-loop LC load [default: 5000]
-  --rate-high QPS        HyperFlux burst open-loop LC load [default: app-specific]
+  --rate-low QPS         HyperFlux/fc-static low-phase open-loop LC load [default: 5000]
+  --rate-high QPS        HyperFlux/fc-static burst open-loop LC load [default: app-specific]
   --duration SEC         Total duration [default: 30]
-  --pre SEC              HyperFlux pre-burst duration [default: duration/3]
-  --burst SEC            HyperFlux burst duration [default: duration/3]
-  --post SEC             HyperFlux post-burst duration [default: remainder]
+  --pre SEC              HyperFlux/fc-static pre-burst duration [default: duration/3]
+  --burst SEC            HyperFlux/fc-static burst duration [default: duration/3]
+  --post SEC             HyperFlux/fc-static post-burst duration [default: remainder]
   --actuation MODE       HyperFlux actuation, kflux|affinity [default: kflux]
   --out-root DIR         Output root [default: results/mini-colocation/<timestamp>]
   --dry-run              Generate manifests/scenarios but do not run workloads
@@ -41,12 +44,14 @@ Options:
 
 Firecracker defaults:
   fc-alone uses 8 LC vCPUs on MINI_FC_ALONE_CORES or 0-7.
-  fc-static is scaffolded but currently blocked for be=tpch because this repo
-  does not yet have a Firecracker/Linux TPC-H BE runner.
+  fc-static memcached+x264 launches two Firecracker VMs with the same 8-vCPU
+  shape and the same shared core mask, MINI_FC_STATIC_CORES or 0-7.
+  Firecracker host drivers default to online CPUs in the same NUMA node as the
+  VM app-core mask, excluding app cores and their SMT siblings when available.
 
 HyperFlux defaults:
   LC guaranteed=4, BE guaranteed=0, both max=8, spinning_vcpus=0.
-  LC workloads are open-loop; BE TPC-H uses the closed-loop continuous donor.
+  LC workloads are open-loop; BE TPC-H and x264 use closed-loop donors.
   COLOCATION_BOUNDED_CORES defaults to 11 so Fluxion has 8 VM cores after its
   three service reservations.
 EOF
@@ -57,7 +62,8 @@ canonical_app() {
     memcached) printf '%s\n' memcached ;;
     webserver) printf '%s\n' webserver ;;
     tpch|tcph) printf '%s\n' tpch ;;
-    *) die "unsupported app '$1' (expected memcached, webserver, tpch/tcph)" ;;
+    x264) printf '%s\n' x264 ;;
+    *) die "unsupported app '$1' (expected memcached, webserver, tpch/tcph, x264)" ;;
   esac
 }
 
@@ -112,7 +118,10 @@ done
 
 [[ -n "${MODE}" ]] || die "--mode is required"
 [[ -n "${LC_APP}" ]] || die "--lc is required"
-[[ "${BE_APP}" == "tpch" ]] || die "only --be tpch is supported today"
+case "${BE_APP}" in
+  tpch|x264) ;;
+  *) die "--be must be tpch or x264" ;;
+esac
 case "${MODE}" in
   fc-alone|fc-static|hyperflux) ;;
   *) die "--mode must be fc-alone, fc-static, or hyperflux" ;;
@@ -150,50 +159,51 @@ write_manifest() {
     printf 'duration_s=%s\n' "${DURATION}"
     printf 'actuation=%s\n' "${ACTUATION}"
     printf 'out_root=%s\n' "${OUT_ROOT}"
+    if [[ "${MODE}" == "fc-alone" ]]; then
+      local fc_alone_cores fc_alone_vcpu_cores fc_alone_driver_cores
+      fc_alone_cores="${MINI_FC_ALONE_CORES:-0-7}"
+      fc_alone_vcpu_cores="${MINI_FC_ALONE_VCPU_CORES:-${fc_alone_cores}}"
+      fc_alone_driver_cores="$(bench_resolve_driver_cores MINI_FC_ALONE_DRIVER_CORES "${fc_alone_vcpu_cores}")"
+      printf 'fc_alone_vcpus=%s\n' "${MINI_FC_ALONE_VCPUS:-8}"
+      printf 'fc_alone_cores=%s\n' "${fc_alone_cores}"
+      printf 'fc_alone_vcpu_cores=%s\n' "${fc_alone_vcpu_cores}"
+      printf 'fc_alone_service_cores=%s\n' "${MINI_FC_ALONE_SERVICE_CORES:-disabled}"
+      printf 'fc_alone_driver_cores=%s\n' "${fc_alone_driver_cores:-disabled}"
+    fi
+    if [[ "${MODE}" == "fc-static" ]]; then
+      local fc_static_cores fc_static_vcpu_cores
+      local fc_static_driver_masks_text
+      local -a fc_static_driver_masks=()
+      fc_static_cores="${MINI_FC_STATIC_CORES:-0-7}"
+      fc_static_vcpu_cores="${MINI_FC_STATIC_VCPU_CORES:-${fc_static_cores}}"
+      fc_static_driver_masks_text="$(resolve_fc_static_driver_masks "${fc_static_vcpu_cores}")"
+      mapfile -t fc_static_driver_masks <<<"${fc_static_driver_masks_text}"
+      printf 'fc_static_vcpus=%s\n' "${MINI_FC_STATIC_VCPUS:-8}"
+      printf 'fc_static_cores=%s\n' "${fc_static_cores}"
+      printf 'fc_static_vcpu_cores=%s\n' "${fc_static_vcpu_cores}"
+      printf 'fc_static_service_cores=%s\n' "${MINI_FC_STATIC_SERVICE_CORES:-disabled}"
+      printf 'fc_static_driver_cores=%s\n' "${fc_static_driver_masks[0]:-disabled}"
+      printf 'fc_static_lc_driver_cores=%s\n' "${fc_static_driver_masks[1]:-disabled}"
+      printf 'fc_static_be_driver_cores=%s\n' "${fc_static_driver_masks[2]:-disabled}"
+      printf 'fc_static_ready_timeout_seconds=%s\n' "${MINI_FC_STATIC_READY_TIMEOUT_SECONDS:-180}"
+      printf 'fc_static_start_timeout_seconds=%s\n' "${MINI_FC_STATIC_START_TIMEOUT_SECONDS:-240}"
+    fi
+    if [[ "${BE_APP}" == "x264" ]]; then
+      printf 'x264_connections=%s\n' "${X264_CONNECTIONS:-4}"
+      if [[ "${MODE}" == "fc-static" ]]; then
+        printf 'x264_workers=%s\n' "${X264_WORKERS:-${MINI_FC_STATIC_VCPUS:-8}}"
+      else
+        printf 'x264_workers=%s\n' "${X264_WORKERS:-8}"
+      fi
+      printf 'x264_width=%s\n' "${X264_WIDTH:-352}"
+      printf 'x264_height=%s\n' "${X264_HEIGHT:-288}"
+      printf 'x264_frames=%s\n' "${X264_FRAMES:-8}"
+      printf 'x264_qp=%s\n' "${X264_QP:-26}"
+      printf 'x264_search_range=%s\n' "${X264_SEARCH_RANGE:-16}"
+      printf 'x264_seed=%s\n' "${X264_SEED:-1}"
+      printf 'x264_max_connections=%s\n' "${X264_MAX_CONNECTIONS:-4096}"
+    fi
   } >"${path}"
-}
-
-run_fc_alone() {
-  case "${LC_APP}" in
-    memcached)
-      local run_dir="${OUT_ROOT}/fc-alone-memcached"
-      note "running Firecracker-alone memcached LC: 8 vCPUs, rate=${RATE_RPS}, out=${run_dir}"
-      OUT_ROOT="${run_dir}" \
-      FC_VCPUS="${MINI_FC_ALONE_VCPUS:-8}" \
-      FC_CORES="${MINI_FC_ALONE_CORES:-0-7}" \
-      FC_VCPU_CORES="${MINI_FC_ALONE_VCPU_CORES:-${MINI_FC_ALONE_CORES:-0-7}}" \
-      FC_SERVICE_CORES="${MINI_FC_ALONE_SERVICE_CORES:-}" \
-      RATE_RPS="${RATE_RPS}" \
-      DURATION="${DURATION}" \
-      CONNECTIONS="${CONNECTIONS:-16}" \
-      PIPELINE_WINDOW="${PIPELINE_WINDOW:-1}" \
-      PROFILE="${PROFILE:-ycsb-b}" \
-      "${REPO_ROOT}/bench/fc-memcached/run.sh"
-      ;;
-    webserver)
-      local run_dir="${OUT_ROOT}/fc-alone-webserver"
-      note "running Firecracker-alone webserver LC: 8 vCPUs, rate=${RATE_RPS}, out=${run_dir}"
-      OUT_ROOT="${run_dir}" \
-      FC_VCPUS="${MINI_FC_ALONE_VCPUS:-8}" \
-      FC_CORES="${MINI_FC_ALONE_CORES:-0-7}" \
-      FC_VCPU_CORES="${MINI_FC_ALONE_VCPU_CORES:-${MINI_FC_ALONE_CORES:-0-7}}" \
-      FC_SERVICE_CORES="${MINI_FC_ALONE_SERVICE_CORES:-}" \
-      RATE_RPS="${RATE_RPS}" \
-      DURATION="${DURATION}" \
-      CONNECTIONS="${CONNECTIONS:-64}" \
-      THREADS="${THREADS:-4}" \
-      "${REPO_ROOT}/bench/fc-webserver/run.sh"
-      ;;
-    tpch)
-      die "Firecracker-alone tpch LC is not runnable yet: a Linux TPC-H runner such as bench/fc-tpch is missing"
-      ;;
-  esac
-}
-
-run_fc_static() {
-  if [[ "${BE_APP}" == "tpch" ]]; then
-    die "fc-static with BE=tpch is scaffolded but not runnable yet: this repo has no Firecracker/Linux TPC-H BE runner. Add bench/fc-tpch/run.sh and wire it here."
-  fi
 }
 
 phase_split() {
@@ -208,7 +218,302 @@ phase_split() {
   BURST_S=$((DURATION / 3))
   POST_S=$((DURATION - PRE_S - BURST_S))
   [[ "${PRE_S}" -gt 0 && "${BURST_S}" -gt 0 && "${POST_S}" -gt 0 ]] \
-    || die "--duration must be at least 3 seconds for default HyperFlux phase split"
+    || die "--duration must be at least 3 seconds for default phase split"
+}
+
+guest_cpu_range() {
+  local vcpus="$1"
+  [[ "${vcpus}" =~ ^[1-9][0-9]*$ ]] || die "vCPU count must be a positive integer, got '${vcpus}'"
+  if [[ "${vcpus}" -eq 1 ]]; then
+    printf '0\n'
+  else
+    printf '0-%s\n' "$((vcpus - 1))"
+  fi
+}
+
+resolve_fc_static_driver_masks() {
+  local app_cores="$1"
+  local driver_pool lc_driver_cores be_driver_cores
+  local -a split_masks=()
+  driver_pool="$(bench_resolve_driver_cores MINI_FC_STATIC_DRIVER_CORES "${app_cores}")"
+
+  if [[ -n "${driver_pool}" ]]; then
+    mapfile -t split_masks < <(bench_split_core_mask_by_physical_core "${driver_pool}")
+    lc_driver_cores="${split_masks[0]:-}"
+    be_driver_cores="${split_masks[1]:-}"
+  else
+    lc_driver_cores=""
+    be_driver_cores=""
+  fi
+
+  if [[ -v MINI_FC_STATIC_LC_DRIVER_CORES ]]; then
+    lc_driver_cores="$(bench_resolve_driver_cores MINI_FC_STATIC_LC_DRIVER_CORES "${app_cores}")"
+  fi
+  if [[ -v MINI_FC_STATIC_BE_DRIVER_CORES ]]; then
+    be_driver_cores="$(bench_resolve_driver_cores MINI_FC_STATIC_BE_DRIVER_CORES "${app_cores}")"
+  fi
+
+  if [[ -n "${driver_pool}" && ( -z "${lc_driver_cores}" || -z "${be_driver_cores}" ) ]]; then
+    die "fc-static driver pool '${driver_pool}' must contain at least two physical core groups; widen MINI_FC_STATIC_DRIVER_CORES or set MINI_FC_STATIC_LC_DRIVER_CORES/MINI_FC_STATIC_BE_DRIVER_CORES"
+  fi
+  if [[ -n "${lc_driver_cores}" && -n "${be_driver_cores}" ]] \
+    && bench_core_masks_share_physical_core "${lc_driver_cores}" "${be_driver_cores}"; then
+    die "fc-static LC and BE driver core masks share a physical core: lc=${lc_driver_cores}, be=${be_driver_cores}"
+  fi
+
+  printf '%s\n%s\n%s\n' "${driver_pool}" "${lc_driver_cores}" "${be_driver_cores}"
+}
+
+process_running() {
+  local pid="$1"
+  local state
+  state="$(ps -p "${pid}" -o stat= 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ -n "${state}" && "${state}" != Z* ]]
+}
+
+wait_for_static_ready() {
+  local lc_pid="$1"
+  local be_pid="$2"
+  local lc_ready="$3"
+  local be_ready="$4"
+  local timeout_s="$5"
+  local deadline=$((SECONDS + timeout_s))
+  while (( SECONDS < deadline )); do
+    if [[ -e "${lc_ready}" && -e "${be_ready}" ]]; then
+      return 0
+    fi
+    if [[ ! -e "${lc_ready}" ]] && ! process_running "${lc_pid}"; then
+      wait "${lc_pid}" || true
+      note "LC Firecracker runner exited before readiness; see its result directory"
+      return 1
+    fi
+    if [[ ! -e "${be_ready}" ]] && ! process_running "${be_pid}"; then
+      wait "${be_pid}" || true
+      note "BE Firecracker runner exited before readiness; see its result directory"
+      return 1
+    fi
+    sleep 0.1
+  done
+  note "timed out waiting ${timeout_s}s for both Firecracker VMs to become ready"
+  return 1
+}
+
+write_fc_static_env() {
+  local path="$1"
+  local run_dir="$2"
+  local shared_vcpus="$3"
+  local shared_cores="$4"
+  local shared_vcpu_cores="$5"
+  local guest_cpus="$6"
+  local lc_rate_phases="$7"
+  local driver_pool="$8"
+  local lc_driver_cores="$9"
+  local be_driver_cores="${10}"
+  {
+    printf 'mode=fc-static\n'
+    printf 'lc_app=%s\n' "${LC_APP}"
+    printf 'be_app=%s\n' "${BE_APP}"
+    printf 'out_root=%s\n' "${run_dir}"
+    printf 'shared_semantics=%s\n' "both Firecracker VMs use the same FC_CORES and FC_VCPU_CORES mask"
+    printf 'shared_vcpus_per_vm=%s\n' "${shared_vcpus}"
+    printf 'shared_firecracker_cores=%s\n' "${shared_cores}"
+    printf 'shared_firecracker_vcpu_cores=%s\n' "${shared_vcpu_cores}"
+    printf 'shared_firecracker_service_cores=%s\n' "${MINI_FC_STATIC_SERVICE_CORES:-disabled}"
+    printf 'driver_affinity_cores=%s\n' "${driver_pool:-disabled}"
+    printf 'lc_driver_affinity_cores=%s\n' "${lc_driver_cores:-disabled}"
+    printf 'be_driver_affinity_cores=%s\n' "${be_driver_cores:-disabled}"
+    printf 'guest_cpus=%s\n' "${guest_cpus}"
+    printf 'lc_rate_low_qps=%s\n' "${RATE_LOW_QPS}"
+    printf 'lc_rate_high_qps=%s\n' "${RATE_HIGH_QPS}"
+    printf 'lc_rate_phases=%s\n' "${lc_rate_phases}"
+    printf 'duration_s=%s\n' "${DURATION}"
+    printf 'lc_result_dir=%s\n' "${run_dir}/lc-memcached"
+    printf 'be_result_dir=%s\n' "${run_dir}/be-x264"
+  } >"${path}"
+}
+
+run_fc_alone() {
+  case "${LC_APP}" in
+    memcached)
+      local run_dir="${OUT_ROOT}/fc-alone-memcached"
+      local fc_vcpus="${MINI_FC_ALONE_VCPUS:-8}"
+      local fc_cores="${MINI_FC_ALONE_CORES:-0-7}"
+      local fc_vcpu_cores="${MINI_FC_ALONE_VCPU_CORES:-${fc_cores}}"
+      local driver_cores
+      driver_cores="$(bench_resolve_driver_cores MINI_FC_ALONE_DRIVER_CORES "${fc_vcpu_cores}")"
+      note "running Firecracker-alone memcached LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, rate=${RATE_RPS}, out=${run_dir}"
+      OUT_ROOT="${run_dir}" \
+      FC_VCPUS="${fc_vcpus}" \
+      FC_CORES="${fc_cores}" \
+      FC_VCPU_CORES="${fc_vcpu_cores}" \
+      FC_SERVICE_CORES="${MINI_FC_ALONE_SERVICE_CORES:-}" \
+      DRIVER_AFFINITY_CORES="${driver_cores}" \
+      RATE_RPS="${RATE_RPS}" \
+      DURATION="${DURATION}" \
+      CONNECTIONS="${CONNECTIONS:-16}" \
+      PIPELINE_WINDOW="${PIPELINE_WINDOW:-1}" \
+      PROFILE="${PROFILE:-ycsb-b}" \
+      "${REPO_ROOT}/bench/fc-memcached/run.sh"
+      ;;
+    webserver)
+      local run_dir="${OUT_ROOT}/fc-alone-webserver"
+      local fc_vcpus="${MINI_FC_ALONE_VCPUS:-8}"
+      local fc_cores="${MINI_FC_ALONE_CORES:-0-7}"
+      local fc_vcpu_cores="${MINI_FC_ALONE_VCPU_CORES:-${fc_cores}}"
+      local driver_cores
+      driver_cores="$(bench_resolve_driver_cores MINI_FC_ALONE_DRIVER_CORES "${fc_vcpu_cores}")"
+      note "running Firecracker-alone webserver LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, rate=${RATE_RPS}, out=${run_dir}"
+      OUT_ROOT="${run_dir}" \
+      FC_VCPUS="${fc_vcpus}" \
+      FC_CORES="${fc_cores}" \
+      FC_VCPU_CORES="${fc_vcpu_cores}" \
+      FC_SERVICE_CORES="${MINI_FC_ALONE_SERVICE_CORES:-}" \
+      DRIVER_AFFINITY_CORES="${driver_cores}" \
+      RATE_RPS="${RATE_RPS}" \
+      DURATION="${DURATION}" \
+      CONNECTIONS="${CONNECTIONS:-64}" \
+      THREADS="${THREADS:-4}" \
+      "${REPO_ROOT}/bench/fc-webserver/run.sh"
+      ;;
+    tpch)
+      die "Firecracker-alone tpch LC is not runnable yet: a Linux TPC-H runner such as bench/fc-tpch is missing"
+      ;;
+  esac
+}
+
+run_fc_static() {
+  case "${BE_APP}" in
+    tpch)
+      die "fc-static with BE=tpch is scaffolded but not runnable yet: this repo has no Firecracker/Linux TPC-H BE runner. Add bench/fc-tpch/run.sh and wire it here."
+      ;;
+    x264) ;;
+  esac
+
+  if [[ "${LC_APP}" != "memcached" ]]; then
+    die "fc-static with BE=x264 currently supports --lc memcached only; add a barrier to the ${LC_APP} Firecracker runner before enabling this combination"
+  fi
+
+  phase_split
+
+  local run_dir="${OUT_ROOT}/fc-static-${LC_APP}-${BE_APP}"
+  local barrier_dir="${run_dir}/barrier"
+  local lc_ready="${barrier_dir}/lc.ready"
+  local be_ready="${barrier_dir}/be.ready"
+  local start_file="${barrier_dir}/start"
+  local shared_vcpus="${MINI_FC_STATIC_VCPUS:-8}"
+  local shared_cores="${MINI_FC_STATIC_CORES:-0-7}"
+  local shared_vcpu_cores="${MINI_FC_STATIC_VCPU_CORES:-${shared_cores}}"
+  local guest_cpus="${MINI_FC_STATIC_GUEST_CPUS:-$(guest_cpu_range "${shared_vcpus}")}"
+  local driver_pool lc_driver_cores be_driver_cores
+  local driver_masks_text
+  local -a driver_masks=()
+  local lc_rate_phases="pre:${PRE_S}:${RATE_LOW_QPS}:true,burst:${BURST_S}:${RATE_HIGH_QPS}:true,post:${POST_S}:${RATE_LOW_QPS}:true"
+  local ready_timeout="${MINI_FC_STATIC_READY_TIMEOUT_SECONDS:-180}"
+  local lc_connections="${MEMCACHED_CONNECTIONS:-${LC_CONNECTIONS:-${CONNECTIONS:-64}}}"
+  local be_connections="${X264_CONNECTIONS:-4}"
+  local lc_memory_mb="${MINI_FC_STATIC_LC_MEMORY_MB:-512}"
+  local be_memory_mb="${MINI_FC_STATIC_BE_MEMORY_MB:-512}"
+  driver_masks_text="$(resolve_fc_static_driver_masks "${shared_vcpu_cores}")"
+  mapfile -t driver_masks <<<"${driver_masks_text}"
+  driver_pool="${driver_masks[0]:-}"
+  lc_driver_cores="${driver_masks[1]:-}"
+  be_driver_cores="${driver_masks[2]:-}"
+
+  [[ "${shared_vcpus}" =~ ^[1-9][0-9]*$ ]] || die "MINI_FC_STATIC_VCPUS must be a positive integer"
+  [[ "${ready_timeout}" =~ ^[1-9][0-9]*$ ]] || die "MINI_FC_STATIC_READY_TIMEOUT_SECONDS must be a positive integer"
+
+  mkdir -p "${barrier_dir}"
+  rm -f "${lc_ready}" "${be_ready}" "${start_file}"
+  write_fc_static_env "${run_dir}/fc-static.env" "${run_dir}" "${shared_vcpus}" "${shared_cores}" "${shared_vcpu_cores}" "${guest_cpus}" "${lc_rate_phases}" "${driver_pool}" "${lc_driver_cores}" "${be_driver_cores}"
+
+  note "fc-static shared allocation: LC and BE each get ${shared_vcpus} vCPUs pinned over the same cores ${shared_vcpu_cores}"
+  note "fc-static driver affinity pool: ${driver_pool:-disabled}"
+  note "fc-static LC driver affinity: ${lc_driver_cores:-disabled}"
+  note "fc-static BE driver affinity: ${be_driver_cores:-disabled}"
+  note "LC memcached phases: ${lc_rate_phases}"
+  note "BE x264 closed-loop connections=${be_connections}, workers=${X264_WORKERS:-${shared_vcpus}}"
+
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    note "dry-run complete: ${run_dir}/fc-static.env"
+    return 0
+  fi
+
+  local lc_pid be_pid lc_rc be_rc
+  env \
+    OUT_ROOT="${run_dir}/lc-memcached" \
+    FC_VCPUS="${shared_vcpus}" \
+    FC_MEMORY_MB="${lc_memory_mb}" \
+    FC_CORES="${shared_cores}" \
+    FC_VCPU_CORES="${shared_vcpu_cores}" \
+    FC_SERVICE_CORES="${MINI_FC_STATIC_SERVICE_CORES:-}" \
+    DRIVER_AFFINITY_CORES="${lc_driver_cores}" \
+    FC_READY_FILE="${lc_ready}" \
+    FC_START_FILE="${start_file}" \
+    FC_START_TIMEOUT_SECONDS="${MINI_FC_STATIC_START_TIMEOUT_SECONDS:-240}" \
+    RATE_RPS="${RATE_HIGH_QPS}" \
+    RATE_PHASES="${lc_rate_phases}" \
+    DURATION="${DURATION}" \
+    CONNECTIONS="${lc_connections}" \
+    PIPELINE_WINDOW="${PIPELINE_WINDOW:-1}" \
+    PROFILE="${PROFILE:-ycsb-b}" \
+    KEYSPACE="${KEYSPACE:-100000}" \
+    VALUE_BYTES="${VALUE_BYTES:-256}" \
+    CACHE_MB="${CACHE_MB:-64}" \
+    WARMUP_OPS="${WARMUP_OPS:-0}" \
+    SEED="${SEED:-1}" \
+    GUEST_MEMCACHED_CPUS="${guest_cpus}" \
+    THREADS="${MEMCACHED_THREADS:-${shared_vcpus}}" \
+    MAX_CONNECTIONS="${MEMCACHED_MAX_CONNECTIONS:-4096}" \
+    "${REPO_ROOT}/bench/fc-memcached/run.sh" &
+  lc_pid=$!
+
+  env \
+    OUT_ROOT="${run_dir}/be-x264" \
+    FC_VCPUS="${shared_vcpus}" \
+    FC_MEMORY_MB="${be_memory_mb}" \
+    FC_CORES="${shared_cores}" \
+    FC_VCPU_CORES="${shared_vcpu_cores}" \
+    FC_SERVICE_CORES="${MINI_FC_STATIC_SERVICE_CORES:-}" \
+    DRIVER_AFFINITY_CORES="${be_driver_cores}" \
+    FC_READY_FILE="${be_ready}" \
+    FC_START_FILE="${start_file}" \
+    FC_START_TIMEOUT_SECONDS="${MINI_FC_STATIC_START_TIMEOUT_SECONDS:-240}" \
+    DURATION="${DURATION}" \
+    CONNECTIONS="${be_connections}" \
+    WIDTH="${X264_WIDTH:-352}" \
+    HEIGHT="${X264_HEIGHT:-288}" \
+    FRAMES="${X264_FRAMES:-8}" \
+    QP="${X264_QP:-26}" \
+    SEARCH_RANGE="${X264_SEARCH_RANGE:-16}" \
+    SEED="${X264_SEED:-1}" \
+    WORKERS="${X264_WORKERS:-${shared_vcpus}}" \
+    MAX_CONNECTIONS="${X264_MAX_CONNECTIONS:-4096}" \
+    GUEST_SERVER_CPUS="${guest_cpus}" \
+    "${REPO_ROOT}/bench/fc-x264/run.sh" &
+  be_pid=$!
+
+  if ! wait_for_static_ready "${lc_pid}" "${be_pid}" "${lc_ready}" "${be_ready}" "${ready_timeout}"; then
+    kill "${lc_pid}" "${be_pid}" >/dev/null 2>&1 || true
+    wait "${lc_pid}" >/dev/null 2>&1 || true
+    wait "${be_pid}" >/dev/null 2>&1 || true
+    return 1
+  fi
+
+  date +%s >"${start_file}"
+  note "released Firecracker static start barrier: ${start_file}"
+
+  lc_rc=0
+  be_rc=0
+  wait "${lc_pid}" || lc_rc=$?
+  wait "${be_pid}" || be_rc=$?
+  {
+    printf 'lc_exit_code=%s\n' "${lc_rc}"
+    printf 'be_exit_code=%s\n' "${be_rc}"
+  } >>"${run_dir}/fc-static.env"
+
+  if [[ "${lc_rc}" -ne 0 || "${be_rc}" -ne 0 ]]; then
+    die "fc-static run failed: lc_exit=${lc_rc}, be_exit=${be_rc}; see ${run_dir}"
+  fi
 }
 
 scenario_lc_json() {
@@ -282,23 +587,10 @@ EOF
   esac
 }
 
-write_hyperflux_scenario() {
-  local scenario_path="$1"
-  local scenario_name="$2"
-  local snapshot_root="$3"
-  local lc_json
-  lc_json="$(scenario_lc_json)"
-  cat >"${scenario_path}" <<EOF
-{
-  "schema_version": 1,
-  "name": "${scenario_name}",
-  "description": "mini-colocation generated scenario: LC=${LC_APP}, BE=tpch, LC guaranteed 4, BE guaranteed 0, both max 8, no spinning",
-  "duration_s": ${DURATION},
-  "actuation_mode": "${ACTUATION}",
-  "lc_pattern": "a",
-  "snapshot_root": "${snapshot_root}",
-  "vms": [
-${lc_json},
+scenario_be_json() {
+  case "${BE_APP}" in
+    tpch)
+      cat <<EOF
     {
       "id": "be",
       "role": "best_effort",
@@ -313,6 +605,53 @@ ${lc_json},
       "sf": ${TPCH_SF:-0.01},
       "dataset_dir_override": ${TPCH_DATASET_JSON:-null}
     }
+EOF
+      ;;
+    x264)
+      cat <<EOF
+    {
+      "id": "be",
+      "role": "best_effort",
+      "vcpus_max": 8,
+      "memory_mb": ${BE_MEMORY_MB:-512},
+      "guaranteed_cores": 0,
+      "spinning_vcpus": 0,
+      "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
+      "workload": "x264_be",
+      "connections": ${X264_CONNECTIONS:-4},
+      "workers": ${X264_WORKERS:-8},
+      "width": ${X264_WIDTH:-352},
+      "height": ${X264_HEIGHT:-288},
+      "frames": ${X264_FRAMES:-8},
+      "qp": ${X264_QP:-26},
+      "search_range": ${X264_SEARCH_RANGE:-16},
+      "seed": ${X264_SEED:-1},
+      "max_connections": ${X264_MAX_CONNECTIONS:-4096}
+    }
+EOF
+      ;;
+  esac
+}
+
+write_hyperflux_scenario() {
+  local scenario_path="$1"
+  local scenario_name="$2"
+  local snapshot_root="$3"
+  local lc_json be_json
+  lc_json="$(scenario_lc_json)"
+  be_json="$(scenario_be_json)"
+  cat >"${scenario_path}" <<EOF
+{
+  "schema_version": 1,
+  "name": "${scenario_name}",
+  "description": "mini-colocation generated scenario: LC=${LC_APP}, BE=${BE_APP}, LC guaranteed 4, BE guaranteed 0, both max 8, no spinning",
+  "duration_s": ${DURATION},
+  "actuation_mode": "${ACTUATION}",
+  "lc_pattern": "a",
+  "snapshot_root": "${snapshot_root}",
+  "vms": [
+${lc_json},
+${be_json}
   ],
   "telemetry": {
     "file_name": "telemetry.jsonl",
@@ -325,8 +664,8 @@ EOF
 
 run_hyperflux() {
   phase_split
-  local scenario_name="mini-colocation-${LC_APP}-tpch"
-  local scenario_dir="${OUT_ROOT}/hyperflux-${LC_APP}-tpch"
+  local scenario_name="mini-colocation-${LC_APP}-${BE_APP}"
+  local scenario_dir="${OUT_ROOT}/hyperflux-${LC_APP}-${BE_APP}"
   local scenario_path="${scenario_dir}/scenario.json"
   if [[ "${LC_APP}" == "tpch" ]]; then
     die "tpch as LC must use open-loop host-driven load. Closed-loop tpch_continuous is reserved for BE mode."
@@ -360,7 +699,7 @@ run_hyperflux() {
 
 write_manifest "${OUT_ROOT}/run.env"
 
-if [[ "${DRY_RUN}" == "1" && "${MODE}" != "hyperflux" ]]; then
+if [[ "${DRY_RUN}" == "1" && "${MODE}" == "fc-alone" ]]; then
   note "dry-run complete: ${OUT_ROOT}/run.env"
   exit 0
 fi

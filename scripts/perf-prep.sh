@@ -155,10 +155,19 @@ assert_rdtsc() {
   if [[ ! -x "$probe" ]]; then
     warn "RDTSC probe not found at ${probe}"; return 0
   fi
-  if bash "$probe" >/dev/null 2>&1; then
+  local output status
+  output="$(bash "$probe" 2>&1)"
+  status=$?
+  if [[ "$status" -eq 0 ]]; then
     pass "RDTSC passthrough OK"
-  else
+  elif [[ "$status" -eq 1 ]]; then
     fail "RDTSC is VMExit-trapped — TSC-based numbers would be meaningless"
+    ASSERT_FAILS=$((ASSERT_FAILS+1))
+  else
+    fail "RDTSC probe could not run; refusing to prepare because TSC quality is unverified"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && warn "RDTSC probe: ${line}"
+    done <<< "$(tail -n 8 <<< "$output")"
     ASSERT_FAILS=$((ASSERT_FAILS+1))
   fi
 }

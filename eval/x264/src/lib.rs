@@ -1,3 +1,5 @@
 pub mod driver;
 
-pub use driver::{DriverConfig, RunSummary, run_closed_loop};
+pub use driver::{
+    DriverConfig, LatencyRecord, RunSummary, run_closed_loop, run_closed_loop_with_records,
+};

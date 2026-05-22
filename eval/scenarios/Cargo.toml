@@ -62,3 +62,5 @@ eval-memcached = { path = "../memcached" }
 memcached-common = { path = "../../hyperflux/apps/memcached_hyperflux/memcached-common" }
 eval-webserver = { path = "../webserver" }
 webserver-common = { path = "../../hyperflux/apps/webserver/webserver-common" }
+eval-x264 = { path = "../x264" }
+x264-common = { path = "../../hyperflux/apps/x264/x264-common" }

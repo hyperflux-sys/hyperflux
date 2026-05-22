@@ -292,6 +292,10 @@ NEEDS_WEBSERVER_GUEST=0
 if [[ -r "$CONFIG" ]] && grep -q '"workload"[[:space:]]*:[[:space:]]*"webserver_lc"' "$CONFIG"; then
   NEEDS_WEBSERVER_GUEST=1
 fi
+NEEDS_X264_GUEST=0
+if [[ -r "$CONFIG" ]] && grep -q '"workload"[[:space:]]*:[[:space:]]*"x264_be"' "$CONFIG"; then
+  NEEDS_X264_GUEST=1
+fi
 
 run_root() {
   if [[ "${EUID}" -eq 0 ]]; then
@@ -842,6 +846,7 @@ tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
 kflux_test_mode=${COLOCATION_KFLUX_TEST_MODE}
 guest_env_override=${COLOCATION_GUEST_ENV:-}
 needs_webserver_guest=${NEEDS_WEBSERVER_GUEST}
+needs_x264_guest=${NEEDS_X264_GUEST}
 EOF
 fi
 
@@ -902,6 +907,12 @@ if [[ "$NEEDS_WEBSERVER_GUEST" == "1" ]]; then
     cargo build -p webserver-hyperflux --release --target x86_64-unknown-none ) >/dev/null
   cargo build --manifest-path eval/webserver/Cargo.toml --release >/dev/null
   eval/webserver/scripts/build-wrk2.sh --build >/dev/null
+fi
+
+if [[ "$NEEDS_X264_GUEST" == "1" ]]; then
+  echo "[colocation-scenario] building HyperFlux-native x264 guest ELF..."
+  ( cd hyperflux/apps/x264 && \
+    cargo build -p x264-hyperflux --release --target x86_64-unknown-none ) >/dev/null
 fi
 
 if [[ ! -x "$FLUXION_BIN" ]]; then

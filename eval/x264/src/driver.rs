@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ pub struct DriverConfig {
     pub out_dir: PathBuf,
     pub summary_json: Option<PathBuf>,
     pub telemetry_log: Option<PathBuf>,
+    pub stop_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for DriverConfig {
@@ -45,6 +46,7 @@ impl Default for DriverConfig {
             out_dir: PathBuf::from("results/x264"),
             summary_json: None,
             telemetry_log: None,
+            stop_flag: None,
         }
     }
 }
@@ -55,6 +57,11 @@ pub struct LatencyRecord {
     pub connection_id: usize,
     pub submit_ns: u128,
     pub complete_ns: u128,
+    pub submit_tsc: u64,
+    pub complete_tsc: u64,
+    pub exec_start_tsc: u64,
+    pub exec_end_tsc: u64,
+    pub reply_tsc: u64,
     pub rtt_ns: u64,
     pub server_exec_cycles: u64,
     pub encoded_bytes: u64,
@@ -88,6 +95,13 @@ pub struct RunSummary {
 }
 
 pub fn run_closed_loop(cfg: &DriverConfig) -> Result<RunSummary, String> {
+    let (summary, _) = run_closed_loop_with_records(cfg)?;
+    Ok(summary)
+}
+
+pub fn run_closed_loop_with_records(
+    cfg: &DriverConfig,
+) -> Result<(RunSummary, Vec<LatencyRecord>), String> {
     validate_config(cfg)?;
     fs::create_dir_all(cfg.out_dir.join("raw"))
         .map_err(|e| format!("create {} failed: {e}", cfg.out_dir.display()))?;
@@ -135,7 +149,7 @@ pub fn run_closed_loop(cfg: &DriverConfig) -> Result<RunSummary, String> {
         errors.load(Ordering::Relaxed),
     );
     write_outputs(cfg, &summary, &records)?;
-    Ok(summary)
+    Ok((summary, records))
 }
 
 fn run_connection(
@@ -155,8 +169,9 @@ fn run_connection(
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("set read timeout failed: {e}"))?;
 
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !should_stop(cfg) {
         let request_id = next_request_id.fetch_add(1, Ordering::Relaxed);
+        let submit_tsc = timestamp_ticks();
         let req = EncodeRequest {
             request_id: request_id as u32,
             width: cfg.width,
@@ -165,7 +180,7 @@ fn run_connection(
             qp: cfg.qp,
             search_range: cfg.search_range,
             seed: cfg.seed ^ request_id,
-            submit_tsc: timestamp_ticks(),
+            submit_tsc,
             flags: 0,
         };
         let submit = Instant::now();
@@ -175,6 +190,7 @@ fn run_connection(
         let mut reply_buf = [0u8; REPLY_LEN];
         read_exact(&mut stream, &mut reply_buf).map_err(|e| format!("reply read failed: {e}"))?;
         let complete = Instant::now();
+        let complete_tsc = timestamp_ticks();
         let reply = parse_reply(&reply_buf).map_err(|e| format!("parse reply failed: {e}"))?;
         validate_reply(request_id, reply)?;
         let rtt_ns = complete.duration_since(submit).as_nanos() as u64;
@@ -186,6 +202,11 @@ fn run_connection(
                 connection_id,
                 submit_ns: submit.duration_since(run_start).as_nanos(),
                 complete_ns: complete.duration_since(run_start).as_nanos(),
+                submit_tsc,
+                complete_tsc,
+                exec_start_tsc: reply.exec_start_tsc,
+                exec_end_tsc: reply.exec_end_tsc,
+                reply_tsc: reply.reply_tsc,
                 rtt_ns,
                 server_exec_cycles: reply.exec_end_tsc.saturating_sub(reply.exec_start_tsc),
                 encoded_bytes: reply.encoded_bytes,
@@ -194,6 +215,12 @@ fn run_connection(
             });
     }
     Ok(())
+}
+
+fn should_stop(cfg: &DriverConfig) -> bool {
+    cfg.stop_flag
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn validate_reply(request_id: u64, reply: EncodeReply) -> Result<(), String> {
@@ -264,17 +291,22 @@ fn write_outputs(
         .map_err(|e| format!("create {} failed: {e}", raw_path.display()))?;
     writeln!(
         raw,
-        "request_id,connection_id,submit_ns,complete_ns,rtt_ns,server_exec_cycles,encoded_bytes,macroblocks,checksum"
+        "request_id,connection_id,submit_ns,complete_ns,submit_tsc,complete_tsc,exec_start_tsc,exec_end_tsc,reply_tsc,rtt_ns,server_exec_cycles,encoded_bytes,macroblocks,checksum"
     )
     .map_err(|e| format!("write {} failed: {e}", raw_path.display()))?;
     for r in records {
         writeln!(
             raw,
-            "{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.request_id,
             r.connection_id,
             r.submit_ns,
             r.complete_ns,
+            r.submit_tsc,
+            r.complete_tsc,
+            r.exec_start_tsc,
+            r.exec_end_tsc,
+            r.reply_tsc,
             r.rtt_ns,
             r.server_exec_cycles,
             r.encoded_bytes,
@@ -297,11 +329,16 @@ fn write_outputs(
         for r in records {
             writeln!(
                 f,
-                "{{\"workload\":\"x264_be\",\"request_id\":{},\"connection_id\":{},\"submit_ns\":{},\"complete_ns\":{},\"rtt_ns\":{},\"server_exec_cycles\":{},\"encoded_bytes\":{},\"macroblocks\":{},\"checksum\":{}}}",
+                "{{\"workload\":\"x264_be\",\"request_id\":{},\"connection_id\":{},\"submit_ns\":{},\"complete_ns\":{},\"submit_tsc\":{},\"complete_tsc\":{},\"exec_start_tsc\":{},\"exec_end_tsc\":{},\"reply_tsc\":{},\"rtt_ns\":{},\"server_exec_cycles\":{},\"encoded_bytes\":{},\"macroblocks\":{},\"checksum\":{}}}",
                 r.request_id,
                 r.connection_id,
                 r.submit_ns,
                 r.complete_ns,
+                r.submit_tsc,
+                r.complete_tsc,
+                r.exec_start_tsc,
+                r.exec_end_tsc,
+                r.reply_tsc,
                 r.rtt_ns,
                 r.server_exec_cycles,
                 r.encoded_bytes,

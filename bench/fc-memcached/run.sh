@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/common.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../lib/cpu-affinity.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[fc-memcached]"
 FIRECRACKER_PID=""
@@ -79,8 +82,10 @@ FC_MEMORY_MB="${FC_MEMORY_MB:-512}"
 FC_CORES="${FC_CORES:-0-7}"
 FC_VCPU_CORES="${FC_VCPU_CORES:-}"
 FC_SERVICE_CORES="${FC_SERVICE_CORES:-}"
-DRIVER_AFFINITY_CORES="${DRIVER_AFFINITY_CORES:-}"
 FC_BOOT_TIMEOUT_SECONDS="${FC_BOOT_TIMEOUT_SECONDS:-60}"
+FC_READY_FILE="${FC_READY_FILE:-}"
+FC_START_FILE="${FC_START_FILE:-}"
+FC_START_TIMEOUT_SECONDS="${FC_START_TIMEOUT_SECONDS:-120}"
 FC_REBUILD_ROOTFS="${FC_REBUILD_ROOTFS:-1}"
 FC_GUEST_LOOPBACK="${FC_GUEST_LOOPBACK:-0}"
 FC_GUEST_LOOPBACK_TIMEOUT_SECONDS="${FC_GUEST_LOOPBACK_TIMEOUT_SECONDS:-240}"
@@ -103,6 +108,7 @@ WARMUP_OPS="${WARMUP_OPS:-0}"
 SEED="${SEED:-1}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-1024}"
 THREADS="${THREADS:-${FC_VCPUS}}"
+DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${FC_VCPU_CORES:-${FC_CORES}}")"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}"
 
@@ -129,6 +135,37 @@ wait_for_tcp() {
     sleep 0.05
   done
   return 1
+}
+
+signal_ready_and_wait_for_start() {
+  if [[ -n "${FC_READY_FILE}" ]]; then
+    mkdir -p "$(dirname "${FC_READY_FILE}")"
+    {
+      printf 'ready_at_epoch=%s\n' "$(date +%s)"
+      printf 'firecracker_pid=%s\n' "${FIRECRACKER_PID}"
+      printf 'driver_addr=%s\n' "${DRIVER_ADDR}"
+    } >"${FC_READY_FILE}"
+    note "wrote ready barrier ${FC_READY_FILE}"
+  fi
+
+  if [[ -z "${FC_START_FILE}" ]]; then
+    return 0
+  fi
+
+  note "waiting for start barrier ${FC_START_FILE}"
+  local deadline=$((SECONDS + FC_START_TIMEOUT_SECONDS))
+  while (( SECONDS < deadline )); do
+    if [[ -e "${FC_START_FILE}" ]]; then
+      return 0
+    fi
+    if [[ -n "${FIRECRACKER_PID}" ]] && ! kill -0 "${FIRECRACKER_PID}" >/dev/null 2>&1; then
+      sed 's/^/[firecracker-serial] /' "${SERIAL_LOG}" >&2 || true
+      sed 's/^/[firecracker-stderr] /' "${FIRECRACKER_STDERR}" >&2 || true
+      die "Firecracker exited before start barrier"
+    fi
+    sleep 0.05
+  done
+  die "timed out waiting for start barrier ${FC_START_FILE}"
 }
 
 rate_phase_args=()
@@ -165,6 +202,9 @@ write_run_env() {
     printf 'firecracker_cores=%s\n' "${FC_CORES}"
     printf 'firecracker_vcpu_cores=%s\n' "${FC_VCPU_CORES:-disabled}"
     printf 'firecracker_service_cores=%s\n' "${FC_SERVICE_CORES:-disabled}"
+    printf 'firecracker_ready_file=%s\n' "${FC_READY_FILE:-disabled}"
+    printf 'firecracker_start_file=%s\n' "${FC_START_FILE:-disabled}"
+    printf 'firecracker_start_timeout_seconds=%s\n' "${FC_START_TIMEOUT_SECONDS}"
     printf 'firecracker_guest_loopback=%s\n' "${FC_GUEST_LOOPBACK}"
     printf 'guest_memcached_cpus=%s\n' "${GUEST_MEMCACHED_CPUS}"
     printf 'guest_driver_cpus=%s\n' "${GUEST_DRIVER_CPUS}"
@@ -456,6 +496,8 @@ wait_for_tcp "${GUEST_IP}" "${PORT}" || {
   sed 's/^/[firecracker-stderr] /' "${FIRECRACKER_STDERR}" >&2 || true
   die "timed out waiting for upstream memcached at ${DRIVER_ADDR}"
 }
+
+signal_ready_and_wait_for_start
 
 note "running shared driver against Firecracker memcached at ${DRIVER_ADDR}"
 driver_cmd=(

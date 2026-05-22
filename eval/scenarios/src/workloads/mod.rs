@@ -140,6 +140,7 @@ pub mod memcached;
 pub mod noop;
 pub mod tpch;
 pub mod webserver;
+pub mod x264;
 
 /// Implemented by per-workload adapters under
 /// `eval/scenarios/src/workloads/`. Each adapter owns the
@@ -417,6 +418,10 @@ impl WorkloadFactory for DefaultFactory {
             }
             WorkloadKind::WebserverLc { .. } => {
                 let adapter = webserver::WebserverWorkload::from_vm(vm)?;
+                Ok(Box::new(adapter))
+            }
+            WorkloadKind::X264Be { .. } => {
+                let adapter = x264::X264Workload::from_vm(vm)?;
                 Ok(Box::new(adapter))
             }
             WorkloadKind::AdversarialDonor { variant } => {

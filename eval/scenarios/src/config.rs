@@ -142,6 +142,26 @@ pub enum WorkloadKind {
         sf: f64,
         dataset_dir_override: Option<PathBuf>,
     },
+    X264Be {
+        #[serde(default = "default_x264_width")]
+        width: u16,
+        #[serde(default = "default_x264_height")]
+        height: u16,
+        #[serde(default = "default_x264_frames")]
+        frames: u16,
+        #[serde(default = "default_x264_qp")]
+        qp: u8,
+        #[serde(default = "default_x264_search_range")]
+        search_range: u8,
+        #[serde(default = "default_x264_connections")]
+        connections: usize,
+        #[serde(default = "default_x264_workers")]
+        workers: usize,
+        #[serde(default = "default_x264_seed")]
+        seed: u64,
+        #[serde(default = "default_x264_max_connections")]
+        max_connections: usize,
+    },
     MemcachedLc {
         #[serde(default)]
         profile: MemcachedProfile,
@@ -243,6 +263,42 @@ fn default_webserver_load() -> LoadShape {
         mean_qps: 10_000.0,
         seed: 1,
     }
+}
+
+fn default_x264_width() -> u16 {
+    x264_common::DEFAULT_WIDTH
+}
+
+fn default_x264_height() -> u16 {
+    x264_common::DEFAULT_HEIGHT
+}
+
+fn default_x264_frames() -> u16 {
+    x264_common::DEFAULT_FRAMES
+}
+
+fn default_x264_qp() -> u8 {
+    x264_common::DEFAULT_QP
+}
+
+fn default_x264_search_range() -> u8 {
+    x264_common::DEFAULT_SEARCH_RANGE
+}
+
+fn default_x264_connections() -> usize {
+    4
+}
+
+fn default_x264_workers() -> usize {
+    8
+}
+
+fn default_x264_seed() -> u64 {
+    1
+}
+
+fn default_x264_max_connections() -> usize {
+    x264_common::DEFAULT_MAX_CONNECTIONS
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1019,6 +1075,78 @@ impl Scenario {
                         });
                     }
                 }
+                WorkloadKind::X264Be {
+                    width,
+                    height,
+                    frames,
+                    qp,
+                    search_range,
+                    connections,
+                    max_connections,
+                    ..
+                } => {
+                    if vm.role == VmRole::LatencyCritical {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].workload", vm.id),
+                            reason:
+                                "x264_be is a closed-loop BE donor workload; use an open-loop encoder LC adapter for latency_critical mode"
+                                    .into(),
+                        });
+                    }
+                    if *width == 0 || *width > x264_common::MAX_DIMENSION {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].width", vm.id),
+                            reason: format!(
+                                "x264_be width must be in 1..={}",
+                                x264_common::MAX_DIMENSION
+                            ),
+                        });
+                    }
+                    if *height == 0 || *height > x264_common::MAX_DIMENSION {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].height", vm.id),
+                            reason: format!(
+                                "x264_be height must be in 1..={}",
+                                x264_common::MAX_DIMENSION
+                            ),
+                        });
+                    }
+                    if *frames == 0 || *frames > x264_common::MAX_FRAMES_PER_REQUEST {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].frames", vm.id),
+                            reason: format!(
+                                "x264_be frames must be in 1..={}",
+                                x264_common::MAX_FRAMES_PER_REQUEST
+                            ),
+                        });
+                    }
+                    if *qp == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].qp", vm.id),
+                            reason: "x264_be qp must be > 0".into(),
+                        });
+                    }
+                    if *search_range == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].search_range", vm.id),
+                            reason: "x264_be search_range must be > 0".into(),
+                        });
+                    }
+                    if *connections == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].connections", vm.id),
+                            reason: "x264_be connections must be > 0".into(),
+                        });
+                    }
+                    if *max_connections < connections.saturating_add(1) {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].max_connections", vm.id),
+                            reason:
+                                "x264_be max_connections must leave room for readiness plus driver connections"
+                                    .into(),
+                        });
+                    }
+                }
                 WorkloadKind::MemcachedLc {
                     keyspace,
                     value_bytes,
@@ -1281,6 +1409,107 @@ mod tests {
         let s: Scenario = serde_json::from_str(json).expect("memcached JSON must parse");
         s.validate()
             .expect("memcached pipelined scenario must validate");
+    }
+
+    #[test]
+    fn x264_be_parses_with_defaults() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "x264-be-smoke",
+          "description": "x264 be smoke",
+          "duration_s": 3,
+          "actuation_mode": "kflux",
+          "lc_pattern": "a",
+          "snapshot_root": "results/x264-be-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 4,
+              "memory_mb": 256,
+              "workload": "memcached_lc",
+              "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 8,
+              "memory_mb": 512,
+              "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
+              "workload": "x264_be"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("x264 JSON must parse");
+        s.validate().expect("x264 scenario must validate");
+        let be = s.vms.iter().find(|v| v.id == "be").expect("be VM");
+        match &be.workload {
+            WorkloadKind::X264Be {
+                width,
+                height,
+                frames,
+                qp,
+                search_range,
+                connections,
+                workers,
+                max_connections,
+                ..
+            } => {
+                assert_eq!(*width, x264_common::DEFAULT_WIDTH);
+                assert_eq!(*height, x264_common::DEFAULT_HEIGHT);
+                assert_eq!(*frames, x264_common::DEFAULT_FRAMES);
+                assert_eq!(*qp, x264_common::DEFAULT_QP);
+                assert_eq!(*search_range, x264_common::DEFAULT_SEARCH_RANGE);
+                assert_eq!(*connections, 4);
+                assert_eq!(*workers, 8);
+                assert_eq!(*max_connections, x264_common::DEFAULT_MAX_CONNECTIONS);
+            }
+            _ => panic!("be VM must be x264_be"),
+        }
+    }
+
+    #[test]
+    fn rejects_x264_be_as_latency_critical() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "x264-lc-smoke",
+          "description": "x264 be as lc",
+          "duration_s": 3,
+          "actuation_mode": "kflux",
+          "lc_pattern": "a",
+          "snapshot_root": "results/x264-lc-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 8,
+              "memory_mb": 512,
+              "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
+              "workload": "x264_be"
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 2,
+              "memory_mb": 128,
+              "workload": "adversarial_donor",
+              "variant": "compute_bound"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("x264 lc JSON must parse");
+        let err = s.validate().expect_err("x264 BE as LC must fail");
+        assert!(err.to_string().contains("closed-loop BE donor"), "{err}");
     }
 
     #[test]

@@ -2386,6 +2386,7 @@ fn workload_kind_str(wk: &WorkloadKind) -> &'static str {
         WorkloadKind::TpchContinuous { .. } => "tpch_continuous",
         WorkloadKind::MemcachedLc { .. } => "memcached_lc",
         WorkloadKind::WebserverLc { .. } => "webserver_lc",
+        WorkloadKind::X264Be { .. } => "x264_be",
         WorkloadKind::AdversarialDonor { .. } => "adversarial_donor",
     }
 }
