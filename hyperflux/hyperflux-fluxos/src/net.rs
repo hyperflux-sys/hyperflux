@@ -796,6 +796,7 @@ struct PacketStreamWaiters {
     tx_ready: PacketWaitEvent,
     connect_ready: PacketWaitEvent,
     closed: PacketWaitEvent,
+    rx_ready_tsc: AtomicU64,
 }
 
 impl PacketStreamWaiters {
@@ -805,6 +806,7 @@ impl PacketStreamWaiters {
             tx_ready: PacketWaitEvent::new(),
             connect_ready: PacketWaitEvent::new(),
             closed: PacketWaitEvent::new(),
+            rx_ready_tsc: AtomicU64::new(0),
         }
     }
 
@@ -813,6 +815,26 @@ impl PacketStreamWaiters {
         self.tx_ready.signal_all();
         self.connect_ready.signal_all();
         self.closed.signal_all();
+    }
+
+    fn note_rx_ready(&self) {
+        self.note_rx_ready_at(crate::metrics::read_tsc_serialized());
+    }
+
+    fn note_rx_ready_at(&self, tsc: u64) {
+        if tsc == 0 {
+            return;
+        }
+        let _ = self
+            .rx_ready_tsc
+            .compare_exchange(0, tsc, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn take_rx_ready_tsc(&self) -> Option<u64> {
+        match self.rx_ready_tsc.swap(0, Ordering::AcqRel) {
+            0 => None,
+            tsc => Some(tsc),
+        }
     }
 }
 
@@ -1170,6 +1192,7 @@ impl PacketShard {
                 continue;
             }
             if ready.rx && !previous.rx {
+                waiters.note_rx_ready();
                 signals.stream_rx(Arc::clone(&waiters));
             }
             if ready.tx && !previous.tx {
@@ -1196,6 +1219,7 @@ impl PacketShard {
                     return;
                 }
                 if progress.rx_ready {
+                    waiters.note_rx_ready();
                     signals.stream_rx(Arc::clone(&waiters));
                 }
                 if progress.tx_ready {
@@ -1257,12 +1281,17 @@ impl PacketShard {
 
     fn register_stream(&self, id: u32) -> Result<u32, NetError> {
         let handle = self.stack.conn_handle(id).ok_or(NetError::BadConnId)?;
+        let ready = self.stream_ready_for_handle(&handle)?;
+        let waiters = Arc::new(PacketStreamWaiters::new());
+        if ready.rx {
+            waiters.note_rx_ready();
+        }
         self.state.lock().streams.insert(
             id,
             PacketStreamState {
                 handle,
-                waiters: Arc::new(PacketStreamWaiters::new()),
-                ready: StackReadyState::default(),
+                waiters,
+                ready,
             },
         );
         Ok(id)
@@ -2832,6 +2861,10 @@ fn packet_stream_try_recv(
     with_packet_runtime(|runtime| runtime.try_recv(handle, buf))
 }
 
+fn packet_stream_take_rx_ready_tsc(handle: &PacketStreamHandle) -> Option<u64> {
+    handle.waiters.take_rx_ready_tsc()
+}
+
 fn packet_stream_close(stream_id: u32) {
     let _ = with_packet_runtime(|runtime| {
         runtime.close_stream(stream_id);
@@ -3122,6 +3155,13 @@ impl TcpStream {
         match &self.inner {
             TcpStreamInner::HostSocket { conn_id } => *conn_id,
             TcpStreamInner::Packet(handle) => handle.stream_id,
+        }
+    }
+
+    pub(crate) fn take_rx_ready_tsc(&self) -> Option<u64> {
+        match &self.inner {
+            TcpStreamInner::HostSocket { .. } => None,
+            TcpStreamInner::Packet(handle) => packet_stream_take_rx_ready_tsc(handle),
         }
     }
 }
@@ -4334,6 +4374,20 @@ mod tests {
         event.signal();
 
         assert_eq!(event.prepare_wait_after_snapshot(observed), None);
+    }
+
+    #[test]
+    fn packet_stream_rx_ready_tsc_preserves_first_delivery_until_taken() {
+        let waiters = PacketStreamWaiters::new();
+
+        waiters.note_rx_ready_at(100);
+        waiters.note_rx_ready_at(200);
+
+        assert_eq!(waiters.take_rx_ready_tsc(), Some(100));
+        assert_eq!(waiters.take_rx_ready_tsc(), None);
+
+        waiters.note_rx_ready_at(300);
+        assert_eq!(waiters.take_rx_ready_tsc(), Some(300));
     }
 
     #[test]

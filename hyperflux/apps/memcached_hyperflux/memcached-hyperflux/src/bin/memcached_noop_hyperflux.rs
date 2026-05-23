@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
+use hyperflux_fluxos::fluxos::experimental::{net as net_timing, read_tsc_serialized};
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
 use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println, spawn_closure};
 use memcached_common::protocol::{
@@ -102,8 +102,12 @@ fn read_attached_run_cfg() -> Option<RunConfig> {
 fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
     loop {
         let mut header_bytes = [0u8; HEADER_LEN];
+        let mut rx_ready_tsc = net_timing::take_rx_ready_tsc(&stream).unwrap_or(0);
         if !recv_exact(&stream, &mut header_bytes) {
             return;
+        }
+        if rx_ready_tsc == 0 {
+            rx_ready_tsc = net_timing::take_rx_ready_tsc(&stream).unwrap_or(0);
         }
         let header = match RequestHeader::decode(&header_bytes) {
             Ok(header) => header,
@@ -121,6 +125,9 @@ fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
         if !recv_exact(&stream, &mut body) {
             return;
         }
+        if rx_ready_tsc == 0 {
+            rx_ready_tsc = net_timing::take_rx_ready_tsc(&stream).unwrap_or(0);
+        }
         let recv_done_tsc = read_tsc_serialized();
         let request = match parse_request(header, &body) {
             Ok(request) => request,
@@ -130,14 +137,16 @@ fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opcode,
                     Status::InvalidArguments,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc: exec_tsc,
-                        exec_end_tsc: exec_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(rx_ready_tsc, recv_done_tsc, exec_tsc, exec_tsc),
                 );
-                let _ = send_timed_response(&stream, &mut rsp, recv_done_tsc, exec_tsc, exec_tsc);
+                let _ = send_timed_response(
+                    &stream,
+                    &mut rsp,
+                    rx_ready_tsc,
+                    recv_done_tsc,
+                    exec_tsc,
+                    exec_tsc,
+                );
                 continue;
             }
         };
@@ -151,16 +160,12 @@ fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opaque,
                     0,
                     value.as_ref(),
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(rx_ready_tsc, recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &stream,
                     &mut rsp,
+                    rx_ready_tsc,
                     recv_done_tsc,
                     exec_start_tsc,
                     exec_end_tsc,
@@ -174,16 +179,12 @@ fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opcode,
                     Status::NoError,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(rx_ready_tsc, recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &stream,
                     &mut rsp,
+                    rx_ready_tsc,
                     recv_done_tsc,
                     exec_start_tsc,
                     exec_end_tsc,
@@ -197,16 +198,12 @@ fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
                     Opcode::Noop as u8,
                     Status::NoError,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(rx_ready_tsc, recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &stream,
                     &mut rsp,
+                    rx_ready_tsc,
                     recv_done_tsc,
                     exec_start_tsc,
                     exec_end_tsc,
@@ -220,16 +217,12 @@ fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
                     Opcode::Quit as u8,
                     Status::NoError,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(rx_ready_tsc, recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 let _ = send_timed_response(
                     &stream,
                     &mut rsp,
+                    rx_ready_tsc,
                     recv_done_tsc,
                     exec_start_tsc,
                     exec_end_tsc,
@@ -242,16 +235,12 @@ fn serve_connection(stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opcode,
                     Status::UnknownCommand,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(rx_ready_tsc, recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &stream,
                     &mut rsp,
+                    rx_ready_tsc,
                     recv_done_tsc,
                     exec_start_tsc,
                     exec_end_tsc,
@@ -280,6 +269,21 @@ fn recv_exact(stream: &TcpStream, mut buf: &mut [u8]) -> bool {
     true
 }
 
+fn response_timing(
+    rx_ready_tsc: u64,
+    recv_done_tsc: u64,
+    exec_start_tsc: u64,
+    exec_end_tsc: u64,
+) -> ResponseTiming {
+    ResponseTiming {
+        rx_ready_tsc,
+        recv_done_tsc,
+        exec_start_tsc,
+        exec_end_tsc,
+        reply_start_tsc: 0,
+    }
+}
+
 fn send_all(stream: &TcpStream, mut buf: &[u8]) -> bool {
     while !buf.is_empty() {
         match stream.send(buf) {
@@ -297,6 +301,7 @@ fn send_all(stream: &TcpStream, mut buf: &[u8]) -> bool {
 fn send_timed_response(
     stream: &TcpStream,
     response: &mut [u8],
+    rx_ready_tsc: u64,
     recv_done_tsc: u64,
     exec_start_tsc: u64,
     exec_end_tsc: u64,
@@ -305,6 +310,7 @@ fn send_timed_response(
     let _ = overwrite_response_timing(
         response,
         ResponseTiming {
+            rx_ready_tsc,
             recv_done_tsc,
             exec_start_tsc,
             exec_end_tsc,

@@ -35,6 +35,13 @@ pub fn latency_records_from_drain(records: &[DrainRecord]) -> Vec<LatencyRecord>
             let server_recv_to_reply_start_cycles = record
                 .server_reply_start_tsc
                 .saturating_sub(record.server_recv_done_tsc);
+            let server_rx_ready_to_reply_start_cycles = if record.server_rx_ready_tsc != 0 {
+                record
+                    .server_reply_start_tsc
+                    .saturating_sub(record.server_rx_ready_tsc)
+            } else {
+                0
+            };
             let server_exec_cycles = record
                 .server_exec_end_tsc
                 .saturating_sub(record.server_exec_start_tsc);
@@ -48,10 +55,12 @@ pub fn latency_records_from_drain(records: &[DrainRecord]) -> Vec<LatencyRecord>
                 rtt_ns: record.rtt_ns,
                 pipeline_wait_ns: record.pipeline_wait_ns,
                 wire_rtt_ns: record.wire_rtt_ns,
+                server_rx_ready_tsc: record.server_rx_ready_tsc,
                 server_recv_done_tsc: record.server_recv_done_tsc,
                 server_exec_start_tsc: record.server_exec_start_tsc,
                 server_exec_end_tsc: record.server_exec_end_tsc,
                 server_reply_start_tsc: record.server_reply_start_tsc,
+                server_rx_ready_to_reply_start_cycles,
                 server_recv_to_reply_start_cycles,
                 server_exec_cycles,
                 status: record.status,
@@ -122,6 +131,7 @@ mod tests {
             server_exec_start_tsc: 110,
             server_exec_end_tsc: 150,
             server_reply_start_tsc: 170,
+            server_rx_ready_tsc: 90,
             status: Status::NoError,
             bytes: 256,
         };
@@ -138,6 +148,7 @@ mod tests {
 
         let latency = latency_records_from_drain(&decoded);
         assert_eq!(latency[0].server_recv_to_reply_start_cycles, 70);
+        assert_eq!(latency[0].server_rx_ready_to_reply_start_cycles, 80);
         assert_eq!(latency[0].server_exec_cycles, 40);
     }
 }

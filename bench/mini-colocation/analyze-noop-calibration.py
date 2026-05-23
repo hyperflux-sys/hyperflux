@@ -88,6 +88,15 @@ def main() -> int:
             "pipeline_wait_p99_us": ns_to_us(cell_summary["pipeline_wait_p99_ns"]),
             "pipeline_wait_p999_us": ns_to_us(cell_summary["pipeline_wait_p999_ns"]),
             "server_timing_samples": cell_summary.get("server_timing_samples", 0),
+            "server_rx_ready_timing_samples": cell_summary.get(
+                "server_rx_ready_timing_samples", 0
+            ),
+            "server_rx_ready_to_reply_start_p99_us": ns_to_us(
+                cell_summary.get("server_rx_ready_to_reply_start_p99_ns", 0)
+            ),
+            "server_rx_ready_to_reply_start_p999_us": ns_to_us(
+                cell_summary.get("server_rx_ready_to_reply_start_p999_ns", 0)
+            ),
             "windows": cell_windows,
         }
         window_stats[cell_name] = cell_windows
@@ -170,7 +179,12 @@ def summarize_latency_windows(
     csv_path: Path, windows: dict[str, tuple[float, float]]
 ) -> dict[str, dict[str, float | int]]:
     buckets: dict[str, dict[str, list[int]]] = {
-        name: {"rtt_ns": [], "wire_rtt_ns": [], "pipeline_wait_ns": []}
+        name: {
+            "rtt_ns": [],
+            "wire_rtt_ns": [],
+            "pipeline_wait_ns": [],
+            "server_rx_ready_to_reply_start_ns": [],
+        }
         for name in windows
     }
     with csv_path.open(newline="") as f:
@@ -182,12 +196,18 @@ def summarize_latency_windows(
                     buckets[name]["rtt_ns"].append(int(row["rtt_ns"]))
                     buckets[name]["wire_rtt_ns"].append(int(row["wire_rtt_ns"]))
                     buckets[name]["pipeline_wait_ns"].append(int(row["pipeline_wait_ns"]))
+                    server_rx = row.get("server_rx_ready_to_reply_start_ns")
+                    if server_rx not in (None, ""):
+                        value = int(server_rx)
+                        if value > 0:
+                            buckets[name]["server_rx_ready_to_reply_start_ns"].append(value)
 
     out = {}
     for name, metrics in buckets.items():
         rtt = metrics["rtt_ns"]
         wire = metrics["wire_rtt_ns"]
         pipe = metrics["pipeline_wait_ns"]
+        server_rx = metrics["server_rx_ready_to_reply_start_ns"]
         out[name] = {
             "n": len(rtt),
             "p50_us": ns_to_us(percentile(rtt, 50)),
@@ -198,6 +218,12 @@ def summarize_latency_windows(
             "wire_p999_us": ns_to_us(percentile(wire, 99.9)),
             "pipeline_wait_p99_us": ns_to_us(percentile(pipe, 99)),
             "pipeline_wait_p999_us": ns_to_us(percentile(pipe, 99.9)),
+            "server_rx_ready_to_reply_start_p99_us": ns_to_us(
+                percentile(server_rx, 99)
+            ),
+            "server_rx_ready_to_reply_start_p999_us": ns_to_us(
+                percentile(server_rx, 99.9)
+            ),
         }
     return out
 
@@ -222,6 +248,14 @@ def add_residual(
         "whole_pipeline_wait_p999_us": (
             mem_summary["pipeline_wait_p999_us"] - noop_summary["pipeline_wait_p999_us"]
         ),
+        "whole_server_rx_ready_to_reply_start_p99_us": (
+            mem_summary["server_rx_ready_to_reply_start_p99_us"]
+            - noop_summary["server_rx_ready_to_reply_start_p99_us"]
+        ),
+        "whole_server_rx_ready_to_reply_start_p999_us": (
+            mem_summary["server_rx_ready_to_reply_start_p999_us"]
+            - noop_summary["server_rx_ready_to_reply_start_p999_us"]
+        ),
         "windows": {},
     }
     for window_name, mem_stats in window_stats[memcached_cell].items():
@@ -237,6 +271,14 @@ def add_residual(
             "pipeline_wait_p999_us": (
                 mem_stats["pipeline_wait_p999_us"] - noop_stats["pipeline_wait_p999_us"]
             ),
+            "server_rx_ready_to_reply_start_p99_us": (
+                mem_stats["server_rx_ready_to_reply_start_p99_us"]
+                - noop_stats["server_rx_ready_to_reply_start_p99_us"]
+            ),
+            "server_rx_ready_to_reply_start_p999_us": (
+                mem_stats["server_rx_ready_to_reply_start_p999_us"]
+                - noop_stats["server_rx_ready_to_reply_start_p999_us"]
+            ),
         }
 
     mem_windows = window_stats[memcached_cell]
@@ -250,6 +292,22 @@ def add_residual(
         noop_tax_p999 = (
             noop_windows["burst_mid"]["p999_us"] - noop_windows["post_mid"]["p999_us"]
         )
+        mem_server_tax = (
+            mem_windows["burst_mid"]["server_rx_ready_to_reply_start_p99_us"]
+            - mem_windows["post_mid"]["server_rx_ready_to_reply_start_p99_us"]
+        )
+        noop_server_tax = (
+            noop_windows["burst_mid"]["server_rx_ready_to_reply_start_p99_us"]
+            - noop_windows["post_mid"]["server_rx_ready_to_reply_start_p99_us"]
+        )
+        mem_server_tax_p999 = (
+            mem_windows["burst_mid"]["server_rx_ready_to_reply_start_p999_us"]
+            - mem_windows["post_mid"]["server_rx_ready_to_reply_start_p999_us"]
+        )
+        noop_server_tax_p999 = (
+            noop_windows["burst_mid"]["server_rx_ready_to_reply_start_p999_us"]
+            - noop_windows["post_mid"]["server_rx_ready_to_reply_start_p999_us"]
+        )
         summary["phase_tax"][backend] = {
             "memcached_burst_minus_post_p99_us": mem_tax,
             "noop_burst_minus_post_p99_us": noop_tax,
@@ -257,6 +315,16 @@ def add_residual(
             "memcached_burst_minus_post_p999_us": mem_tax_p999,
             "noop_burst_minus_post_p999_us": noop_tax_p999,
             "calibrated_burst_minus_post_p999_us": mem_tax_p999 - noop_tax_p999,
+            "memcached_server_rx_ready_burst_minus_post_p99_us": mem_server_tax,
+            "noop_server_rx_ready_burst_minus_post_p99_us": noop_server_tax,
+            "calibrated_server_rx_ready_burst_minus_post_p99_us": (
+                mem_server_tax - noop_server_tax
+            ),
+            "memcached_server_rx_ready_burst_minus_post_p999_us": mem_server_tax_p999,
+            "noop_server_rx_ready_burst_minus_post_p999_us": noop_server_tax_p999,
+            "calibrated_server_rx_ready_burst_minus_post_p999_us": (
+                mem_server_tax_p999 - noop_server_tax_p999
+            ),
         }
 
 
@@ -273,6 +341,8 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "wire_p999_us",
         "pipeline_wait_p99_us",
         "pipeline_wait_p999_us",
+        "server_rx_ready_to_reply_start_p99_us",
+        "server_rx_ready_to_reply_start_p999_us",
     ]
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)

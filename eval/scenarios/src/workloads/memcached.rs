@@ -76,7 +76,9 @@ impl MemcachedWorkload {
             seed: self.seed,
             backend_label: "hyperflux".to_string(),
             out_dir: ctx.snapshot_dir.join("memcached"),
-            server_tsc_khz: None,
+            server_tsc_khz: hyperflux_vmm::calibrated_host_tsc_khz()
+                .ok()
+                .map(|khz| khz.get()),
         }
     }
 }

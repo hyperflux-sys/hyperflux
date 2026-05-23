@@ -82,10 +82,12 @@ pub struct LatencyRecord {
     pub rtt_ns: u64,
     pub pipeline_wait_ns: u64,
     pub wire_rtt_ns: u64,
+    pub server_rx_ready_tsc: u64,
     pub server_recv_done_tsc: u64,
     pub server_exec_start_tsc: u64,
     pub server_exec_end_tsc: u64,
     pub server_reply_start_tsc: u64,
+    pub server_rx_ready_to_reply_start_cycles: u64,
     pub server_recv_to_reply_start_cycles: u64,
     pub server_exec_cycles: u64,
     pub status: Status,
@@ -151,6 +153,11 @@ pub struct RunSummary {
     pub pipeline_wait_p999_ns: u64,
     pub server_tsc_khz: Option<u64>,
     pub server_timing_samples: u64,
+    pub server_rx_ready_timing_samples: u64,
+    pub server_rx_ready_to_reply_start_p50_cycles: u64,
+    pub server_rx_ready_to_reply_start_p95_cycles: u64,
+    pub server_rx_ready_to_reply_start_p99_cycles: u64,
+    pub server_rx_ready_to_reply_start_p999_cycles: u64,
     pub server_recv_to_reply_start_p50_cycles: u64,
     pub server_recv_to_reply_start_p95_cycles: u64,
     pub server_recv_to_reply_start_p99_cycles: u64,
@@ -163,6 +170,10 @@ pub struct RunSummary {
     pub server_recv_to_reply_start_p95_ns: u64,
     pub server_recv_to_reply_start_p99_ns: u64,
     pub server_recv_to_reply_start_p999_ns: u64,
+    pub server_rx_ready_to_reply_start_p50_ns: u64,
+    pub server_rx_ready_to_reply_start_p95_ns: u64,
+    pub server_rx_ready_to_reply_start_p99_ns: u64,
+    pub server_rx_ready_to_reply_start_p999_ns: u64,
     pub server_exec_p50_ns: u64,
     pub server_exec_p95_ns: u64,
     pub server_exec_p99_ns: u64,
@@ -580,23 +591,32 @@ fn record_completed_response(
         .as_nanos() as u64;
     let bytes = rsp.value.len();
     let (
+        server_rx_ready_tsc,
         server_recv_done_tsc,
         server_exec_start_tsc,
         server_exec_end_tsc,
         server_reply_start_tsc,
+        server_rx_ready_to_reply_start_cycles,
         server_recv_to_reply_start_cycles,
         server_exec_cycles,
     ) = if let Some(timing) = rsp.server_timing {
+        let rx_ready_to_reply_start_cycles = if timing.rx_ready_tsc != 0 {
+            timing.reply_start_tsc.saturating_sub(timing.rx_ready_tsc)
+        } else {
+            0
+        };
         (
+            timing.rx_ready_tsc,
             timing.recv_done_tsc,
             timing.exec_start_tsc,
             timing.exec_end_tsc,
             timing.reply_start_tsc,
+            rx_ready_to_reply_start_cycles,
             timing.reply_start_tsc.saturating_sub(timing.recv_done_tsc),
             timing.exec_end_tsc.saturating_sub(timing.exec_start_tsc),
         )
     } else {
-        (0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0, 0)
     };
 
     if let Some(sink) = sink {
@@ -623,10 +643,12 @@ fn record_completed_response(
         rtt_ns,
         pipeline_wait_ns,
         wire_rtt_ns,
+        server_rx_ready_tsc,
         server_recv_done_tsc,
         server_exec_start_tsc,
         server_exec_end_tsc,
         server_reply_start_tsc,
+        server_rx_ready_to_reply_start_cycles,
         server_recv_to_reply_start_cycles,
         server_exec_cycles,
         status: rsp.status,
@@ -799,13 +821,13 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "request_id,op,key_id,submit_ns,wire_submit_ns,complete_ns,rtt_ns,pipeline_wait_ns,wire_rtt_ns,server_recv_done_tsc,server_exec_start_tsc,server_exec_end_tsc,server_reply_start_tsc,server_recv_to_reply_start_cycles,server_recv_to_reply_start_ns,server_exec_cycles,server_exec_ns,status,bytes"
+        "request_id,op,key_id,submit_ns,wire_submit_ns,complete_ns,rtt_ns,pipeline_wait_ns,wire_rtt_ns,server_rx_ready_tsc,server_recv_done_tsc,server_exec_start_tsc,server_exec_end_tsc,server_reply_start_tsc,server_rx_ready_to_reply_start_cycles,server_rx_ready_to_reply_start_ns,server_recv_to_reply_start_cycles,server_recv_to_reply_start_ns,server_exec_cycles,server_exec_ns,status,bytes"
     )
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     for r in records {
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.request_id,
             r.op.as_str(),
             r.key_id,
@@ -815,10 +837,13 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
             r.rtt_ns,
             r.pipeline_wait_ns,
             r.wire_rtt_ns,
+            r.server_rx_ready_tsc,
             r.server_recv_done_tsc,
             r.server_exec_start_tsc,
             r.server_exec_end_tsc,
             r.server_reply_start_tsc,
+            r.server_rx_ready_to_reply_start_cycles,
+            cycles_to_ns(r.server_rx_ready_to_reply_start_cycles, cfg.server_tsc_khz),
             r.server_recv_to_reply_start_cycles,
             cycles_to_ns(r.server_recv_to_reply_start_cycles, cfg.server_tsc_khz),
             r.server_exec_cycles,
@@ -849,6 +874,19 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         .iter()
         .filter(|r| r.server_reply_start_tsc != 0 && r.server_recv_done_tsc != 0)
         .count() as u64;
+    let server_rx_ready_timing_samples = measured_records
+        .iter()
+        .filter(|r| r.server_reply_start_tsc != 0 && r.server_rx_ready_tsc != 0)
+        .count() as u64;
+    let mut server_rx_ready_to_reply_start_cycles: Vec<u64> = records
+        .iter()
+        .filter(|r| record_is_measured(cfg, r))
+        .filter_map(|r| {
+            (r.server_rx_ready_to_reply_start_cycles > 0)
+                .then_some(r.server_rx_ready_to_reply_start_cycles)
+        })
+        .collect();
+    server_rx_ready_to_reply_start_cycles.sort_unstable();
     let mut server_recv_to_reply_start_cycles: Vec<u64> = records
         .iter()
         .filter(|r| record_is_measured(cfg, r))
@@ -869,6 +907,12 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         .filter(|ns| *ns > 0)
         .collect();
     server_recv_to_reply_start_ns.sort_unstable();
+    let mut server_rx_ready_to_reply_start_ns: Vec<u64> = server_rx_ready_to_reply_start_cycles
+        .iter()
+        .map(|cycles| cycles_to_ns(*cycles, cfg.server_tsc_khz))
+        .filter(|ns| *ns > 0)
+        .collect();
+    server_rx_ready_to_reply_start_ns.sort_unstable();
     let mut server_exec_ns: Vec<u64> = server_exec_cycles
         .iter()
         .map(|cycles| cycles_to_ns(*cycles, cfg.server_tsc_khz))
@@ -926,6 +970,23 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         pipeline_wait_p999_ns: percentile(&pipeline_waits, 0.999),
         server_tsc_khz: cfg.server_tsc_khz,
         server_timing_samples,
+        server_rx_ready_timing_samples,
+        server_rx_ready_to_reply_start_p50_cycles: percentile(
+            &server_rx_ready_to_reply_start_cycles,
+            0.50,
+        ),
+        server_rx_ready_to_reply_start_p95_cycles: percentile(
+            &server_rx_ready_to_reply_start_cycles,
+            0.95,
+        ),
+        server_rx_ready_to_reply_start_p99_cycles: percentile(
+            &server_rx_ready_to_reply_start_cycles,
+            0.99,
+        ),
+        server_rx_ready_to_reply_start_p999_cycles: percentile(
+            &server_rx_ready_to_reply_start_cycles,
+            0.999,
+        ),
         server_recv_to_reply_start_p50_cycles: percentile(&server_recv_to_reply_start_cycles, 0.50),
         server_recv_to_reply_start_p95_cycles: percentile(&server_recv_to_reply_start_cycles, 0.95),
         server_recv_to_reply_start_p99_cycles: percentile(&server_recv_to_reply_start_cycles, 0.99),
@@ -941,6 +1002,13 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         server_recv_to_reply_start_p95_ns: percentile(&server_recv_to_reply_start_ns, 0.95),
         server_recv_to_reply_start_p99_ns: percentile(&server_recv_to_reply_start_ns, 0.99),
         server_recv_to_reply_start_p999_ns: percentile(&server_recv_to_reply_start_ns, 0.999),
+        server_rx_ready_to_reply_start_p50_ns: percentile(&server_rx_ready_to_reply_start_ns, 0.50),
+        server_rx_ready_to_reply_start_p95_ns: percentile(&server_rx_ready_to_reply_start_ns, 0.95),
+        server_rx_ready_to_reply_start_p99_ns: percentile(&server_rx_ready_to_reply_start_ns, 0.99),
+        server_rx_ready_to_reply_start_p999_ns: percentile(
+            &server_rx_ready_to_reply_start_ns,
+            0.999,
+        ),
         server_exec_p50_ns: percentile(&server_exec_ns, 0.50),
         server_exec_p95_ns: percentile(&server_exec_ns, 0.95),
         server_exec_p99_ns: percentile(&server_exec_ns, 0.99),
@@ -1078,6 +1146,36 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(
         w,
+        "  \"server_rx_ready_timing_samples\": {},",
+        summary.server_rx_ready_timing_samples
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p50_cycles\": {},",
+        summary.server_rx_ready_to_reply_start_p50_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p95_cycles\": {},",
+        summary.server_rx_ready_to_reply_start_p95_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p99_cycles\": {},",
+        summary.server_rx_ready_to_reply_start_p99_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p999_cycles\": {},",
+        summary.server_rx_ready_to_reply_start_p999_cycles
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
         "  \"server_recv_to_reply_start_p50_cycles\": {},",
         summary.server_recv_to_reply_start_p50_cycles
     )
@@ -1146,6 +1244,30 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         w,
         "  \"server_recv_to_reply_start_p999_ns\": {},",
         summary.server_recv_to_reply_start_p999_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p50_ns\": {},",
+        summary.server_rx_ready_to_reply_start_p50_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p95_ns\": {},",
+        summary.server_rx_ready_to_reply_start_p95_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p99_ns\": {},",
+        summary.server_rx_ready_to_reply_start_p99_ns
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"server_rx_ready_to_reply_start_p999_ns\": {},",
+        summary.server_rx_ready_to_reply_start_p999_ns
     )
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(
@@ -1285,10 +1407,12 @@ mod tests {
             rtt_ns: 100,
             pipeline_wait_ns: 10,
             wire_rtt_ns: 90,
+            server_rx_ready_tsc: 9_000,
             server_recv_done_tsc: 10_000,
             server_exec_start_tsc: 11_000,
             server_exec_end_tsc: 12_500,
             server_reply_start_tsc: 13_000,
+            server_rx_ready_to_reply_start_cycles: 4_000,
             server_recv_to_reply_start_cycles: 3_000,
             server_exec_cycles: 1_500,
             status: Status::NoError,
@@ -1298,6 +1422,9 @@ mod tests {
         let summary = summarize(&cfg, &records, Duration::from_millis(1));
 
         assert_eq!(summary.server_timing_samples, 1);
+        assert_eq!(summary.server_rx_ready_timing_samples, 1);
+        assert_eq!(summary.server_rx_ready_to_reply_start_p99_cycles, 4_000);
+        assert_eq!(summary.server_rx_ready_to_reply_start_p99_ns, 4_000);
         assert_eq!(summary.server_recv_to_reply_start_p99_cycles, 3_000);
         assert_eq!(summary.server_recv_to_reply_start_p99_ns, 3_000);
         assert_eq!(summary.server_exec_p99_cycles, 1_500);
@@ -1343,10 +1470,12 @@ mod tests {
                 rtt_ns,
                 pipeline_wait_ns: 0,
                 wire_rtt_ns: rtt_ns,
+                server_rx_ready_tsc: 0,
                 server_recv_done_tsc: 0,
                 server_exec_start_tsc: 0,
                 server_exec_end_tsc: 0,
                 server_reply_start_tsc: 0,
+                server_rx_ready_to_reply_start_cycles: 0,
                 server_recv_to_reply_start_cycles: 0,
                 server_exec_cycles: 0,
                 status: Status::NoError,

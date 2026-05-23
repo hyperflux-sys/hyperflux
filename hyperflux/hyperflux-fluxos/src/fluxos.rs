@@ -303,6 +303,12 @@ pub mod experimental {
         crate::sched::get_vcpu_id()
     }
 
+    pub mod net {
+        pub fn take_rx_ready_tsc(stream: &crate::net::TcpStream) -> Option<u64> {
+            stream.take_rx_ready_tsc()
+        }
+    }
+
     pub mod heap {
         pub use crate::global_heap::{FluxHeapAllocator, HEAP_ALLOCATOR};
         pub use crate::page_pool::PAGE_ALLOCATOR;

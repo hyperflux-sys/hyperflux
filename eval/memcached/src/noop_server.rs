@@ -98,12 +98,7 @@ fn serve_connection(mut stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opcode,
                     Status::InvalidArguments,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc: exec_tsc,
-                        exec_end_tsc: exec_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(recv_done_tsc, exec_tsc, exec_tsc),
                 );
                 let _ =
                     send_timed_response(&mut stream, &mut rsp, recv_done_tsc, exec_tsc, exec_tsc);
@@ -120,12 +115,7 @@ fn serve_connection(mut stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opaque,
                     0,
                     value.as_ref(),
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &mut stream,
@@ -143,12 +133,7 @@ fn serve_connection(mut stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opcode,
                     Status::NoError,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &mut stream,
@@ -166,12 +151,7 @@ fn serve_connection(mut stream: TcpStream, value: Arc<Vec<u8>>) {
                     Opcode::Noop as u8,
                     Status::NoError,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &mut stream,
@@ -189,12 +169,7 @@ fn serve_connection(mut stream: TcpStream, value: Arc<Vec<u8>>) {
                     Opcode::Quit as u8,
                     Status::NoError,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 let _ = send_timed_response(
                     &mut stream,
@@ -211,12 +186,7 @@ fn serve_connection(mut stream: TcpStream, value: Arc<Vec<u8>>) {
                     header.opcode,
                     Status::UnknownCommand,
                     header.opaque,
-                    ResponseTiming {
-                        recv_done_tsc,
-                        exec_start_tsc,
-                        exec_end_tsc,
-                        reply_start_tsc: 0,
-                    },
+                    response_timing(recv_done_tsc, exec_start_tsc, exec_end_tsc),
                 );
                 if !send_timed_response(
                     &mut stream,
@@ -232,6 +202,16 @@ fn serve_connection(mut stream: TcpStream, value: Arc<Vec<u8>>) {
     }
 }
 
+fn response_timing(recv_done_tsc: u64, exec_start_tsc: u64, exec_end_tsc: u64) -> ResponseTiming {
+    ResponseTiming {
+        rx_ready_tsc: 0,
+        recv_done_tsc,
+        exec_start_tsc,
+        exec_end_tsc,
+        reply_start_tsc: 0,
+    }
+}
+
 fn send_timed_response(
     stream: &mut TcpStream,
     response: &mut [u8],
@@ -243,6 +223,7 @@ fn send_timed_response(
     let _ = overwrite_response_timing(
         response,
         ResponseTiming {
+            rx_ready_tsc: 0,
             recv_done_tsc,
             exec_start_tsc,
             exec_end_tsc,

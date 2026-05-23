@@ -16,7 +16,7 @@ pub const DEFAULT_DURATION_NS: u64 = 10_000_000_000;
 pub const DRAIN_MAGIC: [u8; 8] = *b"HFMCLOAD";
 pub const DRAIN_SCHEMA_VERSION: u32 = 1;
 pub const DRAIN_HEADER_LEN: usize = 32;
-pub const DRAIN_RECORD_LEN: usize = 112;
+pub const DRAIN_RECORD_LEN: usize = 120;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadgenRatePhase {
@@ -106,6 +106,7 @@ pub struct DrainRecord {
     pub server_exec_start_tsc: u64,
     pub server_exec_end_tsc: u64,
     pub server_reply_start_tsc: u64,
+    pub server_rx_ready_tsc: u64,
     pub status: Status,
     pub bytes: u64,
 }
@@ -248,6 +249,7 @@ pub fn encode_drain_record(record: DrainRecord) -> [u8; DRAIN_RECORD_LEN] {
     put_u64(&mut out, 88, record.server_exec_end_tsc);
     put_u64(&mut out, 96, record.server_reply_start_tsc);
     put_u64(&mut out, 104, record.bytes);
+    put_u64(&mut out, 112, record.server_rx_ready_tsc);
     out
 }
 
@@ -271,6 +273,7 @@ pub fn decode_drain_record(bytes: &[u8]) -> Result<DrainRecord, &'static str> {
         server_exec_end_tsc: get_u64(bytes, 88)?,
         server_reply_start_tsc: get_u64(bytes, 96)?,
         bytes: get_u64(bytes, 104)?,
+        server_rx_ready_tsc: get_u64(bytes, 112)?,
     })
 }
 
@@ -438,6 +441,7 @@ mod tests {
             server_exec_start_tsc: 11,
             server_exec_end_tsc: 12,
             server_reply_start_tsc: 13,
+            server_rx_ready_tsc: 9,
             status: Status::NoError,
             bytes: 256,
         };

@@ -29,9 +29,9 @@ use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::ensure_page_not_present;
 #[cfg(feature = "stack-diag")]
 use crate::stack_guard::{PagePresenceChange, page_is_present};
-use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 #[cfg(feature = "stack-diag")]
 use crate::stack_pool::STACK_TCACHE_SHARED;
+use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
 use crate::sync::SpinLock;
 #[cfg(feature = "stack-diag")]
 use crate::tcache::TcacheLocal;
@@ -1556,10 +1556,7 @@ impl Scheduler {
         );
         self.release_dead_quarantine();
         #[cfg(feature = "stack-diag")]
-        self.diagnose_stack_tcache_local(
-            "reentry_after_release",
-            &get_percpu().stack_tcache_local,
-        );
+        self.diagnose_stack_tcache_local("reentry_after_release", &get_percpu().stack_tcache_local);
         self.current = ptr::null_mut();
         self.post_switch_current = ptr::null_mut();
         self.movable_run_queue = SpinLock::new(RunQueue::new());

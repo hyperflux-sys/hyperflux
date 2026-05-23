@@ -67,7 +67,7 @@ fn real_main() -> Result<(), String> {
         Duration::from_nanos(header.elapsed_ns),
     )?;
     println!(
-        "memcached-loadgen-drain: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns wire_p99={}ns pipeline_wait_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} errors={}",
+        "memcached-loadgen-drain: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns wire_p99={}ns pipeline_wait_p99={}ns server_rx_ready_to_reply_start_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} server_rx_ready_timing_samples={} errors={}",
         summary.backend_label,
         summary.profile.as_str(),
         summary.total_ops,
@@ -75,9 +75,11 @@ fn real_main() -> Result<(), String> {
         summary.p99_ns,
         summary.wire_p99_ns,
         summary.pipeline_wait_p99_ns,
+        summary.server_rx_ready_to_reply_start_p99_ns,
         summary.server_recv_to_reply_start_p99_ns,
         summary.server_exec_p99_ns,
         summary.server_timing_samples,
+        summary.server_rx_ready_timing_samples,
         summary.errors
     );
     Ok(())

@@ -310,6 +310,7 @@ fn issue_request(
         server_exec_start_tsc: timing.exec_start_tsc,
         server_exec_end_tsc: timing.exec_end_tsc,
         server_reply_start_tsc: timing.reply_start_tsc,
+        server_rx_ready_tsc: timing.rx_ready_tsc,
         status: response.status,
         bytes: response.bytes,
     }
@@ -337,6 +338,7 @@ fn error_record(
         server_exec_start_tsc: 0,
         server_exec_end_tsc: 0,
         server_reply_start_tsc: 0,
+        server_rx_ready_tsc: 0,
         status,
         bytes: 0,
     }

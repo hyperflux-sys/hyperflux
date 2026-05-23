@@ -443,6 +443,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let timing = ResponseTiming {
+            rx_ready_tsc: 5,
             recv_done_tsc: 10,
             exec_start_tsc: 20,
             exec_end_tsc: 30,
