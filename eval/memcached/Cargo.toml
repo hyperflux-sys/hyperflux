@@ -16,6 +16,10 @@ path = "src/bin/memcached-driver.rs"
 name = "memcached-loadgen-drain"
 path = "src/bin/memcached-loadgen-drain.rs"
 
+[[bin]]
+name = "memcached-noop-server"
+path = "src/bin/memcached-noop-server.rs"
+
 [dependencies]
 hyperflux-common = { path = "../../hyperflux/hyperflux-common" }
 memcached-common = { path = "../../hyperflux/apps/memcached_hyperflux/memcached-common" }

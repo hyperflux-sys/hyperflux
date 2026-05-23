@@ -87,8 +87,8 @@ The live AF_PACKET path requires `/dev/kvm`, passwordless or cached `sudo`, and
 Fluxion built with the optional `dpdk-net` feature. By default the live helper
 uses the repo-local DPDK submodule at `hyperflux/deps/dpdk`; run
 `just dpdk-build` to build it explicitly, or let `just bench-packet-live` build
-it on demand. `HF_DPDK_PKG_CONFIG_PATH` and `PKG_CONFIG_PATH` remain available
-as overrides when testing a different DPDK install. The live helper creates a
+it on demand. The live helpers intentionally ignore host DPDK installs and use
+the self-contained repo-local build. The live helper creates a
 temporary `hf-pkt-host`/`hf-pkt-dpdk` veth pair and removes it on exit.
 It also reserves and pins a Linux host-peer core by default so host-to-guest and
 guest-to-host phases do not contend with Fluxion or VM vCPU cores; override with

@@ -25,6 +25,7 @@ pub struct RunConfig {
     pub shards: usize,
     pub buckets_per_shard: usize,
     pub max_connections: usize,
+    pub value_bytes: usize,
 }
 
 impl Default for RunConfig {
@@ -36,6 +37,7 @@ impl Default for RunConfig {
             shards: 8,
             buckets_per_shard: 4096,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            value_bytes: DEFAULT_VALUE_BYTES,
         }
     }
 }
@@ -68,6 +70,7 @@ pub fn parse_run_cfg(bytes: &[u8]) -> Result<RunConfig, &'static str> {
                 cfg.hashpower = log2_ceil(cfg.buckets_per_shard.max(1));
             }
             "max_connections" => cfg.max_connections = parse_usize(value)?,
+            "value_bytes" => cfg.value_bytes = parse_usize(value)?,
             _ => return Err("unknown run.cfg key"),
         }
     }
@@ -89,6 +92,9 @@ pub fn parse_run_cfg(bytes: &[u8]) -> Result<RunConfig, &'static str> {
     }
     if cfg.max_connections == 0 {
         return Err("max_connections must be > 0");
+    }
+    if cfg.value_bytes == 0 {
+        return Err("value_bytes must be > 0");
     }
     Ok(cfg)
 }
@@ -136,6 +142,7 @@ mod tests {
         assert_eq!(cfg.hashpower, 12);
         assert_eq!(cfg.item_lock_power, 10);
         assert_eq!(cfg.max_connections, 16);
+        assert_eq!(cfg.value_bytes, DEFAULT_VALUE_BYTES);
     }
 
     #[test]

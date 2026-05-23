@@ -26,7 +26,7 @@ Usage:
   bench/mini-colocation/run.sh --mode fc-alone|fc-static|hyperflux --lc APP [--be APP] [options]
 
 Apps:
-  LC: memcached, webserver; tpch/tcph recognized but blocked until open-loop LC adapter lands
+  LC: memcached, memcached-noop, webserver; tpch/tcph recognized but blocked until open-loop LC adapter lands
   BE: tpch (tcph alias accepted), x264
 
 Options:
@@ -62,10 +62,11 @@ EOF
 canonical_app() {
   case "$1" in
     memcached) printf '%s\n' memcached ;;
+    memcached-noop|memcached_noop|noop-memcached) printf '%s\n' memcached-noop ;;
     webserver) printf '%s\n' webserver ;;
     tpch|tcph) printf '%s\n' tpch ;;
     x264) printf '%s\n' x264 ;;
-    *) die "unsupported app '$1' (expected memcached, webserver, tpch/tcph, x264)" ;;
+    *) die "unsupported app '$1' (expected memcached, memcached-noop, webserver, tpch/tcph, x264)" ;;
   esac
 }
 
@@ -151,10 +152,22 @@ mkdir -p "${OUT_ROOT}"
 
 default_rate_for_lc() {
   case "$1" in
-    memcached) printf '%s\n' 32000 ;;
+    memcached|memcached-noop) printf '%s\n' 32000 ;;
     webserver) printf '%s\n' 32000 ;;
     tpch) printf '%s\n' 1 ;;
   esac
+}
+
+is_memcached_family() {
+  [[ "$1" == "memcached" || "$1" == "memcached-noop" ]]
+}
+
+memcached_server_kind() {
+  if [[ "$1" == "memcached-noop" ]]; then
+    printf '%s\n' noop
+  else
+    printf '%s\n' memcached
+  fi
 }
 
 memcached_driver_connections() {
@@ -196,7 +209,7 @@ write_manifest() {
     printf 'be_phase=%s\n' "${BE_PHASE}"
     printf 'actuation=%s\n' "${ACTUATION}"
     printf 'out_root=%s\n' "${OUT_ROOT}"
-    if [[ "${LC_APP}" == "memcached" ]]; then
+    if is_memcached_family "${LC_APP}"; then
       printf 'memcached_connections=%s\n' "$(memcached_driver_connections)"
       printf 'memcached_pipeline_window=%s\n' "$(memcached_pipeline_window)"
       printf 'memcached_profile=%s\n' "${PROFILE:-ycsb-b}"
@@ -424,26 +437,30 @@ cache_mb=${CACHE_MB:-64}
 hashpower=${MEMCACHED_HASHPOWER:-16}
 item_lock_power=${MEMCACHED_ITEM_LOCK_POWER:-12}
 max_connections=$(memcached_max_connections)
+value_bytes=${VALUE_BYTES:-256}
 EOF
   printf '%s\n' "${config_dir}"
 }
 
 run_fc_alone() {
   case "${LC_APP}" in
-    memcached)
-      local run_dir="${OUT_ROOT}/fc-alone-memcached"
+    memcached|memcached-noop)
+      local run_dir="${OUT_ROOT}/fc-alone-${LC_APP}"
       local fc_vcpus="${MINI_FC_ALONE_VCPUS:-8}"
       local fc_cores="${MINI_FC_ALONE_CORES:-0-7}"
       local fc_vcpu_cores="${MINI_FC_ALONE_VCPU_CORES:-${fc_cores}}"
       local lc_connections lc_pipeline_window lc_threads lc_max_connections
       local driver_cores
+      local server_kind
       lc_connections="$(memcached_driver_connections)"
       lc_pipeline_window="$(memcached_pipeline_window)"
       lc_threads="$(memcached_threads_for_vcpus "${fc_vcpus}")"
       lc_max_connections="$(memcached_max_connections)"
       driver_cores="$(bench_resolve_driver_cores MINI_FC_ALONE_DRIVER_CORES "${fc_vcpu_cores}")"
-      note "running Firecracker-alone memcached LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, connections=${lc_connections}, pipeline=${lc_pipeline_window}, threads=${lc_threads}, rate=${RATE_RPS}, out=${run_dir}"
+      server_kind="$(memcached_server_kind "${LC_APP}")"
+      note "running Firecracker-alone ${LC_APP} LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, connections=${lc_connections}, pipeline=${lc_pipeline_window}, threads=${lc_threads}, rate=${RATE_RPS}, out=${run_dir}"
       OUT_ROOT="${run_dir}" \
+      SERVER_KIND="${server_kind}" \
       FC_VCPUS="${fc_vcpus}" \
       FC_CORES="${fc_cores}" \
       FC_VCPU_CORES="${fc_vcpu_cores}" \
@@ -497,8 +514,8 @@ run_fc_static() {
     x264) ;;
   esac
 
-  if [[ "${LC_APP}" != "memcached" ]]; then
-    die "fc-static with BE=x264 currently supports --lc memcached only; add a barrier to the ${LC_APP} Firecracker runner before enabling this combination"
+  if ! is_memcached_family "${LC_APP}"; then
+    die "fc-static with BE=x264 currently supports --lc memcached or memcached-noop only; add a barrier to the ${LC_APP} Firecracker runner before enabling this combination"
   fi
 
   phase_split
@@ -520,10 +537,12 @@ run_fc_static() {
   lc_rate_phases="$(lc_rate_phases_spec)"
   local ready_timeout="${MINI_FC_STATIC_READY_TIMEOUT_SECONDS:-180}"
   local lc_connections lc_pipeline_window lc_threads lc_max_connections
+  local lc_server_kind
   lc_connections="$(memcached_driver_connections)"
   lc_pipeline_window="$(memcached_pipeline_window)"
   lc_threads="$(memcached_threads_for_vcpus "${shared_vcpus}")"
   lc_max_connections="$(memcached_max_connections)"
+  lc_server_kind="$(memcached_server_kind "${LC_APP}")"
   local be_connections="${X264_CONNECTIONS:-4}"
   local be_workers
   be_workers="$(x264_workers_for_vcpus "${shared_vcpus}")"
@@ -550,8 +569,8 @@ run_fc_static() {
   note "fc-static driver affinity pool: ${driver_pool:-disabled}"
   note "fc-static LC driver affinity: ${lc_driver_cores:-disabled}"
   note "fc-static BE driver affinity: ${be_driver_cores:-disabled}"
-  note "LC memcached phases: ${lc_rate_phases}"
-  note "LC memcached driver connections=${lc_connections}, pipeline=${lc_pipeline_window}, threads=${lc_threads}, max_connections=${lc_max_connections}"
+  note "LC ${LC_APP} phases: ${lc_rate_phases}"
+  note "LC ${LC_APP} driver connections=${lc_connections}, pipeline=${lc_pipeline_window}, threads=${lc_threads}, max_connections=${lc_max_connections}"
   note "BE x264 closed-loop connections=${be_connections}, workers=${be_workers}, phase=${BE_PHASE}, duration=${be_duration}s"
 
   if [[ "${DRY_RUN}" == "1" ]]; then
@@ -562,6 +581,7 @@ run_fc_static() {
   local lc_pid be_pid lc_rc be_rc
   env \
     OUT_ROOT="${run_dir}/lc-memcached" \
+    SERVER_KIND="${lc_server_kind}" \
     FC_VCPUS="${shared_vcpus}" \
     FC_MEMORY_MB="${lc_memory_mb}" \
     FC_CORES="${shared_cores}" \
@@ -644,7 +664,13 @@ run_fc_static() {
 
 scenario_lc_json() {
   case "${LC_APP}" in
-    memcached)
+    memcached|memcached-noop)
+      local guest_elf
+      if [[ "${LC_APP}" == "memcached-noop" ]]; then
+        guest_elf="hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_noop_hyperflux"
+      else
+        guest_elf="hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+      fi
       cat <<EOF
     {
       "id": "lc",
@@ -653,7 +679,7 @@ scenario_lc_json() {
       "memory_mb": 256,
       "guaranteed_cores": 4,
       "spinning_vcpus": 0,
-      "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux",
+      "guest_elf": "${guest_elf}",
       "attached_dirs": [{ "label": "config", "host_path": "${HYPERFLUX_MEMCACHED_CONFIG_DIR:-configs/memcached/default}" }],
       "workload": "memcached_lc",
       "profile": "${PROFILE:-ycsb-b}",
@@ -787,7 +813,7 @@ write_hyperflux_scenario() {
   local snapshot_root="$3"
   local lc_json be_json
   local HYPERFLUX_MEMCACHED_CONFIG_DIR=""
-  if [[ "${LC_APP}" == "memcached" ]]; then
+  if is_memcached_family "${LC_APP}"; then
     HYPERFLUX_MEMCACHED_CONFIG_DIR="$(write_hyperflux_memcached_config "$(dirname "${scenario_path}")")"
   fi
   lc_json="$(scenario_lc_json)"
