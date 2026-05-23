@@ -42,7 +42,9 @@ needs the same start-barrier hook added to `bench/fc-webserver/run.sh`.
 
 ## Examples
 
-Run LC alone on Firecracker with 8 LC cores:
+Run LC alone on Firecracker with 8 LC cores. The wrapper expands `--rate`
+into the same warmup/pre/burst/post phase shape used by colocation modes; if
+`--warmup` is non-zero, warmup is excluded from the driver summary.
 
 ```bash
 bench/mini-colocation/run.sh --mode fc-alone --lc memcached --rate 32000 --duration 30
@@ -104,11 +106,14 @@ bench/mini-colocation/sweep-load.sh --mode fc-static --lc memcached --be x264 \
 
 - `--lc memcached|webserver|tpch|tcph`
 - `--be tpch|tcph|x264`
-- `--rate <qps>` for `fc-alone`
-- `--rate-low <qps>` / `--rate-high <qps>` for HyperFlux and `fc-static` step loads
-- `--duration <seconds>` total measured duration. HyperFlux and `fc-static`
-  step loads split it into pre/burst/post phases unless phase durations are
-  supplied explicitly.
+- `--rate <qps>` for constant-rate `fc-alone`; the value is used for warmup,
+  pre, burst, and post unless `--rate-low` or `--rate-high` is explicitly
+  supplied.
+- `--rate-low <qps>` / `--rate-high <qps>` for HyperFlux, `fc-static`, and
+  explicitly phased `fc-alone` step loads.
+- `--duration <seconds>` total run duration. All modes split it into
+  warmup/pre/burst/post phases when driven through this wrapper; warmup is
+  excluded from latency metrics.
 - `bench/mini-colocation/sweep-load.sh --constant-rate` for HyperFlux and
   `fc-static` sweeps where every swept value should be used as both
   `--rate-low` and `--rate-high`.

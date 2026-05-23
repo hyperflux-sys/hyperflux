@@ -25,13 +25,18 @@ Usage:
 Options are forwarded to run.sh where possible:
   --be APP
   --duration SEC
+  --warmup SEC
+  --pre SEC
+  --burst SEC
+  --post SEC
   --rate-low QPS
   --actuation kflux|affinity   HyperFlux actuation [default: kflux; affinity is fallback/debug]
   --constant-rate              For hyperflux/fc-static, pass each rate as both low and high
   --out-root DIR
   --dry-run                    Generate delegated manifests without running workloads
 
-For fc-alone, each rate is passed as --rate.
+For fc-alone, each rate is passed as --rate and run.sh expands it into the
+same warmup/pre/burst/post phase shape used by the colocation modes.
 For hyperflux and fc-static, each rate is passed as --rate-high by default.
 With --constant-rate, each rate is passed as both --rate-low and --rate-high.
 EOF
@@ -42,6 +47,10 @@ LC_APP=""
 BE_APP="tpch"
 RATES=""
 DURATION="30"
+WARMUP_S="0"
+PRE_S=""
+BURST_S=""
+POST_S=""
 RATE_LOW_QPS="5000"
 ACTUATION="kflux"
 CONSTANT_RATE=0
@@ -55,6 +64,10 @@ while [[ "$#" -gt 0 ]]; do
     --be) BE_APP="${2:-}"; shift 2 ;;
     --rates) RATES="${2:-}"; shift 2 ;;
     --duration) DURATION="${2:-}"; shift 2 ;;
+    --warmup) WARMUP_S="${2:-}"; shift 2 ;;
+    --pre) PRE_S="${2:-}"; shift 2 ;;
+    --burst) BURST_S="${2:-}"; shift 2 ;;
+    --post) POST_S="${2:-}"; shift 2 ;;
     --rate-low) RATE_LOW_QPS="${2:-}"; shift 2 ;;
     --actuation) ACTUATION="${2:-}"; shift 2 ;;
     --constant-rate) CONSTANT_RATE=1; shift ;;
@@ -68,6 +81,16 @@ done
 [[ -n "${MODE}" ]] || die "--mode is required"
 [[ -n "${LC_APP}" ]] || die "--lc is required"
 [[ -n "${RATES}" ]] || die "--rates is required"
+
+phase_args=(
+  --duration "${DURATION}"
+  --warmup "${WARMUP_S}"
+)
+if [[ -n "${PRE_S}" || -n "${BURST_S}" || -n "${POST_S}" ]]; then
+  [[ -n "${PRE_S}" && -n "${BURST_S}" && -n "${POST_S}" ]] \
+    || die "--pre, --burst, and --post must be supplied together"
+  phase_args+=(--pre "${PRE_S}" --burst "${BURST_S}" --post "${POST_S}")
+fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/results/mini-colocation-sweep/${STAMP}}"
@@ -95,7 +118,7 @@ for rate in ${RATES}; do
       --be "${BE_APP}"
       --rate-low "${rate_low_for_case}"
       --rate-high "${rate}"
-      --duration "${DURATION}"
+      "${phase_args[@]}"
       --actuation "${ACTUATION}"
       --out-root "${case_dir}"
     )
@@ -109,7 +132,7 @@ for rate in ${RATES}; do
       --lc "${LC_APP}"
       --be "${BE_APP}"
       --rate "${rate}"
-      --duration "${DURATION}"
+      "${phase_args[@]}"
       --out-root "${case_dir}"
     )
     if [[ "${DRY_RUN}" == "1" ]]; then

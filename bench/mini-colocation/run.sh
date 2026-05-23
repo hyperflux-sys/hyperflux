@@ -30,9 +30,9 @@ Apps:
   BE: tpch (tcph alias accepted), x264
 
 Options:
-  --rate QPS             Open-loop LC offered load for fc-alone [default: app-specific]
-  --rate-low QPS         HyperFlux/fc-static low-phase open-loop LC load [default: 5000]
-  --rate-high QPS        HyperFlux/fc-static burst open-loop LC load [default: app-specific]
+  --rate QPS             Constant LC load for fc-alone; default high-phase load otherwise [default: app-specific]
+  --rate-low QPS         Low/pre/post LC load for phased runs [default: 5000]
+  --rate-high QPS        Burst/high LC load for phased runs [default: --rate/app default]
   --duration SEC         Total duration [default: 30]
   --warmup SEC           Unmeasured warmup phase before pre/burst/post [default: 0]
   --pre SEC              HyperFlux/fc-static pre-burst duration [default: duration/3]
@@ -76,6 +76,8 @@ BE_APP="tpch"
 RATE_RPS=""
 RATE_LOW_QPS="5000"
 RATE_HIGH_QPS=""
+RATE_LOW_EXPLICIT=0
+RATE_HIGH_EXPLICIT=0
 DURATION="30"
 WARMUP_S="0"
 PRE_S=""
@@ -97,9 +99,9 @@ while [[ "$#" -gt 0 ]]; do
     --rate)
       RATE_RPS="${2:-}"; shift 2 ;;
     --rate-low)
-      RATE_LOW_QPS="${2:-}"; shift 2 ;;
+      RATE_LOW_QPS="${2:-}"; RATE_LOW_EXPLICIT=1; shift 2 ;;
     --rate-high)
-      RATE_HIGH_QPS="${2:-}"; shift 2 ;;
+      RATE_HIGH_QPS="${2:-}"; RATE_HIGH_EXPLICIT=1; shift 2 ;;
     --duration)
       DURATION="${2:-}"; shift 2 ;;
     --warmup)
@@ -202,10 +204,14 @@ write_manifest() {
     printf 'lc_app=%s\n' "${LC_APP}"
     printf 'be_app=%s\n' "${BE_APP}"
     printf 'rate_rps=%s\n' "${RATE_RPS}"
-    printf 'rate_low_qps=%s\n' "${RATE_LOW_QPS}"
-    printf 'rate_high_qps=%s\n' "${RATE_HIGH_QPS}"
+    printf 'rate_low_qps=%s\n' "$(effective_rate_low_for_mode)"
+    printf 'rate_high_qps=%s\n' "$(effective_rate_high_for_mode)"
     printf 'duration_s=%s\n' "${DURATION}"
     printf 'warmup_s=%s\n' "${WARMUP_S}"
+    printf 'pre_s=%s\n' "${PRE_S}"
+    printf 'burst_s=%s\n' "${BURST_S}"
+    printf 'post_s=%s\n' "${POST_S}"
+    printf 'lc_rate_phases=%s\n' "$(lc_rate_phases_for_mode)"
     printf 'be_phase=%s\n' "${BE_PHASE}"
     printf 'actuation=%s\n' "${ACTUATION}"
     printf 'out_root=%s\n' "${OUT_ROOT}"
@@ -290,15 +296,49 @@ phase_split() {
 }
 
 lc_rate_phases_spec() {
+  local low_qps="${1:-${RATE_LOW_QPS}}"
+  local high_qps="${2:-${RATE_HIGH_QPS}}"
   local phases=""
   if [[ "${WARMUP_S}" -gt 0 ]]; then
-    phases="warmup:${WARMUP_S}:${RATE_LOW_QPS}:false"
+    phases="warmup:${WARMUP_S}:${low_qps}:false"
   fi
   if [[ -n "${phases}" ]]; then
     phases+=","
   fi
-  phases+="pre:${PRE_S}:${RATE_LOW_QPS}:true,burst:${BURST_S}:${RATE_HIGH_QPS}:true,post:${POST_S}:${RATE_LOW_QPS}:true"
+  phases+="pre:${PRE_S}:${low_qps}:true,burst:${BURST_S}:${high_qps}:true,post:${POST_S}:${low_qps}:true"
   printf '%s\n' "${phases}"
+}
+
+fc_alone_lc_rate_phases_spec() {
+  if [[ "${RATE_LOW_EXPLICIT}" -eq 1 || "${RATE_HIGH_EXPLICIT}" -eq 1 ]]; then
+    lc_rate_phases_spec "${RATE_LOW_QPS}" "${RATE_HIGH_QPS}"
+  else
+    lc_rate_phases_spec "${RATE_RPS}" "${RATE_RPS}"
+  fi
+}
+
+effective_rate_low_for_mode() {
+  if [[ "${MODE}" == "fc-alone" && "${RATE_LOW_EXPLICIT}" -eq 0 && "${RATE_HIGH_EXPLICIT}" -eq 0 ]]; then
+    printf '%s\n' "${RATE_RPS}"
+  else
+    printf '%s\n' "${RATE_LOW_QPS}"
+  fi
+}
+
+effective_rate_high_for_mode() {
+  if [[ "${MODE}" == "fc-alone" && "${RATE_LOW_EXPLICIT}" -eq 0 && "${RATE_HIGH_EXPLICIT}" -eq 0 ]]; then
+    printf '%s\n' "${RATE_RPS}"
+  else
+    printf '%s\n' "${RATE_HIGH_QPS}"
+  fi
+}
+
+lc_rate_phases_for_mode() {
+  if [[ "${MODE}" == "fc-alone" ]]; then
+    fc_alone_lc_rate_phases_spec
+  else
+    lc_rate_phases_spec
+  fi
 }
 
 be_active_start_s() {
@@ -452,13 +492,15 @@ run_fc_alone() {
       local lc_connections lc_pipeline_window lc_threads lc_max_connections
       local driver_cores
       local server_kind
+      local lc_rate_phases
       lc_connections="$(memcached_driver_connections)"
       lc_pipeline_window="$(memcached_pipeline_window)"
       lc_threads="$(memcached_threads_for_vcpus "${fc_vcpus}")"
       lc_max_connections="$(memcached_max_connections)"
       driver_cores="$(bench_resolve_driver_cores MINI_FC_ALONE_DRIVER_CORES "${fc_vcpu_cores}")"
       server_kind="$(memcached_server_kind "${LC_APP}")"
-      note "running Firecracker-alone ${LC_APP} LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, connections=${lc_connections}, pipeline=${lc_pipeline_window}, threads=${lc_threads}, rate=${RATE_RPS}, out=${run_dir}"
+      lc_rate_phases="$(fc_alone_lc_rate_phases_spec)"
+      note "running Firecracker-alone ${LC_APP} LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, connections=${lc_connections}, pipeline=${lc_pipeline_window}, threads=${lc_threads}, phases=${lc_rate_phases}, out=${run_dir}"
       OUT_ROOT="${run_dir}" \
       SERVER_KIND="${server_kind}" \
       FC_VCPUS="${fc_vcpus}" \
@@ -467,6 +509,7 @@ run_fc_alone() {
       FC_SERVICE_CORES="${MINI_FC_ALONE_SERVICE_CORES:-}" \
       DRIVER_AFFINITY_CORES="${driver_cores}" \
       RATE_RPS="${RATE_RPS}" \
+      RATE_PHASES="${lc_rate_phases}" \
       DURATION="${DURATION}" \
       CONNECTIONS="${lc_connections}" \
       PIPELINE_WINDOW="${lc_pipeline_window}" \
@@ -486,8 +529,10 @@ run_fc_alone() {
       local fc_cores="${MINI_FC_ALONE_CORES:-0-7}"
       local fc_vcpu_cores="${MINI_FC_ALONE_VCPU_CORES:-${fc_cores}}"
       local driver_cores
+      local lc_rate_phases
       driver_cores="$(bench_resolve_driver_cores MINI_FC_ALONE_DRIVER_CORES "${fc_vcpu_cores}")"
-      note "running Firecracker-alone webserver LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, rate=${RATE_RPS}, out=${run_dir}"
+      lc_rate_phases="$(fc_alone_lc_rate_phases_spec)"
+      note "running Firecracker-alone webserver LC: ${fc_vcpus} vCPUs, app_cores=${fc_vcpu_cores}, driver_cores=${driver_cores:-disabled}, phases=${lc_rate_phases}, out=${run_dir}"
       OUT_ROOT="${run_dir}" \
       FC_VCPUS="${fc_vcpus}" \
       FC_CORES="${fc_cores}" \
@@ -495,6 +540,7 @@ run_fc_alone() {
       FC_SERVICE_CORES="${MINI_FC_ALONE_SERVICE_CORES:-}" \
       DRIVER_AFFINITY_CORES="${driver_cores}" \
       RATE_RPS="${RATE_RPS}" \
+      RATE_PHASES="${lc_rate_phases}" \
       DURATION="${DURATION}" \
       CONNECTIONS="${CONNECTIONS:-64}" \
       THREADS="${THREADS:-4}" \
@@ -873,6 +919,7 @@ run_hyperflux() {
   fi
 }
 
+phase_split
 write_manifest "${OUT_ROOT}/run.env"
 
 if [[ "${DRY_RUN}" == "1" && "${MODE}" == "fc-alone" ]]; then
