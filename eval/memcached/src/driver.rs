@@ -18,6 +18,7 @@ use memcached_common::{DEFAULT_KEYSPACE, DEFAULT_SEED, DEFAULT_VALUE_BYTES};
 use crate::client::{ClientResponse, MemcachedClient, read_response_from};
 
 pub const TELEMETRY_TARGET: &str = "memcached_lc";
+const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone)]
 pub struct RatePhase {
@@ -312,6 +313,7 @@ pub fn run_prepared(
             );
             let mut rng = XorShift64::new(cfg_t.seed ^ thread_idx as u64 ^ 0xa5a5_5a5a);
             let mut next_send = run_start;
+            let mut current_phase = None;
 
             loop {
                 if Instant::now() >= run_deadline {
@@ -325,11 +327,14 @@ pub fn run_prepared(
                     break;
                 }
 
-                let elapsed = Instant::now().duration_since(run_start);
-                let Some(rate) = rate_for_elapsed(&cfg_t, elapsed) else {
+                let now = Instant::now();
+                let elapsed = now.duration_since(run_start);
+                let Some(schedule) = rate_schedule_for_elapsed(&cfg_t, elapsed) else {
                     break;
                 };
-                next_send += poisson_interval(rate / cfg_t.connections as f64, &mut rng);
+                align_send_schedule(schedule, run_start, now, &mut current_phase, &mut next_send);
+                next_send +=
+                    poisson_interval(schedule.rate_rps / cfg_t.connections as f64, &mut rng);
                 let now = Instant::now();
                 if next_send > now {
                     thread::sleep(next_send.duration_since(now));
@@ -716,19 +721,63 @@ fn measured_duration(cfg: &DriverConfig) -> Duration {
     }
 }
 
-fn rate_for_elapsed(cfg: &DriverConfig, elapsed: Duration) -> Option<f64> {
+#[derive(Clone, Copy, Debug)]
+struct RateSchedule {
+    phase_index: usize,
+    phase_start: Duration,
+    rate_rps: f64,
+}
+
+impl PartialEq for RateSchedule {
+    fn eq(&self, other: &Self) -> bool {
+        self.phase_index == other.phase_index
+            && self.phase_start == other.phase_start
+            && self.rate_rps.to_bits() == other.rate_rps.to_bits()
+    }
+}
+
+impl Eq for RateSchedule {}
+
+fn rate_schedule_for_elapsed(cfg: &DriverConfig, elapsed: Duration) -> Option<RateSchedule> {
     if cfg.rate_phases.is_empty() {
-        return (elapsed < cfg.duration).then_some(cfg.rate_rps);
+        return (elapsed < cfg.duration).then_some(RateSchedule {
+            phase_index: 0,
+            phase_start: Duration::ZERO,
+            rate_rps: cfg.rate_rps,
+        });
     }
     let mut cursor = Duration::ZERO;
-    for phase in &cfg.rate_phases {
+    for (phase_index, phase) in cfg.rate_phases.iter().enumerate() {
         let end = cursor + phase.duration;
         if elapsed < end {
-            return Some(phase.rate_rps);
+            return Some(RateSchedule {
+                phase_index,
+                phase_start: cursor,
+                rate_rps: phase.rate_rps,
+            });
         }
         cursor = end;
     }
     None
+}
+
+fn align_send_schedule(
+    schedule: RateSchedule,
+    run_start: Instant,
+    now: Instant,
+    current_phase: &mut Option<usize>,
+    next_send: &mut Instant,
+) {
+    if *current_phase != Some(schedule.phase_index) {
+        *current_phase = Some(schedule.phase_index);
+        let phase_start = run_start + schedule.phase_start;
+        *next_send = if now > phase_start { now } else { phase_start };
+        return;
+    }
+
+    if now > *next_send && now.duration_since(*next_send) > MAX_SCHEDULE_LAG {
+        *next_send = now;
+    }
 }
 
 pub fn write_run_outputs(
@@ -1311,6 +1360,118 @@ mod tests {
         assert_eq!(summary.total_ops, 2);
         assert_eq!(summary.throughput_ops_s, 2.0);
         assert_eq!(summary.p99_ns, 200_000);
+    }
+
+    #[test]
+    fn rate_schedule_reports_phase_start_and_index() {
+        let cfg = DriverConfig {
+            rate_phases: vec![
+                RatePhase {
+                    name: "warmup".to_string(),
+                    duration: Duration::from_secs(2),
+                    rate_rps: 1000.0,
+                    measured: false,
+                },
+                RatePhase {
+                    name: "measured".to_string(),
+                    duration: Duration::from_secs(3),
+                    rate_rps: 5000.0,
+                    measured: true,
+                },
+            ],
+            ..DriverConfig::default()
+        };
+
+        assert_eq!(
+            rate_schedule_for_elapsed(&cfg, Duration::from_millis(500)),
+            Some(RateSchedule {
+                phase_index: 0,
+                phase_start: Duration::ZERO,
+                rate_rps: 1000.0,
+            })
+        );
+        assert_eq!(
+            rate_schedule_for_elapsed(&cfg, Duration::from_secs(2)),
+            Some(RateSchedule {
+                phase_index: 1,
+                phase_start: Duration::from_secs(2),
+                rate_rps: 5000.0,
+            })
+        );
+        assert_eq!(
+            rate_schedule_for_elapsed(&cfg, Duration::from_secs(5)),
+            None
+        );
+    }
+
+    #[test]
+    fn phase_change_drops_prior_schedule_debt() {
+        let run_start = Instant::now();
+        let now = run_start + Duration::from_millis(1_100);
+        let mut current_phase = Some(0);
+        let mut next_send = run_start + Duration::from_millis(200);
+
+        align_send_schedule(
+            RateSchedule {
+                phase_index: 1,
+                phase_start: Duration::from_secs(1),
+                rate_rps: 1000.0,
+            },
+            run_start,
+            now,
+            &mut current_phase,
+            &mut next_send,
+        );
+
+        assert_eq!(current_phase, Some(1));
+        assert_eq!(next_send, now);
+    }
+
+    #[test]
+    fn excessive_same_phase_lag_is_skipped() {
+        let run_start = Instant::now();
+        let now = run_start + Duration::from_millis(100);
+        let mut current_phase = Some(0);
+        let mut next_send = run_start + Duration::from_millis(10);
+
+        align_send_schedule(
+            RateSchedule {
+                phase_index: 0,
+                phase_start: Duration::ZERO,
+                rate_rps: 1000.0,
+            },
+            run_start,
+            now,
+            &mut current_phase,
+            &mut next_send,
+        );
+
+        assert_eq!(current_phase, Some(0));
+        assert_eq!(next_send, now);
+    }
+
+    #[test]
+    fn small_same_phase_lag_is_preserved() {
+        let run_start = Instant::now();
+        let now = run_start + Duration::from_millis(25);
+        let mut current_phase = Some(0);
+        let original_next_send = run_start + Duration::from_millis(10);
+        let mut next_send = original_next_send;
+
+        align_send_schedule(
+            RateSchedule {
+                phase_index: 0,
+                phase_start: Duration::ZERO,
+                rate_rps: 1000.0,
+            },
+            run_start,
+            now,
+            &mut current_phase,
+            &mut next_send,
+        );
+
+        assert_eq!(current_phase, Some(0));
+        assert_eq!(next_send, original_next_send);
     }
 
     #[test]
