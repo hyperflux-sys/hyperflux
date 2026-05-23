@@ -56,6 +56,16 @@ impl<T> TcacheLocal<T> {
     pub const fn capacity(&self) -> usize {
         self.capacity
     }
+
+    #[cfg(feature = "diagnostics")]
+    pub const fn loaded_head(&self) -> *mut u8 {
+        self.loaded
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub const fn previous_head(&self) -> *mut u8 {
+        self.previous
+    }
 }
 
 impl<T> Default for TcacheLocal<T> {
@@ -123,6 +133,16 @@ impl<const DEPOT_CAP: usize> TcacheShared<DEPOT_CAP> {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.depot.lock().len
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub fn snapshot_heads(&self, heads: &mut [*mut u8]) -> usize {
+        let depot = self.depot.lock();
+        let count = core::cmp::min(depot.len, heads.len());
+        for (dst, src) in heads.iter_mut().zip(depot.mags.iter()).take(count) {
+            *dst = *src;
+        }
+        count
     }
 }
 

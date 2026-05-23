@@ -14,6 +14,12 @@ use hyperflux_common::ControlStatus;
 use hyperflux_vmm::control::QuiesceReason;
 use hyperflux_vmm::{DEFAULT_PARK_ACK_TIMEOUT, VCpu, VcpuState, Vm, VmConfig};
 
+fn acknowledge_running(vm: &Vm, vcpu_id: usize) {
+    vm.control
+        .handle_guest_status(vcpu_id, ControlStatus::Running)
+        .expect("guest should acknowledge activation before host parks the vCPU");
+}
+
 // ============================================================
 // Section 1: CPU Affinity Operations (pin_to_core / unpin)
 // ============================================================
@@ -174,6 +180,7 @@ fn test_parking_preserves_core_id() {
 
     vm.activate_on_core(0, 5);
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(5));
+    acknowledge_running(&vm, 0);
 
     vm.request_park(0);
     // Parking state should preserve which core the vCPU was on
@@ -238,6 +245,7 @@ fn test_deactivate_from_parking_fails() {
     let mut vm = Vm::new(config).expect("create VM");
 
     vm.activate_on_core(0, 1);
+    acknowledge_running(&vm, 0);
     vm.request_park(0);
     assert_eq!(vm.vcpu_state(0), VcpuState::Parking(1));
 
@@ -266,6 +274,7 @@ fn test_full_lifecycle_dormant_active_park_deactivate() {
     vm.activate_on_core(0, 2);
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(2));
     assert_eq!(vm.core_assignment(0), Some(2));
+    acknowledge_running(&vm, 0);
 
     // Request park
     vm.request_park(0);
@@ -309,6 +318,7 @@ fn test_multi_vcpu_independent_lifecycle() {
     assert_eq!(vm.core_assignment(1), Some(1));
     assert_eq!(vm.core_assignment(2), None);
     assert_eq!(vm.core_assignment(3), None);
+    acknowledge_running(&vm, 0);
 
     // Park vCPU 0
     vm.request_park(0);
@@ -355,6 +365,7 @@ fn test_bounded_wait_park_ack_timeout_zero() {
     let mut vm = Vm::new(config).expect("create VM");
 
     vm.activate_on_core(0, 1);
+    acknowledge_running(&vm, 0);
     vm.request_park(0);
 
     // With zero timeout and no guest to respond, should timeout immediately
@@ -379,6 +390,7 @@ fn test_bounded_wait_park_ack_short_timeout() {
     let mut vm = Vm::new(config).expect("create VM");
 
     vm.activate_on_core(0, 0);
+    acknowledge_running(&vm, 0);
     vm.request_park(0);
 
     // With a short timeout and no guest running, should timeout
@@ -434,6 +446,7 @@ fn test_check_parked_only_true_when_parked() {
     // Active -> not parked
     vm.activate_on_core(0, 0);
     assert!(!vm.check_parked(0));
+    acknowledge_running(&vm, 0);
 
     // Parking -> not parked
     vm.request_park(0);
@@ -455,6 +468,7 @@ fn test_check_yielded_only_true_when_yielded() {
     // Active -> not yielded
     vm.activate_on_core(0, 0);
     assert!(!vm.check_yielded(0));
+    acknowledge_running(&vm, 0);
 
     // Parking -> not yielded
     vm.request_park(0);
@@ -606,6 +620,7 @@ fn test_wake_on_core_from_parked_tracks_new_core() {
     let mut vm = Vm::new(config).expect("create VM");
 
     vm.activate_on_core(0, 2);
+    acknowledge_running(&vm, 0);
     vm.request_park(0);
     vm.control.handle_io_status(0, ControlStatus::ParkAck as u8);
     assert_eq!(vm.vcpu_state(0), VcpuState::Parked);

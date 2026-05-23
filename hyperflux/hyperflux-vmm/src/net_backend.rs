@@ -23,6 +23,8 @@ use hyperflux_common::{
     NetRegionHeader, NetRegionLayout, NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST,
     net_region_layout, packet_default_lane_count,
 };
+#[cfg(feature = "guest-pte-diag")]
+use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PML4_ADDR, PTE_ADDR_MASK};
 
 use crate::vm::{VmNetConfig, VmNetMode};
 
@@ -41,6 +43,19 @@ const POLL_WRITE_EVENTS: u32 = (libc::EPOLLOUT | libc::EPOLLERR | libc::EPOLLHUP
 
 pub type NetBackendHandle = Arc<Mutex<NetBackend>>;
 pub type NetWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(feature = "guest-pte-diag")]
+#[derive(Debug, Clone, Copy)]
+pub struct GuestPteSnapshot {
+    pub vaddr: u64,
+    pub pml4e: Option<u64>,
+    pub pdpte: Option<u64>,
+    pub pde: Option<u64>,
+    pub pte: Option<u64>,
+    pub present: bool,
+    pub huge_page: bool,
+    pub failed_level: Option<&'static str>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct NetPollRegistration {
@@ -610,6 +625,138 @@ impl NetBackend {
         };
         backend.init_shared_region();
         backend
+    }
+
+    #[cfg(feature = "guest-pte-diag")]
+    fn read_guest_u64(&self, gpa: u64) -> Option<u64> {
+        if gpa.checked_add(8)? > self.guest_mem_size {
+            return None;
+        }
+        let ptr = unsafe { self.guest_mem_base.add(gpa as usize) as *const u64 };
+        Some(unsafe { ptr::read_volatile(ptr) })
+    }
+
+    #[cfg(feature = "guest-pte-diag")]
+    pub fn guest_pte_snapshot(&self, vaddr: u64) -> GuestPteSnapshot {
+        self.guest_pte_snapshot_from_root(PML4_ADDR, vaddr)
+    }
+
+    #[cfg(feature = "guest-pte-diag")]
+    pub fn guest_pte_snapshot_from_root(&self, pml4_addr: u64, vaddr: u64) -> GuestPteSnapshot {
+        let pml4_idx = (vaddr >> 39) & 0x1ff;
+        let pdpt_idx = (vaddr >> 30) & 0x1ff;
+        let pd_idx = (vaddr >> 21) & 0x1ff;
+        let pt_idx = (vaddr >> 12) & 0x1ff;
+
+        let Some(pml4e) = self.read_guest_u64(pml4_addr + pml4_idx * 8) else {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: None,
+                pdpte: None,
+                pde: None,
+                pte: None,
+                present: false,
+                huge_page: false,
+                failed_level: Some("pml4"),
+            };
+        };
+        if (pml4e & PAGE_PRESENT) == 0 {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: Some(pml4e),
+                pdpte: None,
+                pde: None,
+                pte: None,
+                present: false,
+                huge_page: false,
+                failed_level: Some("pml4"),
+            };
+        }
+
+        let Some(pdpte) = self.read_guest_u64((pml4e & PTE_ADDR_MASK) + pdpt_idx * 8) else {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: Some(pml4e),
+                pdpte: None,
+                pde: None,
+                pte: None,
+                present: false,
+                huge_page: false,
+                failed_level: Some("pdpt"),
+            };
+        };
+        if (pdpte & PAGE_PRESENT) == 0 {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: Some(pml4e),
+                pdpte: Some(pdpte),
+                pde: None,
+                pte: None,
+                present: false,
+                huge_page: false,
+                failed_level: Some("pdpt"),
+            };
+        }
+
+        let Some(pde) = self.read_guest_u64((pdpte & PTE_ADDR_MASK) + pd_idx * 8) else {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: Some(pml4e),
+                pdpte: Some(pdpte),
+                pde: None,
+                pte: None,
+                present: false,
+                huge_page: false,
+                failed_level: Some("pd"),
+            };
+        };
+        if (pde & PAGE_PRESENT) == 0 {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: Some(pml4e),
+                pdpte: Some(pdpte),
+                pde: Some(pde),
+                pte: None,
+                present: false,
+                huge_page: false,
+                failed_level: Some("pd"),
+            };
+        }
+        if (pde & PAGE_PS) != 0 {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: Some(pml4e),
+                pdpte: Some(pdpte),
+                pde: Some(pde),
+                pte: None,
+                present: true,
+                huge_page: true,
+                failed_level: None,
+            };
+        }
+
+        let Some(pte) = self.read_guest_u64((pde & PTE_ADDR_MASK) + pt_idx * 8) else {
+            return GuestPteSnapshot {
+                vaddr,
+                pml4e: Some(pml4e),
+                pdpte: Some(pdpte),
+                pde: Some(pde),
+                pte: None,
+                present: false,
+                huge_page: false,
+                failed_level: Some("pt"),
+            };
+        };
+        GuestPteSnapshot {
+            vaddr,
+            pml4e: Some(pml4e),
+            pdpte: Some(pdpte),
+            pde: Some(pde),
+            pte: Some(pte),
+            present: (pte & PAGE_PRESENT) != 0,
+            huge_page: false,
+            failed_level: ((pte & PAGE_PRESENT) == 0).then_some("pte"),
+        }
     }
 
     pub fn attach_reactor_kick(&mut self, kick: Arc<dyn Fn() + Send + Sync>) {

@@ -29,6 +29,9 @@ harvest-mechanism-donation = []
 # Compile legacy host-socket integration tests. HostSocket is deprecated and
 # rejected by normal VM config; Packet tests are the default networking surface.
 legacy-host-socket-tests = []
+# Compile guest page-table snapshots for KVM shutdown forensics. Runtime use is
+# still env-gated, but default builds omit the walker and extra shutdown path.
+guest-pte-diag = []
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }

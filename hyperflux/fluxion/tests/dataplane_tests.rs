@@ -43,6 +43,7 @@ static KFLUX_TEST_MODULE_ACTIVE: AtomicBool = AtomicBool::new(false);
 const KFLUX_MODULE_NAME: &str = "kflux";
 const KFLUX_DEVICE_PATH: &str = "/dev/kflux";
 const TEST_TSC_KHZ: u64 = 3_200_000;
+const HIGH_CONCURRENCY_GUEST_MEMORY_SIZE: u64 = 0x40_00000;
 
 fn test_tsc() -> HostTscKHz {
     HostTscKHz::new(TEST_TSC_KHZ).unwrap()
@@ -162,6 +163,12 @@ fn test_packet_vm_with_vcpus(id: VmId, tid: i32, num_vcpus: usize) -> TestVmFixt
         [0x02, 0, 0, 0, 0x4d, id as u8],
     );
     test_vm_with_vcpus_and_net(id, tid, num_vcpus, net)
+}
+
+fn publish_test_running(vm: &ManagedVm, vcpu_id: usize) {
+    vm.control
+        .handle_guest_status(vcpu_id, ControlStatus::Running)
+        .expect("test vCPU should accept Running status");
 }
 
 fn runtime_deadline_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeDeadlineBlock {
@@ -1045,6 +1052,7 @@ fn test_kflux_handoff_defers_before_harvest_when_recipient_waiter_not_ready() {
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.force_kflux = true;
     let activations = Arc::new(Mutex::new(0usize));
@@ -1127,7 +1135,7 @@ fn test_actuate_live_affinity_transfer_completes_guest_work() {
     let cores = available_vm_cores(4);
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -1357,7 +1365,7 @@ fn test_live_kflux_scheduler_admission_bootstraps_selected_vcpu_and_leaves_sibli
     let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -1404,7 +1412,7 @@ fn test_live_kflux_cold_boot_loaded_donor_builds_seed_backlog() {
     let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -1639,7 +1647,7 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
     let cores = available_vm_cores(4);
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -1782,7 +1790,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
     let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -2174,7 +2182,7 @@ fn test_live_kflux_shutdown_releases_active_runner_and_parked_waiter() {
     let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -2384,7 +2392,7 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
     let cores = available_vm_cores(4);
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -2513,7 +2521,7 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
     let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
@@ -2642,6 +2650,7 @@ fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
             .control
             .publish_wake_on_core(0, 1)
             .expect("activate donor");
+        publish_test_running(&donor.vm, 0);
         let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
         dataplane.test_hooks.park_wait_result = Some(true);
 
@@ -2811,6 +2820,7 @@ fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.force_kflux = true;
     let kflux_activations = Arc::new(Mutex::new(Vec::new()));
@@ -2905,6 +2915,7 @@ fn test_set_core_set_parks_and_rehomes_active_off_set_vcpu() {
         .control
         .publish_wake_on_core(0, 2)
         .expect("activate vCPU");
+    publish_test_running(&fixture.vm, 0);
     let mut dataplane = test_dataplane(vec![2, 3], vec![fixture.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
@@ -3035,6 +3046,7 @@ fn test_actuate_restores_donor_when_affinity_unpin_fails() {
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
@@ -3062,6 +3074,7 @@ fn test_actuate_queues_pending_restore_when_affinity_unpin_failure_cannot_restor
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
@@ -3094,6 +3107,7 @@ fn test_actuate_rolls_back_recipient_and_restores_donor_on_pin_failure() {
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
@@ -3121,6 +3135,7 @@ fn test_actuate_faults_vm_when_recipient_pin_failure_cannot_restore_donor() {
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
@@ -5092,7 +5107,9 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
         .control
         .publish_wake_on_core(0, 7)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     recipient.vm.control.activate_on_core(0, 3);
+    publish_test_running(&recipient.vm, 0);
     recipient
         .vm
         .control
@@ -5451,6 +5468,7 @@ fn run_n_successful_harvests_with_sink(log_path: &Path, n: usize) {
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate VM 0 vcpu 0 on core 1");
+    publish_test_running(&vm0.vm, 0);
 
     let mut dataplane = test_dataplane(vec![1, 2], vec![vm0.vm, vm1.vm]);
 
@@ -5774,6 +5792,7 @@ fn test_harvest_event_recovery_queue_retry_success_shares_harvest_id() {
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     // Force the affinity-unpin failure path; recovery's inline wake_vcpu
@@ -5869,6 +5888,7 @@ fn test_harvest_event_recovery_queue_retry_exhaustion_then_fault_shares_harvest_
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
@@ -5991,6 +6011,7 @@ fn run_adversarial_donor_mocked(
         .control
         .publish_wake_on_core(0, 1)
         .expect("activate VM 0 vcpu 0 on core 1");
+    publish_test_running(&vm0.vm, 0);
 
     let mut dataplane = test_dataplane(vec![1, 2], vec![vm0.vm, vm1.vm]);
     dataplane.test_hooks.park_wait_result = Some(park_wait_result);

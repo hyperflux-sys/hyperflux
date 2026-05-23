@@ -123,19 +123,17 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 ## DPDK Packet Backend
 
 `dpdk-net` is optional. Default Fluxion builds do not require DPDK. When the
-feature is enabled, `build.rs` resolves `libdpdk.pc` in this order:
-`HF_DPDK_PKG_CONFIG_PATH`, `PKG_CONFIG_PATH`, then the repo-local DPDK build at
-`hyperflux/deps/dpdk/build`. The AF_PACKET DPDK backend is linked from the
-required DPDK static archives, Caladan-style, so `PKG_CONFIG_PATH` is a build-time
-input only and operators should not need to set `LD_LIBRARY_PATH` when launching
-the resulting `fluxion` binary. Fluxion also passes a process-specific DPDK EAL
-`--file-prefix=hyperflux-<pid>` for AF_PACKET runs so stale or concurrent DPDK
-primary-process state does not collide on `/var/run/dpdk/rte/config`.
+feature is enabled, `build.rs` resolves `libdpdk.pc` only from the repo-local
+DPDK build at `hyperflux/deps/dpdk/build`. The AF_PACKET DPDK backend is linked
+from the required repo-local DPDK static archives, Caladan-style, so operators
+should not point `PKG_CONFIG_PATH` at a host DPDK install. Fluxion also passes a
+process-specific DPDK EAL `--file-prefix=hyperflux-<pid>` for AF_PACKET runs so
+stale or concurrent DPDK primary-process state does not collide on
+`/var/run/dpdk/rte/config`.
 
 Use `just dpdk-build` to build the pinned DPDK submodule for the AF_PACKET live
 path. `just dpdk-check` verifies the local `libdpdk.pc`, and
-`just bench-packet-live` builds/uses the repo-local DPDK unless an override env
-var points at another install.
+`just bench-packet-live` builds/uses the repo-local DPDK.
 
 Packet external TX is drained on Fluxion's scheduler dataplane thread. Keep the
 default at one DPDK burst per fast pass unless a live A/B run proves otherwise:

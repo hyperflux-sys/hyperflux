@@ -1,5 +1,5 @@
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -233,6 +233,10 @@ pub struct ControlPlane {
     /// Bounded allowance for stale ParkAck statuses that can still arrive
     /// after a host-owned cancel or wake of a previously parked vCPU.
     stale_park_status_budget: Vec<AtomicU64>,
+    /// Pending Activate commands may be superseded only for vCPUs that are
+    /// known to have already reached a coherent FluxOS runtime in this VM
+    /// lifetime. Fresh boot/Dormant wakes keep this false.
+    activate_supersede_allowed: Vec<AtomicBool>,
     /// Host-side wait surface for affinity-backed explicit-wake waits.
     wake_waiters: Vec<WakeCompletionWaiter>,
     /// Raw pointer to the mmap'd control region in VM memory.
@@ -292,6 +296,8 @@ impl ControlPlane {
         let wake_completions: Vec<AtomicU64> = (0..num_vcpus).map(|_| AtomicU64::new(0)).collect();
         let stale_park_status_budget: Vec<AtomicU64> =
             (0..num_vcpus).map(|_| AtomicU64::new(0)).collect();
+        let activate_supersede_allowed: Vec<AtomicBool> =
+            (0..num_vcpus).map(|_| AtomicBool::new(false)).collect();
         let wake_waiters: Vec<WakeCompletionWaiter> = (0..num_vcpus)
             .map(|_| WakeCompletionWaiter {
                 lock: Mutex::new(()),
@@ -303,6 +309,7 @@ impl ControlPlane {
             vcpu_states,
             wake_completions,
             stale_park_status_budget,
+            activate_supersede_allowed,
             wake_waiters,
             control_region,
             runtime_capacity_region,
@@ -321,6 +328,7 @@ impl ControlPlane {
             vcpu_states: Vec::new(),
             wake_completions: Vec::new(),
             stale_park_status_budget: Vec::new(),
+            activate_supersede_allowed: Vec::new(),
             wake_waiters: Vec::new(),
             control_region: std::ptr::null_mut(),
             runtime_capacity_region: std::ptr::null_mut(),
@@ -691,6 +699,18 @@ impl ControlPlane {
         self.stale_park_status_budget[vcpu_id].store(STALE_PARK_STATUS_BUDGET, Ordering::Release);
     }
 
+    fn allow_activate_supersede(&self, vcpu_id: usize) {
+        self.activate_supersede_allowed[vcpu_id].store(true, Ordering::Release);
+    }
+
+    fn clear_activate_supersede(&self, vcpu_id: usize) {
+        self.activate_supersede_allowed[vcpu_id].store(false, Ordering::Release);
+    }
+
+    fn consume_activate_supersede(&self, vcpu_id: usize) -> bool {
+        self.activate_supersede_allowed[vcpu_id].swap(false, Ordering::AcqRel)
+    }
+
     fn consume_stale_park_status(&self, vcpu_id: usize) -> bool {
         let budget = &self.stale_park_status_budget[vcpu_id];
         let mut remaining = budget.load(Ordering::Acquire);
@@ -708,11 +728,8 @@ impl ControlPlane {
         false
     }
 
-    fn has_pending_cancel_or_parked_wake(&self, vcpu_id: usize) -> bool {
-        self.stale_park_status_budget[vcpu_id].load(Ordering::Acquire) > 0
-    }
-
     fn arm_park_request(&self, vcpu_id: usize, core_id: usize) {
+        self.clear_activate_supersede(vcpu_id);
         self.set_state(vcpu_id, VcpuState::Parking(core_id));
         self.write_status(vcpu_id, ControlStatus::Idle);
         self.write_command(vcpu_id, ControlCommand::ParkRequest);
@@ -733,8 +750,21 @@ impl ControlPlane {
                 let pending_command = self.check_command(vcpu_id);
                 if pending_command == ControlCommand::ParkRequest
                     || (pending_command == ControlCommand::Activate
-                        && self.has_pending_cancel_or_parked_wake(vcpu_id))
+                        && self.check_status(vcpu_id) != ControlStatus::Running)
                 {
+                    // Do not overwrite an unconsumed Activate before the guest
+                    // publishes Running. A backend wake can make the host state
+                    // Active before FluxOS has reached its per-vCPU
+                    // scheduler/IDT-ready point. Forced-preempt delivery over
+                    // that window can inject into runtime-stack initialization.
+                    //
+                    // Running is sufficient even if the command byte is still
+                    // Activate: FluxOS publishes Running with a fast shared
+                    // memory store, so the host may observe runtime readiness
+                    // before a VMExit gives it a chance to clear the command.
+                    // The narrow supersede API below remains reserved for
+                    // cancel/parked-wake epochs with explicit stale-status
+                    // tolerance.
                     return Err(Self::illegal_transition(
                         VcpuState::Active(core_id),
                         LifecycleOp::RequestPark,
@@ -750,10 +780,10 @@ impl ControlPlane {
     /// Replace an unconsumed scheduler-owned Activate with a fresh ParkRequest.
     ///
     /// This is deliberately narrower than [`Self::try_request_park`]. Normal
-    /// callers must not overwrite an Activate published by `cancel_park()` or a
-    /// parked wake before the guest has observed it. The scheduler can use this
-    /// method only when a later forced-preempt decision supersedes that Activate
-    /// at the same vCPU lifecycle boundary.
+    /// callers must not overwrite an Activate from a fresh boot/Dormant wake
+    /// before the guest reaches runtime readiness. The scheduler can use this
+    /// method only when a later forced-preempt decision supersedes an Activate
+    /// from a known runtime epoch: cancelled park, parked wake, or yielded wake.
     pub fn supersede_pending_activate_with_park(
         &self,
         vcpu_id: usize,
@@ -761,7 +791,7 @@ impl ControlPlane {
         match self.vcpu_state(vcpu_id) {
             VcpuState::Active(core_id)
                 if self.check_command(vcpu_id) == ControlCommand::Activate
-                    && self.has_pending_cancel_or_parked_wake(vcpu_id) =>
+                    && self.consume_activate_supersede(vcpu_id) =>
             {
                 if self.poll_park_status(vcpu_id) {
                     self.set_state(vcpu_id, VcpuState::Parked);
@@ -788,6 +818,7 @@ impl ControlPlane {
                 self.set_state(vcpu_id, VcpuState::Active(core_id));
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::Activate);
+                self.allow_activate_supersede(vcpu_id);
                 self.allow_stale_park_statuses(vcpu_id);
                 self.complete_wake(vcpu_id);
                 Ok(())
@@ -850,6 +881,11 @@ impl ControlPlane {
                 if previous == VcpuState::Parked {
                     self.allow_stale_park_statuses(vcpu_id);
                 }
+                if matches!(previous, VcpuState::Parked | VcpuState::Yielded) {
+                    self.allow_activate_supersede(vcpu_id);
+                } else {
+                    self.clear_activate_supersede(vcpu_id);
+                }
                 Ok(previous)
             }
             state => Err(Self::illegal_transition(
@@ -875,6 +911,7 @@ impl ControlPlane {
         let rolled_back =
             self.compare_exchange_state(vcpu_id, VcpuState::Activating(core_id), previous);
         if rolled_back {
+            self.clear_activate_supersede(vcpu_id);
             self.write_command(vcpu_id, ControlCommand::None);
         }
         rolled_back
@@ -888,6 +925,7 @@ impl ControlPlane {
     pub fn try_deactivate(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
         match self.vcpu_state(vcpu_id) {
             VcpuState::Parked | VcpuState::Yielded => {
+                self.clear_activate_supersede(vcpu_id);
                 self.set_state(vcpu_id, VcpuState::Dormant);
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(())
@@ -1224,6 +1262,7 @@ impl ControlPlane {
                 }
                 VcpuState::Parked | VcpuState::Yielded => {
                     if self.check_status(vcpu_id) == ControlStatus::Running {
+                        self.clear_activate_supersede(vcpu_id);
                         self.set_state(vcpu_id, VcpuState::Active(core_id));
                         self.write_command(vcpu_id, ControlCommand::None);
                         self.signal_wake_completed(vcpu_id);
@@ -1275,6 +1314,33 @@ impl ControlPlane {
     /// vCPU thread leaves the same boundary as an ordinary host wake.
     pub fn resume_yielded_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
         if self.vcpu_state(vcpu_id) != VcpuState::Yielded {
+            return false;
+        }
+        self.wake_on_core(vcpu_id, core_id).is_ok() && self.complete_backend_wake(vcpu_id)
+    }
+
+    /// Reconcile a backend grant already delivered to this vCPU thread.
+    ///
+    /// This is narrower than dataplane-side grant polling. When kFlux returns
+    /// `CoreGranted` from the vCPU thread's explicit park/yield wait, the
+    /// backend has already assigned a physical core to the waiting thread. The
+    /// guest may still publish `Yield` or `ParkAck` because it cannot observe
+    /// `Activate` until this path re-enters the guest, so a self-quiesced state
+    /// is not a terminal success here.
+    pub fn complete_explicit_backend_grant_on_core(&self, vcpu_id: usize, core_id: usize) -> bool {
+        if self.complete_backend_grant_on_core(vcpu_id, core_id) {
+            return true;
+        }
+        if matches!(
+            self.vcpu_state(vcpu_id),
+            VcpuState::Active(active_core_id) if active_core_id == core_id
+        ) {
+            return true;
+        }
+        if !matches!(
+            self.vcpu_state(vcpu_id),
+            VcpuState::Yielded | VcpuState::Parked
+        ) {
             return false;
         }
         self.wake_on_core(vcpu_id, core_id).is_ok() && self.complete_backend_wake(vcpu_id)
@@ -1352,10 +1418,12 @@ impl ControlPlane {
             (VcpuState::Active(_), GuestSignal::Running)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
+                self.clear_activate_supersede(vcpu_id);
                 self.write_command(vcpu_id, ControlCommand::None);
                 Ok(GuestStatusAction::Continue)
             }
             (VcpuState::Activating(core_id), GuestSignal::Running) => {
+                self.clear_activate_supersede(vcpu_id);
                 self.set_state(vcpu_id, VcpuState::Active(core_id));
                 self.write_command(vcpu_id, ControlCommand::None);
                 self.complete_wake(vcpu_id);
@@ -1995,6 +2063,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
         let after_activate = runtime_capacity(&cp);
 
         cp.request_park(0);
@@ -2204,6 +2274,8 @@ mod tests {
 
         cp.activate(0);
         assert_eq!(cp.state(0), VcpuState::Active(0));
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
 
         cp.request_park(0);
         assert_eq!(cp.state(0), VcpuState::Parking(0));
@@ -2215,6 +2287,8 @@ mod tests {
         let cp = ControlPlane::new(2, memory.as_mut_ptr());
 
         cp.activate(0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
         cp.request_park(0);
 
         cp.handle_mmio_write(CONTROL_PLANE_BASE + 1, &[ControlStatus::ParkAck as u8]);
@@ -2228,6 +2302,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate(0);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
         cp.request_park(0);
         cp.handle_guest_status(0, ControlStatus::ParkAck)
             .expect("initial park ack");
@@ -2301,6 +2377,51 @@ mod tests {
     }
 
     #[test]
+    fn test_request_park_rejects_unconsumed_initial_activate() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 7);
+        assert_eq!(cp.state(0), VcpuState::Active(7));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+
+        assert!(
+            cp.try_request_park(0).is_err(),
+            "ParkRequest must not overwrite Activate before the guest reaches runtime-ready Running"
+        );
+        assert!(
+            cp.supersede_pending_activate_with_park(0).is_err(),
+            "fresh boot/Dormant Activate is not a supersedable runtime wake"
+        );
+        assert_eq!(cp.state(0), VcpuState::Active(7));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
+        cp.try_request_park(0)
+            .expect("park request after guest consumed Activate");
+    }
+
+    #[test]
+    fn test_request_park_allows_activate_after_fast_running_status() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 7);
+        write_guest_status(&cp, 0, ControlStatus::Running);
+        assert_eq!(
+            cp.check_command(0),
+            ControlCommand::Activate,
+            "fast Running publication does not require a host VMExit to clear Activate first"
+        );
+
+        cp.try_request_park(0)
+            .expect("Running status proves the guest has reached the runtime-ready epoch");
+        assert_eq!(cp.state(0), VcpuState::Parking(7));
+        assert_eq!(cp.check_command(0), ControlCommand::ParkRequest);
+    }
+
+    #[test]
     fn test_supersede_pending_activate_with_park_rearms_after_cancel() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -2329,6 +2450,29 @@ mod tests {
             .expect("superseded park request should accept ParkAck");
         assert_eq!(cp.state(0), VcpuState::Parked);
         assert_eq!(cp.check_command(0), ControlCommand::None);
+    }
+
+    #[test]
+    fn test_supersede_pending_activate_with_park_rearms_after_yielded_wake() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 7);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("guest enters yielded boundary");
+        cp.publish_wake_on_core(0, 7)
+            .expect("host wakes yielded vCPU");
+
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+        assert_eq!(
+            cp.supersede_pending_activate_with_park(0)
+                .expect("yielded wake comes from a runtime-ready vCPU"),
+            SupersedeParkResult::ParkRequestArmed
+        );
+        assert_eq!(cp.state(0), VcpuState::Parking(7));
+        assert_eq!(cp.check_command(0), ControlCommand::ParkRequest);
     }
 
     #[test]
@@ -2397,6 +2541,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
         cp.try_request_park(0).expect("park request");
         cp.cancel_park(0).expect("cancel park");
 
@@ -2603,6 +2749,57 @@ mod tests {
     }
 
     #[test]
+    fn test_explicit_backend_grant_reconciles_yielded_waiter_without_running_status() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.handle_guest_status(0, ControlStatus::Yield)
+            .expect("yield transition");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        assert!(cp.complete_explicit_backend_grant_on_core(0, 4));
+        let completed_seq = cp.wake_completion_seq(0);
+        assert_eq!(cp.state(0), VcpuState::Active(4));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+        assert!(completed_seq > observed_seq);
+
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("resumed vCPU should clear activate command");
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+
+        assert!(cp.complete_explicit_backend_grant_on_core(0, 4));
+        assert_eq!(cp.wake_completion_seq(0), completed_seq);
+        assert_eq!(cp.state(0), VcpuState::Active(4));
+    }
+
+    #[test]
+    fn test_explicit_backend_grant_reconciles_parked_waiter_without_running_status() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 1);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.try_request_park(0).expect("park request");
+        cp.handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("park ack transition");
+        let observed_seq = cp.wake_completion_seq(0);
+
+        assert!(cp.complete_explicit_backend_grant_on_core(0, 5));
+        let completed_seq = cp.wake_completion_seq(0);
+        assert_eq!(cp.state(0), VcpuState::Active(5));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+        assert!(completed_seq > observed_seq);
+
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("resumed vCPU should clear activate command");
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+    }
+
+    #[test]
     fn test_backend_wake_completion_promotes_exactly_once() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
@@ -2716,6 +2913,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 2);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
         write_guest_status(&cp, 0, ControlStatus::ParkAck);
 
         cp.try_request_park(0).expect("park request");
@@ -2731,6 +2930,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 4);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
         cp.try_request_park(0).expect("first park request");
         cp.cancel_park(0).expect("cancel first park request");
         assert!(
@@ -2757,6 +2958,8 @@ mod tests {
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
         cp.activate_on_core(0, 4);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes activate");
         cp.try_request_park(0).expect("park request");
 
         cp.handle_guest_status(0, ControlStatus::Running)

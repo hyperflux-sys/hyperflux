@@ -3,17 +3,19 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/dpdk_shim.c");
-    println!("cargo:rerun-if-env-changed=HF_DPDK_PKG_CONFIG_PATH");
-    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     if std::env::var_os("CARGO_FEATURE_DPDK_NET").is_none() {
         return;
     }
 
-    if let Some(pkg_config_path) = resolve_dpdk_pkg_config_path() {
-        // Build scripts run single-threaded before pkg-config is invoked.
-        unsafe {
-            env::set_var("PKG_CONFIG_PATH", &pkg_config_path);
-        }
+    let pkg_config_path = repo_local_dpdk_pkg_config_path().unwrap_or_else(|| {
+        panic!(
+            "dpdk-net feature requires the repo-local DPDK build; run `just dpdk-build` \
+             from the repository root"
+        )
+    });
+    // Build scripts run single-threaded before pkg-config is invoked.
+    unsafe {
+        env::set_var("PKG_CONFIG_PATH", &pkg_config_path);
     }
 
     let dpdk = pkg_config::Config::new()
@@ -21,8 +23,8 @@ fn main() {
         .probe("libdpdk")
         .unwrap_or_else(|err| {
             panic!(
-                "dpdk-net feature requires libdpdk via pkg-config; run `just dpdk-build` \
-                 or set HF_DPDK_PKG_CONFIG_PATH/PKG_CONFIG_PATH. pkg-config error: {err}"
+                "dpdk-net feature requires the repo-local libdpdk.pc from \
+                 hyperflux/deps/dpdk/build; run `just dpdk-build`. pkg-config error: {err}"
             )
         });
 
@@ -45,8 +47,7 @@ fn emit_static_dpdk_link_args(link_paths: &[PathBuf]) {
         .find(|path| path.join("librte_eal.a").exists())
         .unwrap_or_else(|| {
             panic!(
-                "dpdk-net feature requires DPDK static archives; rerun `just dpdk-build` \
-                 or point HF_DPDK_PKG_CONFIG_PATH/PKG_CONFIG_PATH at a DPDK build with .a files"
+                "dpdk-net feature requires repo-local DPDK static archives; rerun `just dpdk-build`"
             )
         });
 
@@ -101,23 +102,7 @@ fn static_archive(libdir: &Path, archive: &str) -> PathBuf {
     path
 }
 
-fn resolve_dpdk_pkg_config_path() -> Option<PathBuf> {
-    if let Some(path) = non_empty_env_path("HF_DPDK_PKG_CONFIG_PATH") {
-        return Some(path);
-    }
-    if let Some(path) = non_empty_env_path("PKG_CONFIG_PATH") {
-        return Some(path);
-    }
-    find_repo_local_dpdk_pkg_config_path()
-}
-
-fn non_empty_env_path(key: &str) -> Option<PathBuf> {
-    env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-fn find_repo_local_dpdk_pkg_config_path() -> Option<PathBuf> {
+fn repo_local_dpdk_pkg_config_path() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")?);
     let workspace_dir = manifest_dir.parent()?;
     let dpdk_build_dir = workspace_dir.join("deps/dpdk/build");

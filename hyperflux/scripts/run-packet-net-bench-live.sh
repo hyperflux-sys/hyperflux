@@ -121,22 +121,6 @@ reserve_host_peer_core() {
 }
 
 resolve_dpdk_pkg_config_path() {
-  if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
-    if ! PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
-      die "pkg-config cannot find libdpdk (HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH})"
-    fi
-    printf '%s\n' "${HF_DPDK_PKG_CONFIG_PATH}"
-    return
-  fi
-
-  if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
-    if ! PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk; then
-      die "pkg-config cannot find libdpdk (PKG_CONFIG_PATH=${PKG_CONFIG_PATH})"
-    fi
-    printf '%s\n' "${PKG_CONFIG_PATH}"
-    return
-  fi
-
   if ! "${DPDK_BUILD_SCRIPT}" --check >/dev/null 2>&1; then
     note "repo-local DPDK is missing; building it now"
     "${DPDK_BUILD_SCRIPT}" --build

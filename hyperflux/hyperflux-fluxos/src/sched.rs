@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
+#[cfg(feature = "stack-diag")]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicUsize, Ordering, compiler_fence,
 };
@@ -25,8 +27,14 @@ use crate::percpu::{
 };
 use crate::slab::{slab_alloc, slab_free};
 use crate::stack_guard::ensure_page_not_present;
+#[cfg(feature = "stack-diag")]
+use crate::stack_guard::{PagePresenceChange, page_is_present};
 use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
+#[cfg(feature = "stack-diag")]
+use crate::stack_pool::STACK_TCACHE_SHARED;
 use crate::sync::SpinLock;
+#[cfg(feature = "stack-diag")]
+use crate::tcache::TcacheLocal;
 use crate::tcache::{tcache_alloc_preempt_disabled, tcache_free_preempt_disabled};
 use crate::thread::{
     JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadBlockReason, ThreadContext,
@@ -45,6 +53,8 @@ const THREAD_REGISTRY_CAPACITY: usize = 8192;
 #[cfg(feature = "stack-diag")]
 const STACK_DIAG_RING_LEN: usize = 128;
 const DEAD_THREAD_QUARANTINE_LEN: usize = 8;
+#[cfg(feature = "stack-diag")]
+const STACK_GUARD_PROVENANCE_LEN: usize = 4096;
 const HLT_YIELD_NOTIFY_UNINIT: u8 = 0;
 const HLT_YIELD_NOTIFY_DISABLED: u8 = 1;
 const HLT_YIELD_NOTIFY_ENABLED: u8 = 2;
@@ -54,6 +64,42 @@ static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static LOCAL_HANDOFF_QUEUE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+#[cfg(feature = "stack-diag")]
+static STACK_REENTRY_DIAG: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+#[cfg(feature = "stack-diag")]
+static STACK_REENTRY_DIAG_PRECHECK: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+#[cfg(feature = "stack-diag")]
+static STACK_REENTRY_DIAG_PRECHECK_VERBOSE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+#[cfg(feature = "stack-diag")]
+static STACK_REENTRY_DIAG_PRINT_LOCK: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_NEXT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_ADDR: [AtomicUsize; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicUsize::new(0) }; STACK_GUARD_PROVENANCE_LEN];
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_THREAD: [AtomicUsize; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicUsize::new(0) }; STACK_GUARD_PROVENANCE_LEN];
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_VCPU: [AtomicUsize; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicUsize::new(usize::MAX) }; STACK_GUARD_PROVENANCE_LEN];
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_CHANGE: [AtomicU8; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicU8::new(0) }; STACK_GUARD_PROVENANCE_LEN];
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_SOURCE: [AtomicU8; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicU8::new(0) }; STACK_GUARD_PROVENANCE_LEN];
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_STACK_NEXT: [AtomicUsize; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicUsize::new(0) }; STACK_GUARD_PROVENANCE_LEN];
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_TSC: [AtomicU64; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicU64::new(0) }; STACK_GUARD_PROVENANCE_LEN];
+#[cfg(feature = "stack-diag")]
+static STACK_GUARD_PROVENANCE_EVENT_SEQ: [AtomicU64; STACK_GUARD_PROVENANCE_LEN] =
+    [const { AtomicU64::new(0) }; STACK_GUARD_PROVENANCE_LEN];
 static SPINNING_VCPUS_CONFIG: AtomicUsize = AtomicUsize::new(SPINNING_VCPUS_UNINIT);
 static RESIDENT_VCPUS: AtomicUsize = AtomicUsize::new(0);
 // Fatal-path stack ownership diagnostics. This registry is compiled only for
@@ -275,6 +321,84 @@ fn local_handoff_queue_enabled() -> bool {
         Ordering::Release,
     );
     enabled
+}
+
+#[cfg(feature = "stack-diag")]
+fn stack_reentry_diag_enabled() -> bool {
+    match STACK_REENTRY_DIAG.load(Ordering::Acquire) {
+        HLT_YIELD_NOTIFY_ENABLED => return true,
+        HLT_YIELD_NOTIFY_DISABLED => return false,
+        _ => {}
+    }
+
+    let enabled = crate::fluxos::runtime::internal_env_var("HYPERFLUX_STACK_REENTRY_DIAG")
+        .is_some_and(env_bool_enabled);
+    STACK_REENTRY_DIAG.store(
+        if enabled {
+            HLT_YIELD_NOTIFY_ENABLED
+        } else {
+            HLT_YIELD_NOTIFY_DISABLED
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
+#[cfg(feature = "stack-diag")]
+fn stack_reentry_diag_precheck_enabled() -> bool {
+    match STACK_REENTRY_DIAG_PRECHECK.load(Ordering::Acquire) {
+        HLT_YIELD_NOTIFY_ENABLED => return true,
+        HLT_YIELD_NOTIFY_DISABLED => return false,
+        _ => {}
+    }
+
+    let enabled = crate::fluxos::runtime::internal_env_var("HYPERFLUX_STACK_REENTRY_DIAG_PRECHECK")
+        .map(env_bool_enabled)
+        .unwrap_or(true);
+    STACK_REENTRY_DIAG_PRECHECK.store(
+        if enabled {
+            HLT_YIELD_NOTIFY_ENABLED
+        } else {
+            HLT_YIELD_NOTIFY_DISABLED
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
+#[cfg(feature = "stack-diag")]
+fn stack_reentry_diag_precheck_verbose() -> bool {
+    match STACK_REENTRY_DIAG_PRECHECK_VERBOSE.load(Ordering::Acquire) {
+        HLT_YIELD_NOTIFY_ENABLED => return true,
+        HLT_YIELD_NOTIFY_DISABLED => return false,
+        _ => {}
+    }
+
+    let enabled =
+        crate::fluxos::runtime::internal_env_var("HYPERFLUX_STACK_REENTRY_DIAG_PRECHECK_VERBOSE")
+            .map(env_bool_enabled)
+            .unwrap_or(true);
+    STACK_REENTRY_DIAG_PRECHECK_VERBOSE.store(
+        if enabled {
+            HLT_YIELD_NOTIFY_ENABLED
+        } else {
+            HLT_YIELD_NOTIFY_DISABLED
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
+#[cfg(feature = "stack-diag")]
+fn stack_reentry_diag_try_lock_print() -> bool {
+    STACK_REENTRY_DIAG_PRINT_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+}
+
+#[cfg(feature = "stack-diag")]
+fn stack_reentry_diag_unlock_print() {
+    STACK_REENTRY_DIAG_PRINT_LOCK.store(false, Ordering::Release);
 }
 
 fn spinning_vcpus_from_env_value(value: Option<&str>, configured_vcpus: usize) -> usize {
@@ -927,7 +1051,450 @@ impl Scheduler {
         Layout::from_size_align(PREEMPT_STACK_SIZE, PAGE_SIZE).map_err(|_| ())
     }
 
-    fn init_runtime_stack_context(&mut self, stack_base: *mut u8) {
+    #[cfg(feature = "stack-diag")]
+    fn diagnose_scheduler_stack_pages(
+        &self,
+        stack_name: &'static str,
+        reason: &'static str,
+        stack_base: *mut u8,
+        len: usize,
+    ) {
+        if !stack_reentry_diag_enabled() {
+            return;
+        }
+        if !stack_reentry_diag_precheck_enabled() {
+            return;
+        }
+
+        let mut missing = 0usize;
+        let mut first_missing = 0usize;
+        let mut walk_failed = 0usize;
+        let base = stack_base as usize;
+        for page_offset in (0..len).step_by(PAGE_SIZE) {
+            let addr = base + page_offset;
+            match unsafe { page_is_present(addr) } {
+                Ok(true) => {}
+                Ok(false) => {
+                    missing += 1;
+                    if first_missing == 0 {
+                        first_missing = addr;
+                    }
+                }
+                Err(()) => {
+                    walk_failed += 1;
+                }
+            }
+        }
+
+        if missing == 0 && walk_failed == 0 && !stack_reentry_diag_precheck_verbose() {
+            return;
+        }
+
+        if stack_reentry_diag_try_lock_print() {
+            let rsp = Self::current_rsp();
+            let tsc = read_tsc();
+            crate::serial_println!(
+                "STACK_REENTRY_DIAG: precheck stack={} reason={} vcpu={} base={:#x} len={} pages={} missing={} first_missing={:#x} walk_failed={} rsp={:#x} tsc={}",
+                stack_name,
+                reason,
+                self.vcpu_id,
+                base,
+                len,
+                len / PAGE_SIZE,
+                missing,
+                first_missing,
+                walk_failed,
+                rsp,
+                tsc
+            );
+            if missing > 0 {
+                self.dump_stack_guard_provenance_matches_locked(
+                    stack_name,
+                    reason,
+                    base,
+                    len,
+                    first_missing,
+                );
+            }
+            stack_reentry_diag_unlock_print();
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn record_stack_guard_provenance(
+        &self,
+        stack_base: *mut u8,
+        thread: *mut Thread,
+        change: PagePresenceChange,
+        source: u8,
+    ) {
+        if !stack_reentry_diag_enabled() {
+            return;
+        }
+
+        let seq = STACK_GUARD_PROVENANCE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let idx =
+            STACK_GUARD_PROVENANCE_NEXT.fetch_add(1, Ordering::AcqRel) % STACK_GUARD_PROVENANCE_LEN;
+        STACK_GUARD_PROVENANCE_ADDR[idx].store(stack_base as usize, Ordering::Release);
+        STACK_GUARD_PROVENANCE_THREAD[idx].store(thread as usize, Ordering::Release);
+        STACK_GUARD_PROVENANCE_VCPU[idx].store(self.vcpu_id, Ordering::Release);
+        STACK_GUARD_PROVENANCE_CHANGE[idx].store(
+            match change {
+                PagePresenceChange::Changed => 1,
+                PagePresenceChange::Unchanged => 2,
+            },
+            Ordering::Release,
+        );
+        STACK_GUARD_PROVENANCE_SOURCE[idx].store(source, Ordering::Release);
+        STACK_GUARD_PROVENANCE_STACK_NEXT[idx].store(STACK_ALLOCATOR.cursor(), Ordering::Release);
+        STACK_GUARD_PROVENANCE_TSC[idx].store(read_tsc(), Ordering::Release);
+        STACK_GUARD_PROVENANCE_EVENT_SEQ[idx].store(seq, Ordering::Release);
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn dump_stack_guard_provenance_matches_locked(
+        &self,
+        stack_name: &'static str,
+        reason: &'static str,
+        base: usize,
+        len: usize,
+        first_missing: usize,
+    ) {
+        let hi = base.saturating_add(len);
+        let mut matches = 0usize;
+        for idx in 0..STACK_GUARD_PROVENANCE_LEN {
+            let seq = STACK_GUARD_PROVENANCE_EVENT_SEQ[idx].load(Ordering::Acquire);
+            if seq == 0 {
+                continue;
+            }
+            let guard = STACK_GUARD_PROVENANCE_ADDR[idx].load(Ordering::Acquire);
+            if guard < base || guard >= hi {
+                continue;
+            }
+            let change = STACK_GUARD_PROVENANCE_CHANGE[idx].load(Ordering::Acquire);
+            crate::serial_println!(
+                "STACK_REENTRY_DIAG: guard_provenance_match stack={} reason={} init_vcpu={} sched_range=[{:#x},{:#x}) first_missing={:#x} guard={:#x} guard_seq={} guard_vcpu={} thread={:#x} change={} source={} stack_next_after_guard={:#x} guard_tsc={}",
+                stack_name,
+                reason,
+                self.vcpu_id,
+                base,
+                hi,
+                first_missing,
+                guard,
+                seq,
+                STACK_GUARD_PROVENANCE_VCPU[idx].load(Ordering::Acquire),
+                STACK_GUARD_PROVENANCE_THREAD[idx].load(Ordering::Acquire),
+                change,
+                STACK_GUARD_PROVENANCE_SOURCE[idx].load(Ordering::Acquire),
+                STACK_GUARD_PROVENANCE_STACK_NEXT[idx].load(Ordering::Acquire),
+                STACK_GUARD_PROVENANCE_TSC[idx].load(Ordering::Acquire)
+            );
+            matches += 1;
+            if matches >= 8 {
+                break;
+            }
+        }
+        if matches == 0 {
+            crate::serial_println!(
+                "STACK_REENTRY_DIAG: no_guard_provenance_match stack={} reason={} init_vcpu={} sched_range=[{:#x},{:#x}) first_missing={:#x} stack_next_now={:#x}",
+                stack_name,
+                reason,
+                self.vcpu_id,
+                base,
+                hi,
+                first_missing,
+                STACK_ALLOCATOR.cursor()
+            );
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn diagnose_reused_stack_candidate(&self, usable: *mut StackTcacheNode, stack_base: *mut u8) {
+        if !stack_reentry_diag_enabled() {
+            return;
+        }
+
+        let usable_addr = usable as usize;
+        let base = stack_base as usize;
+        let page_misaligned = (usable_addr & (PAGE_SIZE - 1)) != 0 || (base & (PAGE_SIZE - 1)) != 0;
+        let allocation_misaligned = (base & (RUNTIME_STACK_SIZE - 1)) != 0;
+        if !page_misaligned && !allocation_misaligned {
+            return;
+        }
+
+        if stack_reentry_diag_try_lock_print() {
+            crate::serial_println!(
+                "STACK_REENTRY_DIAG: suspicious_tcache_stack vcpu={} usable={:#x} stack_base={:#x} page_misaligned={} allocation_misaligned={} stack_next_now={:#x} tsc={}",
+                self.vcpu_id,
+                usable_addr,
+                base,
+                page_misaligned as u8,
+                allocation_misaligned as u8,
+                STACK_ALLOCATOR.cursor(),
+                read_tsc()
+            );
+            stack_reentry_diag_unlock_print();
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn diagnose_stack_tcache_local(
+        &self,
+        phase: &'static str,
+        local: &TcacheLocal<StackTcacheNode>,
+    ) {
+        if !stack_reentry_diag_enabled() {
+            return;
+        }
+
+        self.diagnose_stack_tcache_chain(phase, "loaded", local.loaded_head(), local.rounds());
+        self.diagnose_stack_tcache_chain(
+            phase,
+            "previous",
+            local.previous_head(),
+            if local.has_previous() {
+                local.capacity()
+            } else {
+                0
+            },
+        );
+
+        let mut shared_heads = [ptr::null_mut(); 8];
+        let shared_count = STACK_TCACHE_SHARED.snapshot_heads(&mut shared_heads);
+        for (idx, head) in shared_heads.iter().take(shared_count).enumerate() {
+            self.diagnose_stack_tcache_chain(phase, "shared", *head, local.capacity());
+            if head.is_null() && stack_reentry_diag_try_lock_print() {
+                crate::serial_println!(
+                    "STACK_REENTRY_DIAG: stack_tcache_bad_head phase={} vcpu={} list=shared shared_idx={} reason=null_shared_mag tsc={}",
+                    phase,
+                    self.vcpu_id,
+                    idx,
+                    read_tsc()
+                );
+                stack_reentry_diag_unlock_print();
+            }
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn diagnose_stack_tcache_chain(
+        &self,
+        phase: &'static str,
+        list: &'static str,
+        mut item: *mut u8,
+        expected_nodes: usize,
+    ) {
+        let max_nodes = expected_nodes.saturating_add(1).max(1);
+        let mut idx = 0usize;
+
+        while !item.is_null() && idx < max_nodes {
+            let item_addr = item as usize;
+            let (valid, reason) = self.stack_tcache_node_validity(item_addr);
+            if !valid {
+                self.print_bad_stack_tcache_node(phase, list, idx, item_addr, 0, reason);
+                return;
+            }
+
+            match unsafe { page_is_present(item_addr) } {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.print_bad_stack_tcache_node(
+                        phase,
+                        list,
+                        idx,
+                        item_addr,
+                        0,
+                        "usable_page_not_present",
+                    );
+                    return;
+                }
+                Err(()) => {
+                    self.print_bad_stack_tcache_node(
+                        phase,
+                        list,
+                        idx,
+                        item_addr,
+                        0,
+                        "usable_page_walk_failed",
+                    );
+                    return;
+                }
+            }
+
+            let next = unsafe { ptr::read(item.cast::<*mut u8>()) };
+            if !next.is_null() {
+                let next_addr = next as usize;
+                let (next_valid, next_reason) = self.stack_tcache_node_validity(next_addr);
+                if !next_valid {
+                    self.print_bad_stack_tcache_node(
+                        phase,
+                        list,
+                        idx,
+                        item_addr,
+                        next_addr,
+                        next_reason,
+                    );
+                    return;
+                }
+            }
+
+            item = next;
+            idx += 1;
+        }
+
+        if !item.is_null() {
+            self.print_bad_stack_tcache_node(
+                phase,
+                list,
+                idx,
+                item as usize,
+                0,
+                "chain_longer_than_magazine",
+            );
+        }
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn stack_tcache_node_validity(&self, usable_addr: usize) -> (bool, &'static str) {
+        if usable_addr == 0 {
+            return (true, "ok");
+        }
+        if (usable_addr & (PAGE_SIZE - 1)) != 0 {
+            return (false, "usable_misaligned");
+        }
+        if usable_addr < PAGE_SIZE {
+            return (false, "usable_underflow");
+        }
+
+        let stack_base = usable_addr - PAGE_SIZE;
+        let alloc_start = STACK_ALLOCATOR.start();
+        let alloc_cursor = STACK_ALLOCATOR.cursor();
+        let alloc_end = STACK_ALLOCATOR.end();
+        if alloc_start == 0 || alloc_end == 0 {
+            return (false, "allocator_uninitialized");
+        }
+        if stack_base < alloc_start {
+            return (false, "before_stack_allocator");
+        }
+        if stack_base.saturating_add(THREAD_STACK_SIZE) > alloc_cursor {
+            return (false, "past_stack_allocator_cursor");
+        }
+        if stack_base.saturating_add(THREAD_STACK_SIZE) > alloc_end {
+            return (false, "past_stack_allocator_end");
+        }
+
+        let thread_hi = stack_base.saturating_add(THREAD_STACK_SIZE);
+        for slot in SCHEDULERS.iter() {
+            let percpu = slot.load(Ordering::Acquire);
+            if percpu.is_null() {
+                continue;
+            }
+            let scheduler = unsafe { &(*percpu).scheduler };
+            for (sched_base, sched_len) in [
+                (scheduler.runtime_stack_base as usize, RUNTIME_STACK_SIZE),
+                (scheduler.preempt_stack_base as usize, PREEMPT_STACK_SIZE),
+            ] {
+                if sched_base == 0 {
+                    continue;
+                }
+                let sched_hi = sched_base.saturating_add(sched_len);
+                if stack_base < sched_hi && thread_hi > sched_base {
+                    return (false, "overlaps_scheduler_stack");
+                }
+            }
+        }
+
+        (true, "ok")
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn print_bad_stack_tcache_node(
+        &self,
+        phase: &'static str,
+        list: &'static str,
+        idx: usize,
+        item_addr: usize,
+        next_addr: usize,
+        reason: &'static str,
+    ) {
+        if !stack_reentry_diag_try_lock_print() {
+            return;
+        }
+
+        let stack_base = item_addr.saturating_sub(PAGE_SIZE);
+        crate::serial_println!(
+            "STACK_REENTRY_DIAG: stack_tcache_bad_node phase={} vcpu={} list={} idx={} item={:#x} stack_base={:#x} next={:#x} reason={} alloc_start={:#x} alloc_cursor={:#x} alloc_end={:#x} rsp={:#x} tsc={}",
+            phase,
+            self.vcpu_id,
+            list,
+            idx,
+            item_addr,
+            stack_base,
+            next_addr,
+            reason,
+            STACK_ALLOCATOR.start(),
+            STACK_ALLOCATOR.cursor(),
+            STACK_ALLOCATOR.end(),
+            Self::current_rsp(),
+            read_tsc()
+        );
+        stack_reentry_diag_unlock_print();
+    }
+
+    #[cfg(feature = "stack-diag")]
+    fn diagnose_thread_stack_guard_candidate(&self, stack_base: *mut u8) {
+        if !stack_reentry_diag_enabled() {
+            return;
+        }
+
+        let thread_lo = stack_base as usize;
+        let thread_hi = thread_lo.saturating_add(THREAD_STACK_SIZE);
+        for (owner_vcpu, slot) in SCHEDULERS.iter().enumerate() {
+            let percpu = slot.load(Ordering::Acquire);
+            if percpu.is_null() {
+                continue;
+            }
+            let scheduler = unsafe { &(*percpu).scheduler };
+            for (stack_name, owner_stack_base, stack_len) in [
+                (
+                    "runtime",
+                    scheduler.runtime_stack_base as usize,
+                    RUNTIME_STACK_SIZE,
+                ),
+                (
+                    "preempt",
+                    scheduler.preempt_stack_base as usize,
+                    PREEMPT_STACK_SIZE,
+                ),
+            ] {
+                if owner_stack_base == 0 {
+                    continue;
+                }
+                let owner_stack_hi = owner_stack_base.saturating_add(stack_len);
+                if thread_lo < owner_stack_hi && thread_hi > owner_stack_base {
+                    if stack_reentry_diag_try_lock_print() {
+                        crate::serial_println!(
+                            "STACK_REENTRY_DIAG: guard_candidate_overlaps_scheduler_stack alloc_vcpu={} owner_vcpu={} owner_stack={} thread_stack=[{:#x},{:#x}) scheduler_stack=[{:#x},{:#x}) guard={:#x} tsc={}",
+                            self.vcpu_id,
+                            owner_vcpu,
+                            stack_name,
+                            thread_lo,
+                            thread_hi,
+                            owner_stack_base,
+                            owner_stack_hi,
+                            thread_lo,
+                            read_tsc()
+                        );
+                        stack_reentry_diag_unlock_print();
+                    }
+                }
+            }
+        }
+    }
+
+    fn init_runtime_stack_context(&mut self, stack_base: *mut u8, _reason: &'static str) {
+        #[cfg(feature = "stack-diag")]
+        self.diagnose_scheduler_stack_pages("runtime", _reason, stack_base, RUNTIME_STACK_SIZE);
         unsafe {
             core::ptr::write_bytes(stack_base, 0, RUNTIME_STACK_SIZE);
         }
@@ -953,7 +1520,9 @@ impl Scheduler {
         };
     }
 
-    fn init_preempt_stack_context(&mut self, stack_base: *mut u8) {
+    fn init_preempt_stack_context(&mut self, stack_base: *mut u8, _reason: &'static str) {
+        #[cfg(feature = "stack-diag")]
+        self.diagnose_scheduler_stack_pages("preempt", _reason, stack_base, PREEMPT_STACK_SIZE);
         unsafe {
             core::ptr::write_bytes(stack_base, 0, PREEMPT_STACK_SIZE);
         }
@@ -968,19 +1537,29 @@ impl Scheduler {
         if stack_base.is_null() {
             return Err(());
         }
-        self.init_runtime_stack_context(stack_base);
+        self.init_runtime_stack_context(stack_base, "initial");
 
         let layout = Self::preempt_stack_layout()?;
         let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
         if stack_base.is_null() {
             return Err(());
         }
-        self.init_preempt_stack_context(stack_base);
+        self.init_preempt_stack_context(stack_base, "initial");
         Ok(())
     }
 
     fn reset_for_reentry(&mut self) {
+        #[cfg(feature = "stack-diag")]
+        self.diagnose_stack_tcache_local(
+            "reentry_before_release",
+            &get_percpu().stack_tcache_local,
+        );
         self.release_dead_quarantine();
+        #[cfg(feature = "stack-diag")]
+        self.diagnose_stack_tcache_local(
+            "reentry_after_release",
+            &get_percpu().stack_tcache_local,
+        );
         self.current = ptr::null_mut();
         self.post_switch_current = ptr::null_mut();
         self.movable_run_queue = SpinLock::new(RunQueue::new());
@@ -999,10 +1578,10 @@ impl Scheduler {
         self.runtime_yield_generation = 1;
 
         if !self.runtime_stack_base.is_null() {
-            self.init_runtime_stack_context(self.runtime_stack_base);
+            self.init_runtime_stack_context(self.runtime_stack_base, "reentry");
         }
         if !self.preempt_stack_base.is_null() {
-            self.init_preempt_stack_context(self.preempt_stack_base);
+            self.init_preempt_stack_context(self.preempt_stack_base, "reentry");
         }
     }
 
@@ -1334,7 +1913,7 @@ impl Scheduler {
             ptr
         };
 
-        let stack_base = if percpu_ptr.is_null() {
+        let (stack_base, _stack_source) = if percpu_ptr.is_null() {
             let stack_layout =
                 Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
             let ptr = STACK_ALLOCATOR.alloc_stack(stack_layout);
@@ -1342,10 +1921,12 @@ impl Scheduler {
                 slab_free(thread.cast::<u8>(), size_of::<Thread>());
                 return Err(());
             }
-            ptr
+            (ptr, 1u8)
         } else {
             let percpu = unsafe { &mut *percpu_ptr };
             let stack_tc = crate::stack_pool::make_stack_tcache();
+            #[cfg(feature = "stack-diag")]
+            self.diagnose_stack_tcache_local("before_stack_alloc", &percpu.stack_tcache_local);
             let usable = tcache_alloc_preempt_disabled(&stack_tc, &mut percpu.stack_tcache_local);
             if usable.is_null() {
                 tcache_free_preempt_disabled(
@@ -1355,18 +1936,40 @@ impl Scheduler {
                 );
                 return Err(());
             }
-            unsafe { usable.cast::<u8>().sub(PAGE_SIZE) }
+            #[cfg(feature = "stack-diag")]
+            self.diagnose_stack_tcache_local("after_stack_alloc", &percpu.stack_tcache_local);
+            let stack_base = unsafe { usable.cast::<u8>().sub(PAGE_SIZE) };
+            #[cfg(feature = "stack-diag")]
+            self.diagnose_reused_stack_candidate(usable, stack_base);
+            (stack_base, 2u8)
         };
 
-        if unsafe { ensure_page_not_present(stack_base as usize) }.is_err() {
+        #[cfg(feature = "stack-diag")]
+        self.diagnose_thread_stack_guard_candidate(stack_base);
+        let guard_change = unsafe { ensure_page_not_present(stack_base as usize) };
+        #[cfg(feature = "stack-diag")]
+        if let Ok(change) = guard_change {
+            self.record_stack_guard_provenance(stack_base, thread, change, _stack_source);
+        }
+        if guard_change.is_err() {
             if percpu_ptr.is_null() {
                 slab_free(thread.cast::<u8>(), size_of::<Thread>());
             } else {
                 let percpu = unsafe { &mut *percpu_ptr };
+                #[cfg(feature = "stack-diag")]
+                self.diagnose_stack_tcache_local(
+                    "before_guard_failure_stack_free",
+                    &percpu.stack_tcache_local,
+                );
                 tcache_free_preempt_disabled(
                     &crate::stack_pool::make_stack_tcache(),
                     &mut percpu.stack_tcache_local,
                     unsafe { stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>() },
+                );
+                #[cfg(feature = "stack-diag")]
+                self.diagnose_stack_tcache_local(
+                    "after_guard_failure_stack_free",
+                    &percpu.stack_tcache_local,
                 );
                 tcache_free_preempt_disabled(
                     &make_thread_tcache(),
@@ -1861,11 +2464,30 @@ impl Scheduler {
         unsafe {
             let stack_base = (*thread).stack_base;
             if !stack_base.is_null() {
+                #[cfg(feature = "stack-diag")]
+                self.diagnose_stack_tcache_local("before_stack_free", &percpu.stack_tcache_local);
+                #[cfg(feature = "stack-diag")]
+                {
+                    let usable = stack_base.add(PAGE_SIZE) as usize;
+                    let (valid, reason) = self.stack_tcache_node_validity(usable);
+                    if !valid {
+                        self.print_bad_stack_tcache_node(
+                            "free_candidate",
+                            "thread_stack",
+                            0,
+                            usable,
+                            0,
+                            reason,
+                        );
+                    }
+                }
                 tcache_free_preempt_disabled(
                     &crate::stack_pool::make_stack_tcache(),
                     &mut percpu.stack_tcache_local,
                     stack_base.add(PAGE_SIZE).cast::<StackTcacheNode>(),
                 );
+                #[cfg(feature = "stack-diag")]
+                self.diagnose_stack_tcache_local("after_stack_free", &percpu.stack_tcache_local);
                 (*thread).stack_base = ptr::null_mut();
                 (*thread).stack_size = 0;
             }
@@ -2252,6 +2874,104 @@ impl Scheduler {
     fn finish_thread_handoff(thread: *mut Thread) {
         unsafe {
             (*thread).handoff_busy.store(false, Ordering::Release);
+        }
+    }
+
+    fn settle_post_switch_current(&mut self, resumed_from_async_interrupt: bool) {
+        // Keep the handoff owner visible until local state accounting is
+        // complete. Remote unparks treat current/post-switch threads as
+        // owner-managed and leave a park permit for this path; they must not
+        // enqueue a still-handoff-busy thread remotely.
+        let current = if !self.post_switch_current.is_null() {
+            self.post_switch_current
+        } else if !self.current.is_null() {
+            self.current
+        } else {
+            ptr::null_mut()
+        };
+
+        if current.is_null() {
+            return;
+        }
+
+        let post_switch_defer_ready = self.post_switch_defer_ready;
+        self.post_switch_defer_ready = false;
+        // Snapshot the self-published post-switch state while the owner pointer
+        // is still visible, then clear ownership before handling Blocked.
+        // Unparks that arrive after this point may enqueue remotely instead of
+        // delegating a permit to an owner path that already checked.
+        let state = unsafe { (*current).state() };
+        if self.post_switch_current == current {
+            self.post_switch_current = ptr::null_mut();
+        }
+        if self.current == current {
+            self.current = ptr::null_mut();
+        }
+        Self::mark_preempt_owner_scheduler();
+        unsafe {
+            match state {
+                ThreadState::Dead => {
+                    Self::finish_thread_handoff(current);
+                    let percpu = get_percpu();
+                    percpu.thread_count = percpu.thread_count.saturating_sub(1);
+                    (*current).queued.store(false, Ordering::Release);
+                    (*current).next = ptr::null_mut();
+                    (*current).wait_next = ptr::null_mut();
+                    (*current).cancel_next = ptr::null_mut();
+                    (*current).sleep_next = ptr::null_mut();
+
+                    if !(*current).join_state.is_null() {
+                        JoinState::release_local_no_preempt_enable((*current).join_state);
+                        (*current).join_state = ptr::null_mut();
+                    }
+
+                    self.quarantine_dead_thread(current);
+                }
+                ThreadState::Ready => {
+                    let ready_work_waiting =
+                        self.has_queued_work() || !self.local_handoff_queue.is_empty();
+                    let returned_from_async_interrupt =
+                        (*current).resume_kind == ThreadResumeKind::AsyncInterrupt;
+                    // A forced-preempted app thread must not jump ahead of
+                    // already-ready local work. Packet stale-active preempts
+                    // rely on this to let a queued softirq worker run before
+                    // the compute thread resumes.
+                    if should_defer_ready_resume(
+                        post_switch_defer_ready,
+                        resumed_from_async_interrupt,
+                        returned_from_async_interrupt,
+                        ready_work_waiting,
+                    ) {
+                        Self::finish_thread_handoff(current);
+                        self.enqueue_deferred_ready(current);
+                    } else if returned_from_async_interrupt {
+                        Self::finish_thread_handoff(current);
+                        self.enqueue_preempted(current);
+                    } else {
+                        Self::finish_thread_handoff(current);
+                        self.enqueue(current);
+                    }
+                }
+                ThreadState::Blocked => {
+                    if self.consume_blocked_park_permit(current) {
+                        Self::finish_thread_handoff(current);
+                        self.enqueue(current);
+                    } else {
+                        Self::finish_thread_handoff(current);
+                        // A wake can arrive after the permit check above but
+                        // before handoff ownership is released. Remote unparks
+                        // intentionally leave only park_permit while
+                        // handoff_busy is true, so re-check after publishing
+                        // that the descriptor can now be enqueued.
+                        if self.consume_blocked_park_permit(current) {
+                            self.enqueue(current);
+                        }
+                    }
+                }
+                ThreadState::Running => {
+                    Self::finish_thread_handoff(current);
+                }
+            }
         }
     }
 
@@ -2709,104 +3429,7 @@ impl Scheduler {
                     self.record_stack_diag("switch_return", owner, Self::current_rsp());
                 }
 
-                // Keep the handoff owner visible until local state accounting
-                // is complete. Remote unparks treat current/post-switch threads
-                // as owner-managed and leave a park permit for this path; they
-                // must not enqueue a still-handoff-busy thread remotely.
-                let current = if !self.post_switch_current.is_null() {
-                    self.post_switch_current
-                } else if !self.current.is_null() {
-                    self.current
-                } else {
-                    ptr::null_mut()
-                };
-
-                if !current.is_null() {
-                    let post_switch_defer_ready = self.post_switch_defer_ready;
-                    self.post_switch_defer_ready = false;
-                    // Snapshot the self-published post-switch state while the
-                    // owner pointer is still visible, then clear ownership
-                    // before handling Blocked. Unparks that arrive after this
-                    // point may enqueue remotely instead of delegating a permit
-                    // to an owner path that already checked.
-                    let state = unsafe { (*current).state() };
-                    if self.post_switch_current == current {
-                        self.post_switch_current = ptr::null_mut();
-                    }
-                    if self.current == current {
-                        self.current = ptr::null_mut();
-                    }
-                    Self::mark_preempt_owner_scheduler();
-                    unsafe {
-                        match state {
-                            ThreadState::Dead => {
-                                Self::finish_thread_handoff(current);
-                                let percpu = get_percpu();
-                                percpu.thread_count = percpu.thread_count.saturating_sub(1);
-                                (*current).queued.store(false, Ordering::Release);
-                                (*current).next = ptr::null_mut();
-                                (*current).wait_next = ptr::null_mut();
-                                (*current).cancel_next = ptr::null_mut();
-                                (*current).sleep_next = ptr::null_mut();
-
-                                if !(*current).join_state.is_null() {
-                                    JoinState::release_local_no_preempt_enable(
-                                        (*current).join_state,
-                                    );
-                                    (*current).join_state = ptr::null_mut();
-                                }
-
-                                self.quarantine_dead_thread(current);
-                            }
-                            ThreadState::Ready => {
-                                let ready_work_waiting =
-                                    self.has_queued_work() || !self.local_handoff_queue.is_empty();
-                                let returned_from_async_interrupt =
-                                    (*current).resume_kind == ThreadResumeKind::AsyncInterrupt;
-                                // A forced-preempted app thread must not jump
-                                // ahead of already-ready local work. Packet
-                                // stale-active preempts rely on this to let a
-                                // queued softirq worker run before the compute
-                                // thread resumes.
-                                if should_defer_ready_resume(
-                                    post_switch_defer_ready,
-                                    resumed_from_async_interrupt,
-                                    returned_from_async_interrupt,
-                                    ready_work_waiting,
-                                ) {
-                                    Self::finish_thread_handoff(current);
-                                    self.enqueue_deferred_ready(current);
-                                } else if returned_from_async_interrupt {
-                                    Self::finish_thread_handoff(current);
-                                    self.enqueue_preempted(current);
-                                } else {
-                                    Self::finish_thread_handoff(current);
-                                    self.enqueue(current);
-                                }
-                            }
-                            ThreadState::Blocked => {
-                                if self.consume_blocked_park_permit(current) {
-                                    Self::finish_thread_handoff(current);
-                                    self.enqueue(current);
-                                } else {
-                                    Self::finish_thread_handoff(current);
-                                    // A wake can arrive after the permit check
-                                    // above but before handoff ownership is
-                                    // released. Remote unparks intentionally
-                                    // leave only park_permit while handoff_busy
-                                    // is true, so re-check after publishing
-                                    // that the descriptor can now be enqueued.
-                                    if self.consume_blocked_park_permit(current) {
-                                        self.enqueue(current);
-                                    }
-                                }
-                            }
-                            ThreadState::Running => {
-                                Self::finish_thread_handoff(current);
-                            }
-                        }
-                    }
-                }
+                self.settle_post_switch_current(resumed_from_async_interrupt);
 
                 Self::mark_preempt_owner_scheduler();
                 crate::interrupts::local_irq_enable();

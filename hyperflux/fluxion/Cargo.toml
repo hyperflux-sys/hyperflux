@@ -33,6 +33,9 @@ cooperative-only = ["hyperflux-vmm/cooperative-only"]
 harvest-mechanism-donation = ["hyperflux-vmm/harvest-mechanism-donation"]
 # Optional DPDK packet backend. Default builds do not require DPDK.
 dpdk-net = []
+# Compile host-side KVM shutdown page-table forensics. Runtime use is still
+# guarded by FLUXION_KVM_SHUTDOWN_PTE_DIAG, but default builds pay no cost.
+kvm-shutdown-pte-diag = ["hyperflux-vmm/guest-pte-diag"]
 
 [dependencies]
 hyperflux-vmm = { path = "../hyperflux-vmm", default-features = false }

@@ -490,26 +490,6 @@ PY
 }
 
 resolve_dpdk_pkg_config_path() {
-  if [[ -n "${HF_DPDK_PKG_CONFIG_PATH:-}" ]]; then
-    PKG_CONFIG_PATH="${HF_DPDK_PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
-      || {
-        echo "[colocation-scenario] ERROR: pkg-config cannot find libdpdk via HF_DPDK_PKG_CONFIG_PATH=${HF_DPDK_PKG_CONFIG_PATH}" >&2
-        exit 3
-      }
-    printf '%s\n' "${HF_DPDK_PKG_CONFIG_PATH}"
-    return
-  fi
-
-  if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
-    PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --exists libdpdk \
-      || {
-        echo "[colocation-scenario] ERROR: pkg-config cannot find libdpdk via PKG_CONFIG_PATH=${PKG_CONFIG_PATH}" >&2
-        exit 3
-      }
-    printf '%s\n' "${PKG_CONFIG_PATH}"
-    return
-  fi
-
   if ! "$DPDK_BUILD_SCRIPT" --check >/dev/null 2>&1; then
     echo "[colocation-scenario] repo-local DPDK is missing; building it now"
     "$DPDK_BUILD_SCRIPT" --build
@@ -997,8 +977,10 @@ run_one() {
     FLUXION_PACKET_ACTIVE_RX_KICK \
     FLUXION_PACKET_HALTED_RX_KICK \
     FLUXION_PACKET_SAME_CORE_RESUME \
+    FLUXION_KVM_SHUTDOWN_PTE_DIAG \
     HF_TPCH_ALLOC_PROFILE \
     HF_TPCH_ALLOC_PROFILE_EVERY \
+    HF_TPCH_WAKE_PROFILE \
     FLUXION_POLL_US \
     FLUXION_GRANT_THRESHOLD_NS \
     FLUXION_WARMUP_GRACE_MS; do

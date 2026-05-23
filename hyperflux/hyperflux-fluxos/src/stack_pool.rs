@@ -116,6 +116,8 @@ impl TcacheOps for FreeStackPool {
 }
 
 pub struct StackAllocator {
+    #[cfg(feature = "stack-diag")]
+    start: AtomicUsize,
     next: AtomicUsize,
     end: AtomicUsize,
 }
@@ -123,14 +125,33 @@ pub struct StackAllocator {
 impl StackAllocator {
     pub const fn new() -> Self {
         Self {
+            #[cfg(feature = "stack-diag")]
+            start: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
         }
     }
 
     pub fn init(&self, start: usize, end: usize) {
+        #[cfg(feature = "stack-diag")]
+        self.start.store(start, Ordering::Release);
         self.next.store(start, Ordering::Release);
         self.end.store(end, Ordering::Release);
+    }
+
+    #[cfg(feature = "stack-diag")]
+    pub fn start(&self) -> usize {
+        self.start.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "stack-diag")]
+    pub fn cursor(&self) -> usize {
+        self.next.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "stack-diag")]
+    pub fn end(&self) -> usize {
+        self.end.load(Ordering::Acquire)
     }
 
     pub fn alloc_stack(&self, layout: Layout) -> *mut u8 {

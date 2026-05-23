@@ -7,7 +7,7 @@ use hyperflux_fluxos::{serial_println, spawn, yield_now};
 
 hyperflux_fluxos::entry!(main);
 
-const CHECKPOINT_SPIN_ITERS: usize = 50_000_000;
+const CHECKPOINT_SPIN_ITERS: usize = 5_000_000;
 
 static CHECKPOINTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -17,9 +17,7 @@ fn main() {
     yield_now();
 
     loop {
-        unsafe {
-            core::arch::asm!("hlt");
-        }
+        yield_now();
     }
 }
 

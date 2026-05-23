@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
+#[cfg(feature = "kvm-shutdown-pte-diag")]
+use hyperflux_common::PML4_ADDR;
 use hyperflux_common::{
     CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
     attached_dir::ATTACHED_DIR_PORT, packet_progress_owner_for_logical_lane,
@@ -394,6 +396,13 @@ impl ManagedVm {
         std::env::var("FLUXION_PACKET_SAME_CORE_RESUME")
             .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
+    }
+
+    #[cfg(feature = "kvm-shutdown-pte-diag")]
+    fn kvm_shutdown_pte_diag_enabled() -> bool {
+        std::env::var("FLUXION_KVM_SHUTDOWN_PTE_DIAG")
+            .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
     }
 
     fn explicit_wake_already_completed(
@@ -1648,28 +1657,111 @@ impl ManagedVm {
                 }
                 Ok(VcpuRunResult::Shutdown) => {
                     match vcpu.get_regs() {
-                        Ok(regs) => warn!(
-                            vm_id,
-                            vcpu_id,
-                            rip = format_args!("{:#x}", regs.rip),
-                            rsp = format_args!("{:#x}", regs.rsp),
-                            rbp = format_args!("{:#x}", regs.rbp),
-                            rax = format_args!("{:#x}", regs.rax),
-                            rbx = format_args!("{:#x}", regs.rbx),
-                            rcx = format_args!("{:#x}", regs.rcx),
-                            rdx = format_args!("{:#x}", regs.rdx),
-                            rsi = format_args!("{:#x}", regs.rsi),
-                            rdi = format_args!("{:#x}", regs.rdi),
-                            r8 = format_args!("{:#x}", regs.r8),
-                            r9 = format_args!("{:#x}", regs.r9),
-                            r10 = format_args!("{:#x}", regs.r10),
-                            r11 = format_args!("{:#x}", regs.r11),
-                            r12 = format_args!("{:#x}", regs.r12),
-                            r13 = format_args!("{:#x}", regs.r13),
-                            r14 = format_args!("{:#x}", regs.r14),
-                            r15 = format_args!("{:#x}", regs.r15),
-                            "guest vCPU reported KVM shutdown; marking VM shutdown"
-                        ),
+                        Ok(regs) => {
+                            #[cfg(feature = "kvm-shutdown-pte-diag")]
+                            if Self::kvm_shutdown_pte_diag_enabled() {
+                                let sregs = vcpu.get_sregs().ok();
+                                let pml4_addr =
+                                    sregs.as_ref().map(|sregs| sregs.cr3).unwrap_or(PML4_ADDR);
+                                let pte_diag = {
+                                    let backend = net.lock().unwrap();
+                                    format!(
+                                        "root={:#x} rip={:?} rsp={:?} rsi={:?} rdi={:?} r10={:?}",
+                                        pml4_addr,
+                                        backend.guest_pte_snapshot_from_root(pml4_addr, regs.rip),
+                                        backend.guest_pte_snapshot_from_root(pml4_addr, regs.rsp),
+                                        backend.guest_pte_snapshot_from_root(pml4_addr, regs.rsi),
+                                        backend.guest_pte_snapshot_from_root(pml4_addr, regs.rdi),
+                                        backend.guest_pte_snapshot_from_root(pml4_addr, regs.r10)
+                                    )
+                                };
+                                let sregs_diag = sregs
+                                    .as_ref()
+                                    .map(|sregs| {
+                                        format!(
+                                            "cr0={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x} idt_base={:#x} idt_limit={:#x}",
+                                            sregs.cr0,
+                                            sregs.cr2,
+                                            sregs.cr3,
+                                            sregs.cr4,
+                                            sregs.efer,
+                                            sregs.idt.base,
+                                            sregs.idt.limit
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "unavailable".to_string());
+                                warn!(
+                                    vm_id,
+                                    vcpu_id,
+                                    rip = format_args!("{:#x}", regs.rip),
+                                    rsp = format_args!("{:#x}", regs.rsp),
+                                    rbp = format_args!("{:#x}", regs.rbp),
+                                    rax = format_args!("{:#x}", regs.rax),
+                                    rbx = format_args!("{:#x}", regs.rbx),
+                                    rcx = format_args!("{:#x}", regs.rcx),
+                                    rdx = format_args!("{:#x}", regs.rdx),
+                                    rsi = format_args!("{:#x}", regs.rsi),
+                                    rdi = format_args!("{:#x}", regs.rdi),
+                                    r8 = format_args!("{:#x}", regs.r8),
+                                    r9 = format_args!("{:#x}", regs.r9),
+                                    r10 = format_args!("{:#x}", regs.r10),
+                                    r11 = format_args!("{:#x}", regs.r11),
+                                    r12 = format_args!("{:#x}", regs.r12),
+                                    r13 = format_args!("{:#x}", regs.r13),
+                                    r14 = format_args!("{:#x}", regs.r14),
+                                    r15 = format_args!("{:#x}", regs.r15),
+                                    sregs_diag = %sregs_diag,
+                                    pte_diag = %pte_diag,
+                                    "guest vCPU reported KVM shutdown; marking VM shutdown"
+                                );
+                            } else {
+                                warn!(
+                                    vm_id,
+                                    vcpu_id,
+                                    rip = format_args!("{:#x}", regs.rip),
+                                    rsp = format_args!("{:#x}", regs.rsp),
+                                    rbp = format_args!("{:#x}", regs.rbp),
+                                    rax = format_args!("{:#x}", regs.rax),
+                                    rbx = format_args!("{:#x}", regs.rbx),
+                                    rcx = format_args!("{:#x}", regs.rcx),
+                                    rdx = format_args!("{:#x}", regs.rdx),
+                                    rsi = format_args!("{:#x}", regs.rsi),
+                                    rdi = format_args!("{:#x}", regs.rdi),
+                                    r8 = format_args!("{:#x}", regs.r8),
+                                    r9 = format_args!("{:#x}", regs.r9),
+                                    r10 = format_args!("{:#x}", regs.r10),
+                                    r11 = format_args!("{:#x}", regs.r11),
+                                    r12 = format_args!("{:#x}", regs.r12),
+                                    r13 = format_args!("{:#x}", regs.r13),
+                                    r14 = format_args!("{:#x}", regs.r14),
+                                    r15 = format_args!("{:#x}", regs.r15),
+                                    "guest vCPU reported KVM shutdown; marking VM shutdown"
+                                );
+                            }
+                            #[cfg(not(feature = "kvm-shutdown-pte-diag"))]
+                            warn!(
+                                vm_id,
+                                vcpu_id,
+                                rip = format_args!("{:#x}", regs.rip),
+                                rsp = format_args!("{:#x}", regs.rsp),
+                                rbp = format_args!("{:#x}", regs.rbp),
+                                rax = format_args!("{:#x}", regs.rax),
+                                rbx = format_args!("{:#x}", regs.rbx),
+                                rcx = format_args!("{:#x}", regs.rcx),
+                                rdx = format_args!("{:#x}", regs.rdx),
+                                rsi = format_args!("{:#x}", regs.rsi),
+                                rdi = format_args!("{:#x}", regs.rdi),
+                                r8 = format_args!("{:#x}", regs.r8),
+                                r9 = format_args!("{:#x}", regs.r9),
+                                r10 = format_args!("{:#x}", regs.r10),
+                                r11 = format_args!("{:#x}", regs.r11),
+                                r12 = format_args!("{:#x}", regs.r12),
+                                r13 = format_args!("{:#x}", regs.r13),
+                                r14 = format_args!("{:#x}", regs.r14),
+                                r15 = format_args!("{:#x}", regs.r15),
+                                "guest vCPU reported KVM shutdown; marking VM shutdown"
+                            );
+                        }
                         Err(error) => warn!(
                             vm_id,
                             vcpu_id,
@@ -1837,11 +1929,7 @@ impl ManagedVm {
                     Ok(KfluxParkResult::CoreGranted(core)) => {
                         let core_id = usize::try_from(core).ok();
                         if !core_id.is_some_and(|core_id| {
-                            control.complete_backend_grant_on_core(vcpu_id, core_id)
-                                || matches!(
-                                    control.vcpu_state(vcpu_id),
-                                    VcpuState::Active(active_core_id) if active_core_id == core_id
-                                )
+                            control.complete_explicit_backend_grant_on_core(vcpu_id, core_id)
                         }) {
                             warn!(
                                 vcpu_id,
@@ -2497,6 +2585,16 @@ mod tests {
             .control
             .publish_wake_on_core(0, 3)
             .expect("publish initial wake");
+        assert_eq!(fixture.control.check_command(0), ControlCommand::Activate);
+        assert!(
+            fixture.control.try_request_park(0).is_err(),
+            "forced park must not overwrite an unconsumed Activate from a fresh wake"
+        );
+        assert!(
+            !ManagedVm::forced_preempt_delivery_is_coherent(&fixture.control, 0),
+            "freshly activated vCPU is not a forced-preempt injection point"
+        );
+
         fixture
             .control
             .handle_guest_status(0, ControlStatus::Running)

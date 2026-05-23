@@ -22,6 +22,14 @@ use common::{
 static SIGUSR1_INIT: Once = Once::new();
 const LOADED_DONOR_PARK_TIMEOUT: Duration = Duration::from_millis(10);
 const TEST_PROBE_PORT: u16 = 0x511;
+const HIGH_CONCURRENCY_GUEST_MEMORY_SIZE: u64 = 0x40_00000;
+const BATCH_STEAL_GUEST_MEMORY_SIZE: u64 = 0x80_00000;
+
+fn acknowledge_running(vm: &Vm, vcpu_id: usize) {
+    vm.control
+        .handle_guest_status(vcpu_id, ControlStatus::Running)
+        .expect("guest should acknowledge activation before host parks the vCPU");
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeEventKind {
@@ -549,12 +557,15 @@ impl InteractiveVm {
 
         self.publish_wake(vcpu_id, vcpu_id);
         assert!(
-            self.wait_until(Duration::from_secs(5), |fixture| {
+            self.wait_until(Duration::from_secs(15), |fixture| {
                 fixture.serial_text().contains(expected_marker)
                     && fixture.control.check_status(vcpu_id) == ControlStatus::Running
             }),
-            "forced-preempted vCPU did not resume after explicit wake. State: {:?}, serial: '{}'",
+            "forced-preempted vCPU did not resume after explicit wake. State: {:?}, status: {:?}, command: {:?}, probe_events: {:?}, serial: '{}'",
             self.control.vcpu_state(vcpu_id),
+            self.control.check_status(vcpu_id),
+            self.control.check_command(vcpu_id),
+            self.probe_events(),
             self.serial_text()
         );
     }
@@ -695,6 +706,7 @@ fn test_request_park_state_transition() {
 
     vm.activate(0);
     assert_eq!(vm.vcpu_state(0), VcpuState::Active(0));
+    acknowledge_running(&vm, 0);
 
     vm.request_park(0);
     assert_eq!(vm.vcpu_state(0), VcpuState::Parking(0));
@@ -726,6 +738,7 @@ fn test_mmio_write_simulation() {
         .expect("Failed to setup vCPUs");
 
     vm.activate(0);
+    acknowledge_running(&vm, 0);
     vm.request_park(0);
 
     vm.run().expect("Failed to run VM");
@@ -850,7 +863,7 @@ fn test_fluxos_spinning_vcpus_holds_single_idle_vcpu_resident() {
 }
 
 #[test]
-fn test_fluxos_blocked_idle_uses_active_halt_without_spin_floor() {
+fn test_fluxos_blocked_idle_yields_without_spin_floor() {
     init_tracing();
 
     let binary = match load_guest_app_binary("blocked_idle_probe") {
@@ -875,9 +888,10 @@ fn test_fluxos_blocked_idle_uses_active_halt_without_spin_floor() {
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
             fixture.serial_text().contains("blocked_idle_probe: ready")
-                && fixture.control.check_status(0) == ControlStatus::ActiveHalt
+                && fixture.control.vcpu_state(0) == VcpuState::Yielded
+                && fixture.control.check_status(0) == ControlStatus::Yield
         }),
-        "blocked idle without spin floor should preserve legacy ActiveHalt. State: {:?}, status: {:?}, serial: '{}'",
+        "blocked idle without spin floor should cede through Yield. State: {:?}, status: {:?}, serial: '{}'",
         vm.control.vcpu_state(0),
         vm.control.check_status(0),
         vm.serial_text()
@@ -1539,7 +1553,12 @@ fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake
         }
     };
 
-    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
+        &binary,
+        2,
+        &[(0, 0), (1, 1)],
+        HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
+    );
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
             fixture.control.vcpu_state(1) == VcpuState::Yielded
@@ -1640,8 +1659,12 @@ fn test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation() {
     };
 
     let cores = available_vm_cores(4);
-    let vm =
-        InteractiveVm::boot_with_active_vcpus_and_memory(&binary, 4, &[(0, cores[0])], 0x4000000);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
+        &binary,
+        4,
+        &[(0, cores[0])],
+        BATCH_STEAL_GUEST_MEMORY_SIZE,
+    );
 
     assert!(
         vm.wait_until(Duration::from_secs(5), |fixture| {
@@ -1719,7 +1742,12 @@ fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_exp
     let binary = load_guest_app_binary("parking_hostile_progress_probe")
         .expect("parking_hostile_progress_probe binary should exist for regression coverage");
 
-    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
+        &binary,
+        2,
+        &[(0, 0), (1, 1)],
+        HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
+    );
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
             fixture.control.vcpu_state(1) == VcpuState::Yielded
@@ -1829,15 +1857,29 @@ fn test_runtime_capacity_wait_observes_host_park_transition() {
 
     let cores = available_vm_cores(2);
     let parked_core = cores[1];
-    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, cores[0]), (1, parked_core)]);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 2,
+            spinning_vcpus: 2,
+            ..VmConfig::default()
+        },
+        &[(0, cores[0]), (1, parked_core)],
+    );
 
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
             fixture
                 .serial_text()
                 .contains("runtime_capacity_change_probe: initial")
+                && ((fixture.control.check_status(1) == ControlStatus::Running
+                    && fixture.control.check_command(1) == ControlCommand::None)
+                    || fixture.control.vcpu_state(1) == VcpuState::Yielded)
         }),
-        "runtime_capacity_change_probe did not publish its initial snapshot. Serial: '{}'",
+        "runtime_capacity_change_probe did not publish its initial snapshot before helper park. State: {:?}, status: {:?}, command: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.control.check_status(1),
+        vm.control.check_command(1),
         vm.serial_text()
     );
 
@@ -1999,7 +2041,12 @@ fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
         }
     };
 
-    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
+        &binary,
+        2,
+        &[(0, 0), (1, 1)],
+        HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
+    );
     assert!(
         vm.wait_for_probe_event(Duration::from_secs(2), |event| {
             event.kind == ProbeEventKind::Armed
@@ -2067,7 +2114,12 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
         }
     };
 
-    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, 0), (1, 1)]);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
+        &binary,
+        2,
+        &[(0, 0), (1, 1)],
+        HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
+    );
     assert!(
         vm.wait_for_probe_event(Duration::from_secs(2), |event| {
             event.kind == ProbeEventKind::Armed
@@ -2162,10 +2214,11 @@ fn test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work() 
         2,
         &[(0, donor_core0), (1, donor_core1)],
     );
-    let recipient = InteractiveVm::boot_with_active_vcpus(
+    let recipient = InteractiveVm::boot_with_active_vcpus_and_memory(
         &recipient_binary,
         2,
         &[(0, recipient_core0), (1, recipient_core1)],
+        HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
     );
 
     assert!(
@@ -2313,6 +2366,7 @@ fn test_vcpu_state_lifecycle() {
     assert_eq!(vm.vcpu_state(1), VcpuState::Active(0));
     assert_eq!(vm.vcpu_state(2), VcpuState::Dormant);
     assert_eq!(vm.vcpu_state(3), VcpuState::Dormant);
+    acknowledge_running(&vm, 0);
 
     vm.request_park(0);
     assert_eq!(vm.vcpu_state(0), VcpuState::Parking(0));

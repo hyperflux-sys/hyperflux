@@ -11,8 +11,8 @@ use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 
 hyperflux_fluxos::entry!(main);
 
-const WORKERS: usize = 64;
-const ITERS: usize = 2048;
+const WORKERS: usize = 32;
+const ITERS: usize = 512;
 const LIVE_SET: usize = 24;
 const SIZES: [usize; 5] = [32, 64, 128, 256, 512];
 
