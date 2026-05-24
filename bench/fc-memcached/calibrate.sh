@@ -13,7 +13,10 @@ FC_CAL_WARMUP_OPS="${FC_CAL_WARMUP_OPS:-100000}"
 FC_CAL_RATES="${FC_CAL_RATES:-64000,100000}"
 FC_CAL_PIPELINES="${FC_CAL_PIPELINES:-1,4,8,16}"
 FC_CAL_CONNECTIONS="${FC_CAL_CONNECTIONS:-8}"
-FC_CAL_INCLUDE_NOOP="${FC_CAL_INCLUDE_NOOP:-1}"
+if [[ -n "${FC_CAL_INCLUDE_NOOP:-}" && "${FC_CAL_INCLUDE_NOOP}" != "0" ]]; then
+  echo "[fc-memcached-calibrate] ERROR: FC_CAL_INCLUDE_NOOP is deprecated; use RX-ready timing fields instead" >&2
+  exit 1
+fi
 
 mkdir -p "${OUT_ROOT}"
 
@@ -62,10 +65,6 @@ IFS=',' read -ra pipelines <<<"${FC_CAL_PIPELINES}"
 for rate in "${rates[@]}"; do
   rate="${rate//[[:space:]]/}"
   [[ -n "${rate}" ]] || continue
-  if [[ "${FC_CAL_INCLUDE_NOOP}" == "1" ]]; then
-    run_case "noop-${rate}-c${FC_CAL_CONNECTIONS}-p1" \
-      noop "${rate}" "${FC_CAL_CONNECTIONS}" 1 0
-  fi
   for pipeline in "${pipelines[@]}"; do
     pipeline="${pipeline//[[:space:]]/}"
     [[ -n "${pipeline}" ]] || continue

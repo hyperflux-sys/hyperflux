@@ -12,12 +12,15 @@ ROOT="${BENCH_DIR}/target/rootfs-root"
 ROOTFS_MB="${FC_MEMCACHED_ROOTFS_MB:-256}"
 MEMCACHED_BIN="${MEMCACHED_UPSTREAM_BIN:-}"
 MEMCACHED_DRIVER_BIN="${MEMCACHED_DRIVER_BIN:-}"
-MEMCACHED_NOOP_BIN="${MEMCACHED_NOOP_BIN:-}"
 
 die() {
   echo "[fc-memcached][rootfs] ERROR: $*" >&2
   exit 1
 }
+
+if [[ -n "${MEMCACHED_NOOP_BIN:-}" ]]; then
+  die "MEMCACHED_NOOP_BIN is deprecated; Firecracker rootfs packaging only includes real memcached"
+fi
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "$1 required ($2)"
@@ -33,12 +36,6 @@ if [[ -z "${MEMCACHED_BIN}" ]]; then
   MEMCACHED_BIN="$("${REPO_ROOT}/eval/memcached/scripts/build-upstream.sh")"
 fi
 [[ -x "${MEMCACHED_BIN}" ]] || die "memcached binary not executable: ${MEMCACHED_BIN}"
-
-if [[ -z "${MEMCACHED_NOOP_BIN}" ]]; then
-  cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release --bin memcached-noop-server >/dev/null
-  MEMCACHED_NOOP_BIN="${REPO_ROOT}/eval/memcached/target/release/memcached-noop-server"
-fi
-[[ -x "${MEMCACHED_NOOP_BIN}" ]] || die "memcached noop binary not executable: ${MEMCACHED_NOOP_BIN}"
 
 copy_with_parents() {
   local src="$1"
@@ -82,8 +79,6 @@ ln -sf /bin/busybox "${ROOT}/sbin/reboot"
 
 cp "${MEMCACHED_BIN}" "${ROOT}/usr/bin/memcached"
 chmod +x "${ROOT}/usr/bin/memcached"
-cp "${MEMCACHED_NOOP_BIN}" "${ROOT}/usr/bin/memcached-noop-server"
-chmod +x "${ROOT}/usr/bin/memcached-noop-server"
 if [[ -n "${MEMCACHED_DRIVER_BIN}" ]]; then
   [[ -x "${MEMCACHED_DRIVER_BIN}" ]] || die "memcached driver binary not executable: ${MEMCACHED_DRIVER_BIN}"
   cp "${MEMCACHED_DRIVER_BIN}" "${ROOT}/usr/bin/memcached-driver"
@@ -105,7 +100,6 @@ EOF
 
 copy_elf_deps "${BUSYBOX}"
 copy_elf_deps "${MEMCACHED_BIN}"
-copy_elf_deps "${MEMCACHED_NOOP_BIN}"
 if [[ -n "${MEMCACHED_DRIVER_BIN}" ]]; then
   copy_elf_deps "${MEMCACHED_DRIVER_BIN}"
 fi

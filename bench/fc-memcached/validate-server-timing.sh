@@ -32,7 +32,7 @@ THREADS="${THREADS:-${FC_VCPUS}}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-256}"
 SERVER_TIMING="${SERVER_TIMING:-1}"
 SERVER_TIMING_TSC_KHZ="${SERVER_TIMING_TSC_KHZ:-1000000}"
-VALIDATE_SERVER_KINDS="${VALIDATE_SERVER_KINDS:-memcached noop}"
+VALIDATE_SERVER_KINDS="${VALIDATE_SERVER_KINDS:-memcached}"
 VALIDATE_TWO_VM="${VALIDATE_TWO_VM:-0}"
 
 mkdir -p "${OUT_ROOT}"
@@ -99,14 +99,13 @@ PY
 note "output root: ${OUT_ROOT}"
 for kind in ${VALIDATE_SERVER_KINDS}; do
   case "${kind}" in
-    memcached|noop) ;;
+    memcached) ;;
     *) die "unsupported VALIDATE_SERVER_KINDS entry '${kind}'" ;;
   esac
 
   run_dir="${OUT_ROOT}/${kind}"
   note "running Firecracker ${kind} timing validation"
   OUT_ROOT="${run_dir}" \
-  SERVER_KIND="${kind}" \
   SERVER_TIMING="${SERVER_TIMING}" \
   SERVER_TIMING_TSC_KHZ="${SERVER_TIMING_TSC_KHZ}" \
   FC_VCPUS="${FC_VCPUS}" \

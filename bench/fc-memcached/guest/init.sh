@@ -43,56 +43,44 @@ driver_value_bytes="$(cmd_arg fc_memcached_driver_value_bytes 256)"
 driver_warmup_ops="$(cmd_arg fc_memcached_driver_warmup_ops 0)"
 driver_seed="$(cmd_arg fc_memcached_driver_seed 1)"
 backend_label="$(cmd_arg fc_memcached_backend_label firecracker)"
-server_kind="$(cmd_arg fc_memcached_server_kind memcached)"
+deprecated_server_kind="$(cmd_arg fc_memcached_server_kind memcached)"
 server_timing="$(cmd_arg fc_memcached_server_timing 1)"
 driver_server_tsc_khz="$(cmd_arg fc_memcached_driver_server_tsc_khz 1000000)"
 
 echo "[fc-memcached][guest] cmdline=${cmdline}"
 
-case "${server_kind}" in
-    memcached|noop) ;;
-    *)
-        echo "[fc-memcached][guest][error] unsupported server_kind=${server_kind}" >&2
-        poweroff -f
-        exit 1
-        ;;
-esac
+if [ "${deprecated_server_kind}" != "memcached" ]; then
+    echo "[fc-memcached][guest][error] fc_memcached_server_kind=${deprecated_server_kind} is deprecated; use memcached RX-ready timing" >&2
+    poweroff -f
+    exit 1
+fi
 
 ip link set lo up 2>/dev/null || true
 
 if [ "${guest_loopback}" = "1" ]; then
     echo "[fc-memcached][guest] guest-loopback=1 memcached_cpus=${guest_memcached_cpus} driver_cpus=${guest_driver_cpus}"
-    echo "[fc-memcached][guest] starting ${server_kind} server on 127.0.0.1:${port}"
-    if [ "${server_kind}" = "noop" ]; then
-        MEMCACHED_NOOP_TIMING_NS="${server_timing}" taskset -c "${guest_memcached_cpus}" \
-            /usr/bin/memcached-noop-server \
-            --addr "127.0.0.1:${port}" \
-            --max-connections "${max_connections}" \
-            --value-bytes "${driver_value_bytes}" \
-            --seed "${driver_seed}" &
-    else
-        MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}" taskset -c "${guest_memcached_cpus}" \
-            /usr/bin/memcached \
-            -u root \
-            -l 127.0.0.1 \
-            -p "${port}" \
-            -U 0 \
-            -m "${cache_mb}" \
-            -c "${max_connections}" \
-            -t "${threads}" &
-    fi
+    echo "[fc-memcached][guest] starting memcached server on 127.0.0.1:${port}"
+    MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}" taskset -c "${guest_memcached_cpus}" \
+        /usr/bin/memcached \
+        -u root \
+        -l 127.0.0.1 \
+        -p "${port}" \
+        -U 0 \
+        -m "${cache_mb}" \
+        -c "${max_connections}" \
+        -t "${threads}" &
     memcached_pid="$!"
 
     tries=200
     while ! nc -w 1 127.0.0.1 "${port}" </dev/null >/dev/null 2>&1; do
         if ! kill -0 "${memcached_pid}" 2>/dev/null; then
-            echo "[fc-memcached][guest][error] ${server_kind} server exited before accepting loopback connections" >&2
+            echo "[fc-memcached][guest][error] memcached server exited before accepting loopback connections" >&2
             poweroff -f
             exit 1
         fi
         tries=$((tries - 1))
         if [ "${tries}" -le 0 ]; then
-            echo "[fc-memcached][guest][error] timed out waiting for loopback ${server_kind} server" >&2
+            echo "[fc-memcached][guest][error] timed out waiting for loopback memcached server" >&2
             kill "${memcached_pid}" 2>/dev/null || true
             poweroff -f
             exit 1
@@ -147,7 +135,7 @@ done
 ip addr add "${guest_ip}/${prefix}" dev eth0 2>/dev/null || true
 ip link set eth0 up
 
-echo "[fc-memcached][guest] role=${role} server_kind=${server_kind} eth0=${guest_ip}/${prefix} server=${server_ip}:${port} cache_mb=${cache_mb} threads=${threads} max_connections=${max_connections}"
+echo "[fc-memcached][guest] role=${role} eth0=${guest_ip}/${prefix} server=${server_ip}:${port} cache_mb=${cache_mb} threads=${threads} max_connections=${max_connections}"
 
 if [ "${role}" = "loadgen" ]; then
     if [ ! -x /usr/bin/memcached-driver ]; then
@@ -205,16 +193,7 @@ if [ "${role}" != "server" ]; then
     exit 1
 fi
 
-echo "[fc-memcached][guest] starting ${server_kind} server"
-
-if [ "${server_kind}" = "noop" ]; then
-    export MEMCACHED_NOOP_TIMING_NS="${server_timing}"
-    exec /usr/bin/memcached-noop-server \
-        --addr "${guest_ip}:${port}" \
-        --max-connections "${max_connections}" \
-        --value-bytes "${driver_value_bytes}" \
-        --seed "${driver_seed}"
-fi
+echo "[fc-memcached][guest] starting memcached server"
 
 export MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}"
 exec /usr/bin/memcached \

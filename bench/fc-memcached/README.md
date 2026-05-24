@@ -52,7 +52,7 @@ Run the reproducible timing check with:
 bench/fc-memcached/validate-server-timing.sh
 ```
 
-It boots short Firecracker memcached and noop runs, then verifies
+It boots a short Firecracker memcached run, then verifies
 `server_timing_samples`, `server_rx_ready_timing_samples`, and the raw latency
 CSV all contain one nonzero guest timing sample per measured request.
 Set `VALIDATE_TWO_VM=1` to include the VM-to-VM load-generator path.
@@ -244,3 +244,7 @@ bench/fc-memcached/tune-network.sh
 
 It writes `network-tuning.csv` plus per-case run artifacts under
 `results/fc-memcached-network-tuning/<timestamp>/`.
+
+The older same-path NOOP calibration lane is deprecated. Use the
+`server_rx_ready_to_reply_start_*` fields from memcached summaries to measure
+guest delivery-to-send latency directly.

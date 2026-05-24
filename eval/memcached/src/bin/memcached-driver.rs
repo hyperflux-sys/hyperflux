@@ -24,7 +24,7 @@ fn real_main() -> Result<(), String> {
             "--profile" => {
                 let v = next_value(&mut args, "--profile")?;
                 cfg.profile = WorkloadProfile::parse(&v).ok_or_else(|| {
-                    format!("invalid --profile {v}; expected ycsb-a|ycsb-b|ycsb-c|noop")
+                    format!("invalid --profile {v}; expected ycsb-a|ycsb-b|ycsb-c")
                 })?;
             }
             "--keyspace" => cfg.keyspace = parse_value(&mut args, "--keyspace")?,
@@ -90,7 +90,7 @@ fn print_help() {
          \n\
          Options:\n\
            --addr HOST:PORT              memcached TCP endpoint [default: 127.0.0.1:11211]\n\
-           --profile ycsb-a|ycsb-b|ycsb-c|noop [default: ycsb-b]\n\
+           --profile ycsb-a|ycsb-b|ycsb-c [default: ycsb-b]\n\
            --keyspace N                 logical key count [default: 100000]\n\
            --value-bytes N              value size [default: 256]\n\
            --cache-mb N                 cache size metadata [default: 64]\n\

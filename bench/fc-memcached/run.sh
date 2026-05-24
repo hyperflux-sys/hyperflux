@@ -108,17 +108,13 @@ WARMUP_OPS="${WARMUP_OPS:-0}"
 SEED="${SEED:-1}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-1024}"
 THREADS="${THREADS:-${FC_VCPUS}}"
-SERVER_KIND="${SERVER_KIND:-memcached}"
-case "${SERVER_KIND}" in
-  memcached|noop) ;;
-  *) die "SERVER_KIND must be memcached or noop" ;;
-esac
+if [[ -n "${SERVER_KIND:-}" && "${SERVER_KIND}" != "memcached" ]]; then
+  die "SERVER_KIND=${SERVER_KIND} is deprecated; Firecracker memcached timing now supports only the real memcached server with RX-ready timing"
+fi
 SERVER_TIMING="${SERVER_TIMING:-${FC_MEMCACHED_SERVER_TIMING:-1}}"
 SERVER_TIMING_TSC_KHZ="${SERVER_TIMING_TSC_KHZ:-1000000}"
 if [[ -n "${BACKEND_LABEL:-}" ]]; then
   DRIVER_BACKEND_LABEL="${BACKEND_LABEL}"
-elif [[ "${SERVER_KIND}" == "noop" ]]; then
-  DRIVER_BACKEND_LABEL="firecracker-noop"
 else
   DRIVER_BACKEND_LABEL="firecracker"
 fi
@@ -234,7 +230,6 @@ write_run_env() {
     printf 'net_prefix=%s\n' "${NET_PREFIX}"
     printf 'threads=%s\n' "${THREADS}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
-    printf 'server_kind=%s\n' "${SERVER_KIND}"
     printf 'server_timing=%s\n' "${SERVER_TIMING}"
     printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
     printf 'driver_backend_label=%s\n' "${DRIVER_BACKEND_LABEL}"
@@ -264,7 +259,6 @@ write_firecracker_config() {
   boot_args+=" fc_memcached_driver_warmup_ops=${WARMUP_OPS}"
   boot_args+=" fc_memcached_driver_seed=${SEED}"
   boot_args+=" fc_memcached_backend_label=${DRIVER_BACKEND_LABEL}"
-  boot_args+=" fc_memcached_server_kind=${SERVER_KIND}"
   boot_args+=" fc_memcached_server_timing=${SERVER_TIMING}"
   if [[ "${SERVER_TIMING}" == "1" ]]; then
     boot_args+=" fc_memcached_driver_server_tsc_khz=${SERVER_TIMING_TSC_KHZ}"
@@ -438,12 +432,9 @@ note "building shared memcached driver"
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
 DRIVER_BIN="${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
 [[ -x "${DRIVER_BIN}" ]] || die "driver build did not produce ${DRIVER_BIN}"
-NOOP_BIN="${REPO_ROOT}/eval/memcached/target/release/memcached-noop-server"
-[[ -x "${NOOP_BIN}" ]] || die "noop server build did not produce ${NOOP_BIN}"
-
 if [[ ! -r "${ROOTFS}" || "${FC_REBUILD_ROOTFS}" == "1" ]]; then
   note "building Firecracker rootfs at ${ROOTFS}"
-  rootfs_env=(MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}" MEMCACHED_NOOP_BIN="${NOOP_BIN}")
+  rootfs_env=(MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}")
   if [[ "${FC_GUEST_LOOPBACK}" == "1" ]]; then
     rootfs_env+=(MEMCACHED_DRIVER_BIN="${DRIVER_BIN}")
   fi
@@ -459,7 +450,7 @@ write_run_env
 setup_tap
 write_firecracker_config
 
-note "starting Firecracker ${SERVER_KIND} VM on cores ${FC_CORES}"
+note "starting Firecracker memcached VM on cores ${FC_CORES}"
 set +e
 taskset -c "${FC_CORES}" \
   "${FIRECRACKER_BIN}" --no-api --config-file "${CONFIG}" \
@@ -522,12 +513,12 @@ fi
 wait_for_tcp "${GUEST_IP}" "${PORT}" || {
   sed 's/^/[firecracker-serial] /' "${SERIAL_LOG}" >&2 || true
   sed 's/^/[firecracker-stderr] /' "${FIRECRACKER_STDERR}" >&2 || true
-  die "timed out waiting for ${SERVER_KIND} server at ${DRIVER_ADDR}"
+  die "timed out waiting for memcached server at ${DRIVER_ADDR}"
 }
 
 signal_ready_and_wait_for_start
 
-note "running shared driver against Firecracker ${SERVER_KIND} server at ${DRIVER_ADDR}"
+note "running shared driver against Firecracker memcached server at ${DRIVER_ADDR}"
 driver_cmd=(
   "${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
   --addr "${DRIVER_ADDR}"
