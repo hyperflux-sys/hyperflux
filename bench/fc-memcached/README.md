@@ -16,10 +16,21 @@ The Firecracker scripts enable `MEMCACHED_BINARY_RESPONSE_TIMING=1` by default
 inside the guest. That adds binary-protocol timing extras compatible with the
 shared driver:
 
-- `server_rx_ready_*`: Linux socket receive timestamp from the guest kernel
+- `server_rx_ready_*`: guest socket-readiness timestamp
 - `server_recv_done_*`: full request available in memcached
 - `server_exec_*`: memcached handler execution
 - `server_reply_start_*`: just before memcached invokes `sendmsg`
+
+`SERVER_TIMING_RX_SOURCE=kernel` is the default. It boots a patched Firecracker
+guest kernel that stamps the Linux socket timestamp in `sock_def_readable()`;
+memcached reads that timestamp before `recv()`, so `server_rx_ready_*` starts at
+the guest-kernel read-ready wakeup point instead of at userspace handler entry.
+The runner builds `bench/firecracker-assets/vmlinux-memcached-timing` on demand
+with `bench/firecracker-assets/build-memcached-timing-kernel.sh`.
+
+Set `SERVER_TIMING_RX_SOURCE=event` to use the older libevent-delivery
+diagnostic, or `SERVER_TIMING_RX_SOURCE=socket` to restore the legacy post-read
+`SIOCGSTAMPNS` packet timestamp path.
 
 Firecracker reports these fields as nanoseconds by passing
 `--server-tsc-khz 1000000` to the driver. Set `SERVER_TIMING=0` to disable the
@@ -40,7 +51,9 @@ bench/fc-memcached/install-deps.sh --install
 Firecracker assets default to:
 
 - `bench/firecracker-assets/bin/firecracker`
-- `bench/firecracker-assets/vmlinux`
+- `bench/firecracker-assets/vmlinux-memcached-timing` for kernel-internal
+  memcached timing
+- `bench/firecracker-assets/vmlinux` for non-kernel timing modes
 
 Set `FIRECRACKER_BIN` or `FIRECRACKER_KERNEL` to override them.
 
@@ -247,4 +260,4 @@ It writes `network-tuning.csv` plus per-case run artifacts under
 
 The older same-path NOOP calibration lane is deprecated. Use the
 `server_rx_ready_to_reply_start_*` fields from memcached summaries to measure
-guest delivery-to-send latency directly.
+guest socket/stream-ready-to-send latency directly.

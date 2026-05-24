@@ -45,6 +45,7 @@ driver_seed="$(cmd_arg fc_memcached_driver_seed 1)"
 backend_label="$(cmd_arg fc_memcached_backend_label firecracker)"
 deprecated_server_kind="$(cmd_arg fc_memcached_server_kind memcached)"
 server_timing="$(cmd_arg fc_memcached_server_timing 1)"
+server_timing_rx_source="$(cmd_arg fc_memcached_server_timing_rx_source kernel)"
 driver_server_tsc_khz="$(cmd_arg fc_memcached_driver_server_tsc_khz 1000000)"
 
 echo "[fc-memcached][guest] cmdline=${cmdline}"
@@ -55,12 +56,31 @@ if [ "${deprecated_server_kind}" != "memcached" ]; then
     exit 1
 fi
 
+case "${server_timing_rx_source}" in
+    kernel|kernel-ready|read-ready|socket-ready)
+        server_timing_rx_source="kernel"
+        ;;
+    event|libevent|event-ready)
+        server_timing_rx_source="event"
+        ;;
+    socket|sockstamp|siocgstampns)
+        server_timing_rx_source="socket"
+        ;;
+    *)
+        echo "[fc-memcached][guest][error] unsupported server timing RX source: ${server_timing_rx_source}" >&2
+        poweroff -f
+        exit 1
+        ;;
+esac
+
 ip link set lo up 2>/dev/null || true
 
 if [ "${guest_loopback}" = "1" ]; then
     echo "[fc-memcached][guest] guest-loopback=1 memcached_cpus=${guest_memcached_cpus} driver_cpus=${guest_driver_cpus}"
     echo "[fc-memcached][guest] starting memcached server on 127.0.0.1:${port}"
-    MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}" taskset -c "${guest_memcached_cpus}" \
+    MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}" \
+    MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE="${server_timing_rx_source}" \
+    taskset -c "${guest_memcached_cpus}" \
         /usr/bin/memcached \
         -u root \
         -l 127.0.0.1 \
@@ -196,6 +216,7 @@ fi
 echo "[fc-memcached][guest] starting memcached server"
 
 export MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}"
+export MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE="${server_timing_rx_source}"
 exec /usr/bin/memcached \
     -u root \
     -l "${guest_ip}" \

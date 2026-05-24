@@ -217,6 +217,7 @@ write_manifest() {
       printf 'memcached_seed=%s\n' "${SEED:-1}"
       printf 'memcached_max_connections=%s\n' "$(memcached_max_connections)"
       printf 'memcached_server_timing=%s\n' "${SERVER_TIMING:-${FC_MEMCACHED_SERVER_TIMING:-1}}"
+      printf 'memcached_server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE:-${FC_MEMCACHED_SERVER_TIMING_RX_SOURCE:-kernel}}"
       printf 'memcached_server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ:-1000000}"
       if [[ "${MODE}" == "fc-alone" ]]; then
         printf 'memcached_threads=%s\n' "$(memcached_threads_for_vcpus "${MINI_FC_ALONE_VCPUS:-8}")"
@@ -453,6 +454,7 @@ write_fc_static_env() {
     printf 'lc_threads=%s\n' "${lc_threads}"
     printf 'lc_max_connections=%s\n' "$(memcached_max_connections)"
     printf 'lc_server_timing=%s\n' "${SERVER_TIMING:-${FC_MEMCACHED_SERVER_TIMING:-1}}"
+    printf 'lc_server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE:-${FC_MEMCACHED_SERVER_TIMING_RX_SOURCE:-kernel}}"
     printf 'lc_server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ:-1000000}"
     printf 'be_connections=%s\n' "${be_connections}"
     printf 'be_workers=%s\n' "${be_workers}"

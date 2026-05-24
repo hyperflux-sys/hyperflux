@@ -43,10 +43,23 @@ if [[ "${MODE}" == "install" ]]; then
   "${REPO_ROOT}/eval/memcached/scripts/install-deps.sh" --install
   run_root apt-get update
   run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    busybox cpio gzip e2fsprogs iproute2 util-linux curl git libc-bin ethtool
+    busybox cpio gzip e2fsprogs iproute2 util-linux curl git libc-bin ethtool \
+    flex bison libssl-dev libelf-dev
 fi
 
 missing=0
+
+SERVER_TIMING_RX_SOURCE="${SERVER_TIMING_RX_SOURCE:-${FC_MEMCACHED_SERVER_TIMING_RX_SOURCE:-kernel}}"
+case "${SERVER_TIMING_RX_SOURCE}" in
+  kernel|kernel-ready|read-ready|socket-ready)
+    DEFAULT_FIRECRACKER_KERNEL="${REPO_ROOT}/bench/firecracker-assets/vmlinux-memcached-timing"
+    KERNEL_INTERNAL_TIMING=1
+    ;;
+  *)
+    DEFAULT_FIRECRACKER_KERNEL="${REPO_ROOT}/bench/firecracker-assets/vmlinux"
+    KERNEL_INTERNAL_TIMING=0
+    ;;
+esac
 
 check_cmd() {
   local cmd="$1"
@@ -71,6 +84,12 @@ check_cmd ethtool "inspect and tune TAP offload features"
 check_cmd taskset "pin Firecracker and driver"
 check_cmd timeout "bound TCP readiness probes"
 check_cmd curl "download Firecracker kernel if missing"
+if [[ "${KERNEL_INTERNAL_TIMING}" == "1" ]]; then
+  check_cmd flex "build the kernel-internal memcached timing guest kernel"
+  check_cmd bison "build the kernel-internal memcached timing guest kernel"
+  check_cmd bc "build the kernel-internal memcached timing guest kernel"
+  check_cmd openssl "build the kernel-internal memcached timing guest kernel"
+fi
 
 FIRECRACKER_BIN="${FIRECRACKER_BIN:-${REPO_ROOT}/bench/firecracker-assets/bin/firecracker}"
 if [[ -x "${FIRECRACKER_BIN}" ]]; then
@@ -81,13 +100,19 @@ else
   missing=1
 fi
 
-FIRECRACKER_KERNEL="${FIRECRACKER_KERNEL:-${REPO_ROOT}/bench/firecracker-assets/vmlinux}"
+FIRECRACKER_KERNEL="${FIRECRACKER_KERNEL:-${DEFAULT_FIRECRACKER_KERNEL}}"
 if [[ -r "${FIRECRACKER_KERNEL}" ]]; then
   echo "[fc-memcached][deps] ok: Firecracker kernel ${FIRECRACKER_KERNEL}"
 else
   echo "[fc-memcached][deps] missing: Firecracker kernel ${FIRECRACKER_KERNEL}" >&2
-  echo "[fc-memcached][deps] hint: bench/firecracker-assets/download-kernel.sh" >&2
-  missing=1
+  if [[ "${FIRECRACKER_KERNEL}" == "${REPO_ROOT}/bench/firecracker-assets/vmlinux-memcached-timing" ]]; then
+    echo "[fc-memcached][deps] hint: bench/firecracker-assets/build-memcached-timing-kernel.sh" >&2
+  else
+    echo "[fc-memcached][deps] hint: bench/firecracker-assets/download-kernel.sh" >&2
+  fi
+  if [[ "${MODE}" == "check" && "${FIRECRACKER_KERNEL}" != "${REPO_ROOT}/bench/firecracker-assets/vmlinux-memcached-timing" ]]; then
+    missing=1
+  fi
 fi
 
 if [[ -r /dev/kvm ]]; then
@@ -100,6 +125,9 @@ fi
 if [[ "${MODE}" == "install" ]]; then
   if [[ ! -x "${FIRECRACKER_BIN}" && "${FIRECRACKER_BIN}" == "${REPO_ROOT}/bench/firecracker-assets/bin/firecracker" ]]; then
     "${REPO_ROOT}/bench/firecracker-assets/build-firecracker.sh"
+  fi
+  if [[ ! -r "${FIRECRACKER_KERNEL}" && "${FIRECRACKER_KERNEL}" == "${REPO_ROOT}/bench/firecracker-assets/vmlinux-memcached-timing" ]]; then
+    FIRECRACKER_KERNEL_OUT="${FIRECRACKER_KERNEL}" "${REPO_ROOT}/bench/firecracker-assets/build-memcached-timing-kernel.sh"
   fi
   if [[ ! -r "${FIRECRACKER_KERNEL}" && "${FIRECRACKER_KERNEL}" == "${REPO_ROOT}/bench/firecracker-assets/vmlinux" ]]; then
     FIRECRACKER_KERNEL_OUT="${FIRECRACKER_KERNEL}" "${REPO_ROOT}/bench/firecracker-assets/download-kernel.sh"

@@ -1,0 +1,13 @@
+diff --git a/net/core/sock.c b/net/core/sock.c
+index 7eb2f95817f1..d7f9f27f9d42 100644
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -3308,6 +3308,8 @@ void sock_def_readable(struct sock *sk)
+ {
+ 	struct socket_wq *wq;
+ 
++	sock_write_timestamp(sk, ktime_get_real());
++
+ 	rcu_read_lock();
+ 	wq = rcu_dereference(sk->sk_wq);
+ 	if (skwq_has_sleeper(wq))

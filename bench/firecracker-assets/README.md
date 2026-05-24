@@ -36,3 +36,21 @@ bench/firecracker-assets/bin/firecracker
 will invoke the build script automatically if the binary is missing. If `src/`
 does not exist yet, the build script clones Firecracker first. Set
 `FIRECRACKER_GIT_REF` to pin a specific tag or commit before building.
+
+Build the memcached timing guest kernel with:
+
+```bash
+bench/firecracker-assets/build-memcached-timing-kernel.sh
+```
+
+The script downloads Linux 6.1.x source, applies the small
+`sock_def_readable()` timestamp patch under `patches/`, uses the Firecracker CI
+guest config, and writes:
+
+```text
+bench/firecracker-assets/vmlinux-memcached-timing
+```
+
+The Firecracker memcached harness selects this kernel automatically when
+`SERVER_TIMING_RX_SOURCE=kernel` so the reported `server_rx_ready_*` metric is
+kernel-internal.

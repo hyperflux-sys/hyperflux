@@ -150,7 +150,17 @@ MAX_CONNECTIONS="${MAX_CONNECTIONS:-1024}"
 SERVER_THREADS="${SERVER_THREADS:-${SERVER_FC_VCPUS}}"
 GUEST_DRIVER_CPUS="${GUEST_DRIVER_CPUS:-0-$((LOADGEN_FC_VCPUS - 1))}"
 SERVER_TIMING="${SERVER_TIMING:-${FC_MEMCACHED_SERVER_TIMING:-1}}"
+SERVER_TIMING_RX_SOURCE="${SERVER_TIMING_RX_SOURCE:-${FC_MEMCACHED_SERVER_TIMING_RX_SOURCE:-kernel}}"
 SERVER_TIMING_TSC_KHZ="${SERVER_TIMING_TSC_KHZ:-1000000}"
+case "${SERVER_TIMING_RX_SOURCE}" in
+  event|libevent|event-ready) SERVER_TIMING_RX_SOURCE="event" ;;
+  socket|sockstamp|siocgstampns) SERVER_TIMING_RX_SOURCE="socket" ;;
+  kernel|kernel-ready|read-ready|socket-ready) SERVER_TIMING_RX_SOURCE="kernel" ;;
+  *) die "unsupported SERVER_TIMING_RX_SOURCE=${SERVER_TIMING_RX_SOURCE}; expected kernel, event, or socket" ;;
+esac
+if [[ "${SERVER_TIMING_RX_SOURCE}" == "kernel" && "${FIRECRACKER_KERNEL}" == "${REPO_ROOT}/bench/firecracker-assets/vmlinux" ]]; then
+  FIRECRACKER_KERNEL="${REPO_ROOT}/bench/firecracker-assets/vmlinux-memcached-timing"
+fi
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}/raw"
 
@@ -387,6 +397,7 @@ write_run_env() {
     printf 'server_threads=%s\n' "${SERVER_THREADS}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
     printf 'server_timing=%s\n' "${SERVER_TIMING}"
+    printf 'server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE}"
     printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
   } >"${OUT_ROOT}/run.env"
 }
@@ -429,6 +440,7 @@ write_firecracker_config() {
   boot_args+=" fc_memcached_driver_seed=${SEED}"
   boot_args+=" fc_memcached_backend_label=firecracker-two-vm"
   boot_args+=" fc_memcached_server_timing=${SERVER_TIMING}"
+  boot_args+=" fc_memcached_server_timing_rx_source=${SERVER_TIMING_RX_SOURCE}"
   if [[ "${SERVER_TIMING}" == "1" ]]; then
     boot_args+=" fc_memcached_driver_server_tsc_khz=${SERVER_TIMING_TSC_KHZ}"
   else
@@ -531,11 +543,20 @@ if [[ ! -x "${FIRECRACKER_BIN}" && "${FIRECRACKER_BIN}" == "${REPO_ROOT}/bench/f
 fi
 [[ -x "${FIRECRACKER_BIN}" ]] || die "Firecracker binary is not executable: ${FIRECRACKER_BIN}"
 
+if [[ ! -r "${FIRECRACKER_KERNEL}" && "${SERVER_TIMING_RX_SOURCE}" == "kernel" \
+    && "${FIRECRACKER_KERNEL}" == "${REPO_ROOT}/bench/firecracker-assets/vmlinux-memcached-timing" ]]; then
+  note "kernel-internal timing kernel missing; building"
+  FIRECRACKER_KERNEL_OUT="${FIRECRACKER_KERNEL}" "${REPO_ROOT}/bench/firecracker-assets/build-memcached-timing-kernel.sh"
+fi
 if [[ ! -r "${FIRECRACKER_KERNEL}" && "${FIRECRACKER_KERNEL}" == "${REPO_ROOT}/bench/firecracker-assets/vmlinux" ]]; then
   note "default Firecracker kernel missing; downloading"
   FIRECRACKER_KERNEL_OUT="${FIRECRACKER_KERNEL}" "${REPO_ROOT}/bench/firecracker-assets/download-kernel.sh"
 fi
 [[ -r "${FIRECRACKER_KERNEL}" ]] || die "Firecracker kernel is not readable: ${FIRECRACKER_KERNEL}"
+if [[ "${SERVER_TIMING_RX_SOURCE}" == "kernel" ]] \
+    && ! grep -q '^FIRECRACKER_MEMCACHED_TIMING_KERNEL=1$' "${FIRECRACKER_KERNEL}.metadata.env" 2>/dev/null; then
+  die "SERVER_TIMING_RX_SOURCE=kernel requires a kernel built by bench/firecracker-assets/build-memcached-timing-kernel.sh; set FIRECRACKER_KERNEL to that artifact or use SERVER_TIMING_RX_SOURCE=event/socket"
+fi
 [[ -r /dev/kvm ]] || die "/dev/kvm is required"
 
 note "building upstream memcached"

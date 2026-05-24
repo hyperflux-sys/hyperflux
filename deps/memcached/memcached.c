@@ -152,7 +152,24 @@ static void memcached_timing_note_socket_read(conn *c) {
     if (!settings.binary_response_timing || c == NULL || c->sfd < 0) {
         return;
     }
+    if (settings.binary_response_timing_rx_source != BINARY_RESPONSE_TIMING_RX_SOURCE_SOCKET) {
+        return;
+    }
     c->timing_last_rx_ready_ns = memcached_timing_socket_rx_ready_ns(c);
+}
+
+static bool memcached_timing_uses_kernel_ready(void) {
+    return settings.binary_response_timing &&
+        settings.binary_response_timing_rx_source == BINARY_RESPONSE_TIMING_RX_SOURCE_KERNEL_READY;
+}
+
+static void memcached_timing_note_event_ready(conn *c, short which) {
+    if (!settings.binary_response_timing || c == NULL ||
+            settings.binary_response_timing_rx_source != BINARY_RESPONSE_TIMING_RX_SOURCE_EVENT ||
+            !(which & EV_READ)) {
+        return;
+    }
+    c->timing_last_rx_ready_ns = memcached_timing_now_ns();
 }
 
 void memcached_timing_mark_request_ready(conn *c) {
@@ -235,9 +252,19 @@ void memcached_timing_patch_pending_responses(conn *c) {
 /* Default methods to read from/ write to a socket */
 ssize_t tcp_read(conn *c, void *buf, size_t count) {
     assert (c != NULL);
+    uint64_t kernel_ready_ns = 0;
+    if (memcached_timing_uses_kernel_ready()) {
+        kernel_ready_ns = memcached_timing_socket_rx_ready_ns(c);
+    }
     ssize_t res = read(c->sfd, buf, count);
     if (res > 0) {
-        memcached_timing_note_socket_read(c);
+        if (memcached_timing_uses_kernel_ready()) {
+            c->timing_last_rx_ready_ns = kernel_ready_ns != 0
+                ? kernel_ready_ns
+                : memcached_timing_now_ns();
+        } else {
+            memcached_timing_note_socket_read(c);
+        }
     }
     return res;
 }
@@ -391,6 +418,28 @@ static void settings_init(void) {
         && strcmp(timing_env, "0") != 0
         && strcmp(timing_env, "false") != 0
         && strcmp(timing_env, "no") != 0;
+    settings.binary_response_timing_rx_source = BINARY_RESPONSE_TIMING_RX_SOURCE_SOCKET;
+    const char *timing_rx_source_env = getenv("MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE");
+    if (timing_rx_source_env != NULL && timing_rx_source_env[0] != '\0') {
+        if (strcmp(timing_rx_source_env, "event") == 0 ||
+                strcmp(timing_rx_source_env, "libevent") == 0 ||
+                strcmp(timing_rx_source_env, "event-ready") == 0) {
+            settings.binary_response_timing_rx_source = BINARY_RESPONSE_TIMING_RX_SOURCE_EVENT;
+        } else if (strcmp(timing_rx_source_env, "kernel") == 0 ||
+                strcmp(timing_rx_source_env, "kernel-ready") == 0 ||
+                strcmp(timing_rx_source_env, "read-ready") == 0 ||
+                strcmp(timing_rx_source_env, "socket-ready") == 0) {
+            settings.binary_response_timing_rx_source = BINARY_RESPONSE_TIMING_RX_SOURCE_KERNEL_READY;
+        } else if (strcmp(timing_rx_source_env, "socket") == 0 ||
+                strcmp(timing_rx_source_env, "sockstamp") == 0 ||
+                strcmp(timing_rx_source_env, "siocgstampns") == 0) {
+            settings.binary_response_timing_rx_source = BINARY_RESPONSE_TIMING_RX_SOURCE_SOCKET;
+        } else {
+            fprintf(stderr, "Invalid MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE=%s; expected kernel, event, or socket\n",
+                    timing_rx_source_env);
+            exit(EX_USAGE);
+        }
+    }
 #ifdef SOCK_COOKIE_ID
     settings.sock_cookie_id = 0;
 #endif
@@ -3492,6 +3541,7 @@ void event_handler(const evutil_socket_t fd, const short which, void *arg) {
         return;
     }
 
+    memcached_timing_note_event_ready(c, which);
     drive_machine(c);
 
     /* wait for next event */

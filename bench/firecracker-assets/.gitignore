@@ -5,3 +5,6 @@
 !bin/
 !bin/.gitkeep
 !build-firecracker.sh
+!build-memcached-timing-kernel.sh
+!patches/
+!patches/*.patch

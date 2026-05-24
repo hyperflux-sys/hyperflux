@@ -447,6 +447,12 @@ struct stats_state {
 
 #define MAX_VERBOSITY_LEVEL 2
 
+enum binary_response_timing_rx_source {
+    BINARY_RESPONSE_TIMING_RX_SOURCE_SOCKET = 0,
+    BINARY_RESPONSE_TIMING_RX_SOURCE_EVENT = 1,
+    BINARY_RESPONSE_TIMING_RX_SOURCE_KERNEL_READY = 2,
+};
+
 /* When adding a setting, be sure to update process_stat_settings */
 /**
  * Globally accessible settings as derived from the commandline.
@@ -546,6 +552,7 @@ struct settings {
     int num_napi_ids;   /* maximum number of NAPI IDs */
     char *memory_file;  /* warm restart memory file path */
     bool binary_response_timing; /* HyperFlux/Firecracker eval timing extras */
+    enum binary_response_timing_rx_source binary_response_timing_rx_source;
 #ifdef PROXY
     bool proxy_enabled;
     bool proxy_uring; /* if the proxy should use io_uring */

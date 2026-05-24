@@ -25,7 +25,7 @@ fn upstream_memcached_speaks_driver_binary_protocol() {
     let addr = format!("127.0.0.1:{port}");
     let temp = test_temp_dir("upstream-memcached-binary-protocol");
     fs::create_dir_all(&temp).expect("create temp dir");
-    let _server = UpstreamMemcached::start(&bin, port, &temp);
+    let _server = UpstreamMemcached::start(&bin, port, &temp, "event");
 
     let mut client = MemcachedClient::connect(&addr, Duration::from_secs(5))
         .expect("connect to upstream memcached");
@@ -103,16 +103,50 @@ fn upstream_memcached_speaks_driver_binary_protocol() {
     let _ = fs::remove_dir_all(temp);
 }
 
+#[test]
+fn upstream_memcached_accepts_kernel_timing_source() {
+    let Some(bin) = std::env::var_os("MEMCACHED_UPSTREAM_BIN").map(resolve_bin_path) else {
+        eprintln!(
+            "skipping upstream memcached kernel timing test: MEMCACHED_UPSTREAM_BIN is unset"
+        );
+        return;
+    };
+    assert!(
+        bin.is_file(),
+        "MEMCACHED_UPSTREAM_BIN does not name a file: {}",
+        bin.display()
+    );
+
+    let port = pick_free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let temp = test_temp_dir("upstream-memcached-kernel-timing-source");
+    fs::create_dir_all(&temp).expect("create temp dir");
+    let _server = UpstreamMemcached::start(&bin, port, &temp, "kernel");
+
+    let mut client = MemcachedClient::connect(&addr, Duration::from_secs(5))
+        .expect("connect to upstream memcached");
+    let miss = client.get(1, b"missing").expect("missing get");
+    assert_eq!(miss.status, Status::KeyNotFound);
+    let timing = miss.server_timing.expect("kernel timing extras");
+    assert_ne!(timing.rx_ready_tsc, 0);
+
+    let _ = fs::remove_dir_all(temp);
+}
+
 struct UpstreamMemcached {
     child: Child,
 }
 
 impl UpstreamMemcached {
-    fn start(bin: &Path, port: u16, dir: &Path) -> Self {
+    fn start(bin: &Path, port: u16, dir: &Path, timing_rx_source: &str) -> Self {
         let log = File::create(dir.join("memcached.log")).expect("create memcached log");
         let err = log.try_clone().expect("clone memcached log");
         let child = Command::new(bin)
             .env("MEMCACHED_BINARY_RESPONSE_TIMING", "1")
+            .env(
+                "MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE",
+                timing_rx_source,
+            )
             .args([
                 "-l",
                 "127.0.0.1",
