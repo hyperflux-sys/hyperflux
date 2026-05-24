@@ -545,6 +545,7 @@ struct settings {
 #endif
     int num_napi_ids;   /* maximum number of NAPI IDs */
     char *memory_file;  /* warm restart memory file path */
+    bool binary_response_timing; /* HyperFlux/Firecracker eval timing extras */
 #ifdef PROXY
     bool proxy_enabled;
     bool proxy_uring; /* if the proxy should use io_uring */
@@ -767,7 +768,17 @@ typedef struct {
 /**
  * Response objects
  */
-#define MC_RESP_IOVCOUNT 4
+#define MEMCACHED_RESPONSE_TIMING_EXTRAS_LEN 40
+
+typedef struct {
+    uint64_t rx_ready_ns;
+    uint64_t recv_done_ns;
+    uint64_t exec_start_ns;
+    uint64_t exec_end_ns;
+    uint64_t reply_start_ns;
+} memcached_response_timing;
+
+#define MC_RESP_IOVCOUNT 6
 typedef struct _mc_resp {
     mc_resp_bundle *bundle; // ptr back to bundle
     struct _mc_resp *next; // choo choo.
@@ -792,6 +803,10 @@ typedef struct _mc_resp {
     bool binary_prot; // let main ascii prot know if we're binary or not
     bool mset_res; // whether we're completing an mset across a netread
     bool set_stale; // mset flag
+    bool timing_enabled;
+    bool timing_patched;
+    uint16_t timing_extra_offset;
+    memcached_response_timing timing;
 #ifdef PROXY
     bool proxy_res; // we're handling a proxied response buffer.
 #endif
@@ -911,6 +926,10 @@ struct conn {
     ssize_t (*read)(conn  *c, void *buf, size_t count);
     ssize_t (*sendmsg)(conn *c, struct msghdr *msg, int flags);
     ssize_t (*write)(conn *c, void *buf, size_t count);
+    uint64_t timing_last_rx_ready_ns;
+    uint64_t timing_request_rx_ready_ns;
+    uint64_t timing_request_recv_done_ns;
+    uint64_t timing_request_exec_start_ns;
 #ifdef MEMCACHED_DEBUG
     void *debug_item_reffed; // used for refcount leak testing
 #endif
@@ -1062,6 +1081,12 @@ bool resp_has_stack(conn *c);
 bool rbuf_switch_to_malloc(conn *c);
 void conn_release_items(conn *c);
 void conn_set_state(conn *c, enum conn_states state);
+uint64_t memcached_timing_now_ns(void);
+void memcached_timing_mark_request_ready(conn *c);
+void memcached_timing_mark_exec_start(conn *c);
+void memcached_timing_attach_response(conn *c, mc_resp *resp);
+void memcached_timing_encode_response(mc_resp *resp);
+void memcached_timing_patch_pending_responses(conn *c);
 void out_of_memory(conn *c, char *ascii_error);
 void out_errstring(conn *c, const char *str);
 void write_and_free(conn *c, char *buf, int bytes);

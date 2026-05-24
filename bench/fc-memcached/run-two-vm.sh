@@ -149,6 +149,8 @@ SEED="${SEED:-1}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-1024}"
 SERVER_THREADS="${SERVER_THREADS:-${SERVER_FC_VCPUS}}"
 GUEST_DRIVER_CPUS="${GUEST_DRIVER_CPUS:-0-$((LOADGEN_FC_VCPUS - 1))}"
+SERVER_TIMING="${SERVER_TIMING:-${FC_MEMCACHED_SERVER_TIMING:-1}}"
+SERVER_TIMING_TSC_KHZ="${SERVER_TIMING_TSC_KHZ:-1000000}"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}/raw"
 
@@ -384,6 +386,8 @@ write_run_env() {
     printf 'net_prefix=%s\n' "${NET_PREFIX}"
     printf 'server_threads=%s\n' "${SERVER_THREADS}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
+    printf 'server_timing=%s\n' "${SERVER_TIMING}"
+    printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
   } >"${OUT_ROOT}/run.env"
 }
 
@@ -424,6 +428,12 @@ write_firecracker_config() {
   boot_args+=" fc_memcached_driver_warmup_ops=${WARMUP_OPS}"
   boot_args+=" fc_memcached_driver_seed=${SEED}"
   boot_args+=" fc_memcached_backend_label=firecracker-two-vm"
+  boot_args+=" fc_memcached_server_timing=${SERVER_TIMING}"
+  if [[ "${SERVER_TIMING}" == "1" ]]; then
+    boot_args+=" fc_memcached_driver_server_tsc_khz=${SERVER_TIMING_TSC_KHZ}"
+  else
+    boot_args+=" fc_memcached_driver_server_tsc_khz=0"
+  fi
 
   cat >"${config}" <<EOF
 {

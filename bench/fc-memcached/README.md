@@ -6,11 +6,24 @@ HyperFlux local-switch comparator is the two-VM mode in `run-two-vm.sh`: one
 Firecracker VM runs memcached and a second Firecracker VM runs the load
 generator.
 
-The lane does not modify `deps/memcached`. It builds upstream through
+This lane builds the local `deps/memcached` checkout through
 `eval/memcached/scripts/build-upstream.sh`, packages the resulting host-linked
 binary plus dynamic libraries into an ext4 rootfs, and boots Firecracker with
 TAP networking. `run.sh` is the legacy one-server-VM lane driven from the host;
 `run-two-vm.sh` is the VM-to-VM lane.
+
+The Firecracker scripts enable `MEMCACHED_BINARY_RESPONSE_TIMING=1` by default
+inside the guest. That adds binary-protocol timing extras compatible with the
+shared driver:
+
+- `server_rx_ready_*`: Linux socket receive timestamp from the guest kernel
+- `server_recv_done_*`: full request available in memcached
+- `server_exec_*`: memcached handler execution
+- `server_reply_start_*`: just before memcached invokes `sendmsg`
+
+Firecracker reports these fields as nanoseconds by passing
+`--server-tsc-khz 1000000` to the driver. Set `SERVER_TIMING=0` to disable the
+extension for compatibility checks.
 
 ## Dependency Check
 
@@ -30,6 +43,19 @@ Firecracker assets default to:
 - `bench/firecracker-assets/vmlinux`
 
 Set `FIRECRACKER_BIN` or `FIRECRACKER_KERNEL` to override them.
+
+## Timing Validation
+
+Run the reproducible timing check with:
+
+```bash
+bench/fc-memcached/validate-server-timing.sh
+```
+
+It boots short Firecracker memcached and noop runs, then verifies
+`server_timing_samples`, `server_rx_ready_timing_samples`, and the raw latency
+CSV all contain one nonzero guest timing sample per measured request.
+Set `VALIDATE_TWO_VM=1` to include the VM-to-VM load-generator path.
 
 ## Run
 

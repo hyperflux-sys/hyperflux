@@ -44,6 +44,8 @@ driver_warmup_ops="$(cmd_arg fc_memcached_driver_warmup_ops 0)"
 driver_seed="$(cmd_arg fc_memcached_driver_seed 1)"
 backend_label="$(cmd_arg fc_memcached_backend_label firecracker)"
 server_kind="$(cmd_arg fc_memcached_server_kind memcached)"
+server_timing="$(cmd_arg fc_memcached_server_timing 1)"
+driver_server_tsc_khz="$(cmd_arg fc_memcached_driver_server_tsc_khz 1000000)"
 
 echo "[fc-memcached][guest] cmdline=${cmdline}"
 
@@ -62,13 +64,15 @@ if [ "${guest_loopback}" = "1" ]; then
     echo "[fc-memcached][guest] guest-loopback=1 memcached_cpus=${guest_memcached_cpus} driver_cpus=${guest_driver_cpus}"
     echo "[fc-memcached][guest] starting ${server_kind} server on 127.0.0.1:${port}"
     if [ "${server_kind}" = "noop" ]; then
-        taskset -c "${guest_memcached_cpus}" /usr/bin/memcached-noop-server \
+        MEMCACHED_NOOP_TIMING_NS="${server_timing}" taskset -c "${guest_memcached_cpus}" \
+            /usr/bin/memcached-noop-server \
             --addr "127.0.0.1:${port}" \
             --max-connections "${max_connections}" \
             --value-bytes "${driver_value_bytes}" \
             --seed "${driver_seed}" &
     else
-        taskset -c "${guest_memcached_cpus}" /usr/bin/memcached \
+        MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}" taskset -c "${guest_memcached_cpus}" \
+            /usr/bin/memcached \
             -u root \
             -l 127.0.0.1 \
             -p "${port}" \
@@ -101,6 +105,9 @@ if [ "${guest_loopback}" = "1" ]; then
     driver_status=0
     echo "[fc-memcached][guest] running memcached-driver rate=${driver_rate_rps} duration=${driver_duration}"
     driver_cmd="/usr/bin/memcached-driver --addr 127.0.0.1:${port} --profile ${driver_profile} --keyspace ${driver_keyspace} --value-bytes ${driver_value_bytes} --cache-mb ${cache_mb} --connections ${driver_connections} --pipeline-window ${driver_pipeline_window} --rate-rps ${driver_rate_rps} --duration ${driver_duration} --warmup-ops ${driver_warmup_ops} --seed ${driver_seed} --backend-label firecracker-loopback --out /results/driver"
+    if [ "${server_timing}" = "1" ] && [ "${driver_server_tsc_khz}" != "0" ]; then
+        driver_cmd="${driver_cmd} --server-tsc-khz ${driver_server_tsc_khz}"
+    fi
     if [ -n "${driver_local_port_base}" ]; then
         driver_cmd="${driver_cmd} --local-port-base ${driver_local_port_base}"
     fi
@@ -165,6 +172,9 @@ if [ "${role}" = "loadgen" ]; then
     driver_status=0
     echo "[fc-memcached][guest] running two-vm memcached-driver addr=${server_ip}:${port} rate=${driver_rate_rps} duration=${driver_duration}"
     driver_cmd="/usr/bin/memcached-driver --addr ${server_ip}:${port} --profile ${driver_profile} --keyspace ${driver_keyspace} --value-bytes ${driver_value_bytes} --cache-mb ${cache_mb} --connections ${driver_connections} --pipeline-window ${driver_pipeline_window} --rate-rps ${driver_rate_rps} --duration ${driver_duration} --warmup-ops ${driver_warmup_ops} --seed ${driver_seed} --backend-label ${backend_label} --out /results/driver"
+    if [ "${server_timing}" = "1" ] && [ "${driver_server_tsc_khz}" != "0" ]; then
+        driver_cmd="${driver_cmd} --server-tsc-khz ${driver_server_tsc_khz}"
+    fi
     if [ -n "${driver_local_port_base}" ]; then
         driver_cmd="${driver_cmd} --local-port-base ${driver_local_port_base}"
     fi
@@ -198,6 +208,7 @@ fi
 echo "[fc-memcached][guest] starting ${server_kind} server"
 
 if [ "${server_kind}" = "noop" ]; then
+    export MEMCACHED_NOOP_TIMING_NS="${server_timing}"
     exec /usr/bin/memcached-noop-server \
         --addr "${guest_ip}:${port}" \
         --max-connections "${max_connections}" \
@@ -205,6 +216,7 @@ if [ "${server_kind}" = "noop" ]; then
         --seed "${driver_seed}"
 fi
 
+export MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}"
 exec /usr/bin/memcached \
     -u root \
     -l "${guest_ip}" \

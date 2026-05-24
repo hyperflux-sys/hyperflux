@@ -28,6 +28,8 @@ static void write_bin_miss_response(conn *c, char *key, size_t nkey);
 void complete_nread_binary(conn *c) {
     assert(c != NULL);
     assert(c->cmd >= 0);
+    memcached_timing_mark_request_ready(c);
+    memcached_timing_mark_exec_start(c);
 
     switch(c->substate) {
     case bin_read_set_value:
@@ -115,6 +117,10 @@ int try_read_command_binary(conn *c) {
                 extlen > BIN_MAX_EXTLEN ? BIN_MAX_EXTLEN : extlen);
         c->rbytes -= sizeof(c->binary_header) + extlen + keylen;
         c->rcurr += sizeof(c->binary_header) + extlen + keylen;
+        if (c->binary_header.request.bodylen == (uint32_t)extlen + keylen) {
+            memcached_timing_mark_request_ready(c);
+            memcached_timing_mark_exec_start(c);
+        }
 
         dispatch_bin_command(c, extbuf);
     }
@@ -129,13 +135,26 @@ static char* binary_get_key(conn *c) {
     return c->rcurr - (c->binary_header.request.keylen);
 }
 
+static void maybe_add_bin_timing_iov(conn *c) {
+    mc_resp *resp = c->resp;
+    if (resp != NULL && resp->timing_enabled) {
+        memcached_timing_encode_response(resp);
+        resp_add_iov(resp, resp->wbuf + resp->timing_extra_offset,
+                MEMCACHED_RESPONSE_TIMING_EXTRAS_LEN);
+    }
+}
+
 static void add_bin_header(conn *c, uint16_t err, uint8_t hdr_len, uint16_t key_len, uint32_t body_len) {
     protocol_binary_response_header* header;
     mc_resp *resp = c->resp;
+    uint8_t timing_len = settings.binary_response_timing
+        ? MEMCACHED_RESPONSE_TIMING_EXTRAS_LEN
+        : 0;
 
     assert(c);
 
     resp_reset(resp);
+    memcached_timing_attach_response(c, resp);
 
     header = (protocol_binary_response_header *)resp->wbuf;
 
@@ -143,13 +162,16 @@ static void add_bin_header(conn *c, uint16_t err, uint8_t hdr_len, uint16_t key_
     header->response.opcode = c->binary_header.request.opcode;
     header->response.keylen = (uint16_t)htons(key_len);
 
-    header->response.extlen = (uint8_t)hdr_len;
+    header->response.extlen = (uint8_t)(hdr_len + timing_len);
     header->response.datatype = (uint8_t)PROTOCOL_BINARY_RAW_BYTES;
     header->response.status = (uint16_t)htons(err);
 
-    header->response.bodylen = htonl(body_len);
+    header->response.bodylen = htonl(body_len + timing_len);
     header->response.opaque = c->opaque;
     header->response.cas = htonll(c->cas);
+    if (timing_len != 0) {
+        resp->timing_extra_offset = sizeof(header->response) + hdr_len;
+    }
 
     if (settings.verbose > 1) {
         int ii;
@@ -165,6 +187,9 @@ static void add_bin_header(conn *c, uint16_t err, uint8_t hdr_len, uint16_t key_
 
     resp->wbytes = sizeof(header->response);
     resp_add_iov(resp, resp->wbuf, resp->wbytes);
+    if (timing_len != 0 && hdr_len == 0) {
+        maybe_add_bin_timing_iov(c);
+    }
 }
 
 
@@ -519,6 +544,7 @@ static void process_bin_get_or_touch(conn *c, char *extbuf) {
         FLAGS_CONV(it, rsp->message.body.flags);
         rsp->message.body.flags = htonl(rsp->message.body.flags);
         resp_add_iov(c->resp, &rsp->message.body, sizeof(rsp->message.body));
+        maybe_add_bin_timing_iov(c);
 
         if (should_return_key) {
             resp_add_iov(c->resp, ITEM_key(it), nkey);
@@ -1337,5 +1363,3 @@ static void process_bin_delete(conn *c) {
     }
     item_unlock(hv);
 }
-
-

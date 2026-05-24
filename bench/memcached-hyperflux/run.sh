@@ -129,6 +129,7 @@ CONNECTIONS="${CONNECTIONS:-8}"
 LOCAL_PORT_BASE="${LOCAL_PORT_BASE:-}"
 PIPELINE_WINDOW="${PIPELINE_WINDOW:-1}"
 RATE_RPS="${RATE_RPS:-1000}"
+RATE_PHASES="${RATE_PHASES:-}"
 DURATION="${DURATION:-10}"
 WARMUP_OPS="${WARMUP_OPS:-0}"
 SEED="${SEED:-1}"
@@ -271,6 +272,7 @@ fi
   printf 'connections=%s\n' "${CONNECTIONS}"
   printf 'pipeline_window=%s\n' "${PIPELINE_WINDOW}"
   printf 'rate_rps=%s\n' "${RATE_RPS}"
+  printf 'rate_phases=%s\n' "${RATE_PHASES}"
   printf 'duration=%s\n' "${DURATION}"
 } >"${OUT_ROOT}/run-metadata.env"
 run_root env "${fluxion_env[@]}" "${fluxion_cmd[@]}" \
@@ -363,6 +365,13 @@ driver_cmd=(
   --server-tsc-khz "${server_tsc_khz}" \
   --out "${DRIVER_OUT}"
 )
+if [[ -n "${RATE_PHASES}" ]]; then
+  IFS=',' read -r -a rate_phase_specs <<<"${RATE_PHASES}"
+  for rate_phase_spec in "${rate_phase_specs[@]}"; do
+    [[ -n "${rate_phase_spec}" ]] || die "RATE_PHASES contains an empty phase"
+    driver_cmd+=(--rate-phase "${rate_phase_spec}")
+  done
+fi
 if [[ -n "${LOCAL_PORT_BASE}" ]]; then
   driver_cmd+=(--local-port-base "${LOCAL_PORT_BASE}")
 fi

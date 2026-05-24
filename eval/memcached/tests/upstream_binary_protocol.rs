@@ -32,16 +32,20 @@ fn upstream_memcached_speaks_driver_binary_protocol() {
 
     let miss = client.get(1, b"missing").expect("missing get");
     assert_eq!(miss.status, Status::KeyNotFound);
+    assert!(miss.server_timing.is_some());
+    assert_ne!(miss.server_timing.unwrap().rx_ready_tsc, 0);
 
     let set = client
         .set(2, b"key-a", b"value-a", 0x1234_5678)
         .expect("set key-a");
     assert_eq!(set.status, Status::NoError);
+    assert!(set.server_timing.is_some());
 
     let hit = client.get(3, b"key-a").expect("get key-a");
     assert_eq!(hit.status, Status::NoError);
     assert_eq!(hit.flags, 0x1234_5678);
     assert_eq!(hit.value, b"value-a");
+    assert!(hit.server_timing.is_some());
 
     let replace = client
         .set(4, b"key-a", b"value-b", 0)
@@ -75,12 +79,16 @@ fn upstream_memcached_speaks_driver_binary_protocol() {
         warmup_ops: 32,
         seed: 1,
         backend_label: "linux".to_string(),
+        server_tsc_khz: Some(1_000_000),
         out_dir: driver_out.clone(),
         ..DriverConfig::default()
     };
     let summary = run_workload(&cfg, None, None).expect("driver workload against upstream");
     assert!(summary.total_ops > 0);
     assert_eq!(summary.errors, 0);
+    assert_eq!(summary.server_timing_samples, summary.total_ops);
+    assert_eq!(summary.server_rx_ready_timing_samples, summary.total_ops);
+    assert!(summary.server_rx_ready_to_reply_start_p99_ns > 0);
     assert!(driver_out.join("raw/latency.csv").is_file());
     assert!(driver_out.join("summary.json").is_file());
 
@@ -104,6 +112,7 @@ impl UpstreamMemcached {
         let log = File::create(dir.join("memcached.log")).expect("create memcached log");
         let err = log.try_clone().expect("clone memcached log");
         let child = Command::new(bin)
+            .env("MEMCACHED_BINARY_RESPONSE_TIMING", "1")
             .args([
                 "-l",
                 "127.0.0.1",

@@ -113,6 +113,8 @@ case "${SERVER_KIND}" in
   memcached|noop) ;;
   *) die "SERVER_KIND must be memcached or noop" ;;
 esac
+SERVER_TIMING="${SERVER_TIMING:-${FC_MEMCACHED_SERVER_TIMING:-1}}"
+SERVER_TIMING_TSC_KHZ="${SERVER_TIMING_TSC_KHZ:-1000000}"
 if [[ -n "${BACKEND_LABEL:-}" ]]; then
   DRIVER_BACKEND_LABEL="${BACKEND_LABEL}"
 elif [[ "${SERVER_KIND}" == "noop" ]]; then
@@ -233,6 +235,8 @@ write_run_env() {
     printf 'threads=%s\n' "${THREADS}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
     printf 'server_kind=%s\n' "${SERVER_KIND}"
+    printf 'server_timing=%s\n' "${SERVER_TIMING}"
+    printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
     printf 'driver_backend_label=%s\n' "${DRIVER_BACKEND_LABEL}"
   } >"${OUT_ROOT}/run.env"
 }
@@ -261,6 +265,12 @@ write_firecracker_config() {
   boot_args+=" fc_memcached_driver_seed=${SEED}"
   boot_args+=" fc_memcached_backend_label=${DRIVER_BACKEND_LABEL}"
   boot_args+=" fc_memcached_server_kind=${SERVER_KIND}"
+  boot_args+=" fc_memcached_server_timing=${SERVER_TIMING}"
+  if [[ "${SERVER_TIMING}" == "1" ]]; then
+    boot_args+=" fc_memcached_driver_server_tsc_khz=${SERVER_TIMING_TSC_KHZ}"
+  else
+    boot_args+=" fc_memcached_driver_server_tsc_khz=0"
+  fi
 
   cat >"${CONFIG}" <<EOF
 {
@@ -535,6 +545,9 @@ driver_cmd=(
   --backend-label "${DRIVER_BACKEND_LABEL}"
   --out "${DRIVER_OUT}"
 )
+if [[ "${SERVER_TIMING}" == "1" ]]; then
+  driver_cmd+=(--server-tsc-khz "${SERVER_TIMING_TSC_KHZ}")
+fi
 if [[ -n "${LOCAL_PORT_BASE}" ]]; then
   driver_cmd+=(--local-port-base "${LOCAL_PORT_BASE}")
 fi

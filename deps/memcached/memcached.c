@@ -39,6 +39,10 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -126,10 +130,116 @@ enum transmit_result {
     TRANSMIT_HARD_ERROR  /** Can't write (c->state is set to conn_closing) */
 };
 
+uint64_t memcached_timing_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t memcached_timing_socket_rx_ready_ns(conn *c) {
+#if defined(__linux__) && defined(SIOCGSTAMPNS)
+    struct timespec ts;
+    if (ioctl(c->sfd, SIOCGSTAMPNS, &ts) == 0) {
+        return ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
+    }
+#endif
+    return memcached_timing_now_ns();
+}
+
+static void memcached_timing_note_socket_read(conn *c) {
+    if (!settings.binary_response_timing || c == NULL || c->sfd < 0) {
+        return;
+    }
+    c->timing_last_rx_ready_ns = memcached_timing_socket_rx_ready_ns(c);
+}
+
+void memcached_timing_mark_request_ready(conn *c) {
+    if (!settings.binary_response_timing || c == NULL) {
+        return;
+    }
+    uint64_t now = memcached_timing_now_ns();
+    c->timing_request_rx_ready_ns = c->timing_last_rx_ready_ns != 0
+        ? c->timing_last_rx_ready_ns
+        : now;
+    c->timing_request_recv_done_ns = now;
+    c->timing_request_exec_start_ns = 0;
+}
+
+void memcached_timing_mark_exec_start(conn *c) {
+    if (!settings.binary_response_timing || c == NULL) {
+        return;
+    }
+    c->timing_request_exec_start_ns = memcached_timing_now_ns();
+}
+
+void memcached_timing_attach_response(conn *c, mc_resp *resp) {
+    if (!settings.binary_response_timing || c == NULL || resp == NULL ||
+            c->protocol != binary_prot) {
+        return;
+    }
+
+    uint64_t now = memcached_timing_now_ns();
+    uint64_t recv_done_ns = c->timing_request_recv_done_ns != 0
+        ? c->timing_request_recv_done_ns
+        : now;
+    uint64_t rx_ready_ns = c->timing_request_rx_ready_ns != 0
+        ? c->timing_request_rx_ready_ns
+        : recv_done_ns;
+    uint64_t exec_start_ns = c->timing_request_exec_start_ns != 0
+        ? c->timing_request_exec_start_ns
+        : recv_done_ns;
+
+    resp->timing.rx_ready_ns = rx_ready_ns;
+    resp->timing.recv_done_ns = recv_done_ns;
+    resp->timing.exec_start_ns = exec_start_ns;
+    resp->timing.exec_end_ns = now;
+    resp->timing.reply_start_ns = 0;
+    resp->timing_enabled = true;
+    resp->timing_patched = false;
+}
+
+static void memcached_timing_put_u64_be(uint8_t *dst, uint64_t value) {
+    uint64_t be = htonll(value);
+    memcpy(dst, &be, sizeof(be));
+}
+
+void memcached_timing_encode_response(mc_resp *resp) {
+    if (resp == NULL || !resp->timing_enabled ||
+            resp->timing_extra_offset + MEMCACHED_RESPONSE_TIMING_EXTRAS_LEN > WRITE_BUFFER_SIZE) {
+        return;
+    }
+    uint8_t *out = (uint8_t *)resp->wbuf + resp->timing_extra_offset;
+    memcached_timing_put_u64_be(out + 0, resp->timing.recv_done_ns);
+    memcached_timing_put_u64_be(out + 8, resp->timing.exec_start_ns);
+    memcached_timing_put_u64_be(out + 16, resp->timing.exec_end_ns);
+    memcached_timing_put_u64_be(out + 24, resp->timing.reply_start_ns);
+    memcached_timing_put_u64_be(out + 32, resp->timing.rx_ready_ns);
+}
+
+void memcached_timing_patch_pending_responses(conn *c) {
+    if (!settings.binary_response_timing || c == NULL) {
+        return;
+    }
+    uint64_t reply_start_ns = memcached_timing_now_ns();
+    for (mc_resp *resp = c->resp_head; resp != NULL; resp = resp->next) {
+        if (resp->timing_enabled && !resp->timing_patched) {
+            resp->timing.reply_start_ns = reply_start_ns;
+            memcached_timing_encode_response(resp);
+            resp->timing_patched = true;
+        }
+    }
+}
+
 /* Default methods to read from/ write to a socket */
 ssize_t tcp_read(conn *c, void *buf, size_t count) {
     assert (c != NULL);
-    return read(c->sfd, buf, count);
+    ssize_t res = read(c->sfd, buf, count);
+    if (res > 0) {
+        memcached_timing_note_socket_read(c);
+    }
+    return res;
 }
 
 ssize_t tcp_sendmsg(conn *c, struct msghdr *msg, int flags) {
@@ -275,6 +385,12 @@ static void settings_init(void) {
 #endif
     settings.num_napi_ids = 0;
     settings.memory_file = NULL;
+    const char *timing_env = getenv("MEMCACHED_BINARY_RESPONSE_TIMING");
+    settings.binary_response_timing = timing_env != NULL
+        && timing_env[0] != '\0'
+        && strcmp(timing_env, "0") != 0
+        && strcmp(timing_env, "false") != 0
+        && strcmp(timing_env, "no") != 0;
 #ifdef SOCK_COOKIE_ID
     settings.sock_cookie_id = 0;
 #endif
@@ -983,6 +1099,10 @@ void resp_reset(mc_resp *resp) {
     resp->chunked_data_iov = 0;
     resp->chunked_total = 0;
     resp->skip = false;
+    resp->timing_enabled = false;
+    resp->timing_patched = false;
+    resp->timing_extra_offset = 0;
+    memset(&resp->timing, 0, sizeof(resp->timing));
 }
 
 void resp_add_iov(mc_resp *resp, const void *buf, int len) {
@@ -2690,6 +2810,7 @@ static enum transmit_result transmit(conn *c) {
     memset(&msg, 0, sizeof(struct msghdr));
     msg.msg_iov = iovs;
 
+    memcached_timing_patch_pending_responses(c);
     iovused = _transmit_pre(c, iovs, iovused, TRANSMIT_ALL_RESP);
     if (iovused == 0) {
         // Avoid the syscall if we're only handling a noreply.
@@ -2812,6 +2933,7 @@ static enum transmit_result transmit_udp(conn *c) {
     build_udp_header(udp_hdr, resp);
     iovused++;
 
+    memcached_timing_patch_pending_responses(c);
     // Fill the IOV's the standard way.
     // TODO: might get a small speedup if we let it break early with a length
     // limit.
