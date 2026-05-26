@@ -23,7 +23,7 @@ die() {
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  bench/mini-colocation/run.sh --mode fc-alone|fc-static|hyperflux --lc APP [--be APP] [options]
+  bench/mini-colocation/run.sh --mode fc-alone|fc-static|hyperflux-alone|hyperflux --lc APP [--be APP] [options]
 
 Apps:
   LC: memcached, webserver; tpch/tcph recognized but blocked until open-loop LC adapter lands
@@ -38,8 +38,26 @@ Options:
   --pre SEC              HyperFlux/fc-static pre-burst duration [default: duration/3]
   --burst SEC            HyperFlux/fc-static burst duration [default: duration/3]
   --post SEC             HyperFlux/fc-static post-burst duration [default: remainder]
+  --clean-window         Use prime/drain/measure/cooldown phases instead of pre/burst/post.
+                         The drain and cooldown phases send no LC traffic and are unmeasured.
+                         In this mode, total duration is prime+drain+measure+cooldown.
+  --prime SEC            Clean-window prime duration [default: 10]
+  --prime-rate QPS       Clean-window prime LC load [default: 10000]
+  --drain SEC            Clean-window zero-rate drain duration [default: 10]
+  --measure SEC          Clean-window measured duration [default: 10]
+  --cooldown SEC         Clean-window zero-rate cleanup duration [default: 10]
   --be-phase MODE        BE driver schedule: full|burst [default: full]
   --actuation MODE       HyperFlux actuation, kflux|affinity [default: kflux]
+  --hf-lc-max-cores N    HyperFlux LC max vCPUs [default: 8]
+  --hf-lc-guaranteed-cores N
+                         HyperFlux LC guaranteed cores [default: 8 for hyperflux-alone, 4 for hyperflux]
+  --hf-lc-spinning-vcpus N
+                         HyperFlux LC spinning vCPU floor [default: 0]
+  --hf-be-max-cores N    HyperFlux BE max vCPUs [default: 8]
+  --hf-be-guaranteed-cores N
+                         HyperFlux BE guaranteed cores [default: 0]
+  --hf-be-spinning-vcpus N
+                         HyperFlux BE spinning vCPU floor [default: 0]
   --out-root DIR         Output root [default: results/mini-colocation/<timestamp>]
   --dry-run              Generate manifests/scenarios but do not run workloads
   --help                 Show this help
@@ -52,6 +70,8 @@ Firecracker defaults:
   VM app-core mask, excluding app cores and their SMT siblings when available.
 
 HyperFlux defaults:
+  hyperflux-alone launches only the LC VM. By default it reserves all 8 LC
+  cores, with spinning_vcpus controlled by --hf-lc-spinning-vcpus.
   LC guaranteed=4, BE guaranteed=0, both max=8, spinning_vcpus=0.
   LC workloads are open-loop; BE TPC-H and x264 use closed-loop donors.
   COLOCATION_BOUNDED_CORES defaults to 11 so Fluxion has 8 VM cores after its
@@ -82,8 +102,20 @@ WARMUP_S="0"
 PRE_S=""
 BURST_S=""
 POST_S=""
+CLEAN_WINDOW=0
+PRIME_S="10"
+PRIME_RATE_QPS=""
+DRAIN_S="10"
+MEASURE_S="10"
+COOLDOWN_S="10"
 ACTUATION="kflux"
 BE_PHASE="full"
+HF_LC_MAX_CORES="${HF_LC_MAX_CORES:-8}"
+HF_LC_GUARANTEED_CORES="${HF_LC_GUARANTEED_CORES:-}"
+HF_LC_SPINNING_VCPUS="${HF_LC_SPINNING_VCPUS:-0}"
+HF_BE_MAX_CORES="${HF_BE_MAX_CORES:-8}"
+HF_BE_GUARANTEED_CORES="${HF_BE_GUARANTEED_CORES:-0}"
+HF_BE_SPINNING_VCPUS="${HF_BE_SPINNING_VCPUS:-0}"
 OUT_ROOT=""
 DRY_RUN=0
 
@@ -111,10 +143,34 @@ while [[ "$#" -gt 0 ]]; do
       BURST_S="${2:-}"; shift 2 ;;
     --post)
       POST_S="${2:-}"; shift 2 ;;
+    --clean-window)
+      CLEAN_WINDOW=1; shift ;;
+    --prime)
+      PRIME_S="${2:-}"; shift 2 ;;
+    --prime-rate)
+      PRIME_RATE_QPS="${2:-}"; shift 2 ;;
+    --drain)
+      DRAIN_S="${2:-}"; shift 2 ;;
+    --measure)
+      MEASURE_S="${2:-}"; shift 2 ;;
+    --cooldown)
+      COOLDOWN_S="${2:-}"; shift 2 ;;
     --be-phase)
       BE_PHASE="${2:-}"; shift 2 ;;
     --actuation)
       ACTUATION="${2:-}"; shift 2 ;;
+    --hf-lc-max-cores)
+      HF_LC_MAX_CORES="${2:-}"; shift 2 ;;
+    --hf-lc-guaranteed-cores)
+      HF_LC_GUARANTEED_CORES="${2:-}"; shift 2 ;;
+    --hf-lc-spinning-vcpus)
+      HF_LC_SPINNING_VCPUS="${2:-}"; shift 2 ;;
+    --hf-be-max-cores)
+      HF_BE_MAX_CORES="${2:-}"; shift 2 ;;
+    --hf-be-guaranteed-cores)
+      HF_BE_GUARANTEED_CORES="${2:-}"; shift 2 ;;
+    --hf-be-spinning-vcpus)
+      HF_BE_SPINNING_VCPUS="${2:-}"; shift 2 ;;
     --out-root)
       OUT_ROOT="${2:-}"; shift 2 ;;
     --dry-run)
@@ -133,8 +189,8 @@ case "${BE_APP}" in
   *) die "--be must be tpch or x264" ;;
 esac
 case "${MODE}" in
-  fc-alone|fc-static|hyperflux) ;;
-  *) die "--mode must be fc-alone, fc-static, or hyperflux" ;;
+  fc-alone|fc-static|hyperflux-alone|hyperflux) ;;
+  *) die "--mode must be fc-alone, fc-static, hyperflux-alone, or hyperflux" ;;
 esac
 case "${ACTUATION}" in
   affinity|kflux) ;;
@@ -146,6 +202,30 @@ case "${BE_PHASE}" in
 esac
 [[ "${DURATION}" =~ ^[1-9][0-9]*$ ]] || die "--duration must be a positive integer"
 [[ "${WARMUP_S}" =~ ^[0-9]+$ ]] || die "--warmup must be a non-negative integer"
+for hyperflux_numeric in \
+  HF_LC_MAX_CORES \
+  HF_LC_SPINNING_VCPUS \
+  HF_BE_MAX_CORES \
+  HF_BE_GUARANTEED_CORES \
+  HF_BE_SPINNING_VCPUS
+do
+  [[ "${!hyperflux_numeric}" =~ ^[0-9]+$ ]] || die "${hyperflux_numeric} must be a non-negative integer"
+done
+if [[ -n "${HF_LC_GUARANTEED_CORES}" ]]; then
+  [[ "${HF_LC_GUARANTEED_CORES}" =~ ^[0-9]+$ ]] || die "HF_LC_GUARANTEED_CORES must be a non-negative integer"
+fi
+[[ "${HF_LC_MAX_CORES}" -gt 0 ]] || die "--hf-lc-max-cores must be > 0"
+[[ "${HF_BE_MAX_CORES}" -gt 0 ]] || die "--hf-be-max-cores must be > 0"
+case "${CLEAN_WINDOW}" in
+  0|1) ;;
+  *) die "--clean-window internal flag must be 0 or 1" ;;
+esac
+if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+  [[ "${PRIME_S}" =~ ^[1-9][0-9]*$ ]] || die "--prime must be a positive integer"
+  [[ "${DRAIN_S}" =~ ^[1-9][0-9]*$ ]] || die "--drain must be a positive integer"
+  [[ "${MEASURE_S}" =~ ^[1-9][0-9]*$ ]] || die "--measure must be a positive integer"
+  [[ "${COOLDOWN_S}" =~ ^[1-9][0-9]*$ ]] || die "--cooldown must be a positive integer"
+fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/results/mini-colocation/${STAMP}}"
@@ -185,8 +265,36 @@ x264_workers_for_vcpus() {
   printf '%s\n' "${X264_WORKERS:-${vcpus}}"
 }
 
+hf_lc_guaranteed_cores() {
+  if [[ -n "${HF_LC_GUARANTEED_CORES}" ]]; then
+    printf '%s\n' "${HF_LC_GUARANTEED_CORES}"
+  elif [[ "${MODE}" == "hyperflux-alone" ]]; then
+    printf '%s\n' "${HF_LC_MAX_CORES}"
+  else
+    printf '%s\n' 4
+  fi
+}
+
+webserver_driver_warmup_seconds() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    printf '%s\n' "${WARMUP_SECONDS:-0}"
+  else
+    printf '%s\n' "${WARMUP_SECONDS:-3}"
+  fi
+}
+
+phase_model_name() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    printf 'clean_window\n'
+  else
+    printf 'legacy_step\n'
+  fi
+}
+
 RATE_RPS="${RATE_RPS:-$(default_rate_for_lc "${LC_APP}")}"
 RATE_HIGH_QPS="${RATE_HIGH_QPS:-${RATE_RPS}}"
+PRIME_RATE_QPS="${PRIME_RATE_QPS:-10000}"
+[[ "${PRIME_RATE_QPS}" =~ ^[1-9][0-9]*$ ]] || die "--prime-rate must be a positive integer"
 
 write_manifest() {
   local path="$1"
@@ -198,6 +306,14 @@ write_manifest() {
     printf 'rate_low_qps=%s\n' "$(effective_rate_low_for_mode)"
     printf 'rate_high_qps=%s\n' "$(effective_rate_high_for_mode)"
     printf 'duration_s=%s\n' "${DURATION}"
+    printf 'phase_model=%s\n' "$(phase_model_name)"
+    if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+      printf 'prime_s=%s\n' "${PRIME_S}"
+      printf 'prime_rate_qps=%s\n' "${PRIME_RATE_QPS}"
+      printf 'drain_s=%s\n' "${DRAIN_S}"
+      printf 'measure_s=%s\n' "${MEASURE_S}"
+      printf 'cooldown_s=%s\n' "${COOLDOWN_S}"
+    fi
     printf 'warmup_s=%s\n' "${WARMUP_S}"
     printf 'pre_s=%s\n' "${PRE_S}"
     printf 'burst_s=%s\n' "${BURST_S}"
@@ -269,10 +385,27 @@ write_manifest() {
       printf 'x264_seed=%s\n' "${X264_SEED:-1}"
       printf 'x264_max_connections=%s\n' "${X264_MAX_CONNECTIONS:-4096}"
     fi
+    if [[ "${MODE}" == "hyperflux" || "${MODE}" == "hyperflux-alone" ]]; then
+      printf 'hf_lc_max_cores=%s\n' "${HF_LC_MAX_CORES}"
+      printf 'hf_lc_guaranteed_cores=%s\n' "$(hf_lc_guaranteed_cores)"
+      printf 'hf_lc_spinning_vcpus=%s\n' "${HF_LC_SPINNING_VCPUS}"
+      if [[ "${MODE}" == "hyperflux" ]]; then
+        printf 'hf_be_max_cores=%s\n' "${HF_BE_MAX_CORES}"
+        printf 'hf_be_guaranteed_cores=%s\n' "${HF_BE_GUARANTEED_CORES}"
+        printf 'hf_be_spinning_vcpus=%s\n' "${HF_BE_SPINNING_VCPUS}"
+      fi
+    fi
   } >"${path}"
 }
 
 phase_split() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    if [[ -n "${PRE_S}" || -n "${BURST_S}" || -n "${POST_S}" || "${WARMUP_S}" != "0" ]]; then
+      die "--clean-window cannot be combined with --warmup/--pre/--burst/--post"
+    fi
+    DURATION=$((PRIME_S + DRAIN_S + MEASURE_S + COOLDOWN_S))
+    return
+  fi
   if [[ -n "${PRE_S}" || -n "${BURST_S}" || -n "${POST_S}" ]]; then
     [[ -n "${PRE_S}" && -n "${BURST_S}" && -n "${POST_S}" ]] \
       || die "--pre, --burst, and --post must be supplied together"
@@ -289,9 +422,30 @@ phase_split() {
     || die "--duration must be at least 3 seconds for default phase split"
 }
 
+clean_measure_rate_for_mode() {
+  if [[ "${MODE}" == "fc-alone" && "${RATE_LOW_EXPLICIT}" -eq 0 && "${RATE_HIGH_EXPLICIT}" -eq 0 ]]; then
+    printf '%s\n' "${RATE_RPS}"
+  else
+    printf '%s\n' "${RATE_HIGH_QPS}"
+  fi
+}
+
+clean_lc_rate_phases_spec() {
+  local measure_qps="${1:-$(clean_measure_rate_for_mode)}"
+  printf 'prime:%s:%s:false,drain:%s:0:false,measure:%s:%s:true,cooldown:%s:0:false\n' \
+    "${PRIME_S}" "${PRIME_RATE_QPS}" \
+    "${DRAIN_S}" \
+    "${MEASURE_S}" "${measure_qps}" \
+    "${COOLDOWN_S}"
+}
+
 lc_rate_phases_spec() {
   local low_qps="${1:-${RATE_LOW_QPS}}"
   local high_qps="${2:-${RATE_HIGH_QPS}}"
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    clean_lc_rate_phases_spec "${high_qps}"
+    return
+  fi
   local phases=""
   if [[ "${WARMUP_S}" -gt 0 ]]; then
     phases="warmup:${WARMUP_S}:${low_qps}:false"
@@ -304,6 +458,10 @@ lc_rate_phases_spec() {
 }
 
 fc_alone_lc_rate_phases_spec() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    clean_lc_rate_phases_spec "$(clean_measure_rate_for_mode)"
+    return
+  fi
   if [[ "${RATE_LOW_EXPLICIT}" -eq 1 || "${RATE_HIGH_EXPLICIT}" -eq 1 ]]; then
     lc_rate_phases_spec "${RATE_LOW_QPS}" "${RATE_HIGH_QPS}"
   else
@@ -312,6 +470,10 @@ fc_alone_lc_rate_phases_spec() {
 }
 
 effective_rate_low_for_mode() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    printf '%s\n' "${PRIME_RATE_QPS}"
+    return
+  fi
   if [[ "${MODE}" == "fc-alone" && "${RATE_LOW_EXPLICIT}" -eq 0 && "${RATE_HIGH_EXPLICIT}" -eq 0 ]]; then
     printf '%s\n' "${RATE_RPS}"
   else
@@ -320,6 +482,10 @@ effective_rate_low_for_mode() {
 }
 
 effective_rate_high_for_mode() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    clean_measure_rate_for_mode
+    return
+  fi
   if [[ "${MODE}" == "fc-alone" && "${RATE_LOW_EXPLICIT}" -eq 0 && "${RATE_HIGH_EXPLICIT}" -eq 0 ]]; then
     printf '%s\n' "${RATE_RPS}"
   else
@@ -336,7 +502,19 @@ lc_rate_phases_for_mode() {
 }
 
 be_active_start_s() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    printf '%s\n' "$((PRIME_S + DRAIN_S))"
+    return
+  fi
   printf '%s\n' "$((WARMUP_S + PRE_S))"
+}
+
+be_active_duration_s() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    printf '%s\n' "${MEASURE_S}"
+  else
+    printf '%s\n' "${BURST_S}"
+  fi
 }
 
 guest_cpu_range() {
@@ -446,8 +624,9 @@ write_fc_static_env() {
     printf 'lc_driver_affinity_cores=%s\n' "${lc_driver_cores:-disabled}"
     printf 'be_driver_affinity_cores=%s\n' "${be_driver_cores:-disabled}"
     printf 'guest_cpus=%s\n' "${guest_cpus}"
-    printf 'lc_rate_low_qps=%s\n' "${RATE_LOW_QPS}"
-    printf 'lc_rate_high_qps=%s\n' "${RATE_HIGH_QPS}"
+    printf 'phase_model=%s\n' "$(phase_model_name)"
+    printf 'lc_rate_low_qps=%s\n' "$(effective_rate_low_for_mode)"
+    printf 'lc_rate_high_qps=%s\n' "$(effective_rate_high_for_mode)"
     printf 'lc_rate_phases=%s\n' "${lc_rate_phases}"
     printf 'lc_connections=%s\n' "${lc_connections}"
     printf 'lc_pipeline_window=%s\n' "${lc_pipeline_window}"
@@ -536,6 +715,7 @@ run_fc_alone() {
       RATE_RPS="${RATE_RPS}" \
       RATE_PHASES="${lc_rate_phases}" \
       DURATION="${DURATION}" \
+      WARMUP_SECONDS="$(webserver_driver_warmup_seconds)" \
       CONNECTIONS="${CONNECTIONS:-64}" \
       THREADS="${THREADS:-4}" \
       "${REPO_ROOT}/bench/fc-webserver/run.sh"
@@ -599,7 +779,7 @@ run_fc_static() {
   mkdir -p "${barrier_dir}"
   rm -f "${lc_ready}" "${be_ready}" "${lc_start_file}" "${be_start_file}"
   if [[ "${BE_PHASE}" == "burst" ]]; then
-    be_duration="${BURST_S}"
+    be_duration="$(be_active_duration_s)"
   fi
   write_fc_static_env "${run_dir}/fc-static.env" "${run_dir}" "${shared_vcpus}" "${shared_cores}" "${shared_vcpu_cores}" "${guest_cpus}" "${lc_rate_phases}" "${driver_pool}" "${lc_driver_cores}" "${be_driver_cores}" "${lc_connections}" "${lc_pipeline_window}" "${lc_threads}" "${be_connections}" "${be_workers}"
 
@@ -706,10 +886,10 @@ scenario_lc_json() {
     {
       "id": "lc",
       "role": "latency_critical",
-      "vcpus_max": 8,
+      "vcpus_max": ${HF_LC_MAX_CORES},
       "memory_mb": 256,
-      "guaranteed_cores": 4,
-      "spinning_vcpus": 0,
+      "guaranteed_cores": $(hf_lc_guaranteed_cores),
+      "spinning_vcpus": ${HF_LC_SPINNING_VCPUS},
       "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux",
       "attached_dirs": [{ "label": "config", "host_path": "${HYPERFLUX_MEMCACHED_CONFIG_DIR:-configs/memcached/default}" }],
       "workload": "memcached_lc",
@@ -730,10 +910,10 @@ EOF
     {
       "id": "lc",
       "role": "latency_critical",
-      "vcpus_max": 8,
+      "vcpus_max": ${HF_LC_MAX_CORES},
       "memory_mb": 256,
-      "guaranteed_cores": 4,
-      "spinning_vcpus": 0,
+      "guaranteed_cores": $(hf_lc_guaranteed_cores),
+      "spinning_vcpus": ${HF_LC_SPINNING_VCPUS},
       "guest_elf": "hyperflux/apps/webserver/target/x86_64-unknown-none/release/webserver_hyperflux",
       "attached_dirs": [{ "label": "config", "host_path": "configs/webserver/default" }],
       "workload": "webserver_lc",
@@ -741,7 +921,7 @@ EOF
       "compute_iters": ${COMPUTE_ITERS:-32000},
       "wrk_threads": ${THREADS:-4},
       "connections": ${CONNECTIONS:-64},
-      "warmup_seconds": ${WARMUP_SECONDS:-3},
+      "warmup_seconds": $(webserver_driver_warmup_seconds),
       "load": $(scenario_load_json)
     }
 EOF
@@ -753,6 +933,21 @@ EOF
 }
 
 scenario_load_json() {
+  if [[ "${CLEAN_WINDOW}" == "1" ]]; then
+    cat <<EOF
+{
+        "shape": "phased_step_function",
+        "seed": ${SEED:-1},
+        "phases": [
+          { "name": "prime", "duration_s": ${PRIME_S}, "rate_qps": ${PRIME_RATE_QPS}, "measured": false, "lc_pressure": false },
+          { "name": "drain", "duration_s": ${DRAIN_S}, "rate_qps": 0, "measured": false, "lc_pressure": false },
+          { "name": "measure", "duration_s": ${MEASURE_S}, "rate_qps": $(clean_measure_rate_for_mode), "measured": true, "lc_pressure": true },
+          { "name": "cooldown", "duration_s": ${COOLDOWN_S}, "rate_qps": 0, "measured": false, "lc_pressure": false }
+        ]
+      }
+EOF
+    return
+  fi
   if [[ "${RATE_LOW_QPS}" == "${RATE_HIGH_QPS}" ]]; then
     local warmup_phase=""
     if [[ "${WARMUP_S}" -gt 0 ]]; then
@@ -793,10 +988,10 @@ scenario_be_json() {
     {
       "id": "be",
       "role": "best_effort",
-      "vcpus_max": 8,
+      "vcpus_max": ${HF_BE_MAX_CORES},
       "memory_mb": ${BE_MEMORY_MB:-1024},
-      "guaranteed_cores": 0,
-      "spinning_vcpus": 0,
+      "guaranteed_cores": ${HF_BE_GUARANTEED_CORES},
+      "spinning_vcpus": ${HF_BE_SPINNING_VCPUS},
       "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous",
       "workload": "tpch_continuous",
       "mode": "${TPCH_MODE:-query_barrier}",
@@ -811,14 +1006,14 @@ EOF
     {
       "id": "be",
       "role": "best_effort",
-      "vcpus_max": 8,
+      "vcpus_max": ${HF_BE_MAX_CORES},
       "memory_mb": ${BE_MEMORY_MB:-512},
-      "guaranteed_cores": 0,
-      "spinning_vcpus": 0,
+      "guaranteed_cores": ${HF_BE_GUARANTEED_CORES},
+      "spinning_vcpus": ${HF_BE_SPINNING_VCPUS},
       "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
       "workload": "x264_be",
       "connections": ${X264_CONNECTIONS:-4},
-      "workers": $(x264_workers_for_vcpus 8),
+      "workers": $(x264_workers_for_vcpus "${HF_BE_MAX_CORES}"),
       "width": ${X264_WIDTH:-352},
       "height": ${X264_HEIGHT:-288},
       "frames": ${X264_FRAMES:-8},
@@ -834,7 +1029,7 @@ EOF
 
 scenario_be_phase_json() {
   if [[ "${BE_PHASE}" == "burst" ]]; then
-    printf ',\n      "active_start_s": %s,\n      "active_duration_s": %s' "$(be_active_start_s)" "${BURST_S}"
+    printf ',\n      "active_start_s": %s,\n      "active_duration_s": %s' "$(be_active_start_s)" "$(be_active_duration_s)"
   fi
 }
 
@@ -842,25 +1037,27 @@ write_hyperflux_scenario() {
   local scenario_path="$1"
   local scenario_name="$2"
   local snapshot_root="$3"
+  local include_be="${4:-1}"
   local lc_json be_json
   local HYPERFLUX_MEMCACHED_CONFIG_DIR=""
   if is_memcached_family "${LC_APP}"; then
     HYPERFLUX_MEMCACHED_CONFIG_DIR="$(write_hyperflux_memcached_config "$(dirname "${scenario_path}")")"
   fi
   lc_json="$(scenario_lc_json)"
-  be_json="$(scenario_be_json)"
+  if [[ "${include_be}" == "1" ]]; then
+    be_json="$(scenario_be_json)"
+  fi
   cat >"${scenario_path}" <<EOF
 {
   "schema_version": 1,
   "name": "${scenario_name}",
-  "description": "mini-colocation generated scenario: LC=${LC_APP}, BE=${BE_APP}, LC guaranteed 4, BE guaranteed 0, both max 8, no spinning",
+  "description": "mini-colocation generated scenario: mode=${MODE}, LC=${LC_APP}, BE=${BE_APP}, LC max ${HF_LC_MAX_CORES}, LC guaranteed $(hf_lc_guaranteed_cores), LC spinning ${HF_LC_SPINNING_VCPUS}",
   "duration_s": ${DURATION},
   "actuation_mode": "${ACTUATION}",
   "lc_pattern": "a",
   "snapshot_root": "${snapshot_root}",
   "vms": [
-${lc_json},
-${be_json}
+${lc_json}$(if [[ "${include_be}" == "1" ]]; then printf ',\n%s' "${be_json}"; fi)
   ],
   "telemetry": {
     "file_name": "telemetry.jsonl",
@@ -880,13 +1077,13 @@ run_hyperflux() {
     die "tpch as LC must use open-loop host-driven load. Closed-loop tpch_continuous is reserved for BE mode."
   fi
   mkdir -p "${scenario_dir}"
-  write_hyperflux_scenario "${scenario_path}" "${scenario_name}" "${scenario_dir}"
+  write_hyperflux_scenario "${scenario_path}" "${scenario_name}" "${scenario_dir}" 1
   note "generated HyperFlux scenario: ${scenario_path}"
   if [[ "${DRY_RUN}" == "1" ]]; then
     note "dry-run complete: ${scenario_path}"
     return 0
   fi
-  note "running HyperFlux LC+BE: LC guarantee=4 max=8, BE guarantee=0 max=8, VM core pool=8"
+  note "running HyperFlux LC+BE: LC guarantee=$(hf_lc_guaranteed_cores) max=${HF_LC_MAX_CORES} spin=${HF_LC_SPINNING_VCPUS}, BE guarantee=${HF_BE_GUARANTEED_CORES} max=${HF_BE_MAX_CORES} spin=${HF_BE_SPINNING_VCPUS}, VM core pool=8"
 
   local rc=0
   COLOCATION_SCENARIO_CONFIG="${scenario_path}" \
@@ -904,6 +1101,41 @@ run_hyperflux() {
   fi
 }
 
+run_hyperflux_alone() {
+  phase_split
+  if [[ "${LC_APP}" == "tpch" ]]; then
+    die "tpch as LC must use open-loop host-driven load. Closed-loop tpch_continuous is reserved for BE mode."
+  fi
+
+  local scenario_name="mini-colocation-${LC_APP}-alone"
+  local scenario_dir="${OUT_ROOT}/hyperflux-alone-${LC_APP}"
+  local scenario_path="${scenario_dir}/scenario.json"
+  mkdir -p "${scenario_dir}"
+  write_hyperflux_scenario "${scenario_path}" "${scenario_name}" "${scenario_dir}" 0
+  note "generated HyperFlux-alone scenario: ${scenario_path}"
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    note "dry-run complete: ${scenario_path}"
+    return 0
+  fi
+  note "running HyperFlux LC alone: LC guarantee=$(hf_lc_guaranteed_cores) max=${HF_LC_MAX_CORES} spin=${HF_LC_SPINNING_VCPUS}, VM core pool=8"
+
+  local rc=0
+  COLOCATION_SCENARIO_CONFIG="${scenario_path}" \
+  COLOCATION_SCENARIO_NAME="${scenario_name}" \
+  COLOCATION_RUN_MATRIX="${ACTUATION}:a" \
+  COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-11}" \
+  COLOCATION_SNAPSHOT_ROOT="${scenario_dir}" \
+  COLOCATION_SUMMARY_ROOT="${scenario_dir}" \
+  COLOCATION_SKIP_EVALUATE=1 \
+  COLOCATION_TIMEOUT_SECONDS="${COLOCATION_TIMEOUT_SECONDS:-900}" \
+    "${REPO_ROOT}/scripts/run-colocation-scenario.sh" short || rc=$?
+
+  if [[ "${rc}" -ne 0 ]]; then
+    note "HyperFlux-alone runner exited ${rc}; benchmark artifacts, if any, are under ${scenario_dir}"
+    return "${rc}"
+  fi
+}
+
 phase_split
 write_manifest "${OUT_ROOT}/run.env"
 
@@ -915,6 +1147,7 @@ fi
 case "${MODE}" in
   fc-alone) run_fc_alone ;;
   fc-static) run_fc_static ;;
+  hyperflux-alone) run_hyperflux_alone ;;
   hyperflux) run_hyperflux ;;
 esac
 

@@ -69,6 +69,11 @@
 #             bounded pool is configured, falling back to Fluxion service cores
 #             only on small hosts with no spare helper cores.
 #
+#   COLOCATION_SKIP_EVALUATE=1 scripts/run-colocation-scenario.sh memcached-short
+#             runs the scenario and writes snapshots/summary without applying
+#             colocation scoring. This is for single-VM baseline cells
+#             where there is no BE donor to evaluate.
+#
 # Default: short.
 #
 # Lifecycle:
@@ -280,6 +285,13 @@ case "$COLOCATION_KFLUX_TEST_MODE" in
   0|1) ;;
   *)
     die "COLOCATION_KFLUX_TEST_MODE must be 0 or 1"
+    ;;
+esac
+COLOCATION_SKIP_EVALUATE="${COLOCATION_SKIP_EVALUATE:-0}"
+case "$COLOCATION_SKIP_EVALUATE" in
+  0|1) ;;
+  *)
+    die "COLOCATION_SKIP_EVALUATE must be 0 or 1"
     ;;
 esac
 FLUXION_ALLOWED_CORES=""
@@ -824,6 +836,7 @@ host_affinity_cores=${COLOCATION_HOST_CORES_RESOLVED}
 snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
 tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
 kflux_test_mode=${COLOCATION_KFLUX_TEST_MODE}
+skip_evaluate=${COLOCATION_SKIP_EVALUATE}
 guest_env_override=${COLOCATION_GUEST_ENV:-}
 needs_webserver_guest=${NEEDS_WEBSERVER_GUEST}
 needs_x264_guest=${NEEDS_X264_GUEST}
@@ -1126,6 +1139,16 @@ echo "[colocation-scenario] === colocation-evaluate over ${#SNAPSHOT_DIRS[@]} sn
 for i in "${!SNAPSHOT_DIRS[@]}"; do
   echo "  [$i] ${RUN_LABELS[$i]}: ${SNAPSHOT_DIRS[$i]}"
 done
+
+# Single-VM baseline scenarios intentionally have no BE donor. They still need
+# the same Fluxion/scenario-runner lifecycle and snapshot layout, but the gate's
+# harvest/donor-harm predicates are not meaningful for that cell.
+if [[ "$COLOCATION_SKIP_EVALUATE" == "1" ]]; then
+  write_summary "$COLOCATION_SUMMARY_ROOT" "${SNAPSHOT_DIRS[@]}"
+  echo "[colocation-scenario] colocation evaluation skipped by COLOCATION_SKIP_EVALUATE=1"
+  echo "[colocation-scenario] COLOCATION SCENARIO: PASS (colocation skipped)"
+  exit 0
+fi
 
 # colocation-evaluate exit code drives the overall gate verdict.
 eval_rc=0

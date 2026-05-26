@@ -650,13 +650,22 @@ fn validate_phased_step_function(
                 reason: "duration_s must be > 0".into(),
             });
         }
-        if !phase.rate_qps.is_finite() || !(phase.rate_qps > 0.0) {
+        if !phase.rate_qps.is_finite() || phase.rate_qps < 0.0 {
             return Err(ScenarioError::Validation {
                 key: format!(
                     "vms[id={}].load.phases[name={}].rate_qps",
                     vm_id, phase.name
                 ),
-                reason: format!("rate_qps ({}) must be finite and > 0", phase.rate_qps),
+                reason: format!("rate_qps ({}) must be finite and >= 0", phase.rate_qps),
+            });
+        }
+        if phase.measured && phase.rate_qps == 0.0 {
+            return Err(ScenarioError::Validation {
+                key: format!(
+                    "vms[id={}].load.phases[name={}].rate_qps",
+                    vm_id, phase.name
+                ),
+                reason: "measured phases must have rate_qps > 0".into(),
             });
         }
         if phase.lc_pressure && !phase.measured {
@@ -1994,8 +2003,38 @@ mod tests {
         let LoadShape::PhasedStepFunction { phases, .. } = load else {
             panic!("phased load");
         };
-        phases[0].rate_qps = 0.0;
+        phases[0].rate_qps = -1.0;
         assert!(bad_rate.validate().is_err());
+    }
+
+    #[test]
+    fn phased_step_allows_unmeasured_zero_rate_drain_only() {
+        let mut s: Scenario = serde_json::from_str(LARGE_PHASE_QUERY).unwrap();
+        s.name = "generic-phased".to_string();
+        {
+            let WorkloadKind::LcMicroservice { load, .. } = &mut s.vms[0].workload else {
+                panic!("lc workload");
+            };
+            let LoadShape::PhasedStepFunction { phases, .. } = load else {
+                panic!("phased load");
+            };
+            phases[0].rate_qps = 0.0;
+            phases[0].measured = false;
+            phases[0].lc_pressure = false;
+        }
+        s.validate()
+            .expect("unmeasured zero-rate drain phases should validate");
+
+        {
+            let WorkloadKind::LcMicroservice { load, .. } = &mut s.vms[0].workload else {
+                panic!("lc workload");
+            };
+            let LoadShape::PhasedStepFunction { phases, .. } = load else {
+                panic!("phased load");
+            };
+            phases[0].measured = true;
+        }
+        assert!(s.validate().is_err());
     }
 
     #[test]

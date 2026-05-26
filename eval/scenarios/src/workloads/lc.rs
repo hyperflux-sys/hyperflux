@@ -1788,6 +1788,60 @@ mod tests {
     }
 
     #[test]
+    fn phased_schedule_skips_zero_rate_drain_phases() {
+        let workload = LcWorkload {
+            pattern: LcPattern::A,
+            load: LoadShape::PhasedStepFunction {
+                seed: 11,
+                phases: vec![
+                    crate::config::LoadPhase {
+                        name: "prime".into(),
+                        duration_s: 1,
+                        rate_qps: 10.0,
+                        measured: false,
+                        lc_pressure: false,
+                    },
+                    crate::config::LoadPhase {
+                        name: "drain".into(),
+                        duration_s: 1,
+                        rate_qps: 0.0,
+                        measured: false,
+                        lc_pressure: false,
+                    },
+                    crate::config::LoadPhase {
+                        name: "measure".into(),
+                        duration_s: 1,
+                        rate_qps: 20.0,
+                        measured: true,
+                        lc_pressure: true,
+                    },
+                ],
+            },
+            iterations_per_request: DEFAULT_ITERATIONS_PER_REQUEST,
+            driver_concurrency: 2,
+            pipeline_window_per_connection: 16,
+        };
+        let plan = workload.load.effective_phase_plan(3);
+        let schedule = workload.build_request_schedule(&plan, Duration::from_secs(3));
+
+        assert_eq!(schedule.len(), 30);
+        assert_eq!(
+            schedule
+                .iter()
+                .filter(|t| **t >= Duration::from_secs(1) && **t < Duration::from_secs(2))
+                .count(),
+            0
+        );
+        assert_eq!(
+            schedule
+                .iter()
+                .filter(|t| **t >= Duration::from_secs(2))
+                .count(),
+            20
+        );
+    }
+
+    #[test]
     fn partition_schedule_covers_each_request_once() {
         let schedule: Vec<Duration> = (0..17).map(Duration::from_millis).collect();
         let partitions = partition_request_schedule(&schedule, 4);

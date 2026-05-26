@@ -344,14 +344,27 @@ pub fn run_prepared(
                     break;
                 };
                 align_send_schedule(schedule, run_start, now, &mut current_phase, &mut next_send);
+                let phase_end = run_start + schedule.phase_end;
+                if schedule.rate_rps == 0.0 {
+                    sleep_until_or_stop(phase_end, run_deadline, &stop_t);
+                    continue;
+                }
                 next_send +=
                     poisson_interval(schedule.rate_rps / cfg_t.connections as f64, &mut rng);
+                if next_send >= phase_end {
+                    sleep_until_or_stop(phase_end, run_deadline, &stop_t);
+                    continue;
+                }
                 let now = Instant::now();
                 if next_send > now {
                     thread::sleep(next_send.duration_since(now));
                 }
-                if Instant::now() >= run_deadline {
+                let now = Instant::now();
+                if now >= run_deadline {
                     break;
+                }
+                if now >= phase_end {
+                    continue;
                 }
 
                 let request_id = next_id_t.fetch_add(1, Ordering::Relaxed);
@@ -360,6 +373,12 @@ pub fn run_prepared(
                 let submit_at = Instant::now();
                 wait_for_pipeline_slot(thread_idx, &state, window)?;
                 let wire_submit_at = Instant::now();
+                if wire_submit_at >= run_deadline {
+                    break;
+                }
+                if wire_submit_at >= phase_end {
+                    continue;
+                }
                 let pending = PendingOperation {
                     request_id,
                     op: op.kind,
@@ -407,6 +426,25 @@ pub fn run_prepared(
         .map_err(|_| "records mutex poisoned".to_string())?;
     records.sort_by_key(|r| (r.submit_ns, r.request_id));
     write_run_outputs(&cfg, &records, elapsed)
+}
+
+fn sleep_until_or_stop(
+    target: Instant,
+    run_deadline: Instant,
+    stop_flag: &Option<Arc<AtomicBool>>,
+) {
+    let target = target.min(run_deadline);
+    while Instant::now() < target {
+        if stop_flag
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let remaining = target.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
 }
 
 fn wait_for_pipeline_slot(
@@ -693,8 +731,11 @@ fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
         if phase.duration.is_zero() {
             return Err("rate phase duration must be > 0".to_string());
         }
-        if !phase.rate_rps.is_finite() || phase.rate_rps <= 0.0 {
-            return Err("rate phase rate_rps must be finite and > 0".to_string());
+        if !phase.rate_rps.is_finite() || phase.rate_rps < 0.0 {
+            return Err("rate phase rate_rps must be finite and >= 0".to_string());
+        }
+        if phase.measured && phase.rate_rps == 0.0 {
+            return Err("measured rate phase rate_rps must be > 0".to_string());
         }
     }
     if !cfg.rate_phases.is_empty() && !cfg.rate_phases.iter().any(|phase| phase.measured) {
@@ -747,6 +788,7 @@ fn measured_duration(cfg: &DriverConfig) -> Duration {
 struct RateSchedule {
     phase_index: usize,
     phase_start: Duration,
+    phase_end: Duration,
     rate_rps: f64,
 }
 
@@ -754,6 +796,7 @@ impl PartialEq for RateSchedule {
     fn eq(&self, other: &Self) -> bool {
         self.phase_index == other.phase_index
             && self.phase_start == other.phase_start
+            && self.phase_end == other.phase_end
             && self.rate_rps.to_bits() == other.rate_rps.to_bits()
     }
 }
@@ -765,6 +808,7 @@ fn rate_schedule_for_elapsed(cfg: &DriverConfig, elapsed: Duration) -> Option<Ra
         return (elapsed < cfg.duration).then_some(RateSchedule {
             phase_index: 0,
             phase_start: Duration::ZERO,
+            phase_end: cfg.duration,
             rate_rps: cfg.rate_rps,
         });
     }
@@ -775,6 +819,7 @@ fn rate_schedule_for_elapsed(cfg: &DriverConfig, elapsed: Duration) -> Option<Ra
             return Some(RateSchedule {
                 phase_index,
                 phase_start: cursor,
+                phase_end: end,
                 rate_rps: phase.rate_rps,
             });
         }
@@ -1392,6 +1437,39 @@ mod tests {
     }
 
     #[test]
+    fn validates_zero_rate_phases_only_when_unmeasured() {
+        let cfg = DriverConfig {
+            rate_phases: vec![
+                RatePhase {
+                    name: "drain".to_string(),
+                    duration: Duration::from_secs(1),
+                    rate_rps: 0.0,
+                    measured: false,
+                },
+                RatePhase {
+                    name: "measure".to_string(),
+                    duration: Duration::from_secs(1),
+                    rate_rps: 1000.0,
+                    measured: true,
+                },
+            ],
+            ..DriverConfig::default()
+        };
+        validate_config(&cfg).expect("unmeasured zero-rate drain phase should validate");
+
+        let bad = DriverConfig {
+            rate_phases: vec![RatePhase {
+                name: "measure".to_string(),
+                duration: Duration::from_secs(1),
+                rate_rps: 0.0,
+                measured: true,
+            }],
+            ..DriverConfig::default()
+        };
+        assert!(validate_config(&bad).unwrap_err().contains("measured"));
+    }
+
+    #[test]
     fn summarize_converts_server_timing_cycles() {
         let cfg = DriverConfig {
             server_tsc_khz: Some(1_000_000),
@@ -1516,6 +1594,7 @@ mod tests {
             Some(RateSchedule {
                 phase_index: 0,
                 phase_start: Duration::ZERO,
+                phase_end: Duration::from_secs(2),
                 rate_rps: 1000.0,
             })
         );
@@ -1524,6 +1603,7 @@ mod tests {
             Some(RateSchedule {
                 phase_index: 1,
                 phase_start: Duration::from_secs(2),
+                phase_end: Duration::from_secs(5),
                 rate_rps: 5000.0,
             })
         );
@@ -1544,6 +1624,7 @@ mod tests {
             RateSchedule {
                 phase_index: 1,
                 phase_start: Duration::from_secs(1),
+                phase_end: Duration::from_secs(2),
                 rate_rps: 1000.0,
             },
             run_start,
@@ -1567,6 +1648,7 @@ mod tests {
             RateSchedule {
                 phase_index: 0,
                 phase_start: Duration::ZERO,
+                phase_end: Duration::from_secs(1),
                 rate_rps: 1000.0,
             },
             run_start,
@@ -1591,6 +1673,7 @@ mod tests {
             RateSchedule {
                 phase_index: 0,
                 phase_start: Duration::ZERO,
+                phase_end: Duration::from_secs(1),
                 rate_rps: 1000.0,
             },
             run_start,
@@ -1650,6 +1733,93 @@ mod tests {
             std::fs::read_to_string(out_dir.join("summary.json")).expect("read summary json");
         assert!(summary_json.contains("\"server_tsc_khz\": null"));
         assert!(summary_json.contains("\"server_timing_samples\": 0"));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(&addr);
+        server
+            .join()
+            .expect("mock server thread should join")
+            .expect("mock server should not fail");
+        let _ = std::fs::remove_dir_all(out_dir);
+    }
+
+    #[test]
+    fn run_workload_honors_zero_rate_drain_phases_against_mock_server() {
+        let (addr, stop, server) = start_mock_memcached();
+        let out_dir = std::env::temp_dir().join(format!(
+            "eval-memcached-zero-rate-phase-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let cfg = DriverConfig {
+            addr: addr.clone(),
+            keyspace: 16,
+            value_bytes: 32,
+            cache_mb: 8,
+            connections: 2,
+            pipeline_window: 2,
+            rate_rps: 1000.0,
+            rate_phases: vec![
+                RatePhase {
+                    name: "prime".to_string(),
+                    duration: Duration::from_millis(80),
+                    rate_rps: 1000.0,
+                    measured: false,
+                },
+                RatePhase {
+                    name: "drain".to_string(),
+                    duration: Duration::from_millis(80),
+                    rate_rps: 0.0,
+                    measured: false,
+                },
+                RatePhase {
+                    name: "measure".to_string(),
+                    duration: Duration::from_millis(120),
+                    rate_rps: 1000.0,
+                    measured: true,
+                },
+                RatePhase {
+                    name: "cooldown".to_string(),
+                    duration: Duration::from_millis(80),
+                    rate_rps: 0.0,
+                    measured: false,
+                },
+            ],
+            duration: Duration::from_millis(360),
+            warmup_ops: 16,
+            out_dir: out_dir.clone(),
+            ..DriverConfig::default()
+        };
+
+        let summary = run_workload(&cfg, None, None).expect("zero-rate phased workload should run");
+        assert!((summary.duration_s - 0.12).abs() < 1e-9);
+        assert!(summary.total_ops > 0);
+        assert_eq!(summary.errors, 0);
+
+        let latency_csv =
+            std::fs::read_to_string(out_dir.join("raw/latency.csv")).expect("read latency csv");
+        for line in latency_csv.lines().skip(1) {
+            let cols: Vec<&str> = line.split(',').collect();
+            let submit_ns = cols
+                .get(3)
+                .expect("submit_ns column")
+                .parse::<u128>()
+                .expect("submit_ns parses");
+            let wire_submit_ns = cols
+                .get(4)
+                .expect("wire_submit_ns column")
+                .parse::<u128>()
+                .expect("wire_submit_ns parses");
+            assert!(
+                submit_ns < 80_000_000 || (160_000_000..280_000_000).contains(&submit_ns),
+                "request submitted during zero-rate drain/cooldown at {submit_ns}ns"
+            );
+            assert!(
+                wire_submit_ns < 80_000_000 || (160_000_000..280_000_000).contains(&wire_submit_ns),
+                "request sent during zero-rate drain/cooldown at {wire_submit_ns}ns"
+            );
+        }
 
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(&addr);

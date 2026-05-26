@@ -72,7 +72,7 @@ fn print_help() {
            --connections N              wrk2 connections [default: 64]\n\
            --rate-rps N                 fixed offered rate [default: 10000]\n\
            --rate-phase NAME:SECONDS:RPS[:MEASURED]\n\
-                                        append one phased offered-load segment; repeatable\n\
+                                        append one phased offered-load segment; RPS=0 requires MEASURED=false\n\
            --duration SECONDS           measured duration [default: 10]\n\
            --warmup-seconds N           optional wrk2 warmup [default: 0]\n\
            --backend-label LABEL        linux|hyperflux|firecracker metadata [default: linux]\n\
@@ -110,8 +110,8 @@ fn parse_rate_phase(spec: &str) -> Result<RatePhase, String> {
     let rate_rps: f64 = rate
         .parse()
         .map_err(|e| format!("invalid rate phase rps in {spec}: {e}"))?;
-    if !rate_rps.is_finite() || rate_rps <= 0.0 {
-        return Err(format!("invalid rate phase rps in {spec}: must be > 0"));
+    if !rate_rps.is_finite() || rate_rps < 0.0 {
+        return Err(format!("invalid rate phase rps in {spec}: must be >= 0"));
     }
     let measured = match measured.unwrap_or("true") {
         "1" | "true" | "yes" | "measured" => true,
@@ -122,6 +122,11 @@ fn parse_rate_phase(spec: &str) -> Result<RatePhase, String> {
             ));
         }
     };
+    if measured && rate_rps == 0.0 {
+        return Err(format!(
+            "invalid rate phase rps in {spec}: measured zero-rate phases are not allowed"
+        ));
+    }
     Ok(RatePhase {
         name: name.to_string(),
         duration: Duration::from_secs_f64(seconds),
@@ -144,4 +149,23 @@ where
     value
         .parse::<T>()
         .map_err(|e| format!("invalid {flag} value {value}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rate_phase_allows_unmeasured_zero_rate() {
+        let phase = parse_rate_phase("drain:10:0:false").unwrap();
+        assert_eq!(phase.name, "drain");
+        assert_eq!(phase.duration, Duration::from_secs(10));
+        assert_eq!(phase.rate_rps, 0.0);
+        assert!(!phase.measured);
+    }
+
+    #[test]
+    fn parse_rate_phase_rejects_measured_zero_rate() {
+        assert!(parse_rate_phase("measure:10:0:true").is_err());
+    }
 }

@@ -8,6 +8,7 @@ This folder contains a small wrapper harness for one-LC/one-BE comparisons.
 |---|---|---|
 | `fc-alone` | runnable for `memcached`, `webserver` | One Firecracker LC VM with 8 vCPUs pinned to the LC core set. |
 | `fc-static` | runnable for `lc=memcached, be=x264` | Two Firecracker VMs launched together. Static allocation is a shared core mask, not a split: by default both LC and BE have 8 vCPUs and both are pinned over cores `0-7`. |
+| `hyperflux-alone` | runnable for `memcached`, `webserver` | One HyperFlux LC VM, no BE donor. Used for no-colocation baselines, including no-spin and spin8 memcached runs. |
 | `hyperflux` | runnable for `lc=memcached` and `lc=webserver`, `be=tpch` or `be=x264` | HyperFlux LC+BE colocation with LC `guaranteed_cores=4`, BE `guaranteed_cores=0`, both `vcpus_max=8`, and `spinning_vcpus=0`. The wrapper sets the Fluxion bounded pool to 11 cores, which leaves 8 VM cores after the control/dataplane/network reservations. |
 
 `tpch` and the common typo `tcph` are accepted as app names, but TPC-H is only
@@ -33,6 +34,12 @@ needs the same start-barrier hook added to `bench/fc-webserver/run.sh`.
   waits until both TCP endpoints are ready, then releases both host drivers
   through a shared start barrier. The LC and BE host drivers use separate
   physical-core groups by default.
+- `--clean-window` replaces the legacy step shape with
+  `prime -> drain -> measure -> cooldown`. `prime` sends unmeasured LC traffic
+  at `--prime-rate`, `drain` sends zero LC traffic so earlier backlog can clear,
+  `measure` is the only measured LC phase, and `cooldown` sends zero LC traffic
+  for cleanup. In this mode the total run duration is the sum of
+  `--prime`, `--drain`, `--measure`, and `--cooldown`.
 - Firecracker host drivers are pinned away from the VM app-core mask by default
   while staying in the same NUMA node as the VM cores. If the host exposes SMT
   sibling topology, the default also avoids sibling logical CPUs of the VM app
@@ -43,12 +50,15 @@ needs the same start-barrier hook added to `bench/fc-webserver/run.sh`.
 ## Examples
 
 Run LC alone on Firecracker with 8 LC cores. The wrapper expands `--rate`
-into the same warmup/pre/burst/post phase shape used by colocation modes; if
-`--warmup` is non-zero, warmup is excluded from the driver summary.
+into the selected phase shape; for legacy runs that is warmup/pre/burst/post,
+and for clean-window runs that is prime/drain/measure/cooldown.
 
 ```bash
 bench/mini-colocation/run.sh --mode fc-alone --lc memcached --rate 32000 --duration 30
 bench/mini-colocation/run.sh --mode fc-alone --lc webserver --rate 32000 --duration 30
+
+bench/mini-colocation/run.sh --mode fc-alone --lc memcached --rate 50000 \
+  --clean-window --prime-rate 10000 --prime 10 --drain 10 --measure 10 --cooldown 10
 ```
 
 Run static Firecracker memcached+x264 colocation on one shared 8-core set:
@@ -56,6 +66,9 @@ Run static Firecracker memcached+x264 colocation on one shared 8-core set:
 ```bash
 bench/mini-colocation/run.sh --mode fc-static --lc memcached --be x264 \
   --rate-low 5000 --rate-high 32000 --duration 30
+
+bench/mini-colocation/run.sh --mode fc-static --lc memcached --be x264 \
+  --rate-high 50000 --clean-window --prime-rate 10000 --be-phase burst
 
 MINI_FC_STATIC_CORES=8-15 MINI_FC_STATIC_VCPUS=8 \
 bench/mini-colocation/run.sh --mode fc-static --lc memcached --be x264 \
@@ -84,6 +97,20 @@ bench/mini-colocation/run.sh --mode hyperflux --lc memcached --be x264 \
 X264_CONNECTIONS=8 X264_WORKERS=8 \
 bench/mini-colocation/run.sh --mode hyperflux --lc webserver --be x264 \
   --rate-low 5000 --rate-high 50000 --duration 30 --actuation kflux
+
+X264_CONNECTIONS=8 X264_WORKERS=8 \
+bench/mini-colocation/run.sh --mode hyperflux --lc memcached --be x264 \
+  --rate-high 50000 --clean-window --prime-rate 10000 --be-phase burst
+```
+
+Run HyperFlux LC-alone baselines:
+
+```bash
+bench/mini-colocation/run.sh --mode hyperflux-alone --lc memcached --rate 50000 \
+  --clean-window --prime-rate 10000 --hf-lc-guaranteed-cores 8 --hf-lc-spinning-vcpus 0
+
+bench/mini-colocation/run.sh --mode hyperflux-alone --lc memcached --rate 50000 \
+  --clean-window --prime-rate 10000 --hf-lc-guaranteed-cores 8 --hf-lc-spinning-vcpus 8
 ```
 
 Sweep LC load:
@@ -100,6 +127,31 @@ bench/mini-colocation/sweep-load.sh --mode hyperflux --lc memcached --be x264 \
 
 bench/mini-colocation/sweep-load.sh --mode fc-static --lc memcached --be x264 \
   --rates "10000 20000 32000" --constant-rate --duration 30
+
+bench/mini-colocation/sweep-load.sh --mode hyperflux --lc memcached --be x264 \
+  --rates "10000 20000 40000 60000" --clean-window --prime-rate 10000 --be-phase burst
+```
+
+Run the full memcached+x264 matrix and extract CSV metrics:
+
+```bash
+bench/mini-colocation/run-memcached-x264-matrix.sh \
+  --rates "10000 20000 30000 40000 50000 60000 70000 80000 90000 100000"
+
+bench/mini-colocation/extract-memcached-x264-matrix.py \
+  --root results/mini-colocation/memcached-x264-full-YYYYMMDDTHHMMSSZ \
+  --out results/mini-colocation/memcached-x264-full-YYYYMMDDTHHMMSSZ/metrics.csv \
+  --median-out results/mini-colocation/memcached-x264-full-YYYYMMDDTHHMMSSZ/metrics-median.csv
+```
+
+For repeated runs, use a longer measured window and repetitions:
+
+```bash
+bench/mini-colocation/run-memcached-x264-matrix.sh \
+  --rates "10000 20000 30000 40000 50000 60000 70000 80000 90000 100000" \
+  --measure 30 \
+  --repetitions 3 \
+  --keep-going
 ```
 
 ## Common knobs
@@ -114,11 +166,24 @@ bench/mini-colocation/sweep-load.sh --mode fc-static --lc memcached --be x264 \
 - `--duration <seconds>` total run duration. All modes split it into
   warmup/pre/burst/post phases when driven through this wrapper; warmup is
   excluded from latency metrics.
+- `--clean-window` uses explicit `--prime`, `--drain`, `--measure`, and
+  `--cooldown` durations instead of `--duration`; only `measure` is included in
+  LC latency and throughput summaries.
+- `bench/mini-colocation/run-memcached-x264-matrix.sh --repetitions <N>`
+  repeats the full matrix. Repeated runs are stored under `rep-01/`, `rep-02/`,
+  ... and extraction writes per-run `metrics.csv` plus median
+  `metrics-median.csv`.
 - `bench/mini-colocation/sweep-load.sh --constant-rate` for HyperFlux and
   `fc-static` sweeps where every swept value should be used as both
   `--rate-low` and `--rate-high`.
 - `--actuation kflux|affinity` for HyperFlux runs. `kflux` is the evaluation
   default; `affinity` is only for fallback/debug on machines without kFlux.
+- `--hf-lc-max-cores`, `--hf-lc-guaranteed-cores`, and
+  `--hf-lc-spinning-vcpus` control HyperFlux LC shape for both
+  `hyperflux-alone` and `hyperflux` modes.
+- `--hf-be-max-cores`, `--hf-be-guaranteed-cores`, and
+  `--hf-be-spinning-vcpus` control the HyperFlux BE shape in `hyperflux`
+  colocation mode.
 - `--out-root <dir>` to choose the result directory root.
 - `--dry-run` to generate manifests and delegated scenarios without booting
   anything.

@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::time::Duration;
 
 use webserver_common::{Endpoint, endpoint_path, route_name};
@@ -161,6 +162,26 @@ fn run_phase(
     let stderr_path = cfg
         .out_dir
         .join(format!("raw/wrk2-{idx:02}-{safe_name}.stderr"));
+    if phase.rate_rps == 0.0 {
+        fs::write(
+            &stdout_path,
+            format!(
+                "zero-rate phase '{}' skipped for {:.3}s\n",
+                phase.name,
+                phase.duration.as_secs_f64()
+            ),
+        )
+        .map_err(|e| format!("write {} failed: {e}", stdout_path.display()))?;
+        fs::write(&stderr_path, b"")
+            .map_err(|e| format!("write {} failed: {e}", stderr_path.display()))?;
+        thread::sleep(phase.duration);
+        return Ok(PhaseSummary::empty(
+            phase.name.clone(),
+            phase.measured,
+            phase.duration,
+            phase.rate_rps,
+        ));
+    }
     let duration = format_duration(phase.duration);
     let rate = format!("{:.0}", phase.rate_rps);
     let output = Command::new(wrk2)
@@ -398,8 +419,11 @@ fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
         if phase.duration.is_zero() {
             return Err("rate phase duration must be > 0".to_string());
         }
-        if !phase.rate_rps.is_finite() || phase.rate_rps <= 0.0 {
-            return Err("rate phase rate_rps must be finite and > 0".to_string());
+        if !phase.rate_rps.is_finite() || phase.rate_rps < 0.0 {
+            return Err("rate phase rate_rps must be finite and >= 0".to_string());
+        }
+        if phase.measured && phase.rate_rps == 0.0 {
+            return Err("measured rate phase rate_rps must be > 0".to_string());
         }
     }
     Ok(())
@@ -600,6 +624,39 @@ Transfer/sec:    676.14KB
             parse_endpoint("compute:123"),
             Some(Endpoint::Compute { iters: 123 })
         );
+    }
+
+    #[test]
+    fn validates_zero_rate_phases_only_when_unmeasured() {
+        let cfg = DriverConfig {
+            rate_phases: vec![
+                RatePhase {
+                    name: "drain".to_string(),
+                    duration: Duration::from_secs(1),
+                    rate_rps: 0.0,
+                    measured: false,
+                },
+                RatePhase {
+                    name: "measure".to_string(),
+                    duration: Duration::from_secs(1),
+                    rate_rps: 1000.0,
+                    measured: true,
+                },
+            ],
+            ..DriverConfig::default()
+        };
+        validate_config(&cfg).expect("unmeasured zero-rate phase should validate");
+
+        let bad = DriverConfig {
+            rate_phases: vec![RatePhase {
+                name: "measure".to_string(),
+                duration: Duration::from_secs(1),
+                rate_rps: 0.0,
+                measured: true,
+            }],
+            ..DriverConfig::default()
+        };
+        assert!(validate_config(&bad).unwrap_err().contains("measured"));
     }
 
     #[test]
