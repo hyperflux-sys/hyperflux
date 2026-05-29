@@ -121,6 +121,30 @@ impl ConnectionState {
     }
 }
 
+#[derive(Debug, Default)]
+struct RunAccounting {
+    scheduled_ops: AtomicU64,
+    sent_ops: AtomicU64,
+    late_schedule_miss_ops: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RunAccountingSnapshot {
+    scheduled_ops: u64,
+    sent_ops: u64,
+    late_schedule_miss_ops: u64,
+}
+
+impl RunAccounting {
+    fn snapshot(&self) -> RunAccountingSnapshot {
+        RunAccountingSnapshot {
+            scheduled_ops: self.scheduled_ops.load(Ordering::Relaxed),
+            sent_ops: self.sent_ops.load(Ordering::Relaxed),
+            late_schedule_miss_ops: self.late_schedule_miss_ops.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunSummary {
     pub backend_label: String,
@@ -134,7 +158,17 @@ pub struct RunSummary {
     pub pipeline_window: usize,
     pub rate_rps: f64,
     pub duration_s: f64,
+    pub offered_ops: u64,
+    pub scheduled_ops: u64,
+    pub sent_ops: u64,
     pub total_ops: u64,
+    pub missed_schedule_ops: u64,
+    pub late_schedule_miss_ops: u64,
+    pub incomplete_ops: u64,
+    pub schedule_adherence_pct: f64,
+    pub completion_ratio_pct: f64,
+    pub goodput_pct: f64,
+    pub latency_valid: bool,
     pub throughput_ops_s: f64,
     pub errors: u64,
     pub status_counts: BTreeMap<String, u64>,
@@ -143,6 +177,8 @@ pub struct RunSummary {
     pub p95_ns: u64,
     pub p99_ns: u64,
     pub p999_ns: u64,
+    pub p99_loss_adjusted_ns: Option<u64>,
+    pub p999_loss_adjusted_ns: Option<u64>,
     pub wire_p50_ns: u64,
     pub wire_p95_ns: u64,
     pub wire_p99_ns: u64,
@@ -285,12 +321,14 @@ pub fn run_prepared(
     let measured_duration = effective_duration(&cfg);
     let run_deadline = run_start + measured_duration;
     let records = Arc::new(Mutex::new(Vec::new()));
+    let accounting = Arc::new(RunAccounting::default());
     let next_request_id = Arc::new(AtomicU64::new(1));
     let mut handles = Vec::new();
 
     for (thread_idx, mut client) in prepared.clients.into_iter().enumerate() {
         let cfg_t = cfg.clone();
         let records_t = records.clone();
+        let accounting_t = accounting.clone();
         let sink_t = sink.clone();
         let stop_t = stop_flag.clone();
         let next_id_t = next_request_id.clone();
@@ -367,16 +405,30 @@ pub fn run_prepared(
                     continue;
                 }
 
+                let measured_schedule = schedule_is_measured(&cfg_t, schedule.phase_index);
                 let request_id = next_id_t.fetch_add(1, Ordering::Relaxed);
                 let op = op_gen.next(request_id);
                 let submit_tsc = read_host_tsc();
                 let submit_at = Instant::now();
+                if measured_schedule {
+                    accounting_t.scheduled_ops.fetch_add(1, Ordering::Relaxed);
+                }
                 wait_for_pipeline_slot(thread_idx, &state, window)?;
                 let wire_submit_at = Instant::now();
                 if wire_submit_at >= run_deadline {
+                    if measured_schedule {
+                        accounting_t
+                            .late_schedule_miss_ops
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     break;
                 }
                 if wire_submit_at >= phase_end {
+                    if measured_schedule {
+                        accounting_t
+                            .late_schedule_miss_ops
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
                 }
                 let pending = PendingOperation {
@@ -396,6 +448,9 @@ pub fn run_prepared(
                 }
                 let (_, cvar) = &*state;
                 cvar.notify_all();
+                if measured_schedule {
+                    accounting_t.sent_ops.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Err(e) = client.send_operation(&op, cfg_t.value_bytes, cfg_t.seed) {
                     let (lock, cvar) = &*state;
                     let mut guard = lock
@@ -425,7 +480,7 @@ pub fn run_prepared(
         .into_inner()
         .map_err(|_| "records mutex poisoned".to_string())?;
     records.sort_by_key(|r| (r.submit_ns, r.request_id));
-    write_run_outputs(&cfg, &records, elapsed)
+    write_run_outputs_with_accounting(&cfg, &records, elapsed, accounting.snapshot())
 }
 
 fn sleep_until_or_stop(
@@ -852,10 +907,19 @@ pub fn write_run_outputs(
     records: &[LatencyRecord],
     elapsed: Duration,
 ) -> Result<RunSummary, String> {
+    write_run_outputs_with_accounting(cfg, records, elapsed, RunAccountingSnapshot::default())
+}
+
+fn write_run_outputs_with_accounting(
+    cfg: &DriverConfig,
+    records: &[LatencyRecord],
+    elapsed: Duration,
+    accounting: RunAccountingSnapshot,
+) -> Result<RunSummary, String> {
     fs::create_dir_all(cfg.out_dir.join("raw"))
         .map_err(|e| format!("create output dir {} failed: {e}", cfg.out_dir.display()))?;
     write_latency_csv(cfg, records)?;
-    let summary = summarize(cfg, records, elapsed);
+    let summary = summarize_with_accounting(cfg, records, elapsed, accounting);
     write_summary_json(cfg, &summary)?;
     Ok(summary)
 }
@@ -901,7 +965,17 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
 fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -> RunSummary {
+    summarize_with_accounting(cfg, records, elapsed, RunAccountingSnapshot::default())
+}
+
+fn summarize_with_accounting(
+    cfg: &DriverConfig,
+    records: &[LatencyRecord],
+    elapsed: Duration,
+    accounting: RunAccountingSnapshot,
+) -> RunSummary {
     let measured_records: Vec<&LatencyRecord> = records
         .iter()
         .filter(|record| record_is_measured(cfg, record))
@@ -978,6 +1052,19 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
             errors += 1;
         }
     }
+    let offered_ops = measured_offered_ops(cfg);
+    let completed_ops = measured_records.len() as u64;
+    let scheduled_ops = accounting.scheduled_ops.max(completed_ops);
+    let sent_ops = accounting.sent_ops.max(completed_ops);
+    let missed_schedule_ops = offered_ops.saturating_sub(sent_ops);
+    let late_schedule_miss_ops = accounting.late_schedule_miss_ops;
+    let incomplete_ops = sent_ops.saturating_sub(completed_ops);
+    let schedule_adherence_pct = percentage(sent_ops, offered_ops);
+    let completion_ratio_pct = percentage(completed_ops, sent_ops);
+    let goodput_pct = percentage(completed_ops, offered_ops);
+    let p99_loss_adjusted_ns = loss_adjusted_percentile(&latencies, offered_ops, 0.99);
+    let p999_loss_adjusted_ns = loss_adjusted_percentile(&latencies, offered_ops, 0.999);
+    let latency_valid = p99_loss_adjusted_ns.is_some();
     let measured_s = measured_duration(cfg).as_secs_f64().max(1e-9);
     let elapsed_s = if cfg.rate_phases.is_empty() {
         elapsed.as_secs_f64().max(1e-9)
@@ -996,8 +1083,18 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         pipeline_window: cfg.pipeline_window,
         rate_rps: cfg.rate_rps,
         duration_s: measured_duration(cfg).as_secs_f64(),
-        total_ops: measured_records.len() as u64,
-        throughput_ops_s: measured_records.len() as f64 / elapsed_s,
+        offered_ops,
+        scheduled_ops,
+        sent_ops,
+        total_ops: completed_ops,
+        missed_schedule_ops,
+        late_schedule_miss_ops,
+        incomplete_ops,
+        schedule_adherence_pct,
+        completion_ratio_pct,
+        goodput_pct,
+        latency_valid,
+        throughput_ops_s: completed_ops as f64 / elapsed_s,
         errors,
         status_counts,
         op_counts,
@@ -1005,6 +1102,8 @@ fn summarize(cfg: &DriverConfig, records: &[LatencyRecord], elapsed: Duration) -
         p95_ns: percentile(&latencies, 0.95),
         p99_ns: percentile(&latencies, 0.99),
         p999_ns: percentile(&latencies, 0.999),
+        p99_loss_adjusted_ns,
+        p999_loss_adjusted_ns,
         wire_p50_ns: percentile(&wire_latencies, 0.50),
         wire_p95_ns: percentile(&wire_latencies, 0.95),
         wire_p99_ns: percentile(&wire_latencies, 0.99),
@@ -1076,6 +1175,36 @@ fn record_is_measured(cfg: &DriverConfig, record: &LatencyRecord) -> bool {
     false
 }
 
+fn schedule_is_measured(cfg: &DriverConfig, phase_index: usize) -> bool {
+    if cfg.rate_phases.is_empty() {
+        return true;
+    }
+    cfg.rate_phases
+        .get(phase_index)
+        .map(|phase| phase.measured)
+        .unwrap_or(false)
+}
+
+fn measured_offered_ops(cfg: &DriverConfig) -> u64 {
+    let offered = if cfg.rate_phases.is_empty() {
+        cfg.rate_rps * cfg.duration.as_secs_f64()
+    } else {
+        cfg.rate_phases
+            .iter()
+            .filter(|phase| phase.measured)
+            .map(|phase| phase.rate_rps * phase.duration.as_secs_f64())
+            .sum()
+    };
+    offered.max(0.0).round() as u64
+}
+
+fn percentage(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        return 100.0;
+    }
+    100.0 * numerator as f64 / denominator as f64
+}
+
 fn cycles_to_ns(cycles: u64, tsc_khz: Option<u64>) -> u64 {
     let Some(tsc_khz) = tsc_khz.filter(|freq| *freq > 0) else {
         return 0;
@@ -1089,6 +1218,14 @@ fn percentile(sorted: &[u64], q: f64) -> u64 {
     }
     let idx = ((sorted.len() as f64 * q).ceil() as usize).saturating_sub(1);
     sorted[idx.min(sorted.len() - 1)]
+}
+
+fn loss_adjusted_percentile(sorted: &[u64], denominator: u64, q: f64) -> Option<u64> {
+    if denominator == 0 {
+        return Some(0);
+    }
+    let idx = ((denominator as f64 * q).ceil() as u64).saturating_sub(1);
+    sorted.get(idx as usize).copied()
 }
 
 fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), String> {
@@ -1125,7 +1262,43 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"duration_s\": {},", summary.duration_s)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"offered_ops\": {},", summary.offered_ops)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"scheduled_ops\": {},", summary.scheduled_ops)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"sent_ops\": {},", summary.sent_ops)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"total_ops\": {},", summary.total_ops)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"missed_schedule_ops\": {},",
+        summary.missed_schedule_ops
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"late_schedule_miss_ops\": {},",
+        summary.late_schedule_miss_ops
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"incomplete_ops\": {},", summary.incomplete_ops)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"schedule_adherence_pct\": {},",
+        summary.schedule_adherence_pct
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"completion_ratio_pct\": {},",
+        summary.completion_ratio_pct
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"goodput_pct\": {},", summary.goodput_pct)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(w, "  \"latency_valid\": {},", summary.latency_valid)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"throughput_ops_s\": {},", summary.throughput_ops_s)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
@@ -1145,6 +1318,18 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"p999_ns\": {},", summary.p999_ns)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"p99_loss_adjusted_ns\": {},",
+        optional_u64(summary.p99_loss_adjusted_ns)
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    writeln!(
+        w,
+        "  \"p999_loss_adjusted_ns\": {},",
+        optional_u64(summary.p999_loss_adjusted_ns)
+    )
+    .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"wire_p50_ns\": {},", summary.wire_p50_ns)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"wire_p95_ns\": {},", summary.wire_p95_ns)
@@ -1424,6 +1609,13 @@ mod tests {
     }
 
     #[test]
+    fn loss_adjusted_percentile_counts_missing_completions() {
+        assert_eq!(loss_adjusted_percentile(&[], 0, 0.99), Some(0));
+        assert_eq!(loss_adjusted_percentile(&[10, 20, 30], 5, 0.50), Some(30));
+        assert_eq!(loss_adjusted_percentile(&[10, 20, 30], 5, 0.99), None);
+    }
+
+    #[test]
     fn validates_pipeline_window_must_be_positive() {
         let cfg = DriverConfig {
             pipeline_window: 0,
@@ -1567,6 +1759,63 @@ mod tests {
         assert_eq!(summary.total_ops, 2);
         assert_eq!(summary.throughput_ops_s, 2.0);
         assert_eq!(summary.p99_ns, 200_000);
+    }
+
+    #[test]
+    fn summarize_marks_loss_adjusted_p99_invalid_when_offered_work_is_missing() {
+        let cfg = DriverConfig {
+            rate_phases: vec![RatePhase {
+                name: "measure".to_string(),
+                duration: Duration::from_secs(1),
+                rate_rps: 1000.0,
+                measured: true,
+            }],
+            ..DriverConfig::default()
+        };
+        let records: Vec<LatencyRecord> = (0..950)
+            .map(|idx| LatencyRecord {
+                request_id: idx + 1,
+                op: OperationKind::Get,
+                key_id: 7,
+                submit_ns: idx as u128 * 1_000_000,
+                wire_submit_ns: idx as u128 * 1_000_000,
+                complete_ns: idx as u128 * 1_000_000 + idx as u128 + 1,
+                rtt_ns: idx + 1,
+                pipeline_wait_ns: 0,
+                wire_rtt_ns: idx + 1,
+                server_rx_ready_tsc: 0,
+                server_recv_done_tsc: 0,
+                server_exec_start_tsc: 0,
+                server_exec_end_tsc: 0,
+                server_reply_start_tsc: 0,
+                server_rx_ready_to_reply_start_cycles: 0,
+                server_recv_to_reply_start_cycles: 0,
+                server_exec_cycles: 0,
+                status: Status::NoError,
+                bytes: 32,
+            })
+            .collect();
+
+        let summary = summarize_with_accounting(
+            &cfg,
+            &records,
+            Duration::from_secs(1),
+            RunAccountingSnapshot {
+                scheduled_ops: 950,
+                sent_ops: 950,
+                late_schedule_miss_ops: 0,
+            },
+        );
+
+        assert_eq!(summary.offered_ops, 1000);
+        assert_eq!(summary.sent_ops, 950);
+        assert_eq!(summary.total_ops, 950);
+        assert_eq!(summary.missed_schedule_ops, 50);
+        assert_eq!(summary.schedule_adherence_pct, 95.0);
+        assert_eq!(summary.goodput_pct, 95.0);
+        assert!(!summary.latency_valid);
+        assert!(summary.p99_ns > 0);
+        assert_eq!(summary.p99_loss_adjusted_ns, None);
     }
 
     #[test]

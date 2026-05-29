@@ -9,11 +9,12 @@ use std::time::Duration;
 use crate::attached_dir::{AttachedDirSpec, AttachedDirState, validate_attached_dirs};
 use crate::control::{ControlPlane, GuestStatusAction, VcpuState};
 use crate::host_tsc::{
-    HostTscCalibrationError, HostTscKHz, HostTscSource, calibrated_host_tsc_khz,
+    HostTscCalibrationError, HostTscKHz, HostTscSource, calibrated_host_tsc_khz, host_tsc_now,
 };
 use crate::kvm::{KvmContext, map_memory_region};
 use crate::loader::{ElfLoader, LoadedElf};
 use crate::memory::{MemoryRegion, finalize_binary_layout, setup_identity_page_tables};
+use crate::metrics::{StartupCreateTrace, StartupElfLoadTrace};
 use crate::net_backend::NetBackend;
 use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
@@ -375,6 +376,8 @@ pub struct Vm {
     net: Arc<Mutex<NetBackend>>,
     attached_dir: Arc<AttachedDirState>,
     tsc_offsets: Vec<i64>,
+    startup_create_trace: StartupCreateTrace,
+    last_elf_load_trace: StartupElfLoadTrace,
 }
 
 impl Vm {
@@ -522,6 +525,11 @@ impl Vm {
     where
         F: FnOnce() -> std::result::Result<HostTscKHz, HostTscCalibrationError>,
     {
+        let mut startup_create_trace = StartupCreateTrace {
+            started_tsc: host_tsc_now(),
+            ..StartupCreateTrace::default()
+        };
+
         if config.memory_size > MAX_SUPPORTED_MEMORY {
             return Err(Error::InvalidConfig(format!(
                 "memory_size {:#x} exceeds MAX_SUPPORTED_MEMORY {:#x} (1 GB)",
@@ -538,6 +546,7 @@ impl Vm {
         let layout =
             MemoryLayout::validate(config.num_vcpus, config.memory_size, VCPU_BOOT_STACK_SIZE)?;
         config.validate_dynamic_net_layout(stack_pd_boundary(config.memory_size))?;
+        startup_create_trace.after_validate_tsc = host_tsc_now();
 
         debug!(
             num_vcpus = config.num_vcpus,
@@ -553,6 +562,7 @@ impl Vm {
         );
 
         let kvm_ctx = KvmContext::new()?;
+        startup_create_trace.after_kvm_context_tsc = host_tsc_now();
 
         if config.num_vcpus > kvm_ctx.max_vcpus() {
             return Err(Error::InvalidConfig(format!(
@@ -563,10 +573,14 @@ impl Vm {
         }
 
         let vm_fd = kvm_ctx.create_vm()?;
+        startup_create_trace.after_create_vm_tsc = host_tsc_now();
 
         let mut memory = MemoryRegion::new(0, config.memory_size, 0)?;
+        startup_create_trace.after_memory_alloc_tsc = host_tsc_now();
         setup_identity_page_tables(&mut memory, config.memory_size)?;
+        startup_create_trace.after_identity_page_tables_tsc = host_tsc_now();
         Self::install_boot_gdt(&mut memory)?;
+        startup_create_trace.after_boot_gdt_tsc = host_tsc_now();
 
         Self::write_boot_metadata(
             &mut memory,
@@ -574,6 +588,7 @@ impl Vm {
             stack_pd_boundary(config.memory_size),
             STACK_TOP,
         )?;
+        startup_create_trace.after_boot_metadata_tsc = host_tsc_now();
 
         map_memory_region(
             &vm_fd,
@@ -582,10 +597,12 @@ impl Vm {
             memory.memory_size,
             memory.host_addr as u64,
         )?;
+        startup_create_trace.after_map_memory_tsc = host_tsc_now();
 
         // Get KVM-supported CPUID entries and set them on each vCPU so the guest
         // sees host-matching features (e.g. RDTSCP, constant_tsc).
         let supported_cpuid = kvm_ctx.kvm().get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        startup_create_trace.after_cpuid_tsc = host_tsc_now();
 
         let mut vcpus = Vec::with_capacity(config.num_vcpus);
         for i in 0..config.num_vcpus {
@@ -593,6 +610,7 @@ impl Vm {
             vcpu.vcpu_fd().set_cpuid2(&supported_cpuid)?;
             vcpus.push(vcpu);
         }
+        startup_create_trace.after_vcpu_setup_tsc = host_tsc_now();
 
         let mut tsc_offsets = Vec::with_capacity(config.num_vcpus);
         for (i, vcpu) in vcpus.iter().enumerate() {
@@ -604,19 +622,23 @@ impl Vm {
             tsc_offsets.push(tsc_offset);
             crate::metrics::init_metrics_block(&mut memory, i as u32, tsc_offset, host_tsc_khz)?;
         }
+        startup_create_trace.after_metrics_blocks_tsc = host_tsc_now();
 
         let control = ControlPlane::new(config.num_vcpus, memory.host_addr);
+        startup_create_trace.after_control_plane_tsc = host_tsc_now();
         let net = Arc::new(Mutex::new(NetBackend::new_with_config_and_vcpus(
             memory.host_addr,
             config.memory_size,
             config.net.clone(),
             config.num_vcpus,
         )));
+        startup_create_trace.after_net_backend_tsc = host_tsc_now();
         let attached_dir =
             AttachedDirState::new(&config.attached_dirs, memory.host_addr, config.memory_size)
                 .map_err(|e| {
                     Error::InvalidConfig(format!("failed to open attached directory: {e}"))
                 })?;
+        startup_create_trace.after_attached_dir_tsc = host_tsc_now();
 
         Ok(Self {
             _kvm_ctx: kvm_ctx,
@@ -628,6 +650,8 @@ impl Vm {
             net,
             attached_dir,
             tsc_offsets,
+            startup_create_trace,
+            last_elf_load_trace: StartupElfLoadTrace::default(),
         })
     }
 
@@ -679,14 +703,30 @@ impl Vm {
     }
 
     pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf> {
+        let mut trace = StartupElfLoadTrace {
+            started_tsc: host_tsc_now(),
+            ..StartupElfLoadTrace::default()
+        };
         let loaded = ElfLoader::load(
             elf_bytes,
             self.memory.as_mut_slice(),
             GUEST_CODE_START as usize,
         )?;
+        trace.after_elf_copy_tsc = host_tsc_now();
         self.finalize_layout(loaded.load_size as u64)?;
+        trace.after_finalize_layout_tsc = host_tsc_now();
         self.control.reinit_blocks();
+        trace.after_control_reinit_tsc = host_tsc_now();
+        self.last_elf_load_trace = trace;
         Ok(loaded)
+    }
+
+    pub fn startup_create_trace(&self) -> StartupCreateTrace {
+        self.startup_create_trace
+    }
+
+    pub fn last_elf_load_trace(&self) -> StartupElfLoadTrace {
+        self.last_elf_load_trace
     }
 
     pub fn setup_vcpus(&self, entry_point: u64) -> Result<()> {

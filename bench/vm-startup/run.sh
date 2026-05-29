@@ -67,7 +67,19 @@ collect_latency_from_metrics() {
     while [[ "${retries}" -gt 0 ]]; do
         response_json="$(${HF_CTL} --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>/dev/null)" || true
         if [[ -n "${response_json}" ]]; then
-            response_latency_ns="$(jq -r '.vcpus[0].boot_latency_ns // empty' <<< "${response_json}")"
+            response_latency_ns="$(jq -er '
+                def vcpu0: .vcpus[0];
+                def has_boot_complete:
+                    any(vcpu0.probes[]?; .probe_id == 5);
+                if ((vcpu0.boot_latency_ns // 0) > 0)
+                   and ((vcpu0.startup.raw_host_tsc.guest_admit // 0) > 0)
+                   and ((vcpu0.startup.boot_complete_host_ns // 0) > 0)
+                   and ((vcpu0.startup.durations_ns.guest_boot // 0) > 0)
+                   and has_boot_complete
+                then vcpu0.boot_latency_ns
+                else empty
+                end
+            ' <<< "${response_json}")" || true
             if [[ -n "${response_latency_ns}" && "${response_latency_ns}" != "0" ]]; then
                 printf -v "${__metrics_var}" '%s' "${response_json}"
                 printf -v "${__latency_var}" '%s' "${response_latency_ns}"

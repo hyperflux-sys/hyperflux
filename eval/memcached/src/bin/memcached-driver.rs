@@ -65,13 +65,23 @@ fn real_main() -> Result<(), String> {
     }
 
     let summary = run_workload(&cfg, None, None)?;
+    let p99_loss_adjusted = summary
+        .p99_loss_adjusted_ns
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "inf".to_string());
     println!(
-        "memcached-driver: backend={} profile={} ops={} throughput={:.2}ops/s p99={}ns wire_p99={}ns pipeline_wait_p99={}ns server_rx_ready_to_reply_start_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} server_rx_ready_timing_samples={} errors={}",
+        "memcached-driver: backend={} profile={} ops={} offered_ops={} sent_ops={} goodput={:.3}% schedule_adherence={:.3}% latency_valid={} throughput={:.2}ops/s p99={}ns p99_loss_adjusted={}ns wire_p99={}ns pipeline_wait_p99={}ns server_rx_ready_to_reply_start_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} server_rx_ready_timing_samples={} errors={}",
         summary.backend_label,
         summary.profile.as_str(),
         summary.total_ops,
+        summary.offered_ops,
+        summary.sent_ops,
+        summary.goodput_pct,
+        summary.schedule_adherence_pct,
+        summary.latency_valid,
         summary.throughput_ops_s,
         summary.p99_ns,
+        p99_loss_adjusted,
         summary.wire_p99_ns,
         summary.pipeline_wait_p99_ns,
         summary.server_rx_ready_to_reply_start_p99_ns,

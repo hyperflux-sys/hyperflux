@@ -121,9 +121,13 @@ impl Workload for MemcachedWorkload {
         )
         .map_err(WorkloadError::Other)?;
         eprintln!(
-            "[memcached] vm={} complete: ops={} throughput={:.2}ops/s p99={}ns errors={}",
+            "[memcached] vm={} complete: ops={} offered_ops={} goodput={:.3}% schedule_adherence={:.3}% latency_valid={} throughput={:.2}ops/s p99={}ns errors={}",
             ctx.scenario_vm_id,
             summary.total_ops,
+            summary.offered_ops,
+            summary.goodput_pct,
+            summary.schedule_adherence_pct,
+            summary.latency_valid,
             summary.throughput_ops_s,
             summary.p99_ns,
             summary.errors

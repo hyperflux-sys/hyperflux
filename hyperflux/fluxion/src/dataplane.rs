@@ -1822,6 +1822,7 @@ impl Dataplane {
                 return ApiResponse::error(format!("Failed to create VM: {e}"));
             }
         };
+        let create_after_reserve_tsc = host_tsc_now_fence();
         let allowed_core_list = Self::allowed_core_list(allowed_cores.as_ref());
 
         if let Some(shell) = self.warm_pool.acquire(config.memory_size, config.num_vcpus) {
@@ -1836,6 +1837,7 @@ impl Dataplane {
                     let create_finished_tsc = host_tsc_now_fence();
                     vm.record_startup_create_timestamps(
                         create_started_tsc,
+                        create_after_reserve_tsc,
                         create_finished_tsc,
                         StartupMode::Warm,
                         warm_pool_hit_tier,
@@ -1890,6 +1892,7 @@ impl Dataplane {
                 let create_finished_tsc = host_tsc_now_fence();
                 vm.record_startup_create_timestamps(
                     create_started_tsc,
+                    create_after_reserve_tsc,
                     create_finished_tsc,
                     StartupMode::Cold,
                     WarmPoolHitTier::None,
@@ -2636,17 +2639,87 @@ impl Dataplane {
                         "warm_watermark_bytes": startup.warm_watermark_bytes,
                         "raw_host_tsc": {
                             "create_started": startup.create_started_tsc,
+                            "create_after_reserve": startup.create_after_reserve_tsc,
                             "create_finished": startup.create_finished_tsc,
+                            "create_trace": {
+                                "started": startup.create_trace.started_tsc,
+                                "after_validate": startup.create_trace.after_validate_tsc,
+                                "after_kvm_context": startup.create_trace.after_kvm_context_tsc,
+                                "after_create_vm": startup.create_trace.after_create_vm_tsc,
+                                "after_memory_alloc": startup.create_trace.after_memory_alloc_tsc,
+                                "after_identity_page_tables": startup.create_trace.after_identity_page_tables_tsc,
+                                "after_boot_gdt": startup.create_trace.after_boot_gdt_tsc,
+                                "after_boot_metadata": startup.create_trace.after_boot_metadata_tsc,
+                                "after_map_memory": startup.create_trace.after_map_memory_tsc,
+                                "after_cpuid": startup.create_trace.after_cpuid_tsc,
+                                "after_vcpu_setup": startup.create_trace.after_vcpu_setup_tsc,
+                                "after_metrics_blocks": startup.create_trace.after_metrics_blocks_tsc,
+                                "after_control_plane": startup.create_trace.after_control_plane_tsc,
+                                "after_net_backend": startup.create_trace.after_net_backend_tsc,
+                                "after_attached_dir": startup.create_trace.after_attached_dir_tsc,
+                            },
                             "boot_started": startup.boot_started_tsc,
+                            "boot_after_fs_read": startup.boot_after_fs_read_tsc,
                             "boot_after_elf_load": startup.boot_after_elf_load_tsc,
+                            "elf_load_trace": {
+                                "started": startup.elf_load_trace.started_tsc,
+                                "after_elf_copy": startup.elf_load_trace.after_elf_copy_tsc,
+                                "after_finalize_layout": startup.elf_load_trace.after_finalize_layout_tsc,
+                                "after_control_reinit": startup.elf_load_trace.after_control_reinit_tsc,
+                            },
+                            "boot_after_setup_vcpus": startup.boot_after_setup_vcpus_tsc,
+                            "boot_after_control_setup": startup.boot_after_control_setup_tsc,
+                            "boot_after_thread_spawn": startup.boot_after_thread_spawn_tsc,
+                            "boot_after_tid_collect": startup.boot_after_tid_collect_tsc,
+                            "boot_after_thread_release": startup.boot_after_thread_release_tsc,
+                            "boot_after_spawn_return": startup.boot_after_spawn_return_tsc,
                             "guest_admit": startup.guest_admit_tsc,
                         },
                         "durations_ns": {
                             "create_active": startup.create_active_ns,
+                            "create_breakdown": {
+                                "reserve_cores": startup.create_reserve_cores_ns,
+                                "vm_validate": startup.create_vm_validate_ns,
+                                "kvm_context": startup.create_kvm_context_ns,
+                                "kvm_create_vm": startup.create_kvm_vm_ns,
+                                "memory_alloc": startup.create_memory_alloc_ns,
+                                "identity_page_tables": startup.create_identity_page_tables_ns,
+                                "boot_gdt": startup.create_boot_gdt_ns,
+                                "boot_metadata": startup.create_boot_metadata_ns,
+                                "map_memory": startup.create_map_memory_ns,
+                                "cpuid": startup.create_cpuid_ns,
+                                "vcpu_setup": startup.create_vcpu_setup_ns,
+                                "metrics_blocks": startup.create_metrics_blocks_ns,
+                                "control_plane": startup.create_control_plane_ns,
+                                "net_backend": startup.create_net_backend_ns,
+                                "attached_dir": startup.create_attached_dir_ns,
+                                "tail": startup.create_tail_ns,
+                            },
                             "boot_load_elf": startup.boot_load_elf_ns,
+                            "boot_load_elf_breakdown": {
+                                "read_elf": startup.boot_read_elf_ns,
+                                "elf_copy": startup.boot_elf_copy_ns,
+                                "elf_finalize_layout": startup.boot_elf_finalize_layout_ns,
+                                "elf_control_reinit": startup.boot_elf_control_reinit_ns,
+                                "tail": startup.boot_elf_tail_ns,
+                            },
                             "boot_host_post_elf": startup.boot_host_post_elf_ns,
+                            "boot_host_post_elf_breakdown": {
+                                "setup_vcpus": startup.boot_setup_vcpus_ns,
+                                "control_setup": startup.boot_control_setup_ns,
+                                "thread_spawn": startup.boot_thread_spawn_ns,
+                                "tid_collect": startup.boot_tid_collect_ns,
+                                "thread_release": startup.boot_thread_release_ns,
+                                "spawn_return": startup.boot_spawn_return_ns,
+                                "scheduler_admission": startup.boot_scheduler_admission_ns,
+                            },
                             "boot_host_prep": startup.boot_host_prep_ns,
                             "guest_boot": startup.guest_boot_ns,
+                            "page_setup": {
+                                "create_identity_page_tables": startup.create_identity_page_tables_ns,
+                                "boot_elf_finalize_layout": startup.boot_elf_finalize_layout_ns,
+                                "total": startup.page_setup_total_ns,
+                            },
                             "total": startup.total_latency_ns,
                         },
                         "boot_complete_host_ns": startup.boot_complete_host_ns,

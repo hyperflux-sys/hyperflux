@@ -721,6 +721,7 @@ impl ManagedVm {
     pub(crate) fn record_startup_create_timestamps(
         &mut self,
         create_started_tsc: u64,
+        create_after_reserve_tsc: u64,
         create_finished_tsc: u64,
         startup_mode: StartupMode,
         warm_pool_hit_tier: WarmPoolHitTier,
@@ -728,9 +729,19 @@ impl ManagedVm {
     ) {
         self.startup_timestamps = StartupHostTimestamps {
             create_started_tsc,
+            create_after_reserve_tsc,
             create_finished_tsc,
+            create_trace: self.vm.startup_create_trace(),
             boot_started_tsc: 0,
+            boot_after_fs_read_tsc: 0,
             boot_after_elf_load_tsc: 0,
+            elf_load_trace: Default::default(),
+            boot_after_setup_vcpus_tsc: 0,
+            boot_after_control_setup_tsc: 0,
+            boot_after_thread_spawn_tsc: 0,
+            boot_after_tid_collect_tsc: 0,
+            boot_after_thread_release_tsc: 0,
+            boot_after_spawn_return_tsc: 0,
             guest_admit_tsc: 0,
             startup_mode,
             warm_pool_hit_tier,
@@ -850,14 +861,17 @@ impl ManagedVm {
                 elf_path.display()
             ))
         })?;
+        self.startup_timestamps.boot_after_fs_read_tsc = host_tsc_now_fence();
 
         // Load ELF into VM memory
         let loaded = self.vm.load_elf(&elf_bytes)?;
         self.elf_path = Some(elf_path.to_string_lossy().into_owned());
+        self.startup_timestamps.elf_load_trace = self.vm.last_elf_load_trace();
         self.startup_timestamps.boot_after_elf_load_tsc = host_tsc_now_fence();
 
         // Setup vCPUs with the entry point
         self.vm.setup_vcpus(loaded.entry_point)?;
+        self.startup_timestamps.boot_after_setup_vcpus_tsc = host_tsc_now_fence();
 
         // Extract control plane for shared access.
         //
@@ -868,6 +882,7 @@ impl ManagedVm {
         let vm_control = std::mem::replace(&mut self.vm.control, ControlPlane::empty());
         self.control = Arc::new(vm_control);
         self.kflux = kflux;
+        self.startup_timestamps.boot_after_control_setup_tsc = host_tsc_now_fence();
 
         // Spawn vCPU threads. The cold kFlux path releases each thread toward
         // KFLUX_IOC_START before the first KVM_RUN; an early scheduler grant is
@@ -888,6 +903,7 @@ impl ManagedVm {
                 return Err(error);
             }
         };
+        self.startup_timestamps.boot_after_spawn_return_tsc = host_tsc_now_fence();
         self.startup_timestamps.guest_admit_tsc = guest_admit_tsc;
 
         if guest_admit_tsc == 0 {
@@ -1077,6 +1093,7 @@ impl ManagedVm {
 
             self.vcpu_handles.push(handle);
         }
+        self.startup_timestamps.boot_after_thread_spawn_tsc = host_tsc_now_fence();
 
         // ── Phase 1: collect TIDs (all threads are alive, blocked on barrier) ──
         drop(tid_tx);
@@ -1091,6 +1108,7 @@ impl ManagedVm {
                 self.vcpu_tids[vcpu_id] = tid;
             }
         }
+        self.startup_timestamps.boot_after_tid_collect_tsc = host_tsc_now_fence();
 
         debug!(
             vm_id = self.id,
@@ -1100,6 +1118,7 @@ impl ManagedVm {
 
         // ── Phase 2: release all vCPU threads to wait for scheduler admission ──
         barrier.wait();
+        self.startup_timestamps.boot_after_thread_release_tsc = host_tsc_now_fence();
 
         Ok(0)
     }

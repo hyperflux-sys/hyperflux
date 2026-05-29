@@ -33,12 +33,24 @@ FIELDNAMES = [
     "status",
     "lc_backend",
     "lc_throughput_ops_s",
+    "lc_offered_ops",
+    "lc_scheduled_ops",
+    "lc_sent_ops",
     "lc_total_ops",
+    "lc_missed_schedule_ops",
+    "lc_late_schedule_miss_ops",
+    "lc_incomplete_ops",
+    "lc_schedule_adherence_pct",
+    "lc_completion_ratio_pct",
+    "lc_goodput_pct",
+    "lc_latency_valid",
     "lc_errors",
     "lc_rtt_p50_us",
     "lc_rtt_p95_us",
     "lc_rtt_p99_us",
     "lc_rtt_p999_us",
+    "lc_rtt_p99_loss_adjusted_us",
+    "lc_rtt_p999_loss_adjusted_us",
     "lc_wire_p99_us",
     "lc_pipeline_wait_p99_us",
     "lc_rx_ready_to_reply_p99_us",
@@ -60,12 +72,23 @@ FIELDNAMES = [
 
 MEDIAN_NUMERIC_FIELDS = [
     "lc_throughput_ops_s",
+    "lc_offered_ops",
+    "lc_scheduled_ops",
+    "lc_sent_ops",
     "lc_total_ops",
+    "lc_missed_schedule_ops",
+    "lc_late_schedule_miss_ops",
+    "lc_incomplete_ops",
+    "lc_schedule_adherence_pct",
+    "lc_completion_ratio_pct",
+    "lc_goodput_pct",
     "lc_errors",
     "lc_rtt_p50_us",
     "lc_rtt_p95_us",
     "lc_rtt_p99_us",
     "lc_rtt_p999_us",
+    "lc_rtt_p99_loss_adjusted_us",
+    "lc_rtt_p999_loss_adjusted_us",
     "lc_wire_p99_us",
     "lc_pipeline_wait_p99_us",
     "lc_rx_ready_to_reply_p99_us",
@@ -89,6 +112,7 @@ MEDIAN_FIELDNAMES = [
     "ok_repetitions",
     "lc_backend",
     *MEDIAN_NUMERIC_FIELDS,
+    "lc_latency_valid",
     "be_backend",
     "colocation_verdict",
 ]
@@ -98,6 +122,15 @@ def ns_to_us(value: Any) -> str:
     if value is None:
         return ""
     return f"{float(value) / 1_000.0:.3f}"
+
+
+def optional_ns_to_us(doc: dict[str, Any], key: str) -> str:
+    if key not in doc:
+        return ""
+    value = doc.get(key)
+    if value is None:
+        return "inf"
+    return ns_to_us(value)
 
 
 def ns_to_ms(value: Any) -> str:
@@ -250,12 +283,28 @@ def row_for(
         "status": status,
         "lc_backend": str(mem.get("backend_label", "")) if mem else "",
         "lc_throughput_ops_s": number(mem.get("throughput_ops_s")) if mem else "",
+        "lc_offered_ops": number(mem.get("offered_ops")) if mem else "",
+        "lc_scheduled_ops": number(mem.get("scheduled_ops")) if mem else "",
+        "lc_sent_ops": number(mem.get("sent_ops")) if mem else "",
         "lc_total_ops": number(mem.get("total_ops")) if mem else "",
+        "lc_missed_schedule_ops": number(mem.get("missed_schedule_ops")) if mem else "",
+        "lc_late_schedule_miss_ops": number(mem.get("late_schedule_miss_ops")) if mem else "",
+        "lc_incomplete_ops": number(mem.get("incomplete_ops")) if mem else "",
+        "lc_schedule_adherence_pct": number(mem.get("schedule_adherence_pct")) if mem else "",
+        "lc_completion_ratio_pct": number(mem.get("completion_ratio_pct")) if mem else "",
+        "lc_goodput_pct": number(mem.get("goodput_pct")) if mem else "",
+        "lc_latency_valid": str(mem.get("latency_valid", "")).lower() if mem else "",
         "lc_errors": number(mem.get("errors")) if mem else "",
         "lc_rtt_p50_us": ns_to_us(mem.get("p50_ns")) if mem else "",
         "lc_rtt_p95_us": ns_to_us(mem.get("p95_ns")) if mem else "",
         "lc_rtt_p99_us": ns_to_us(mem.get("p99_ns")) if mem else "",
         "lc_rtt_p999_us": ns_to_us(mem.get("p999_ns")) if mem else "",
+        "lc_rtt_p99_loss_adjusted_us": optional_ns_to_us(mem, "p99_loss_adjusted_ns")
+        if mem
+        else "",
+        "lc_rtt_p999_loss_adjusted_us": optional_ns_to_us(mem, "p999_loss_adjusted_ns")
+        if mem
+        else "",
         "lc_wire_p99_us": ns_to_us(mem.get("wire_p99_ns")) if mem else "",
         "lc_pipeline_wait_p99_us": ns_to_us(mem.get("pipeline_wait_p99_ns")) if mem else "",
         "lc_rx_ready_to_reply_p99_us": ns_to_us(mem.get("server_rx_ready_to_reply_start_p99_ns"))
@@ -338,6 +387,9 @@ def median_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                     if (parsed := numeric_value(row.get(field, ""))) is not None
                 ]
                 out[field] = format_median(median(values)) if values else ""
+            out["lc_latency_valid"] = bool_summary(
+                row.get("lc_latency_valid", "") for row in ok_group
+            )
             output.append(out)
     return output
 
@@ -355,6 +407,17 @@ def verdict_summary(values: Any) -> str:
         return ""
     unique = sorted(set(nonempty))
     return unique[0] if len(unique) == 1 else "+".join(unique)
+
+
+def bool_summary(values: Any) -> str:
+    nonempty = [str(value).lower() for value in values if str(value)]
+    if not nonempty:
+        return ""
+    if all(value == "true" for value in nonempty):
+        return "true"
+    if all(value == "false" for value in nonempty):
+        return "false"
+    return "mixed"
 
 
 def main() -> int:

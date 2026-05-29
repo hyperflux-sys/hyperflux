@@ -56,11 +56,48 @@ impl WarmPoolHitTier {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupCreateTrace {
+    pub started_tsc: u64,
+    pub after_validate_tsc: u64,
+    pub after_kvm_context_tsc: u64,
+    pub after_create_vm_tsc: u64,
+    pub after_memory_alloc_tsc: u64,
+    pub after_identity_page_tables_tsc: u64,
+    pub after_boot_gdt_tsc: u64,
+    pub after_boot_metadata_tsc: u64,
+    pub after_map_memory_tsc: u64,
+    pub after_cpuid_tsc: u64,
+    pub after_vcpu_setup_tsc: u64,
+    pub after_metrics_blocks_tsc: u64,
+    pub after_control_plane_tsc: u64,
+    pub after_net_backend_tsc: u64,
+    pub after_attached_dir_tsc: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupElfLoadTrace {
+    pub started_tsc: u64,
+    pub after_elf_copy_tsc: u64,
+    pub after_finalize_layout_tsc: u64,
+    pub after_control_reinit_tsc: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StartupHostTimestamps {
     pub create_started_tsc: u64,
+    pub create_after_reserve_tsc: u64,
     pub create_finished_tsc: u64,
+    pub create_trace: StartupCreateTrace,
     pub boot_started_tsc: u64,
+    pub boot_after_fs_read_tsc: u64,
     pub boot_after_elf_load_tsc: u64,
+    pub elf_load_trace: StartupElfLoadTrace,
+    pub boot_after_setup_vcpus_tsc: u64,
+    pub boot_after_control_setup_tsc: u64,
+    pub boot_after_thread_spawn_tsc: u64,
+    pub boot_after_tid_collect_tsc: u64,
+    pub boot_after_thread_release_tsc: u64,
+    pub boot_after_spawn_return_tsc: u64,
     pub guest_admit_tsc: u64,
     pub startup_mode: StartupMode,
     pub warm_pool_hit_tier: WarmPoolHitTier,
@@ -71,7 +108,15 @@ pub struct StartupHostTimestamps {
 impl StartupHostTimestamps {
     pub fn clear_boot_timestamps(&mut self) {
         self.boot_started_tsc = 0;
+        self.boot_after_fs_read_tsc = 0;
         self.boot_after_elf_load_tsc = 0;
+        self.elf_load_trace = StartupElfLoadTrace::default();
+        self.boot_after_setup_vcpus_tsc = 0;
+        self.boot_after_control_setup_tsc = 0;
+        self.boot_after_thread_spawn_tsc = 0;
+        self.boot_after_tid_collect_tsc = 0;
+        self.boot_after_thread_release_tsc = 0;
+        self.boot_after_spawn_return_tsc = 0;
         self.guest_admit_tsc = 0;
     }
 }
@@ -84,15 +129,54 @@ pub struct StartupPhaseReport {
     pub requested_memory_bytes: u64,
     pub warm_watermark_bytes: u64,
     pub create_started_tsc: u64,
+    pub create_after_reserve_tsc: u64,
     pub create_finished_tsc: u64,
+    pub create_trace: StartupCreateTrace,
     pub boot_started_tsc: u64,
+    pub boot_after_fs_read_tsc: u64,
     pub boot_after_elf_load_tsc: u64,
+    pub elf_load_trace: StartupElfLoadTrace,
+    pub boot_after_setup_vcpus_tsc: u64,
+    pub boot_after_control_setup_tsc: u64,
+    pub boot_after_thread_spawn_tsc: u64,
+    pub boot_after_tid_collect_tsc: u64,
+    pub boot_after_thread_release_tsc: u64,
+    pub boot_after_spawn_return_tsc: u64,
     pub guest_admit_tsc: u64,
     pub create_active_ns: u64,
+    pub create_reserve_cores_ns: u64,
+    pub create_vm_validate_ns: u64,
+    pub create_kvm_context_ns: u64,
+    pub create_kvm_vm_ns: u64,
+    pub create_memory_alloc_ns: u64,
+    pub create_identity_page_tables_ns: u64,
+    pub create_boot_gdt_ns: u64,
+    pub create_boot_metadata_ns: u64,
+    pub create_map_memory_ns: u64,
+    pub create_cpuid_ns: u64,
+    pub create_vcpu_setup_ns: u64,
+    pub create_metrics_blocks_ns: u64,
+    pub create_control_plane_ns: u64,
+    pub create_net_backend_ns: u64,
+    pub create_attached_dir_ns: u64,
+    pub create_tail_ns: u64,
     pub boot_load_elf_ns: u64,
+    pub boot_read_elf_ns: u64,
+    pub boot_elf_copy_ns: u64,
+    pub boot_elf_finalize_layout_ns: u64,
+    pub boot_elf_control_reinit_ns: u64,
+    pub boot_elf_tail_ns: u64,
     pub boot_host_post_elf_ns: u64,
+    pub boot_setup_vcpus_ns: u64,
+    pub boot_control_setup_ns: u64,
+    pub boot_thread_spawn_ns: u64,
+    pub boot_tid_collect_ns: u64,
+    pub boot_thread_release_ns: u64,
+    pub boot_spawn_return_ns: u64,
+    pub boot_scheduler_admission_ns: u64,
     pub boot_host_prep_ns: u64,
     pub guest_boot_ns: u64,
+    pub page_setup_total_ns: u64,
     pub boot_complete_host_ns: u64,
     pub total_latency_ns: u64,
 }
@@ -308,13 +392,155 @@ fn build_startup_report(
         startup_host.create_finished_tsc,
         host_tsc_khz,
     );
+    let create_trace = startup_host.create_trace;
+    let create_reserve_cores_ns = tsc_span_to_ns(
+        startup_host.create_started_tsc,
+        startup_host.create_after_reserve_tsc,
+        host_tsc_khz,
+    );
+    let create_vm_validate_ns = tsc_span_to_ns(
+        create_trace.started_tsc,
+        create_trace.after_validate_tsc,
+        host_tsc_khz,
+    );
+    let create_kvm_context_ns = tsc_span_to_ns(
+        create_trace.after_validate_tsc,
+        create_trace.after_kvm_context_tsc,
+        host_tsc_khz,
+    );
+    let create_kvm_vm_ns = tsc_span_to_ns(
+        create_trace.after_kvm_context_tsc,
+        create_trace.after_create_vm_tsc,
+        host_tsc_khz,
+    );
+    let create_memory_alloc_ns = tsc_span_to_ns(
+        create_trace.after_create_vm_tsc,
+        create_trace.after_memory_alloc_tsc,
+        host_tsc_khz,
+    );
+    let create_identity_page_tables_ns = tsc_span_to_ns(
+        create_trace.after_memory_alloc_tsc,
+        create_trace.after_identity_page_tables_tsc,
+        host_tsc_khz,
+    );
+    let create_boot_gdt_ns = tsc_span_to_ns(
+        create_trace.after_identity_page_tables_tsc,
+        create_trace.after_boot_gdt_tsc,
+        host_tsc_khz,
+    );
+    let create_boot_metadata_ns = tsc_span_to_ns(
+        create_trace.after_boot_gdt_tsc,
+        create_trace.after_boot_metadata_tsc,
+        host_tsc_khz,
+    );
+    let create_map_memory_ns = tsc_span_to_ns(
+        create_trace.after_boot_metadata_tsc,
+        create_trace.after_map_memory_tsc,
+        host_tsc_khz,
+    );
+    let create_cpuid_ns = tsc_span_to_ns(
+        create_trace.after_map_memory_tsc,
+        create_trace.after_cpuid_tsc,
+        host_tsc_khz,
+    );
+    let create_vcpu_setup_ns = tsc_span_to_ns(
+        create_trace.after_cpuid_tsc,
+        create_trace.after_vcpu_setup_tsc,
+        host_tsc_khz,
+    );
+    let create_metrics_blocks_ns = tsc_span_to_ns(
+        create_trace.after_vcpu_setup_tsc,
+        create_trace.after_metrics_blocks_tsc,
+        host_tsc_khz,
+    );
+    let create_control_plane_ns = tsc_span_to_ns(
+        create_trace.after_metrics_blocks_tsc,
+        create_trace.after_control_plane_tsc,
+        host_tsc_khz,
+    );
+    let create_net_backend_ns = tsc_span_to_ns(
+        create_trace.after_control_plane_tsc,
+        create_trace.after_net_backend_tsc,
+        host_tsc_khz,
+    );
+    let create_attached_dir_ns = tsc_span_to_ns(
+        create_trace.after_net_backend_tsc,
+        create_trace.after_attached_dir_tsc,
+        host_tsc_khz,
+    );
+    let create_tail_ns = tsc_span_to_ns(
+        create_trace.after_attached_dir_tsc,
+        startup_host.create_finished_tsc,
+        host_tsc_khz,
+    );
     let boot_load_elf_ns = tsc_span_to_ns(
         startup_host.boot_started_tsc,
         startup_host.boot_after_elf_load_tsc,
         host_tsc_khz,
     );
+    let elf_load_trace = startup_host.elf_load_trace;
+    let boot_read_elf_ns = tsc_span_to_ns(
+        startup_host.boot_started_tsc,
+        startup_host.boot_after_fs_read_tsc,
+        host_tsc_khz,
+    );
+    let boot_elf_copy_ns = tsc_span_to_ns(
+        elf_load_trace.started_tsc,
+        elf_load_trace.after_elf_copy_tsc,
+        host_tsc_khz,
+    );
+    let boot_elf_finalize_layout_ns = tsc_span_to_ns(
+        elf_load_trace.after_elf_copy_tsc,
+        elf_load_trace.after_finalize_layout_tsc,
+        host_tsc_khz,
+    );
+    let boot_elf_control_reinit_ns = tsc_span_to_ns(
+        elf_load_trace.after_finalize_layout_tsc,
+        elf_load_trace.after_control_reinit_tsc,
+        host_tsc_khz,
+    );
+    let boot_elf_tail_ns = tsc_span_to_ns(
+        elf_load_trace.after_control_reinit_tsc,
+        startup_host.boot_after_elf_load_tsc,
+        host_tsc_khz,
+    );
     let boot_host_post_elf_ns = tsc_span_to_ns(
         startup_host.boot_after_elf_load_tsc,
+        startup_host.guest_admit_tsc,
+        host_tsc_khz,
+    );
+    let boot_setup_vcpus_ns = tsc_span_to_ns(
+        startup_host.boot_after_elf_load_tsc,
+        startup_host.boot_after_setup_vcpus_tsc,
+        host_tsc_khz,
+    );
+    let boot_control_setup_ns = tsc_span_to_ns(
+        startup_host.boot_after_setup_vcpus_tsc,
+        startup_host.boot_after_control_setup_tsc,
+        host_tsc_khz,
+    );
+    let boot_thread_spawn_ns = tsc_span_to_ns(
+        startup_host.boot_after_control_setup_tsc,
+        startup_host.boot_after_thread_spawn_tsc,
+        host_tsc_khz,
+    );
+    let boot_tid_collect_ns = tsc_span_to_ns(
+        startup_host.boot_after_thread_spawn_tsc,
+        startup_host.boot_after_tid_collect_tsc,
+        host_tsc_khz,
+    );
+    let boot_thread_release_ns = tsc_span_to_ns(
+        startup_host.boot_after_tid_collect_tsc,
+        startup_host.boot_after_thread_release_tsc,
+        host_tsc_khz,
+    );
+    let boot_spawn_return_ns = tsc_span_to_ns(
+        startup_host.boot_after_thread_release_tsc,
+        startup_host.boot_after_spawn_return_tsc,
+        host_tsc_khz,
+    );
+    let boot_scheduler_admission_ns = tsc_span_to_ns(
+        startup_host.boot_after_spawn_return_tsc,
         startup_host.guest_admit_tsc,
         host_tsc_khz,
     );
@@ -332,6 +558,8 @@ fn build_startup_report(
     let total_latency_ns = create_active_ns
         .saturating_add(boot_host_prep_ns)
         .saturating_add(guest_boot_ns);
+    let page_setup_total_ns =
+        create_identity_page_tables_ns.saturating_add(boot_elf_finalize_layout_ns);
 
     StartupPhaseReport {
         canonical_vcpu: vcpu_id == 0,
@@ -340,15 +568,54 @@ fn build_startup_report(
         requested_memory_bytes: startup_host.requested_memory_bytes,
         warm_watermark_bytes: startup_host.warm_watermark_bytes,
         create_started_tsc: startup_host.create_started_tsc,
+        create_after_reserve_tsc: startup_host.create_after_reserve_tsc,
         create_finished_tsc: startup_host.create_finished_tsc,
+        create_trace,
         boot_started_tsc: startup_host.boot_started_tsc,
+        boot_after_fs_read_tsc: startup_host.boot_after_fs_read_tsc,
         boot_after_elf_load_tsc: startup_host.boot_after_elf_load_tsc,
+        elf_load_trace,
+        boot_after_setup_vcpus_tsc: startup_host.boot_after_setup_vcpus_tsc,
+        boot_after_control_setup_tsc: startup_host.boot_after_control_setup_tsc,
+        boot_after_thread_spawn_tsc: startup_host.boot_after_thread_spawn_tsc,
+        boot_after_tid_collect_tsc: startup_host.boot_after_tid_collect_tsc,
+        boot_after_thread_release_tsc: startup_host.boot_after_thread_release_tsc,
+        boot_after_spawn_return_tsc: startup_host.boot_after_spawn_return_tsc,
         guest_admit_tsc: startup_host.guest_admit_tsc,
         create_active_ns,
+        create_reserve_cores_ns,
+        create_vm_validate_ns,
+        create_kvm_context_ns,
+        create_kvm_vm_ns,
+        create_memory_alloc_ns,
+        create_identity_page_tables_ns,
+        create_boot_gdt_ns,
+        create_boot_metadata_ns,
+        create_map_memory_ns,
+        create_cpuid_ns,
+        create_vcpu_setup_ns,
+        create_metrics_blocks_ns,
+        create_control_plane_ns,
+        create_net_backend_ns,
+        create_attached_dir_ns,
+        create_tail_ns,
         boot_load_elf_ns,
+        boot_read_elf_ns,
+        boot_elf_copy_ns,
+        boot_elf_finalize_layout_ns,
+        boot_elf_control_reinit_ns,
+        boot_elf_tail_ns,
         boot_host_post_elf_ns,
+        boot_setup_vcpus_ns,
+        boot_control_setup_ns,
+        boot_thread_spawn_ns,
+        boot_tid_collect_ns,
+        boot_thread_release_ns,
+        boot_spawn_return_ns,
+        boot_scheduler_admission_ns,
         boot_host_prep_ns,
         guest_boot_ns,
+        page_setup_total_ns,
         boot_complete_host_ns,
         total_latency_ns,
     }
@@ -569,6 +836,7 @@ mod tests {
             warm_pool_hit_tier: WarmPoolHitTier::Tier1ExactOrOver,
             warm_watermark_bytes: 32 * 1024 * 1024,
             requested_memory_bytes: 32 * 1024 * 1024,
+            ..StartupHostTimestamps::default()
         };
 
         let collected = collect_metrics_with_startup(&memory, 0, 3_200_000, Some(&startup))
