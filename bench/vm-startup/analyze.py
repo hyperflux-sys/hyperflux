@@ -66,6 +66,29 @@ HOST_POST_ELF_BREAKDOWN = [
     ("scheduler_admission", "scheduler_admission"),
 ]
 
+SCHEDULER_ADMISSION_BREAKDOWN = [
+    ("spawn_return_to_first_slow_pass", "spawn_return_to_first_slow_pass"),
+    ("first_slow_pass_to_metrics", "first_slow_pass_to_metrics"),
+    ("metrics_to_after_plan", "metrics_to_after_plan"),
+    ("after_plan_to_first_wake_attempt", "after_plan_to_first_wake_attempt"),
+    ("first_wake_attempt_to_waiter_ready", "first_wake_attempt_to_waiter_ready"),
+    ("waiter_ready_to_successful_wake", "waiter_ready_to_successful_wake"),
+    ("successful_wake_to_admit", "successful_wake_to_admit"),
+]
+
+SCHEDULER_ADMISSION_THREAD_MARKERS = [
+    ("spawn_return_to_vcpu_waiter_ready", "spawn_return_to_vcpu_waiter_ready"),
+    ("spawn_return_to_kflux_start_enter", "spawn_return_to_kflux_start_enter"),
+]
+
+SCHEDULER_THREAD_READINESS_PATH = [
+    ("spawn_return_to_vcpu_after_barrier", "spawn_return_to_vcpu_after_barrier"),
+    ("thread_release_to_vcpu_after_barrier", "thread_release_to_vcpu_after_barrier"),
+    ("vcpu_after_barrier_to_waiter_ready", "vcpu_after_barrier_to_waiter_ready"),
+    ("vcpu_waiter_ready_to_kflux_start_enter", "vcpu_waiter_ready_to_kflux_start_enter"),
+    ("vcpu_waiter_ready_to_dataplane_observed", "vcpu_waiter_ready_to_dataplane_observed"),
+]
+
 PAGE_SETUP = [
     ("create_identity_page_tables", "create_identity_page_tables"),
     ("boot_elf_finalize_layout", "boot_elf_finalize_layout"),
@@ -269,6 +292,39 @@ def print_table(title: str, rows: list[tuple[str, dict[str, float], float | None
         )
 
 
+def format_count(value: float) -> str:
+    if math.isnan(value):
+        return "nan"
+    if abs(value - round(value)) < 0.001:
+        return str(int(round(value)))
+    return f"{value:.1f}"
+
+
+def print_count_table(title: str, rows: list[tuple[str, dict[str, float]]]) -> None:
+    print(f"\n## {title}")
+    print("| item | n | min | p50 | p95 | p99 | max | mean | mean 95% CI |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for name, stats in rows:
+        ci = stats["mean_ci95_half_width"]
+        print(
+            "| "
+            + " | ".join(
+                [
+                    name,
+                    str(int(stats["n"])),
+                    format_count(stats["min"]),
+                    format_count(stats["p50"]),
+                    format_count(stats["p95"]),
+                    format_count(stats["p99"]),
+                    format_count(stats["max"]),
+                    format_count(stats["mean"]),
+                    f"+/- {format_count(ci)}",
+                ]
+            )
+            + " |"
+        )
+
+
 def collect_nested(
     samples: list[dict[str, Any]], section: str, keys: list[tuple[str, str]]
 ) -> dict[str, list[int]]:
@@ -279,6 +335,77 @@ def collect_nested(
         for key, _ in keys:
             if key in nested:
                 values[key].append(int(nested[key]))
+    return values
+
+
+def collect_scheduler_trace_counts(samples: list[dict[str, Any]]) -> dict[str, list[int]]:
+    values: dict[str, list[int]] = {
+        "wake_attempts": [],
+        "waiter_not_ready_deferrals": [],
+        "decisions_seen": [],
+    }
+    for sample in samples:
+        trace = (
+            sample["vcpus"][0]
+            .get("startup", {})
+            .get("raw_host_tsc", {})
+            .get("scheduler_admission_trace", {})
+        )
+        for key in values:
+            if key in trace:
+                values[key].append(int(trace[key]))
+    return values
+
+
+def collect_scheduler_thread_readiness_path(samples: list[dict[str, Any]]) -> dict[str, list[int]]:
+    values: dict[str, list[int]] = {key: [] for key, _ in SCHEDULER_THREAD_READINESS_PATH}
+    for sample in samples:
+        startup = sample["vcpus"][0].get("startup", {})
+        durations = startup.get("durations_ns") or {}
+        raw_host = startup.get("raw_host_tsc") or {}
+        trace = raw_host.get("scheduler_admission_trace") or {}
+
+        post_elf_ns = int(durations.get("boot_host_post_elf") or 0)
+        post_elf_cycles = int(raw_host.get("guest_admit") or 0) - int(
+            raw_host.get("boot_after_elf_load") or 0
+        )
+        if post_elf_ns <= 0 or post_elf_cycles <= 0:
+            continue
+        ns_per_cycle = post_elf_ns / post_elf_cycles
+
+        def span(start: int, end: int) -> int | None:
+            if start <= 0 or end <= 0:
+                return None
+            return int(round(max(0, end - start) * ns_per_cycle))
+
+        boot_after_spawn_return = int(raw_host.get("boot_after_spawn_return") or 0)
+        boot_after_thread_release = int(raw_host.get("boot_after_thread_release") or 0)
+        vcpu_after_barrier = int(trace.get("vcpu_after_barrier") or 0)
+        vcpu_waiter_ready = int(trace.get("vcpu_waiter_ready") or 0)
+        vcpu_kflux_start_enter = int(trace.get("vcpu_kflux_start_enter") or 0)
+        waiter_ready_observed = int(trace.get("waiter_ready_observed") or 0)
+
+        spans = {
+            "spawn_return_to_vcpu_after_barrier": span(
+                boot_after_spawn_return, vcpu_after_barrier
+            ),
+            "thread_release_to_vcpu_after_barrier": span(
+                boot_after_thread_release, vcpu_after_barrier
+            ),
+            "vcpu_after_barrier_to_waiter_ready": span(
+                vcpu_after_barrier, vcpu_waiter_ready
+            ),
+            "vcpu_waiter_ready_to_kflux_start_enter": span(
+                vcpu_waiter_ready, vcpu_kflux_start_enter
+            ),
+            "vcpu_waiter_ready_to_dataplane_observed": span(
+                vcpu_waiter_ready, waiter_ready_observed
+            ),
+        }
+        for key, value in spans.items():
+            if value is not None:
+                values[key].append(value)
+
     return values
 
 
@@ -346,6 +473,14 @@ def main() -> None:
     post_elf_values = collect_nested(
         samples, "boot_host_post_elf_breakdown", HOST_POST_ELF_BREAKDOWN
     )
+    sched_values = collect_nested(
+        samples, "scheduler_admission_breakdown", SCHEDULER_ADMISSION_BREAKDOWN
+    )
+    sched_thread_values = collect_nested(
+        samples, "scheduler_admission_breakdown", SCHEDULER_ADMISSION_THREAD_MARKERS
+    )
+    sched_thread_readiness_values = collect_scheduler_thread_readiness_path(samples)
+    sched_trace_counts = collect_scheduler_trace_counts(samples)
     page_values = collect_nested(samples, "page_setup", PAGE_SETUP)
 
     create_rows = rows_for_nested(
@@ -358,6 +493,22 @@ def main() -> None:
         post_elf_values,
         HOST_POST_ELF_BREAKDOWN,
         statistics.fmean(phase_values["boot_host_post_elf"]),
+    )
+    scheduler_admission_mean = statistics.fmean(post_elf_values["scheduler_admission"])
+    sched_rows = rows_for_nested(
+        sched_values,
+        SCHEDULER_ADMISSION_BREAKDOWN,
+        scheduler_admission_mean,
+    )
+    sched_thread_rows = rows_for_nested(
+        sched_thread_values,
+        SCHEDULER_ADMISSION_THREAD_MARKERS,
+        scheduler_admission_mean,
+    )
+    sched_thread_readiness_rows = rows_for_nested(
+        sched_thread_readiness_values,
+        SCHEDULER_THREAD_READINESS_PATH,
+        scheduler_admission_mean,
     )
     page_rows = rows_for_nested(page_values, PAGE_SETUP, total_mean)
 
@@ -387,6 +538,24 @@ def main() -> None:
         print_table("ELF Load Breakdown (Share of ELF Load)", boot_load_rows)
     if post_elf_rows:
         print_table("Host Post-ELF Breakdown (Share of Host Post-ELF)", post_elf_rows)
+    if sched_rows:
+        print_table("Scheduler Admission Breakdown (Share of Scheduler Admission)", sched_rows)
+    if sched_thread_rows:
+        print_table("Scheduler Admission Thread Markers (Non-additive)", sched_thread_rows)
+    if sched_thread_readiness_rows:
+        print_table(
+            "Scheduler Admission Thread Readiness Path (Raw TSC Derived)",
+            sched_thread_readiness_rows,
+        )
+    if sched_trace_counts.get("wake_attempts"):
+        count_rows = []
+        for key, label in [
+            ("wake_attempts", "wake_attempts"),
+            ("waiter_not_ready_deferrals", "waiter_not_ready_deferrals"),
+            ("decisions_seen", "decisions_seen"),
+        ]:
+            count_rows.append((label, summary([float(v) for v in sched_trace_counts[key]])))
+        print_count_table("Scheduler Admission Event Counts", count_rows)
     if page_rows:
         print_table("Page Setup Breakdown (Share of Total)", page_rows)
     print_table("Guest Boot Probe Decomposition", guest_rows)
@@ -424,6 +593,22 @@ def main() -> None:
             "host_post_elf_breakdown": {
                 label: {"stats": stats, "share": share}
                 for label, stats, share in post_elf_rows
+            },
+            "scheduler_admission_breakdown": {
+                label: {"stats": stats, "share": share}
+                for label, stats, share in sched_rows
+            },
+            "scheduler_admission_thread_markers": {
+                label: {"stats": stats, "share": share}
+                for label, stats, share in sched_thread_rows
+            },
+            "scheduler_admission_thread_readiness_path": {
+                label: {"stats": stats, "share": share}
+                for label, stats, share in sched_thread_readiness_rows
+            },
+            "scheduler_admission_counts": {
+                key: summary([float(v) for v in values])
+                for key, values in sched_trace_counts.items()
             },
             "page_setup": {
                 label: {"stats": stats, "share": share}

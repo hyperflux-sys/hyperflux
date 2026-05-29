@@ -754,6 +754,18 @@ fn vcpu_state_profile_label(state: VcpuState) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StartupAdmissionCheckpoint {
+    FirstSlowPass,
+    AfterRuntimeDeadlineWakes,
+    AfterCleanup,
+    MetricsCollected,
+    AfterRebuildPool,
+    AfterFastRewake,
+    BeforePlan,
+    AfterPlan,
+}
+
 const PACKET_FAST_REWAKE_WINDOW_US: u64 = 50;
 const DEFAULT_PACKET_RESIDENCY_HOLD_US: u64 = 5_000;
 const PACKET_ACTIVE_STALE_PREEMPT_THRESHOLD_NS: u64 = 50_000;
@@ -1321,6 +1333,61 @@ impl Dataplane {
         self.run_loop();
     }
 
+    fn record_startup_admission_checkpoint(
+        &mut self,
+        checkpoint: StartupAdmissionCheckpoint,
+        tsc: u64,
+    ) {
+        for vm in &mut self.vms {
+            if vm.status != VmStatus::BootPending {
+                continue;
+            }
+            let trace = vm.startup_admission_trace_mut();
+            match checkpoint {
+                StartupAdmissionCheckpoint::FirstSlowPass => {
+                    if trace.first_slow_pass_tsc == 0 {
+                        trace.first_slow_pass_tsc = tsc;
+                    }
+                }
+                StartupAdmissionCheckpoint::AfterRuntimeDeadlineWakes => {
+                    if trace.after_runtime_deadline_wakes_tsc == 0 {
+                        trace.after_runtime_deadline_wakes_tsc = tsc;
+                    }
+                }
+                StartupAdmissionCheckpoint::AfterCleanup => {
+                    if trace.after_cleanup_tsc == 0 {
+                        trace.after_cleanup_tsc = tsc;
+                    }
+                }
+                StartupAdmissionCheckpoint::MetricsCollected => {
+                    if trace.metrics_collected_tsc == 0 {
+                        trace.metrics_collected_tsc = tsc;
+                    }
+                }
+                StartupAdmissionCheckpoint::AfterRebuildPool => {
+                    if trace.after_rebuild_pool_tsc == 0 {
+                        trace.after_rebuild_pool_tsc = tsc;
+                    }
+                }
+                StartupAdmissionCheckpoint::AfterFastRewake => {
+                    if trace.after_fast_rewake_tsc == 0 {
+                        trace.after_fast_rewake_tsc = tsc;
+                    }
+                }
+                StartupAdmissionCheckpoint::BeforePlan => {
+                    if trace.before_plan_tsc == 0 {
+                        trace.before_plan_tsc = tsc;
+                    }
+                }
+                StartupAdmissionCheckpoint::AfterPlan => {
+                    if trace.after_plan_tsc == 0 {
+                        trace.after_plan_tsc = tsc;
+                    }
+                }
+            }
+        }
+    }
+
     fn run_loop(&mut self) {
         info!(
             dp_core = self.dp_core,
@@ -1389,19 +1456,35 @@ impl Dataplane {
                 first_iter = false;
                 last_slow_pass_tsc = cur_tsc;
                 self.slow_pass_executions = self.slow_pass_executions.wrapping_add(1);
+                self.record_startup_admission_checkpoint(
+                    StartupAdmissionCheckpoint::FirstSlowPass,
+                    host_tsc_now_fence(),
+                );
 
                 // proc_timer_run analog (Caladan: sched.c:792). Generation-
                 // tracked dedup in `process_runtime_deadline_wakes` tolerates
                 // coarse polling; guests are packet-I/O bound with no sub-10µs
                 // deadline requirement, so slow-pass placement is safe.
                 self.process_runtime_deadline_wakes();
+                self.record_startup_admission_checkpoint(
+                    StartupAdmissionCheckpoint::AfterRuntimeDeadlineWakes,
+                    host_tsc_now_fence(),
+                );
 
                 // Housekeeping that does not need every-iter cadence.
                 self.cleanup_stopped_vms();
                 self.retry_pending_donor_restores();
+                self.record_startup_admission_checkpoint(
+                    StartupAdmissionCheckpoint::AfterCleanup,
+                    host_tsc_now_fence(),
+                );
 
                 // sched_measure_delay analog (Caladan: sched.c:795-798).
                 let metrics = self.collect_metrics();
+                self.record_startup_admission_checkpoint(
+                    StartupAdmissionCheckpoint::MetricsCollected,
+                    host_tsc_now_fence(),
+                );
                 self.emit_allocation_snapshots_if_due(&metrics);
                 self.emit_tpch_alloc_profile_if_due(&metrics);
 
@@ -1417,12 +1500,20 @@ impl Dataplane {
                     // Caladan's `ias_idle_cores` bitmap maintenance
                     // (`deps/caladan/iokernel/ias.c:20`, sched.c).
                     self.rebuild_free_core_pool();
+                    self.record_startup_admission_checkpoint(
+                        StartupAdmissionCheckpoint::AfterRebuildPool,
+                        host_tsc_now_fence(),
+                    );
                     // Caladan detects I/O for idle runtimes outside the slow
                     // metric branch (`sched.c:799-806`). The metrics-free
                     // Packet path above handles the same sparse-tenant fast
                     // rewake; this slow-pass path keeps metric-only parked
                     // executor repair and counter coverage.
                     self.try_fast_rewake_packet_io(&metrics);
+                    self.record_startup_admission_checkpoint(
+                        StartupAdmissionCheckpoint::AfterFastRewake,
+                        host_tsc_now_fence(),
+                    );
 
                     // Priority 2: Normal reallocation policy. Thread the
                     // per-VM `reserved_cores` bitmaps through so the
@@ -1430,6 +1521,10 @@ impl Dataplane {
                     // can bias free-pool cores back to the VMs that reserved
                     // them — mirroring Caladan's `has_resv * NCPU * 4`
                     // dominant term at `ias.c:506`.
+                    self.record_startup_admission_checkpoint(
+                        StartupAdmissionCheckpoint::BeforePlan,
+                        host_tsc_now_fence(),
+                    );
                     let reserved_by_vm: HashMap<usize, &FixedBitSet> = self
                         .vms
                         .iter()
@@ -1445,6 +1540,10 @@ impl Dataplane {
                         &metrics,
                         &reserved_by_vm,
                         &allowed_by_vm,
+                    );
+                    self.record_startup_admission_checkpoint(
+                        StartupAdmissionCheckpoint::AfterPlan,
+                        host_tsc_now_fence(),
                     );
 
                     for decision in &decisions {
@@ -1689,7 +1788,63 @@ impl Dataplane {
     }
 
     fn candidate_cores_for_allowed(&self, allowed_cores: Option<&FixedBitSet>) -> Vec<usize> {
-        self.vm_cores
+        Self::placement_cores_for_allowed(&self.vm_cores, allowed_cores)
+    }
+
+    fn startup_affinity_cores_for_vm(&self, vm_idx: usize) -> Vec<usize> {
+        let eligible = self.candidate_cores_for_allowed(self.vms[vm_idx].allowed_cores.as_ref());
+        let now = std::time::Instant::now();
+        let free_cores: HashSet<usize> = eligible
+            .iter()
+            .copied()
+            .filter(|core| {
+                self.fast_rewake_core_available(vm_idx, *core, now)
+                    && !self.packet_core_reserved_by_lease(*core, now)
+            })
+            .collect();
+
+        Self::select_startup_affinity_cores(
+            &eligible,
+            &self.vms[vm_idx].reserved_cores,
+            &free_cores,
+        )
+    }
+
+    fn select_startup_affinity_cores(
+        eligible_cores: &[usize],
+        reserved_cores: &FixedBitSet,
+        free_cores: &HashSet<usize>,
+    ) -> Vec<usize> {
+        let free_reserved: Vec<usize> = eligible_cores
+            .iter()
+            .copied()
+            .filter(|core| {
+                free_cores.contains(core)
+                    && *core < reserved_cores.len()
+                    && reserved_cores.contains(*core)
+            })
+            .collect();
+        if !free_reserved.is_empty() {
+            return free_reserved;
+        }
+
+        let free_eligible: Vec<usize> = eligible_cores
+            .iter()
+            .copied()
+            .filter(|core| free_cores.contains(core))
+            .collect();
+        if !free_eligible.is_empty() {
+            return free_eligible;
+        }
+
+        eligible_cores.to_vec()
+    }
+
+    fn placement_cores_for_allowed(
+        vm_cores: &[usize],
+        allowed_cores: Option<&FixedBitSet>,
+    ) -> Vec<usize> {
+        vm_cores
             .iter()
             .copied()
             .filter(|core| {
@@ -2189,10 +2344,15 @@ impl Dataplane {
             reserved_bits = self.vms[vm_idx].reserved_cores.count_ones(..),
             "Booting VM with scheduler-owned admission"
         );
+        let startup_affinity_cores = self.startup_affinity_cores_for_vm(vm_idx);
 
         // Boot with zero active cores. vCPU threads are armed, but first guest
         // execution is admitted later by the normal scheduler via wake_vcpu().
-        if let Err(e) = self.vms[vm_idx].boot(path, self.kflux.clone()) {
+        if let Err(e) = self.vms[vm_idx].boot_with_startup_affinity(
+            path,
+            self.kflux.clone(),
+            &startup_affinity_cores,
+        ) {
             error!(vm_id, error = %e, "Failed to boot VM");
             return ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"));
         }
@@ -2631,6 +2791,42 @@ impl Dataplane {
                     })
                     .collect();
                 let startup = cm.startup.as_ref().map(|startup| {
+                    let admission_trace = startup.scheduler_admission_trace;
+                    let scheduler_admission_trace = serde_json::json!({
+                        "vcpu_after_barrier": admission_trace.vcpu_after_barrier_tsc,
+                        "vcpu_waiter_ready": admission_trace.vcpu_waiter_ready_tsc,
+                        "vcpu_kflux_start_enter": admission_trace.vcpu_kflux_start_enter_tsc,
+                        "first_slow_pass": admission_trace.first_slow_pass_tsc,
+                        "after_runtime_deadline_wakes": admission_trace.after_runtime_deadline_wakes_tsc,
+                        "after_cleanup": admission_trace.after_cleanup_tsc,
+                        "metrics_collected": admission_trace.metrics_collected_tsc,
+                        "after_rebuild_pool": admission_trace.after_rebuild_pool_tsc,
+                        "after_fast_rewake": admission_trace.after_fast_rewake_tsc,
+                        "before_plan": admission_trace.before_plan_tsc,
+                        "after_plan": admission_trace.after_plan_tsc,
+                        "first_wake_attempt": admission_trace.first_wake_attempt_tsc,
+                        "first_waiter_not_ready": admission_trace.first_waiter_not_ready_tsc,
+                        "last_waiter_not_ready": admission_trace.last_waiter_not_ready_tsc,
+                        "waiter_ready_observed": admission_trace.waiter_ready_observed_tsc,
+                        "successful_wake_enter": admission_trace.successful_wake_enter_tsc,
+                        "after_stage_wake": admission_trace.after_stage_wake_tsc,
+                        "after_actuate_wake": admission_trace.after_actuate_wake_tsc,
+                        "admitted": admission_trace.admitted_tsc,
+                        "wake_attempts": admission_trace.wake_attempts,
+                        "waiter_not_ready_deferrals": admission_trace.waiter_not_ready_deferrals,
+                        "decisions_seen": admission_trace.decisions_seen,
+                    });
+                    let scheduler_admission_breakdown = serde_json::json!({
+                        "spawn_return_to_first_slow_pass": startup.sched_spawn_return_to_first_slow_pass_ns,
+                        "first_slow_pass_to_metrics": startup.sched_first_slow_pass_to_metrics_ns,
+                        "metrics_to_after_plan": startup.sched_metrics_to_after_plan_ns,
+                        "after_plan_to_first_wake_attempt": startup.sched_after_plan_to_first_wake_attempt_ns,
+                        "first_wake_attempt_to_waiter_ready": startup.sched_first_wake_attempt_to_waiter_ready_ns,
+                        "waiter_ready_to_successful_wake": startup.sched_waiter_ready_to_successful_wake_ns,
+                        "successful_wake_to_admit": startup.sched_successful_wake_to_admit_ns,
+                        "spawn_return_to_vcpu_waiter_ready": startup.sched_spawn_return_to_vcpu_waiter_ready_ns,
+                        "spawn_return_to_kflux_start_enter": startup.sched_spawn_return_to_kflux_start_enter_ns,
+                    });
                     serde_json::json!({
                         "canonical_vcpu": startup.canonical_vcpu,
                         "startup_mode": startup.startup_mode.as_str(),
@@ -2674,6 +2870,7 @@ impl Dataplane {
                             "boot_after_thread_release": startup.boot_after_thread_release_tsc,
                             "boot_after_spawn_return": startup.boot_after_spawn_return_tsc,
                             "guest_admit": startup.guest_admit_tsc,
+                            "scheduler_admission_trace": scheduler_admission_trace,
                         },
                         "durations_ns": {
                             "create_active": startup.create_active_ns,
@@ -2713,6 +2910,7 @@ impl Dataplane {
                                 "spawn_return": startup.boot_spawn_return_ns,
                                 "scheduler_admission": startup.boot_scheduler_admission_ns,
                             },
+                            "scheduler_admission_breakdown": scheduler_admission_breakdown,
                             "boot_host_prep": startup.boot_host_prep_ns,
                             "guest_boot": startup.guest_boot_ns,
                             "page_setup": {
@@ -5123,6 +5321,12 @@ impl Dataplane {
             return;
         }
 
+        if self.vms[recipient_idx].status == VmStatus::BootPending {
+            self.vms[recipient_idx].refresh_startup_admission_thread_profile();
+            let trace = self.vms[recipient_idx].startup_admission_trace_mut();
+            trace.decisions_seen = trace.decisions_seen.saturating_add(1);
+        }
+
         if self.tpch_wake_profile_enabled {
             info!(
                 target: "tpch_profile",
@@ -5245,6 +5449,11 @@ impl Dataplane {
                 "skipping stale reallocation decision outside recipient allowed_cores"
             );
             return;
+        }
+        if self.vms[recipient_idx].status == VmStatus::BootPending {
+            self.vms[recipient_idx].refresh_startup_admission_thread_profile();
+            let trace = self.vms[recipient_idx].startup_admission_trace_mut();
+            trace.decisions_seen = trace.decisions_seen.saturating_add(1);
         }
 
         if self.uses_kflux_path()
@@ -6481,6 +6690,17 @@ impl Dataplane {
             return false;
         }
 
+        let startup_admission = self.vms[vm_idx].status == VmStatus::BootPending;
+        if startup_admission {
+            self.vms[vm_idx].refresh_startup_admission_thread_profile();
+            let attempt_tsc = host_tsc_now_fence();
+            let trace = self.vms[vm_idx].startup_admission_trace_mut();
+            trace.wake_attempts = trace.wake_attempts.saturating_add(1);
+            if trace.first_wake_attempt_tsc == 0 {
+                trace.first_wake_attempt_tsc = attempt_tsc;
+            }
+        }
+
         if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
             debug!(
                 vm_id = self.vms[vm_idx].id,
@@ -6491,28 +6711,66 @@ impl Dataplane {
             return false;
         }
 
-        if self.uses_kflux_path()
-            && self.vcpu_has_wakeable_state(vm_idx, vcpu_id)
-            && !self.vms[vm_idx].kflux_waiter_ready(vcpu_id)
-        {
-            self.kflux_waiter_not_ready_deferrals =
-                self.kflux_waiter_not_ready_deferrals.saturating_add(1);
-            debug!(
-                vm_id = self.vms[vm_idx].id,
-                vcpu_id,
-                core_id,
-                state = ?self.vms[vm_idx].control.vcpu_state(vcpu_id),
-                "kFlux wake deferred until target host thread enters waiter"
-            );
-            return false;
+        if self.uses_kflux_path() && self.vcpu_has_wakeable_state(vm_idx, vcpu_id) {
+            let waiter_ready = self.vms[vm_idx].kflux_waiter_ready(vcpu_id);
+            let waiter_observed_tsc = startup_admission.then(host_tsc_now_fence);
+            if !waiter_ready {
+                self.kflux_waiter_not_ready_deferrals =
+                    self.kflux_waiter_not_ready_deferrals.saturating_add(1);
+                if startup_admission {
+                    let now = waiter_observed_tsc.unwrap_or_else(host_tsc_now_fence);
+                    let trace = self.vms[vm_idx].startup_admission_trace_mut();
+                    trace.waiter_not_ready_deferrals =
+                        trace.waiter_not_ready_deferrals.saturating_add(1);
+                    if trace.first_waiter_not_ready_tsc == 0 {
+                        trace.first_waiter_not_ready_tsc = now;
+                    }
+                    trace.last_waiter_not_ready_tsc = now;
+                }
+                debug!(
+                    vm_id = self.vms[vm_idx].id,
+                    vcpu_id,
+                    core_id,
+                    state = ?self.vms[vm_idx].control.vcpu_state(vcpu_id),
+                    "kFlux wake deferred until target host thread enters waiter"
+                );
+                return false;
+            }
+            if startup_admission {
+                self.vms[vm_idx].refresh_startup_admission_thread_profile();
+                let now = waiter_observed_tsc.unwrap_or_else(host_tsc_now_fence);
+                let trace = self.vms[vm_idx].startup_admission_trace_mut();
+                if trace.waiter_ready_observed_tsc == 0 {
+                    trace.waiter_ready_observed_tsc = now;
+                }
+            }
         }
 
+        let successful_wake_enter_tsc = startup_admission.then(host_tsc_now_fence);
         let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
             Some(previous) => previous,
             None => return false,
         };
+        if startup_admission {
+            let after_stage_tsc = host_tsc_now_fence();
+            let trace = self.vms[vm_idx].startup_admission_trace_mut();
+            if trace.successful_wake_enter_tsc == 0 {
+                trace.successful_wake_enter_tsc =
+                    successful_wake_enter_tsc.unwrap_or(after_stage_tsc);
+            }
+            if trace.after_stage_wake_tsc == 0 {
+                trace.after_stage_wake_tsc = after_stage_tsc;
+            }
+        }
 
         if self.actuate_staged_wake(vm_idx, vcpu_id, core_id, previous) {
+            if startup_admission {
+                let after_actuate_tsc = host_tsc_now_fence();
+                let trace = self.vms[vm_idx].startup_admission_trace_mut();
+                if trace.after_actuate_wake_tsc == 0 {
+                    trace.after_actuate_wake_tsc = after_actuate_tsc;
+                }
+            }
             if self.kflux.is_none() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
                 self.nudge_vcpu_after_wake(vm_idx, vcpu_id, previous);
@@ -7626,6 +7884,63 @@ mod tests {
         assert!(!parse_env_bool_enabled("FALSE"));
         assert!(parse_env_bool_enabled("1"));
         assert!(parse_env_bool_enabled("true"));
+    }
+
+    #[test]
+    fn placement_cores_for_allowed_uses_full_vm_pool_without_constraint() {
+        assert_eq!(
+            Dataplane::placement_cores_for_allowed(&[4, 6, 8], None),
+            vec![4, 6, 8]
+        );
+    }
+
+    #[test]
+    fn placement_cores_for_allowed_intersects_vm_pool_with_constraint() {
+        let mut allowed = FixedBitSet::with_capacity(16);
+        allowed.grow_and_insert(6);
+        allowed.grow_and_insert(10);
+        allowed.grow_and_insert(12);
+
+        assert_eq!(
+            Dataplane::placement_cores_for_allowed(&[4, 6, 8, 10], Some(&allowed)),
+            vec![6, 10]
+        );
+    }
+
+    #[test]
+    fn startup_affinity_prefers_free_reserved_cores() {
+        let mut reserved = FixedBitSet::with_capacity(16);
+        reserved.grow_and_insert(6);
+        let free = HashSet::from([4, 6]);
+
+        assert_eq!(
+            Dataplane::select_startup_affinity_cores(&[4, 6, 8], &reserved, &free),
+            vec![6]
+        );
+    }
+
+    #[test]
+    fn startup_affinity_uses_free_eligible_when_reserved_core_is_busy() {
+        let mut reserved = FixedBitSet::with_capacity(16);
+        reserved.grow_and_insert(6);
+        let free = HashSet::from([4, 8]);
+
+        assert_eq!(
+            Dataplane::select_startup_affinity_cores(&[4, 6, 8], &reserved, &free),
+            vec![4, 8]
+        );
+    }
+
+    #[test]
+    fn startup_affinity_falls_back_to_full_eligible_domain_when_no_free_core_exists() {
+        let mut reserved = FixedBitSet::with_capacity(16);
+        reserved.grow_and_insert(6);
+        let free = HashSet::new();
+
+        assert_eq!(
+            Dataplane::select_startup_affinity_cores(&[4, 6, 8], &reserved, &free),
+            vec![4, 6, 8]
+        );
     }
 
     fn packet_vm_fixture(num_vcpus: usize) -> PacketVmFixture {

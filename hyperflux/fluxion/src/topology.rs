@@ -294,12 +294,47 @@ fn find_numa_node(cpu_dir: &Path) -> Option<usize> {
 
 /// Pin the calling thread to a specific CPU core.
 pub fn pin_thread_to_core(core_id: usize) -> std::io::Result<()> {
-    unsafe {
-        let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut cpuset);
-        libc::CPU_SET(core_id, &mut cpuset);
+    set_thread_affinity_to_cores(0, &[core_id])
+}
 
-        let ret = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset);
+/// Set a Linux thread's CPU affinity to a non-empty set of logical CPUs.
+///
+/// `tid == 0` keeps the Linux `sched_setaffinity` convention of targeting the
+/// calling thread. Positive TIDs target a specific thread in the current
+/// process.
+pub fn set_thread_affinity_to_cores(tid: libc::pid_t, cores: &[usize]) -> std::io::Result<()> {
+    if tid < 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("negative TID {tid} is invalid"),
+        ));
+    }
+    if cores.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "CPU affinity mask cannot be empty",
+        ));
+    }
+
+    let cpu_setsize = libc::CPU_SETSIZE as usize;
+    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut cpuset);
+    }
+    for &core in cores {
+        if core >= cpu_setsize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("CPU {core} exceeds CPU_SETSIZE {}", cpu_setsize),
+            ));
+        }
+        unsafe {
+            libc::CPU_SET(core, &mut cpuset);
+        }
+    }
+
+    unsafe {
+        let ret = libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &cpuset);
         if ret != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -315,6 +350,25 @@ mod tests {
     fn test_parse_cpu_list_single() {
         assert_eq!(parse_cpu_list("0"), vec![0]);
         assert_eq!(parse_cpu_list("5"), vec![5]);
+    }
+
+    #[test]
+    fn test_set_thread_affinity_to_cores_rejects_empty_mask() {
+        let err = set_thread_affinity_to_cores(0, &[]).expect_err("empty mask should fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn test_set_thread_affinity_to_cores_rejects_negative_tid() {
+        let err = set_thread_affinity_to_cores(-1, &[0]).expect_err("negative TID should fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn test_set_thread_affinity_to_cores_rejects_oversized_cpu() {
+        let err = set_thread_affinity_to_cores(0, &[libc::CPU_SETSIZE as usize])
+            .expect_err("oversized CPU should fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

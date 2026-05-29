@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::topology::set_thread_affinity_to_cores;
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
 #[cfg(feature = "kvm-shutdown-pte-diag")]
@@ -23,7 +24,9 @@ use hyperflux_common::{
 use hyperflux_vmm::control::{ControlPlane, GuestStatusAction, SupersedeParkResult, VcpuState};
 use hyperflux_vmm::host_tsc::host_tsc_now_fence;
 use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState, KfluxHandle, KfluxParkResult};
-use hyperflux_vmm::metrics::{StartupHostTimestamps, StartupMode, WarmPoolHitTier};
+use hyperflux_vmm::metrics::{
+    StartupHostTimestamps, StartupMode, StartupSchedulerAdmissionTrace, WarmPoolHitTier,
+};
 use hyperflux_vmm::net_backend::{NetBackend, NetBackendHandle};
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuRunResult;
@@ -332,6 +335,10 @@ pub struct ManagedVm {
     /// actually entered the blocking kFlux wait boundary. It intentionally
     /// avoids the old hot-path `is_parked_tid` ioctl probe.
     kflux_waiter_ready: Vec<Arc<AtomicBool>>,
+    /// Profiling-only host timestamps for cold vCPU thread admission setup.
+    cold_start_after_barrier_tsc: Vec<Arc<AtomicU64>>,
+    cold_start_waiter_ready_tsc: Vec<Arc<AtomicU64>>,
+    cold_start_kflux_start_enter_tsc: Vec<Arc<AtomicU64>>,
     /// Test-only trace of how each explicit wake boundary completed.
     explicit_wake_trace: ExplicitWakeTrace,
     /// Packet same-core resume attempts made at the explicit-yield boundary.
@@ -387,6 +394,51 @@ impl ManagedVm {
         (0..num_vcpus)
             .map(|_| Arc::new(AtomicBool::new(false)))
             .collect()
+    }
+
+    fn new_startup_thread_tsc_slots(num_vcpus: usize) -> Vec<Arc<AtomicU64>> {
+        (0..num_vcpus)
+            .map(|_| Arc::new(AtomicU64::new(0)))
+            .collect()
+    }
+
+    fn reset_startup_thread_profile(&self) {
+        for slot in &self.cold_start_after_barrier_tsc {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &self.cold_start_waiter_ready_tsc {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &self.cold_start_kflux_start_enter_tsc {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
+    fn first_nonzero_tsc(slots: &[Arc<AtomicU64>]) -> u64 {
+        slots
+            .iter()
+            .filter_map(|slot| {
+                let value = slot.load(Ordering::Acquire);
+                (value != 0).then_some(value)
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn refresh_startup_thread_profile(&mut self) {
+        let trace = &mut self.startup_timestamps.scheduler_admission_trace;
+        if trace.vcpu_after_barrier_tsc == 0 {
+            trace.vcpu_after_barrier_tsc =
+                Self::first_nonzero_tsc(&self.cold_start_after_barrier_tsc);
+        }
+        if trace.vcpu_waiter_ready_tsc == 0 {
+            trace.vcpu_waiter_ready_tsc =
+                Self::first_nonzero_tsc(&self.cold_start_waiter_ready_tsc);
+        }
+        if trace.vcpu_kflux_start_enter_tsc == 0 {
+            trace.vcpu_kflux_start_enter_tsc =
+                Self::first_nonzero_tsc(&self.cold_start_kflux_start_enter_tsc);
+        }
     }
 
     fn packet_same_core_resume_enabled_from_env() -> bool {
@@ -607,6 +659,9 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             kflux_waiter_ready: Self::new_kflux_waiter_ready_flags(num_vcpus),
+            cold_start_after_barrier_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
+            cold_start_waiter_ready_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
+            cold_start_kflux_start_enter_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
             packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
             packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
@@ -693,6 +748,9 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             kflux_waiter_ready,
+            cold_start_after_barrier_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
+            cold_start_waiter_ready_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
+            cold_start_kflux_start_enter_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
             packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
             packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
@@ -743,6 +801,7 @@ impl ManagedVm {
             boot_after_thread_release_tsc: 0,
             boot_after_spawn_return_tsc: 0,
             guest_admit_tsc: 0,
+            scheduler_admission_trace: StartupSchedulerAdmissionTrace::default(),
             startup_mode,
             warm_pool_hit_tier,
             warm_watermark_bytes,
@@ -752,6 +811,14 @@ impl ManagedVm {
 
     pub(crate) fn startup_timestamps(&self) -> &StartupHostTimestamps {
         &self.startup_timestamps
+    }
+
+    pub(crate) fn startup_admission_trace_mut(&mut self) -> &mut StartupSchedulerAdmissionTrace {
+        &mut self.startup_timestamps.scheduler_admission_trace
+    }
+
+    pub(crate) fn refresh_startup_admission_thread_profile(&mut self) {
+        self.refresh_startup_thread_profile();
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -833,7 +900,24 @@ impl ManagedVm {
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
     ) -> hyperflux_vmm::Result<()> {
-        self.boot_internal(elf_path, kflux)
+        self.boot_internal(elf_path, kflux, &[])
+    }
+
+    /// Load an ELF binary and arm the VM with a startup CPU affinity mask for
+    /// cold vCPU waiter threads.
+    ///
+    /// The mask is applied after vCPU TIDs are known but before the cold
+    /// barrier is released, so new vCPU threads do not inherit the dataplane
+    /// thread's single-core affinity while racing toward the scheduler wait
+    /// boundary. Affinity application is best-effort: failure keeps historical
+    /// boot behavior and is surfaced through logs.
+    pub fn boot_with_startup_affinity(
+        &mut self,
+        elf_path: &Path,
+        kflux: Option<Arc<KfluxHandle>>,
+        startup_affinity_cores: &[usize],
+    ) -> hyperflux_vmm::Result<()> {
+        self.boot_internal(elf_path, kflux, startup_affinity_cores)
     }
 
     pub fn set_boot_config(
@@ -850,6 +934,7 @@ impl ManagedVm {
         &mut self,
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
+        startup_affinity_cores: &[usize],
     ) -> hyperflux_vmm::Result<()> {
         self.startup_timestamps.clear_boot_timestamps();
         self.startup_timestamps.boot_started_tsc = host_tsc_now_fence();
@@ -893,7 +978,7 @@ impl ManagedVm {
             if !self.persistent_threads.is_empty() {
                 self.boot_warm()
             } else {
-                self.spawn_vcpu_threads()
+                self.spawn_vcpu_threads(startup_affinity_cores)
             }
         };
         let guest_admit_tsc = match guest_admit_tsc {
@@ -932,7 +1017,11 @@ impl ManagedVm {
     /// Threads then arm the backend-specific scheduler admission boundary:
     /// kFlux threads enter `KFLUX_IOC_START`; affinity threads wait on a
     /// host-side admission gate.
-    fn spawn_vcpu_threads(&mut self) -> hyperflux_vmm::Result<u64> {
+    fn spawn_vcpu_threads(
+        &mut self,
+        startup_affinity_cores: &[usize],
+    ) -> hyperflux_vmm::Result<u64> {
+        self.reset_startup_thread_profile();
         let mut vcpus = std::mem::take(&mut self.vm.vcpus);
         let num_vcpus = vcpus.len();
 
@@ -986,6 +1075,9 @@ impl ManagedVm {
             let tid_tx = tid_tx.clone();
             let barrier = barrier.clone();
             let cold_admission_gate = cold_admission_gates.get(vcpu_id).cloned();
+            let cold_after_barrier_tsc = self.cold_start_after_barrier_tsc[vcpu_id].clone();
+            let cold_waiter_ready_tsc = self.cold_start_waiter_ready_tsc[vcpu_id].clone();
+            let cold_kflux_start_enter_tsc = self.cold_start_kflux_start_enter_tsc[vcpu_id].clone();
 
             let handle = std::thread::Builder::new()
                 .name(format!("vcpu-{}-{}", vm_id, vcpu_id))
@@ -1000,6 +1092,7 @@ impl ManagedVm {
                     // arming scheduler admission. No guest code runs before
                     // this rendezvous.
                     barrier.wait();
+                    cold_after_barrier_tsc.store(host_tsc_now_fence(), Ordering::Release);
 
                     if shutdown.load(Ordering::Acquire) {
                         return;
@@ -1010,7 +1103,10 @@ impl ManagedVm {
                             if matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_)) {
                                 break;
                             }
+                            cold_waiter_ready_tsc.store(host_tsc_now_fence(), Ordering::Release);
                             let _ready = KfluxWaiterReadyGuard::new(&kflux_waiter_ready);
+                            cold_kflux_start_enter_tsc
+                                .store(host_tsc_now_fence(), Ordering::Release);
                             match kflux.start() {
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(core)) => {
                                     let core_id = usize::try_from(core).ok();
@@ -1110,6 +1206,8 @@ impl ManagedVm {
         }
         self.startup_timestamps.boot_after_tid_collect_tsc = host_tsc_now_fence();
 
+        self.apply_cold_startup_affinity(startup_affinity_cores);
+
         debug!(
             vm_id = self.id,
             tids = ?self.vcpu_tids,
@@ -1121,6 +1219,43 @@ impl ManagedVm {
         self.startup_timestamps.boot_after_thread_release_tsc = host_tsc_now_fence();
 
         Ok(0)
+    }
+
+    fn apply_cold_startup_affinity(&self, startup_affinity_cores: &[usize]) {
+        if startup_affinity_cores.is_empty() {
+            return;
+        }
+
+        for (vcpu_id, &tid) in self.vcpu_tids.iter().enumerate() {
+            if tid <= 0 {
+                warn!(
+                    vm_id = self.id,
+                    vcpu_id, tid, "skipping cold vCPU startup affinity for invalid TID"
+                );
+                continue;
+            }
+
+            if let Err(error) =
+                set_thread_affinity_to_cores(tid as libc::pid_t, startup_affinity_cores)
+            {
+                warn!(
+                    vm_id = self.id,
+                    vcpu_id,
+                    tid,
+                    cores = ?startup_affinity_cores,
+                    error = %error,
+                    "failed to set cold vCPU startup affinity; continuing with inherited affinity"
+                );
+            } else {
+                debug!(
+                    vm_id = self.id,
+                    vcpu_id,
+                    tid,
+                    cores = ?startup_affinity_cores,
+                    "cold vCPU startup affinity set before barrier release"
+                );
+            }
+        }
     }
 
     /// Arm a warm-origin VM for scheduler-owned admission.
@@ -1235,7 +1370,12 @@ impl ManagedVm {
             return;
         }
 
-        self.startup_timestamps.guest_admit_tsc = host_tsc_now_fence();
+        self.refresh_startup_thread_profile();
+        let admitted_tsc = host_tsc_now_fence();
+        self.startup_timestamps.guest_admit_tsc = admitted_tsc;
+        self.startup_timestamps
+            .scheduler_admission_trace
+            .admitted_tsc = admitted_tsc;
         self.running_since = Some(Instant::now());
         self.status = VmStatus::Running;
         info!(vm_id = self.id, "VM admitted by scheduler");

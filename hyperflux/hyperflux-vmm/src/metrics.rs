@@ -83,6 +83,32 @@ pub struct StartupElfLoadTrace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupSchedulerAdmissionTrace {
+    pub vcpu_after_barrier_tsc: u64,
+    pub vcpu_waiter_ready_tsc: u64,
+    pub vcpu_kflux_start_enter_tsc: u64,
+    pub first_slow_pass_tsc: u64,
+    pub after_runtime_deadline_wakes_tsc: u64,
+    pub after_cleanup_tsc: u64,
+    pub metrics_collected_tsc: u64,
+    pub after_rebuild_pool_tsc: u64,
+    pub after_fast_rewake_tsc: u64,
+    pub before_plan_tsc: u64,
+    pub after_plan_tsc: u64,
+    pub first_wake_attempt_tsc: u64,
+    pub first_waiter_not_ready_tsc: u64,
+    pub last_waiter_not_ready_tsc: u64,
+    pub waiter_ready_observed_tsc: u64,
+    pub successful_wake_enter_tsc: u64,
+    pub after_stage_wake_tsc: u64,
+    pub after_actuate_wake_tsc: u64,
+    pub admitted_tsc: u64,
+    pub wake_attempts: u64,
+    pub waiter_not_ready_deferrals: u64,
+    pub decisions_seen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StartupHostTimestamps {
     pub create_started_tsc: u64,
     pub create_after_reserve_tsc: u64,
@@ -99,6 +125,7 @@ pub struct StartupHostTimestamps {
     pub boot_after_thread_release_tsc: u64,
     pub boot_after_spawn_return_tsc: u64,
     pub guest_admit_tsc: u64,
+    pub scheduler_admission_trace: StartupSchedulerAdmissionTrace,
     pub startup_mode: StartupMode,
     pub warm_pool_hit_tier: WarmPoolHitTier,
     pub warm_watermark_bytes: u64,
@@ -118,6 +145,7 @@ impl StartupHostTimestamps {
         self.boot_after_thread_release_tsc = 0;
         self.boot_after_spawn_return_tsc = 0;
         self.guest_admit_tsc = 0;
+        self.scheduler_admission_trace = StartupSchedulerAdmissionTrace::default();
     }
 }
 
@@ -143,6 +171,7 @@ pub struct StartupPhaseReport {
     pub boot_after_thread_release_tsc: u64,
     pub boot_after_spawn_return_tsc: u64,
     pub guest_admit_tsc: u64,
+    pub scheduler_admission_trace: StartupSchedulerAdmissionTrace,
     pub create_active_ns: u64,
     pub create_reserve_cores_ns: u64,
     pub create_vm_validate_ns: u64,
@@ -174,6 +203,15 @@ pub struct StartupPhaseReport {
     pub boot_thread_release_ns: u64,
     pub boot_spawn_return_ns: u64,
     pub boot_scheduler_admission_ns: u64,
+    pub sched_spawn_return_to_first_slow_pass_ns: u64,
+    pub sched_first_slow_pass_to_metrics_ns: u64,
+    pub sched_metrics_to_after_plan_ns: u64,
+    pub sched_after_plan_to_first_wake_attempt_ns: u64,
+    pub sched_first_wake_attempt_to_waiter_ready_ns: u64,
+    pub sched_waiter_ready_to_successful_wake_ns: u64,
+    pub sched_successful_wake_to_admit_ns: u64,
+    pub sched_spawn_return_to_vcpu_waiter_ready_ns: u64,
+    pub sched_spawn_return_to_kflux_start_enter_ns: u64,
     pub boot_host_prep_ns: u64,
     pub guest_boot_ns: u64,
     pub page_setup_total_ns: u64,
@@ -544,6 +582,57 @@ fn build_startup_report(
         startup_host.guest_admit_tsc,
         host_tsc_khz,
     );
+    let scheduler_admission_trace = startup_host.scheduler_admission_trace;
+    let sched_admitted_tsc = if scheduler_admission_trace.admitted_tsc != 0 {
+        scheduler_admission_trace.admitted_tsc
+    } else {
+        startup_host.guest_admit_tsc
+    };
+    let sched_spawn_return_to_first_slow_pass_ns = tsc_span_to_ns(
+        startup_host.boot_after_spawn_return_tsc,
+        scheduler_admission_trace.first_slow_pass_tsc,
+        host_tsc_khz,
+    );
+    let sched_first_slow_pass_to_metrics_ns = tsc_span_to_ns(
+        scheduler_admission_trace.first_slow_pass_tsc,
+        scheduler_admission_trace.metrics_collected_tsc,
+        host_tsc_khz,
+    );
+    let sched_metrics_to_after_plan_ns = tsc_span_to_ns(
+        scheduler_admission_trace.metrics_collected_tsc,
+        scheduler_admission_trace.after_plan_tsc,
+        host_tsc_khz,
+    );
+    let sched_after_plan_to_first_wake_attempt_ns = tsc_span_to_ns(
+        scheduler_admission_trace.after_plan_tsc,
+        scheduler_admission_trace.first_wake_attempt_tsc,
+        host_tsc_khz,
+    );
+    let sched_first_wake_attempt_to_waiter_ready_ns = tsc_span_to_ns(
+        scheduler_admission_trace.first_wake_attempt_tsc,
+        scheduler_admission_trace.waiter_ready_observed_tsc,
+        host_tsc_khz,
+    );
+    let sched_waiter_ready_to_successful_wake_ns = tsc_span_to_ns(
+        scheduler_admission_trace.waiter_ready_observed_tsc,
+        scheduler_admission_trace.successful_wake_enter_tsc,
+        host_tsc_khz,
+    );
+    let sched_successful_wake_to_admit_ns = tsc_span_to_ns(
+        scheduler_admission_trace.successful_wake_enter_tsc,
+        sched_admitted_tsc,
+        host_tsc_khz,
+    );
+    let sched_spawn_return_to_vcpu_waiter_ready_ns = tsc_span_to_ns(
+        startup_host.boot_after_spawn_return_tsc,
+        scheduler_admission_trace.vcpu_waiter_ready_tsc,
+        host_tsc_khz,
+    );
+    let sched_spawn_return_to_kflux_start_enter_ns = tsc_span_to_ns(
+        startup_host.boot_after_spawn_return_tsc,
+        scheduler_admission_trace.vcpu_kflux_start_enter_tsc,
+        host_tsc_khz,
+    );
     let boot_host_prep_ns = tsc_span_to_ns(
         startup_host.boot_started_tsc,
         startup_host.guest_admit_tsc,
@@ -582,6 +671,7 @@ fn build_startup_report(
         boot_after_thread_release_tsc: startup_host.boot_after_thread_release_tsc,
         boot_after_spawn_return_tsc: startup_host.boot_after_spawn_return_tsc,
         guest_admit_tsc: startup_host.guest_admit_tsc,
+        scheduler_admission_trace,
         create_active_ns,
         create_reserve_cores_ns,
         create_vm_validate_ns,
@@ -613,6 +703,15 @@ fn build_startup_report(
         boot_thread_release_ns,
         boot_spawn_return_ns,
         boot_scheduler_admission_ns,
+        sched_spawn_return_to_first_slow_pass_ns,
+        sched_first_slow_pass_to_metrics_ns,
+        sched_metrics_to_after_plan_ns,
+        sched_after_plan_to_first_wake_attempt_ns,
+        sched_first_wake_attempt_to_waiter_ready_ns,
+        sched_waiter_ready_to_successful_wake_ns,
+        sched_successful_wake_to_admit_ns,
+        sched_spawn_return_to_vcpu_waiter_ready_ns,
+        sched_spawn_return_to_kflux_start_enter_ns,
         boot_host_prep_ns,
         guest_boot_ns,
         page_setup_total_ns,

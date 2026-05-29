@@ -85,7 +85,7 @@ VM lifecycle wrapper for the dataplane:
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
 - Startup benchmarking keeps raw host-side create/boot markers plus warm-path provenance on the `ManagedVm`; sub-phase durations are derived later in the metrics/report path rather than being backdated into a synthetic start timestamp
 - `scheduling`: per-VM host policy (`guaranteed_cores`; elastic ceiling is derived from `num_vcpus`; `spinning_vcpus` is guest yield policy, not a host pin)
-- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and arms zero-core admission before first `KVM_RUN`
+- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, applies a startup affinity mask before releasing the cold barrier (free reserved cores first, then free eligible cores, then full eligible-domain fallback), and arms zero-core admission before first `KVM_RUN`
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with serial/control/net I/O handling and the shared `NetBackend`
 - `wait_shutdown()`: Aborts kFlux bootstrap waiters and parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)

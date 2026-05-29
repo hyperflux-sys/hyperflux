@@ -4038,6 +4038,7 @@ fn test_cmd_bench_metrics_includes_startup_breakdown_and_provenance() {
         warm_pool_hit_tier: WarmPoolHitTier::Tier1ExactOrOver,
         warm_watermark_bytes: 8 * 1024 * 1024,
         requested_memory_bytes: 8 * 1024 * 1024,
+        ..hyperflux_vmm::metrics::StartupHostTimestamps::default()
     });
 
     let gpa = hyperflux_common::METRICS_BASE as usize;
