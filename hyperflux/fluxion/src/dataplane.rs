@@ -45,7 +45,7 @@ use crate::managed_vm::{
 use crate::packet_service::{
     DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS, DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES, PacketService,
 };
-use crate::topology::parse_cpu_list_for_pool;
+use crate::topology::{parse_cpu_list_for_pool, set_thread_affinity_to_cores};
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
 
 #[cfg(feature = "dpdk-net")]
@@ -1445,6 +1445,12 @@ impl Dataplane {
             // is comfortable.
             self.poll_pending_kflux_grants();
 
+            // Cold-start admission can bypass the slow policy pass only when it
+            // is uncontended: one BootPending VM, no Running VMs, and a truly
+            // free core. The kFlux path is safe here because cold boot does not
+            // publish BootPending until the initial waiter is ready.
+            self.try_admit_uncontended_boot_pending_vm();
+
             self.fast_pass_executions = self.fast_pass_executions.wrapping_add(1);
 
             // ===== SLOW PASS GATE =====
@@ -2439,6 +2445,50 @@ impl Dataplane {
             return Some(vcpu_id);
         }
         self.next_inactive_vcpu(vm_idx)
+    }
+
+    #[doc(hidden)]
+    pub fn try_admit_uncontended_boot_pending_vm(&mut self) -> bool {
+        if self.policy_paused || self.vms.iter().any(|vm| vm.status == VmStatus::Running) {
+            return false;
+        }
+
+        let mut boot_pending_idx = None;
+        for (idx, vm) in self.vms.iter().enumerate() {
+            if vm.status != VmStatus::BootPending {
+                continue;
+            }
+            if boot_pending_idx.replace(idx).is_some() {
+                return false;
+            }
+        }
+        let Some(vm_idx) = boot_pending_idx else {
+            return false;
+        };
+
+        let preferred_vcpu = self.vms[vm_idx].cold_start_admission_vcpu();
+        let Some(vcpu_id) = self.preferred_or_next_inactive_vcpu(vm_idx, preferred_vcpu) else {
+            return false;
+        };
+        let Some(core_id) = self.find_free_core_for_vm(vm_idx) else {
+            return false;
+        };
+
+        if !self.wake_vcpu(vm_idx, vcpu_id, core_id) {
+            return false;
+        }
+
+        let vm_id = self.vms[vm_idx].id;
+        self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+        self.clear_pending_network_wakes_for_vm(vm_id);
+        if vcpu_id < 64 {
+            self.clear_packet_lane_residency(vm_id, vcpu_id);
+        }
+        debug!(
+            vm_id,
+            vcpu_id, core_id, "uncontended cold-start fast admission complete"
+        );
+        true
     }
 
     fn preferred_packet_progress_lane(&self, vm_idx: usize) -> Option<usize> {
@@ -6980,21 +7030,9 @@ impl Dataplane {
             return hook(tid, cores);
         }
 
-        unsafe {
-            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut cpuset);
-            for core in cores {
-                libc::CPU_SET(*core, &mut cpuset);
-            }
-            let ret = libc::sched_setaffinity(
-                tid as libc::pid_t,
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &cpuset,
-            );
-            if ret != 0 {
-                warn!(tid, error = %std::io::Error::last_os_error(), "sched_setaffinity (vm pool) failed");
-                return false;
-            }
+        if let Err(error) = set_thread_affinity_to_cores(tid as libc::pid_t, cores) {
+            warn!(tid, %error, "sched_setaffinity (vm pool) failed");
+            return false;
         }
 
         true
@@ -7010,24 +7048,9 @@ impl Dataplane {
             return hook(tid, core_id);
         }
 
-        unsafe {
-            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut cpuset);
-            libc::CPU_SET(core_id, &mut cpuset);
-            let ret = libc::sched_setaffinity(
-                tid as libc::pid_t,
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &cpuset,
-            );
-            if ret != 0 {
-                warn!(
-                    tid,
-                    core = core_id,
-                    error = %std::io::Error::last_os_error(),
-                    "sched_setaffinity failed"
-                );
-                return false;
-            }
+        if let Err(error) = set_thread_affinity_to_cores(tid as libc::pid_t, &[core_id]) {
+            warn!(tid, core = core_id, %error, "sched_setaffinity failed");
+            return false;
         }
 
         true

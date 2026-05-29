@@ -292,11 +292,6 @@ fn find_numa_node(cpu_dir: &Path) -> Option<usize> {
     None
 }
 
-/// Pin the calling thread to a specific CPU core.
-pub fn pin_thread_to_core(core_id: usize) -> std::io::Result<()> {
-    set_thread_affinity_to_cores(0, &[core_id])
-}
-
 /// Set a Linux thread's CPU affinity to a non-empty set of logical CPUs.
 ///
 /// `tid == 0` keeps the Linux `sched_setaffinity` convention of targeting the
@@ -340,6 +335,11 @@ pub fn set_thread_affinity_to_cores(tid: libc::pid_t, cores: &[usize]) -> std::i
         }
     }
     Ok(())
+}
+
+/// Pin the calling thread to a specific CPU core.
+pub fn pin_thread_to_core(core_id: usize) -> std::io::Result<()> {
+    set_thread_affinity_to_cores(0, &[core_id])
 }
 
 #[cfg(test)]

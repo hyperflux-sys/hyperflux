@@ -53,6 +53,7 @@ Caladan-style dataplane polling loop:
     1. Process control commands (non-blocking `try_recv`)
     2. Update Packet wake activity; drain `PacketService` progress / RX-kick / wake requests; process network wake events
     3. Poll pending kFlux grants (10 ms deadline grain)
+    4. Admit a single uncontended `BootPending` VM from a genuinely free core when no VM is already `Running`
   - **Slow pass (gated)** — batched metric sampling and policy decisions:
     1. Process runtime deadline wakes (analog of Caladan's `proc_timer_run`)
     2. Clean up stopped VMs; retry pending donor restores
@@ -85,7 +86,7 @@ VM lifecycle wrapper for the dataplane:
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
 - Startup benchmarking keeps raw host-side create/boot markers plus warm-path provenance on the `ManagedVm`; sub-phase durations are derived later in the metrics/report path rather than being backdated into a synthetic start timestamp
 - `scheduling`: per-VM host policy (`guaranteed_cores`; elastic ceiling is derived from `num_vcpus`; `spinning_vcpus` is guest yield policy, not a host pin)
-- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, applies a startup affinity mask before releasing the cold barrier (free reserved cores first, then free eligible cores, then full eligible-domain fallback), and arms zero-core admission before first `KVM_RUN`
+- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, applies a startup affinity mask before releasing the cold barrier (free reserved cores first, then free eligible cores, then full eligible-domain fallback), and arms zero-core admission before first `KVM_RUN`. The kFlux cold path waits for the initial scheduler-admission vCPU to publish real waiter readiness before `BootPending` is visible to the allocator.
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with serial/control/net I/O handling and the shared `NetBackend`
 - `wait_shutdown()`: Aborts kFlux bootstrap waiters and parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)

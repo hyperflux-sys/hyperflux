@@ -58,6 +58,8 @@ const KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION: Duration = Duration::from_millis(1
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(any(test, feature = "testing")))]
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION;
+const COLD_KFLUX_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(1);
+const COLD_KFLUX_WAITER_READY_SPINS: u32 = 256;
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -969,11 +971,12 @@ impl ManagedVm {
         self.kflux = kflux;
         self.startup_timestamps.boot_after_control_setup_tsc = host_tsc_now_fence();
 
-        // Spawn vCPU threads. The cold kFlux path releases each thread toward
-        // KFLUX_IOC_START before the first KVM_RUN; an early scheduler grant is
-        // represented as PENDING_WAITER by kFlux until the waiter arrives. The
-        // fallback path uses host-side admission gates so zero-core boot cannot
-        // run guest code before the scheduler's first grant.
+        // Spawn vCPU threads. The cold kFlux path does not publish BootPending
+        // until the initial scheduler-admission vCPU has reached the kFlux
+        // waiter boundary; that mirrors Caladan's "initial idle kthread means
+        // parkable kthread" contract instead of relying on pending-waiter rescue.
+        // The fallback path uses host-side admission gates so zero-core boot
+        // cannot run guest code before the scheduler's first grant.
         let guest_admit_tsc = {
             if !self.persistent_threads.is_empty() {
                 self.boot_warm()
@@ -1218,6 +1221,10 @@ impl ManagedVm {
         barrier.wait();
         self.startup_timestamps.boot_after_thread_release_tsc = host_tsc_now_fence();
 
+        if self.kflux.is_some() {
+            self.wait_for_initial_kflux_waiter_ready()?;
+        }
+
         Ok(0)
     }
 
@@ -1254,6 +1261,47 @@ impl ManagedVm {
                     cores = ?startup_affinity_cores,
                     "cold vCPU startup affinity set before barrier release"
                 );
+            }
+        }
+    }
+
+    pub(crate) fn cold_start_admission_vcpu(&self) -> Option<usize> {
+        (self.config.num_vcpus > 0).then_some(0)
+    }
+
+    fn wait_for_initial_kflux_waiter_ready(&self) -> hyperflux_vmm::Result<()> {
+        let Some(vcpu_id) = self.cold_start_admission_vcpu() else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + COLD_KFLUX_WAITER_READY_TIMEOUT;
+        let mut spins = 0u32;
+
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                    "VM {} cold kFlux waiter startup aborted before vCPU {} became ready",
+                    self.id, vcpu_id
+                )));
+            }
+            if self.kflux_waiter_ready(vcpu_id) {
+                debug!(
+                    vm_id = self.id,
+                    vcpu_id, "cold kFlux waiter reached scheduler admission boundary"
+                );
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                    "timed out waiting for VM {} vCPU {} to enter cold kFlux waiter",
+                    self.id, vcpu_id
+                )));
+            }
+
+            if spins < COLD_KFLUX_WAITER_READY_SPINS {
+                std::hint::spin_loop();
+                spins = spins.saturating_add(1);
+            } else {
+                std::thread::yield_now();
             }
         }
     }
@@ -1613,23 +1661,13 @@ impl ManagedVm {
 
     /// Pin a thread to a physical core via `sched_setaffinity`.
     fn pin_tid_to_core(tid: i32, core_id: usize) -> bool {
-        unsafe {
-            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut cpuset);
-            libc::CPU_SET(core_id, &mut cpuset);
-            let ret = libc::sched_setaffinity(
-                tid as libc::pid_t,
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &cpuset,
+        if let Err(error) = set_thread_affinity_to_cores(tid as libc::pid_t, &[core_id]) {
+            warn!(
+                tid, core_id,
+                %error,
+                "vCPU sched_setaffinity failed"
             );
-            if ret != 0 {
-                warn!(
-                    tid, core_id,
-                    error = %std::io::Error::last_os_error(),
-                    "vCPU sched_setaffinity failed"
-                );
-                return false;
-            }
+            return false;
         }
         true
     }

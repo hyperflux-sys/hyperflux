@@ -1072,6 +1072,65 @@ fn test_kflux_handoff_defers_before_harvest_when_recipient_waiter_not_ready() {
 }
 
 #[test]
+fn test_uncontended_boot_fast_path_requires_kflux_waiter_ready() {
+    let mut fixture = test_vm(0, 101);
+    fixture.vm.status = VmStatus::BootPending;
+    fixture.vm.test_set_kflux_waiter_ready(0, false);
+    let mut dataplane = test_dataplane(vec![2], vec![fixture.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    let activations = Arc::new(Mutex::new(0usize));
+    let observed_activations = activations.clone();
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |_, _| {
+        *observed_activations.lock().unwrap() += 1;
+        true
+    }));
+
+    assert!(!dataplane.try_admit_uncontended_boot_pending_vm());
+    assert_eq!(dataplane.vms[0].status, VmStatus::BootPending);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(*activations.lock().unwrap(), 0);
+}
+
+#[test]
+fn test_uncontended_boot_fast_path_admits_ready_waiter_from_free_core() {
+    let mut fixture = test_vm(0, 101);
+    fixture.vm.status = VmStatus::BootPending;
+    let mut dataplane = test_dataplane(vec![2], vec![fixture.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    let activations = Arc::new(Mutex::new(0usize));
+    let observed_activations = activations.clone();
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |_, _| {
+        *observed_activations.lock().unwrap() += 1;
+        true
+    }));
+
+    assert!(dataplane.try_admit_uncontended_boot_pending_vm());
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(2));
+    assert_eq!(*activations.lock().unwrap(), 1);
+}
+
+#[test]
+fn test_uncontended_boot_fast_path_does_not_bypass_running_vm_policy() {
+    let mut boot = test_vm(0, 101);
+    boot.vm.status = VmStatus::BootPending;
+    let running = test_vm(1, 202);
+    let mut dataplane = test_dataplane(vec![2, 3], vec![boot.vm, running.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    let activations = Arc::new(Mutex::new(0usize));
+    let observed_activations = activations.clone();
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |_, _| {
+        *observed_activations.lock().unwrap() += 1;
+        true
+    }));
+
+    assert!(!dataplane.try_admit_uncontended_boot_pending_vm());
+    assert_eq!(dataplane.vms[0].status, VmStatus::BootPending);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(*activations.lock().unwrap(), 0);
+}
+
+#[test]
 fn test_wake_transition_rejection_counters_classify_active_and_activating() {
     let fixture = test_vm(0, 101);
     let mut dataplane = test_dataplane(vec![2, 3], vec![fixture.vm]);
