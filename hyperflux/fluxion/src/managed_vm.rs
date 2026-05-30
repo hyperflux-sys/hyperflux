@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::topology::set_thread_affinity_to_cores;
+use crate::topology::{ScopedThreadAffinity, set_thread_affinity_to_cores};
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
 #[cfg(feature = "kvm-shutdown-pte-diag")]
@@ -60,6 +60,9 @@ const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION;
 const COLD_KFLUX_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(1);
 const COLD_KFLUX_WAITER_READY_SPINS: u32 = 256;
+// Birth affinity amortizes its parent get/set/restore affinity syscalls only
+// when enough cold vCPU children can publish TIDs in parallel.
+const COLD_BIRTH_AFFINITY_MIN_VCPUS: usize = 8;
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -1065,6 +1068,28 @@ impl ManagedVm {
 
         // Collect TIDs via a channel
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let mut cold_birth_affinity = false;
+        let birth_affinity_eligible =
+            num_vcpus >= COLD_BIRTH_AFFINITY_MIN_VCPUS && !startup_affinity_cores.is_empty();
+        let mut spawn_affinity_guard = if !birth_affinity_eligible {
+            None
+        } else {
+            match ScopedThreadAffinity::set_current_to_cores(startup_affinity_cores) {
+                Ok(guard) => {
+                    cold_birth_affinity = true;
+                    Some(guard)
+                }
+                Err(error) => {
+                    warn!(
+                        vm_id = self.id,
+                        cores = ?startup_affinity_cores,
+                        error = %error,
+                        "failed to set cold vCPU birth affinity; falling back to post-TID affinity"
+                    );
+                    None
+                }
+            }
+        };
 
         for vcpu in vcpus.drain(..) {
             let vcpu_id = vcpu.id();
@@ -1198,6 +1223,15 @@ impl ManagedVm {
 
             self.vcpu_handles.push(handle);
         }
+        if let Some(mut guard) = spawn_affinity_guard.take()
+            && let Err(error) = guard.restore()
+        {
+            warn!(
+                vm_id = self.id,
+                error = %error,
+                "failed to restore control-thread affinity after cold vCPU spawn"
+            );
+        }
         self.startup_timestamps.boot_after_thread_spawn_tsc = host_tsc_now_fence();
 
         // ── Phase 1: collect TIDs (all threads are alive, blocked on barrier) ──
@@ -1215,7 +1249,15 @@ impl ManagedVm {
         }
         self.startup_timestamps.boot_after_tid_collect_tsc = host_tsc_now_fence();
 
-        self.apply_cold_startup_affinity(startup_affinity_cores);
+        if cold_birth_affinity {
+            debug!(
+                vm_id = self.id,
+                cores = ?startup_affinity_cores,
+                "cold vCPU threads inherited startup affinity at birth"
+            );
+        } else {
+            self.apply_cold_startup_affinity(startup_affinity_cores);
+        }
 
         debug!(
             vm_id = self.id,
