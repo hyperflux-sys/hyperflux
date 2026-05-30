@@ -65,6 +65,11 @@ Provides common definitions for memory layout, page table structures, control pl
 | 48     | `net_region_base`    | Explicit dynamic net-tail base when `HAS_NET_LAYOUT` is set |
 | 56     | `net_region_size`    | Explicit dynamic net-tail size when `HAS_NET_LAYOUT` is set |
 
+**BootInfo flags**:
+- `HAS_BOOT_CONFIG`: `config_base` / `config_len` point at a valid boot config payload.
+- `HAS_NET_LAYOUT`: `net_region_base` / `net_region_size` carry the VMM-selected dynamic network tail.
+- `STACK_POOL_CLEAN`: one-time VMM boot assertion that `[stack_start, stack_pd_boundary)` is zero-filled before FluxOS stack allocation. FluxOS consumes this only during early boot; guest apps can mutate the BootInfo page later, so it must not be reread for reentry or reset decisions.
+
 **Boot config payload**:
 - `BootConfigHeader` (64 bytes, cache-line aligned)
 - argv table of `(offset,len)` entries

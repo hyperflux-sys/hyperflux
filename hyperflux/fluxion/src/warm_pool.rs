@@ -841,6 +841,10 @@ impl WarmPool {
             host_tsc: HostTscSource::Fixed(self.host_tsc_khz),
             ..VmConfig::default()
         };
+        // Full reset is the scrub point for warm reuse. A successful reset is
+        // also what lets the next real ELF boot consume the VMM's one-time
+        // clean-stack-pool assertion; failure drops the shell instead of
+        // returning uncertain guest memory to the pool.
         if let Err(e) = shell.vm.reset(reset_config) {
             warn!(error = %e, "warm pool release: failed to reset shell, dropping");
             return;

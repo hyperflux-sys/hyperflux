@@ -960,6 +960,12 @@ impl ManagedVm {
         self.vm.setup_vcpus(loaded.entry_point)?;
         self.startup_timestamps.boot_after_setup_vcpus_tsc = host_tsc_now_fence();
 
+        // After this point the next wake may run untrusted guest application
+        // code. BootInfo has already captured any one-time clean-stack-pool
+        // assertion, so future metadata rewrites must not reuse it without a
+        // full reset.
+        self.vm.mark_guest_memory_dirty();
+
         // Extract control plane for shared access.
         //
         // SAFETY: The ControlPlane's `control_region` pointer points into

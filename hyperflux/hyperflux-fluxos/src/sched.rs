@@ -64,6 +64,7 @@ static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static LOCAL_HANDOFF_QUEUE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+static INITIAL_STACK_POOL_CLEAN: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "stack-diag")]
 static STACK_REENTRY_DIAG: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[cfg(feature = "stack-diag")]
@@ -108,6 +109,34 @@ static RESIDENT_VCPUS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(any(feature = "debug", feature = "stack-diag"))]
 static THREAD_REGISTRY: [AtomicPtr<Thread>; THREAD_REGISTRY_CAPACITY] =
     [const { AtomicPtr::new(ptr::null_mut()) }; THREAD_REGISTRY_CAPACITY];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchedulerStackInitKind {
+    InitialBoot,
+    Reentry,
+}
+
+impl SchedulerStackInitKind {
+    #[cfg(feature = "stack-diag")]
+    fn label(self) -> &'static str {
+        match self {
+            Self::InitialBoot => "initial",
+            Self::Reentry => "reentry",
+        }
+    }
+}
+
+pub(crate) fn set_initial_stack_pool_clean(clean: bool) {
+    INITIAL_STACK_POOL_CLEAN.store(clean, Ordering::Release);
+}
+
+fn initial_stack_pool_clean() -> bool {
+    INITIAL_STACK_POOL_CLEAN.load(Ordering::Acquire)
+}
+
+fn should_zero_scheduler_stack(kind: SchedulerStackInitKind, stack_pool_clean: bool) -> bool {
+    !matches!(kind, SchedulerStackInitKind::InitialBoot) || !stack_pool_clean
+}
 
 #[cfg(feature = "stack-diag")]
 #[derive(Clone, Copy)]
@@ -1492,11 +1521,18 @@ impl Scheduler {
         }
     }
 
-    fn init_runtime_stack_context(&mut self, stack_base: *mut u8, _reason: &'static str) {
+    fn init_runtime_stack_context(&mut self, stack_base: *mut u8, kind: SchedulerStackInitKind) {
         #[cfg(feature = "stack-diag")]
-        self.diagnose_scheduler_stack_pages("runtime", _reason, stack_base, RUNTIME_STACK_SIZE);
-        unsafe {
-            core::ptr::write_bytes(stack_base, 0, RUNTIME_STACK_SIZE);
+        self.diagnose_scheduler_stack_pages(
+            "runtime",
+            kind.label(),
+            stack_base,
+            RUNTIME_STACK_SIZE,
+        );
+        if should_zero_scheduler_stack(kind, initial_stack_pool_clean()) {
+            unsafe {
+                core::ptr::write_bytes(stack_base, 0, RUNTIME_STACK_SIZE);
+            }
         }
 
         let stack_top = unsafe { stack_base.add(RUNTIME_STACK_SIZE) };
@@ -1520,11 +1556,18 @@ impl Scheduler {
         };
     }
 
-    fn init_preempt_stack_context(&mut self, stack_base: *mut u8, _reason: &'static str) {
+    fn init_preempt_stack_context(&mut self, stack_base: *mut u8, kind: SchedulerStackInitKind) {
         #[cfg(feature = "stack-diag")]
-        self.diagnose_scheduler_stack_pages("preempt", _reason, stack_base, PREEMPT_STACK_SIZE);
-        unsafe {
-            core::ptr::write_bytes(stack_base, 0, PREEMPT_STACK_SIZE);
+        self.diagnose_scheduler_stack_pages(
+            "preempt",
+            kind.label(),
+            stack_base,
+            PREEMPT_STACK_SIZE,
+        );
+        if should_zero_scheduler_stack(kind, initial_stack_pool_clean()) {
+            unsafe {
+                core::ptr::write_bytes(stack_base, 0, PREEMPT_STACK_SIZE);
+            }
         }
 
         self.preempt_stack_base = stack_base;
@@ -1537,14 +1580,14 @@ impl Scheduler {
         if stack_base.is_null() {
             return Err(());
         }
-        self.init_runtime_stack_context(stack_base, "initial");
+        self.init_runtime_stack_context(stack_base, SchedulerStackInitKind::InitialBoot);
 
         let layout = Self::preempt_stack_layout()?;
         let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
         if stack_base.is_null() {
             return Err(());
         }
-        self.init_preempt_stack_context(stack_base, "initial");
+        self.init_preempt_stack_context(stack_base, SchedulerStackInitKind::InitialBoot);
         Ok(())
     }
 
@@ -1575,10 +1618,16 @@ impl Scheduler {
         self.runtime_yield_generation = 1;
 
         if !self.runtime_stack_base.is_null() {
-            self.init_runtime_stack_context(self.runtime_stack_base, "reentry");
+            self.init_runtime_stack_context(
+                self.runtime_stack_base,
+                SchedulerStackInitKind::Reentry,
+            );
         }
         if !self.preempt_stack_base.is_null() {
-            self.init_preempt_stack_context(self.preempt_stack_base, "reentry");
+            self.init_preempt_stack_context(
+                self.preempt_stack_base,
+                SchedulerStackInitKind::Reentry,
+            );
         }
     }
 
@@ -4504,6 +4553,26 @@ mod sched_oldest_ready_tests {
     fn legacy_yield_notify_selects_hlt_mode() {
         assert!(hlt_yield_notify_enabled_from_env(None, Some("hlt")));
         assert!(!hlt_yield_notify_enabled_from_env(None, Some("io")));
+    }
+
+    #[test]
+    fn scheduler_stack_zero_policy_skips_only_clean_initial_boot() {
+        assert!(!should_zero_scheduler_stack(
+            SchedulerStackInitKind::InitialBoot,
+            true
+        ));
+        assert!(should_zero_scheduler_stack(
+            SchedulerStackInitKind::InitialBoot,
+            false
+        ));
+        assert!(should_zero_scheduler_stack(
+            SchedulerStackInitKind::Reentry,
+            true
+        ));
+        assert!(should_zero_scheduler_stack(
+            SchedulerStackInitKind::Reentry,
+            false
+        ));
     }
 
     #[test]

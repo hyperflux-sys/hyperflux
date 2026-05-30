@@ -1,4 +1,3 @@
-use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 use kvm_ioctls::VmFd;
 use tracing::{debug, warn};
 
@@ -20,10 +19,10 @@ use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_CONFIG_BASE, BOOT_CONFIG_MAGIC, BOOT_CONFIG_SIZE, BOOT_CONFIG_VERSION, BOOT_INFO_ADDR,
-    BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BOOT_INFO_FLAG_HAS_NET_LAYOUT, BootConfigArgEntry,
-    BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus,
-    DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY,
-    MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BOOT_INFO_FLAG_HAS_NET_LAYOUT, BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+    BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT,
+    ControlStatus, DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
+    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::{NET_DEFAULT_MTU, NetRegionLayout, net_region_layout},
@@ -378,6 +377,7 @@ pub struct Vm {
     tsc_offsets: Vec<i64>,
     startup_create_trace: StartupCreateTrace,
     last_elf_load_trace: StartupElfLoadTrace,
+    stack_pool_clean_after_elf: bool,
 }
 
 impl Vm {
@@ -488,12 +488,17 @@ impl Vm {
         config: &VmConfig,
         stack_pd_boundary_addr: u64,
         stack_start: u64,
+        stack_pool_clean: bool,
     ) -> Result<()> {
         let (boot_config, boot_config_len) = Self::encode_boot_config(config)?;
         memory.write_at(BOOT_CONFIG_BASE, &boot_config)?;
 
         debug_assert!(config.num_vcpus <= u16::MAX as usize);
         let net_layout = config.net_region_layout();
+        let mut flags = BOOT_INFO_FLAG_HAS_BOOT_CONFIG | BOOT_INFO_FLAG_HAS_NET_LAYOUT;
+        if stack_pool_clean {
+            flags |= BOOT_INFO_FLAG_STACK_POOL_CLEAN;
+        }
         let boot_info = BootInfo::new_with_net_layout(
             config.memory_size,
             config.num_vcpus as u16,
@@ -501,7 +506,7 @@ impl Vm {
             stack_start,
             BOOT_CONFIG_BASE,
             boot_config_len,
-            BOOT_INFO_FLAG_HAS_BOOT_CONFIG | BOOT_INFO_FLAG_HAS_NET_LAYOUT,
+            flags,
             net_layout.base,
             net_layout.size,
         );
@@ -587,6 +592,7 @@ impl Vm {
             &config,
             stack_pd_boundary(config.memory_size),
             STACK_TOP,
+            true,
         )?;
         startup_create_trace.after_boot_metadata_tsc = host_tsc_now();
 
@@ -599,9 +605,9 @@ impl Vm {
         )?;
         startup_create_trace.after_map_memory_tsc = host_tsc_now();
 
-        // Get KVM-supported CPUID entries and set them on each vCPU so the guest
-        // sees host-matching features (e.g. RDTSCP, constant_tsc).
-        let supported_cpuid = kvm_ctx.kvm().get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        // Reuse the process-wide KVM-supported CPUID template, then program it
+        // into each vCPU so the guest sees host-matching features.
+        let supported_cpuid = kvm_ctx.supported_cpuid()?;
         startup_create_trace.after_cpuid_tsc = host_tsc_now();
 
         let mut vcpus = Vec::with_capacity(config.num_vcpus);
@@ -652,11 +658,18 @@ impl Vm {
             tsc_offsets,
             startup_create_trace,
             last_elf_load_trace: StartupElfLoadTrace::default(),
+            stack_pool_clean_after_elf: true,
         })
     }
 
     pub fn load_code(&mut self, code: &[u8]) -> Result<()> {
         let offset = GUEST_CODE_START;
+        // A later non-empty ELF boot starts the stack pool at least one huge
+        // page after GUEST_CODE_START. Larger raw-code writes may dirty bytes
+        // that would otherwise be advertised as a clean final stack pool.
+        if code.len() as u64 > HUGE_PAGE_SIZE {
+            self.stack_pool_clean_after_elf = false;
+        }
         self.memory.write_at(offset, code)
     }
 
@@ -682,6 +695,7 @@ impl Vm {
             &self.config,
             stack_pd_boundary,
             binary_end,
+            self.stack_pool_clean_after_elf,
         )
     }
 
@@ -699,6 +713,7 @@ impl Vm {
             &self.config,
             stack_pd_boundary(self.config.memory_size),
             STACK_TOP,
+            false,
         )
     }
 
@@ -719,6 +734,12 @@ impl Vm {
         trace.after_control_reinit_tsc = host_tsc_now();
         self.last_elf_load_trace = trace;
         Ok(loaded)
+    }
+
+    /// Mark the guest memory as no longer eligible for clean-stack-pool boot
+    /// assertions until a full reset establishes the invariant again.
+    pub fn mark_guest_memory_dirty(&mut self) {
+        self.stack_pool_clean_after_elf = false;
     }
 
     pub fn startup_create_trace(&self) -> StartupCreateTrace {
@@ -763,6 +784,7 @@ impl Vm {
             )));
         }
 
+        self.mark_guest_memory_dirty();
         match self.vcpus[vcpu_id].run()? {
             VcpuRunResult::Halt => Ok(VmExit::Halt { vcpu_id }),
             VcpuRunResult::IrqWindowOpen => Ok(VmExit::Error {
@@ -823,6 +845,7 @@ impl Vm {
     }
 
     pub fn run(&mut self) -> Result<VmOutput> {
+        self.mark_guest_memory_dirty();
         let mut vcpus = std::mem::take(&mut self.vcpus);
         let control = std::mem::replace(&mut self.control, ControlPlane::empty());
         let net = self.net.clone();
@@ -1028,6 +1051,7 @@ impl Vm {
             &new_config,
             stack_pd_boundary(new_config.memory_size),
             STACK_TOP,
+            true,
         )?;
         Self::install_boot_gdt(&mut self.memory)?;
 
@@ -1058,18 +1082,30 @@ impl Vm {
         }
 
         self.config = new_config;
+        self.stack_pool_clean_after_elf = true;
         Ok(())
     }
 
     /// Reset the VM for reuse from a pre-cleaned warm pool shell.
-    /// Unlike `reset()`, this does NOT call MADV_DONTNEED because the
-    /// shell was already cleaned during pool release. This preserves
-    /// warm EPT entries for fast boot regardless of allocation strategy.
+    ///
+    /// Unlike `reset()`, this does NOT call MADV_DONTNEED over all memory
+    /// because the shell must already have been cleaned during pool release or
+    /// an equivalent full reset. This preserves warm EPT entries for fast boot
+    /// regardless of allocation strategy. The provisional `STACK_TOP` metadata
+    /// written here does not advertise a clean stack pool; `load_elf()` rewrites
+    /// BootInfo with the final binary-end stack start and may then advertise
+    /// the clean stack-pool assertion.
     pub fn reset_warm(&mut self, new_config: VmConfig) -> Result<()> {
         let host_tsc_khz = new_config.resolved_host_tsc_khz()?.get();
         new_config.validate_net()?;
         new_config.validate_spinning_vcpus()?;
         new_config.validate_dynamic_net_layout(stack_pd_boundary(new_config.memory_size))?;
+        if !self.stack_pool_clean_after_elf {
+            return Err(Error::InvalidConfig(
+                "reset_warm requires a pre-cleaned shell; call reset() before returning dirty VMs to the warm pool"
+                    .to_string(),
+            ));
+        }
         let net_layout = new_config.net_region_layout();
         self.memory.reset_region(net_layout.base, net_layout.size)?;
 
@@ -1079,6 +1115,7 @@ impl Vm {
             &new_config,
             stack_pd_boundary(new_config.memory_size),
             STACK_TOP,
+            false,
         )?;
         Self::install_boot_gdt(&mut self.memory)?;
 
@@ -1107,6 +1144,7 @@ impl Vm {
         }
 
         self.config = new_config;
+        self.stack_pool_clean_after_elf = true;
         Ok(())
     }
 
@@ -1251,8 +1289,8 @@ mod tests {
     use super::*;
     use hyperflux_common::{
         BOOT_CONFIG_BASE, BOOT_INFO_ADDR, BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
-        BOOT_INFO_FLAG_HAS_NET_LAYOUT, BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader,
-        NetRegionHeader, layout::binary_end_aligned,
+        BOOT_INFO_FLAG_HAS_NET_LAYOUT, BOOT_INFO_FLAG_STACK_POOL_CLEAN, BootConfigArgEntry,
+        BootConfigEnvEntry, BootConfigHeader, NetRegionHeader, layout::binary_end_aligned,
     };
 
     fn guest_code_hlt_loop() -> Vec<u8> {
@@ -1285,6 +1323,14 @@ mod tests {
         (
             core::str::from_utf8(key_bytes).unwrap().to_string(),
             core::str::from_utf8(value_bytes).unwrap().to_string(),
+        )
+    }
+
+    fn read_boot_info(vm: &Vm) -> BootInfo {
+        BootInfo::from_bytes(
+            vm.memory().as_slice()[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
+                .try_into()
+                .unwrap(),
         )
     }
 
@@ -1471,6 +1517,16 @@ mod tests {
     }
 
     #[test]
+    fn test_boot_info_advertises_stack_pool_clean_for_fresh_vm() {
+        let vm = Vm::new(VmConfig::default()).unwrap();
+        let boot_info = read_boot_info(&vm);
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+            BOOT_INFO_FLAG_STACK_POOL_CLEAN
+        );
+    }
+
+    #[test]
     fn test_boot_info_contains_dynamic_net_layout() {
         let config = VmConfig {
             num_vcpus: 6,
@@ -1491,6 +1547,7 @@ mod tests {
                 .unwrap(),
         );
         assert!(boot_info.flags & BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0);
+        assert!(boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN != 0);
         assert_eq!(boot_info.net_region_base, expected.base);
         assert_eq!(boot_info.net_region_size, expected.size);
 
@@ -1552,7 +1609,25 @@ mod tests {
         );
         assert_eq!(boot_info.net_region_base, expected.base);
         assert_eq!(boot_info.net_region_size, expected.size);
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+            0,
+            "reset_warm writes provisional STACK_TOP metadata; load_elf/finalize_layout advertises the clean final stack pool"
+        );
         assert_eq!(vm.net_backend().lock().unwrap().packet_lane_count(), 8);
+    }
+
+    #[test]
+    fn test_reset_warm_requires_precleaned_stack_pool_contract() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.mark_guest_memory_dirty();
+        let err = vm
+            .reset_warm(VmConfig::default())
+            .expect_err("reset_warm must reject dirty shells");
+        assert!(
+            err.to_string().contains("pre-cleaned shell"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1728,16 +1803,57 @@ mod tests {
         vm.memory.write_at(GUEST_CODE_START, &[0xaa; 16]).unwrap();
         vm.finalize_layout(load_size).unwrap();
 
-        let boot_info = BootInfo::from_bytes(
-            &vm.memory().as_slice()[BOOT_INFO_ADDR as usize..BOOT_INFO_ADDR as usize + 64]
-                .try_into()
-                .unwrap(),
-        );
+        let boot_info = read_boot_info(&vm);
         assert_eq!(boot_info.stack_start, binary_end_aligned(load_size));
         assert_eq!(
             boot_info.stack_pd_boundary,
             boot_info.stack_start + stack_pd_count(vm.config.memory_size) as u64 * HUGE_PAGE_SIZE
         );
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+            BOOT_INFO_FLAG_STACK_POOL_CLEAN
+        );
+    }
+
+    #[test]
+    fn test_dirty_guest_memory_clears_future_stack_pool_clean_assertion() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.mark_guest_memory_dirty();
+        vm.finalize_layout(0x1234).unwrap();
+
+        let boot_info = read_boot_info(&vm);
+        assert_eq!(boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN, 0);
+    }
+
+    #[test]
+    fn test_reset_restores_stack_pool_clean_assertion() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.mark_guest_memory_dirty();
+        vm.reset(VmConfig::default()).unwrap();
+
+        let boot_info = read_boot_info(&vm);
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+            BOOT_INFO_FLAG_STACK_POOL_CLEAN
+        );
+    }
+
+    #[test]
+    fn test_reset_warm_advertises_stack_pool_clean_after_final_layout() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.reset_warm(VmConfig::default()).unwrap();
+        assert_eq!(
+            read_boot_info(&vm).flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+            0
+        );
+
+        vm.finalize_layout(0x1234).unwrap();
+        let boot_info = read_boot_info(&vm);
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+            BOOT_INFO_FLAG_STACK_POOL_CLEAN
+        );
+        assert_eq!(boot_info.stack_start, binary_end_aligned(0x1234));
     }
 
     #[test]

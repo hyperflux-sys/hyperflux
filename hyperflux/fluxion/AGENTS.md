@@ -93,6 +93,10 @@ VM lifecycle wrapper for the dataplane:
 - `VmInfo`: Serializable snapshot for API responses
 - `VmStatus`: `Created` → `BootPending` → `Running` → `Stopped`
 
+### warm_pool.rs
+
+Warm-pool release is the scrub point for reuse. `WarmPool::release()` must run full `Vm::reset()` before returning a shell to the pool; reset failure drops the shell. This reset is also the producer of the VMM clean-stack-pool assertion that the next ELF boot can consume through BootInfo after `load_elf()` finalizes the stack range.
+
 ### topology.rs
 
 CPU topology scanner (sysfs):

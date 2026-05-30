@@ -124,6 +124,7 @@ The `entry!` macro provides ergonomic application entry points with automatic BS
 
 - FluxOS now reads immutable boot config metadata from `BootInfo::{config_base,config_len,flags}` and parses the payload from the dedicated `BOOT_CONFIG_BASE` region.
 - Args/env/config blob are boot-time only in v1. There is no host-driven runtime config mutation path yet.
+- `BOOT_INFO_FLAG_STACK_POOL_CLEAN` is consumed once during BSP early boot before guest app code runs. It lets initial scheduler-stack setup skip redundant zero-fill only when the VMM asserted the stack pool is already clean; scheduler reentry must still scrub stacks and must not reread guest-visible BootInfo.
 
 ## Networking
 

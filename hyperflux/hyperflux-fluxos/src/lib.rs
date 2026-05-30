@@ -202,6 +202,9 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
 
         thread::set_runtime_configured_vcpus(boot_num_vcpus);
         fluxos::init_boot_config(boot_info.config_base, boot_info.config_len as usize);
+        sched::set_initial_stack_pool_clean(
+            boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_STACK_POOL_CLEAN != 0,
+        );
         stack_pool::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
         page_pool::PAGE_ALLOCATOR.init(stack_pool_start, net_region_base as usize);
         sync::init_shutdown_token();

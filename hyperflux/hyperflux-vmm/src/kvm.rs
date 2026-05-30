@@ -1,7 +1,11 @@
-use kvm_bindings::kvm_userspace_memory_region;
+use std::sync::OnceLock;
+
+use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_userspace_memory_region};
 use kvm_ioctls::{Kvm, VmFd};
 
 use crate::{Error, Result};
+
+static SUPPORTED_CPUID: OnceLock<CpuId> = OnceLock::new();
 
 pub struct KvmContext {
     kvm: Kvm,
@@ -34,6 +38,18 @@ impl KvmContext {
         self.kvm.get_max_vcpus()
     }
 
+    pub fn supported_cpuid(&self) -> Result<&'static CpuId> {
+        if let Some(cpuid) = SUPPORTED_CPUID.get() {
+            return Ok(cpuid);
+        }
+
+        let cpuid = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        let _ = SUPPORTED_CPUID.set(cpuid);
+        SUPPORTED_CPUID
+            .get()
+            .ok_or_else(|| Error::CreateVm("KVM supported CPUID cache failed to initialize".into()))
+    }
+
     pub fn kvm(&self) -> &Kvm {
         &self.kvm
     }
@@ -61,4 +77,22 @@ pub fn map_memory_region(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_cpuid_is_cached_process_wide() -> Result<()> {
+        let first = KvmContext::new()?;
+        let first_cpuid = first.supported_cpuid()?;
+        assert!(!first_cpuid.as_slice().is_empty());
+
+        let second = KvmContext::new()?;
+        let second_cpuid = second.supported_cpuid()?;
+        assert!(std::ptr::eq(first_cpuid, second_cpuid));
+
+        Ok(())
+    }
 }

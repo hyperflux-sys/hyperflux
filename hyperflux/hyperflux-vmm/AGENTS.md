@@ -29,6 +29,8 @@ Main VM struct managing vCPUs and memory.
 - `core_assignment(id)` - Get physical core assigned to a vCPU
 - `check_parked(id)` / `check_yielded(id)` - Poll vCPU control plane flags
 
+**Clean stack-pool boot assertion**: `Vm` writes `BOOT_INFO_FLAG_STACK_POOL_CLEAN` only when the VMM has established that the final FluxOS stack-pool range is zero-filled. Fresh VMs and full `reset()` can assert it immediately; warm shells use `reset_warm()` only under a pre-cleaned-shell contract and advertise the flag when `load_elf()` / `finalize_layout()` rewrites BootInfo for the final `[binary_end, stack_pd_boundary)` range. Once guest execution may start, call `mark_guest_memory_dirty()` before any future metadata rewrite relies on the assertion.
+
 ### ControlPlane (control.rs)
 Busy-poll shared-memory control plane for vCPU coordination.
 - `ControlPlane::new(num_vcpus, memory_base)` - Creates control plane over mmap'd guest memory
@@ -117,6 +119,7 @@ KVM initialization and VM creation.
 - Validates KVM API version (12)
 - Checks `KVM_CAP_USER_MEMORY` capability
 - `create_vm()` - Create new VM file descriptor
+- `supported_cpuid()` - Process-wide immutable cache for `KVM_GET_SUPPORTED_CPUID`; callers must still program the returned template into every vCPU with `KVM_SET_CPUID2`.
 
 ### MemoryRegion (memory.rs)
 Guest physical memory management.

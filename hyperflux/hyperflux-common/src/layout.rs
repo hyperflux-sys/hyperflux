@@ -162,6 +162,13 @@ pub const BOOT_CONFIG_MAGIC: u32 = 0x4846_4347; // "HFCG"
 pub const BOOT_CONFIG_VERSION: u16 = 1;
 pub const BOOT_INFO_FLAG_HAS_BOOT_CONFIG: u32 = 1;
 pub const BOOT_INFO_FLAG_HAS_NET_LAYOUT: u32 = 1 << 1;
+/// VMM one-time boot assertion that `[BootInfo.stack_start,
+/// BootInfo.stack_pd_boundary)` is zero-filled before FluxOS stack allocation.
+///
+/// FluxOS may consume this during early boot only. Guest apps can mutate
+/// guest-visible BootInfo memory after boot, so this flag must not be reread
+/// for later scheduler reentry or reset decisions.
+pub const BOOT_INFO_FLAG_STACK_POOL_CLEAN: u32 = 1 << 2;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
 pub const GUEST_CODE_START: u64 = STACK_TOP;
@@ -1359,6 +1366,26 @@ mod tests {
         assert_eq!(decoded.stack_start, STACK_TOP);
         assert_eq!(decoded.config_base, BOOT_CONFIG_BASE);
         assert_eq!(decoded.config_len, BootConfigHeader::BYTE_LEN as u32);
+    }
+
+    #[test]
+    fn test_boot_info_stack_pool_clean_flag_round_trip() {
+        let flags = BOOT_INFO_FLAG_HAS_BOOT_CONFIG | BOOT_INFO_FLAG_STACK_POOL_CLEAN;
+        let info = BootInfo::new(
+            0x2000000,
+            4,
+            0x00A00000,
+            STACK_TOP,
+            BOOT_CONFIG_BASE,
+            BootConfigHeader::BYTE_LEN as u32,
+            flags,
+        );
+        let decoded = BootInfo::from_bytes(&info.to_bytes());
+        assert_eq!(
+            decoded.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
+            BOOT_INFO_FLAG_STACK_POOL_CLEAN
+        );
+        assert_eq!(decoded.flags, flags);
     }
 
     #[test]
