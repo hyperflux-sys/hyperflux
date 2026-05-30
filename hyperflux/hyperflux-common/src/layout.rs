@@ -169,6 +169,13 @@ pub const BOOT_INFO_FLAG_HAS_NET_LAYOUT: u32 = 1 << 1;
 /// guest-visible BootInfo memory after boot, so this flag must not be reread
 /// for later scheduler reentry or reset decisions.
 pub const BOOT_INFO_FLAG_STACK_POOL_CLEAN: u32 = 1 << 2;
+/// VMM one-time boot assertion that the dynamic network region was initialized
+/// according to the shared ABI before FluxOS networking starts.
+///
+/// FluxOS may consume this during early boot only. Guest apps can mutate both
+/// BootInfo and guest-visible network metadata after boot, so this flag proves
+/// only the pre-entry VMM initialization state.
+pub const BOOT_INFO_FLAG_NET_REGION_HOST_INIT: u32 = 1 << 3;
 
 pub const GUEST_PHYS_START: u64 = 0x0;
 pub const GUEST_CODE_START: u64 = STACK_TOP;
@@ -1386,6 +1393,31 @@ mod tests {
             BOOT_INFO_FLAG_STACK_POOL_CLEAN
         );
         assert_eq!(decoded.flags, flags);
+    }
+
+    #[test]
+    fn test_boot_info_net_region_host_init_flag_round_trip() {
+        let flags = BOOT_INFO_FLAG_HAS_BOOT_CONFIG | BOOT_INFO_FLAG_NET_REGION_HOST_INIT;
+        let info = BootInfo::new_with_net_layout(
+            0x2000000,
+            4,
+            0x00A00000,
+            STACK_TOP,
+            BOOT_CONFIG_BASE,
+            BootConfigHeader::BYTE_LEN as u32,
+            flags,
+            0x01E00000,
+            0x00200000,
+        );
+        let decoded = BootInfo::from_bytes(&info.to_bytes());
+        assert_eq!(
+            decoded.flags & BOOT_INFO_FLAG_NET_REGION_HOST_INIT,
+            BOOT_INFO_FLAG_NET_REGION_HOST_INIT
+        );
+        assert_eq!(
+            decoded.flags & BOOT_INFO_FLAG_HAS_NET_LAYOUT,
+            BOOT_INFO_FLAG_HAS_NET_LAYOUT
+        );
     }
 
     #[test]

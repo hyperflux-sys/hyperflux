@@ -31,6 +31,8 @@ Main VM struct managing vCPUs and memory.
 
 **Clean stack-pool boot assertion**: `Vm` writes `BOOT_INFO_FLAG_STACK_POOL_CLEAN` only when the VMM has established that the final FluxOS stack-pool range is zero-filled. Fresh VMs and full `reset()` can assert it immediately; warm shells use `reset_warm()` only under a pre-cleaned-shell contract and advertise the flag when `load_elf()` / `finalize_layout()` rewrites BootInfo for the final `[binary_end, stack_pd_boundary)` range. Once guest execution may start, call `mark_guest_memory_dirty()` before any future metadata rewrite relies on the assertion.
 
+**Host-initialized net-region boot assertion**: `Vm` writes `BOOT_INFO_FLAG_NET_REGION_HOST_INIT` together with the explicit dynamic net layout. `NetBackend::new_with_config_and_vcpus()` initializes the region before guest entry, and `reset()` / `reset_warm()` rebuild it after clearing the tail. FluxOS may use this one-time proof to validate host-published Packet metadata and skip guest-side boot-env net parsing plus redundant shared-region rewrites.
+
 ### ControlPlane (control.rs)
 Busy-poll shared-memory control plane for vCPU coordination.
 - `ControlPlane::new(num_vcpus, memory_base)` - Creates control plane over mmap'd guest memory
@@ -99,7 +101,7 @@ Passive shared-memory network backend for FluxOS VMs plus host reactor utilities
 - `handles_port(port)` / `handle_io_out(port, data)` - Handle guest doorbell/control kicks
 - `active_connections()` - Count active host TCP streams
 
-The shared ABI is queue-group based: command ring, completion ring, legacy TX/RX descriptor rings, connection table, and fixed packet arena. Packet VMs are registered with Fluxion's packet service instead of binding guest-requested host ports. The host-owned socket proxy remains deprecated legacy code and is not an experiment path.
+The shared ABI is queue-group based: command ring, completion ring, legacy TX/RX descriptor rings, connection table, and fixed packet arena. Packet VMs are registered with Fluxion's packet service instead of binding guest-requested host ports. The VMM seeds Packet `NetRegionHeader`, `NetDeviceConfig`, status, wake/profile blocks, and Packet lane rings before guest entry; FluxOS validates those host-published blocks when the BootInfo proof bit is present. The host-owned socket proxy remains deprecated legacy code and is not an experiment path.
 
 ### VCpu (vcpu.rs)
 Individual vCPU wrapper.

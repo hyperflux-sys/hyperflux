@@ -4138,42 +4138,175 @@ pub(crate) fn has_due_timer() -> bool {
     crate::runtime_deadline::has_due_deadline()
 }
 
-/// Initialize the guest networking region.
-pub fn init_net(base: u64, size: u64) {
-    NET_BASE.store(base, Ordering::Release);
-    NET_SIZE.store(size, Ordering::Release);
-    let packet_config = packet_config_from_boot_env();
-    PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
-    PACKET_RETRANSMIT_TRACE_LIMIT.store(
-        packet_retransmit_trace_limit_from_boot_env(),
-        Ordering::Release,
-    );
-    PACKET_RETRANSMIT_TRACE_COUNT.store(0, Ordering::Release);
-    PACKET_SOFTIRQ_WORKERS_ENABLED.store(
-        packet_softirq_workers_from_boot_env() as u8,
-        Ordering::Release,
-    );
-    PACKET_APP_MISS_KICKS_ENABLED.store(
-        packet_app_miss_kicks_from_boot_env() as u8,
-        Ordering::Release,
-    );
-    PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
-    PACKET_RESIDENT_HOLD_US_CONFIG
-        .store(packet_resident_hold_us_from_boot_env(), Ordering::Release);
-    PACKET_RESIDENT_HOLD_OWNER.store(usize::MAX, Ordering::Release);
-    PACKET_RESIDENT_HOLD_OWNER_TSC.store(0, Ordering::Release);
-    let mode = match packet_config.is_some() {
-        true => NetMode::Packet,
-        false => NetMode::Disabled,
-    };
-    NET_MODE.store(mode as u8, Ordering::Release);
+fn configured_packet_lane_count() -> usize {
+    let configured_vcpus = crate::fluxos::runtime::configured_vcpus().max(1);
+    packet_default_lane_count(configured_vcpus)
+        .min(PACKET_MAX_SHARDS)
+        .min(configured_vcpus)
+}
 
+fn assert_host_net_region_size(packet_lane_count: usize) {
+    let required = hyperflux_common::net_region_size_for_lanes(packet_lane_count as u16);
+    let actual = NET_SIZE.load(Ordering::Acquire);
+    require_host_net(actual >= required);
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_host_net_region() -> ! {
+    panic!("invalid host-initialized net region")
+}
+
+#[inline]
+fn require_host_net(condition: bool) {
+    if !condition {
+        invalid_host_net_region();
+    }
+}
+
+fn assert_host_region_header(header: NetRegionHeader, mode: NetMode, packet_lane_count: usize) {
+    let expected = NetRegionHeader::new_with_mode_and_packet_lanes(mode, packet_lane_count as u16);
+    require_host_net(header.abi_version == NET_ABI_VERSION);
+    require_host_net(header.flags == expected.flags);
+    require_host_net(header.mode == expected.mode);
+    require_host_net(header.packet_arena_offset == expected.packet_arena_offset);
+    require_host_net(header.packet_buf_size == expected.packet_buf_size);
+    require_host_net(header.packet_slot_count == expected.packet_slot_count);
+    require_host_net(header.tx_packet_slots == expected.tx_packet_slots);
+    require_host_net(header.rx_packet_slots == expected.rx_packet_slots);
+    require_host_net(header.packet_lane_count == expected.packet_lane_count);
+    require_host_net(header.packet_lane_ring_len == expected.packet_lane_ring_len);
+    require_host_net(header.packet_lane_table_offset == expected.packet_lane_table_offset);
+    require_host_net(header.packet_lane_entry_size == expected.packet_lane_entry_size);
+}
+
+fn assert_clean_queue_header(header: NetQueueHeader, expected_size: u32, name: &str) {
+    let _ = name;
+    require_host_net(header.head == 0);
+    require_host_net(header.tail == 0);
+    require_host_net(header.size == expected_size);
+    require_host_net(header.flags == 0);
+}
+
+fn assert_host_packet_lanes(packet_lane_count: usize) {
+    for lane in 0..packet_lane_count {
+        let expected = NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
+        let meta = unsafe { ptr::read_volatile(packet_lane_ptr(lane)) };
+        require_host_net(meta == expected);
+        let tx_ring = unsafe { ptr::read_volatile(packet_lane_tx_ring_header(meta)) };
+        assert_clean_queue_header(tx_ring, meta.ring_len, "host Packet tx ring");
+        let rx_ring = unsafe { ptr::read_volatile(packet_lane_rx_ring_header(meta)) };
+        assert_clean_queue_header(rx_ring, meta.ring_len, "host Packet rx ring");
+    }
+}
+
+fn packet_config_from_host_region() -> (NetMode, Option<PacketNetConfig>) {
+    let header = unsafe { ptr::read_volatile(region_header()) };
+    let mode = match header.mode {
+        value if value == NetMode::Disabled as u8 => NetMode::Disabled,
+        value if value == NetMode::Packet as u8 => NetMode::Packet,
+        _ => invalid_host_net_region(),
+    };
+
+    match mode {
+        NetMode::Packet => {
+            let packet_lane_count = configured_packet_lane_count();
+            assert_host_net_region_size(packet_lane_count);
+            assert_host_region_header(header, NetMode::Packet, packet_lane_count);
+            let config = unsafe { ptr::read_volatile(device_config_ptr()) };
+            require_host_net(config.mode() == NetMode::Packet);
+            require_host_net(config.mtu != 0);
+            unsafe {
+                require_host_net(
+                    ptr::read_volatile(&(*device_status_ptr()).abi_version) == NET_ABI_VERSION,
+                );
+                require_host_net(
+                    NetDeviceState::from(ptr::read_volatile(&(*device_status_ptr()).state))
+                        == NetDeviceState::LinkUp,
+                );
+                require_host_net(ptr::read_volatile(&(*device_status_ptr()).mtu) == config.mtu);
+                require_host_net(
+                    ptr::read_volatile(&(*wake_interest_ptr()).abi_version) == NET_ABI_VERSION,
+                );
+                require_host_net(
+                    ptr::read_volatile(&(*device_profile_ptr()).abi_version) == NET_ABI_VERSION,
+                );
+            }
+            assert_host_packet_lanes(packet_lane_count);
+            (
+                NetMode::Packet,
+                Some(PacketNetConfig {
+                    mac: config.mac,
+                    ipv4: config.ipv4,
+                    netmask: config.netmask,
+                    gateway: config.gateway,
+                    mtu: config.mtu,
+                    shard_count: packet_lane_count,
+                }),
+            )
+        }
+        NetMode::Disabled => {
+            assert_host_net_region_size(1);
+            assert_host_region_header(header, NetMode::Disabled, 1);
+            let config = unsafe { ptr::read_volatile(device_config_ptr()) };
+            require_host_net(config == NetDeviceConfig::disabled());
+            unsafe {
+                require_host_net(
+                    ptr::read_volatile(&(*device_status_ptr()).abi_version) == NET_ABI_VERSION,
+                );
+                require_host_net(
+                    NetDeviceState::from(ptr::read_volatile(&(*device_status_ptr()).state))
+                        == NetDeviceState::Down,
+                );
+            }
+            (NetMode::Disabled, None)
+        }
+        NetMode::HostSocket => unreachable!(),
+    }
+}
+
+fn init_packet_lane_headers(packet_lane_count: usize) {
+    unsafe {
+        for lane in 0..packet_lane_count {
+            let meta = NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
+            ptr::write_volatile(packet_lane_ptr(lane), meta);
+            ptr::write_volatile(
+                packet_lane_tx_ring_header(meta),
+                NetQueueHeader::new(meta.ring_len),
+            );
+            ptr::write_volatile(
+                packet_lane_rx_ring_header(meta),
+                NetQueueHeader::new(meta.ring_len),
+            );
+        }
+    }
+}
+
+fn init_legacy_queue_headers_and_conn_table() {
+    unsafe {
+        ptr::write_volatile(
+            command_ring_header(),
+            NetQueueHeader::new(NET_CTRL_RING_LEN),
+        );
+        ptr::write_volatile(
+            completion_ring_header(),
+            NetQueueHeader::new(NET_CTRL_RING_LEN),
+        );
+        ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
+        ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
+        for conn_id in 0..NET_MAX_CONNS {
+            ptr::write_volatile(conn_table_entry(conn_id), NetConnEntry::empty());
+        }
+    }
+}
+
+fn init_net_region_from_guest(mode: NetMode, packet_config: Option<PacketNetConfig>) {
+    let packet_lane_count = packet_config
+        .map(|config| config.shard_count)
+        .unwrap_or(1)
+        .clamp(1, NET_PACKET_MAX_LANES as usize);
     unsafe {
         let header = region_header();
-        let packet_lane_count = packet_config
-            .map(|config| config.shard_count)
-            .unwrap_or(1)
-            .clamp(1, NET_PACKET_MAX_LANES as usize);
         ptr::write_volatile(
             header,
             NetRegionHeader::new_with_mode_and_packet_lanes(mode, packet_lane_count as u16),
@@ -4207,33 +4340,54 @@ pub fn init_net(base: u64, size: u64) {
         }
         ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());
         ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
+    }
 
-        ptr::write_volatile(
-            command_ring_header(),
-            NetQueueHeader::new(NET_CTRL_RING_LEN),
-        );
-        ptr::write_volatile(
-            completion_ring_header(),
-            NetQueueHeader::new(NET_CTRL_RING_LEN),
-        );
-        ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
-        ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
-        for lane in 0..packet_lane_count {
-            let meta = NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
-            ptr::write_volatile(packet_lane_ptr(lane), meta);
-            ptr::write_volatile(
-                packet_lane_tx_ring_header(meta),
-                NetQueueHeader::new(meta.ring_len),
-            );
-            ptr::write_volatile(
-                packet_lane_rx_ring_header(meta),
-                NetQueueHeader::new(meta.ring_len),
-            );
-        }
+    if mode != NetMode::Packet {
+        init_legacy_queue_headers_and_conn_table();
+    }
+    if mode != NetMode::HostSocket {
+        init_packet_lane_headers(packet_lane_count);
+    }
+}
 
-        for conn_id in 0..NET_MAX_CONNS {
-            ptr::write_volatile(conn_table_entry(conn_id), NetConnEntry::empty());
-        }
+/// Initialize the guest networking region.
+pub fn init_net(base: u64, size: u64, host_initialized: bool) {
+    NET_BASE.store(base, Ordering::Release);
+    NET_SIZE.store(size, Ordering::Release);
+    let (mode, packet_config) = if host_initialized {
+        packet_config_from_host_region()
+    } else {
+        let packet_config = packet_config_from_boot_env();
+        let mode = if packet_config.is_some() {
+            NetMode::Packet
+        } else {
+            NetMode::Disabled
+        };
+        (mode, packet_config)
+    };
+    PACKET_PROFILE_ENABLED.store(packet_profile_from_boot_env() as u8, Ordering::Release);
+    PACKET_RETRANSMIT_TRACE_LIMIT.store(
+        packet_retransmit_trace_limit_from_boot_env(),
+        Ordering::Release,
+    );
+    PACKET_RETRANSMIT_TRACE_COUNT.store(0, Ordering::Release);
+    PACKET_SOFTIRQ_WORKERS_ENABLED.store(
+        packet_softirq_workers_from_boot_env() as u8,
+        Ordering::Release,
+    );
+    PACKET_APP_MISS_KICKS_ENABLED.store(
+        packet_app_miss_kicks_from_boot_env() as u8,
+        Ordering::Release,
+    );
+    PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
+    PACKET_RESIDENT_HOLD_US_CONFIG
+        .store(packet_resident_hold_us_from_boot_env(), Ordering::Release);
+    PACKET_RESIDENT_HOLD_OWNER.store(usize::MAX, Ordering::Release);
+    PACKET_RESIDENT_HOLD_OWNER_TSC.store(0, Ordering::Release);
+    NET_MODE.store(mode as u8, Ordering::Release);
+
+    if !host_initialized {
+        init_net_region_from_guest(mode, packet_config);
     }
 
     let mut state_guard = NET_STATE.lock();
@@ -4271,8 +4425,27 @@ mod tests {
     use super::*;
     use alloc::collections::VecDeque;
     use alloc::vec;
+    use core::sync::atomic::AtomicBool;
 
-    static NET_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static NET_TEST_LOCK: AtomicBool = AtomicBool::new(false);
+
+    struct NetTestLockGuard;
+
+    impl Drop for NetTestLockGuard {
+        fn drop(&mut self) {
+            NET_TEST_LOCK.store(false, Ordering::Release);
+        }
+    }
+
+    fn lock_net_test_region() -> NetTestLockGuard {
+        while NET_TEST_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        NetTestLockGuard
+    }
 
     #[derive(Clone, Copy)]
     #[repr(align(64))]
@@ -4285,11 +4458,92 @@ mod tests {
         fn drop(&mut self) {
             NET_BASE.store(0, Ordering::Release);
             NET_SIZE.store(0, Ordering::Release);
+            NET_MODE.store(NetMode::Disabled as u8, Ordering::Release);
+            PACKET_RUNTIME_PTR.store(ptr::null_mut(), Ordering::Release);
+            crate::thread::set_runtime_configured_vcpus(0);
         }
     }
 
+    fn test_packet_config(shard_count: usize) -> PacketNetConfig {
+        PacketNetConfig {
+            mac: [0x02, 0x00, 0x00, 0x00, 0x77, shard_count as u8],
+            ipv4: u32::from_be_bytes([10, 77, 0, shard_count as u8]),
+            netmask: u32::from_be_bytes([255, 255, 255, 0]),
+            gateway: u32::from_be_bytes([10, 77, 0, 1]),
+            mtu: 1460,
+            shard_count,
+        }
+    }
+
+    fn write_host_initialized_packet_region(lane_count: u16, config: PacketNetConfig) {
+        unsafe {
+            ptr::write_volatile(
+                region_header(),
+                NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, lane_count),
+            );
+            ptr::write_volatile(
+                device_config_ptr(),
+                NetDeviceConfig::packet(
+                    config.mac,
+                    config.ipv4,
+                    config.netmask,
+                    config.gateway,
+                    config.mtu,
+                ),
+            );
+            ptr::write_volatile(
+                device_status_ptr(),
+                NetDeviceStatus::new(NetDeviceState::LinkUp, config.mtu),
+            );
+            ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());
+            ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
+            ptr::write_volatile(
+                command_ring_header(),
+                NetQueueHeader::new(NET_CTRL_RING_LEN),
+            );
+            ptr::write_volatile(
+                completion_ring_header(),
+                NetQueueHeader::new(NET_CTRL_RING_LEN),
+            );
+            ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
+            ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
+            for lane in 0..lane_count as usize {
+                let meta = NetPacketLane::new_with_lane_count(lane as u16, lane_count);
+                ptr::write_volatile(packet_lane_ptr(lane), meta);
+                ptr::write_volatile(
+                    packet_lane_tx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+                ptr::write_volatile(
+                    packet_lane_rx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+            }
+        }
+    }
+
+    fn with_host_initialized_packet_test_region(
+        lane_count: u16,
+        configured_vcpus: usize,
+        f: impl FnOnce(u64, u64, PacketNetConfig),
+    ) {
+        let _guard = lock_net_test_region();
+        let size = hyperflux_common::net_region_size_for_lanes(lane_count) as usize;
+        let blocks = size.div_ceil(core::mem::size_of::<AlignedNetBlock>());
+        let mut mem = vec![AlignedNetBlock([0u8; 64]); blocks];
+        NET_BASE.store(mem.as_mut_ptr() as *mut u8 as u64, Ordering::Release);
+        NET_SIZE.store(size as u64, Ordering::Release);
+        crate::thread::set_runtime_configured_vcpus(configured_vcpus);
+        let _reset = NetTestRegionReset;
+
+        let config = test_packet_config(lane_count as usize);
+        write_host_initialized_packet_region(lane_count, config);
+
+        f(mem.as_mut_ptr() as *mut u8 as u64, size as u64, config);
+    }
+
     fn with_packet_test_region(lane_count: u16, f: impl FnOnce()) {
-        let _guard = NET_TEST_LOCK.lock();
+        let _guard = lock_net_test_region();
         let size = hyperflux_common::net_region_size_for_lanes(lane_count) as usize;
         let blocks = size.div_ceil(core::mem::size_of::<AlignedNetBlock>());
         let mut mem = vec![AlignedNetBlock([0u8; 64]); blocks];
@@ -4313,6 +4567,72 @@ mod tests {
         }
 
         f();
+    }
+
+    #[test]
+    fn init_net_uses_host_published_packet_device_config() {
+        with_host_initialized_packet_test_region(4, 4, |base, size, config| {
+            init_net(base, size, true);
+
+            assert_eq!(active_net_mode(), NetMode::Packet);
+            let runtime_guard = PACKET_RUNTIME.lock();
+            let runtime = runtime_guard.as_ref().expect("Packet runtime");
+            assert_eq!(runtime.shard_count, 4);
+            assert_eq!(runtime.config.mac, config.mac);
+            assert_eq!(runtime.config.ipv4, config.ipv4);
+            assert_eq!(runtime.config.netmask, config.netmask);
+            assert_eq!(runtime.config.gateway, config.gateway);
+            assert_eq!(runtime.config.mtu, config.mtu);
+        });
+    }
+
+    #[test]
+    fn host_initialized_packet_init_does_not_rewrite_legacy_state() {
+        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
+            let legacy_ring = NetQueueHeader {
+                head: 7,
+                tail: 5,
+                size: 123,
+                flags: 0x80,
+                _reserved: [0u8; 48],
+            };
+            let legacy_conn = NetConnEntry {
+                conn_id: 42,
+                state: 3,
+                proto: 17,
+                queue_shard: 2,
+                flags: 0xaa,
+                peer_ip: 0x0a00_0001,
+                peer_port: 443,
+                local_port: 10000,
+                _reserved: [0xbb; 16],
+            };
+            unsafe {
+                ptr::write_volatile(command_ring_header(), legacy_ring);
+                ptr::write_volatile(conn_table_entry(0), legacy_conn);
+            }
+
+            init_net(base, size, true);
+
+            let observed_ring = unsafe { ptr::read_volatile(command_ring_header()) };
+            assert_eq!(observed_ring.head, legacy_ring.head);
+            assert_eq!(observed_ring.tail, legacy_ring.tail);
+            assert_eq!(observed_ring.size, legacy_ring.size);
+            assert_eq!(observed_ring.flags, legacy_ring.flags);
+            let observed_conn = unsafe { ptr::read_volatile(conn_table_entry(0)) };
+            assert_eq!(observed_conn.conn_id, legacy_conn.conn_id);
+            assert_eq!(observed_conn.state, legacy_conn.state);
+            assert_eq!(observed_conn.proto, legacy_conn.proto);
+            assert_eq!(observed_conn.flags, legacy_conn.flags);
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn host_initialized_packet_init_rejects_lane_count_mismatch() {
+        with_host_initialized_packet_test_region(1, 2, |base, size, _config| {
+            init_net(base, size, true);
+        });
     }
 
     #[test]

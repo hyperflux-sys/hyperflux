@@ -116,20 +116,26 @@ pub fn __fluxos_enter_scheduler(vcpu_id: usize) -> ! {
         let boot_info = unsafe {
             &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
         };
-        let (net_region_base, net_region_size) =
-            if boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0
+        let has_valid_net_layout =
+            boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0
                 && boot_info.net_region_base != 0
                 && boot_info.net_region_size != 0
-                && boot_info.net_region_base + boot_info.net_region_size <= memory_size
-            {
-                (boot_info.net_region_base, boot_info.net_region_size)
-            } else {
-                (
-                    hyperflux_common::layout::net_region_base(memory_size),
-                    hyperflux_common::net::NET_REGION_MAX_SIZE,
-                )
-            };
-        net::init_net(net_region_base, net_region_size);
+                && boot_info.net_region_base + boot_info.net_region_size <= memory_size;
+        let (net_region_base, net_region_size) = if has_valid_net_layout {
+            (boot_info.net_region_base, boot_info.net_region_size)
+        } else {
+            (
+                hyperflux_common::layout::net_region_base(memory_size),
+                hyperflux_common::net::NET_REGION_MAX_SIZE,
+            )
+        };
+        let net_region_host_initialized = has_valid_net_layout
+            && boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_NET_REGION_HOST_INIT != 0;
+        net::init_net(
+            net_region_base,
+            net_region_size,
+            net_region_host_initialized,
+        );
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_SCHED_INIT);
         spawn(__fluxos_main_wrapper).expect("failed to spawn main thread");
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_COMPLETE);

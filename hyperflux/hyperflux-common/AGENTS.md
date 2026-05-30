@@ -69,6 +69,7 @@ Provides common definitions for memory layout, page table structures, control pl
 - `HAS_BOOT_CONFIG`: `config_base` / `config_len` point at a valid boot config payload.
 - `HAS_NET_LAYOUT`: `net_region_base` / `net_region_size` carry the VMM-selected dynamic network tail.
 - `STACK_POOL_CLEAN`: one-time VMM boot assertion that `[stack_start, stack_pd_boundary)` is zero-filled before FluxOS stack allocation. FluxOS consumes this only during early boot; guest apps can mutate the BootInfo page later, so it must not be reread for reentry or reset decisions.
+- `NET_REGION_HOST_INIT`: one-time VMM boot assertion that the dynamic network region was initialized according to the shared ABI before FluxOS networking starts. FluxOS consumes this only during early boot; guest apps can mutate BootInfo and network metadata later.
 
 **Boot config payload**:
 - `BootConfigHeader` (64 bytes, cache-line aligned)
@@ -177,7 +178,7 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers, sized from the VM's active Packet lane count and rounded to a 2MB boundary
 
 **Constants:**
-- `NET_ABI_VERSION = 8`
+- `NET_ABI_VERSION = 9`
 - `NET_REGION_MAX_SIZE = 18MB` for 64 lanes
 - `NET_REGION_MIN_SIZE = 2MB` for small lane counts
 - `net_region_size_for_lanes(lanes)` computes the dynamic tail size

@@ -19,10 +19,11 @@ use crate::vcpu::{VCpu, VcpuRunResult};
 use crate::{Error, Result};
 use hyperflux_common::{
     BOOT_CONFIG_BASE, BOOT_CONFIG_MAGIC, BOOT_CONFIG_SIZE, BOOT_CONFIG_VERSION, BOOT_INFO_ADDR,
-    BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BOOT_INFO_FLAG_HAS_NET_LAYOUT, BOOT_INFO_FLAG_STACK_POOL_CLEAN,
-    BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT,
-    ControlStatus, DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START,
-    MAX_SUPPORTED_MEMORY, MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    BOOT_INFO_FLAG_HAS_BOOT_CONFIG, BOOT_INFO_FLAG_HAS_NET_LAYOUT,
+    BOOT_INFO_FLAG_NET_REGION_HOST_INIT, BOOT_INFO_FLAG_STACK_POOL_CLEAN, BootConfigArgEntry,
+    BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus,
+    DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY,
+    MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::{NET_DEFAULT_MTU, NetRegionLayout, net_region_layout},
@@ -495,7 +496,9 @@ impl Vm {
 
         debug_assert!(config.num_vcpus <= u16::MAX as usize);
         let net_layout = config.net_region_layout();
-        let mut flags = BOOT_INFO_FLAG_HAS_BOOT_CONFIG | BOOT_INFO_FLAG_HAS_NET_LAYOUT;
+        let mut flags = BOOT_INFO_FLAG_HAS_BOOT_CONFIG
+            | BOOT_INFO_FLAG_HAS_NET_LAYOUT
+            | BOOT_INFO_FLAG_NET_REGION_HOST_INIT;
         if stack_pool_clean {
             flags |= BOOT_INFO_FLAG_STACK_POOL_CLEAN;
         }
@@ -1289,8 +1292,9 @@ mod tests {
     use super::*;
     use hyperflux_common::{
         BOOT_CONFIG_BASE, BOOT_INFO_ADDR, BOOT_INFO_FLAG_HAS_BOOT_CONFIG,
-        BOOT_INFO_FLAG_HAS_NET_LAYOUT, BOOT_INFO_FLAG_STACK_POOL_CLEAN, BootConfigArgEntry,
-        BootConfigEnvEntry, BootConfigHeader, NetRegionHeader, layout::binary_end_aligned,
+        BOOT_INFO_FLAG_HAS_NET_LAYOUT, BOOT_INFO_FLAG_NET_REGION_HOST_INIT,
+        BOOT_INFO_FLAG_STACK_POOL_CLEAN, BootConfigArgEntry, BootConfigEnvEntry, BootConfigHeader,
+        NetRegionHeader, layout::binary_end_aligned,
     };
 
     fn guest_code_hlt_loop() -> Vec<u8> {
@@ -1524,6 +1528,10 @@ mod tests {
             boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
             BOOT_INFO_FLAG_STACK_POOL_CLEAN
         );
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_NET_REGION_HOST_INIT,
+            BOOT_INFO_FLAG_NET_REGION_HOST_INIT
+        );
     }
 
     #[test]
@@ -1548,6 +1556,7 @@ mod tests {
         );
         assert!(boot_info.flags & BOOT_INFO_FLAG_HAS_NET_LAYOUT != 0);
         assert!(boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN != 0);
+        assert!(boot_info.flags & BOOT_INFO_FLAG_NET_REGION_HOST_INIT != 0);
         assert_eq!(boot_info.net_region_base, expected.base);
         assert_eq!(boot_info.net_region_size, expected.size);
 
@@ -1613,6 +1622,10 @@ mod tests {
             boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN,
             0,
             "reset_warm writes provisional STACK_TOP metadata; load_elf/finalize_layout advertises the clean final stack pool"
+        );
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_NET_REGION_HOST_INIT,
+            BOOT_INFO_FLAG_NET_REGION_HOST_INIT
         );
         assert_eq!(vm.net_backend().lock().unwrap().packet_lane_count(), 8);
     }
@@ -1707,6 +1720,7 @@ mod tests {
         );
         assert_eq!(boot_info.config_base, BOOT_CONFIG_BASE);
         assert!(boot_info.flags & BOOT_INFO_FLAG_HAS_BOOT_CONFIG != 0);
+        assert!(boot_info.flags & BOOT_INFO_FLAG_NET_REGION_HOST_INIT != 0);
         assert!(boot_info.config_len as usize >= BootConfigHeader::BYTE_LEN);
 
         let header = BootConfigHeader::from_bytes(
@@ -1823,6 +1837,10 @@ mod tests {
 
         let boot_info = read_boot_info(&vm);
         assert_eq!(boot_info.flags & BOOT_INFO_FLAG_STACK_POOL_CLEAN, 0);
+        assert_eq!(
+            boot_info.flags & BOOT_INFO_FLAG_NET_REGION_HOST_INIT,
+            BOOT_INFO_FLAG_NET_REGION_HOST_INIT
+        );
     }
 
     #[test]
