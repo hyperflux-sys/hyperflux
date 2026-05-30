@@ -122,6 +122,10 @@ pub struct StartupHostTimestamps {
     pub boot_after_control_setup_tsc: u64,
     pub boot_after_thread_spawn_tsc: u64,
     pub boot_after_tid_collect_tsc: u64,
+    pub cold_birth_affinity_eligible: bool,
+    pub cold_birth_affinity_used: bool,
+    pub cold_birth_affinity_core_count: u32,
+    pub vcpu_thread_stack_size_bytes: u64,
     pub boot_after_thread_release_tsc: u64,
     pub boot_after_spawn_return_tsc: u64,
     pub guest_admit_tsc: u64,
@@ -142,6 +146,10 @@ impl StartupHostTimestamps {
         self.boot_after_control_setup_tsc = 0;
         self.boot_after_thread_spawn_tsc = 0;
         self.boot_after_tid_collect_tsc = 0;
+        self.cold_birth_affinity_eligible = false;
+        self.cold_birth_affinity_used = false;
+        self.cold_birth_affinity_core_count = 0;
+        self.vcpu_thread_stack_size_bytes = 0;
         self.boot_after_thread_release_tsc = 0;
         self.boot_after_spawn_return_tsc = 0;
         self.guest_admit_tsc = 0;
@@ -168,6 +176,10 @@ pub struct StartupPhaseReport {
     pub boot_after_control_setup_tsc: u64,
     pub boot_after_thread_spawn_tsc: u64,
     pub boot_after_tid_collect_tsc: u64,
+    pub cold_birth_affinity_eligible: bool,
+    pub cold_birth_affinity_used: bool,
+    pub cold_birth_affinity_core_count: u32,
+    pub vcpu_thread_stack_size_bytes: u64,
     pub boot_after_thread_release_tsc: u64,
     pub boot_after_spawn_return_tsc: u64,
     pub guest_admit_tsc: u64,
@@ -668,6 +680,10 @@ fn build_startup_report(
         boot_after_control_setup_tsc: startup_host.boot_after_control_setup_tsc,
         boot_after_thread_spawn_tsc: startup_host.boot_after_thread_spawn_tsc,
         boot_after_tid_collect_tsc: startup_host.boot_after_tid_collect_tsc,
+        cold_birth_affinity_eligible: startup_host.cold_birth_affinity_eligible,
+        cold_birth_affinity_used: startup_host.cold_birth_affinity_used,
+        cold_birth_affinity_core_count: startup_host.cold_birth_affinity_core_count,
+        vcpu_thread_stack_size_bytes: startup_host.vcpu_thread_stack_size_bytes,
         boot_after_thread_release_tsc: startup_host.boot_after_thread_release_tsc,
         boot_after_spawn_return_tsc: startup_host.boot_after_spawn_return_tsc,
         guest_admit_tsc: startup_host.guest_admit_tsc,

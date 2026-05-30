@@ -11,6 +11,7 @@ pub mod dpdk;
 pub mod managed_vm;
 pub mod packet_service;
 pub mod topology;
+pub mod vcpu_spawner;
 pub mod warm_pool;
 
 // Test-support surface. Gated on the `testing` feature so production

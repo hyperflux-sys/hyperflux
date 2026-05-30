@@ -86,7 +86,7 @@ VM lifecycle wrapper for the dataplane:
 - `boot()`: Loads ELF, sets up vCPUs, spawns per-vCPU threads
 - Startup benchmarking keeps raw host-side create/boot markers plus warm-path provenance on the `ManagedVm`; sub-phase durations are derived later in the metrics/report path rather than being backdated into a synthetic start timestamp
 - `scheduling`: per-VM host policy (`guaranteed_cores`; elastic ceiling is derived from `num_vcpus`; `spinning_vcpus` is guest yield policy, not a host pin)
-- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, applies a startup affinity mask before releasing the cold barrier (free reserved cores first, then free eligible cores, then full eligible-domain fallback), and arms zero-core admission before first `KVM_RUN`. The kFlux cold path waits for the initial scheduler-admission vCPU to publish real waiter readiness before `BootPending` is visible to the allocator.
+- `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and arms zero-core admission before first `KVM_RUN`. Cold boots with 8+ vCPUs use the dedicated `VcpuThreadSpawner` helper as the parent thread so vCPU waiters inherit the VM-core startup affinity at birth without moving the control/dataplane thread; narrower cold boots keep the local spawn path to avoid the helper handoff cost. Helper failures fall back to applying the startup affinity mask after TIDs are known but before releasing the cold barrier. vCPU Rust thread stacks default to 512 KiB; set `FLUXION_VCPU_THREAD_STACK_KB=0` to use Rust's default stack for A/B or debugging. Optional scheduler-admission decomposition is gated by `FLUXION_STARTUP_ADMISSION_PROFILE=1`; production defaults leave the per-vCPU TSC slots unallocated and the slow-pass checkpoint TSC fences disabled. The startup mask preference is free reserved cores first, then free eligible cores, then the full eligible domain. The kFlux cold path waits for the initial scheduler-admission vCPU to publish real waiter readiness before `BootPending` is visible to the allocator.
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with serial/control/net I/O handling and the shared `NetBackend`
 - `wait_shutdown()`: Aborts kFlux bootstrap waiters and parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)
@@ -106,6 +106,13 @@ CPU topology scanner (sysfs):
 - `vm_cores_with_net()`: computes available VM cores (all except control + dataplane + net reactor)
 - `parse_cpu_list_for_pool()`: strict Linux-style core-list parser for user-facing global/per-VM core sets; rejects malformed, empty, descending, and out-of-pool lists. `parse_cpu_list()` remains a legacy compatibility helper for sysfs-style best-effort parsing.
 - `pin_thread_to_core()`: wraps `sched_setaffinity`
+
+### vcpu_spawner.rs
+
+Dedicated helper thread for cold vCPU thread birth. The helper is owned by
+`Dataplane`, can move within the VM core pool, spawns batches through
+`std::thread::Builder`, and returns ordinary `JoinHandle<()>` values to
+`ManagedVm` so VM shutdown/join ownership stays unchanged.
 
 ## Dependencies
 

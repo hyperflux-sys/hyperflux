@@ -12,7 +12,11 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::topology::{ScopedThreadAffinity, set_thread_affinity_to_cores};
+use crate::topology::set_thread_affinity_to_cores;
+use crate::vcpu_spawner::{
+    VcpuThreadSpawnError, VcpuThreadSpawnPartialError, VcpuThreadSpawner, VcpuThreadSpec,
+    spawn_vcpu_thread_specs,
+};
 use crate::warm_pool::{PersistentVcpuThread, SharedVcpuState, WarmVmShell};
 use fixedbitset::FixedBitSet;
 #[cfg(feature = "kvm-shutdown-pte-diag")]
@@ -60,9 +64,12 @@ const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION;
 const COLD_KFLUX_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(1);
 const COLD_KFLUX_WAITER_READY_SPINS: u32 = 256;
-// Birth affinity amortizes its parent get/set/restore affinity syscalls only
-// when enough cold vCPU children can publish TIDs in parallel.
+// Use helper-based birth affinity only once the measured many-vCPU benefit
+// outweighs the helper handoff cost seen on narrow cold starts.
 const COLD_BIRTH_AFFINITY_MIN_VCPUS: usize = 8;
+const DEFAULT_VCPU_THREAD_STACK_SIZE_BYTES: usize = 512 * 1024;
+const VCPU_THREAD_STACK_KB_ENV: &str = "FLUXION_VCPU_THREAD_STACK_KB";
+const STARTUP_ADMISSION_PROFILE_ENV: &str = "FLUXION_STARTUP_ADMISSION_PROFILE";
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -340,7 +347,8 @@ pub struct ManagedVm {
     /// actually entered the blocking kFlux wait boundary. It intentionally
     /// avoids the old hot-path `is_parked_tid` ioctl probe.
     kflux_waiter_ready: Vec<Arc<AtomicBool>>,
-    /// Profiling-only host timestamps for cold vCPU thread admission setup.
+    /// Optional benchmark-only host timestamps for cold vCPU admission setup.
+    startup_admission_profile_enabled: bool,
     cold_start_after_barrier_tsc: Vec<Arc<AtomicU64>>,
     cold_start_waiter_ready_tsc: Vec<Arc<AtomicU64>>,
     cold_start_kflux_start_enter_tsc: Vec<Arc<AtomicU64>>,
@@ -401,13 +409,29 @@ impl ManagedVm {
             .collect()
     }
 
-    fn new_startup_thread_tsc_slots(num_vcpus: usize) -> Vec<Arc<AtomicU64>> {
-        (0..num_vcpus)
-            .map(|_| Arc::new(AtomicU64::new(0)))
-            .collect()
+    fn startup_admission_profile_enabled_from_env() -> bool {
+        std::env::var(STARTUP_ADMISSION_PROFILE_ENV)
+            .map(|value| {
+                let trimmed = value.trim();
+                !(trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
+            })
+            .unwrap_or(false)
+    }
+
+    fn new_startup_thread_tsc_slots(num_vcpus: usize, enabled: bool) -> Vec<Arc<AtomicU64>> {
+        if enabled {
+            (0..num_vcpus)
+                .map(|_| Arc::new(AtomicU64::new(0)))
+                .collect()
+        } else {
+            Vec::new()
+        }
     }
 
     fn reset_startup_thread_profile(&self) {
+        if !self.startup_admission_profile_enabled {
+            return;
+        }
         for slot in &self.cold_start_after_barrier_tsc {
             slot.store(0, Ordering::Release);
         }
@@ -431,6 +455,9 @@ impl ManagedVm {
     }
 
     fn refresh_startup_thread_profile(&mut self) {
+        if !self.startup_admission_profile_enabled {
+            return;
+        }
         let trace = &mut self.startup_timestamps.scheduler_admission_trace;
         if trace.vcpu_after_barrier_tsc == 0 {
             trace.vcpu_after_barrier_tsc =
@@ -443,6 +470,12 @@ impl ManagedVm {
         if trace.vcpu_kflux_start_enter_tsc == 0 {
             trace.vcpu_kflux_start_enter_tsc =
                 Self::first_nonzero_tsc(&self.cold_start_kflux_start_enter_tsc);
+        }
+    }
+
+    fn record_startup_thread_tsc(slot: &Option<Arc<AtomicU64>>) {
+        if let Some(slot) = slot {
+            slot.store(host_tsc_now_fence(), Ordering::Release);
         }
     }
 
@@ -626,6 +659,10 @@ impl ManagedVm {
         )
     }
 
+    pub(crate) fn startup_admission_profile_enabled(&self) -> bool {
+        self.startup_admission_profile_enabled
+    }
+
     /// Create a new managed VM (not yet booted) with an explicit priority class.
     pub fn new_with_priority(
         id: VmId,
@@ -645,6 +682,7 @@ impl ManagedVm {
         let num_vcpus = config.num_vcpus;
         let vm = Vm::new(config.clone())?;
         let control = Arc::new(ControlPlane::empty());
+        let startup_admission_profile_enabled = Self::startup_admission_profile_enabled_from_env();
 
         Ok(Self {
             id,
@@ -664,9 +702,19 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             kflux_waiter_ready: Self::new_kflux_waiter_ready_flags(num_vcpus),
-            cold_start_after_barrier_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
-            cold_start_waiter_ready_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
-            cold_start_kflux_start_enter_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
+            startup_admission_profile_enabled,
+            cold_start_after_barrier_tsc: Self::new_startup_thread_tsc_slots(
+                num_vcpus,
+                startup_admission_profile_enabled,
+            ),
+            cold_start_waiter_ready_tsc: Self::new_startup_thread_tsc_slots(
+                num_vcpus,
+                startup_admission_profile_enabled,
+            ),
+            cold_start_kflux_start_enter_tsc: Self::new_startup_thread_tsc_slots(
+                num_vcpus,
+                startup_admission_profile_enabled,
+            ),
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
             packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
             packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
@@ -726,6 +774,7 @@ impl ManagedVm {
         let control = Arc::new(ControlPlane::empty());
         let reset_state = shell.reset_state.clone();
         let persistent_threads = shell.persistent_threads;
+        let startup_admission_profile_enabled = Self::startup_admission_profile_enabled_from_env();
         let kflux_waiter_ready = (0..num_vcpus)
             .map(|vcpu_id| {
                 persistent_threads
@@ -753,9 +802,19 @@ impl ManagedVm {
             serial_output: Arc::new(std::sync::Mutex::new(Vec::new())),
             kflux: None,
             kflux_waiter_ready,
-            cold_start_after_barrier_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
-            cold_start_waiter_ready_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
-            cold_start_kflux_start_enter_tsc: Self::new_startup_thread_tsc_slots(num_vcpus),
+            startup_admission_profile_enabled,
+            cold_start_after_barrier_tsc: Self::new_startup_thread_tsc_slots(
+                num_vcpus,
+                startup_admission_profile_enabled,
+            ),
+            cold_start_waiter_ready_tsc: Self::new_startup_thread_tsc_slots(
+                num_vcpus,
+                startup_admission_profile_enabled,
+            ),
+            cold_start_kflux_start_enter_tsc: Self::new_startup_thread_tsc_slots(
+                num_vcpus,
+                startup_admission_profile_enabled,
+            ),
             explicit_wake_trace: new_explicit_wake_trace(num_vcpus),
             packet_same_core_resume_attempts: Arc::new(AtomicU64::new(0)),
             packet_same_core_resume_taken: Arc::new(AtomicU64::new(0)),
@@ -803,6 +862,10 @@ impl ManagedVm {
             boot_after_control_setup_tsc: 0,
             boot_after_thread_spawn_tsc: 0,
             boot_after_tid_collect_tsc: 0,
+            cold_birth_affinity_eligible: false,
+            cold_birth_affinity_used: false,
+            cold_birth_affinity_core_count: 0,
+            vcpu_thread_stack_size_bytes: 0,
             boot_after_thread_release_tsc: 0,
             boot_after_spawn_return_tsc: 0,
             guest_admit_tsc: 0,
@@ -905,24 +968,39 @@ impl ManagedVm {
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
     ) -> hyperflux_vmm::Result<()> {
-        self.boot_internal(elf_path, kflux, &[])
+        self.boot_internal(elf_path, kflux, &[], None)
     }
 
     /// Load an ELF binary and arm the VM with a startup CPU affinity mask for
     /// cold vCPU waiter threads.
     ///
     /// The mask is applied after vCPU TIDs are known but before the cold
-    /// barrier is released, so new vCPU threads do not inherit the dataplane
-    /// thread's single-core affinity while racing toward the scheduler wait
-    /// boundary. Affinity application is best-effort: failure keeps historical
-    /// boot behavior and is surfaced through logs.
+    /// barrier is released. This is the fallback path for callers that do not
+    /// provide a dedicated birth-affinity helper.
     pub fn boot_with_startup_affinity(
         &mut self,
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
         startup_affinity_cores: &[usize],
     ) -> hyperflux_vmm::Result<()> {
-        self.boot_internal(elf_path, kflux, startup_affinity_cores)
+        self.boot_internal(elf_path, kflux, startup_affinity_cores, None)
+    }
+
+    /// Load an ELF binary and arm the VM using a dedicated parent thread for
+    /// cold vCPU birth affinity.
+    ///
+    /// The helper, not the Fluxion control/dataplane thread, temporarily moves
+    /// onto the VM core pool before creating child vCPU threads. If the helper
+    /// cannot set its affinity before any child is spawned, boot falls back to
+    /// the post-TID affinity path.
+    pub(crate) fn boot_with_startup_affinity_and_spawner(
+        &mut self,
+        elf_path: &Path,
+        kflux: Option<Arc<KfluxHandle>>,
+        startup_affinity_cores: &[usize],
+        vcpu_spawner: &VcpuThreadSpawner,
+    ) -> hyperflux_vmm::Result<()> {
+        self.boot_internal(elf_path, kflux, startup_affinity_cores, Some(vcpu_spawner))
     }
 
     pub fn set_boot_config(
@@ -940,6 +1018,7 @@ impl ManagedVm {
         elf_path: &Path,
         kflux: Option<Arc<KfluxHandle>>,
         startup_affinity_cores: &[usize],
+        vcpu_spawner: Option<&VcpuThreadSpawner>,
     ) -> hyperflux_vmm::Result<()> {
         self.startup_timestamps.clear_boot_timestamps();
         self.startup_timestamps.boot_started_tsc = host_tsc_now_fence();
@@ -990,7 +1069,7 @@ impl ManagedVm {
             if !self.persistent_threads.is_empty() {
                 self.boot_warm()
             } else {
-                self.spawn_vcpu_threads(startup_affinity_cores)
+                self.spawn_vcpu_threads(startup_affinity_cores, vcpu_spawner)
             }
         };
         let guest_admit_tsc = match guest_admit_tsc {
@@ -1032,6 +1111,7 @@ impl ManagedVm {
     fn spawn_vcpu_threads(
         &mut self,
         startup_affinity_cores: &[usize],
+        vcpu_spawner: Option<&VcpuThreadSpawner>,
     ) -> hyperflux_vmm::Result<u64> {
         self.reset_startup_thread_profile();
         let mut vcpus = std::mem::take(&mut self.vm.vcpus);
@@ -1068,28 +1148,10 @@ impl ManagedVm {
 
         // Collect TIDs via a channel
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
-        let mut cold_birth_affinity = false;
         let birth_affinity_eligible =
-            num_vcpus >= COLD_BIRTH_AFFINITY_MIN_VCPUS && !startup_affinity_cores.is_empty();
-        let mut spawn_affinity_guard = if !birth_affinity_eligible {
-            None
-        } else {
-            match ScopedThreadAffinity::set_current_to_cores(startup_affinity_cores) {
-                Ok(guard) => {
-                    cold_birth_affinity = true;
-                    Some(guard)
-                }
-                Err(error) => {
-                    warn!(
-                        vm_id = self.id,
-                        cores = ?startup_affinity_cores,
-                        error = %error,
-                        "failed to set cold vCPU birth affinity; falling back to post-TID affinity"
-                    );
-                    None
-                }
-            }
-        };
+            cold_birth_affinity_eligible(num_vcpus, startup_affinity_cores);
+        let vcpu_thread_stack_size = configured_vcpu_thread_stack_size();
+        let mut specs = Vec::with_capacity(num_vcpus);
 
         for vcpu in vcpus.drain(..) {
             let vcpu_id = vcpu.id();
@@ -1109,13 +1171,15 @@ impl ManagedVm {
             let tid_tx = tid_tx.clone();
             let barrier = barrier.clone();
             let cold_admission_gate = cold_admission_gates.get(vcpu_id).cloned();
-            let cold_after_barrier_tsc = self.cold_start_after_barrier_tsc[vcpu_id].clone();
-            let cold_waiter_ready_tsc = self.cold_start_waiter_ready_tsc[vcpu_id].clone();
-            let cold_kflux_start_enter_tsc = self.cold_start_kflux_start_enter_tsc[vcpu_id].clone();
+            let cold_after_barrier_tsc = self.cold_start_after_barrier_tsc.get(vcpu_id).cloned();
+            let cold_waiter_ready_tsc = self.cold_start_waiter_ready_tsc.get(vcpu_id).cloned();
+            let cold_kflux_start_enter_tsc =
+                self.cold_start_kflux_start_enter_tsc.get(vcpu_id).cloned();
 
-            let handle = std::thread::Builder::new()
-                .name(format!("vcpu-{}-{}", vm_id, vcpu_id))
-                .spawn(move || {
+            specs.push(VcpuThreadSpec::new_with_stack_size(
+                format!("vcpu-{}-{}", vm_id, vcpu_id),
+                vcpu_thread_stack_size,
+                move || {
                     let mut vcpu = vcpu;
                     let vcpu_id = vcpu.id();
                     // Record this thread's TID
@@ -1126,7 +1190,7 @@ impl ManagedVm {
                     // arming scheduler admission. No guest code runs before
                     // this rendezvous.
                     barrier.wait();
-                    cold_after_barrier_tsc.store(host_tsc_now_fence(), Ordering::Release);
+                    Self::record_startup_thread_tsc(&cold_after_barrier_tsc);
 
                     if shutdown.load(Ordering::Acquire) {
                         return;
@@ -1137,10 +1201,9 @@ impl ManagedVm {
                             if matches!(control.vcpu_state(vcpu_id), VcpuState::Active(_)) {
                                 break;
                             }
-                            cold_waiter_ready_tsc.store(host_tsc_now_fence(), Ordering::Release);
+                            Self::record_startup_thread_tsc(&cold_waiter_ready_tsc);
                             let _ready = KfluxWaiterReadyGuard::new(&kflux_waiter_ready);
-                            cold_kflux_start_enter_tsc
-                                .store(host_tsc_now_fence(), Ordering::Release);
+                            Self::record_startup_thread_tsc(&cold_kflux_start_enter_tsc);
                             match kflux.start() {
                                 Ok(hyperflux_vmm::kflux::KfluxParkResult::CoreGranted(core)) => {
                                     let core_id = usize::try_from(core).ok();
@@ -1216,22 +1279,16 @@ impl ManagedVm {
                         kflux_waiter_ready,
                         park_signal,
                     );
-                })
-                .map_err(|e| {
-                    hyperflux_vmm::Error::InvalidConfig(format!("Failed to spawn vCPU thread: {e}"))
-                })?;
+                },
+            ));
+        }
 
-            self.vcpu_handles.push(handle);
-        }
-        if let Some(mut guard) = spawn_affinity_guard.take()
-            && let Err(error) = guard.restore()
-        {
-            warn!(
-                vm_id = self.id,
-                error = %error,
-                "failed to restore control-thread affinity after cold vCPU spawn"
-            );
-        }
+        let cold_birth_affinity = self.spawn_cold_vcpu_thread_specs(
+            specs,
+            birth_affinity_eligible,
+            startup_affinity_cores,
+            vcpu_spawner,
+        )?;
         self.startup_timestamps.boot_after_thread_spawn_tsc = host_tsc_now_fence();
 
         // ── Phase 1: collect TIDs (all threads are alive, blocked on barrier) ──
@@ -1248,6 +1305,12 @@ impl ManagedVm {
             }
         }
         self.startup_timestamps.boot_after_tid_collect_tsc = host_tsc_now_fence();
+        self.startup_timestamps.cold_birth_affinity_eligible = birth_affinity_eligible;
+        self.startup_timestamps.cold_birth_affinity_used = cold_birth_affinity;
+        self.startup_timestamps.cold_birth_affinity_core_count =
+            startup_affinity_cores.len().min(u32::MAX as usize) as u32;
+        self.startup_timestamps.vcpu_thread_stack_size_bytes =
+            vcpu_thread_stack_size.unwrap_or(0) as u64;
 
         if cold_birth_affinity {
             debug!(
@@ -1274,6 +1337,77 @@ impl ManagedVm {
         }
 
         Ok(0)
+    }
+
+    fn spawn_cold_vcpu_thread_specs(
+        &mut self,
+        specs: Vec<VcpuThreadSpec>,
+        birth_affinity_eligible: bool,
+        startup_affinity_cores: &[usize],
+        vcpu_spawner: Option<&VcpuThreadSpawner>,
+    ) -> hyperflux_vmm::Result<bool> {
+        if birth_affinity_eligible && let Some(vcpu_spawner) = vcpu_spawner {
+            match vcpu_spawner.spawn_with_affinity(startup_affinity_cores, specs) {
+                Ok(handles) => {
+                    self.vcpu_handles.extend(handles);
+                    return Ok(true);
+                }
+                Err(VcpuThreadSpawnError::AffinityFailed { specs, error }) => {
+                    warn!(
+                        vm_id = self.id,
+                        cores = ?startup_affinity_cores,
+                        error = %error,
+                        "failed to set helper cold vCPU birth affinity; falling back to post-TID affinity"
+                    );
+                    return self
+                        .spawn_cold_vcpu_thread_specs_locally(specs)
+                        .map(|()| false);
+                }
+                Err(VcpuThreadSpawnError::HelperUnavailable { specs, error }) => {
+                    warn!(
+                        vm_id = self.id,
+                        cores = ?startup_affinity_cores,
+                        error = %error,
+                        "cold vCPU spawner helper unavailable; falling back to post-TID affinity"
+                    );
+                    return self
+                        .spawn_cold_vcpu_thread_specs_locally(specs)
+                        .map(|()| false);
+                }
+                Err(VcpuThreadSpawnError::HelperResponseLost(error)) => {
+                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "vCPU spawner helper failed to report spawned threads: {error}"
+                    )));
+                }
+                Err(VcpuThreadSpawnError::SpawnFailed { spawned, error }) => {
+                    self.vcpu_handles.extend(spawned);
+                    return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "Failed to spawn vCPU thread through helper: {error}"
+                    )));
+                }
+            }
+        }
+
+        self.spawn_cold_vcpu_thread_specs_locally(specs)
+            .map(|()| false)
+    }
+
+    fn spawn_cold_vcpu_thread_specs_locally(
+        &mut self,
+        specs: Vec<VcpuThreadSpec>,
+    ) -> hyperflux_vmm::Result<()> {
+        match spawn_vcpu_thread_specs(specs) {
+            Ok(handles) => {
+                self.vcpu_handles.extend(handles);
+                Ok(())
+            }
+            Err(VcpuThreadSpawnPartialError { spawned, error }) => {
+                self.vcpu_handles.extend(spawned);
+                Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                    "Failed to spawn vCPU thread: {error}"
+                )))
+            }
+        }
     }
 
     fn apply_cold_startup_affinity(&self, startup_affinity_cores: &[usize]) {
@@ -2701,6 +2835,44 @@ impl Drop for ManagedVm {
     }
 }
 
+fn configured_vcpu_thread_stack_size() -> Option<usize> {
+    let Ok(raw) = std::env::var(VCPU_THREAD_STACK_KB_ENV) else {
+        return Some(DEFAULT_VCPU_THREAD_STACK_SIZE_BYTES);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(DEFAULT_VCPU_THREAD_STACK_SIZE_BYTES);
+    }
+    if trimmed == "0" {
+        return None;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(kib) => match kib.checked_mul(1024) {
+            Some(bytes) => Some(bytes),
+            None => {
+                warn!(
+                    env = VCPU_THREAD_STACK_KB_ENV,
+                    value = %raw,
+                    "ignoring oversized vCPU thread stack size"
+                );
+                Some(DEFAULT_VCPU_THREAD_STACK_SIZE_BYTES)
+            }
+        },
+        Err(_) => {
+            warn!(
+                env = VCPU_THREAD_STACK_KB_ENV,
+                value = %raw,
+                "ignoring invalid vCPU thread stack size"
+            );
+            Some(DEFAULT_VCPU_THREAD_STACK_SIZE_BYTES)
+        }
+    }
+}
+
+fn cold_birth_affinity_eligible(num_vcpus: usize, startup_affinity_cores: &[usize]) -> bool {
+    num_vcpus >= COLD_BIRTH_AFFINITY_MIN_VCPUS && !startup_affinity_cores.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2757,6 +2929,26 @@ mod tests {
                 as *mut VcpuControlBlock;
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*block_ptr).status), status as u8);
         }
+    }
+
+    #[test]
+    fn cold_birth_affinity_uses_helper_only_for_wide_vms() {
+        assert!(
+            !cold_birth_affinity_eligible(1, &[2, 3, 4]),
+            "single-vCPU cold starts should avoid helper handoff"
+        );
+        assert!(
+            !cold_birth_affinity_eligible(COLD_BIRTH_AFFINITY_MIN_VCPUS - 1, &[2, 3, 4]),
+            "sub-threshold cold starts should use the local spawn path"
+        );
+        assert!(
+            !cold_birth_affinity_eligible(COLD_BIRTH_AFFINITY_MIN_VCPUS, &[]),
+            "helper path requires a concrete startup affinity mask"
+        );
+        assert!(
+            cold_birth_affinity_eligible(COLD_BIRTH_AFFINITY_MIN_VCPUS, &[2, 3, 4]),
+            "8+ vCPU cold starts should use helper birth affinity"
+        );
     }
 
     #[test]

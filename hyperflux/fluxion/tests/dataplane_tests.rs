@@ -17,6 +17,7 @@ use fluxion::managed_vm::{
     ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, VmFaultInfo, VmId, VmStatus,
 };
 use fluxion::packet_service::PacketService;
+use fluxion::vcpu_spawner::VcpuThreadSpawner;
 use hyperflux_common::{
     ControlCommand, ControlStatus, RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE,
     RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RUNTIME_PROGRESS_BASE, RuntimeDeadlineBlock,
@@ -243,6 +244,8 @@ fn test_dataplane_with_optional_kflux(
         Duration::from_millis(5)
     });
     let max_vcpus_per_vm = vm_cores.len().min(hyperflux_common::MAX_SUPPORTED_VCPUS);
+    let vcpu_spawner =
+        VcpuThreadSpawner::new("test-vcpu-spawner", &vm_cores).expect("create test vCPU spawner");
     Dataplane {
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,
@@ -250,6 +253,7 @@ fn test_dataplane_with_optional_kflux(
         next_vm_id: 0,
         max_vcpus_per_vm,
         vm_cores,
+        vcpu_spawner,
         pending_donor_restores: Vec::new(),
         pending_kflux_grants: Vec::new(),
         kflux_core_backoff_until: HashMap::new(),

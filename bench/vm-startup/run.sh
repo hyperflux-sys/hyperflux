@@ -48,6 +48,7 @@ MEMORY_MB="${MEMORY_MB:-32}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_SETUP="${SKIP_SETUP:-0}"
 BENCH_CARGO_TARGET_DIR="${BENCH_CARGO_TARGET_DIR:-${REPO_ROOT}/hyperflux/target/bench-vm-startup-cold}"
+export FLUXION_STARTUP_ADMISSION_PROFILE="${FLUXION_STARTUP_ADMISSION_PROFILE:-1}"
 
 PROBE_BINARY="${REPO_ROOT}/hyperflux/hyperflux-guest-apps/startup_latency_probe/target/x86_64-unknown-none/release/startup_latency_probe"
 HF_CTL="${HF_CTL:-$(bench_hfctl_bin)}"

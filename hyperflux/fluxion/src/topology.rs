@@ -337,65 +337,6 @@ pub fn set_thread_affinity_to_cores(tid: libc::pid_t, cores: &[usize]) -> std::i
     Ok(())
 }
 
-fn current_thread_affinity() -> std::io::Result<libc::cpu_set_t> {
-    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut cpuset);
-        let ret = libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut cpuset);
-        if ret != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(cpuset)
-}
-
-fn set_current_thread_affinity_mask(cpuset: &libc::cpu_set_t) -> std::io::Result<()> {
-    unsafe {
-        let ret = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), cpuset);
-        if ret != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-/// Temporarily set the calling thread's affinity and restore it on drop.
-///
-/// Linux inherits a parent's affinity mask across `clone`, so this is useful
-/// when child threads should be born on a target core pool without permanently
-/// moving the parent.
-#[derive(Debug)]
-pub struct ScopedThreadAffinity {
-    original: libc::cpu_set_t,
-    active: bool,
-}
-
-impl ScopedThreadAffinity {
-    pub fn set_current_to_cores(cores: &[usize]) -> std::io::Result<Self> {
-        let original = current_thread_affinity()?;
-        set_thread_affinity_to_cores(0, cores)?;
-        Ok(Self {
-            original,
-            active: true,
-        })
-    }
-
-    pub fn restore(&mut self) -> std::io::Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        set_current_thread_affinity_mask(&self.original)?;
-        self.active = false;
-        Ok(())
-    }
-}
-
-impl Drop for ScopedThreadAffinity {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
-
 /// Pin the calling thread to a specific CPU core.
 pub fn pin_thread_to_core(core_id: usize) -> std::io::Result<()> {
     set_thread_affinity_to_cores(0, &[core_id])
@@ -428,37 +369,6 @@ mod tests {
         let err = set_thread_affinity_to_cores(0, &[libc::CPU_SETSIZE as usize])
             .expect_err("oversized CPU should fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn test_scoped_thread_affinity_rejects_empty_mask() {
-        let err = ScopedThreadAffinity::set_current_to_cores(&[])
-            .expect_err("empty scoped mask should fail");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn test_scoped_thread_affinity_restores_original_mask() {
-        let original = current_thread_affinity().expect("read current affinity");
-        let first_allowed_core = (0..libc::CPU_SETSIZE as usize)
-            .find(|&core| unsafe { libc::CPU_ISSET(core, &original) })
-            .expect("current thread must have at least one allowed CPU");
-
-        {
-            let _guard = ScopedThreadAffinity::set_current_to_cores(&[first_allowed_core])
-                .expect("set scoped affinity to currently allowed CPU");
-            let narrowed = current_thread_affinity().expect("read narrowed affinity");
-            assert!(unsafe { libc::CPU_ISSET(first_allowed_core, &narrowed) });
-        }
-
-        let restored = current_thread_affinity().expect("read restored affinity");
-        for core in 0..libc::CPU_SETSIZE as usize {
-            assert_eq!(
-                unsafe { libc::CPU_ISSET(core, &restored) },
-                unsafe { libc::CPU_ISSET(core, &original) },
-                "CPU {core} restore mismatch"
-            );
-        }
     }
 
     #[test]

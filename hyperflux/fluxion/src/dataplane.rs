@@ -46,6 +46,7 @@ use crate::packet_service::{
     DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS, DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES, PacketService,
 };
 use crate::topology::{parse_cpu_list_for_pool, set_thread_affinity_to_cores};
+use crate::vcpu_spawner::VcpuThreadSpawner;
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
 
 #[cfg(feature = "dpdk-net")]
@@ -500,6 +501,8 @@ pub struct Dataplane {
     pub next_vm_id: VmId,
     /// Cores available for VM vCPUs.
     pub vm_cores: Vec<usize>,
+    /// Dedicated parent thread for cold vCPU birth.
+    pub vcpu_spawner: VcpuThreadSpawner,
     /// TSC frequency calibrated once at startup (kHz).
     pub host_tsc_khz: HostTscKHz,
     /// Host-owned recovery queue for donors that failed immediate restore.
@@ -901,6 +904,12 @@ impl Dataplane {
             host_tsc_khz = host_tsc_khz.get(),
             "TSC frequency calibrated (one-time)"
         );
+        let vcpu_spawner = VcpuThreadSpawner::new("fluxion-vcpu-spawner", &config.vm_cores)
+            .map_err(|error| {
+                hyperflux_vmm::Error::InvalidConfig(format!(
+                    "failed to start vCPU spawner helper: {error}"
+                ))
+            })?;
 
         // Caladan-style slow-pass gate (sched.c:785). Convert
         // `poll_interval_us` to TSC cycles once at startup so the loop's
@@ -980,6 +989,7 @@ impl Dataplane {
             vms: Vec::new(),
             next_vm_id: 0,
             vm_cores: config.vm_cores,
+            vcpu_spawner,
             max_vcpus_per_vm,
             host_tsc_khz,
             pending_donor_restores: Vec::new(),
@@ -1333,14 +1343,14 @@ impl Dataplane {
         self.run_loop();
     }
 
-    fn record_startup_admission_checkpoint(
-        &mut self,
-        checkpoint: StartupAdmissionCheckpoint,
-        tsc: u64,
-    ) {
+    fn record_startup_admission_checkpoint(&mut self, checkpoint: StartupAdmissionCheckpoint) {
+        let mut tsc = 0;
         for vm in &mut self.vms {
-            if vm.status != VmStatus::BootPending {
+            if vm.status != VmStatus::BootPending || !vm.startup_admission_profile_enabled() {
                 continue;
+            }
+            if tsc == 0 {
+                tsc = host_tsc_now_fence();
             }
             let trace = vm.startup_admission_trace_mut();
             match checkpoint {
@@ -1462,10 +1472,7 @@ impl Dataplane {
                 first_iter = false;
                 last_slow_pass_tsc = cur_tsc;
                 self.slow_pass_executions = self.slow_pass_executions.wrapping_add(1);
-                self.record_startup_admission_checkpoint(
-                    StartupAdmissionCheckpoint::FirstSlowPass,
-                    host_tsc_now_fence(),
-                );
+                self.record_startup_admission_checkpoint(StartupAdmissionCheckpoint::FirstSlowPass);
 
                 // proc_timer_run analog (Caladan: sched.c:792). Generation-
                 // tracked dedup in `process_runtime_deadline_wakes` tolerates
@@ -1474,22 +1481,17 @@ impl Dataplane {
                 self.process_runtime_deadline_wakes();
                 self.record_startup_admission_checkpoint(
                     StartupAdmissionCheckpoint::AfterRuntimeDeadlineWakes,
-                    host_tsc_now_fence(),
                 );
 
                 // Housekeeping that does not need every-iter cadence.
                 self.cleanup_stopped_vms();
                 self.retry_pending_donor_restores();
-                self.record_startup_admission_checkpoint(
-                    StartupAdmissionCheckpoint::AfterCleanup,
-                    host_tsc_now_fence(),
-                );
+                self.record_startup_admission_checkpoint(StartupAdmissionCheckpoint::AfterCleanup);
 
                 // sched_measure_delay analog (Caladan: sched.c:795-798).
                 let metrics = self.collect_metrics();
                 self.record_startup_admission_checkpoint(
                     StartupAdmissionCheckpoint::MetricsCollected,
-                    host_tsc_now_fence(),
                 );
                 self.emit_allocation_snapshots_if_due(&metrics);
                 self.emit_tpch_alloc_profile_if_due(&metrics);
@@ -1508,7 +1510,6 @@ impl Dataplane {
                     self.rebuild_free_core_pool();
                     self.record_startup_admission_checkpoint(
                         StartupAdmissionCheckpoint::AfterRebuildPool,
-                        host_tsc_now_fence(),
                     );
                     // Caladan detects I/O for idle runtimes outside the slow
                     // metric branch (`sched.c:799-806`). The metrics-free
@@ -1518,7 +1519,6 @@ impl Dataplane {
                     self.try_fast_rewake_packet_io(&metrics);
                     self.record_startup_admission_checkpoint(
                         StartupAdmissionCheckpoint::AfterFastRewake,
-                        host_tsc_now_fence(),
                     );
 
                     // Priority 2: Normal reallocation policy. Thread the
@@ -1529,7 +1529,6 @@ impl Dataplane {
                     // dominant term at `ias.c:506`.
                     self.record_startup_admission_checkpoint(
                         StartupAdmissionCheckpoint::BeforePlan,
-                        host_tsc_now_fence(),
                     );
                     let reserved_by_vm: HashMap<usize, &FixedBitSet> = self
                         .vms
@@ -1547,10 +1546,7 @@ impl Dataplane {
                         &reserved_by_vm,
                         &allowed_by_vm,
                     );
-                    self.record_startup_admission_checkpoint(
-                        StartupAdmissionCheckpoint::AfterPlan,
-                        host_tsc_now_fence(),
-                    );
+                    self.record_startup_admission_checkpoint(StartupAdmissionCheckpoint::AfterPlan);
 
                     for decision in &decisions {
                         self.actuate(decision);
@@ -2354,10 +2350,13 @@ impl Dataplane {
 
         // Boot with zero active cores. vCPU threads are armed, but first guest
         // execution is admitted later by the normal scheduler via wake_vcpu().
-        if let Err(e) = self.vms[vm_idx].boot_with_startup_affinity(
+        let kflux = self.kflux.clone();
+        let vcpu_spawner = &self.vcpu_spawner;
+        if let Err(e) = self.vms[vm_idx].boot_with_startup_affinity_and_spawner(
             path,
-            self.kflux.clone(),
+            kflux,
             &startup_affinity_cores,
+            vcpu_spawner,
         ) {
             error!(vm_id, error = %e, "Failed to boot VM");
             return ApiResponse::error(format!("Failed to boot VM {vm_id}: {e}"));
@@ -2877,6 +2876,12 @@ impl Dataplane {
                         "spawn_return_to_vcpu_waiter_ready": startup.sched_spawn_return_to_vcpu_waiter_ready_ns,
                         "spawn_return_to_kflux_start_enter": startup.sched_spawn_return_to_kflux_start_enter_ns,
                     });
+                    let thread_spawn_provenance = serde_json::json!({
+                        "birth_affinity_eligible": startup.cold_birth_affinity_eligible,
+                        "birth_affinity_used": startup.cold_birth_affinity_used,
+                        "birth_affinity_core_count": startup.cold_birth_affinity_core_count,
+                        "vcpu_thread_stack_size_bytes": startup.vcpu_thread_stack_size_bytes,
+                    });
                     serde_json::json!({
                         "canonical_vcpu": startup.canonical_vcpu,
                         "startup_mode": startup.startup_mode.as_str(),
@@ -2922,6 +2927,7 @@ impl Dataplane {
                             "guest_admit": startup.guest_admit_tsc,
                             "scheduler_admission_trace": scheduler_admission_trace,
                         },
+                        "thread_spawn_provenance": thread_spawn_provenance,
                         "durations_ns": {
                             "create_active": startup.create_active_ns,
                             "create_breakdown": {
@@ -5371,7 +5377,9 @@ impl Dataplane {
             return;
         }
 
-        if self.vms[recipient_idx].status == VmStatus::BootPending {
+        if self.vms[recipient_idx].status == VmStatus::BootPending
+            && self.vms[recipient_idx].startup_admission_profile_enabled()
+        {
             self.vms[recipient_idx].refresh_startup_admission_thread_profile();
             let trace = self.vms[recipient_idx].startup_admission_trace_mut();
             trace.decisions_seen = trace.decisions_seen.saturating_add(1);
@@ -5500,7 +5508,9 @@ impl Dataplane {
             );
             return;
         }
-        if self.vms[recipient_idx].status == VmStatus::BootPending {
+        if self.vms[recipient_idx].status == VmStatus::BootPending
+            && self.vms[recipient_idx].startup_admission_profile_enabled()
+        {
             self.vms[recipient_idx].refresh_startup_admission_thread_profile();
             let trace = self.vms[recipient_idx].startup_admission_trace_mut();
             trace.decisions_seen = trace.decisions_seen.saturating_add(1);
@@ -6740,8 +6750,9 @@ impl Dataplane {
             return false;
         }
 
-        let startup_admission = self.vms[vm_idx].status == VmStatus::BootPending;
-        if startup_admission {
+        let startup_admission_profile = self.vms[vm_idx].status == VmStatus::BootPending
+            && self.vms[vm_idx].startup_admission_profile_enabled();
+        if startup_admission_profile {
             self.vms[vm_idx].refresh_startup_admission_thread_profile();
             let attempt_tsc = host_tsc_now_fence();
             let trace = self.vms[vm_idx].startup_admission_trace_mut();
@@ -6763,11 +6774,11 @@ impl Dataplane {
 
         if self.uses_kflux_path() && self.vcpu_has_wakeable_state(vm_idx, vcpu_id) {
             let waiter_ready = self.vms[vm_idx].kflux_waiter_ready(vcpu_id);
-            let waiter_observed_tsc = startup_admission.then(host_tsc_now_fence);
+            let waiter_observed_tsc = startup_admission_profile.then(host_tsc_now_fence);
             if !waiter_ready {
                 self.kflux_waiter_not_ready_deferrals =
                     self.kflux_waiter_not_ready_deferrals.saturating_add(1);
-                if startup_admission {
+                if startup_admission_profile {
                     let now = waiter_observed_tsc.unwrap_or_else(host_tsc_now_fence);
                     let trace = self.vms[vm_idx].startup_admission_trace_mut();
                     trace.waiter_not_ready_deferrals =
@@ -6786,7 +6797,7 @@ impl Dataplane {
                 );
                 return false;
             }
-            if startup_admission {
+            if startup_admission_profile {
                 self.vms[vm_idx].refresh_startup_admission_thread_profile();
                 let now = waiter_observed_tsc.unwrap_or_else(host_tsc_now_fence);
                 let trace = self.vms[vm_idx].startup_admission_trace_mut();
@@ -6796,12 +6807,12 @@ impl Dataplane {
             }
         }
 
-        let successful_wake_enter_tsc = startup_admission.then(host_tsc_now_fence);
+        let successful_wake_enter_tsc = startup_admission_profile.then(host_tsc_now_fence);
         let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
             Some(previous) => previous,
             None => return false,
         };
-        if startup_admission {
+        if startup_admission_profile {
             let after_stage_tsc = host_tsc_now_fence();
             let trace = self.vms[vm_idx].startup_admission_trace_mut();
             if trace.successful_wake_enter_tsc == 0 {
@@ -6814,7 +6825,7 @@ impl Dataplane {
         }
 
         if self.actuate_staged_wake(vm_idx, vcpu_id, core_id, previous) {
-            if startup_admission {
+            if startup_admission_profile {
                 let after_actuate_tsc = host_tsc_now_fence();
                 let trace = self.vms[vm_idx].startup_admission_trace_mut();
                 if trace.after_actuate_wake_tsc == 0 {
