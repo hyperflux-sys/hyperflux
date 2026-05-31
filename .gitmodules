@@ -7,3 +7,12 @@
 [submodule "hyperflux/deps/dpdk"]
 	path = hyperflux/deps/dpdk
 	url = https://github.com/DPDK/dpdk
+[submodule "deps/cloud-hypervisor"]
+	path = deps/cloud-hypervisor
+	url = https://github.com/cloud-hypervisor/cloud-hypervisor.git
+[submodule "deps/unikraft"]
+	path = deps/unikraft
+	url = https://github.com/unikraft/unikraft.git
+[submodule "deps/nanvix"]
+	path = deps/nanvix
+	url = https://github.com/nanvix/nanvix.git
