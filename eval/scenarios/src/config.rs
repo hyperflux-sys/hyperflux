@@ -142,6 +142,18 @@ pub enum WorkloadKind {
         sf: f64,
         dataset_dir_override: Option<PathBuf>,
     },
+    TpchLc {
+        #[serde(default = "default_tpch_lc_query")]
+        query: TpchQuery,
+        sf: f64,
+        dataset_dir_override: Option<PathBuf>,
+        #[serde(default = "default_tpch_lc_load")]
+        load: LoadShape,
+        #[serde(default = "default_tpch_lc_connections")]
+        connections: u32,
+        #[serde(default = "default_tpch_lc_seed")]
+        seed: u64,
+    },
     X264Be {
         #[serde(default = "default_x264_width")]
         width: u16,
@@ -199,6 +211,8 @@ pub enum WorkloadKind {
         connections: u32,
         #[serde(default)]
         warmup_seconds: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry_interval_s: Option<u64>,
     },
     AdversarialDonor {
         variant: AdversarialVariant,
@@ -267,6 +281,25 @@ fn default_webserver_load() -> LoadShape {
         mean_qps: 10_000.0,
         seed: 1,
     }
+}
+
+fn default_tpch_lc_query() -> TpchQuery {
+    TpchQuery::Q1
+}
+
+fn default_tpch_lc_load() -> LoadShape {
+    LoadShape::Poisson {
+        mean_qps: 50.0,
+        seed: 1,
+    }
+}
+
+fn default_tpch_lc_connections() -> u32 {
+    4
+}
+
+fn default_tpch_lc_seed() -> u64 {
+    1
 }
 
 fn default_x264_width() -> u16 {
@@ -473,17 +506,14 @@ pub struct EffectivePhase {
 
 impl Scenario {
     pub fn effective_phase_plan(&self) -> EffectivePhasePlan {
-        self.vms
+        let plans: Vec<EffectivePhasePlan> = self
+            .vms
             .iter()
-            .find_map(|vm| match &vm.workload {
-                WorkloadKind::LcMicroservice { load, .. }
-                | WorkloadKind::MemcachedLc { load, .. }
-                | WorkloadKind::WebserverLc { load, .. } => {
-                    Some(load.effective_phase_plan(self.duration_s))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| EffectivePhasePlan {
+            .filter_map(|vm| vm.effective_phase_plan(self.duration_s))
+            .collect();
+
+        let Some(first) = plans.first() else {
+            return EffectivePhasePlan {
                 total_duration_s: self.duration_s,
                 phases: vec![EffectivePhase {
                     name: "run".to_string(),
@@ -493,11 +523,96 @@ impl Scenario {
                     start_offset_ns: 0,
                     end_offset_ns: seconds_to_nanos(self.duration_s),
                 }],
-            })
+            };
+        };
+
+        let mut merged = first.clone();
+        for (idx, phase) in merged.phases.iter_mut().enumerate() {
+            let mut aggregate_rate = 0.0f64;
+            let mut saw_rate = false;
+            let mut pressure = phase.lc_pressure;
+            for plan in &plans {
+                if let Some(other) = plan.phases.get(idx) {
+                    if let Some(rate) = other.lc_rate_qps {
+                        aggregate_rate += rate;
+                        saw_rate = true;
+                    }
+                    pressure |= other.lc_pressure;
+                }
+            }
+            phase.lc_rate_qps = saw_rate.then_some(aggregate_rate);
+            phase.lc_pressure = pressure;
+        }
+        merged
+    }
+
+    pub fn effective_phase_plan_for_vm(&self, vm: &VmConfig) -> EffectivePhasePlan {
+        vm.effective_phase_plan(self.duration_s)
+            .unwrap_or_else(|| self.effective_phase_plan())
     }
 
     fn requires_measured_lc_pressure_phase(&self) -> bool {
         self.name.starts_with("colocation-canonical")
+    }
+
+    fn validate_lc_phase_alignment(&self) -> Result<(), ScenarioError> {
+        let plans: Vec<(&str, EffectivePhasePlan)> = self
+            .vms
+            .iter()
+            .filter(|vm| vm.role == VmRole::LatencyCritical)
+            .filter_map(|vm| {
+                vm.effective_phase_plan(self.duration_s)
+                    .map(|plan| (vm.id.as_str(), plan))
+            })
+            .collect();
+
+        let Some((base_id, base)) = plans.first() else {
+            return Ok(());
+        };
+        for (vm_id, plan) in plans.iter().skip(1) {
+            if plan.phases.len() != base.phases.len() {
+                return Err(ScenarioError::Validation {
+                    key: "vms[*].load.phases".into(),
+                    reason: format!(
+                        "latency-critical VM '{}' phase count {} does not match VM '{}' phase count {}",
+                        vm_id,
+                        plan.phases.len(),
+                        base_id,
+                        base.phases.len()
+                    ),
+                });
+            }
+            for (idx, (left, right)) in base.phases.iter().zip(&plan.phases).enumerate() {
+                if left.name != right.name
+                    || left.measured != right.measured
+                    || left.start_offset_ns != right.start_offset_ns
+                    || left.end_offset_ns != right.end_offset_ns
+                {
+                    return Err(ScenarioError::Validation {
+                        key: format!("vms[id={}].load.phases[{}]", vm_id, idx),
+                        reason: format!(
+                            "latency-critical VM '{}' phase '{}' does not align with VM '{}' phase '{}'; multi-LC scenarios require identical phase names, measured flags, and boundaries",
+                            vm_id, right.name, base_id, left.name
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VmConfig {
+    pub fn effective_phase_plan(&self, total_duration_s: u64) -> Option<EffectivePhasePlan> {
+        match &self.workload {
+            WorkloadKind::LcMicroservice { load, .. }
+            | WorkloadKind::MemcachedLc { load, .. }
+            | WorkloadKind::WebserverLc { load, .. }
+            | WorkloadKind::TpchLc { load, .. } => {
+                Some(load.effective_phase_plan(total_duration_s))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -974,7 +1089,9 @@ impl Scenario {
             }
             if matches!(
                 vm.workload,
-                WorkloadKind::MemcachedLc { .. } | WorkloadKind::WebserverLc { .. }
+                WorkloadKind::MemcachedLc { .. }
+                    | WorkloadKind::WebserverLc { .. }
+                    | WorkloadKind::TpchLc { .. }
             ) && vm.hyperflux_config.is_none()
                 && vm.guest_elf.is_none()
                 && vm.guest_elf_by_lc_pattern.is_empty()
@@ -982,28 +1099,24 @@ impl Scenario {
                 return Err(ScenarioError::Validation {
                     key: format!("vms[id={}].guest_elf", vm.id),
                     reason:
-                        "memcached_lc/webserver_lc requires a VM-level guest_elf, guest_elf_by_lc_pattern, or hyperflux_config"
+                        "memcached_lc/webserver_lc/tpch_lc requires a VM-level guest_elf, guest_elf_by_lc_pattern, or hyperflux_config"
                             .into(),
                 });
             }
         }
 
-        // Rule 6: exactly one latency-critical VM per scenario (colocation
-        // single-LC analysis assumption). LC semantics are determined by
-        // role, then per-workload validation below rejects closed-loop donor
-        // adapters such as `tpch_continuous` in that role.
+        // Rule 6: at least one latency-critical VM per scenario. The canonical
+        // scenarios use exactly one LC; 2x2 controlled colocation runs use
+        // multiple LC VMs on one shared phase clock.
         let lc_count = self
             .vms
             .iter()
             .filter(|v| v.role == VmRole::LatencyCritical)
             .count();
-        if lc_count != 1 {
+        if lc_count == 0 {
             return Err(ScenarioError::Validation {
                 key: "vms[*].role".into(),
-                reason: format!(
-                    "expected exactly 1 latency_critical VM, found {} (single-LC analysis)",
-                    lc_count
-                ),
+                reason: "expected at least 1 latency_critical VM, found 0".into(),
             });
         }
 
@@ -1087,6 +1200,46 @@ impl Scenario {
                             ),
                         });
                     }
+                }
+                WorkloadKind::TpchLc {
+                    query,
+                    sf,
+                    load,
+                    connections,
+                    ..
+                } => {
+                    if vm.role != VmRole::LatencyCritical {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].workload", vm.id),
+                            reason:
+                                "tpch_lc is an open-loop latency-critical workload; use tpch_continuous for best_effort mode"
+                                    .into(),
+                        });
+                    }
+                    if *query != TpchQuery::Q1 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].query", vm.id),
+                            reason: "tpch_lc currently supports only q1".into(),
+                        });
+                    }
+                    let allowed = [0.01_f64, 0.1_f64, 1.0_f64];
+                    let ok = allowed.iter().any(|a| (a - sf).abs() < 1e-9);
+                    if !ok {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].sf", vm.id),
+                            reason: format!(
+                                "{} is not a pre-generated scale factor (expected one of 0.01, 0.1, 1.0)",
+                                sf
+                            ),
+                        });
+                    }
+                    if *connections == 0 {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].connections", vm.id),
+                            reason: "tpch_lc connections must be > 0".into(),
+                        });
+                    }
+                    validate_load_shape(&vm.id, load, self.duration_s)?;
                 }
                 WorkloadKind::X264Be {
                     width,
@@ -1237,6 +1390,7 @@ impl Scenario {
                     load,
                     wrk_threads,
                     connections,
+                    telemetry_interval_s,
                     ..
                 } => {
                     if *compute_iters == 0 {
@@ -1257,11 +1411,18 @@ impl Scenario {
                             reason: "webserver_lc connections must be > 0".into(),
                         });
                     }
+                    if matches!(telemetry_interval_s, Some(0)) {
+                        return Err(ScenarioError::Validation {
+                            key: format!("vms[id={}].telemetry_interval_s", vm.id),
+                            reason: "webserver_lc telemetry_interval_s must be > 0 when set".into(),
+                        });
+                    }
                     validate_load_shape(&vm.id, load, self.duration_s)?;
                 }
                 WorkloadKind::AdversarialDonor { .. } => {}
             }
         }
+        self.validate_lc_phase_alignment()?;
 
         // Rule 9: per-VM `guaranteed_cores` ≤ `vcpus_max`.
         // Only enforced when the field is explicit; `None` falls back to
@@ -1339,6 +1500,7 @@ mod tests {
     const MEMCACHED_CANONICAL: &str = include_str!("../memcached-canonical.json");
     const WEBSERVER_SHORT: &str = include_str!("../webserver-canonical-short.json");
     const WEBSERVER_CANONICAL: &str = include_str!("../webserver-canonical.json");
+    const COLOCATION_2X2_FULL: &str = include_str!("../../colocation-2x2/scenario-full.json");
 
     #[test]
     fn canonical_parses() {
@@ -1731,6 +1893,38 @@ mod tests {
     }
 
     #[test]
+    fn colocation_2x2_full_scenario_parses_with_per_lc_rates() {
+        let s: Scenario = serde_json::from_str(COLOCATION_2X2_FULL).expect("2x2 JSON must parse");
+        s.validate().expect("2x2 scenario must validate");
+        assert_eq!(s.name, "colocation-2x2-full");
+        assert_eq!(
+            s.vms
+                .iter()
+                .filter(|vm| vm.role == VmRole::LatencyCritical)
+                .count(),
+            2
+        );
+
+        let global = s.effective_phase_plan();
+        assert_eq!(global.total_duration_s, 150);
+        assert_eq!(global.phases[2].name, "lc1_burst");
+        assert!(global.phases[2].lc_pressure);
+        assert_eq!(global.phases[2].lc_rate_qps, Some(69_000.0));
+        assert_eq!(global.phases[5].name, "lc2_burst");
+        assert!(global.phases[5].lc_pressure);
+        assert_eq!(global.phases[5].lc_rate_qps, Some(35_000.0));
+
+        let memcached = s.vms.iter().find(|vm| vm.id == "lc_memcached").unwrap();
+        let webserver = s.vms.iter().find(|vm| vm.id == "lc_webserver").unwrap();
+        let memcached_plan = s.effective_phase_plan_for_vm(memcached);
+        let webserver_plan = s.effective_phase_plan_for_vm(webserver);
+        assert_eq!(memcached_plan.phases[2].lc_rate_qps, Some(64_000.0));
+        assert_eq!(webserver_plan.phases[2].lc_rate_qps, Some(5_000.0));
+        assert_eq!(memcached_plan.phases[5].lc_rate_qps, Some(5_000.0));
+        assert_eq!(webserver_plan.phases[5].lc_rate_qps, Some(30_000.0));
+    }
+
+    #[test]
     fn vm_guest_env_map_parses_and_validates() {
         let json = r#"{
           "schema_version": 1,
@@ -1888,6 +2082,85 @@ mod tests {
                 assert_eq!(*mode, TpchContinuousMode::PartitionScan);
             }
             _ => panic!("be VM must be tpch_continuous"),
+        }
+    }
+
+    #[test]
+    fn tpch_lc_parses_as_open_loop_latency_critical() {
+        let json = r#"{
+          "schema_version": 1,
+          "name": "tpch-lc-open-loop-smoke",
+          "description": "tpch q1 as the measured LC VM",
+          "duration_s": 30,
+          "actuation_mode": "kflux",
+          "lc_pattern": "a",
+          "snapshot_root": "results/tpch-lc-open-loop-smoke",
+          "vms": [
+            {
+              "id": "lc",
+              "role": "latency_critical",
+              "vcpus_max": 8,
+              "memory_mb": 1024,
+              "guaranteed_cores": 4,
+              "spinning_vcpus": 0,
+              "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1",
+              "workload": "tpch_lc",
+              "query": "q1",
+              "sf": 0.01,
+              "dataset_dir_override": null,
+              "connections": 4,
+              "seed": 7,
+              "load": {
+                "shape": "phased_step_function",
+                "seed": 7,
+                "phases": [
+                  { "name": "prime", "duration_s": 5, "rate_qps": 25, "measured": false, "lc_pressure": false },
+                  { "name": "drain", "duration_s": 5, "rate_qps": 0, "measured": false, "lc_pressure": false },
+                  { "name": "measure", "duration_s": 10, "rate_qps": 100, "measured": true, "lc_pressure": true },
+                  { "name": "cooldown", "duration_s": 10, "rate_qps": 0, "measured": false, "lc_pressure": false }
+                ]
+              }
+            },
+            {
+              "id": "be",
+              "role": "best_effort",
+              "vcpus_max": 8,
+              "memory_mb": 512,
+              "guaranteed_cores": 0,
+              "spinning_vcpus": 0,
+              "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
+              "workload": "x264_be"
+            }
+          ],
+          "telemetry": {
+            "file_name": "telemetry.jsonl",
+            "emit_workload_metrics": true,
+            "emit_harvest_events": true
+          }
+        }"#;
+        let s: Scenario = serde_json::from_str(json).expect("tpch_lc JSON must parse");
+        s.validate().expect("tpch_lc scenario must validate");
+        let lc = s.vms.iter().find(|v| v.id == "lc").expect("lc VM");
+        match &lc.workload {
+            WorkloadKind::TpchLc {
+                query,
+                sf,
+                connections,
+                load,
+                ..
+            } => {
+                assert_eq!(*query, TpchQuery::Q1);
+                assert_eq!(*sf, 0.01);
+                assert_eq!(*connections, 4);
+                match load {
+                    LoadShape::PhasedStepFunction { phases, .. } => {
+                        assert_eq!(phases[2].name, "measure");
+                        assert!(phases[2].lc_pressure);
+                    }
+                    other => panic!("expected phased load, got {other:?}"),
+                }
+            }
+            _ => panic!("lc VM must be tpch_lc"),
         }
     }
 

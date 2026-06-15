@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -22,6 +23,7 @@ pub struct WebserverWorkload {
     wrk_threads: u32,
     connections: u32,
     warmup_seconds: u64,
+    telemetry_interval: Option<Duration>,
 }
 
 impl WebserverWorkload {
@@ -33,6 +35,7 @@ impl WebserverWorkload {
             wrk_threads,
             connections,
             warmup_seconds,
+            telemetry_interval_s,
         } = &vm.workload
         else {
             return Err(WorkloadError::Other(
@@ -46,6 +49,7 @@ impl WebserverWorkload {
             wrk_threads: *wrk_threads,
             connections: *connections,
             warmup_seconds: *warmup_seconds,
+            telemetry_interval: telemetry_interval_s.map(Duration::from_secs),
         })
     }
 
@@ -63,6 +67,7 @@ impl WebserverWorkload {
             backend_label: "hyperflux".to_string(),
             out_dir: ctx.snapshot_dir.join("webserver"),
             wrk2_path: None,
+            sample_interval: self.telemetry_interval,
         }
     }
 
@@ -74,6 +79,7 @@ impl WebserverWorkload {
             warmup_seconds: 0,
             backend_label: "hyperflux-warmup".to_string(),
             out_dir: ctx.snapshot_dir.join("webserver-warmup"),
+            sample_interval: None,
             ..cfg.clone()
         }
     }
@@ -109,6 +115,7 @@ impl Workload for WebserverWorkload {
             return Ok(());
         };
         let summary = run_wrk2(&cfg).map_err(WorkloadError::Other)?;
+        write_interval_telemetry(ctx, &summary)?;
         write_lc_driver_summary(ctx, &summary)?;
         eprintln!(
             "[webserver] vm={} complete: requests={} throughput={:.2}req/s p99={}ns errors={}",
@@ -182,6 +189,47 @@ fn rate_phases_from_ctx(ctx: &WorkloadContext) -> Vec<RatePhase> {
         .collect()
 }
 
+fn write_interval_telemetry(
+    ctx: &WorkloadContext,
+    summary: &RunSummary,
+) -> Result<(), WorkloadError> {
+    let raw = ctx.snapshot_dir.join("raw");
+    fs::create_dir_all(&raw)?;
+    let path = raw.join(format!("webserver-intervals-{}.jsonl", ctx.scenario_vm_id));
+    let mut file = fs::File::create(&path)?;
+    for interval in &summary.intervals {
+        let start_offset_ns = (interval.start_offset_s * 1_000_000_000.0).round() as u64;
+        let end_offset_ns = (interval.end_offset_s * 1_000_000_000.0).round() as u64;
+        let value = json!({
+            "kind": "webserver_interval",
+            "schema_version": 1,
+            "target": "webserver_lc",
+            "scenario_vm_id": ctx.scenario_vm_id,
+            "phase": interval.phase_name,
+            "interval": interval.interval_name,
+            "bin_index": interval.bin_index,
+            "measured": interval.measured,
+            "start_offset_ns": start_offset_ns,
+            "end_offset_ns": end_offset_ns,
+            "duration_s": interval.duration_s,
+            "target_rps": interval.target_rps,
+            "requests": interval.requests,
+            "requests_per_sec": interval.requests_per_sec,
+            "p50_ns": interval.p50_ns,
+            "p95_ns": interval.p95_ns,
+            "p99_ns": interval.p99_ns,
+            "p999_ns": interval.p999_ns,
+            "max_ns": interval.max_ns,
+            "socket_errors": interval.socket_errors,
+        });
+        serde_json::to_writer(&mut file, &value).map_err(|e| {
+            WorkloadError::Other(format!("serialize webserver interval failed: {e}"))
+        })?;
+        file.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 fn write_lc_driver_summary(
     ctx: &WorkloadContext,
     summary: &RunSummary,
@@ -203,7 +251,12 @@ fn write_lc_driver_summary(
                 "in_flight": 0,
                 "matched_unemitted": 0,
                 "unaccounted": scheduled.saturating_sub(matched),
-                "source": "wrk2"
+                "source": "wrk2",
+                "p50_ns": phase.p50_ns,
+                "p95_ns": phase.p95_ns,
+                "p99_ns": phase.p99_ns,
+                "p999_ns": phase.p999_ns,
+                "max_ns": phase.max_ns
             }),
         );
     }

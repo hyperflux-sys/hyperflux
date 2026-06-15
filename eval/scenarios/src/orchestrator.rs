@@ -626,13 +626,14 @@ fn run_noop_drivers(
             .iter()
             .find(|v| v.id == slot_id)
             .expect("adapter vm id always matches scenario vms");
+        let vm_phase_plan = scenario.effective_phase_plan_for_vm(vm);
         let ctx = build_context(
             vm,
             None, // noop = no vm_id
             &paths.root,
             sink.clone(),
             duration,
-            phase_plan.clone(),
+            vm_phase_plan,
             Instant::now(),
             read_host_tsc(),
             phase_start.clone(),
@@ -838,13 +839,14 @@ fn run_full_drivers(
     }
 
     for (slot_id, vm, mut adapter, vm_id, packet_assignment) in booted_adapters {
+        let vm_phase_plan = scenario.effective_phase_plan_for_vm(&vm);
         let ctx = build_context(
             &vm,
             vm_id,
             &paths.root,
             sink.clone(),
             duration,
-            phase_plan.clone(),
+            vm_phase_plan,
             Instant::now(),
             read_host_tsc(),
             phase_start.clone(),
@@ -2392,6 +2394,7 @@ fn workload_kind_str(wk: &WorkloadKind) -> &'static str {
     match wk {
         WorkloadKind::LcMicroservice { .. } => "lc_microservice",
         WorkloadKind::TpchContinuous { .. } => "tpch_continuous",
+        WorkloadKind::TpchLc { .. } => "tpch_lc",
         WorkloadKind::MemcachedLc { .. } => "memcached_lc",
         WorkloadKind::WebserverLc { .. } => "webserver_lc",
         WorkloadKind::X264Be { .. } => "x264_be",

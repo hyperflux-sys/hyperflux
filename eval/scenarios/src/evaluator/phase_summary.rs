@@ -345,11 +345,11 @@ fn bin_workload_metric(
     let Some(idx) = phase_index(phases, tsc) else {
         return;
     };
-    if target.starts_with("lc_") {
+    if is_lc_target(target) {
         if let Some(rtt_ns) = value.get("rtt_ns").and_then(|v| v.as_u64()) {
             accumulators[idx].lc_rtt_ns.push(rtt_ns);
         }
-    } else if target.starts_with('q') {
+    } else if is_be_target(target) {
         accumulators[idx].be_samples = accumulators[idx].be_samples.saturating_add(1);
     }
 }
@@ -427,6 +427,14 @@ fn workload_metric_tsc(value: &Value, target: &str) -> u64 {
             .or_else(|| value.get("reply_tsc").and_then(|v| v.as_u64()))
             .unwrap_or(0)
     }
+}
+
+fn is_lc_target(target: &str) -> bool {
+    target.starts_with("lc_") || target.ends_with("_lc")
+}
+
+fn is_be_target(target: &str) -> bool {
+    target.starts_with('q') || target.ends_with("_be")
 }
 
 fn phase_index(phases: &[ManifestPhaseWindow], tsc: u64) -> Option<usize> {

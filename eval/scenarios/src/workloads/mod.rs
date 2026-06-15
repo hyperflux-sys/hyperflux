@@ -139,6 +139,7 @@ pub mod lc;
 pub mod memcached;
 pub mod noop;
 pub mod tpch;
+pub mod tpch_lc;
 pub mod webserver;
 pub mod x264;
 
@@ -410,6 +411,10 @@ impl WorkloadFactory for DefaultFactory {
             } => {
                 let adapter =
                     tpch::TpchWorkload::new(queries, *sf, dataset_dir_override.clone(), *mode);
+                Ok(Box::new(adapter))
+            }
+            WorkloadKind::TpchLc { .. } => {
+                let adapter = tpch_lc::TpchLcWorkload::from_vm(vm)?;
                 Ok(Box::new(adapter))
             }
             WorkloadKind::MemcachedLc { .. } => {

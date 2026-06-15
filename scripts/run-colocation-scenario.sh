@@ -74,6 +74,11 @@
 #             colocation scoring. This is for single-VM baseline cells
 #             where there is no BE donor to evaluate.
 #
+#   COLOCATION_SKIP_BUILD=1 scripts/run-colocation-scenario.sh memcached-short
+#             reuses existing Fluxion, hf-ctl, scenario-runner, guest ELF, and
+#             workload-driver builds. Packet link setup and binary existence
+#             checks still run.
+#
 # Default: short.
 #
 # Lifecycle:
@@ -294,6 +299,13 @@ case "$COLOCATION_SKIP_EVALUATE" in
     die "COLOCATION_SKIP_EVALUATE must be 0 or 1"
     ;;
 esac
+COLOCATION_SKIP_BUILD="${COLOCATION_SKIP_BUILD:-0}"
+case "$COLOCATION_SKIP_BUILD" in
+  0|1) ;;
+  *)
+    die "COLOCATION_SKIP_BUILD must be 0 or 1"
+    ;;
+esac
 FLUXION_ALLOWED_CORES=""
 FLUXION_SERVICE_CORES=""
 COLOCATION_HOST_CORES_RESOLVED=""
@@ -307,6 +319,10 @@ fi
 NEEDS_X264_GUEST=0
 if [[ -r "$CONFIG" ]] && grep -q '"workload"[[:space:]]*:[[:space:]]*"x264_be"' "$CONFIG"; then
   NEEDS_X264_GUEST=1
+fi
+NEEDS_TPCH_LC_GUEST=0
+if [[ -r "$CONFIG" ]] && grep -q '"workload"[[:space:]]*:[[:space:]]*"tpch_lc"' "$CONFIG"; then
+  NEEDS_TPCH_LC_GUEST=1
 fi
 
 run_root() {
@@ -837,9 +853,14 @@ snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
 tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
 kflux_test_mode=${COLOCATION_KFLUX_TEST_MODE}
 skip_evaluate=${COLOCATION_SKIP_EVALUATE}
+skip_build=${COLOCATION_SKIP_BUILD}
 guest_env_override=${COLOCATION_GUEST_ENV:-}
+fluxion_poll_us=${FLUXION_POLL_US:-}
+fluxion_min_hold_us=${FLUXION_MIN_HOLD_US:-}
+fluxion_cooldown_ms=${FLUXION_COOLDOWN_MS:-}
 needs_webserver_guest=${NEEDS_WEBSERVER_GUEST}
 needs_x264_guest=${NEEDS_X264_GUEST}
+needs_tpch_lc_guest=${NEEDS_TPCH_LC_GUEST}
 EOF
 fi
 
@@ -869,7 +890,11 @@ if [[ "$NEEDS_KFLUX" == "1" ]]; then
 fi
 
 # ── 3. build host binaries + pre-build guest ELFs ─────────────────────
-echo "[colocation-scenario] building fluxion daemon + hf-ctl (release)..."
+if [[ "$COLOCATION_SKIP_BUILD" == "1" ]]; then
+  echo "[colocation-scenario] skipping repeated host/guest builds (COLOCATION_SKIP_BUILD=1)"
+else
+  echo "[colocation-scenario] building fluxion daemon + hf-ctl (release)..."
+fi
 PKG_CONFIG_PATH_FOR_DPDK="$(resolve_dpdk_pkg_config_path)"
 export PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_DPDK"
 DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
@@ -877,39 +902,47 @@ if [[ -n "$DPDK_LIB_DIR" ]]; then
   export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
 setup_packet_links
-( cd hyperflux && PKG_CONFIG_PATH="$PKG_CONFIG_PATH" cargo build --release -p fluxion --features dpdk-net ) >/dev/null
-( cd hyperflux && cargo build --release -p hf-ctl ) >/dev/null
+if [[ "$COLOCATION_SKIP_BUILD" == "0" ]]; then
+  ( cd hyperflux && PKG_CONFIG_PATH="$PKG_CONFIG_PATH" cargo build --release -p fluxion --features dpdk-net ) >/dev/null
+  ( cd hyperflux && cargo build --release -p hf-ctl ) >/dev/null
 
-echo "[colocation-scenario] building colocation-runner + colocation-evaluate (release)..."
-cargo build --manifest-path eval/scenarios/Cargo.toml --release >/dev/null
+  echo "[colocation-scenario] building colocation-runner + colocation-evaluate (release)..."
+  cargo build --manifest-path eval/scenarios/Cargo.toml --release >/dev/null
 
-echo "[colocation-scenario] pre-building guest ELFs via hyperflux-vmm build.rs cascade..."
-( cd hyperflux && cargo test -p hyperflux-vmm --no-run --tests ) >/dev/null
+  echo "[colocation-scenario] pre-building guest ELFs via hyperflux-vmm build.rs cascade..."
+  ( cd hyperflux && cargo test -p hyperflux-vmm --no-run --tests ) >/dev/null
 
-echo "[colocation-scenario] building selected TPC-H Q1 guest ELF ($TPCH_Q1_CONTINUOUS_BIN)..."
-( cd hyperflux/hyperflux-guest-apps && \
-  cargo build --release -p tpch_q1 --bin "$TPCH_Q1_CONTINUOUS_BIN" --target x86_64-unknown-none ) >/dev/null
+  echo "[colocation-scenario] building selected TPC-H Q1 guest ELF ($TPCH_Q1_CONTINUOUS_BIN)..."
+  ( cd hyperflux/hyperflux-guest-apps && \
+    cargo build --release -p tpch_q1 --bin "$TPCH_Q1_CONTINUOUS_BIN" --target x86_64-unknown-none ) >/dev/null
 
-echo "[colocation-scenario] building HyperFlux-native memcached guest ELF..."
-cargo build --manifest-path hyperflux/apps/memcached_hyperflux/Cargo.toml \
-  -p memcached-hyperflux --release --target x86_64-unknown-none >/dev/null
-
-if [[ "$NEEDS_WEBSERVER_GUEST" == "1" ]]; then
-  echo "[colocation-scenario] building HyperFlux-native webserver guest ELF + wrk2 driver..."
-  ( cd hyperflux/apps/webserver && \
-    cargo build -p webserver-hyperflux --release --target x86_64-unknown-none ) >/dev/null
-  cargo build --manifest-path eval/webserver/Cargo.toml --release >/dev/null
-  eval/webserver/scripts/build-wrk2.sh --build >/dev/null
-fi
-
-if [[ "$NEEDS_X264_GUEST" == "1" ]]; then
-  echo "[colocation-scenario] building HyperFlux-native x264 guest ELF..."
-  x264_feature_args=()
-  if [[ -n "${X264_HYPERFLUX_FEATURES:-}" ]]; then
-    x264_feature_args=(--features "${X264_HYPERFLUX_FEATURES}")
+  if [[ "$NEEDS_TPCH_LC_GUEST" == "1" && "$TPCH_Q1_CONTINUOUS_BIN" != "tpch_q1" ]]; then
+    echo "[colocation-scenario] building TPC-H Q1 LC guest ELF (tpch_q1)..."
+    ( cd hyperflux/hyperflux-guest-apps && \
+      cargo build --release -p tpch_q1 --bin tpch_q1 --target x86_64-unknown-none ) >/dev/null
   fi
-  ( cd hyperflux/apps/x264 && \
-    cargo build -p x264-hyperflux --release --target x86_64-unknown-none "${x264_feature_args[@]}" ) >/dev/null
+
+  echo "[colocation-scenario] building HyperFlux-native memcached guest ELF..."
+  cargo build --manifest-path hyperflux/apps/memcached_hyperflux/Cargo.toml \
+    -p memcached-hyperflux --release --target x86_64-unknown-none >/dev/null
+
+  if [[ "$NEEDS_WEBSERVER_GUEST" == "1" ]]; then
+    echo "[colocation-scenario] building HyperFlux-native webserver guest ELF + wrk2 driver..."
+    ( cd hyperflux/apps/webserver && \
+      cargo build -p webserver-hyperflux --release --target x86_64-unknown-none ) >/dev/null
+    cargo build --manifest-path eval/webserver/Cargo.toml --release >/dev/null
+    eval/webserver/scripts/build-wrk2.sh --build >/dev/null
+  fi
+
+  if [[ "$NEEDS_X264_GUEST" == "1" ]]; then
+    echo "[colocation-scenario] building HyperFlux-native x264 guest ELF..."
+    x264_feature_args=()
+    if [[ -n "${X264_HYPERFLUX_FEATURES:-}" ]]; then
+      x264_feature_args=(--features "${X264_HYPERFLUX_FEATURES}")
+    fi
+    ( cd hyperflux/apps/x264 && \
+      cargo build -p x264-hyperflux --release --target x86_64-unknown-none "${x264_feature_args[@]}" ) >/dev/null
+  fi
 fi
 
 if [[ ! -x "$FLUXION_BIN" ]]; then
@@ -996,7 +1029,9 @@ run_one() {
     HF_TPCH_WAKE_PROFILE \
     FLUXION_POLL_US \
     FLUXION_GRANT_THRESHOLD_NS \
-    FLUXION_WARMUP_GRACE_MS; do
+    FLUXION_WARMUP_GRACE_MS \
+    FLUXION_MIN_HOLD_US \
+    FLUXION_COOLDOWN_MS; do
     if [[ -n "${!env_name:-}" ]]; then
       packet_env+=("${env_name}=${!env_name}")
     fi

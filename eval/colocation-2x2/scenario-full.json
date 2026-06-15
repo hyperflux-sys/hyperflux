@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "name": "colocation-2x2-full",
+  "description": "Controlled 2 LC + 2 BE HyperFlux colocation experiment. LC bursts are staggered with measured low-rate cooldown probes between bursts; BE donors are TPC-H SF-0.1 continuous Q1 and x264.",
+  "duration_s": 150,
+  "actuation_mode": "kflux",
+  "lc_pattern": "a",
+  "snapshot_root": "results/colocation-2x2",
+  "vms": [
+    {
+      "id": "lc_memcached",
+      "role": "latency_critical",
+      "vcpus_max": 8,
+      "memory_mb": 256,
+      "guaranteed_cores": 2,
+      "spinning_vcpus": 0,
+      "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux",
+      "attached_dirs": [{ "label": "config", "host_path": "configs/memcached/default" }],
+      "workload": "memcached_lc",
+      "profile": "ycsb-b",
+      "keyspace": 100000,
+      "value_bytes": 256,
+      "cache_mb": 64,
+      "driver_concurrency": 64,
+      "pipeline_window_per_connection": 1,
+      "warmup_ops": 0,
+      "seed": 11,
+      "load": {
+        "shape": "phased_step_function",
+        "seed": 11,
+        "phases": [
+          { "name": "warmup", "duration_s": 15, "rate_qps": 5000, "measured": false, "lc_pressure": false },
+          { "name": "baseline_low", "duration_s": 20, "rate_qps": 5000, "measured": true, "lc_pressure": false },
+          { "name": "lc1_burst", "duration_s": 30, "rate_qps": 64000, "measured": true, "lc_pressure": true },
+          { "name": "cooldown_probe_1", "duration_s": 8, "rate_qps": 1000, "measured": true, "lc_pressure": false },
+          { "name": "rebaseline_low", "duration_s": 15, "rate_qps": 5000, "measured": true, "lc_pressure": false },
+          { "name": "lc2_burst", "duration_s": 30, "rate_qps": 5000, "measured": true, "lc_pressure": false },
+          { "name": "cooldown_probe_2", "duration_s": 8, "rate_qps": 1000, "measured": true, "lc_pressure": false },
+          { "name": "recovery_low", "duration_s": 24, "rate_qps": 5000, "measured": true, "lc_pressure": false }
+        ]
+      }
+    },
+    {
+      "id": "lc_webserver",
+      "role": "latency_critical",
+      "vcpus_max": 8,
+      "memory_mb": 256,
+      "guaranteed_cores": 2,
+      "spinning_vcpus": 0,
+      "guest_elf": "hyperflux/apps/webserver/target/x86_64-unknown-none/release/webserver_hyperflux",
+      "attached_dirs": [{ "label": "config", "host_path": "configs/webserver/default" }],
+      "workload": "webserver_lc",
+      "endpoint": "compute",
+      "compute_iters": 32000,
+      "wrk_threads": 4,
+      "connections": 64,
+      "warmup_seconds": 3,
+      "telemetry_interval_s": 10,
+      "load": {
+        "shape": "phased_step_function",
+        "seed": 22,
+        "phases": [
+          { "name": "warmup", "duration_s": 15, "rate_qps": 5000, "measured": false, "lc_pressure": false },
+          { "name": "baseline_low", "duration_s": 20, "rate_qps": 5000, "measured": true, "lc_pressure": false },
+          { "name": "lc1_burst", "duration_s": 30, "rate_qps": 5000, "measured": true, "lc_pressure": false },
+          { "name": "cooldown_probe_1", "duration_s": 8, "rate_qps": 1000, "measured": true, "lc_pressure": false },
+          { "name": "rebaseline_low", "duration_s": 15, "rate_qps": 5000, "measured": true, "lc_pressure": false },
+          { "name": "lc2_burst", "duration_s": 30, "rate_qps": 30000, "measured": true, "lc_pressure": true },
+          { "name": "cooldown_probe_2", "duration_s": 8, "rate_qps": 1000, "measured": true, "lc_pressure": false },
+          { "name": "recovery_low", "duration_s": 24, "rate_qps": 5000, "measured": true, "lc_pressure": false }
+        ]
+      }
+    },
+    {
+      "id": "be_tpch",
+      "role": "best_effort",
+      "vcpus_max": 8,
+      "memory_mb": 1024,
+      "guaranteed_cores": 0,
+      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous_query",
+      "workload": "tpch_continuous",
+      "mode": "query_barrier",
+      "queries": ["q1"],
+      "sf": 0.1,
+      "dataset_dir_override": null
+    },
+    {
+      "id": "be_x264",
+      "role": "best_effort",
+      "vcpus_max": 8,
+      "memory_mb": 256,
+      "guaranteed_cores": 0,
+      "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
+      "workload": "x264_be",
+      "width": 1280,
+      "height": 720,
+      "frames": 16,
+      "qp": 28,
+      "search_range": 16,
+      "connections": 4,
+      "workers": 8,
+      "seed": 33,
+      "max_connections": 8
+    }
+  ],
+  "telemetry": {
+    "file_name": "telemetry.jsonl",
+    "emit_workload_metrics": true,
+    "emit_harvest_events": true
+  }
+}
