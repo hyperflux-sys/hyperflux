@@ -1,0 +1,6 @@
+build/
+results/
+scripts/__pycache__/
+guests/*/target/
+host-runners/*/target/
+tools/
