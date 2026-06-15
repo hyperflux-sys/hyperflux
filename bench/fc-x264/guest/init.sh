@@ -31,8 +31,26 @@ frames="$(cmd_arg fc_x264_frames 8)"
 qp="$(cmd_arg fc_x264_qp 26)"
 search_range="$(cmd_arg fc_x264_search_range 16)"
 server_cpus="$(cmd_arg fc_x264_server_cpus 0-7)"
+online_hotplug_cpus="$(cmd_arg fc_x264_online_hotplug_cpus 0)"
 
 echo "[fc-x264][guest] cmdline=${cmdline}"
+
+online_hotplug_cpus_once() {
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+        [ -e "${cpu}/online" ] || continue
+        echo 1 >"${cpu}/online" 2>/dev/null || true
+    done
+}
+
+if [ "${online_hotplug_cpus}" = "1" ]; then
+    echo "[fc-x264][guest] enabling hotplug CPU online loop"
+    (
+        while true; do
+            online_hotplug_cpus_once
+            sleep 0.02 2>/dev/null || sleep 1
+        done
+    ) &
+fi
 
 ip link set lo up 2>/dev/null || true
 

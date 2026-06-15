@@ -47,8 +47,26 @@ deprecated_server_kind="$(cmd_arg fc_memcached_server_kind memcached)"
 server_timing="$(cmd_arg fc_memcached_server_timing 1)"
 server_timing_rx_source="$(cmd_arg fc_memcached_server_timing_rx_source kernel)"
 driver_server_tsc_khz="$(cmd_arg fc_memcached_driver_server_tsc_khz 1000000)"
+online_hotplug_cpus="$(cmd_arg fc_memcached_online_hotplug_cpus 0)"
 
 echo "[fc-memcached][guest] cmdline=${cmdline}"
+
+online_hotplug_cpus_once() {
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+        [ -e "${cpu}/online" ] || continue
+        echo 1 >"${cpu}/online" 2>/dev/null || true
+    done
+}
+
+if [ "${online_hotplug_cpus}" = "1" ]; then
+    echo "[fc-memcached][guest] enabling hotplug CPU online loop"
+    (
+        while true; do
+            online_hotplug_cpus_once
+            sleep 0.02 2>/dev/null || sleep 1
+        done
+    ) &
+fi
 
 if [ "${deprecated_server_kind}" != "memcached" ]; then
     echo "[fc-memcached][guest][error] fc_memcached_server_kind=${deprecated_server_kind} is deprecated; use memcached RX-ready timing" >&2
