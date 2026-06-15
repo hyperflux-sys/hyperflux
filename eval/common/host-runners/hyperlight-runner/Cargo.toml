@@ -1,0 +1,13 @@
+[package]
+name = "mem-overhead-hyperlight-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "mem_overhead_hyperlight_runner"
+path = "src/main.rs"
+
+[dependencies]
+hyperlight-host = { path = "../../../../deps/hyperlight/src/hyperlight_host" }
+hyperlight-testing = { path = "../../../../deps/hyperlight/src/hyperlight_testing" }

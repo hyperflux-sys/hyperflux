@@ -1,0 +1,26 @@
+spec: v0.6
+
+name: mem-overhead-unikraft-hello
+
+unikraft:
+  source: ../../../../deps/unikraft
+
+targets:
+  - name: qemu-x86_64
+    arch: x86_64
+    plat: qemu
+    kconfig:
+      CONFIG_PLAT_KVM: "y"
+      CONFIG_KVM_VMM_QEMU: "y"
+      CONFIG_KVM_VMM_FIRECRACKER: "n"
+      CONFIG_LIBNOLIBC: "y"
+      CONFIG_LIBUKDEBUG_PRINTD: "n"
+  - name: fc-x86_64
+    arch: x86_64
+    plat: fc
+    kconfig:
+      CONFIG_PLAT_KVM: "y"
+      CONFIG_KVM_VMM_FIRECRACKER: "y"
+      CONFIG_KVM_VMM_QEMU: "n"
+      CONFIG_LIBNOLIBC: "y"
+      CONFIG_LIBUKDEBUG_PRINTD: "n"

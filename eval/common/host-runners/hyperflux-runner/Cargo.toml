@@ -1,0 +1,12 @@
+[package]
+name = "mem-overhead-hyperflux-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "mem_overhead_hyperflux_runner"
+path = "src/main.rs"
+
+[dependencies]
+hyperflux-vmm = { path = "../../../../hyperflux/hyperflux-vmm" }

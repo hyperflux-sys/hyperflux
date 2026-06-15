@@ -1,0 +1,14 @@
+[package]
+name = "dandelion-kvm-runner"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "dandelion-kvm-runner"
+path = "src/main.rs"
+
+[dependencies]
+dandelion_commons = { path = "../../../../deps/dandelion/dandelion_commons", features = ["timestamp"] }
+dispatcher = { path = "../../../../deps/dandelion/dispatcher", features = ["kvm", "timestamp"] }
+machine_interface = { path = "../../../../deps/dandelion/machine_interface", features = ["kvm", "timestamp"] }
+tokio = { version = "1.38.2", features = ["rt", "time"] }

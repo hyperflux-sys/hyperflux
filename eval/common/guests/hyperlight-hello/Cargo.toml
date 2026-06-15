@@ -1,0 +1,10 @@
+[package]
+name = "mem-overhead-hyperlight-hello"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+hyperlight-common = { path = "../../../../deps/hyperlight/src/hyperlight_common", default-features = false }
+hyperlight-guest = { path = "../../../../deps/hyperlight/src/hyperlight_guest" }
+hyperlight-guest-bin = { path = "../../../../deps/hyperlight/src/hyperlight_guest_bin" }

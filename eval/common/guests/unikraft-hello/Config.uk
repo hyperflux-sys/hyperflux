@@ -1,0 +1,5 @@
+menuconfig APPMEMOVERHEADHELLO
+	bool "Memory overhead hello app"
+	default y
+	help
+	  Minimal app for VM memory-overhead measurement.

@@ -1,0 +1,17 @@
+[package]
+name = "mem-overhead-hyperflux-hello"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "mem_overhead_hyperflux_hello"
+path = "src/main.rs"
+
+[dependencies]
+hyperflux-fluxos = { path = "../../../../hyperflux/hyperflux-fluxos" }
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1

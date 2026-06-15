@@ -1,0 +1,3 @@
+$(eval $(call addlib_s,appmemoverheadhello,$(CONFIG_APPMEMOVERHEADHELLO)))
+
+APPMEMOVERHEADHELLO_SRCS-y += $(APPMEMOVERHEADHELLO_BASE)/main.c
