@@ -85,7 +85,9 @@ FC_SERVICE_CORES="${FC_SERVICE_CORES:-}"
 FC_BOOT_TIMEOUT_SECONDS="${FC_BOOT_TIMEOUT_SECONDS:-60}"
 FC_READY_FILE="${FC_READY_FILE:-}"
 FC_START_FILE="${FC_START_FILE:-}"
+FC_STARTED_FILE="${FC_STARTED_FILE:-}"
 FC_START_TIMEOUT_SECONDS="${FC_START_TIMEOUT_SECONDS:-120}"
+FC_START_POLL_SEC="${FC_START_POLL_SEC:-0.05}"
 FC_REBUILD_ROOTFS="${FC_REBUILD_ROOTFS:-1}"
 FC_GUEST_LOOPBACK="${FC_GUEST_LOOPBACK:-0}"
 FC_GUEST_LOOPBACK_TIMEOUT_SECONDS="${FC_GUEST_LOOPBACK_TIMEOUT_SECONDS:-240}"
@@ -183,9 +185,22 @@ signal_ready_and_wait_for_start() {
       sed 's/^/[firecracker-stderr] /' "${FIRECRACKER_STDERR}" >&2 || true
       die "Firecracker exited before start barrier"
     fi
-    sleep 0.05
+    sleep "${FC_START_POLL_SEC}"
   done
   die "timed out waiting for start barrier ${FC_START_FILE}"
+}
+
+signal_driver_started() {
+  local driver_pid="$1"
+  if [[ -z "${FC_STARTED_FILE}" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "${FC_STARTED_FILE}")"
+  {
+    printf 'started_at_epoch=%s\n' "$(date +%s.%N)"
+    printf 'start_file=%s\n' "${FC_START_FILE}"
+    printf 'driver_pid=%s\n' "${driver_pid}"
+  } >"${FC_STARTED_FILE}"
 }
 
 rate_phase_args=()
@@ -224,6 +239,7 @@ write_run_env() {
     printf 'firecracker_service_cores=%s\n' "${FC_SERVICE_CORES:-disabled}"
     printf 'firecracker_ready_file=%s\n' "${FC_READY_FILE:-disabled}"
     printf 'firecracker_start_file=%s\n' "${FC_START_FILE:-disabled}"
+    printf 'firecracker_started_file=%s\n' "${FC_STARTED_FILE:-disabled}"
     printf 'firecracker_start_timeout_seconds=%s\n' "${FC_START_TIMEOUT_SECONDS}"
     printf 'firecracker_guest_loopback=%s\n' "${FC_GUEST_LOOPBACK}"
     printf 'guest_memcached_cpus=%s\n' "${GUEST_MEMCACHED_CPUS}"
@@ -565,9 +581,16 @@ if [[ -n "${LOCAL_PORT_BASE}" ]]; then
 fi
 
 if [[ -n "${DRIVER_AFFINITY_CORES}" ]]; then
-  taskset -c "${DRIVER_AFFINITY_CORES}" "${driver_cmd[@]}"
+  taskset -c "${DRIVER_AFFINITY_CORES}" "${driver_cmd[@]}" &
 else
-  "${driver_cmd[@]}"
+  "${driver_cmd[@]}" &
+fi
+driver_pid=$!
+signal_driver_started "${driver_pid}"
+driver_rc=0
+wait "${driver_pid}" || driver_rc=$?
+if [[ "${driver_rc}" -ne 0 ]]; then
+  die "driver exited with status ${driver_rc}"
 fi
 
 if ! grep -q '"errors": 0' "${DRIVER_OUT}/summary.json"; then

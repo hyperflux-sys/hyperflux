@@ -146,6 +146,11 @@ FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
 FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
 HOST_AFFINITY_CORES="${HOST_AFFINITY_CORES:-}"
 SERVER_TSC_KHZ="${SERVER_TSC_KHZ:-}"
+ACTUATION_BACKEND="${ACTUATION_BACKEND:-kflux}"
+case "${ACTUATION_BACKEND}" in
+  kflux|affinity) ;;
+  *) die "ACTUATION_BACKEND must be kflux or affinity" ;;
+esac
 
 mkdir -p "${OUT_ROOT}"
 
@@ -207,13 +212,15 @@ setup_packet_links
 (cd "${REPO_ROOT}/hyperflux" && PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" cargo build --release -p fluxion --features dpdk-net) >/dev/null
 (cd "${REPO_ROOT}/hyperflux" && cargo build --release -p hf-ctl) >/dev/null
 
-ensure_kflux
+if [[ "${ACTUATION_BACKEND}" == "kflux" ]]; then
+  ensure_kflux
+fi
 
 SOCKET_DIR="$(mktemp -d -t hf-memcached.XXXXXX)"
 FLUXION_SOCKET="${SOCKET_DIR}/fluxion.sock"
 export FLUXION_SOCKET
 
-note "starting fluxion with kflux backend"
+note "starting fluxion with ${ACTUATION_BACKEND} backend"
 fluxion_env=(
   "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}"
   "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
@@ -239,7 +246,7 @@ done
 fluxion_cmd=(
   "${REPO_ROOT}/hyperflux/target/release/fluxion" \
   --socket "${FLUXION_SOCKET}" \
-  --actuation-backend kflux \
+  --actuation-backend "${ACTUATION_BACKEND}" \
   --dpdk-af-packet-iface "${PACKET_DPDK_IFACE}" \
   --telemetry-output "${FLUXION_TELEMETRY}" \
 )
@@ -265,6 +272,7 @@ fi
   printf 'fluxion_dataplane_core=%s\n' "${FLUXION_DATAPLANE_CORE}"
   printf 'fluxion_net_core=%s\n' "${FLUXION_NET_CORE}"
   printf 'host_affinity_cores=%s\n' "${HOST_AFFINITY_CORES}"
+  printf 'actuation_backend=%s\n' "${ACTUATION_BACKEND}"
   printf 'vm_max_cores=%s\n' "${VM_MAX_CORES}"
   printf 'vm_guaranteed_cores=%s\n' "${VM_GUARANTEED_CORES}"
   printf 'vm_spinning_vcpus=%s\n' "${VM_SPINNING_VCPUS}"
@@ -335,8 +343,13 @@ if [[ -n "${GUEST_ENV}" ]]; then
     run_cmd+=(--env "${guest_env_pair}")
   done
 fi
-RUN_OUTPUT="$("${run_cmd[@]}" 2>&1)"
+run_status=0
+RUN_OUTPUT="$("${run_cmd[@]}" 2>&1)" || run_status=$?
 printf '%s\n' "${RUN_OUTPUT}" >"${OUT_ROOT}/hf-ctl-run.log"
+if [[ "${run_status}" -ne 0 ]]; then
+  sed 's/^/[hf-ctl run] /' "${OUT_ROOT}/hf-ctl-run.log" >&2 || true
+  die "hf-ctl run failed with exit code ${run_status}; see ${OUT_ROOT}/hf-ctl-run.log"
+fi
 VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n 's/.*VM \([0-9][0-9]*\) created.*/\1/p' | tail -n1)"
 [[ "${VM_ID}" =~ ^[0-9]+$ ]] || die "could not parse VM id from hf-ctl run output; see ${OUT_ROOT}/hf-ctl-run.log"
 
