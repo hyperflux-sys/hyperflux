@@ -23,9 +23,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use clap::Parser;
-use tracing::info;
+use tracing::{info, warn};
 
 use control::ControlServer;
 use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
@@ -103,6 +104,22 @@ impl From<ActuationBackendArg> for ActuationBackend {
             ActuationBackendArg::Auto => ActuationBackend::Auto,
             ActuationBackendArg::Affinity => ActuationBackend::Affinity,
             ActuationBackendArg::Kflux => ActuationBackend::Kflux,
+        }
+    }
+}
+
+fn env_u64_override(name: &str) -> Option<u64> {
+    let raw = std::env::var(name).ok()?;
+    match raw.parse::<u64>() {
+        Ok(value) => Some(value),
+        Err(error) => {
+            warn!(
+                env = name,
+                value = %raw,
+                error = %error,
+                "Ignoring invalid unsigned integer policy override"
+            );
+            None
         }
     }
 }
@@ -259,10 +276,9 @@ fn main() {
     // terminated, but benchmark/live harnesses can request graceful shutdown
     // so owned resources such as DPDK ports are dropped cleanly.
     //
-    // Three tunables can be overridden via environment variables for the
-    // policy sweep (`eval/scenarios/scripts/sweep-policy.sh`).
-    // All other fields stay at their validated defaults; only these three
-    // were identified as the sensitivity axes.
+    // Policy tunables can be overridden via environment variables for
+    // live sensitivity sweeps. All other fields stay at their validated
+    // defaults.
     //
     //   FLUXION_POLL_US              — poll_interval_us (u64, microseconds).
     //                                  Gates the dataplane slow pass (metric
@@ -274,33 +290,41 @@ fn main() {
     //                                  against pre-gate behavior).
     //   FLUXION_GRANT_THRESHOLD_NS   — queue_delay_grant_threshold_ns (u64, ns)
     //   FLUXION_WARMUP_GRACE_MS      — needer_warmup_grace_ms (u64, ms)
+    //   FLUXION_MIN_HOLD_US          — min_hold_time (u64, microseconds)
+    //   FLUXION_COOLDOWN_MS          — cooldown_ms (u64, milliseconds)
     //
     // Absent (default): each field falls back to OrchestratorConfig::default().
     let oc_base = OrchestratorConfig::default();
+    let poll_interval_us = env_u64_override("FLUXION_POLL_US").unwrap_or(oc_base.poll_interval_us);
+    let queue_delay_grant_threshold_ns = env_u64_override("FLUXION_GRANT_THRESHOLD_NS")
+        .unwrap_or(oc_base.queue_delay_grant_threshold_ns);
+    let needer_warmup_grace_ms =
+        env_u64_override("FLUXION_WARMUP_GRACE_MS").unwrap_or(oc_base.needer_warmup_grace_ms);
+    let min_hold_time = env_u64_override("FLUXION_MIN_HOLD_US")
+        .map(Duration::from_micros)
+        .unwrap_or(oc_base.min_hold_time);
+    let cooldown_ms = env_u64_override("FLUXION_COOLDOWN_MS").unwrap_or(oc_base.cooldown_ms);
     let orchestrator_config = OrchestratorConfig {
         active_core_limit: vm_cores.len(),
-        poll_interval_us: std::env::var("FLUXION_POLL_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(oc_base.poll_interval_us),
-        queue_delay_grant_threshold_ns: std::env::var("FLUXION_GRANT_THRESHOLD_NS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(oc_base.queue_delay_grant_threshold_ns),
-        needer_warmup_grace_ms: std::env::var("FLUXION_WARMUP_GRACE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(oc_base.needer_warmup_grace_ms),
+        poll_interval_us,
+        queue_delay_grant_threshold_ns,
+        needer_warmup_grace_ms,
+        min_hold_time,
+        cooldown_ms,
         ..oc_base
     };
     if std::env::var("FLUXION_POLL_US").is_ok()
         || std::env::var("FLUXION_GRANT_THRESHOLD_NS").is_ok()
         || std::env::var("FLUXION_WARMUP_GRACE_MS").is_ok()
+        || std::env::var("FLUXION_MIN_HOLD_US").is_ok()
+        || std::env::var("FLUXION_COOLDOWN_MS").is_ok()
     {
         info!(
             poll_us = orchestrator_config.poll_interval_us,
             grant_ns = orchestrator_config.queue_delay_grant_threshold_ns,
             warmup_ms = orchestrator_config.needer_warmup_grace_ms,
+            min_hold_us = orchestrator_config.min_hold_time.as_micros(),
+            cooldown_ms = orchestrator_config.cooldown_ms,
             "OrchestratorConfig overridden via env vars (sweep mode)"
         );
     }
