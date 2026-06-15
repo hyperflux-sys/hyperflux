@@ -28,6 +28,7 @@ pub struct DriverConfig {
     pub backend_label: String,
     pub out_dir: PathBuf,
     pub wrk2_path: Option<PathBuf>,
+    pub sample_interval: Option<Duration>,
 }
 
 impl Default for DriverConfig {
@@ -46,6 +47,7 @@ impl Default for DriverConfig {
             backend_label: "linux".to_string(),
             out_dir: PathBuf::from("results/webserver"),
             wrk2_path: None,
+            sample_interval: None,
         }
     }
 }
@@ -94,6 +96,30 @@ impl PhaseSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct IntervalSummary {
+    pub phase_name: String,
+    pub interval_name: String,
+    pub bin_index: usize,
+    pub measured: bool,
+    pub start_offset_s: f64,
+    pub end_offset_s: f64,
+    pub duration_s: f64,
+    pub target_rps: f64,
+    pub requests: u64,
+    pub requests_per_sec: f64,
+    pub transfer_per_sec: String,
+    pub p50_ns: u64,
+    pub p75_ns: u64,
+    pub p90_ns: u64,
+    pub p95_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+    pub p9999_ns: u64,
+    pub max_ns: u64,
+    pub socket_errors: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct RunSummary {
     pub backend_label: String,
     pub endpoint: String,
@@ -111,6 +137,7 @@ pub struct RunSummary {
     pub p99_ns: u64,
     pub p999_ns: u64,
     pub phases: Vec<PhaseSummary>,
+    pub intervals: Vec<IntervalSummary>,
 }
 
 pub fn run_wrk2(cfg: &DriverConfig) -> Result<RunSummary, String> {
@@ -139,13 +166,181 @@ pub fn run_wrk2(cfg: &DriverConfig) -> Result<RunSummary, String> {
     }
 
     let phases = effective_phases(cfg);
-    let mut summaries = Vec::with_capacity(phases.len());
-    for (idx, phase) in phases.iter().enumerate() {
-        summaries.push(run_phase(cfg, &wrk2, &url, phase, idx + 1)?);
-    }
-    let summary = summarize(cfg, &url, summaries);
+    let (summaries, intervals) = if can_run_native_phased_wrk2(cfg, &phases) {
+        run_phases_native(cfg, &wrk2, &url, &phases)?
+    } else {
+        let mut summaries = Vec::with_capacity(phases.len());
+        let mut intervals = Vec::new();
+        let mut phase_start = Duration::ZERO;
+        for (idx, phase) in phases.iter().enumerate() {
+            let (summary, mut phase_intervals) =
+                run_phase_with_intervals(cfg, &wrk2, &url, phase, idx + 1, phase_start)?;
+            summaries.push(summary);
+            intervals.append(&mut phase_intervals);
+            phase_start += phase.duration;
+        }
+        (summaries, intervals)
+    };
+    let summary = summarize(cfg, &url, summaries, intervals);
     write_summary_json(cfg, &summary)?;
     Ok(summary)
+}
+
+fn can_run_native_phased_wrk2(cfg: &DriverConfig, phases: &[RatePhase]) -> bool {
+    cfg.sample_interval.is_some()
+        && !cfg.rate_phases.is_empty()
+        && phases.iter().all(|phase| {
+            phase.rate_rps.is_finite()
+                && phase.rate_rps > 0.0
+                && phase
+                    .name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        })
+}
+
+fn run_phases_native(
+    cfg: &DriverConfig,
+    wrk2: &Path,
+    url: &str,
+    phases: &[RatePhase],
+) -> Result<(Vec<PhaseSummary>, Vec<IntervalSummary>), String> {
+    let stdout_path = cfg.out_dir.join("raw/wrk2-phased.stdout");
+    let stderr_path = cfg.out_dir.join("raw/wrk2-phased.stderr");
+    let duration = format_duration(
+        phases
+            .iter()
+            .fold(Duration::ZERO, |acc, phase| acc + phase.duration),
+    );
+    let first_rate = phases
+        .first()
+        .map(|phase| format!("{:.0}", phase.rate_rps))
+        .unwrap_or_else(|| format!("{:.0}", cfg.rate_rps));
+
+    let mut command = Command::new(wrk2);
+    command
+        .arg("-t")
+        .arg(cfg.threads.to_string())
+        .arg("-c")
+        .arg(cfg.connections.to_string())
+        .arg("-d")
+        .arg(duration)
+        .arg("-R")
+        .arg(first_rate)
+        .arg("--latency");
+    if let Some(interval) = cfg.sample_interval {
+        command
+            .arg("--hf-sample-interval")
+            .arg(format_duration(interval));
+    }
+    for phase in phases {
+        command.arg("--hf-phase").arg(format!(
+            "{}:{}:{:.0}:{}",
+            phase.name,
+            format_duration(phase.duration),
+            phase.rate_rps,
+            if phase.measured { 1 } else { 0 }
+        ));
+    }
+    let output = command
+        .arg(url)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", wrk2.display()))?;
+    fs::write(&stdout_path, &output.stdout)
+        .map_err(|e| format!("write {} failed: {e}", stdout_path.display()))?;
+    fs::write(&stderr_path, &output.stderr)
+        .map_err(|e| format!("write {} failed: {e}", stderr_path.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "wrk2 phased run failed with status {}; stdout={} stderr={}",
+            output.status,
+            stdout_path.display(),
+            stderr_path.display()
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let intervals = parse_hf_intervals(&stdout)?;
+    if intervals.is_empty() {
+        return Err(format!(
+            "wrk2 phased run emitted no HF_INTERVAL records; stdout={}",
+            stdout_path.display()
+        ));
+    }
+
+    let summaries = phases
+        .iter()
+        .map(|phase| {
+            let phase_intervals = intervals
+                .iter()
+                .filter(|interval| interval.phase_name == phase.name)
+                .cloned()
+                .collect::<Vec<_>>();
+            aggregate_phase_summary_from_intervals(phase, &phase_intervals)
+        })
+        .collect::<Vec<_>>();
+
+    Ok((summaries, intervals))
+}
+
+fn run_phase_with_intervals(
+    cfg: &DriverConfig,
+    wrk2: &Path,
+    url: &str,
+    phase: &RatePhase,
+    phase_idx: usize,
+    phase_start: Duration,
+) -> Result<(PhaseSummary, Vec<IntervalSummary>), String> {
+    let Some(interval) = cfg.sample_interval else {
+        let summary = run_phase(cfg, wrk2, url, phase, phase_idx)?;
+        let interval = interval_from_summary(&phase.name, 0, phase_start, &summary);
+        return Ok((summary, vec![interval]));
+    };
+
+    if interval.is_zero() {
+        return Err("sample_interval must be > 0 when set".to_string());
+    }
+    if !phase.measured || interval >= phase.duration {
+        let summary = run_phase(cfg, wrk2, url, phase, phase_idx)?;
+        let interval = interval_from_summary(&phase.name, 0, phase_start, &summary);
+        return Ok((summary, vec![interval]));
+    }
+
+    let mut elapsed = Duration::ZERO;
+    let mut bin_idx = 0usize;
+    let mut bin_summaries = Vec::new();
+    let mut interval_summaries = Vec::new();
+    while elapsed < phase.duration {
+        let remaining = phase.duration - elapsed;
+        let duration = remaining.min(interval);
+        let bin_phase = RatePhase {
+            name: format!("{}__bin{:04}", phase.name, bin_idx),
+            duration,
+            rate_rps: phase.rate_rps,
+            measured: phase.measured,
+        };
+        let summary = run_phase(
+            cfg,
+            wrk2,
+            url,
+            &bin_phase,
+            phase_idx.saturating_mul(1000).saturating_add(bin_idx + 1),
+        )?;
+        interval_summaries.push(interval_from_summary(
+            &phase.name,
+            bin_idx,
+            phase_start + elapsed,
+            &summary,
+        ));
+        bin_summaries.push(summary);
+        elapsed += duration;
+        bin_idx += 1;
+    }
+
+    Ok((
+        aggregate_phase_summary(phase, &bin_summaries),
+        interval_summaries,
+    ))
 }
 
 fn run_phase(
@@ -274,7 +469,209 @@ fn parse_wrk2_output(stdout: &str, phase: &RatePhase) -> Result<PhaseSummary, St
     Ok(summary)
 }
 
-fn summarize(cfg: &DriverConfig, url: &str, phases: Vec<PhaseSummary>) -> RunSummary {
+fn parse_hf_intervals(stdout: &str) -> Result<Vec<IntervalSummary>, String> {
+    let mut intervals = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if !line.starts_with("HF_INTERVAL ") {
+            continue;
+        }
+        intervals.push(parse_hf_interval_line(line)?);
+    }
+    Ok(intervals)
+}
+
+fn parse_hf_interval_line(line: &str) -> Result<IntervalSummary, String> {
+    let rest = line
+        .strip_prefix("HF_INTERVAL ")
+        .ok_or_else(|| "missing HF_INTERVAL prefix".to_string())?;
+    let mut phase_name = None;
+    let mut bin_index = None;
+    let mut measured = None;
+    let mut start_offset_s = None;
+    let mut end_offset_s = None;
+    let mut duration_s = None;
+    let mut target_rps = None;
+    let mut requests = None;
+    let mut requests_per_sec = None;
+    let mut bytes_per_sec = None;
+    let mut p50_ns = None;
+    let mut p75_ns = None;
+    let mut p90_ns = None;
+    let mut p95_ns = None;
+    let mut p99_ns = None;
+    let mut p999_ns = None;
+    let mut p9999_ns = None;
+    let mut max_ns = None;
+    let mut socket_errors = None;
+
+    for token in rest.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "phase" => phase_name = Some(value.to_string()),
+            "bin" => bin_index = value.parse::<usize>().ok(),
+            "measured" => measured = Some(matches!(value, "1" | "true")),
+            "start_s" => start_offset_s = value.parse::<f64>().ok(),
+            "end_s" => end_offset_s = value.parse::<f64>().ok(),
+            "duration_s" => duration_s = value.parse::<f64>().ok(),
+            "target_rps" => target_rps = value.parse::<f64>().ok(),
+            "requests" => requests = value.parse::<u64>().ok(),
+            "requests_per_sec" => requests_per_sec = value.parse::<f64>().ok(),
+            "bytes_per_sec" => bytes_per_sec = value.parse::<f64>().ok(),
+            "p50_us" => p50_ns = parse_hf_us_to_ns(value),
+            "p75_us" => p75_ns = parse_hf_us_to_ns(value),
+            "p90_us" => p90_ns = parse_hf_us_to_ns(value),
+            "p95_us" => p95_ns = parse_hf_us_to_ns(value),
+            "p99_us" => p99_ns = parse_hf_us_to_ns(value),
+            "p999_us" => p999_ns = parse_hf_us_to_ns(value),
+            "p9999_us" => p9999_ns = parse_hf_us_to_ns(value),
+            "max_us" => max_ns = parse_hf_us_to_ns(value),
+            "socket_errors" => socket_errors = value.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+
+    let phase_name = phase_name.ok_or_else(|| format!("HF_INTERVAL missing phase: {line}"))?;
+    let bin_index = bin_index.ok_or_else(|| format!("HF_INTERVAL missing bin: {line}"))?;
+    Ok(IntervalSummary {
+        interval_name: format!("{phase_name}__bin{bin_index:04}"),
+        phase_name,
+        bin_index,
+        measured: measured.ok_or_else(|| format!("HF_INTERVAL missing measured: {line}"))?,
+        start_offset_s: start_offset_s
+            .ok_or_else(|| format!("HF_INTERVAL missing start_s: {line}"))?,
+        end_offset_s: end_offset_s.ok_or_else(|| format!("HF_INTERVAL missing end_s: {line}"))?,
+        duration_s: duration_s.ok_or_else(|| format!("HF_INTERVAL missing duration_s: {line}"))?,
+        target_rps: target_rps.ok_or_else(|| format!("HF_INTERVAL missing target_rps: {line}"))?,
+        requests: requests.ok_or_else(|| format!("HF_INTERVAL missing requests: {line}"))?,
+        requests_per_sec: requests_per_sec
+            .ok_or_else(|| format!("HF_INTERVAL missing requests_per_sec: {line}"))?,
+        transfer_per_sec: bytes_per_sec
+            .map(|bytes| format!("{bytes:.2}B"))
+            .unwrap_or_default(),
+        p50_ns: p50_ns.unwrap_or(0),
+        p75_ns: p75_ns.unwrap_or(0),
+        p90_ns: p90_ns.unwrap_or(0),
+        p95_ns: p95_ns.unwrap_or(0),
+        p99_ns: p99_ns.unwrap_or(0),
+        p999_ns: p999_ns.unwrap_or(0),
+        p9999_ns: p9999_ns.unwrap_or(0),
+        max_ns: max_ns.unwrap_or(0),
+        socket_errors: socket_errors.unwrap_or(0),
+    })
+}
+
+fn parse_hf_us_to_ns(value: &str) -> Option<u64> {
+    let us = value.parse::<u64>().ok()?;
+    us.checked_mul(1_000)
+}
+
+fn interval_from_summary(
+    phase_name: &str,
+    bin_index: usize,
+    start_offset: Duration,
+    summary: &PhaseSummary,
+) -> IntervalSummary {
+    IntervalSummary {
+        phase_name: phase_name.to_string(),
+        interval_name: summary.name.clone(),
+        bin_index,
+        measured: summary.measured,
+        start_offset_s: start_offset.as_secs_f64(),
+        end_offset_s: start_offset.as_secs_f64() + summary.duration_s,
+        duration_s: summary.duration_s,
+        target_rps: summary.target_rps,
+        requests: summary.requests,
+        requests_per_sec: summary.requests_per_sec,
+        transfer_per_sec: summary.transfer_per_sec.clone(),
+        p50_ns: summary.p50_ns,
+        p75_ns: summary.p75_ns,
+        p90_ns: summary.p90_ns,
+        p95_ns: summary.p95_ns,
+        p99_ns: summary.p99_ns,
+        p999_ns: summary.p999_ns,
+        p9999_ns: summary.p9999_ns,
+        max_ns: summary.max_ns,
+        socket_errors: summary.socket_errors,
+    }
+}
+
+fn aggregate_phase_summary_from_intervals(
+    phase: &RatePhase,
+    intervals: &[IntervalSummary],
+) -> PhaseSummary {
+    let mut summary = PhaseSummary::empty(
+        phase.name.clone(),
+        phase.measured,
+        phase.duration,
+        phase.rate_rps,
+    );
+    for interval in intervals {
+        summary.requests = summary.requests.saturating_add(interval.requests);
+        summary.socket_errors = summary.socket_errors.saturating_add(interval.socket_errors);
+        summary.p50_ns = summary.p50_ns.max(interval.p50_ns);
+        summary.p75_ns = summary.p75_ns.max(interval.p75_ns);
+        summary.p90_ns = summary.p90_ns.max(interval.p90_ns);
+        summary.p95_ns = summary.p95_ns.max(interval.p95_ns);
+        summary.p99_ns = summary.p99_ns.max(interval.p99_ns);
+        summary.p999_ns = summary.p999_ns.max(interval.p999_ns);
+        summary.p9999_ns = summary.p9999_ns.max(interval.p9999_ns);
+        summary.max_ns = summary.max_ns.max(interval.max_ns);
+    }
+    summary.requests_per_sec = if summary.duration_s > 0.0 {
+        summary.requests as f64 / summary.duration_s
+    } else {
+        0.0
+    };
+    summary.transfer_per_sec = intervals
+        .last()
+        .map(|interval| interval.transfer_per_sec.clone())
+        .unwrap_or_default();
+    summary
+}
+
+fn aggregate_phase_summary(phase: &RatePhase, bins: &[PhaseSummary]) -> PhaseSummary {
+    let mut summary = PhaseSummary::empty(
+        phase.name.clone(),
+        phase.measured,
+        phase.duration,
+        phase.rate_rps,
+    );
+    if bins.is_empty() {
+        return summary;
+    }
+    for bin in bins {
+        summary.requests = summary.requests.saturating_add(bin.requests);
+        summary.socket_errors = summary.socket_errors.saturating_add(bin.socket_errors);
+        summary.p50_ns = summary.p50_ns.max(bin.p50_ns);
+        summary.p75_ns = summary.p75_ns.max(bin.p75_ns);
+        summary.p90_ns = summary.p90_ns.max(bin.p90_ns);
+        summary.p95_ns = summary.p95_ns.max(bin.p95_ns);
+        summary.p99_ns = summary.p99_ns.max(bin.p99_ns);
+        summary.p999_ns = summary.p999_ns.max(bin.p999_ns);
+        summary.p9999_ns = summary.p9999_ns.max(bin.p9999_ns);
+        summary.max_ns = summary.max_ns.max(bin.max_ns);
+    }
+    summary.requests_per_sec = if summary.duration_s > 0.0 {
+        summary.requests as f64 / summary.duration_s
+    } else {
+        0.0
+    };
+    summary.transfer_per_sec = bins
+        .last()
+        .map(|bin| bin.transfer_per_sec.clone())
+        .unwrap_or_default();
+    summary
+}
+
+fn summarize(
+    cfg: &DriverConfig,
+    url: &str,
+    phases: Vec<PhaseSummary>,
+    intervals: Vec<IntervalSummary>,
+) -> RunSummary {
     let mut measured_requests = 0u64;
     let mut measured_duration_s = 0.0f64;
     let mut errors = 0u64;
@@ -315,6 +712,7 @@ fn summarize(cfg: &DriverConfig, url: &str, phases: Vec<PhaseSummary>) -> RunSum
         p99_ns: p99,
         p999_ns: p999,
         phases,
+        intervals,
     }
 }
 
@@ -361,6 +759,11 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
     writeln!(file, "  \"p95_ns\": {},", summary.p95_ns).map_err(|e| e.to_string())?;
     writeln!(file, "  \"p99_ns\": {},", summary.p99_ns).map_err(|e| e.to_string())?;
     writeln!(file, "  \"p999_ns\": {},", summary.p999_ns).map_err(|e| e.to_string())?;
+    match cfg.sample_interval {
+        Some(interval) => writeln!(file, "  \"sample_interval_s\": {},", interval.as_secs_f64())
+            .map_err(|e| e.to_string())?,
+        None => writeln!(file, "  \"sample_interval_s\": null,").map_err(|e| e.to_string())?,
+    }
     writeln!(file, "  \"phases\": [").map_err(|e| e.to_string())?;
     for (idx, phase) in summary.phases.iter().enumerate() {
         let comma = if idx + 1 == summary.phases.len() {
@@ -391,6 +794,41 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         )
         .map_err(|e| e.to_string())?;
     }
+    writeln!(file, "  ],").map_err(|e| e.to_string())?;
+    writeln!(file, "  \"intervals\": [").map_err(|e| e.to_string())?;
+    for (idx, interval) in summary.intervals.iter().enumerate() {
+        let comma = if idx + 1 == summary.intervals.len() {
+            ""
+        } else {
+            ","
+        };
+        writeln!(
+            file,
+            "    {{\"phase_name\":\"{}\",\"interval_name\":\"{}\",\"bin_index\":{},\"measured\":{},\"start_offset_s\":{},\"end_offset_s\":{},\"duration_s\":{},\"target_rps\":{},\"requests\":{},\"requests_per_sec\":{},\"transfer_per_sec\":\"{}\",\"p50_ns\":{},\"p75_ns\":{},\"p90_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"p999_ns\":{},\"p9999_ns\":{},\"max_ns\":{},\"socket_errors\":{}}}{}",
+            escape_json(&interval.phase_name),
+            escape_json(&interval.interval_name),
+            interval.bin_index,
+            interval.measured,
+            interval.start_offset_s,
+            interval.end_offset_s,
+            interval.duration_s,
+            interval.target_rps,
+            interval.requests,
+            interval.requests_per_sec,
+            escape_json(&interval.transfer_per_sec),
+            interval.p50_ns,
+            interval.p75_ns,
+            interval.p90_ns,
+            interval.p95_ns,
+            interval.p99_ns,
+            interval.p999_ns,
+            interval.p9999_ns,
+            interval.max_ns,
+            interval.socket_errors,
+            comma
+        )
+        .map_err(|e| e.to_string())?;
+    }
     writeln!(file, "  ]").map_err(|e| e.to_string())?;
     writeln!(file, "}}").map_err(|e| e.to_string())?;
     Ok(())
@@ -411,6 +849,9 @@ fn validate_config(cfg: &DriverConfig) -> Result<(), String> {
     }
     if cfg.duration.is_zero() {
         return Err("duration must be > 0".to_string());
+    }
+    if matches!(cfg.sample_interval, Some(interval) if interval.is_zero()) {
+        return Err("sample_interval must be > 0 when set".to_string());
     }
     for phase in &cfg.rate_phases {
         if phase.name.trim().is_empty() {
@@ -616,6 +1057,24 @@ Transfer/sec:    676.14KB
         assert_eq!(summary.p95_ns, 10_240_000);
         assert_eq!(summary.p99_ns, 11_180_000);
         assert_eq!(summary.requests_per_sec, 2000.15);
+    }
+
+    #[test]
+    fn parses_hyperflux_interval_summary() {
+        let output = r#"
+HF_INTERVAL phase=lc2_burst bin=3 measured=1 start_s=95.000000 end_s=105.000000 duration_s=10.000000 target_rps=30000 requests=299900 requests_per_sec=29990.00 bytes=1234 bytes_per_sec=123.40 p50_us=10 p75_us=20 p90_us=30 p95_us=40 p99_us=50 p999_us=60 p9999_us=70 max_us=80 socket_errors=2 status_errors=0
+"#;
+        let intervals = parse_hf_intervals(output).unwrap();
+        assert_eq!(intervals.len(), 1);
+        let interval = &intervals[0];
+        assert_eq!(interval.phase_name, "lc2_burst");
+        assert_eq!(interval.interval_name, "lc2_burst__bin0003");
+        assert_eq!(interval.bin_index, 3);
+        assert!(interval.measured);
+        assert_eq!(interval.requests, 299900);
+        assert_eq!(interval.requests_per_sec, 29990.0);
+        assert_eq!(interval.p99_ns, 50_000);
+        assert_eq!(interval.socket_errors, 2);
     }
 
     #[test]

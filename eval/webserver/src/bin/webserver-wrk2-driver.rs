@@ -41,6 +41,13 @@ fn real_main() -> Result<(), String> {
                 cfg.duration = Duration::from_secs_f64(seconds);
             }
             "--warmup-seconds" => cfg.warmup_seconds = parse_value(&mut args, "--warmup-seconds")?,
+            "--sample-interval-seconds" => {
+                let seconds: f64 = parse_value(&mut args, "--sample-interval-seconds")?;
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err("--sample-interval-seconds must be finite and > 0".to_string());
+                }
+                cfg.sample_interval = Some(Duration::from_secs_f64(seconds));
+            }
             "--backend-label" => cfg.backend_label = next_value(&mut args, "--backend-label")?,
             "--wrk2" => cfg.wrk2_path = Some(PathBuf::from(next_value(&mut args, "--wrk2")?)),
             "--out" => cfg.out_dir = PathBuf::from(next_value(&mut args, "--out")?),
@@ -75,6 +82,7 @@ fn print_help() {
                                         append one phased offered-load segment; RPS=0 requires MEASURED=false\n\
            --duration SECONDS           measured duration [default: 10]\n\
            --warmup-seconds N           optional wrk2 warmup [default: 0]\n\
+           --sample-interval-seconds N   split phases into N-second wrk2 bins for time-series summaries\n\
            --backend-label LABEL        linux|hyperflux|firecracker metadata [default: linux]\n\
            --wrk2 PATH                  wrk2 binary [default: deps/wrk2/wrk]\n\
            --out DIR                    output directory [default: results/webserver]"

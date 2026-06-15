@@ -33,6 +33,7 @@ static int reconnect_socket(thread *, connection *);
 
 static int calibrate(aeEventLoop *, long long, void *);
 static int sample_rate(aeEventLoop *, long long, void *);
+static int hf_update_phase(aeEventLoop *, long long, void *);
 static int delayed_initial_connect(aeEventLoop *, long long, void *);
 static int check_timeouts(aeEventLoop *, long long, void *);
 
@@ -48,6 +49,14 @@ static int response_body(http_parser *, const char *, size_t);
 static uint64_t time_us();
 
 static int parse_args(struct config *, char **, struct http_parser_url *, char **, int, char **);
+static int hf_parse_phase(struct config *, char *);
+static void hf_prepare_phases(struct config *);
+static void hf_wait_for_threads_ready(thread *, uint64_t);
+static void hf_sample_intervals(thread *, uint64_t);
+static void hf_record_error(thread *, hf_error_kind);
+static void hf_record_interval_complete(thread *);
+static void hf_record_interval_latency(thread *, int64_t, uint64_t);
+static void hf_record_interval_bytes(thread *, size_t);
 static char *copy_url_part(char *, struct http_parser_url *, enum http_parser_url_fields);
 static void print_stats_header();
 static void print_stats(char *, stats *, char *(*)(long double));

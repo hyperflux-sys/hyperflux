@@ -25,6 +25,14 @@
 #define CALIBRATE_DELAY_MS  10000
 #define TIMEOUT_INTERVAL_MS 2000
 
+typedef enum {
+    HF_ERROR_CONNECT,
+    HF_ERROR_READ,
+    HF_ERROR_WRITE,
+    HF_ERROR_TIMEOUT,
+    HF_ERROR_STATUS
+} hf_error_kind;
+
 typedef struct {
     pthread_t thread;
     aeEventLoop *loop;
@@ -40,6 +48,14 @@ typedef struct {
     uint64_t mean;
     struct hdr_histogram *latency_histogram;
     struct hdr_histogram *u_latency_histogram;
+    pthread_mutex_t interval_mutex;
+    uint64_t interval_complete;
+    uint64_t interval_bytes;
+    errors interval_errors;
+    struct hdr_histogram *interval_latency_histogram;
+    struct hdr_histogram *interval_u_latency_histogram;
+    int hf_phase_index;
+    volatile int hf_ready;
     tinymt64_t rand;
     lua_State *L;
     errors errors;
