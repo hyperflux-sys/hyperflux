@@ -62,7 +62,7 @@ const KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION: Duration = Duration::from_millis(1
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(any(test, feature = "testing")))]
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION;
-const COLD_KFLUX_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_COLD_KFLUX_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(1);
 const COLD_KFLUX_WAITER_READY_SPINS: u32 = 256;
 // Use helper-based birth affinity only once the measured many-vCPU benefit
 // outweighs the helper handoff cost seen on narrow cold starts.
@@ -70,6 +70,7 @@ const COLD_BIRTH_AFFINITY_MIN_VCPUS: usize = 8;
 const DEFAULT_VCPU_THREAD_STACK_SIZE_BYTES: usize = 512 * 1024;
 const VCPU_THREAD_STACK_KB_ENV: &str = "FLUXION_VCPU_THREAD_STACK_KB";
 const STARTUP_ADMISSION_PROFILE_ENV: &str = "FLUXION_STARTUP_ADMISSION_PROFILE";
+const COLD_KFLUX_WAITER_TIMEOUT_MS_ENV: &str = "FLUXION_COLD_KFLUX_WAITER_TIMEOUT_MS";
 
 /// Unique identifier for a managed VM.
 pub type VmId = usize;
@@ -416,6 +417,15 @@ impl ManagedVm {
                 !(trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
             })
             .unwrap_or(false)
+    }
+
+    fn cold_kflux_waiter_ready_timeout_from_env() -> Duration {
+        std::env::var(COLD_KFLUX_WAITER_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|millis| *millis > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_COLD_KFLUX_WAITER_READY_TIMEOUT)
     }
 
     fn new_startup_thread_tsc_slots(num_vcpus: usize, enabled: bool) -> Vec<Arc<AtomicU64>> {
@@ -1455,7 +1465,8 @@ impl ManagedVm {
         let Some(vcpu_id) = self.cold_start_admission_vcpu() else {
             return Ok(());
         };
-        let deadline = Instant::now() + COLD_KFLUX_WAITER_READY_TIMEOUT;
+        let timeout = Self::cold_kflux_waiter_ready_timeout_from_env();
+        let deadline = Instant::now() + timeout;
         let mut spins = 0u32;
 
         loop {
