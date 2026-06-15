@@ -37,6 +37,7 @@ Options are forwarded to run.sh where possible:
   --measure SEC               Clean-window measured duration [default: 10]
   --cooldown SEC              Clean-window zero-rate cleanup duration [default: 10]
   --rate-low QPS
+  --ch-net-mode tap|vhost-user-net
   --actuation kflux|affinity   HyperFlux actuation [default: kflux; affinity is fallback/debug]
   --hf-lc-max-cores N
   --hf-lc-guaranteed-cores N
@@ -44,16 +45,16 @@ Options are forwarded to run.sh where possible:
   --hf-be-max-cores N
   --hf-be-guaranteed-cores N
   --hf-be-spinning-vcpus N
-  --constant-rate              For hyperflux/fc-static, pass each rate as both low and high
+  --constant-rate              For hyperflux/fc-static/ch-static, pass each rate as both low and high
   --out-root DIR
   --dry-run                    Generate delegated manifests without running workloads
 
 For fc-alone, each rate is passed as --rate and run.sh expands it into the
 same phase shape used by the selected mode: legacy warmup/pre/burst/post or
 clean prime/drain/measure/cooldown.
-For hyperflux and fc-static, each rate is passed as --rate-high by default.
+For hyperflux, fc-static, and ch-static, each rate is passed as --rate-high by default.
 With --constant-rate, each rate is passed as both --rate-low and --rate-high.
-For fc-alone and hyperflux-alone, each rate is passed as --rate.
+For fc-alone, ch-alone, and hyperflux-alone, each rate is passed as --rate.
 EOF
 }
 
@@ -74,6 +75,7 @@ DRAIN_S="10"
 MEASURE_S="10"
 COOLDOWN_S="10"
 RATE_LOW_QPS="5000"
+CH_NET_MODE=""
 ACTUATION="kflux"
 HF_LC_MAX_CORES=""
 HF_LC_GUARANTEED_CORES=""
@@ -104,6 +106,7 @@ while [[ "$#" -gt 0 ]]; do
     --measure) MEASURE_S="${2:-}"; shift 2 ;;
     --cooldown) COOLDOWN_S="${2:-}"; shift 2 ;;
     --rate-low) RATE_LOW_QPS="${2:-}"; shift 2 ;;
+    --ch-net-mode) CH_NET_MODE="${2:-}"; shift 2 ;;
     --actuation) ACTUATION="${2:-}"; shift 2 ;;
     --hf-lc-max-cores) HF_LC_MAX_CORES="${2:-}"; shift 2 ;;
     --hf-lc-guaranteed-cores) HF_LC_GUARANTEED_CORES="${2:-}"; shift 2 ;;
@@ -174,12 +177,17 @@ if [[ -n "${HF_BE_SPINNING_VCPUS}" ]]; then
   hyperflux_args+=(--hf-be-spinning-vcpus "${HF_BE_SPINNING_VCPUS}")
 fi
 
+ch_args=()
+if [[ -n "${CH_NET_MODE}" ]]; then
+  ch_args+=(--ch-net-mode "${CH_NET_MODE}")
+fi
+
 for rate in ${RATES}; do
   [[ "${rate}" =~ ^[1-9][0-9]*$ ]] || die "rate must be a positive integer, got '${rate}'"
   case_dir="${OUT_ROOT}/rate-${rate}"
   note "rate=${rate} out=${case_dir}"
   rc=0
-  if [[ "${MODE}" == "hyperflux" || "${MODE}" == "fc-static" ]]; then
+  if [[ "${MODE}" == "hyperflux" || "${MODE}" == "fc-static" || "${MODE}" == "ch-static" ]]; then
     rate_low_for_case="${RATE_LOW_QPS}"
     if [[ "${CONSTANT_RATE}" == "1" ]]; then
       rate_low_for_case="${rate}"
@@ -199,6 +207,7 @@ for rate in ${RATES}; do
       "${phase_args[@]}"
       --actuation "${ACTUATION}"
       "${hyperflux_args[@]}"
+      "${ch_args[@]}"
       --out-root "${case_dir}"
     )
     if [[ "${DRY_RUN}" == "1" ]]; then
@@ -215,6 +224,7 @@ for rate in ${RATES}; do
       "${phase_args[@]}"
       --actuation "${ACTUATION}"
       "${hyperflux_args[@]}"
+      "${ch_args[@]}"
       --out-root "${case_dir}"
     )
     if [[ "${DRY_RUN}" == "1" ]]; then

@@ -7,18 +7,22 @@ This folder contains a small wrapper harness for one-LC/one-BE comparisons.
 | Mode | Status | Meaning |
 |---|---|---|
 | `fc-alone` | runnable for `memcached`, `webserver` | One Firecracker LC VM with 8 vCPUs pinned to the LC core set. |
+| `ch-alone` | runnable for `memcached` | One Cloud Hypervisor LC VM with 8 vCPUs pinned to the LC core set. `--ch-net-mode tap` uses regular virtio-net TAP; `--ch-net-mode vhost-user-net` uses the Cloud Hypervisor vhost-user-net backend for the high-throughput host/guest path. |
 | `fc-static` | runnable for `lc=memcached, be=x264` | Two Firecracker VMs launched together. Static allocation is a shared core mask, not a split: by default both LC and BE have 8 vCPUs and both are pinned over cores `0-7`. |
+| `ch-static` | runnable for `lc=memcached, be=x264` | Two Cloud Hypervisor VMs launched together with the same static semantics as `fc-static`: by default both VMs have 8 vCPUs and both are pinned over cores `0-7`. Supports both `tap` and `vhost-user-net` network modes. |
 | `hyperflux-alone` | runnable for `memcached`, `webserver` | One HyperFlux LC VM, no BE donor. Used for no-colocation baselines, including no-spin and spin8 memcached runs. |
-| `hyperflux` | runnable for `lc=memcached` and `lc=webserver`, `be=tpch` or `be=x264` | HyperFlux LC+BE colocation with LC `guaranteed_cores=4`, BE `guaranteed_cores=0`, both `vcpus_max=8`, and `spinning_vcpus=0`. The wrapper sets the Fluxion bounded pool to 11 cores, which leaves 8 VM cores after the control/dataplane/network reservations. |
+| `hyperflux` | runnable for `lc=memcached`, `lc=webserver`, and `lc=tpch`, `be=tpch` or `be=x264` | HyperFlux LC+BE colocation with LC `guaranteed_cores=4`, BE `guaranteed_cores=0`, both `vcpus_max=8`, and `spinning_vcpus=0`. The wrapper sets the Fluxion bounded pool to 11 cores, which leaves 8 VM cores after the control/dataplane/network reservations. |
 
-`tpch` and the common typo `tcph` are accepted as app names, but TPC-H is only
-runnable as the BE app in this wrapper today. That is intentional: LC workloads
-must be driven open-loop by offered load, while the existing `tpch_continuous`
-adapter is a closed-loop/saturating donor and is only valid for BE mode.
+`tpch` and the common typo `tcph` are accepted as app names. As LC, TPC-H uses
+the open-loop `tpch_lc` Q1 adapter and the host target-rate driver shape. As
+BE, TPC-H uses the existing closed-loop/saturating `tpch_continuous` donor.
 Firecracker TPC-H is recognized but intentionally fails with an explicit
 message until the Linux TPC-H payload and runner land. Firecracker static
 colocation currently supports the memcached+x264 comparison lane; webserver+x264
 needs the same start-barrier hook added to `bench/fc-webserver/run.sh`.
+Cloud Hypervisor alone mode currently supports memcached only. Cloud Hypervisor
+static colocation currently supports memcached+x264 only. Webserver and TPC-H
+need separate Linux guest payload runners before they can be enabled.
 
 ## Load model
 
@@ -27,8 +31,8 @@ needs the same start-barrier hook added to `bench/fc-webserver/run.sh`.
 - BE mode: closed-loop/saturating work. TPC-H uses `tpch_continuous`; x264
   uses the shared `eval/x264` closed-loop driver against the HyperFlux x264
   guest so the driver/encoder path matches the standalone x264 benchmarks.
-- TPC-H as LC is blocked until a host-driven/open-loop TPC-H LC adapter is
-  wired into `eval/scenarios`.
+- TPC-H as LC is Q1-only in this wrapper and is intended for load sweeps, not
+  for the closed-loop donor-harm path.
 - Firecracker `fc-static` applies the same LC step load shape as HyperFlux:
   pre low load, burst high load, and post low load. The harness boots both VMs,
   waits until both TCP endpoints are ready, then releases both host drivers
@@ -61,6 +65,28 @@ bench/mini-colocation/run.sh --mode fc-alone --lc memcached --rate 50000 \
   --clean-window --prime-rate 10000 --prime 10 --drain 10 --measure 10 --cooldown 10
 ```
 
+Run LC alone on Cloud Hypervisor with the regular TAP network or the
+vhost-user-net fast path:
+
+```bash
+bench/mini-colocation/run.sh --mode ch-alone --lc memcached --rate 32000 \
+  --duration 30 --ch-net-mode tap
+
+bench/mini-colocation/run.sh --mode ch-alone --lc memcached --rate 32000 \
+  --duration 30 --ch-net-mode vhost-user-net
+```
+
+Run static Cloud Hypervisor memcached+x264 colocation on one shared 8-core set:
+
+```bash
+bench/mini-colocation/run.sh --mode ch-static --lc memcached --be x264 \
+  --rate-low 5000 --rate-high 32000 --duration 30 --ch-net-mode tap
+
+bench/mini-colocation/run.sh --mode ch-static --lc memcached --be x264 \
+  --rate-high 50000 --clean-window --prime-rate 10000 \
+  --be-phase burst --ch-net-mode vhost-user-net
+```
+
 Run static Firecracker memcached+x264 colocation on one shared 8-core set:
 
 ```bash
@@ -84,8 +110,9 @@ bench/mini-colocation/run.sh --mode hyperflux --lc memcached --be tpch \
 bench/mini-colocation/run.sh --mode hyperflux --lc webserver --be tpch \
   --rate-low 5000 --rate-high 50000 --duration 30 --actuation kflux
 
-# TPC-H as LC intentionally fails closed until the open-loop LC adapter lands.
-bench/mini-colocation/run.sh --mode hyperflux --lc tpch --be tpch --duration 30
+# TPC-H as LC uses the open-loop Q1 adapter.
+bench/mini-colocation/run.sh --mode hyperflux --lc tpch --be x264 \
+  --rate-low 10 --rate-high 500 --duration 30
 ```
 
 Run HyperFlux LC+x264 colocation:
@@ -118,6 +145,18 @@ Sweep LC load:
 ```bash
 bench/mini-colocation/sweep-load.sh --mode fc-alone --lc memcached \
   --rates "10000 20000 32000 50000" --duration 30
+
+bench/mini-colocation/sweep-load.sh --mode ch-alone --lc memcached \
+  --rates "10000 20000 32000 50000" --duration 30 --ch-net-mode tap
+
+bench/mini-colocation/sweep-load.sh --mode ch-alone --lc memcached \
+  --rates "10000 20000 32000 50000" --duration 30 --ch-net-mode vhost-user-net
+
+bench/mini-colocation/sweep-load.sh --mode ch-static --lc memcached --be x264 \
+  --rates "10000 20000 32000" --duration 30 --ch-net-mode tap
+
+bench/mini-colocation/sweep-load.sh --mode ch-static --lc memcached --be x264 \
+  --rates "10000 20000 32000" --duration 30 --ch-net-mode vhost-user-net
 
 bench/mini-colocation/sweep-load.sh --mode hyperflux --lc webserver --be tpch \
   --rates "32000 50000" --rate-low 5000 --duration 30
@@ -163,6 +202,8 @@ bench/mini-colocation/run-memcached-x264-matrix.sh \
   supplied.
 - `--rate-low <qps>` / `--rate-high <qps>` for HyperFlux, `fc-static`, and
   explicitly phased `fc-alone` step loads.
+- `--ch-net-mode tap|vhost-user-net` selects the Cloud Hypervisor network path
+  for `ch-alone` and `ch-static`.
 - `--duration <seconds>` total run duration. All modes split it into
   warmup/pre/burst/post phases when driven through this wrapper; warmup is
   excluded from latency metrics.
@@ -198,10 +239,25 @@ ones include `FIRECRACKER_BIN`, `FIRECRACKER_KERNEL`, `TPCH_DATASET_DIR`,
 For `fc-static`, `MINI_FC_STATIC_CORES` and `MINI_FC_STATIC_VCPU_CORES`
 control the shared host core mask used by both VMs. `MINI_FC_STATIC_VCPUS`
 controls each VM's vCPU count; it does not divide the core mask between VMs.
+For `ch-alone`, `MINI_CH_ALONE_CORES`, `MINI_CH_ALONE_VCPU_CORES`,
+`MINI_CH_ALONE_VCPUS`, `MINI_CH_ALONE_SERVICE_CORES`, and
+`MINI_CH_ALONE_DRIVER_CORES` mirror the Firecracker standalone knobs. The
+vhost-user-net mode uses Cloud Hypervisor `--net vhost_user=true` plus the
+vendored `vhost_user_net` backend; it enables shared memory and hugepages by
+default. Set `CH_VHOST_HUGEPAGES=0` if the host is not configured with
+hugepages. Set `CH_NET_QUEUES` and `CH_NET_QUEUE_SIZE` to force a common
+guest-facing queue shape across TAP and vhost-user-net. The
+multi-runtime wrapper pins this to 16 virtio queues and queue size 1024.
+For `ch-static`, `MINI_CH_STATIC_CORES`, `MINI_CH_STATIC_VCPU_CORES`,
+`MINI_CH_STATIC_VCPUS`, `MINI_CH_STATIC_SERVICE_CORES`, and
+`MINI_CH_STATIC_DRIVER_CORES` mirror the Firecracker static knobs.
+`MINI_CH_STATIC_LC_DRIVER_CORES` and `MINI_CH_STATIC_BE_DRIVER_CORES` override
+the split driver masks directly. `MINI_CH_STATIC_LC_TAP_NAME` and
+`MINI_CH_STATIC_BE_TAP_NAME` can override the default per-VM TAP names.
 Memcached LC defaults are normalized by the wrapper across `fc-alone`,
-`fc-static`, and `hyperflux`: 64 driver connections, pipeline window 1,
-YCSB-B, 100000 keys, 256-byte values, 64 MiB cache, seed 1, and 4096 server
-connections where the Firecracker runner needs an explicit server limit. Use
+`ch-alone`, `fc-static`, `ch-static`, and `hyperflux`: 64 driver connections,
+pipeline window 1, YCSB-B, 100000 keys, 256-byte values, 64 MiB cache, seed 1,
+and 4096 server connections where the Linux-guest runners need an explicit server limit. Use
 `MEMCACHED_CONNECTIONS` for the LC driver if you do not want the generic
 `CONNECTIONS` value to apply to memcached; use `MEMCACHED_THREADS` to override
 Firecracker memcached server threads. HyperFlux memcached scenarios generate a
