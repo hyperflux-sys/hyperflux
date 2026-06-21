@@ -8,10 +8,7 @@
 //!   gates, hysteresis, and pair-cooldown.
 //! * **Pool activation** = assign an unowned core (from the orchestrator's
 //!   free-core pool) to a needer. No donor, no donor-harm attribution, no
-//!   `HarvestEvent` emission. Mirrors Caladan's treatment of an idle core:
-//!   `ias_can_preempt_core` returns `true` immediately when `cur == NULL`
-//!   (`deps/caladan/iokernel/ias.c:270-272`) and the `ias_idle_cores` bitmap
-//!   tracks these cores (`ias.c:20`, `sched.c`).
+//!   `HarvestEvent` emission.
 //!
 //! These tests pin the free-pool semantics: `plan_reallocations` drains the
 //! free-core pool first (pool-first), then falls through to the existing
@@ -20,8 +17,6 @@
 //! valid, each carrying the correct `from_pool` discriminator.
 //!
 //! See also:
-//! - `deps/caladan/iokernel/ias.c:265-300` (`ias_can_preempt_core`, idle early return)
-//! - `deps/caladan/iokernel/sched.c` (`ias_idle_cores` bitmap set/clear sites)
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{

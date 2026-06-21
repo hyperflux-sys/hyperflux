@@ -15,8 +15,8 @@ pub type VmId = usize;
 const MAX_EXTERNAL_TX_QUEUE: usize = 4096;
 const MAX_LOCAL_RX_RETRY_QUEUE: usize = 8192;
 const MAX_TX_DRAIN_ROUNDS_PER_VM: usize = 8;
-// Caladan loops same-host TX back into RX in the same tx_burst. Keep artificial
-// local-switch deferral disabled by default; env knobs can re-enable it for A/B.
+// Same-host TX is delivered back into RX without artificial deferral by default;
+// env knobs can re-enable deferral for A/B runs.
 pub const DEFAULT_LOCAL_TX_COALESCE_TARGET_FRAMES: usize = 1;
 pub const DEFAULT_LOCAL_TX_COALESCE_MAX_POLLS: u8 = 0;
 const PACKET_FLOW_BUCKETS: usize = 64;

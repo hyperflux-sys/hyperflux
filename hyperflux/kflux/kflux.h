@@ -1,9 +1,9 @@
 /*
  * kflux.h - UAPI for the kFlux kernel module
  *
- * kFlux provides accelerated core scheduling for HyperFlux VMs,
- * inspired by Caladan's ksched module. It uses shared memory with
- * generation-counter signaling for microsecond-scale core actuation.
+ * kFlux provides accelerated core scheduling for HyperFlux VMs. It uses
+ * shared memory with generation-counter signaling for microsecond-scale core
+ * actuation.
  */
 
 #ifndef _UAPI_KFLUX_H
@@ -13,8 +13,8 @@
 #include <linux/types.h>
 
 /*
- * Character device identity.
- * Using major 281 to avoid conflict with Caladan's ksched (280).
+ * Character device identity. Major 281 is reserved for this module so the
+ * user/kernel ABI stays stable across test and production builds.
  */
 #define KFLUX_MAJOR 281
 #define KFLUX_MINOR 0
@@ -49,7 +49,9 @@
  * Userspace writes commands; kernel reads and executes them.
  * Generation counter provides lockless signaling.
  *
- * Layout mirrors Caladan's ksched_shm_cpu but adapted for VM context.
+ * Layout is VM-specific: userspace publishes one generation-tagged command per
+ * managed core and the kernel publishes completion status back in the same
+ * cache line.
  */
 struct kflux_shm_core {
   /* Written by Fluxion (userspace VMM), read by kFlux (kernel) */
@@ -67,8 +69,7 @@ struct kflux_shm_core {
   /*
    * Parked-waiter hash bucket.
    *
-   * Caladan has one idle kthread per core, so a per-core parked owner is
-   * enough. HyperFlux parks arbitrary vCPU host threads; several can enter
+   * HyperFlux parks arbitrary vCPU host threads; several can enter
    * KFLUX_IOC_START/PARK on the same Linux CPU before sleeping. Treat these
    * fields as a global TID-keyed waiter table spread across the existing
    * cache-line slots, not as "waiter parked on this CPU".
@@ -82,7 +83,6 @@ struct kflux_shm_core {
 
 /*
  * Interrupt request structure for batched IPIs.
- * Matches Caladan's ksched_intr_req.
  */
 struct kflux_intr_req {
   __u64 len;               /* Length of bitmask in bytes */

@@ -4,7 +4,7 @@
 //! and IOCTL interface. This allows the Fluxion VMM to communicate with kFlux
 //! for microsecond-scale core scheduling without syscall overhead.
 //!
-//! The design mirrors Caladan's ksched userspace integration:
+//! The userspace integration is generation-counter driven:
 //! - Shared memory is mmap'd from /dev/kflux
 //! - Commands are written to shared memory with generation counter bumps
 //! - Results are read back from shared memory (no syscall needed for status)
@@ -347,10 +347,9 @@ impl KfluxHandle {
 
     /// Interrupt managed cores so the kFlux idle handler rechecks shared memory.
     ///
-    /// Normal activation is still generation-counter driven. This mirrors
-    /// Caladan's batched `KSCHED_IOC_INTR` escape hatch for the rare case where
-    /// userspace has published a command but the target core has not consumed
-    /// the generation yet.
+    /// Normal activation is still generation-counter driven. Batched IPIs are
+    /// an escape hatch for the rare case where userspace has published a
+    /// command but the target core has not consumed the generation yet.
     pub fn interrupt_cores(&self, cores: &[usize]) -> Result<()> {
         let Some(max_core) = cores.iter().copied().max() else {
             return Ok(());
@@ -477,8 +476,8 @@ impl KfluxHandle {
 
     /// Wait for a command to complete on a core, with spin-polling.
     ///
-    /// This is the tightest possible wait loop — just checking shared
-    /// memory with no syscalls, similar to Caladan's busy-wait pattern.
+    /// This is the tightest possible wait loop: just checking shared memory
+    /// with no syscalls.
     pub fn spin_wait_complete(&self, core_id: usize, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
 
@@ -531,8 +530,7 @@ impl KfluxHandle {
     /// The thread will sleep in the kernel until woken by a
     /// `kflux_do_activate()` call. This is the steady-state waiter path used
     /// after guest-driven `Yield` / `ParkAck` transitions. Before sleeping,
-    /// the kernel self-dispatches any pending command for this core (Caladan
-    /// pattern).
+    /// the kernel self-dispatches any pending command for this core.
     ///
     /// Returns the granted CPU id on a normal wake, `ShutdownAbort` when
     /// userspace intentionally aborts the parked wait during teardown,
@@ -622,7 +620,7 @@ impl KfluxHandle {
     ///
     /// Controls the power state the core enters when idle in the
     /// cpuidle handler. Higher hints allow deeper sleep states.
-    /// Mirrors Caladan's ksched_idle_hint().
+    /// Updates the idle-state hint consumed by the kernel cpuidle handler.
     pub fn set_idle_hint(&self, core_id: usize, hint: u32) {
         assert!(core_id < KFLUX_MAX_CORES, "core_id out of range");
         let shm = self.core_shm(core_id);

@@ -41,8 +41,7 @@ use tracing::{debug, error, info, warn};
 
 /// Upper bound on the per-VM reserved-core bitmap width.
 ///
-/// Mirrors Caladan's `NCPU` constant (`deps/caladan/iokernel/defs.h`) — the
-/// reservation bitmap is sized to accommodate any physical core id a host
+/// Reservation bitmap width sized to accommodate any physical core id a host
 /// could plausibly expose. Callers that know `managed_host_cores` at attach
 /// time can (and should) populate a narrower set; this constant only fixes
 /// the *maximum* addressable bit. 256 is roomy for any dev/test/prod host
@@ -343,7 +342,6 @@ pub struct ManagedVm {
     kflux: Option<Arc<KfluxHandle>>,
     /// Per-vCPU host-side readiness bit for the kFlux waiter path.
     ///
-    /// This is the shared-memory equivalent of Caladan's idle-kthread list:
     /// Fluxion may publish an ACTIVATE only after the target host thread has
     /// actually entered the blocking kFlux wait boundary. It intentionally
     /// avoids the old hot-path `is_parked_tid` ioctl probe.
@@ -388,8 +386,7 @@ pub struct ManagedVm {
     /// Populated at attach time by the dataplane via
     /// `Orchestrator::acquire_reserved_cores`, which picks
     /// `guaranteed_cores` bits from the orchestrator-global
-    /// `ias_reserved_cores` bitmap. Mirrors Caladan's
-    /// `sd->reserved_cores` (`deps/caladan/iokernel/ias.c:132-155`). A newly
+    /// `ias_reserved_cores` bitmap. A newly
     /// constructed `ManagedVm` has an empty bitmap; the dataplane overwrites
     /// it just before the VM is pushed onto `Dataplane::vms`. Sized to
     /// [`RESERVED_CORES_CAPACITY`] so per-tick bitwise intersections against
@@ -490,9 +487,9 @@ impl ManagedVm {
     }
 
     fn packet_same_core_resume_enabled_from_env() -> bool {
-        // Caladan-style yield-boundary fast path. Fluxion installs a
-        // reconciliation channel so every successful private transition is
-        // reflected in dataplane core ownership before policy uses the pool.
+        // Yield-boundary fast path. Fluxion installs a reconciliation channel
+        // so every successful private transition is reflected in dataplane core
+        // ownership before policy uses the pool.
         std::env::var("FLUXION_PACKET_SAME_CORE_RESUME")
             .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
@@ -1071,8 +1068,7 @@ impl ManagedVm {
 
         // Spawn vCPU threads. The cold kFlux path does not publish BootPending
         // until the initial scheduler-admission vCPU has reached the kFlux
-        // waiter boundary; that mirrors Caladan's "initial idle kthread means
-        // parkable kthread" contract instead of relying on pending-waiter rescue.
+        // waiter boundary instead of relying on pending-waiter rescue.
         // The fallback path uses host-side admission gates so zero-core boot
         // cannot run guest code before the scheduler's first grant.
         let guest_admit_tsc = {

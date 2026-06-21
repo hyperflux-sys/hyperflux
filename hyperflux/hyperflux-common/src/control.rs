@@ -62,8 +62,8 @@ pub const RUNTIME_PROGRESS_SOURCE_PACKET_TIMER: u64 = 1 << 2;
 
 /// Maximum Packet TCP lanes enabled by the current network ABI.
 ///
-/// Packet lanes track the architectural vCPU lane space. Like Caladan, queue
-/// count is a runtime-topology property, not a benchmark-selected knob.
+/// Packet lanes track the architectural vCPU lane space. Queue count is a
+/// runtime-topology property, not a benchmark-selected knob.
 pub const PACKET_RUNTIME_MAX_LANES: usize = 64;
 
 /// Fixed base address for the host-owned lane-scoped runtime-progress block.
@@ -101,8 +101,8 @@ pub const RUNTIME_YIELD_NO_RUNNER_TSC: u64 = u64::MAX;
 
 /// Derive the default Packet lane count from the configured VM vCPU count.
 ///
-/// This mirrors Caladan's model where network queues are a property of runtime
-/// lanes rather than per-benchmark knobs.
+/// Network queues are a property of runtime lanes rather than per-benchmark
+/// knobs.
 #[inline]
 pub const fn packet_default_lane_count(configured_vcpus: usize) -> usize {
     if configured_vcpus == 0 {
@@ -904,9 +904,8 @@ impl Default for RuntimeProgressLaneBlock {
 /// generation represents a running uThread. The host requests a time-share yield
 /// by copying the current generation into `yield_request_generation` and
 /// injecting one preempt interrupt. Until the guest advances the generation,
-/// duplicate host requests are suppressed. This mirrors Caladan's
-/// `yield_rcu_gen == rcu_gen` rule without putting an ioctl or syscall in the
-/// scheduler loop.
+/// duplicate host requests are suppressed without putting an ioctl or syscall
+/// in the scheduler loop.
 #[repr(C)]
 pub struct RuntimeYieldLane {
     pub yield_request_generation: AtomicU64,

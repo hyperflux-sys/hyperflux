@@ -6276,8 +6276,7 @@ fn test_adversarial_donor_lock_holding_cooperative_only() {
 }
 
 // ============================================================================
-// Slow-pass gate tests — Caladan-style fast/slow pass split
-// (`IOKERNEL_POLL_INTERVAL` analog at `deps/caladan/iokernel/sched.c:785`).
+// Slow-pass gate tests for the fast/slow dataplane split.
 // ============================================================================
 
 /// SAFETY: identical rationale to `SendableDataplane` in `src/testing.rs`.

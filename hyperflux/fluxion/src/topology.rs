@@ -1,8 +1,7 @@
 //! CPU topology scanner for core auto-detection.
 //!
-//! Scans sysfs to find available cores and their hyperthreading siblings,
-//! following Caladan's `sched_scan_node()` pattern. Used to auto-select
-//! control and dataplane cores when not specified via CLI flags.
+//! Scans sysfs to find available cores and their hyperthreading siblings. Used
+//! to auto-select control and dataplane cores when not specified via CLI flags.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -80,9 +79,8 @@ impl Topology {
 
     /// Auto-select control and dataplane cores.
     ///
-    /// Following Caladan's pattern: use the first available core for control,
-    /// and its HT sibling for dataplane. If there's no HT sibling, use the
-    /// next available core.
+    /// Use the first available core for control and its HT sibling for the
+    /// dataplane. If there's no HT sibling, use the next available core.
     ///
     /// `allowed_cores`: if provided, only pick from these cores.
     /// Returns `(control_core, dataplane_core)`.
@@ -103,7 +101,7 @@ impl Topology {
 
         let ctrl_core = available[0];
 
-        // Try HT sibling first (Caladan pattern), then next available
+        // Try the HT sibling first, then the next available core.
         let dp_core = self
             .ht_sibling(ctrl_core)
             .filter(|s| available.contains(s))

@@ -1,8 +1,8 @@
 //! Control plane for Fluxion.
 //!
 //! Provides a Unix socket server for VM lifecycle management.
-//! Mirrors Caladan's `control.c:control_loop()` pattern combined with
-//! Firecracker's REST-over-Unix-socket approach.
+//! Uses JSON-over-Unix-socket requests so lifecycle commands stay scriptable
+//! and serialized through the dataplane.
 //!
 //! The control thread runs an accept loop, deserializes JSON commands,
 //! and sends them to the dataplane thread via an MPSC channel.
@@ -105,7 +105,7 @@ pub enum ApiCommand {
         core_id: usize,
     },
     /// Benchmark helper: transfer a donor core to a recipient vCPU through
-    /// the normal Caladan-style park/handoff path in one dataplane command.
+    /// the normal park/handoff path in one dataplane command.
     CoreTransfer {
         donor_vm: usize,
         donor_vcpu: usize,

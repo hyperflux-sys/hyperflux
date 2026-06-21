@@ -351,10 +351,8 @@ const KFLUX_CANCEL_GRANT_DEADLINE: std::time::Duration = std::time::Duration::fr
 const KFLUX_CANCEL_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 // kFlux forced-park completion can include one KVM interrupt-window round trip.
-// Caladan leaves the cede request pending until the kthread reaches the yield
-// boundary; HyperFlux must not cancel the ParkRequest at the first 1 ms poll
-// tick or the guest can repeatedly miss the reclaim command under compute-heavy
-// BE work.
+// HyperFlux must not cancel the ParkRequest at the first 1 ms poll tick or the
+// guest can repeatedly miss the reclaim command under compute-heavy BE work.
 const KFLUX_PARK_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
@@ -551,7 +549,7 @@ pub struct Dataplane {
     pub net_wake_tx: Option<mpsc::Sender<VmId>>,
     /// Receiver for inbound network wake requests.
     pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
-    /// Sender installed in vCPU threads for Caladan-style same-core resume events.
+    /// Sender installed in vCPU threads for same-core resume events.
     pub packet_same_core_resume_tx: mpsc::Sender<PacketSameCoreResumeEvent>,
     /// Receiver drained by the dataplane before allocator policy runs.
     pub packet_same_core_resume_rx: mpsc::Receiver<PacketSameCoreResumeEvent>,
@@ -563,7 +561,7 @@ pub struct Dataplane {
     pub last_active_core_by_vcpu: HashMap<(VmId, usize), usize>,
     /// Last yield counter observed for each vCPU.
     pub last_yield_count_by_vcpu: HashMap<(VmId, usize), u64>,
-    /// Recently yielded vCPU/core candidates for Caladan-style Packet fast rewake.
+    /// Recently yielded vCPU/core candidates for Packet fast rewake.
     pub recent_yields: HashMap<PacketLaneKey, RecentYield>,
     /// Packet executor residency toggle. Default-on; disabled by
     /// `FLUXION_PACKET_RESIDENCY=0` for A/B evaluation.
@@ -582,19 +580,19 @@ pub struct Dataplane {
     pub app_active_preempt_last_tsc: HashMap<PacketLaneKey, u64>,
     /// First host observation of pending runtime work on an active vCPU.
     pub runtime_timeshare_work_since_tsc: HashMap<PacketLaneKey, u64>,
-    /// Last Caladan-style timeshare yield request sent to an active vCPU.
+    /// Last timeshare yield request sent to an active vCPU.
     pub runtime_timeshare_preempt_last_tsc: HashMap<PacketLaneKey, u64>,
     /// Outstanding generation-tagged time-share requests, used only for
     /// request-to-scheduler-boundary latency accounting.
     pub runtime_timeshare_preempt_pending: HashMap<PacketLaneKey, (u64, u64)>,
-    /// Caladan-style active-uThread timesharing: when runtime work is pending
-    /// and a vCPU stays in guest code past a quantum, request a guest yield.
+    /// Active-uThread timesharing: when runtime work is pending and a vCPU
+    /// stays in guest code past a quantum, request a guest yield.
     pub runtime_timeshare_preempt_enabled: bool,
     /// Runtime timeshare quantum in microseconds.
     pub runtime_timeshare_preempt_quantum_us: u64,
-    /// Caladan-style yield-generation coalescing for runtime timeshare
-    /// interrupts. HyperFlux still delivers the accepted request through KVM, so
-    /// completion latency is tracked explicitly.
+    /// Yield-generation coalescing for runtime timeshare interrupts. HyperFlux
+    /// still delivers the accepted request through KVM, so completion latency is
+    /// tracked explicitly.
     pub runtime_timeshare_yield_generation_enabled: bool,
     /// Diagnostic host interrupt for stale active Packet lanes. Canonical
     /// Packet progress stays guest-scheduler/softirq owned.
@@ -689,7 +687,7 @@ pub struct Dataplane {
     /// Last periodic allocation-residency snapshot emission. Kept out of the
     /// hot policy state so snapshots observe scheduling rather than drive it.
     pub last_allocation_snapshot_emit: Option<std::time::Instant>,
-    /// Number of TSC cycles between slow-pass firings (Caladan-style gate).
+    /// Number of TSC cycles between slow-pass firings.
     /// Derived once at construction from `OrchestratorConfig::poll_interval_us`
     /// and the calibrated `host_tsc_khz`. A value of `0` disables the gate
     /// (every `run_loop` iteration runs the slow pass), preserving the
@@ -775,8 +773,8 @@ const PACKET_ACTIVE_STALE_PREEMPT_THRESHOLD_NS: u64 = 50_000;
 const PACKET_ACTIVE_STALE_PREEMPT_COOLDOWN_US: u64 = 100;
 const APP_ACTIVE_STALE_PREEMPT_THRESHOLD_NS: u64 = 50_000;
 const APP_ACTIVE_STALE_PREEMPT_COOLDOWN_US: u64 = 100;
-// Caladan defaults `runtime_quantum_us` to 100us and gates preemption on the
-// guest-published current-uthread run time, not host-observed pending-work age.
+// Default timeshare preemption gates on the guest-published current-uThread run
+// time, not host-observed pending-work age.
 const DEFAULT_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US: u64 = 100;
 
 type PacketLaneKey = (VmId, usize);
@@ -911,9 +909,9 @@ impl Dataplane {
                 ))
             })?;
 
-        // Caladan-style slow-pass gate (sched.c:785). Convert
-        // `poll_interval_us` to TSC cycles once at startup so the loop's
-        // hot path is a single `wrapping_sub` against a precomputed bound.
+        // Slow-pass gate. Convert `poll_interval_us` to TSC cycles once at
+        // startup so the loop's hot path is a single `wrapping_sub` against a
+        // precomputed bound.
         // `poll_interval_us == 0` disables the gate (every iter runs the
         // slow pass).
         let poll_interval_us = config.orchestrator_config.poll_interval_us;
@@ -940,11 +938,11 @@ impl Dataplane {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(DEFAULT_PACKET_RESIDENCY_HOLD_US),
         );
-        // Keep broad host interrupts off the runnable-guest dataplane. Caladan
-        // runs network progress through runtime softirq workers and scheduler
-        // watchdog/yield points; it does not use the iokernel to interrupt
-        // active application lanes for every stale packet-progress observation.
-        // These knobs remain as explicit diagnostics for race isolation only.
+        // Keep broad host interrupts off the runnable-guest dataplane. Runtime
+        // network progress flows through softirq workers and scheduler
+        // watchdog/yield points; active application lanes are not interrupted
+        // for every stale packet-progress observation. These knobs remain as
+        // explicit diagnostics for race isolation only.
         let runtime_timeshare_preempt_enabled = env_bool("FLUXION_RUNTIME_TIMESHARE_PREEMPT", true);
         let runtime_timeshare_preempt_quantum_us = env_u64(
             "FLUXION_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US",
@@ -1410,13 +1408,9 @@ impl Dataplane {
             "Dataplane loop started"
         );
 
-        // Caladan-style two-pass loop. The fast pass (every iter) handles
-        // latency-critical wake delivery and control-fd drainage, mirroring
-        // the per-iter work after `sched_poll`'s slow-pass branch at
-        // `deps/caladan/iokernel/sched.c:809-814`. The slow pass (gated to
-        // every `slow_pass_cycles` TSC cycles) batches metric collection and
-        // policy decisions, mirroring `IOKERNEL_POLL_INTERVAL` at
-        // `sched.c:785` and `IAS_POLL_INTERVAL_US` at `ias.c:651-657`.
+        // Two-pass loop. The fast pass handles latency-critical wake delivery
+        // and control-fd drainage every iteration. The slow pass batches metric
+        // collection and policy decisions at the configured TSC cadence.
         //
         // The first iteration unconditionally fires the slow pass via the
         // `first_iter` short-circuit; this is independent of host uptime and
@@ -1474,10 +1468,10 @@ impl Dataplane {
                 self.slow_pass_executions = self.slow_pass_executions.wrapping_add(1);
                 self.record_startup_admission_checkpoint(StartupAdmissionCheckpoint::FirstSlowPass);
 
-                // proc_timer_run analog (Caladan: sched.c:792). Generation-
-                // tracked dedup in `process_runtime_deadline_wakes` tolerates
-                // coarse polling; guests are packet-I/O bound with no sub-10µs
-                // deadline requirement, so slow-pass placement is safe.
+                // Runtime deadline wakes use generation-tracked dedup in
+                // `process_runtime_deadline_wakes`; guests are packet-I/O bound
+                // with no sub-10µs deadline requirement, so slow-pass placement
+                // is safe.
                 self.process_runtime_deadline_wakes();
                 self.record_startup_admission_checkpoint(
                     StartupAdmissionCheckpoint::AfterRuntimeDeadlineWakes,
@@ -1488,7 +1482,7 @@ impl Dataplane {
                 self.retry_pending_donor_restores();
                 self.record_startup_admission_checkpoint(StartupAdmissionCheckpoint::AfterCleanup);
 
-                // sched_measure_delay analog (Caladan: sched.c:795-798).
+                // Collect guest-published queue-delay and runtime metrics.
                 let metrics = self.collect_metrics();
                 self.record_startup_admission_checkpoint(
                     StartupAdmissionCheckpoint::MetricsCollected,
@@ -1499,23 +1493,19 @@ impl Dataplane {
                 if !metrics.is_empty() && !self.policy_paused {
                     // Rebuild the orchestrator's free-core pool from live VM
                     // state before policy. Zero-core stranded VMs now compete
-                    // inside plan_reallocations, matching Caladan's IAS path
-                    // instead of bypassing LC congestion handling.
+                    // inside plan_reallocations instead of bypassing LC
+                    // congestion handling.
                     // Any core not pinned to an Active/Parking vCPU of a
                     // running VM is fair game for pool activation; this
                     // captures the post-voluntary-park transitions without
-                    // needing explicit entry-site instrumentation. Mirrors
-                    // Caladan's `ias_idle_cores` bitmap maintenance
-                    // (`deps/caladan/iokernel/ias.c:20`, sched.c).
+                    // needing explicit entry-site instrumentation.
                     self.rebuild_free_core_pool();
                     self.record_startup_admission_checkpoint(
                         StartupAdmissionCheckpoint::AfterRebuildPool,
                     );
-                    // Caladan detects I/O for idle runtimes outside the slow
-                    // metric branch (`sched.c:799-806`). The metrics-free
-                    // Packet path above handles the same sparse-tenant fast
-                    // rewake; this slow-pass path keeps metric-only parked
-                    // executor repair and counter coverage.
+                    // The metrics-free Packet path above handles sparse-tenant
+                    // fast rewake; this slow-pass path keeps metric-only
+                    // parked-executor repair and counter coverage.
                     self.try_fast_rewake_packet_io(&metrics);
                     self.record_startup_admission_checkpoint(
                         StartupAdmissionCheckpoint::AfterFastRewake,
@@ -1525,8 +1515,7 @@ impl Dataplane {
                     // per-VM `reserved_cores` bitmaps through so the
                     // idle-distribution pass (`score_vm_for_core`)
                     // can bias free-pool cores back to the VMs that reserved
-                    // them — mirroring Caladan's `has_resv * NCPU * 4`
-                    // dominant term at `ias.c:506`.
+                    // them.
                     self.record_startup_admission_checkpoint(
                         StartupAdmissionCheckpoint::BeforePlan,
                     );
@@ -1535,7 +1524,8 @@ impl Dataplane {
                         .iter()
                         .map(|vm| (vm.id, &vm.reserved_cores))
                         .collect();
-                    // ias_*_poll analog (Caladan: ias.c:651-657).
+                    // Placement constraints are threaded through the same
+                    // policy pass as reservations.
                     let allowed_by_vm: HashMap<usize, &FixedBitSet> = self
                         .vms
                         .iter()
@@ -1628,8 +1618,7 @@ impl Dataplane {
             });
         }
 
-        // Keep this scheduler-friendly by default. Caladan drains TX overflow
-        // from runtime network kthreads; Fluxion currently drains host-facing
+        // Keep this scheduler-friendly by default. Fluxion drains host-facing
         // Packet TX on the scheduler dataplane thread, so one NIC burst per fast
         // pass avoids hiding core-allocation work behind AF_PACKET/DPDK pressure.
         for _ in 0..self.packet_external_tx_drain_bursts_per_pass {
@@ -1962,9 +1951,8 @@ impl Dataplane {
 
         // Reserve `guaranteed_cores` physical cores from the
         // orchestrator-global `ias_reserved_cores` bitmap before touching
-        // any VM-construction machinery. Mirrors Caladan's `ias_attach` at
-        // `ias.c:132-155` where the reservation happens up-front and an
-        // `-ENOENT` failure aborts attach with no side-effects. On VM
+        // any VM-construction machinery. Reservation happens up-front; an
+        // allocation failure aborts attach with no side effects. On VM
         // construction failure we release these back to the pool (see the
         // error branches below).
         let reservation_candidates = self.candidate_cores_for_allowed(allowed_cores.as_ref());
@@ -2089,7 +2077,6 @@ impl Dataplane {
             Err(e) => {
                 // Cold construction failed after the reservation was taken;
                 // roll it back so the next attach can use these cores.
-                // Mirrors the `bitmap_xor` rollback in Caladan `ias.c:149-154`.
                 self.orchestrator.release_reserved_cores(&reserved_cores);
                 error!(error = %e, "Failed to create VM");
                 ApiResponse::error(format!("Failed to create VM: {e}"))
@@ -4605,10 +4592,9 @@ impl Dataplane {
         if parallel_rx_mask != 0 {
             // Liveness can remap an inactive logical RX lane onto an already
             // active executor, but that remap must not hide parallelism demand.
-            // Caladan's iokernel tracks pending runtime work separately from
-            // core ownership; mirror that by asking the policy to wake/harvest
-            // toward busy Packet lanes when the active executor set is smaller
-            // than the busy RX lane set.
+            // Track pending runtime work separately from core ownership by
+            // asking the policy to wake/harvest toward busy Packet lanes when
+            // the active executor set is smaller than the busy RX lane set.
             parked_executor_busy_lane_mask |= parallel_rx_mask;
             let delay = self.parked_packet_lane_delay_ns(signal.packet_rx_delay_ns);
             signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, delay);
@@ -4899,9 +4885,8 @@ impl Dataplane {
             return None;
         }
 
-        // Caladan rewakes the yielded kthread on its last core. Refresh the
-        // local pool edge here so this fast path is not gated by the slow
-        // `rebuild_free_core_pool` pass.
+        // Refresh the yielded-vCPU core in the local pool so this fast path is
+        // not gated by the slow `rebuild_free_core_pool` pass.
         self.orchestrator.return_core_to_pool(recent.core_id);
         self.orchestrator
             .try_take_specific_core_from_pool(recent.core_id)
@@ -5339,9 +5324,7 @@ impl Dataplane {
     /// never allocated). There is no park protocol to run and no donor harm
     /// to attribute. Free-pool admissions are counted as Packet/runtime pool
     /// grants, not `harvest_event`, so harvest telemetry only represents real
-    /// donor transfers. This mirrors Caladan's early-return branch in
-    /// `ias_can_preempt_core` when
-    /// `cur == NULL` (`deps/caladan/iokernel/ias.c:270-272`).
+    /// donor transfers.
     ///
     /// We still record the allocation for hysteresis — the newly assigned
     /// core must be protected from immediate preemption on subsequent ticks,
@@ -5583,9 +5566,9 @@ impl Dataplane {
             // 3. Request the donor to park if it is still active. If the donor
             //    already reached Yielded/Parked after policy took its snapshot,
             //    leave it at that explicit wake boundary: its next
-            //    KFLUX_IOC_PARK is the Caladan-style self-dispatch point for
-            //    the pre-staged ACTIVATE above. Waking it here only creates a
-            //    stale park/re-yield loop and does not provide a ParkAck.
+            //    KFLUX_IOC_PARK is the self-dispatch point for the pre-staged
+            //    ACTIVATE above. Waking it here only creates a stale
+            //    park/re-yield loop and does not provide a ParkAck.
             let donor_handoff = match self.request_kflux_donor_handoff(
                 donor_idx,
                 decision.donor_vcpu,
@@ -5959,9 +5942,8 @@ impl Dataplane {
     /// same-tick wakes. This replaces any leftover pool entries from the
     /// previous tick (they may no longer be free).
     ///
-    /// Mirrors the maintenance of Caladan's `ias_idle_cores` bitmap
-    /// (`deps/caladan/iokernel/ias.c:20`, sched.c) — but rebuilt from VM
-    /// state rather than tracked by per-event set/clear.
+    /// Rebuilds free-core state from VM state rather than tracking it by
+    /// per-event set/clear.
     #[doc(hidden)]
     pub fn rebuild_free_core_pool(&mut self) {
         self.prune_kflux_core_backoff();

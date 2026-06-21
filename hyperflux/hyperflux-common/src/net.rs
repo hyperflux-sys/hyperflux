@@ -14,9 +14,9 @@
 //! - per-lane Packet TX/RX descriptor rings
 //! - one shared packet arena with fixed-size buffer slots
 //!
-//! `Packet` is the primary Caladan-style path: FluxOS owns TCP/IP state and
-//! the host moves complete Ethernet frames. New code should either configure
-//! `Packet` explicitly or leave networking disabled.
+//! `Packet` is the primary network path: FluxOS owns TCP/IP state and the host
+//! moves complete Ethernet frames. New code should either configure `Packet`
+//! explicitly or leave networking disabled.
 
 // ── Memory region constants ──────────────────────────────────────────────
 

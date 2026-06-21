@@ -250,8 +250,7 @@ pub struct CollectedMetrics {
 /// 2. Translate host TSC to the guest domain via the stored `tsc_offset`
 ///    captured at VM bring-up by [`capture_tsc_offset`].
 /// 3. Saturating-subtract the head's guest-TSC from `guest_now_approx`; a
-///    tsc-offset drift or pause straddling the sample clamps to 0 (mirrors
-///    Caladan's `calc_delay_tsc` MIN-clamp at `iokernel/sched.c:462-465`).
+///    tsc-offset drift or pause straddling the sample clamps to 0.
 /// 4. Scale cycles to nanoseconds via the existing [`tsc_to_ns`] helper.
 #[inline]
 pub fn vcpu_queue_delay_ns(

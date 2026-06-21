@@ -1,7 +1,7 @@
 //! Fluxion: The HyperFlux IoKernel
 //!
-//! A long-running daemon that manages VMs and performs microsecond-scale
-//! core reallocation. Modeled after Caladan's iokernel.
+//! A long-running daemon that manages VMs and performs microsecond-scale core
+//! reallocation.
 //!
 //! Architecture:
 //! - **Dataplane thread** (dedicated core): busy-polls VM metrics and
@@ -11,9 +11,8 @@
 //!
 //! Usage: fluxion [OPTIONS]
 //!
-//! The dataplane and control cores are auto-detected from CPU topology
-//! (first available core for control, its HT sibling for dataplane),
-//! following Caladan's sched_init() pattern.
+//! The dataplane and control cores are auto-detected from CPU topology: first
+//! available core for control, its HT sibling for dataplane.
 
 use fluxion::control;
 use fluxion::dataplane;
@@ -282,9 +281,8 @@ fn main() {
     //
     //   FLUXION_POLL_US              — poll_interval_us (u64, microseconds).
     //                                  Gates the dataplane slow pass (metric
-    //                                  collection + policy + actuation),
-    //                                  mirroring Caladan's
-    //                                  IOKERNEL_POLL_INTERVAL. Setting `0`
+    //                                  collection + policy + actuation).
+    //                                  Setting `0`
     //                                  disables the gate entirely (every-iter
     //                                  policy — eval kill switch for A/B
     //                                  against pre-gate behavior).

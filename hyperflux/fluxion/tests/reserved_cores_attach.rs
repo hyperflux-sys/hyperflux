@@ -6,8 +6,7 @@
 //! which is the single state-mutating call on the attach path in
 //! `fluxion::dataplane::Dataplane::cmd_create`.
 //!
-//! Mirrors Caladan's `ias_attach` bitmap plumbing
-//! (`deps/caladan/iokernel/ias.c:132-155`):
+//! Exercises reserved-core bitmap plumbing:
 //! - one VM: `guaranteed_cores=4` → `reserved_cores.count_ones() == 4`.
 //! - two VMs, 2 cores each: bitsets disjoint (invariant **I3**).
 //! - oversubscription: `Err(NotEnoughUnreserved)`, global
@@ -21,10 +20,9 @@
 use hyperflux_vmm::orchestrator::{Orchestrator, ReservedCoresError};
 
 /// `acquire_reserved_cores(4, &[0..8])` returns a bitmap with exactly 4
-/// bits set, each corresponding to a core from the candidate slice. Mirrors
-/// Caladan's post-loop invariant at `ias.c:147-148`: after
-/// `bitmap_set(sd->reserved_cores, core)` runs `threads_guaranteed` times,
-/// `bitmap_popcount(sd->reserved_cores, NCPU) == threads_guaranteed`.
+/// bits set, each corresponding to a core from the candidate slice. After the
+/// reservation loop runs `guaranteed_cores` times, the per-VM bitmap count must
+/// equal `guaranteed_cores`.
 #[test]
 fn test_reserved_cores_populated_at_attach() {
     let orch = Orchestrator::with_defaults();
@@ -58,8 +56,8 @@ fn test_reserved_cores_populated_at_attach() {
 
 /// Two back-to-back attaches (2 cores each) against a 4-core candidate
 /// slice produce bitmaps whose intersection is empty (invariant I3).
-/// Mirrors the Caladan guarantee at `ias.c:140` — `ias_reserved_cores` is
-/// the union over all attached processes, and each bit is set at most once.
+/// `ias_reserved_cores` is the union over all attached VMs, and each bit is set
+/// at most once.
 #[test]
 fn test_reserved_cores_distinct_across_vms() {
     let orch = Orchestrator::with_defaults();
@@ -95,10 +93,9 @@ fn test_reserved_cores_distinct_across_vms() {
 }
 
 /// Requesting more cores than remain unreserved fails with
-/// [`ReservedCoresError::NotEnoughUnreserved`] and leaves the global
-/// bitmap untouched. Mirrors the `-ENOENT` branch at `ias.c:149-154` where
-/// the partial reservation is rolled back via `bitmap_xor` before the
-/// error propagates.
+/// [`ReservedCoresError::NotEnoughUnreserved`] and leaves the global bitmap
+/// untouched. The partial reservation is rolled back before the error
+/// propagates.
 #[test]
 fn test_reserved_cores_fails_when_oversubscribed() {
     let orch = Orchestrator::with_defaults();

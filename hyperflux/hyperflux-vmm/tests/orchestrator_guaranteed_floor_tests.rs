@@ -2,8 +2,7 @@
 //!
 //! An earlier change had introduced a second per-VM floor
 //! (`min_retained_fraction`) inside `Orchestrator::plan_reallocations`. Follow-up
-//! work reverts that addition. Per Caladan's `ias_can_preempt_core`
-//! (`deps/caladan/iokernel/ias.c:284-286`),
+//! work reverts that addition:
 //! the only policy-enforced floor
 //! is the per-VM `guaranteed_cores` contract:
 //!
@@ -19,8 +18,6 @@
 //! `guaranteed_cores = 0` is fully harvestable down to zero active cores, and
 //! a VM at its `guaranteed_cores` floor cannot donate.
 //!
-//! See: Caladan
-//! `deps/caladan/iokernel/ias.c:265-300`.
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -142,8 +139,7 @@ fn cfg_no_cooldown() -> OrchestratorConfig {
 /// BE donor with `guaranteed_cores = 0` and `active_core_count = 1` MUST be
 /// allowed to donate its only core. `1 > 0` satisfies the floor; this is the
 /// design's "fully drainable BE" property that the extra floor had broken and
-/// its removal restores. See
-/// `deps/caladan/iokernel/ias.c:284-286`.
+/// its removal restores.
 #[test]
 fn be_with_zero_guarantee_can_donate_its_last_core() {
     let orch = Orchestrator::new(cfg_no_cooldown());
@@ -159,9 +155,7 @@ fn be_with_zero_guarantee_can_donate_its_last_core() {
 
 /// Donor at its `guaranteed_cores` floor (`active_core_count == guaranteed`)
 /// cannot donate further. `can_donate` enforces strict inequality
-/// `active_core_count > guaranteed_cores`, mirroring Caladan's
-/// `threads_active - threads_guaranteed` check at
-/// `deps/caladan/iokernel/ias.c:284-286`.
+/// `active_core_count > guaranteed_cores`.
 #[test]
 fn donor_at_guarantee_floor_cannot_donate() {
     let orch = Orchestrator::new(cfg_no_cooldown());
@@ -191,8 +185,8 @@ fn donor_above_floor_donates_down_to_guarantee() {
 
 /// Packet pressure on a BE donor must not become a second runtime floor. The
 /// donor still sorts as high-disruption through `runtime_donor_pressure_ns`,
-/// but Caladan-style priority means a congested LC may reclaim surplus BE cores
-/// even when the BE has Packet RX/timer work.
+/// but priority policy means a congested LC may reclaim surplus BE cores even
+/// when the BE has Packet RX/timer work.
 #[test]
 fn packet_pressured_zero_guarantee_be_remains_harvestable_for_zero_core_lc() {
     let orch = Orchestrator::new(cfg_no_cooldown());

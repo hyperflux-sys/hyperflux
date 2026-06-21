@@ -521,9 +521,9 @@ pub(crate) struct FluxTcpStack {
     mbufs: SpinLock<MbufPool>,
 }
 
-// Caladan keeps transport lookup state separate from each TCP connection and
-// listener queue. FluxOS follows that shape: this lock protects only indexes and
-// ID allocation. TCP work runs after cloning the per-connection/listener handle.
+// Keep transport lookup state separate from each TCP connection and listener
+// queue. This lock protects only indexes and ID allocation. TCP work runs after
+// cloning the per-connection/listener handle.
 struct FluxTcpMaps {
     listeners: BTreeMap<u32, Arc<SpinLock<Listener>>>,
     listeners_by_port: BTreeMap<u16, u32>,
@@ -1549,9 +1549,9 @@ impl FluxTcpStack {
                 next_timer_deadline_us: 0,
             };
             let conn_ref = Arc::new(SpinLock::new(conn));
-            // Caladan attaches the passive-open 5-tuple before publishing the
-            // SYN-ACK. Keep the same ordering so duplicate RX delivery cannot
-            // allocate a second half-open connection for the same SYN.
+            // Attach the passive-open 5-tuple before publishing the SYN-ACK so
+            // duplicate RX delivery cannot allocate a second half-open
+            // connection for the same SYN.
             maps.flows.insert(key, conn_id);
             maps.conns.insert(conn_id, Arc::clone(&conn_ref));
             conn_ref

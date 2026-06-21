@@ -1,19 +1,17 @@
 /*
  * kflux_main.c - kFlux kernel module for microsecond-scale VM core scheduling
  *
- * Inspired by Caladan's ksched kernel module, adapted for the VM context.
- * Provides accelerated core pinning/unpinning using direct kernel APIs
+ * Provides accelerated core pinning/unpinning for VM vCPU threads using direct
+ * kernel APIs
  * (set_cpus_allowed_ptr, wake_up_process) instead of userspace syscalls.
  *
  * Communication with userspace uses a shared-memory region with generation
- * counters for lockless signaling, identical to Caladan's design.
+ * counters for lockless signaling.
  *
- * Key differences from Caladan's ksched:
- * - Operates on vCPU threads (which call KVM_RUN) instead of bare-metal tasks
- * - Uses action-based commands (ACTIVATE/DEACTIVATE) rather than just tid+gen
+ * Design invariants:
+ * - Operates on vCPU threads that call KVM_RUN
+ * - Uses action-based commands (ACTIVATE/DEACTIVATE/CANCEL)
  * - Hijacks cpuidle to run an idle handler on each core for sub-µs wake latency
- *
- * Design invariant (following Caladan):
  * - Per-CPU state is ONLY accessed via this_cpu_ptr() from the local CPU.
  * - Cross-CPU communication happens exclusively through shared memory
  * (kflux_shm).
@@ -57,7 +55,7 @@ MODULE_VERSION("0.1");
 #endif
 
 /*
- * PF_KFLUX_PARKED — per-task ownership marker (Caladan PF_KSCHED_PARKED).
+ * PF_KFLUX_PARKED — per-task ownership marker for kFlux waiters.
  *
  * Set on task->flags before schedule() in kflux_park().
  * Cleared atomically in kflux_do_activate() under pi_lock.
@@ -81,9 +79,9 @@ static bool try_mark_task_unparked(struct task_struct *tsk) {
 /*
  * Per-CPU state tracking.
  *
- * Following Caladan's ksched_percpu pattern:
+ * Per-CPU ownership rules:
  * - Only accessed via this_cpu_ptr() from the local CPU
- * - running_task holds a get_task_struct() reference (like Caladan)
+ * - running_task holds a get_task_struct() reference
  * - No cross-CPU writes to this structure
  */
 struct kflux_percpu {
@@ -130,7 +128,7 @@ static bool kflux_has_admin_access(void) {
 /*
  * kflux_lookup_task - Find a task by its TID
  *
- * Like Caladan's ksched, we look up the task struct from a TID.
+ * The caller must resolve a vCPU TID to a task_struct before pinning.
  * The caller must hold rcu_read_lock().
  */
 static struct task_struct *kflux_lookup_task(pid_t tid) {
@@ -299,9 +297,9 @@ static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
   kflux_release_pending_list(&release_list);
 
   /*
-   * Caladan's iokernel keeps a core dispatch in `wait` until the backend
-   * generation is known to have terminalized. HyperFlux can race a cancel with
-   * a target thread that just consumed the original pending grant. If no
+   * Keep a core dispatch in `wait` until the backend generation is known to
+   * have terminalized. HyperFlux can race a cancel with a target thread that
+   * just consumed the original pending grant. If no
    * pending grant was found but the requested tid is now the local running
    * task, report OK for the cancel generation so Fluxion reconciles the late
    * activation instead of rolling back a running vCPU.
@@ -319,8 +317,7 @@ static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
 /*
  * kflux_cleanup_core - Release the current running task on this core
  *
- * Following Caladan's ksched_cleanup_core pattern: drops the
- * get_task_struct() reference we acquired during activation.
+ * Drops the get_task_struct() reference acquired during activation.
  */
 static void kflux_cleanup_core(struct kflux_percpu *p) {
   if (p->running_task) {
@@ -385,9 +382,9 @@ static void kflux_clear_parked_waiter(pid_t tid) {
  *
  * This is the core actuation function, replacing the userspace
  * sched_setaffinity syscall with direct kernel API calls:
- * - cpumask_of(core) for zero-alloc pinning (Caladan pattern, no GFP_KERNEL)
+ * - cpumask_of(core) for zero-alloc pinning (no GFP_KERNEL)
  * - wake_up_process() if the task is sleeping
- * - get_task_struct() for proper reference counting (Caladan pattern)
+ * - get_task_struct() for proper reference counting
  *
  * Latency: <1μs vs ~5μs for sched_setaffinity syscall
  *
@@ -409,7 +406,7 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
     return -EINVAL;
   }
 
-  /* Release previous task on this core (like Caladan's ksched_next_tid) */
+  /* Release any previous task tracked on this core. */
   kflux_cleanup_core(p);
 
   if (unlikely(tid == 0)) {
@@ -431,7 +428,6 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
   /*
    * Guard: only activate tasks that are actually kflux-parked.
    * Prevents double-dispatch and hijacking non-kflux tasks.
-   * (Caladan ksched_main.c:133-145)
    */
   {
     unsigned long flags;
@@ -449,9 +445,8 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
   }
 
   /*
-   * Pin to the target core using cpumask_of() — a pre-allocated
-   * static per-CPU mask. No dynamic allocation, safe with IRQs disabled.
-   * This is how Caladan does it (ksched_main.c:147).
+   * Pin to the target core using cpumask_of() — a pre-allocated static per-CPU
+   * mask. No dynamic allocation, safe with IRQs disabled.
    */
   ret = set_cpus_allowed_ptr(t, cpumask_of(core));
   if (unlikely(ret)) {
@@ -462,7 +457,7 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
     return ret;
   }
 
-  /* Take a reference (like Caladan's ksched_next_tid:154) */
+  /* Take a reference while this per-CPU slot owns the task. */
   get_task_struct(t);
   p->running_task = t;
 
@@ -750,8 +745,8 @@ static unsigned int kflux_mwait_on_addr(const unsigned int *addr,
  * 2. Uses MWAIT to efficiently wait for the gen counter to change
  * 3. When the gen changes, dispatches the command locally on this core
  *
- * This gives sub-µs command latency vs the ioctl path which requires
- * a cross-core roundtrip. Directly follows Caladan's ksched_idle pattern.
+ * This gives sub-µs command latency vs the ioctl path which requires a
+ * cross-core roundtrip.
  */
 static int __cpuidle kflux_idle(struct cpuidle_device *dev,
                                 struct cpuidle_driver *drv, int index) {
@@ -787,9 +782,8 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
   }
 
   /*
-   * Check if we entered idle with a task still tracked. Caladan can assume the
-   * iokernel schedules only cores it has already observed idle. Fluxion also
-   * exposes explicit Schedule commands for benchmark drain/recovery paths, so a
+   * Check if we entered idle with a task still tracked. Fluxion exposes
+   * explicit Schedule commands for benchmark drain/recovery paths, so a
    * stale tracked task must not strand a newer generation. If a command is
    * already pending, process it locally before returning to the idle loop.
    */
@@ -825,8 +819,8 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
 
   if (gen != p->last_gen) {
     /*
-     * Single consumer per core (Caladan pattern): cpuidle and kflux_park
-     * are mutually exclusive — no CAS needed. Dispatch directly.
+     * Single consumer per core: cpuidle and kflux_park are mutually
+     * exclusive, so no CAS is needed. Dispatch directly.
      */
     p->last_gen = gen;
     kflux_dispatch_cmd(s, p, cpu);
@@ -836,7 +830,6 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
     /*
      * wake_up_process() inside kflux_do_activate may have re-enabled
      * interrupts. Re-disable them as cpuidle expects irqs off on return.
-     * Same workaround as Caladan's ksched_idle.
      */
     if (!irqs_disabled())
       raw_local_irq_disable();
@@ -851,9 +844,9 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
 /*
  * kflux_cpuidle_hijack - Replace the system idle handler with kflux_idle
  *
- * Follows Caladan's approach: replaces cpuidle_driver.states[0].enter
- * with our handler and forces state_count=1 so only our state is used.
- * Backs up the original state for restoration on module unload.
+ * Replaces cpuidle_driver.states[0].enter with our handler and forces
+ * state_count=1 so only our state is used. Backs up the original state for
+ * restoration on module unload.
  */
 static int __init kflux_cpuidle_hijack(void) {
   struct cpuidle_driver *drv;
@@ -900,16 +893,14 @@ static void __exit kflux_cpuidle_unhijack(void) {
 /*
  * kflux_send_ipi_batch - Send IPIs to a batch of cores
  *
- * Like Caladan's KSCHED_IOC_INTR, sends IPIs to cores specified
- * by a bitmask. Useful for triggering VMExits on multiple vCPUs
- * simultaneously (e.g., for broadcast preemption).
+ * Sends IPIs to cores specified by a bitmask. Useful for triggering VMExits on
+ * multiple vCPUs simultaneously (e.g., for broadcast preemption).
  */
 /*
  * kflux_ipi_handler - IPI handler invoked on target cores
  *
- * Intentionally empty: the IPI itself is the signal. When a vCPU thread
- * is in KVM_RUN, the interrupt causes a VMExit. Following Caladan's
- * ksched_ipi pattern.
+ * Intentionally empty: the IPI itself is the signal. When a vCPU thread is in
+ * KVM_RUN, the interrupt causes a VMExit.
  */
 static void kflux_ipi_handler(void *unused) {
   /* IPI delivery is sufficient — no action needed on the target core */
@@ -938,7 +929,7 @@ static int kflux_send_ipi_batch(struct kflux_intr_req __user *ureq) {
   /* Only target online CPUs */
   cpumask_and(mask, mask, cpu_online_mask);
 
-  /* Send IPI to each target core (non-blocking, like Caladan's ksched_ipi) */
+  /* Send IPI to each target core without waiting for handler completion. */
   smp_call_function_many(mask, kflux_ipi_handler, NULL, 0);
 
 out:
@@ -969,9 +960,8 @@ static int kflux_mmap(struct file *file, struct vm_area_struct *vma) {
 /*
  * kflux_park - Self-dispatch next task before sleeping
  *
- * Port of Caladan's ksched_park (ksched_main.c:282-340). When a vCPU
- * thread calls KFLUX_IOC_PARK, it first checks its own core's shm slot
- * for a pending command and dispatches it locally — ensuring p->running_task
+ * When a vCPU thread calls KFLUX_IOC_PARK, it first checks its own core's shm
+ * slot for a pending command and dispatches it locally — ensuring p->running_task
  * is always updated by the local CPU.
  *
  * Returns CPU id (>= 0) on successful wakeup, negative errno on error.
@@ -1101,9 +1091,8 @@ park:
   kflux_clear_parked_waiter(task_pid_nr(current));
 
   /*
-   * Post-wakeup recheck (Caladan finish_wake pattern, ksched_main.c:261).
-   * If p->running_task != current, we were woken by a spurious signal
-   * rather than kflux — the iokernel didn't grant us a core.
+   * Post-wakeup recheck. If p->running_task != current, we were woken by a
+   * spurious signal rather than kflux — the scheduler did not grant us a core.
    */
   cpu = get_cpu();
   p = this_cpu_ptr(&kp);
@@ -1148,7 +1137,7 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
 
   case KFLUX_IOC_PARK:
     /*
-     * Self-dispatch next task and park (Caladan ksched_park pattern).
+     * Self-dispatch next task and park.
      * This is the steady-state waiter path after guest-driven Yield/ParkAck.
      * Returns CPU id (>= 0) on successful wakeup, -EINTR on signal.
      */
@@ -1196,7 +1185,7 @@ static const struct file_operations kflux_fops = {
 /*
  * kflux_init_shm - Allocate shared memory region
  *
- * Uses vmalloc_user() like Caladan (ksched_main.c:560), which provides:
+ * Uses vmalloc_user(), which provides:
  * - Page-aligned allocation suitable for mmap to userspace
  * - Normal cached memory (no need for pgprot_noncached)
  * - Compatible with remap_vmalloc_range()
@@ -1216,9 +1205,8 @@ static int kflux_init_shm(void) {
   memset(kflux_shm, 0, total_size);
   /*
    * A zero-filled slot would otherwise look schedulable to Fluxion before the
-   * local CPU has ever run kflux_idle(). Caladan only schedules cores after the
-   * kernel side has published availability, so keep every slot busy until its
-   * owning CPU explicitly clears it from the idle path.
+   * local CPU has ever run kflux_idle(). Keep every slot busy until its owning
+   * CPU explicitly clears it from the idle path.
    */
   for (i = 0; i < KFLUX_MAX_CORES; i++)
     WRITE_ONCE(kflux_shm[i].busy, 1);
@@ -1313,7 +1301,7 @@ static void __exit kflux_exit(void) {
   /* Restore the original cpuidle handler before freeing shm */
   kflux_cpuidle_unhijack();
 
-  /* Clean up per-CPU task references (like Caladan's ksched_exit) */
+  /* Clean up per-CPU task references. */
   for_each_online_cpu(cpu) {
     p = per_cpu_ptr(&kp, cpu);
     if (p->running_task)

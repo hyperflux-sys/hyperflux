@@ -4,7 +4,7 @@
 //! identifies VMs with surplus/deficit cores, and executes core reallocations
 //! via the kFlux kernel module.
 //!
-//! This mirrors Caladan's iokernel dataplane:
+//! The dataplane-facing policy model:
 //! - Runs on a dedicated core
 //! - Polls shared memory at ~5–50μs intervals
 //! - Makes queue-delay-driven allocation decisions
@@ -35,8 +35,8 @@ pub const RUNTIME_CONGESTION_SOURCE_EXTERNAL_WAKE: u64 = 1 << 6;
 
 /// Static priority classes for host-side scheduling decisions.
 ///
-/// This mirrors Caladan's latency-critical vs best-effort distinction and
-/// stays entirely on the host side; it does not change the guest ABI.
+/// Host-side latency-critical vs best-effort class. This stays entirely on the
+/// host side; it does not change the guest ABI.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmPriorityClass {
@@ -66,10 +66,8 @@ impl VmPriorityClass {
         !matches!((self, donor), (Self::BestEffort, Self::LatencyCritical))
     }
 
-    /// Latency-critical class predicate. Mirrors Caladan's `sd->is_lc` flag
-    /// used by `ias_kthread_score` at `ias.c:500`. Centralised here so the
-    /// idle-distribution scoring term (`is_lc * NCPU * 2`) stays in lock-step
-    /// with other LC-vs-BE policy branches.
+    /// Latency-critical class predicate. Centralized here so idle-distribution
+    /// scoring stays in lock-step with other LC-vs-BE policy branches.
     #[inline]
     pub fn is_lc(self) -> bool {
         matches!(self, Self::LatencyCritical)
@@ -145,9 +143,7 @@ pub struct OrchestratorConfig {
     ///
     /// Gates `collect_metrics` + `plan_reallocations_with_reserved` (and the
     /// surrounding policy housekeeping) to fire at most every
-    /// `poll_interval_us` microseconds, mirroring Caladan's
-    /// `IOKERNEL_POLL_INTERVAL` (`deps/caladan/iokernel/sched.c:785`) and
-    /// `IAS_POLL_INTERVAL_US` (`deps/caladan/iokernel/ias.c:651-657`).
+    /// `poll_interval_us` microseconds.
     /// Fast-pass work (control commands, packet/network wakes, kFlux grant
     /// polling) continues to run every dataplane iteration.
     ///
@@ -195,16 +191,16 @@ pub struct OrchestratorConfig {
 
     /// Short retry guard reserved for high-pressure LC fast-reclaim attempts.
     ///
-    /// Normal LC reclaim from non-LC surplus follows Caladan IAS priority
-    /// semantics and bypasses [`Self::cooldown_ms`] once the LC exceeds the
-    /// configured grant threshold. This knob is intentionally not that gate; it
+    /// Normal LC reclaim from non-LC surplus bypasses [`Self::cooldown_ms`]
+    /// once the LC exceeds the configured grant threshold. This knob is
+    /// intentionally not that gate; it
     /// only bounds repeated high-pressure retry behavior.
     pub lc_fast_reclaim_retry_cooldown_ms: u64,
 
     /// Extra active cores beyond a latency-critical VM's guaranteed floor that
     /// are considered sufficient for the fast reclaim path before donor-harm
-    /// guards become stricter. This is an internal Caladan-style burst target,
-    /// not a user-facing workload knob.
+    /// guards become stricter. This is an internal burst target, not a
+    /// user-facing workload knob.
     pub lc_fast_reclaim_burst_target_cores: usize,
 
     /// Extra cores above a best-effort donor's guaranteed floor to preserve
@@ -241,7 +237,7 @@ impl Default for OrchestratorConfig {
             min_cores_per_vm: 0, // Protocol-based safety, no floor needed.
             // Actuation uses bounded_wait_park_ack + cancel_park
             // to ensure safe preemption (S3).
-            // Host-side auto-wake detects stranded 0-core VMs (Caladan pattern).
+            // Host-side auto-wake detects stranded 0-core VMs.
             active_core_limit: 16,
             needer_warmup_grace_ms: 2000,
             // 500 ms suppresses oscillation when the
@@ -341,9 +337,9 @@ pub struct VmMetrics {
     pub active_core_count: usize,
     pub avg_queue_delay_ns: u64,
     /// MAX across active vCPUs of per-vCPU `queue_delay_ns_oldest`; the
-    /// Caladan-style trigger fidelity signal (see
-    /// [`QueueDelaySignal`]). Exposed via serde
-    /// for observability in telemetry.
+    /// trigger-fidelity signal (see
+    /// [`QueueDelaySignal`]). Exposed via serde for
+    /// observability in telemetry.
     pub max_queue_delay_ns: u64,
     pub max_inactive_queue_delay_ns: u64,
     pub total_runqueue_depth: u32,
@@ -538,9 +534,8 @@ impl VmMetrics {
             && self.runtime_congestion.max_donor_delay_ns > threshold_ns
     }
 
-    /// Maximum queued-work delay on vCPUs that cannot currently run. This is
-    /// the HyperFlux analogue of Caladan's `parked_thread_busy`: active VMs
-    /// can still be congested if work is stuck behind yielded/parked vCPUs.
+    /// Maximum queued-work delay on vCPUs that cannot currently run. Active
+    /// VMs can still be congested if work is stuck behind yielded/parked vCPUs.
     #[inline]
     pub fn inactive_runnable_pressure_ns(&self) -> u64 {
         self.vcpus
@@ -687,8 +682,7 @@ impl VmMetrics {
     /// `guaranteed_cores` floor. An alias of [`Self::surplus_cores`]
     /// that expresses the "structural donor eligibility" intent — the preempt
     /// path (`select_donor_for_needer`) reads only this, never the delay
-    /// signal. Mirrors Caladan's `sd->threads_active - sd->threads_guaranteed`
-    /// at `ias.c:285` / `ias.c:502`.
+    /// signal.
     #[inline]
     pub fn donatable_cores(&self) -> usize {
         self.active_core_count.saturating_sub(self.guaranteed_cores)
@@ -716,18 +710,15 @@ pub const POOL_ACTIVATION_SENTINEL: usize = usize::MAX;
 /// Two shapes share this struct:
 ///
 /// * **Harvest** (`from_pool = false`): take a core from an active donor VM
-///   (`donor_vm`, `donor_vcpu`) and hand it to the recipient. This is the
-///   classic Caladan-style preemption path and is the only event kind that
-///   produces a `HarvestEvent` record.
+///   (`donor_vm`, `donor_vcpu`) and hand it to the recipient. This is the only
+///   event kind that produces a `HarvestEvent` record.
 /// * **Pool activation** (`from_pool = true`): assign an unowned core from
 ///   the orchestrator's free-core pool to the recipient. No donor is
 ///   involved, no donor harm to attribute, and no `HarvestEvent` is emitted.
 ///   `donor_vm` / `donor_vcpu` carry [`POOL_ACTIVATION_SENTINEL`] and MUST
 ///   NOT be read as real VM ids — `actuate()` branches on `from_pool`
-///   before any donor-facing code runs. Mirrors Caladan's
-///   `ias_idle_cores` bitmap: an idle core is free for the taking with no
-///   donor-harm attribution (`deps/caladan/iokernel/ias.c:265-300`,
-///   `sched.c` `ias_idle_cores`).
+///   before any donor-facing code runs. An idle core is free for the taking
+///   with no donor-harm attribution.
 #[derive(Debug, Clone)]
 pub struct ReallocationDecision {
     pub donor_vm: usize,
@@ -829,7 +820,7 @@ impl PolicyCounters {
 
 /// Does the given VM "want more" idle-pool cores on the current tick?
 ///
-/// This is Caladan-aligned admission, not eager fill: a VM below its elastic
+/// This is demand-driven admission, not eager fill: a VM below its elastic
 /// ceiling qualifies only when it has explicit startup/external wake intent,
 /// one zero-core stranded-work recovery need, or real queue-delay pressure.
 /// A nonempty runqueue on an already-active VM is insufficient.
@@ -886,11 +877,11 @@ fn wants_more_effective(
 
 /// Pick the next dormant vCPU on `vm` whose `vcpu_id` is not in `excluded`.
 ///
-/// Mirrors [`VmMetrics::pick_dormant_vcpu`] but skips vCPUs that have
-/// already been allocated pool cores earlier in the current tick (tracked
-/// in `excluded`). Used by the Phase 2 loop so a single VM can claim
-/// multiple pool cores without aliasing on the stale pre-tick snapshot —
-/// `VmMetrics::vcpus` is not mutated as decisions are emitted.
+/// Skips vCPUs that have already been allocated pool cores earlier in the
+/// current tick (tracked in `excluded`). Used by the Phase 2 loop so a
+/// single VM can claim multiple pool cores without aliasing on the stale
+/// pre-tick snapshot — `VmMetrics::vcpus` is not mutated as decisions are
+/// emitted.
 #[inline]
 fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Option<usize> {
     vm.vcpus
@@ -975,8 +966,7 @@ fn has_dormant_vcpu_with_grants(
     pick_dormant_vcpu_excluding(vm, consumed).is_some()
 }
 
-/// Score a candidate VM for receiving a specific idle core, mirroring
-/// Caladan's `ias_kthread_score` at `deps/caladan/iokernel/ias.c:496-510`.
+/// Score a candidate VM for receiving a specific idle core.
 ///
 /// Terms (all weighted by `n_cores = active_core_limit` so that a weaker
 /// term cannot outweigh a stronger one at the per-VM / per-tick scales we
@@ -985,14 +975,13 @@ fn has_dormant_vcpu_with_grants(
 /// * `has_resv * n_cores * 4` — this VM reserved `core` for its
 ///   `guaranteed_cores` floor. Dominant term: if ANY
 ///   candidate reserved the specific core under evaluation, that candidate
-///   wins regardless of priority or burst. Matches `ias.c:506`.
+///   wins regardless of priority or burst.
 /// * `is_lc  * n_cores * 2` — priority tiebreaker. LC beats BE at equal
-///   reservation. Matches `ias.c:509`.
+///   reservation.
 /// * `burst_score = n_cores - max(active - guaranteed, 0)` — within the
 ///   same (reservation, priority) bucket, VMs furthest below their
 ///   guaranteed floor score highest. A VM at its burst ceiling scores less
 ///   than one holding only its floor, preserving fairness across BE VMs.
-///   Matches `ias.c:496-505`.
 ///
 /// `reserved_cores` is passed by reference rather than lived on
 /// [`VmMetrics`] because the reservation lives on [`fluxion::ManagedVm`] and
@@ -1020,10 +1009,9 @@ pub fn score_vm_for_core(
 
 /// Failure modes for [`Orchestrator::acquire_reserved_cores`].
 ///
-/// Mirrors the `-ENOENT` branch in Caladan's `ias_attach` at `ias.c:149-154`
-/// where the global `ias_reserved_cores` bitmap cannot satisfy the requested
-/// `sd->threads_guaranteed` count — the attach is rejected, and the
-/// (partial) per-process bitmap is rolled back via `bitmap_xor`.
+/// Returned when the global `ias_reserved_cores` bitmap cannot satisfy the
+/// requested guaranteed-core count; the attach is rejected, and the partial
+/// per-VM bitmap is rolled back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReservedCoresError {
     /// Fewer than `requested` unreserved cores exist among the caller's
@@ -1083,9 +1071,7 @@ pub struct Orchestrator {
     /// record and check cooldowns within its `&self` signature, matching the
     /// single-threaded dedicated-core model of the dataplane loop.
     pair_cooldowns: RefCell<HashMap<(usize, usize), Instant>>,
-    /// Physical cores that are currently unowned (free for the taking) — the
-    /// HyperFlux analogue of Caladan's `ias_idle_cores` bitmap
-    /// (`deps/caladan/iokernel/ias.c:20`, sched.c `ias_idle_cores`).
+    /// Physical cores that are currently unowned and free for the taking.
     ///
     /// The dataplane rebuilds this set each tick (via [`set_free_pool`]) from
     /// the live VM state AFTER `wake_stranded_vms` has consumed any cores it
@@ -1105,8 +1091,7 @@ pub struct Orchestrator {
     /// `managed_host_cores` at construction time, so callers (or the
     /// dataplane's per-tick rebuild) implicitly size the bitmap.
     free_core_pool: RefCell<FixedBitSet>,
-    /// Union of every attached VM's `reserved_cores` — the HyperFlux analogue
-    /// of Caladan's global `ias_reserved_cores` bitmap (`ias.c:140`).
+    /// Union of every attached VM's `reserved_cores`.
     ///
     /// Each bit set here means "some attached VM has reserved this core as
     /// part of its `guaranteed_cores` floor". By
@@ -1120,12 +1105,12 @@ pub struct Orchestrator {
     /// `FixedBitSet::grow_and_insert`, so the orchestrator does not need to
     /// know `managed_host_cores` at construction time.
     ias_reserved_cores: RefCell<FixedBitSet>,
-    /// Caladan-style current LC congestion set.
+    /// Current LC congestion set.
     ///
     /// A VM is present only while the latest policy sample shows queue-delay
-    /// pressure or parked-executor pressure. Caladan's IAS path clears
-    /// congestion immediately on a below-threshold `notify_congested()` sample;
-    /// keeping this state current instead of timed/sticky avoids converting
+    /// pressure or parked-executor pressure. Congestion clears immediately on a
+    /// below-threshold sample; keeping this state current instead of
+    /// timed/sticky avoids converting
     /// sparse Packet microbursts into durable core demand.
     congested_lc_vms: RefCell<HashSet<usize>>,
     /// Cumulative policy observability counters.
@@ -1145,9 +1130,8 @@ impl Orchestrator {
             // saturates capacity to `managed_host_cores`.
             free_core_pool: RefCell::new(FixedBitSet::new()),
             // Start empty; grows on demand as VMs attach and reserve cores
-            // (see `acquire_reserved_cores`). Mirrors `free_core_pool`'s
-            // "orchestrator does not know managed_host_cores at construction
-            // time" model.
+            // (see `acquire_reserved_cores`). The orchestrator does not know
+            // managed_host_cores at construction time.
             ias_reserved_cores: RefCell::new(FixedBitSet::new()),
             congested_lc_vms: RefCell::new(HashSet::new()),
             policy_counters: RefCell::new(PolicyCounters::default()),
@@ -1161,9 +1145,9 @@ impl Orchestrator {
 
     /// Read metrics from a VM's control plane.
     ///
-    /// Following Caladan's iokernel pattern: reads metrics directly from the
-    /// mmap'd shared VcpuControlBlock memory. The guest runtime publishes
-    /// runqueue_depth, queue_delay_ns, yield_count, steal_count, and the
+    /// Reads metrics directly from the mmap'd shared VcpuControlBlock memory.
+    /// The guest runtime publishes runqueue_depth, queue_delay_ns, yield_count,
+    /// steal_count, and the
     /// `oldest_ready_tsc` head-of-queue TSC via volatile writes; we read
     /// them back via volatile reads.
     ///
@@ -1360,8 +1344,8 @@ impl Orchestrator {
     /// Sort order: primary `grant_pressure_ns` ascending
     /// (least-congested donor first — smaller disruption cost), tiebreak on
     /// `donatable_cores` descending (donor with more surplus is preferred —
-    /// preserves more buffer). Mirrors Caladan's disruption-minimisation
-    /// posture inside an already-priority-filtered candidate set.
+    /// preserves more buffer) inside an already-priority-filtered candidate
+    /// set.
     ///
     /// `used_donors` carries the donor `vm_id`s already consumed on the
     /// current tick so a single donor can contribute at most one core per
@@ -1371,11 +1355,10 @@ impl Orchestrator {
     /// donor — matches the legacy Phase 3 shape where the policy yields
     /// this tick and retries next tick.
     ///
-    /// Caladan-style LC protection: an LC recipient with current grant-threshold
-    /// pressure bypasses the full directed pair cooldown when reclaiming
-    /// surplus BE cores. The structural donor floor, priority gate, and
-    /// min-hold check still apply; only the anti-oscillation cooldown is
-    /// relaxed.
+    /// LC protection: an LC recipient with current grant-threshold pressure
+    /// bypasses the full directed pair cooldown when reclaiming surplus BE
+    /// cores. The structural donor floor, priority gate, and min-hold check
+    /// still apply; only the anti-oscillation cooldown is relaxed.
     #[cfg(test)]
     pub(crate) fn select_donor_for_needer<'a>(
         &self,
@@ -1499,9 +1482,8 @@ impl Orchestrator {
         self.free_core_pool.borrow().count_ones(..)
     }
 
-    /// Reserve `count` physical cores from `candidate_cores` for a newly-
-    /// attaching VM, mirroring Caladan's `ias_attach` bitmap plumbing
-    /// (`deps/caladan/iokernel/ias.c:132-155`).
+    /// Reserve `count` physical cores from `candidate_cores` for a newly
+    /// attaching VM.
     ///
     /// Iterates `candidate_cores` in the order given, picking the first
     /// `count` cores not yet set in [`Self::ias_reserved_cores`]. On success,
@@ -1512,8 +1494,7 @@ impl Orchestrator {
     ///
     /// Fails with `Err(ReservedCoresError::NotEnoughUnreserved { .. })` when
     /// fewer than `count` unreserved candidates exist; the global bitmap is
-    /// left untouched on failure (matches Caladan's `bitmap_xor`-rollback
-    /// shape at `ias.c:149-154`).
+    /// left untouched on failure.
     ///
     /// `count == 0` is a no-op that returns an empty bitmap without growing
     /// the global set.
@@ -1619,9 +1600,7 @@ impl Orchestrator {
 
     /// Release a VM's reserved bits back to the orchestrator-global bitmap,
     /// clearing each set bit of `vm_reserved` from
-    /// [`Self::ias_reserved_cores`]. Mirrors the `bitmap_xor(ias_reserved_cores,
-    /// ias_reserved_cores, sd->reserved_cores, NCPU)` line at Caladan
-    /// `ias.c:175-176`.
+    /// [`Self::ias_reserved_cores`].
     ///
     /// Called on VM detach. Idempotent: clearing a bit that was never set is
     /// a no-op.
@@ -1635,8 +1614,7 @@ impl Orchestrator {
     }
 
     /// Number of cores currently marked in the orchestrator-global
-    /// `ias_reserved_cores`. Test-facing observability; mirrors
-    /// [`Self::free_core_pool_len`].
+    /// `ias_reserved_cores`. Test-facing observability.
     pub fn ias_reserved_cores_len(&self) -> usize {
         self.ias_reserved_cores.borrow().count_ones(..)
     }
@@ -1655,9 +1633,7 @@ impl Orchestrator {
     ///
     /// * **Pool activation** — a needer receives a core from the free-core
     ///   pool (`from_pool = true`, no donor). The pool is drained first,
-    ///   before the donor-hunt loop runs, mirroring Caladan's treatment of
-    ///   an idle core as free-for-the-taking
-    ///   (`deps/caladan/iokernel/ias.c:265-300`).
+    ///   before the donor-hunt loop runs; an idle core is free-for-the-taking.
     /// * **Harvest** — a needer takes an active donor's core
     ///   (`from_pool = false`). Classic preemption path; subject to
     ///   priority, hysteresis, and pair-cooldown gates.
@@ -1764,11 +1740,10 @@ impl Orchestrator {
         // ── Phase 1: LC-first free-core distribution ──
         //
         // Free cores are donor-harm-free, but they are not neutral during LC
-        // pressure. Caladan keeps congested LC processes ahead of BE
-        // time-sharing; HyperFlux mirrors that here by restricting pool
-        // distribution to congested LCs while any such LC can still receive a
-        // dormant vCPU. Only after LC headroom is exhausted do BE/ADV startup,
-        // stranded-wake, and ordinary wants-more candidates compete.
+        // pressure. Restrict pool distribution to congested LCs while any such
+        // LC can still receive a dormant vCPU. Only after LC headroom is
+        // exhausted do BE/ADV startup, stranded-wake, and ordinary wants-more
+        // candidates compete.
         let mut consumed_dormant: HashMap<usize, HashSet<usize>> = HashMap::new();
         let mut pool_granted_by_vm: HashMap<usize, usize> = HashMap::new();
         if !self.free_core_pool.borrow().is_clear() {
@@ -2023,11 +1998,11 @@ impl Orchestrator {
         // Preempt path (default): donor eligibility is purely structural
         // (`donatable_cores > 0`). Packet/runtime pressure on a BE donor is a
         // demand and ordering signal, not donor protection against LC reclaim;
-        // this matches Caladan IAS, where RX/timer backlog marks the owning
-        // runtime congested but `ias_can_preempt_core()` still lets LC preempt
-        // non-reserved BE cores. LC recipients with grant-threshold pressure may
-        // reclaim surplus non-LC cores through pair cooldown; the stronger
-        // fast-reclaim pressure still controls same-pass multi-core harvests.
+        // RX/timer backlog marks the owning runtime congested but does not
+        // protect non-reserved BE surplus from LC reclaim. LC recipients with
+        // grant-threshold pressure may reclaim surplus non-LC cores through
+        // pair cooldown; the stronger fast-reclaim pressure still controls
+        // same-pass multi-core harvests.
         let mut used_donors: HashSet<usize> = HashSet::new();
         let mut donor_taken: HashMap<usize, HashSet<usize>> = HashMap::new();
         let mut harvest_granted_by_vm: HashMap<usize, usize> = HashMap::new();
@@ -2886,7 +2861,7 @@ mod tests {
 
     /// Two wants-more VMs, equal reservation (none), differ only in
     /// priority. LC must win the pool core via the `is_lc * n_cores * 2`
-    /// scoring term (Caladan `ias.c:509`).
+    /// scoring term.
     #[test]
     fn test_distribute_activates_highest_scoring_vm() {
         let orch = Orchestrator::new(OrchestratorConfig {
@@ -2910,7 +2885,7 @@ mod tests {
     /// Two wants-more BE VMs, identical priority. One VM has the
     /// pool core in its `reserved_cores` bitmap — the reservation-affinity
     /// term dominates (`has_resv * n_cores * 4`), so that VM wins even
-    /// though priority is equal. Mirrors Caladan `ias.c:506`.
+    /// though priority is equal.
     #[test]
     fn test_distribute_prefers_reserved_affinity() {
         let orch = Orchestrator::new(OrchestratorConfig {
@@ -2970,8 +2945,7 @@ mod tests {
 
     /// Two wants-more VMs of equal priority and no reservation. The
     /// VM further below its `guaranteed_cores` floor scores higher via the
-    /// burst_score term (`n_cores - max(active - guaranteed, 0)`). Mirrors
-    /// the fairness branch at Caladan `ias.c:496-505`.
+    /// burst_score term (`n_cores - max(active - guaranteed, 0)`).
     #[test]
     fn test_distribute_respects_burst_score() {
         let orch = Orchestrator::new(OrchestratorConfig {
@@ -3466,10 +3440,9 @@ mod tests {
     }
 
     /// An LC VM with 4 dormant vCPUs and 4 free-pool cores receives
-    /// all 4 pool cores in a single tick. Verifies the relaxation of
-    /// the old one-pool-core-per-VM-per-tick gate — Caladan's
-    /// `ias_sched_poll` hands multiple idle cores to a congested LC in a
-    /// single poll, and the consumed-dormant tracking avoids the
+    /// all 4 pool cores in a single tick. Verifies the relaxation of the old
+    /// one-pool-core-per-VM-per-tick gate and the consumed-dormant tracking
+    /// avoids the
     /// `pick_dormant_vcpu` aliasing bug that motivated the conservative
     /// shape.
     #[test]
@@ -3741,7 +3714,7 @@ mod tests {
         assert!(decisions[0].from_pool);
         assert_eq!(
             decisions[0].recipient_vm, 1,
-            "Caladan-style LC congestion clears on the first below-threshold sample; low-delay Packet work alone must not keep suppressing BE recovery"
+            "LC congestion clears on the first below-threshold sample; low-delay Packet work alone must not keep suppressing BE recovery"
         );
         assert_eq!(orch.policy_counters().pool_to_non_lc_while_lc_congested, 0);
     }
@@ -4091,7 +4064,7 @@ mod tests {
         assert_eq!(
             second.len(),
             1,
-            "Caladan-style LC reclaim should bypass BE->LC cooldown at normal grant-threshold pressure"
+            "LC reclaim should bypass BE->LC cooldown at normal grant-threshold pressure"
         );
         assert_eq!(second[0].donor_vm, 1);
         assert_eq!(second[0].recipient_vm, 0);

@@ -12,8 +12,7 @@
 //! 1. `test_e2e_lc_wins_idle_distribution` — both VMs have queue-delay
 //!    pressure; the LC VM has a lower active-core count relative to its elastic
 //!    ceiling and the is_lc scoring term (`n_cores * 2`) dominates, routing all
-//!    three free cores to it. Mirrors Caladan's `ias_kthread_score` is_lc bias
-//!    at `ias.c:509`.
+//!    three free cores to it through the LC scoring bias.
 //!
 //! 2. `test_e2e_idle_lc_below_floor_does_not_preempt_be_demand` — LC has
 //!    `active < guaranteed` and zero runqueue depth; guarantees no longer

@@ -15,12 +15,6 @@
 //! | I4 | per-VM reserved ⊆ orchestrator-global `ias_reserved_cores` | `test_reserved_subset_of_managed` |
 //! | I5 | BitSet set/clear/count semantics survive multi-cycle return/take sequences | `test_bitset_upgrade_preserves_semantics` |
 //! | I6 | `HarvestEvent` 128-B/64-B-aligned layout after adding `mechanism: u8` | `test_harvest_event_layout_invariant` |
-//!
-//! **Design references:**
-//! - `ias.c:132-155` (`ias_attach`): per-VM reserved bitmap populated at attach.
-//! - `ias.c:169-186` (`ias_detach`): reserved bits cleared via `bitmap_xor`.
-//! - `ias.c:265-300` (`ias_can_preempt_core`): guaranteed-floor gate at line 277-279.
-//! - `ias.c:20` (`ias_idle_cores` bitmap): analogue of `free_core_pool`.
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -128,8 +122,7 @@ fn be_donor(
 /// - **Negative case (cycle 3):** when `active == guaranteed` (zero surplus)
 ///   no harvest decision is emitted — the floor is never breached.
 ///
-/// Mirrors the Caladan guarantee at `ias.c:277-279` where a core in
-/// `cur->reserved_cores` is never preemptable.
+/// A core in the donor VM's reserved set is never preemptable.
 #[test]
 fn test_active_never_drops_below_guaranteed_across_cycles() {
     let orch = Orchestrator::new(cfg_no_cooldown());
@@ -209,8 +202,7 @@ fn test_active_never_drops_below_guaranteed_across_cycles() {
 /// **I2 — Core conservation:** `∑ VM.active + free_core_pool.count_ones() ==
 /// managed_host_cores` at every tick boundary.
 ///
-/// The orchestrator's `free_core_pool` is the analogue of Caladan's
-/// `ias_idle_cores` bitmap. After each tick:
+/// The orchestrator's `free_core_pool` tracks unowned cores. After each tick:
 ///
 /// - Every **pool activation** decision moves exactly one core from the pool
 ///   to a recipient VM's active set (pool shrinks by 1, active grows by 1,
@@ -319,8 +311,8 @@ fn test_core_conservation_invariant() {
 /// - Re-reservation for a new VM from the now-freed bits, with disjointness
 ///   checks against still-attached peers.
 ///
-/// Mirrors Caladan `ias.c:139-140` (set in both per-process and global bitmap)
-/// and `ias.c:175-176` (`bitmap_xor` detach rollback).
+/// Reservation bits must be set in both per-VM and global bitmaps, then cleared
+/// on detach.
 #[test]
 fn test_reserved_cores_disjoint_across_vms() {
     let orch = Orchestrator::with_defaults();
@@ -440,11 +432,10 @@ fn test_reserved_cores_disjoint_across_vms() {
 /// appear in the orchestrator-global `ias_reserved_cores` bitmap, and the
 /// global count must equal the sum of `guaranteed_cores` across all attached VMs.
 ///
-/// Mirrors Caladan's invariant at `ias.c:140`: `ias_reserved_cores` is the
-/// union of all per-process `sd->reserved_cores` bitmaps, with each bit set
-/// exactly once (I3 disjointness ensures no double-counting).
+/// `ias_reserved_cores` is the union of all per-VM `reserved_cores` bitmaps,
+/// with each bit set exactly once (I3 disjointness ensures no double-counting).
 ///
-/// Also verifies the **detach release path** (`ias.c:175-176`): after calling
+/// Also verifies the **detach release path**: after calling
 /// `release_reserved_cores`, the released cores are removed from the global set.
 #[test]
 fn test_reserved_subset_of_managed() {

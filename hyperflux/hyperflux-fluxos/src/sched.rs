@@ -1870,9 +1870,9 @@ impl Scheduler {
         if local_handoff_queue_enabled() {
             self.enqueue_local_handoff(thread);
         } else {
-            // Caladan-style default: publish deferred-ready threads through the
-            // normal run queue so queue delay accounting and work stealing see
-            // them immediately.
+            // Default: publish deferred-ready threads through the normal run
+            // queue so queue delay accounting and work stealing see them
+            // immediately.
             self.enqueue(thread);
         }
     }
@@ -2543,9 +2543,9 @@ impl Scheduler {
             // timeout/cancel races. Returning the descriptor itself to the
             // tcache creates an ABA hazard: a stale pointer can become a
             // different live thread while the old stack is being retired. This
-            // mirrors Caladan's thread_running discipline by making a retired
-            // descriptor permanently non-runnable for this VM lifetime; only
-            // its stack is recycled.
+            // prevents stale descriptor reuse by making a retired descriptor
+            // permanently non-runnable for this VM lifetime; only its stack is
+            // recycled.
             Self::unregister_thread_allocation(thread);
             (*thread).set_state(ThreadState::Dead);
             (*thread).handoff_busy.store(false, Ordering::Release);
@@ -3455,9 +3455,9 @@ impl Scheduler {
                     }
                 }
 
-                // Caladan's iokernel suppresses duplicate yield requests until
-                // the runtime's current-thread generation advances. Publish the
-                // same scheduler-boundary generation here after a uThread has
+                // Suppress duplicate yield requests until the runtime's
+                // current-thread generation advances. Publish the
+                // scheduler-boundary generation here after a uThread has
                 // returned to FluxOS, whether cooperatively or by forced
                 // preempt, so Fluxion can request at most one interrupt for a
                 // still-running generation.
@@ -3825,9 +3825,9 @@ fn unpark_thread_with_policy(
             }
         }
 
-        // Match Caladan's per-thread `thread_running` discipline: ownership of
-        // a just-switched thread is represented by the thread object, not by
-        // unsynchronized reads of another kthread's scheduler fields. The park
+        // Ownership of a just-switched thread is represented by the thread
+        // object, not by unsynchronized reads of another scheduler's fields.
+        // The park
         // permit above is enough for the owner to complete the wakeup when it
         // reaches post-switch accounting; the owner also re-checks after
         // releasing handoff ownership to close the final blocked-handoff race.
@@ -4671,8 +4671,8 @@ unsafe fn mark_current_thread_dead() {
         // deliberately reopen local IRQs while preemption is disabled. If the
         // current pointer still names this exiting thread in that window, a
         // forced-preempt interrupt can save into a descriptor that is already on
-        // its death path. Caladan keeps this handoff non-preemptible; mirror that
-        // by making the switching ownership visible first.
+        // its death path. Keep this handoff non-preemptible by making the
+        // switching ownership visible first.
         Scheduler::mark_preempt_owner_switching_to_scheduler();
         sched.post_switch_current = current;
         sched.current = ptr::null_mut();

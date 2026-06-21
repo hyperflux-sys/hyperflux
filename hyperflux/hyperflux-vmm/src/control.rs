@@ -947,9 +947,9 @@ impl ControlPlane {
 
     /// Read metrics from a vCPU's control block using volatile reads.
     ///
-    /// Following Caladan's iokernel pattern: the guest runtime writes metrics
-    /// to the shared VcpuControlBlock, and the host orchestrator reads them
-    /// via volatile reads on the mmap'd memory region.
+    /// The guest runtime writes metrics to the shared VcpuControlBlock, and
+    /// the host orchestrator reads them via volatile reads on the mmap'd memory
+    /// region.
     ///
     /// Returns the guest-published metrics snapshot for a vCPU.
     pub fn read_metrics_snapshot(&self, vcpu_id: usize) -> VcpuControlMetrics {
@@ -1101,7 +1101,7 @@ impl ControlPlane {
         Self::publish_runtime_progress_lane_locked(block, source_mask, lane_id)
     }
 
-    /// Publish a Caladan-style runtime-yield request for one vCPU lane.
+    /// Publish a runtime-yield request for one vCPU lane.
     ///
     /// Returns `Some(true)` when the caller should inject a forced-preempt
     /// interrupt, `Some(false)` when a request for the current guest scheduler

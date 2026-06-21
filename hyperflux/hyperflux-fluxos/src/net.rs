@@ -7,7 +7,7 @@
 //! - one TX descriptor ring backed by fixed packet buffers
 //! - one RX descriptor ring backed by fixed packet buffers
 //!
-//! Packet mode uses a FluxOS-owned Caladan-style TCP/IP stack: blocking TCP
+//! Packet mode uses a FluxOS-owned TCP/IP stack: blocking TCP
 //! operations park guest uThreads on per-socket events, while `try_*` calls poll
 //! once and return without parking. New benchmark workloads should use Packet.
 
@@ -56,13 +56,13 @@ static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
 static PACKET_RETRANSMIT_TRACE_LIMIT: AtomicU64 = AtomicU64::new(0);
 static PACKET_RETRANSMIT_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Caladan-style parked Packet softirq worker path. This is the canonical
-/// Packet progress mechanism for benchmarks; `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0`
-/// is a legacy diagnostic fallback to inline scheduler polling.
+/// Parked Packet softirq worker path. This is the canonical Packet progress
+/// mechanism for benchmarks; `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` is a legacy
+/// diagnostic fallback to inline scheduler polling.
 static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
 /// Legacy app-miss worker kick gate. Keep disabled for benchmark runs: host
 /// RX/timer progress plus scheduler-owned softirq workers are the canonical
-/// Caladan-shaped path, while app-miss kicks add redundant wake traffic.
+/// path, while app-miss kicks add redundant wake traffic.
 static PACKET_APP_MISS_KICKS_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 /// Runtime-configured Packet idle-poll window before external-I/O yield.
@@ -72,8 +72,8 @@ static PACKET_IDLE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_IDLE_POLL_U
 static PACKET_RESIDENT_HOLD_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_RESIDENT_HOLD_US);
 
 /// Temporary VM-local Packet resident owner. This keeps one runtime vCPU
-/// resident after recent packet progress, Caladan-style, instead of letting
-/// every quiet logical lane independently retain a core.
+/// resident after recent packet progress instead of letting every quiet logical
+/// lane independently retain a core.
 static PACKET_RESIDENT_HOLD_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
 static PACKET_RESIDENT_HOLD_OWNER_TSC: AtomicU64 = AtomicU64::new(0);
 
@@ -127,9 +127,9 @@ static PACKET_SOFTIRQ_WORKER_STATE: [AtomicU8; PACKET_MAX_SHARDS] =
     [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
 static PACKET_SOFTIRQ_THREAD_PTRS: [AtomicPtr<crate::thread::Thread>; PACKET_MAX_SHARDS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; PACKET_MAX_SHARDS];
-/// Per-runtime-vCPU softirq ownership. This is the Caladan-style `kthread`
-/// busy bit: it coalesces wakeups for one runnable Packet worker without
-/// serializing unrelated logical TCP lanes across active-mask remaps.
+/// Per-runtime-vCPU softirq ownership. This coalesces wakeups for one runnable
+/// Packet worker without serializing unrelated logical TCP lanes across
+/// active-mask remaps.
 static PACKET_SOFTIRQ_BUSY: [AtomicU8; PACKET_MAX_SHARDS] =
     [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
 static PACKET_SOFTIRQ_PARKED: [AtomicU8; PACKET_MAX_SHARDS] =
@@ -270,9 +270,8 @@ struct SharedMemDevice {
 /// separate time window.
 const PACKET_STACK_POLL_BUDGET: usize = 64;
 
-/// Caladan-style scheduler poll window before a vCPU with only Packet waiters
-/// yields to the host. Caladan uses a short bare-metal poll before ceding; in
-/// HyperFlux this bound is calibrated to the VM park/wake cost so near-arrival
+/// Scheduler poll window before a vCPU with only Packet waiters yields to the
+/// host. This bound is calibrated to the VM park/wake cost so near-arrival
 /// network progress is handled in-guest instead of falling off the open-loop
 /// service-rate cliff.
 const PACKET_IDLE_POLL_US: u64 = 10;
@@ -337,12 +336,10 @@ struct SharedMemTxToken {
 
 /// Single-producer guard for a logical Packet TX lane.
 ///
-/// Caladan's runtime TX path can increment its queue head without atomics
-/// because the current kthread owns that TX queue with preemption disabled.
-/// FluxOS has multiple uThreads that can flush the same logical Packet lane,
-/// so the lane owner recreates the same semantic explicitly: exactly one
-/// publisher may reserve/fill/advance a shared TX-ring slot at a time, and the
-/// publication window is non-preemptible.
+/// FluxOS has multiple uThreads that can flush the same logical Packet lane, so
+/// the lane owner enforces single-producer TX: exactly one publisher may
+/// reserve/fill/advance a shared TX-ring slot at a time, and the publication
+/// window is non-preemptible.
 struct PacketTxLaneOwner {
     lane_id: usize,
     state: AtomicU8,
@@ -359,11 +356,10 @@ struct PacketTxPublishPermit<'a> {
 
 /// Single-consumer guard for a logical Packet RX lane.
 ///
-/// Caladan's runtime RX path consumes one kthread-local queue with a single
-/// softirq owner. FluxOS direct Packet RX can be polled by multiple uThreads
-/// after work stealing, so the lane owner recreates that invariant explicitly:
-/// exactly one poller may copy a shared RX descriptor and advance the lane
-/// tail at a time, and that claim window is non-preemptible.
+/// FluxOS direct Packet RX can be polled by multiple uThreads after work
+/// stealing, so the lane owner enforces single-consumer RX: exactly one poller
+/// may copy a shared RX descriptor and advance the lane tail at a time, and
+/// that claim window is non-preemptible.
 struct PacketRxLaneOwner {
     lane_id: usize,
     state: AtomicU8,
@@ -1854,10 +1850,10 @@ impl PacketRuntime {
                 if written > 0 {
                     profile_inc!(try_send_bytes, written as u64);
                 }
-                // Caladan's write path transmits from the connection path and
-                // leaves network/timer progress to softirqs. Avoid the full
-                // Packet poll here; it scans RX, timers, and readiness for the
-                // whole shard on every HTTP response.
+                // Transmit from the connection path and leave network/timer
+                // progress to softirqs. Avoid the full Packet poll here; it
+                // scans RX, timers, and readiness for the whole shard on every
+                // HTTP response.
                 shard.flush_tx_after_app_io();
                 shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
                 ((written > 0).then_some(written), signals, schedule_worker)
@@ -1907,9 +1903,9 @@ impl PacketRuntime {
                 }
                 if read > 0 {
                     // Reads can enqueue a window-update ACK, but they should
-                    // not run full shard progress. Caladan only ACKs/window
-                    // updates from the connection path and lets softirqs own
-                    // broader RX/timer/readiness progress.
+                    // not run full shard progress. The connection path owns
+                    // ACK/window updates; softirqs own broader RX, timer, and
+                    // readiness progress.
                     shard.flush_tx_after_app_io();
                     shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
                 }
@@ -3851,8 +3847,8 @@ fn packet_softirq_schedule_listener_if_pending(
 fn packet_softirq_schedule_target_lane_after_app_miss(vcpu_id: usize) -> bool {
     // Legacy diagnostic only. Benchmark defaults keep app-miss kicks disabled:
     // the app should park and let host-published Packet progress wake the
-    // runtime through the normal softirq path, matching Caladan's separation
-    // between blocking application code and runtime network progress.
+    // runtime through the normal softirq path, keeping blocking application
+    // code separate from runtime network progress.
     if packet_app_miss_kicks_enabled() {
         return packet_softirq_kick_lane_worker(vcpu_id);
     }
@@ -3930,12 +3926,12 @@ fn packet_softirq_worker_entry() {
                 profile_inc!(softirq_worker_no_progress_runs);
             }
 
-            // Match Caladan's softirq-thread discipline: a softirq uThread
-            // keeps ownership while real work remains, then parks. This closes
-            // the coalesced-wake race where work can arrive while BUSY=1 and
-            // would be lost if the worker clears BUSY and parks without a final
-            // rescan. The synthetic app-miss external wake is deliberately
-            // one-shot, so it cannot self-sustain no-progress worker churn.
+            // A softirq uThread keeps ownership while real work remains, then
+            // parks. This closes the coalesced-wake race where work can arrive
+            // while BUSY=1 and would be lost if the worker clears BUSY and
+            // parks without a final rescan. The synthetic app-miss external
+            // wake is deliberately one-shot, so it cannot self-sustain
+            // no-progress worker churn.
             let source_mask = packet_softirq_source_mask_for_lane(vcpu_id);
             let merged_source_mask =
                 packet_softirq_publish_recomputed_sources(vcpu_id, source_mask);
