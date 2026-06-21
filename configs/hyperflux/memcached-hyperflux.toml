@@ -10,6 +10,7 @@
 #
 # Paths in this TOML are relative to this file's directory.
 
+name = "memcached"
 max_cores = 8
 memory = 256
 elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"

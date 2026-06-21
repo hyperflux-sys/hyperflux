@@ -93,8 +93,9 @@ fn boot_and_return_shell(
         .acquire(TEST_MEMORY, 1)
         .expect("pool should have a shell");
     let config = test_vm_config();
-    let mut mvm = ManagedVm::from_warm_shell(
+    let mut mvm = ManagedVm::from_warm_shell_named(
         vm_id,
+        format!("warm-{vm_id}"),
         shell,
         config.clone(),
         VmPriorityClass::BestEffort,
@@ -175,8 +176,9 @@ fn test_full_lifecycle_acquire_boot_destroy_release() {
     assert_eq!(pool.len(), 0, "pool empty after acquire");
 
     let config = test_vm_config();
-    let mut mvm = ManagedVm::from_warm_shell(
+    let mut mvm = ManagedVm::from_warm_shell_named(
         0, // vm_id
+        "warm-cycle-0".to_string(),
         shell,
         config,
         VmPriorityClass::BestEffort,
@@ -238,8 +240,9 @@ fn test_multi_cycle_persistent_threads_survive() {
         }
 
         let config = test_vm_config();
-        let mut mvm = ManagedVm::from_warm_shell(
+        let mut mvm = ManagedVm::from_warm_shell_named(
             cycle,
+            format!("warm-cycle-{cycle}"),
             shell,
             config,
             VmPriorityClass::BestEffort,

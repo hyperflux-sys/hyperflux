@@ -6,6 +6,7 @@
 //!
 //! Detection logic: try multi-VM first, fall back to single-VM.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ fn default_net_jumbo_frame() -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmSpec {
+    pub name: String,
     pub max_cores: usize,
     pub memory: usize,
     pub elf: PathBuf,
@@ -169,6 +171,47 @@ fn normalize_net(spec: &mut VmSpec) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_vm_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("VM name must not be empty".to_string());
+    }
+    if name.len() > 64 {
+        return Err("VM name must be at most 64 bytes".to_string());
+    }
+    if !name.is_ascii() {
+        return Err("VM name must contain only ASCII characters".to_string());
+    }
+    if name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("VM name must not be purely numeric".to_string());
+    }
+
+    let mut bytes = name.bytes();
+    let first = bytes.next().expect("nonempty name checked above");
+    if !first.is_ascii_alphanumeric() {
+        return Err("VM name must start with an ASCII letter or digit".to_string());
+    }
+    if !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) {
+        return Err(
+            "VM name may contain only ASCII letters, digits, '-', '_', and '.'".to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+fn normalize_specs(specs: &mut [VmSpec]) -> Result<(), String> {
+    let mut names = HashSet::new();
+    for spec in specs {
+        validate_vm_name(&spec.name)?;
+        if !names.insert(spec.name.clone()) {
+            return Err(format!("duplicate VM name '{}'", spec.name));
+        }
+        spec.priority = normalize_priority(&spec.priority)?;
+        normalize_net(spec)?;
+    }
+    Ok(())
+}
+
 /// Parse TOML content into VM specifications.
 fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
     // Try multi-VM format first (has [[vm]] array)
@@ -177,18 +220,14 @@ fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
             return Err("multi-VM config has no [[vm]] entries".to_string());
         }
         let mut specs = multi.vm;
-        for spec in &mut specs {
-            spec.priority = normalize_priority(&spec.priority)?;
-            normalize_net(spec)?;
-        }
+        normalize_specs(&mut specs)?;
         return Ok(specs);
     }
 
     // Fall back to single-VM format (bare fields)
     let mut spec: VmSpec =
         toml::from_str(content).map_err(|e| format!("failed to parse TOML config: {e}"))?;
-    spec.priority = normalize_priority(&spec.priority)?;
-    normalize_net(&mut spec)?;
+    normalize_specs(std::slice::from_mut(&mut spec))?;
     Ok(vec![spec])
 }
 
@@ -196,6 +235,7 @@ fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
 #[allow(clippy::too_many_arguments)]
 pub fn merge_cli_overrides(
     spec: &mut VmSpec,
+    name: Option<&str>,
     max_cores: Option<usize>,
     memory: Option<usize>,
     elf: Option<&Path>,
@@ -207,6 +247,9 @@ pub fn merge_cli_overrides(
     attached_dirs: Option<Vec<AttachedDirSpec>>,
     net: Option<NetSpec>,
 ) {
+    if let Some(name) = name {
+        spec.name = name.to_string();
+    }
     if let Some(mc) = max_cores {
         spec.max_cores = mc;
     }
@@ -246,6 +289,7 @@ mod tests {
     #[test]
     fn test_parse_single_vm_config() {
         let toml = r#"
+name = "app"
 max_cores = 4
 memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
@@ -257,6 +301,7 @@ allowed_cores = "1-4,7"
 "#;
         let specs = parse_config(toml).expect("parse single VM");
         assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "app");
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].memory, 256);
         assert_eq!(
@@ -275,6 +320,7 @@ allowed_cores = "1-4,7"
     fn test_parse_multi_vm_config() {
         let toml = r#"
 [[vm]]
+name = "app-a"
 max_cores = 4
 memory = 256
 elf = "app_a"
@@ -285,12 +331,14 @@ allowed_cores = "1-4"
 attached_dirs = [{ label = "config", host_path = "/tmp/app-a-config" }]
 
 [[vm]]
+name = "app-b"
 max_cores = 2
 memory = 128
 elf = "app_b"
 "#;
         let specs = parse_config(toml).expect("parse multi VM");
         assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "app-a");
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
@@ -303,6 +351,7 @@ elf = "app_b"
             PathBuf::from("/tmp/app-a-config")
         );
         assert_eq!(specs[1].max_cores, 2);
+        assert_eq!(specs[1].name, "app-b");
         assert!(specs[1].env.is_empty());
         assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
@@ -314,6 +363,7 @@ elf = "app_b"
     #[test]
     fn test_single_vm_defaults() {
         let toml = r#"
+name = "app"
 max_cores = 1
 memory = 64
 elf = "app"
@@ -328,6 +378,7 @@ elf = "app"
     #[test]
     fn test_merge_cli_overrides() {
         let mut spec = VmSpec {
+            name: "original".to_string(),
             max_cores: 2,
             memory: 128,
             elf: PathBuf::from("original"),
@@ -346,6 +397,7 @@ elf = "app"
 
         merge_cli_overrides(
             &mut spec,
+            Some("override"),
             Some(4),
             None,
             Some(Path::new("override.elf")),
@@ -358,6 +410,7 @@ elf = "app"
             None,
         );
 
+        assert_eq!(spec.name, "override");
         assert_eq!(spec.max_cores, 4);
         assert_eq!(spec.memory, 128); // unchanged
         assert_eq!(spec.elf, PathBuf::from("override.elf"));
@@ -376,6 +429,7 @@ elf = "app"
     #[test]
     fn test_parse_packet_net_config() {
         let toml = r#"
+name = "app"
 max_cores = 4
 memory = 256
 elf = "app"
@@ -401,6 +455,7 @@ jumbo_frame = "allow"
     #[test]
     fn test_parse_rejects_host_socket_net_config() {
         let toml = r#"
+name = "app"
 max_cores = 1
 memory = 64
 elf = "app"
@@ -421,6 +476,25 @@ vm = []
     }
 
     #[test]
+    fn test_parse_rejects_duplicate_vm_names() {
+        let toml = r#"
+[[vm]]
+name = "app"
+max_cores = 1
+memory = 64
+elf = "a"
+
+[[vm]]
+name = "app"
+max_cores = 1
+memory = 64
+elf = "b"
+"#;
+        let err = parse_config(toml).expect_err("duplicate VM names rejected");
+        assert!(err.contains("duplicate VM name"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn test_load_config_resolves_paths_relative_to_config_file() {
         let root = unique_temp_dir("path-resolution");
         let config_dir = root.join("configs").join("hyperflux");
@@ -429,6 +503,7 @@ vm = []
         std::fs::write(
             &config_path,
             r#"
+name = "memcached"
 max_cores = 4
 memory = 256
 elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
@@ -441,6 +516,7 @@ attached_dirs = [{ label = "config", host_path = "../memcached/default" }]
 
         let specs = load_config(&config_path).expect("load config");
         assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "memcached");
         assert_eq!(
             specs[0].elf,
             config_dir.join(
@@ -483,6 +559,7 @@ attached_dirs = [{ label = "config", host_path = "../memcached/default" }]
     #[test]
     fn test_parse_rejects_removed_boot_core_fields() {
         let toml = r#"
+name = "app"
 max_cores = 1
 memory = 64
 elf = "app"
@@ -495,6 +572,7 @@ initial_cores = 1
         );
 
         let toml = r#"
+name = "app"
 max_cores = 1
 memory = 64
 elf = "app"

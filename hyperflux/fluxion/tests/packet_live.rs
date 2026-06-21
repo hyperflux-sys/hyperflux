@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fluxion::client::{send_command_with_timeout, wait_for_socket};
@@ -29,6 +30,7 @@ const GUEST_TO_HOST_SEED: u8 = 0x35;
 const HOST_TO_GUEST_CLIENT_SEED: u8 = 0xa9;
 const HOST_TO_LISTENER_SEED: u8 = 0x41;
 const LISTENER_TO_HOST_SEED: u8 = 0xc1;
+static VM_NAME_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct FluxionChild {
     child: Child,
@@ -192,9 +194,14 @@ fn packet_vm_net_config(ip: u32, mac: [u8; 6]) -> VmNetConfig {
 }
 
 fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
+    let name = format!(
+        "packet-live-{}",
+        VM_NAME_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
     let data = send_ok(
         socket_path,
         ApiCommand::Create {
+            name,
             max_cores: 1,
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
@@ -208,12 +215,27 @@ fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
     data["vm_id"].as_u64().expect("create response vm_id") as usize
 }
 
+fn vm_name_for_id(socket_path: &Path, vm_id: usize) -> String {
+    let data = send_ok(socket_path, ApiCommand::List, "list VMs");
+    data.as_array()
+        .and_then(|vms| {
+            vms.iter().find_map(|vm| {
+                (vm.get("id").and_then(serde_json::Value::as_u64) == Some(vm_id as u64))
+                    .then(|| vm.get("name").and_then(serde_json::Value::as_str))
+                    .flatten()
+            })
+        })
+        .unwrap_or_else(|| panic!("VM {vm_id} not found in list response: {data:#}"))
+        .to_string()
+}
+
 fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
     let elf_path = guest_app_path(guest_name);
+    let vm = vm_name_for_id(socket_path, vm_id);
     send_ok(
         socket_path,
         ApiCommand::Boot {
-            vm_id,
+            vm,
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
             args: Vec::new(),
@@ -224,9 +246,10 @@ fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
 }
 
 fn serial_output(socket_path: &Path, vm_id: usize) -> String {
+    let vm = vm_name_for_id(socket_path, vm_id);
     let data = send_ok(
         socket_path,
-        ApiCommand::SerialOutput { vm_id },
+        ApiCommand::SerialOutput { vm },
         "serial output",
     );
     data.get("output")
@@ -582,34 +605,36 @@ fn packet_af_packet_guest_host_and_guest_guest_live() {
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm_id: stress_client_vm,
+            vm: vm_name_for_id(&socket_path, stress_client_vm),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm_id: stress_server_vm,
+            vm: vm_name_for_id(&socket_path, stress_server_vm),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm_id: guest_client_vm,
+            vm: vm_name_for_id(&socket_path, guest_client_vm),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm_id: host_client_vm,
+            vm: vm_name_for_id(&socket_path, host_client_vm),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
-        &ApiCommand::Destroy { vm_id: listener_vm },
+        &ApiCommand::Destroy {
+            vm: vm_name_for_id(&socket_path, listener_vm),
+        },
         Duration::from_secs(10),
     );
 }

@@ -8,6 +8,7 @@
 #   hyperflux/target/release/hf-ctl --socket /tmp/fluxion.sock run \
 #     --config configs/hyperflux/webserver-hyperflux.toml
 
+name = "webserver"
 max_cores = 8
 memory = 128
 elf = "../../hyperflux/apps/webserver/target/x86_64-unknown-none/release/webserver_hyperflux"

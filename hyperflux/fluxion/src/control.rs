@@ -32,6 +32,8 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
 pub enum ApiCommand {
     /// Create a new VM with the given configuration.
     Create {
+        /// Stable operator-facing VM name.
+        name: String,
         /// Total vCPUs / elastic ceiling.
         max_cores: usize,
         memory_mb: usize,
@@ -51,13 +53,13 @@ pub enum ApiCommand {
     },
     /// Load an ELF binary and boot a VM.
     ///
+    /// `vm` is the operator-facing VM name returned by `list`.
+    ///
     /// `attached_dirs` is an optional list of host directories exposed
-    /// to the guest via the `attached_dir` subsystem. Defaults to the
-    /// empty vector to preserve wire-compatibility with older
-    /// clients; when empty, the daemon leaves the VM's
-    /// attachment table untouched and the subsystem is dormant.
+    /// to the guest via the `attached_dir` subsystem. When empty, the daemon
+    /// leaves the VM's attachment table untouched and the subsystem is dormant.
     Boot {
-        vm_id: usize,
+        vm: String,
         elf_path: String,
         #[serde(default)]
         attached_dirs: Vec<AttachedDirSpec>,
@@ -67,49 +69,52 @@ pub enum ApiCommand {
         env: Vec<(String, String)>,
     },
     /// Destroy a running VM.
-    Destroy { vm_id: usize },
+    Destroy { vm: String },
     /// List all managed VMs.
     List,
-    /// Get metrics for a specific VM (or all if vm_id is None).
-    Metrics { vm_id: Option<usize> },
+    /// Get metrics for a specific VM (or all if vm is None).
+    Metrics {
+        #[serde(default)]
+        vm: Option<String>,
+    },
     /// Get Fluxion daemon status.
     Info,
     /// Request safe parking of a vCPU.
-    Park { vm_id: usize, vcpu_id: usize },
+    Park { vm: String, vcpu_id: usize },
     /// Park a vCPU and wait until the host can reclaim its core.
-    Deschedule { vm_id: usize, vcpu_id: usize },
+    Deschedule { vm: String, vcpu_id: usize },
     /// Force-activate a dormant vCPU on a specific physical core.
     /// Used to wake a VM that has reached 0 active cores and cannot self-activate.
     Wake {
-        vm_id: usize,
+        vm: String,
         vcpu_id: usize,
         core_id: usize,
     },
     /// Activate a vCPU on a physical core and wait until activation completes.
     Schedule {
-        vm_id: usize,
+        vm: String,
         vcpu_id: usize,
         core_id: usize,
     },
     /// Set or clear a VM's allowed physical core set.
     SetCoreSet {
-        vm_id: usize,
+        vm: String,
         /// `Some("1-4,7")` applies a Linux-style set; `None` clears it.
         allowed_cores: Option<String>,
     },
     /// Benchmark helper: deschedule and then schedule a vCPU without letting
     /// the normal dataplane policy loop interleave between the two operations.
     CoreAllocCycle {
-        vm_id: usize,
+        vm: String,
         vcpu_id: usize,
         core_id: usize,
     },
     /// Benchmark helper: transfer a donor core to a recipient vCPU through
     /// the normal park/handoff path in one dataplane command.
     CoreTransfer {
-        donor_vm: usize,
+        donor_vm: String,
         donor_vcpu: usize,
-        recipient_vm: usize,
+        recipient_vm: String,
         recipient_vcpu: usize,
     },
     /// Pause or resume the normal slow-pass reallocation policy. Explicit
@@ -117,9 +122,9 @@ pub enum ApiCommand {
     /// guards that need deterministic core residency after the measured phase.
     SetPolicyPaused { paused: bool },
     /// Retrieve buffered serial console output for a VM.
-    SerialOutput { vm_id: usize },
+    SerialOutput { vm: String },
     /// Get benchmark probe metrics from guest metrics region.
-    BenchMetrics { vm_id: usize },
+    BenchMetrics { vm: String },
     /// Gracefully stop the daemon after all prior control work is applied.
     Shutdown,
 }
@@ -349,10 +354,11 @@ mod tests {
 
     #[test]
     fn test_parse_create_command() {
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64}"#;
+        let json = r#"{"cmd":"create","name":"app","max_cores":4,"memory_mb":64}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
+                name,
                 max_cores,
                 memory_mb,
                 priority,
@@ -360,6 +366,7 @@ mod tests {
                 net,
                 ..
             } => {
+                assert_eq!(name, "app");
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::BestEffort);
@@ -372,7 +379,7 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_explicit_priority() {
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"priority":"latency_critical"}"#;
+        let json = r#"{"cmd":"create","name":"app","max_cores":4,"memory_mb":64,"priority":"latency_critical"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
@@ -395,7 +402,7 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_guaranteed_cores() {
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"priority":"latency_critical","guaranteed_cores":1}"#;
+        let json = r#"{"cmd":"create","name":"app","max_cores":4,"memory_mb":64,"priority":"latency_critical","guaranteed_cores":1}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
@@ -406,6 +413,7 @@ mod tests {
                 spinning_vcpus,
                 net,
                 allowed_cores,
+                ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
@@ -421,7 +429,8 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_allowed_cores() {
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"allowed_cores":"1-4,7"}"#;
+        let json =
+            r#"{"cmd":"create","name":"app","max_cores":4,"memory_mb":64,"allowed_cores":"1-4,7"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create { allowed_cores, .. } => {
@@ -433,7 +442,8 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_spinning_vcpus() {
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"spinning_vcpus":2}"#;
+        let json =
+            r#"{"cmd":"create","name":"app","max_cores":4,"memory_mb":64,"spinning_vcpus":2}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create {
@@ -450,7 +460,7 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_packet_net_config() {
-        let json = r#"{"cmd":"create","max_cores":2,"memory_mb":64,"net":{"mode":"packet","ipv4":168427522,"netmask":4294967040,"gateway":168427521,"mac":[2,0,0,0,0,2],"mtu":9000,"jumbo_frame":"disabled"}}"#;
+        let json = r#"{"cmd":"create","name":"app","max_cores":2,"memory_mb":64,"net":{"mode":"packet","ipv4":168427522,"netmask":4294967040,"gateway":168427521,"mac":[2,0,0,0,0,2],"mtu":9000,"jumbo_frame":"disabled"}}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create { net, .. } => {
@@ -469,14 +479,15 @@ mod tests {
 
     #[test]
     fn test_parse_create_rejects_removed_boot_core_fields() {
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"initial_cores":2}"#;
+        let json =
+            r#"{"cmd":"create","name":"app","max_cores":4,"memory_mb":64,"initial_cores":2}"#;
         let err = serde_json::from_str::<ApiCommand>(json).expect_err("field must be gone");
         assert!(
             err.to_string().contains("unknown field `initial_cores`"),
             "unexpected error: {err}"
         );
 
-        let json = r#"{"cmd":"create","max_cores":4,"memory_mb":64,"autostart":true}"#;
+        let json = r#"{"cmd":"create","name":"app","max_cores":4,"memory_mb":64,"autostart":true}"#;
         let err = serde_json::from_str::<ApiCommand>(json).expect_err("field must be gone");
         assert!(
             err.to_string().contains("unknown field `autostart`"),
@@ -486,22 +497,19 @@ mod tests {
 
     #[test]
     fn test_parse_boot_command() {
-        let json = r#"{"cmd":"boot","vm_id":0,"elf_path":"/abs/path/to/app"}"#;
+        let json = r#"{"cmd":"boot","vm":"app","elf_path":"/abs/path/to/app"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Boot {
-                vm_id,
+                vm,
                 elf_path,
                 attached_dirs,
                 args,
                 env,
             } => {
-                assert_eq!(vm_id, 0);
+                assert_eq!(vm, "app");
                 assert_eq!(elf_path, "/abs/path/to/app");
-                assert!(
-                    attached_dirs.is_empty(),
-                    "legacy wire must default attached_dirs to empty"
-                );
+                assert!(attached_dirs.is_empty());
                 assert!(args.is_empty(), "boot args should default to empty");
                 assert!(env.is_empty(), "boot env should default to empty");
             }
@@ -513,7 +521,7 @@ mod tests {
     fn test_parse_boot_command_with_attached_dirs() {
         let json = r#"{
             "cmd":"boot",
-            "vm_id":3,
+            "vm":"app",
             "elf_path":"/bin/guest",
             "attached_dirs":[
                 {"label":"data","host_path":"/tmp/dataset"},
@@ -523,13 +531,13 @@ mod tests {
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Boot {
-                vm_id,
+                vm,
                 elf_path,
                 attached_dirs,
                 args,
                 env,
             } => {
-                assert_eq!(vm_id, 3);
+                assert_eq!(vm, "app");
                 assert_eq!(elf_path, "/bin/guest");
                 assert_eq!(attached_dirs.len(), 2);
                 assert_eq!(attached_dirs[0].label, "data");
@@ -545,7 +553,7 @@ mod tests {
     fn test_parse_boot_command_with_args_and_env() {
         let json = r#"{
             "cmd":"boot",
-            "vm_id":4,
+            "vm":"app",
             "elf_path":"/bin/bench",
             "args":["--mode","bench"],
             "env":[["MODE","bench"],["PORT","34100"]]
@@ -553,13 +561,13 @@ mod tests {
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Boot {
-                vm_id,
+                vm,
                 elf_path,
                 args,
                 env,
                 ..
             } => {
-                assert_eq!(vm_id, 4);
+                assert_eq!(vm, "app");
                 assert_eq!(elf_path, "/bin/bench");
                 assert_eq!(args, vec!["--mode".to_string(), "bench".to_string()]);
                 assert_eq!(
@@ -583,10 +591,10 @@ mod tests {
 
     #[test]
     fn test_parse_destroy_command() {
-        let json = r#"{"cmd":"destroy","vm_id":2}"#;
+        let json = r#"{"cmd":"destroy","vm":"app"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Destroy { vm_id } => assert_eq!(vm_id, 2),
+            ApiCommand::Destroy { vm } => assert_eq!(vm, "app"),
             _ => panic!("Expected Destroy command"),
         }
     }
@@ -607,27 +615,21 @@ mod tests {
 
     #[test]
     fn test_parse_set_core_set_command() {
-        let json = r#"{"cmd":"set_core_set","vm_id":2,"allowed_cores":"2,3"}"#;
+        let json = r#"{"cmd":"set_core_set","vm":"app","allowed_cores":"2,3"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::SetCoreSet {
-                vm_id,
-                allowed_cores,
-            } => {
-                assert_eq!(vm_id, 2);
+            ApiCommand::SetCoreSet { vm, allowed_cores } => {
+                assert_eq!(vm, "app");
                 assert_eq!(allowed_cores.as_deref(), Some("2,3"));
             }
             _ => panic!("Expected SetCoreSet command"),
         }
 
-        let json = r#"{"cmd":"set_core_set","vm_id":2,"allowed_cores":null}"#;
+        let json = r#"{"cmd":"set_core_set","vm":"app","allowed_cores":null}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::SetCoreSet {
-                vm_id,
-                allowed_cores,
-            } => {
-                assert_eq!(vm_id, 2);
+            ApiCommand::SetCoreSet { vm, allowed_cores } => {
+                assert_eq!(vm, "app");
                 assert_eq!(allowed_cores, None);
             }
             _ => panic!("Expected SetCoreSet command"),
@@ -635,32 +637,32 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_metrics_command_with_vm_id() {
-        let json = r#"{"cmd":"metrics","vm_id":1}"#;
+    fn test_parse_metrics_command_with_vm_name() {
+        let json = r#"{"cmd":"metrics","vm":"app"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Metrics { vm_id } => assert_eq!(vm_id, Some(1)),
+            ApiCommand::Metrics { vm } => assert_eq!(vm.as_deref(), Some("app")),
             _ => panic!("Expected Metrics command"),
         }
     }
 
     #[test]
-    fn test_parse_metrics_command_without_vm_id() {
+    fn test_parse_metrics_command_without_vm_name() {
         let json = r#"{"cmd":"metrics"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Metrics { vm_id } => assert_eq!(vm_id, None),
+            ApiCommand::Metrics { vm } => assert_eq!(vm, None),
             _ => panic!("Expected Metrics command"),
         }
     }
 
     #[test]
     fn test_parse_park_command() {
-        let json = r#"{"cmd":"park","vm_id":0,"vcpu_id":2}"#;
+        let json = r#"{"cmd":"park","vm":"app","vcpu_id":2}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Park { vm_id, vcpu_id } => {
-                assert_eq!(vm_id, 0);
+            ApiCommand::Park { vm, vcpu_id } => {
+                assert_eq!(vm, "app");
                 assert_eq!(vcpu_id, 2);
             }
             _ => panic!("Expected Park command"),
@@ -669,11 +671,11 @@ mod tests {
 
     #[test]
     fn test_parse_deschedule_command() {
-        let json = r#"{"cmd":"deschedule","vm_id":0,"vcpu_id":2}"#;
+        let json = r#"{"cmd":"deschedule","vm":"app","vcpu_id":2}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Deschedule { vm_id, vcpu_id } => {
-                assert_eq!(vm_id, 0);
+            ApiCommand::Deschedule { vm, vcpu_id } => {
+                assert_eq!(vm, "app");
                 assert_eq!(vcpu_id, 2);
             }
             _ => panic!("Expected Deschedule command"),
@@ -682,15 +684,15 @@ mod tests {
 
     #[test]
     fn test_parse_wake_command() {
-        let json = r#"{"cmd":"wake","vm_id":1,"vcpu_id":0,"core_id":3}"#;
+        let json = r#"{"cmd":"wake","vm":"app","vcpu_id":0,"core_id":3}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Wake {
-                vm_id,
+                vm,
                 vcpu_id,
                 core_id,
             } => {
-                assert_eq!(vm_id, 1);
+                assert_eq!(vm, "app");
                 assert_eq!(vcpu_id, 0);
                 assert_eq!(core_id, 3);
             }
@@ -700,15 +702,15 @@ mod tests {
 
     #[test]
     fn test_parse_schedule_command() {
-        let json = r#"{"cmd":"schedule","vm_id":1,"vcpu_id":0,"core_id":3}"#;
+        let json = r#"{"cmd":"schedule","vm":"app","vcpu_id":0,"core_id":3}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Schedule {
-                vm_id,
+                vm,
                 vcpu_id,
                 core_id,
             } => {
-                assert_eq!(vm_id, 1);
+                assert_eq!(vm, "app");
                 assert_eq!(vcpu_id, 0);
                 assert_eq!(core_id, 3);
             }
@@ -718,15 +720,15 @@ mod tests {
 
     #[test]
     fn test_parse_core_alloc_cycle_command() {
-        let json = r#"{"cmd":"core_alloc_cycle","vm_id":1,"vcpu_id":0,"core_id":3}"#;
+        let json = r#"{"cmd":"core_alloc_cycle","vm":"app","vcpu_id":0,"core_id":3}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::CoreAllocCycle {
-                vm_id,
+                vm,
                 vcpu_id,
                 core_id,
             } => {
-                assert_eq!(vm_id, 1);
+                assert_eq!(vm, "app");
                 assert_eq!(vcpu_id, 0);
                 assert_eq!(core_id, 3);
             }
@@ -736,7 +738,7 @@ mod tests {
 
     #[test]
     fn test_parse_core_transfer_command() {
-        let json = r#"{"cmd":"core_transfer","donor_vm":2,"donor_vcpu":1,"recipient_vm":3,"recipient_vcpu":4}"#;
+        let json = r#"{"cmd":"core_transfer","donor_vm":"be","donor_vcpu":1,"recipient_vm":"lc","recipient_vcpu":4}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::CoreTransfer {
@@ -745,9 +747,9 @@ mod tests {
                 recipient_vm,
                 recipient_vcpu,
             } => {
-                assert_eq!(donor_vm, 2);
+                assert_eq!(donor_vm, "be");
                 assert_eq!(donor_vcpu, 1);
-                assert_eq!(recipient_vm, 3);
+                assert_eq!(recipient_vm, "lc");
                 assert_eq!(recipient_vcpu, 4);
             }
             _ => panic!("Expected CoreTransfer command"),
@@ -790,10 +792,10 @@ mod tests {
 
     #[test]
     fn test_parse_bench_metrics_command() {
-        let json = r#"{"cmd":"bench_metrics","vm_id":0}"#;
+        let json = r#"{"cmd":"bench_metrics","vm":"app"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::BenchMetrics { vm_id } => assert_eq!(vm_id, 0),
+            ApiCommand::BenchMetrics { vm } => assert_eq!(vm, "app"),
             _ => panic!("Expected BenchMetrics command"),
         }
     }

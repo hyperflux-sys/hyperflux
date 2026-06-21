@@ -336,6 +336,9 @@ struct Cli {
 enum Command {
     /// Create a new VM.
     Create {
+        /// Stable operator-facing VM name.
+        #[arg(long)]
+        name: String,
         /// Total number of vCPUs (elastic ceiling).
         #[arg(long)]
         max_cores: usize,
@@ -378,9 +381,9 @@ enum Command {
     },
     /// Load an ELF binary and boot a VM.
     Boot {
-        /// VM ID (from create).
+        /// VM name.
         #[arg(long)]
-        vm: usize,
+        vm: String,
         /// Path to the compiled guest ELF binary (relative or absolute).
         #[arg(long)]
         elf: PathBuf,
@@ -396,17 +399,17 @@ enum Command {
     },
     /// Destroy a VM.
     Destroy {
-        /// VM ID to destroy.
+        /// VM name to destroy.
         #[arg(long)]
-        vm: usize,
+        vm: String,
     },
     /// List all managed VMs.
     List,
     /// Show live orchestrator metrics.
     Metrics {
-        /// Optional VM ID (show all if omitted).
+        /// Optional VM name (show all if omitted).
         #[arg(long)]
-        vm: Option<usize>,
+        vm: Option<String>,
     },
     /// Show Fluxion daemon status.
     Info,
@@ -414,27 +417,27 @@ enum Command {
     TscFreq,
     /// Request safe parking of a vCPU.
     Park {
-        /// VM ID.
+        /// VM name.
         #[arg(long)]
-        vm: usize,
+        vm: String,
         /// vCPU ID to park.
         #[arg(long)]
         vcpu: usize,
     },
     /// Park a vCPU and wait until its core is reclaim-safe.
     Deschedule {
-        /// VM ID.
+        /// VM name.
         #[arg(long)]
-        vm: usize,
+        vm: String,
         /// vCPU ID to deschedule.
         #[arg(long)]
         vcpu: usize,
     },
     /// Force-activate a dormant vCPU on a specific core (wake a 0-core VM).
     Wake {
-        /// VM ID.
+        /// VM name.
         #[arg(long)]
-        vm: usize,
+        vm: String,
         /// vCPU ID to activate.
         #[arg(long)]
         vcpu: usize,
@@ -444,9 +447,9 @@ enum Command {
     },
     /// Activate a vCPU on a core and wait until host activation completes.
     Schedule {
-        /// VM ID.
+        /// VM name.
         #[arg(long)]
-        vm: usize,
+        vm: String,
         /// vCPU ID to schedule.
         #[arg(long)]
         vcpu: usize,
@@ -456,9 +459,9 @@ enum Command {
     },
     /// Set or clear a VM's allowed physical core set.
     SetCoreSet {
-        /// VM ID.
+        /// VM name.
         #[arg(long)]
-        vm: usize,
+        vm: String,
         /// Linux-style physical core set this VM may use, e.g. "1-4,7,9".
         #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
         cores: Option<String>,
@@ -468,21 +471,24 @@ enum Command {
     },
     /// Retrieve buffered serial console output for a VM.
     SerialOutput {
-        /// VM ID.
+        /// VM name.
         #[arg(long)]
-        vm: usize,
+        vm: String,
     },
     /// Get benchmark probe metrics from guest metrics region.
     BenchMetrics {
-        /// VM ID to read metrics from.
+        /// VM name to read metrics from.
         #[arg(long)]
-        vm: usize,
+        vm: String,
     },
     /// Create, load, and boot VM(s) in one step.
     Run {
         /// Path to a TOML config file (single-VM or multi-VM).
         #[arg(long, short = 'f')]
         config: Option<PathBuf>,
+        /// Stable operator-facing VM name (required without --config; overrides single-VM configs).
+        #[arg(long)]
+        name: Option<String>,
         /// Total number of vCPUs (overrides config).
         #[arg(long)]
         max_cores: Option<usize>,
@@ -539,6 +545,7 @@ fn main() {
 
     let cmd_json = match &cli.command {
         Command::Create {
+            name,
             max_cores,
             memory,
             priority,
@@ -562,8 +569,10 @@ fn main() {
                 *net_mtu,
                 *net_jumbo_frame,
             );
+            validate_vm_name_or_exit(name);
             json!({
                 "cmd": "create",
+                "name": name,
                 "max_cores": max_cores,
                 "memory_mb": memory,
                 "priority": priority,
@@ -587,7 +596,7 @@ fn main() {
             let attached_dirs = canonicalize_attached_dirs(attached_dirs);
             json!({
                 "cmd": "boot",
-                "vm_id": vm,
+                "vm": vm,
                 "elf_path": abs_path,
                 "attached_dirs": attached_dirs,
                 "args": args,
@@ -595,25 +604,25 @@ fn main() {
             })
         }
         Command::Destroy { vm } => {
-            json!({"cmd": "destroy", "vm_id": vm})
+            json!({"cmd": "destroy", "vm": vm})
         }
         Command::List => json!({"cmd": "list"}),
         Command::Metrics { vm } => {
-            json!({"cmd": "metrics", "vm_id": vm})
+            json!({"cmd": "metrics", "vm": vm})
         }
         Command::Info => json!({"cmd": "info"}),
         Command::TscFreq => json!({"cmd": "info"}),
         Command::Park { vm, vcpu } => {
-            json!({"cmd": "park", "vm_id": vm, "vcpu_id": vcpu})
+            json!({"cmd": "park", "vm": vm, "vcpu_id": vcpu})
         }
         Command::Deschedule { vm, vcpu } => {
-            json!({"cmd": "deschedule", "vm_id": vm, "vcpu_id": vcpu})
+            json!({"cmd": "deschedule", "vm": vm, "vcpu_id": vcpu})
         }
         Command::Wake { vm, vcpu, core } => {
-            json!({"cmd": "wake", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
+            json!({"cmd": "wake", "vm": vm, "vcpu_id": vcpu, "core_id": core})
         }
         Command::Schedule { vm, vcpu, core } => {
-            json!({"cmd": "schedule", "vm_id": vm, "vcpu_id": vcpu, "core_id": core})
+            json!({"cmd": "schedule", "vm": vm, "vcpu_id": vcpu, "core_id": core})
         }
         Command::SetCoreSet { vm, cores, clear } => {
             let allowed_cores = if *clear {
@@ -621,13 +630,13 @@ fn main() {
             } else {
                 json!(cores.as_ref().expect("clap requires --cores or --clear"))
             };
-            json!({"cmd": "set_core_set", "vm_id": vm, "allowed_cores": allowed_cores})
+            json!({"cmd": "set_core_set", "vm": vm, "allowed_cores": allowed_cores})
         }
         Command::SerialOutput { vm } => {
-            json!({"cmd": "serial_output", "vm_id": vm})
+            json!({"cmd": "serial_output", "vm": vm})
         }
         Command::BenchMetrics { vm } => {
-            json!({"cmd": "bench_metrics", "vm_id": vm})
+            json!({"cmd": "bench_metrics", "vm": vm})
         }
         Command::Run { .. } => {
             // Handled separately below
@@ -638,6 +647,7 @@ fn main() {
     // The `run` command has its own multi-step handling
     if let Command::Run {
         config,
+        name,
         max_cores,
         memory,
         elf,
@@ -665,6 +675,7 @@ fn main() {
         handle_run(
             &cli.socket,
             config.as_deref(),
+            name.as_deref(),
             *max_cores,
             *memory,
             elf.as_deref(),
@@ -723,15 +734,6 @@ fn main() {
             if let Some(data) = value.get("data") {
                 print_response_warnings(data);
 
-                // For create command, print just the vm_id for scripting
-                if let Command::Create { .. } = &cli.command
-                    && success
-                    && let Some(vm_id) = data.get("vm_id")
-                {
-                    println!("{vm_id}");
-                    return;
-                }
-
                 // Pretty-print data
                 println!(
                     "{}",
@@ -747,6 +749,13 @@ fn main() {
             // Raw output fallback
             println!("{response}");
         }
+    }
+}
+
+fn validate_vm_name_or_exit(name: &str) {
+    if let Err(message) = config::validate_vm_name(name) {
+        eprintln!("Error: {message}");
+        process::exit(2);
     }
 }
 
@@ -886,6 +895,7 @@ fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
 fn handle_run(
     socket_path: &Path,
     config_path: Option<&Path>,
+    name: Option<&str>,
     max_cores: Option<usize>,
     memory: Option<usize>,
     elf: Option<&Path>,
@@ -897,7 +907,8 @@ fn handle_run(
     attached_dirs: Option<&[config::AttachedDirSpec]>,
     net_overrides: Option<RunNetOverrides>,
 ) {
-    let has_cli_overrides = max_cores.is_some()
+    let has_cli_overrides = name.is_some()
+        || max_cores.is_some()
         || memory.is_some()
         || elf.is_some()
         || env.is_some()
@@ -928,6 +939,7 @@ fn handle_run(
         if specs.len() == 1 {
             config::merge_cli_overrides(
                 &mut specs[0],
+                name,
                 max_cores,
                 memory,
                 elf,
@@ -940,11 +952,23 @@ fn handle_run(
                 None,
             );
             apply_run_net_overrides(&mut specs[0], net_overrides.as_ref());
+            if let Err(message) = config::validate_vm_name(&specs[0].name) {
+                eprintln!("Error: {message}");
+                process::exit(1);
+            }
         }
 
         specs
     } else {
         // No config file — require mandatory CLI args
+        let name = match name {
+            Some(value) => value.to_string(),
+            None => {
+                eprintln!("Error: --name is required when not using --config");
+                process::exit(1);
+            }
+        };
+        validate_vm_name_or_exit(&name);
         let mc = match max_cores {
             Some(v) => v,
             None => {
@@ -971,6 +995,7 @@ fn handle_run(
             .unwrap_or_else(|| "best_effort".to_string());
 
         vec![config::VmSpec {
+            name,
             max_cores: mc,
             memory: mem,
             elf: elf_path,
@@ -986,12 +1011,13 @@ fn handle_run(
 
     let mut succeeded = Vec::new();
 
-    for (i, spec) in specs.iter().enumerate() {
+    for spec in &specs {
         let elf_abs = canonicalize_elf_path(&spec.elf);
 
         // Step 1: Create
         let create_json = json!({
             "cmd": "create",
+            "name": spec.name.as_str(),
             "max_cores": spec.max_cores,
             "memory_mb": spec.memory,
             "priority": spec.priority,
@@ -1005,7 +1031,10 @@ fn handle_run(
         let parsed: serde_json::Value = match serde_json::from_str(&response) {
             Ok(v) => v,
             Err(_) => {
-                eprintln!("Error: invalid response from daemon for VM {i}: {response}");
+                eprintln!(
+                    "Error: invalid response from daemon for VM '{}': {response}",
+                    spec.name
+                );
                 report_partial_success(&succeeded);
                 process::exit(1);
             }
@@ -1013,7 +1042,7 @@ fn handle_run(
 
         if !parsed["success"].as_bool().unwrap_or(false) {
             let msg = parsed["message"].as_str().unwrap_or("unknown error");
-            eprintln!("✗ VM {i} create failed: {msg}");
+            eprintln!("✗ VM '{}' create failed: {msg}", spec.name);
             report_partial_success(&succeeded);
             process::exit(1);
         }
@@ -1021,24 +1050,15 @@ fn handle_run(
             print_response_warnings(data);
         }
 
-        let vm_id = match parsed["data"]["vm_id"].as_u64() {
-            Some(id) => id as usize,
-            None => {
-                eprintln!("Error: create response missing vm_id for VM {i}");
-                report_partial_success(&succeeded);
-                process::exit(1);
-            }
-        };
-
         eprintln!(
-            "✓ VM {vm_id} created (max_cores={}, memory={}MB)",
-            spec.max_cores, spec.memory
+            "✓ VM '{}' created (max_cores={}, memory={}MB)",
+            spec.name, spec.max_cores, spec.memory
         );
 
         // Step 2: Boot
         let boot_json = json!({
             "cmd": "boot",
-            "vm_id": vm_id,
+            "vm": spec.name.as_str(),
             "elf_path": elf_abs,
             "attached_dirs": canonicalize_attached_dirs(&spec.attached_dirs),
             "env": spec.env,
@@ -1048,7 +1068,10 @@ fn handle_run(
         let parsed: serde_json::Value = match serde_json::from_str(&response) {
             Ok(v) => v,
             Err(_) => {
-                eprintln!("Error: invalid boot response for VM {vm_id}: {response}");
+                eprintln!(
+                    "Error: invalid boot response for VM '{}': {response}",
+                    spec.name
+                );
                 report_partial_success(&succeeded);
                 process::exit(1);
             }
@@ -1056,24 +1079,24 @@ fn handle_run(
 
         if !parsed["success"].as_bool().unwrap_or(false) {
             let msg = parsed["message"].as_str().unwrap_or("unknown error");
-            eprintln!("✗ VM {vm_id} boot failed: {msg}");
+            eprintln!("✗ VM '{}' boot failed: {msg}", spec.name);
             report_partial_success(&succeeded);
             process::exit(1);
         }
 
-        eprintln!("✓ VM {vm_id} booted (elf={})", spec.elf.display());
-        succeeded.push(vm_id);
+        eprintln!("✓ VM '{}' booted (elf={})", spec.name, spec.elf.display());
+        succeeded.push(spec.name.clone());
     }
 
     eprintln!("✓ All {} VM(s) running", succeeded.len());
 }
 
-fn report_partial_success(succeeded: &[usize]) {
+fn report_partial_success(succeeded: &[String]) {
     if !succeeded.is_empty() {
         eprintln!(
-            "Note: {} VM(s) were successfully created and booted before this error: {:?}",
+            "Note: {} VM(s) were successfully created and booted before this error: {}",
             succeeded.len(),
-            succeeded
+            succeeded.join(", ")
         );
     }
 }
@@ -1086,11 +1109,13 @@ mod tests {
     fn test_create_command_json() {
         let cmd = json!({
             "cmd": "create",
+            "name": "app",
             "max_cores": 4,
             "memory_mb": 64,
             "priority": PriorityArg::BestEffort
         });
         assert_eq!(cmd["cmd"], "create");
+        assert_eq!(cmd["name"], "app");
         assert_eq!(cmd["max_cores"], 4);
         assert_eq!(cmd["memory_mb"], 64);
         assert_eq!(cmd["priority"], "best_effort");
@@ -1100,6 +1125,7 @@ mod tests {
     fn test_create_command_supports_explicit_latency_critical_priority() {
         let cmd = json!({
             "cmd": "create",
+            "name": "app",
             "max_cores": 4,
             "memory_mb": 64,
             "priority": PriorityArg::LatencyCritical
@@ -1112,6 +1138,8 @@ mod tests {
         let cli = Cli::try_parse_from([
             "hf-ctl",
             "create",
+            "--name",
+            "app",
             "--max-cores",
             "4",
             "--memory",
@@ -1134,6 +1162,8 @@ mod tests {
         let cli = Cli::try_parse_from([
             "hf-ctl",
             "create",
+            "--name",
+            "app",
             "--max-cores",
             "4",
             "--memory",
@@ -1169,6 +1199,8 @@ mod tests {
         let err = match Cli::try_parse_from([
             "hf-ctl",
             "create",
+            "--name",
+            "app",
             "--max-cores",
             "4",
             "--memory",
@@ -1188,6 +1220,8 @@ mod tests {
         let err = match Cli::try_parse_from([
             "hf-ctl",
             "create",
+            "--name",
+            "app",
             "--max-cores",
             "4",
             "--memory",
@@ -1212,12 +1246,12 @@ mod tests {
         }];
         let cmd = json!({
             "cmd": "boot",
-            "vm_id": 0,
+            "vm": "app",
             "elf_path": "/abs/path/to/app",
             "attached_dirs": attached_dirs,
         });
         assert_eq!(cmd["cmd"], "boot");
-        assert_eq!(cmd["vm_id"], 0);
+        assert_eq!(cmd["vm"], "app");
         assert_eq!(cmd["elf_path"], "/abs/path/to/app");
         assert_eq!(cmd["attached_dirs"][0]["label"], "config");
         assert_eq!(cmd["attached_dirs"][0]["host_path"], "/tmp/cfg");
@@ -1240,7 +1274,7 @@ mod tests {
             "hf-ctl",
             "boot",
             "--vm",
-            "7",
+            "app",
             "--elf",
             "app.elf",
             "--attach-dir",
@@ -1257,7 +1291,7 @@ mod tests {
                 attached_dirs,
                 ..
             } => {
-                assert_eq!(vm, 7);
+                assert_eq!(vm, "app");
                 assert_eq!(elf, PathBuf::from("app.elf"));
                 assert_eq!(attached_dirs.len(), 2);
                 assert_eq!(attached_dirs[0].label, "config");
@@ -1274,6 +1308,8 @@ mod tests {
         let cli = Cli::try_parse_from([
             "hf-ctl",
             "run",
+            "--name",
+            "app",
             "--max-cores",
             "4",
             "--memory",
@@ -1331,6 +1367,7 @@ mod tests {
     #[test]
     fn test_run_net_policy_override_preserves_app_packet_identity() {
         let mut spec = config::VmSpec {
+            name: "app".to_string(),
             max_cores: 4,
             memory: 256,
             elf: PathBuf::from("app"),
@@ -1436,84 +1473,84 @@ mod tests {
 
     #[test]
     fn test_destroy_command_json() {
-        let cmd = json!({"cmd": "destroy", "vm_id": 2});
+        let cmd = json!({"cmd": "destroy", "vm": "app"});
         assert_eq!(cmd["cmd"], "destroy");
-        assert_eq!(cmd["vm_id"], 2);
+        assert_eq!(cmd["vm"], "app");
     }
 
     #[test]
     fn test_metrics_command_with_vm() {
-        let cmd = json!({"cmd": "metrics", "vm_id": 1});
-        assert_eq!(cmd["vm_id"], 1);
+        let cmd = json!({"cmd": "metrics", "vm": "app"});
+        assert_eq!(cmd["vm"], "app");
     }
 
     #[test]
     fn test_metrics_command_without_vm() {
-        let cmd = json!({"cmd": "metrics", "vm_id": null});
-        assert!(cmd["vm_id"].is_null());
+        let cmd = json!({"cmd": "metrics", "vm": null});
+        assert!(cmd["vm"].is_null());
     }
 
     #[test]
     fn test_park_command_json() {
-        let cmd = json!({"cmd": "park", "vm_id": 0, "vcpu_id": 2});
+        let cmd = json!({"cmd": "park", "vm": "app", "vcpu_id": 2});
         assert_eq!(cmd["vcpu_id"], 2);
     }
 
     #[test]
     fn test_deschedule_command_json() {
-        let cmd = json!({"cmd": "deschedule", "vm_id": 0, "vcpu_id": 2});
+        let cmd = json!({"cmd": "deschedule", "vm": "app", "vcpu_id": 2});
         assert_eq!(cmd["cmd"], "deschedule");
-        assert_eq!(cmd["vm_id"], 0);
+        assert_eq!(cmd["vm"], "app");
         assert_eq!(cmd["vcpu_id"], 2);
     }
 
     #[test]
     fn test_wake_command_json() {
-        let cmd = json!({"cmd": "wake", "vm_id": 1, "vcpu_id": 0, "core_id": 3});
+        let cmd = json!({"cmd": "wake", "vm": "app", "vcpu_id": 0, "core_id": 3});
         assert_eq!(cmd["cmd"], "wake");
-        assert_eq!(cmd["vm_id"], 1);
+        assert_eq!(cmd["vm"], "app");
         assert_eq!(cmd["vcpu_id"], 0);
         assert_eq!(cmd["core_id"], 3);
     }
 
     #[test]
     fn test_schedule_command_json() {
-        let cmd = json!({"cmd": "schedule", "vm_id": 1, "vcpu_id": 0, "core_id": 3});
+        let cmd = json!({"cmd": "schedule", "vm": "app", "vcpu_id": 0, "core_id": 3});
         assert_eq!(cmd["cmd"], "schedule");
-        assert_eq!(cmd["vm_id"], 1);
+        assert_eq!(cmd["vm"], "app");
         assert_eq!(cmd["vcpu_id"], 0);
         assert_eq!(cmd["core_id"], 3);
     }
 
     #[test]
     fn test_set_core_set_command_json() {
-        let cmd = json!({"cmd": "set_core_set", "vm_id": 1, "allowed_cores": "1-4,7"});
+        let cmd = json!({"cmd": "set_core_set", "vm": "app", "allowed_cores": "1-4,7"});
         assert_eq!(cmd["cmd"], "set_core_set");
-        assert_eq!(cmd["vm_id"], 1);
+        assert_eq!(cmd["vm"], "app");
         assert_eq!(cmd["allowed_cores"], "1-4,7");
 
-        let clear = json!({"cmd": "set_core_set", "vm_id": 1, "allowed_cores": null});
+        let clear = json!({"cmd": "set_core_set", "vm": "app", "allowed_cores": null});
         assert!(clear["allowed_cores"].is_null());
     }
 
     #[test]
     fn test_cli_parses_set_core_set() {
-        let cli = Cli::try_parse_from(["hf-ctl", "set-core-set", "--vm", "3", "--cores", "2,4"])
+        let cli = Cli::try_parse_from(["hf-ctl", "set-core-set", "--vm", "app", "--cores", "2,4"])
             .expect("parse set-core-set command");
         match cli.command {
             Command::SetCoreSet { vm, cores, clear } => {
-                assert_eq!(vm, 3);
+                assert_eq!(vm, "app");
                 assert_eq!(cores.as_deref(), Some("2,4"));
                 assert!(!clear);
             }
             _ => panic!("expected SetCoreSet command"),
         }
 
-        let cli = Cli::try_parse_from(["hf-ctl", "set-core-set", "--vm", "3", "--clear"])
+        let cli = Cli::try_parse_from(["hf-ctl", "set-core-set", "--vm", "app", "--clear"])
             .expect("parse set-core-set clear command");
         match cli.command {
             Command::SetCoreSet { vm, cores, clear } => {
-                assert_eq!(vm, 3);
+                assert_eq!(vm, "app");
                 assert_eq!(cores, None);
                 assert!(clear);
             }
@@ -1523,40 +1560,40 @@ mod tests {
 
     #[test]
     fn test_bench_metrics_command_json() {
-        let cmd = json!({"cmd": "bench_metrics", "vm_id": 0});
+        let cmd = json!({"cmd": "bench_metrics", "vm": "app"});
         assert_eq!(cmd["cmd"], "bench_metrics");
-        assert_eq!(cmd["vm_id"], 0);
+        assert_eq!(cmd["vm"], "app");
     }
 
     #[test]
     fn test_cli_parses_bench_metrics() {
-        let cli = Cli::try_parse_from(["hf-ctl", "bench-metrics", "--vm", "3"])
+        let cli = Cli::try_parse_from(["hf-ctl", "bench-metrics", "--vm", "app"])
             .expect("parse bench-metrics command");
         match cli.command {
-            Command::BenchMetrics { vm } => assert_eq!(vm, 3),
+            Command::BenchMetrics { vm } => assert_eq!(vm, "app"),
             _ => panic!("expected BenchMetrics command"),
         }
     }
 
     #[test]
     fn test_cli_parses_deschedule_and_schedule() {
-        let cli = Cli::try_parse_from(["hf-ctl", "deschedule", "--vm", "2", "--vcpu", "1"])
+        let cli = Cli::try_parse_from(["hf-ctl", "deschedule", "--vm", "app", "--vcpu", "1"])
             .expect("parse deschedule command");
         match cli.command {
             Command::Deschedule { vm, vcpu } => {
-                assert_eq!(vm, 2);
+                assert_eq!(vm, "app");
                 assert_eq!(vcpu, 1);
             }
             _ => panic!("expected Deschedule command"),
         }
 
         let cli = Cli::try_parse_from([
-            "hf-ctl", "schedule", "--vm", "2", "--vcpu", "1", "--core", "7",
+            "hf-ctl", "schedule", "--vm", "app", "--vcpu", "1", "--core", "7",
         ])
         .expect("parse schedule command");
         match cli.command {
             Command::Schedule { vm, vcpu, core } => {
-                assert_eq!(vm, 2);
+                assert_eq!(vm, "app");
                 assert_eq!(vcpu, 1);
                 assert_eq!(core, 7);
             }

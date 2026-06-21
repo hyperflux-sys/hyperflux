@@ -1,6 +1,7 @@
 #![cfg(feature = "testing")]
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ const WAIT_PRESSURE_CLIENT_IP_U32: u32 = 0x0a4d_0015;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
+static VM_NAME_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn guest_app_path(name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -92,7 +94,9 @@ fn try_create_packet_vm_with_policy(
     max_cores: usize,
     spinning_vcpus: usize,
 ) -> ApiResponse {
+    let name = format!("packet-{}", VM_NAME_COUNTER.fetch_add(1, Ordering::Relaxed));
     daemon.send_cmd(&ApiCommand::Create {
+        name,
         max_cores,
         memory_mb: 64,
         priority: VmPriorityClass::BestEffort,
@@ -151,6 +155,20 @@ fn create_spinning_packet_vm_with_cores(
         .expect("create response vm_id") as usize
 }
 
+fn vm_name_for_id(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
+    let data = send_ok(daemon, ApiCommand::List, "list VMs");
+    data.as_array()
+        .and_then(|vms| {
+            vms.iter().find_map(|vm| {
+                (vm.get("id").and_then(serde_json::Value::as_u64) == Some(vm_id as u64))
+                    .then(|| vm.get("name").and_then(serde_json::Value::as_str))
+                    .flatten()
+            })
+        })
+        .unwrap_or_else(|| panic!("VM {vm_id} not found in list response: {data:#}"))
+        .to_string()
+}
+
 fn boot_vm_with_env(
     daemon: &FluxionDaemonHandle,
     vm_id: usize,
@@ -158,10 +176,11 @@ fn boot_vm_with_env(
     env: Vec<(String, String)>,
 ) {
     let elf_path = guest_app_path(guest_name);
+    let vm = vm_name_for_id(daemon, vm_id);
     send_ok(
         daemon,
         ApiCommand::Boot {
-            vm_id,
+            vm,
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
             args: Vec::new(),
@@ -180,9 +199,10 @@ fn sharded_packet_env() -> Vec<(String, String)> {
 }
 
 fn destroy_vm(daemon: &FluxionDaemonHandle, vm_id: usize) {
+    let vm = vm_name_for_id(daemon, vm_id);
     send_ok(
         daemon,
-        ApiCommand::Destroy { vm_id },
+        ApiCommand::Destroy { vm },
         &format!("destroy VM {vm_id}"),
     );
 }
@@ -233,7 +253,8 @@ fn packet_profile_stat(info: &serde_json::Value, key: &str) -> u64 {
 }
 
 fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
-    let data = send_ok(daemon, ApiCommand::SerialOutput { vm_id }, "serial output");
+    let vm = vm_name_for_id(daemon, vm_id);
+    let data = send_ok(daemon, ApiCommand::SerialOutput { vm }, "serial output");
     data.get("output")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
@@ -263,7 +284,8 @@ fn wait_for_serial(
 }
 
 fn vm_metrics(daemon: &FluxionDaemonHandle, vm_id: usize) -> Option<serde_json::Value> {
-    let response = daemon.send_cmd(&ApiCommand::Metrics { vm_id: Some(vm_id) });
+    let vm = vm_name_for_id(daemon, vm_id);
+    let response = daemon.send_cmd(&ApiCommand::Metrics { vm: Some(vm) });
     if !response.success {
         return None;
     }
@@ -341,7 +363,8 @@ fn ensure_zero_core_listener(daemon: &FluxionDaemonHandle, vm_id: usize) {
         return;
     }
 
-    let response = daemon.send_cmd(&ApiCommand::Park { vm_id, vcpu_id: 0 });
+    let vm = vm_name_for_id(daemon, vm_id);
+    let response = daemon.send_cmd(&ApiCommand::Park { vm, vcpu_id: 0 });
     assert!(
         response.success,
         "failed to park Packet listener VM {vm_id}: {:?}; metrics={:#?}",

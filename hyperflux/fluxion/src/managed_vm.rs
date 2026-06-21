@@ -105,6 +105,7 @@ pub struct VmFaultInfo {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VmInfo {
     pub id: VmId,
+    pub name: String,
     pub status: VmStatus,
     pub priority: VmPriorityClass,
     pub guaranteed_cores: usize,
@@ -315,6 +316,7 @@ fn maybe_wait_on_pre_park_gate() {
 /// it outlives it. **Do not reorder these fields.**
 pub struct ManagedVm {
     pub id: VmId,
+    pub name: String,
     pub vm: Vm,
     /// Lock-free control plane. All methods take `&self` — no Mutex needed.
     pub control: Arc<ControlPlane>,
@@ -656,10 +658,10 @@ impl ManagedVm {
         false
     }
 
-    /// Create a new managed VM (not yet booted).
-    pub fn new(id: VmId, config: VmConfig) -> hyperflux_vmm::Result<Self> {
-        Self::new_with_priority_and_scheduling(
+    pub fn new_named(id: VmId, name: String, config: VmConfig) -> hyperflux_vmm::Result<Self> {
+        Self::new_named_with_priority_and_scheduling(
             id,
+            name,
             config,
             VmPriorityClass::BestEffort,
             VmSchedulingConfig::default(),
@@ -670,18 +672,10 @@ impl ManagedVm {
         self.startup_admission_profile_enabled
     }
 
-    /// Create a new managed VM (not yet booted) with an explicit priority class.
-    pub fn new_with_priority(
+    /// Create a new managed VM with explicit name and host-side scheduling policy.
+    pub fn new_named_with_priority_and_scheduling(
         id: VmId,
-        config: VmConfig,
-        priority: VmPriorityClass,
-    ) -> hyperflux_vmm::Result<Self> {
-        Self::new_with_priority_and_scheduling(id, config, priority, VmSchedulingConfig::default())
-    }
-
-    /// Create a new managed VM with explicit host-side scheduling policy.
-    pub fn new_with_priority_and_scheduling(
-        id: VmId,
+        name: String,
         config: VmConfig,
         priority: VmPriorityClass,
         scheduling: VmSchedulingConfig,
@@ -693,6 +687,7 @@ impl ManagedVm {
 
         Ok(Self {
             id,
+            name,
             vm,
             control,
             config,
@@ -747,8 +742,9 @@ impl ManagedVm {
     /// The VM memory is reset for the new config and vCPU registers are
     /// restored to the golden long-mode baseline. Threads are not yet
     /// started — `boot()` must be called next.
-    pub fn from_warm_shell(
+    pub fn from_warm_shell_named(
         id: VmId,
+        name: String,
         mut shell: WarmVmShell,
         config: VmConfig,
         priority: VmPriorityClass,
@@ -793,6 +789,7 @@ impl ManagedVm {
 
         Ok(Self {
             id,
+            name,
             vm: shell.vm,
             control,
             config,
@@ -2683,6 +2680,7 @@ impl ManagedVm {
     pub fn info(&self) -> VmInfo {
         VmInfo {
             id: self.id,
+            name: self.name.clone(),
             status: if self.status == VmStatus::Faulted {
                 VmStatus::Faulted
             } else if self.is_running() {

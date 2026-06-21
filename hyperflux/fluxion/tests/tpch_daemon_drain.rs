@@ -7,6 +7,7 @@
 #[path = "../../hyperflux-vmm/tests/common/tpch_fixture.rs"]
 mod tpch_fixture;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fluxion::control::ApiCommand;
@@ -21,6 +22,7 @@ const CONFIGURED_VCPUS: usize = 4;
 const NETMASK_U32: u32 = 0xffff_ff00;
 const TPCH_SERVER_IP_U32: u32 = 0x0a4d_0016; // 10.77.0.22
 const TPCH_DRAIN_CLIENT_IP_U32: u32 = 0x0a4d_0017; // 10.77.0.23
+static VM_NAME_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn available_cores() -> Vec<usize> {
     let affinity = VCpu::get_current_affinity().unwrap_or_else(|_| vec![0]);
@@ -54,7 +56,8 @@ fn guest_app_path(name: &str) -> std::path::PathBuf {
 }
 
 fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
-    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm_id });
+    let vm = vm_name_for_id(daemon, vm_id);
+    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm });
     assert!(resp.success, "SerialOutput failed: {:?}", resp.message);
     resp.data
         .as_ref()
@@ -91,7 +94,9 @@ fn create_packet_vm(
     ip: u32,
     mac: [u8; 6],
 ) -> usize {
+    let name = format!("tpch-{}", VM_NAME_COUNTER.fetch_add(1, Ordering::Relaxed));
     let create = daemon.send_cmd(&ApiCommand::Create {
+        name,
         max_cores,
         memory_mb,
         priority: VmPriorityClass::BestEffort,
@@ -107,6 +112,22 @@ fn create_packet_vm(
         .and_then(|d| d.get("vm_id"))
         .and_then(|v| v.as_u64())
         .expect("create response vm_id") as usize
+}
+
+fn vm_name_for_id(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
+    let resp = daemon.send_cmd(&ApiCommand::List);
+    assert!(resp.success, "List failed: {:?}", resp.message);
+    let data = resp.data.as_ref().expect("list data");
+    data.as_array()
+        .and_then(|vms| {
+            vms.iter().find_map(|vm| {
+                (vm.get("id").and_then(serde_json::Value::as_u64) == Some(vm_id as u64))
+                    .then(|| vm.get("name").and_then(serde_json::Value::as_str))
+                    .flatten()
+            })
+        })
+        .unwrap_or_else(|| panic!("VM {vm_id} not found in list response: {data:#}"))
+        .to_string()
 }
 
 #[test]
@@ -150,8 +171,9 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
         TPCH_SERVER_IP_U32,
         [0x02, 0, 0, 0, 0x77, 0x16],
     );
+    let server_vm = vm_name_for_id(&daemon, server_vm_id);
     let boot = daemon.send_cmd(&ApiCommand::Boot {
-        vm_id: server_vm_id,
+        vm: server_vm.clone(),
         elf_path: binary_path.to_string_lossy().into_owned(),
         attached_dirs: vec![AttachedDirSpec {
             label: "data".into(),
@@ -176,8 +198,9 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
         TPCH_DRAIN_CLIENT_IP_U32,
         [0x02, 0, 0, 0, 0x77, 0x17],
     );
+    let client_vm = vm_name_for_id(&daemon, client_vm_id);
     let client_boot = daemon.send_cmd(&ApiCommand::Boot {
-        vm_id: client_vm_id,
+        vm: client_vm.clone(),
         elf_path: guest_app_path("tpch_packet_drain_client")
             .to_string_lossy()
             .into_owned(),
@@ -209,17 +232,13 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
         "guest worker count missing from serial:\n{serial}"
     );
 
-    let destroy_client = daemon.send_cmd(&ApiCommand::Destroy {
-        vm_id: client_vm_id,
-    });
+    let destroy_client = daemon.send_cmd(&ApiCommand::Destroy { vm: client_vm });
     assert!(
         destroy_client.success,
         "Destroy drain client failed: {:?}",
         destroy_client.message
     );
-    let destroy_server = daemon.send_cmd(&ApiCommand::Destroy {
-        vm_id: server_vm_id,
-    });
+    let destroy_server = daemon.send_cmd(&ApiCommand::Destroy { vm: server_vm });
     assert!(
         destroy_server.success,
         "Destroy server failed: {:?}",

@@ -935,7 +935,11 @@ fn run_full_drivers(
 
     // ── Step 7: destroy VMs, stop daemon ──────────────────────────
     for vm_id in booted_vm_ids {
-        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm_id });
+        let Some(vm) = daemon_vm_name_for_id(&daemon, vm_id) else {
+            eprintln!("[scenarios] WARN: Destroy vm_id={vm_id} skipped; VM name not found");
+            continue;
+        };
+        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm });
         if !resp.success {
             eprintln!(
                 "[scenarios] WARN: Destroy vm_id={} failed: {:?}",
@@ -1061,8 +1065,15 @@ fn ensure_post_run_drain_cores(
             };
 
             if let Some(core_id) = find_unassigned_core(&vm_cores, &metrics, &skipped_cores) {
+                let Some(target_vm) = daemon_vm_name_for_id(daemon, target_vm_id) else {
+                    eprintln!(
+                        "[scenarios] WARN: post-run drain core guard could not resolve vm_id={} slot={}",
+                        target_vm_id, slot_id
+                    );
+                    break;
+                };
                 let resp = daemon.send_cmd(&ApiCommand::Schedule {
-                    vm_id: target_vm_id,
+                    vm: target_vm,
                     vcpu_id: target_vcpu_id,
                     core_id,
                 });
@@ -1149,8 +1160,26 @@ fn fetch_vm_core_pool(daemon: &DaemonTransport) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+fn daemon_vm_name_for_id(daemon: &DaemonTransport, vm_id: usize) -> Option<String> {
+    let resp = daemon.send_cmd(&ApiCommand::List);
+    if !resp.success {
+        return None;
+    }
+    resp.data
+        .as_ref()
+        .and_then(|data| data.as_array())
+        .and_then(|vms| {
+            vms.iter().find_map(|vm| {
+                (vm.get("id").and_then(serde_json::Value::as_u64) == Some(vm_id as u64))
+                    .then(|| vm.get("name").and_then(serde_json::Value::as_str))
+                    .flatten()
+            })
+        })
+        .map(ToOwned::to_owned)
+}
+
 fn fetch_drain_core_metrics(daemon: &DaemonTransport) -> Option<Vec<DrainCoreMetric>> {
-    let resp = daemon.send_cmd(&ApiCommand::Metrics { vm_id: None });
+    let resp = daemon.send_cmd(&ApiCommand::Metrics { vm: None });
     if !resp.success {
         eprintln!(
             "[scenarios] WARN: Metrics failed before post-run drain core guard: {:?}",
@@ -1271,10 +1300,24 @@ fn transfer_post_run_core(
 
     for (donor, donor_vcpu_id, core_id) in donors {
         skipped_donors.insert((donor.vm_id, donor_vcpu_id));
+        let Some(donor_vm) = daemon_vm_name_for_id(daemon, donor.vm_id) else {
+            eprintln!(
+                "[scenarios] WARN: post-run drain core guard could not resolve donor vm_id={}",
+                donor.vm_id
+            );
+            continue;
+        };
+        let Some(recipient_vm) = daemon_vm_name_for_id(daemon, target_vm_id) else {
+            eprintln!(
+                "[scenarios] WARN: post-run drain core guard could not resolve recipient vm_id={}",
+                target_vm_id
+            );
+            return false;
+        };
         let resp = daemon.send_cmd(&ApiCommand::CoreTransfer {
-            donor_vm: donor.vm_id,
+            donor_vm,
             donor_vcpu: donor_vcpu_id,
-            recipient_vm: target_vm_id,
+            recipient_vm,
             recipient_vcpu: target_vcpu_id,
         });
         if resp.success {
@@ -1293,7 +1336,14 @@ fn transfer_post_run_core(
 }
 
 fn dump_vm_serial_on_driver_error(daemon: &DaemonTransport, slot_id: &str, vm_id: usize) {
-    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm_id });
+    let Some(vm) = daemon_vm_name_for_id(daemon, vm_id) else {
+        eprintln!(
+            "[scenarios] WARN: SerialOutput vm_id={} slot={} skipped; VM name not found",
+            vm_id, slot_id
+        );
+        return;
+    };
+    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm });
     if !resp.success {
         eprintln!(
             "[scenarios] WARN: SerialOutput vm_id={} slot={} failed: {:?}",
@@ -1791,6 +1841,7 @@ fn maybe_create_and_boot(
         );
     }
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
+        name: vm.id.clone(),
         max_cores: vm.vcpus_max,
         memory_mb,
         priority,
@@ -1827,7 +1878,7 @@ fn maybe_create_and_boot(
     let env = build_vm_boot_env(vm, packet_assignment, packet_profile)?;
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm_id,
+        vm: vm.id.clone(),
         elf_path: boot_config.elf_path.to_string_lossy().into_owned(),
         attached_dirs: boot_config.attached_dirs,
         args: Vec::new(),
@@ -1965,7 +2016,14 @@ fn write_vm_serial_logs(paths: &SnapshotPaths, daemon: &DaemonTransport, vm_ids:
         return;
     }
     for &vm_id in vm_ids {
-        let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm_id });
+        let Some(vm) = daemon_vm_name_for_id(daemon, vm_id) else {
+            eprintln!(
+                "[scenarios] WARN: SerialOutput vm_id={} skipped while writing serial log; VM name not found",
+                vm_id
+            );
+            continue;
+        };
+        let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm });
         if !resp.success {
             eprintln!(
                 "[scenarios] WARN: SerialOutput vm_id={} failed while writing serial log: {:?}",

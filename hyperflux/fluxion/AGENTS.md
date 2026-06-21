@@ -31,10 +31,12 @@ Unix socket control server:
 - Protocol: one JSON line per request, one JSON line per response (Caladan's `control_add_client` pattern)
 - Accepted connections are handled on per-client blocking threads so long-lived benchmark clients do not prevent separate `hf-ctl` commands from connecting; VM state mutation remains serialized through the dataplane `mpsc` command queue.
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`, `Deschedule`, `Schedule`, `SetCoreSet`, `CoreAllocCycle`
-- `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
+- Operator-facing commands address VMs by stable `name`/`vm` strings. Numeric `vm_id` values remain internal scheduler/telemetry identifiers and may appear in responses and metrics, but clients should not use them as lifecycle handles.
+- `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
 - `Info.packet_service`, `Info.packet_vms`, `Info.dpdk`, `Info.runtime_deadlines`, `Info.runtime_congestion`, and optional `Info.fast_pass_timing` expose Packet counters, retained-sweep enabled booleans, borrowed local-switch frames/bytes, RX batch sizes, VM TX drain lane-scan and burst buckets, fast empty-source skips, nonempty-lane RX progress suppressions, external-copy counts, bounded flow-steering state and eviction counts, full 64-lane Packet distribution arrays, per-VM ring high-water marks, Packet doorbell/suppression counters, drops, invalid descriptors, coalesced RX/TX-space wake requests, active-vCPU wake suppression, zero-core wake demand, runtime timer wake enqueues, Packet RX/TX/timer congestion observations, fast-rewake counters, DPDK-facing byte counters and backend metadata (`backend`, `driver_name`, `mtu`, `max_mtu`, descriptor counts, RX/TX queue counts), per-VM requested/effective MTU plus `jumbo_enabled`, per-VM `tx_activity` masks/counters, per-lane TX/RX queue snapshots for liveness triage, optional PacketService substage timing counters, and optional per-VM guest Packet profile counters for the packet-net harness.
 - `Create` now accepts host-side scheduling knobs:
+  - `name`: unique operator-facing VM name used by follow-up lifecycle commands
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `spinning_vcpus`: guest voluntary-yield spin floor, injected as `HYPERFLUX_SPINNING_VCPUS` only when nonzero
   - `max_cores`: elastic ceiling (= num_vcpus, the canonical VM width)

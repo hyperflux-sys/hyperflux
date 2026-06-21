@@ -7,6 +7,7 @@
 # readable checked-in template, not as the primary launch path.
 
 [[vm]]
+name = "memcached"
 max_cores = 8
 memory = 256
 elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
@@ -24,6 +25,7 @@ gateway = "10.77.0.1"
 mac = "02:00:00:00:77:28"
 
 [[vm]]
+name = "loadgen"
 max_cores = 4
 memory = 512
 elf = "../../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_loadgen_hyperflux"

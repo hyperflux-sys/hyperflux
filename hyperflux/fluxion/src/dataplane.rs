@@ -1838,6 +1838,7 @@ impl Dataplane {
     fn handle_command(&mut self, cmd: ApiCommand) -> ApiResponse {
         match cmd {
             ApiCommand::Create {
+                name,
                 max_cores,
                 memory_mb,
                 priority,
@@ -1846,6 +1847,7 @@ impl Dataplane {
                 allowed_cores,
                 net,
             } => self.cmd_create(
+                name,
                 max_cores,
                 memory_mb,
                 priority,
@@ -1855,48 +1857,100 @@ impl Dataplane {
                 net,
             ),
             ApiCommand::Boot {
-                vm_id,
+                vm,
                 elf_path,
                 attached_dirs,
                 args,
                 env,
-            } => self.cmd_boot(vm_id, &elf_path, attached_dirs, args, env),
-            ApiCommand::Destroy { vm_id } => self.cmd_destroy(vm_id),
+            } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_boot(vm_id, &elf_path, attached_dirs, args, env),
+                Err(response) => response,
+            },
+            ApiCommand::Destroy { vm } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_destroy(vm_id),
+                Err(response) => response,
+            },
             ApiCommand::List => self.cmd_list(),
-            ApiCommand::Metrics { vm_id } => self.cmd_metrics(vm_id),
+            ApiCommand::Metrics { vm } => match self.resolve_optional_vm_name(vm.as_deref()) {
+                Ok(vm_id) => self.cmd_metrics(vm_id),
+                Err(response) => response,
+            },
             ApiCommand::Info => self.cmd_info(),
-            ApiCommand::Park { vm_id, vcpu_id } => self.cmd_park(vm_id, vcpu_id),
-            ApiCommand::Deschedule { vm_id, vcpu_id } => self.cmd_deschedule(vm_id, vcpu_id),
+            ApiCommand::Park { vm, vcpu_id } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_park(vm_id, vcpu_id),
+                Err(response) => response,
+            },
+            ApiCommand::Deschedule { vm, vcpu_id } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_deschedule(vm_id, vcpu_id),
+                Err(response) => response,
+            },
             ApiCommand::Wake {
-                vm_id,
+                vm,
                 vcpu_id,
                 core_id,
-            } => self.cmd_wake(vm_id, vcpu_id, core_id),
+            } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_wake(vm_id, vcpu_id, core_id),
+                Err(response) => response,
+            },
             ApiCommand::Schedule {
-                vm_id,
+                vm,
                 vcpu_id,
                 core_id,
-            } => self.cmd_schedule(vm_id, vcpu_id, core_id),
-            ApiCommand::SetCoreSet {
-                vm_id,
-                allowed_cores,
-            } => self.cmd_set_core_set(vm_id, allowed_cores),
+            } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_schedule(vm_id, vcpu_id, core_id),
+                Err(response) => response,
+            },
+            ApiCommand::SetCoreSet { vm, allowed_cores } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_set_core_set(vm_id, allowed_cores),
+                Err(response) => response,
+            },
             ApiCommand::CoreAllocCycle {
-                vm_id,
+                vm,
                 vcpu_id,
                 core_id,
-            } => self.cmd_core_alloc_cycle(vm_id, vcpu_id, core_id),
+            } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_core_alloc_cycle(vm_id, vcpu_id, core_id),
+                Err(response) => response,
+            },
             ApiCommand::CoreTransfer {
                 donor_vm,
                 donor_vcpu,
                 recipient_vm,
                 recipient_vcpu,
-            } => self.cmd_core_transfer(donor_vm, donor_vcpu, recipient_vm, recipient_vcpu),
+            } => {
+                let donor_vm_id = match self.resolve_vm_name(&donor_vm) {
+                    Ok(vm_id) => vm_id,
+                    Err(response) => return response,
+                };
+                let recipient_vm_id = match self.resolve_vm_name(&recipient_vm) {
+                    Ok(vm_id) => vm_id,
+                    Err(response) => return response,
+                };
+                self.cmd_core_transfer(donor_vm_id, donor_vcpu, recipient_vm_id, recipient_vcpu)
+            }
             ApiCommand::SetPolicyPaused { paused } => self.cmd_set_policy_paused(paused),
-            ApiCommand::SerialOutput { vm_id } => self.cmd_serial_output(vm_id),
-            ApiCommand::BenchMetrics { vm_id } => self.cmd_bench_metrics(vm_id),
+            ApiCommand::SerialOutput { vm } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_serial_output(vm_id),
+                Err(response) => response,
+            },
+            ApiCommand::BenchMetrics { vm } => match self.resolve_vm_name(&vm) {
+                Ok(vm_id) => self.cmd_bench_metrics(vm_id),
+                Err(response) => response,
+            },
             ApiCommand::Shutdown => self.cmd_shutdown(),
         }
+    }
+
+    fn resolve_vm_name(&self, name: &str) -> Result<VmId, ApiResponse> {
+        self.vms
+            .iter()
+            .find(|vm| vm.name.as_str() == name)
+            .map(|vm| vm.id)
+            .ok_or_else(|| ApiResponse::error(format!("VM '{name}' not found")))
+    }
+
+    fn resolve_optional_vm_name(&self, name: Option<&str>) -> Result<Option<VmId>, ApiResponse> {
+        name.map(|name| self.resolve_vm_name(name)).transpose()
     }
 
     fn cmd_shutdown(&mut self) -> ApiResponse {
@@ -2061,9 +2115,38 @@ impl Dataplane {
         allowed_cores.map(|allowed| allowed.ones().collect())
     }
 
+    fn validate_vm_name(name: &str) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("VM name must not be empty".to_string());
+        }
+        if name.len() > 64 {
+            return Err("VM name must be at most 64 bytes".to_string());
+        }
+        if !name.is_ascii() {
+            return Err("VM name must contain only ASCII characters".to_string());
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("VM name must not be purely numeric".to_string());
+        }
+
+        let mut bytes = name.bytes();
+        let first = bytes.next().expect("nonempty name checked above");
+        if !first.is_ascii_alphanumeric() {
+            return Err("VM name must start with an ASCII letter or digit".to_string());
+        }
+        if !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) {
+            return Err(
+                "VM name may contain only ASCII letters, digits, '-', '_', and '.'".to_string(),
+            );
+        }
+
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn cmd_create(
         &mut self,
+        name: String,
         num_vcpus: usize,
         memory_mb: usize,
         priority: VmPriorityClass,
@@ -2072,6 +2155,13 @@ impl Dataplane {
         allowed_cores: Option<String>,
         net: Option<hyperflux_vmm::VmNetConfig>,
     ) -> ApiResponse {
+        if let Err(message) = Self::validate_vm_name(&name) {
+            return ApiResponse::error(message);
+        }
+        if self.vms.iter().any(|vm| vm.name.as_str() == name.as_str()) {
+            return ApiResponse::error(format!("VM name '{name}' already exists"));
+        }
+
         if num_vcpus > self.max_vcpus_per_vm {
             return ApiResponse::error(format!(
                 "Requested {num_vcpus} vCPUs exceeds maximum of {} \
@@ -2152,7 +2242,14 @@ impl Dataplane {
             } else {
                 WarmPoolHitTier::Tier2Partial
             };
-            match ManagedVm::from_warm_shell(vm_id, shell, config.clone(), priority, scheduling) {
+            match ManagedVm::from_warm_shell_named(
+                vm_id,
+                name.clone(),
+                shell,
+                config.clone(),
+                priority,
+                scheduling,
+            ) {
                 Ok(mut vm) => {
                     let create_finished_tsc = host_tsc_now_fence();
                     vm.record_startup_create_timestamps(
@@ -2177,6 +2274,7 @@ impl Dataplane {
                     self.next_vm_id += 1;
                     info!(
                         vm_id,
+                        vm_name = %name,
                         num_vcpus,
                         memory_mb,
                         priority = ?priority,
@@ -2186,8 +2284,9 @@ impl Dataplane {
                         "VM created from warm pool"
                     );
                     return ApiResponse::ok_with_data(
-                        format!("VM {vm_id} created (warm)"),
+                        format!("VM '{name}' created (warm)"),
                         serde_json::json!({
+                            "name": name,
                             "vm_id": vm_id,
                             "max_cores": num_vcpus,
                             "num_vcpus": num_vcpus,
@@ -2207,7 +2306,13 @@ impl Dataplane {
             }
         }
 
-        match ManagedVm::new_with_priority_and_scheduling(vm_id, config, priority, scheduling) {
+        match ManagedVm::new_named_with_priority_and_scheduling(
+            vm_id,
+            name.clone(),
+            config,
+            priority,
+            scheduling,
+        ) {
             Ok(mut vm) => {
                 let create_finished_tsc = host_tsc_now_fence();
                 vm.record_startup_create_timestamps(
@@ -2228,6 +2333,7 @@ impl Dataplane {
                 self.next_vm_id += 1;
                 info!(
                     vm_id,
+                    vm_name = %name,
                     num_vcpus,
                     memory_mb,
                     priority = ?priority,
@@ -2236,8 +2342,9 @@ impl Dataplane {
                     "VM created"
                 );
                 ApiResponse::ok_with_data(
-                    format!("VM {vm_id} created"),
+                    format!("VM '{name}' created"),
                     serde_json::json!({
+                        "name": name,
                         "vm_id": vm_id,
                         "max_cores": num_vcpus,
                         "num_vcpus": num_vcpus,
@@ -2489,10 +2596,8 @@ impl Dataplane {
             return ApiResponse::error(format!("ELF file not found: {}", path.display()));
         }
 
-        // Thread Boot-supplied attached_dirs into the VM
-        // before any vCPU thread starts. Empty vec (legacy default)
-        // short-circuits the rebuild so no-op Boots stay byte-for-byte
-        // equivalent to the legacy code path.
+        // Thread Boot-supplied attached_dirs into the VM before any vCPU
+        // thread starts. Empty boots skip the rebuild.
         if !attached_dirs.is_empty()
             && let Err(e) = self.vms[vm_idx].vm.set_attached_dirs(attached_dirs)
         {
@@ -8810,7 +8915,8 @@ mod tests {
             ..VmConfig::default()
         };
         config.net = VmNetConfig::packet(0x0a4d_0101, 0xffff_ff00, 0, [0x02, 0, 0, 0, 0x7d, 0x01]);
-        let mut vm = ManagedVm::new(0, config).expect("create managed packet VM");
+        let mut vm = ManagedVm::new_named(0, "packet-fixture".to_string(), config)
+            .expect("create managed packet VM");
         vm.control = Arc::new(ControlPlane::new(num_vcpus, memory.as_mut_ptr()));
         vm.status = VmStatus::Running;
         PacketVmFixture {

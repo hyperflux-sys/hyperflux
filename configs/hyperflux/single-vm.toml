@@ -6,6 +6,7 @@
 #
 # Paths in this TOML are relative to this file's directory.
 
+name = "example"
 max_cores = 4
 memory = 64
 elf = "../../hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/many_threads"

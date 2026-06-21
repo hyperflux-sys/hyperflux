@@ -103,11 +103,13 @@ def fluxion_command(
     return response
 
 
-def create_vm(args: argparse.Namespace) -> str:
+def create_vm(args: argparse.Namespace) -> tuple[str, str]:
+    vm_name = f"burst-{os.getpid()}-{threading.get_ident()}-{monotonic_ns()}"
     response = fluxion_command(
         args,
         {
             "cmd": "create",
+            "name": vm_name,
             "max_cores": args.vcpus,
             "memory_mb": args.memory_mb,
             "priority": "latency_critical",
@@ -122,24 +124,24 @@ def create_vm(args: argparse.Namespace) -> str:
     vm_id_value = data.get("vm_id")
     if vm_id_value is None:
         raise RuntimeError(f"create response missing vm_id: {response}")
-    return str(vm_id_value)
+    return str(data.get("name") or vm_name), str(vm_id_value)
 
 
-def destroy_vm(args: argparse.Namespace, vm_id: str) -> None:
+def destroy_vm(args: argparse.Namespace, vm_name: str) -> None:
     fluxion_command(
         args,
-        {"cmd": "destroy", "vm_id": int(vm_id)},
+        {"cmd": "destroy", "vm": vm_name},
         timeout=max(args.command_timeout, 10.0),
         check=False,
     )
 
 
-def boot_vm(args: argparse.Namespace, vm_id: str) -> dict[str, Any]:
+def boot_vm(args: argparse.Namespace, vm_name: str) -> dict[str, Any]:
     return fluxion_command(
         args,
         {
             "cmd": "boot",
-            "vm_id": int(vm_id),
+            "vm": vm_name,
             "elf_path": str(args.elf.resolve()),
             "attached_dirs": [],
             "args": [],
@@ -150,13 +152,13 @@ def boot_vm(args: argparse.Namespace, vm_id: str) -> dict[str, Any]:
     )
 
 
-def read_metrics(args: argparse.Namespace, vm_id: str, deadline_ns: int) -> dict[str, Any]:
+def read_metrics(args: argparse.Namespace, vm_name: str, deadline_ns: int) -> dict[str, Any]:
     last_error = ""
     while monotonic_ns() < deadline_ns:
         try:
             response = fluxion_command(
                 args,
-                {"cmd": "bench_metrics", "vm_id": int(vm_id)},
+                {"cmd": "bench_metrics", "vm": vm_name},
                 timeout=max(args.command_timeout, 10.0),
                 check=False,
             )
@@ -191,7 +193,7 @@ def read_metrics(args: argparse.Namespace, vm_id: str, deadline_ns: int) -> dict
             last_error = str(response.get("message", response))[-512:]
         time.sleep(args.poll_interval)
 
-    raise TimeoutError(f"metrics for VM {vm_id} not ready within {args.boot_timeout}s: {last_error}")
+    raise TimeoutError(f"metrics for VM {vm_name} not ready within {args.boot_timeout}s: {last_error}")
 
 
 def is_canonical_warm(startup_mode: str, hit_tier: str) -> bool:
@@ -210,6 +212,7 @@ FIELDNAMES = [
     "issue_to_ready_us",
     "issue_to_create_done_ns",
     "issue_to_boot_done_ns",
+    "vm_name",
     "vm_id",
     "startup_mode",
     "warm_pool_hit_tier",
@@ -248,6 +251,7 @@ def run_one_start(
     issue_ns: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     row = new_row(attempt, request_index, warmup)
+    vm_name = ""
     vm_id = ""
     metrics: dict[str, Any] | None = None
     issue_ns = issue_ns or monotonic_ns()
@@ -255,14 +259,15 @@ def run_one_start(
 
     try:
         create_start = monotonic_ns()
-        vm_id = create_vm(args)
+        vm_name, vm_id = create_vm(args)
         create_end = monotonic_ns()
+        row["vm_name"] = vm_name
         row["vm_id"] = vm_id
         row["host_create_ns"] = create_end - create_start
         row["issue_to_create_done_ns"] = create_end - issue_ns
 
         boot_start = monotonic_ns()
-        boot_response = boot_vm(args, vm_id)
+        boot_response = boot_vm(args, vm_name)
         boot_end = monotonic_ns()
         row["host_boot_command_ns"] = boot_end - boot_start
         row["issue_to_boot_done_ns"] = boot_end - issue_ns
@@ -270,7 +275,7 @@ def run_one_start(
             raise RuntimeError(f"boot command failed: {boot_response.get('message', boot_response)}")
 
         metrics_start = monotonic_ns()
-        metrics = read_metrics(args, vm_id, deadline_ns)
+        metrics = read_metrics(args, vm_name, deadline_ns)
         ready_ns = monotonic_ns()
         row["host_to_metrics_ns"] = ready_ns - metrics_start
         row["host_total_ns"] = ready_ns - issue_ns
@@ -308,10 +313,10 @@ def run_one_start(
         row["status"] = "failed"
         row["reason"] = str(exc)
     finally:
-        if vm_id:
+        if vm_name:
             destroy_start = monotonic_ns()
             try:
-                destroy_vm(args, vm_id)
+                destroy_vm(args, vm_name)
             except Exception as exc:
                 if row["status"] == "ok":
                     row["status"] = "failed"
@@ -491,15 +496,15 @@ def prime_pool(args: argparse.Namespace) -> None:
         flush=True,
     )
     for prime in range(1, args.pool_prime + 1):
-        vm_id = ""
+        vm_name = ""
         try:
-            vm_id = create_vm(args)
-            boot_response = boot_vm(args, vm_id)
+            vm_name, _vm_id = create_vm(args)
+            boot_response = boot_vm(args, vm_name)
             if not boot_response.get("success", False):
                 raise RuntimeError(f"pool-prime boot failed: {boot_response.get('message', boot_response)}")
         finally:
-            if vm_id:
-                destroy_vm(args, vm_id)
+            if vm_name:
+                destroy_vm(args, vm_name)
         print(f"[burst-startup] pool prime {prime}/{args.pool_prime} done", flush=True)
 
 
