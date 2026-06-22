@@ -88,6 +88,42 @@ struct Cli {
     #[cfg(feature = "dpdk-net")]
     #[arg(long, value_name = "IFACE")]
     dpdk_af_packet_iface: Option<String>,
+
+    /// Enable Packet external I/O through a DPDK PCI PMD, e.g. a Mellanox mlx5 NIC.
+    ///
+    /// The PCI address is passed to EAL as `-a <PCI>,class=eth` unless it already
+    /// contains explicit DPDK devargs after a comma.
+    #[cfg(feature = "dpdk-net")]
+    #[arg(long, value_name = "PCI_ADDR", conflicts_with = "dpdk_af_packet_iface")]
+    dpdk_pci_addr: Option<String>,
+
+    /// DPDK ethdev port id to open after EAL probing.
+    #[cfg(feature = "dpdk-net")]
+    #[arg(long, default_value_t = 0)]
+    dpdk_port_id: u16,
+
+    /// Override DPDK RX descriptor count. Defaults to 1024 for AF_PACKET and
+    /// 2048 for PCI PMDs.
+    #[cfg(feature = "dpdk-net")]
+    #[arg(long, value_name = "N")]
+    dpdk_rx_desc: Option<u16>,
+
+    /// Override DPDK TX descriptor count. Defaults to 1024 for AF_PACKET and
+    /// 2048 for PCI PMDs.
+    #[cfg(feature = "dpdk-net")]
+    #[arg(long, value_name = "N")]
+    dpdk_tx_desc: Option<u16>,
+
+    /// Configure the copy-based DPDK backend MTU. Defaults to 1500; set to a
+    /// jumbo value such as 9000 only when the physical/peer path supports it.
+    #[cfg(feature = "dpdk-net")]
+    #[arg(long, default_value_t = fluxion::dpdk::DPDK_NORMAL_MTU, value_name = "MTU")]
+    dpdk_mtu: u16,
+
+    /// Extra EAL argument for PCI PMD runs. Repeat for multiple arguments.
+    #[cfg(feature = "dpdk-net")]
+    #[arg(long = "dpdk-eal-arg", value_name = "ARG")]
+    dpdk_eal_args: Vec<String>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -227,12 +263,50 @@ fn main() {
             .expect("Failed to spawn net reactor thread");
 
     #[cfg(feature = "dpdk-net")]
-    let dpdk_backend = cli.dpdk_af_packet_iface.as_deref().map(|iface| {
-        fluxion::dpdk::DpdkBackend::init_af_packet(iface).unwrap_or_else(|error| {
-            eprintln!("fluxion: failed to initialize DPDK AF_PACKET on {iface}: {error}");
-            std::process::exit(5);
-        })
-    });
+    let dpdk_backend = match (
+        cli.dpdk_af_packet_iface.as_deref(),
+        cli.dpdk_pci_addr.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(iface), None) => {
+            let rx_desc = cli
+                .dpdk_rx_desc
+                .unwrap_or(fluxion::dpdk::DPDK_AF_PACKET_DESC);
+            let tx_desc = cli
+                .dpdk_tx_desc
+                .unwrap_or(fluxion::dpdk::DPDK_AF_PACKET_DESC);
+            Some(
+                fluxion::dpdk::DpdkBackend::init_af_packet_with_desc_and_mtu(
+                    iface,
+                    rx_desc,
+                    tx_desc,
+                    cli.dpdk_mtu,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("fluxion: failed to initialize DPDK AF_PACKET on {iface}: {error}");
+                    std::process::exit(5);
+                }),
+            )
+        }
+        (None, Some(pci_addr)) => {
+            let mut config = fluxion::dpdk::DpdkPciConfig::new(pci_addr);
+            config.port_id = cli.dpdk_port_id;
+            config.rx_desc = cli.dpdk_rx_desc.unwrap_or(fluxion::dpdk::DPDK_PCI_DESC);
+            config.tx_desc = cli.dpdk_tx_desc.unwrap_or(fluxion::dpdk::DPDK_PCI_DESC);
+            config.mtu = cli.dpdk_mtu;
+            config.eal_args = cli.dpdk_eal_args.clone();
+            Some(
+                fluxion::dpdk::DpdkBackend::init_pci(config).unwrap_or_else(|error| {
+                    eprintln!("fluxion: failed to initialize DPDK PCI PMD for {pci_addr}: {error}");
+                    std::process::exit(5);
+                }),
+            )
+        }
+        (Some(_), Some(_)) => {
+            eprintln!("fluxion: --dpdk-af-packet-iface and --dpdk-pci-addr are mutually exclusive");
+            std::process::exit(2);
+        }
+    };
 
     // 6. Create the command channel (control → dataplane)
     let (cmd_tx, cmd_rx) = mpsc::channel();

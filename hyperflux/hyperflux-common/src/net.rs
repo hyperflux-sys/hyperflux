@@ -22,13 +22,15 @@
 
 /// Base GPA for the maximum-size network I/O region in the default 64 MiB VM
 /// layout.
-pub const NET_REGION_BASE: u64 = 0x02E0_0000;
+pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 
-/// Maximum size of the network region in bytes (18 MiB, 64 Packet lanes).
+/// Maximum normal-MTU size of the network region in bytes (34 MiB, 64 Packet lanes).
 ///
 /// Runtime VM layouts usually reserve less than this: Packet buffer space is
-/// sized from the configured lane count and rounded up to 2 MiB.
-pub const NET_REGION_MAX_SIZE: u64 = 0x0120_0000;
+/// sized from the configured lane count and packet buffer size, then rounded
+/// up to 2 MiB. Jumbo Packet VMs can reserve more than this when the VM memory
+/// size allows it; this constant remains the conservative legacy fallback.
+pub const NET_REGION_MAX_SIZE: u64 = 0x0220_0000;
 
 /// Minimum dynamic net tail reservation. This keeps the tail hugepage-aligned
 /// and leaves enough room for legacy descriptor rings plus Packet metadata.
@@ -38,7 +40,7 @@ pub const NET_REGION_MIN_SIZE: u64 = 0x0020_0000;
 pub const NET_REGION_SIZE: u64 = NET_REGION_MAX_SIZE;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 9;
+pub const NET_ABI_VERSION: u32 = 11;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -50,7 +52,7 @@ pub const NET_DESC_RING_LEN: u32 = 256;
 pub const NET_PACKET_MAX_LANES: u32 = crate::control::RUNTIME_PROGRESS_LANE_COUNT as u32;
 
 /// Ring length for each Packet lane TX/RX descriptor queue.
-pub const NET_PACKET_LANE_RING_LEN: u32 = 64;
+pub const NET_PACKET_LANE_RING_LEN: u32 = 128;
 
 /// Descriptor capacity reserved for each Packet lane queue.
 pub const NET_PACKET_LANE_DESC_RING_LEN: u32 = NET_PACKET_LANE_RING_LEN;
@@ -58,8 +60,26 @@ pub const NET_PACKET_LANE_DESC_RING_LEN: u32 = NET_PACKET_LANE_RING_LEN;
 /// Ring length for command/completion queues.
 pub const NET_CTRL_RING_LEN: u32 = 64;
 
-/// Size of each fixed packet buffer in the shared arena.
+/// Ethernet header length for Packet frames, excluding FCS.
+pub const NET_ETH_HEADER_LEN: u16 = 14;
+
+/// Size of each normal-MTU packet buffer in the shared arena.
 pub const NET_PACKET_BUF_SIZE: usize = 2048;
+
+/// Maximum supported Packet IP MTU.
+pub const NET_PACKET_MAX_MTU: u16 = 9216;
+
+/// Maximum supported Packet Ethernet frame length, excluding FCS.
+pub const NET_PACKET_MAX_FRAME_LEN: usize =
+    NET_PACKET_MAX_MTU as usize + NET_ETH_HEADER_LEN as usize;
+
+/// Packet shared-buffer alignment. This keeps jumbo slots cache-line aligned
+/// without changing descriptor layout.
+pub const NET_PACKET_BUF_ALIGN: u64 = 64;
+
+/// Maximum packet-buffer slot size after alignment.
+pub const NET_PACKET_MAX_BUF_SIZE: usize =
+    align_up(NET_PACKET_MAX_FRAME_LEN as u64, NET_PACKET_BUF_ALIGN) as usize;
 
 /// Maximum host-visible connection or listener IDs.
 pub const NET_MAX_CONNS: u32 = 256;
@@ -68,7 +88,7 @@ pub const NET_MAX_CONNS: u32 = 256;
 pub const NET_DEFAULT_MTU: u16 = 1500;
 
 /// Ethernet frame length for the default MTU, excluding FCS.
-pub const NET_DEFAULT_ETH_FRAME_LEN: u16 = NET_DEFAULT_MTU + 14;
+pub const NET_DEFAULT_ETH_FRAME_LEN: u16 = NET_DEFAULT_MTU + NET_ETH_HEADER_LEN;
 
 /// Maximum number of TX packet buffers reserved in the shared arena.
 pub const NET_TX_PACKET_SLOTS: u32 = NET_PACKET_MAX_LANES * NET_PACKET_LANE_RING_LEN;
@@ -95,6 +115,7 @@ pub struct NetRegionLayout {
     pub base: u64,
     pub size: u64,
     pub packet_lane_count: u16,
+    pub packet_buf_size: u32,
     pub packet_slot_count: u32,
     pub tx_packet_slots: u32,
     pub rx_packet_slots: u32,
@@ -102,13 +123,23 @@ pub struct NetRegionLayout {
 
 impl NetRegionLayout {
     pub const fn new(memory_size: u64, packet_lane_count: u16) -> Self {
+        Self::new_with_packet_buf_size(memory_size, packet_lane_count, NET_PACKET_BUF_SIZE as u32)
+    }
+
+    pub const fn new_with_packet_buf_size(
+        memory_size: u64,
+        packet_lane_count: u16,
+        packet_buf_size: u32,
+    ) -> Self {
         let packet_lane_count = packet_lane_count_for_layout(packet_lane_count) as u16;
-        let size = net_region_size_for_lanes(packet_lane_count);
+        let packet_buf_size = normalize_packet_buf_size(packet_buf_size);
+        let size = net_region_size_for_lanes_and_buf_size(packet_lane_count, packet_buf_size);
         let base = memory_size.saturating_sub(size);
         Self {
             base,
             size,
             packet_lane_count,
+            packet_buf_size,
             packet_slot_count: packet_slot_count_for_lanes(packet_lane_count),
             tx_packet_slots: packet_tx_slots_for_lanes(packet_lane_count),
             rx_packet_slots: packet_rx_slots_for_lanes(packet_lane_count),
@@ -117,14 +148,45 @@ impl NetRegionLayout {
 }
 
 #[inline]
+pub const fn normalize_packet_buf_size(packet_buf_size: u32) -> u32 {
+    let min = NET_PACKET_BUF_SIZE as u32;
+    let max = NET_PACKET_MAX_BUF_SIZE as u32;
+    let clamped = if packet_buf_size < min {
+        min
+    } else if packet_buf_size > max {
+        max
+    } else {
+        packet_buf_size
+    };
+    align_up(clamped as u64, NET_PACKET_BUF_ALIGN) as u32
+}
+
+#[inline]
+pub const fn packet_buf_size_for_mtu(mtu: u16) -> u32 {
+    let mtu = if mtu > NET_PACKET_MAX_MTU {
+        NET_PACKET_MAX_MTU
+    } else {
+        mtu
+    };
+    normalize_packet_buf_size(mtu as u32 + NET_ETH_HEADER_LEN as u32)
+}
+
+#[inline]
 pub const fn net_region_size_for_lanes(packet_lane_count: u16) -> u64 {
+    net_region_size_for_lanes_and_buf_size(packet_lane_count, NET_PACKET_BUF_SIZE as u32)
+}
+
+#[inline]
+pub const fn net_region_size_for_lanes_and_buf_size(
+    packet_lane_count: u16,
+    packet_buf_size: u32,
+) -> u64 {
+    let packet_buf_size = normalize_packet_buf_size(packet_buf_size);
     let packet_bytes =
-        packet_slot_count_for_lanes(packet_lane_count) as u64 * NET_PACKET_BUF_SIZE as u64;
+        packet_slot_count_for_lanes(packet_lane_count) as u64 * packet_buf_size as u64;
     let size = align_up(NET_PACKET_ARENA_OFFSET + packet_bytes, NET_REGION_MIN_SIZE);
     if size < NET_REGION_MIN_SIZE {
         NET_REGION_MIN_SIZE
-    } else if size > NET_REGION_MAX_SIZE {
-        NET_REGION_MAX_SIZE
     } else {
         size
     }
@@ -133,6 +195,15 @@ pub const fn net_region_size_for_lanes(packet_lane_count: u16) -> u64 {
 #[inline]
 pub const fn net_region_layout(memory_size: u64, packet_lane_count: u16) -> NetRegionLayout {
     NetRegionLayout::new(memory_size, packet_lane_count)
+}
+
+#[inline]
+pub const fn net_region_layout_with_packet_buf_size(
+    memory_size: u64,
+    packet_lane_count: u16,
+    packet_buf_size: u32,
+) -> NetRegionLayout {
+    NetRegionLayout::new_with_packet_buf_size(memory_size, packet_lane_count, packet_buf_size)
 }
 
 // ── I/O ports ────────────────────────────────────────────────────────────
@@ -253,7 +324,12 @@ pub struct NetRegionHeader {
 }
 
 impl NetRegionHeader {
-    pub const fn new_with_mode_and_packet_lanes(mode: NetMode, packet_lane_count: u16) -> Self {
+    pub const fn new_with_mode_lanes_and_packet_buf_size(
+        mode: NetMode,
+        packet_lane_count: u16,
+        packet_buf_size: u32,
+    ) -> Self {
+        let packet_buf_size = normalize_packet_buf_size(packet_buf_size);
         let packet_lane_count = if packet_lane_count == 0 {
             1
         } else if packet_lane_count as u32 > NET_PACKET_MAX_LANES {
@@ -280,7 +356,7 @@ impl NetRegionHeader {
             rx_queue_offset: NET_RX_QUEUE_OFFSET as u32,
             conn_table_offset: NET_CONN_TABLE_OFFSET as u32,
             packet_arena_offset: NET_PACKET_ARENA_OFFSET as u32,
-            packet_buf_size: NET_PACKET_BUF_SIZE as u32,
+            packet_buf_size,
             packet_slot_count: tx_packet_slots + rx_packet_slots,
             tx_packet_slots,
             rx_packet_slots,
@@ -291,6 +367,14 @@ impl NetRegionHeader {
             packet_lane_entry_size: core::mem::size_of::<NetPacketLane>() as u32,
             _reserved1: [0u8; 52],
         }
+    }
+
+    pub const fn new_with_mode_and_packet_lanes(mode: NetMode, packet_lane_count: u16) -> Self {
+        Self::new_with_mode_lanes_and_packet_buf_size(
+            mode,
+            packet_lane_count,
+            NET_PACKET_BUF_SIZE as u32,
+        )
     }
 
     pub const fn new_with_mode(mode: NetMode) -> Self {
@@ -1390,6 +1474,22 @@ mod tests {
     }
 
     #[test]
+    fn test_packet_region_header_uses_dynamic_packet_buf_size() {
+        let jumbo_buf_size = packet_buf_size_for_mtu(9000);
+        assert!(jumbo_buf_size as usize > NET_PACKET_BUF_SIZE);
+        assert_eq!(jumbo_buf_size % NET_PACKET_BUF_ALIGN as u32, 0);
+
+        let header = NetRegionHeader::new_with_mode_lanes_and_packet_buf_size(
+            NetMode::Packet,
+            2,
+            jumbo_buf_size,
+        );
+        assert_eq!(header.packet_lane_count, 2);
+        assert_eq!(header.packet_buf_size, jumbo_buf_size);
+        assert_eq!(header.packet_slot_count, packet_slot_count_for_lanes(2));
+    }
+
+    #[test]
     fn test_device_status_defaults_to_empty_counters() {
         let status = NetDeviceStatus::new(NetDeviceState::LinkUp, NET_DEFAULT_MTU);
         assert_eq!(status.abi_version, NET_ABI_VERSION);
@@ -1515,20 +1615,42 @@ mod tests {
 
     #[test]
     fn test_dynamic_net_region_size_tracks_packet_lanes() {
+        let four_lane_normal_size = 0x0040_0000;
+
         assert_eq!(net_region_size_for_lanes(1), NET_REGION_MIN_SIZE);
-        assert_eq!(net_region_size_for_lanes(4), NET_REGION_MIN_SIZE);
-        assert_eq!(net_region_size_for_lanes(6), NET_REGION_MIN_SIZE);
+        assert_eq!(net_region_size_for_lanes(4), four_lane_normal_size);
+        assert_eq!(net_region_size_for_lanes(6), four_lane_normal_size);
         assert_eq!(net_region_size_for_lanes(64), NET_REGION_MAX_SIZE);
 
         let layout = net_region_layout(crate::layout::DEFAULT_VM_MEMORY_SIZE, 6);
-        assert_eq!(layout.size, NET_REGION_MIN_SIZE);
+        assert_eq!(layout.size, four_lane_normal_size);
         assert_eq!(
             layout.base,
-            crate::layout::DEFAULT_VM_MEMORY_SIZE - NET_REGION_MIN_SIZE
+            crate::layout::DEFAULT_VM_MEMORY_SIZE - four_lane_normal_size
         );
         assert_eq!(layout.packet_lane_count, 6);
+        assert_eq!(layout.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
         assert_eq!(layout.tx_packet_slots, 6 * NET_PACKET_LANE_RING_LEN);
         assert_eq!(layout.rx_packet_slots, 6 * NET_PACKET_LANE_RING_LEN);
+    }
+
+    #[test]
+    fn test_dynamic_net_region_size_tracks_packet_buf_size() {
+        let jumbo_buf_size = packet_buf_size_for_mtu(9000);
+        let normal = net_region_size_for_lanes_and_buf_size(4, NET_PACKET_BUF_SIZE as u32);
+        let jumbo = net_region_size_for_lanes_and_buf_size(4, jumbo_buf_size);
+
+        assert_eq!(normal, net_region_size_for_lanes(4));
+        assert!(jumbo > normal);
+
+        let layout = net_region_layout_with_packet_buf_size(
+            crate::layout::DEFAULT_VM_MEMORY_SIZE,
+            4,
+            jumbo_buf_size,
+        );
+        assert_eq!(layout.packet_buf_size, jumbo_buf_size);
+        assert_eq!(layout.size, jumbo);
+        assert_eq!(layout.base, crate::layout::DEFAULT_VM_MEMORY_SIZE - jumbo);
     }
 
     #[test]

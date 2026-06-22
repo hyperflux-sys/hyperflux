@@ -15,13 +15,13 @@ use tracing::{debug, info, warn};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT,
     NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET,
-    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_BUF_SIZE, NET_PACKET_MAX_LANES,
-    NET_REGION_HEADER_OFFSET, NET_RX_QUEUE_OFFSET, NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET,
-    NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState,
-    NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
-    NetError as GuestNetError, NetMode, NetPacketDesc, NetPacketLane, NetQueueHeader,
-    NetRegionHeader, NetRegionLayout, NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST,
-    net_region_layout, packet_default_lane_count,
+    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_MAX_LANES, NET_REGION_HEADER_OFFSET,
+    NET_RX_QUEUE_OFFSET, NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand,
+    NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig,
+    NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode,
+    NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader, NetRegionLayout,
+    NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST, net_region_layout_with_packet_buf_size,
+    packet_default_lane_count,
 };
 #[cfg(feature = "guest-pte-diag")]
 use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PML4_ADDR, PTE_ADDR_MASK};
@@ -604,7 +604,11 @@ impl NetBackend {
         } else {
             1
         };
-        let net_layout = net_region_layout(guest_mem_size, packet_lane_count as u16);
+        let net_layout = net_region_layout_with_packet_buf_size(
+            guest_mem_size,
+            packet_lane_count as u16,
+            device_config.packet_buf_size(),
+        );
         let enabled = net_layout.size <= guest_mem_size
             && net_layout.base.saturating_add(net_layout.size) <= guest_mem_size;
         let backend = Self {
@@ -777,6 +781,10 @@ impl NetBackend {
         self.net_layout.packet_lane_count.max(1) as usize
     }
 
+    pub fn packet_buf_size(&self) -> usize {
+        self.net_layout.packet_buf_size as usize
+    }
+
     pub fn net_region_layout(&self) -> NetRegionLayout {
         self.net_layout
     }
@@ -835,7 +843,11 @@ impl NetBackend {
         unsafe {
             ptr::write_volatile(
                 self.region_header(),
-                NetRegionHeader::new_with_mode_and_packet_lanes(mode, packet_lane_count as u16),
+                NetRegionHeader::new_with_mode_lanes_and_packet_buf_size(
+                    mode,
+                    packet_lane_count as u16,
+                    self.net_layout.packet_buf_size,
+                ),
             );
             ptr::write_volatile(self.device_config_ptr(), self.shared_device_config());
             ptr::write_volatile(
@@ -846,7 +858,7 @@ impl NetBackend {
                         VmNetMode::HostSocket => NetDeviceState::Ready,
                         VmNetMode::Packet => NetDeviceState::LinkUp,
                     },
-                    self.device_config.mtu,
+                    self.device_config.effective_mtu(),
                 ),
             );
             ptr::write_volatile(self.wake_interest_ptr(), NetWakeInterest::new());
@@ -883,7 +895,7 @@ impl NetBackend {
                 self.device_config.ipv4,
                 self.device_config.netmask,
                 self.device_config.gateway,
-                self.device_config.mtu,
+                self.device_config.effective_mtu(),
             ),
         }
     }
@@ -1153,7 +1165,7 @@ impl NetBackend {
                 unsafe { ptr::read_volatile(self.packet_lane_tx_packet_desc_slot(meta, tail)) };
             let len = desc.len as usize;
             if !Self::packet_lane_buf_idx_is_valid(meta, desc.buf_idx, true)
-                || len > NET_PACKET_BUF_SIZE
+                || len > self.packet_buf_size()
             {
                 stats.invalid_desc = stats.invalid_desc.saturating_add(1);
                 stats.drops = stats.drops.saturating_add(1);
@@ -1368,7 +1380,7 @@ impl NetBackend {
                 let len = desc.len as usize;
                 if !Self::packet_lane_buf_idx_is_valid(meta, desc.buf_idx, true)
                     || len == 0
-                    || len > NET_PACKET_BUF_SIZE
+                    || len > self.packet_buf_size()
                 {
                     all_deferrable = false;
                     break;
@@ -1447,7 +1459,7 @@ impl NetBackend {
         }
 
         for frame in frames {
-            if frame.len() > NET_PACKET_BUF_SIZE {
+            if frame.len() > self.packet_buf_size() {
                 stats.dropped_frames = stats.dropped_frames.saturating_add(1);
                 stats.dropped_bytes = stats.dropped_bytes.saturating_add(frame.len() as u64);
                 rx_truncated = rx_truncated.saturating_add(1);
@@ -1660,7 +1672,7 @@ impl NetBackend {
             }
 
             let buf_idx = self.rx_packet_base_idx() + head;
-            let copy_len = packet.data.len().min(NET_PACKET_BUF_SIZE);
+            let copy_len = packet.data.len().min(self.packet_buf_size());
             unsafe {
                 if copy_len > 0 {
                     ptr::copy_nonoverlapping(
@@ -2063,7 +2075,7 @@ impl NetBackend {
 
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             let desc = unsafe { ptr::read_volatile(self.tx_desc_slot(tail)) };
-            let len = (desc.len as usize).min(NET_PACKET_BUF_SIZE);
+            let len = (desc.len as usize).min(self.packet_buf_size());
 
             if desc.flags & PKT_FLAG_FIN != 0 {
                 // If the peer still has data queued in pending_write, we
@@ -2351,7 +2363,7 @@ impl NetBackend {
 
         loop {
             self.flush_pending_rx();
-            let mut buf = [0u8; NET_PACKET_BUF_SIZE];
+            let mut buf = vec![0u8; self.packet_buf_size()];
             let read_result = {
                 let Some(connection) = self.connections.get_mut(&conn_id) else {
                     return delivered;
@@ -2538,6 +2550,13 @@ mod tests {
 
     fn packet_net_config() -> VmNetConfig {
         VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2])
+    }
+
+    fn jumbo_packet_net_config() -> VmNetConfig {
+        let mut config = packet_net_config();
+        config.mtu = 9000;
+        config.jumbo_frame = crate::vm::VmNetJumboFrame::Enabled;
+        config
     }
 
     fn host_socket_net_config() -> VmNetConfig {
@@ -2974,6 +2993,55 @@ mod tests {
         assert_eq!(status.rx_packets, 2);
         assert_eq!(status.rx_bytes, (first.len() + second.len()) as u64);
         assert_eq!(status.rx_ring_high_water, 2);
+    }
+
+    #[test]
+    fn test_packet_backend_accepts_jumbo_packet_slots() {
+        let mut mem = AlignedMem::new();
+        let mut backend = NetBackend::new_with_config(
+            mem.as_mut_ptr(),
+            mem.len() as u64,
+            jumbo_packet_net_config(),
+        );
+        let header = unsafe { ptr::read_volatile(backend.region_header()) };
+        let expected_buf_size = hyperflux_common::packet_buf_size_for_mtu(9000);
+        assert_eq!(backend.packet_buf_size(), expected_buf_size as usize);
+        assert_eq!(header.packet_buf_size, expected_buf_size);
+        assert!(header.packet_buf_size as usize > NET_PACKET_BUF_SIZE);
+
+        let payload = vec![0x5au8; NET_PACKET_BUF_SIZE + 512];
+        assert!(backend.push_packet_rx(&payload));
+        let lane = packet_lane(&backend, 0);
+        let rx_desc =
+            unsafe { ptr::read_volatile(backend.packet_lane_rx_packet_desc_slot(lane, 0)) };
+        assert_eq!(rx_desc.len as usize, payload.len());
+        let rx_data = unsafe {
+            std::slice::from_raw_parts(backend.packet_buf(rx_desc.buf_idx), rx_desc.len as usize)
+        };
+        assert_eq!(rx_data, payload.as_slice());
+
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
+        let tx_payload = vec![0xa5u8; NET_PACKET_BUF_SIZE + 256];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                tx_payload.as_ptr(),
+                backend.packet_buf(lane.tx_packet_base_idx),
+                tx_payload.len(),
+            );
+            ptr::write_volatile(
+                backend.packet_lane_tx_packet_desc_slot(lane, 0),
+                NetPacketDesc {
+                    buf_idx: lane.tx_packet_base_idx,
+                    len: tx_payload.len() as u16,
+                    ..NetPacketDesc::empty()
+                },
+            );
+            ptr::write_volatile(&mut (*tx_ring).head, 1);
+        }
+
+        let frames = backend.drain_packet_tx(8);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, tx_payload);
     }
 
     #[test]

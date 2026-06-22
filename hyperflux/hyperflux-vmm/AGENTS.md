@@ -101,7 +101,7 @@ Passive shared-memory network backend for FluxOS VMs plus host reactor utilities
 - `handles_port(port)` / `handle_io_out(port, data)` - Handle guest doorbell/control kicks
 - `active_connections()` - Count active host TCP streams
 
-The shared ABI is queue-group based: command ring, completion ring, legacy TX/RX descriptor rings, connection table, and fixed packet arena. Packet VMs are registered with Fluxion's packet service instead of binding guest-requested host ports. The VMM seeds Packet `NetRegionHeader`, `NetDeviceConfig`, status, wake/profile blocks, and Packet lane rings before guest entry; FluxOS validates those host-published blocks when the BootInfo proof bit is present. The host-owned socket proxy remains deprecated legacy code and is not an experiment path.
+The shared ABI is queue-group based: command ring, completion ring, legacy TX/RX descriptor rings, connection table, and Packet arena. Packet arena slots are per-VM: normal MTU keeps 2 KiB slots, while jumbo MTU derives a larger aligned `packet_buf_size` from the effective MTU. Packet VMs are registered with Fluxion's packet service instead of binding guest-requested host ports. `VmNetConfig.mtu` is the workload request; `VmNetConfig.jumbo_frame` (`auto`, `enabled`, `disabled`) is the per-VM infrastructure policy, and `disabled` clamps the effective MTU to 1500 before layout/header/status publication. The VMM seeds Packet `NetRegionHeader`, `NetDeviceConfig`, status, wake/profile blocks, and Packet lane rings before guest entry; FluxOS validates those host-published blocks when the BootInfo proof bit is present. The host-owned socket proxy remains deprecated legacy code and is not an experiment path.
 
 ### VCpu (vcpu.rs)
 Individual vCPU wrapper.

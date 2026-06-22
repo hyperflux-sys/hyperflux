@@ -6,7 +6,9 @@ use alloc::sync::Arc;
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
-use hyperflux_common::{NET_PACKET_BUF_SIZE, NetError};
+#[cfg(test)]
+use hyperflux_common::NET_PACKET_BUF_SIZE;
+use hyperflux_common::{NET_PACKET_MAX_BUF_SIZE, NetError};
 
 use crate::sync::SpinLock;
 
@@ -31,7 +33,6 @@ const TCP_ACK: u16 = 0x10;
 const TCP_MSS_OPTION_LEN: usize = 4;
 const TCP_WSCALE_OPTION_LEN: usize = 4;
 const TCP_MIN_MSS: usize = 88;
-const TCP_DEFAULT_MSS: usize = 1460;
 const TCP_RECV_WINDOW: usize = 128 * 1024;
 const TCP_MAX_RX_QUEUED: usize = 256 * 1024;
 const TCP_MAX_TX_INFLIGHT: usize = 128 * 1024;
@@ -55,6 +56,7 @@ pub(crate) struct StackConfig {
     pub(crate) netmask: u32,
     pub(crate) gateway: u32,
     pub(crate) mtu: u16,
+    pub(crate) packet_buf_size: usize,
     pub(crate) shard_id: usize,
 }
 
@@ -245,13 +247,13 @@ struct RxChunk {
 
 #[derive(Debug)]
 struct Mbuf {
-    bytes: Box<[u8; NET_PACKET_BUF_SIZE]>,
+    bytes: Box<[u8; NET_PACKET_MAX_BUF_SIZE]>,
 }
 
 impl Mbuf {
     fn new() -> Self {
         Self {
-            bytes: Box::new([0u8; NET_PACKET_BUF_SIZE]),
+            bytes: Box::new([0u8; NET_PACKET_MAX_BUF_SIZE]),
         }
     }
 }
@@ -1285,33 +1287,35 @@ impl FluxTcpStack {
             let local_port = conn.local_port;
             let remote_port = conn.remote_port;
             let ack = conn.rcv_nxt;
+            let state = conn.state;
             for segment in conn.unacked.iter_mut() {
                 if now_us.saturating_sub(segment.last_sent_us) >= TCP_RETRANSMIT_US {
                     segment.last_sent_us = now_us;
                     if let Some(item) = self.retransmit_payload(segment, snd_una) {
+                        let flags = retransmit_segment_flags(state, ack, item.flags);
                         crate::net::profile_tcp_retransmit_timer(
                             local_port,
                             remote_port,
                             item.seq,
                             ack,
-                            item.flags | TCP_ACK,
+                            flags,
                             item.payload.as_ref().map_or(0, |payload| payload.len()),
                         );
-                        retransmit.push(item);
+                        retransmit.push((item, flags));
                     }
                 }
             }
-            for item in retransmit {
+            for (item, flags) in retransmit {
                 if let Some(payload) = item.payload {
                     self.queue_tcp_frame_owned_payload(
                         &conn,
                         item.seq,
                         conn.rcv_nxt,
-                        item.flags | TCP_ACK,
+                        flags,
                         payload,
                     );
                 } else {
-                    self.queue_tcp_frame(&conn, item.seq, conn.rcv_nxt, item.flags | TCP_ACK, &[]);
+                    self.queue_tcp_frame(&conn, item.seq, conn.rcv_nxt, flags, &[]);
                 }
                 note_ack_advertised(&mut conn);
                 made_progress = true;
@@ -2005,22 +2009,17 @@ impl FluxTcpStack {
                     self.retransmit_payload(segment, conn.snd_una)
                 });
                 if let Some(item) = retransmit {
+                    let flags = retransmit_segment_flags(conn.state, conn.rcv_nxt, item.flags);
                     if let Some(payload) = item.payload {
                         self.queue_tcp_frame_owned_payload(
                             conn,
                             item.seq,
                             conn.rcv_nxt,
-                            item.flags | TCP_ACK,
+                            flags,
                             payload,
                         );
                     } else {
-                        self.queue_tcp_frame(
-                            conn,
-                            item.seq,
-                            conn.rcv_nxt,
-                            item.flags | TCP_ACK,
-                            &[],
-                        );
+                        self.queue_tcp_frame(conn, item.seq, conn.rcv_nxt, flags, &[]);
                     }
                     note_ack_advertised(conn);
                 }
@@ -2049,11 +2048,13 @@ impl FluxTcpStack {
     fn default_mss(&self) -> usize {
         (self.config.mtu as usize)
             .saturating_sub(IPV4_HEADER_LEN + TCP_HEADER_LEN)
-            .clamp(536, TCP_DEFAULT_MSS)
+            .clamp(TCP_MIN_MSS, self.max_tcp_payload())
     }
 
     fn max_tcp_payload(&self) -> usize {
-        NET_PACKET_BUF_SIZE.saturating_sub(ETH_HEADER_LEN + IPV4_HEADER_LEN + TCP_HEADER_LEN)
+        self.config
+            .packet_buf_size
+            .saturating_sub(ETH_HEADER_LEN + IPV4_HEADER_LEN + TCP_HEADER_LEN)
     }
 
     fn alloc_mbuf(&self) -> Arc<Mbuf> {
@@ -2072,7 +2073,7 @@ impl FluxTcpStack {
     }
 
     fn copy_mbuf_payload(&self, data: &[u8]) -> MbufPayload {
-        debug_assert!(data.len() <= NET_PACKET_BUF_SIZE);
+        debug_assert!(data.len() <= NET_PACKET_MAX_BUF_SIZE);
         let mut mbuf = self.alloc_mbuf();
         let unique = Arc::get_mut(&mut mbuf).expect("pooled mbuf must be uniquely owned");
         unique.bytes[..data.len()].copy_from_slice(data);
@@ -2161,7 +2162,7 @@ impl FluxTcpStack {
 
     #[cfg(test)]
     fn pop_pending_tx_frame_for_test_inner(&self) -> Option<Vec<u8>> {
-        let mut frame = vec![0u8; NET_PACKET_BUF_SIZE];
+        let mut frame = vec![0u8; self.config.packet_buf_size];
         let pending = self.tx.lock().pending_tx.pop_front()?;
         let len = self.write_pending_frame(&pending, &mut frame)?;
         self.recycle_pending_frame(pending);
@@ -2270,7 +2271,7 @@ fn write_tcp_frame(
     let tcp_len = TCP_HEADER_LEN + options + payload.len();
     let ip_len = IPV4_HEADER_LEN + tcp_len;
     let frame_len = ETH_HEADER_LEN + ip_len;
-    if frame_len > NET_PACKET_BUF_SIZE || out.len() < frame_len {
+    if out.len() < frame_len {
         return None;
     }
     let frame = &mut out[..frame_len];
@@ -2359,6 +2360,17 @@ fn write_arp_frame(
 
 fn tcp_segment_len(flags: u16, payload_len: usize) -> usize {
     payload_len + usize::from(flags & TCP_SYN != 0) + usize::from(flags & TCP_FIN != 0)
+}
+
+fn retransmit_segment_flags(state: TcpState, rcv_nxt: u32, flags: u16) -> u16 {
+    if flags & TCP_ACK != 0 {
+        return flags;
+    }
+    if matches!(state, TcpState::SynSent) && rcv_nxt == 0 {
+        flags
+    } else {
+        flags | TCP_ACK
+    }
 }
 
 fn pending_payload_slice(payload: &PendingPayload) -> &[u8] {
@@ -2811,8 +2823,24 @@ mod tests {
             netmask: 0xffff_ff00,
             gateway: 0,
             mtu: 1500,
+            packet_buf_size: NET_PACKET_BUF_SIZE,
             shard_id: 0,
         }
+    }
+
+    fn jumbo_config() -> StackConfig {
+        StackConfig {
+            mtu: 9000,
+            packet_buf_size: hyperflux_common::packet_buf_size_for_mtu(9000) as usize,
+            ..config()
+        }
+    }
+
+    #[test]
+    fn test_default_mss_tracks_jumbo_mtu() {
+        let stack = FluxTcpStack::new(jumbo_config());
+        assert_eq!(stack.default_mss(), 8960);
+        assert!(stack.max_tcp_payload() >= stack.default_mss());
     }
 
     fn tcp_test_frame(seq: u32, ack: u32, flags: u16, payload: &[u8], mss: Option<u16>) -> Vec<u8> {
@@ -3321,7 +3349,45 @@ mod tests {
             .pop_pending_tx_frame_for_test()
             .expect("SYN emitted after ARP");
         let syn_view = parse_tcp_packet(&syn).expect("parse SYN");
-        assert_eq!(syn_view.tcp.flags & TCP_SYN, TCP_SYN);
+        assert_eq!(syn_view.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+    }
+
+    #[test]
+    fn active_connect_retransmits_plain_syn_before_synack() {
+        let stack = FluxTcpStack::new(config());
+        let conn = stack
+            .connect(REMOTE_IP, CLIENT_PORT, SERVER_PORT, 10)
+            .unwrap();
+        let _arp = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("ARP request emitted");
+        assert!(stack.process_frame(&arp_reply(), 20));
+        let syn = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("SYN emitted after ARP");
+        let syn_view = parse_tcp_packet(&syn).expect("parse SYN");
+        assert_eq!(syn_view.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+        assert_eq!(syn_view.tcp.ack, 0);
+        assert_eq!(syn_view.tcp.dst_port, CLIENT_PORT);
+
+        assert!(stack.poll_timers(20 + TCP_RETRANSMIT_US));
+        let retransmit = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("SYN retransmit emitted");
+        let retransmit_view = parse_tcp_packet(&retransmit).expect("parse SYN retransmit");
+        assert_eq!(retransmit_view.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+        assert_eq!(retransmit_view.tcp.seq, syn_view.tcp.seq);
+        assert_eq!(retransmit_view.tcp.ack, 0);
+
+        let syn_ack = tcp_test_frame(
+            CLIENT_ISN,
+            syn_view.tcp.seq.wrapping_add(1),
+            TCP_SYN | TCP_ACK,
+            &[],
+            Some(1460),
+        );
+        assert!(stack.process_frame(&syn_ack, 20 + TCP_RETRANSMIT_US + 1));
+        assert_eq!(conn_state(&stack, conn), TcpState::Established);
     }
 
     #[test]

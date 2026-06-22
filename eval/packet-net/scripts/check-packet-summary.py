@@ -16,8 +16,16 @@ HARD_ZERO_PACKET_KEYS = (
     "guest_rx_dispatch_frames",
     "guest_rx_dispatch_drops",
 )
-HARD_ZERO_DPDK_KEYS = ("tx_partial_bursts", "tx_unsent_frames")
+HARD_ZERO_DPDK_KEYS = (
+    "tx_partial_bursts",
+    "tx_unsent_frames",
+    "eth_rx_missed",
+    "eth_rx_errors",
+    "eth_rx_nombuf",
+    "eth_tx_errors",
+)
 DEFAULT_FORBIDDEN_CLASSIFICATIONS = ("network-limited",)
+NORMAL_MTU = 1500
 
 
 def stats_from_number(value: float) -> dict[str, float]:
@@ -103,6 +111,58 @@ def bottleneck_classification(summary: dict[str, Any]) -> str | None:
     return None
 
 
+def packet_vm_snapshots(summary: dict[str, Any], mode: str | None, prefix: str = "summary") -> list[tuple[str, dict[str, Any]]]:
+    snapshots: list[tuple[str, dict[str, Any]]] = []
+    for idx, row in enumerate(summary.get("phase_deltas", [])):
+        if not isinstance(row, dict) or not mode_matches(row.get("mode"), mode):
+            continue
+        delta = row.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        packet_service = delta.get("packet_service")
+        if not isinstance(packet_service, dict):
+            continue
+        packet_vms = packet_service.get("packet_vms_after")
+        if not isinstance(packet_vms, list):
+            continue
+        for vm in packet_vms:
+            if isinstance(vm, dict):
+                snapshots.append((f"{prefix}.phase_deltas[{idx}]", vm))
+
+    for idx, run in enumerate(summary.get("runs", [])):
+        if not isinstance(run, dict):
+            continue
+        nested = run.get("summary")
+        if isinstance(nested, dict):
+            snapshots.extend(packet_vm_snapshots(nested, mode, f"{prefix}.runs[{idx}].summary"))
+    return snapshots
+
+
+def dpdk_backend_snapshots(summary: dict[str, Any], mode: str | None, prefix: str = "summary") -> list[tuple[str, dict[str, Any]]]:
+    snapshots: list[tuple[str, dict[str, Any]]] = []
+    for idx, backend in enumerate(summary.get("dpdk_backends", [])):
+        if isinstance(backend, dict) and mode_matches(backend.get("mode"), mode):
+            snapshots.append((f"{prefix}.dpdk_backends[{idx}]", backend))
+
+    for idx, run in enumerate(summary.get("runs", [])):
+        if not isinstance(run, dict):
+            continue
+        nested = run.get("summary")
+        if isinstance(nested, dict):
+            snapshots.extend(dpdk_backend_snapshots(nested, mode, f"{prefix}.runs[{idx}].summary"))
+    return snapshots
+
+
+def optional_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
 def write_gate_summary(path: Path, result: dict[str, Any]) -> None:
     out_json = path.with_name(path.stem + "-packet-gate.json")
     out_md = path.with_name(path.stem + "-packet-gate.md")
@@ -140,6 +200,23 @@ def main() -> int:
     parser.add_argument("--max-tx-full-p50", type=float, default=0.0)
     parser.add_argument("--max-tx-full-max", type=float, default=0.0)
     parser.add_argument("--max-dpdk-tx-full-max", type=float, default=float("inf"))
+    parser.add_argument(
+        "--require-normal-mtu",
+        action="store_true",
+        help="fail if matching Packet VM snapshots report jumbo enabled or effective MTU above 1500",
+    )
+    parser.add_argument(
+        "--require-packet-mtu",
+        type=int,
+        default=None,
+        help="fail if matching Packet VM snapshots do not report this effective/status MTU",
+    )
+    parser.add_argument(
+        "--require-dpdk-mtu",
+        type=int,
+        default=None,
+        help="fail if matching DPDK backend snapshots do not report this MTU/max_mtu",
+    )
     parser.add_argument(
         "--forbid-classification",
         action="append",
@@ -202,6 +279,97 @@ def main() -> int:
             f"exceeds {args.max_dpdk_tx_full_max:.0f}"
         )
 
+    packet_vm_checks = []
+    dpdk_backend_checks = []
+    required_packet_mtu = args.require_packet_mtu
+    required_dpdk_mtu = args.require_dpdk_mtu
+    if args.require_normal_mtu:
+        if required_packet_mtu not in (None, NORMAL_MTU):
+            failures.append(
+                f"--require-normal-mtu conflicts with --require-packet-mtu={required_packet_mtu}"
+            )
+        if required_dpdk_mtu not in (None, NORMAL_MTU):
+            failures.append(f"--require-normal-mtu conflicts with --require-dpdk-mtu={required_dpdk_mtu}")
+        required_packet_mtu = NORMAL_MTU
+        required_dpdk_mtu = NORMAL_MTU
+
+    if required_packet_mtu is not None:
+        snapshots = packet_vm_snapshots(summary, args.mode)
+        if not snapshots:
+            failures.append("summary has no matching Packet VM snapshots for MTU validation")
+        for location, vm in snapshots:
+            vm_id = vm.get("vm_id", "unknown")
+            effective_mtu = optional_int(vm.get("effective_mtu"))
+            status_mtu = optional_int(vm.get("mtu"))
+            jumbo_enabled = vm.get("jumbo_enabled")
+            packet_vm_checks.append(
+                {
+                    "location": location,
+                    "vm_id": vm_id,
+                    "effective_mtu": effective_mtu,
+                    "mtu": status_mtu,
+                    "jumbo_enabled": jumbo_enabled,
+                }
+            )
+            expected_jumbo = required_packet_mtu > NORMAL_MTU
+            if jumbo_enabled is not expected_jumbo:
+                failures.append(
+                    f"{location} VM {vm_id} jumbo_enabled={jumbo_enabled!r}; expected {expected_jumbo}"
+                )
+            if effective_mtu is None:
+                failures.append(f"{location} VM {vm_id} is missing numeric effective_mtu evidence")
+            elif effective_mtu != required_packet_mtu:
+                failures.append(
+                    f"{location} VM {vm_id} effective_mtu {effective_mtu} is not {required_packet_mtu}"
+                )
+            if status_mtu is None:
+                failures.append(f"{location} VM {vm_id} is missing numeric mtu evidence")
+            elif status_mtu != required_packet_mtu:
+                failures.append(f"{location} VM {vm_id} mtu {status_mtu} is not {required_packet_mtu}")
+
+    if required_dpdk_mtu is not None:
+        dpdk_snapshots = dpdk_backend_snapshots(summary, args.mode)
+        if not dpdk_snapshots:
+            failures.append("summary has no matching DPDK backend snapshots for MTU validation")
+        for location, backend in dpdk_snapshots:
+            backend_kind = backend.get("backend", "unknown")
+            mtu = optional_int(backend.get("mtu"))
+            max_mtu = optional_int(backend.get("max_mtu"))
+            frame_capacity = optional_int(backend.get("frame_capacity"))
+            rx_queues = optional_int(backend.get("rx_queues"))
+            tx_queues = optional_int(backend.get("tx_queues"))
+            dpdk_backend_checks.append(
+                {
+                    "location": location,
+                    "mode": backend.get("mode"),
+                    "backend": backend_kind,
+                    "driver_name": backend.get("driver_name"),
+                    "mtu": mtu,
+                    "max_mtu": max_mtu,
+                    "frame_capacity": frame_capacity,
+                    "rx_queues": rx_queues,
+                    "tx_queues": tx_queues,
+                }
+            )
+            if mtu != required_dpdk_mtu:
+                failures.append(f"{location} DPDK backend {backend_kind} mtu {mtu} is not {required_dpdk_mtu}")
+            if max_mtu != required_dpdk_mtu:
+                failures.append(
+                    f"{location} DPDK backend {backend_kind} max_mtu {max_mtu} is not {required_dpdk_mtu}"
+                )
+            expected_frame_capacity = required_dpdk_mtu + 14
+            if frame_capacity is None:
+                failures.append(f"{location} DPDK backend {backend_kind} is missing frame_capacity")
+            elif frame_capacity < expected_frame_capacity:
+                failures.append(
+                    f"{location} DPDK backend {backend_kind} frame_capacity {frame_capacity} "
+                    f"is below {expected_frame_capacity}"
+                )
+            if rx_queues != 1 or tx_queues != 1:
+                failures.append(
+                    f"{location} DPDK backend {backend_kind} rx_queues={rx_queues} tx_queues={tx_queues}; expected 1/1"
+                )
+
     throughput = throughput_rows(summary, args.mode)
     if not throughput:
         failures.append("summary has no matching throughput rows")
@@ -220,6 +388,8 @@ def main() -> int:
         "mode": args.mode,
         "bottleneck_classification": classification,
         "counters": counters,
+        "packet_vm_checks": packet_vm_checks,
+        "dpdk_backend_checks": dpdk_backend_checks,
         "throughput": throughput,
         "failures": failures,
     }

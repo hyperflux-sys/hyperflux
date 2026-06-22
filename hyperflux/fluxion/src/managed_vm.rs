@@ -2903,6 +2903,10 @@ mod tests {
         fn as_mut_ptr(&mut self) -> *mut u8 {
             self.ptr
         }
+
+        fn len(&self) -> usize {
+            self.layout.size()
+        }
     }
 
     impl Drop for AlignedMemory {
@@ -2911,6 +2915,10 @@ mod tests {
                 std::alloc::dealloc(self.ptr, self.layout);
             }
         }
+    }
+
+    fn packet_net_memory(packet_lanes: u16) -> AlignedMemory {
+        AlignedMemory::new(hyperflux_common::net_region_size_for_lanes(packet_lanes) as usize)
     }
 
     struct TestControlPlane {
@@ -3093,11 +3101,11 @@ mod tests {
             .handle_guest_status(0, ControlStatus::Yield)
             .expect("guest yields");
 
-        let mut net_memory = AlignedMemory::new(0x20_0000);
+        let mut net_memory = packet_net_memory(1);
         let net = Arc::new(std::sync::Mutex::new(
             NetBackend::new_with_config_and_vcpus(
                 net_memory.as_mut_ptr(),
-                0x20_0000,
+                net_memory.len() as u64,
                 VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2]),
                 1,
             ),
@@ -3152,11 +3160,11 @@ mod tests {
             .handle_guest_status(0, ControlStatus::Yield)
             .expect("guest yields");
 
-        let mut net_memory = AlignedMemory::new(0x20_0000);
+        let mut net_memory = packet_net_memory(1);
         let net = Arc::new(std::sync::Mutex::new(
             NetBackend::new_with_config_and_vcpus(
                 net_memory.as_mut_ptr(),
-                0x20_0000,
+                net_memory.len() as u64,
                 VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2]),
                 1,
             ),
@@ -3216,11 +3224,11 @@ mod tests {
             .handle_guest_status(2, ControlStatus::Running)
             .expect("active sibling observes activate command");
 
-        let mut net_memory = AlignedMemory::new(0x20_0000);
+        let mut net_memory = packet_net_memory(3);
         let net = Arc::new(std::sync::Mutex::new(
             NetBackend::new_with_config_and_vcpus(
                 net_memory.as_mut_ptr(),
-                0x20_0000,
+                net_memory.len() as u64,
                 VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2]),
                 3,
             ),
@@ -3261,11 +3269,11 @@ mod tests {
             .handle_guest_status(0, ControlStatus::Yield)
             .expect("vCPU yields");
 
-        let mut net_memory = AlignedMemory::new(0x20_0000);
+        let mut net_memory = packet_net_memory(2);
         let net = Arc::new(std::sync::Mutex::new(
             NetBackend::new_with_config_and_vcpus(
                 net_memory.as_mut_ptr(),
-                0x20_0000,
+                net_memory.len() as u64,
                 VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2]),
                 2,
             ),

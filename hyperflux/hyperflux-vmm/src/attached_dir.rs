@@ -135,6 +135,7 @@ pub struct AttachedDirState {
     file_handles: Mutex<Vec<Option<HostFile>>>,
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
+    guest_heap_end: u64,
 }
 
 // SAFETY: `guest_mem_base` points into memory owned by the parent `Vm` for the
@@ -154,6 +155,26 @@ impl AttachedDirState {
         guest_mem_base: *mut u8,
         guest_mem_size: u64,
     ) -> io::Result<Arc<Self>> {
+        Self::new_with_heap_end(
+            specs,
+            guest_mem_base,
+            guest_mem_size,
+            net_region_base(guest_mem_size),
+        )
+    }
+
+    pub fn new_with_heap_end(
+        specs: &[AttachedDirSpec],
+        guest_mem_base: *mut u8,
+        guest_mem_size: u64,
+        guest_heap_end: u64,
+    ) -> io::Result<Arc<Self>> {
+        if guest_heap_end > guest_mem_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "attached_dir heap end exceeds guest memory size",
+            ));
+        }
         let mut attachments = Vec::with_capacity(specs.len());
         for spec in specs {
             let dirfd = open_dirfd(&spec.host_path)?;
@@ -171,6 +192,7 @@ impl AttachedDirState {
             file_handles: Mutex::new(slots),
             guest_mem_base,
             guest_mem_size,
+            guest_heap_end,
         }))
     }
 
@@ -342,7 +364,7 @@ impl AttachedDirState {
         if len > MAX_CHUNK_SIZE as u64 {
             return make_response(AttachedDirError::InvalidArgument, 0, 0);
         }
-        if let Err(e) = validate_gpa(gpa, len, self.guest_mem_size) {
+        if let Err(e) = validate_gpa(gpa, len, self.guest_mem_size, self.guest_heap_end) {
             return make_response(e, 0, 0);
         }
 
@@ -359,8 +381,8 @@ impl AttachedDirState {
             }
         };
 
-        // SAFETY: `gpa..gpa+len` is inside the guest heap (verified above); it
-        // lies within `[0, guest_mem_size)` therefore `guest_mem_base.add(gpa)`
+        // SAFETY: `gpa..gpa+len` is inside the guest heap (verified above), and
+        // `guest_heap_end <= guest_mem_size`; therefore `guest_mem_base.add(gpa)`
         // is a valid mutable pointer into the per-VM mapping.
         let dst_ptr = unsafe { self.guest_mem_base.add(gpa as usize) };
         let ret = unsafe {
@@ -537,10 +559,18 @@ fn validate_path_bytes(bytes: &[u8]) -> Result<&str, AttachedDirError> {
 }
 
 /// GPA bounds check for OP_READ. Guest destination must lie entirely
-/// inside the heap region `[stack_pd_boundary, net_region_base)`.
-fn validate_gpa(gpa: u64, len: u64, memory_size: u64) -> Result<(), AttachedDirError> {
+/// inside the heap region `[stack_pd_boundary, guest_heap_end)`.
+fn validate_gpa(
+    gpa: u64,
+    len: u64,
+    memory_size: u64,
+    guest_heap_end: u64,
+) -> Result<(), AttachedDirError> {
     let heap_start = stack_pd_boundary(memory_size);
-    let heap_end = net_region_base(memory_size);
+    let heap_end = guest_heap_end;
+    if heap_end > memory_size || heap_end < heap_start {
+        return Err(AttachedDirError::InvalidGpa);
+    }
     if gpa < heap_start || gpa >= heap_end {
         return Err(AttachedDirError::InvalidGpa);
     }
@@ -694,38 +724,60 @@ mod tests {
 
     #[test]
     fn gpa_inside_heap_ok() {
-        let mem = 0x2000000;
+        let mem = 0x4000000;
         let heap_start = stack_pd_boundary(mem);
         let heap_end = net_region_base(mem);
-        assert!(validate_gpa(heap_start, 64, mem).is_ok());
-        assert!(validate_gpa(heap_end - 64, 64, mem).is_ok());
+        assert!(validate_gpa(heap_start, 64, mem, heap_end).is_ok());
+        assert!(validate_gpa(heap_end - 64, 64, mem, heap_end).is_ok());
     }
 
     #[test]
     fn gpa_below_heap_rejected() {
-        let mem = 0x2000000;
+        let mem = 0x4000000;
         let heap_start = stack_pd_boundary(mem);
+        let heap_end = net_region_base(mem);
         assert_eq!(
-            validate_gpa(heap_start - 1, 64, mem),
+            validate_gpa(heap_start - 1, 64, mem, heap_end),
             Err(AttachedDirError::InvalidGpa)
         );
     }
 
     #[test]
     fn gpa_past_heap_end_rejected() {
-        let mem = 0x2000000;
+        let mem = 0x4000000;
         let heap_end = net_region_base(mem);
         assert_eq!(
-            validate_gpa(heap_end - 32, 64, mem),
+            validate_gpa(heap_end - 32, 64, mem, heap_end),
+            Err(AttachedDirError::InvalidGpa)
+        );
+    }
+
+    #[test]
+    fn gpa_dynamic_heap_end_rejects_jumbo_net_tail_overlap() {
+        let mem = 0x2000_0000;
+        let legacy_heap_end = net_region_base(mem);
+        let jumbo_buf_size = hyperflux_common::packet_buf_size_for_mtu(9000);
+        let jumbo_net_size =
+            hyperflux_common::net_region_size_for_lanes_and_buf_size(32, jumbo_buf_size);
+        let dynamic_heap_end = mem - jumbo_net_size;
+
+        assert!(
+            dynamic_heap_end < legacy_heap_end,
+            "jumbo net tail should start before the legacy normal-MTU tail"
+        );
+        assert!(validate_gpa(dynamic_heap_end - 64, 64, mem, dynamic_heap_end).is_ok());
+        assert_eq!(
+            validate_gpa(dynamic_heap_end, 64, mem, dynamic_heap_end),
             Err(AttachedDirError::InvalidGpa)
         );
     }
 
     #[test]
     fn gpa_overflow_rejected() {
-        let mem = 0x2000000;
+        let mem = 0x4000000;
+        let heap_end = net_region_base(mem);
         assert_eq!(
-            validate_gpa(u64::MAX - 10, 100, mem),
+            validate_gpa(u64::MAX - 10, 100, mem, heap_end),
             Err(AttachedDirError::InvalidGpa)
         );
     }

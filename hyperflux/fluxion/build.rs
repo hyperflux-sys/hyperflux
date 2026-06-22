@@ -20,6 +20,7 @@ fn main() {
 
     let dpdk = pkg_config::Config::new()
         .cargo_metadata(false)
+        .statik(true)
         .probe("libdpdk")
         .unwrap_or_else(|err| {
             panic!(
@@ -28,7 +29,7 @@ fn main() {
             )
         });
 
-    emit_static_dpdk_link_args(&dpdk.link_paths);
+    emit_static_dpdk_link_args(&dpdk);
 
     let mut build = cc::Build::new();
     build.file("src/dpdk_shim.c").warnings(false);
@@ -41,8 +42,9 @@ fn main() {
     build.compile("hf_dpdk_shim");
 }
 
-fn emit_static_dpdk_link_args(link_paths: &[PathBuf]) {
-    let libdir = link_paths
+fn emit_static_dpdk_link_args(dpdk: &pkg_config::Library) {
+    let libdir = dpdk
+        .link_paths
         .iter()
         .find(|path| path.join("librte_eal.a").exists())
         .unwrap_or_else(|| {
@@ -51,20 +53,32 @@ fn emit_static_dpdk_link_args(link_paths: &[PathBuf]) {
             )
         });
 
-    for path in link_paths {
+    for path in &dpdk.link_paths {
         println!("cargo:rustc-link-search=native={}", path.display());
     }
 
     println!("cargo:rustc-link-arg=-Wl,--start-group");
     println!("cargo:rustc-link-arg=-Wl,--whole-archive");
+
+    let mut found_external_packet_driver = false;
     for archive in [
+        "librte_bus_pci.a",
         "librte_bus_vdev.a",
+        "librte_bus_auxiliary.a",
         "librte_mempool_ring.a",
+        "librte_common_mlx5.a",
         "librte_net_af_packet.a",
+        "librte_net_mlx5.a",
     ] {
-        println!(
-            "cargo:rustc-link-arg={}",
-            static_archive(libdir, archive).display()
+        if emit_archive_if_present(libdir, archive) {
+            found_external_packet_driver |=
+                matches!(archive, "librte_net_af_packet.a" | "librte_net_mlx5.a");
+        }
+    }
+    if !found_external_packet_driver {
+        panic!(
+            "dpdk-net feature requires repo-local DPDK with at least net/af_packet \
+             or net/mlx5 enabled; rerun `just dpdk-build`"
         );
     }
     println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");
@@ -76,30 +90,62 @@ fn emit_static_dpdk_link_args(link_paths: &[PathBuf]) {
         "librte_mbuf.a",
         "librte_mempool.a",
         "librte_ring.a",
+        "librte_pci.a",
         "librte_eal.a",
         "librte_telemetry.a",
         "librte_argparse.a",
         "librte_kvargs.a",
         "librte_log.a",
     ] {
-        println!(
-            "cargo:rustc-link-arg={}",
-            static_archive(libdir, archive).display()
-        );
+        emit_archive_or_panic(libdir, archive);
+    }
+    for archive in ["librte_hash.a", "librte_rcu.a", "librte_timer.a"] {
+        emit_archive_if_present(libdir, archive);
     }
     println!("cargo:rustc-link-arg=-Wl,--end-group");
 
-    for lib in ["pthread", "m", "dl", "numa", "bsd", "md"] {
-        println!("cargo:rustc-link-lib={lib}");
+    let mut libs = Vec::new();
+    for lib in &dpdk.libs {
+        if lib.is_empty() || lib == "dpdk" || lib.starts_with("rte_") || lib.starts_with(":librte_")
+        {
+            continue;
+        }
+        push_unique_lib(&mut libs, lib);
+    }
+    for lib in ["pthread", "m", "dl", "numa", "bsd", "md", "c"] {
+        push_unique_lib(&mut libs, lib);
+    }
+    // Static DPDK archives need their external dependencies after the archive
+    // group. Cargo emits rustc-link-lib entries before rustc-link-arg entries,
+    // so keep these as raw linker args to preserve the required order.
+    for lib in libs {
+        println!("cargo:rustc-link-arg=-l{lib}");
     }
 }
 
-fn static_archive(libdir: &Path, archive: &str) -> PathBuf {
-    let path = libdir.join(archive);
-    if !path.exists() {
-        panic!("missing required DPDK static archive: {}", path.display());
+fn push_unique_lib<'a>(libs: &mut Vec<&'a str>, lib: &'a str) {
+    if !libs.contains(&lib) {
+        libs.push(lib);
     }
-    path
+}
+
+fn emit_archive_if_present(libdir: &Path, archive: &str) -> bool {
+    let path = libdir.join(archive);
+    if path.exists() {
+        println!("cargo:rustc-link-arg={}", path.display());
+        true
+    } else {
+        false
+    }
+}
+
+fn emit_archive_or_panic(libdir: &Path, archive: &str) {
+    if !emit_archive_if_present(libdir, archive) {
+        panic!(
+            "missing required DPDK static archive: {}",
+            libdir.join(archive).display()
+        );
+    }
 }
 
 fn repo_local_dpdk_pkg_config_path() -> Option<PathBuf> {

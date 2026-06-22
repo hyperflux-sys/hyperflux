@@ -5,6 +5,8 @@ It compares Packet paths only:
 
 - `packet-same-host`: two Packet VMs switched locally by Fluxion.
 - `packet-af-packet`: Packet VMs through the DPDK AF_PACKET live backend.
+- `packet-dpdk-pci`: Packet VMs through a physical DPDK PCI PMD such as
+  Mellanox/NVIDIA mlx5.
 
 Use the `just` wrappers so output lands in the standard results layout:
 
@@ -23,6 +25,10 @@ just bench-packet-live-throughput-repeat
 just bench-packet-live-profile-repeat
 just bench-packet-live-profile-gate
 just test-packet-live-gate
+just bench-packet-mlx5-live
+just bench-packet-mlx5-live-profile-repeat
+just bench-packet-mlx5-live-profile-gate
+just test-packet-mlx5-live-gate
 ```
 
 Throughput-oriented wrappers run release host binaries by default. Smoke
@@ -101,11 +107,97 @@ check, or `test-packet-live-gate` for the faster regression gate. These run the
 profiled split-throughput live benchmark and then validate `repeat-summary.json`
 with `eval/packet-net/scripts/check-packet-summary.py`. The gate fails on Packet
 drops, direct-RX fallback (`guest_rx_dispatch_*`), DPDK partial/unsent TX,
-missing bottleneck verdicts, or missing/zero throughput rows. The fast smoke
-gate requires zero guest TX-ring-full events. The full 64 MiB live profile gate
+missing bottleneck verdicts, missing/zero throughput rows, or Packet VM snapshots
+that are missing explicit normal-MTU evidence or report jumbo enabled/effective
+MTU above 1500. The benchmark driver also rejects default gate runs unless
+Fluxion reports `mtu=max_mtu=1500` and exactly one RX/TX queue; `summary.json`
+records the same proof in `dpdk_backends`, and the gate requires it. The fast
+smoke gate requires zero guest TX-ring-full events. The full 64 MiB live profile gate
 allows bounded TX-ring backpressure (`p50 <= 64`, `max <= 128`) because the
 single-lane Packet ABI currently has a 64-slot guest TX ring; it still reports
 the `network-limited` verdict in the generated gate summary.
+
+Jumbo MTU is opt-in on the same host-side/copy-based DPDK path, not a direct
+path. Set both `HF_PACKET_DPDK_MTU` and `HF_PACKET_VM_MTU` to the requested
+MTU, for example `9000`, and use `--require-dpdk-mtu 9000
+--require-packet-mtu 9000` when validating a jumbo summary. The AF_PACKET and
+mlx5 wrappers also set the Linux peer link MTU for full runs and restore it on
+exit.
+
+The physical mlx5 path uses `packet-dpdk-pci` and the same benchmark summary
+format. It requires a Linux peer interface on the same L2 as the DPDK NIC:
+
+```bash
+HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
+HF_PACKET_HOST_IFACE=enp111s0f1 \
+just test-packet-mlx5-live
+```
+
+The correctness helper runs the one-VM physical smoke proof first, then the
+multi-VM MAC-demux/local-switching/external-forwarding live test. After that,
+run the benchmark harness:
+
+```bash
+HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
+HF_PACKET_HOST_IFACE=enp111s0f1 \
+just bench-packet-mlx5-live
+```
+
+For a two-machine direct-link lab, use `HF_PACKET_REMOTE_PEER` instead of
+`HF_PACKET_HOST_IFACE`. The mlx5 correctness and benchmark wrappers add
+`10.77.0.1/24` temporarily to `HF_PACKET_REMOTE_IFACE` (default `ens1np0`) over
+SSH and remove the temporary address on exit. The benchmark wrapper also copies
+the freshly built `packet-net-bench` binary to `/tmp` on the remote host and
+runs its hidden Rust host-peer mode there; set `HF_PACKET_REMOTE_BENCH_BIN` to
+reuse a preinstalled helper.
+
+```bash
+HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
+HF_PACKET_REMOTE_PEER=peer-host \
+HF_PACKET_REMOTE_IFACE=ens1np0 \
+HF_PACKET_ALLOW_CONFIGURED_PCI=1 \
+HF_PACKET_MANAGE_HUGEPAGES=1 \
+just bench-packet-mlx5-live
+```
+
+The wrapper fails closed if the PCI function or host peer carries a default
+route, if the PCI netdev has IPv4 addresses, or if the host peer is already
+configured outside the benchmark subnet. The explicit overrides are
+`HF_PACKET_ALLOW_DEFAULT_ROUTE_IFACE=1`,
+`HF_PACKET_ALLOW_DEFAULT_ROUTE_PCI=1`,
+`HF_PACKET_ALLOW_CONFIGURED_HOST_IFACE=1`, and
+`HF_PACKET_ALLOW_CONFIGURED_PCI=1`. Run the non-mutating preflight first when
+setting up a lab host:
+
+```bash
+HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
+HF_PACKET_HOST_IFACE=enp111s0f1 \
+just bench-packet-mlx5-live-preflight
+```
+
+The preflight checks interface safety and local AF_PACKET/mlx5 DPDK artifacts
+without adding addresses, firewall rules, offload changes, builds, or VMs. The
+physical PCI path uses real 2MiB hugepages; reserve them before the run or set
+`HF_PACKET_MANAGE_HUGEPAGES=1` to let the wrapper temporarily raise
+`nr_hugepages` and restore it on exit. When both the host peer and PCI netdev
+already have IPv4 addresses, the wrapper sends a raw ARP probe from the peer to
+the PCI netdev during preflight/full setup. A probe failure means the selected
+peer is not on the same physical L2/VLAN as the DPDK NIC; use
+`HF_PACKET_SKIP_L2_PROBE=1` only when this current-host probe is not meaningful
+for the setup. If a live run still times out with `Info.dpdk.rx_frames == 0`,
+the selected peer is not delivering ARP/SYN frames to the DPDK NIC, so check
+physical L2/VLAN wiring and `HF_PACKET_HOST_IFACE` before debugging Packet or
+FluxOS. Fluxion also reports DPDK ethdev hardware counters such as
+`eth_rx_missed`, `eth_rx_errors`, `eth_rx_nombuf`, and `eth_tx_errors`; the
+profile gate treats nonzero values as network-limited because they indicate
+PMD/NIC-level drops or errors rather than guest behavior. Use the mlx5 profile
+gate for repeatable Packet/DPDK guardrails:
+
+```bash
+HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
+HF_PACKET_HOST_IFACE=enp111s0f1 \
+just bench-packet-mlx5-live-profile-gate
+```
 
 To check Packet networking under a bounded colocation workload, run:
 

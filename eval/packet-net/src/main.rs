@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,11 +13,14 @@ use fluxion::client::{send_command_with_timeout, wait_for_socket};
 use fluxion::control::{ApiCommand, ApiResponse};
 use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
+use hyperflux_vmm::vm::VmNetJumboFrame;
 use hyperflux_vmm::{VCpu, VmNetConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const NETMASK_U32: u32 = 0xffff_ff00;
+const NORMAL_MTU: u64 = 1500;
+const ETH_HEADER_LEN: u64 = 14;
 const HOST_PACKET_IP: &str = "10.77.0.1";
 const BENCH_PORT: u16 = 34100;
 const ZERO_PORT: u16 = 34101;
@@ -37,6 +40,7 @@ static HOST_PEER_CORE: OnceLock<Option<usize>> = OnceLock::new();
 enum Mode {
     PacketSameHost,
     PacketAfPacket,
+    PacketDpdkPci,
     All,
 }
 
@@ -45,6 +49,7 @@ impl Mode {
         match self {
             Self::PacketSameHost => "packet-same-host",
             Self::PacketAfPacket => "packet-af-packet",
+            Self::PacketDpdkPci => "packet-dpdk-pci",
             Self::All => "all",
         }
     }
@@ -73,6 +78,8 @@ struct Args {
     chunk_size: usize,
     #[arg(long)]
     af_packet_iface: Option<String>,
+    #[arg(long)]
+    dpdk_pci_addr: Option<String>,
     #[arg(long)]
     fluxion_bin: Option<PathBuf>,
     /// Enable guest-side Packet progress profiling counters.
@@ -229,7 +236,7 @@ fn throughput_flags_env(flags: u8) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 struct Sample {
     mode: String,
     flow: String,
@@ -306,7 +313,47 @@ impl Drop for TempPathGuard {
     }
 }
 
+#[derive(Clone)]
+enum ExternalDpdkBackend {
+    AfPacket { iface: String },
+    Pci { pci_addr: String },
+}
+
+impl ExternalDpdkBackend {
+    fn mode(&self) -> Mode {
+        match self {
+            Self::AfPacket { .. } => Mode::PacketAfPacket,
+            Self::Pci { .. } => Mode::PacketDpdkPci,
+        }
+    }
+
+    fn mode_str(&self) -> &'static str {
+        self.mode().as_str()
+    }
+
+    fn flow_suffix(&self) -> &'static str {
+        match self {
+            Self::AfPacket { .. } => "af_packet",
+            Self::Pci { .. } => "dpdk_pci",
+        }
+    }
+
+    fn expected_info_backend(&self) -> &'static str {
+        match self {
+            Self::AfPacket { .. } => "af_packet",
+            Self::Pci { .. } => "pci",
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    let mut raw_args = std::env::args();
+    let _program = raw_args.next();
+    if matches!(raw_args.next().as_deref(), Some("__remote-host-peer")) {
+        let role = raw_args.next().ok_or("missing remote host peer role")?;
+        return run_remote_host_peer_process(&role);
+    }
+
     let args = Args::parse();
     if args.repeat > 1 {
         return run_repeated(&args);
@@ -340,6 +387,25 @@ fn run_single(args: &Args) -> Result<()> {
                 &cfg,
                 &mut artifacts,
                 &iface,
+                &fluxion_bin,
+            )?;
+        }
+        Mode::PacketDpdkPci => {
+            let pci_addr = args
+                .dpdk_pci_addr
+                .clone()
+                .or_else(|| std::env::var("HF_PACKET_DPDK_PCI_ADDR").ok())
+                .ok_or("set --dpdk-pci-addr or HF_PACKET_DPDK_PCI_ADDR")?;
+            let fluxion_bin = args
+                .fluxion_bin
+                .clone()
+                .unwrap_or_else(|| repo_root.join("hyperflux/target/debug/fluxion"));
+            run_packet_dpdk_pci(
+                &repo_root,
+                &out_dir,
+                &cfg,
+                &mut artifacts,
+                &pci_addr,
                 &fluxion_bin,
             )?;
         }
@@ -435,6 +501,157 @@ fn host_peer_core() -> Option<usize> {
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<usize>().ok())
     })
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn packet_vm_mtu() -> Result<u16> {
+    match env_nonempty("HF_PACKET_VM_MTU").or_else(|| env_nonempty("HF_PACKET_NET_MTU")) {
+        Some(value) => value
+            .parse::<u16>()
+            .map_err(|error| format!("invalid Packet VM MTU {value:?}: {error}").into()),
+        None => Ok(NORMAL_MTU as u16),
+    }
+}
+
+fn packet_vm_jumbo_frame() -> Result<VmNetJumboFrame> {
+    match env_nonempty("HF_PACKET_VM_JUMBO_FRAME") {
+        Some(value) => match value.as_str() {
+            "auto" => Ok(VmNetJumboFrame::Auto),
+            "enabled" => Ok(VmNetJumboFrame::Enabled),
+            "disabled" => Ok(VmNetJumboFrame::Disabled),
+            _ => Err(format!(
+                "invalid HF_PACKET_VM_JUMBO_FRAME={value:?}; expected auto, enabled, or disabled"
+            )
+            .into()),
+        },
+        None => Ok(VmNetJumboFrame::Auto),
+    }
+}
+
+fn packet_vm_net_config(ip: u32, mac: [u8; 6]) -> Result<VmNetConfig> {
+    let mut net = VmNetConfig::packet(ip, NETMASK_U32, 0, mac);
+    net.mtu = packet_vm_mtu()?;
+    net.jumbo_frame = packet_vm_jumbo_frame()?;
+    Ok(net)
+}
+
+fn remote_peer() -> Option<String> {
+    env_nonempty("HF_PACKET_REMOTE_PEER").map(|peer| {
+        if peer.contains('@') {
+            peer
+        } else {
+            let user = env_nonempty("SUDO_USER")
+                .or_else(|| env_nonempty("USER"))
+                .unwrap_or_else(|| "root".to_string());
+            format!("{user}@{peer}")
+        }
+    })
+}
+
+fn remote_ssh_command() -> Result<Command> {
+    let peer = remote_peer().ok_or("HF_PACKET_REMOTE_PEER is required")?;
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=8");
+    if let Some(key) = env_nonempty("HF_PACKET_REMOTE_SSH_KEY") {
+        cmd.arg("-i").arg(key).arg("-o").arg("IdentitiesOnly=yes");
+    }
+    cmd.arg(peer);
+    Ok(cmd)
+}
+
+fn spawn_remote_python(label: &str, script: &str) -> Result<Child> {
+    let mut child = remote_ssh_command()?
+        .arg("python3")
+        .arg("-u")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{label}: spawn remote python failed: {error}"))?;
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| format!("{label}: remote python stdin missing"))?;
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|error| format!("{label}: write remote python script failed: {error}"))?;
+    }
+    drop(child.stdin.take());
+    Ok(child)
+}
+
+fn wait_remote_file(path: &str, timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match remote_ssh_command()?
+            .arg("test")
+            .arg("-f")
+            .arg(path)
+            .status()
+        {
+            Ok(status) if status.success() => return Ok(true),
+            Ok(_) | Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    Ok(false)
+}
+
+fn remove_remote_file(path: &str) {
+    if let Ok(mut cmd) = remote_ssh_command() {
+        let _ = cmd.arg("rm").arg("-f").arg(path).status();
+    }
+}
+
+fn wait_remote_python(mut child: Child, label: &str, timeout: Duration) -> Result<Output> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(child.wait_with_output()?),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let output = child.wait_with_output()?;
+                return Err(remote_output_error(label, "timed out", &output));
+            }
+            Err(error) => return Err(format!("{label}: wait remote python failed: {error}").into()),
+        }
+    }
+}
+
+fn remote_output_error(label: &str, reason: &str, output: &Output) -> DynError {
+    format!(
+        "{label}: remote peer {reason}; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .into()
+}
+
+fn parse_remote_samples(label: &str, output: Output) -> Result<Vec<Sample>> {
+    if !output.status.success() {
+        return Err(remote_output_error(label, "failed", &output));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines().rev() {
+        if let Some(json_text) = line.strip_prefix("SAMPLES_JSON ") {
+            return Ok(serde_json::from_str(json_text)?);
+        }
+    }
+    Err(format!(
+        "{label}: remote peer completed without SAMPLES_JSON marker\nstdout:\n{}\nstderr:\n{}",
+        stdout,
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .into())
 }
 
 fn pin_host_peer(role: &str) -> Result<()> {
@@ -728,7 +945,47 @@ fn run_packet_af_packet(
     iface: &str,
     fluxion_bin: &Path,
 ) -> Result<()> {
-    let mode = Mode::PacketAfPacket.as_str();
+    run_packet_external_dpdk(
+        repo_root,
+        out_dir,
+        cfg,
+        artifacts,
+        ExternalDpdkBackend::AfPacket {
+            iface: iface.to_string(),
+        },
+        fluxion_bin,
+    )
+}
+
+fn run_packet_dpdk_pci(
+    repo_root: &Path,
+    out_dir: &Path,
+    cfg: &BenchConfig,
+    artifacts: &mut RunArtifacts,
+    pci_addr: &str,
+    fluxion_bin: &Path,
+) -> Result<()> {
+    run_packet_external_dpdk(
+        repo_root,
+        out_dir,
+        cfg,
+        artifacts,
+        ExternalDpdkBackend::Pci {
+            pci_addr: pci_addr.to_string(),
+        },
+        fluxion_bin,
+    )
+}
+
+fn run_packet_external_dpdk(
+    repo_root: &Path,
+    out_dir: &Path,
+    cfg: &BenchConfig,
+    artifacts: &mut RunArtifacts,
+    backend: ExternalDpdkBackend,
+    fluxion_bin: &Path,
+) -> Result<()> {
+    let mode = backend.mode_str();
     let temp_dir = TempPathGuard::new(std::env::temp_dir().join(format!(
         "hyperflux-packet-net-bench-{}-{}",
         std::process::id(),
@@ -736,56 +993,80 @@ fn run_packet_af_packet(
     )));
     fs::create_dir_all(temp_dir.path())?;
     let socket_path = temp_dir.path().join("fluxion.sock");
-    let fluxion = spawn_fluxion(fluxion_bin, &socket_path, iface)?;
+    let fluxion = spawn_fluxion(fluxion_bin, &socket_path, &backend)?;
     if !wait_for_socket(&socket_path, Duration::from_secs(10)) {
         return Err(format!("Fluxion socket did not appear at {}", socket_path.display()).into());
     }
     let before = info_json_socket(&socket_path)?;
+    validate_external_dpdk_info(&before, &backend)?;
     artifacts
         .info_before
         .insert(mode.to_string(), before.clone());
 
     if cfg.split_throughput {
-        run_packet_af_packet_guest_to_host_direction(
+        run_packet_external_dpdk_guest_to_host_direction(
             &socket_path,
             repo_root,
             out_dir,
             cfg,
             artifacts,
+            &backend,
             THROUGHPUT_UPLOAD,
             24,
         )?;
-        run_packet_af_packet_guest_to_host_direction(
+        run_packet_external_dpdk_guest_to_host_direction(
             &socket_path,
             repo_root,
             out_dir,
             cfg,
             artifacts,
+            &backend,
             THROUGHPUT_DOWNLOAD,
             34,
         )?;
     } else {
-        run_packet_af_packet_guest_to_host_direction(
+        run_packet_external_dpdk_guest_to_host_direction(
             &socket_path,
             repo_root,
             out_dir,
             cfg,
             artifacts,
+            &backend,
             THROUGHPUT_BOTH,
             24,
         )?;
     }
 
-    run_packet_af_packet_host_to_guest(&socket_path, repo_root, out_dir, cfg, artifacts)?;
+    run_packet_external_dpdk_host_to_guest(
+        &socket_path,
+        repo_root,
+        out_dir,
+        cfg,
+        artifacts,
+        &backend,
+    )?;
 
-    run_packet_af_packet_guest_to_guest(&socket_path, repo_root, out_dir, cfg, artifacts)?;
+    run_packet_external_dpdk_guest_to_guest(
+        &socket_path,
+        repo_root,
+        out_dir,
+        cfg,
+        artifacts,
+        &backend,
+    )?;
 
-    if let Err(error) =
-        run_packet_af_packet_zero_core(&socket_path, repo_root, out_dir, cfg, artifacts)
-    {
+    if let Err(error) = run_packet_external_dpdk_zero_core(
+        &socket_path,
+        repo_root,
+        out_dir,
+        cfg,
+        artifacts,
+        &backend,
+    ) {
         eprintln!(
-            "[packet-net-bench] AF_PACKET zero-core phase skipped: {error}. \
-             Same-host zero-core remains the deterministic wake benchmark."
+            "[packet-net-bench] {} zero-core phase skipped: {error}. \
+             Same-host zero-core remains the deterministic wake benchmark.",
+            mode
         );
     }
 
@@ -806,22 +1087,24 @@ fn throughput_phase_name(flags: u8) -> &'static str {
     }
 }
 
-fn run_packet_af_packet_guest_to_host_direction(
+fn run_packet_external_dpdk_guest_to_host_direction(
     socket_path: &Path,
     repo_root: &Path,
     out_dir: &Path,
     cfg: &BenchConfig,
     artifacts: &mut RunArtifacts,
+    backend: &ExternalDpdkBackend,
     flags: u8,
     host_octet: u8,
 ) -> Result<()> {
-    let mode = Mode::PacketAfPacket.as_str();
+    let mode = backend.mode_str();
+    let flow = format!("guest_to_host_{}", backend.flow_suffix());
     let phase_before = info_json_socket(socket_path)?;
     let host_server = spawn_host_bench_server(
         format!("{HOST_PACKET_IP}:{BENCH_PORT}").parse()?,
         cfg.clone(),
         mode,
-        "guest_to_host_af_packet",
+        &flow,
     )?;
     let guest_client = create_packet_vm_socket_with_guarantee(
         socket_path,
@@ -840,20 +1123,32 @@ fn run_packet_af_packet_guest_to_host_direction(
         guest_client,
         repo_root,
         "net_bench_client",
-        client_cfg.env(
-            HOST_PACKET_IP,
-            BENCH_PORT,
-            "guest_to_host_af_packet",
-            phases,
-        ),
+        client_cfg.env(HOST_PACKET_IP, BENCH_PORT, &flow, phases),
     )?;
-    let client_serial = wait_for_serial_socket(
+    let client_serial = match wait_for_serial_socket(
         socket_path,
         guest_client,
         "net_bench_client: success",
         Duration::from_secs(120),
-    )?;
-    artifacts.samples.extend(join_host_thread(host_server)?);
+    ) {
+        Ok(serial) => serial,
+        Err(error) => {
+            write_packet_external_failure_diagnostics(
+                socket_path,
+                out_dir,
+                mode,
+                &flow,
+                throughput_phase_name(flags),
+                &[guest_client],
+            );
+            let host_error = join_host_server(host_server)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "host server completed without guest success".to_string());
+            return Err(format!("{error}; host_server={host_error}").into());
+        }
+    };
+    artifacts.samples.extend(join_host_server(host_server)?);
     artifacts
         .samples
         .extend(parse_guest_samples(mode, &client_serial)?);
@@ -861,7 +1156,7 @@ fn run_packet_af_packet_guest_to_host_direction(
     record_phase_delta(
         artifacts,
         mode,
-        "guest_to_host_af_packet",
+        &flow,
         throughput_phase_name(flags),
         &phase_before,
         &phase_after,
@@ -870,14 +1165,16 @@ fn run_packet_af_packet_guest_to_host_direction(
     Ok(())
 }
 
-fn run_packet_af_packet_host_to_guest(
+fn run_packet_external_dpdk_host_to_guest(
     socket_path: &Path,
     repo_root: &Path,
     out_dir: &Path,
     cfg: &BenchConfig,
     artifacts: &mut RunArtifacts,
+    backend: &ExternalDpdkBackend,
 ) -> Result<()> {
-    let mode = Mode::PacketAfPacket.as_str();
+    let mode = backend.mode_str();
+    let flow = format!("host_to_guest_{}", backend.flow_suffix());
     let guest_server = create_packet_vm_socket_with_guarantee(
         socket_path,
         ipv4(10, 77, 0, 25),
@@ -892,12 +1189,22 @@ fn run_packet_af_packet_host_to_guest(
         "net_bench_server",
         cfg.server_env(BENCH_PORT, sessions),
     )?;
-    wait_for_serial_socket(
+    if let Err(error) = wait_for_serial_socket(
         socket_path,
         guest_server,
         "net_bench_server: listening",
         Duration::from_secs(20),
-    )?;
+    ) {
+        write_packet_external_failure_diagnostics(
+            socket_path,
+            out_dir,
+            mode,
+            &flow,
+            "server_listen",
+            &[guest_server],
+        );
+        return Err(error);
+    }
 
     let directions: &[u8] = if cfg.split_throughput {
         &[THROUGHPUT_UPLOAD, THROUGHPUT_DOWNLOAD]
@@ -907,43 +1214,53 @@ fn run_packet_af_packet_host_to_guest(
     for &flags in directions {
         let phase_before = info_json_socket(socket_path)?;
         let client_cfg = cfg.with_throughput_flags(flags);
-        let mut host_samples = spawn_host_bench_client(
-            mode,
-            "host_to_guest_af_packet",
-            "10.77.0.25:34100".parse()?,
-            &client_cfg,
-            false,
-        )?;
+        let mut host_samples =
+            spawn_host_bench_client(mode, &flow, "10.77.0.25:34100".parse()?, &client_cfg, false)?;
         artifacts.samples.append(&mut host_samples);
         let phase_after = info_json_socket(socket_path)?;
         record_phase_delta(
             artifacts,
             mode,
-            "host_to_guest_af_packet",
+            &flow,
             throughput_phase_name(flags),
             &phase_before,
             &phase_after,
         );
     }
 
-    let server_serial = wait_for_serial_socket(
+    let server_serial = match wait_for_serial_socket(
         socket_path,
         guest_server,
         "net_bench_server: success",
         Duration::from_secs(120),
-    )?;
+    ) {
+        Ok(serial) => serial,
+        Err(error) => {
+            write_packet_external_failure_diagnostics(
+                socket_path,
+                out_dir,
+                mode,
+                &flow,
+                "server_success",
+                &[guest_server],
+            );
+            return Err(error);
+        }
+    };
     write_serial(out_dir, mode, guest_server, &server_serial)?;
     Ok(())
 }
 
-fn run_packet_af_packet_guest_to_guest(
+fn run_packet_external_dpdk_guest_to_guest(
     socket_path: &Path,
     repo_root: &Path,
     out_dir: &Path,
     cfg: &BenchConfig,
     artifacts: &mut RunArtifacts,
+    backend: &ExternalDpdkBackend,
 ) -> Result<()> {
-    let mode = Mode::PacketAfPacket.as_str();
+    let mode = backend.mode_str();
+    let flow = format!("guest_to_guest_{}", backend.flow_suffix());
     let server_vm = create_packet_vm_socket_with_guarantee(
         socket_path,
         ipv4(10, 77, 0, 27),
@@ -958,12 +1275,22 @@ fn run_packet_af_packet_guest_to_guest(
         "net_bench_server",
         cfg.server_env(BENCH_PORT, sessions),
     )?;
-    wait_for_serial_socket(
+    if let Err(error) = wait_for_serial_socket(
         socket_path,
         server_vm,
         "net_bench_server: listening",
         Duration::from_secs(20),
-    )?;
+    ) {
+        write_packet_external_failure_diagnostics(
+            socket_path,
+            out_dir,
+            mode,
+            &flow,
+            "server_listen",
+            &[server_vm],
+        );
+        return Err(error);
+    }
     let directions: &[u8] = if cfg.split_throughput {
         &[THROUGHPUT_UPLOAD, THROUGHPUT_DOWNLOAD]
     } else {
@@ -989,14 +1316,27 @@ fn run_packet_af_packet_guest_to_guest(
             client_vm,
             repo_root,
             "net_bench_client",
-            client_cfg.env("10.77.0.27", BENCH_PORT, "guest_to_guest_af_packet", phases),
+            client_cfg.env("10.77.0.27", BENCH_PORT, &flow, phases),
         )?;
-        let client_serial = wait_for_serial_socket(
+        let client_serial = match wait_for_serial_socket(
             socket_path,
             client_vm,
             "net_bench_client: success",
             Duration::from_secs(120),
-        )?;
+        ) {
+            Ok(serial) => serial,
+            Err(error) => {
+                write_packet_external_failure_diagnostics(
+                    socket_path,
+                    out_dir,
+                    mode,
+                    &flow,
+                    throughput_phase_name(flags),
+                    &[server_vm, client_vm],
+                );
+                return Err(error);
+            }
+        };
         artifacts
             .samples
             .extend(parse_guest_samples(mode, &client_serial)?);
@@ -1004,31 +1344,46 @@ fn run_packet_af_packet_guest_to_guest(
         record_phase_delta(
             artifacts,
             mode,
-            "guest_to_guest_af_packet",
+            &flow,
             throughput_phase_name(flags),
             &phase_before,
             &phase_after,
         );
         write_serial(out_dir, mode, client_vm, &client_serial)?;
     }
-    let server_serial = wait_for_serial_socket(
+    let server_serial = match wait_for_serial_socket(
         socket_path,
         server_vm,
         "net_bench_server: success",
         Duration::from_secs(120),
-    )?;
+    ) {
+        Ok(serial) => serial,
+        Err(error) => {
+            write_packet_external_failure_diagnostics(
+                socket_path,
+                out_dir,
+                mode,
+                &flow,
+                "server_success",
+                &[server_vm],
+            );
+            return Err(error);
+        }
+    };
     write_serial(out_dir, mode, server_vm, &server_serial)?;
     Ok(())
 }
 
-fn run_packet_af_packet_zero_core(
+fn run_packet_external_dpdk_zero_core(
     socket_path: &Path,
     repo_root: &Path,
     out_dir: &Path,
     cfg: &BenchConfig,
     artifacts: &mut RunArtifacts,
+    backend: &ExternalDpdkBackend,
 ) -> Result<()> {
-    let mode = Mode::PacketAfPacket.as_str();
+    let mode = backend.mode_str();
+    let flow = format!("host_to_guest_zero_core_{}", backend.flow_suffix());
     let zero_server = create_packet_vm_socket(
         socket_path,
         ipv4(10, 77, 0, 26),
@@ -1041,33 +1396,51 @@ fn run_packet_af_packet_zero_core(
         "net_bench_zero_core_server",
         cfg.zero_core_server_env(ZERO_PORT),
     )?;
-    wait_for_serial_socket(
+    if let Err(error) = wait_for_serial_socket(
         socket_path,
         zero_server,
         "net_bench_zero_core_server: listening",
         Duration::from_secs(20),
-    )?;
+    ) {
+        write_packet_external_failure_diagnostics(
+            socket_path,
+            out_dir,
+            mode,
+            &flow,
+            "zero_server_listen",
+            &[zero_server],
+        );
+        return Err(error);
+    }
     let phase_before = info_json_socket(socket_path)?;
     ensure_zero_core_socket(socket_path, zero_server)?;
-    let mut zero_samples = spawn_host_bench_client(
-        mode,
-        "host_to_guest_zero_core_af_packet",
-        "10.77.0.26:34101".parse()?,
-        cfg,
-        true,
-    )?;
+    let mut zero_samples =
+        spawn_host_bench_client(mode, &flow, "10.77.0.26:34101".parse()?, cfg, true)?;
     artifacts.samples.append(&mut zero_samples);
-    let zero_serial = wait_for_serial_socket(
+    let zero_serial = match wait_for_serial_socket(
         socket_path,
         zero_server,
         "net_bench_zero_core_server: success",
         Duration::from_secs(60),
-    )?;
+    ) {
+        Ok(serial) => serial,
+        Err(error) => {
+            write_packet_external_failure_diagnostics(
+                socket_path,
+                out_dir,
+                mode,
+                &flow,
+                "zero_server_success",
+                &[zero_server],
+            );
+            return Err(error);
+        }
+    };
     let phase_after = info_json_socket(socket_path)?;
     record_phase_delta(
         artifacts,
         mode,
-        "host_to_guest_zero_core_af_packet",
+        &flow,
         "zero_core",
         &phase_before,
         &phase_after,
@@ -1103,7 +1476,7 @@ fn create_packet_vm_inproc_with_resources(
         guaranteed_cores,
         spinning_vcpus: 0,
         allowed_cores: None,
-        net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
+        net: Some(packet_vm_net_config(ip, mac)?),
     });
     response_vm_id(response)
 }
@@ -1214,19 +1587,44 @@ fn wait_for_serial_inproc(
     }
 }
 
-fn spawn_fluxion(fluxion_bin: &Path, socket_path: &Path, iface: &str) -> Result<FluxionChild> {
+fn spawn_fluxion(
+    fluxion_bin: &Path,
+    socket_path: &Path,
+    backend: &ExternalDpdkBackend,
+) -> Result<FluxionChild> {
     let mut cmd = Command::new(fluxion_bin);
-    cmd.arg("--socket")
-        .arg(socket_path)
-        .arg("--dpdk-af-packet-iface")
-        .arg(iface)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+    cmd.arg("--socket").arg(socket_path);
+    match backend {
+        ExternalDpdkBackend::AfPacket { iface } => {
+            cmd.arg("--dpdk-af-packet-iface").arg(iface);
+        }
+        ExternalDpdkBackend::Pci { pci_addr } => {
+            cmd.arg("--dpdk-pci-addr").arg(pci_addr);
+            for (env_key, flag) in [
+                ("HF_PACKET_DPDK_PORT_ID", "--dpdk-port-id"),
+                ("HF_PACKET_DPDK_RX_DESC", "--dpdk-rx-desc"),
+                ("HF_PACKET_DPDK_TX_DESC", "--dpdk-tx-desc"),
+            ] {
+                if let Ok(value) = std::env::var(env_key)
+                    && !value.is_empty()
+                {
+                    cmd.arg(flag).arg(value);
+                }
+            }
+            if let Ok(value) = std::env::var("HF_PACKET_DPDK_EAL_ARGS") {
+                for arg in value.split_whitespace().filter(|arg| !arg.is_empty()) {
+                    cmd.arg("--dpdk-eal-arg").arg(arg);
+                }
+            }
+        }
+    }
+    cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     for (env_key, flag) in [
         ("HF_PACKET_ALLOWED_CORES", "--allowed-cores"),
         ("HF_PACKET_CONTROL_CORE", "--control-core"),
         ("HF_PACKET_DATAPLANE_CORE", "--dataplane-core"),
         ("HF_PACKET_NET_CORE", "--net-core"),
+        ("HF_PACKET_DPDK_MTU", "--dpdk-mtu"),
     ] {
         if let Ok(value) = std::env::var(env_key)
             && !value.is_empty()
@@ -1238,6 +1636,97 @@ fn spawn_fluxion(fluxion_bin: &Path, socket_path: &Path, iface: &str) -> Result<
         child: cmd.spawn()?,
         socket_path: socket_path.to_path_buf(),
     })
+}
+
+fn validate_external_dpdk_info(info: &Value, backend: &ExternalDpdkBackend) -> Result<()> {
+    let expected_driver = std::env::var("HF_PACKET_DPDK_EXPECT_DRIVER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    validate_external_dpdk_info_with_expected_driver(info, backend, expected_driver.as_deref())
+}
+
+fn expected_dpdk_mtu() -> u64 {
+    std::env::var("HF_PACKET_DPDK_MTU")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(NORMAL_MTU)
+}
+
+fn validate_external_dpdk_info_with_expected_driver(
+    info: &Value,
+    backend: &ExternalDpdkBackend,
+    expected_driver: Option<&str>,
+) -> Result<()> {
+    let dpdk = info
+        .get("dpdk")
+        .ok_or_else(|| format!("Fluxion info is missing dpdk section: {info:#}"))?;
+    let actual_backend = dpdk
+        .get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if actual_backend != backend.expected_info_backend() {
+        return Err(format!(
+            "Fluxion DPDK backend mismatch: expected {}, got {}; info={dpdk:#}",
+            backend.expected_info_backend(),
+            actual_backend
+        )
+        .into());
+    }
+    let actual_mtu = dpdk.get("mtu").and_then(Value::as_u64).unwrap_or_default();
+    let actual_max_mtu = dpdk
+        .get("max_mtu")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let expected_mtu = expected_dpdk_mtu();
+    if actual_mtu != expected_mtu || actual_max_mtu != expected_mtu {
+        return Err(format!(
+            "Fluxion DPDK MTU mismatch: expected mtu=max_mtu={}, got mtu={} max_mtu={}; info={dpdk:#}",
+            expected_mtu, actual_mtu, actual_max_mtu
+        )
+        .into());
+    }
+    let actual_frame_capacity = dpdk
+        .get("frame_capacity")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let expected_frame_capacity = expected_mtu + ETH_HEADER_LEN;
+    if actual_frame_capacity < expected_frame_capacity {
+        return Err(format!(
+            "Fluxion DPDK frame capacity too small: expected at least {}, got {}; info={dpdk:#}",
+            expected_frame_capacity, actual_frame_capacity
+        )
+        .into());
+    }
+    let rx_queues = dpdk
+        .get("rx_queues")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let tx_queues = dpdk
+        .get("tx_queues")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    if rx_queues != 1 || tx_queues != 1 {
+        return Err(format!(
+            "Fluxion DPDK queue mismatch: expected one RX/TX queue, got rx_queues={} tx_queues={}; info={dpdk:#}",
+            rx_queues, tx_queues
+        )
+        .into());
+    }
+    if let ExternalDpdkBackend::Pci { .. } = backend
+        && let Some(expected_driver) = expected_driver
+    {
+        let actual_driver = dpdk
+            .get("driver_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !actual_driver.contains(&expected_driver) {
+            return Err(format!(
+                "Fluxion DPDK driver mismatch: expected substring {expected_driver:?}, got {actual_driver:?}"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn create_packet_vm_socket(socket: &Path, ip: u32, mac: [u8; 6]) -> Result<usize> {
@@ -1259,7 +1748,7 @@ fn create_packet_vm_socket_with_guarantee(
             guaranteed_cores,
             spinning_vcpus: 0,
             allowed_cores: None,
-            net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
+            net: Some(packet_vm_net_config(ip, mac)?),
         },
         Duration::from_secs(30),
     )?;
@@ -1406,17 +1895,393 @@ fn response_vm_id(response: ApiResponse) -> Result<usize> {
         .ok_or_else(|| format!("create response missing vm_id: {data:#}").into())
 }
 
+#[derive(Deserialize)]
+struct RemoteHostPeerConfig {
+    bind_host: Option<String>,
+    target_host: Option<String>,
+    port: u16,
+    ready_path: Option<String>,
+    mode: String,
+    flow: String,
+    payloads: Vec<usize>,
+    rtt_warmup: usize,
+    rtt_iters: usize,
+    bulk_bytes: usize,
+    chunk_size: usize,
+    throughput_flags: u8,
+    zero_core: bool,
+}
+
+fn remote_peer_bench_config(config: &RemoteHostPeerConfig) -> BenchConfig {
+    BenchConfig {
+        payloads: config.payloads.clone(),
+        rtt_warmup: config.rtt_warmup,
+        rtt_iters: config.rtt_iters,
+        bulk_bytes: config.bulk_bytes,
+        chunk_size: config.chunk_size.min(CHUNK_MAX).max(1),
+        profile: false,
+        throughput_flags: config.throughput_flags,
+        split_throughput: false,
+        packet_vcpus: 1,
+        multi_flow_connections: 1,
+        skip_zero_core: false,
+    }
+}
+
+fn emit_remote_samples(samples: &[Sample]) -> Result<()> {
+    println!("SAMPLES_JSON {}", serde_json::to_string(samples)?);
+    Ok(())
+}
+
+fn run_remote_host_peer_process(role: &str) -> Result<()> {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let config: RemoteHostPeerConfig = serde_json::from_str(&input)?;
+    let cfg = remote_peer_bench_config(&config);
+    match role {
+        "server" => run_remote_host_peer_server(config, cfg),
+        "client" => run_remote_host_peer_client(config, cfg),
+        _ => Err(format!("unknown remote host peer role {role:?}").into()),
+    }
+}
+
+fn run_remote_host_peer_server(config: RemoteHostPeerConfig, cfg: BenchConfig) -> Result<()> {
+    let bind_host = config
+        .bind_host
+        .as_deref()
+        .ok_or("remote host peer server missing bind_host")?;
+    if let Some(path) = &config.ready_path {
+        let _ = fs::remove_file(path);
+    }
+    let listener = TcpListener::bind((bind_host, config.port))?;
+    listener.set_nonblocking(true)?;
+    if let Some(path) = &config.ready_path {
+        fs::write(path, b"ready\n")?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut stream, _) = loop {
+        match listener.accept() {
+            Ok(pair) => break pair,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("remote host peer server timed out waiting for client".into());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let samples = serve_host_protocol(&mut stream, &cfg, &config.mode, &config.flow)?;
+    emit_remote_samples(&samples)
+}
+
+fn run_remote_host_peer_client(config: RemoteHostPeerConfig, cfg: BenchConfig) -> Result<()> {
+    let target_host = config
+        .target_host
+        .as_deref()
+        .ok_or("remote host peer client missing target_host")?;
+    let addr: SocketAddr = format!("{target_host}:{}", config.port).parse()?;
+    let samples = run_host_client(&config.mode, &config.flow, addr, &cfg, config.zero_core)?;
+    emit_remote_samples(&samples)
+}
+
+enum HostBenchServer {
+    Local(thread::JoinHandle<Result<Vec<Sample>>>),
+    Remote { child: Child, label: String },
+}
+
+fn spawn_remote_host_peer(label: &str, role: &str, config: Value) -> Result<Child> {
+    if let Some(remote_bin) = env_nonempty("HF_PACKET_REMOTE_BENCH_BIN") {
+        let config_json = serde_json::to_string(&config)?;
+        let mut child = remote_ssh_command()?
+            .arg(remote_bin)
+            .arg("__remote-host-peer")
+            .arg(role)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("{label}: spawn remote Rust host peer failed: {error}"))?;
+        {
+            let stdin = child
+                .stdin
+                .as_mut()
+                .ok_or_else(|| format!("{label}: remote Rust host peer stdin missing"))?;
+            stdin.write_all(config_json.as_bytes()).map_err(|error| {
+                format!("{label}: write remote host peer config failed: {error}")
+            })?;
+        }
+        drop(child.stdin.take());
+        return Ok(child);
+    }
+
+    let script = remote_bench_script(config, role)?;
+    spawn_remote_python(label, &script)
+}
+
+fn remote_bench_script(config: Value, role: &str) -> Result<String> {
+    let config_json = serde_json::to_string(&config)?;
+    let mut script =
+        format!("import json\nCONFIG = json.loads({config_json:?})\nROLE = {role:?}\n");
+    script.push_str(
+        r#"
+import os
+import socket
+import time
+
+HEADER_LEN = 24
+BULK_UPLOAD_ACK = 0xa6
+BULK_DOWNLOAD_GO = 0x6a
+THROUGHPUT_UPLOAD = 0x1
+THROUGHPUT_DOWNLOAD = 0x2
+THROUGHPUT_BOTH = THROUGHPUT_UPLOAD | THROUGHPUT_DOWNLOAD
+CLIENT_SEED = 0x59
+SERVER_SEED = 0xc7
+
+def elapsed_ns(start):
+    return max(0, time.monotonic_ns() - start)
+
+def decode_flags(raw):
+    flags = raw & THROUGHPUT_BOTH
+    return flags if flags else THROUGHPUT_BOTH
+
+def pattern_byte(offset, seed):
+    return (
+        seed
+        ^ (((offset & 0xff) * 37) & 0xff)
+        ^ (((((offset >> 8) & 0xff) * 13) & 0xff))
+    ) & 0xff
+
+def pattern_chunk(offset, length, seed):
+    return bytes(pattern_byte(offset + idx, seed) for idx in range(length))
+
+def read_exact(sock, length):
+    out = bytearray()
+    while len(out) < length:
+        chunk = sock.recv(length - len(out))
+        if not chunk:
+            raise RuntimeError("unexpected EOF after %d/%d bytes" % (len(out), length))
+        out.extend(chunk)
+    return bytes(out)
+
+def read_exact_or_eof(sock, length):
+    out = bytearray()
+    while len(out) < length:
+        chunk = sock.recv(length - len(out))
+        if not chunk:
+            if not out:
+                return None
+            raise RuntimeError("unexpected EOF after %d/%d bytes" % (len(out), length))
+        out.extend(chunk)
+    return bytes(out)
+
+def write_pattern(sock, total, chunk, seed):
+    offset = 0
+    while offset < total:
+        length = min(chunk, total - offset)
+        sock.sendall(pattern_chunk(offset, length, seed))
+        offset += length
+
+def read_pattern(sock, total, chunk, seed):
+    offset = 0
+    while offset < total:
+        length = min(chunk, total - offset)
+        actual = read_exact(sock, length)
+        expected = pattern_chunk(offset, length, seed)
+        if actual != expected:
+            raise RuntimeError("bulk pattern mismatch at offset %d" % offset)
+        offset += length
+
+def sample(kind, duration_ns, **extra):
+    out = {
+        "mode": CONFIG["mode"],
+        "flow": CONFIG["flow"],
+        "kind": kind,
+        "duration_ns": duration_ns,
+    }
+    out.update(extra)
+    return out
+
+def host_io_sample(direction, total, duration_ns):
+    return sample(
+        "host_io_sample",
+        duration_ns,
+        direction=direction,
+        bytes=total,
+    )
+
+def run_server():
+    ready_path = CONFIG.get("ready_path")
+    if ready_path:
+        try:
+            os.unlink(ready_path)
+        except FileNotFoundError:
+            pass
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((CONFIG["bind_host"], int(CONFIG["port"])))
+    server.listen(1)
+    server.settimeout(30.0)
+    if ready_path:
+        with open(ready_path, "w", encoding="utf-8") as ready:
+            ready.write("ready\n")
+
+    conn, _ = server.accept()
+    conn.settimeout(300.0)
+    samples = []
+    with conn:
+        while True:
+            header = read_exact_or_eof(conn, HEADER_LEN)
+            if header is None:
+                break
+            magic = header[:4]
+            if magic == b"RTT1":
+                payload_len = int.from_bytes(header[4:8], "little")
+                iterations = int.from_bytes(header[8:12], "little")
+                for _ in range(iterations):
+                    buf = read_exact(conn, payload_len)
+                    conn.sendall(buf)
+            elif magic == b"BLK1":
+                total = int.from_bytes(header[4:12], "little")
+                chunk = int.from_bytes(header[12:16], "little")
+                client_seed = header[16]
+                server_seed = header[17]
+                directions = decode_flags(header[18])
+                if directions & THROUGHPUT_UPLOAD:
+                    start = time.monotonic_ns()
+                    read_pattern(conn, total, chunk, client_seed)
+                    samples.append(host_io_sample("server_recv_upload", total, elapsed_ns(start)))
+                    conn.sendall(bytes([BULK_UPLOAD_ACK]))
+                if directions & THROUGHPUT_DOWNLOAD:
+                    go = read_exact(conn, 1)
+                    if go[0] != BULK_DOWNLOAD_GO:
+                        raise RuntimeError("invalid download go byte")
+                    start = time.monotonic_ns()
+                    write_pattern(conn, total, chunk, server_seed)
+                    samples.append(host_io_sample("server_send_download", total, elapsed_ns(start)))
+            elif magic == b"DON1":
+                break
+            else:
+                raise RuntimeError("unknown command %r" % (magic,))
+            if int(CONFIG["bulk_bytes"]) == 0:
+                break
+    print("SAMPLES_JSON " + json.dumps(samples), flush=True)
+
+def connect_with_timeout(host, port, timeout):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            return socket.create_connection((host, port), timeout=0.2)
+        except OSError as exc:
+            last_error = exc
+            time.sleep(0.05)
+    raise RuntimeError("timed out connecting to %s:%s: %s" % (host, port, last_error))
+
+def run_client():
+    host = CONFIG["target_host"]
+    port = int(CONFIG["port"])
+    samples = []
+    with connect_with_timeout(host, port, 30.0) as sock:
+        sock.settimeout(300.0)
+        if CONFIG.get("zero_core"):
+            start = time.monotonic_ns()
+            sock.sendall(bytes([0xa5]))
+            ack = read_exact(sock, 1)
+            if ack[0] != 0x5a:
+                raise RuntimeError("zero-core ack mismatch")
+            samples.append(sample("zero_core_sample", elapsed_ns(start)))
+            print("SAMPLES_JSON " + json.dumps(samples), flush=True)
+            return
+
+        for payload_len in CONFIG["payloads"]:
+            total = int(CONFIG["rtt_warmup"]) + int(CONFIG["rtt_iters"])
+            header = (
+                b"RTT1"
+                + int(payload_len).to_bytes(4, "little")
+                + int(total).to_bytes(4, "little")
+                + b"\x00" * (HEADER_LEN - 12)
+            )
+            sock.sendall(header)
+            tx = pattern_chunk(0, int(payload_len), CLIENT_SEED)
+            for iteration in range(total):
+                start = time.monotonic_ns()
+                sock.sendall(tx)
+                rx = read_exact(sock, int(payload_len))
+                duration = elapsed_ns(start)
+                if rx != tx:
+                    raise RuntimeError("RTT echo mismatch")
+                if iteration >= int(CONFIG["rtt_warmup"]):
+                    samples.append(sample(
+                        "rtt_sample",
+                        duration,
+                        payload_len=int(payload_len),
+                        iteration=iteration - int(CONFIG["rtt_warmup"]),
+                    ))
+
+        header = bytearray(HEADER_LEN)
+        header[:4] = b"BLK1"
+        header[4:12] = int(CONFIG["bulk_bytes"]).to_bytes(8, "little")
+        header[12:16] = int(CONFIG["chunk_size"]).to_bytes(4, "little")
+        header[16] = CLIENT_SEED
+        header[17] = SERVER_SEED
+        header[18] = int(CONFIG["throughput_flags"])
+        sock.sendall(bytes(header))
+        if int(CONFIG["throughput_flags"]) & THROUGHPUT_UPLOAD:
+            start = time.monotonic_ns()
+            write_pattern(sock, int(CONFIG["bulk_bytes"]), int(CONFIG["chunk_size"]), CLIENT_SEED)
+            ack = read_exact(sock, 1)
+            if ack[0] != BULK_UPLOAD_ACK:
+                raise RuntimeError("invalid upload ack")
+            samples.append(sample(
+                "throughput_sample",
+                elapsed_ns(start),
+                direction="upload",
+                bytes=int(CONFIG["bulk_bytes"]),
+            ))
+        if int(CONFIG["throughput_flags"]) & THROUGHPUT_DOWNLOAD:
+            sock.sendall(bytes([BULK_DOWNLOAD_GO]))
+            start = time.monotonic_ns()
+            read_pattern(sock, int(CONFIG["bulk_bytes"]), int(CONFIG["chunk_size"]), SERVER_SEED)
+            samples.append(sample(
+                "throughput_sample",
+                elapsed_ns(start),
+                direction="download",
+                bytes=int(CONFIG["bulk_bytes"]),
+            ))
+        done = bytearray(HEADER_LEN)
+        done[:4] = b"DON1"
+        sock.sendall(bytes(done))
+    print("SAMPLES_JSON " + json.dumps(samples), flush=True)
+
+if ROLE == "server":
+    run_server()
+elif ROLE == "client":
+    run_client()
+else:
+    raise RuntimeError("unknown role %r" % (ROLE,))
+"#,
+    );
+    Ok(script)
+}
+
 fn spawn_host_bench_server(
     addr: SocketAddr,
     cfg: BenchConfig,
     mode: &str,
     flow: &str,
-) -> Result<thread::JoinHandle<Result<Vec<Sample>>>> {
+) -> Result<HostBenchServer> {
+    if remote_peer().is_some() {
+        return spawn_remote_host_bench_server(addr, cfg, mode, flow);
+    }
+
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let mode = mode.to_string();
     let flow = flow.to_string();
-    Ok(thread::spawn(move || {
+    Ok(HostBenchServer::Local(thread::spawn(move || {
         pin_host_peer("server")?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let (mut stream, _) = loop {
@@ -1432,7 +2297,56 @@ fn spawn_host_bench_server(
             }
         };
         serve_host_protocol(&mut stream, &cfg, &mode, &flow)
-    }))
+    })))
+}
+
+fn spawn_remote_host_bench_server(
+    addr: SocketAddr,
+    cfg: BenchConfig,
+    mode: &str,
+    flow: &str,
+) -> Result<HostBenchServer> {
+    let label = format!("remote host benchmark server {mode}/{flow}");
+    let ready_path = format!(
+        "/tmp/hyperflux-packet-net-bench-{}-{}-ready",
+        std::process::id(),
+        current_unix_nanos()?
+    );
+    remove_remote_file(&ready_path);
+    let child = spawn_remote_host_peer(
+        &label,
+        "server",
+        json!({
+            "bind_host": addr.ip().to_string(),
+            "port": addr.port(),
+            "ready_path": ready_path,
+            "mode": mode,
+            "flow": flow,
+            "payloads": cfg.payloads,
+            "rtt_warmup": cfg.rtt_warmup,
+            "rtt_iters": cfg.rtt_iters,
+            "bulk_bytes": cfg.bulk_bytes,
+            "chunk_size": cfg.chunk_size,
+            "throughput_flags": cfg.throughput_flags,
+            "zero_core": false,
+        }),
+    )?;
+    if !wait_remote_file(&ready_path, Duration::from_secs(10))? {
+        let output = wait_remote_python(child, &label, Duration::from_millis(1))?;
+        return Err(remote_output_error(&label, "exited before ready", &output));
+    }
+    remove_remote_file(&ready_path);
+    Ok(HostBenchServer::Remote { child, label })
+}
+
+fn join_host_server(server: HostBenchServer) -> Result<Vec<Sample>> {
+    match server {
+        HostBenchServer::Local(handle) => join_host_thread(handle),
+        HostBenchServer::Remote { child, label } => {
+            let output = wait_remote_python(child, &label, Duration::from_secs(300))?;
+            parse_remote_samples(&label, output)
+        }
+    }
 }
 
 fn join_host_thread(handle: thread::JoinHandle<Result<Vec<Sample>>>) -> Result<Vec<Sample>> {
@@ -1541,12 +2455,45 @@ fn spawn_host_bench_client(
     cfg: &BenchConfig,
     zero_core: bool,
 ) -> Result<Vec<Sample>> {
+    if remote_peer().is_some() {
+        return run_remote_host_bench_client(mode, flow, addr, cfg, zero_core);
+    }
+
     let mode = mode.to_string();
     let flow = flow.to_string();
     let cfg = cfg.clone();
     thread::spawn(move || run_host_client(&mode, &flow, addr, &cfg, zero_core))
         .join()
         .map_err(|_| "host benchmark client thread panicked")?
+}
+
+fn run_remote_host_bench_client(
+    mode: &str,
+    flow: &str,
+    addr: SocketAddr,
+    cfg: &BenchConfig,
+    zero_core: bool,
+) -> Result<Vec<Sample>> {
+    let label = format!("remote host benchmark client {mode}/{flow}");
+    let child = spawn_remote_host_peer(
+        &label,
+        "client",
+        json!({
+            "target_host": addr.ip().to_string(),
+            "port": addr.port(),
+            "mode": mode,
+            "flow": flow,
+            "payloads": cfg.payloads,
+            "rtt_warmup": cfg.rtt_warmup,
+            "rtt_iters": cfg.rtt_iters,
+            "bulk_bytes": cfg.bulk_bytes,
+            "chunk_size": cfg.chunk_size,
+            "throughput_flags": cfg.throughput_flags,
+            "zero_core": zero_core,
+        }),
+    )?;
+    let output = wait_remote_python(child, &label, Duration::from_secs(300))?;
+    parse_remote_samples(&label, output)
 }
 
 fn run_host_client(
@@ -1976,10 +2923,18 @@ fn dpdk_delta(before: &Value, after: &Value) -> Value {
         "rx_empty_bursts",
         "rx_full_bursts",
         "rx_max_burst",
+        "eth_rx_packets",
+        "eth_rx_bytes",
+        "eth_rx_missed",
+        "eth_rx_errors",
+        "eth_rx_nombuf",
         "tx_attempted_frames",
         "tx_attempted_bytes",
         "tx_frames",
         "tx_bytes",
+        "eth_tx_packets",
+        "eth_tx_bytes",
+        "eth_tx_errors",
         "tx_bursts",
         "tx_partial_bursts",
         "tx_full_bursts",
@@ -2023,9 +2978,86 @@ fn record_phase_delta(
     }));
 }
 
+fn dpdk_backend_snapshot(mode: &str, info: &Value) -> Option<Value> {
+    let dpdk = info.get("dpdk")?;
+    if dpdk.is_null() {
+        return None;
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("mode".to_string(), json!(mode));
+    for key in [
+        "backend",
+        "pci_addr",
+        "port_id",
+        "driver_name",
+        "mac",
+        "mtu",
+        "max_mtu",
+        "frame_capacity",
+        "rx_desc",
+        "tx_desc",
+        "rx_queues",
+        "tx_queues",
+    ] {
+        if let Some(value) = dpdk.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn dpdk_backend_snapshots(infos: &BTreeMap<String, Value>) -> Vec<Value> {
+    infos
+        .iter()
+        .filter_map(|(mode, info)| dpdk_backend_snapshot(mode, info))
+        .collect()
+}
+
+fn repeat_dpdk_backend_snapshots(runs: &[Value]) -> Vec<Value> {
+    let mut unique = BTreeMap::new();
+    for run in runs {
+        let Some(backends) = run
+            .get("summary")
+            .and_then(|summary| summary.get("dpdk_backends"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for backend in backends {
+            if let Ok(key) = serde_json::to_string(backend) {
+                unique.entry(key).or_insert_with(|| backend.clone());
+            }
+        }
+    }
+    unique.into_values().collect()
+}
+
 fn write_serial(out_dir: &Path, mode: &str, vm_id: usize, serial: &str) -> Result<()> {
     fs::write(out_dir.join(format!("serial-{mode}-{vm_id}.log")), serial)?;
     Ok(())
+}
+
+fn write_packet_external_failure_diagnostics(
+    socket: &Path,
+    out_dir: &Path,
+    mode: &str,
+    flow: &str,
+    phase: &str,
+    vm_ids: &[usize],
+) {
+    let prefix = format!("failure-{mode}-{flow}-{phase}");
+    if let Ok(info) = info_json_socket(socket) {
+        let _ = fs::write(
+            out_dir.join(format!("{prefix}-fluxion-info.json")),
+            serde_json::to_vec_pretty(&info).unwrap_or_default(),
+        );
+    }
+    for &vm_id in vm_ids {
+        if let Ok(serial) = serial_socket(socket, vm_id) {
+            let _ = fs::write(out_dir.join(format!("{prefix}-serial-{vm_id}.log")), serial);
+        }
+    }
 }
 
 fn write_outputs(out_dir: &Path, artifacts: &RunArtifacts) -> Result<()> {
@@ -2169,10 +3201,18 @@ const REPEAT_DPDK_KEYS: &[&str] = &[
     "rx_empty_bursts",
     "rx_full_bursts",
     "rx_max_burst",
+    "eth_rx_packets",
+    "eth_rx_bytes",
+    "eth_rx_missed",
+    "eth_rx_errors",
+    "eth_rx_nombuf",
     "tx_attempted_frames",
     "tx_attempted_bytes",
     "tx_frames",
     "tx_bytes",
+    "eth_tx_packets",
+    "eth_tx_bytes",
+    "eth_tx_errors",
     "tx_bursts",
     "tx_partial_bursts",
     "tx_full_bursts",
@@ -2452,6 +3492,7 @@ fn summarize_repeats(runs: &[Value]) -> Value {
         "zero_core": zero_core,
         "packet_deltas": packet_deltas,
         "phase_deltas": phase_deltas,
+        "dpdk_backends": repeat_dpdk_backend_snapshots(runs),
     });
     let verdict = repeat_bottleneck_verdict(&summary);
     summary["bottleneck_verdict"] = verdict;
@@ -2469,6 +3510,27 @@ fn repeat_summary_markdown(summary: &Value) -> String {
     ));
     out.push_str("\n## Bottleneck Verdict\n\n");
     append_bottleneck_markdown(&mut out, &summary["bottleneck_verdict"]);
+    out.push_str("\n## DPDK Backends\n\n");
+    if let Some(backends) = summary.get("dpdk_backends").and_then(Value::as_array) {
+        for backend in backends {
+            out.push_str(&format!(
+                "- {} backend={} driver={} pci={} mtu={} max_mtu={} rxq={} txq={} rx_desc={} tx_desc={}\n",
+                backend["mode"].as_str().unwrap_or(""),
+                backend["backend"].as_str().unwrap_or(""),
+                backend["driver_name"].as_str().unwrap_or(""),
+                backend
+                    .get("pci_addr")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none"),
+                backend["mtu"].as_u64().unwrap_or(0),
+                backend["max_mtu"].as_u64().unwrap_or(0),
+                backend["rx_queues"].as_u64().unwrap_or(0),
+                backend["tx_queues"].as_u64().unwrap_or(0),
+                backend["rx_desc"].as_u64().unwrap_or(0),
+                backend["tx_desc"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
     out.push_str("\n## Throughput\n\n");
     if let Some(rows) = summary.get("throughput").and_then(Value::as_array) {
         for row in rows {
@@ -2690,6 +3752,10 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "tx_frames"
                         | "tx_partial_bursts"
                         | "tx_unsent_frames"
+                        | "eth_rx_missed"
+                        | "eth_rx_errors"
+                        | "eth_rx_nombuf"
+                        | "eth_tx_errors"
                         | "rx_empty_bursts"
                         | "rx_max_burst"
                         | "tx_max_burst"
@@ -2725,6 +3791,10 @@ fn bottleneck_verdict(summary: &Value) -> Value {
     let dpdk_partial_tx = single_phase_counter(summary, "dpdk", "tx_partial_bursts");
     let dpdk_unsent_tx = single_phase_counter(summary, "dpdk", "tx_unsent_frames");
     let dpdk_full_tx = single_phase_counter(summary, "dpdk", "tx_full_bursts");
+    let dpdk_hw_errors = single_phase_counter(summary, "dpdk", "eth_rx_missed")
+        .saturating_add(single_phase_counter(summary, "dpdk", "eth_rx_errors"))
+        .saturating_add(single_phase_counter(summary, "dpdk", "eth_rx_nombuf"))
+        .saturating_add(single_phase_counter(summary, "dpdk", "eth_tx_errors"));
     let guest_budget_exhausted = single_packet_counter(summary, "guest_poll_budget_exhausted")
         .saturating_add(single_packet_counter(
             summary,
@@ -2746,6 +3816,7 @@ fn bottleneck_verdict(summary: &Value) -> Value {
         dpdk_partial_tx,
         dpdk_unsent_tx,
         dpdk_full_tx,
+        dpdk_hw_errors,
         guest_budget_exhausted,
         guest_waits,
         packet_mibps_for_classification,
@@ -2760,6 +3831,10 @@ fn repeat_bottleneck_verdict(summary: &Value) -> Value {
     let dpdk_partial_tx = repeat_phase_counter(summary, "dpdk", "tx_partial_bursts");
     let dpdk_unsent_tx = repeat_phase_counter(summary, "dpdk", "tx_unsent_frames");
     let dpdk_full_tx = repeat_phase_counter(summary, "dpdk", "tx_full_bursts");
+    let dpdk_hw_errors = repeat_phase_counter(summary, "dpdk", "eth_rx_missed")
+        .saturating_add(repeat_phase_counter(summary, "dpdk", "eth_rx_errors"))
+        .saturating_add(repeat_phase_counter(summary, "dpdk", "eth_rx_nombuf"))
+        .saturating_add(repeat_phase_counter(summary, "dpdk", "eth_tx_errors"));
     let guest_budget_exhausted = repeat_packet_counter(summary, "guest_poll_budget_exhausted")
         .saturating_add(repeat_packet_counter(
             summary,
@@ -2781,6 +3856,7 @@ fn repeat_bottleneck_verdict(summary: &Value) -> Value {
         dpdk_partial_tx,
         dpdk_unsent_tx,
         dpdk_full_tx,
+        dpdk_hw_errors,
         guest_budget_exhausted,
         guest_waits,
         packet_mibps_for_classification,
@@ -2795,6 +3871,7 @@ struct BottleneckInputs {
     dpdk_partial_tx: u64,
     dpdk_unsent_tx: u64,
     dpdk_full_tx: u64,
+    dpdk_hw_errors: u64,
     guest_budget_exhausted: u64,
     guest_waits: u64,
     packet_mibps_for_classification: Option<f64>,
@@ -2810,6 +3887,7 @@ fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
         || inputs.guest_tx_ring_full > 0
         || inputs.dpdk_partial_tx > 0
         || inputs.dpdk_unsent_tx > 0
+        || inputs.dpdk_hw_errors > 0
     {
         if inputs.packet_drops > 0 {
             reasons.push(format!("packet drops observed: {}", inputs.packet_drops));
@@ -2824,6 +3902,12 @@ fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
             reasons.push(format!(
                 "DPDK TX pressure observed: partial_bursts={} unsent_frames={}",
                 inputs.dpdk_partial_tx, inputs.dpdk_unsent_tx
+            ));
+        }
+        if inputs.dpdk_hw_errors > 0 {
+            reasons.push(format!(
+                "DPDK ethdev hardware drops/errors observed: {}",
+                inputs.dpdk_hw_errors
             ));
         }
         "network-limited"
@@ -2870,6 +3954,7 @@ fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
             "zero_guest_tx_ring_full": inputs.guest_tx_ring_full == 0,
             "zero_dpdk_partial_or_unsent_tx": inputs.dpdk_partial_tx == 0
                 && inputs.dpdk_unsent_tx == 0,
+            "zero_dpdk_eth_errors": inputs.dpdk_hw_errors == 0,
         },
         "evidence": {
             "packet_drops": inputs.packet_drops,
@@ -2877,6 +3962,7 @@ fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
             "dpdk_tx_partial_bursts": inputs.dpdk_partial_tx,
             "dpdk_tx_unsent_frames": inputs.dpdk_unsent_tx,
             "dpdk_tx_full_bursts": inputs.dpdk_full_tx,
+            "dpdk_eth_errors": inputs.dpdk_hw_errors,
             "guest_budget_exhausted": inputs.guest_budget_exhausted,
             "guest_waits": inputs.guest_waits,
             "packet_mibps_for_classification": inputs.packet_mibps_for_classification,
@@ -3026,12 +4112,15 @@ fn append_bottleneck_markdown(out: &mut String, verdict: &Value) {
     ));
     let guardrails = &verdict["guardrails"];
     out.push_str(&format!(
-        "- guardrails: packet_drops={} guest_tx_ring_full={} dpdk_tx={}\n",
+        "- guardrails: packet_drops={} guest_tx_ring_full={} dpdk_tx={} dpdk_eth={}\n",
         guardrails["zero_packet_drops"].as_bool().unwrap_or(false),
         guardrails["zero_guest_tx_ring_full"]
             .as_bool()
             .unwrap_or(false),
         guardrails["zero_dpdk_partial_or_unsent_tx"]
+            .as_bool()
+            .unwrap_or(false),
+        guardrails["zero_dpdk_eth_errors"]
             .as_bool()
             .unwrap_or(false),
     ));
@@ -3126,6 +4215,7 @@ fn summarize(artifacts: &RunArtifacts) -> Value {
         "zero_core": zero_core,
         "packet_deltas": artifacts.packet_deltas,
         "phase_deltas": artifacts.phase_deltas,
+        "dpdk_backends": dpdk_backend_snapshots(&artifacts.info_after),
     });
     let verdict = bottleneck_verdict(&summary);
     summary["bottleneck_verdict"] = verdict;
@@ -3292,6 +4382,178 @@ mod tests {
     }
 
     #[test]
+    fn external_dpdk_backend_metadata_distinguishes_pci_from_af_packet() {
+        let af_packet = ExternalDpdkBackend::AfPacket {
+            iface: "hf-pkt-dpdk".to_string(),
+        };
+        assert_eq!(af_packet.mode_str(), "packet-af-packet");
+        assert_eq!(af_packet.flow_suffix(), "af_packet");
+        assert_eq!(af_packet.expected_info_backend(), "af_packet");
+
+        let pci = ExternalDpdkBackend::Pci {
+            pci_addr: "0000:9b:00.0".to_string(),
+        };
+        assert_eq!(pci.mode_str(), "packet-dpdk-pci");
+        assert_eq!(pci.flow_suffix(), "dpdk_pci");
+        assert_eq!(pci.expected_info_backend(), "pci");
+    }
+
+    #[test]
+    fn validate_external_dpdk_info_accepts_matching_backend_info() {
+        let af_info = json!({
+            "dpdk": {
+                "backend": "af_packet",
+                "mtu": 1500,
+                "max_mtu": 1500,
+                "frame_capacity": 1514,
+                "rx_queues": 1,
+                "tx_queues": 1,
+                "driver_name": "net_af_packet"
+            }
+        });
+        validate_external_dpdk_info_with_expected_driver(
+            &af_info,
+            &ExternalDpdkBackend::AfPacket {
+                iface: "hf-pkt-dpdk".to_string(),
+            },
+            Some("ignored-for-af-packet"),
+        )
+        .expect("AF_PACKET backend info should validate");
+
+        let pci_info = json!({
+            "dpdk": {
+                "backend": "pci",
+                "mtu": 1500,
+                "max_mtu": 1500,
+                "frame_capacity": 1514,
+                "rx_queues": 1,
+                "tx_queues": 1,
+                "driver_name": "net_mlx5"
+            }
+        });
+        validate_external_dpdk_info_with_expected_driver(
+            &pci_info,
+            &ExternalDpdkBackend::Pci {
+                pci_addr: "0000:9b:00.0".to_string(),
+            },
+            Some("mlx5"),
+        )
+        .expect("PCI backend info should validate with expected mlx5 driver");
+
+        let pci_driver_info = json!({
+            "dpdk": {
+                "backend": "pci",
+                "mtu": 1500,
+                "max_mtu": 1500,
+                "frame_capacity": 1514,
+                "rx_queues": 1,
+                "tx_queues": 1,
+                "driver_name": "mlx5_pci"
+            }
+        });
+        validate_external_dpdk_info_with_expected_driver(
+            &pci_driver_info,
+            &ExternalDpdkBackend::Pci {
+                pci_addr: "0000:9b:00.0".to_string(),
+            },
+            Some("mlx5"),
+        )
+        .expect("PCI backend info should accept mlx5_pci driver names");
+    }
+
+    #[test]
+    fn validate_external_dpdk_info_rejects_wrong_pci_backend_or_driver() {
+        let wrong_backend = json!({
+            "dpdk": {
+                "backend": "af_packet",
+                "driver_name": "net_af_packet"
+            }
+        });
+        let err = validate_external_dpdk_info_with_expected_driver(
+            &wrong_backend,
+            &ExternalDpdkBackend::Pci {
+                pci_addr: "0000:9b:00.0".to_string(),
+            },
+            Some("mlx5"),
+        )
+        .expect_err("PCI benchmark must not accept an AF_PACKET DPDK backend");
+        assert!(err.to_string().contains("backend mismatch"), "{err}");
+
+        let wrong_driver = json!({
+            "dpdk": {
+                "backend": "pci",
+                "mtu": 1500,
+                "max_mtu": 1500,
+                "frame_capacity": 1514,
+                "rx_queues": 1,
+                "tx_queues": 1,
+                "driver_name": "net_ixgbe"
+            }
+        });
+        let err = validate_external_dpdk_info_with_expected_driver(
+            &wrong_driver,
+            &ExternalDpdkBackend::Pci {
+                pci_addr: "0000:9b:00.0".to_string(),
+            },
+            Some("mlx5"),
+        )
+        .expect_err("PCI benchmark should validate the expected physical PMD");
+        assert!(err.to_string().contains("driver mismatch"), "{err}");
+
+        let wrong_queues = json!({
+            "dpdk": {
+                "backend": "pci",
+                "mtu": 1500,
+                "max_mtu": 1500,
+                "frame_capacity": 1514,
+                "rx_queues": 2,
+                "tx_queues": 1,
+                "driver_name": "net_mlx5"
+            }
+        });
+        let err = validate_external_dpdk_info_with_expected_driver(
+            &wrong_queues,
+            &ExternalDpdkBackend::Pci {
+                pci_addr: "0000:9b:00.0".to_string(),
+            },
+            Some("mlx5"),
+        )
+        .expect_err("PCI benchmark should validate one RX/TX queue");
+        assert!(err.to_string().contains("queue mismatch"), "{err}");
+    }
+
+    #[test]
+    fn summarize_records_dpdk_backend_metadata() {
+        let mut artifacts = RunArtifacts::default();
+        artifacts.info_after.insert(
+            "packet-dpdk-pci".to_string(),
+            json!({
+                "dpdk": {
+                    "backend": "pci",
+                    "pci_addr": "0000:9b:00.0",
+                    "port_id": 0,
+                    "driver_name": "net_mlx5",
+                    "mac": "00:11:22:33:44:55",
+                    "mtu": 1500,
+                    "max_mtu": 1500,
+                    "rx_desc": 2048,
+                    "tx_desc": 2048,
+                    "rx_queues": 1,
+                    "tx_queues": 1
+                }
+            }),
+        );
+
+        let summary = summarize(&artifacts);
+        let backends = summary["dpdk_backends"].as_array().expect("dpdk_backends");
+        assert_eq!(backends.len(), 1);
+        assert_eq!(backends[0]["mode"], "packet-dpdk-pci");
+        assert_eq!(backends[0]["backend"], "pci");
+        assert_eq!(backends[0]["rx_queues"], 1);
+        assert_eq!(backends[0]["tx_queues"], 1);
+    }
+
+    #[test]
     fn deltas_keep_high_water_counters_absolute() {
         let before = json!({
             "packet_service": {
@@ -3301,7 +4563,9 @@ mod tests {
             },
             "dpdk": {
                 "rx_frames": 100,
-                "rx_max_burst": 8
+                "rx_max_burst": 8,
+                "eth_rx_packets": 1000,
+                "eth_rx_missed": 2
             }
         });
         let after = json!({
@@ -3312,7 +4576,9 @@ mod tests {
             },
             "dpdk": {
                 "rx_frames": 130,
-                "rx_max_burst": 16
+                "rx_max_burst": 16,
+                "eth_rx_packets": 1100,
+                "eth_rx_missed": 5
             }
         });
 
@@ -3325,6 +4591,8 @@ mod tests {
         );
         assert_eq!(delta["dpdk"]["rx_frames"].as_u64(), Some(30));
         assert_eq!(delta["dpdk"]["rx_max_burst"].as_u64(), Some(16));
+        assert_eq!(delta["dpdk"]["eth_rx_packets"].as_u64(), Some(100));
+        assert_eq!(delta["dpdk"]["eth_rx_missed"].as_u64(), Some(3));
     }
 
     #[test]
@@ -3334,6 +4602,20 @@ mod tests {
                 "iteration": 1,
                 "dir": "repeat-01",
                 "summary": {
+                    "dpdk_backends": [{
+                        "mode": "packet-af-packet",
+                        "backend": "af_packet",
+                        "driver_name": "net_af_packet",
+                        "mac": "02:00:00:00:00:01",
+                        "mtu": 1500,
+                        "max_mtu": 1500,
+                        "pci_addr": null,
+                        "port_id": 0,
+                        "rx_desc": 1024,
+                        "tx_desc": 1024,
+                        "rx_queues": 1,
+                        "tx_queues": 1
+                    }],
                     "throughput": [{
                         "mode": "packet-af-packet",
                         "flow": "guest_to_guest_af_packet",
@@ -3346,7 +4628,7 @@ mod tests {
                         "phase": "rtt_throughput",
                         "delta": {
                             "packet_service": {"wake_callbacks": 5},
-                            "dpdk": {"tx_partial_bursts": 2}
+                            "dpdk": {"tx_partial_bursts": 2, "eth_rx_errors": 1}
                         }
                     }]
                 }
@@ -3355,6 +4637,20 @@ mod tests {
                 "iteration": 2,
                 "dir": "repeat-02",
                 "summary": {
+                    "dpdk_backends": [{
+                        "mode": "packet-af-packet",
+                        "backend": "af_packet",
+                        "driver_name": "net_af_packet",
+                        "mac": "02:00:00:00:00:01",
+                        "mtu": 1500,
+                        "max_mtu": 1500,
+                        "pci_addr": null,
+                        "port_id": 0,
+                        "rx_desc": 1024,
+                        "tx_desc": 1024,
+                        "rx_queues": 1,
+                        "tx_queues": 1
+                    }],
                     "throughput": [{
                         "mode": "packet-af-packet",
                         "flow": "guest_to_guest_af_packet",
@@ -3367,7 +4663,7 @@ mod tests {
                         "phase": "rtt_throughput",
                         "delta": {
                             "packet_service": {"wake_callbacks": 7},
-                            "dpdk": {"tx_partial_bursts": 4}
+                            "dpdk": {"tx_partial_bursts": 4, "eth_rx_errors": 3}
                         }
                     }]
                 }
@@ -3376,6 +4672,10 @@ mod tests {
 
         let summary = summarize_repeats(&runs);
         assert_eq!(summary["run_count"].as_u64(), Some(2));
+        let backends = summary["dpdk_backends"].as_array().unwrap();
+        assert_eq!(backends.len(), 1);
+        assert_eq!(backends[0]["backend"], "af_packet");
+        assert_eq!(backends[0]["rx_queues"].as_u64(), Some(1));
         assert_eq!(
             summary["throughput"][0]["stats_mibps"]["min"].as_f64(),
             Some(10.0)
@@ -3395,5 +4695,40 @@ mod tests {
                 && row["key"] == "tx_partial_bursts"
                 && row["stats"]["max"].as_u64() == Some(4)
         }));
+        assert!(phase_rows.iter().any(|row| {
+            row["section"] == "dpdk"
+                && row["key"] == "eth_rx_errors"
+                && row["stats"]["max"].as_u64() == Some(3)
+        }));
+        assert_eq!(
+            summary["bottleneck_verdict"]["evidence"]["dpdk_eth_errors"].as_u64(),
+            Some(3)
+        );
+        let markdown = repeat_summary_markdown(&summary);
+        assert!(markdown.contains("## DPDK Backends"));
+        assert!(markdown.contains("backend=af_packet"));
+    }
+
+    #[test]
+    fn bottleneck_verdict_treats_dpdk_eth_errors_as_network_limited() {
+        let summary = json!({
+            "phase_deltas": [{
+                "mode": "packet-dpdk-pci",
+                "flow": "guest_to_host_dpdk_pci",
+                "phase": "throughput",
+                "delta": {
+                    "packet_service": {},
+                    "dpdk": {"eth_rx_missed": 1}
+                }
+            }]
+        });
+
+        let verdict = bottleneck_verdict(&summary);
+        assert_eq!(verdict["classification"].as_str(), Some("network-limited"));
+        assert_eq!(
+            verdict["guardrails"]["zero_dpdk_eth_errors"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(verdict["evidence"]["dpdk_eth_errors"].as_u64(), Some(1));
     }
 }

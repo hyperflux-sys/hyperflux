@@ -8,6 +8,7 @@ DPDK_DIR="${WORKSPACE_DIR}/deps/dpdk"
 DPDK_BUILD_DIR="${DPDK_DIR}/build"
 DPDK_COMMIT="fa3aca8a525decfd12bd5fa01ebc98789d5f7278"
 MODE="check"
+DRIVERS="${HF_DPDK_DRIVERS:-af_packet}"
 
 note() {
   printf '[dpdk-build] %s\n' "$*" >&2
@@ -20,7 +21,7 @@ die() {
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--check|--build|--clean|--print-pkg-config-path|--help]
+Usage: $(basename "$0") [--check|--build|--clean|--print-pkg-config-path|--drivers LIST|--help]
 
 Builds the repo-local DPDK submodule used by Fluxion's optional dpdk-net
 feature. The DPDK source lives at:
@@ -30,6 +31,13 @@ feature. The DPDK source lives at:
 The local install prefix is the DPDK build directory, Caladan-style:
 
   ${DPDK_BUILD_DIR}
+
+Driver LIST is comma-separated. Supported shorthands:
+  af_packet   DPDK AF_PACKET PMD for Linux-interface smoke runs
+  mlx5        Mellanox/NVIDIA mlx5 PCI PMD for physical NIC poll mode
+  all         af_packet plus mlx5
+
+Default: ${DRIVERS}
 EOF
 }
 
@@ -46,6 +54,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --print-pkg-config-path)
       MODE="print-pkg-config-path"
+      ;;
+    --drivers)
+      shift
+      [[ $# -gt 0 ]] || die "--drivers requires a comma-separated list"
+      DRIVERS="$1"
       ;;
     --help|-h)
       usage
@@ -95,7 +108,50 @@ check_build() {
   local path
   path="$(pkg_config_path)" || die "local DPDK is not built; run: just dpdk-build"
   PKG_CONFIG_PATH="${path}" pkg-config --exists libdpdk || die "pkg-config cannot load libdpdk from ${path}"
+  local enabled_drivers
+  enabled_drivers="$(meson_driver_list "${DRIVERS}")"
+  if [[ ",${enabled_drivers}," == *",net/af_packet,"* ]]; then
+    find "${DPDK_BUILD_DIR}" -name 'librte_net_af_packet.a' -type f -print -quit | grep -q . \
+      || die "local DPDK build is missing net/af_packet; rerun: $(basename "$0") --build --drivers ${DRIVERS}"
+  fi
+  if [[ ",${enabled_drivers}," == *",net/mlx5,"* ]]; then
+    find "${DPDK_BUILD_DIR}" -name 'librte_net_mlx5.a' -type f -print -quit | grep -q . \
+      || die "local DPDK build is missing net/mlx5; rerun: $(basename "$0") --build --drivers ${DRIVERS}"
+  fi
   note "local DPDK ready: ${path}"
+}
+
+meson_driver_list() {
+  local input="$1"
+  local -a out=()
+  local item
+  IFS=',' read -r -a items <<<"${input}"
+  for item in "${items[@]}"; do
+    item="${item//[[:space:]]/}"
+    case "${item}" in
+      "")
+        ;;
+      af_packet|net/af_packet)
+        out+=("net/af_packet")
+        ;;
+      mlx5|net/mlx5)
+        out+=("bus/auxiliary" "common/mlx5" "net/mlx5")
+        ;;
+      all)
+        out+=("net/af_packet" "bus/auxiliary" "common/mlx5" "net/mlx5")
+        ;;
+      */*)
+        out+=("${item}")
+        ;;
+      *)
+        die "unknown DPDK driver selector '${item}'"
+        ;;
+    esac
+  done
+  [[ ${#out[@]} -gt 0 ]] || die "empty DPDK driver list"
+  local joined
+  joined="$(IFS=','; printf '%s' "${out[*]}")"
+  printf '%s\n' "${joined}"
 }
 
 build_dpdk() {
@@ -107,10 +163,16 @@ build_dpdk() {
   python3 -c 'import elftools' >/dev/null 2>&1 || die "python3-pyelftools is required"
   ensure_submodule
   verify_submodule_commit
+  local enabled_drivers
+  enabled_drivers="$(meson_driver_list "${DRIVERS}")"
+  note "enabled DPDK drivers: ${enabled_drivers}"
+  if [[ ",${enabled_drivers}," == *",net/mlx5,"* ]]; then
+    note "mlx5 builds require rdma-core development files (libibverbs and libmlx5)"
+  fi
 
   local meson_options=(
     "-Dprefix=${DPDK_BUILD_DIR}"
-    "-Denable_drivers=net/af_packet"
+    "-Denable_drivers=${enabled_drivers}"
     "-Dexamples="
     "-Dtests=false"
     "-Denable_kmods=false"

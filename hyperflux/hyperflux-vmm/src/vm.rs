@@ -26,7 +26,10 @@ use hyperflux_common::{
     MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
-    net::{NET_DEFAULT_MTU, NetRegionLayout, net_region_layout},
+    net::{
+        NET_DEFAULT_MTU, NET_PACKET_MAX_MTU, NetRegionLayout,
+        net_region_layout_with_packet_buf_size, packet_buf_size_for_mtu,
+    },
     packet_default_lane_count,
 };
 use serde::{Deserialize, Serialize};
@@ -109,7 +112,11 @@ impl VmConfig {
     }
 
     pub fn net_region_layout(&self) -> NetRegionLayout {
-        net_region_layout(self.memory_size, self.packet_lane_count() as u16)
+        net_region_layout_with_packet_buf_size(
+            self.memory_size,
+            self.packet_lane_count() as u16,
+            self.net.packet_buf_size(),
+        )
     }
 
     fn validate_dynamic_net_layout(&self, heap_start: u64) -> Result<()> {
@@ -172,7 +179,18 @@ fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
                 "HYPERFLUX_NET_MAC".to_string(),
                 mac_to_string(config.net.mac),
             ));
-            env.push(("HYPERFLUX_NET_MTU".to_string(), config.net.mtu.to_string()));
+            env.push((
+                "HYPERFLUX_NET_MTU".to_string(),
+                config.net.effective_mtu().to_string(),
+            ));
+            env.push((
+                "HYPERFLUX_NET_JUMBO".to_string(),
+                if config.net.effective_mtu() > NET_DEFAULT_MTU {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ));
         }
     }
     if config.spinning_vcpus > 0 {
@@ -209,6 +227,15 @@ impl From<VmNetMode> for hyperflux_common::net::NetMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmNetJumboFrame {
+    #[default]
+    Auto,
+    Enabled,
+    Disabled,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmNetConfig {
     #[serde(default)]
@@ -223,6 +250,8 @@ pub struct VmNetConfig {
     pub mac: [u8; 6],
     #[serde(default = "default_vm_net_mtu")]
     pub mtu: u16,
+    #[serde(default)]
+    pub jumbo_frame: VmNetJumboFrame,
 }
 
 const fn default_vm_net_mtu() -> u16 {
@@ -238,6 +267,7 @@ impl Default for VmNetConfig {
             gateway: 0,
             mac: [0; 6],
             mtu: NET_DEFAULT_MTU,
+            jumbo_frame: VmNetJumboFrame::Auto,
         }
     }
 }
@@ -262,17 +292,25 @@ impl VmNetConfig {
             gateway,
             mac,
             mtu: NET_DEFAULT_MTU,
+            jumbo_frame: VmNetJumboFrame::Auto,
         }
     }
 
-    pub fn validate(&self) -> Result<()> {
-        if self.mtu < 576 || self.mtu > 9216 {
-            return Err(Error::InvalidConfig(format!(
-                "net MTU {} is outside the supported IPv4 range 576..=9216",
-                self.mtu
-            )));
+    pub fn effective_mtu(&self) -> u16 {
+        if self.mode != VmNetMode::Packet {
+            return NET_DEFAULT_MTU;
         }
+        match self.jumbo_frame {
+            VmNetJumboFrame::Disabled if self.mtu > NET_DEFAULT_MTU => NET_DEFAULT_MTU,
+            _ => self.mtu,
+        }
+    }
 
+    pub fn packet_buf_size(&self) -> u32 {
+        packet_buf_size_for_mtu(self.effective_mtu())
+    }
+
+    pub fn validate(&self) -> Result<()> {
         if self.mode == VmNetMode::HostSocket {
             return Err(Error::InvalidConfig(
                 "host-socket networking is deprecated; use packet or disabled networking"
@@ -281,6 +319,13 @@ impl VmNetConfig {
         }
 
         if self.mode == VmNetMode::Packet {
+            let effective_mtu = self.effective_mtu();
+            if !(576..=NET_PACKET_MAX_MTU).contains(&effective_mtu) {
+                return Err(Error::InvalidConfig(format!(
+                    "packet effective MTU {} from requested MTU {} is outside the supported IPv4 range 576..={}",
+                    effective_mtu, self.mtu, NET_PACKET_MAX_MTU
+                )));
+            }
             if self.ipv4 == 0 {
                 return Err(Error::InvalidConfig(
                     "packet networking requires a non-zero IPv4 address".to_string(),
@@ -642,11 +687,13 @@ impl Vm {
             config.num_vcpus,
         )));
         startup_create_trace.after_net_backend_tsc = host_tsc_now();
-        let attached_dir =
-            AttachedDirState::new(&config.attached_dirs, memory.host_addr, config.memory_size)
-                .map_err(|e| {
-                    Error::InvalidConfig(format!("failed to open attached directory: {e}"))
-                })?;
+        let attached_dir = AttachedDirState::new_with_heap_end(
+            &config.attached_dirs,
+            memory.host_addr,
+            config.memory_size,
+            config.net_region_layout().base,
+        )
+        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
         startup_create_trace.after_attached_dir_tsc = host_tsc_now();
 
         Ok(Self {
@@ -1067,10 +1114,11 @@ impl Vm {
             new_config.num_vcpus,
         )));
         new_config.validate_attached_dirs()?;
-        self.attached_dir = AttachedDirState::new(
+        self.attached_dir = AttachedDirState::new_with_heap_end(
             &new_config.attached_dirs,
             self.memory.host_addr,
             new_config.memory_size,
+            new_config.net_region_layout().base,
         )
         .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
 
@@ -1130,10 +1178,11 @@ impl Vm {
             new_config.num_vcpus,
         )));
         new_config.validate_attached_dirs()?;
-        self.attached_dir = AttachedDirState::new(
+        self.attached_dir = AttachedDirState::new_with_heap_end(
             &new_config.attached_dirs,
             self.memory.host_addr,
             new_config.memory_size,
+            new_config.net_region_layout().base,
         )
         .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
 
@@ -1185,10 +1234,11 @@ impl Vm {
     pub fn set_attached_dirs(&mut self, specs: Vec<AttachedDirSpec>) -> Result<()> {
         self.config.attached_dirs = specs;
         self.config.validate_attached_dirs()?;
-        self.attached_dir = AttachedDirState::new(
+        self.attached_dir = AttachedDirState::new_with_heap_end(
             &self.config.attached_dirs,
             self.memory.host_addr,
             self.config.memory_size,
+            self.config.net_region_layout().base,
         )
         .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
         Ok(())
@@ -1567,6 +1617,162 @@ mod tests {
         };
         assert_eq!(header.packet_lane_count, 6);
         assert_eq!(header.packet_slot_count, expected.packet_slot_count);
+    }
+
+    #[test]
+    fn test_jumbo_disabled_clamps_effective_packet_layout() {
+        let mut net = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 11]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x0b],
+        );
+        net.mtu = 9000;
+        net.jumbo_frame = VmNetJumboFrame::Disabled;
+
+        let config = VmConfig {
+            num_vcpus: 2,
+            net,
+            ..VmConfig::default()
+        };
+        assert_eq!(config.net.mtu, 9000);
+        assert_eq!(config.net.effective_mtu(), NET_DEFAULT_MTU);
+        assert_eq!(
+            config.net.packet_buf_size(),
+            packet_buf_size_for_mtu(NET_DEFAULT_MTU)
+        );
+
+        let expected = config.net_region_layout();
+        let vm = Vm::new(config).unwrap();
+        let header = unsafe {
+            core::ptr::read_volatile(
+                vm.memory_host_addr().add(expected.base as usize) as *const NetRegionHeader
+            )
+        };
+        let status = vm
+            .net_backend()
+            .lock()
+            .unwrap()
+            .device_status_snapshot()
+            .expect("device status");
+
+        assert_eq!(
+            header.packet_buf_size as usize,
+            hyperflux_common::net::NET_PACKET_BUF_SIZE
+        );
+        assert_eq!(status.mtu, NET_DEFAULT_MTU);
+    }
+
+    #[test]
+    fn test_jumbo_policy_is_reflected_in_guest_boot_env() {
+        let mut net = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 13]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x0d],
+        );
+        net.mtu = 9000;
+        net.jumbo_frame = VmNetJumboFrame::Disabled;
+        let mut config = VmConfig {
+            net,
+            ..VmConfig::default()
+        };
+
+        let env = effective_boot_env(&config);
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "HYPERFLUX_NET_MTU")
+                .map(|(_, value)| value.as_str()),
+            Some("1500")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "HYPERFLUX_NET_JUMBO")
+                .map(|(_, value)| value.as_str()),
+            Some("0")
+        );
+
+        config.net.jumbo_frame = VmNetJumboFrame::Enabled;
+        let env = effective_boot_env(&config);
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "HYPERFLUX_NET_MTU")
+                .map(|(_, value)| value.as_str()),
+            Some("9000")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "HYPERFLUX_NET_JUMBO")
+                .map(|(_, value)| value.as_str()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn test_jumbo_enabled_preserves_normal_mtu_request() {
+        let mut net = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 14]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x0e],
+        );
+        net.mtu = NET_DEFAULT_MTU;
+        net.jumbo_frame = VmNetJumboFrame::Enabled;
+
+        let config = VmConfig {
+            net,
+            ..VmConfig::default()
+        };
+
+        assert_eq!(config.net.effective_mtu(), NET_DEFAULT_MTU);
+        assert_eq!(
+            config.net.packet_buf_size(),
+            packet_buf_size_for_mtu(NET_DEFAULT_MTU)
+        );
+        let env = effective_boot_env(&config);
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "HYPERFLUX_NET_MTU")
+                .map(|(_, value)| value.as_str()),
+            Some("1500")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "HYPERFLUX_NET_JUMBO")
+                .map(|(_, value)| value.as_str()),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn test_jumbo_disabled_clamps_before_mtu_validation() {
+        let mut net = VmNetConfig::packet(
+            u32::from_be_bytes([10, 77, 0, 12]),
+            u32::from_be_bytes([255, 255, 255, 0]),
+            0,
+            [0x02, 0, 0, 0, 0x77, 0x0c],
+        );
+        net.mtu = NET_PACKET_MAX_MTU + 1;
+        net.jumbo_frame = VmNetJumboFrame::Disabled;
+
+        net.validate()
+            .expect("disabled jumbo should clamp the effective MTU before validation");
+        assert_eq!(net.effective_mtu(), NET_DEFAULT_MTU);
+
+        net.jumbo_frame = VmNetJumboFrame::Auto;
+        let err = net
+            .validate()
+            .expect_err("auto jumbo should reject an unsupported effective MTU");
+        assert!(
+            err.to_string().contains("effective MTU"),
+            "unexpected error: {err}"
+        );
+
+        net.jumbo_frame = VmNetJumboFrame::Enabled;
+        assert!(
+            net.validate().is_err(),
+            "explicit jumbo enable should reject an unsupported effective MTU"
+        );
     }
 
     #[test]

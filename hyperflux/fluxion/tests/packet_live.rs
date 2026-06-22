@@ -9,8 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fluxion::client::{send_command_with_timeout, wait_for_socket};
 use fluxion::control::ApiCommand;
+use hyperflux_common::NET_DEFAULT_MTU;
 use hyperflux_vmm::VmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
+use hyperflux_vmm::vm::VmNetJumboFrame;
 
 const HOST_IP: &str = "10.77.0.1";
 const LISTENER_IP_U32: u32 = 0x0a4d_0002;
@@ -126,6 +128,11 @@ fn spawn_fluxion(socket_path: &Path, iface: &str) -> FluxionChild {
     {
         cmd.arg("--net-core").arg(core);
     }
+    if let Ok(mtu) = std::env::var("HF_PACKET_DPDK_MTU")
+        && !mtu.is_empty()
+    {
+        cmd.arg("--dpdk-mtu").arg(mtu);
+    }
 
     FluxionChild {
         child: cmd.spawn().expect("spawn fluxion with dpdk-net"),
@@ -156,6 +163,34 @@ fn info_json(socket_path: &Path) -> serde_json::Value {
     }
 }
 
+fn packet_vm_mtu() -> u16 {
+    std::env::var("HF_PACKET_VM_MTU")
+        .ok()
+        .or_else(|| std::env::var("HF_PACKET_NET_MTU").ok())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(NET_DEFAULT_MTU)
+}
+
+fn packet_vm_jumbo_frame() -> VmNetJumboFrame {
+    match std::env::var("HF_PACKET_VM_JUMBO_FRAME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .as_deref()
+    {
+        Some("enabled") => VmNetJumboFrame::Enabled,
+        Some("disabled") => VmNetJumboFrame::Disabled,
+        _ => VmNetJumboFrame::Auto,
+    }
+}
+
+fn packet_vm_net_config(ip: u32, mac: [u8; 6]) -> VmNetConfig {
+    let mut net = VmNetConfig::packet(ip, NETMASK_U32, 0, mac);
+    net.mtu = packet_vm_mtu();
+    net.jumbo_frame = packet_vm_jumbo_frame();
+    net
+}
+
 fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
     let data = send_ok(
         socket_path,
@@ -166,7 +201,7 @@ fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
             guaranteed_cores: 0,
             spinning_vcpus: 0,
             allowed_cores: None,
-            net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
+            net: Some(packet_vm_net_config(ip, mac)),
         },
         "create packet VM",
     );
@@ -278,6 +313,64 @@ fn packet_stat(stats: &serde_json::Value, key: &str) -> u64 {
         .get(key)
         .and_then(|value| value.as_u64())
         .unwrap_or_else(|| panic!("packet_service.{key} missing from Fluxion info: {stats:#}"))
+}
+
+fn json_u64<'a>(parent: &'a serde_json::Value, key: &str, label: &str) -> u64 {
+    parent
+        .get(key)
+        .and_then(|value| value.as_u64())
+        .unwrap_or_else(|| panic!("{label}.{key} missing from Fluxion info: {parent:#}"))
+}
+
+fn expected_dpdk_mtu() -> u64 {
+    std::env::var("HF_PACKET_DPDK_MTU")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(NET_DEFAULT_MTU as u64)
+}
+
+fn assert_af_packet_dpdk_info(info: &serde_json::Value) {
+    let dpdk = info
+        .get("dpdk")
+        .unwrap_or_else(|| panic!("dpdk missing from Fluxion info: {info:#}"));
+    assert_eq!(
+        dpdk.get("backend").and_then(|value| value.as_str()),
+        Some("af_packet")
+    );
+    let expected_mtu = expected_dpdk_mtu();
+    assert_eq!(json_u64(dpdk, "mtu", "dpdk"), expected_mtu);
+    assert_eq!(json_u64(dpdk, "max_mtu", "dpdk"), expected_mtu);
+    assert_eq!(json_u64(dpdk, "rx_queues", "dpdk"), 1);
+    assert_eq!(json_u64(dpdk, "tx_queues", "dpdk"), 1);
+    assert_eq!(json_u64(dpdk, "rx_truncated_frames", "dpdk"), 0);
+    assert_eq!(json_u64(dpdk, "tx_oversized_drops", "dpdk"), 0);
+}
+
+fn expected_packet_mtu() -> u64 {
+    packet_vm_net_config(LISTENER_IP_U32, [0x02, 0x00, 0x00, 0x00, 0x77, 0x02]).effective_mtu()
+        as u64
+}
+
+fn assert_packet_vms_expected_mtu(info: &serde_json::Value) {
+    let packet_vms = info
+        .get("packet_vms")
+        .and_then(|value| value.as_array())
+        .unwrap_or_else(|| panic!("packet_vms missing from Fluxion info: {info:#}"));
+    assert!(!packet_vms.is_empty(), "no Packet VM snapshots: {info:#}");
+    let expected_mtu = expected_packet_mtu();
+    let expected_jumbo = expected_mtu > NET_DEFAULT_MTU as u64;
+    for vm in packet_vms {
+        assert_eq!(
+            vm.get("effective_mtu").and_then(|value| value.as_u64()),
+            Some(expected_mtu),
+            "Packet VM effective MTU mismatch for copy DPDK: {vm:#}"
+        );
+        assert_eq!(
+            vm.get("jumbo_enabled").and_then(|value| value.as_bool()),
+            Some(expected_jumbo),
+            "Packet VM jumbo state mismatch for copy DPDK: {vm:#}"
+        );
+    }
 }
 
 fn host_echo_server() -> std::thread::JoinHandle<()> {
@@ -456,6 +549,8 @@ fn packet_af_packet_guest_host_and_guest_guest_live() {
     );
 
     let info = info_json(&socket_path);
+    assert_af_packet_dpdk_info(&info);
+    assert_packet_vms_expected_mtu(&info);
     let packet_stats = info
         .get("packet_service")
         .unwrap_or_else(|| panic!("packet_service missing from Fluxion info: {info:#}"));

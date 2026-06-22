@@ -126,6 +126,7 @@ Format auto-detection: tries multi-VM (`[[vm]]` array) first, falls back to sing
 Checked-in experiment configs live under repo-root `configs/hyperflux/`; workload-specific attached configs live under repo-root `configs/<workload>/`.
 Paths inside TOML files are resolved relative to the TOML file directory. CLI path arguments are resolved relative to the caller's current working directory.
 Networking defaults to disabled. Networked benchmark VMs must specify Packet identity through `[net]` in TOML or the `--net-mode packet` CLI flags.
+Packet jumbo policy is per VM: use `[net] mtu = 9000` as the workload/app request and `[net] jumbo_frame = "auto"` unless the config itself is infrastructure-owned. For single-VM `run --config`, CLI network policy overrides are field-level: `--net-jumbo-frame enabled|disabled` and `--net-mtu N` update only those fields and preserve the config's Packet IP/MAC identity. `disabled` clamps the effective MTU to normal MTU even if the workload requested jumbo; `enabled`/`auto` keep the requested MTU subject to the active backend's admission checks.
 
 ## Scheduling Flags
 

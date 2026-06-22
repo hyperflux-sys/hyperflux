@@ -46,6 +46,47 @@ enum NetModeArg {
     Packet,
 }
 
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NetJumboFrameArg {
+    #[default]
+    Auto,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RunNetOverrides {
+    mode: Option<NetModeArg>,
+    ipv4: Option<String>,
+    netmask: Option<String>,
+    gateway: Option<String>,
+    mac: Option<String>,
+    mtu: Option<u16>,
+    jumbo_frame: Option<NetJumboFrameArg>,
+}
+
+impl RunNetOverrides {
+    fn has_packet_identity(&self) -> bool {
+        self.ipv4.is_some()
+            || self.netmask.is_some()
+            || self.gateway.is_some()
+            || self.mac.is_some()
+    }
+
+    fn can_create_net_spec(&self) -> bool {
+        self.mode.is_some() || self.has_packet_identity()
+    }
+}
+
+fn net_jumbo_frame_arg(value: &str) -> NetJumboFrameArg {
+    match value {
+        "enabled" => NetJumboFrameArg::Enabled,
+        "disabled" => NetJumboFrameArg::Disabled,
+        _ => NetJumboFrameArg::Auto,
+    }
+}
+
 fn parse_ipv4(value: &str) -> Option<u32> {
     let mut parts = value.split('.');
     let mut out = 0u32;
@@ -133,6 +174,7 @@ fn build_net_json(
     gateway: Option<&str>,
     mac: Option<&str>,
     mtu: u16,
+    jumbo_frame: NetJumboFrameArg,
 ) -> serde_json::Value {
     let has_net_fields = ipv4.is_some() || netmask.is_some() || gateway.is_some() || mac.is_some();
     let mode = mode.unwrap_or(if has_net_fields {
@@ -149,36 +191,111 @@ fn build_net_json(
             "gateway": optional_ipv4("net-gateway", gateway),
             "mac": require_mac("net-mac", mac),
             "mtu": mtu,
+            "jumbo_frame": jumbo_frame,
         }),
     }
 }
 
-fn net_spec_from_cli(
+fn run_net_overrides_from_cli(
     mode: Option<NetModeArg>,
     ipv4: Option<&str>,
     netmask: Option<&str>,
     gateway: Option<&str>,
     mac: Option<&str>,
-    mtu: u16,
-) -> Option<config::NetSpec> {
-    let has_net_fields = ipv4.is_some() || netmask.is_some() || gateway.is_some() || mac.is_some();
-    let mode = match mode {
-        Some(mode) => mode,
-        None if has_net_fields => NetModeArg::Packet,
-        None => return None,
-    };
-    let mode = match mode {
-        NetModeArg::Disabled => "disabled",
-        NetModeArg::Packet => "packet",
-    };
-    Some(config::NetSpec {
-        mode: mode.to_string(),
+    mtu: Option<u16>,
+    jumbo_frame: Option<NetJumboFrameArg>,
+) -> Option<RunNetOverrides> {
+    let overrides = RunNetOverrides {
+        mode,
         ipv4: ipv4.map(str::to_string),
         netmask: netmask.map(str::to_string),
         gateway: gateway.map(str::to_string),
         mac: mac.map(str::to_string),
         mtu,
-    })
+        jumbo_frame,
+    };
+    (overrides.mode.is_some()
+        || overrides.has_packet_identity()
+        || overrides.mtu.is_some()
+        || overrides.jumbo_frame.is_some())
+    .then_some(overrides)
+}
+
+fn default_packet_net_spec() -> config::NetSpec {
+    config::NetSpec {
+        mode: "packet".to_string(),
+        ipv4: None,
+        netmask: None,
+        gateway: None,
+        mac: None,
+        mtu: 1500,
+        jumbo_frame: "auto".to_string(),
+    }
+}
+
+fn net_spec_from_run_overrides(overrides: Option<&RunNetOverrides>) -> Option<config::NetSpec> {
+    let overrides = overrides?;
+    if !overrides.can_create_net_spec() {
+        eprintln!(
+            "Error: --net-mtu and --net-jumbo-frame require a [net] config block or --net-mode packet"
+        );
+        process::exit(2);
+    }
+    let mut net = default_packet_net_spec();
+    apply_run_net_overrides_to_net(&mut net, overrides);
+    Some(net)
+}
+
+fn apply_run_net_overrides(spec: &mut config::VmSpec, overrides: Option<&RunNetOverrides>) {
+    let Some(overrides) = overrides else {
+        return;
+    };
+    if spec.net.is_none() {
+        if !overrides.can_create_net_spec() {
+            eprintln!(
+                "Error: --net-mtu and --net-jumbo-frame require a [net] config block or --net-mode packet"
+            );
+            process::exit(2);
+        }
+        spec.net = Some(default_packet_net_spec());
+    }
+    let net = spec.net.as_mut().expect("net spec inserted above");
+    apply_run_net_overrides_to_net(net, overrides);
+}
+
+fn apply_run_net_overrides_to_net(net: &mut config::NetSpec, overrides: &RunNetOverrides) {
+    if let Some(mode) = overrides.mode {
+        net.mode = match mode {
+            NetModeArg::Disabled => "disabled",
+            NetModeArg::Packet => "packet",
+        }
+        .to_string();
+    } else if overrides.has_packet_identity() {
+        net.mode = "packet".to_string();
+    }
+    if let Some(ipv4) = &overrides.ipv4 {
+        net.ipv4 = Some(ipv4.clone());
+    }
+    if let Some(netmask) = &overrides.netmask {
+        net.netmask = Some(netmask.clone());
+    }
+    if let Some(gateway) = &overrides.gateway {
+        net.gateway = Some(gateway.clone());
+    }
+    if let Some(mac) = &overrides.mac {
+        net.mac = Some(mac.clone());
+    }
+    if let Some(mtu) = overrides.mtu {
+        net.mtu = mtu;
+    }
+    if let Some(jumbo_frame) = overrides.jumbo_frame {
+        net.jumbo_frame = match jumbo_frame {
+            NetJumboFrameArg::Auto => "auto",
+            NetJumboFrameArg::Enabled => "enabled",
+            NetJumboFrameArg::Disabled => "disabled",
+        }
+        .to_string();
+    }
 }
 
 fn build_config_net_json(net: Option<&config::NetSpec>) -> serde_json::Value {
@@ -194,6 +311,7 @@ fn build_config_net_json(net: Option<&config::NetSpec>) -> serde_json::Value {
             net.gateway.as_deref(),
             net.mac.as_deref(),
             net.mtu,
+            net_jumbo_frame_arg(&net.jumbo_frame),
         ),
         other => {
             eprintln!("Error: invalid net.mode '{other}'");
@@ -254,6 +372,9 @@ enum Command {
         /// Guest IP MTU for packet mode.
         #[arg(long, default_value_t = 1500)]
         net_mtu: u16,
+        /// Per-VM jumbo-frame policy for packet mode.
+        #[arg(long, value_enum, default_value_t = NetJumboFrameArg::Auto)]
+        net_jumbo_frame: NetJumboFrameArg,
     },
     /// Load an ELF binary and boot a VM.
     Boot {
@@ -405,8 +526,11 @@ enum Command {
         #[arg(long)]
         net_mac: Option<String>,
         /// Guest IP MTU for packet mode.
-        #[arg(long, default_value_t = 1500)]
-        net_mtu: u16,
+        #[arg(long)]
+        net_mtu: Option<u16>,
+        /// Per-VM jumbo-frame policy override.
+        #[arg(long, value_enum)]
+        net_jumbo_frame: Option<NetJumboFrameArg>,
     },
 }
 
@@ -427,6 +551,7 @@ fn main() {
             net_gateway,
             net_mac,
             net_mtu,
+            net_jumbo_frame,
         } => {
             let net = build_net_json(
                 *net_mode,
@@ -435,6 +560,7 @@ fn main() {
                 net_gateway.as_deref(),
                 net_mac.as_deref(),
                 *net_mtu,
+                *net_jumbo_frame,
             );
             json!({
                 "cmd": "create",
@@ -527,6 +653,7 @@ fn main() {
         net_gateway,
         net_mac,
         net_mtu,
+        net_jumbo_frame,
     } = &cli.command
     {
         let attached_dirs = (!attached_dirs.is_empty()).then_some(attached_dirs.as_slice());
@@ -547,13 +674,14 @@ fn main() {
             *spinning_vcpus,
             allowed_cores.clone(),
             attached_dirs,
-            net_spec_from_cli(
+            run_net_overrides_from_cli(
                 *net_mode,
                 net_ipv4.as_deref(),
                 net_netmask.as_deref(),
                 net_gateway.as_deref(),
                 net_mac.as_deref(),
                 *net_mtu,
+                *net_jumbo_frame,
             ),
         );
         return;
@@ -767,7 +895,7 @@ fn handle_run(
     spinning_vcpus: Option<usize>,
     allowed_cores: Option<String>,
     attached_dirs: Option<&[config::AttachedDirSpec]>,
-    net: Option<config::NetSpec>,
+    net_overrides: Option<RunNetOverrides>,
 ) {
     let has_cli_overrides = max_cores.is_some()
         || memory.is_some()
@@ -778,7 +906,7 @@ fn handle_run(
         || spinning_vcpus.is_some()
         || allowed_cores.is_some()
         || attached_dirs.is_some()
-        || net.is_some();
+        || net_overrides.is_some();
 
     let specs = if let Some(path) = config_path {
         let mut specs = match config::load_config(path) {
@@ -809,8 +937,9 @@ fn handle_run(
                 spinning_vcpus,
                 allowed_cores.clone(),
                 attached_dirs.map(|dirs| dirs.to_vec()),
-                net.clone(),
+                None,
             );
+            apply_run_net_overrides(&mut specs[0], net_overrides.as_ref());
         }
 
         specs
@@ -851,7 +980,7 @@ fn handle_run(
             spinning_vcpus: spinning_vcpus.unwrap_or(0),
             allowed_cores,
             attached_dirs: attached_dirs.map(|dirs| dirs.to_vec()).unwrap_or_default(),
-            net,
+            net: net_spec_from_run_overrides(net_overrides.as_ref()),
         }]
     };
 
@@ -1172,6 +1301,81 @@ mod tests {
             }
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn test_run_cli_distinguishes_absent_and_explicit_net_policy_overrides() {
+        let cli = Cli::try_parse_from([
+            "hf-ctl",
+            "run",
+            "--config",
+            "vm.toml",
+            "--net-jumbo-frame",
+            "disabled",
+        ])
+        .expect("parse run command with jumbo override");
+
+        match cli.command {
+            Command::Run {
+                net_mtu,
+                net_jumbo_frame,
+                ..
+            } => {
+                assert_eq!(net_mtu, None);
+                assert!(matches!(net_jumbo_frame, Some(NetJumboFrameArg::Disabled)));
+            }
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_net_policy_override_preserves_app_packet_identity() {
+        let mut spec = config::VmSpec {
+            max_cores: 4,
+            memory: 256,
+            elf: PathBuf::from("app"),
+            env: Vec::new(),
+            priority: "best_effort".to_string(),
+            guaranteed_cores: 0,
+            spinning_vcpus: 0,
+            allowed_cores: None,
+            attached_dirs: Vec::new(),
+            net: Some(config::NetSpec {
+                mode: "packet".to_string(),
+                ipv4: Some("10.77.0.40".to_string()),
+                netmask: Some("255.255.255.0".to_string()),
+                gateway: Some("10.77.0.1".to_string()),
+                mac: Some("02:00:00:00:77:28".to_string()),
+                mtu: 9000,
+                jumbo_frame: "auto".to_string(),
+            }),
+        };
+        let overrides = run_net_overrides_from_cli(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(NetJumboFrameArg::Disabled),
+        )
+        .expect("jumbo policy override");
+
+        apply_run_net_overrides(&mut spec, Some(&overrides));
+
+        let net = spec.net.as_ref().expect("net");
+        assert_eq!(net.mode, "packet");
+        assert_eq!(net.ipv4.as_deref(), Some("10.77.0.40"));
+        assert_eq!(net.netmask.as_deref(), Some("255.255.255.0"));
+        assert_eq!(net.gateway.as_deref(), Some("10.77.0.1"));
+        assert_eq!(net.mac.as_deref(), Some("02:00:00:00:77:28"));
+        assert_eq!(net.mtu, 9000);
+        assert_eq!(net.jumbo_frame, "disabled");
+
+        let json = build_config_net_json(spec.net.as_ref());
+        assert_eq!(json["ipv4"], parse_ipv4("10.77.0.40").unwrap());
+        assert_eq!(json["mtu"], 9000);
+        assert_eq!(json["jumbo_frame"], "disabled");
     }
 
     #[test]

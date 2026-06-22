@@ -92,9 +92,9 @@ Provides common definitions for memory layout, page table structures, control pl
 | Region          | Start Address | End Address  | Size   |
 | --------------- | ------------- | ------------ | ------ |
 | Stacks          | 0x200000      | 0x1200000    | 16MB   |
-| Heap (4 Packet lanes) | 0x1200000 | 0x3E00000 | 44MB   |
-| Network (4 Packet lanes) | 0x3E00000 | 0x4000000 | 2MB |
-| Network (64 Packet lanes) | 0x2E00000 | 0x4000000 | 18MB |
+| Heap (4 Packet lanes) | 0x1200000 | 0x3C00000 | 42MB   |
+| Network (4 Packet lanes) | 0x3C00000 | 0x4000000 | 4MB |
+| Network (64 Packet lanes) | 0x1E00000 | 0x4000000 | 34MB |
 
 ### Page Table Entries (vmem.rs)
 
@@ -174,16 +174,18 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 - completion ring (`NetQueueHeader` + `NetCompletion[64]`)
 - Legacy TX/RX queues (`NetQueueHeader` + `NetDesc[256]`)
 - `NetConnEntry[256]` host-owned connection table
-- Packet lane table (`NetPacketLane[64]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[64]` each)
-- packet arena with fixed `NET_PACKET_BUF_SIZE = 2048` byte buffers, sized from the VM's active Packet lane count and rounded to a 2MB boundary
+- Packet lane table (`NetPacketLane[64]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[128]` each)
+- packet arena with per-VM `packet_buf_size` slots. Normal MTU uses `NET_PACKET_BUF_SIZE = 2048`; jumbo MTUs derive an aligned slot size from `NetDeviceConfig.mtu`, capped by `NET_PACKET_MAX_MTU = 9216`. The arena is sized from active Packet lane count and slot size, then rounded to a 2MB boundary.
 
 **Constants:**
-- `NET_ABI_VERSION = 9`
-- `NET_REGION_MAX_SIZE = 18MB` for 64 lanes
+- `NET_ABI_VERSION = 11`
+- `NET_REGION_MAX_SIZE = 34MB` for the legacy/default 64-lane normal-MTU fallback
 - `NET_REGION_MIN_SIZE = 2MB` for small lane counts
-- `net_region_size_for_lanes(lanes)` computes the dynamic tail size
+- `net_region_size_for_lanes(lanes)` computes the normal-MTU dynamic tail size
+- `net_region_size_for_lanes_and_buf_size(lanes, packet_buf_size)` computes the jumbo-aware tail size
 - `NET_PACKET_MAX_LANES = 64`
-- `NET_PACKET_LANE_RING_LEN = 64`
+- `NET_PACKET_LANE_RING_LEN = 128`
+- `NET_PACKET_MAX_MTU = 9216`
 - `NET_DESC_RING_LEN = 256`
 - `NET_CTRL_RING_LEN = 64`
 - `NET_MAX_CONNS = 256`

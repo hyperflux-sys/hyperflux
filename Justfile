@@ -61,6 +61,17 @@ build-fluxion-dpdk:
   cd {{ workspace_dir }}
   PKG_CONFIG_PATH="${DPDK_PKG_CONFIG_PATH}" cargo build -p fluxion --release --features dpdk-net
 
+# Build Fluxion release binary with the repo-local DPDK mlx5 PCI PMD enabled.
+build-fluxion-dpdk-mlx5:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if ! {{ workspace_dir }}/scripts/build-dpdk.sh --check --drivers all >/dev/null 2>&1; then
+    {{ workspace_dir }}/scripts/build-dpdk.sh --build --drivers all
+  fi
+  DPDK_PKG_CONFIG_PATH="$({{ workspace_dir }}/scripts/build-dpdk.sh --print-pkg-config-path --drivers all)"
+  cd {{ workspace_dir }}
+  PKG_CONFIG_PATH="${DPDK_PKG_CONFIG_PATH}" cargo build -p fluxion --release --features dpdk-net
+
 # Verify the repo-local DPDK build used by Fluxion's optional dpdk-net feature.
 dpdk-check:
   {{ workspace_dir }}/scripts/build-dpdk.sh --check
@@ -68,6 +79,10 @@ dpdk-check:
 # Build the repo-local DPDK submodule for Packet AF_PACKET live runs.
 dpdk-build:
   {{ workspace_dir }}/scripts/build-dpdk.sh --build
+
+# Build the repo-local DPDK submodule with the Mellanox/NVIDIA mlx5 PCI PMD.
+dpdk-build-mlx5:
+  {{ workspace_dir }}/scripts/build-dpdk.sh --build --drivers all
 
 # Remove generated repo-local DPDK build artifacts.
 dpdk-clean:
@@ -211,6 +226,18 @@ test-fluxion-lazy-mem-live:
 test-packet-live:
   {{ workspace_dir }}/scripts/run-packet-af-packet-live.sh
 
+# Run one-VM and multi-VM Packet validation over a physical mlx5 DPDK PCI PMD.
+test-packet-mlx5-live:
+  {{ workspace_dir }}/scripts/run-packet-mlx5-live.sh
+
+# Check physical mlx5 Packet validation prerequisites without mutating host state.
+test-packet-mlx5-live-preflight:
+  {{ workspace_dir }}/scripts/run-packet-mlx5-live.sh --preflight-only
+
+# Run the narrower one-VM physical mlx5 DPDK PCI smoke test.
+test-packet-mlx5-smoke:
+  HF_PACKET_PCI_TEST_FILTER=packet_pci_guest_host_live {{ workspace_dir }}/scripts/run-packet-mlx5-live.sh
+
 # Run a short non-root Packet networking benchmark over same-host Packet.
 bench-packet-smoke:
   {{ repo_root }}/eval/run.sh packet-net smoke host-packet -- cargo run --manifest-path eval/packet-net/Cargo.toml -- --mode all --smoke
@@ -287,17 +314,41 @@ bench-packet-live-throughput-repeat repeat="3" bulk="8388608":
 bench-packet-live-profile-repeat repeat="5" bulk="67108864":
   {{ repo_root }}/eval/run.sh packet-net live-profile-repeat af-packet -- env HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
 
+# Run a privileged Packet networking benchmark against a physical mlx5 DPDK PCI PMD.
+bench-packet-mlx5-live:
+  {{ repo_root }}/eval/run.sh packet-net live mlx5-pci -- {{ workspace_dir }}/scripts/run-packet-mlx5-bench-live.sh
+
+# Check physical mlx5 Packet benchmark prerequisites without mutating host state.
+bench-packet-mlx5-live-preflight:
+  {{ workspace_dir }}/scripts/run-packet-mlx5-bench-live.sh --preflight-only
+
+# Run repeated mlx5 PCI throughput with guest-side progress profiling enabled.
+bench-packet-mlx5-live-profile-repeat repeat="5" bulk="67108864":
+  {{ repo_root }}/eval/run.sh packet-net live-profile-repeat mlx5-pci -- env HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-mlx5-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384
+
+# Run and validate repeated physical mlx5 PCI throughput against Packet/DPDK guardrails.
+bench-packet-mlx5-live-profile-gate repeat="3" bulk="67108864":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  {{ repo_root }}/eval/run.sh packet-net live-profile-gate mlx5-pci -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-mlx5-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-dpdk-pci --require-bottleneck-verdict --require-normal-mtu --allow-classification network-limited --max-tx-full-p50 64 --max-tx-full-max 128 --min-throughput-mibps 150'
+
+# Fast physical mlx5 PCI Packet regression gate. Still privileged and KVM-backed.
+test-packet-mlx5-live-gate repeat="2" bulk="8388608":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke mlx5-pci -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-mlx5-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-dpdk-pci --require-bottleneck-verdict --require-normal-mtu'
+
 # Run and validate repeated AF_PACKET throughput against hard Packet guardrails.
 bench-packet-live-profile-gate repeat="3" bulk="67108864":
   #!/usr/bin/env bash
   set -euo pipefail
-  {{ repo_root }}/eval/run.sh packet-net live-profile-gate af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict --allow-classification network-limited --max-tx-full-p50 64 --max-tx-full-max 128 --min-throughput-mibps 150'
+  {{ repo_root }}/eval/run.sh packet-net live-profile-gate af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict --require-normal-mtu --allow-classification network-limited --max-tx-full-p50 64 --max-tx-full-max 128 --min-throughput-mibps 150'
 
 # Fast AF_PACKET live regression gate. Still privileged and KVM-backed.
 test-packet-live-gate repeat="2" bulk="8388608":
   #!/usr/bin/env bash
   set -euo pipefail
-  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict'
+  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict --require-normal-mtu'
 
 # Run the workload-facing Pattern-C colocation scenario over Packet AF_PACKET.
 run-colocation-pattern-c:

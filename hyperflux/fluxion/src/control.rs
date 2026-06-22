@@ -450,13 +450,18 @@ mod tests {
 
     #[test]
     fn test_parse_create_command_with_packet_net_config() {
-        let json = r#"{"cmd":"create","max_cores":2,"memory_mb":64,"net":{"mode":"packet","ipv4":168427522,"netmask":4294967040,"gateway":168427521,"mac":[2,0,0,0,0,2],"mtu":1500}}"#;
+        let json = r#"{"cmd":"create","max_cores":2,"memory_mb":64,"net":{"mode":"packet","ipv4":168427522,"netmask":4294967040,"gateway":168427521,"mac":[2,0,0,0,0,2],"mtu":9000,"jumbo_frame":"disabled"}}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
             ApiCommand::Create { net, .. } => {
+                use hyperflux_vmm::vm::VmNetJumboFrame;
+
                 let net = net.expect("packet net config");
                 assert_eq!(net.mode, VmNetMode::Packet);
                 assert_eq!(net.mac, [2, 0, 0, 0, 0, 2]);
+                assert_eq!(net.mtu, 9000);
+                assert_eq!(net.jumbo_frame, VmNetJumboFrame::Disabled);
+                assert_eq!(net.effective_mtu(), hyperflux_common::NET_DEFAULT_MTU);
             }
             _ => panic!("Expected Create command"),
         }

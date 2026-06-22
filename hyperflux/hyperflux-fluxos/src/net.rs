@@ -23,14 +23,14 @@ use core::sync::atomic::{self, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Orde
 use hyperflux_common::{
     NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
     NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET,
-    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_BUF_SIZE, NET_PACKET_MAX_LANES,
-    NET_REGION_HEADER_OFFSET, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX,
-    NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus, NetConnEntry, NetDesc,
-    NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError, NetMode,
-    NetPacketDesc, NetPacketLane, NetQueueHeader, NetRegionHeader, NetWakeInterest,
-    PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
+    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_MAX_LANES, NET_REGION_HEADER_OFFSET,
+    NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand,
+    NetCompletion, NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile,
+    NetDeviceState, NetDeviceStatus, NetError, NetMode, NetPacketDesc, NetPacketLane,
+    NetQueueHeader, NetRegionHeader, NetWakeInterest, PACKET_RUNTIME_MAX_LANES,
+    RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
-    packet_default_lane_count, packet_progress_owner_for_logical_lane,
+    packet_buf_size_for_mtu, packet_default_lane_count, packet_progress_owner_for_logical_lane,
     packet_vcpu_owns_logical_lane,
 };
 
@@ -256,6 +256,7 @@ struct PacketNetConfig {
     netmask: u32,
     gateway: u32,
     mtu: u16,
+    packet_buf_size: usize,
     shard_count: usize,
 }
 
@@ -332,6 +333,7 @@ struct SharedMemTxToken {
     queue_id: u16,
     buf_idx: u32,
     data: *mut u8,
+    buf_size: usize,
 }
 
 /// Single-producer guard for a logical Packet TX lane.
@@ -530,11 +532,11 @@ impl PacketRxFrame {
 
 impl SharedMemTxToken {
     fn publish_fill(self, fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit {
-        let buf = unsafe { core::slice::from_raw_parts_mut(self.data, NET_PACKET_BUF_SIZE) };
+        let buf = unsafe { core::slice::from_raw_parts_mut(self.data, self.buf_size) };
         let Some(tx_len) = fill(buf) else {
             return TxFrameEmit::Invalid;
         };
-        if tx_len == 0 || tx_len > NET_PACKET_BUF_SIZE {
+        if tx_len == 0 || tx_len > self.buf_size {
             return TxFrameEmit::Invalid;
         }
         publish_packet_tx_slot(
@@ -988,6 +990,7 @@ impl PacketShard {
                 netmask: config.netmask,
                 gateway: config.gateway,
                 mtu: config.mtu,
+                packet_buf_size: config.packet_buf_size,
                 shard_id,
             }),
             state: SpinLock::new(PacketShardState {
@@ -2197,6 +2200,11 @@ fn packet_buf_ptr(buf_idx: u32) -> *mut u8 {
 }
 
 #[inline]
+fn packet_buf_size_from_header() -> usize {
+    unsafe { ptr::read_volatile(&(*region_header()).packet_buf_size) as usize }
+}
+
+#[inline]
 fn ring_slots_base(header: *mut NetQueueHeader) -> usize {
     header as usize + core::mem::size_of::<NetQueueHeader>()
 }
@@ -2342,9 +2350,9 @@ fn pop_packet_rx_frame(lane_id: usize) -> PacketRxPoll {
 
     atomic::fence(Ordering::Acquire);
     let desc = unsafe { ptr::read_volatile(packet_lane_rx_packet_desc_slot(meta, tail)) };
-    let len = (desc.len as usize).min(NET_PACKET_BUF_SIZE);
-    if !packet_lane_buf_idx_valid(meta, desc.buf_idx, false)
-        || desc.len as usize > NET_PACKET_BUF_SIZE
+    let packet_buf_size = packet_buf_size_from_header();
+    let len = (desc.len as usize).min(packet_buf_size);
+    if !packet_lane_buf_idx_valid(meta, desc.buf_idx, false) || desc.len as usize > packet_buf_size
     {
         let next_tail = (tail + 1) & (size - 1);
         unsafe {
@@ -2404,6 +2412,7 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
     let occupancy = head.wrapping_sub(tail) & (size - 1);
     profile_max!(tx_ring_high_water_guest, occupancy as u64);
     let buf_idx = meta.tx_packet_base_idx + head;
+    let buf_size = packet_buf_size_from_header();
     Some(SharedMemTxToken {
         ring,
         desc_slot: packet_lane_tx_packet_desc_slot(meta, head),
@@ -2412,6 +2421,7 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
         queue_id: lane_id.min(u16::MAX as usize) as u16,
         buf_idx,
         data: packet_buf_ptr(buf_idx),
+        buf_size,
     })
 }
 
@@ -2544,7 +2554,7 @@ fn pump_rx() {
         let slot = rx_desc_slot(tail);
         let desc = unsafe { ptr::read_volatile(slot) };
         let len = desc.len as usize;
-        let copy_len = core::cmp::min(len, NET_PACKET_BUF_SIZE);
+        let copy_len = core::cmp::min(len, packet_buf_size_from_header());
 
         if let Ok(index) = conn_index(desc.conn_id) {
             let mut data = Vec::with_capacity(copy_len);
@@ -3036,7 +3046,7 @@ impl TcpStream {
         let mut sent = 0;
         let mut remaining = data;
         while !remaining.is_empty() {
-            let chunk_len = core::cmp::min(remaining.len(), NET_PACKET_BUF_SIZE);
+            let chunk_len = core::cmp::min(remaining.len(), packet_buf_size_from_header());
             loop {
                 match self.try_send(&remaining[..chunk_len])? {
                     Some(written) => {
@@ -3075,7 +3085,7 @@ impl TcpStream {
             return Ok(None);
         }
 
-        let chunk_len = core::cmp::min(data.len(), NET_PACKET_BUF_SIZE);
+        let chunk_len = core::cmp::min(data.len(), packet_buf_size_from_header());
         let buf_idx = head;
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), packet_buf_ptr(buf_idx), chunk_len);
@@ -3346,6 +3356,7 @@ fn packet_config_from_boot_env() -> Option<PacketNetConfig> {
             netmask,
             gateway,
             mtu,
+            packet_buf_size: packet_buf_size_for_mtu(mtu) as usize,
             shard_count,
         }
     })
@@ -4141,8 +4152,11 @@ fn configured_packet_lane_count() -> usize {
         .min(configured_vcpus)
 }
 
-fn assert_host_net_region_size(packet_lane_count: usize) {
-    let required = hyperflux_common::net_region_size_for_lanes(packet_lane_count as u16);
+fn assert_host_net_region_size(packet_lane_count: usize, packet_buf_size: u32) {
+    let required = hyperflux_common::net_region_size_for_lanes_and_buf_size(
+        packet_lane_count as u16,
+        packet_buf_size,
+    );
     let actual = NET_SIZE.load(Ordering::Acquire);
     require_host_net(actual >= required);
 }
@@ -4160,8 +4174,17 @@ fn require_host_net(condition: bool) {
     }
 }
 
-fn assert_host_region_header(header: NetRegionHeader, mode: NetMode, packet_lane_count: usize) {
-    let expected = NetRegionHeader::new_with_mode_and_packet_lanes(mode, packet_lane_count as u16);
+fn assert_host_region_header(
+    header: NetRegionHeader,
+    mode: NetMode,
+    packet_lane_count: usize,
+    packet_buf_size: u32,
+) {
+    let expected = NetRegionHeader::new_with_mode_lanes_and_packet_buf_size(
+        mode,
+        packet_lane_count as u16,
+        packet_buf_size,
+    );
     require_host_net(header.abi_version == NET_ABI_VERSION);
     require_host_net(header.flags == expected.flags);
     require_host_net(header.mode == expected.mode);
@@ -4207,11 +4230,12 @@ fn packet_config_from_host_region() -> (NetMode, Option<PacketNetConfig>) {
     match mode {
         NetMode::Packet => {
             let packet_lane_count = configured_packet_lane_count();
-            assert_host_net_region_size(packet_lane_count);
-            assert_host_region_header(header, NetMode::Packet, packet_lane_count);
             let config = unsafe { ptr::read_volatile(device_config_ptr()) };
             require_host_net(config.mode() == NetMode::Packet);
             require_host_net(config.mtu != 0);
+            let packet_buf_size = packet_buf_size_for_mtu(config.mtu);
+            assert_host_net_region_size(packet_lane_count, packet_buf_size);
+            assert_host_region_header(header, NetMode::Packet, packet_lane_count, packet_buf_size);
             unsafe {
                 require_host_net(
                     ptr::read_volatile(&(*device_status_ptr()).abi_version) == NET_ABI_VERSION,
@@ -4237,13 +4261,15 @@ fn packet_config_from_host_region() -> (NetMode, Option<PacketNetConfig>) {
                     netmask: config.netmask,
                     gateway: config.gateway,
                     mtu: config.mtu,
+                    packet_buf_size: packet_buf_size as usize,
                     shard_count: packet_lane_count,
                 }),
             )
         }
         NetMode::Disabled => {
-            assert_host_net_region_size(1);
-            assert_host_region_header(header, NetMode::Disabled, 1);
+            let packet_buf_size = packet_buf_size_for_mtu(NET_DEFAULT_MTU);
+            assert_host_net_region_size(1, packet_buf_size);
+            assert_host_region_header(header, NetMode::Disabled, 1, packet_buf_size);
             let config = unsafe { ptr::read_volatile(device_config_ptr()) };
             require_host_net(config == NetDeviceConfig::disabled());
             unsafe {
@@ -4305,7 +4331,13 @@ fn init_net_region_from_guest(mode: NetMode, packet_config: Option<PacketNetConf
         let header = region_header();
         ptr::write_volatile(
             header,
-            NetRegionHeader::new_with_mode_and_packet_lanes(mode, packet_lane_count as u16),
+            NetRegionHeader::new_with_mode_lanes_and_packet_buf_size(
+                mode,
+                packet_lane_count as u16,
+                packet_config
+                    .map(|config| config.packet_buf_size as u32)
+                    .unwrap_or_else(|| packet_buf_size_for_mtu(NET_DEFAULT_MTU)),
+            ),
         );
         assert_eq!(
             ptr::read_volatile(&(*header).abi_version),
@@ -4467,15 +4499,27 @@ mod tests {
             netmask: u32::from_be_bytes([255, 255, 255, 0]),
             gateway: u32::from_be_bytes([10, 77, 0, 1]),
             mtu: 1460,
+            packet_buf_size: packet_buf_size_for_mtu(1460) as usize,
             shard_count,
         }
+    }
+
+    fn test_jumbo_packet_config(shard_count: usize) -> PacketNetConfig {
+        let mut config = test_packet_config(shard_count);
+        config.mtu = 9000;
+        config.packet_buf_size = packet_buf_size_for_mtu(config.mtu) as usize;
+        config
     }
 
     fn write_host_initialized_packet_region(lane_count: u16, config: PacketNetConfig) {
         unsafe {
             ptr::write_volatile(
                 region_header(),
-                NetRegionHeader::new_with_mode_and_packet_lanes(NetMode::Packet, lane_count),
+                NetRegionHeader::new_with_mode_lanes_and_packet_buf_size(
+                    NetMode::Packet,
+                    lane_count,
+                    config.packet_buf_size as u32,
+                ),
             );
             ptr::write_volatile(
                 device_config_ptr(),
@@ -4518,13 +4562,17 @@ mod tests {
         }
     }
 
-    fn with_host_initialized_packet_test_region(
+    fn with_host_initialized_packet_test_region_config(
         lane_count: u16,
         configured_vcpus: usize,
+        config: PacketNetConfig,
         f: impl FnOnce(u64, u64, PacketNetConfig),
     ) {
         let _guard = lock_net_test_region();
-        let size = hyperflux_common::net_region_size_for_lanes(lane_count) as usize;
+        let size = hyperflux_common::net_region_size_for_lanes_and_buf_size(
+            lane_count,
+            config.packet_buf_size as u32,
+        ) as usize;
         let blocks = size.div_ceil(core::mem::size_of::<AlignedNetBlock>());
         let mut mem = vec![AlignedNetBlock([0u8; 64]); blocks];
         NET_BASE.store(mem.as_mut_ptr() as *mut u8 as u64, Ordering::Release);
@@ -4532,10 +4580,18 @@ mod tests {
         crate::thread::set_runtime_configured_vcpus(configured_vcpus);
         let _reset = NetTestRegionReset;
 
-        let config = test_packet_config(lane_count as usize);
         write_host_initialized_packet_region(lane_count, config);
 
         f(mem.as_mut_ptr() as *mut u8 as u64, size as u64, config);
+    }
+
+    fn with_host_initialized_packet_test_region(
+        lane_count: u16,
+        configured_vcpus: usize,
+        f: impl FnOnce(u64, u64, PacketNetConfig),
+    ) {
+        let config = test_packet_config(lane_count as usize);
+        with_host_initialized_packet_test_region_config(lane_count, configured_vcpus, config, f);
     }
 
     fn with_packet_test_region(lane_count: u16, f: impl FnOnce()) {
@@ -4579,6 +4635,27 @@ mod tests {
             assert_eq!(runtime.config.netmask, config.netmask);
             assert_eq!(runtime.config.gateway, config.gateway);
             assert_eq!(runtime.config.mtu, config.mtu);
+        });
+    }
+
+    #[test]
+    fn init_net_accepts_host_published_jumbo_packet_device_config() {
+        let config = test_jumbo_packet_config(2);
+        with_host_initialized_packet_test_region_config(2, 2, config, |base, size, _config| {
+            init_net(base, size, true);
+
+            assert_eq!(active_net_mode(), NetMode::Packet);
+            let runtime_guard = PACKET_RUNTIME.lock();
+            let runtime = runtime_guard.as_ref().expect("Packet runtime");
+            assert_eq!(runtime.shard_count, 2);
+            assert_eq!(runtime.config.mtu, 9000);
+            assert_eq!(
+                runtime.config.packet_buf_size,
+                packet_buf_size_for_mtu(9000) as usize
+            );
+            assert!(
+                runtime.config.packet_buf_size > packet_buf_size_for_mtu(NET_DEFAULT_MTU) as usize
+            );
         });
     }
 

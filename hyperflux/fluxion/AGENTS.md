@@ -33,7 +33,7 @@ Unix socket control server:
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`, `Deschedule`, `Schedule`, `SetCoreSet`, `CoreAllocCycle`
 - `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
-- `Info.packet_service`, `Info.packet_vms`, `Info.runtime_deadlines`, and `Info.runtime_congestion` expose Packet counters, borrowed local-switch frames/bytes, RX batch sizes, external-copy counts, per-VM ring high-water marks, Packet doorbell/suppression counters, drops, invalid descriptors, coalesced RX/TX-space wake requests, active-vCPU wake suppression, zero-core wake demand, runtime timer wake enqueues, Packet RX/TX/timer congestion observations, fast-rewake counters, DPDK-facing byte counters, and optional per-VM guest Packet profile counters for the packet-net harness.
+- `Info.packet_service`, `Info.packet_vms`, `Info.dpdk`, `Info.runtime_deadlines`, and `Info.runtime_congestion` expose Packet counters, borrowed local-switch frames/bytes, RX batch sizes, external-copy counts, per-VM ring high-water marks, Packet doorbell/suppression counters, drops, invalid descriptors, coalesced RX/TX-space wake requests, active-vCPU wake suppression, zero-core wake demand, runtime timer wake enqueues, Packet RX/TX/timer congestion observations, fast-rewake counters, DPDK-facing byte counters and backend metadata (`backend`, `driver_name`, `mtu`, `max_mtu`, descriptor counts, RX/TX queue counts), per-VM requested/effective MTU plus `jumbo_enabled`, and optional per-VM guest Packet profile counters for the packet-net harness.
 - `Create` now accepts host-side scheduling knobs:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `spinning_vcpus`: guest voluntary-yield spin floor, injected as `HYPERFLUX_SPINNING_VCPUS` only when nonzero
@@ -136,16 +136,102 @@ sudo ./target/release/fluxion --allowed-cores "2-7"       # Restrict VM cores
 
 `dpdk-net` is optional. Default Fluxion builds do not require DPDK. When the
 feature is enabled, `build.rs` resolves `libdpdk.pc` only from the repo-local
-DPDK build at `hyperflux/deps/dpdk/build`. The AF_PACKET DPDK backend is linked
-from the required repo-local DPDK static archives, Caladan-style, so operators
-should not point `PKG_CONFIG_PATH` at a host DPDK install. Fluxion also passes a
-process-specific DPDK EAL `--file-prefix=hyperflux-<pid>` for AF_PACKET runs so
-stale or concurrent DPDK primary-process state does not collide on
-`/var/run/dpdk/rte/config`.
+DPDK build at `hyperflux/deps/dpdk/build`. DPDK packet backends are linked from
+the required repo-local static PMD archives, Caladan-style, so operators should
+not point `PKG_CONFIG_PATH` at a host DPDK install. Fluxion passes a
+process-specific DPDK EAL `--file-prefix=hyperflux-<pid>` so stale or concurrent
+DPDK primary-process state does not collide on `/var/run/dpdk/rte/config`.
+
+Supported external Packet backends:
+- `--dpdk-af-packet-iface IFACE`: Linux-interface smoke/live path using the
+  DPDK AF_PACKET PMD. Default RX/TX descriptors: 1024.
+- `--dpdk-pci-addr PCI_ADDR`: physical PCI PMD path for Mellanox/NVIDIA mlx5
+  poll-mode runs. Fluxion passes `-a PCI_ADDR,class=eth` unless `PCI_ADDR`
+  already contains explicit DPDK devargs. Default RX/TX descriptors: 2048.
+
+Both modes use one RX queue and one TX queue today, exposed as
+`Info.dpdk.rx_queues == 1` and `Info.dpdk.tx_queues == 1`. The production path
+is host-side/copy-based, Caladan-iokernel-style: guest Packet frames still pass
+through Fluxion, not through a guest direct path. The backend defaults to
+normal MTU (`NET_DEFAULT_MTU`, 1500). Set `--dpdk-mtu N` to start the copy-based
+DPDK backend with a larger ethdev MTU and larger mbuf data room; Packet VMs must
+also request the matching MTU (`VmNetConfig.mtu`, or `HF_PACKET_VM_MTU` in the
+packet-net harness). Fluxion admits a Packet VM only when its effective MTU is
+within the active DPDK backend limit. `Info.dpdk.frame_capacity`,
+`Info.packet_vms[*].effective_mtu`, and `Info.packet_vms[*].packet_buf_size`
+are the observable evidence for jumbo runs.
+`Info.dpdk` also includes DPDK ethdev hardware counters
+(`eth_rx_missed`, `eth_rx_errors`, `eth_rx_nombuf`, `eth_tx_errors`,
+packets/bytes) alongside Fluxion's software burst/copy counters. Treat nonzero
+hardware drop/error counters as PMD/NIC-level evidence when debugging physical
+mlx5 runs.
 
 Use `just dpdk-build` to build the pinned DPDK submodule for the AF_PACKET live
-path. `just dpdk-check` verifies the local `libdpdk.pc`, and
-`just bench-packet-live` builds/uses the repo-local DPDK.
+path. Use `just dpdk-build-mlx5` or `just build-fluxion-dpdk-mlx5` to build a
+repo-local DPDK with AF_PACKET plus mlx5 PMDs; mlx5 requires rdma-core
+development files (`libibverbs`, `libmlx5`) and the normal mlx5 kernel modules.
+`just dpdk-check` verifies the local AF_PACKET `libdpdk.pc`, and
+`hyperflux/scripts/build-dpdk.sh --check --drivers all` verifies that the local
+build contains both AF_PACKET and mlx5 PMDs.
+
+Physical mlx5 live validation is intentionally opt-in because it needs lab
+wiring and can disrupt the chosen NIC. Run:
+
+```bash
+HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
+HF_PACKET_HOST_IFACE=enpXsY \
+just test-packet-mlx5-live
+```
+
+Run `just test-packet-mlx5-live-preflight` first to check the selected PCI
+function, peer interface, and local AF_PACKET/mlx5 DPDK build without adding
+addresses, firewall rules, offload changes, builds, or VMs. The PCI PMD path
+uses real 2MiB hugepages by default; reserve them ahead of time or set
+`HF_PACKET_MANAGE_HUGEPAGES=1` for a guarded full run that temporarily raises
+`nr_hugepages` and restores it on exit.
+`HF_PACKET_HOST_IFACE` must be a separate Linux peer interface on the same
+physical L2/VLAN as the DPDK NIC. The helper adds `10.77.0.1/24` temporarily to
+that peer and defaults to two ordered PCI live tests: first a one-VM physical
+host-to-guest proof, then the multi-VM PCI live test covering guest-to-host
+external forwarding, host-to-guest external forwarding, same-host local
+switching, and stress traffic across multiple guest MAC/IP identities. Use
+`just test-packet-mlx5-smoke` for the narrower one-VM-only bring-up path.
+For two-machine direct-link labs, set `HF_PACKET_REMOTE_PEER` instead of
+`HF_PACKET_HOST_IFACE`; the wrapper adds `10.77.0.1/24` to
+`HF_PACKET_REMOTE_IFACE` (default `ens1np0`) over SSH and the live test runs the
+Linux TCP peer on that remote host. If the test binary runs under `sudo`, pass or
+let the wrapper infer `HF_PACKET_REMOTE_SSH_KEY` so root can use the caller's SSH
+identity.
+It rejects default-route or preconfigured IPv4 interfaces by default; use the
+documented `HF_PACKET_ALLOW_*` overrides only when that is intended.
+When both the host peer and PCI netdev already have IPv4 addresses, the wrapper
+also sends a raw ARP probe from the peer to the PCI netdev during preflight/full
+setup. A probe failure means the selected peer is not on the same physical
+L2/VLAN as the DPDK NIC; fix the wiring/peer selection before debugging Packet
+or FluxOS. Use `HF_PACKET_SKIP_L2_PROBE=1` only when this current-host probe is
+not meaningful for the setup. If a live run still times out and
+`Info.dpdk.rx_frames == 0`, the DPDK NIC did not receive the peer's ARP/SYN
+frames.
+
+For performance measurements, use the Packet benchmark's physical PCI mode:
+
+```bash
+HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
+HF_PACKET_HOST_IFACE=enpXsY \
+just bench-packet-mlx5-live-profile-gate
+```
+
+`just bench-packet-mlx5-live-preflight` performs the equivalent non-mutating
+benchmark preflight.
+The benchmark wrapper runs `packet-net-bench --mode packet-dpdk-pci`, records
+PacketService/DPDK phase deltas, and validates the repeated summary against the
+same Packet/DPDK guardrails used by AF_PACKET live gates.
+Like the correctness wrapper, the mlx5 benchmark wrapper supports
+`HF_PACKET_REMOTE_PEER` for two-machine direct-link labs. In that mode it adds
+`10.77.0.1/24` to the remote `HF_PACKET_REMOTE_IFACE` over SSH, runs the
+benchmark's Rust host-side TCP peer on that machine by copying
+`packet-net-bench` to `/tmp`, and removes both temporary remote artifacts during
+cleanup. Set `HF_PACKET_REMOTE_BENCH_BIN` to reuse a preinstalled helper.
 
 Packet external TX is drained on Fluxion's scheduler dataplane thread. Keep the
 default at one DPDK burst per fast pass unless a live A/B run proves otherwise:

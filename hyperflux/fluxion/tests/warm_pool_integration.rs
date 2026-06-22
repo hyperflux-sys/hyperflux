@@ -333,7 +333,7 @@ fn test_memory_zeroed_after_release() {
     metrics_header.reserved = [0xCC; 24];
 
     // Dirty the net region header and queue headers in the shared net region.
-    let net_control_offset = hyperflux_common::layout::net_region_base(TEST_MEMORY) as usize;
+    let net_control_offset = test_vm_config().net_region_layout().base as usize;
     let net_header =
         unsafe { &mut *(mem_slice.as_ptr().add(net_control_offset) as *mut NetRegionHeader) };
     let mut dirty_header = NetRegionHeader::new_with_mode(NetMode::Packet);

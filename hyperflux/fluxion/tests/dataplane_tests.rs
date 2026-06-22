@@ -19,9 +19,9 @@ use fluxion::managed_vm::{
 use fluxion::packet_service::PacketService;
 use fluxion::vcpu_spawner::VcpuThreadSpawner;
 use hyperflux_common::{
-    ControlCommand, ControlStatus, RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE,
-    RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RUNTIME_PROGRESS_BASE, RuntimeDeadlineBlock,
-    RuntimeProgressBlock,
+    ControlCommand, ControlStatus, NET_DEFAULT_MTU, RUNTIME_DEADLINE_ABI_VERSION,
+    RUNTIME_DEADLINE_BASE, RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RUNTIME_PROGRESS_BASE,
+    RuntimeDeadlineBlock, RuntimeProgressBlock,
 };
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
@@ -36,7 +36,7 @@ use hyperflux_vmm::orchestrator::{
     ReallocationDecision, RuntimeCongestionSignal, VcpuMetrics, VmMetrics, VmPriorityClass,
     VmSchedulingConfig,
 };
-use hyperflux_vmm::vm::{VmConfig, VmNetConfig};
+use hyperflux_vmm::vm::{VmConfig, VmNetConfig, VmNetJumboFrame};
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
 
 static KFLUX_INTERRUPT_CLEANUP_INIT: Once = Once::new();
@@ -316,6 +316,12 @@ fn test_dataplane_with_optional_kflux(
         runtime_progress_packet_timer_lane_publications: 0,
         runtime_timer_last_due_generation: std::collections::HashMap::new(),
         runtime_timer_duplicate_due_suppressed: 0,
+        #[cfg(feature = "dpdk-net")]
+        dpdk_backend: None,
+        #[cfg(feature = "dpdk-net")]
+        packet_external_tx_scratch: Vec::new(),
+        #[cfg(feature = "dpdk-net")]
+        packet_external_tx_drain_bursts_per_pass: 1,
         test_hooks: DataplaneTestHooks {
             park_wait_timeout,
             ..DataplaneTestHooks::default()
@@ -3253,6 +3259,51 @@ fn test_cmd_info_reports_host_tsc_frequency() {
 
     assert_eq!(info_data["host_tsc_khz"], TEST_TSC_KHZ);
     assert_eq!(info_data["host_tsc_freq_hz"], TEST_TSC_KHZ * 1_000);
+}
+
+#[test]
+fn test_cmd_info_reports_resolved_packet_jumbo_policy() {
+    let mut disabled_net =
+        VmNetConfig::packet(0x0a4d_0102, 0xffff_ff00, 0, [0x02, 0, 0, 0, 0x4d, 0x02]);
+    disabled_net.mtu = 9000;
+    disabled_net.jumbo_frame = VmNetJumboFrame::Disabled;
+
+    let mut enabled_net =
+        VmNetConfig::packet(0x0a4d_0103, 0xffff_ff00, 0, [0x02, 0, 0, 0, 0x4d, 0x03]);
+    enabled_net.mtu = 9000;
+    enabled_net.jumbo_frame = VmNetJumboFrame::Enabled;
+
+    let disabled = test_vm_with_vcpus_and_net(0, 101, 1, disabled_net);
+    let enabled = test_vm_with_vcpus_and_net(1, 202, 1, enabled_net);
+    let dataplane = test_dataplane(vec![1, 2], vec![disabled.vm, enabled.vm]);
+
+    let info = dataplane.cmd_info();
+    let info_data = info.data.expect("info payload");
+    let packet_vms = info_data["packet_vms"].as_array().expect("packet_vms");
+    let disabled_info = packet_vms
+        .iter()
+        .find(|vm| vm["vm_id"] == 0)
+        .expect("disabled-jumbo VM info");
+    let enabled_info = packet_vms
+        .iter()
+        .find(|vm| vm["vm_id"] == 1)
+        .expect("enabled-jumbo VM info");
+
+    assert_eq!(disabled_info["requested_mtu"], 9000);
+    assert_eq!(disabled_info["effective_mtu"], NET_DEFAULT_MTU);
+    assert_eq!(disabled_info["mtu"], NET_DEFAULT_MTU);
+    assert_eq!(disabled_info["jumbo_frame"], "disabled");
+    assert_eq!(disabled_info["jumbo_enabled"], false);
+
+    assert_eq!(enabled_info["requested_mtu"], 9000);
+    assert_eq!(enabled_info["effective_mtu"], 9000);
+    assert_eq!(enabled_info["mtu"], 9000);
+    assert_eq!(enabled_info["jumbo_frame"], "enabled");
+    assert_eq!(enabled_info["jumbo_enabled"], true);
+    assert!(
+        enabled_info["packet_buf_size"].as_u64().unwrap()
+            > disabled_info["packet_buf_size"].as_u64().unwrap()
+    );
 }
 
 #[test]

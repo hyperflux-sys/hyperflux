@@ -3,7 +3,7 @@
 
 use fixedbitset::FixedBitSet;
 use hyperflux_common::metrics::tsc_to_ns;
-use hyperflux_common::net::NetDeviceProfile;
+use hyperflux_common::net::{NET_DEFAULT_MTU, NetDeviceProfile};
 use hyperflux_common::telemetry::{
     ALLOCATION_SNAPSHOT_SCHEMA_VERSION, AllocationSnapshot, HARVEST_RECOVERY_PENDING, HarvestEvent,
     HarvestMechanism, HarvestSink, PolicySnapshot, TELEMETRY_SCHEMA_VERSION,
@@ -67,6 +67,22 @@ fn format_mac(mac: [u8; 6]) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     )
+}
+
+#[cfg(feature = "dpdk-net")]
+fn validate_packet_mtu_for_dpdk(
+    net: &hyperflux_vmm::VmNetConfig,
+    max_mtu: u16,
+) -> Result<(), String> {
+    let effective_mtu = net.effective_mtu();
+    if effective_mtu > max_mtu {
+        return Err(format!(
+            "packet effective MTU {} exceeds active DPDK backend limit {}; \
+             configure Fluxion with a larger --dpdk-mtu or disable jumbo for this VM",
+            effective_mtu, max_mtu
+        ));
+    }
+    Ok(())
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -1619,8 +1635,9 @@ impl Dataplane {
         }
 
         // Keep this scheduler-friendly by default. Fluxion drains host-facing
-        // Packet TX on the scheduler dataplane thread, so one NIC burst per fast
-        // pass avoids hiding core-allocation work behind AF_PACKET/DPDK pressure.
+        // Packet TX on the scheduler dataplane thread, so one NIC burst per
+        // fast pass avoids burying core-allocation work behind NIC pressure.
+        // The env knob remains available for bounded profiling.
         for _ in 0..self.packet_external_tx_drain_bursts_per_pass {
             self.packet_external_tx_scratch.clear();
             self.packet_service
@@ -1632,10 +1649,10 @@ impl Dataplane {
                 return;
             };
             let attempted = self.packet_external_tx_scratch.len();
-            let sent = dpdk.tx_burst(&self.packet_external_tx_scratch);
-            if sent < attempted {
+            let consumed = dpdk.tx_burst(&self.packet_external_tx_scratch);
+            if consumed < attempted {
                 self.packet_service.requeue_external_tx_front(
-                    self.packet_external_tx_scratch.drain(sent..).collect(),
+                    self.packet_external_tx_scratch.drain(consumed..).collect(),
                 );
                 break;
             }
@@ -2248,6 +2265,11 @@ impl Dataplane {
         net.validate().map_err(|e| e.to_string())?;
         if net.mode != hyperflux_vmm::VmNetMode::Packet {
             return Ok(());
+        }
+
+        #[cfg(feature = "dpdk-net")]
+        if let Some(dpdk) = self.dpdk_backend.as_ref() {
+            validate_packet_mtu_for_dpdk(net, dpdk.max_mtu())?;
         }
 
         for vm in &self.vms {
@@ -3006,6 +3028,11 @@ impl Dataplane {
                     "ipv4": format_ipv4(vm.config.net.ipv4),
                     "mac": format_mac(vm.config.net.mac),
                     "mtu": status.mtu,
+                    "requested_mtu": vm.config.net.mtu,
+                    "effective_mtu": vm.config.net.effective_mtu(),
+                    "jumbo_frame": format!("{:?}", vm.config.net.jumbo_frame).to_ascii_lowercase(),
+                    "jumbo_enabled": status.mtu > NET_DEFAULT_MTU,
+                    "packet_buf_size": backend.packet_buf_size(),
                     "state": format!("{:?}", status.state()),
                     "link_up": status.link_up,
                     "tx_packets": status.tx_packets,
@@ -3028,23 +3055,128 @@ impl Dataplane {
         #[cfg(feature = "dpdk-net")]
         let dpdk_stats = self.dpdk_backend.as_ref().map(|dpdk| {
             let stats = dpdk.stats();
-            serde_json::json!({
-                "rx_frames": stats.rx_frames,
-                "rx_bytes": stats.rx_bytes,
-                "rx_bursts": stats.rx_bursts,
-                "rx_empty_bursts": stats.rx_empty_bursts,
-                "rx_full_bursts": stats.rx_full_bursts,
-                "rx_max_burst": stats.rx_max_burst,
-                "tx_attempted_frames": stats.tx_attempted_frames,
-                "tx_attempted_bytes": stats.tx_attempted_bytes,
-                "tx_frames": stats.tx_frames,
-                "tx_bytes": stats.tx_bytes,
-                "tx_bursts": stats.tx_bursts,
-                "tx_partial_bursts": stats.tx_partial_bursts,
-                "tx_full_bursts": stats.tx_full_bursts,
-                "tx_unsent_frames": stats.tx_unsent_frames,
-                "tx_max_burst": stats.tx_max_burst,
-            })
+            let eth_stats = dpdk.eth_stats();
+            let eth = eth_stats.unwrap_or_default();
+            let info = dpdk.info();
+            let mut out = serde_json::Map::new();
+            out.insert("backend".to_string(), serde_json::json!(info.kind.as_str()));
+            out.insert(
+                "pci_addr".to_string(),
+                serde_json::json!(info.pci_addr.as_deref()),
+            );
+            out.insert("port_id".to_string(), serde_json::json!(info.port_id));
+            out.insert(
+                "driver_name".to_string(),
+                serde_json::json!(info.driver_name.as_str()),
+            );
+            out.insert("mac".to_string(), serde_json::json!(format_mac(info.mac)));
+            out.insert("mtu".to_string(), serde_json::json!(info.mtu));
+            out.insert("max_mtu".to_string(), serde_json::json!(info.max_mtu));
+            out.insert(
+                "frame_capacity".to_string(),
+                serde_json::json!(info.frame_capacity),
+            );
+            out.insert("rx_desc".to_string(), serde_json::json!(info.rx_desc));
+            out.insert("tx_desc".to_string(), serde_json::json!(info.tx_desc));
+            out.insert("rx_queues".to_string(), serde_json::json!(info.rx_queues));
+            out.insert("tx_queues".to_string(), serde_json::json!(info.tx_queues));
+            out.insert(
+                "eth_stats_available".to_string(),
+                serde_json::json!(eth_stats.is_some()),
+            );
+            out.insert(
+                "eth_rx_packets".to_string(),
+                serde_json::json!(eth.rx_packets),
+            );
+            out.insert(
+                "eth_tx_packets".to_string(),
+                serde_json::json!(eth.tx_packets),
+            );
+            out.insert("eth_rx_bytes".to_string(), serde_json::json!(eth.rx_bytes));
+            out.insert("eth_tx_bytes".to_string(), serde_json::json!(eth.tx_bytes));
+            out.insert(
+                "eth_rx_missed".to_string(),
+                serde_json::json!(eth.rx_missed),
+            );
+            out.insert(
+                "eth_rx_errors".to_string(),
+                serde_json::json!(eth.rx_errors),
+            );
+            out.insert(
+                "eth_tx_errors".to_string(),
+                serde_json::json!(eth.tx_errors),
+            );
+            out.insert(
+                "eth_rx_nombuf".to_string(),
+                serde_json::json!(eth.rx_nombuf),
+            );
+            out.insert("rx_frames".to_string(), serde_json::json!(stats.rx_frames));
+            out.insert(
+                "rx_delivered_frames".to_string(),
+                serde_json::json!(stats.rx_delivered_frames),
+            );
+            out.insert("rx_bytes".to_string(), serde_json::json!(stats.rx_bytes));
+            out.insert(
+                "rx_delivered_bytes".to_string(),
+                serde_json::json!(stats.rx_delivered_bytes),
+            );
+            out.insert(
+                "rx_truncated_frames".to_string(),
+                serde_json::json!(stats.rx_truncated_frames),
+            );
+            out.insert(
+                "rx_truncated_bytes".to_string(),
+                serde_json::json!(stats.rx_truncated_bytes),
+            );
+            out.insert("rx_bursts".to_string(), serde_json::json!(stats.rx_bursts));
+            out.insert(
+                "rx_empty_bursts".to_string(),
+                serde_json::json!(stats.rx_empty_bursts),
+            );
+            out.insert(
+                "rx_full_bursts".to_string(),
+                serde_json::json!(stats.rx_full_bursts),
+            );
+            out.insert(
+                "rx_max_burst".to_string(),
+                serde_json::json!(stats.rx_max_burst),
+            );
+            out.insert(
+                "tx_attempted_frames".to_string(),
+                serde_json::json!(stats.tx_attempted_frames),
+            );
+            out.insert(
+                "tx_attempted_bytes".to_string(),
+                serde_json::json!(stats.tx_attempted_bytes),
+            );
+            out.insert("tx_frames".to_string(), serde_json::json!(stats.tx_frames));
+            out.insert("tx_bytes".to_string(), serde_json::json!(stats.tx_bytes));
+            out.insert("tx_bursts".to_string(), serde_json::json!(stats.tx_bursts));
+            out.insert(
+                "tx_partial_bursts".to_string(),
+                serde_json::json!(stats.tx_partial_bursts),
+            );
+            out.insert(
+                "tx_full_bursts".to_string(),
+                serde_json::json!(stats.tx_full_bursts),
+            );
+            out.insert(
+                "tx_unsent_frames".to_string(),
+                serde_json::json!(stats.tx_unsent_frames),
+            );
+            out.insert(
+                "tx_oversized_drops".to_string(),
+                serde_json::json!(stats.tx_oversized_drops),
+            );
+            out.insert(
+                "tx_oversized_drop_bytes".to_string(),
+                serde_json::json!(stats.tx_oversized_drop_bytes),
+            );
+            out.insert(
+                "tx_max_burst".to_string(),
+                serde_json::json!(stats.tx_max_burst),
+            );
+            serde_json::Value::Object(out)
         });
         #[cfg(not(feature = "dpdk-net"))]
         let dpdk_stats = serde_json::Value::Null;
@@ -7891,6 +8023,37 @@ mod tests {
         let err = Dataplane::validate_spinning_vcpus(4, 5).expect_err("spin floor too high");
         assert!(err.contains("spinning_vcpus"), "{err}");
         assert!(err.contains("max_cores"), "{err}");
+    }
+
+    #[cfg(feature = "dpdk-net")]
+    #[test]
+    fn dpdk_packet_mtu_admission_uses_effective_jumbo_policy() {
+        use hyperflux_common::{NET_DEFAULT_MTU, NET_PACKET_MAX_MTU};
+        use hyperflux_vmm::vm::VmNetJumboFrame;
+
+        let mut net = VmNetConfig::packet(0x0a4d_0102, 0xffff_ff00, 0, [0x02, 0, 0, 0, 0x7d, 0x02]);
+        net.mtu = NET_PACKET_MAX_MTU;
+        net.jumbo_frame = VmNetJumboFrame::Disabled;
+        validate_packet_mtu_for_dpdk(&net, NET_DEFAULT_MTU)
+            .expect("disabled jumbo should clamp the effective DPDK MTU");
+
+        net.jumbo_frame = VmNetJumboFrame::Auto;
+        let err = validate_packet_mtu_for_dpdk(&net, NET_DEFAULT_MTU)
+            .expect_err("auto jumbo should preserve the requested oversized MTU");
+        assert!(err.contains("effective MTU"), "{err}");
+        assert!(err.contains(&NET_PACKET_MAX_MTU.to_string()), "{err}");
+
+        net.jumbo_frame = VmNetJumboFrame::Enabled;
+        assert!(
+            validate_packet_mtu_for_dpdk(&net, NET_DEFAULT_MTU).is_err(),
+            "explicit jumbo enable should still be rejected by the normal-MTU DPDK path"
+        );
+        validate_packet_mtu_for_dpdk(&net, NET_PACKET_MAX_MTU)
+            .expect("jumbo-enabled Packet VM should be admitted by a jumbo DPDK backend");
+
+        net.mtu = NET_DEFAULT_MTU;
+        validate_packet_mtu_for_dpdk(&net, NET_DEFAULT_MTU)
+            .expect("normal-MTU Packet VM should be accepted");
     }
 
     #[test]

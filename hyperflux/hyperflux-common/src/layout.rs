@@ -74,14 +74,14 @@
 //!                     │                                            │
 //!    M - net_region_size ├─────────────────────────────────────────┤ ← BootInfo.net_region_base
 //!                     │ Dynamic net tail                           │
-//!                     │ (2 MB for small Packet lane counts;        │
-//!                     │  up to NET_REGION_MAX_SIZE for 64 lanes)   │
+//!                     │ (2 MB for small normal-MTU Packet VMs;     │
+//!                     │  larger when jumbo packet slots require it)│
 //!                     │   NetRegionHeader                          │
 //!                     │   Command / Completion rings (ctrl plane)  │
 //!                     │   Legacy host-socket TX/RX descriptor queues│
 //!                     │   Conn table                               │
 //!                     │   Packet lane table + per-lane TX/RX rings │
-//!                     │   Packet arena (NET_PACKET_ARENA_SIZE)     │
+//!                     │   Packet arena (slot size is in header)    │
 //!                     │ See `hyperflux-common/src/net.rs` for the  │
 //!                     │ authoritative offsets (NET_*_OFFSET).      │
 //!                  M  └────────────────────────────────────────────┘ ← end of guest memory
@@ -226,7 +226,7 @@ pub const fn stack_pd_boundary(memory_size: u64) -> u64 {
 }
 
 pub const fn net_region_base(memory_size: u64) -> u64 {
-    memory_size - crate::net::NET_REGION_MAX_SIZE
+    memory_size.saturating_sub(crate::net::NET_REGION_MAX_SIZE)
 }
 
 pub const fn net_region_base_for_size(memory_size: u64, net_region_size: u64) -> u64 {
@@ -1222,9 +1222,9 @@ mod tests {
     #[test]
     fn test_heap_pool_end_scales_with_memory() {
         // Legacy helper remains the conservative 64-lane max-tail boundary.
-        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x02E0_0000);
-        assert_eq!(heap_pool_end(0x10000000), 0x0EE0_0000);
-        assert_eq!(heap_pool_end(0x4000_0000), 0x3EE0_0000);
+        assert_eq!(heap_pool_end(DEFAULT_VM_MEMORY_SIZE), 0x01E0_0000);
+        assert_eq!(heap_pool_end(0x10000000), 0x0DE0_0000);
+        assert_eq!(heap_pool_end(0x4000_0000), 0x3DE0_0000);
         assert_eq!(
             heap_pool_end_for_net(DEFAULT_VM_MEMORY_SIZE, crate::net::NET_REGION_MIN_SIZE),
             0x03E0_0000

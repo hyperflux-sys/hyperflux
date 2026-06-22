@@ -18,6 +18,10 @@ fn default_net_mtu() -> u16 {
     1500
 }
 
+fn default_net_jumbo_frame() -> String {
+    "auto".to_string()
+}
+
 /// A single VM specification from a TOML config file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +65,8 @@ pub struct NetSpec {
     pub mac: Option<String>,
     #[serde(default = "default_net_mtu")]
     pub mtu: u16,
+    #[serde(default = "default_net_jumbo_frame")]
+    pub jumbo_frame: String,
 }
 
 fn default_net_mode() -> String {
@@ -143,9 +149,22 @@ fn normalize_net_mode(input: &str) -> Result<String, String> {
     }
 }
 
+fn normalize_net_jumbo_frame(input: &str) -> Result<String, String> {
+    match input {
+        "auto" => Ok("auto".to_string()),
+        "enabled" | "enable" | "allow" | "allowed" => Ok("enabled".to_string()),
+        "disabled" | "disable" | "deny" | "denied" => Ok("disabled".to_string()),
+        other => Err(format!(
+            "invalid net.jumbo_frame '{}': expected 'auto', 'enabled', or 'disabled'",
+            other
+        )),
+    }
+}
+
 fn normalize_net(spec: &mut VmSpec) -> Result<(), String> {
     if let Some(net) = &mut spec.net {
         net.mode = normalize_net_mode(&net.mode)?;
+        net.jumbo_frame = normalize_net_jumbo_frame(&net.jumbo_frame)?;
     }
     Ok(())
 }
@@ -367,13 +386,16 @@ ipv4 = "10.77.0.40"
 netmask = "255.255.255.0"
 gateway = "10.77.0.1"
 mac = "02:00:00:00:77:28"
+mtu = 9000
+jumbo_frame = "allow"
 "#;
         let specs = parse_config(toml).expect("parse net config");
         let net = specs[0].net.as_ref().expect("net");
         assert_eq!(net.mode, "packet");
         assert_eq!(net.ipv4.as_deref(), Some("10.77.0.40"));
         assert_eq!(net.mac.as_deref(), Some("02:00:00:00:77:28"));
-        assert_eq!(net.mtu, 1500);
+        assert_eq!(net.mtu, 9000);
+        assert_eq!(net.jumbo_frame, "enabled");
     }
 
     #[test]
