@@ -3534,10 +3534,6 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "vm_rx_bytes",
         "local_switch_frames",
         "local_switch_bytes",
-        "local_ip_target_candidates",
-        "local_ip_target_hits",
-        "local_ip_target_misses",
-        "local_ip_target_mac_mismatches",
         "external_rx_frames",
         "external_rx_bytes",
         "external_rx_delivered_frames",
@@ -3651,7 +3647,6 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "flow_state_hits",
         "flow_state_new_syn",
         "flow_state_hash_fallback",
-        "flow_state_fixed_table_frames",
         "flow_state_high_water",
         "flow_state_evictions",
         "vm_rx_copied_frames",
@@ -4165,10 +4160,6 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "vm_tx_bytes",
     "vm_rx_bytes",
     "local_switch_bytes",
-    "local_ip_target_candidates",
-    "local_ip_target_hits",
-    "local_ip_target_misses",
-    "local_ip_target_mac_mismatches",
     "external_rx_bytes",
     "external_tx_bytes",
     "external_tx_drain_nonempty_calls",
@@ -4271,7 +4262,6 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "flow_state_hits",
     "flow_state_new_syn",
     "flow_state_hash_fallback",
-    "flow_state_fixed_table_frames",
     "flow_state_high_water",
     "flow_state_evictions",
     "rx_lane_delivered_frames_total",
@@ -5287,7 +5277,6 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "flow_hint_missing_frames"
                     | "flow_hint_cached_frames"
                     | "flow_state_hits"
-                    | "flow_state_fixed_table_frames"
                     | "flow_state_evictions"
                     | "flow_lane_assignments_total"
                     | "flow_lane_assignments_active_lanes"
@@ -5588,7 +5577,6 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "flow_hint_bad_frames"
                         | "flow_hint_missing_frames"
                         | "flow_state_hits"
-                        | "flow_state_fixed_table_frames"
                         | "flow_state_evictions"
                         | "flow_lane_assignments_total"
                         | "flow_lane_assignments_active_lanes"
@@ -6527,22 +6515,13 @@ fn summary_markdown(summary: &Value) -> String {
                 packet["guest_tcp_ack_pure_other"].as_u64().unwrap_or(0),
             ));
             out.push_str(&format!(
-                "  steering: flow_hint_valid={} flow_hint_bad={} flow_hint_missing={} flow_hint_cached={} flow_state_hits={} flow_state_fixed_table={} flow_state_evictions={} local_ip_targets={}/{} misses={} mac_mismatch={} flow_lane_assignments_total={} active_lanes={} lanes={} rx_lanes={} external_rx_lanes={} local_rx_lanes={} external_tx_pool_hits={} misses={} local_retry_pool_hits={} misses={}\n",
+                "  steering: flow_hint_valid={} flow_hint_bad={} flow_hint_missing={} flow_hint_cached={} flow_state_hits={} flow_state_evictions={} flow_lane_assignments_total={} active_lanes={} lanes={} rx_lanes={} external_rx_lanes={} local_rx_lanes={} external_tx_pool_hits={} misses={} local_retry_pool_hits={} misses={}\n",
                 packet["flow_hint_valid_frames"].as_u64().unwrap_or(0),
                 packet["flow_hint_bad_frames"].as_u64().unwrap_or(0),
                 packet["flow_hint_missing_frames"].as_u64().unwrap_or(0),
                 packet["flow_hint_cached_frames"].as_u64().unwrap_or(0),
                 packet["flow_state_hits"].as_u64().unwrap_or(0),
-                packet["flow_state_fixed_table_frames"]
-                    .as_u64()
-                    .unwrap_or(0),
                 packet["flow_state_evictions"].as_u64().unwrap_or(0),
-                packet["local_ip_target_hits"].as_u64().unwrap_or(0),
-                packet["local_ip_target_candidates"].as_u64().unwrap_or(0),
-                packet["local_ip_target_misses"].as_u64().unwrap_or(0),
-                packet["local_ip_target_mac_mismatches"]
-                    .as_u64()
-                    .unwrap_or(0),
                 packet["flow_lane_assignments_total"].as_u64().unwrap_or(0),
                 packet["flow_lane_assignments_active_lanes"]
                     .as_u64()

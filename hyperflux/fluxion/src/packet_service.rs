@@ -30,8 +30,6 @@ const LOCAL_RX_RETRY_RING_FALLBACK_LIMIT: usize = (NET_PACKET_LANE_RING_LEN as u
 const MAX_TX_DRAIN_ROUNDS_PER_VM: usize = 8;
 pub const DEFAULT_LOCAL_RX_CHECKSUM_UNNECESSARY: bool = true;
 pub const DEFAULT_PACKET_TX_ACTIVE_HINTS: bool = true;
-pub const DEFAULT_PACKET_RX_FLOW_STATE: bool = true;
-pub const DEFAULT_PACKET_LOCAL_IP_TARGETS: bool = false;
 pub const DEFAULT_PACKET_FRAME_MIX_COUNTERS: bool = false;
 const PACKET_FLOW_BUCKETS: usize = 64;
 const MAX_RX_FLOW_STATE_ENTRIES: usize = 4096;
@@ -195,10 +193,6 @@ pub struct PacketServiceStats {
     pub vm_rx_bytes: u64,
     pub local_switch_frames: u64,
     pub local_switch_bytes: u64,
-    pub local_ip_target_candidates: u64,
-    pub local_ip_target_hits: u64,
-    pub local_ip_target_misses: u64,
-    pub local_ip_target_mac_mismatches: u64,
     pub external_rx_frames: u64,
     pub external_rx_bytes: u64,
     pub external_rx_delivered_frames: u64,
@@ -253,7 +247,6 @@ pub struct PacketServiceStats {
     pub flow_state_hits: u64,
     pub flow_state_new_syn: u64,
     pub flow_state_hash_fallback: u64,
-    pub flow_state_fixed_table_frames: u64,
     pub flow_state_high_water: usize,
     pub flow_state_evictions: u64,
     pub lane_progress_requests: u64,
@@ -1698,8 +1691,6 @@ pub struct PacketService {
     pending_progress: HashMap<(VmId, Option<usize>), PendingProgress>,
     local_rx_checksum_unnecessary: bool,
     packet_tx_active_hints: bool,
-    packet_rx_flow_state: bool,
-    packet_local_ip_targets: bool,
     packet_frame_mix_counters: bool,
     retained_route_batch_active: bool,
     packet_service_timing: bool,
@@ -1728,8 +1719,6 @@ impl Default for PacketService {
             pending_progress: HashMap::new(),
             local_rx_checksum_unnecessary: DEFAULT_LOCAL_RX_CHECKSUM_UNNECESSARY,
             packet_tx_active_hints: DEFAULT_PACKET_TX_ACTIVE_HINTS,
-            packet_rx_flow_state: DEFAULT_PACKET_RX_FLOW_STATE,
-            packet_local_ip_targets: DEFAULT_PACKET_LOCAL_IP_TARGETS,
             packet_frame_mix_counters: DEFAULT_PACKET_FRAME_MIX_COUNTERS,
             retained_route_batch_active: false,
             packet_service_timing: false,
@@ -1812,19 +1801,6 @@ impl PacketService {
 
     pub fn set_packet_tx_active_hints(&mut self, enabled: bool) {
         self.packet_tx_active_hints = enabled;
-    }
-
-    pub fn set_packet_rx_flow_state(&mut self, enabled: bool) {
-        self.packet_rx_flow_state = enabled;
-        if !enabled {
-            for vm in self.vms.values_mut() {
-                Self::clear_rx_flow_state(vm);
-            }
-        }
-    }
-
-    pub fn set_packet_local_ip_targets(&mut self, enabled: bool) {
-        self.packet_local_ip_targets = enabled;
     }
 
     pub fn set_packet_frame_mix_counters(&mut self, enabled: bool) {
@@ -2718,14 +2694,6 @@ impl PacketService {
         self.packet_tx_active_hints
     }
 
-    pub fn packet_rx_flow_state_enabled(&self) -> bool {
-        self.packet_rx_flow_state
-    }
-
-    pub fn packet_local_ip_targets_enabled(&self) -> bool {
-        self.packet_local_ip_targets
-    }
-
     pub fn packet_frame_mix_counters_enabled(&self) -> bool {
         self.packet_frame_mix_counters
     }
@@ -2993,7 +2961,7 @@ impl PacketService {
     #[cfg(test)]
     fn route_from_vm(&mut self, source_vm: VmId, frame: GuestPacketFrame) {
         let dst_mac = ethernet_dst(&frame.data);
-        if let Some(target_vm) = self.local_unicast_target(source_vm, &frame.data, dst_mac, None) {
+        if let Some(target_vm) = self.local_unicast_target(source_vm, dst_mac, None) {
             self.deliver_local_one_to_vm(target_vm, &frame.data);
             self.stats.local_switch_frames = self.stats.local_switch_frames.saturating_add(1);
             self.stats.local_switch_bytes = self
@@ -3048,7 +3016,7 @@ impl PacketService {
                 flow_hash_hint: frame.flow_hash_hint,
             };
             if let Some(target_vm) =
-                self.local_unicast_target(source_vm, frame.data, dst_mac, frame.dst_ipv4_hint)
+                self.local_unicast_target(source_vm, dst_mac, frame.dst_ipv4_hint)
             {
                 let view = PacketFrameView {
                     rx_flags: local_rx_flags,
@@ -3121,13 +3089,12 @@ impl PacketService {
                 data: frame.data,
                 flow_hash_hint: frame.flow_hash_hint,
             };
-            let cached_target =
-                (!self.packet_local_ip_targets && !direct_disabled && direct_target_mac == dst_mac)
-                    .then_some(direct_target)
-                    .flatten();
-            if let Some(target_vm) = cached_target.or_else(|| {
-                self.local_unicast_target(source_vm, frame.data, dst_mac, frame.dst_ipv4_hint)
-            }) {
+            let cached_target = (!direct_disabled && direct_target_mac == dst_mac)
+                .then_some(direct_target)
+                .flatten();
+            if let Some(target_vm) = cached_target
+                .or_else(|| self.local_unicast_target(source_vm, dst_mac, frame.dst_ipv4_hint))
+            {
                 self.stats.local_switch_frames = self.stats.local_switch_frames.saturating_add(1);
                 self.stats.local_switch_bytes = self
                     .stats
@@ -3472,29 +3439,25 @@ impl PacketService {
                 data: frame.data,
                 flow_hash_hint: frame.flow_hash_hint,
             };
-            let cached_route = (!self.packet_local_ip_targets && cached_dst_mac == dst_mac)
-                .then_some(())
-                .and_then(|_| {
-                    let target = cached_target?;
-                    (target != source_vm).then_some((
-                        target,
-                        cached_backend.as_ref()?.clone(),
-                        cached_lane_count,
-                    ))
-                });
+            let cached_route = (cached_dst_mac == dst_mac).then_some(()).and_then(|_| {
+                let target = cached_target?;
+                (target != source_vm).then_some((
+                    target,
+                    cached_backend.as_ref()?.clone(),
+                    cached_lane_count,
+                ))
+            });
             let local_route = cached_route.or_else(|| {
                 let target_vm =
-                    self.local_unicast_target(source_vm, frame.data, dst_mac, frame.dst_ipv4_hint)?;
+                    self.local_unicast_target(source_vm, dst_mac, frame.dst_ipv4_hint)?;
                 let (backend_handle, lane_count) = self
                     .vms
                     .get(&target_vm)
                     .map(|vm| (vm.backend.clone(), vm.lane_count.max(1)))?;
-                if !self.packet_local_ip_targets {
-                    cached_dst_mac = dst_mac;
-                    cached_target = Some(target_vm);
-                    cached_backend = Some(backend_handle.clone());
-                    cached_lane_count = lane_count;
-                }
+                cached_dst_mac = dst_mac;
+                cached_target = Some(target_vm);
+                cached_backend = Some(backend_handle.clone());
+                cached_lane_count = lane_count;
                 Some((target_vm, backend_handle, lane_count))
             });
             if let Some((target_vm, backend_handle, lane_count)) = local_route {
@@ -3857,12 +3820,11 @@ impl PacketService {
     fn local_unicast_target(
         &mut self,
         source_vm: VmId,
-        frame: &[u8],
         dst_mac: Option<[u8; 6]>,
         dst_ipv4_hint: Option<u32>,
     ) -> Option<VmId> {
         let timing = self.timing_start();
-        let target = self.local_unicast_target_inner(source_vm, frame, dst_mac, dst_ipv4_hint);
+        let target = self.local_unicast_target_inner(source_vm, dst_mac, dst_ipv4_hint);
         self.record_route_target_lookup_timing(timing);
         target
     }
@@ -3870,35 +3832,18 @@ impl PacketService {
     fn local_unicast_target_inner(
         &mut self,
         source_vm: VmId,
-        frame: &[u8],
         dst_mac: Option<[u8; 6]>,
         dst_ipv4_hint: Option<u32>,
     ) -> Option<VmId> {
-        let hinted_dst_ip = dst_ipv4_hint.or_else(|| {
-            (self.packet_local_ip_targets && !is_broadcast(dst_mac) && !is_multicast(dst_mac))
-                .then(|| ipv4_dst_addr(frame))
-                .flatten()
-        });
-        if let Some(dst_ip) = hinted_dst_ip
+        if let Some(dst_ip) = dst_ipv4_hint
             && !is_broadcast(dst_mac)
             && !is_multicast(dst_mac)
+            && let Some(target_vm) = self.ip_to_vm.get(&dst_ip).copied()
+            && target_vm != source_vm
         {
-            self.stats.local_ip_target_candidates =
-                self.stats.local_ip_target_candidates.saturating_add(1);
-            if let Some(target_vm) = self.ip_to_vm.get(&dst_ip).copied()
-                && target_vm != source_vm
-            {
-                let target_mac = self.vms.get(&target_vm).map(|vm| vm.config.mac);
-                if target_mac == dst_mac {
-                    self.stats.local_ip_target_hits =
-                        self.stats.local_ip_target_hits.saturating_add(1);
-                    return Some(target_vm);
-                }
-                self.stats.local_ip_target_mac_mismatches =
-                    self.stats.local_ip_target_mac_mismatches.saturating_add(1);
-            } else {
-                self.stats.local_ip_target_misses =
-                    self.stats.local_ip_target_misses.saturating_add(1);
+            let target_mac = self.vms.get(&target_vm).map(|vm| vm.config.mac);
+            if target_mac == dst_mac {
+                return Some(target_vm);
             }
         }
         let target_vm = self.mac_to_vm.get(&dst_mac?)?;
@@ -5667,9 +5612,6 @@ impl PacketService {
         hint: Option<u64>,
         lane_count: usize,
     ) -> Option<usize> {
-        if !self.packet_rx_flow_state {
-            return None;
-        }
         let hint = hint?;
         if !is_tcp_ipv4_cached_hint_candidate(frame) {
             return None;
@@ -5726,11 +5668,6 @@ impl PacketService {
                 .min(lane_count.saturating_sub(1));
         };
         let fallback_lane = vm.flow_table[bucket] as usize;
-        if !self.packet_rx_flow_state {
-            self.stats.flow_state_fixed_table_frames =
-                self.stats.flow_state_fixed_table_frames.saturating_add(1);
-            return fallback_lane.min(lane_count.saturating_sub(1));
-        }
         let cached = vm.rx_flow_hint_cache[bucket];
         if cached.valid && cached.flow_hash == flow_hash {
             self.stats.flow_state_hits = self.stats.flow_state_hits.saturating_add(1);
@@ -5825,26 +5762,6 @@ fn ethernet_src(frame: &[u8]) -> Option<[u8; 6]> {
 fn ethernet_ethertype(frame: &[u8]) -> Option<u16> {
     let bytes = frame.get(12..14)?;
     Some(u16::from_be_bytes([bytes[0], bytes[1]]))
-}
-
-fn ipv4_dst_addr(frame: &[u8]) -> Option<u32> {
-    if ethernet_ethertype(frame)? != 0x0800 {
-        return None;
-    }
-    let ipv4 = frame.get(14..)?;
-    let version_ihl = *ipv4.first()?;
-    if version_ihl >> 4 != 4 {
-        return None;
-    }
-    let ihl = ((version_ihl & 0x0f) as usize).checked_mul(4)?;
-    if ihl < 20 {
-        return None;
-    }
-    let total_len = u16::from_be_bytes([*ipv4.get(2)?, *ipv4.get(3)?]) as usize;
-    if total_len < ihl || frame.len() < 14 + total_len {
-        return None;
-    }
-    Some(u32::from_be_bytes(ipv4.get(16..20)?.try_into().ok()?))
 }
 
 fn arp_operation(frame: &[u8]) -> Option<u16> {
@@ -7119,47 +7036,7 @@ mod tests {
     }
 
     #[test]
-    fn local_ip_target_path_routes_only_registered_ip_and_matching_mac() {
-        let mut service = PacketService::default();
-        service.set_packet_local_ip_targets(true);
-        let mac_a = [2, 0, 0, 0, 0, 2];
-        let mac_b = [2, 0, 0, 0, 0, 3];
-        let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
-        let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
-
-        service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
-            .expect("register source VM");
-        service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
-            .expect("register target VM");
-
-        let frame = tcp_ipv4_frame_with_payload(
-            mac_b,
-            mac_a,
-            [10, 0, 0, 2],
-            [10, 0, 0, 3],
-            47002,
-            32501,
-            TcpFrameMeta::TCP_SYN,
-            &[],
-        );
-        write_guest_tx_frames(&mut mem_a, std::slice::from_ref(&frame));
-
-        service.poll_once(8);
-        let stats = service.stats();
-
-        assert_eq!(stats.local_switch_frames, 1);
-        assert_eq!(stats.borrowed_local_frames, 1);
-        assert_eq!(stats.external_tx_frames, 0);
-        assert_eq!(stats.local_ip_target_candidates, 1);
-        assert_eq!(stats.local_ip_target_hits, 1);
-        assert_eq!(stats.local_ip_target_misses, 0);
-        assert_eq!(stats.local_ip_target_mac_mismatches, 0);
-    }
-
-    #[test]
-    fn descriptor_dst_ip_hint_routes_without_frame_parse_diagnostic() {
+    fn descriptor_dst_ip_hint_routes_without_frame_parse() {
         let mut service = PacketService::default();
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
@@ -7185,14 +7062,9 @@ mod tests {
         service.poll_once(8);
         let stats = service.stats();
 
-        assert!(!service.packet_local_ip_targets_enabled());
         assert_eq!(stats.local_switch_frames, 1);
         assert_eq!(stats.borrowed_local_frames, 1);
         assert_eq!(stats.external_tx_frames, 0);
-        assert_eq!(stats.local_ip_target_candidates, 1);
-        assert_eq!(stats.local_ip_target_hits, 1);
-        assert_eq!(stats.local_ip_target_misses, 0);
-        assert_eq!(stats.local_ip_target_mac_mismatches, 0);
     }
 
     #[test]
@@ -7226,51 +7098,6 @@ mod tests {
         assert_eq!(stats.local_switch_frames, 0);
         assert_eq!(stats.borrowed_local_frames, 0);
         assert_eq!(stats.external_tx_frames, 1);
-        assert_eq!(stats.local_ip_target_candidates, 1);
-        assert_eq!(stats.local_ip_target_hits, 0);
-        assert_eq!(stats.local_ip_target_misses, 0);
-        assert_eq!(stats.local_ip_target_mac_mismatches, 1);
-    }
-
-    #[test]
-    fn local_ip_target_path_rejects_mismatched_destination_mac() {
-        let mut service = PacketService::default();
-        service.set_packet_local_ip_targets(true);
-        let mac_a = [2, 0, 0, 0, 0, 2];
-        let mac_b = [2, 0, 0, 0, 0, 3];
-        let wrong_mac = [2, 0, 0, 0, 0, 4];
-        let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
-        let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
-
-        service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
-            .expect("register source VM");
-        service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
-            .expect("register target VM");
-
-        let frame = tcp_ipv4_frame_with_payload(
-            wrong_mac,
-            mac_a,
-            [10, 0, 0, 2],
-            [10, 0, 0, 3],
-            47003,
-            32501,
-            TcpFrameMeta::TCP_SYN,
-            &[],
-        );
-        write_guest_tx_frames(&mut mem_a, std::slice::from_ref(&frame));
-
-        service.poll_once(8);
-        let stats = service.stats();
-
-        assert_eq!(stats.local_switch_frames, 0);
-        assert_eq!(stats.borrowed_local_frames, 0);
-        assert_eq!(stats.external_tx_frames, 1);
-        assert_eq!(stats.local_ip_target_candidates, 1);
-        assert_eq!(stats.local_ip_target_hits, 0);
-        assert_eq!(stats.local_ip_target_misses, 0);
-        assert_eq!(stats.local_ip_target_mac_mismatches, 1);
     }
 
     #[test]
@@ -7482,47 +7309,6 @@ mod tests {
         assert_eq!(stats.flow_state_high_water, 1);
         assert_eq!(stats.flow_state_evictions, 0);
         assert_eq!(stats.rx_lane_delivered_frames[expected_lane], 2);
-    }
-
-    #[test]
-    fn fixed_flow_table_mode_skips_per_flow_state() {
-        let mut service = PacketService::default();
-        service.set_packet_rx_flow_state(false);
-        let mac = [2, 0, 0, 0, 0, 3];
-        let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
-
-        service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
-            .expect("register VM");
-        service.set_vm_active_lanes(2, 4, 0b1111);
-
-        let syn = tcp_ipv4_frame_with_payload(
-            mac,
-            [2, 0, 0, 0, 0, 2],
-            [10, 77, 0, 1],
-            [10, 77, 0, 40],
-            47000,
-            11211,
-            TcpFrameMeta::TCP_SYN,
-            &[],
-        );
-        let meta = tcp_ipv4_frame_meta(&syn).expect("tcp meta");
-        let expected_lane =
-            packet_logical_lane_for_hash((meta.flow_hash as usize % PACKET_FLOW_BUCKETS) as u64, 4);
-        service.deliver_to_vm(2, &syn);
-
-        let vm = service.vms.get(&2).expect("registered VM");
-        assert!(vm.rx_flow_lanes.is_empty());
-        assert!(vm.rx_flow_order.is_empty());
-
-        let stats = service.stats();
-        assert_eq!(stats.flow_hashable_frames, 1);
-        assert_eq!(stats.flow_state_fixed_table_frames, 1);
-        assert_eq!(stats.flow_state_new_syn, 0);
-        assert_eq!(stats.flow_state_hits, 0);
-        assert_eq!(stats.flow_state_hash_fallback, 0);
-        assert_eq!(stats.flow_state_high_water, 0);
-        assert_eq!(stats.rx_lane_delivered_frames[expected_lane], 1);
     }
 
     #[test]

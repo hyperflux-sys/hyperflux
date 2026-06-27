@@ -220,7 +220,6 @@ def load_case_summary(result: dict[str, Any], summary_path: Path) -> dict[str, A
             "flow_state_hits",
             "flow_state_new_syn",
             "flow_state_hash_fallback",
-            "flow_state_fixed_table_frames",
             "flow_state_high_water",
             "guest_softirq_budget_exhausted",
             "guest_softirq_owner_contention",

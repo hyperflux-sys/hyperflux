@@ -46,8 +46,7 @@ use crate::managed_vm::{
 };
 use crate::packet_service::{
     DEFAULT_LOCAL_RX_CHECKSUM_UNNECESSARY, DEFAULT_PACKET_FRAME_MIX_COUNTERS,
-    DEFAULT_PACKET_LOCAL_IP_TARGETS, DEFAULT_PACKET_RX_FLOW_STATE, DEFAULT_PACKET_TX_ACTIVE_HINTS,
-    PacketService,
+    DEFAULT_PACKET_TX_ACTIVE_HINTS, PacketService,
 };
 use crate::topology::{parse_cpu_list_for_pool, set_thread_affinity_to_cores};
 use crate::vcpu_spawner::VcpuThreadSpawner;
@@ -1052,12 +1051,6 @@ impl Dataplane {
             "FLUXION_PACKET_TX_ACTIVE_HINTS",
             DEFAULT_PACKET_TX_ACTIVE_HINTS,
         );
-        let packet_rx_flow_state =
-            env_bool("FLUXION_PACKET_RX_FLOW_STATE", DEFAULT_PACKET_RX_FLOW_STATE);
-        let packet_local_ip_targets = env_bool(
-            "FLUXION_PACKET_LOCAL_IP_TARGETS",
-            DEFAULT_PACKET_LOCAL_IP_TARGETS,
-        );
         let packet_frame_mix_counters = env_bool(
             "FLUXION_PACKET_FRAME_MIX_COUNTERS",
             DEFAULT_PACKET_FRAME_MIX_COUNTERS,
@@ -1073,8 +1066,6 @@ impl Dataplane {
         let mut packet_service = PacketService::default();
         packet_service.set_local_rx_checksum_unnecessary(packet_local_rx_checksum_unnecessary);
         packet_service.set_packet_tx_active_hints(packet_tx_active_hints);
-        packet_service.set_packet_rx_flow_state(packet_rx_flow_state);
-        packet_service.set_packet_local_ip_targets(packet_local_ip_targets);
         packet_service.set_packet_frame_mix_counters(packet_frame_mix_counters);
         packet_service.set_packet_service_timing(packet_service_timing);
         let (packet_same_core_resume_tx, packet_same_core_resume_rx) = mpsc::channel();
@@ -3557,36 +3548,12 @@ impl Dataplane {
         });
         if let Some(object) = packet_service.as_object_mut() {
             object.insert(
-                "packet_rx_flow_state_enabled".to_string(),
-                serde_json::json!(self.packet_service.packet_rx_flow_state_enabled()),
-            );
-            object.insert(
-                "packet_local_ip_targets_enabled".to_string(),
-                serde_json::json!(self.packet_service.packet_local_ip_targets_enabled()),
-            );
-            object.insert(
                 "packet_frame_mix_counters_enabled".to_string(),
                 serde_json::json!(self.packet_service.packet_frame_mix_counters_enabled()),
             );
             object.insert(
                 "packet_service_timing_enabled".to_string(),
                 serde_json::json!(self.packet_service.packet_service_timing_enabled()),
-            );
-            object.insert(
-                "local_ip_target_candidates".to_string(),
-                serde_json::json!(packet_stats.local_ip_target_candidates),
-            );
-            object.insert(
-                "local_ip_target_hits".to_string(),
-                serde_json::json!(packet_stats.local_ip_target_hits),
-            );
-            object.insert(
-                "local_ip_target_misses".to_string(),
-                serde_json::json!(packet_stats.local_ip_target_misses),
-            );
-            object.insert(
-                "local_ip_target_mac_mismatches".to_string(),
-                serde_json::json!(packet_stats.local_ip_target_mac_mismatches),
             );
             object.insert(
                 "vm_poll_order_rebuilds".to_string(),
@@ -4317,10 +4284,6 @@ impl Dataplane {
             object.insert(
                 "flow_state_hash_fallback".to_string(),
                 serde_json::json!(packet_stats.flow_state_hash_fallback),
-            );
-            object.insert(
-                "flow_state_fixed_table_frames".to_string(),
-                serde_json::json!(packet_stats.flow_state_fixed_table_frames),
             );
             object.insert(
                 "flow_state_high_water".to_string(),

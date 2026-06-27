@@ -65,7 +65,6 @@ Caladan-style dataplane polling loop:
 - `FLUXION_PACKET_TX_ACTIVE_HINTS=0` disables the Caladan-style compact TX lane polling path for A/B runs. Default is on: FluxOS publishes advisory TX activity bits after descriptor publication, and Fluxion drains only active lanes while still validating descriptors and routing authority. PacketService also reads the valid zero activity mask directly before taking the VMM backend mutex; invalid or nonzero masks fall back to the existing VMM drain/validation path. Count avoided empty backend visits with `vm_tx_fast_empty_source_skips`.
 - The rejected hot-empty active-hint residency A/B has been removed after measurement. It reduced guest active-mark set edges but regressed production throughput by adding empty source/lane probes. Use `vm_tx_active_hint_cleared_lanes` and `vm_tx_active_hint_reactivated_lanes` to attribute the remaining active-hint clear/race path.
 - Normal Packet TX polling keeps a Fluxion-owned rotating VM source cursor, mirroring Caladan's rotating `tx_burst()` runtime cursor at the VM-safe boundary. It only changes which VM source is scanned first on each PacketService pass; Fluxion still validates descriptors, owns routing, and copies into target VM RX slots.
-- `FLUXION_PACKET_RX_FLOW_STATE=0` disables Fluxion's bounded per-flow RX lane state and falls back to the Caladan-like fixed flow table for diagnostic A/B runs. Default remains on; the fixed-table A/B removed flow-state map work but regressed same-host download throughput, so do not use it as the production default without new guarded evidence.
 - `FLUXION_PACKET_FRAME_MIX_COUNTERS=1` enables diagnostic-only Packet frame parsing that splits VM TX callbacks and same-host local-target flushes into TCP data, TCP control, and non-TCP frame counters. Default is off because it parses hot-path frames; the packet-net same-host `--profile` harness enables it while collecting attribution.
 - PacketService always uses staged target-RX head publication in the coalesced target flush path: target RX copies complete while the target backend lock is held, staged heads publish before runtime progress/wake/retry accounting, and retained source tokens release only after target delivery copies complete. This is a VM-safe Caladan-aligned handoff cleanup; it does not change Fluxion routing authority or turn same-host VM traffic into directpath/zero-copy.
 - Retained same-host target delivery accounts successful multi-lane target flushes as one host RX work unit while still copying/publishing each target lane ring explicitly. This matches Caladan's loopback batch accounting boundary without hiding per-lane `rx_staged_lane_flushes` / `rx_staged_head_publishes` or adding extra publish locks.
@@ -201,14 +200,10 @@ hints from FluxOS Packet TX descriptors. The hint is default-on and only replace
 host frame parsing for target lookup: Fluxion still uses its host-owned IP
 registry, rejects self-targets, and validates that the frame destination MAC
 matches the registered target VM MAC before treating the packet as same-host.
-Malformed frames or bad hints fall back to normal MAC/external routing.
-`FLUXION_PACKET_LOCAL_IP_TARGETS=1` is a diagnostic/default-off Caladan-style
-same-host target-classification experiment. When enabled, Fluxion may use its
-host-owned IP registry to classify local IPv4 unicast only after validating that
-the frame's destination MAC matches the registered target VM MAC; unknown,
-malformed, broadcast/multicast, self-target, or MAC-mismatched frames fall back
-to the normal path. Keep this default-off unless new guarded evidence overturns
-the recorded 4x4 regression; it is not guest routing authority.
+Malformed frames or bad hints fall back to normal MAC/external routing. The
+older default-off local IPv4 frame-parsing classifier was removed after
+measurement; do not reintroduce frame-parsing target classification without a
+new guarded 2x2/4x4 matrix.
 Same-host local switching groups frames by target VM during the first
 classification pass, preserving flow-hash hints for RX lane steering and
 avoiding per-target rescans of mixed-target batches. The active-hint local path
