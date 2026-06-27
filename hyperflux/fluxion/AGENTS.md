@@ -62,7 +62,7 @@ Caladan-style dataplane polling loop:
     5. Run orchestrator policy (`plan_reallocations_with_reserved`)
     6. Actuate decisions (kFlux fast path or `sched_setaffinity` fallback)
 - `FLUXION_POLL_US=0` disables the gate entirely (every-iter policy — eval kill switch for A/B comparison against the pre-gate dataplane). The first slow pass always fires on loop entry regardless of the gate, preserving boot-time-fire.
-- `FLUXION_PACKET_TX_ACTIVE_HINTS=0` disables the Caladan-style compact TX lane polling path for A/B runs. Default is on: FluxOS publishes advisory TX activity bits after descriptor publication, and Fluxion drains only active lanes while still validating descriptors and routing authority. PacketService also reads the valid zero activity mask directly before taking the VMM backend mutex; invalid or nonzero masks fall back to the existing VMM drain/validation path. Count avoided empty backend visits with `vm_tx_fast_empty_source_skips`.
+- The Caladan-style compact TX lane polling path is always on. FluxOS publishes advisory TX activity bits after descriptor publication, and Fluxion drains only active lanes while still validating descriptors and routing authority. PacketService also reads the valid zero activity mask directly before taking the VMM backend mutex; invalid or nonzero masks fall back to the existing VMM drain/validation path. Count avoided empty backend visits with `vm_tx_fast_empty_source_skips`.
 - The rejected hot-empty active-hint residency A/B has been removed after measurement. It reduced guest active-mark set edges but regressed production throughput by adding empty source/lane probes. Use `vm_tx_active_hint_cleared_lanes` and `vm_tx_active_hint_reactivated_lanes` to attribute the remaining active-hint clear/race path.
 - Normal Packet TX polling keeps a Fluxion-owned rotating VM source cursor, mirroring Caladan's rotating `tx_burst()` runtime cursor at the VM-safe boundary. It only changes which VM source is scanned first on each PacketService pass; Fluxion still validates descriptors, owns routing, and copies into target VM RX slots.
 - `FLUXION_PACKET_FRAME_MIX_COUNTERS=1` enables diagnostic-only Packet frame parsing that splits VM TX callbacks and same-host local-target flushes into TCP data, TCP control, and non-TCP frame counters. Default is off because it parses hot-path frames; the packet-net same-host `--profile` harness enables it while collecting attribution.
@@ -220,9 +220,8 @@ descriptors with the host-release hint, the VMM also publishes the source VM's
 retained-TX release bit after the same callback returns; descriptor tail
 advancement may happen earlier, but retained-buffer reuse does not. The VM RX
 boundary remains an explicit copy into Packet shared memory. Trusted same-host
-local RX descriptors are marked checksum-unnecessary by default; use
-`FLUXION_PACKET_LOCAL_RX_CHECKSUM_UNNECESSARY=0` only for attribution A/B runs.
-This flag is a descriptor property, not a route selector: retained active-hint
+local RX descriptors are always marked checksum-unnecessary. This flag is a
+descriptor property, not a route selector: retained active-hint
 local routing must continue using the 64-frame lane-slice batcher while carrying
 the constant RX flags through direct and fallback local target delivery. Packet
 RX progress publication is edge-style per lane: successful host delivery
@@ -234,8 +233,7 @@ burst budget, not the caller's per-VM poll budget. Re-capping productive
 retained lanes by `budget_per_vm` reintroduces the 2x2 fixed-cost asymmetry that
 Caladan's `tx_burst()` avoids by draining a selected runtime queue into the
 persistent 64-packet work unit until the burst fills or queues go empty.
-Packet TX active-lane hints are advisory only and default-on;
-`FLUXION_PACKET_TX_ACTIVE_HINTS=0` disables them for A/B runs. They reduce empty
+Packet TX active-lane hints are advisory only and always on. They reduce empty
 TX lane scans but never bypass descriptor validation or Fluxion routing
 authority. PacketService may read a valid zero `NetPacketTxActivity` mask before
 taking the source backend mutex because `drain_packet_tx_borrowed_active_hints()`

@@ -919,16 +919,6 @@ impl FluxTcpStack {
         self.try_send_inner(conn_id, data, now_us)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn try_send_handle(
-        &self,
-        handle: &TcpConnHandle,
-        data: &[u8],
-        now_us: u64,
-    ) -> Result<Option<usize>, NetError> {
-        self.try_send_conn(&handle.inner, data, now_us)
-    }
-
     pub(crate) fn try_send_handle_with_publisher(
         &self,
         handle: &TcpConnHandle,

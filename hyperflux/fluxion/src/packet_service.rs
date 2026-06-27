@@ -27,9 +27,6 @@ const MAX_EXTERNAL_TX_FRAME_POOL: usize = 1024;
 const MAX_LOCAL_RX_RETRY_QUEUE: usize = 8192;
 const MAX_LOCAL_RX_RETRY_FRAME_POOL: usize = 1024;
 const LOCAL_RX_RETRY_RING_FALLBACK_LIMIT: usize = (NET_PACKET_LANE_RING_LEN as usize) * 4;
-const MAX_TX_DRAIN_ROUNDS_PER_VM: usize = 8;
-pub const DEFAULT_LOCAL_RX_CHECKSUM_UNNECESSARY: bool = true;
-pub const DEFAULT_PACKET_TX_ACTIVE_HINTS: bool = true;
 pub const DEFAULT_PACKET_FRAME_MIX_COUNTERS: bool = false;
 const PACKET_FLOW_BUCKETS: usize = 64;
 const MAX_RX_FLOW_STATE_ENTRIES: usize = 4096;
@@ -145,13 +142,6 @@ pub struct PacketServiceStats {
     pub vm_tx_retained_tail_early_commit_lanes: u64,
     pub vm_tx_retained_tail_early_commit_frames: u64,
     pub vm_tx_retained_lease_blocked_ring_frames: u64,
-    pub vm_tx_staged_handoff_calls: u64,
-    pub vm_tx_staged_handoff_frames: u64,
-    pub vm_tx_staged_retained_ref_frames: u64,
-    pub vm_tx_staged_leased_ring_frames: u64,
-    pub vm_tx_staged_owned_ring_frames: u64,
-    pub vm_tx_staged_owned_inline_frames: u64,
-    pub vm_tx_staged_owned_heap_frames: u64,
     pub vm_tx_global_staged_passes: u64,
     pub vm_tx_global_staged_full_passes: u64,
     pub vm_tx_global_staged_frames: u64,
@@ -413,18 +403,13 @@ impl PacketServiceStats {
         self.vm_poll_order_max_entries = self.vm_poll_order_max_entries.max(entries as u64);
     }
 
-    fn record_vm_tx_source_visit(
-        &mut self,
-        frames: usize,
-        active_hints: bool,
-        active_hint_mask_lanes: u64,
-    ) {
+    fn record_vm_tx_source_visit(&mut self, frames: usize, active_hint_mask_lanes: u64) {
         self.vm_tx_source_visits = self.vm_tx_source_visits.saturating_add(1);
         if frames > 0 {
             return;
         }
         self.vm_tx_zero_frame_source_visits = self.vm_tx_zero_frame_source_visits.saturating_add(1);
-        if active_hints && active_hint_mask_lanes == 0 {
+        if active_hint_mask_lanes == 0 {
             self.vm_tx_zero_active_mask_source_visits =
                 self.vm_tx_zero_active_mask_source_visits.saturating_add(1);
         }
@@ -594,27 +579,6 @@ impl PacketServiceStats {
         self.vm_tx_active_hint_reactivated_lanes = self
             .vm_tx_active_hint_reactivated_lanes
             .saturating_add(stats.active_hint_reactivated_lanes);
-        if stats.staged_handoff_frames > 0 {
-            self.vm_tx_staged_handoff_calls = self.vm_tx_staged_handoff_calls.saturating_add(1);
-        }
-        self.vm_tx_staged_handoff_frames = self
-            .vm_tx_staged_handoff_frames
-            .saturating_add(stats.staged_handoff_frames);
-        self.vm_tx_staged_retained_ref_frames = self
-            .vm_tx_staged_retained_ref_frames
-            .saturating_add(stats.staged_retained_ref_frames);
-        self.vm_tx_staged_leased_ring_frames = self
-            .vm_tx_staged_leased_ring_frames
-            .saturating_add(stats.staged_leased_ring_frames);
-        self.vm_tx_staged_owned_ring_frames = self
-            .vm_tx_staged_owned_ring_frames
-            .saturating_add(stats.staged_owned_ring_frames);
-        self.vm_tx_staged_owned_inline_frames = self
-            .vm_tx_staged_owned_inline_frames
-            .saturating_add(stats.staged_owned_inline_frames);
-        self.vm_tx_staged_owned_heap_frames = self
-            .vm_tx_staged_owned_heap_frames
-            .saturating_add(stats.staged_owned_heap_frames);
         self.vm_tx_callback_calls = self
             .vm_tx_callback_calls
             .saturating_add(stats.callback_calls);
@@ -1689,8 +1653,6 @@ pub struct PacketService {
     local_rx_retry_frame_pool: Vec<Vec<u8>>,
     pending_wakes: HashMap<(VmId, Option<usize>), PendingWake>,
     pending_progress: HashMap<(VmId, Option<usize>), PendingProgress>,
-    local_rx_checksum_unnecessary: bool,
-    packet_tx_active_hints: bool,
     packet_frame_mix_counters: bool,
     retained_route_batch_active: bool,
     packet_service_timing: bool,
@@ -1717,8 +1679,6 @@ impl Default for PacketService {
             local_rx_retry_frame_pool: Vec::new(),
             pending_wakes: HashMap::new(),
             pending_progress: HashMap::new(),
-            local_rx_checksum_unnecessary: DEFAULT_LOCAL_RX_CHECKSUM_UNNECESSARY,
-            packet_tx_active_hints: DEFAULT_PACKET_TX_ACTIVE_HINTS,
             packet_frame_mix_counters: DEFAULT_PACKET_FRAME_MIX_COUNTERS,
             retained_route_batch_active: false,
             packet_service_timing: false,
@@ -1793,14 +1753,6 @@ impl PacketService {
         self.stats
             .record_vm_poll_order_rebuild(self.vm_poll_order.len());
         Ok(())
-    }
-
-    pub fn set_local_rx_checksum_unnecessary(&mut self, enabled: bool) {
-        self.local_rx_checksum_unnecessary = enabled;
-    }
-
-    pub fn set_packet_tx_active_hints(&mut self, enabled: bool) {
-        self.packet_tx_active_hints = enabled;
     }
 
     pub fn set_packet_frame_mix_counters(&mut self, enabled: bool) {
@@ -1891,11 +1843,7 @@ impl PacketService {
     }
 
     fn local_rx_flags(&self) -> u16 {
-        if self.local_rx_checksum_unnecessary {
-            LOCAL_RX_CHECKSUM_UNNECESSARY_FLAGS
-        } else {
-            0
-        }
+        LOCAL_RX_CHECKSUM_UNNECESSARY_FLAGS
     }
 
     fn lane_mask_for_count(lane_count: usize) -> u64 {
@@ -2165,11 +2113,7 @@ impl PacketService {
     }
 
     pub fn poll_once(&mut self, budget_per_vm: usize) {
-        if self.packet_tx_active_hints {
-            self.poll_once_retained_leased_local(budget_per_vm);
-            return;
-        }
-        self.poll_once_with_external_tx(budget_per_vm, |_| 0);
+        self.poll_once_retained_leased_local(budget_per_vm);
     }
 
     fn poll_once_retained_leased_local(&mut self, budget_per_vm: usize) {
@@ -2349,7 +2293,6 @@ impl PacketService {
 
                         self.stats.record_vm_tx_source_visit(
                             source_visit_frames,
-                            self.packet_tx_active_hints,
                             source_visit_active_hint_mask_lanes,
                         );
                         if source_visit_frames > 0 {
@@ -2431,47 +2374,29 @@ impl PacketService {
                 else {
                     continue;
                 };
-                if self.packet_tx_active_hints
-                    && Self::packet_tx_activity_mask_fast(tx_activity_addr, lane_count) == Some(0)
-                {
+                if Self::packet_tx_activity_mask_fast(tx_activity_addr, lane_count) == Some(0) {
                     self.stats.record_vm_tx_fast_empty_source_skip();
                     continue;
                 }
                 let mut remaining_budget = budget_per_vm.saturating_mul(lane_count);
-                let mut rounds = 0usize;
                 let mut source_visit_frames = 0usize;
                 let mut source_visit_active_hint_mask_lanes = 0u64;
-                while remaining_budget > 0 && rounds < MAX_TX_DRAIN_ROUNDS_PER_VM {
+                if remaining_budget > 0 {
                     let mut tx_progress_lanes = InlineLaneSet::new();
                     let drain_timing = self.timing_start();
                     let (drain_stats, wake_interest) = {
                         let mut backend = backend_handle.lock().unwrap();
-                        let drain_stats = if self.packet_tx_active_hints {
-                            backend.drain_packet_tx_borrowed_active_hints(
-                                remaining_budget,
-                                |frames| {
-                                    self.push_tx_space_lanes_for_refs(
-                                        vm_id,
-                                        frames,
-                                        &mut tx_progress_lanes,
-                                    );
-                                    self.route_borrowed_batch(
-                                        vm_id,
-                                        frames,
-                                        &mut transmit_external,
-                                    );
-                                },
-                            )
-                        } else {
-                            backend.drain_packet_tx_borrowed(remaining_budget, |frames| {
+                        let drain_stats = backend.drain_packet_tx_borrowed_active_hints(
+                            remaining_budget,
+                            |frames| {
                                 self.push_tx_space_lanes_for_refs(
                                     vm_id,
                                     frames,
                                     &mut tx_progress_lanes,
                                 );
                                 self.route_borrowed_batch(vm_id, frames, &mut transmit_external);
-                            })
-                        };
+                            },
+                        );
                         let wake_interest =
                             (drain_stats.frames > 0).then(|| backend.wake_interest_snapshot());
                         (drain_stats, wake_interest)
@@ -2483,24 +2408,19 @@ impl PacketService {
                     self.stats.record_vm_tx_handoff_shape(&drain_stats);
                     if drain_stats.frames == 0 {
                         self.record_tx_drain_result(&drain_stats);
-                        break;
-                    }
-                    rounds += 1;
-                    remaining_budget = remaining_budget.saturating_sub(drain_stats.frames);
+                    } else {
+                        remaining_budget = remaining_budget.saturating_sub(drain_stats.frames);
 
-                    self.record_tx_drain_result(&drain_stats);
-                    if remaining_budget == 0 {
-                        self.stats.vm_tx_budget_exhausted =
-                            self.stats.vm_tx_budget_exhausted.saturating_add(1);
-                    }
-                    self.apply_tx_space_after_drain(vm_id, tx_progress_lanes, wake_interest);
-                    if self.packet_tx_active_hints {
-                        break;
+                        self.record_tx_drain_result(&drain_stats);
+                        if remaining_budget == 0 {
+                            self.stats.vm_tx_budget_exhausted =
+                                self.stats.vm_tx_budget_exhausted.saturating_add(1);
+                        }
+                        self.apply_tx_space_after_drain(vm_id, tx_progress_lanes, wake_interest);
                     }
                 }
                 self.stats.record_vm_tx_source_visit(
                     source_visit_frames,
-                    self.packet_tx_active_hints,
                     source_visit_active_hint_mask_lanes,
                 );
                 if source_visit_frames > 0 {
@@ -2688,10 +2608,6 @@ impl PacketService {
 
     pub fn stats(&self) -> PacketServiceStats {
         self.stats
-    }
-
-    pub fn packet_tx_active_hints_enabled(&self) -> bool {
-        self.packet_tx_active_hints
     }
 
     pub fn packet_frame_mix_counters_enabled(&self) -> bool {
@@ -6568,9 +6484,8 @@ mod tests {
     }
 
     #[test]
-    fn local_rx_checksum_unnecessary_policy_marks_target_descriptor_when_enabled() {
+    fn local_rx_marks_target_descriptor_with_checksum_unnecessary() {
         let mut service = PacketService::default();
-        service.set_local_rx_checksum_unnecessary(true);
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
         let (_mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
@@ -7581,7 +7496,6 @@ mod tests {
     #[test]
     fn tx_poll_scans_only_active_lanes_with_active_hints() {
         let mut service = PacketService::default();
-        service.set_packet_tx_active_hints(true);
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
         let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
@@ -7614,7 +7528,6 @@ mod tests {
     #[test]
     fn draining_multiple_guest_tx_lanes_publishes_tx_space_for_each_lane() {
         let mut service = PacketService::default();
-        service.set_packet_tx_active_hints(true);
         let mac = [2, 0, 0, 0, 0, 2];
         let (mut mem, backend) = packet_backend(packet_config(0x0a00_0002, mac));
         set_wake_interest(&mut mem, 0, 1);
@@ -8056,7 +7969,6 @@ mod tests {
     #[test]
     fn retained_sweep_preserves_local_rx_checksum_flags() {
         let mut service = PacketService::default();
-        service.set_local_rx_checksum_unnecessary(true);
         let mac_a = [2, 0, 0, 0, 0, 2];
         let mac_b = [2, 0, 0, 0, 0, 3];
         let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));

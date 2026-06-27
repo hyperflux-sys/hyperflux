@@ -743,12 +743,6 @@ pub struct PacketTxDrainStats {
     pub retained_tail_early_commit_calls: u64,
     pub retained_tail_early_commit_lanes: u64,
     pub retained_tail_early_commit_frames: u64,
-    pub staged_handoff_frames: u64,
-    pub staged_retained_ref_frames: u64,
-    pub staged_leased_ring_frames: u64,
-    pub staged_owned_ring_frames: u64,
-    pub staged_owned_inline_frames: u64,
-    pub staged_owned_heap_frames: u64,
     pub lane_occupancy_1: u64,
     pub lane_occupancy_2_3: u64,
     pub lane_occupancy_4_7: u64,
@@ -2598,9 +2592,6 @@ impl NetBackend {
 
                 aggregate.retained_tx_buf_frames =
                     aggregate.retained_tx_buf_frames.saturating_add(1);
-                aggregate.staged_handoff_frames = aggregate.staged_handoff_frames.saturating_add(1);
-                aggregate.staged_retained_ref_frames =
-                    aggregate.staged_retained_ref_frames.saturating_add(1);
 
                 let data =
                     unsafe { std::slice::from_raw_parts(self.packet_buf(desc.buf_idx), len) };
@@ -2886,9 +2877,6 @@ impl NetBackend {
             };
 
             aggregate.retained_tx_buf_frames = aggregate.retained_tx_buf_frames.saturating_add(1);
-            aggregate.staged_handoff_frames = aggregate.staged_handoff_frames.saturating_add(1);
-            aggregate.staged_retained_ref_frames =
-                aggregate.staged_retained_ref_frames.saturating_add(1);
 
             let data = unsafe { std::slice::from_raw_parts(self.packet_buf(desc.buf_idx), len) };
             let frame = GuestPacketRef {
@@ -5222,7 +5210,6 @@ mod tests {
         assert_eq!(stats.retained_tx_buf_frames, 1);
         assert_eq!(stats.ring_tx_buf_frames, 0);
         assert_eq!(stats.host_released_retained_tx_frames, 1);
-        assert_eq!(stats.staged_retained_ref_frames, 1);
         assert_eq!(stats.retained_tail_early_commit_frames, 1);
         assert_eq!(unsafe { (*tx_ring).tail }, 1);
         assert_eq!(

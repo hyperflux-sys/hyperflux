@@ -403,11 +403,7 @@ impl BenchConfig {
         if self.profile {
             env.push(("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()));
         }
-        for key in [
-            "HF_NET_BENCH_TRACE_PROGRESS",
-            "HF_NET_BENCH_TRACE_EVERY",
-            "HYPERFLUX_PACKET_TX_RETAINED_SLOTS",
-        ] {
+        for key in ["HF_NET_BENCH_TRACE_PROGRESS", "HF_NET_BENCH_TRACE_EVERY"] {
             if let Ok(value) = std::env::var(key) {
                 env.push((key.to_string(), value));
             }
@@ -3473,13 +3469,6 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "vm_tx_retained_tail_early_commit_lanes",
         "vm_tx_retained_tail_early_commit_frames",
         "vm_tx_retained_lease_blocked_ring_frames",
-        "vm_tx_staged_handoff_calls",
-        "vm_tx_staged_handoff_frames",
-        "vm_tx_staged_retained_ref_frames",
-        "vm_tx_staged_leased_ring_frames",
-        "vm_tx_staged_owned_ring_frames",
-        "vm_tx_staged_owned_inline_frames",
-        "vm_tx_staged_owned_heap_frames",
         "vm_tx_global_staged_passes",
         "vm_tx_global_staged_full_passes",
         "vm_tx_global_staged_frames",
@@ -4101,13 +4090,6 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "vm_tx_retained_tail_early_commit_lanes",
     "vm_tx_retained_tail_early_commit_frames",
     "vm_tx_retained_lease_blocked_ring_frames",
-    "vm_tx_staged_handoff_calls",
-    "vm_tx_staged_handoff_frames",
-    "vm_tx_staged_retained_ref_frames",
-    "vm_tx_staged_leased_ring_frames",
-    "vm_tx_staged_owned_ring_frames",
-    "vm_tx_staged_owned_inline_frames",
-    "vm_tx_staged_owned_heap_frames",
     "vm_tx_global_staged_passes",
     "vm_tx_global_staged_full_passes",
     "vm_tx_global_staged_frames",
@@ -5175,13 +5157,6 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "vm_tx_retained_tail_early_commit_lanes"
                     | "vm_tx_retained_tail_early_commit_frames"
                     | "vm_tx_retained_lease_blocked_ring_frames"
-                    | "vm_tx_staged_handoff_calls"
-                    | "vm_tx_staged_handoff_frames"
-                    | "vm_tx_staged_retained_ref_frames"
-                    | "vm_tx_staged_leased_ring_frames"
-                    | "vm_tx_staged_owned_ring_frames"
-                    | "vm_tx_staged_owned_inline_frames"
-                    | "vm_tx_staged_owned_heap_frames"
                     | "vm_tx_global_staged_passes"
                     | "vm_tx_global_staged_full_passes"
                     | "vm_tx_global_staged_frames"
@@ -5476,13 +5451,6 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "vm_tx_retained_tail_early_commit_lanes"
                         | "vm_tx_retained_tail_early_commit_frames"
                         | "vm_tx_retained_lease_blocked_ring_frames"
-                        | "vm_tx_staged_handoff_calls"
-                        | "vm_tx_staged_handoff_frames"
-                        | "vm_tx_staged_retained_ref_frames"
-                        | "vm_tx_staged_leased_ring_frames"
-                        | "vm_tx_staged_owned_ring_frames"
-                        | "vm_tx_staged_owned_inline_frames"
-                        | "vm_tx_staged_owned_heap_frames"
                         | "vm_tx_global_staged_passes"
                         | "vm_tx_global_staged_full_passes"
                         | "vm_tx_global_staged_frames"

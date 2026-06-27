@@ -44,10 +44,7 @@ use crate::dpdk::{DPDK_BURST, DpdkBackend};
 use crate::managed_vm::{
     ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmStatus,
 };
-use crate::packet_service::{
-    DEFAULT_LOCAL_RX_CHECKSUM_UNNECESSARY, DEFAULT_PACKET_FRAME_MIX_COUNTERS,
-    DEFAULT_PACKET_TX_ACTIVE_HINTS, PacketService,
-};
+use crate::packet_service::{DEFAULT_PACKET_FRAME_MIX_COUNTERS, PacketService};
 use crate::topology::{parse_cpu_list_for_pool, set_thread_affinity_to_cores};
 use crate::vcpu_spawner::VcpuThreadSpawner;
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
@@ -1043,14 +1040,6 @@ impl Dataplane {
         let tpch_alloc_profile_enabled = env_bool("HF_TPCH_ALLOC_PROFILE", false);
         let tpch_alloc_profile_every = env_u64("HF_TPCH_ALLOC_PROFILE_EVERY", 100).max(1);
         let tpch_wake_profile_enabled = env_bool("HF_TPCH_WAKE_PROFILE", false);
-        let packet_local_rx_checksum_unnecessary = env_bool(
-            "FLUXION_PACKET_LOCAL_RX_CHECKSUM_UNNECESSARY",
-            DEFAULT_LOCAL_RX_CHECKSUM_UNNECESSARY,
-        );
-        let packet_tx_active_hints = env_bool(
-            "FLUXION_PACKET_TX_ACTIVE_HINTS",
-            DEFAULT_PACKET_TX_ACTIVE_HINTS,
-        );
         let packet_frame_mix_counters = env_bool(
             "FLUXION_PACKET_FRAME_MIX_COUNTERS",
             DEFAULT_PACKET_FRAME_MIX_COUNTERS,
@@ -1064,8 +1053,6 @@ impl Dataplane {
         )
         .clamp(1, 16);
         let mut packet_service = PacketService::default();
-        packet_service.set_local_rx_checksum_unnecessary(packet_local_rx_checksum_unnecessary);
-        packet_service.set_packet_tx_active_hints(packet_tx_active_hints);
         packet_service.set_packet_frame_mix_counters(packet_frame_mix_counters);
         packet_service.set_packet_service_timing(packet_service_timing);
         let (packet_same_core_resume_tx, packet_same_core_resume_rx) = mpsc::channel();
@@ -3504,7 +3491,6 @@ impl Dataplane {
         #[cfg(not(feature = "dpdk-net"))]
         let dpdk_stats = serde_json::Value::Null;
         let mut packet_service = serde_json::json!({
-            "packet_tx_active_hints_enabled": self.packet_service.packet_tx_active_hints_enabled(),
             "poll_calls": packet_stats.poll_calls,
             "vm_tx_drain_nonempty_calls": packet_stats.vm_tx_drain_nonempty_calls,
             "vm_tx_budget_exhausted": packet_stats.vm_tx_budget_exhausted,
@@ -3710,34 +3696,6 @@ impl Dataplane {
             object.insert(
                 "vm_tx_retained_lease_blocked_ring_frames".to_string(),
                 serde_json::json!(packet_stats.vm_tx_retained_lease_blocked_ring_frames),
-            );
-            object.insert(
-                "vm_tx_staged_handoff_calls".to_string(),
-                serde_json::json!(packet_stats.vm_tx_staged_handoff_calls),
-            );
-            object.insert(
-                "vm_tx_staged_handoff_frames".to_string(),
-                serde_json::json!(packet_stats.vm_tx_staged_handoff_frames),
-            );
-            object.insert(
-                "vm_tx_staged_retained_ref_frames".to_string(),
-                serde_json::json!(packet_stats.vm_tx_staged_retained_ref_frames),
-            );
-            object.insert(
-                "vm_tx_staged_leased_ring_frames".to_string(),
-                serde_json::json!(packet_stats.vm_tx_staged_leased_ring_frames),
-            );
-            object.insert(
-                "vm_tx_staged_owned_ring_frames".to_string(),
-                serde_json::json!(packet_stats.vm_tx_staged_owned_ring_frames),
-            );
-            object.insert(
-                "vm_tx_staged_owned_inline_frames".to_string(),
-                serde_json::json!(packet_stats.vm_tx_staged_owned_inline_frames),
-            );
-            object.insert(
-                "vm_tx_staged_owned_heap_frames".to_string(),
-                serde_json::json!(packet_stats.vm_tx_staged_owned_heap_frames),
             );
             object.insert(
                 "vm_tx_global_staged_passes".to_string(),

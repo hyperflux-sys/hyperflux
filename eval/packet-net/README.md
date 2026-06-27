@@ -106,8 +106,7 @@ idle-poll windows.
 
 Packet same-host runs use Fluxion's Caladan-style TX active-lane hints by
 default, so the host drains only lanes that FluxOS marked after publishing TX
-descriptors. Set `FLUXION_PACKET_TX_ACTIVE_HINTS=0` only for A/B runs against
-the older full-lane-scan behavior.
+descriptors. The older full-lane-scan A/B switch has been removed.
 
 Pass `--profile` directly, or use the `*-profile-repeat` Just targets, to
 enable guest-side Packet progress counters. Profiling is opt-in because it

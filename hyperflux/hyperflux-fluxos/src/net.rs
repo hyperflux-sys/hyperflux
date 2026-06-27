@@ -65,10 +65,6 @@ static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
 /// RX/timer progress plus scheduler-owned softirq workers are the canonical
 /// path, while app-miss kicks add redundant wake traffic.
 static PACKET_APP_MISS_KICKS_ENABLED: AtomicU8 = AtomicU8::new(0);
-/// A/B gate for retained Packet TX payload slots. The canonical default uses
-/// the Caladan-aligned extra TX payload pool; set the boot env to `0` to fall
-/// back to queued TX staging.
-static PACKET_TX_RETAINED_SLOTS_ENABLED: AtomicU8 = AtomicU8::new(1);
 /// Runtime-configured Packet idle-poll window before external-I/O yield.
 static PACKET_IDLE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_IDLE_POLL_US);
 
@@ -2609,8 +2605,7 @@ impl PacketRuntime {
             let shard = &self.shards[handle.shard_id];
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let retained_tx = packet_tx_retained_slots_enabled();
-            let mut written = if retained_tx {
+            let mut written = {
                 let mut publisher = shard.tx_owner.publisher();
                 let written = shard.stack.try_send_handle_with_publisher(
                     &handle.conn,
@@ -2620,10 +2615,6 @@ impl PacketRuntime {
                 )?;
                 drop(publisher);
                 written
-            } else {
-                shard
-                    .stack
-                    .try_send_handle(&handle.conn, data, packet_now_us())?
             };
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
@@ -2633,7 +2624,7 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    written = if retained_tx {
+                    written = {
                         let mut publisher = shard.tx_owner.publisher();
                         shard.stack.try_send_handle_with_publisher(
                             &handle.conn,
@@ -2641,10 +2632,6 @@ impl PacketRuntime {
                             packet_now_us(),
                             &mut publisher,
                         )?
-                    } else {
-                        shard
-                            .stack
-                            .try_send_handle(&handle.conn, data, packet_now_us())?
                     };
                 }
             }
@@ -2901,11 +2888,6 @@ fn packet_softirq_workers_enabled() -> bool {
 #[inline]
 fn packet_app_miss_kicks_enabled() -> bool {
     PACKET_APP_MISS_KICKS_ENABLED.load(Ordering::Relaxed) != 0
-}
-
-#[inline]
-fn packet_tx_retained_slots_enabled() -> bool {
-    PACKET_TX_RETAINED_SLOTS_ENABLED.load(Ordering::Relaxed) != 0
 }
 
 pub(crate) fn packet_softirq_workers_active() -> bool {
@@ -4670,12 +4652,6 @@ fn packet_app_miss_kicks_from_boot_env() -> bool {
         .unwrap_or(false)
 }
 
-fn packet_tx_retained_slots_from_boot_env() -> bool {
-    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_TX_RETAINED_SLOTS")
-        .map(|value| !matches!(value, "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"))
-        .unwrap_or(true)
-}
-
 fn packet_idle_poll_us_from_boot_env() -> u64 {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_IDLE_POLL_US")
         .and_then(|value| value.parse::<u64>().ok())
@@ -5739,10 +5715,6 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
     );
     PACKET_APP_MISS_KICKS_ENABLED.store(
         packet_app_miss_kicks_from_boot_env() as u8,
-        Ordering::Release,
-    );
-    PACKET_TX_RETAINED_SLOTS_ENABLED.store(
-        packet_tx_retained_slots_from_boot_env() as u8,
         Ordering::Release,
     );
     PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
