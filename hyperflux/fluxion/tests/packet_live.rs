@@ -562,9 +562,12 @@ fn packet_af_packet_guest_host_and_guest_guest_live() {
         packet_stat(packet_stats, "vm_rx_bytes") >= (BULK_LEN * 2) as u64,
         "guest RX byte counter too small: {packet_stats:#}"
     );
+    let external_tx_bytes = packet_stat(packet_stats, "external_tx_bytes").saturating_add(
+        packet_stat(packet_stats, "external_tx_borrowed_direct_bytes"),
+    );
     assert!(
-        packet_stat(packet_stats, "external_tx_bytes") >= BULK_LEN as u64,
-        "external TX byte counter too small: {packet_stats:#}"
+        external_tx_bytes >= BULK_LEN as u64,
+        "external TX byte counters too small: owned_plus_borrowed={external_tx_bytes} {packet_stats:#}"
     );
     assert!(
         packet_stat(packet_stats, "external_rx_bytes") >= BULK_LEN as u64,

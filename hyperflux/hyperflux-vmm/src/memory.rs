@@ -88,6 +88,70 @@ impl MemoryRegion {
         Ok(())
     }
 
+    /// Pre-populate writable backing pages for a guest-memory range.
+    ///
+    /// This keeps host-owned shared-memory hot paths from taking anonymous
+    /// page faults or COW faults when they first write into a lazily-backed
+    /// range. The fallback preserves existing bytes, so callers may use it
+    /// after laying out metadata inside the range.
+    pub fn prefault_range(&mut self, offset: u64, len: u64) -> Result<()> {
+        let end = offset.checked_add(len).ok_or_else(|| {
+            Error::MemoryAllocation(format!(
+                "prefault_range overflow: offset={offset:#x} len={len:#x}"
+            ))
+        })?;
+        if end > self.memory_size {
+            return Err(Error::MemoryAllocation(format!(
+                "prefault_range out of bounds: offset={offset:#x} len={len:#x} size={:#x}",
+                self.memory_size
+            )));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+
+        let page_size = PAGE_SIZE as u64;
+        debug_assert!(page_size.is_power_of_two());
+        let start = offset & !(page_size - 1);
+        let prefault_len = end - start;
+
+        #[cfg(feature = "lazy-mem")]
+        {
+            let ret = unsafe {
+                libc::madvise(
+                    self.host_addr.add(start as usize) as *mut libc::c_void,
+                    prefault_len as usize,
+                    libc::MADV_POPULATE_WRITE,
+                )
+            };
+            if ret == 0 {
+                return Ok(());
+            }
+
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINVAL) | Some(libc::ENOSYS) => {}
+                _ => {
+                    return Err(Error::MemoryAllocation(format!(
+                        "madvise(MADV_POPULATE_WRITE) failed: {err}"
+                    )));
+                }
+            }
+        }
+
+        let mut page = start;
+        while page < end {
+            unsafe {
+                let ptr = self.host_addr.add(page as usize);
+                let byte = std::ptr::read_volatile(ptr);
+                std::ptr::write_volatile(ptr, byte);
+            }
+            page = page.saturating_add(page_size);
+        }
+
+        Ok(())
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: Memory was allocated with the correct size.
         unsafe { std::slice::from_raw_parts(self.host_addr, self.memory_size as usize) }
@@ -256,6 +320,36 @@ mod tests {
         let offset = table_addr as usize + idx * 8;
         let bytes: [u8; 8] = mem.as_slice()[offset..offset + 8].try_into().unwrap();
         u64::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn test_prefault_range_preserves_existing_bytes() {
+        let mut mem = MemoryRegion::new(0, (PAGE_SIZE * 4) as u64, 0).unwrap();
+        mem.write_at(PAGE_SIZE as u64 - 1, &[0x5a, 0xa5, 0x33])
+            .unwrap();
+
+        mem.prefault_range(PAGE_SIZE as u64 - 1, PAGE_SIZE as u64 + 2)
+            .unwrap();
+
+        assert_eq!(
+            &mem.as_slice()[PAGE_SIZE - 1..PAGE_SIZE + 2],
+            &[0x5a, 0xa5, 0x33]
+        );
+    }
+
+    #[test]
+    fn test_prefault_range_rejects_out_of_bounds() {
+        let mut mem = MemoryRegion::new(0, (PAGE_SIZE * 2) as u64, 0).unwrap();
+
+        assert!(
+            mem.prefault_range(PAGE_SIZE as u64, PAGE_SIZE as u64)
+                .is_ok()
+        );
+        assert!(
+            mem.prefault_range(PAGE_SIZE as u64, PAGE_SIZE as u64 + 1)
+                .is_err()
+        );
+        assert!(mem.prefault_range(u64::MAX, 2).is_err());
     }
 
     #[test]

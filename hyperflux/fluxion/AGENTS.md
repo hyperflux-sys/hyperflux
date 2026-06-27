@@ -33,7 +33,7 @@ Unix socket control server:
 - `ApiCommand` enum: `Create`, `Boot`, `Destroy`, `List`, `Metrics`, `Info`, `Park`, `Wake`, `Deschedule`, `Schedule`, `SetCoreSet`, `CoreAllocCycle`
 - `Boot` accepts optional `args` and `env` arrays; omitted fields default to empty so old JSON clients remain valid.
 - `Info` reports the calibrated singleton host TSC as `host_tsc_khz` and `host_tsc_freq_hz`; `hf-ctl tsc-freq` is the script-friendly query surface.
-- `Info.packet_service`, `Info.packet_vms`, `Info.dpdk`, `Info.runtime_deadlines`, and `Info.runtime_congestion` expose Packet counters, borrowed local-switch frames/bytes, RX batch sizes, external-copy counts, per-VM ring high-water marks, Packet doorbell/suppression counters, drops, invalid descriptors, coalesced RX/TX-space wake requests, active-vCPU wake suppression, zero-core wake demand, runtime timer wake enqueues, Packet RX/TX/timer congestion observations, fast-rewake counters, DPDK-facing byte counters and backend metadata (`backend`, `driver_name`, `mtu`, `max_mtu`, descriptor counts, RX/TX queue counts), per-VM requested/effective MTU plus `jumbo_enabled`, and optional per-VM guest Packet profile counters for the packet-net harness.
+- `Info.packet_service`, `Info.packet_vms`, `Info.dpdk`, `Info.runtime_deadlines`, `Info.runtime_congestion`, and optional `Info.fast_pass_timing` expose Packet counters, retained-sweep enabled booleans, borrowed local-switch frames/bytes, RX batch sizes, VM TX drain lane-scan and burst buckets, fast empty-source skips, nonempty-lane RX progress suppressions, external-copy counts, bounded flow-steering state and eviction counts, full 64-lane Packet distribution arrays, per-VM ring high-water marks, Packet doorbell/suppression counters, drops, invalid descriptors, coalesced RX/TX-space wake requests, active-vCPU wake suppression, zero-core wake demand, runtime timer wake enqueues, Packet RX/TX/timer congestion observations, fast-rewake counters, DPDK-facing byte counters and backend metadata (`backend`, `driver_name`, `mtu`, `max_mtu`, descriptor counts, RX/TX queue counts), per-VM requested/effective MTU plus `jumbo_enabled`, per-VM `tx_activity` masks/counters, per-lane TX/RX queue snapshots for liveness triage, optional PacketService substage timing counters, and optional per-VM guest Packet profile counters for the packet-net harness.
 - `Create` now accepts host-side scheduling knobs:
   - `guaranteed_cores`: reservation/floor admitted at create time
   - `spinning_vcpus`: guest voluntary-yield spin floor, injected as `HYPERFLUX_SPINNING_VCPUS` only when nonzero
@@ -62,6 +62,18 @@ Caladan-style dataplane polling loop:
     5. Run orchestrator policy (`plan_reallocations_with_reserved`)
     6. Actuate decisions (kFlux fast path or `sched_setaffinity` fallback)
 - `FLUXION_POLL_US=0` disables the gate entirely (every-iter policy — eval kill switch for A/B comparison against the pre-gate dataplane). The first slow pass always fires on loop entry regardless of the gate, preserving boot-time-fire.
+- `FLUXION_PACKET_TX_ACTIVE_HINTS=0` disables the Caladan-style compact TX lane polling path for A/B runs. Default is on: FluxOS publishes advisory TX activity bits after descriptor publication, and Fluxion drains only active lanes while still validating descriptors and routing authority. PacketService also reads the valid zero activity mask directly before taking the VMM backend mutex; invalid or nonzero masks fall back to the existing VMM drain/validation path. Count avoided empty backend visits with `vm_tx_fast_empty_source_skips`.
+- The rejected hot-empty active-hint residency A/B has been removed after measurement. It reduced guest active-mark set edges but regressed production throughput by adding empty source/lane probes. Use `vm_tx_active_hint_cleared_lanes` and `vm_tx_active_hint_reactivated_lanes` to attribute the remaining active-hint clear/race path.
+- Normal Packet TX polling keeps a Fluxion-owned rotating VM source cursor, mirroring Caladan's rotating `tx_burst()` runtime cursor at the VM-safe boundary. It only changes which VM source is scanned first on each PacketService pass; Fluxion still validates descriptors, owns routing, and copies into target VM RX slots.
+- `FLUXION_PACKET_RX_FLOW_STATE=0` disables Fluxion's bounded per-flow RX lane state and falls back to the Caladan-like fixed flow table for diagnostic A/B runs. Default remains on; the fixed-table A/B removed flow-state map work but regressed same-host download throughput, so do not use it as the production default without new guarded evidence.
+- `FLUXION_PACKET_FRAME_MIX_COUNTERS=1` enables diagnostic-only Packet frame parsing that splits VM TX callbacks and same-host local-target flushes into TCP data, TCP control, and non-TCP frame counters. Default is off because it parses hot-path frames; the packet-net same-host `--profile` harness enables it while collecting attribution.
+- PacketService always uses staged target-RX head publication in the coalesced target flush path: target RX copies complete while the target backend lock is held, staged heads publish before runtime progress/wake/retry accounting, and retained source tokens release only after target delivery copies complete. This is a VM-safe Caladan-aligned handoff cleanup; it does not change Fluxion routing authority or turn same-host VM traffic into directpath/zero-copy.
+- Retained same-host target delivery accounts successful multi-lane target flushes as one host RX work unit while still copying/publishing each target lane ring explicitly. This matches Caladan's loopback batch accounting boundary without hiding per-lane `rx_staged_lane_flushes` / `rx_staged_head_publishes` or adding extra publish locks.
+- `FLUXION_FAST_PASS_TIMING=1` enables diagnostic-only TSC timing buckets for Fluxion fast-pass sections and exports them as `Info.fast_pass_timing`. Leave it off for throughput gates: it samples around every fast-pass section and perturbs packet throughput. Use it to distinguish PacketService/pass-frequency costs from control, wake/kick, kFlux, boot-admission, and slow-pass policy costs.
+- `FLUXION_PACKET_SERVICE_TIMING=1` enables diagnostic-only TSC timing buckets inside PacketService and exports source-drain, route, route substage (target lookup, RX lane selection, direct lane queueing, direct lane flush), target-RX-flush, and retained-release cycle counters through `Info.packet_service`. Leave it off for throughput gates; the packet-net `--profile` harness enables it for attribution runs.
+- Retained-source local switching is the production Packet path. PacketService aggregates retained source leases across a source sweep, performs one bounded refill when the retained staged batch is nonempty but still below Caladan's 64-packet host burst target, routes after the sweep, and publishes retained source releases grouped by source VM after target delivery/retry storage. This keeps Fluxion in charge of routing and copies into target VM-owned Packet RX slots before visibility; it is Caladan-aligned batching, not directpath or cross-VM zero-copy. Do not change the refill bound without a guarded 2x2/4x4 matrix: spin-to-64 variants chase producer trickle and have failed liveness/throughput gates.
+- `FLUXION_PACKET_RUNTIME_TIMESHARE_COOP=1` enables the default-off Packet runtime-yield checkpoint diagnostic. Fluxion first publishes a Packet-lane runtime-yield request and waits up to `FLUXION_PACKET_RUNTIME_TIMESHARE_COOP_WINDOW_US` (default `10`) before falling back to forced preempt. This is only for Packet runtime-timeshare pressure; generic app-timeshare pressure still uses forced preempt. Keep it diagnostic: matched post-rollback perf-stat runs reduced KVM userspace exits and signal delivery, but upload throughput did not improve, the short matrix was mixed, a 1 us window failed 4x4 liveness, and a broader before-block completion point failed a 2x2 repeat gate.
+- Slow-pass free-core rebuild intentionally reuses `FixedBitSet` scratch for assigned, reserved-restore, pending-kFlux, and free-core state. Keep this path allocation-light and bitmap-based, matching Caladan's scheduler core-state discipline; do not reintroduce per-pass `HashSet`/`Vec` core-set construction without perf evidence and a guarded matrix.
 - Slow-pass cadence is observable via the rate-limited `Dataplane loop pass rates` debug log and the final `Dataplane loop terminated` info summary at shutdown.
 - `cmd_boot()` has scheduler-owned admission semantics:
   - `cmd_create()` is the guarantee-budget admission point
@@ -151,20 +163,131 @@ Supported external Packet backends:
 
 Both modes use one RX queue and one TX queue today, exposed as
 `Info.dpdk.rx_queues == 1` and `Info.dpdk.tx_queues == 1`. The production path
-is host-side/copy-based, Caladan-iokernel-style: guest Packet frames still pass
-through Fluxion, not through a guest direct path. The backend defaults to
-normal MTU (`NET_DEFAULT_MTU`, 1500). Set `--dpdk-mtu N` to start the copy-based
-DPDK backend with a larger ethdev MTU and larger mbuf data room; Packet VMs must
-also request the matching MTU (`VmNetConfig.mtu`, or `HF_PACKET_VM_MTU` in the
-packet-net harness). Fluxion admits a Packet VM only when its effective MTU is
-within the active DPDK backend limit. `Info.dpdk.frame_capacity`,
+is host-side, Caladan-iokernel-style: guest Packet frames still pass through
+Fluxion, not through a guest direct path. RX borrows contiguous DPDK mbuf data
+only for the synchronous PacketService callback before freeing mbufs; valid
+non-contiguous mbufs copy into a per-burst scratch slot and are counted under
+`rx_scratch_copied_*`. The VM RX boundary remains an explicit copy into Packet
+shared memory. Normal PacketService RX delivery uses the VMM's lossless
+`try_push_packet_rx_batch_to_lane()` path: ring-full suffix frames are copied
+into Fluxion retry storage, while invalid/oversized frames are still
+drop-accounted. The backend defaults to normal MTU (`NET_DEFAULT_MTU`, 1500).
+Set `--dpdk-mtu N` to start the DPDK backend with a larger ethdev MTU and larger
+mbuf data room; Packet VMs must also request the matching MTU
+(`VmNetConfig.mtu`, or `HF_PACKET_VM_MTU` in the packet-net harness). Fluxion
+admits a Packet VM only when its effective MTU is within the active DPDK backend
+limit. `Info.dpdk.frame_capacity`,
 `Info.packet_vms[*].effective_mtu`, and `Info.packet_vms[*].packet_buf_size`
 are the observable evidence for jumbo runs.
 `Info.dpdk` also includes DPDK ethdev hardware counters
 (`eth_rx_missed`, `eth_rx_errors`, `eth_rx_nombuf`, `eth_tx_errors`,
-packets/bytes) alongside Fluxion's software burst/copy counters. Treat nonzero
-hardware drop/error counters as PMD/NIC-level evidence when debugging physical
-mlx5 runs.
+packets/bytes) alongside Fluxion's software burst/copy counters, including
+`rx_borrowed_*` and `rx_scratch_copied_*` for distinguishing the borrowed RX
+path from fallback scratch-copy behavior. DPDK TX still copies into mbufs, but
+the Rust-side `DpdkFrameRef` burst staging is fixed inline storage rather than
+heap-backed `Vec` state. Treat nonzero hardware drop/error counters as
+PMD/NIC-level evidence when debugging physical mlx5 runs.
+
+PacketService flow steering is software-only and host-owned. Fluxion validates
+guest flow-hash hints by recomputing the TCP hash before using them, learns
+bounded per-VM flow-to-lane state from initial SYNs, and also installs a bounded
+lane entry for a validated non-SYN hint after choosing the fallback lane. Unknown
+non-SYN packets without a valid hint still use stable hash fallback without
+allocating flow state. A small direct hint cache fronts the bounded flow map for
+the hot path. Preserve the rule that guest hints are optimization hints, not
+routing authority, and flow churn must remain bounded and visible through
+`flow_state_evictions`.
+PacketService also accepts Caladan-style descriptor-carried destination IPv4
+hints from FluxOS Packet TX descriptors. The hint is default-on and only replaces
+host frame parsing for target lookup: Fluxion still uses its host-owned IP
+registry, rejects self-targets, and validates that the frame destination MAC
+matches the registered target VM MAC before treating the packet as same-host.
+Malformed frames or bad hints fall back to normal MAC/external routing.
+`FLUXION_PACKET_LOCAL_IP_TARGETS=1` is a diagnostic/default-off Caladan-style
+same-host target-classification experiment. When enabled, Fluxion may use its
+host-owned IP registry to classify local IPv4 unicast only after validating that
+the frame's destination MAC matches the registered target VM MAC; unknown,
+malformed, broadcast/multicast, self-target, or MAC-mismatched frames fall back
+to the normal path. Keep this default-off unless new guarded evidence overturns
+the recorded 4x4 regression; it is not guest routing authority.
+Same-host local switching groups frames by target VM during the first
+classification pass, preserving flow-hash hints for RX lane steering and
+avoiding per-target rescans of mixed-target batches. The active-hint local path
+uses retained-source leases for retained Packet TX buffers: the VMM advances the
+source descriptor tail before Fluxion routing, Fluxion routes after dropping the
+source backend lock, and retained host-release tokens are published only after
+target copy/external enqueue finishes. If the source reaches a ring-backed
+non-retained frame, the lease path stops before that descriptor and falls back to
+the synchronous borrowed drain. The default active-hint drain can still deliver a
+borrowed TX batch containing frames from multiple source lanes; when that
+happens PacketService publishes TX-space progress for every valid `queue_id`
+lane represented in the batch after the VMM callback returns. For retained TX
+descriptors with the host-release hint, the VMM also publishes the source VM's
+retained-TX release bit after the same callback returns; descriptor tail
+advancement may happen earlier, but retained-buffer reuse does not. The VM RX
+boundary remains an explicit copy into Packet shared memory. Trusted same-host
+local RX descriptors are marked checksum-unnecessary by default; use
+`FLUXION_PACKET_LOCAL_RX_CHECKSUM_UNNECESSARY=0` only for attribution A/B runs.
+This flag is a descriptor property, not a route selector: retained active-hint
+local routing must continue using the 64-frame lane-slice batcher while carrying
+the constant RX flags through direct and fallback local target delivery. Packet
+RX progress publication is edge-style per lane: successful host delivery
+requests Packet RX progress when a lane transitions from empty to nonempty,
+while duplicate publications to an already-nonempty lane are suppressed and
+counted.
+The retained active-lane drain uses the remaining 64-frame PacketService host
+burst budget, not the caller's per-VM poll budget. Re-capping productive
+retained lanes by `budget_per_vm` reintroduces the 2x2 fixed-cost asymmetry that
+Caladan's `tx_burst()` avoids by draining a selected runtime queue into the
+persistent 64-packet work unit until the burst fills or queues go empty.
+Packet TX active-lane hints are advisory only and default-on;
+`FLUXION_PACKET_TX_ACTIVE_HINTS=0` disables them for A/B runs. They reduce empty
+TX lane scans but never bypass descriptor validation or Fluxion routing
+authority. PacketService may read a valid zero `NetPacketTxActivity` mask before
+taking the source backend mutex because `drain_packet_tx_borrowed_active_hints()`
+would return the same empty result; nonzero or invalid masks still enter the
+VMM drain path. Do not replace this with active-source-set pruning: Caladan
+polls active runtime threads and cheaply checks queues, it does not let a
+volatile nonempty bit become source-set authority. Rejected staged TX handoff
+diagnostics should stay removed: per-VM source-tail leasing and literal global
+staged routing proved the Caladan ownership gap but either delayed ring-backed
+ACK/control source refill or fragmented high-concurrency batches. The current
+borrowable surface is retained-source leasing plus retained-control
+host-release tokens. Future attempts should reduce route/classification fixed
+cost or target-publication fragmentation while preserving the default path's
+high-concurrency batch size and not reducing useful Packet work to one global
+64-frame slice per VM scheduler loop.
+`FLUXION_PACKET_FRAME_MIX_COUNTERS=1` is profiling-only; use it to
+distinguish data-burst fragmentation from pure ACK/control traffic before
+changing batching or reverting a Caladan-aligned queue-handoff optimization.
+`Info.packet_service` also reports local-target/RX backend handoff bucket
+distributions, RX backend lock-acquire and lane-flush counters, and direct
+target-lane flush reasons (`end`, `target_switch`, `fallback`, `broadcast`, and
+`lane_full`). It reports retained/ring TX frame classes plus
+`vm_tx_host_released_retained_frames`, so use those counters to distinguish TCP
+data retained by guest ACK lifetime from control frames released by host
+handoff completion. Use those counters to attribute a regression to source
+callback fragmentation, target grouping, RX-lane delivery splitting, lock churn,
+or runtime progress before disabling a Caladan-aligned
+active-set/gather/fixed-burst optimization.
+For delivered RX batches whose target lane is already active, pending, or
+halted-active, PacketService fast-suppresses the RX wake path instead of reading
+guest wake-interest only to call the normal suppression logic. It still publishes
+Packet RX progress on empty-to-nonempty transitions and still records active or
+halted RX kicks when those policies are enabled. `rx_wake_fast_suppressed`
+should track the subset of `rx_wake_active_suppressed` / pending suppressions
+that avoided the wake-interest snapshot.
+When investigating a stalled same-host run, check
+`Info.packet_vms[*].tx_activity` and
+`Info.packet_vms[*].packet_lanes`: a queued TX descriptor with `active=false`
+is an activity-hint bug, while clean TX state with queued RX descriptors points
+at Packet runtime progress/residency instead. `FLUXION_PACKET_ACTIVE_RX_KICK`
+is a diagnostic/default-off path only; it interrupts active KVM vCPUs and is not
+the Caladan `thread_enable_sched_poll()` equivalent. `FLUXION_PACKET_ACTIVE_STALE_PREEMPT`
+is also diagnostic/default-off for Packet throughput runs; same-host Packet
+progress should first rely on guest scheduler polling, runtime progress, yield
+boundaries, same-core resume, and pool wakes rather than forced-preempt signals
+into already-active lanes.
 
 Use `just dpdk-build` to build the pinned DPDK submodule for the AF_PACKET live
 path. Use `just dpdk-build-mlx5` or `just build-fluxion-dpdk-mlx5` to build a
@@ -241,7 +364,7 @@ backpressure.
 
 ## Key Design Decisions
 
-1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/request publication rather than mutating VM state directly. Packet wake publication is scheduler-owned: PacketService coalesces RX/TX-space wake demand per VM, and the dataplane admits those requests through the normal external-wake path. Packet TX is polled rather than doorbell-driven.
+1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/request publication rather than mutating VM state directly. Packet wake publication is scheduler-owned: PacketService coalesces RX/TX-space wake demand per VM, and the dataplane admits those requests through the normal external-wake path. Packet RX progress is published per lane on empty-to-nonempty RX ring transitions; further deliveries to an already nonempty lane suppress duplicate RX progress while wake and full-ring retry paths remain explicit. Packet TX is polled rather than doorbell-driven.
 2. **Caladan-inspired threading**: separate control, dataplane, and communication cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.

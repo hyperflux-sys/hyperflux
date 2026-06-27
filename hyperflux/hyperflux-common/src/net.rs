@@ -11,7 +11,10 @@
 //! - one packet-device config block
 //! - one packet-device status block
 //! - one guest-owned wake-interest block
+//! - one guest-owned Packet TX active-lane hint block
 //! - per-lane Packet TX/RX descriptor rings
+//! - per-lane Packet RX buffer release bitmaps
+//! - per-lane Packet retained-TX buffer release bitmaps
 //! - one shared packet arena with fixed-size buffer slots
 //!
 //! `Packet` is the primary network path: FluxOS owns TCP/IP state and the host
@@ -40,7 +43,7 @@ pub const NET_REGION_MIN_SIZE: u64 = 0x0020_0000;
 pub const NET_REGION_SIZE: u64 = NET_REGION_MAX_SIZE;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 11;
+pub const NET_ABI_VERSION: u32 = 27;
 
 /// Number of queue shards provisioned by the ABI.
 pub const NET_QUEUE_SHARDS: u32 = 1;
@@ -54,8 +57,44 @@ pub const NET_PACKET_MAX_LANES: u32 = crate::control::RUNTIME_PROGRESS_LANE_COUN
 /// Ring length for each Packet lane TX/RX descriptor queue.
 pub const NET_PACKET_LANE_RING_LEN: u32 = 128;
 
+/// Extra per-lane TX packet buffers available for Caladan-style retained TCP
+/// payload ownership when the VM lane count leaves enough arena headroom.
+pub const NET_PACKET_LANE_TX_RETAINED_SLOTS: u32 = NET_PACKET_LANE_RING_LEN;
+
+/// Highest lane count that gets an extra retained-TX pool while preserving the
+/// existing maximum 64-lane network tail size. At 32 lanes the dynamic layout
+/// uses 32 * (2 TX rings + 1 RX ring) buffers, which is still below the legacy
+/// 64-lane max of 64 * (1 TX ring + 1 RX ring) buffers.
+pub const NET_PACKET_TX_RETAINED_MAX_LANES: u32 = NET_PACKET_MAX_LANES / 2;
+
+/// Number of 64-bit words needed to track all slots in one Packet lane ring.
+pub const NET_PACKET_LANE_RING_BITMAP_WORDS: usize = (NET_PACKET_LANE_RING_LEN as usize + 63) / 64;
+
+/// Number of 64-bit words needed to track all possible TX slots in one lane,
+/// including the retained-TX pool.
+pub const NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS: usize =
+    ((NET_PACKET_LANE_RING_LEN + NET_PACKET_LANE_TX_RETAINED_SLOTS) as usize + 63) / 64;
+
+/// Whether Packet RX descriptor consumption is decoupled from RX buffer
+/// release through per-lane release bitmaps. This lets FluxOS retain target-VM
+/// Packet RX buffers as TCP receive storage, then return buffers to the host
+/// pool with a compact bit publication once the app receive path consumes them.
+pub const NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE: bool = true;
+
+/// Number of 64-bit words needed to publish release bits for one Packet RX lane.
+pub const NET_PACKET_RX_RELEASE_BITMAP_WORDS: usize = NET_PACKET_LANE_RING_BITMAP_WORDS;
+
+/// Number of 64-bit words needed to publish release bits for one Packet TX lane.
+pub const NET_PACKET_TX_RELEASE_BITMAP_WORDS: usize = NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS;
+
 /// Descriptor capacity reserved for each Packet lane queue.
 pub const NET_PACKET_LANE_DESC_RING_LEN: u32 = NET_PACKET_LANE_RING_LEN;
+pub const NET_PACKET_LANE_RELEASE_RING_COUNT: u64 = if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+    1
+} else {
+    0
+};
+pub const NET_PACKET_LANE_QUEUE_COUNT: u64 = 2 + NET_PACKET_LANE_RELEASE_RING_COUNT;
 
 /// Ring length for command/completion queues.
 pub const NET_CTRL_RING_LEN: u32 = 64;
@@ -312,6 +351,7 @@ pub struct NetRegionHeader {
     pub tx_packet_slots: u32,
     pub rx_packet_slots: u32,
     pub wake_interest_offset: u32,
+    pub tx_activity_offset: u32,
     /// Number of Packet lanes provisioned for this VM.
     pub packet_lane_count: u16,
     /// Descriptor ring length for each Packet lane.
@@ -320,7 +360,7 @@ pub struct NetRegionHeader {
     pub packet_lane_table_offset: u32,
     /// Size of each `NetPacketLane` table entry.
     pub packet_lane_entry_size: u32,
-    pub _reserved1: [u8; 52],
+    pub _reserved1: [u8; 48],
 }
 
 impl NetRegionHeader {
@@ -361,11 +401,12 @@ impl NetRegionHeader {
             tx_packet_slots,
             rx_packet_slots,
             wake_interest_offset: NET_WAKE_INTEREST_OFFSET as u32,
+            tx_activity_offset: NET_TX_ACTIVITY_OFFSET as u32,
             packet_lane_count,
             packet_lane_ring_len: packet_lane_ring_len_for_count(packet_lane_count) as u16,
             packet_lane_table_offset: NET_PACKET_LANE_TABLE_OFFSET as u32,
             packet_lane_entry_size: core::mem::size_of::<NetPacketLane>() as u32,
-            _reserved1: [0u8; 52],
+            _reserved1: [0u8; 48],
         }
     }
 
@@ -408,13 +449,20 @@ pub struct NetPacketLane {
     pub tx_desc_offset: u32,
     pub rx_queue_offset: u32,
     pub rx_desc_offset: u32,
+    pub rx_release_queue_offset: u32,
+    pub rx_release_desc_offset: u32,
     pub tx_packet_base_idx: u32,
     pub rx_packet_base_idx: u32,
     pub tx_packet_slots: u32,
     pub rx_packet_slots: u32,
     pub ring_len: u32,
-    pub _reserved0: u32,
-    pub _reserved1: [u8; 16],
+    /// Number of RX buffer release bits covered by the release bitmap.
+    pub rx_release_ring_len: u32,
+    /// Host-published release bitmap for retained TX slots that use host
+    /// completion ownership.
+    pub tx_release_bitmap_offset: u32,
+    /// Number of TX-slot release bits covered by the TX release bitmap.
+    pub tx_release_ring_len: u32,
 }
 
 impl NetPacketLane {
@@ -425,6 +473,17 @@ impl NetPacketLane {
     pub const fn new_with_lane_count(lane_id: u16, lane_count: u16) -> Self {
         let lane = lane_id as u32;
         let ring_len = packet_lane_ring_len_for_count(lane_count);
+        let rx_release_ring_len = if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+            ring_len
+        } else {
+            0
+        };
+        let tx_packet_slots = packet_lane_tx_slots_for_count(lane_count);
+        let tx_release_ring_len = if packet_lane_tx_retained_slots_for_count(lane_count) != 0 {
+            tx_packet_slots
+        } else {
+            0
+        };
         Self {
             abi_version: NET_ABI_VERSION,
             lane_id,
@@ -433,13 +492,28 @@ impl NetPacketLane {
             tx_desc_offset: packet_lane_tx_desc_slots_offset(lane) as u32,
             rx_queue_offset: packet_lane_rx_queue_offset(lane) as u32,
             rx_desc_offset: packet_lane_rx_desc_slots_offset(lane) as u32,
+            rx_release_queue_offset: if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                packet_lane_rx_release_queue_offset(lane) as u32
+            } else {
+                0
+            },
+            rx_release_desc_offset: if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                packet_lane_rx_release_desc_slots_offset(lane) as u32
+            } else {
+                0
+            },
             tx_packet_base_idx: packet_lane_tx_packet_base_idx_for_count(lane, lane_count),
             rx_packet_base_idx: packet_lane_rx_packet_base_idx_for_count(lane, lane_count),
-            tx_packet_slots: ring_len,
+            tx_packet_slots,
             rx_packet_slots: ring_len,
             ring_len,
-            _reserved0: 0,
-            _reserved1: [0u8; 16],
+            rx_release_ring_len,
+            tx_release_bitmap_offset: if tx_release_ring_len != 0 {
+                packet_lane_tx_release_bitmap_offset(lane) as u32
+            } else {
+                0
+            },
+            tx_release_ring_len,
         }
     }
 }
@@ -561,7 +635,12 @@ pub struct NetDeviceStatus {
     /// Packet-mode TX doorbells observed by the host. Should stay zero on the
     /// polled Packet path; the legacy host-socket path used this port.
     pub tx_doorbells: u64,
-    pub _reserved: [u8; 24],
+    /// Packet-mode RX buffers reclaimed from the guest release ring.
+    pub rx_buffer_releases: u64,
+    /// Invalid or duplicate Packet RX buffer release descriptors.
+    pub rx_buffer_release_invalid: u64,
+    /// RX delivery attempts that stopped because no target RX buffer was free.
+    pub rx_buffer_free_empty: u64,
 }
 
 impl NetDeviceStatus {
@@ -584,7 +663,9 @@ impl NetDeviceStatus {
             last_error: NetError::Success as u32,
             tx_doorbells_suppressed: 0,
             tx_doorbells: 0,
-            _reserved: [0u8; 24],
+            rx_buffer_releases: 0,
+            rx_buffer_release_invalid: 0,
+            rx_buffer_free_empty: 0,
         }
     }
 
@@ -645,6 +726,42 @@ impl Default for NetWakeInterest {
     }
 }
 
+/// Guest-published Packet TX active-lane hints.
+///
+/// FluxOS sets a lane bit after publishing TX descriptors. Fluxion uses the
+/// mask to poll only lanes that have recently produced TX work, then clears a
+/// bit only after validating that the lane is empty. This is advisory: every
+/// descriptor is still validated by the host before routing.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetPacketTxActivity {
+    pub abi_version: u32,
+    pub _pad0: u32,
+    pub lane_mask: u64,
+    pub set_count: u64,
+    pub clear_count: u64,
+    pub _reserved: [u8; 32],
+}
+
+impl NetPacketTxActivity {
+    pub const fn new() -> Self {
+        Self {
+            abi_version: NET_ABI_VERSION,
+            _pad0: 0,
+            lane_mask: 0,
+            set_count: 0,
+            clear_count: 0,
+            _reserved: [0u8; 32],
+        }
+    }
+}
+
+impl Default for NetPacketTxActivity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Guest-owned Packet progress profile counters.
 ///
 /// These counters are intentionally separate from `NetDeviceStatus`: status is
@@ -670,9 +787,61 @@ pub struct NetDeviceProfile {
     pub rx_token_empty: u64,
     pub rx_token_invalid_desc: u64,
     pub rx_frames_consumed: u64,
+    pub rx_slot_copied_frames: u64,
+    pub rx_slot_copied_bytes: u64,
+    pub tcp_rx_payload_copied_chunks: u64,
+    pub tcp_rx_payload_copied_bytes: u64,
+    pub tcp_app_rx_copied_chunks: u64,
+    pub tcp_app_rx_copied_bytes: u64,
+    pub tcp_tx_payload_copied_chunks: u64,
+    pub tcp_tx_payload_copied_bytes: u64,
+    pub tcp_tx_frame_render_copied_chunks: u64,
+    pub tcp_tx_frame_render_copied_bytes: u64,
+    pub tcp_rx_ip_checksum_unnecessary: u64,
+    pub tcp_rx_tcp_checksum_unnecessary: u64,
+    pub tcp_mbuf_pool_hits: u64,
+    pub tcp_mbuf_pool_misses: u64,
+    pub tcp_mbuf_pool_recycles: u64,
+    pub tcp_mbuf_pool_drops: u64,
+    pub tcp_mbuf_pool_free_high_water: u64,
+    pub tcp_rxq_high_water: u64,
+    pub tcp_rx_ooo_high_water: u64,
+    pub tcp_pending_tx_high_water: u64,
+    pub tcp_tx_inflight_high_water: u64,
+    pub tcp_tx_remote_window_high_water: u64,
+    pub tcp_tx_write_budget_high_water: u64,
+    pub tcp_tx_window_limited: u64,
+    pub tcp_tx_stack_limited: u64,
+    pub tcp_tx_zero_write_budget: u64,
+    pub tcp_ack_data_frames: u64,
+    pub tcp_ack_pure_immediate: u64,
+    pub tcp_ack_pure_delayed_threshold: u64,
+    pub tcp_ack_pure_delayed_timer: u64,
+    pub tcp_ack_pure_window_update: u64,
+    pub tcp_ack_pure_zero_window_probe: u64,
+    pub tcp_ack_control_frames: u64,
+    pub tcp_ack_pure_other: u64,
     pub tx_token_ring_full: u64,
     pub tx_token_invalid_ring: u64,
     pub tx_frames_published: u64,
+    pub tx_publish_permit_acquires: u64,
+    pub tx_publish_permit_busy: u64,
+    pub tx_publish_permit_frames: u64,
+    pub tx_publish_permit_max_frames: u64,
+    pub tx_active_mark_calls: u64,
+    pub tx_active_mark_already_set: u64,
+    pub tx_active_mark_sets: u64,
+    pub tx_retained_alloc_attempts: u64,
+    pub tx_retained_alloc_successes: u64,
+    pub tx_retained_alloc_misses: u64,
+    pub tx_retained_release_scans: u64,
+    pub try_send_retained_frames: u64,
+    pub try_send_retained_max_frames: u64,
+    pub try_send_queued_frames: u64,
+    pub try_send_queued_max_frames: u64,
+    pub flush_tx_calls: u64,
+    pub flush_tx_frames: u64,
+    pub flush_tx_max_frames: u64,
     pub tcp_retransmit_timer_segments: u64,
     pub tcp_retransmit_timer_bytes: u64,
     pub tx_ring_high_water_guest: u64,
@@ -716,6 +885,13 @@ pub struct NetDeviceProfile {
     pub softirq_schedule_tx_space: u64,
     pub softirq_schedule_timer: u64,
     pub softirq_schedule_external_wake: u64,
+    pub runtime_yield_checkpoint_requests: u64,
+    pub runtime_yield_checkpoint_wrong_owner: u64,
+    pub runtime_yield_checkpoint_no_source: u64,
+    pub runtime_yield_checkpoint_no_progress: u64,
+    pub runtime_yield_checkpoint_completed: u64,
+    pub runtime_yield_checkpoint_post_progress_no_request: u64,
+    pub runtime_yield_checkpoint_owner_missing: u64,
     pub readiness_wake_one_signals: u64,
     pub readiness_wake_all_signals: u64,
     pub rx_dispatch_calls: u64,
@@ -746,9 +922,61 @@ impl NetDeviceProfile {
             rx_token_empty: 0,
             rx_token_invalid_desc: 0,
             rx_frames_consumed: 0,
+            rx_slot_copied_frames: 0,
+            rx_slot_copied_bytes: 0,
+            tcp_rx_payload_copied_chunks: 0,
+            tcp_rx_payload_copied_bytes: 0,
+            tcp_app_rx_copied_chunks: 0,
+            tcp_app_rx_copied_bytes: 0,
+            tcp_tx_payload_copied_chunks: 0,
+            tcp_tx_payload_copied_bytes: 0,
+            tcp_tx_frame_render_copied_chunks: 0,
+            tcp_tx_frame_render_copied_bytes: 0,
+            tcp_rx_ip_checksum_unnecessary: 0,
+            tcp_rx_tcp_checksum_unnecessary: 0,
+            tcp_mbuf_pool_hits: 0,
+            tcp_mbuf_pool_misses: 0,
+            tcp_mbuf_pool_recycles: 0,
+            tcp_mbuf_pool_drops: 0,
+            tcp_mbuf_pool_free_high_water: 0,
+            tcp_rxq_high_water: 0,
+            tcp_rx_ooo_high_water: 0,
+            tcp_pending_tx_high_water: 0,
+            tcp_tx_inflight_high_water: 0,
+            tcp_tx_remote_window_high_water: 0,
+            tcp_tx_write_budget_high_water: 0,
+            tcp_tx_window_limited: 0,
+            tcp_tx_stack_limited: 0,
+            tcp_tx_zero_write_budget: 0,
+            tcp_ack_data_frames: 0,
+            tcp_ack_pure_immediate: 0,
+            tcp_ack_pure_delayed_threshold: 0,
+            tcp_ack_pure_delayed_timer: 0,
+            tcp_ack_pure_window_update: 0,
+            tcp_ack_pure_zero_window_probe: 0,
+            tcp_ack_control_frames: 0,
+            tcp_ack_pure_other: 0,
             tx_token_ring_full: 0,
             tx_token_invalid_ring: 0,
             tx_frames_published: 0,
+            tx_publish_permit_acquires: 0,
+            tx_publish_permit_busy: 0,
+            tx_publish_permit_frames: 0,
+            tx_publish_permit_max_frames: 0,
+            tx_active_mark_calls: 0,
+            tx_active_mark_already_set: 0,
+            tx_active_mark_sets: 0,
+            tx_retained_alloc_attempts: 0,
+            tx_retained_alloc_successes: 0,
+            tx_retained_alloc_misses: 0,
+            tx_retained_release_scans: 0,
+            try_send_retained_frames: 0,
+            try_send_retained_max_frames: 0,
+            try_send_queued_frames: 0,
+            try_send_queued_max_frames: 0,
+            flush_tx_calls: 0,
+            flush_tx_frames: 0,
+            flush_tx_max_frames: 0,
             tcp_retransmit_timer_segments: 0,
             tcp_retransmit_timer_bytes: 0,
             tx_ring_high_water_guest: 0,
@@ -792,6 +1020,13 @@ impl NetDeviceProfile {
             softirq_schedule_tx_space: 0,
             softirq_schedule_timer: 0,
             softirq_schedule_external_wake: 0,
+            runtime_yield_checkpoint_requests: 0,
+            runtime_yield_checkpoint_wrong_owner: 0,
+            runtime_yield_checkpoint_no_source: 0,
+            runtime_yield_checkpoint_no_progress: 0,
+            runtime_yield_checkpoint_completed: 0,
+            runtime_yield_checkpoint_post_progress_no_request: 0,
+            runtime_yield_checkpoint_owner_missing: 0,
             readiness_wake_one_signals: 0,
             readiness_wake_all_signals: 0,
             rx_dispatch_calls: 0,
@@ -986,8 +1221,10 @@ pub struct NetPacketDesc {
     pub l2_len: u16,
     pub l3_len: u16,
     pub queue_id: u16,
-    pub _reserved0: u16,
-    pub _reserved1: [u8; 12],
+    pub hint_flags: u16,
+    pub flow_hash_le: [u8; 8],
+    pub flow_lane_hint: u16,
+    pub _reserved: [u8; 2],
 }
 
 impl NetPacketDesc {
@@ -1001,9 +1238,52 @@ impl NetPacketDesc {
             l2_len: 0,
             l3_len: 0,
             queue_id: 0,
-            _reserved0: 0,
-            _reserved1: [0u8; 12],
+            hint_flags: 0,
+            flow_hash_le: [0u8; 8],
+            flow_lane_hint: 0,
+            _reserved: [0u8; 2],
         }
+    }
+
+    pub fn flow_hash_hint(self) -> Option<u64> {
+        (self.hint_flags & NET_PACKET_HINT_FLOW_HASH_VALID != 0)
+            .then_some(u64::from_le_bytes(self.flow_hash_le))
+    }
+
+    pub fn dst_ipv4_hint(self) -> Option<u32> {
+        if self.hint_flags & NET_PACKET_HINT_DST_IPV4_VALID == 0 {
+            return None;
+        }
+        let lane_bytes = self.flow_lane_hint.to_le_bytes();
+        Some(u32::from_le_bytes([
+            lane_bytes[0],
+            lane_bytes[1],
+            self._reserved[0],
+            self._reserved[1],
+        ]))
+    }
+
+    pub const fn tx_host_release_hint(self) -> bool {
+        self.hint_flags & NET_PACKET_HINT_TX_HOST_RELEASE != 0
+    }
+
+    pub fn with_flow_hash_hint(mut self, flow_hash: u64) -> Self {
+        self.hint_flags |= NET_PACKET_HINT_FLOW_HASH_VALID;
+        self.flow_hash_le = flow_hash.to_le_bytes();
+        self
+    }
+
+    pub const fn with_tx_host_release_hint(mut self) -> Self {
+        self.hint_flags |= NET_PACKET_HINT_TX_HOST_RELEASE;
+        self
+    }
+
+    pub fn with_dst_ipv4_hint(mut self, dst_ip: u32) -> Self {
+        let bytes = dst_ip.to_le_bytes();
+        self.hint_flags |= NET_PACKET_HINT_DST_IPV4_VALID;
+        self.flow_lane_hint = u16::from_le_bytes([bytes[0], bytes[1]]);
+        self._reserved = [bytes[2], bytes[3]];
+        self
     }
 }
 
@@ -1017,6 +1297,80 @@ impl Default for NetPacketDesc {
 pub const NET_PACKET_FLAG_CHECKSUM_PARTIAL: u16 = 1 << 0;
 /// Packet descriptor flag: frame was dropped/truncated by the producer.
 pub const NET_PACKET_FLAG_TRUNCATED: u16 = 1 << 1;
+/// Packet descriptor flag: IPv4 header checksum verification is unnecessary.
+pub const NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY: u16 = 1 << 2;
+/// Packet descriptor flag: TCP checksum verification is unnecessary.
+pub const NET_PACKET_FLAG_RX_TCP_CSUM_UNNECESSARY: u16 = 1 << 3;
+
+/// Packet descriptor hint flag: `flow_hash` contains a canonical TCP flow hash.
+pub const NET_PACKET_HINT_FLOW_HASH_VALID: u16 = 1 << 0;
+/// Packet descriptor hint flag: `flow_lane_hint` contains a preferred logical RX lane.
+pub const NET_PACKET_HINT_FLOW_LANE_VALID: u16 = 1 << 1;
+/// Packet descriptor hint flag: retained TX buffer is released by the host.
+pub const NET_PACKET_HINT_TX_HOST_RELEASE: u16 = 1 << 2;
+/// Packet descriptor hint flag: `flow_lane_hint` plus `_reserved` carry an
+/// advisory IPv4 destination address. Fluxion must validate the hinted target.
+pub const NET_PACKET_HINT_DST_IPV4_VALID: u16 = 1 << 3;
+
+pub const fn packet_tcp_flow_hash(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+) -> u64 {
+    let src_port_bytes = src_port.to_be_bytes();
+    let dst_port_bytes = dst_port.to_be_bytes();
+    let src = [
+        src_ip[0],
+        src_ip[1],
+        src_ip[2],
+        src_ip[3],
+        src_port_bytes[0],
+        src_port_bytes[1],
+    ];
+    let dst = [
+        dst_ip[0],
+        dst_ip[1],
+        dst_ip[2],
+        dst_ip[3],
+        dst_port_bytes[0],
+        dst_port_bytes[1],
+    ];
+    let (first, second) = if endpoint_le(src, dst) {
+        (src, dst)
+    } else {
+        (dst, src)
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0;
+    while i < first.len() {
+        hash ^= first[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    i = 0;
+    while i < second.len() {
+        hash ^= second[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash ^= 6;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+const fn endpoint_le(left: [u8; 6], right: [u8; 6]) -> bool {
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] < right[i] {
+            return true;
+        }
+        if left[i] > right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 // ── Connection table ─────────────────────────────────────────────────────
 
@@ -1145,8 +1499,12 @@ pub const NET_WAKE_INTEREST_OFFSET: u64 = align_up(
     NET_DEVICE_STATUS_OFFSET + core::mem::size_of::<NetDeviceStatus>() as u64,
     64,
 );
-pub const NET_DEVICE_PROFILE_OFFSET: u64 = align_up(
+pub const NET_TX_ACTIVITY_OFFSET: u64 = align_up(
     NET_WAKE_INTEREST_OFFSET + core::mem::size_of::<NetWakeInterest>() as u64,
+    64,
+);
+pub const NET_DEVICE_PROFILE_OFFSET: u64 = align_up(
+    NET_TX_ACTIVITY_OFFSET + core::mem::size_of::<NetPacketTxActivity>() as u64,
     64,
 );
 pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
@@ -1182,7 +1540,7 @@ pub const NET_PACKET_LANE_TABLE_OFFSET: u64 = align_up(
 pub const NET_PACKET_LANE_QUEUE_STRIDE: u64 = align_up(
     (core::mem::size_of::<NetQueueHeader>() as u64
         + (NET_PACKET_LANE_DESC_RING_LEN as u64) * core::mem::size_of::<NetPacketDesc>() as u64)
-        * 2,
+        * NET_PACKET_LANE_QUEUE_COUNT,
     64,
 );
 pub const NET_PACKET_LANE_QUEUES_OFFSET: u64 = align_up(
@@ -1211,6 +1569,11 @@ pub const fn device_status_base() -> u64 {
 #[inline]
 pub const fn wake_interest_base() -> u64 {
     NET_REGION_BASE + NET_WAKE_INTEREST_OFFSET
+}
+
+#[inline]
+pub const fn tx_activity_base() -> u64 {
+    NET_REGION_BASE + NET_TX_ACTIVITY_OFFSET
 }
 
 #[inline]
@@ -1305,6 +1668,66 @@ pub const fn packet_lane_rx_desc_slots_offset(lane_id: u32) -> u64 {
 }
 
 #[inline]
+pub const fn packet_lane_rx_release_queue_offset(lane_id: u32) -> u64 {
+    packet_lane_rx_desc_slots_offset(lane_id)
+        + (NET_PACKET_LANE_DESC_RING_LEN as u64) * core::mem::size_of::<NetPacketDesc>() as u64
+}
+
+#[inline]
+pub const fn packet_lane_rx_release_desc_slots_offset(lane_id: u32) -> u64 {
+    packet_lane_rx_release_queue_offset(lane_id) + core::mem::size_of::<NetQueueHeader>() as u64
+}
+
+#[inline]
+pub const fn packet_lane_tx_release_bitmap_offset(lane_id: u32) -> u64 {
+    packet_lane_rx_release_desc_slots_offset(lane_id)
+}
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetPacketRxReleaseBitmap {
+    pub words: [u64; NET_PACKET_RX_RELEASE_BITMAP_WORDS],
+    pub _reserved: [u8; 64 - NET_PACKET_RX_RELEASE_BITMAP_WORDS * core::mem::size_of::<u64>()],
+}
+
+impl NetPacketRxReleaseBitmap {
+    pub const fn new() -> Self {
+        Self {
+            words: [0; NET_PACKET_RX_RELEASE_BITMAP_WORDS],
+            _reserved: [0; 64 - NET_PACKET_RX_RELEASE_BITMAP_WORDS * core::mem::size_of::<u64>()],
+        }
+    }
+}
+
+impl Default for NetPacketRxReleaseBitmap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetPacketTxReleaseBitmap {
+    pub words: [u64; NET_PACKET_TX_RELEASE_BITMAP_WORDS],
+    pub _reserved: [u8; 64 - NET_PACKET_TX_RELEASE_BITMAP_WORDS * core::mem::size_of::<u64>()],
+}
+
+impl NetPacketTxReleaseBitmap {
+    pub const fn new() -> Self {
+        Self {
+            words: [0; NET_PACKET_TX_RELEASE_BITMAP_WORDS],
+            _reserved: [0; 64 - NET_PACKET_TX_RELEASE_BITMAP_WORDS * core::mem::size_of::<u64>()],
+        }
+    }
+}
+
+impl Default for NetPacketTxReleaseBitmap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
 pub const fn packet_lane_tx_queue_addr(lane_id: u32) -> u64 {
     NET_REGION_BASE + packet_lane_tx_queue_offset(lane_id)
 }
@@ -1337,7 +1760,8 @@ pub const fn packet_lane_count_for_layout(lane_count: u16) -> u32 {
 
 #[inline]
 pub const fn packet_tx_slots_for_lanes(lane_count: u16) -> u32 {
-    let lane_slots = packet_lane_count_for_layout(lane_count) * NET_PACKET_LANE_RING_LEN;
+    let lane_slots =
+        packet_lane_count_for_layout(lane_count) * packet_lane_tx_slots_for_count(lane_count);
     if lane_slots < NET_DESC_RING_LEN {
         NET_DESC_RING_LEN
     } else {
@@ -1347,7 +1771,12 @@ pub const fn packet_tx_slots_for_lanes(lane_count: u16) -> u32 {
 
 #[inline]
 pub const fn packet_rx_slots_for_lanes(lane_count: u16) -> u32 {
-    packet_tx_slots_for_lanes(lane_count)
+    let lane_slots = packet_lane_count_for_layout(lane_count) * NET_PACKET_LANE_RING_LEN;
+    if lane_slots < NET_DESC_RING_LEN {
+        NET_DESC_RING_LEN
+    } else {
+        lane_slots
+    }
 }
 
 #[inline]
@@ -1367,9 +1796,24 @@ pub const fn packet_lane_ring_len_for_count(lane_count: u16) -> u32 {
 }
 
 #[inline]
+pub const fn packet_lane_tx_retained_slots_for_count(lane_count: u16) -> u32 {
+    let lane_count = packet_lane_count_for_layout(lane_count);
+    if lane_count <= NET_PACKET_TX_RETAINED_MAX_LANES {
+        NET_PACKET_LANE_TX_RETAINED_SLOTS
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub const fn packet_lane_tx_slots_for_count(lane_count: u16) -> u32 {
+    NET_PACKET_LANE_RING_LEN + packet_lane_tx_retained_slots_for_count(lane_count)
+}
+
+#[inline]
 pub const fn packet_lane_tx_packet_base_idx_for_count(lane_id: u32, lane_count: u16) -> u32 {
     let _ = packet_lane_count_for_layout(lane_count);
-    lane_id * NET_PACKET_LANE_RING_LEN
+    lane_id * packet_lane_tx_slots_for_count(lane_count)
 }
 
 #[inline]
@@ -1388,9 +1832,12 @@ const _: () = assert!(core::mem::size_of::<NetRegionHeader>() == 128);
 const _: () = assert!(core::mem::size_of::<NetDeviceConfig>() == 64);
 const _: () = assert!(core::mem::size_of::<NetDeviceStatus>() == 128);
 const _: () = assert!(core::mem::size_of::<NetWakeInterest>() == 64);
-const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 576);
+const _: () = assert!(core::mem::size_of::<NetPacketTxActivity>() == 64);
+const _: () = assert!(core::mem::size_of::<NetDeviceProfile>() == 1024);
 const _: () = assert!(core::mem::size_of::<NetPacketLane>() == 64);
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<NetPacketRxReleaseBitmap>() == 64);
+const _: () = assert!(core::mem::size_of::<NetPacketTxReleaseBitmap>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);
 const _: () = assert!(core::mem::size_of::<NetCompletion>() == 32);
@@ -1443,6 +1890,7 @@ mod tests {
         assert_eq!(header.packet_lane_count, 1);
         assert_eq!(header.tx_packet_slots, packet_tx_slots_for_lanes(1));
         assert_eq!(header.rx_packet_slots, packet_rx_slots_for_lanes(1));
+        assert_eq!(header.tx_activity_offset as u64, NET_TX_ACTIVITY_OFFSET);
         assert_eq!(header.packet_lane_ring_len as u32, NET_PACKET_LANE_RING_LEN);
         assert_eq!(
             header.packet_lane_table_offset as u64,
@@ -1458,6 +1906,7 @@ mod tests {
         assert_eq!(header.device_config_offset as u64, NET_DEVICE_CONFIG_OFFSET);
         assert_eq!(header.device_status_offset as u64, NET_DEVICE_STATUS_OFFSET);
         assert_eq!(header.wake_interest_offset as u64, NET_WAKE_INTEREST_OFFSET);
+        assert_eq!(header.tx_activity_offset as u64, NET_TX_ACTIVITY_OFFSET);
     }
 
     #[test]
@@ -1503,6 +1952,9 @@ mod tests {
         assert_eq!(status.rx_truncated, 0);
         assert_eq!(status.tx_ring_high_water, 0);
         assert_eq!(status.rx_ring_high_water, 0);
+        assert_eq!(status.rx_buffer_releases, 0);
+        assert_eq!(status.rx_buffer_release_invalid, 0);
+        assert_eq!(status.rx_buffer_free_empty, 0);
     }
 
     #[test]
@@ -1517,6 +1969,15 @@ mod tests {
     }
 
     #[test]
+    fn test_tx_activity_defaults_to_empty_mask() {
+        let activity = NetPacketTxActivity::new();
+        assert_eq!(activity.abi_version, NET_ABI_VERSION);
+        assert_eq!(activity.lane_mask, 0);
+        assert_eq!(activity.set_count, 0);
+        assert_eq!(activity.clear_count, 0);
+    }
+
+    #[test]
     fn test_device_profile_defaults_to_empty_counters() {
         let profile = NetDeviceProfile::new();
         assert_eq!(profile.abi_version, NET_ABI_VERSION);
@@ -1524,6 +1985,58 @@ mod tests {
         assert_eq!(profile.poll_iterations, 0);
         assert_eq!(profile.active_poll_calls, 0);
         assert_eq!(profile.tx_frames_published, 0);
+        assert_eq!(profile.tx_publish_permit_acquires, 0);
+        assert_eq!(profile.tx_publish_permit_busy, 0);
+        assert_eq!(profile.tx_publish_permit_frames, 0);
+        assert_eq!(profile.tx_publish_permit_max_frames, 0);
+        assert_eq!(profile.tx_active_mark_calls, 0);
+        assert_eq!(profile.tx_active_mark_already_set, 0);
+        assert_eq!(profile.tx_active_mark_sets, 0);
+        assert_eq!(profile.tx_retained_alloc_attempts, 0);
+        assert_eq!(profile.tx_retained_alloc_successes, 0);
+        assert_eq!(profile.tx_retained_alloc_misses, 0);
+        assert_eq!(profile.tx_retained_release_scans, 0);
+        assert_eq!(profile.try_send_retained_frames, 0);
+        assert_eq!(profile.try_send_retained_max_frames, 0);
+        assert_eq!(profile.try_send_queued_frames, 0);
+        assert_eq!(profile.try_send_queued_max_frames, 0);
+        assert_eq!(profile.flush_tx_calls, 0);
+        assert_eq!(profile.flush_tx_frames, 0);
+        assert_eq!(profile.flush_tx_max_frames, 0);
+        assert_eq!(profile.rx_slot_copied_frames, 0);
+        assert_eq!(profile.rx_slot_copied_bytes, 0);
+        assert_eq!(profile.tcp_rx_payload_copied_chunks, 0);
+        assert_eq!(profile.tcp_rx_payload_copied_bytes, 0);
+        assert_eq!(profile.tcp_app_rx_copied_chunks, 0);
+        assert_eq!(profile.tcp_app_rx_copied_bytes, 0);
+        assert_eq!(profile.tcp_tx_payload_copied_chunks, 0);
+        assert_eq!(profile.tcp_tx_payload_copied_bytes, 0);
+        assert_eq!(profile.tcp_tx_frame_render_copied_chunks, 0);
+        assert_eq!(profile.tcp_tx_frame_render_copied_bytes, 0);
+        assert_eq!(profile.tcp_rx_ip_checksum_unnecessary, 0);
+        assert_eq!(profile.tcp_rx_tcp_checksum_unnecessary, 0);
+        assert_eq!(profile.tcp_mbuf_pool_hits, 0);
+        assert_eq!(profile.tcp_mbuf_pool_misses, 0);
+        assert_eq!(profile.tcp_mbuf_pool_recycles, 0);
+        assert_eq!(profile.tcp_mbuf_pool_drops, 0);
+        assert_eq!(profile.tcp_mbuf_pool_free_high_water, 0);
+        assert_eq!(profile.tcp_rxq_high_water, 0);
+        assert_eq!(profile.tcp_rx_ooo_high_water, 0);
+        assert_eq!(profile.tcp_pending_tx_high_water, 0);
+        assert_eq!(profile.tcp_tx_inflight_high_water, 0);
+        assert_eq!(profile.tcp_tx_remote_window_high_water, 0);
+        assert_eq!(profile.tcp_tx_write_budget_high_water, 0);
+        assert_eq!(profile.tcp_tx_window_limited, 0);
+        assert_eq!(profile.tcp_tx_stack_limited, 0);
+        assert_eq!(profile.tcp_tx_zero_write_budget, 0);
+        assert_eq!(profile.tcp_ack_data_frames, 0);
+        assert_eq!(profile.tcp_ack_pure_immediate, 0);
+        assert_eq!(profile.tcp_ack_pure_delayed_threshold, 0);
+        assert_eq!(profile.tcp_ack_pure_delayed_timer, 0);
+        assert_eq!(profile.tcp_ack_pure_window_update, 0);
+        assert_eq!(profile.tcp_ack_pure_zero_window_probe, 0);
+        assert_eq!(profile.tcp_ack_control_frames, 0);
+        assert_eq!(profile.tcp_ack_pure_other, 0);
         assert_eq!(profile.try_send_calls, 0);
         assert_eq!(profile.try_recv_calls, 0);
         assert_eq!(profile.send_waits, 0);
@@ -1567,6 +2080,19 @@ mod tests {
                 desc.rx_queue_offset as u64,
                 packet_lane_rx_queue_offset(lane)
             );
+            if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                assert_eq!(
+                    desc.rx_release_queue_offset as u64,
+                    packet_lane_rx_release_queue_offset(lane)
+                );
+                assert_eq!(
+                    desc.rx_release_desc_offset as u64,
+                    packet_lane_rx_release_desc_slots_offset(lane)
+                );
+            } else {
+                assert_eq!(desc.rx_release_queue_offset, 0);
+                assert_eq!(desc.rx_release_desc_offset, 0);
+            }
             assert_eq!(
                 desc.tx_packet_base_idx,
                 packet_lane_tx_packet_base_idx(lane)
@@ -1576,18 +2102,53 @@ mod tests {
                 packet_lane_rx_packet_base_idx(lane)
             );
             assert_eq!(desc.ring_len, NET_PACKET_LANE_RING_LEN);
+            assert_eq!(
+                desc.rx_release_ring_len,
+                if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                    NET_PACKET_LANE_RING_LEN
+                } else {
+                    0
+                }
+            );
+            if desc.tx_release_ring_len != 0 {
+                assert_eq!(
+                    desc.tx_release_bitmap_offset as u64,
+                    packet_lane_tx_release_bitmap_offset(lane)
+                );
+                assert_eq!(desc.tx_release_ring_len, desc.tx_packet_slots);
+                assert!(desc.tx_release_ring_len > desc.ring_len);
+            } else {
+                assert_eq!(desc.tx_release_bitmap_offset, 0);
+            }
 
             let tx_start = desc.tx_queue_offset as u64;
             let tx_end = desc.rx_queue_offset as u64;
             let rx_start = desc.rx_queue_offset as u64;
-            let rx_end = if lane + 1 == NET_PACKET_MAX_LANES {
+            let next_lane_start = if lane + 1 == NET_PACKET_MAX_LANES {
                 NET_PACKET_ARENA_OFFSET
             } else {
                 packet_lane_tx_queue_offset(lane + 1)
             };
+            let rx_end = if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                desc.rx_release_queue_offset as u64
+            } else {
+                next_lane_start
+            };
             assert!(tx_start < tx_end);
             assert!(rx_start < rx_end);
-            assert!(rx_end <= NET_PACKET_ARENA_OFFSET);
+            if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                let release_start = desc.rx_release_queue_offset as u64;
+                assert!(release_start < next_lane_start);
+                if desc.tx_release_ring_len != 0 {
+                    let tx_release_start = desc.tx_release_bitmap_offset as u64;
+                    assert!(release_start < tx_release_start);
+                    assert!(
+                        tx_release_start + core::mem::size_of::<NetPacketTxReleaseBitmap>() as u64
+                            <= next_lane_start
+                    );
+                }
+            }
+            assert!(next_lane_start <= NET_PACKET_ARENA_OFFSET);
         }
     }
 
@@ -1599,14 +2160,14 @@ mod tests {
             one.rx_packet_base_idx,
             packet_rx_packet_base_idx_for_count(1)
         );
-        assert_eq!(one.tx_packet_slots, NET_PACKET_LANE_RING_LEN);
+        assert_eq!(one.tx_packet_slots, packet_lane_tx_slots_for_count(1));
         assert_eq!(one.rx_packet_slots, NET_PACKET_LANE_RING_LEN);
         assert_eq!(one.ring_len, NET_PACKET_LANE_RING_LEN);
 
         let two0 = NetPacketLane::new_with_lane_count(0, 2);
         let two1 = NetPacketLane::new_with_lane_count(1, 2);
-        assert_eq!(two0.tx_packet_slots, NET_PACKET_LANE_RING_LEN);
-        assert_eq!(two1.tx_packet_base_idx, NET_PACKET_LANE_RING_LEN);
+        assert_eq!(two0.tx_packet_slots, packet_lane_tx_slots_for_count(2));
+        assert_eq!(two1.tx_packet_base_idx, packet_lane_tx_slots_for_count(2));
         assert_eq!(
             two1.rx_packet_base_idx,
             packet_rx_packet_base_idx_for_count(2) + NET_PACKET_LANE_RING_LEN
@@ -1616,21 +2177,25 @@ mod tests {
     #[test]
     fn test_dynamic_net_region_size_tracks_packet_lanes() {
         let four_lane_normal_size = 0x0040_0000;
+        let six_lane_normal_size = 0x0060_0000;
 
         assert_eq!(net_region_size_for_lanes(1), NET_REGION_MIN_SIZE);
         assert_eq!(net_region_size_for_lanes(4), four_lane_normal_size);
-        assert_eq!(net_region_size_for_lanes(6), four_lane_normal_size);
+        assert_eq!(net_region_size_for_lanes(6), six_lane_normal_size);
         assert_eq!(net_region_size_for_lanes(64), NET_REGION_MAX_SIZE);
 
         let layout = net_region_layout(crate::layout::DEFAULT_VM_MEMORY_SIZE, 6);
-        assert_eq!(layout.size, four_lane_normal_size);
+        assert_eq!(layout.size, six_lane_normal_size);
         assert_eq!(
             layout.base,
-            crate::layout::DEFAULT_VM_MEMORY_SIZE - four_lane_normal_size
+            crate::layout::DEFAULT_VM_MEMORY_SIZE - six_lane_normal_size
         );
         assert_eq!(layout.packet_lane_count, 6);
         assert_eq!(layout.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
-        assert_eq!(layout.tx_packet_slots, 6 * NET_PACKET_LANE_RING_LEN);
+        assert_eq!(
+            layout.tx_packet_slots,
+            6 * packet_lane_tx_slots_for_count(6)
+        );
         assert_eq!(layout.rx_packet_slots, 6 * NET_PACKET_LANE_RING_LEN);
     }
 
@@ -1664,10 +2229,30 @@ mod tests {
             len: 128,
             flags: NET_PACKET_FLAG_CHECKSUM_PARTIAL,
             ..NetPacketDesc::empty()
-        };
+        }
+        .with_flow_hash_hint(0x1234);
         assert_eq!(desc.buf_idx, 7);
         assert_eq!(desc.len, 128);
         assert_ne!(desc.flags & NET_PACKET_FLAG_CHECKSUM_PARTIAL, 0);
+        assert_eq!(NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY, 1 << 2);
+        assert_eq!(NET_PACKET_FLAG_RX_TCP_CSUM_UNNECESSARY, 1 << 3);
+        assert_eq!(desc.flow_hash_hint(), Some(0x1234));
+        assert_eq!(desc.dst_ipv4_hint(), None);
+        let desc = desc.with_dst_ipv4_hint(0x0a00_0002);
+        assert_eq!(desc.flow_hash_hint(), Some(0x1234));
+        assert_eq!(desc.dst_ipv4_hint(), Some(0x0a00_0002));
+        assert!(!desc.tx_host_release_hint());
+        assert!(desc.with_tx_host_release_hint().tx_host_release_hint());
+    }
+
+    #[test]
+    fn test_packet_tcp_flow_hash_is_direction_independent() {
+        let forward = packet_tcp_flow_hash([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+        let reverse = packet_tcp_flow_hash([10, 0, 0, 2], [10, 0, 0, 1], 80, 1234);
+        let other = packet_tcp_flow_hash([10, 0, 0, 1], [10, 0, 0, 3], 1234, 80);
+
+        assert_eq!(forward, reverse);
+        assert_ne!(forward, other);
     }
 
     #[test]

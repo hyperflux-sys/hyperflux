@@ -8,13 +8,15 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+use fixedbitset::FixedBitSet;
 use fluxion::dataplane::{
-    Dataplane, DataplaneTestHooks, DonorRestoreStats, MAX_PENDING_DONOR_RESTORE_RETRIES,
-    PacketCoreLease, PendingDonorRestore, PendingKfluxGrant, PendingKfluxGrantStage, RecentYield,
-    RuntimeCongestionStats,
+    Dataplane, DataplaneTestHooks, DonorRestoreStats, FastPassTimingStats,
+    MAX_PENDING_DONOR_RESTORE_RETRIES, PacketCoreLease, PendingDonorRestore, PendingKfluxGrant,
+    PendingKfluxGrantStage, RecentYield, RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{
-    ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, VmFaultInfo, VmId, VmStatus,
+    ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY,
+    VmFaultInfo, VmId, VmStatus,
 };
 use fluxion::packet_service::PacketService;
 use fluxion::vcpu_spawner::VcpuThreadSpawner;
@@ -30,6 +32,7 @@ use hyperflux_vmm::kflux::{
     KfluxCommand, KfluxCoreSnapshot, KfluxGrantState,
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
+use hyperflux_vmm::net_backend::PacketQueuePressureSnapshot;
 use hyperflux_vmm::orchestrator::{
     Orchestrator, OrchestratorConfig, RUNTIME_CONGESTION_SOURCE_PACKET_RX,
     RUNTIME_CONGESTION_SOURCE_PACKET_TIMER, RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER,
@@ -244,6 +247,13 @@ fn test_dataplane_with_optional_kflux(
         Duration::from_millis(5)
     });
     let max_vcpus_per_vm = vm_cores.len().min(hyperflux_common::MAX_SUPPORTED_VCPUS);
+    let core_bit_capacity = vm_cores
+        .iter()
+        .copied()
+        .max()
+        .map(|core| core + 1)
+        .unwrap_or(0)
+        .max(RESERVED_CORES_CAPACITY);
     let vcpu_spawner =
         VcpuThreadSpawner::new("test-vcpu-spawner", &vm_cores).expect("create test vCPU spawner");
     Dataplane {
@@ -253,6 +263,10 @@ fn test_dataplane_with_optional_kflux(
         next_vm_id: 0,
         max_vcpus_per_vm,
         vm_cores,
+        assigned_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
+        reserved_restore_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
+        pending_kflux_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
+        free_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
         vcpu_spawner,
         pending_donor_restores: Vec::new(),
         pending_kflux_grants: Vec::new(),
@@ -294,9 +308,13 @@ fn test_dataplane_with_optional_kflux(
         runtime_timeshare_work_since_tsc: HashMap::new(),
         runtime_timeshare_preempt_last_tsc: HashMap::new(),
         runtime_timeshare_preempt_pending: HashMap::new(),
+        runtime_timeshare_coop_pending: HashMap::new(),
         runtime_timeshare_preempt_enabled: false,
+        packet_runtime_timeshare_preempt_enabled: false,
         runtime_timeshare_preempt_quantum_us: 100,
         runtime_timeshare_yield_generation_enabled: true,
+        runtime_timeshare_coop_enabled: false,
+        runtime_timeshare_coop_window_us: 10,
         packet_active_stale_preempt_enabled: false,
         app_active_stale_preempt_enabled: false,
         packet_active_rx_kick_enabled: false,
@@ -346,6 +364,10 @@ fn test_dataplane_with_optional_kflux(
         slow_pass_cycles: 0,
         slow_pass_executions: 0,
         fast_pass_executions: 0,
+        fast_pass_timing: FastPassTimingStats::default(),
+        fixed_capacity_policy_skips: 0,
+        policy_plan_executions: 0,
+        policy_plan_decisions: 0,
         last_slow_pass_log_tsc: 0,
     }
 }
@@ -3294,6 +3316,14 @@ fn test_cmd_info_reports_resolved_packet_jumbo_policy() {
     assert_eq!(disabled_info["mtu"], NET_DEFAULT_MTU);
     assert_eq!(disabled_info["jumbo_frame"], "disabled");
     assert_eq!(disabled_info["jumbo_enabled"], false);
+    assert_eq!(disabled_info["packet_progress"]["active_lane_mask"], 0);
+    assert_eq!(disabled_info["packet_progress"]["pending_lane_mask"], 0);
+    assert_eq!(disabled_info["packet_progress"]["halted_lane_mask"], 0);
+    let disabled_vcpus = disabled_info["vcpus"].as_array().expect("packet vcpus");
+    assert_eq!(disabled_vcpus.len(), 1);
+    assert_eq!(disabled_vcpus[0]["vcpu_id"], 0);
+    assert_eq!(disabled_vcpus[0]["state"], "Dormant");
+    assert_eq!(disabled_vcpus[0]["recent_yield"], false);
 
     assert_eq!(enabled_info["requested_mtu"], 9000);
     assert_eq!(enabled_info["effective_mtu"], 9000);
@@ -4972,6 +5002,105 @@ fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
 }
 
 #[test]
+fn test_packet_timeshare_preempt_disabled_by_default_for_active_rx_lane() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    for (vcpu_id, core_id) in [(0, 7), (1, 8)] {
+        packet.vm.control.activate_on_core(vcpu_id, core_id);
+        packet
+            .vm
+            .control
+            .handle_guest_status(vcpu_id, ControlStatus::Running)
+            .expect("active lane should report running");
+    }
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+    dataplane.runtime_timeshare_preempt_enabled = true;
+
+    let signal = dataplane.test_congestion_from_packet_snapshot(
+        0,
+        PacketQueuePressureSnapshot {
+            lane_count: 2,
+            rx_occupancy: 2,
+            rx_busy_lanes: 2,
+            rx_busy_lane_mask: 0b11,
+            rx_progress_lane_mask: 0,
+            rx_oldest_busy_since_tsc: Some(1),
+            ..PacketQueuePressureSnapshot::default()
+        },
+        0b11,
+        0,
+        1_000_000,
+    );
+
+    assert!(signal.has_executor_work);
+    assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_parked_executor_busy_lane_active_suppressed,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .runtime_timeshare_preempt_candidates,
+        0
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .runtime_timeshare_preempt_sent,
+        0
+    );
+}
+
+#[test]
+fn test_packet_timeshare_preempt_skips_recently_progressing_active_rx_lane() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    for (vcpu_id, core_id) in [(0, 7), (1, 8)] {
+        packet.vm.control.activate_on_core(vcpu_id, core_id);
+        packet
+            .vm
+            .control
+            .handle_guest_status(vcpu_id, ControlStatus::Running)
+            .expect("active lane should report running");
+    }
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+    dataplane.runtime_timeshare_preempt_enabled = true;
+    dataplane.packet_runtime_timeshare_preempt_enabled = true;
+
+    let signal = dataplane.test_congestion_from_packet_snapshot(
+        0,
+        PacketQueuePressureSnapshot {
+            lane_count: 2,
+            rx_occupancy: 2,
+            rx_busy_lanes: 2,
+            rx_busy_lane_mask: 0b11,
+            rx_progress_lane_mask: 0b01,
+            rx_oldest_busy_since_tsc: Some(1),
+            ..PacketQueuePressureSnapshot::default()
+        },
+        0b11,
+        0,
+        1_000_000,
+    );
+
+    assert!(signal.has_executor_work);
+    assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_timeshare_preempt_progress_suppressed,
+        1
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .runtime_timeshare_preempt_candidates,
+        1
+    );
+}
+
+#[test]
 fn test_packet_congestion_treats_due_timer_on_inactive_lane_as_executor_pressure() {
     let mut packet = test_packet_vm_with_vcpus(1, 202, 2);
     publish_packet_deadline(&mut packet, 0);
@@ -5104,10 +5233,12 @@ fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
     assert_eq!(dataplane.runtime_timer_invalid_snapshots, 0);
     assert_eq!(dataplane.runtime_progress_publications, 1);
     assert_eq!(dataplane.runtime_progress_packet_timer_publications, 1);
+    assert_eq!(dataplane.runtime_progress_packet_timer_lane_publications, 1);
     assert_eq!(
         dataplane.vms[0]
             .control
-            .read_runtime_progress_snapshot()
+            .read_runtime_progress_lane_snapshot(0)
+            .expect("lane 0 runtime progress")
             .packet_timer_seq,
         1
     );

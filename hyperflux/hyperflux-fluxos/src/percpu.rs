@@ -1,7 +1,9 @@
 use core::arch::asm;
+use core::mem::align_of;
 #[cfg(not(test))]
 use core::mem::offset_of;
-use core::mem::{align_of, size_of};
+#[cfg(not(test))]
+use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -85,14 +87,20 @@ fn valid_percpu_ptr(percpu_ptr: *mut PerVcpu) -> bool {
     }
 
     let addr = percpu_ptr as usize;
-    let heap_base = PAGE_ALLOCATOR.heap_base();
-    let heap_end = PAGE_ALLOCATOR.heap_pool_end();
-    if heap_base == 0 || addr < heap_base || addr.saturating_add(size_of::<PerVcpu>()) > heap_end {
+    if (addr & (align_of::<PerVcpu>() - 1)) != 0 {
         return false;
     }
 
-    if (addr & (align_of::<PerVcpu>() - 1)) != 0 {
-        return false;
+    #[cfg(not(test))]
+    {
+        let heap_base = PAGE_ALLOCATOR.heap_base();
+        let heap_end = PAGE_ALLOCATOR.heap_pool_end();
+        if heap_base == 0
+            || addr < heap_base
+            || addr.saturating_add(size_of::<PerVcpu>()) > heap_end
+        {
+            return false;
+        }
     }
 
     let self_ptr = unsafe { ptr::read(ptr::addr_of!((*percpu_ptr).self_ptr)) };

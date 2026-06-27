@@ -18,20 +18,20 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{self, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{self, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use hyperflux_common::{
-    NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
-    NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET,
-    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_MAX_LANES, NET_REGION_HEADER_OFFSET,
-    NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand,
-    NetCompletion, NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile,
-    NetDeviceState, NetDeviceStatus, NetError, NetMode, NetPacketDesc, NetPacketLane,
-    NetQueueHeader, NetRegionHeader, NetWakeInterest, PACKET_RUNTIME_MAX_LANES,
-    RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
-    RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
     packet_buf_size_for_mtu, packet_default_lane_count, packet_progress_owner_for_logical_lane,
-    packet_vcpu_owns_logical_lane,
+    packet_vcpu_owns_logical_lane, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
+    NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
+    NetError, NetMode, NetPacketDesc, NetPacketLane, NetPacketRxReleaseBitmap, NetPacketTxActivity,
+    NetPacketTxReleaseBitmap, NetQueueHeader, NetRegionHeader, NetWakeInterest, NET_ABI_VERSION,
+    NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET,
+    NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_MAX_CONNS,
+    NET_PACKET_MAX_LANES, NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE, NET_REGION_HEADER_OFFSET,
+    NET_TX_ACTIVITY_OFFSET, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX,
+    PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
 };
 
 use crate::sync::{Mutex, SpinLock};
@@ -39,9 +39,10 @@ use crate::sync::{Mutex, SpinLock};
 mod packet_stack;
 
 use packet_stack::{
-    ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack,
-    ReadyState as StackReadyState, StackConfig, TcpConnHandle, TcpProgress, TxFrameEmit,
-    TxFramePublisher, hash_flow_key, tcp_flow_key,
+    hash_flow_key, packet_ipv4_dst_hint, tcp_flow_key, tcp_frame_flow_hash,
+    ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack, PacketRxBuffer,
+    PacketTxPayloadSlot, PacketTxPreparedRetainedFrame, ReadyState as StackReadyState, StackConfig,
+    TcpConnHandle, TcpProgress, TxFrameEmit, TxFramePublisher,
 };
 
 /// Dynamic net region base address, set once during `init_net`.
@@ -64,7 +65,10 @@ static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
 /// RX/timer progress plus scheduler-owned softirq workers are the canonical
 /// path, while app-miss kicks add redundant wake traffic.
 static PACKET_APP_MISS_KICKS_ENABLED: AtomicU8 = AtomicU8::new(0);
-
+/// A/B gate for retained Packet TX payload slots. The canonical default uses
+/// the Caladan-aligned extra TX payload pool; set the boot env to `0` to fall
+/// back to queued TX staging.
+static PACKET_TX_RETAINED_SLOTS_ENABLED: AtomicU8 = AtomicU8::new(1);
 /// Runtime-configured Packet idle-poll window before external-I/O yield.
 static PACKET_IDLE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_IDLE_POLL_US);
 
@@ -119,6 +123,14 @@ static PACKET_SHARD_INGRESS_QUEUED: [AtomicU64; PACKET_MAX_SHARDS] =
     [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
 static PACKET_SHARD_TX_FULL: [AtomicU8; PACKET_MAX_SHARDS] =
     [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
+/// Guest-local Packet TX slots retained as TCP unacked payload backing.
+static PACKET_SHARD_TX_RETAINED: [[AtomicU64;
+    hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS];
+    PACKET_MAX_SHARDS] = [const {
+    [const { AtomicU64::new(0) }; hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS]
+}; PACKET_MAX_SHARDS];
+static PACKET_SHARD_TX_RETAINED_CURSOR: [AtomicU64; PACKET_MAX_SHARDS] =
+    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
 
 /// Per-lane Packet softirq workers. State values: 0 absent, 1 spawning,
 /// 2 registered. Workers are pinned to their owning vCPU and park when no
@@ -158,8 +170,7 @@ macro_rules! profile_inc {
         if packet_profile_enabled() {
             unsafe {
                 let field = core::ptr::addr_of_mut!((*device_profile_ptr()).$field);
-                let value = ptr::read_volatile(field);
-                ptr::write_volatile(field, value.saturating_add($delta as u64));
+                profile_add_slow(field, $delta as u64);
             }
         }
     }};
@@ -170,11 +181,369 @@ macro_rules! profile_max {
         if packet_profile_enabled() {
             unsafe {
                 let field = core::ptr::addr_of_mut!((*device_profile_ptr()).$field);
-                let current = ptr::read_volatile(field);
-                ptr::write_volatile(field, current.max($value as u64));
+                profile_max_slow(field, $value as u64);
             }
         }
     }};
+}
+
+#[cold]
+#[inline(never)]
+fn profile_add_slow(field: *mut u64, delta: u64) {
+    unsafe {
+        let value = ptr::read_volatile(field);
+        ptr::write_volatile(field, value.saturating_add(delta));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn profile_max_slow(field: *mut u64, value: u64) {
+    unsafe {
+        let current = ptr::read_volatile(field);
+        ptr::write_volatile(field, current.max(value));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_rx_slot_copy(len: usize) {
+    if !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_rx_slot_copy_slow(len);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_rx_slot_copy_slow(len: usize) {
+    unsafe {
+        let frames = core::ptr::addr_of_mut!((*device_profile_ptr()).rx_slot_copied_frames);
+        let bytes = core::ptr::addr_of_mut!((*device_profile_ptr()).rx_slot_copied_bytes);
+        ptr::write_volatile(frames, ptr::read_volatile(frames).saturating_add(1));
+        ptr::write_volatile(bytes, ptr::read_volatile(bytes).saturating_add(len as u64));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_rx_payload_copy(len: usize) {
+    if len == 0 || !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_tcp_rx_payload_copy_slow(len);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_tcp_rx_payload_copy_slow(len: usize) {
+    unsafe {
+        let chunks = core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_rx_payload_copied_chunks);
+        let bytes = core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_rx_payload_copied_bytes);
+        ptr::write_volatile(chunks, ptr::read_volatile(chunks).saturating_add(1));
+        ptr::write_volatile(bytes, ptr::read_volatile(bytes).saturating_add(len as u64));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_app_rx_copy(len: usize) {
+    if len == 0 || !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_tcp_app_rx_copy_slow(len);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_tcp_app_rx_copy_slow(len: usize) {
+    unsafe {
+        let chunks = core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_app_rx_copied_chunks);
+        let bytes = core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_app_rx_copied_bytes);
+        ptr::write_volatile(chunks, ptr::read_volatile(chunks).saturating_add(1));
+        ptr::write_volatile(bytes, ptr::read_volatile(bytes).saturating_add(len as u64));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_tx_payload_copy(len: usize) {
+    if len == 0 || !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_tcp_tx_payload_copy_slow(len);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_tcp_tx_payload_copy_slow(len: usize) {
+    unsafe {
+        let chunks = core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_tx_payload_copied_chunks);
+        let bytes = core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_tx_payload_copied_bytes);
+        ptr::write_volatile(chunks, ptr::read_volatile(chunks).saturating_add(1));
+        ptr::write_volatile(bytes, ptr::read_volatile(bytes).saturating_add(len as u64));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_tx_frame_render_copy(len: usize) {
+    if len == 0 || !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_tcp_tx_frame_render_copy_slow(len);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_tcp_tx_frame_render_copy_slow(len: usize) {
+    unsafe {
+        let chunks =
+            core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_tx_frame_render_copied_chunks);
+        let bytes =
+            core::ptr::addr_of_mut!((*device_profile_ptr()).tcp_tx_frame_render_copied_bytes);
+        ptr::write_volatile(chunks, ptr::read_volatile(chunks).saturating_add(1));
+        ptr::write_volatile(bytes, ptr::read_volatile(bytes).saturating_add(len as u64));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_rx_ip_checksum_unnecessary() {
+    profile_inc!(tcp_rx_ip_checksum_unnecessary);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_rx_tcp_checksum_unnecessary() {
+    profile_inc!(tcp_rx_tcp_checksum_unnecessary);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_mbuf_pool_hit() {
+    profile_inc!(tcp_mbuf_pool_hits);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_mbuf_pool_miss() {
+    profile_inc!(tcp_mbuf_pool_misses);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_mbuf_pool_recycle(free_len: usize) {
+    profile_inc!(tcp_mbuf_pool_recycles);
+    profile_max!(tcp_mbuf_pool_free_high_water, free_len);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_mbuf_pool_drop() {
+    profile_inc!(tcp_mbuf_pool_drops);
+}
+
+#[inline(always)]
+fn profile_packet_tx_retained_alloc_attempt() {
+    profile_inc!(tx_retained_alloc_attempts);
+}
+
+#[inline(always)]
+fn profile_packet_tx_retained_alloc_success() {
+    profile_inc!(tx_retained_alloc_successes);
+}
+
+#[inline(always)]
+fn profile_packet_tx_retained_alloc_miss() {
+    profile_inc!(tx_retained_alloc_misses);
+}
+
+#[inline(always)]
+fn profile_packet_tx_retained_release_scan() {
+    profile_inc!(tx_retained_release_scans);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_rxq_high_water(len: usize) {
+    profile_max!(tcp_rxq_high_water, len);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_rx_ooo_high_water(len: usize) {
+    profile_max!(tcp_rx_ooo_high_water, len);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_pending_tx_high_water(len: usize) {
+    profile_max!(tcp_pending_tx_high_water, len);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_tx_limits(
+    inflight: usize,
+    remote_window: usize,
+    write_budget: usize,
+    window_limited: bool,
+    stack_limited: bool,
+    zero_write_budget: bool,
+) {
+    if !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_tcp_tx_limits_slow(
+        inflight,
+        remote_window,
+        write_budget,
+        window_limited,
+        stack_limited,
+        zero_write_budget,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_tcp_tx_limits_slow(
+    inflight: usize,
+    remote_window: usize,
+    write_budget: usize,
+    window_limited: bool,
+    stack_limited: bool,
+    zero_write_budget: bool,
+) {
+    unsafe {
+        let profile = device_profile_ptr();
+        profile_max_slow(
+            core::ptr::addr_of_mut!((*profile).tcp_tx_inflight_high_water),
+            inflight as u64,
+        );
+        profile_max_slow(
+            core::ptr::addr_of_mut!((*profile).tcp_tx_remote_window_high_water),
+            remote_window as u64,
+        );
+        profile_max_slow(
+            core::ptr::addr_of_mut!((*profile).tcp_tx_write_budget_high_water),
+            write_budget as u64,
+        );
+        if window_limited {
+            profile_add_slow(core::ptr::addr_of_mut!((*profile).tcp_tx_window_limited), 1);
+        }
+        if stack_limited {
+            profile_add_slow(core::ptr::addr_of_mut!((*profile).tcp_tx_stack_limited), 1);
+        }
+        if zero_write_budget {
+            profile_add_slow(
+                core::ptr::addr_of_mut!((*profile).tcp_tx_zero_write_budget),
+                1,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TcpAckProfileReason {
+    Immediate,
+    DelayedThreshold,
+    DelayedTimer,
+    WindowUpdate,
+    ZeroWindowProbe,
+    Control,
+    Other,
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_ack_data_frame() {
+    profile_inc!(tcp_ack_data_frames);
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_tcp_ack_control(reason: TcpAckProfileReason) {
+    if !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_tcp_ack_control_slow(reason);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_tcp_ack_control_slow(reason: TcpAckProfileReason) {
+    unsafe {
+        let profile = device_profile_ptr();
+        let field = match reason {
+            TcpAckProfileReason::Immediate => {
+                core::ptr::addr_of_mut!((*profile).tcp_ack_pure_immediate)
+            }
+            TcpAckProfileReason::DelayedThreshold => {
+                core::ptr::addr_of_mut!((*profile).tcp_ack_pure_delayed_threshold)
+            }
+            TcpAckProfileReason::DelayedTimer => {
+                core::ptr::addr_of_mut!((*profile).tcp_ack_pure_delayed_timer)
+            }
+            TcpAckProfileReason::WindowUpdate => {
+                core::ptr::addr_of_mut!((*profile).tcp_ack_pure_window_update)
+            }
+            TcpAckProfileReason::ZeroWindowProbe => {
+                core::ptr::addr_of_mut!((*profile).tcp_ack_pure_zero_window_probe)
+            }
+            TcpAckProfileReason::Control => {
+                core::ptr::addr_of_mut!((*profile).tcp_ack_control_frames)
+            }
+            TcpAckProfileReason::Other => core::ptr::addr_of_mut!((*profile).tcp_ack_pure_other),
+        };
+        profile_add_slow(field, 1);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_try_send_publish_shape(retained_frames: usize, queued_frames: usize) {
+    if (retained_frames == 0 && queued_frames == 0) || !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_try_send_publish_shape_slow(retained_frames, queued_frames);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_try_send_publish_shape_slow(retained_frames: usize, queued_frames: usize) {
+    unsafe {
+        let profile = device_profile_ptr();
+        if retained_frames != 0 {
+            profile_add_slow(
+                core::ptr::addr_of_mut!((*profile).try_send_retained_frames),
+                retained_frames as u64,
+            );
+            profile_max_slow(
+                core::ptr::addr_of_mut!((*profile).try_send_retained_max_frames),
+                retained_frames as u64,
+            );
+        }
+        if queued_frames != 0 {
+            profile_add_slow(
+                core::ptr::addr_of_mut!((*profile).try_send_queued_frames),
+                queued_frames as u64,
+            );
+            profile_max_slow(
+                core::ptr::addr_of_mut!((*profile).try_send_queued_max_frames),
+                queued_frames as u64,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn profile_packet_flush_tx_shape(frames: usize) {
+    if !packet_profile_enabled() {
+        return;
+    }
+    profile_packet_flush_tx_shape_slow(frames);
+}
+
+#[cold]
+#[inline(never)]
+fn profile_packet_flush_tx_shape_slow(frames: usize) {
+    unsafe {
+        let profile = device_profile_ptr();
+        profile_add_slow(core::ptr::addr_of_mut!((*profile).flush_tx_calls), 1);
+        if frames != 0 {
+            profile_add_slow(
+                core::ptr::addr_of_mut!((*profile).flush_tx_frames),
+                frames as u64,
+            );
+            profile_max_slow(
+                core::ptr::addr_of_mut!((*profile).flush_tx_max_frames),
+                frames as u64,
+            );
+        }
+    }
 }
 
 pub(crate) fn profile_tcp_retransmit_timer(
@@ -277,11 +646,10 @@ const PACKET_STACK_POLL_BUDGET: usize = 64;
 /// service-rate cliff.
 const PACKET_IDLE_POLL_US: u64 = 10;
 
-/// Optional diagnostic resident-hold window before a vCPU with only Packet
-/// waiters yields to the host. Unlike active polling, this keeps the vCPU in
-/// the normal Running/HLT path for a short post-progress quiet window. Default
-/// off until benchmark data proves a safe workload-agnostic value.
-const PACKET_RESIDENT_HOLD_US: u64 = 0;
+/// Resident-hold window before a vCPU with only Packet waiters yields to the
+/// host. Unlike active polling, this keeps one recent Packet owner in the
+/// normal Running path for a short post-progress quiet window.
+const PACKET_RESIDENT_HOLD_US: u64 = 5_000;
 
 /// Application-requested backlog is an admission hint, not a buffer allocation
 /// multiplier. The custom stack stores it as credits and allocates connection
@@ -302,7 +670,11 @@ const fn packet_per_shard_listen_backlog(backlog: usize, shard_count: usize) -> 
         backlog
     };
     let per_shard = capped.div_ceil(shard_count);
-    if per_shard == 0 { 1 } else { per_shard }
+    if per_shard == 0 {
+        1
+    } else {
+        per_shard
+    }
 }
 
 const _: () = assert!(packet_per_shard_listen_backlog(4096, 8) == 512);
@@ -316,10 +688,25 @@ const PACKET_RX_OWNER_BUSY: u8 = 1;
 
 struct PacketRxFrame {
     data: Vec<u8>,
+    flags: u16,
+}
+
+#[derive(Clone, Copy)]
+struct PacketRxFrameView<'a> {
+    data: &'a [u8],
+    flags: u16,
+    packet_buf: Option<PacketRxBuffer>,
 }
 
 enum PacketRxPoll {
     Frame(PacketRxFrame),
+    Empty,
+    Busy,
+    ConsumedInvalid,
+}
+
+enum PacketRxConsumeResult<R> {
+    Frame(R),
     Empty,
     Busy,
     ConsumedInvalid,
@@ -349,11 +736,105 @@ struct PacketTxLaneOwner {
 
 struct PacketTxLanePublisher<'a> {
     owner: &'a PacketTxLaneOwner,
+    batch_permit: Option<PacketTxPublishPermit<'a>>,
+    batch_state: Option<PacketTxCommitBatchState>,
+}
+
+struct PacketTxCommitBatchState {
+    meta: NetPacketLane,
+    ring: *mut NetQueueHeader,
+    next_slot: u32,
+    tail: u32,
+    size: u32,
+    queue_id: u16,
+    final_head: u32,
+    published_frames: u64,
 }
 
 struct PacketTxPublishPermit<'a> {
     owner: &'a PacketTxLaneOwner,
+    published_frames: u64,
     released: bool,
+}
+
+impl PacketTxLanePublisher<'_> {
+    fn publish_host_released_frame_in_batch(
+        &mut self,
+        fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+    ) -> TxFrameEmit {
+        let lane_id = self.owner.lane_id;
+        let Some(state) = self.batch_state.as_mut() else {
+            return TxFrameEmit::Busy;
+        };
+        let next_head = (state.next_slot + 1) & (state.size - 1);
+        if next_head == state.tail {
+            if lane_id < PACKET_MAX_SHARDS {
+                PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
+                PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
+            }
+            profile_inc!(tx_token_ring_full);
+            profile_max!(tx_ring_high_water_guest, state.size as u64 - 1);
+            return TxFrameEmit::Full;
+        }
+
+        let mut retained_slot = None;
+        let mut buf_idx = state.meta.tx_packet_base_idx + state.next_slot;
+        let mut extra_hint_flags = 0;
+        if state.meta.tx_release_ring_len != 0
+            && let Some(slot) = alloc_packet_tx_retained_slot(lane_id, state.meta)
+        {
+            retained_slot = Some(slot);
+            buf_idx = state.meta.tx_packet_base_idx + slot;
+            extra_hint_flags = hyperflux_common::NET_PACKET_HINT_TX_HOST_RELEASE;
+        }
+
+        let buf_size = packet_buf_size_from_header();
+        let buf = unsafe { core::slice::from_raw_parts_mut(packet_buf_ptr(buf_idx), buf_size) };
+        let Some(tx_len) = fill(buf) else {
+            if let Some(slot) = retained_slot {
+                let _ = release_packet_tx_retained_slot(lane_id, slot);
+            }
+            increment_device_status(|status| {
+                status.tx_drops = status.tx_drops.saturating_add(1);
+                status.last_error = NetError::InvalidArg as u32;
+            });
+            return TxFrameEmit::Invalid;
+        };
+        if tx_len == 0 || tx_len > buf_size {
+            if let Some(slot) = retained_slot {
+                let _ = release_packet_tx_retained_slot(lane_id, slot);
+            }
+            increment_device_status(|status| {
+                status.tx_drops = status.tx_drops.saturating_add(1);
+                status.last_error = NetError::InvalidArg as u32;
+            });
+            return TxFrameEmit::Invalid;
+        }
+
+        let flow_hash_hint = if packet_lane_count_from_header() > 1 {
+            tcp_frame_flow_hash(&buf[..tx_len])
+        } else {
+            None
+        };
+        let dst_ipv4_hint = packet_ipv4_dst_hint(&buf[..tx_len]);
+        let slot = state.next_slot;
+        write_packet_tx_desc(
+            packet_lane_tx_packet_desc_slot(state.meta, slot),
+            state.queue_id,
+            buf_idx,
+            tx_len,
+            flow_hash_hint,
+            dst_ipv4_hint,
+            extra_hint_flags,
+        );
+        state.next_slot = next_head;
+        state.final_head = next_head;
+        state.published_frames = state.published_frames.saturating_add(1);
+        if let Some(permit) = self.batch_permit.as_mut() {
+            permit.record_published_frame();
+        }
+        TxFrameEmit::Published
+    }
 }
 
 /// Single-consumer guard for a logical Packet RX lane.
@@ -381,7 +862,11 @@ impl PacketTxLaneOwner {
     }
 
     fn publisher(&self) -> PacketTxLanePublisher<'_> {
-        PacketTxLanePublisher { owner: self }
+        PacketTxLanePublisher {
+            owner: self,
+            batch_permit: None,
+            batch_state: None,
+        }
     }
 
     fn try_begin_publish(&self) -> Option<PacketTxPublishPermit<'_>> {
@@ -394,9 +879,11 @@ impl PacketTxLaneOwner {
         ) {
             Ok(_) => Some(PacketTxPublishPermit {
                 owner: self,
+                published_frames: 0,
                 released: false,
             }),
             Err(_) => {
+                profile_inc!(tx_publish_permit_busy);
                 packet_lane_preempt_enable();
                 None
             }
@@ -405,11 +892,160 @@ impl PacketTxLaneOwner {
 }
 
 impl TxFramePublisher for PacketTxLanePublisher<'_> {
+    fn supports_prepared_retained_frame(&self) -> bool {
+        true
+    }
+
     fn publish_frame(&mut self, fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit {
-        let Some(_permit) = self.owner.try_begin_publish() else {
+        let lane_id = self.owner.lane_id;
+        let Some(mut permit) = self.owner.try_begin_publish() else {
             return TxFrameEmit::Busy;
         };
-        publish_packet_frame_fill(self.owner.lane_id, fill)
+        let result = publish_packet_frame_fill(lane_id, fill);
+        if result == TxFrameEmit::Published {
+            permit.record_published_frame();
+        }
+        result
+    }
+
+    fn publish_host_released_frame(
+        &mut self,
+        fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+    ) -> TxFrameEmit {
+        if self.batch_state.is_some() {
+            return self.publish_host_released_frame_in_batch(fill);
+        }
+        let lane_id = self.owner.lane_id;
+        let Some(mut permit) = self.owner.try_begin_publish() else {
+            return TxFrameEmit::Busy;
+        };
+        let result = publish_packet_frame_fill_host_released(lane_id, fill);
+        if result == TxFrameEmit::Published {
+            permit.record_published_frame();
+        }
+        result
+    }
+
+    fn publish_retained_frame(
+        &mut self,
+        fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+    ) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+        let lane_id = self.owner.lane_id;
+        let Some(mut permit) = self.owner.try_begin_publish() else {
+            return Err(TxFrameEmit::Busy);
+        };
+        let result = publish_packet_frame_fill_retained(lane_id, fill);
+        if result.is_ok() {
+            permit.record_published_frame();
+        }
+        result
+    }
+
+    fn prepare_retained_frame(
+        &mut self,
+        fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+    ) -> Result<PacketTxPreparedRetainedFrame, TxFrameEmit> {
+        prepare_packet_frame_fill_retained(self.owner.lane_id, fill)
+    }
+
+    fn begin_prepared_retained_commit_batch(&mut self) -> bool {
+        if self.batch_permit.is_some() {
+            return true;
+        }
+        let Some(permit) = self.owner.try_begin_publish() else {
+            return false;
+        };
+        let Some(state) = begin_packet_tx_commit_batch(self.owner.lane_id) else {
+            drop(permit);
+            return false;
+        };
+        self.batch_permit = Some(permit);
+        self.batch_state = Some(state);
+        true
+    }
+
+    fn finish_prepared_retained_commit_batch(&mut self) {
+        if let Some(state) = self.batch_state.take()
+            && state.published_frames != 0
+        {
+            publish_packet_tx_batch(state, true);
+        }
+        self.batch_permit = None;
+    }
+
+    fn commit_prepared_retained_frame(
+        &mut self,
+        frame: PacketTxPreparedRetainedFrame,
+        before_publish: &mut dyn FnMut(PacketTxPayloadSlot) -> bool,
+    ) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+        let lane_id = self.owner.lane_id;
+        if frame.slot.lane_id != lane_id {
+            return Err(TxFrameEmit::Invalid);
+        }
+        let mut local_permit = None;
+        if self.batch_permit.is_none() {
+            let Some(permit) = self.owner.try_begin_publish() else {
+                return Err(TxFrameEmit::Busy);
+            };
+            local_permit = Some(permit);
+        }
+        let permit = self
+            .batch_permit
+            .as_mut()
+            .or(local_permit.as_mut())
+            .expect("prepared retained commit requires an active permit");
+        let payload_slot = frame.payload_slot();
+        if let Some(state) = self.batch_state.as_mut() {
+            let next_head = (state.next_slot + 1) & (state.size - 1);
+            if next_head == state.tail {
+                if lane_id < PACKET_MAX_SHARDS {
+                    PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
+                    PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
+                }
+                profile_inc!(tx_token_ring_full);
+                profile_max!(tx_ring_high_water_guest, state.size as u64 - 1);
+                return Err(TxFrameEmit::Full);
+            }
+            if !before_publish(payload_slot) {
+                return Err(TxFrameEmit::Busy);
+            }
+            let slot = state.next_slot;
+            write_packet_tx_desc(
+                packet_lane_tx_packet_desc_slot(state.meta, slot),
+                state.queue_id,
+                frame.slot.buf_idx,
+                frame.tx_len,
+                frame.flow_hash_hint,
+                frame.dst_ipv4_hint,
+                0,
+            );
+            state.next_slot = next_head;
+            state.final_head = next_head;
+            state.published_frames = state.published_frames.saturating_add(1);
+            permit.record_published_frame();
+            return Ok(frame.into_payload_slot());
+        }
+        let Some(token) = reserve_packet_tx_token(lane_id) else {
+            return Err(TxFrameEmit::Full);
+        };
+        if !before_publish(payload_slot) {
+            return Err(TxFrameEmit::Busy);
+        }
+        publish_packet_tx_slot(
+            token,
+            frame.slot.buf_idx,
+            frame.tx_len,
+            frame.flow_hash_hint,
+            frame.dst_ipv4_hint,
+        );
+        permit.record_published_frame();
+        Ok(frame.into_payload_slot())
+    }
+}
+
+impl PacketTxPublishPermit<'_> {
+    fn record_published_frame(&mut self) {
+        self.published_frames = self.published_frames.saturating_add(1);
     }
 }
 
@@ -421,6 +1057,11 @@ impl Drop for PacketTxPublishPermit<'_> {
         self.owner
             .state
             .store(PACKET_TX_OWNER_FREE, Ordering::Release);
+        profile_inc!(tx_publish_permit_acquires);
+        if self.published_frames != 0 {
+            profile_inc!(tx_publish_permit_frames, self.published_frames);
+            profile_max!(tx_publish_permit_max_frames, self.published_frames);
+        }
         self.released = true;
         packet_lane_preempt_enable();
     }
@@ -458,6 +1099,16 @@ impl PacketRxLaneOwner {
             return PacketRxPoll::Busy;
         };
         pop_packet_rx_frame(self.lane_id)
+    }
+
+    fn try_consume_frame<R>(
+        &self,
+        f: impl FnOnce(PacketRxFrameView<'_>) -> (R, bool),
+    ) -> PacketRxConsumeResult<R> {
+        let Some(_permit) = self.try_begin_consume() else {
+            return PacketRxConsumeResult::Busy;
+        };
+        consume_packet_rx_frame(self.lane_id, f)
     }
 }
 
@@ -502,7 +1153,7 @@ impl SharedMemDevice {
                 PACKET_SHARD_INGRESS_QUEUED[self.shard_id]
                     .store(self.ingress.len() as u64, Ordering::Release);
             }
-            return PacketRxPoll::Frame(PacketRxFrame { data });
+            return PacketRxPoll::Frame(PacketRxFrame { data, flags: 0 });
         }
         PacketRxPoll::Empty
     }
@@ -525,8 +1176,12 @@ impl SharedMemDevice {
 }
 
 impl PacketRxFrame {
-    fn consume<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(&self.data)
+    fn consume<R>(self, f: impl FnOnce(PacketRxFrameView<'_>) -> R) -> R {
+        f(PacketRxFrameView {
+            data: &self.data,
+            flags: self.flags,
+            packet_buf: None,
+        })
     }
 }
 
@@ -539,16 +1194,107 @@ impl SharedMemTxToken {
         if tx_len == 0 || tx_len > self.buf_size {
             return TxFrameEmit::Invalid;
         }
-        publish_packet_tx_slot(
-            self.ring,
-            self.desc_slot,
-            self.slot,
-            self.size,
-            self.queue_id,
-            self.buf_idx,
-            tx_len,
-        );
+        let flow_hash_hint = if packet_lane_count_from_header() > 1 {
+            tcp_frame_flow_hash(&buf[..tx_len])
+        } else {
+            None
+        };
+        let dst_ipv4_hint = packet_ipv4_dst_hint(&buf[..tx_len]);
+        let buf_idx = self.buf_idx;
+        publish_packet_tx_slot(self, buf_idx, tx_len, flow_hash_hint, dst_ipv4_hint);
         TxFrameEmit::Published
+    }
+
+    fn publish_host_released_retained_or_ring_fill(
+        self,
+        fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+    ) -> TxFrameEmit {
+        let lane_id = self.queue_id as usize;
+        let Some(meta) = packet_lane_meta(lane_id) else {
+            return TxFrameEmit::Invalid;
+        };
+        if meta.tx_release_ring_len != 0
+            && let Some(retained_slot) = alloc_packet_tx_retained_slot(lane_id, meta)
+        {
+            let retained_buf_idx = meta.tx_packet_base_idx + retained_slot;
+            let buf = unsafe {
+                core::slice::from_raw_parts_mut(packet_buf_ptr(retained_buf_idx), self.buf_size)
+            };
+            let Some(tx_len) = fill(buf) else {
+                let _ = release_packet_tx_retained_slot(lane_id, retained_slot);
+                return TxFrameEmit::Invalid;
+            };
+            if tx_len == 0 || tx_len > self.buf_size {
+                let _ = release_packet_tx_retained_slot(lane_id, retained_slot);
+                return TxFrameEmit::Invalid;
+            }
+            let flow_hash_hint = if packet_lane_count_from_header() > 1 {
+                tcp_frame_flow_hash(&buf[..tx_len])
+            } else {
+                None
+            };
+            let dst_ipv4_hint = packet_ipv4_dst_hint(&buf[..tx_len]);
+            publish_packet_tx_slot_with_hint_flags(
+                self,
+                retained_buf_idx,
+                tx_len,
+                flow_hash_hint,
+                dst_ipv4_hint,
+                hyperflux_common::NET_PACKET_HINT_TX_HOST_RELEASE,
+            );
+            return TxFrameEmit::Published;
+        }
+
+        self.publish_fill(fill)
+    }
+
+    fn publish_retained_fill(
+        self,
+        fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+    ) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+        let lane_id = self.queue_id as usize;
+        let Some(meta) = packet_lane_meta(lane_id) else {
+            return Err(TxFrameEmit::Invalid);
+        };
+        let Some(retained_slot) = alloc_packet_tx_retained_slot(lane_id, meta) else {
+            return Err(TxFrameEmit::Full);
+        };
+        let retained_buf_idx = meta.tx_packet_base_idx + retained_slot;
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(packet_buf_ptr(retained_buf_idx), self.buf_size)
+        };
+        let Some((tx_len, payload_offset, payload_len)) = fill(buf) else {
+            let _ = release_packet_tx_retained_slot(lane_id, retained_slot);
+            return Err(TxFrameEmit::Invalid);
+        };
+        if tx_len == 0
+            || tx_len > self.buf_size
+            || payload_offset > tx_len
+            || payload_len > tx_len.saturating_sub(payload_offset)
+        {
+            let _ = release_packet_tx_retained_slot(lane_id, retained_slot);
+            return Err(TxFrameEmit::Invalid);
+        }
+        let flow_hash_hint = if packet_lane_count_from_header() > 1 {
+            tcp_frame_flow_hash(&buf[..tx_len])
+        } else {
+            None
+        };
+        let dst_ipv4_hint = packet_ipv4_dst_hint(&buf[..tx_len]);
+        publish_packet_tx_slot(
+            self,
+            retained_buf_idx,
+            tx_len,
+            flow_hash_hint,
+            dst_ipv4_hint,
+        );
+        Ok(PacketTxPayloadSlot {
+            lane_id,
+            slot: retained_slot,
+            buf_idx: retained_buf_idx,
+            payload_offset,
+            len: payload_len,
+        })
     }
 }
 
@@ -1013,38 +1759,68 @@ impl PacketShard {
         for _ in 0..PACKET_STACK_POLL_BUDGET {
             iterations = iterations.saturating_add(1);
             let now_us = packet_now_us();
-            let mut progressed = false;
-            let rx = if self.direct_rx {
-                self.rx_owner.try_pop_frame()
-            } else {
-                self.device.lock().pop_queued_rx_frame()
-            };
-            match rx {
-                PacketRxPoll::Frame(frame) => {
-                    progressed |= frame.consume(|frame| {
-                        let (frame_progress, tcp_progress) =
-                            self.stack.process_frame_progress(frame, now_us);
+            let mut rx_timer_progressed = false;
+            if self.direct_rx {
+                match self.rx_owner.try_consume_frame(|frame| {
+                    let (frame_progress, tcp_progress, retained) = self
+                        .stack
+                        .process_frame_progress_with_rx_flags_and_packet_buf(
+                            frame.data,
+                            frame.flags,
+                            frame.packet_buf,
+                            now_us,
+                        );
+                    ((frame_progress, tcp_progress), retained)
+                }) {
+                    PacketRxConsumeResult::Frame((frame_progress, tcp_progress)) => {
                         if tcp_progress.has_readiness() {
                             self.signal_tcp_progress(tcp_progress, &mut signals);
                         }
-                        frame_progress
-                    });
+                        rx_timer_progressed |= frame_progress;
+                    }
+                    PacketRxConsumeResult::ConsumedInvalid => {
+                        rx_timer_progressed = true;
+                    }
+                    PacketRxConsumeResult::Busy => {
+                        lock_contended = true;
+                        hit_iteration_budget = false;
+                        break;
+                    }
+                    PacketRxConsumeResult::Empty => {}
                 }
-                PacketRxPoll::ConsumedInvalid => {
-                    progressed = true;
+            } else {
+                match self.device.lock().pop_queued_rx_frame() {
+                    PacketRxPoll::Frame(frame) => {
+                        let frame_progressed = frame.consume(|frame| {
+                            let (frame_progress, tcp_progress) =
+                                self.stack.process_frame_progress_with_rx_flags(
+                                    frame.data,
+                                    frame.flags,
+                                    now_us,
+                                );
+                            if tcp_progress.has_readiness() {
+                                self.signal_tcp_progress(tcp_progress, &mut signals);
+                            }
+                            frame_progress
+                        });
+                        rx_timer_progressed |= frame_progressed;
+                    }
+                    PacketRxPoll::ConsumedInvalid => {
+                        rx_timer_progressed = true;
+                    }
+                    PacketRxPoll::Busy => {
+                        lock_contended = true;
+                        hit_iteration_budget = false;
+                        break;
+                    }
+                    PacketRxPoll::Empty => {}
                 }
-                PacketRxPoll::Busy => {
-                    lock_contended = true;
-                    hit_iteration_budget = false;
-                    break;
-                }
-                PacketRxPoll::Empty => {}
             }
             let timers = self.stack.poll_timers(now_us);
             timer_progress |= timers;
-            progressed |= timers;
-            progressed |= self.flush_tx_owned();
-            if !progressed {
+            rx_timer_progressed |= timers;
+            rx_timer_progressed |= self.flush_tx_owned();
+            if !rx_timer_progressed {
                 hit_iteration_budget = false;
                 break;
             }
@@ -1833,9 +2609,22 @@ impl PacketRuntime {
             let shard = &self.shards[handle.shard_id];
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut written = shard
-                .stack
-                .try_send_handle(&handle.conn, data, packet_now_us())?;
+            let retained_tx = packet_tx_retained_slots_enabled();
+            let mut written = if retained_tx {
+                let mut publisher = shard.tx_owner.publisher();
+                let written = shard.stack.try_send_handle_with_publisher(
+                    &handle.conn,
+                    data,
+                    packet_now_us(),
+                    &mut publisher,
+                )?;
+                drop(publisher);
+                written
+            } else {
+                shard
+                    .stack
+                    .try_send_handle(&handle.conn, data, packet_now_us())?
+            };
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
@@ -1844,9 +2633,19 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    written = shard
-                        .stack
-                        .try_send_handle(&handle.conn, data, packet_now_us())?;
+                    written = if retained_tx {
+                        let mut publisher = shard.tx_owner.publisher();
+                        shard.stack.try_send_handle_with_publisher(
+                            &handle.conn,
+                            data,
+                            packet_now_us(),
+                            &mut publisher,
+                        )?
+                    } else {
+                        shard
+                            .stack
+                            .try_send_handle(&handle.conn, data, packet_now_us())?
+                    };
                 }
             }
             if let Some(written) = written {
@@ -1866,6 +2665,9 @@ impl PacketRuntime {
             }
         };
         signals.fire();
+        if result.is_some() {
+            packet_softirq_checkpoint_runtime_yield_after_app_progress(handle.shard_id);
+        }
         if schedule_worker {
             packet_softirq_schedule_target_lane_after_app_miss(handle.shard_id);
         }
@@ -1919,6 +2721,9 @@ impl PacketRuntime {
             }
         };
         signals.fire();
+        if result.is_some() {
+            packet_softirq_checkpoint_runtime_yield_after_app_progress(handle.shard_id);
+        }
         if schedule_worker {
             packet_softirq_schedule_target_lane_after_app_miss(handle.shard_id);
         }
@@ -2098,6 +2903,11 @@ fn packet_app_miss_kicks_enabled() -> bool {
     PACKET_APP_MISS_KICKS_ENABLED.load(Ordering::Relaxed) != 0
 }
 
+#[inline]
+fn packet_tx_retained_slots_enabled() -> bool {
+    PACKET_TX_RETAINED_SLOTS_ENABLED.load(Ordering::Relaxed) != 0
+}
+
 pub(crate) fn packet_softirq_workers_active() -> bool {
     packet_softirq_workers_enabled()
 }
@@ -2105,6 +2915,45 @@ pub(crate) fn packet_softirq_workers_active() -> bool {
 #[inline]
 fn wake_interest_ptr() -> *mut NetWakeInterest {
     (net_base() + NET_WAKE_INTEREST_OFFSET) as *mut NetWakeInterest
+}
+
+fn tx_activity_ptr() -> *mut NetPacketTxActivity {
+    (net_base() + NET_TX_ACTIVITY_OFFSET) as *mut NetPacketTxActivity
+}
+
+fn mark_packet_tx_lane_active(queue_id: u16) {
+    let lane = queue_id as usize;
+    if lane >= 64 {
+        return;
+    }
+    profile_inc!(tx_active_mark_calls);
+    let mut already_set = false;
+    let mut newly_set = false;
+    unsafe {
+        let activity = tx_activity_ptr();
+        if ptr::read_volatile(&(*activity).abi_version) != NET_ABI_VERSION {
+            return;
+        }
+        let bit = 1u64 << lane;
+        let mask_ptr = core::ptr::addr_of!((*activity).lane_mask) as *const AtomicU64;
+        // The host clear path re-checks the TX ring after clearing, so a set
+        // bit observed after publishing is enough to avoid a locked RMW here.
+        if (*mask_ptr).load(Ordering::Acquire) & bit != 0 {
+            already_set = true;
+        } else if (*mask_ptr).fetch_or(bit, Ordering::Release) & bit == 0 {
+            let set_count_ptr = core::ptr::addr_of!((*activity).set_count) as *const AtomicU64;
+            (*set_count_ptr).fetch_add(1, Ordering::Relaxed);
+            newly_set = true;
+        } else {
+            already_set = true;
+        }
+    }
+    if already_set {
+        profile_inc!(tx_active_mark_already_set);
+    }
+    if newly_set {
+        profile_inc!(tx_active_mark_sets);
+    }
 }
 
 fn update_packet_wake_interest(bits: u32, arm: bool) {
@@ -2257,13 +3106,27 @@ fn packet_lane_meta(lane: usize) -> Option<NetPacketLane> {
     let header = unsafe { ptr::read_volatile(region_header()) };
     let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
     let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
+    let expected_tx_release_ring_len = if meta.tx_packet_slots > meta.ring_len {
+        meta.tx_packet_slots
+    } else {
+        0
+    };
     if meta.abi_version != NET_ABI_VERSION
         || meta.lane_id as usize != lane
         || meta.ring_len == 0
         || meta.ring_len > hyperflux_common::NET_PACKET_LANE_DESC_RING_LEN
         || !meta.ring_len.is_power_of_two()
-        || meta.tx_packet_slots != meta.ring_len
+        || meta.tx_packet_slots < meta.ring_len
         || meta.rx_packet_slots != meta.ring_len
+        || meta.rx_release_ring_len
+            != if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                meta.ring_len
+            } else {
+                0
+            }
+        || meta.tx_release_ring_len != expected_tx_release_ring_len
+        || (meta.tx_release_ring_len == 0 && meta.tx_release_bitmap_offset != 0)
+        || (meta.tx_release_ring_len != 0 && meta.tx_release_bitmap_offset == 0)
         || tx_end > header.tx_packet_slots
         || meta.rx_packet_base_idx < header.tx_packet_slots
         || rx_end > header.packet_slot_count
@@ -2281,6 +3144,16 @@ fn packet_lane_tx_ring_header(meta: NetPacketLane) -> *mut NetQueueHeader {
 #[inline]
 fn packet_lane_rx_ring_header(meta: NetPacketLane) -> *mut NetQueueHeader {
     (net_base() + meta.rx_queue_offset as u64) as *mut NetQueueHeader
+}
+
+#[inline]
+fn packet_lane_rx_release_bitmap(meta: NetPacketLane) -> *mut NetPacketRxReleaseBitmap {
+    (net_base() + meta.rx_release_queue_offset as u64) as *mut NetPacketRxReleaseBitmap
+}
+
+#[inline]
+fn packet_lane_tx_release_bitmap(meta: NetPacketLane) -> *mut NetPacketTxReleaseBitmap {
+    (net_base() + meta.tx_release_bitmap_offset as u64) as *mut NetPacketTxReleaseBitmap
 }
 
 #[inline]
@@ -2307,6 +3180,42 @@ fn packet_lane_buf_idx_valid(meta: NetPacketLane, buf_idx: u32, tx: bool) -> boo
     buf_idx >= base && buf_idx < base.saturating_add(slots)
 }
 
+fn release_packet_rx_buffer(meta: NetPacketLane, buf_idx: u32) -> bool {
+    if !NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+        return true;
+    }
+    if !packet_lane_buf_idx_valid(meta, buf_idx, false) {
+        return false;
+    }
+    let slot_offset = buf_idx.saturating_sub(meta.rx_packet_base_idx) as usize;
+    if slot_offset >= meta.rx_release_ring_len as usize {
+        return false;
+    }
+    let word = slot_offset / 64;
+    if word >= hyperflux_common::NET_PACKET_RX_RELEASE_BITMAP_WORDS {
+        return false;
+    }
+    let mask = 1u64 << (slot_offset % 64);
+
+    unsafe {
+        let bitmap = packet_lane_rx_release_bitmap(meta);
+        let word_ptr = core::ptr::addr_of!((*bitmap).words[word]) as *const AtomicU64;
+        let previous = (*word_ptr).fetch_or(mask, Ordering::Release);
+        previous & mask == 0
+    }
+}
+
+pub(crate) fn release_packet_rx_buffer_for_lane(lane_id: usize, buf_idx: u32) -> bool {
+    let Some(meta) = packet_lane_meta(lane_id) else {
+        return false;
+    };
+    if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+        release_packet_rx_buffer(meta, buf_idx)
+    } else {
+        true
+    }
+}
+
 #[inline]
 fn port_out_u16(port: u16, value: u16) {
     unsafe {
@@ -2324,6 +3233,113 @@ fn packet_now_us() -> u64 {
     crate::metrics::read_tsc_serialized()
         .saturating_mul(1_000)
         .saturating_div(khz)
+}
+
+fn packet_tx_retained_word_and_mask(slot: u32) -> Option<(usize, u64)> {
+    let slot = slot as usize;
+    let word = slot / 64;
+    if word >= hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS {
+        return None;
+    }
+    Some((word, 1u64 << (slot % 64)))
+}
+
+#[cfg(test)]
+fn packet_tx_slot_retained(lane_id: usize, slot: u32) -> bool {
+    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+        return true;
+    };
+    let Some((word, mask)) = packet_tx_retained_word_and_mask(slot) else {
+        return true;
+    };
+    words[word].load(Ordering::Acquire) & mask != 0
+}
+
+fn retain_packet_tx_slot(lane_id: usize, slot: u32) -> bool {
+    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+        return false;
+    };
+    let Some((word, mask)) = packet_tx_retained_word_and_mask(slot) else {
+        return false;
+    };
+    words[word].fetch_or(mask, Ordering::AcqRel) & mask == 0
+}
+
+fn drain_packet_tx_retained_releases_for_lane(lane_id: usize, meta: NetPacketLane) {
+    if meta.tx_release_ring_len == 0 {
+        return;
+    }
+    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+        return;
+    };
+    let bitmap = packet_lane_tx_release_bitmap(meta);
+    let start = meta.ring_len as usize;
+    let end = meta.tx_release_ring_len as usize;
+    for word_idx in 0..hyperflux_common::NET_PACKET_TX_RELEASE_BITMAP_WORDS {
+        let word = unsafe {
+            let word_ptr = core::ptr::addr_of!((*bitmap).words[word_idx]) as *const AtomicU64;
+            (*word_ptr).swap(0, Ordering::Acquire)
+        };
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let slot = word_idx * 64 + bit;
+            if slot < start || slot >= end {
+                continue;
+            }
+            let Some((retained_word, mask)) = packet_tx_retained_word_and_mask(slot as u32) else {
+                continue;
+            };
+            words[retained_word].fetch_and(!mask, Ordering::AcqRel);
+        }
+    }
+}
+
+fn alloc_packet_tx_retained_slot(lane_id: usize, meta: NetPacketLane) -> Option<u32> {
+    let start = meta.ring_len as usize;
+    let end = meta.tx_packet_slots as usize;
+    if start >= end {
+        return None;
+    }
+    profile_packet_tx_retained_alloc_attempt();
+    let count = end - start;
+    let cursor = PACKET_SHARD_TX_RETAINED_CURSOR
+        .get(lane_id)
+        .map(|cursor| cursor.fetch_add(1, Ordering::Relaxed) as usize)
+        .unwrap_or(0);
+    if cursor % count == 0 {
+        profile_packet_tx_retained_release_scan();
+        drain_packet_tx_retained_releases_for_lane(lane_id, meta);
+    }
+    for offset in 0..count {
+        let slot = start + ((cursor + offset) % count);
+        if retain_packet_tx_slot(lane_id, slot as u32) {
+            profile_packet_tx_retained_alloc_success();
+            return Some(slot as u32);
+        }
+    }
+    profile_packet_tx_retained_release_scan();
+    drain_packet_tx_retained_releases_for_lane(lane_id, meta);
+    for offset in 0..count {
+        let slot = start + ((cursor + offset) % count);
+        if retain_packet_tx_slot(lane_id, slot as u32) {
+            profile_packet_tx_retained_alloc_success();
+            return Some(slot as u32);
+        }
+    }
+    profile_packet_tx_retained_alloc_miss();
+    None
+}
+
+pub(crate) fn release_packet_tx_retained_slot(lane_id: usize, slot: u32) -> bool {
+    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+        return false;
+    };
+    let Some((word, mask)) = packet_tx_retained_word_and_mask(slot) else {
+        return false;
+    };
+    words[word].fetch_and(!mask, Ordering::AcqRel) & mask != 0
 }
 
 /// Consume one shared-memory RX descriptor for a Packet lane.
@@ -2358,6 +3374,9 @@ fn pop_packet_rx_frame(lane_id: usize) -> PacketRxPoll {
         unsafe {
             ptr::write_volatile(&mut (*ring).tail, next_tail);
         }
+        if packet_lane_buf_idx_valid(meta, desc.buf_idx, false) {
+            let _ = release_packet_rx_buffer(meta, desc.buf_idx);
+        }
         increment_device_status(|status| {
             status.rx_drops = status.rx_drops.saturating_add(1);
             status.last_error = NetError::InvalidArg as u32;
@@ -2373,13 +3392,86 @@ fn pop_packet_rx_frame(lane_id: usize) -> PacketRxPoll {
             ptr::copy_nonoverlapping(packet_buf_ptr(desc.buf_idx), data.as_mut_ptr(), len);
         }
     }
+    profile_packet_rx_slot_copy(len);
     let next_tail = (tail + 1) & (size - 1);
     atomic::fence(Ordering::Release);
     unsafe {
         ptr::write_volatile(&mut (*ring).tail, next_tail);
     }
+    let _ = release_packet_rx_buffer(meta, desc.buf_idx);
     profile_inc!(rx_frames_consumed);
-    PacketRxPoll::Frame(PacketRxFrame { data })
+    PacketRxPoll::Frame(PacketRxFrame {
+        data,
+        flags: desc.flags,
+    })
+}
+
+/// Consume one shared-memory RX descriptor without materializing an owned frame.
+///
+/// Callers must hold that lane's `PacketRxLaneOwner`; the callback receives a
+/// slice backed by the receiving VM's RX Packet slot. The slice must not escape
+/// the callback. The shared RX tail advances only after the callback returns.
+fn consume_packet_rx_frame<R>(
+    lane_id: usize,
+    f: impl FnOnce(PacketRxFrameView<'_>) -> (R, bool),
+) -> PacketRxConsumeResult<R> {
+    let Some(meta) = packet_lane_meta(lane_id) else {
+        return PacketRxConsumeResult::Empty;
+    };
+    let ring = packet_lane_rx_ring_header(meta);
+    let head = unsafe { ptr::read_volatile(&(*ring).head) };
+    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+    let size = unsafe { ptr::read_volatile(&(*ring).size) };
+    if size == 0 || !size.is_power_of_two() || head >= size || tail >= size {
+        return PacketRxConsumeResult::Empty;
+    }
+    if head == tail {
+        profile_inc!(rx_token_empty);
+        return PacketRxConsumeResult::Empty;
+    }
+    let occupancy = head.wrapping_sub(tail) & (size - 1);
+    profile_max!(rx_ring_high_water_guest, occupancy as u64);
+
+    atomic::fence(Ordering::Acquire);
+    let desc = unsafe { ptr::read_volatile(packet_lane_rx_packet_desc_slot(meta, tail)) };
+    let packet_buf_size = packet_buf_size_from_header();
+    let len = (desc.len as usize).min(packet_buf_size);
+    if !packet_lane_buf_idx_valid(meta, desc.buf_idx, false) || desc.len as usize > packet_buf_size
+    {
+        let next_tail = (tail + 1) & (size - 1);
+        unsafe {
+            ptr::write_volatile(&mut (*ring).tail, next_tail);
+        }
+        if packet_lane_buf_idx_valid(meta, desc.buf_idx, false) {
+            let _ = release_packet_rx_buffer(meta, desc.buf_idx);
+        }
+        increment_device_status(|status| {
+            status.rx_drops = status.rx_drops.saturating_add(1);
+            status.last_error = NetError::InvalidArg as u32;
+        });
+        profile_inc!(rx_token_invalid_desc);
+        return PacketRxConsumeResult::ConsumedInvalid;
+    }
+
+    let data = unsafe { core::slice::from_raw_parts(packet_buf_ptr(desc.buf_idx), len) };
+    let (result, retain_buffer) = f(PacketRxFrameView {
+        data,
+        flags: desc.flags,
+        packet_buf: NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE.then_some(PacketRxBuffer {
+            lane_id,
+            buf_idx: desc.buf_idx,
+        }),
+    });
+    let next_tail = (tail + 1) & (size - 1);
+    atomic::fence(Ordering::Release);
+    unsafe {
+        ptr::write_volatile(&mut (*ring).tail, next_tail);
+    }
+    if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE && !retain_buffer {
+        let _ = release_packet_rx_buffer(meta, desc.buf_idx);
+    }
+    profile_inc!(rx_frames_consumed);
+    PacketRxConsumeResult::Frame(result)
 }
 
 fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
@@ -2425,6 +3517,47 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
     })
 }
 
+fn begin_packet_tx_commit_batch(queue_id: usize) -> Option<PacketTxCommitBatchState> {
+    let lane_id = queue_id.min(packet_lane_count_from_header().saturating_sub(1));
+    let Some(meta) = packet_lane_meta(lane_id) else {
+        profile_inc!(tx_token_invalid_ring);
+        return None;
+    };
+    let ring = packet_lane_tx_ring_header(meta);
+    let head = unsafe { ptr::read_volatile(&(*ring).head) };
+    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+    let size = unsafe { ptr::read_volatile(&(*ring).size) };
+    if size == 0 || !size.is_power_of_two() || head >= size || tail >= size {
+        profile_inc!(tx_token_invalid_ring);
+        return None;
+    }
+    let next_head = (head + 1) & (size - 1);
+    if next_head == tail {
+        if lane_id < PACKET_MAX_SHARDS {
+            PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
+            PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
+        }
+        profile_inc!(tx_token_ring_full);
+        profile_max!(tx_ring_high_water_guest, size as u64 - 1);
+        return None;
+    }
+    if lane_id < PACKET_MAX_SHARDS {
+        PACKET_SHARD_TX_FULL[lane_id].store(0, Ordering::Release);
+    }
+    let occupancy = head.wrapping_sub(tail) & (size - 1);
+    profile_max!(tx_ring_high_water_guest, occupancy as u64);
+    Some(PacketTxCommitBatchState {
+        meta,
+        ring,
+        next_slot: head,
+        tail,
+        size,
+        queue_id: lane_id.min(u16::MAX as usize) as u16,
+        final_head: head,
+        published_frames: 0,
+    })
+}
+
 fn publish_packet_frame_fill(
     queue_id: usize,
     fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
@@ -2443,32 +3576,167 @@ fn publish_packet_frame_fill(
     result
 }
 
+fn publish_packet_frame_fill_host_released(
+    queue_id: usize,
+    fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+) -> TxFrameEmit {
+    debug_assert!(crate::percpu::preempt_is_disabled());
+    let Some(token) = reserve_packet_tx_token(queue_id) else {
+        return TxFrameEmit::Full;
+    };
+    let result = token.publish_host_released_retained_or_ring_fill(fill);
+    if result == TxFrameEmit::Invalid {
+        increment_device_status(|status| {
+            status.tx_drops = status.tx_drops.saturating_add(1);
+            status.last_error = NetError::InvalidArg as u32;
+        });
+    }
+    result
+}
+
+fn publish_packet_frame_fill_retained(
+    queue_id: usize,
+    fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+    debug_assert!(crate::percpu::preempt_is_disabled());
+    let Some(token) = reserve_packet_tx_token(queue_id) else {
+        return Err(TxFrameEmit::Full);
+    };
+    let result = token.publish_retained_fill(fill);
+    if matches!(result, Err(TxFrameEmit::Invalid)) {
+        increment_device_status(|status| {
+            status.tx_drops = status.tx_drops.saturating_add(1);
+            status.last_error = NetError::InvalidArg as u32;
+        });
+    }
+    result
+}
+
+fn prepare_packet_frame_fill_retained(
+    queue_id: usize,
+    fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+) -> Result<PacketTxPreparedRetainedFrame, TxFrameEmit> {
+    let Some(meta) = packet_lane_meta(queue_id) else {
+        return Err(TxFrameEmit::Invalid);
+    };
+    let Some(retained_slot) = alloc_packet_tx_retained_slot(queue_id, meta) else {
+        return Err(TxFrameEmit::Full);
+    };
+    let retained_buf_idx = meta.tx_packet_base_idx + retained_slot;
+    let buf_size = packet_buf_size_from_header();
+    let buf =
+        unsafe { core::slice::from_raw_parts_mut(packet_buf_ptr(retained_buf_idx), buf_size) };
+    let Some((tx_len, payload_offset, payload_len)) = fill(buf) else {
+        let _ = release_packet_tx_retained_slot(queue_id, retained_slot);
+        return Err(TxFrameEmit::Invalid);
+    };
+    if tx_len == 0
+        || tx_len > buf_size
+        || payload_offset > tx_len
+        || payload_len > tx_len.saturating_sub(payload_offset)
+    {
+        let _ = release_packet_tx_retained_slot(queue_id, retained_slot);
+        return Err(TxFrameEmit::Invalid);
+    }
+    let flow_hash_hint = if packet_lane_count_from_header() > 1 {
+        tcp_frame_flow_hash(&buf[..tx_len])
+    } else {
+        None
+    };
+    let dst_ipv4_hint = packet_ipv4_dst_hint(&buf[..tx_len]);
+    Ok(PacketTxPreparedRetainedFrame::new(
+        PacketTxPayloadSlot {
+            lane_id: queue_id,
+            slot: retained_slot,
+            buf_idx: retained_buf_idx,
+            payload_offset,
+            len: payload_len,
+        },
+        tx_len,
+        flow_hash_hint,
+        dst_ipv4_hint,
+    ))
+}
+
 fn publish_packet_tx_slot(
-    ring: *mut NetQueueHeader,
-    desc_slot: *mut NetPacketDesc,
-    slot: u32,
-    size: u32,
-    queue_id: u16,
+    token: SharedMemTxToken,
     buf_idx: u32,
     len: usize,
+    flow_hash_hint: Option<u64>,
+    dst_ipv4_hint: Option<u32>,
 ) {
+    publish_packet_tx_slot_with_hint_flags(token, buf_idx, len, flow_hash_hint, dst_ipv4_hint, 0);
+}
+
+fn publish_packet_tx_slot_with_hint_flags(
+    token: SharedMemTxToken,
+    buf_idx: u32,
+    len: usize,
+    flow_hash_hint: Option<u64>,
+    dst_ipv4_hint: Option<u32>,
+    extra_hint_flags: u16,
+) {
+    write_packet_tx_desc(
+        token.desc_slot,
+        token.queue_id,
+        buf_idx,
+        len,
+        flow_hash_hint,
+        dst_ipv4_hint,
+        extra_hint_flags,
+    );
     unsafe {
-        ptr::write_volatile(
-            desc_slot,
-            NetPacketDesc {
-                buf_idx,
-                len: len as u16,
-                queue_id,
-                ..NetPacketDesc::empty()
-            },
-        );
         atomic::fence(Ordering::Release);
-        ptr::write_volatile(&mut (*ring).head, (slot + 1) & (size - 1));
+        ptr::write_volatile(&mut (*token.ring).head, (token.slot + 1) & (token.size - 1));
     }
+    mark_packet_tx_lane_active(token.queue_id);
     increment_device_status(|status| {
         status.tx_doorbells_suppressed = status.tx_doorbells_suppressed.saturating_add(1);
     });
     profile_inc!(tx_frames_published);
+}
+
+fn publish_packet_tx_batch(state: PacketTxCommitBatchState, mark_activity: bool) {
+    unsafe {
+        atomic::fence(Ordering::Release);
+        ptr::write_volatile(&mut (*state.ring).head, state.final_head);
+    }
+    if mark_activity {
+        mark_packet_tx_lane_active(state.queue_id);
+    }
+    increment_device_status(|status| {
+        status.tx_doorbells_suppressed = status
+            .tx_doorbells_suppressed
+            .saturating_add(state.published_frames);
+    });
+    profile_inc!(tx_frames_published, state.published_frames);
+}
+
+fn write_packet_tx_desc(
+    desc_slot: *mut NetPacketDesc,
+    queue_id: u16,
+    buf_idx: u32,
+    len: usize,
+    flow_hash_hint: Option<u64>,
+    dst_ipv4_hint: Option<u32>,
+    extra_hint_flags: u16,
+) {
+    let mut desc = NetPacketDesc {
+        buf_idx,
+        len: len as u16,
+        queue_id,
+        ..NetPacketDesc::empty()
+    };
+    desc.hint_flags |= extra_hint_flags;
+    if let Some(flow_hash) = flow_hash_hint {
+        desc = desc.with_flow_hash_hint(flow_hash);
+    }
+    if let Some(dst_ip) = dst_ipv4_hint {
+        desc = desc.with_dst_ipv4_hint(dst_ip);
+    }
+    unsafe {
+        ptr::write_volatile(desc_slot, desc);
+    }
 }
 
 fn conn_index(conn_id: u32) -> Result<usize, NetError> {
@@ -2832,7 +4100,9 @@ fn packet_stream_recv(handle: &PacketStreamHandle, buf: &mut [u8]) -> Result<usi
     }
     loop {
         match packet_stream_try_recv(handle, buf)? {
-            Some(read) => return Ok(read),
+            Some(read) => {
+                return Ok(read);
+            }
             None => {
                 let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX);
                 if packet_softirq_progress_stream_before_block(
@@ -2899,7 +4169,9 @@ fn packet_listener_accept(listener_id: u32) -> Result<TcpStream, NetError> {
     let waiters = packet_listener_waiters(listener_id)?;
     loop {
         match packet_listener_try_accept(listener_id)? {
-            Some(stream) => return Ok(stream),
+            Some(stream) => {
+                return Ok(stream);
+            }
             None => {
                 let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX);
                 let observed = waiters.accept_ready.snapshot();
@@ -3398,6 +4670,12 @@ fn packet_app_miss_kicks_from_boot_env() -> bool {
         .unwrap_or(false)
 }
 
+fn packet_tx_retained_slots_from_boot_env() -> bool {
+    crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_TX_RETAINED_SLOTS")
+        .map(|value| !matches!(value, "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"))
+        .unwrap_or(true)
+}
+
 fn packet_idle_poll_us_from_boot_env() -> u64 {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_IDLE_POLL_US")
         .and_then(|value| value.parse::<u64>().ok())
@@ -3832,6 +5110,35 @@ fn packet_softirq_progress_stream_before_block(
     packet_softirq_schedule_logical_lane_if_pending(reason, logical_lane)
 }
 
+fn packet_softirq_checkpoint_runtime_yield_after_app_progress(logical_lane: usize) -> bool {
+    if !crate::sched::runtime_yield_requested_for_current_generation() {
+        profile_inc!(runtime_yield_checkpoint_post_progress_no_request);
+        return false;
+    }
+    profile_inc!(runtime_yield_checkpoint_requests);
+    let Some(owner_vcpu) = packet_softirq_owner_for_logical_lane(logical_lane) else {
+        profile_inc!(runtime_yield_checkpoint_owner_missing);
+        return false;
+    };
+    if owner_vcpu != crate::sched::get_vcpu_id() {
+        profile_inc!(runtime_yield_checkpoint_wrong_owner);
+        return false;
+    }
+    if packet_softirq_source_mask_for_lane(owner_vcpu) == 0 {
+        profile_inc!(runtime_yield_checkpoint_no_source);
+        return false;
+    }
+
+    let progressed = run_packet_softirq(PacketSoftirqReason::ExternalIoBlocked, owner_vcpu);
+    if progressed {
+        crate::sched::complete_runtime_yield_checkpoint();
+        profile_inc!(runtime_yield_checkpoint_completed);
+    } else {
+        profile_inc!(runtime_yield_checkpoint_no_progress);
+    }
+    progressed
+}
+
 fn packet_softirq_schedule_listener_if_pending(
     reason: PacketSoftirqReason,
     listener_id: u32,
@@ -3944,27 +5251,29 @@ fn packet_softirq_worker_entry() {
             // wake is deliberately one-shot, so it cannot self-sustain
             // no-progress worker churn.
             let source_mask = packet_softirq_source_mask_for_lane(vcpu_id);
-            let merged_source_mask =
-                packet_softirq_publish_recomputed_sources(vcpu_id, source_mask);
+            packet_softirq_publish_recomputed_sources(vcpu_id, source_mask);
             if made_progress && source_mask != 0 {
                 continue;
             }
             PACKET_SOFTIRQ_BUSY[vcpu_id].store(0, Ordering::Release);
             let rescan_mask = packet_softirq_source_mask_for_lane(vcpu_id)
                 | PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].load(Ordering::Acquire);
-            if rescan_mask != 0
-                && (source_mask != 0
-                    || merged_source_mask & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE != 0)
-                && PACKET_SOFTIRQ_BUSY[vcpu_id]
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
+            if packet_softirq_reacquire_after_busy_clear(vcpu_id, rescan_mask) {
                 packet_softirq_publish_recomputed_sources(vcpu_id, rescan_mask);
                 continue;
             }
             break;
         }
     }
+}
+
+fn packet_softirq_reacquire_after_busy_clear(vcpu_id: usize, rescan_mask: u64) -> bool {
+    if vcpu_id >= PACKET_MAX_SHARDS || rescan_mask == 0 {
+        return false;
+    }
+    PACKET_SOFTIRQ_BUSY[vcpu_id]
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
 }
 
 pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) -> bool {
@@ -4193,6 +5502,7 @@ fn assert_host_region_header(
     require_host_net(header.packet_slot_count == expected.packet_slot_count);
     require_host_net(header.tx_packet_slots == expected.tx_packet_slots);
     require_host_net(header.rx_packet_slots == expected.rx_packet_slots);
+    require_host_net(header.tx_activity_offset == expected.tx_activity_offset);
     require_host_net(header.packet_lane_count == expected.packet_lane_count);
     require_host_net(header.packet_lane_ring_len == expected.packet_lane_ring_len);
     require_host_net(header.packet_lane_table_offset == expected.packet_lane_table_offset);
@@ -4207,6 +5517,12 @@ fn assert_clean_queue_header(header: NetQueueHeader, expected_size: u32, name: &
     require_host_net(header.flags == 0);
 }
 
+fn assert_host_tx_activity() {
+    let activity = unsafe { ptr::read_volatile(tx_activity_ptr()) };
+    require_host_net(activity.abi_version == NET_ABI_VERSION);
+    require_host_net(activity.lane_mask == 0);
+}
+
 fn assert_host_packet_lanes(packet_lane_count: usize) {
     for lane in 0..packet_lane_count {
         let expected = NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
@@ -4216,6 +5532,16 @@ fn assert_host_packet_lanes(packet_lane_count: usize) {
         assert_clean_queue_header(tx_ring, meta.ring_len, "host Packet tx ring");
         let rx_ring = unsafe { ptr::read_volatile(packet_lane_rx_ring_header(meta)) };
         assert_clean_queue_header(rx_ring, meta.ring_len, "host Packet rx ring");
+        if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+            let rx_release_bitmap =
+                unsafe { ptr::read_volatile(packet_lane_rx_release_bitmap(meta)) };
+            require_host_net(rx_release_bitmap.words.iter().all(|word| *word == 0));
+        }
+        if meta.tx_release_ring_len != 0 {
+            let tx_release_bitmap =
+                unsafe { ptr::read_volatile(packet_lane_tx_release_bitmap(meta)) };
+            require_host_net(tx_release_bitmap.words.iter().all(|word| *word == 0));
+        }
     }
 }
 
@@ -4252,6 +5578,7 @@ fn packet_config_from_host_region() -> (NetMode, Option<PacketNetConfig>) {
                     ptr::read_volatile(&(*device_profile_ptr()).abi_version) == NET_ABI_VERSION,
                 );
             }
+            assert_host_tx_activity();
             assert_host_packet_lanes(packet_lane_count);
             (
                 NetMode::Packet,
@@ -4300,6 +5627,12 @@ fn init_packet_lane_headers(packet_lane_count: usize) {
                 packet_lane_rx_ring_header(meta),
                 NetQueueHeader::new(meta.ring_len),
             );
+            if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                ptr::write_volatile(
+                    packet_lane_rx_release_bitmap(meta),
+                    NetPacketRxReleaseBitmap::new(),
+                );
+            }
         }
     }
 }
@@ -4367,6 +5700,7 @@ fn init_net_region_from_guest(mode: NetMode, packet_config: Option<PacketNetConf
             );
         }
         ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());
+        ptr::write_volatile(tx_activity_ptr(), NetPacketTxActivity::new());
         ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
     }
 
@@ -4407,6 +5741,10 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
         packet_app_miss_kicks_from_boot_env() as u8,
         Ordering::Release,
     );
+    PACKET_TX_RETAINED_SLOTS_ENABLED.store(
+        packet_tx_retained_slots_from_boot_env() as u8,
+        Ordering::Release,
+    );
     PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
     PACKET_RESIDENT_HOLD_US_CONFIG
         .store(packet_resident_hold_us_from_boot_env(), Ordering::Release);
@@ -4437,6 +5775,14 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
     }
     for full in PACKET_SHARD_TX_FULL.iter() {
         full.store(0, Ordering::Release);
+    }
+    for words in PACKET_SHARD_TX_RETAINED.iter() {
+        for word in words {
+            word.store(0, Ordering::Release);
+        }
+    }
+    for cursor in PACKET_SHARD_TX_RETAINED_CURSOR.iter() {
+        cursor.store(0, Ordering::Release);
     }
     for lane in 0..RUNTIME_PROGRESS_LANE_COUNT {
         PACKET_PROGRESS_LANE_RX_SEQ_SEEN[lane].store(0, Ordering::Release);
@@ -4475,10 +5821,73 @@ mod tests {
         NetTestLockGuard
     }
 
+    #[test]
+    fn packet_softirq_worker_reacquires_late_pending_source() {
+        let _guard = lock_net_test_region();
+        let lane = 0;
+        PACKET_SOFTIRQ_BUSY[lane].store(0, Ordering::Release);
+
+        assert!(packet_softirq_reacquire_after_busy_clear(
+            lane,
+            RUNTIME_PROGRESS_SOURCE_PACKET_RX
+        ));
+        assert_eq!(PACKET_SOFTIRQ_BUSY[lane].load(Ordering::Acquire), 1);
+
+        PACKET_SOFTIRQ_BUSY[lane].store(0, Ordering::Release);
+        assert!(!packet_softirq_reacquire_after_busy_clear(lane, 0));
+        assert_eq!(PACKET_SOFTIRQ_BUSY[lane].load(Ordering::Acquire), 0);
+
+        PACKET_SOFTIRQ_BUSY[lane].store(1, Ordering::Release);
+        assert!(!packet_softirq_reacquire_after_busy_clear(
+            lane,
+            RUNTIME_PROGRESS_SOURCE_PACKET_RX
+        ));
+        assert_eq!(PACKET_SOFTIRQ_BUSY[lane].load(Ordering::Acquire), 1);
+        PACKET_SOFTIRQ_BUSY[lane].store(0, Ordering::Release);
+    }
+
     #[derive(Clone, Copy)]
     #[repr(align(64))]
     #[allow(dead_code)]
     struct AlignedNetBlock([u8; 64]);
+
+    struct TestPercpuGuard {
+        previous: *mut crate::percpu::PerVcpu,
+    }
+
+    impl Drop for TestPercpuGuard {
+        fn drop(&mut self) {
+            unsafe {
+                crate::percpu::set_percpu(self.previous);
+            }
+        }
+    }
+
+    fn install_test_percpu(percpu: &mut crate::percpu::PerVcpu) -> TestPercpuGuard {
+        let previous = crate::percpu::rdgsbase();
+        percpu.self_ptr = percpu as *mut crate::percpu::PerVcpu;
+        unsafe {
+            crate::percpu::set_percpu(percpu);
+        }
+        TestPercpuGuard { previous }
+    }
+
+    struct PacketProfileGuard {
+        previous: u8,
+    }
+
+    impl PacketProfileGuard {
+        fn enabled() -> Self {
+            let previous = PACKET_PROFILE_ENABLED.swap(1, Ordering::AcqRel);
+            Self { previous }
+        }
+    }
+
+    impl Drop for PacketProfileGuard {
+        fn drop(&mut self) {
+            PACKET_PROFILE_ENABLED.store(self.previous, Ordering::Release);
+        }
+    }
 
     struct NetTestRegionReset;
 
@@ -4536,6 +5945,7 @@ mod tests {
                 NetDeviceStatus::new(NetDeviceState::LinkUp, config.mtu),
             );
             ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());
+            ptr::write_volatile(tx_activity_ptr(), NetPacketTxActivity::new());
             ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
             ptr::write_volatile(
                 command_ring_header(),
@@ -4558,6 +5968,18 @@ mod tests {
                     packet_lane_rx_ring_header(meta),
                     NetQueueHeader::new(meta.ring_len),
                 );
+                if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                    ptr::write_volatile(
+                        packet_lane_rx_release_bitmap(meta),
+                        NetPacketRxReleaseBitmap::new(),
+                    );
+                }
+                if meta.tx_release_ring_len != 0 {
+                    ptr::write_volatile(
+                        packet_lane_tx_release_bitmap(meta),
+                        NetPacketTxReleaseBitmap::new(),
+                    );
+                }
             }
         }
     }
@@ -4615,6 +6037,12 @@ mod tests {
                     packet_lane_rx_ring_header(meta),
                     NetQueueHeader::new(meta.ring_len),
                 );
+                if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                    ptr::write_volatile(
+                        packet_lane_rx_release_bitmap(meta),
+                        NetPacketRxReleaseBitmap::new(),
+                    );
+                }
             }
         }
 
@@ -4819,14 +6247,374 @@ mod tests {
         );
     }
 
+    fn test_ipv4_checksum(header: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        let mut chunks = header.chunks_exact(2);
+        for chunk in &mut chunks {
+            sum = sum.saturating_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            sum = sum.saturating_add(((last as u16) << 8) as u32);
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn tcp_ipv4_test_frame(
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+    ) -> Vec<u8> {
+        let mut frame = vec![0u8; 14 + 20 + 20];
+        frame[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+        let ip = 14;
+        frame[ip] = 0x45;
+        frame[ip + 2..ip + 4].copy_from_slice(&(40u16).to_be_bytes());
+        frame[ip + 8] = 64;
+        frame[ip + 9] = 6;
+        frame[ip + 12..ip + 16].copy_from_slice(&src_ip);
+        frame[ip + 16..ip + 20].copy_from_slice(&dst_ip);
+        let ip_sum = test_ipv4_checksum(&frame[ip..ip + 20]);
+        frame[ip + 10..ip + 12].copy_from_slice(&ip_sum.to_be_bytes());
+
+        let tcp = ip + 20;
+        frame[tcp..tcp + 2].copy_from_slice(&src_port.to_be_bytes());
+        frame[tcp + 2..tcp + 4].copy_from_slice(&dst_port.to_be_bytes());
+        frame[tcp + 12] = 5 << 4;
+        frame[tcp + 13] = 0x02;
+        frame[tcp + 14..tcp + 16].copy_from_slice(&4096u16.to_be_bytes());
+        frame
+    }
+
+    fn tcp_ipv4_data_test_frame(seq: u32, ack: u32, flags: u16, payload: &[u8]) -> Vec<u8> {
+        let ip_len = 20 + 20 + payload.len();
+        let mut frame = vec![0u8; 14 + ip_len];
+        frame[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+        let ip = 14;
+        frame[ip] = 0x45;
+        frame[ip + 2..ip + 4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        frame[ip + 8] = 64;
+        frame[ip + 9] = 6;
+        frame[ip + 12..ip + 16].copy_from_slice(&[10, 0, 0, 1]);
+        frame[ip + 16..ip + 20].copy_from_slice(&[10, 0, 0, 2]);
+        let ip_sum = test_ipv4_checksum(&frame[ip..ip + 20]);
+        frame[ip + 10..ip + 12].copy_from_slice(&ip_sum.to_be_bytes());
+
+        let tcp = ip + 20;
+        frame[tcp..tcp + 2].copy_from_slice(&1234u16.to_be_bytes());
+        frame[tcp + 2..tcp + 4].copy_from_slice(&80u16.to_be_bytes());
+        frame[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+        frame[tcp + 8..tcp + 12].copy_from_slice(&ack.to_be_bytes());
+        frame[tcp + 12] = 5 << 4;
+        frame[tcp + 13] = flags as u8;
+        frame[tcp + 14..tcp + 16].copy_from_slice(&4096u16.to_be_bytes());
+        frame[tcp + 20..].copy_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn packet_tx_publisher_writes_tcp_flow_hash_hint() {
+        with_packet_test_region(2, || {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            unsafe {
+                ptr::write_volatile(
+                    packet_lane_tx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+            }
+            let frame = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+            let expected_hash =
+                hyperflux_common::net::packet_tcp_flow_hash([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+
+            let owner = PacketTxLaneOwner::new(0);
+            let mut publisher = owner.publisher();
+            let result = publisher.publish_frame(&mut |buf| {
+                buf[..frame.len()].copy_from_slice(&frame);
+                Some(frame.len())
+            });
+
+            assert_eq!(result, TxFrameEmit::Published);
+            let ring = packet_lane_tx_ring_header(meta);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 1);
+            let desc = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 0)) };
+            assert_eq!(desc.len, frame.len() as u16);
+            assert_eq!(desc.queue_id, 0);
+            assert_eq!(desc.flow_hash_hint(), Some(expected_hash));
+            assert_eq!(desc.dst_ipv4_hint(), Some(0x0a00_0002));
+        });
+    }
+
+    #[test]
+    fn packet_tx_publisher_skips_tcp_flow_hash_hint_for_single_lane() {
+        with_packet_test_region(1, || {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            unsafe {
+                ptr::write_volatile(
+                    packet_lane_tx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+            }
+            let frame = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+
+            let owner = PacketTxLaneOwner::new(0);
+            let mut publisher = owner.publisher();
+            let result = publisher.publish_frame(&mut |buf| {
+                buf[..frame.len()].copy_from_slice(&frame);
+                Some(frame.len())
+            });
+
+            assert_eq!(result, TxFrameEmit::Published);
+            let desc = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 0)) };
+            assert_eq!(desc.flow_hash_hint(), None);
+            assert_eq!(desc.dst_ipv4_hint(), Some(0x0a00_0002));
+        });
+    }
+
+    #[test]
+    fn packet_tx_publisher_retains_slot_until_tcp_ack_release() {
+        with_packet_test_region(1, || {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            unsafe {
+                ptr::write_volatile(
+                    packet_lane_tx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+            }
+            let frame = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+            let payload_offset = frame.len().saturating_sub(8);
+
+            let owner = PacketTxLaneOwner::new(0);
+            let mut publisher = owner.publisher();
+            let slot = publisher
+                .publish_retained_frame(&mut |buf| {
+                    buf[..frame.len()].copy_from_slice(&frame);
+                    Some((frame.len(), payload_offset, frame.len() - payload_offset))
+                })
+                .expect("retained publish succeeds");
+
+            assert_eq!(slot.lane_id, 0);
+            assert!(slot.slot >= meta.ring_len);
+            assert!(slot.slot < meta.tx_packet_slots);
+            assert_eq!(slot.buf_idx, meta.tx_packet_base_idx + slot.slot);
+            assert!(packet_tx_slot_retained(0, slot.slot));
+            let ring = packet_lane_tx_ring_header(meta);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 1);
+            let desc = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 0)) };
+            assert_eq!(desc.buf_idx, slot.buf_idx);
+            assert_eq!(desc.len, frame.len() as u16);
+
+            unsafe {
+                ptr::write_volatile(&mut (*ring).tail, 1);
+            }
+            let normal = publisher.publish_frame(&mut |buf| {
+                buf[..frame.len()].copy_from_slice(&frame);
+                Some(frame.len())
+            });
+            assert_eq!(normal, TxFrameEmit::Published);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 2);
+            let normal_desc =
+                unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 1)) };
+            assert_eq!(normal_desc.buf_idx, meta.tx_packet_base_idx + 1);
+
+            assert!(release_packet_tx_retained_slot(0, slot.slot));
+            assert!(!packet_tx_slot_retained(0, slot.slot));
+            assert!(!release_packet_tx_retained_slot(0, slot.slot));
+        });
+    }
+
+    #[test]
+    fn packet_tx_host_released_frame_uses_retained_slot_until_host_release() {
+        with_packet_test_region(1, || {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            unsafe {
+                ptr::write_volatile(
+                    packet_lane_tx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+            }
+            let frame = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+
+            let owner = PacketTxLaneOwner::new(0);
+            let mut publisher = owner.publisher();
+            let result = publisher.publish_host_released_frame(&mut |buf| {
+                buf[..frame.len()].copy_from_slice(&frame);
+                Some(frame.len())
+            });
+
+            assert_eq!(result, TxFrameEmit::Published);
+            let ring = packet_lane_tx_ring_header(meta);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 1);
+            let desc = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 0)) };
+            assert!(desc.tx_host_release_hint());
+            assert!(desc.buf_idx >= meta.tx_packet_base_idx + meta.ring_len);
+            let slot = desc.buf_idx - meta.tx_packet_base_idx;
+            assert!(packet_tx_slot_retained(0, slot));
+
+            let (word, mask) = packet_tx_retained_word_and_mask(slot).expect("release word");
+            unsafe {
+                let bitmap = packet_lane_tx_release_bitmap(meta);
+                let word_ptr = core::ptr::addr_of!((*bitmap).words[word]) as *const AtomicU64;
+                (*word_ptr).fetch_or(mask, Ordering::Release);
+            }
+            drain_packet_tx_retained_releases_for_lane(0, meta);
+            assert!(!packet_tx_slot_retained(0, slot));
+        });
+    }
+
+    #[test]
+    fn packet_tx_host_released_batch_publishes_once_at_finish() {
+        with_packet_test_region(1, || {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            unsafe {
+                ptr::write_volatile(
+                    packet_lane_tx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+                ptr::write_volatile(tx_activity_ptr(), NetPacketTxActivity::new());
+            }
+            let frame_a = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+            let frame_b = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
+
+            let owner = PacketTxLaneOwner::new(0);
+            let mut publisher = owner.publisher();
+            assert!(publisher.begin_prepared_retained_commit_batch());
+            assert_eq!(
+                publisher.publish_host_released_frame(&mut |buf| {
+                    buf[..frame_a.len()].copy_from_slice(&frame_a);
+                    Some(frame_a.len())
+                }),
+                TxFrameEmit::Published
+            );
+            assert_eq!(
+                publisher.publish_host_released_frame(&mut |buf| {
+                    buf[..frame_b.len()].copy_from_slice(&frame_b);
+                    Some(frame_b.len())
+                }),
+                TxFrameEmit::Published
+            );
+
+            let ring = packet_lane_tx_ring_header(meta);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 0);
+            let activity_before = unsafe { ptr::read_volatile(tx_activity_ptr()) };
+            assert_eq!(activity_before.lane_mask, 0);
+            assert_eq!(activity_before.set_count, 0);
+
+            publisher.finish_prepared_retained_commit_batch();
+
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 2);
+            let desc_a = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 0)) };
+            let desc_b = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 1)) };
+            assert!(desc_a.tx_host_release_hint());
+            assert!(desc_b.tx_host_release_hint());
+            assert!(desc_a.buf_idx >= meta.tx_packet_base_idx + meta.ring_len);
+            assert!(desc_b.buf_idx >= meta.tx_packet_base_idx + meta.ring_len);
+            let activity_after = unsafe { ptr::read_volatile(tx_activity_ptr()) };
+            assert_eq!(activity_after.lane_mask & 1, 1);
+            assert_eq!(activity_after.set_count, 1);
+
+            assert!(release_packet_tx_retained_slot(
+                0,
+                desc_a.buf_idx - meta.tx_packet_base_idx
+            ));
+            assert!(release_packet_tx_retained_slot(
+                0,
+                desc_b.buf_idx - meta.tx_packet_base_idx
+            ));
+        });
+    }
+
+    #[test]
+    fn packet_tx_prepared_retained_batch_publishes_once_at_finish() {
+        with_packet_test_region(1, || {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            unsafe {
+                ptr::write_volatile(
+                    packet_lane_tx_ring_header(meta),
+                    NetQueueHeader::new(meta.ring_len),
+                );
+                ptr::write_volatile(tx_activity_ptr(), NetPacketTxActivity::new());
+            }
+            let frame_a = tcp_ipv4_data_test_frame(1, 1, 0x18, b"alpha");
+            let frame_b = tcp_ipv4_data_test_frame(6, 1, 0x18, b"bravo");
+
+            let owner = PacketTxLaneOwner::new(0);
+            let mut publisher = owner.publisher();
+            let prepared_a = publisher
+                .prepare_retained_frame(&mut |buf| {
+                    buf[..frame_a.len()].copy_from_slice(&frame_a);
+                    Some((frame_a.len(), frame_a.len() - 5, 5))
+                })
+                .expect("first prepared frame");
+            let prepared_b = publisher
+                .prepare_retained_frame(&mut |buf| {
+                    buf[..frame_b.len()].copy_from_slice(&frame_b);
+                    Some((frame_b.len(), frame_b.len() - 5, 5))
+                })
+                .expect("second prepared frame");
+
+            assert!(publisher.begin_prepared_retained_commit_batch());
+            let slot_a = publisher
+                .commit_prepared_retained_frame(prepared_a, &mut |_slot| true)
+                .expect("first commit");
+            let slot_b = publisher
+                .commit_prepared_retained_frame(prepared_b, &mut |_slot| true)
+                .expect("second commit");
+
+            let ring = packet_lane_tx_ring_header(meta);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 0);
+            let activity_before = unsafe { ptr::read_volatile(tx_activity_ptr()) };
+            assert_eq!(activity_before.lane_mask, 0);
+            assert_eq!(activity_before.set_count, 0);
+
+            publisher.finish_prepared_retained_commit_batch();
+
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 2);
+            let desc_a = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 0)) };
+            let desc_b = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 1)) };
+            assert_eq!(desc_a.buf_idx, slot_a.buf_idx);
+            assert_eq!(desc_a.len, frame_a.len() as u16);
+            assert_eq!(desc_b.buf_idx, slot_b.buf_idx);
+            assert_eq!(desc_b.len, frame_b.len() as u16);
+            let activity_after = unsafe { ptr::read_volatile(tx_activity_ptr()) };
+            assert_eq!(activity_after.lane_mask & 1, 1);
+            assert_eq!(activity_after.set_count, 1);
+
+            assert!(release_packet_tx_retained_slot(0, slot_a.slot));
+            assert!(release_packet_tx_retained_slot(0, slot_b.slot));
+        });
+    }
+
     #[test]
     fn packet_rx_owner_copies_frame_and_advances_tail_once() {
         with_packet_test_region(1, || {
+            let _profile_guard = PacketProfileGuard::enabled();
             let meta = packet_lane_meta(0).expect("lane metadata");
             let ring = packet_lane_rx_ring_header(meta);
             let payload = [0xde, 0xad, 0xbe, 0xef, 0x42];
 
             unsafe {
+                ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
                 ptr::copy_nonoverlapping(
                     payload.as_ptr(),
                     packet_buf_ptr(meta.rx_packet_base_idx),
@@ -4837,6 +6625,7 @@ mod tests {
                     NetPacketDesc {
                         buf_idx: meta.rx_packet_base_idx,
                         len: payload.len() as u16,
+                        flags: hyperflux_common::NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY,
                         queue_id: 0,
                         ..NetPacketDesc::empty()
                     },
@@ -4849,6 +6638,14 @@ mod tests {
             let held = owner.try_begin_consume().expect("first consumer owns lane");
             assert!(matches!(owner.try_pop_frame(), PacketRxPoll::Busy));
             assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 0);
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_frames) },
+                0
+            );
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_bytes) },
+                0
+            );
             drop(held);
 
             let frame = match owner.try_pop_frame() {
@@ -4858,7 +6655,26 @@ mod tests {
                 PacketRxPoll::ConsumedInvalid => panic!("unexpected invalid descriptor"),
             };
             assert_eq!(frame.data.as_slice(), &payload);
+            assert_eq!(
+                frame.flags,
+                hyperflux_common::NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY
+            );
             assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 1);
+            if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                let release_bitmap = packet_lane_rx_release_bitmap(meta);
+                assert_eq!(
+                    unsafe { ptr::read_volatile(&(*release_bitmap).words[0]) } & 1,
+                    1
+                );
+            }
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_frames) },
+                1
+            );
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_bytes) },
+                payload.len() as u64
+            );
 
             unsafe {
                 ptr::write_bytes(packet_buf_ptr(meta.rx_packet_base_idx), 0xaa, payload.len());
@@ -4870,6 +6686,255 @@ mod tests {
             );
             assert!(matches!(owner.try_pop_frame(), PacketRxPoll::Empty));
             assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 1);
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_frames) },
+                1
+            );
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_bytes) },
+                payload.len() as u64
+            );
+        });
+    }
+
+    #[test]
+    fn packet_rx_owner_direct_consume_borrows_slot_and_advances_tail_once() {
+        with_packet_test_region(1, || {
+            let _profile_guard = PacketProfileGuard::enabled();
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            let ring = packet_lane_rx_ring_header(meta);
+            let payload = [0x10, 0x20, 0x30, 0x40, 0x50];
+
+            unsafe {
+                ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
+                ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    packet_buf_ptr(meta.rx_packet_base_idx),
+                    payload.len(),
+                );
+                ptr::write_volatile(
+                    packet_lane_rx_packet_desc_slot(meta, 0),
+                    NetPacketDesc {
+                        buf_idx: meta.rx_packet_base_idx,
+                        len: payload.len() as u16,
+                        flags: hyperflux_common::NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY,
+                        queue_id: 0,
+                        ..NetPacketDesc::empty()
+                    },
+                );
+                ptr::write_volatile(&mut (*ring).head, 1);
+                ptr::write_volatile(&mut (*ring).tail, 0);
+            }
+
+            let owner = PacketRxLaneOwner::new(0);
+            let held = owner.try_begin_consume().expect("first consumer owns lane");
+            assert!(matches!(
+                owner.try_consume_frame(|_| ((), false)),
+                PacketRxConsumeResult::Busy
+            ));
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 0);
+            drop(held);
+
+            let mut observed = [0u8; 5];
+            let result = owner.try_consume_frame(|frame| {
+                observed.copy_from_slice(frame.data);
+                assert_eq!(
+                    frame.flags,
+                    hyperflux_common::NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY
+                );
+                (frame.data.len(), false)
+            });
+            match result {
+                PacketRxConsumeResult::Frame(len) => assert_eq!(len, payload.len()),
+                PacketRxConsumeResult::Empty => panic!("expected RX frame"),
+                PacketRxConsumeResult::Busy => panic!("unexpected owner contention"),
+                PacketRxConsumeResult::ConsumedInvalid => panic!("unexpected invalid descriptor"),
+            }
+            assert_eq!(observed, payload);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 1);
+            if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                let release_bitmap = packet_lane_rx_release_bitmap(meta);
+                assert_eq!(
+                    unsafe { ptr::read_volatile(&(*release_bitmap).words[0]) } & 1,
+                    1
+                );
+            }
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_frames_consumed) },
+                1
+            );
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_frames) },
+                0
+            );
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_bytes) },
+                0
+            );
+            assert!(matches!(
+                owner.try_consume_frame(|_| ((), false)),
+                PacketRxConsumeResult::Empty
+            ));
+        });
+    }
+
+    #[test]
+    fn packet_rx_owner_direct_consume_invalid_desc_advances_tail_without_callback() {
+        with_packet_test_region(1, || {
+            let _profile_guard = PacketProfileGuard::enabled();
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            let ring = packet_lane_rx_ring_header(meta);
+            let mut callback_called = false;
+
+            unsafe {
+                ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
+                ptr::write_volatile(
+                    packet_lane_rx_packet_desc_slot(meta, 0),
+                    NetPacketDesc {
+                        buf_idx: meta.rx_packet_base_idx + meta.rx_packet_slots,
+                        len: 4,
+                        queue_id: 0,
+                        ..NetPacketDesc::empty()
+                    },
+                );
+                ptr::write_volatile(&mut (*ring).head, 1);
+                ptr::write_volatile(&mut (*ring).tail, 0);
+            }
+
+            let owner = PacketRxLaneOwner::new(0);
+            let result = owner.try_consume_frame(|_| {
+                callback_called = true;
+                ((), false)
+            });
+            assert!(matches!(result, PacketRxConsumeResult::ConsumedInvalid));
+            assert!(!callback_called);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 1);
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_token_invalid_desc) },
+                1
+            );
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).rx_slot_copied_frames) },
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn packet_tcp_direct_rx_packet_buf_release_is_immediate_by_default() {
+        with_packet_test_region(1, || {
+            let _profile_guard = PacketProfileGuard::enabled();
+            unsafe {
+                ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
+            }
+            let meta = packet_lane_meta(0).expect("lane metadata");
+            let local_ip = u32::from_be_bytes([10, 0, 0, 2]);
+            let stack = FluxTcpStack::new(StackConfig {
+                mac: [0x02, 0, 0, 0, 0, 2],
+                ipv4: local_ip,
+                netmask: 0xffff_ff00,
+                gateway: 0,
+                mtu: 1500,
+                packet_buf_size: packet_buf_size_from_header(),
+                shard_id: 0,
+            });
+
+            let listener = stack.listen(80, 1).expect("listen");
+            let client_isn = 1000u32;
+            let server_isn = 0x8000_0000u32 ^ local_ip;
+            let syn = tcp_ipv4_data_test_frame(client_isn, 0, 0x02, &[]);
+            assert!(stack.process_frame(&syn, 10));
+            let ack = tcp_ipv4_data_test_frame(client_isn + 1, server_isn + 1, 0x10, &[]);
+            assert!(stack.process_frame(&ack, 20));
+            let conn = stack
+                .try_accept(listener)
+                .expect("accept result")
+                .expect("accepted conn");
+
+            let payload = vec![0x5au8; 384];
+            let data = tcp_ipv4_data_test_frame(client_isn + 1, server_isn + 1, 0x10, &payload);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    packet_buf_ptr(meta.rx_packet_base_idx),
+                    data.len(),
+                );
+                ptr::write_volatile(
+                    packet_lane_rx_packet_desc_slot(meta, 0),
+                    NetPacketDesc {
+                        buf_idx: meta.rx_packet_base_idx,
+                        len: data.len() as u16,
+                        queue_id: 0,
+                        ..NetPacketDesc::empty()
+                    },
+                );
+                ptr::write_volatile(&mut (*packet_lane_rx_ring_header(meta)).head, 1);
+                ptr::write_volatile(&mut (*packet_lane_rx_ring_header(meta)).tail, 0);
+            }
+            let owner = PacketRxLaneOwner::new(0);
+            let result = owner.try_consume_frame(|frame| {
+                let (made_progress, tcp_progress, retained) = stack
+                    .process_frame_progress_with_rx_flags_and_packet_buf(
+                        frame.data,
+                        frame.flags,
+                        frame.packet_buf,
+                        30,
+                    );
+                ((made_progress, tcp_progress, retained), retained)
+            });
+            let (made_progress, tcp_progress, retained) = match result {
+                PacketRxConsumeResult::Frame(result) => result,
+                PacketRxConsumeResult::Empty => panic!("expected RX frame"),
+                PacketRxConsumeResult::Busy => panic!("unexpected owner contention"),
+                PacketRxConsumeResult::ConsumedInvalid => panic!("unexpected invalid descriptor"),
+            };
+
+            assert!(made_progress);
+            assert!(tcp_progress.has_readiness());
+            if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                assert!(retained);
+                assert_eq!(
+                    unsafe {
+                        ptr::read_volatile(&(*device_profile_ptr()).tcp_rx_payload_copied_bytes)
+                    },
+                    0
+                );
+            } else {
+                assert!(!retained);
+                assert_eq!(
+                    unsafe {
+                        ptr::read_volatile(&(*device_profile_ptr()).tcp_rx_payload_copied_bytes)
+                    },
+                    payload.len() as u64
+                );
+            }
+
+            let mut observed = vec![0u8; payload.len()];
+            assert_eq!(
+                stack.try_recv(conn, &mut observed[..64], 40).unwrap(),
+                Some(64)
+            );
+            assert_eq!(
+                stack.try_recv(conn, &mut observed[64..], 50).unwrap(),
+                Some(payload.len() - 64)
+            );
+            assert_eq!(observed, payload);
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*packet_lane_rx_ring_header(meta)).tail) },
+                1,
+                "direct RX parsing releases the descriptor when the callback returns"
+            );
+            if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
+                let release_bitmap = packet_lane_rx_release_bitmap(meta);
+                assert_eq!(
+                    unsafe { ptr::read_volatile(&(*release_bitmap).words[0]) } & 1,
+                    1
+                );
+            }
+            assert_eq!(
+                unsafe { ptr::read_volatile(&(*device_profile_ptr()).tcp_app_rx_copied_bytes) },
+                payload.len() as u64
+            );
         });
     }
 }

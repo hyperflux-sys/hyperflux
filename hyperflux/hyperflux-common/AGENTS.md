@@ -169,22 +169,24 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 **Memory layout** (within the dynamic net tail):
 - `NetRegionHeader` at offset `0x0000`
 - `NetDeviceConfig` / `NetDeviceStatus` for mode, static IPv4/MAC/MTU, and packet counters
-- `NetWakeInterest` and `NetDeviceProfile` for Packet wait interest and opt-in guest progress profiling
+- `NetWakeInterest`, `NetPacketTxActivity`, and `NetDeviceProfile` for Packet wait interest, default TX active-lane hints, and opt-in guest progress profiling
 - command ring (`NetQueueHeader` + `NetCommand[64]`)
 - completion ring (`NetQueueHeader` + `NetCompletion[64]`)
 - Legacy TX/RX queues (`NetQueueHeader` + `NetDesc[256]`)
 - `NetConnEntry[256]` host-owned connection table
-- Packet lane table (`NetPacketLane[64]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[128]` each)
+- Packet lane table (`NetPacketLane[64]`) plus per-lane TX/RX descriptor rings (`NetPacketDesc[128]` each). When `NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE=true`, each lane also publishes a cache-line RX release bitmap used to return retained Packet RX buffers to the host pool. Lanes with retained TX slots also expose a host-published retained-TX release bitmap used for control frames whose descriptor carries `NET_PACKET_HINT_TX_HOST_RELEASE`.
 - packet arena with per-VM `packet_buf_size` slots. Normal MTU uses `NET_PACKET_BUF_SIZE = 2048`; jumbo MTUs derive an aligned slot size from `NetDeviceConfig.mtu`, capped by `NET_PACKET_MAX_MTU = 9216`. The arena is sized from active Packet lane count and slot size, then rounded to a 2MB boundary.
 
 **Constants:**
-- `NET_ABI_VERSION = 11`
+- `NET_ABI_VERSION = 27`
 - `NET_REGION_MAX_SIZE = 34MB` for the legacy/default 64-lane normal-MTU fallback
 - `NET_REGION_MIN_SIZE = 2MB` for small lane counts
 - `net_region_size_for_lanes(lanes)` computes the normal-MTU dynamic tail size
 - `net_region_size_for_lanes_and_buf_size(lanes, packet_buf_size)` computes the jumbo-aware tail size
 - `NET_PACKET_MAX_LANES = 64`
 - `NET_PACKET_LANE_RING_LEN = 128`
+- `NET_PACKET_LANE_RING_BITMAP_WORDS` - 64-bit word count for per-lane ring-sized bitmaps such as RX releases
+- `NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS` - 64-bit word count for the full per-lane TX slot space, including the extra retained-TX payload pool when enabled by the lane-count layout
 - `NET_PACKET_MAX_MTU = 9216`
 - `NET_DESC_RING_LEN = 256`
 - `NET_CTRL_RING_LEN = 64`
@@ -194,15 +196,29 @@ Shared types for the queue-group networking ABI between FluxOS (guest) and the h
 
 **Structs:**
 - `NetRegionHeader` - ABI/version/offset metadata for the whole net region
-- `NetPacketLane` - per-lane Packet queue metadata seeded by the VMM and validated by FluxOS
-- `NetDeviceConfig` / `NetDeviceStatus` - packet-device config, ring counters, and Packet TX doorbell/suppression counters
+- `NetPacketLane` - per-lane Packet queue metadata seeded by the VMM and validated by FluxOS, including RX descriptor offsets, RX buffer release-bitmap offsets for decoupled RX buffer lifetime, and retained-TX release-bitmap offsets when the lane layout has extra retained TX slots
+- `NetPacketRxReleaseBitmap` - per-lane guest-published release bits. FluxOS sets a bit when it is done retaining an RX Packet buffer; the VMM atomically drains the bitmap and validates each bit against host-owned in-use state before returning the buffer to the free pool.
+- `NetPacketTxReleaseBitmap` - per-lane host-published release bits for retained TX slots that were used by host-released control frames. FluxOS keeps the sending VM's retained-slot ownership bit set until it consumes the matching host release bit.
+- `NetDeviceConfig` / `NetDeviceStatus` - packet-device config, ring counters, Packet TX doorbell/suppression counters, and Packet RX buffer release/free-pool counters
 - `NetWakeInterest` - guest-owned Packet RX/TX waiter interest used to gate active polling and wake suppression
-- `NetDeviceProfile` - guest-owned, opt-in diagnostic counters for Packet poll cadence, active-poll budget hits, RX/TX token activity, per-lane ring high-water marks, direct RX consumption, and fallback guest RX dispatcher activity
+- `NetPacketTxActivity` - guest-published advisory Packet TX active-lane mask. FluxOS sets a lane bit after publishing TX descriptors; Fluxion uses it as the default compact polling hint, must still validate descriptors, and clears bits only after the lane is empty. `FLUXION_PACKET_TX_ACTIVE_HINTS=0` disables use of the hint for A/B runs.
+- `NetDeviceProfile` - guest-owned, opt-in diagnostic counters for Packet poll cadence, active-poll budget hits, RX/TX token activity, TX publish-permit/source-batch shape, TX active-lane marking, queued TX flush shape, per-lane ring high-water marks, direct RX consumption, fallback guest RX dispatcher activity, Packet/TCP copy counters including socket receive copies into the app buffer and TCP TX final-frame render copies, host-local checksum-unnecessary skips, TCP mbuf-pool reuse, TCP queue high-water marks, TCP ACK/control reason attribution, and default-off Packet runtime-yield checkpoint classification counters
+- `NetPacketDesc` - Packet TX/RX descriptor (`buf_idx`, `len`, `queue_id`) with advisory flow-hash and destination-IPv4 hint fields; descriptor size remains pinned to the legacy `NetDesc` slot size. The destination hint reuses the dormant lane-hint/reserved bytes under `NET_PACKET_HINT_DST_IPV4_VALID`; Fluxion must validate IP-to-VM and destination MAC before using it.
 - `NetQueueHeader` - generic ring header (`head`, `tail`, `size`, `flags`)
 - `NetCommand` - guest→host cold-path commands (`Connect`, `Bind`, `Listen`, `Accept`, `Close`, `Shutdown`)
 - `NetCompletion` - host→guest replies keyed by `seq`
 - `NetDesc` - TX/RX descriptor (`conn_id`, `buf_idx`, `len`, `flags`, `seq`)
 - `NetConnEntry` - host-owned connection/listener state shared for observability and future expansion
+
+**Packet RX ownership:**
+- Current Packet RX uses decoupled descriptor and buffer lifetime. Advancing the RX descriptor tail means only "descriptor consumed"; it does not by itself make the backing Packet buffer reusable.
+- The host chooses RX buffers from a per-lane free pool, marks them in use, and reclaims them only after FluxOS publishes the matching release bit in `NetPacketRxReleaseBitmap`. Invalid, stale, or duplicate releases fail closed and are counted.
+- FluxOS can retain target-VM Packet RX buffers as TCP receive storage (`RxPayload::PacketBuf`) until app receive consumes the chunk. This is the VM-safe Caladan-aligned ownership path: the host still performs the same isolation-boundary copy into the receiver VM's Packet arena, and guests never receive routing authority or pointers into another VM.
+- If `NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE` is compiled false for a diagnostic build, Packet RX falls back to descriptor-tail lifetime with ring-indexed buffers.
+
+**Packet TX ownership:**
+- TCP data can use retained TX slots whose payload lifetime is released by FluxOS when TCP ACK state no longer needs the payload. TCP control/ARP frames can use retained TX slots with `NET_PACKET_HINT_TX_HOST_RELEASE`; the VMM validates the retained source buffer, advances the source descriptor tail early, and publishes the retained-slot release bit only after the synchronous host handoff callback returns.
+- Host-release retained TX is a VM-private Packet object/completion path. It does not grant routing authority, NIC queue ownership, cross-VM shared buffers, or directpath semantics.
 
 **Flags:**
 - `PKT_FLAG_FIN`, `PKT_FLAG_RST`

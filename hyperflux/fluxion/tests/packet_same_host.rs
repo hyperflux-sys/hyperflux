@@ -82,12 +82,22 @@ fn try_create_packet_vm_with_cores(
     mac: [u8; 6],
     max_cores: usize,
 ) -> ApiResponse {
+    try_create_packet_vm_with_policy(daemon, ip, mac, max_cores, 0)
+}
+
+fn try_create_packet_vm_with_policy(
+    daemon: &FluxionDaemonHandle,
+    ip: u32,
+    mac: [u8; 6],
+    max_cores: usize,
+    spinning_vcpus: usize,
+) -> ApiResponse {
     daemon.send_cmd(&ApiCommand::Create {
         max_cores,
         memory_mb: 64,
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
-        spinning_vcpus: 0,
+        spinning_vcpus,
         allowed_cores: None,
         net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
     })
@@ -119,6 +129,26 @@ fn create_packet_vm_with_cores(
 
 fn create_packet_vm(daemon: &FluxionDaemonHandle, ip: u32, mac: [u8; 6]) -> usize {
     create_packet_vm_with_cores(daemon, ip, mac, 1)
+}
+
+fn create_spinning_packet_vm_with_cores(
+    daemon: &FluxionDaemonHandle,
+    ip: u32,
+    mac: [u8; 6],
+    max_cores: usize,
+) -> usize {
+    let response = try_create_packet_vm_with_policy(daemon, ip, mac, max_cores, max_cores);
+    assert!(
+        response.success,
+        "create spinning packet VM failed: {:?}",
+        response.message
+    );
+    response
+        .data
+        .as_ref()
+        .and_then(|data| data.get("vm_id"))
+        .and_then(serde_json::Value::as_u64)
+        .expect("create response vm_id") as usize
 }
 
 fn boot_vm_with_env(
@@ -326,7 +356,11 @@ fn ensure_zero_core_listener(daemon: &FluxionDaemonHandle, vm_id: usize) {
     );
 }
 
-fn assert_stress_stats(daemon: &FluxionDaemonHandle, wake_callbacks_before: u64) {
+fn assert_stress_stats(
+    daemon: &FluxionDaemonHandle,
+    wake_callbacks_before: u64,
+    require_wake_callback: bool,
+) {
     let stats = packet_stats(daemon);
     assert!(
         packet_stat(&stats, "vm_tx_bytes") >= STRESS_PAYLOAD_FLOOR,
@@ -340,10 +374,17 @@ fn assert_stress_stats(daemon: &FluxionDaemonHandle, wake_callbacks_before: u64)
         packet_stat(&stats, "local_switch_bytes") >= STRESS_PAYLOAD_FLOOR,
         "local switch byte counter too small: {stats:#}"
     );
-    assert!(
-        packet_stat(&stats, "wake_callbacks") > wake_callbacks_before,
-        "Packet RX should have invoked at least one VM wake callback: {stats:#}"
-    );
+    if require_wake_callback {
+        assert!(
+            packet_stat(&stats, "wake_callbacks") > wake_callbacks_before,
+            "Packet RX should have invoked at least one VM wake callback: {stats:#}"
+        );
+    } else {
+        assert!(
+            packet_stat(&stats, "lane_progress_requests") > 0,
+            "spinning Packet RX should publish lane progress without requiring zero-core wake callbacks: {stats:#}"
+        );
+    }
     assert!(
         packet_stat(&stats, "lane_progress_tx_space_requests") > 0
             || packet_stat(&stats, "tx_space_wake_callbacks") > 0,
@@ -389,7 +430,7 @@ fn run_stress_pair(daemon: &FluxionDaemonHandle, require_zero_core_listener: boo
         Duration::from_secs(60),
     );
 
-    assert_stress_stats(daemon, wake_callbacks_before);
+    assert_stress_stats(daemon, wake_callbacks_before, true);
     destroy_vm(daemon, client_vm);
     destroy_vm(daemon, server_vm);
 }
@@ -411,7 +452,7 @@ fn packet_same_host_sharded_stress_guest_to_guest() {
         return;
     };
 
-    let server_vm = create_packet_vm_with_cores(
+    let server_vm = create_spinning_packet_vm_with_cores(
         &daemon,
         STRESS_SERVER_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x06],
@@ -431,7 +472,7 @@ fn packet_same_host_sharded_stress_guest_to_guest() {
     );
 
     let wake_callbacks_before = packet_stat(&packet_stats(&daemon), "wake_callbacks");
-    let client_vm = create_packet_vm_with_cores(
+    let client_vm = create_spinning_packet_vm_with_cores(
         &daemon,
         STRESS_CLIENT_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x07],
@@ -456,7 +497,7 @@ fn packet_same_host_sharded_stress_guest_to_guest() {
         Duration::from_secs(60),
     );
 
-    assert_stress_stats(&daemon, wake_callbacks_before);
+    assert_stress_stats(&daemon, wake_callbacks_before, false);
     let info = info_json(&daemon);
     assert_eq!(
         packet_profile_stat(&info, "rx_dispatch_drops"),

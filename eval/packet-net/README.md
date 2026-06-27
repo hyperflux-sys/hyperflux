@@ -50,6 +50,12 @@ Just targets) write child `repeat-XX/` runs plus `repeat-summary.json` and
 latency, PacketService counters, active-vCPU wake suppression, zero-core wake
 demand, and DPDK burst counters.
 
+Throughput chunks default to Caladan's `TCP_WIN` (`0x1ffff` bytes) and are capped
+there so the standard same-host comparison exercises Caladan-sized TCP
+window-budget sends. The guest peers keep RTT payloads on the old 16 KiB
+stack-buffer path, and callers can still pass `--chunk-size 16384` when they
+intentionally want the legacy chunk-shape diagnostic.
+
 Summaries include a compact `bottleneck_verdict`:
 
 - `clean`: Packet guardrails were clean; use the workload gate to decide whether
@@ -75,19 +81,56 @@ just bench-packet-multiflow-matrix
 just test-packet-multiflow-matrix
 ```
 
-`bench-packet-multiflow-profile-repeat` runs one selected vCPU/flow shape.
-`bench-packet-multiflow-matrix` runs a bounded matrix such as
+`bench-packet-multiflow-profile-repeat` runs one selected vCPU/flow shape with
+the same Caladan-window chunk and LC scheduler surface as the matrix wrapper.
+`bench-packet-multiflow-matrix` runs a bounded production-mode matrix such as
 `1x1,2x2,4x4`, parses each `repeat-summary.json`, and writes
-`matrix-summary.json` / `matrix-summary.md`. The matrix fails on Packet drops,
-queued RX-dispatch fallback, excessive TX-ring-full p50/max, high throughput
-coefficient of variation, or severe non-monotonic scaling.
-`test-packet-multiflow-matrix` is the faster smoke version for regression runs.
+`matrix-summary.json` / `matrix-summary.md`, including whether guest Packet
+profiling was enabled. Production-mode matrices keep guest Packet profiling
+disabled so throughput is not distorted by diagnostic counter updates. The
+matrix fails on Packet drops, queued RX-dispatch fallback, excessive
+TX-ring-full p50/max, high throughput coefficient of variation, or severe
+non-monotonic scaling. `test-packet-multiflow-matrix` is the faster smoke
+version for regression runs and adds a conservative p50 throughput floor.
+
+The same-host matrix defaults to the settings of a Caladan LC runtime:
+`runtime_priority lc`, `runtime_guaranteed_kthreads=N`, and
+`runtime_spinning_kthreads=N`. Omitted `--packet-guaranteed-vcpus` and
+`--packet-spinning-vcpus` therefore both mean the current case's vCPU count.
+For zero-spin A/Bs or Caladan BE runs, set `--packet-priority`,
+`--packet-guaranteed-vcpus`, and `--packet-spinning-vcpus` explicitly, for
+example `--packet-priority best-effort --packet-guaranteed-vcpus 0
+--packet-spinning-vcpus 0` when matching BE configs with no guaranteed or
+spinning kthreads. `spinning_vcpus` is separate from Packet resident-hold or
+idle-poll windows.
+
+Packet same-host runs use Fluxion's Caladan-style TX active-lane hints by
+default, so the host drains only lanes that FluxOS marked after publishing TX
+descriptors. Set `FLUXION_PACKET_TX_ACTIVE_HINTS=0` only for A/B runs against
+the older full-lane-scan behavior.
 
 Pass `--profile` directly, or use the `*-profile-repeat` Just targets, to
 enable guest-side Packet progress counters. Profiling is opt-in because it
 updates shared-memory counters on hot smoltcp/RX/TX paths. Profile summaries
 include guest poll iterations, budget exhaustion, active-poll iterations,
 RX frames consumed, TX frames published, and TX-ring-full events.
+
+For intermittent same-host transfer stalls, enable guest benchmark progress
+tracing without enabling Packet profile counters:
+
+```bash
+HF_NET_BENCH_TRACE_PROGRESS=1 \
+HF_NET_BENCH_TRACE_EVERY=2097152 \
+python3 eval/packet-net/scripts/run-multiflow-matrix.py \
+  --repeat 3 --bulk-bytes 8388608 --cases 4x4 --skip-scale-check \
+  --out results/packet-net/$(date -u +%F)/diag-trace-4x4
+```
+
+The harness forwards `HF_NET_BENCH_TRACE_PROGRESS` and
+`HF_NET_BENCH_TRACE_EVERY` to `net_bench_client` and `net_bench_server`. The
+guest serial logs then show per-connection/session bulk start, upload/download
+phase transitions, and byte progress. Keep this off for production throughput
+gates because serial tracing perturbs timing.
 
 The live AF_PACKET path requires `/dev/kvm`, passwordless or cached `sudo`, and
 Fluxion built with the optional `dpdk-net` feature. By default the live helper
@@ -102,20 +145,24 @@ guest-to-host phases do not contend with Fluxion or VM vCPU cores; override with
 custom core partition.
 The live helper runs smoke by default; set `HF_PACKET_BENCH_SMOKE=0` when
 passing explicit benchmark sizes such as the throughput-repeat Just target.
-Use `bench-packet-live-profile-gate` for the full live AF_PACKET guardrail
-check, or `test-packet-live-gate` for the faster regression gate. These run the
-profiled split-throughput live benchmark and then validate `repeat-summary.json`
-with `eval/packet-net/scripts/check-packet-summary.py`. The gate fails on Packet
+Use `test-packet-live-gate` for the faster production-mode AF_PACKET regression
+gate, or `bench-packet-live-profile-gate` for the full diagnostic AF_PACKET
+guardrail check with guest profiling enabled. Both run split-throughput live
+benchmarks and then validate `repeat-summary.json` with
+`eval/packet-net/scripts/check-packet-summary.py`. The gate fails on Packet
 drops, direct-RX fallback (`guest_rx_dispatch_*`), DPDK partial/unsent TX,
-missing bottleneck verdicts, missing/zero throughput rows, or Packet VM snapshots
-that are missing explicit normal-MTU evidence or report jumbo enabled/effective
-MTU above 1500. The benchmark driver also rejects default gate runs unless
-Fluxion reports `mtu=max_mtu=1500` and exactly one RX/TX queue; `summary.json`
-records the same proof in `dpdk_backends`, and the gate requires it. The fast
-smoke gate requires zero guest TX-ring-full events. The full 64 MiB live profile gate
-allows bounded TX-ring backpressure (`p50 <= 64`, `max <= 128`) because the
-single-lane Packet ABI currently has a 64-slot guest TX ring; it still reports
-the `network-limited` verdict in the generated gate summary.
+missing bottleneck verdicts, `network-limited` or `host-limited` classifications,
+missing/zero throughput rows, p50 throughput below 125 MiB/s, or Packet VM
+snapshots that are missing explicit normal-MTU evidence or report jumbo
+enabled/effective MTU above 1500. The benchmark driver also rejects default gate
+runs unless Fluxion reports `mtu=max_mtu=1500` and exactly one RX/TX queue;
+`summary.json` records the same proof in `dpdk_backends`, and the gate requires
+it. The fast smoke gate keeps guest profiling off and requires zero guest
+TX-ring-full events. The full 64 MiB live profile gate allows bounded TX-ring
+backpressure (`p50 <= 64`, `max <= 128`) because the single-lane Packet ABI
+currently has a 64-slot guest TX ring and keeps its stricter 150 MiB/s
+diagnostic throughput floor; it still reports the `network-limited` verdict in
+the generated gate summary.
 
 Jumbo MTU is opt-in on the same host-side/copy-based DPDK path, not a direct
 path. Set both `HF_PACKET_DPDK_MTU` and `HF_PACKET_VM_MTU` to the requested
@@ -190,8 +237,10 @@ physical L2/VLAN wiring and `HF_PACKET_HOST_IFACE` before debugging Packet or
 FluxOS. Fluxion also reports DPDK ethdev hardware counters such as
 `eth_rx_missed`, `eth_rx_errors`, `eth_rx_nombuf`, and `eth_tx_errors`; the
 profile gate treats nonzero values as network-limited because they indicate
-PMD/NIC-level drops or errors rather than guest behavior. Use the mlx5 profile
-gate for repeatable Packet/DPDK guardrails:
+PMD/NIC-level drops or errors rather than guest behavior. Use
+`test-packet-mlx5-live-gate` for fast production-mode physical-NIC regression
+checks, or the mlx5 profile gate for repeatable diagnostic Packet/DPDK
+guardrails:
 
 ```bash
 HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \

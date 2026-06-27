@@ -288,15 +288,15 @@ bench-packet-profile-repeat repeat="5" bulk="67108864":
 
 # Run repeated multi-vCPU, multi-flow same-host Packet throughput with profiling enabled.
 bench-packet-multiflow-profile-repeat repeat="3" bulk="67108864" vcpus="4" connections="4":
-  {{ repo_root }}/eval/run.sh packet-net multiflow-profile-repeat packet-same-host -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384 --packet-vcpus {{ vcpus }} --multi-flow-connections {{ connections }} --skip-zero-core
+  {{ repo_root }}/eval/run.sh packet-net multiflow-profile-repeat packet-same-host -- cargo run --release --manifest-path eval/packet-net/Cargo.toml -- --mode packet-same-host --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 131071 --throughput-payload-mode pattern --packet-vcpus {{ vcpus }} --packet-guaranteed-vcpus {{ vcpus }} --packet-spinning-vcpus {{ vcpus }} --packet-priority latency-critical --multi-flow-connections {{ connections }} --skip-zero-core
 
 # Run a bounded multi-vCPU, multi-flow Packet matrix and fail on unstable/unsafe results.
 bench-packet-multiflow-matrix repeat="3" bulk="67108864" cases="1x1,2x2,4x4":
-  {{ repo_root }}/eval/run.sh packet-net multiflow-matrix packet-same-host -- python3 {{ repo_root }}/eval/packet-net/scripts/run-multiflow-matrix.py --repeat {{ repeat }} --bulk-bytes {{ bulk }} --cases {{ cases }}
+  {{ repo_root }}/eval/run.sh packet-net multiflow-matrix packet-same-host -- python3 {{ repo_root }}/eval/packet-net/scripts/run-multiflow-matrix.py --no-profile --repeat {{ repeat }} --bulk-bytes {{ bulk }} --cases {{ cases }}
 
 # Fast multi-flow Packet matrix for regression checks.
 test-packet-multiflow-matrix cases="2x2,4x4":
-  {{ repo_root }}/eval/run.sh packet-net multiflow-matrix-smoke packet-same-host -- python3 {{ repo_root }}/eval/packet-net/scripts/run-multiflow-matrix.py --repeat 2 --bulk-bytes 8388608 --cases {{ cases }} --max-cv 0.50 --skip-scale-check
+  {{ repo_root }}/eval/run.sh packet-net multiflow-matrix-smoke packet-same-host -- python3 {{ repo_root }}/eval/packet-net/scripts/run-multiflow-matrix.py --no-profile --repeat 2 --bulk-bytes 8388608 --cases {{ cases }} --max-cv 0.50 --min-throughput-mibps 250 --skip-scale-check
 
 # Run a privileged Packet networking benchmark against DPDK AF_PACKET.
 bench-packet-live:
@@ -336,7 +336,7 @@ bench-packet-mlx5-live-profile-gate repeat="3" bulk="67108864":
 test-packet-mlx5-live-gate repeat="2" bulk="8388608":
   #!/usr/bin/env bash
   set -euo pipefail
-  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke mlx5-pci -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-mlx5-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-dpdk-pci --require-bottleneck-verdict --require-normal-mtu'
+  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke mlx5-pci -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-mlx5-bench-live.sh --repeat {{ repeat }} --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-dpdk-pci --require-bottleneck-verdict --require-normal-mtu --forbid-classification host-limited --min-throughput-mibps 125'
 
 # Run and validate repeated AF_PACKET throughput against hard Packet guardrails.
 bench-packet-live-profile-gate repeat="3" bulk="67108864":
@@ -348,7 +348,7 @@ bench-packet-live-profile-gate repeat="3" bulk="67108864":
 test-packet-live-gate repeat="2" bulk="8388608":
   #!/usr/bin/env bash
   set -euo pipefail
-  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --profile --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict --require-normal-mtu'
+  {{ repo_root }}/eval/run.sh packet-net live-gate-smoke af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 {{ workspace_dir }}/scripts/run-packet-net-bench-live.sh --repeat {{ repeat }} --split-throughput --rtt-warmup 0 --rtt-iters 0 --payloads 8 --bulk-bytes {{ bulk }} --chunk-size 16384; python3 {{ repo_root }}/eval/packet-net/scripts/check-packet-summary.py "${EVAL_RUN_DIR}/repeat-summary.json" --mode packet-af-packet --require-bottleneck-verdict --require-normal-mtu --forbid-classification host-limited --min-throughput-mibps 125'
 
 # Run the workload-facing Pattern-C colocation scenario over Packet AF_PACKET.
 run-colocation-pattern-c:

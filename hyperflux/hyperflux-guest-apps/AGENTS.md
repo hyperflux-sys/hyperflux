@@ -10,6 +10,12 @@ The guest-app tree now has two lanes:
 - Stable app/workload examples should use the public `thread`, `sync`, `time`, `net`, and `hint` surfaces.
 - Probe / benchmark / allocator-sensitive examples may use `fluxos::experimental`.
 
+`net_bench_client` and `net_bench_server` keep RTT payload buffers capped at
+16 KiB on-stack, but throughput chunks are heap-backed and may be configured up
+to 128 KiB with `HF_NET_BENCH_CHUNK_SIZE` / `--chunk-size`. This lets same-host
+Packet runs exercise full TCP window-budget sends without changing TCP window
+or inflight constants.
+
 ## Structure
 
 ```

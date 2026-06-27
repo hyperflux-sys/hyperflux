@@ -1724,6 +1724,24 @@ impl Scheduler {
         }
     }
 
+    fn runtime_yield_requested_for_current_generation(&self) -> bool {
+        if !runtime_yield_generation_enabled() {
+            return false;
+        }
+        Self::runtime_yield_block().is_some_and(|block| {
+            block.yield_requested_for_generation(self.vcpu_id, self.runtime_yield_generation)
+        })
+    }
+
+    fn complete_runtime_yield_checkpoint(&mut self) -> bool {
+        if !self.runtime_yield_requested_for_current_generation() {
+            return false;
+        }
+        self.advance_runtime_yield_generation();
+        self.publish_runtime_yield_running_generation(read_tsc());
+        true
+    }
+
     fn metric_snapshot(&self, movable: &RunQueue, pinned: &RunQueue, now_tsc: u64) -> (u32, u64) {
         let depth = movable.len().saturating_add(pinned.len());
         if depth == 0 {
@@ -2222,6 +2240,19 @@ impl Scheduler {
         }
     }
 
+    fn defer_voluntary_yield_for_packet_work(&mut self) -> bool {
+        if !crate::net::packet_softirq_due_before_yield(self.vcpu_id) {
+            return false;
+        }
+        if crate::net::packet_softirq_schedule_if_pending(
+            crate::net::PacketSoftirqReason::BeforeYield,
+            self.vcpu_id,
+        ) {
+            return true;
+        }
+        crate::net::packet_softirq_due_before_yield(self.vcpu_id) || !self.check_idle()
+    }
+
     pub fn check_idle(&self) -> bool {
         self.movable_run_queue.lock().is_empty()
             && self.pinned_run_queue.lock().is_empty()
@@ -2231,8 +2262,15 @@ impl Scheduler {
     }
 
     pub fn voluntary_yield(&mut self) {
+        if self.defer_voluntary_yield_for_packet_work() {
+            return;
+        }
         if !self.try_release_resident_for_voluntary_yield() {
             core::hint::spin_loop();
+            return;
+        }
+        if self.defer_voluntary_yield_for_packet_work() {
+            self.mark_resident();
             return;
         }
         self.increment_yield_count();
@@ -3712,6 +3750,19 @@ pub fn yield_now() {
 pub fn yield_to_ready() {
     crate::interrupts::local_irq_disable();
     get_percpu().scheduler.yield_current_behind_ready();
+}
+
+pub(crate) fn runtime_yield_requested_for_current_generation() -> bool {
+    get_percpu()
+        .scheduler
+        .runtime_yield_requested_for_current_generation()
+}
+
+pub(crate) fn complete_runtime_yield_checkpoint() -> bool {
+    crate::percpu::preempt_disable();
+    let completed = get_percpu().scheduler.complete_runtime_yield_checkpoint();
+    crate::percpu::preempt_enable();
+    completed
 }
 
 pub(crate) fn park_current(timeout: Option<Duration>) -> bool {

@@ -6,9 +6,15 @@ use alloc::sync::Arc;
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use hyperflux_common::NET_PACKET_BUF_SIZE;
-use hyperflux_common::{NET_PACKET_MAX_BUF_SIZE, NetError};
+use hyperflux_common::{
+    NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY, NET_PACKET_FLAG_RX_TCP_CSUM_UNNECESSARY,
+    NET_PACKET_LANE_RING_LEN, NET_PACKET_MAX_BUF_SIZE, NET_PACKET_MAX_LANES,
+    NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE, NetError,
+};
 
 use crate::sync::SpinLock;
 
@@ -33,21 +39,41 @@ const TCP_ACK: u16 = 0x10;
 const TCP_MSS_OPTION_LEN: usize = 4;
 const TCP_WSCALE_OPTION_LEN: usize = 4;
 const TCP_MIN_MSS: usize = 88;
-const TCP_RECV_WINDOW: usize = 128 * 1024;
+const TCP_RECV_WINDOW: usize = 0x1ffff;
 const TCP_MAX_RX_QUEUED: usize = 256 * 1024;
-const TCP_MAX_TX_INFLIGHT: usize = 128 * 1024;
-const TCP_SEND_BATCH: usize = 32 * 1024;
+const TCP_MAX_TX_INFLIGHT: usize = TCP_RECV_WINDOW;
+const TCP_TX_EXCLUSIVE_PREPARE_BATCH: usize = 32;
 const TCP_ACK_DELAY_US: u64 = 10_000;
 const TCP_ZERO_WINDOW_PROBE_US: u64 = 300_000;
 const TCP_RETRANSMIT_US: u64 = 200_000;
 const TCP_TIME_WAIT_US: u64 = 2_000_000;
 const TCP_CLOSED_REAP_US: u64 = 250_000;
 const TCP_FAST_RETRANSMIT_THRESH: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RxChecksumState {
+    ip_unnecessary: bool,
+    tcp_unnecessary: bool,
+}
+
+impl RxChecksumState {
+    fn from_packet_flags(flags: u16) -> Self {
+        Self {
+            ip_unnecessary: flags & NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY != 0,
+            tcp_unnecessary: flags & NET_PACKET_FLAG_RX_TCP_CSUM_UNNECESSARY != 0,
+        }
+    }
+}
 const TCP_OOO_MAX_CHUNKS: usize = 2048;
 const TCP_RX_INLINE_CAP: usize = 256;
 const TCP_TX_INLINE_CAP: usize = 256;
 const TCP_MBUF_FREE_CAP: usize = 512;
+const TCP_RX_PACKETBUF_PAYLOAD_ENABLED: bool = NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE;
+const TCP_RX_PACKETBUF_RETAINED_LANE_LIMIT: usize = (NET_PACKET_LANE_RING_LEN as usize) / 2;
 const ARP_RETRY_US: u64 = 200_000;
+
+static TCP_RX_PACKETBUF_RETAINED_BY_LANE: [AtomicUsize; NET_PACKET_MAX_LANES as usize] =
+    [const { AtomicUsize::new(0) }; NET_PACKET_MAX_LANES as usize];
 
 #[derive(Clone, Copy)]
 pub(crate) struct StackConfig {
@@ -126,6 +152,12 @@ impl TcpProgress {
     pub(crate) fn has_readiness(&self) -> bool {
         self.rx_ready || self.tx_ready || self.connect_ready || self.closed || self.accept_ready
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PacketRxBuffer {
+    pub(crate) lane_id: usize,
+    pub(crate) buf_idx: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,13 +279,15 @@ struct RxChunk {
 
 #[derive(Debug)]
 struct Mbuf {
-    bytes: Box<[u8; NET_PACKET_MAX_BUF_SIZE]>,
+    bytes: Box<[u8]>,
 }
 
 impl Mbuf {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
+        let mut bytes = Vec::with_capacity(capacity);
+        bytes.resize(capacity, 0);
         Self {
-            bytes: Box::new([0u8; NET_PACKET_MAX_BUF_SIZE]),
+            bytes: bytes.into_boxed_slice(),
         }
     }
 }
@@ -278,6 +312,131 @@ impl MbufPayload {
 }
 
 #[derive(Debug)]
+struct PacketBufPayload {
+    lane_id: usize,
+    buf_idx: u32,
+    offset: usize,
+    len: usize,
+}
+
+impl PacketBufPayload {
+    fn try_retain(lane_id: usize) -> bool {
+        let Some(retained) = TCP_RX_PACKETBUF_RETAINED_BY_LANE.get(lane_id) else {
+            return false;
+        };
+        let mut current = retained.load(Ordering::Acquire);
+        loop {
+            if current >= TCP_RX_PACKETBUF_RETAINED_LANE_LIMIT {
+                return false;
+            }
+            match retained.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe {
+            core::slice::from_raw_parts(
+                super::packet_buf_ptr(self.buf_idx).add(self.offset),
+                self.len,
+            )
+        }
+    }
+
+    fn trim_front(&mut self, count: usize) {
+        let take = count.min(self.len);
+        self.offset += take;
+        self.len -= take;
+    }
+
+    fn release(self) {
+        let _ = super::release_packet_rx_buffer_for_lane(self.lane_id, self.buf_idx);
+        if let Some(retained) = TCP_RX_PACKETBUF_RETAINED_BY_LANE.get(self.lane_id) {
+            retained.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PacketTxPayloadSlot {
+    pub(crate) lane_id: usize,
+    pub(crate) slot: u32,
+    pub(crate) buf_idx: u32,
+    pub(crate) payload_offset: usize,
+    pub(crate) len: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct PacketTxPreparedRetainedFrame {
+    pub(crate) slot: PacketTxPayloadSlot,
+    pub(crate) tx_len: usize,
+    pub(crate) flow_hash_hint: Option<u64>,
+    pub(crate) dst_ipv4_hint: Option<u32>,
+    committed: bool,
+}
+
+impl PacketTxPreparedRetainedFrame {
+    pub(crate) fn new(
+        slot: PacketTxPayloadSlot,
+        tx_len: usize,
+        flow_hash_hint: Option<u64>,
+        dst_ipv4_hint: Option<u32>,
+    ) -> Self {
+        Self {
+            slot,
+            tx_len,
+            flow_hash_hint,
+            dst_ipv4_hint,
+            committed: false,
+        }
+    }
+
+    pub(crate) fn payload_slot(&self) -> PacketTxPayloadSlot {
+        self.slot
+    }
+
+    pub(crate) fn into_payload_slot(mut self) -> PacketTxPayloadSlot {
+        self.committed = true;
+        self.slot
+    }
+}
+
+impl Drop for PacketTxPreparedRetainedFrame {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = super::release_packet_tx_retained_slot(self.slot.lane_id, self.slot.slot);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PacketTxSlotPayload {
+    slot: PacketTxPayloadSlot,
+}
+
+impl PacketTxSlotPayload {
+    fn as_slice(&self) -> &[u8] {
+        unsafe {
+            core::slice::from_raw_parts(
+                super::packet_buf_ptr(self.slot.buf_idx).add(self.slot.payload_offset),
+                self.slot.len,
+            )
+        }
+    }
+
+    fn release(self) {
+        let _ = super::release_packet_tx_retained_slot(self.slot.lane_id, self.slot.slot);
+    }
+}
+
+#[derive(Debug)]
 enum RxPayload {
     Inline {
         offset: usize,
@@ -285,6 +444,7 @@ enum RxPayload {
         bytes: [u8; TCP_RX_INLINE_CAP],
     },
     Mbuf(MbufPayload),
+    PacketBuf(PacketBufPayload),
 }
 
 impl RxPayload {
@@ -304,6 +464,7 @@ impl RxPayload {
         match self {
             Self::Inline { offset, len, bytes } => &bytes[*offset..*offset + *len],
             Self::Mbuf(payload) => payload.as_slice(),
+            Self::PacketBuf(payload) => payload.as_slice(),
         }
     }
 
@@ -319,17 +480,19 @@ impl RxPayload {
                 *len -= take;
             }
             Self::Mbuf(payload) => payload.trim_front(count),
+            Self::PacketBuf(payload) => payload.trim_front(count),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum TxPayload {
     Inline {
         len: usize,
         bytes: [u8; TCP_TX_INLINE_CAP],
     },
     Mbuf(MbufPayload),
+    PacketSlot(PacketTxSlotPayload),
 }
 
 impl TxPayload {
@@ -345,6 +508,7 @@ impl TxPayload {
         match self {
             Self::Inline { len, bytes } => &bytes[..*len],
             Self::Mbuf(payload) => payload.as_slice(),
+            Self::PacketSlot(payload) => payload.as_slice(),
         }
     }
 
@@ -365,6 +529,7 @@ struct RxIngest {
     accepted_text: bool,
     immediate_ack: bool,
     fin_consumed: bool,
+    retained_rx_buf: bool,
 }
 
 #[derive(Debug)]
@@ -383,6 +548,81 @@ struct RetransmitSegment {
     payload: Option<TxPayload>,
 }
 
+struct TxExclusiveSegment {
+    spec: TcpFrameSpec,
+    payload_len: usize,
+}
+
+struct PreparedTxExclusiveSegment {
+    segment: TxExclusiveSegment,
+    frame: PacketTxPreparedRetainedFrame,
+}
+
+struct PreparedTxExclusiveBatch {
+    frames: [MaybeUninit<PreparedTxExclusiveSegment>; TCP_TX_EXCLUSIVE_PREPARE_BATCH],
+    len: usize,
+}
+
+impl PreparedTxExclusiveBatch {
+    fn new() -> Self {
+        Self {
+            frames: [const { MaybeUninit::uninit() }; TCP_TX_EXCLUSIVE_PREPARE_BATCH],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        for idx in 0..self.len {
+            unsafe {
+                self.frames[idx].assume_init_drop();
+            }
+        }
+        self.len = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == TCP_TX_EXCLUSIVE_PREPARE_BATCH
+    }
+
+    fn push(&mut self, frame: PreparedTxExclusiveSegment) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.frames[self.len].write(frame);
+        self.len += 1;
+        true
+    }
+
+    fn drain_until(&mut self, mut f: impl FnMut(PreparedTxExclusiveSegment) -> bool) -> bool {
+        let mut idx = 0;
+        while idx < self.len {
+            let frame = unsafe { self.frames[idx].assume_init_read() };
+            idx += 1;
+            if !f(frame) {
+                for rest in idx..self.len {
+                    unsafe {
+                        self.frames[rest].assume_init_drop();
+                    }
+                }
+                self.len = 0;
+                return false;
+            }
+        }
+        self.len = 0;
+        true
+    }
+}
+
+impl Drop for PreparedTxExclusiveBatch {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TxFrameEmit {
     Published,
@@ -392,7 +632,46 @@ pub(crate) enum TxFrameEmit {
 }
 
 pub(crate) trait TxFramePublisher {
+    fn supports_prepared_retained_frame(&self) -> bool {
+        false
+    }
+
     fn publish_frame(&mut self, fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit;
+
+    fn publish_host_released_frame(
+        &mut self,
+        fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+    ) -> TxFrameEmit {
+        self.publish_frame(fill)
+    }
+
+    fn publish_retained_frame(
+        &mut self,
+        _fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+    ) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+        Err(TxFrameEmit::Busy)
+    }
+
+    fn prepare_retained_frame(
+        &mut self,
+        _fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+    ) -> Result<PacketTxPreparedRetainedFrame, TxFrameEmit> {
+        Err(TxFrameEmit::Busy)
+    }
+
+    fn begin_prepared_retained_commit_batch(&mut self) -> bool {
+        false
+    }
+
+    fn finish_prepared_retained_commit_batch(&mut self) {}
+
+    fn commit_prepared_retained_frame(
+        &mut self,
+        _frame: PacketTxPreparedRetainedFrame,
+        _before_publish: &mut dyn FnMut(PacketTxPayloadSlot) -> bool,
+    ) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+        Err(TxFrameEmit::Busy)
+    }
 }
 
 #[derive(Debug)]
@@ -409,6 +688,12 @@ enum PendingFrame {
     ArpRequest {
         target_ip: u32,
     },
+}
+
+impl PendingFrame {
+    fn can_use_host_released_tx(&self) -> bool {
+        !matches!(self, PendingFrame::TcpOwned { .. })
+    }
 }
 
 #[derive(Debug)]
@@ -445,6 +730,10 @@ struct TcpConn {
     delayed_ack_count: u8,
     zero_wnd_probe_deadline_us: u64,
     dup_ack_count: u8,
+    tx_exclusive: bool,
+    tx_deferred_fast_retransmit: bool,
+    tx_deferred_fast_retransmit_ack: u32,
+    tx_close_pending: bool,
     next_timer_deadline_us: u64,
 }
 
@@ -630,6 +919,7 @@ impl FluxTcpStack {
         self.try_send_inner(conn_id, data, now_us)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn try_send_handle(
         &self,
         handle: &TcpConnHandle,
@@ -637,6 +927,16 @@ impl FluxTcpStack {
         now_us: u64,
     ) -> Result<Option<usize>, NetError> {
         self.try_send_conn(&handle.inner, data, now_us)
+    }
+
+    pub(crate) fn try_send_handle_with_publisher(
+        &self,
+        handle: &TcpConnHandle,
+        data: &[u8],
+        now_us: u64,
+        publisher: &mut dyn TxFramePublisher,
+    ) -> Result<Option<usize>, NetError> {
+        self.try_send_conn_with_publisher(&handle.inner, data, now_us, Some(publisher))
     }
 
     #[allow(dead_code)]
@@ -672,8 +972,37 @@ impl FluxTcpStack {
         self.process_frame_inner(frame, now_us)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn process_frame_progress(&self, frame: &[u8], now_us: u64) -> (bool, TcpProgress) {
         self.process_frame_inner_progress(frame, now_us)
+    }
+
+    pub(crate) fn process_frame_progress_with_rx_flags(
+        &self,
+        frame: &[u8],
+        rx_flags: u16,
+        now_us: u64,
+    ) -> (bool, TcpProgress) {
+        self.process_frame_inner_progress_with_checksum(
+            frame,
+            RxChecksumState::from_packet_flags(rx_flags),
+            now_us,
+        )
+    }
+
+    pub(crate) fn process_frame_progress_with_rx_flags_and_packet_buf(
+        &self,
+        frame: &[u8],
+        rx_flags: u16,
+        packet_buf: Option<PacketRxBuffer>,
+        now_us: u64,
+    ) -> (bool, TcpProgress, bool) {
+        self.process_frame_inner_progress_with_checksum_and_packet_buf(
+            frame,
+            RxChecksumState::from_packet_flags(rx_flags),
+            packet_buf,
+            now_us,
+        )
     }
 
     pub(crate) fn poll_timers(&self, now_us: u64) -> bool {
@@ -906,6 +1235,10 @@ impl FluxTcpStack {
             delayed_ack_count: 0,
             zero_wnd_probe_deadline_us: 0,
             dup_ack_count: 0,
+            tx_exclusive: false,
+            tx_deferred_fast_retransmit: false,
+            tx_deferred_fast_retransmit_ack: 0,
+            tx_close_pending: false,
             next_timer_deadline_us: 0,
         };
         let conn_ref = Arc::new(SpinLock::new(conn));
@@ -943,7 +1276,7 @@ impl FluxTcpStack {
         let active = conn.is_active();
         ReadyState {
             rx: conn.rx_available() || conn.rx_closed || !active,
-            tx: conn.can_send(),
+            tx: conn.can_send() && !conn.tx_exclusive,
             connect: conn.connect_ready(),
             closed: !active,
         }
@@ -967,10 +1300,29 @@ impl FluxTcpStack {
         data: &[u8],
         now_us: u64,
     ) -> Result<Option<usize>, NetError> {
+        self.try_send_conn_with_publisher(conn, data, now_us, None)
+    }
+
+    fn try_send_conn_with_publisher(
+        &self,
+        conn: &Arc<SpinLock<TcpConn>>,
+        data: &[u8],
+        now_us: u64,
+        mut publisher: Option<&mut dyn TxFramePublisher>,
+    ) -> Result<Option<usize>, NetError> {
         if data.is_empty() {
             return Ok(Some(0));
         }
+        if let Some(publisher) = publisher.as_deref_mut()
+            && publisher.supports_prepared_retained_frame()
+        {
+            return self.try_send_conn_exclusive_retained(conn, data, now_us, publisher);
+        }
         let mut conn = conn.lock();
+        if conn.tx_exclusive {
+            self.update_conn_timer_deadline(&mut conn);
+            return Ok(None);
+        }
         if !conn.can_send() {
             if conn.remote_mac.is_some()
                 && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
@@ -985,11 +1337,15 @@ impl FluxTcpStack {
         let inflight = conn.tx_inflight_bytes();
         let window_room = conn.remote_window.saturating_sub(inflight);
         let stack_room = TCP_MAX_TX_INFLIGHT.saturating_sub(inflight);
-        let write_budget = data
-            .len()
-            .min(window_room)
-            .min(stack_room)
-            .min(TCP_SEND_BATCH);
+        let write_budget = data.len().min(window_room).min(stack_room);
+        crate::net::profile_packet_tcp_tx_limits(
+            inflight,
+            conn.remote_window,
+            write_budget,
+            window_room == 0,
+            stack_room == 0,
+            write_budget == 0,
+        );
         if write_budget == 0 {
             if conn.zero_wnd_probe_deadline_us == 0 {
                 conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
@@ -999,6 +1355,8 @@ impl FluxTcpStack {
         }
 
         let mut written = 0usize;
+        let mut retained_frames = 0usize;
+        let mut queued_frames = 0usize;
         while written < write_budget {
             let seg_len = (write_budget - written)
                 .min(conn.mss)
@@ -1006,12 +1364,215 @@ impl FluxTcpStack {
             if seg_len == 0 {
                 break;
             }
+            if let Some(publisher) = publisher.as_deref_mut() {
+                match self.try_send_data_segment_retained(
+                    &mut conn,
+                    &data[written..written + seg_len],
+                    now_us,
+                    publisher,
+                ) {
+                    TxFrameEmit::Published => {
+                        written += seg_len;
+                        retained_frames = retained_frames.saturating_add(1);
+                        continue;
+                    }
+                    TxFrameEmit::Full | TxFrameEmit::Busy => {
+                        break;
+                    }
+                    TxFrameEmit::Invalid => {}
+                }
+            }
             let payload = self.copy_tx_payload(&data[written..written + seg_len]);
             self.send_data_segment(&mut conn, payload, now_us);
+            queued_frames = queued_frames.saturating_add(1);
             written += seg_len;
         }
+        crate::net::profile_packet_try_send_publish_shape(retained_frames, queued_frames);
         self.update_conn_timer_deadline(&mut conn);
         Ok((written != 0).then_some(written))
+    }
+
+    fn try_send_conn_exclusive_retained(
+        &self,
+        conn_ref: &Arc<SpinLock<TcpConn>>,
+        data: &[u8],
+        now_us: u64,
+        publisher: &mut dyn TxFramePublisher,
+    ) -> Result<Option<usize>, NetError> {
+        let write_budget = {
+            let mut conn = conn_ref.lock();
+            if conn.tx_exclusive {
+                self.update_conn_timer_deadline(&mut conn);
+                return Ok(None);
+            }
+            if !conn.can_send() {
+                if conn.remote_mac.is_some()
+                    && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+                    && conn.remote_window <= conn.tx_inflight_bytes()
+                    && conn.zero_wnd_probe_deadline_us == 0
+                {
+                    conn.zero_wnd_probe_deadline_us =
+                        now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
+                }
+                self.update_conn_timer_deadline(&mut conn);
+                return Ok(None);
+            }
+            let inflight = conn.tx_inflight_bytes();
+            let window_room = conn.remote_window.saturating_sub(inflight);
+            let stack_room = TCP_MAX_TX_INFLIGHT.saturating_sub(inflight);
+            let write_budget = data.len().min(window_room).min(stack_room);
+            crate::net::profile_packet_tcp_tx_limits(
+                inflight,
+                conn.remote_window,
+                write_budget,
+                window_room == 0,
+                stack_room == 0,
+                write_budget == 0,
+            );
+            if write_budget == 0 {
+                if conn.zero_wnd_probe_deadline_us == 0 {
+                    conn.zero_wnd_probe_deadline_us =
+                        now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
+                }
+                self.update_conn_timer_deadline(&mut conn);
+                return Ok(None);
+            }
+            conn.tx_exclusive = true;
+            write_budget
+        };
+
+        let mut written = 0usize;
+        let mut retained_frames = 0usize;
+        let mut prepared_batch = PreparedTxExclusiveBatch::new();
+        let mut stop = false;
+        while written < write_budget && !stop {
+            prepared_batch.clear();
+            let mut prepared_bytes = 0usize;
+            while written + prepared_bytes < write_budget && !prepared_batch.is_full() {
+                let Some(segment) = self.snapshot_tx_exclusive_segment(
+                    conn_ref,
+                    write_budget - written - prepared_bytes,
+                    prepared_bytes,
+                ) else {
+                    stop = true;
+                    break;
+                };
+                let start = written + prepared_bytes;
+                let end = start + segment.payload_len;
+                let payload = &data[start..end];
+                let mut fill = |out: &mut [u8]| {
+                    write_tcp_frame_from_app_data(self.config, &segment.spec, payload, out)
+                };
+                let frame = match publisher.prepare_retained_frame(&mut fill) {
+                    Ok(frame) => frame,
+                    Err(TxFrameEmit::Full | TxFrameEmit::Busy | TxFrameEmit::Invalid) => {
+                        stop = true;
+                        break;
+                    }
+                    Err(TxFrameEmit::Published) => unreachable!(),
+                };
+                prepared_bytes += segment.payload_len;
+                let pushed = prepared_batch.push(PreparedTxExclusiveSegment { segment, frame });
+                debug_assert!(pushed);
+            }
+
+            if prepared_batch.is_empty() {
+                break;
+            }
+
+            if !publisher.begin_prepared_retained_commit_batch() {
+                break;
+            }
+            let completed = prepared_batch.drain_until(|prepared| {
+                let segment = prepared.segment;
+                let mut committed = false;
+                let mut before_publish = |slot: PacketTxPayloadSlot| {
+                    let mut conn = conn_ref.lock();
+                    if !conn.tx_exclusive
+                        || conn.snd_nxt != segment.spec.seq
+                        || !matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+                    {
+                        return false;
+                    }
+                    conn.snd_nxt = conn.snd_nxt.wrapping_add(segment.payload_len as u32);
+                    crate::net::profile_packet_tcp_ack_data_frame();
+                    note_ack_advertised(&mut conn);
+                    conn.unacked.push_back(TxSegment {
+                        seq: segment.spec.seq,
+                        len: segment.payload_len,
+                        flags: segment.spec.flags,
+                        payload: Some(TxPayload::PacketSlot(PacketTxSlotPayload { slot })),
+                        last_sent_us: now_us,
+                    });
+                    committed = true;
+                    true
+                };
+                match publisher.commit_prepared_retained_frame(prepared.frame, &mut before_publish)
+                {
+                    Ok(_) if committed => {
+                        written += segment.payload_len;
+                        retained_frames = retained_frames.saturating_add(1);
+                        true
+                    }
+                    Ok(_) | Err(TxFrameEmit::Full | TxFrameEmit::Busy | TxFrameEmit::Invalid) => {
+                        stop = true;
+                        false
+                    }
+                    Err(TxFrameEmit::Published) => unreachable!(),
+                }
+            });
+            publisher.finish_prepared_retained_commit_batch();
+            if !completed {
+                break;
+            }
+        }
+        crate::net::profile_packet_try_send_publish_shape(retained_frames, 0);
+        {
+            let mut conn = conn_ref.lock();
+            self.finish_tx_exclusive_locked(&mut conn, now_us);
+            self.update_conn_timer_deadline(&mut conn);
+        }
+        Ok((written != 0).then_some(written))
+    }
+
+    fn snapshot_tx_exclusive_segment(
+        &self,
+        conn_ref: &Arc<SpinLock<TcpConn>>,
+        remaining_budget: usize,
+        prepared_bytes: usize,
+    ) -> Option<TxExclusiveSegment> {
+        let conn = conn_ref.lock();
+        if !conn.tx_exclusive || !conn.can_send() {
+            return None;
+        }
+        let inflight = conn.tx_inflight_bytes().saturating_add(prepared_bytes);
+        let window_room = conn.remote_window.saturating_sub(inflight);
+        let stack_room = TCP_MAX_TX_INFLIGHT.saturating_sub(inflight);
+        let budget = remaining_budget.min(window_room).min(stack_room);
+        if budget == 0 {
+            return None;
+        }
+        let payload_len = budget.min(conn.mss).min(self.max_tcp_payload());
+        if payload_len == 0 {
+            return None;
+        }
+        let dst_mac = conn.remote_mac?;
+        let flags = TCP_ACK | TCP_PSH;
+        Some(TxExclusiveSegment {
+            spec: TcpFrameSpec {
+                dst_mac,
+                remote_ip: conn.remote_ip,
+                local_port: conn.local_port,
+                remote_port: conn.remote_port,
+                seq: conn.snd_nxt.wrapping_add(prepared_bytes as u32),
+                ack: conn.rcv_nxt,
+                flags,
+                window: conn.advertised_window(),
+                syn_options: None,
+                payload: PendingPayload::Empty,
+            },
+            payload_len,
+        })
     }
 
     fn try_recv_inner(
@@ -1060,6 +1621,7 @@ impl FluxTcpStack {
                     let take = (buf.len() - copied).min(available);
                     buf[copied..copied + take]
                         .copy_from_slice(&chunk[front.offset..front.offset + take]);
+                    crate::net::profile_packet_tcp_app_rx_copy(take);
                     front.offset += take;
                     (take, front.offset == chunk_len)
                 }
@@ -1075,7 +1637,11 @@ impl FluxTcpStack {
         }
         if copied != 0 {
             if should_send_window_update_ack(&conn) {
-                self.send_control(&mut conn, TCP_ACK, None, now_us);
+                self.send_ack_control(
+                    &mut conn,
+                    now_us,
+                    crate::net::TcpAckProfileReason::WindowUpdate,
+                );
             }
             self.update_conn_timer_deadline(&mut conn);
         }
@@ -1090,21 +1656,10 @@ impl FluxTcpStack {
     fn close_conn(&self, conn: &Arc<SpinLock<TcpConn>>, now_us: u64) -> Option<FlowKey> {
         let mut conn = conn.lock();
         let key = conn.flow_key();
-        match conn.state {
-            TcpState::SynSent | TcpState::SynReceived | TcpState::Established => {
-                self.send_control(&mut conn, TCP_FIN | TCP_ACK, None, now_us);
-                conn.state = TcpState::FinWait1;
-            }
-            TcpState::CloseWait => {
-                self.send_control(&mut conn, TCP_FIN | TCP_ACK, None, now_us);
-                conn.state = TcpState::LastAck;
-            }
-            TcpState::FinWait1
-            | TcpState::FinWait2
-            | TcpState::Closing
-            | TcpState::LastAck
-            | TcpState::TimeWait => {}
-            TcpState::Closed => {}
+        if conn.tx_exclusive {
+            conn.tx_close_pending = true;
+        } else {
+            self.apply_close_locked(&mut conn, now_us);
         }
         self.update_conn_timer_deadline(&mut conn);
         Some(key)
@@ -1215,13 +1770,40 @@ impl FluxTcpStack {
     }
 
     fn process_frame_inner_progress(&self, frame: &[u8], now_us: u64) -> (bool, TcpProgress) {
+        self.process_frame_inner_progress_with_checksum(frame, RxChecksumState::default(), now_us)
+    }
+
+    fn process_frame_inner_progress_with_checksum(
+        &self,
+        frame: &[u8],
+        checksum: RxChecksumState,
+        now_us: u64,
+    ) -> (bool, TcpProgress) {
+        let (made_progress, tcp_progress, _) = self
+            .process_frame_inner_progress_with_checksum_and_packet_buf(
+                frame, checksum, None, now_us,
+            );
+        (made_progress, tcp_progress)
+    }
+
+    fn process_frame_inner_progress_with_checksum_and_packet_buf(
+        &self,
+        frame: &[u8],
+        checksum: RxChecksumState,
+        packet_buf: Option<PacketRxBuffer>,
+        now_us: u64,
+    ) -> (bool, TcpProgress, bool) {
         let Some(eth) = parse_ethernet(frame) else {
-            return (false, TcpProgress::default());
+            return (false, TcpProgress::default(), false);
         };
         match eth.ethertype {
-            ETH_TYPE_ARP => (self.process_arp(frame, now_us), TcpProgress::default()),
-            ETH_TYPE_IPV4 => self.process_ipv4_tcp(frame, now_us),
-            _ => (false, TcpProgress::default()),
+            ETH_TYPE_ARP => (
+                self.process_arp(frame, now_us),
+                TcpProgress::default(),
+                false,
+            ),
+            ETH_TYPE_IPV4 => self.process_ipv4_tcp(frame, checksum, packet_buf, now_us),
+            _ => (false, TcpProgress::default(), false),
         }
     }
 
@@ -1265,7 +1847,11 @@ impl FluxTcpStack {
             if conn.delayed_ack_deadline_us != 0 && now_us >= conn.delayed_ack_deadline_us {
                 conn.delayed_ack_deadline_us = 0;
                 conn.delayed_ack_count = 0;
-                self.send_control(&mut conn, TCP_ACK, None, now_us);
+                self.send_ack_control(
+                    &mut conn,
+                    now_us,
+                    crate::net::TcpAckProfileReason::DelayedTimer,
+                );
                 made_progress = true;
             }
 
@@ -1277,48 +1863,53 @@ impl FluxTcpStack {
                     TCP_ACK,
                     &[],
                 );
+                crate::net::profile_packet_tcp_ack_control(
+                    crate::net::TcpAckProfileReason::ZeroWindowProbe,
+                );
                 note_ack_advertised(&mut conn);
                 conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
                 made_progress = true;
             }
 
-            let mut retransmit = Vec::new();
-            let snd_una = conn.snd_una;
-            let local_port = conn.local_port;
-            let remote_port = conn.remote_port;
-            let ack = conn.rcv_nxt;
-            let state = conn.state;
-            for segment in conn.unacked.iter_mut() {
-                if now_us.saturating_sub(segment.last_sent_us) >= TCP_RETRANSMIT_US {
-                    segment.last_sent_us = now_us;
-                    if let Some(item) = self.retransmit_payload(segment, snd_una) {
-                        let flags = retransmit_segment_flags(state, ack, item.flags);
-                        crate::net::profile_tcp_retransmit_timer(
-                            local_port,
-                            remote_port,
-                            item.seq,
-                            ack,
-                            flags,
-                            item.payload.as_ref().map_or(0, |payload| payload.len()),
-                        );
-                        retransmit.push((item, flags));
+            if !conn.tx_exclusive {
+                let mut retransmit = Vec::new();
+                let snd_una = conn.snd_una;
+                let local_port = conn.local_port;
+                let remote_port = conn.remote_port;
+                let ack = conn.rcv_nxt;
+                let state = conn.state;
+                for segment in conn.unacked.iter_mut() {
+                    if now_us.saturating_sub(segment.last_sent_us) >= TCP_RETRANSMIT_US {
+                        segment.last_sent_us = now_us;
+                        if let Some(item) = self.retransmit_payload(segment, snd_una) {
+                            let flags = retransmit_segment_flags(state, ack, item.flags);
+                            crate::net::profile_tcp_retransmit_timer(
+                                local_port,
+                                remote_port,
+                                item.seq,
+                                ack,
+                                flags,
+                                item.payload.as_ref().map_or(0, |payload| payload.len()),
+                            );
+                            retransmit.push((item, flags));
+                        }
                     }
                 }
-            }
-            for (item, flags) in retransmit {
-                if let Some(payload) = item.payload {
-                    self.queue_tcp_frame_owned_payload(
-                        &conn,
-                        item.seq,
-                        conn.rcv_nxt,
-                        flags,
-                        payload,
-                    );
-                } else {
-                    self.queue_tcp_frame(&conn, item.seq, conn.rcv_nxt, flags, &[]);
+                for (item, flags) in retransmit {
+                    if let Some(payload) = item.payload {
+                        self.queue_tcp_frame_owned_payload(
+                            &conn,
+                            item.seq,
+                            conn.rcv_nxt,
+                            flags,
+                            payload,
+                        );
+                    } else {
+                        self.queue_tcp_frame(&conn, item.seq, conn.rcv_nxt, flags, &[]);
+                    }
+                    note_ack_advertised(&mut conn);
+                    made_progress = true;
                 }
-                note_ack_advertised(&mut conn);
-                made_progress = true;
             }
 
             if matches!(conn.state, TcpState::TimeWait | TcpState::Closed)
@@ -1349,32 +1940,97 @@ impl FluxTcpStack {
 
     fn flush_tx_inner(&self, publisher: &mut dyn TxFramePublisher) -> bool {
         let mut made_progress = false;
+        let mut published_frames = 0usize;
         loop {
-            let (result, frame) = {
-                let mut tx = self.tx.lock();
-                let Some(frame) = tx.pending_tx.pop_front() else {
-                    tx.tx_full = false;
-                    return made_progress;
-                };
-                let mut fill = |buf: &mut [u8]| self.write_pending_frame(&frame, buf);
-                match publisher.publish_frame(&mut fill) {
-                    TxFrameEmit::Published => (TxFrameEmit::Published, frame),
-                    TxFrameEmit::Invalid => (TxFrameEmit::Invalid, frame),
-                    TxFrameEmit::Full => {
-                        tx.pending_tx.push_front(frame);
-                        tx.tx_full = true;
-                        return made_progress;
-                    }
-                    TxFrameEmit::Busy => {
-                        tx.pending_tx.push_front(frame);
-                        return made_progress;
+            let mut tx = self.tx.lock();
+            let Some(frame) = tx.pending_tx.pop_front() else {
+                tx.tx_full = false;
+                crate::net::profile_packet_flush_tx_shape(published_frames);
+                return made_progress;
+            };
+
+            let host_released = frame.can_use_host_released_tx();
+            if host_released
+                && publisher.supports_prepared_retained_frame()
+                && publisher.begin_prepared_retained_commit_batch()
+            {
+                let mut next_frame = Some(frame);
+                let mut stop = false;
+                let mut batch_frames = 0usize;
+                while !stop && batch_frames < TCP_TX_EXCLUSIVE_PREPARE_BATCH {
+                    let Some(frame) =
+                        next_frame
+                            .take()
+                            .or_else(|| match tx.pending_tx.pop_front() {
+                                Some(frame) if frame.can_use_host_released_tx() => Some(frame),
+                                Some(frame) => {
+                                    tx.pending_tx.push_front(frame);
+                                    None
+                                }
+                                None => None,
+                            })
+                    else {
+                        break;
+                    };
+                    let mut fill = |buf: &mut [u8]| self.write_pending_frame(&frame, buf);
+                    match publisher.publish_host_released_frame(&mut fill) {
+                        TxFrameEmit::Published => {
+                            self.recycle_pending_frame(frame);
+                            published_frames = published_frames.saturating_add(1);
+                            batch_frames = batch_frames.saturating_add(1);
+                            made_progress = true;
+                        }
+                        TxFrameEmit::Invalid => {
+                            self.recycle_pending_frame(frame);
+                            batch_frames = batch_frames.saturating_add(1);
+                        }
+                        TxFrameEmit::Full => {
+                            tx.pending_tx.push_front(frame);
+                            tx.tx_full = true;
+                            stop = true;
+                        }
+                        TxFrameEmit::Busy => {
+                            tx.pending_tx.push_front(frame);
+                            stop = true;
+                        }
                     }
                 }
+                drop(tx);
+                publisher.finish_prepared_retained_commit_batch();
+                if stop {
+                    crate::net::profile_packet_flush_tx_shape(published_frames);
+                    return made_progress;
+                }
+                continue;
+            }
+
+            let mut fill = |buf: &mut [u8]| self.write_pending_frame(&frame, buf);
+            let emit = if host_released {
+                publisher.publish_host_released_frame(&mut fill)
+            } else {
+                publisher.publish_frame(&mut fill)
             };
+            let result = match emit {
+                TxFrameEmit::Published => TxFrameEmit::Published,
+                TxFrameEmit::Invalid => TxFrameEmit::Invalid,
+                TxFrameEmit::Full => {
+                    tx.pending_tx.push_front(frame);
+                    tx.tx_full = true;
+                    crate::net::profile_packet_flush_tx_shape(published_frames);
+                    return made_progress;
+                }
+                TxFrameEmit::Busy => {
+                    tx.pending_tx.push_front(frame);
+                    crate::net::profile_packet_flush_tx_shape(published_frames);
+                    return made_progress;
+                }
+            };
+            drop(tx);
 
             match result {
                 TxFrameEmit::Published => {
                     self.recycle_pending_frame(frame);
+                    published_frames = published_frames.saturating_add(1);
                     made_progress = true;
                 }
                 TxFrameEmit::Invalid => {
@@ -1442,12 +2098,18 @@ impl FluxTcpStack {
         }
     }
 
-    fn process_ipv4_tcp(&self, frame: &[u8], now_us: u64) -> (bool, TcpProgress) {
-        let Some(view) = parse_tcp_packet(frame) else {
-            return (false, TcpProgress::default());
+    fn process_ipv4_tcp(
+        &self,
+        frame: &[u8],
+        checksum: RxChecksumState,
+        packet_buf: Option<PacketRxBuffer>,
+        now_us: u64,
+    ) -> (bool, TcpProgress, bool) {
+        let Some(view) = parse_tcp_packet_with_checksum(frame, checksum) else {
+            return (false, TcpProgress::default(), false);
         };
         if view.ip.dst != self.config.ipv4 {
-            return (false, TcpProgress::default());
+            return (false, TcpProgress::default(), false);
         }
         self.learn_arp(view.ip.src, view.eth.src);
         let key = FlowKey {
@@ -1456,18 +2118,19 @@ impl FluxTcpStack {
             remote_port: view.tcp.src_port,
         };
         if let Some(conn_id) = self.conn_id_for_flow(&key) {
-            return self.process_conn_packet(conn_id, frame, view, now_us);
+            return self.process_conn_packet(conn_id, frame, view, packet_buf, now_us);
         }
         if view.tcp.flags & TCP_SYN != 0 && view.tcp.flags & TCP_ACK == 0 {
             return (
                 self.process_listener_syn(view, key, now_us),
                 TcpProgress::default(),
+                false,
             );
         }
         if view.tcp.flags & TCP_RST == 0 {
             self.queue_reset_for_view(&view);
         }
-        (true, TcpProgress::default())
+        (true, TcpProgress::default(), false)
     }
 
     fn process_listener_syn(&self, view: TcpPacketView, key: FlowKey, now_us: u64) -> bool {
@@ -1550,6 +2213,10 @@ impl FluxTcpStack {
                 delayed_ack_count: 0,
                 zero_wnd_probe_deadline_us: 0,
                 dup_ack_count: 0,
+                tx_exclusive: false,
+                tx_deferred_fast_retransmit: false,
+                tx_deferred_fast_retransmit_ack: 0,
+                tx_close_pending: false,
                 next_timer_deadline_us: 0,
             };
             let conn_ref = Arc::new(SpinLock::new(conn));
@@ -1572,25 +2239,29 @@ impl FluxTcpStack {
         conn_id: u32,
         frame: &[u8],
         view: TcpPacketView,
+        packet_buf: Option<PacketRxBuffer>,
         now_us: u64,
-    ) -> (bool, TcpProgress) {
+    ) -> (bool, TcpProgress, bool) {
         let Some(conn_ref) = self.conn_ref(conn_id) else {
-            return (false, TcpProgress::default());
+            return (false, TcpProgress::default(), false);
         };
         let mut conn = conn_ref.lock();
         let before = Self::ready_state_for_conn(&conn);
         let mut progress = TcpProgress::default();
         conn.remote_mac = Some(view.eth.src);
         macro_rules! finish {
-            ($value:expr) => {{
+            ($value:expr, $retained:expr) => {{
                 progress.merge(TcpProgress::conn_transition(
                     conn_id,
                     before,
                     Self::ready_state_for_conn(&conn),
                 ));
                 self.update_conn_timer_deadline(&mut conn);
-                return ($value, progress);
+                return ($value, progress, $retained);
             }};
+            ($value:expr) => {
+                finish!($value, false)
+            };
         }
 
         if conn.state == TcpState::SynSent {
@@ -1636,7 +2307,11 @@ impl FluxTcpStack {
                 }
                 if seq_after(conn.snd_una, conn.iss) {
                     conn.state = TcpState::Established;
-                    self.send_control(&mut conn, TCP_ACK, None, now_us);
+                    self.send_ack_control(
+                        &mut conn,
+                        now_us,
+                        crate::net::TcpAckProfileReason::Other,
+                    );
                 }
             }
             finish!(true);
@@ -1644,7 +2319,11 @@ impl FluxTcpStack {
         let seg_len = tcp_segment_len(view.tcp.flags, view.payload_len);
         if !is_acceptable(&conn, view.tcp.seq, seg_len, view.tcp.flags) {
             if view.tcp.flags & TCP_RST == 0 {
-                self.send_control(&mut conn, TCP_ACK, None, now_us);
+                self.send_ack_control(
+                    &mut conn,
+                    now_us,
+                    crate::net::TcpAckProfileReason::Immediate,
+                );
             }
             finish!(true);
         }
@@ -1669,7 +2348,11 @@ impl FluxTcpStack {
         }
 
         if seq_after(view.tcp.ack, conn.snd_nxt) {
-            self.send_control(&mut conn, TCP_ACK, None, now_us);
+            self.send_ack_control(
+                &mut conn,
+                now_us,
+                crate::net::TcpAckProfileReason::Immediate,
+            );
             finish!(true);
         }
 
@@ -1707,21 +2390,16 @@ impl FluxTcpStack {
             now_us,
         );
 
-        if matches!(conn.state, TcpState::FinWait1) && conn.unacked.is_empty() {
-            conn.state = TcpState::FinWait2;
-        } else if matches!(conn.state, TcpState::Closing) && conn.unacked.is_empty() {
-            conn.state = TcpState::TimeWait;
-            conn.close_ready_us = now_us.saturating_add(TCP_TIME_WAIT_US);
-        } else if matches!(conn.state, TcpState::LastAck) && conn.unacked.is_empty() {
-            conn.state = TcpState::Closed;
-            conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
+        if !conn.tx_exclusive {
+            self.advance_fin_state_if_unacked_empty(&mut conn, now_us);
         }
 
         if matches!(
             conn.state,
             TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
         ) {
-            self.process_payload_and_fin(&mut conn, frame, view, now_us);
+            let retained = self.process_payload_and_fin(&mut conn, frame, view, packet_buf, now_us);
+            finish!(true, retained);
         }
         finish!(true);
     }
@@ -1731,15 +2409,23 @@ impl FluxTcpStack {
         conn: &mut TcpConn,
         frame: &[u8],
         view: TcpPacketView,
+        packet_buf: Option<PacketRxBuffer>,
         now_us: u64,
-    ) {
+    ) -> bool {
         let payload = &frame[view.payload_offset..view.payload_offset + view.payload_len];
         let fin = view.tcp.flags & TCP_FIN != 0;
         if payload.is_empty() && !fin {
-            return;
+            return false;
         }
 
-        let ingest = self.ingest_rx_segment(conn, view.tcp.seq, payload, fin);
+        let ingest = self.ingest_rx_segment(
+            conn,
+            view.tcp.seq,
+            payload,
+            fin,
+            packet_buf,
+            view.payload_offset,
+        );
 
         if ingest.fin_consumed {
             conn.rx_closed = true;
@@ -1757,17 +2443,22 @@ impl FluxTcpStack {
         if ingest.immediate_ack || ingest.fin_consumed {
             conn.delayed_ack_deadline_us = 0;
             conn.delayed_ack_count = 0;
-            self.send_control(conn, TCP_ACK, None, now_us);
+            self.send_ack_control(conn, now_us, crate::net::TcpAckProfileReason::Immediate);
         } else if ingest.accepted_text {
             conn.delayed_ack_count = conn.delayed_ack_count.saturating_add(1);
             if conn.delayed_ack_count >= 2 {
                 conn.delayed_ack_deadline_us = 0;
                 conn.delayed_ack_count = 0;
-                self.send_control(conn, TCP_ACK, None, now_us);
+                self.send_ack_control(
+                    conn,
+                    now_us,
+                    crate::net::TcpAckProfileReason::DelayedThreshold,
+                );
             } else if conn.delayed_ack_deadline_us == 0 {
                 conn.delayed_ack_deadline_us = now_us.saturating_add(TCP_ACK_DELAY_US);
             }
         }
+        ingest.retained_rx_buf
     }
 
     fn send_data_segment(&self, conn: &mut TcpConn, payload: TxPayload, now_us: u64) {
@@ -1779,7 +2470,7 @@ impl FluxTcpStack {
             seq,
             conn.rcv_nxt,
             TCP_ACK | TCP_PSH,
-            payload.clone(),
+            self.clone_tx_payload_for_pending(&payload),
         );
         note_ack_advertised(conn);
         conn.unacked.push_back(TxSegment {
@@ -1791,7 +2482,77 @@ impl FluxTcpStack {
         });
     }
 
+    fn try_send_data_segment_retained(
+        &self,
+        conn: &mut TcpConn,
+        payload: &[u8],
+        now_us: u64,
+        publisher: &mut dyn TxFramePublisher,
+    ) -> TxFrameEmit {
+        let Some(dst_mac) = conn.remote_mac else {
+            return TxFrameEmit::Invalid;
+        };
+        if payload.is_empty() {
+            return TxFrameEmit::Invalid;
+        }
+
+        let seq = conn.snd_nxt;
+        let flags = TCP_ACK | TCP_PSH;
+        let spec = TcpFrameSpec {
+            dst_mac,
+            remote_ip: conn.remote_ip,
+            local_port: conn.local_port,
+            remote_port: conn.remote_port,
+            seq,
+            ack: conn.rcv_nxt,
+            flags,
+            window: conn.advertised_window(),
+            syn_options: None,
+            payload: PendingPayload::Empty,
+        };
+        let mut fill =
+            |out: &mut [u8]| write_tcp_frame_from_app_data(self.config, &spec, payload, out);
+        let slot = match publisher.publish_retained_frame(&mut fill) {
+            Ok(slot) => slot,
+            Err(result) => return result,
+        };
+
+        conn.snd_nxt = conn.snd_nxt.wrapping_add(payload.len() as u32);
+        note_ack_advertised(conn);
+        conn.unacked.push_back(TxSegment {
+            seq,
+            len: payload.len(),
+            flags,
+            payload: Some(TxPayload::PacketSlot(PacketTxSlotPayload { slot })),
+            last_sent_us: now_us,
+        });
+        crate::net::profile_packet_tcp_ack_data_frame();
+        TxFrameEmit::Published
+    }
+
+    fn send_ack_control(
+        &self,
+        conn: &mut TcpConn,
+        now_us: u64,
+        reason: crate::net::TcpAckProfileReason,
+    ) {
+        crate::net::profile_packet_tcp_ack_control(reason);
+        self.send_control_raw(conn, TCP_ACK, None, now_us);
+    }
+
     fn send_control(&self, conn: &mut TcpConn, flags: u16, _mss: Option<usize>, now_us: u64) {
+        if flags & TCP_ACK != 0 {
+            let reason = if flags == TCP_ACK {
+                crate::net::TcpAckProfileReason::Other
+            } else {
+                crate::net::TcpAckProfileReason::Control
+            };
+            crate::net::profile_packet_tcp_ack_control(reason);
+        }
+        self.send_control_raw(conn, flags, _mss, now_us);
+    }
+
+    fn send_control_raw(&self, conn: &mut TcpConn, flags: u16, _mss: Option<usize>, now_us: u64) {
         let seq = conn.snd_nxt;
         self.queue_tcp_frame(conn, seq, conn.rcv_nxt, flags, &[]);
         if flags & TCP_ACK != 0 {
@@ -1861,6 +2622,9 @@ impl FluxTcpStack {
             self.recycle_tx_payload(Some(payload));
             return;
         };
+        if flags & TCP_ACK != 0 && payload.len() != 0 {
+            crate::net::profile_packet_tcp_ack_data_frame();
+        }
         let spec = TcpFrameSpec {
             dst_mac,
             remote_ip: conn.remote_ip,
@@ -1876,14 +2640,17 @@ impl FluxTcpStack {
             }),
             payload: PendingPayload::Empty,
         };
-        self.tx
-            .lock()
-            .pending_tx
-            .push_back(PendingFrame::TcpOwned { spec, payload });
+        self.push_pending_tx(PendingFrame::TcpOwned { spec, payload });
     }
 
     fn queue_tcp_frame_spec(&self, spec: TcpFrameSpec) {
-        self.tx.lock().pending_tx.push_back(PendingFrame::Tcp(spec));
+        self.push_pending_tx(PendingFrame::Tcp(spec));
+    }
+
+    fn push_pending_tx(&self, frame: PendingFrame) {
+        let mut tx = self.tx.lock();
+        tx.pending_tx.push_back(frame);
+        crate::net::profile_packet_tcp_pending_tx_high_water(tx.pending_tx.len());
     }
 
     fn write_pending_frame(&self, frame: &PendingFrame, out: &mut [u8]) -> Option<usize> {
@@ -1951,18 +2718,101 @@ impl FluxTcpStack {
     }
 
     fn queue_arp_reply(&self, dst_mac: MacAddr, dst_ip: u32) {
-        self.tx
-            .lock()
-            .pending_tx
-            .push_back(PendingFrame::ArpReply { dst_mac, dst_ip });
+        self.push_pending_tx(PendingFrame::ArpReply { dst_mac, dst_ip });
     }
 
     fn send_arp_request(&self, remote_ip: u32) {
         let target_ip = self.next_hop_ip(remote_ip);
-        self.tx
-            .lock()
-            .pending_tx
-            .push_back(PendingFrame::ArpRequest { target_ip });
+        self.push_pending_tx(PendingFrame::ArpRequest { target_ip });
+    }
+
+    fn cleanup_acked_tx_locked(&self, conn: &mut TcpConn) {
+        while let Some(segment) = conn.unacked.front() {
+            let end = segment
+                .seq
+                .wrapping_add(segment.len as u32)
+                .wrapping_add(((segment.flags & (TCP_SYN | TCP_FIN)) != 0) as u32);
+            if seq_after(end, conn.snd_una) {
+                break;
+            }
+            if let Some(segment) = conn.unacked.pop_front() {
+                self.recycle_tx_payload(segment.payload);
+            }
+        }
+        if conn.remote_window > conn.tx_inflight_bytes() {
+            conn.zero_wnd_probe_deadline_us = 0;
+        }
+    }
+
+    fn advance_fin_state_if_unacked_empty(&self, conn: &mut TcpConn, now_us: u64) {
+        if matches!(conn.state, TcpState::FinWait1) && conn.unacked.is_empty() {
+            conn.state = TcpState::FinWait2;
+        } else if matches!(conn.state, TcpState::Closing) && conn.unacked.is_empty() {
+            conn.state = TcpState::TimeWait;
+            conn.close_ready_us = now_us.saturating_add(TCP_TIME_WAIT_US);
+        } else if matches!(conn.state, TcpState::LastAck) && conn.unacked.is_empty() {
+            conn.state = TcpState::Closed;
+            conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
+        }
+    }
+
+    fn start_fast_retransmit_locked(
+        &self,
+        conn: &mut TcpConn,
+        now_us: u64,
+    ) -> Option<RetransmitSegment> {
+        conn.unacked.front_mut().and_then(|segment| {
+            segment.last_sent_us = now_us;
+            self.retransmit_payload(segment, conn.snd_una)
+        })
+    }
+
+    fn queue_retransmit_locked(&self, conn: &mut TcpConn, item: RetransmitSegment) {
+        let flags = retransmit_segment_flags(conn.state, conn.rcv_nxt, item.flags);
+        if let Some(payload) = item.payload {
+            self.queue_tcp_frame_owned_payload(conn, item.seq, conn.rcv_nxt, flags, payload);
+        } else {
+            self.queue_tcp_frame(conn, item.seq, conn.rcv_nxt, flags, &[]);
+        }
+        note_ack_advertised(conn);
+    }
+
+    fn apply_close_locked(&self, conn: &mut TcpConn, now_us: u64) {
+        match conn.state {
+            TcpState::SynSent | TcpState::SynReceived | TcpState::Established => {
+                self.send_control(conn, TCP_FIN | TCP_ACK, None, now_us);
+                conn.state = TcpState::FinWait1;
+            }
+            TcpState::CloseWait => {
+                self.send_control(conn, TCP_FIN | TCP_ACK, None, now_us);
+                conn.state = TcpState::LastAck;
+            }
+            TcpState::FinWait1
+            | TcpState::FinWait2
+            | TcpState::Closing
+            | TcpState::LastAck
+            | TcpState::TimeWait
+            | TcpState::Closed => {}
+        }
+    }
+
+    fn finish_tx_exclusive_locked(&self, conn: &mut TcpConn, now_us: u64) {
+        conn.tx_exclusive = false;
+        self.cleanup_acked_tx_locked(conn);
+        if conn.tx_close_pending {
+            conn.tx_close_pending = false;
+            self.apply_close_locked(conn, now_us);
+        }
+        if conn.tx_deferred_fast_retransmit {
+            let ack_still_current = conn.tx_deferred_fast_retransmit_ack == conn.snd_una;
+            conn.tx_deferred_fast_retransmit = false;
+            conn.tx_deferred_fast_retransmit_ack = 0;
+            if ack_still_current && let Some(item) = self.start_fast_retransmit_locked(conn, now_us)
+            {
+                self.queue_retransmit_locked(conn, item);
+            }
+        }
+        self.advance_fin_state_if_unacked_empty(conn, now_us);
     }
 
     fn apply_ack(
@@ -1982,20 +2832,8 @@ impl FluxTcpStack {
         if !ack_same {
             conn.snd_una = ack;
             conn.dup_ack_count = 0;
-            while let Some(segment) = conn.unacked.front() {
-                let end = segment
-                    .seq
-                    .wrapping_add(segment.len as u32)
-                    .wrapping_add(((segment.flags & (TCP_SYN | TCP_FIN)) != 0) as u32);
-                if seq_after(end, ack) {
-                    break;
-                }
-                if let Some(segment) = conn.unacked.pop_front() {
-                    self.recycle_tx_payload(segment.payload);
-                }
-            }
-            if conn.remote_window > conn.tx_inflight_bytes() {
-                conn.zero_wnd_probe_deadline_us = 0;
+            if !conn.tx_exclusive {
+                self.cleanup_acked_tx_locked(conn);
             }
             return;
         }
@@ -2004,24 +2842,11 @@ impl FluxTcpStack {
             conn.dup_ack_count = conn.dup_ack_count.saturating_add(1);
             if conn.dup_ack_count >= TCP_FAST_RETRANSMIT_THRESH {
                 conn.dup_ack_count = 0;
-                let retransmit = conn.unacked.front_mut().and_then(|segment| {
-                    segment.last_sent_us = now_us;
-                    self.retransmit_payload(segment, conn.snd_una)
-                });
-                if let Some(item) = retransmit {
-                    let flags = retransmit_segment_flags(conn.state, conn.rcv_nxt, item.flags);
-                    if let Some(payload) = item.payload {
-                        self.queue_tcp_frame_owned_payload(
-                            conn,
-                            item.seq,
-                            conn.rcv_nxt,
-                            flags,
-                            payload,
-                        );
-                    } else {
-                        self.queue_tcp_frame(conn, item.seq, conn.rcv_nxt, flags, &[]);
-                    }
-                    note_ack_advertised(conn);
+                if conn.tx_exclusive {
+                    conn.tx_deferred_fast_retransmit = true;
+                    conn.tx_deferred_fast_retransmit_ack = ack;
+                } else if let Some(item) = self.start_fast_retransmit_locked(conn, now_us) {
+                    self.queue_retransmit_locked(conn, item);
                 }
             }
         } else {
@@ -2058,22 +2883,32 @@ impl FluxTcpStack {
     }
 
     fn alloc_mbuf(&self) -> Arc<Mbuf> {
-        self.mbufs
-            .lock()
-            .free_mbufs
-            .pop()
-            .unwrap_or_else(|| Arc::new(Mbuf::new()))
+        let mut mbufs = self.mbufs.lock();
+        match mbufs.free_mbufs.pop() {
+            Some(mbuf) => {
+                crate::net::profile_packet_tcp_mbuf_pool_hit();
+                mbuf
+            }
+            None => {
+                crate::net::profile_packet_tcp_mbuf_pool_miss();
+                Arc::new(Mbuf::new(self.config.packet_buf_size))
+            }
+        }
     }
 
     fn recycle_mbuf(&self, mbuf: Arc<Mbuf>) {
         let mut mbufs = self.mbufs.lock();
         if mbufs.free_mbufs.len() < TCP_MBUF_FREE_CAP {
             mbufs.free_mbufs.push(mbuf);
+            crate::net::profile_packet_tcp_mbuf_pool_recycle(mbufs.free_mbufs.len());
+        } else {
+            crate::net::profile_packet_tcp_mbuf_pool_drop();
         }
     }
 
     fn copy_mbuf_payload(&self, data: &[u8]) -> MbufPayload {
         debug_assert!(data.len() <= NET_PACKET_MAX_BUF_SIZE);
+        debug_assert!(data.len() <= self.config.packet_buf_size);
         let mut mbuf = self.alloc_mbuf();
         let unique = Arc::get_mut(&mut mbuf).expect("pooled mbuf must be uniquely owned");
         unique.bytes[..data.len()].copy_from_slice(data);
@@ -2091,6 +2926,7 @@ impl FluxTcpStack {
     }
 
     fn copy_rx_payload(&self, data: &[u8]) -> RxPayload {
+        crate::net::profile_packet_tcp_rx_payload_copy(data.len());
         if data.len() <= TCP_RX_INLINE_CAP {
             RxPayload::from_slice(data)
         } else {
@@ -2098,13 +2934,37 @@ impl FluxTcpStack {
         }
     }
 
+    fn packet_rx_payload(
+        &self,
+        packet_buf: PacketRxBuffer,
+        payload: &[u8],
+        payload_offset: usize,
+        skip: usize,
+        len: usize,
+    ) -> RxPayload {
+        if !PacketBufPayload::try_retain(packet_buf.lane_id) {
+            let copied = self.copy_rx_payload(&payload[skip..skip + len]);
+            let _ = super::release_packet_rx_buffer_for_lane(packet_buf.lane_id, packet_buf.buf_idx);
+            return copied;
+        }
+        RxPayload::PacketBuf(PacketBufPayload {
+            lane_id: packet_buf.lane_id,
+            buf_idx: packet_buf.buf_idx,
+            offset: payload_offset + skip,
+            len,
+        })
+    }
+
     fn recycle_rx_payload(&self, payload: RxPayload) {
-        if let RxPayload::Mbuf(payload) = payload {
-            self.recycle_mbuf_payload(payload);
+        match payload {
+            RxPayload::Mbuf(payload) => self.recycle_mbuf_payload(payload),
+            RxPayload::PacketBuf(payload) => payload.release(),
+            RxPayload::Inline { .. } => {}
         }
     }
 
     fn copy_tx_payload(&self, data: &[u8]) -> TxPayload {
+        crate::net::profile_packet_tcp_tx_payload_copy(data.len());
         if data.len() <= TCP_TX_INLINE_CAP {
             TxPayload::from_slice(data)
         } else {
@@ -2112,9 +2972,26 @@ impl FluxTcpStack {
         }
     }
 
+    fn clone_tx_payload_for_pending(&self, payload: &TxPayload) -> TxPayload {
+        match payload {
+            TxPayload::Inline { len, bytes } => {
+                let mut clone = [0u8; TCP_TX_INLINE_CAP];
+                clone[..*len].copy_from_slice(&bytes[..*len]);
+                TxPayload::Inline {
+                    len: *len,
+                    bytes: clone,
+                }
+            }
+            TxPayload::Mbuf(payload) => TxPayload::Mbuf(payload.clone()),
+            TxPayload::PacketSlot(payload) => self.copy_tx_payload(payload.as_slice()),
+        }
+    }
+
     fn recycle_tx_payload(&self, payload: Option<TxPayload>) {
-        if let Some(TxPayload::Mbuf(payload)) = payload {
-            self.recycle_mbuf_payload(payload);
+        match payload {
+            Some(TxPayload::Mbuf(payload)) => self.recycle_mbuf_payload(payload),
+            Some(TxPayload::PacketSlot(payload)) => payload.release(),
+            Some(TxPayload::Inline { .. }) | None => {}
         }
     }
 
@@ -2198,6 +3075,40 @@ pub(crate) fn tcp_flow_key(frame: &[u8], local_ip: u32) -> Option<FlowKey> {
     None
 }
 
+pub(crate) fn tcp_frame_flow_hash(frame: &[u8]) -> Option<u64> {
+    let view = parse_tcp_packet(frame)?;
+    Some(hyperflux_common::net::packet_tcp_flow_hash(
+        view.ip.src.to_be_bytes(),
+        view.ip.dst.to_be_bytes(),
+        view.tcp.src_port,
+        view.tcp.dst_port,
+    ))
+}
+
+pub(crate) fn packet_ipv4_dst_hint(frame: &[u8]) -> Option<u32> {
+    let eth = parse_ethernet(frame)?;
+    if eth.ethertype != ETH_TYPE_IPV4 || frame.len() < ETH_HEADER_LEN + IPV4_HEADER_LEN {
+        return None;
+    }
+    let ip = ETH_HEADER_LEN;
+    if frame[ip] >> 4 != 4 {
+        return None;
+    }
+    let header_len = ((frame[ip] & 0x0f) as usize) * 4;
+    if header_len < IPV4_HEADER_LEN || frame.len() < ip + header_len {
+        return None;
+    }
+    let total_len = read_u16(&frame[ip + 2..ip + 4]) as usize;
+    if total_len < header_len || frame.len() < ip + total_len {
+        return None;
+    }
+    let frag = read_u16(&frame[ip + 6..ip + 8]);
+    if frag & 0x3fff != 0 {
+        return None;
+    }
+    Some(read_u32(&frame[ip + 16..ip + 20]))
+}
+
 fn min_nonzero_deadline(current: u64, candidate: u64) -> u64 {
     match (current, candidate) {
         (0, 0) => 0,
@@ -2214,8 +3125,11 @@ fn conn_next_timer_deadline_us(conn: &TcpConn) -> u64 {
     }
     next = min_nonzero_deadline(next, conn.delayed_ack_deadline_us);
     next = min_nonzero_deadline(next, conn.zero_wnd_probe_deadline_us);
-    for segment in conn.unacked.iter() {
-        next = min_nonzero_deadline(next, segment.last_sent_us.saturating_add(TCP_RETRANSMIT_US));
+    if !conn.tx_exclusive {
+        for segment in conn.unacked.iter() {
+            next =
+                min_nonzero_deadline(next, segment.last_sent_us.saturating_add(TCP_RETRANSMIT_US));
+        }
     }
     if matches!(conn.state, TcpState::TimeWait | TcpState::Closed) && conn.close_ready_us != 0 {
         next = min_nonzero_deadline(next, conn.close_ready_us);
@@ -2322,9 +3236,78 @@ fn write_tcp_frame(
         }
     }
     frame[tcp + TCP_HEADER_LEN + options..frame_len].copy_from_slice(payload);
+    crate::net::profile_packet_tcp_tx_frame_render_copy(payload.len());
     let tcp_sum = tcp_checksum(config.ipv4, spec.remote_ip, &frame[tcp..tcp + tcp_len]);
     write_u16(&mut frame[tcp + 16..tcp + 18], tcp_sum);
     Some(frame_len)
+}
+
+fn write_tcp_frame_from_app_data(
+    config: StackConfig,
+    spec: &TcpFrameSpec,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<(usize, usize, usize)> {
+    let options = tcp_options_len(spec.syn_options);
+    let tcp_len = TCP_HEADER_LEN + options + payload.len();
+    let ip_len = IPV4_HEADER_LEN + tcp_len;
+    let frame_len = ETH_HEADER_LEN + ip_len;
+    if out.len() < frame_len {
+        return None;
+    }
+    let frame = &mut out[..frame_len];
+    frame[0..6].copy_from_slice(&spec.dst_mac);
+    frame[6..12].copy_from_slice(&config.mac);
+    write_u16(&mut frame[12..14], ETH_TYPE_IPV4);
+
+    let ip = ETH_HEADER_LEN;
+    frame[ip] = 0x45;
+    frame[ip + 1] = 0;
+    write_u16(&mut frame[ip + 2..ip + 4], ip_len as u16);
+    write_u16(&mut frame[ip + 4..ip + 6], 0);
+    write_u16(&mut frame[ip + 6..ip + 8], 0x4000);
+    frame[ip + 8] = 64;
+    frame[ip + 9] = IP_PROTO_TCP;
+    write_u16(&mut frame[ip + 10..ip + 12], 0);
+    frame[ip + 12..ip + 16].copy_from_slice(&config.ipv4.to_be_bytes());
+    frame[ip + 16..ip + 20].copy_from_slice(&spec.remote_ip.to_be_bytes());
+    let ip_sum = checksum(&frame[ip..ip + IPV4_HEADER_LEN]);
+    write_u16(&mut frame[ip + 10..ip + 12], ip_sum);
+
+    let tcp = ip + IPV4_HEADER_LEN;
+    write_u16(&mut frame[tcp..tcp + 2], spec.local_port);
+    write_u16(&mut frame[tcp + 2..tcp + 4], spec.remote_port);
+    write_u32(&mut frame[tcp + 4..tcp + 8], spec.seq);
+    write_u32(&mut frame[tcp + 8..tcp + 12], spec.ack);
+    frame[tcp + 12] = (((TCP_HEADER_LEN + options) / 4) as u8) << 4;
+    frame[tcp + 13] = (spec.flags & 0xff) as u8;
+    write_u16(&mut frame[tcp + 14..tcp + 16], spec.window);
+    write_u16(&mut frame[tcp + 16..tcp + 18], 0);
+    write_u16(&mut frame[tcp + 18..tcp + 20], 0);
+    if let Some(opts) = spec.syn_options {
+        let mut opt = tcp + TCP_HEADER_LEN;
+        if let Some(wscale) = opts.wscale {
+            frame[opt] = 1;
+            frame[opt + 1] = 3;
+            frame[opt + 2] = 3;
+            frame[opt + 3] = wscale.min(14);
+            opt += TCP_WSCALE_OPTION_LEN;
+        }
+        if let Some(mss) = opts.mss {
+            frame[opt] = 2;
+            frame[opt + 1] = 4;
+            write_u16(
+                &mut frame[opt + 2..opt + 4],
+                mss.min(u16::MAX as usize) as u16,
+            );
+        }
+    }
+    let payload_offset = tcp + TCP_HEADER_LEN + options;
+    frame[payload_offset..frame_len].copy_from_slice(payload);
+    crate::net::profile_packet_tcp_tx_payload_copy(payload.len());
+    let tcp_sum = tcp_checksum(config.ipv4, spec.remote_ip, &frame[tcp..tcp + tcp_len]);
+    write_u16(&mut frame[tcp + 16..tcp + 18], tcp_sum);
+    Some((frame_len, payload_offset, payload.len()))
 }
 
 fn write_arp_frame(
@@ -2408,6 +3391,8 @@ impl FluxTcpStack {
         seq: u32,
         payload: &[u8],
         fin: bool,
+        packet_buf: Option<PacketRxBuffer>,
+        payload_offset: usize,
     ) -> RxIngest {
         let mut result = RxIngest::default();
         if payload.is_empty() && !fin {
@@ -2430,7 +3415,21 @@ impl FluxTcpStack {
                 } else {
                     0
                 };
-                let accepted = self.append_rx_data(conn, &payload[skip..]);
+                let accepted =
+                    if TCP_RX_PACKETBUF_PAYLOAD_ENABLED && let Some(packet_buf) = packet_buf {
+                        self.append_rx_packet_buf_data(
+                            conn,
+                            packet_buf,
+                            payload,
+                            payload_offset,
+                            skip,
+                            payload.len().saturating_sub(skip),
+                        )
+                    } else {
+                        self.append_rx_data(conn, &payload[skip..])
+                    };
+                result.retained_rx_buf |=
+                    TCP_RX_PACKETBUF_PAYLOAD_ENABLED && packet_buf.is_some() && accepted != 0;
                 result.accepted_text |= accepted != 0;
                 if accepted < payload.len().saturating_sub(skip) {
                     result.immediate_ack = true;
@@ -2469,6 +3468,33 @@ impl FluxTcpStack {
             data: self.copy_rx_payload(&data[..take]),
             offset: 0,
         });
+        crate::net::profile_packet_tcp_rxq_high_water(conn.rxq.len());
+        conn.rx_bytes += take;
+        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(take as u32);
+        take
+    }
+
+    fn append_rx_packet_buf_data(
+        &self,
+        conn: &mut TcpConn,
+        packet_buf: PacketRxBuffer,
+        payload: &[u8],
+        payload_offset: usize,
+        skip: usize,
+        len: usize,
+    ) -> usize {
+        let room = conn
+            .receive_room()
+            .min(TCP_MAX_RX_QUEUED.saturating_sub(conn.rx_bytes));
+        let take = len.min(room);
+        if take == 0 {
+            return 0;
+        }
+        conn.rxq.push_back(RxChunk {
+            data: self.packet_rx_payload(packet_buf, payload, payload_offset, skip, take),
+            offset: 0,
+        });
+        crate::net::profile_packet_tcp_rxq_high_water(conn.rxq.len());
         conn.rx_bytes += take;
         conn.rcv_nxt = conn.rcv_nxt.wrapping_add(take as u32);
         take
@@ -2506,6 +3532,7 @@ impl FluxTcpStack {
             },
         );
         conn.rx_ooo_bytes += payload.len();
+        crate::net::profile_packet_tcp_rx_ooo_high_water(conn.rx_ooo.len());
         true
     }
 
@@ -2586,7 +3613,7 @@ fn parse_arp(frame: &[u8]) -> Option<ArpPacket> {
     })
 }
 
-fn parse_ipv4(frame: &[u8]) -> Option<Ipv4Header> {
+fn parse_ipv4_with_checksum(frame: &[u8], checksum_state: RxChecksumState) -> Option<Ipv4Header> {
     if frame.len() < ETH_HEADER_LEN + IPV4_HEADER_LEN {
         return None;
     }
@@ -2606,7 +3633,9 @@ fn parse_ipv4(frame: &[u8]) -> Option<Ipv4Header> {
     if frag & 0x3fff != 0 {
         return None;
     }
-    if checksum(&frame[ip..ip + header_len]) != 0 {
+    if checksum_state.ip_unnecessary {
+        crate::net::profile_packet_tcp_rx_ip_checksum_unnecessary();
+    } else if checksum(&frame[ip..ip + header_len]) != 0 {
         return None;
     }
     Some(Ipv4Header {
@@ -2619,11 +3648,18 @@ fn parse_ipv4(frame: &[u8]) -> Option<Ipv4Header> {
 }
 
 fn parse_tcp_packet(frame: &[u8]) -> Option<TcpPacketView> {
+    parse_tcp_packet_with_checksum(frame, RxChecksumState::default())
+}
+
+fn parse_tcp_packet_with_checksum(
+    frame: &[u8],
+    checksum_state: RxChecksumState,
+) -> Option<TcpPacketView> {
     let eth = parse_ethernet(frame)?;
     if eth.ethertype != ETH_TYPE_IPV4 {
         return None;
     }
-    let ip = parse_ipv4(frame)?;
+    let ip = parse_ipv4_with_checksum(frame, checksum_state)?;
     if ip.proto != IP_PROTO_TCP {
         return None;
     }
@@ -2638,7 +3674,10 @@ fn parse_tcp_packet(frame: &[u8]) -> Option<TcpPacketView> {
     }
     let options = &frame[tcp_start + TCP_HEADER_LEN..tcp_start + data_offset];
     let tcp_segment = &frame[tcp_start..tcp_start + ip_payload_len];
-    if read_u16(&tcp_segment[16..18]) != 0 && tcp_checksum(ip.src, ip.dst, tcp_segment) != 0 {
+    if checksum_state.tcp_unnecessary {
+        crate::net::profile_packet_tcp_rx_tcp_checksum_unnecessary();
+    } else if read_u16(&tcp_segment[16..18]) != 0 && tcp_checksum(ip.src, ip.dst, tcp_segment) != 0
+    {
         return None;
     }
     let tcp = TcpHeader {
@@ -2816,6 +3855,118 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct PreparedTestPublisher {
+        next_slot: u32,
+        prepared: Vec<(u32, Vec<u8>)>,
+        frames: Vec<Vec<u8>>,
+        commit_batches: usize,
+        finished_batches: usize,
+        current_batch_commits: usize,
+        max_batch_commits: usize,
+        batch_active: bool,
+        host_released_frames: Vec<Vec<u8>>,
+    }
+
+    impl TxFramePublisher for PreparedTestPublisher {
+        fn supports_prepared_retained_frame(&self) -> bool {
+            true
+        }
+
+        fn publish_frame(
+            &mut self,
+            _fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+        ) -> TxFrameEmit {
+            TxFrameEmit::Invalid
+        }
+
+        fn publish_host_released_frame(
+            &mut self,
+            fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+        ) -> TxFrameEmit {
+            if !self.batch_active {
+                return TxFrameEmit::Busy;
+            }
+            let mut frame = vec![0u8; NET_PACKET_BUF_SIZE];
+            let Some(len) = fill(&mut frame) else {
+                return TxFrameEmit::Invalid;
+            };
+            frame.truncate(len);
+            self.host_released_frames.push(frame);
+            self.current_batch_commits = self.current_batch_commits.saturating_add(1);
+            TxFrameEmit::Published
+        }
+
+        fn prepare_retained_frame(
+            &mut self,
+            fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
+        ) -> Result<PacketTxPreparedRetainedFrame, TxFrameEmit> {
+            let slot = self.next_slot;
+            self.next_slot = self.next_slot.saturating_add(1);
+            let mut frame = vec![0u8; NET_PACKET_BUF_SIZE];
+            let Some((tx_len, payload_offset, payload_len)) = fill(&mut frame) else {
+                return Err(TxFrameEmit::Invalid);
+            };
+            if tx_len == 0
+                || tx_len > frame.len()
+                || payload_offset > tx_len
+                || payload_len > tx_len.saturating_sub(payload_offset)
+            {
+                return Err(TxFrameEmit::Invalid);
+            }
+            frame.truncate(tx_len);
+            self.prepared.push((slot, frame));
+            Ok(PacketTxPreparedRetainedFrame::new(
+                PacketTxPayloadSlot {
+                    lane_id: 0,
+                    slot,
+                    buf_idx: slot,
+                    payload_offset,
+                    len: payload_len,
+                },
+                tx_len,
+                None,
+                None,
+            ))
+        }
+
+        fn begin_prepared_retained_commit_batch(&mut self) -> bool {
+            self.commit_batches = self.commit_batches.saturating_add(1);
+            self.current_batch_commits = 0;
+            self.batch_active = true;
+            true
+        }
+
+        fn finish_prepared_retained_commit_batch(&mut self) {
+            self.finished_batches = self.finished_batches.saturating_add(1);
+            self.max_batch_commits = self.max_batch_commits.max(self.current_batch_commits);
+            self.current_batch_commits = 0;
+            self.batch_active = false;
+        }
+
+        fn commit_prepared_retained_frame(
+            &mut self,
+            frame: PacketTxPreparedRetainedFrame,
+            before_publish: &mut dyn FnMut(PacketTxPayloadSlot) -> bool,
+        ) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+            let payload_slot = frame.payload_slot();
+            let Some(index) = self
+                .prepared
+                .iter()
+                .position(|(slot, _)| *slot == payload_slot.slot)
+            else {
+                return Err(TxFrameEmit::Invalid);
+            };
+            if !before_publish(payload_slot) {
+                return Err(TxFrameEmit::Busy);
+            }
+            let (_, data) = self.prepared.remove(index);
+            self.frames.push(data);
+            self.current_batch_commits = self.current_batch_commits.saturating_add(1);
+            Ok(frame.into_payload_slot())
+        }
+    }
+
     fn config() -> StackConfig {
         StackConfig {
             mac: LOCAL_MAC,
@@ -2841,6 +3992,39 @@ mod tests {
         let stack = FluxTcpStack::new(jumbo_config());
         assert_eq!(stack.default_mss(), 8960);
         assert!(stack.max_tcp_payload() >= stack.default_mss());
+    }
+
+    #[test]
+    fn normal_mtu_mbuf_uses_packet_slot_size() {
+        let stack = FluxTcpStack::new(config());
+        let payload = [0x5a; TCP_RX_INLINE_CAP + 1];
+        let copied = stack.copy_rx_payload(&payload);
+
+        match copied {
+            RxPayload::Mbuf(payload) => {
+                assert_eq!(payload.mbuf.bytes.len(), NET_PACKET_BUF_SIZE);
+                stack.recycle_mbuf_payload(payload);
+            }
+            RxPayload::Inline { .. } => panic!("payload should use mbuf storage"),
+            RxPayload::PacketBuf(_) => panic!("copied payload must not retain a packet buffer"),
+        }
+    }
+
+    #[test]
+    fn jumbo_mtu_mbuf_uses_jumbo_packet_slot_size() {
+        let config = jumbo_config();
+        let stack = FluxTcpStack::new(config);
+        let payload = vec![0x5a; NET_PACKET_BUF_SIZE + 512];
+        let copied = stack.copy_rx_payload(&payload);
+
+        match copied {
+            RxPayload::Mbuf(payload) => {
+                assert_eq!(payload.mbuf.bytes.len(), config.packet_buf_size);
+                stack.recycle_mbuf_payload(payload);
+            }
+            RxPayload::Inline { .. } => panic!("payload should use mbuf storage"),
+            RxPayload::PacketBuf(_) => panic!("copied payload must not retain a packet buffer"),
+        }
     }
 
     fn tcp_test_frame(seq: u32, ack: u32, flags: u16, payload: &[u8], mss: Option<u16>) -> Vec<u8> {
@@ -2901,6 +4085,24 @@ mod tests {
         let tcp_sum = tcp_checksum(REMOTE_IP, LOCAL_IP, &frame[tcp..tcp + tcp_len]);
         write_u16(&mut frame[tcp + 16..tcp + 18], tcp_sum);
         frame
+    }
+
+    #[test]
+    fn rx_checksum_unnecessary_flags_skip_ipv4_and_tcp_checksum_validation() {
+        let mut frame = tcp_test_frame(1, 1, TCP_ACK, b"payload", None);
+        let tcp_start = ETH_HEADER_LEN + IPV4_HEADER_LEN;
+        frame[ETH_HEADER_LEN + 10] ^= 0xff;
+        frame[tcp_start + 16] ^= 0xff;
+
+        assert!(parse_tcp_packet(&frame).is_none());
+        assert!(parse_tcp_packet_with_checksum(
+            &frame,
+            RxChecksumState {
+                ip_unnecessary: true,
+                tcp_unnecessary: true,
+            },
+        )
+        .is_some());
     }
 
     fn arp_reply() -> Vec<u8> {
@@ -2975,6 +4177,42 @@ mod tests {
             .unwrap()
             .lock()
             .tx_inflight_bytes()
+    }
+
+    fn conn_unacked_len(stack: &FluxTcpStack, conn: u32) -> usize {
+        stack
+            .maps
+            .lock()
+            .conns
+            .get(&conn)
+            .unwrap()
+            .lock()
+            .unacked
+            .len()
+    }
+
+    fn set_conn_tx_exclusive(stack: &FluxTcpStack, conn: u32, exclusive: bool) {
+        let maps = stack.maps.lock();
+        let mut conn = maps.conns.get(&conn).unwrap().lock();
+        conn.tx_exclusive = exclusive;
+    }
+
+    fn conn_deferred_fast_retransmit(stack: &FluxTcpStack, conn: u32) -> bool {
+        stack
+            .maps
+            .lock()
+            .conns
+            .get(&conn)
+            .unwrap()
+            .lock()
+            .tx_deferred_fast_retransmit
+    }
+
+    fn finish_conn_tx_exclusive(stack: &FluxTcpStack, conn: u32, now_us: u64) {
+        let maps = stack.maps.lock();
+        let mut conn = maps.conns.get(&conn).unwrap().lock();
+        stack.finish_tx_exclusive_locked(&mut conn, now_us);
+        stack.update_conn_timer_deadline(&mut conn);
     }
 
     fn first_conn_wscale_snapshot(stack: &FluxTcpStack) -> (u8, usize, u8) {
@@ -3102,6 +4340,13 @@ mod tests {
         let read = stack.try_recv(conn, &mut out, 40).unwrap().unwrap();
         assert_eq!(&out[..read], payload);
         assert_eq!(conn_rx_bytes(&stack, conn), 0);
+    }
+
+    #[test]
+    fn tcp_window_matches_caladan_default() {
+        assert_eq!(TCP_RECV_WINDOW, 0x1ffff);
+        assert_eq!(TCP_MAX_TX_INFLIGHT, TCP_RECV_WINDOW);
+        assert_eq!(tcp_scale_window(TCP_RECV_WINDOW), 1);
     }
 
     #[test]
@@ -3418,6 +4663,207 @@ mod tests {
             &first[view.payload_offset..view.payload_offset + view.payload_len],
             &payload[..view.payload_len]
         );
+    }
+
+    #[test]
+    fn send_budget_tracks_window_without_extra_batch_cap() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, _server_next) = establish_passive(&mut stack, 1);
+        {
+            let maps = stack.maps.lock();
+            let mut conn_state = maps.conns.get(&conn).unwrap().lock();
+            conn_state.remote_window = TCP_MAX_TX_INFLIGHT;
+        }
+
+        let payload = vec![0x42; 96 * 1024];
+        let written = stack.try_send(conn, &payload, 50).unwrap().unwrap();
+        assert_eq!(written, payload.len());
+        assert_eq!(conn_tx_inflight_bytes(&stack, conn), payload.len());
+
+        let mut frame_count = 0usize;
+        let mut payload_bytes = 0usize;
+        while let Some(frame) = stack.pop_pending_tx_frame_for_test() {
+            let view = parse_tcp_packet(&frame).expect("parse pending TX frame");
+            frame_count += 1;
+            payload_bytes += view.payload_len;
+        }
+        assert_eq!(payload_bytes, payload.len());
+        assert!(frame_count > 32);
+    }
+
+    #[test]
+    fn retained_send_budget_crosses_exclusive_prepare_batch_boundary() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, _server_next) = establish_passive(&mut stack, 1);
+        {
+            let maps = stack.maps.lock();
+            let mut conn_state = maps.conns.get(&conn).unwrap().lock();
+            conn_state.remote_window = TCP_MAX_TX_INFLIGHT;
+        }
+
+        let payload = vec![0x42; 96 * 1024];
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        let mut publisher = PreparedTestPublisher::default();
+        let written = stack
+            .try_send_handle_with_publisher(&handle, &payload, 50, &mut publisher)
+            .unwrap()
+            .unwrap();
+        assert_eq!(written, payload.len());
+        assert_eq!(conn_tx_inflight_bytes(&stack, conn), payload.len());
+        assert!(
+            publisher.frames.len() > TCP_TX_EXCLUSIVE_PREPARE_BATCH,
+            "retained exclusive send must not stop after one prepare batch"
+        );
+        assert!(
+            publisher.commit_batches > 1,
+            "large retained sends should loop over multiple commit batches"
+        );
+        assert_eq!(
+            publisher.max_batch_commits, TCP_TX_EXCLUSIVE_PREPARE_BATCH,
+            "retained exclusive sends should fill the bounded guest prepared commit window"
+        );
+
+        let mut payload_bytes = 0usize;
+        for frame in &publisher.frames {
+            let view = parse_tcp_packet(frame).expect("parse retained TX frame");
+            payload_bytes += view.payload_len;
+        }
+        assert_eq!(payload_bytes, payload.len());
+    }
+
+    #[test]
+    fn flush_tx_batches_host_released_control_frames() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, _server_next) = establish_passive(&mut stack, 1);
+        stack.clear_pending_tx_for_test();
+
+        {
+            let maps = stack.maps.lock();
+            let conn_state = maps.conns.get(&conn).unwrap().lock();
+            stack.queue_tcp_frame(
+                &conn_state,
+                conn_state.snd_nxt,
+                conn_state.rcv_nxt,
+                TCP_ACK,
+                &[],
+            );
+            stack.queue_tcp_frame(
+                &conn_state,
+                conn_state.snd_nxt,
+                conn_state.rcv_nxt,
+                TCP_ACK,
+                &[],
+            );
+        }
+
+        let mut publisher = PreparedTestPublisher::default();
+        assert!(stack.flush_tx(&mut publisher));
+        assert_eq!(publisher.host_released_frames.len(), 2);
+        assert_eq!(publisher.commit_batches, 1);
+        assert_eq!(publisher.finished_batches, 1);
+        assert!(publisher.frames.is_empty());
+
+        for frame in &publisher.host_released_frames {
+            let view = parse_tcp_packet(frame).expect("parse batched control frame");
+            assert_eq!(view.payload_len, 0);
+            assert_eq!(view.tcp.flags & TCP_ACK, TCP_ACK);
+        }
+    }
+
+    #[test]
+    fn tx_exclusive_ack_defers_unacked_reclaim_until_finish() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let payload = [0x5au8; 512];
+        assert_eq!(
+            stack.try_send(conn, &payload, 50).unwrap().unwrap(),
+            payload.len()
+        );
+        assert_eq!(conn_unacked_len(&stack, conn), 1);
+
+        set_conn_tx_exclusive(&stack, conn, true);
+        let ack = tcp_test_frame(
+            CLIENT_ISN + 1,
+            server_next + payload.len() as u32,
+            TCP_ACK,
+            &[],
+            None,
+        );
+        assert!(stack.process_frame(&ack, 60));
+
+        assert_eq!(conn_tx_inflight_bytes(&stack, conn), 0);
+        assert_eq!(
+            conn_unacked_len(&stack, conn),
+            1,
+            "ACK processing must not mutate the TX queue while tx_exclusive is set"
+        );
+
+        finish_conn_tx_exclusive(&stack, conn, 61);
+        assert_eq!(conn_unacked_len(&stack, conn), 0);
+    }
+
+    #[test]
+    fn tx_exclusive_fast_retransmit_defers_until_finish() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let payload = [0x6bu8; 256];
+        assert_eq!(
+            stack.try_send(conn, &payload, 50).unwrap().unwrap(),
+            payload.len()
+        );
+        stack.clear_pending_tx_for_test();
+        set_conn_tx_exclusive(&stack, conn, true);
+
+        let dup_ack = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&dup_ack, 60));
+        assert!(stack.process_frame(&dup_ack, 61));
+        assert!(stack.process_frame(&dup_ack, 62));
+
+        assert!(conn_deferred_fast_retransmit(&stack, conn));
+        assert!(
+            stack.pop_pending_tx_frame_for_test().is_none(),
+            "fast retransmit must not publish while tx_exclusive is set"
+        );
+
+        finish_conn_tx_exclusive(&stack, conn, 63);
+        let retransmit = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("deferred fast retransmit emitted at finish");
+        let view = parse_tcp_packet(&retransmit).expect("parse retransmit");
+        assert_eq!(view.tcp.seq, server_next);
+        assert_eq!(view.payload_len, payload.len());
+        assert_eq!(
+            &retransmit[view.payload_offset..view.payload_offset + view.payload_len],
+            &payload[..]
+        );
+    }
+
+    #[test]
+    fn tx_exclusive_timer_retransmit_is_skipped_until_finish() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let payload = [0x7cu8; 128];
+        assert_eq!(
+            stack.try_send(conn, &payload, 50).unwrap().unwrap(),
+            payload.len()
+        );
+        stack.clear_pending_tx_for_test();
+        set_conn_tx_exclusive(&stack, conn, true);
+
+        assert!(!stack.poll_timers(50 + TCP_RETRANSMIT_US));
+        assert!(
+            stack.pop_pending_tx_frame_for_test().is_none(),
+            "timer retransmit must not publish while tx_exclusive is set"
+        );
+
+        finish_conn_tx_exclusive(&stack, conn, 50 + TCP_RETRANSMIT_US + 1);
+        assert!(stack.poll_timers(50 + TCP_RETRANSMIT_US + 2));
+        let retransmit = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("timer retransmit emitted after finish");
+        let view = parse_tcp_packet(&retransmit).expect("parse retransmit");
+        assert_eq!(view.tcp.seq, server_next);
+        assert_eq!(view.payload_len, payload.len());
     }
 
     #[test]

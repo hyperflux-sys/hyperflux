@@ -427,6 +427,31 @@ pub struct Vm {
 }
 
 impl Vm {
+    fn packet_net_prefault_enabled() -> bool {
+        std::env::var("HF_PACKET_NET_PREFAULT").map_or(true, |value| {
+            !matches!(
+                value.as_str(),
+                "0" | "false" | "False" | "FALSE" | "off" | "OFF" | "no" | "NO"
+            )
+        })
+    }
+
+    fn prefault_packet_net_region(memory: &mut MemoryRegion, config: &VmConfig) -> Result<()> {
+        if config.net.mode != VmNetMode::Packet || !Self::packet_net_prefault_enabled() {
+            return Ok(());
+        }
+
+        let layout = config.net_region_layout();
+        debug!(
+            base = %format!("{:#x}", layout.base),
+            size = %format!("{:#x}", layout.size),
+            lanes = layout.packet_lane_count,
+            packet_buf_size = layout.packet_buf_size,
+            "Pre-populating Packet net-region backing pages"
+        );
+        memory.prefault_range(layout.base, layout.size)
+    }
+
     fn encode_boot_config(config: &VmConfig) -> Result<(Vec<u8>, u32)> {
         let argc = config.args.len() as u32;
         let effective_env = effective_boot_env(config);
@@ -686,6 +711,7 @@ impl Vm {
             config.net.clone(),
             config.num_vcpus,
         )));
+        Self::prefault_packet_net_region(&mut memory, &config)?;
         startup_create_trace.after_net_backend_tsc = host_tsc_now();
         let attached_dir = AttachedDirState::new_with_heap_end(
             &config.attached_dirs,
@@ -1113,6 +1139,7 @@ impl Vm {
             new_config.net.clone(),
             new_config.num_vcpus,
         )));
+        Self::prefault_packet_net_region(&mut self.memory, &new_config)?;
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new_with_heap_end(
             &new_config.attached_dirs,
@@ -1177,6 +1204,7 @@ impl Vm {
             new_config.net.clone(),
             new_config.num_vcpus,
         )));
+        Self::prefault_packet_net_region(&mut self.memory, &new_config)?;
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new_with_heap_end(
             &new_config.attached_dirs,

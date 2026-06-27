@@ -1091,14 +1091,20 @@ impl ControlPlane {
             return false;
         }
 
-        self.publish_runtime_progress(source_mask);
         let Some(lane_id) = lane_id else {
+            self.publish_runtime_progress(source_mask);
             return false;
         };
         let Some(block) = self.try_get_runtime_progress_lane_block() else {
+            self.publish_runtime_progress(source_mask);
             return false;
         };
-        Self::publish_runtime_progress_lane_locked(block, source_mask, lane_id)
+        if Self::publish_runtime_progress_lane_locked(block, source_mask, lane_id) {
+            true
+        } else {
+            self.publish_runtime_progress(source_mask);
+            false
+        }
     }
 
     /// Publish a runtime-yield request for one vCPU lane.
@@ -1940,14 +1946,12 @@ mod tests {
         assert_eq!(
             runtime_progress(&cp),
             RuntimeProgressSnapshot {
-                source_mask: hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_RX
-                    | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE
-                    | hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
-                packet_rx_seq: 1,
-                packet_tx_space_seq: 1,
+                source_mask: hyperflux_common::RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+                packet_rx_seq: 0,
+                packet_tx_space_seq: 0,
                 packet_timer_seq: 1,
-                publish_count: 2,
-                generation: 2,
+                publish_count: 1,
+                generation: 1,
             }
         );
         assert_eq!(

@@ -23,7 +23,8 @@ const DEFAULT_RTT_ITERS: usize = 20_000;
 const DEFAULT_BULK_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
 const HEADER_LEN: usize = 24;
-const CHUNK_MAX: usize = 16 * 1024;
+const RTT_PAYLOAD_MAX: usize = 16 * 1024;
+const THROUGHPUT_CHUNK_MAX: usize = 128 * 1024;
 const DEFAULT_PAYLOADS: &[usize] = &[8, 64, 512, 1400];
 const CLIENT_SEED: u8 = 0x59;
 const SERVER_SEED: u8 = 0xc7;
@@ -33,6 +34,29 @@ const THROUGHPUT_UPLOAD: u8 = 0x1;
 const THROUGHPUT_DOWNLOAD: u8 = 0x2;
 const THROUGHPUT_BOTH: u8 = THROUGHPUT_UPLOAD | THROUGHPUT_DOWNLOAD;
 const DEFAULT_CONNECTIONS: usize = 1;
+const DEFAULT_TRACE_EVERY: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThroughputPayloadMode {
+    Pattern,
+    Zero,
+}
+
+impl ThroughputPayloadMode {
+    fn from_env() -> Self {
+        match runtime::env_var("HF_NET_BENCH_PAYLOAD_MODE").as_deref() {
+            Some("zero") | Some("netperf") | Some("unchecked-zero") => Self::Zero,
+            _ => Self::Pattern,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pattern => "pattern",
+            Self::Zero => "zero",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RttSample {
@@ -57,6 +81,48 @@ fn env_bool(key: &str, default: bool) -> bool {
     runtime::env_var(key)
         .map(|value| matches!(value, "1" | "true" | "yes" | "on"))
         .unwrap_or(default)
+}
+
+fn trace_progress_enabled() -> bool {
+    env_bool("HF_NET_BENCH_TRACE_PROGRESS", false)
+}
+
+fn trace_every() -> usize {
+    env_usize("HF_NET_BENCH_TRACE_EVERY", DEFAULT_TRACE_EVERY).max(1)
+}
+
+#[derive(Clone, Copy)]
+struct TraceCtx {
+    enabled: bool,
+    every: usize,
+    connection: usize,
+    phase: &'static str,
+}
+
+impl TraceCtx {
+    fn new(enabled: bool, every: usize, connection: usize, phase: &'static str) -> Self {
+        Self {
+            enabled,
+            every: every.max(1),
+            connection,
+            phase,
+        }
+    }
+}
+
+fn trace_progress(trace: TraceCtx, previous: usize, current: usize, total: usize) {
+    if !trace.enabled {
+        return;
+    }
+    if current == total || previous / trace.every != current / trace.every {
+        serial_println!(
+            "net_bench_client: conn {} {} progress {}/{}",
+            trace.connection,
+            trace.phase,
+            current,
+            total
+        );
+    }
 }
 
 fn parse_ipv4(value: &str) -> Option<Ipv4Addr> {
@@ -86,7 +152,7 @@ fn payload_sizes() -> Vec<usize> {
     for value in raw.split(',') {
         if let Ok(size) = value.parse::<usize>()
             && size > 0
-            && size <= CHUNK_MAX
+            && size <= RTT_PAYLOAD_MAX
         {
             out.push(size);
         }
@@ -153,8 +219,8 @@ fn run_rtt_phase(
     iterations: usize,
 ) -> Vec<RttSample> {
     let mut samples = Vec::new();
-    let mut tx = [0u8; CHUNK_MAX];
-    let mut rx = [0u8; CHUNK_MAX];
+    let mut tx = [0u8; RTT_PAYLOAD_MAX];
+    let mut rx = [0u8; RTT_PAYLOAD_MAX];
     for &payload_len in payloads {
         fill_pattern(&mut tx[..payload_len], 0, CLIENT_SEED);
 
@@ -182,27 +248,58 @@ fn run_rtt_phase(
     samples
 }
 
-fn send_pattern(stream: &TcpStream, total: usize, chunk_size: usize, seed: u8) {
+fn send_payload(
+    stream: &TcpStream,
+    total: usize,
+    chunk_size: usize,
+    seed: u8,
+    trace: TraceCtx,
+    payload_mode: ThroughputPayloadMode,
+) {
     let mut offset = 0;
-    let mut buf = [0u8; CHUNK_MAX];
+    let chunk_size = chunk_size.min(THROUGHPUT_CHUNK_MAX).max(1);
+    let mut buf = Vec::new();
+    buf.resize(chunk_size, 0);
     while offset < total {
         let len = core::cmp::min(chunk_size, total - offset);
-        fill_pattern(&mut buf[..len], offset, seed);
+        if payload_mode == ThroughputPayloadMode::Pattern {
+            fill_pattern(&mut buf[..len], offset, seed);
+        }
         send_all(stream, &buf[..len]);
+        let previous = offset;
         offset += len;
+        if trace.enabled {
+            trace_progress(trace, previous, offset, total);
+        }
     }
 }
 
-fn recv_pattern(stream: &TcpStream, total: usize, chunk_size: usize, seed: u8) {
+fn recv_payload(
+    stream: &TcpStream,
+    total: usize,
+    chunk_size: usize,
+    seed: u8,
+    trace: TraceCtx,
+    payload_mode: ThroughputPayloadMode,
+) {
     let mut offset = 0;
-    let mut buf = [0u8; CHUNK_MAX];
-    let mut expected = [0u8; CHUNK_MAX];
+    let chunk_size = chunk_size.min(THROUGHPUT_CHUNK_MAX).max(1);
+    let mut buf = Vec::new();
+    let mut expected = Vec::new();
+    buf.resize(chunk_size, 0);
+    expected.resize(chunk_size, 0);
     while offset < total {
         let len = core::cmp::min(chunk_size, total - offset);
         recv_exact(stream, &mut buf[..len]);
-        fill_pattern(&mut expected[..len], offset, seed);
-        assert_eq!(&buf[..len], &expected[..len]);
+        if payload_mode == ThroughputPayloadMode::Pattern {
+            fill_pattern(&mut expected[..len], offset, seed);
+            assert_eq!(&buf[..len], &expected[..len]);
+        }
+        let previous = offset;
         offset += len;
+        if trace.enabled {
+            trace_progress(trace, previous, offset, total);
+        }
     }
 }
 
@@ -211,6 +308,10 @@ fn run_bulk_phase(
     total: usize,
     chunk_size: usize,
     directions: u8,
+    connection: usize,
+    trace_enabled: bool,
+    trace_every: usize,
+    payload_mode: ThroughputPayloadMode,
 ) -> (Option<u64>, Option<u64>) {
     let mut hdr = header(b"BLK1");
     hdr[4..12].copy_from_slice(&(total as u64).to_le_bytes());
@@ -219,22 +320,61 @@ fn run_bulk_phase(
     hdr[17] = SERVER_SEED;
     hdr[18] = directions;
     send_all(stream, &hdr);
+    if trace_enabled {
+        serial_println!(
+            "net_bench_client: conn {} bulk header sent directions={} total={} chunk={} payload_mode={}",
+            connection,
+            directions,
+            total,
+            chunk_size,
+            payload_mode.as_str()
+        );
+    }
 
     let upload_ns = if directions & THROUGHPUT_UPLOAD != 0 {
+        if trace_enabled {
+            serial_println!("net_bench_client: conn {} upload start", connection);
+        }
         let upload_start = time::Instant::now();
-        send_pattern(stream, total, chunk_size, CLIENT_SEED);
+        send_payload(
+            stream,
+            total,
+            chunk_size,
+            CLIENT_SEED,
+            TraceCtx::new(trace_enabled, trace_every, connection, "upload-send"),
+            payload_mode,
+        );
+        if trace_enabled {
+            serial_println!("net_bench_client: conn {} upload waiting ack", connection);
+        }
         let mut ack = [0u8; 1];
         recv_exact(stream, &mut ack);
         assert_eq!(ack[0], BULK_UPLOAD_ACK);
+        if trace_enabled {
+            serial_println!("net_bench_client: conn {} upload done", connection);
+        }
         Some(duration_ns(upload_start.elapsed()))
     } else {
         None
     };
 
     let download_ns = if directions & THROUGHPUT_DOWNLOAD != 0 {
+        if trace_enabled {
+            serial_println!("net_bench_client: conn {} download go", connection);
+        }
         send_all(stream, &[BULK_DOWNLOAD_GO]);
         let download_start = time::Instant::now();
-        recv_pattern(stream, total, chunk_size, SERVER_SEED);
+        recv_payload(
+            stream,
+            total,
+            chunk_size,
+            SERVER_SEED,
+            TraceCtx::new(trace_enabled, trace_every, connection, "download-recv"),
+            payload_mode,
+        );
+        if trace_enabled {
+            serial_println!("net_bench_client: conn {} download done", connection);
+        }
         Some(duration_ns(download_start.elapsed()))
     } else {
         None
@@ -258,6 +398,7 @@ fn run_parallel_bulk_phase(
     bulk_bytes: usize,
     chunk_size: usize,
     directions: u8,
+    payload_mode: ThroughputPayloadMode,
 ) -> u64 {
     assert!(
         directions == THROUGHPUT_UPLOAD || directions == THROUGHPUT_DOWNLOAD,
@@ -265,6 +406,8 @@ fn run_parallel_bulk_phase(
     );
     let ready = Arc::new(Barrier::new(connections + 1));
     let start = Arc::new(AtomicBool::new(false));
+    let trace_enabled = trace_progress_enabled();
+    let trace_every = trace_every();
     let mut handles = Vec::new();
     for connection in 0..connections {
         let ready = Arc::clone(&ready);
@@ -276,15 +419,36 @@ fn run_parallel_bulk_phase(
             while !start.load(Ordering::Acquire) {
                 thread::yield_now();
             }
-            let _ = run_bulk_phase(&stream, bulk_bytes, chunk_size, directions);
+            if trace_enabled {
+                serial_println!("net_bench_client: connection {} started", connection);
+            }
+            let _ = run_bulk_phase(
+                &stream,
+                bulk_bytes,
+                chunk_size,
+                directions,
+                connection,
+                trace_enabled,
+                trace_every,
+                payload_mode,
+            );
+            if trace_enabled {
+                serial_println!("net_bench_client: connection {} bulk complete", connection);
+            }
             send_all(&stream, &header(b"DON1"));
             stream.close();
+            if trace_enabled {
+                serial_println!("net_bench_client: connection {} closed", connection);
+            }
         }))
         .expect("net_bench_client spawn parallel worker");
         handles.push(handle);
     }
 
     ready.wait();
+    if trace_enabled {
+        serial_println!("net_bench_client: all connections ready; releasing start");
+    }
     let phase_start = time::Instant::now();
     start.store(true, Ordering::Release);
     for handle in handles {
@@ -322,9 +486,12 @@ fn main() {
     let peer = peer_ip();
     let addr = SocketAddrV4::new(peer, port);
     let bulk_bytes = env_usize("HF_NET_BENCH_BULK_BYTES", DEFAULT_BULK_BYTES);
-    let chunk_size = env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE).min(CHUNK_MAX);
+    let chunk_size = env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE)
+        .min(THROUGHPUT_CHUNK_MAX)
+        .max(1);
     let directions = throughput_directions();
     let connections = env_usize("HF_NET_BENCH_CONNECTIONS", DEFAULT_CONNECTIONS).max(1);
+    let payload_mode = ThroughputPayloadMode::from_env();
 
     serial_println!("net_bench_client: starting");
     if connections > 1 {
@@ -332,8 +499,14 @@ fn main() {
             phases == "throughput",
             "parallel connection mode is throughput-only"
         );
-        let elapsed_ns =
-            run_parallel_bulk_phase(addr, connections, bulk_bytes, chunk_size, directions);
+        let elapsed_ns = run_parallel_bulk_phase(
+            addr,
+            connections,
+            bulk_bytes,
+            chunk_size,
+            directions,
+            payload_mode,
+        );
         let direction = if directions == THROUGHPUT_UPLOAD {
             "upload"
         } else {
@@ -373,8 +546,17 @@ fn main() {
         }
 
         if phases.contains("throughput") {
-            let (upload_ns, download_ns) =
-                run_bulk_phase(&stream, bulk_bytes, chunk_size, directions);
+            let trace_enabled = trace_progress_enabled();
+            let (upload_ns, download_ns) = run_bulk_phase(
+                &stream,
+                bulk_bytes,
+                chunk_size,
+                directions,
+                0,
+                trace_enabled,
+                trace_every(),
+                payload_mode,
+            );
             if let Some(upload_ns) = upload_ns {
                 serial_println!(
                     "BENCH_JSON {{\"kind\":\"throughput_sample\",\"flow\":\"{}\",\"direction\":\"upload\",\"bytes\":{},\"duration_ns\":{}}}",

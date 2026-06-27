@@ -14,6 +14,8 @@
 #define HF_DPDK_NB_MBUF 8191
 #define HF_DPDK_MEMPOOL_CACHE 256
 #define HF_DPDK_DRIVER_NAME_LEN 64
+#define HF_DPDK_FRAME_FLAG_TRUNCATED 1
+#define HF_DPDK_FRAME_FLAG_SCRATCH_COPIED 2
 
 struct hf_dpdk_frame {
     uint16_t len;
@@ -26,6 +28,11 @@ struct hf_dpdk_frame_ref {
     uint16_t len;
     uint16_t flags;
 };
+
+typedef void (*hf_dpdk_rx_burst_refs_cb)(
+    const struct hf_dpdk_frame_ref *frames,
+    uint16_t n_frames,
+    void *ctx);
 
 struct hf_dpdk_port_info {
     uint16_t port_id;
@@ -59,6 +66,7 @@ static uint16_t hf_tx_queues;
 static uint16_t hf_frame_capacity;
 static char hf_driver_name[HF_DPDK_DRIVER_NAME_LEN];
 static uint8_t hf_mac[6];
+static uint8_t hf_rx_ref_scratch[HF_DPDK_BURST][HF_DPDK_FRAME_CAPACITY];
 static int hf_initialized;
 
 static void hf_dpdk_reset_state(void) {
@@ -231,21 +239,75 @@ uint16_t hf_dpdk_rx_burst(struct hf_dpdk_frame *frames, uint16_t max_frames) {
         uint16_t copy_len = wire_len;
         frames[i].flags = 0;
         if (wire_len > hf_frame_capacity) {
-            frames[i].flags = 1;
+            frames[i].flags = HF_DPDK_FRAME_FLAG_TRUNCATED;
         }
         if (copy_len > HF_DPDK_FRAME_CAPACITY) {
             copy_len = HF_DPDK_FRAME_CAPACITY;
-            frames[i].flags = 1;
+            frames[i].flags = HF_DPDK_FRAME_FLAG_TRUNCATED;
         }
         frames[i].len = wire_len;
         if (copy_len != 0) {
             const void *src = rte_pktmbuf_read(bufs[i], 0, copy_len, frames[i].data);
             if (src == NULL) {
-                frames[i].flags = 1;
+                frames[i].flags = HF_DPDK_FRAME_FLAG_TRUNCATED;
             } else if (src != frames[i].data) {
                 memcpy(frames[i].data, src, copy_len);
             }
         }
+        rte_pktmbuf_free(bufs[i]);
+    }
+    return n;
+}
+
+uint16_t hf_dpdk_rx_burst_refs(
+    hf_dpdk_rx_burst_refs_cb callback,
+    void *ctx,
+    uint16_t max_frames) {
+    if (!hf_initialized || max_frames == 0) {
+        if (callback != NULL) {
+            callback(NULL, 0, ctx);
+        }
+        return 0;
+    }
+
+    struct rte_mbuf *bufs[HF_DPDK_BURST];
+    struct hf_dpdk_frame_ref refs[HF_DPDK_BURST];
+    uint16_t limit = max_frames < HF_DPDK_BURST ? max_frames : HF_DPDK_BURST;
+    uint16_t n = rte_eth_rx_burst(hf_port_id, 0, bufs, limit);
+    for (uint16_t i = 0; i < n; i++) {
+        uint32_t pkt_len = rte_pktmbuf_pkt_len(bufs[i]);
+        uint16_t wire_len = pkt_len > UINT16_MAX ? UINT16_MAX : (uint16_t)pkt_len;
+        refs[i].data = NULL;
+        refs[i].len = wire_len;
+        refs[i].flags = 0;
+
+        if (pkt_len > UINT16_MAX || wire_len > hf_frame_capacity) {
+            refs[i].flags = HF_DPDK_FRAME_FLAG_TRUNCATED;
+            continue;
+        }
+
+        if (rte_pktmbuf_data_len(bufs[i]) < wire_len) {
+            const void *src = rte_pktmbuf_read(bufs[i], 0, wire_len, hf_rx_ref_scratch[i]);
+            if (src == NULL) {
+                refs[i].flags = HF_DPDK_FRAME_FLAG_TRUNCATED;
+                continue;
+            }
+            if (src != hf_rx_ref_scratch[i]) {
+                memcpy(hf_rx_ref_scratch[i], src, wire_len);
+            }
+            refs[i].data = hf_rx_ref_scratch[i];
+            refs[i].flags = HF_DPDK_FRAME_FLAG_SCRATCH_COPIED;
+            continue;
+        }
+
+        refs[i].data = rte_pktmbuf_mtod(bufs[i], const uint8_t *);
+    }
+
+    if (callback != NULL) {
+        callback(refs, n, ctx);
+    }
+
+    for (uint16_t i = 0; i < n; i++) {
         rte_pktmbuf_free(bufs[i]);
     }
     return n;

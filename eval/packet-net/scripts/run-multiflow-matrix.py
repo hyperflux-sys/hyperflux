@@ -12,6 +12,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+CALADAN_TCP_WIN = 0x1FFFF
+DEFAULT_THROUGHPUT_CHUNK_SIZE = CALADAN_TCP_WIN
 from typing import Any
 
 
@@ -112,10 +115,21 @@ def run_case(args: argparse.Namespace, root: Path, out_root: Path, vcpus: int, c
     out_dir = out_root / f"case-{name}"
     summary_name = "repeat-summary.json" if args.repeat > 1 else "summary.json"
     summary_path = out_dir / summary_name
+    packet_guaranteed_vcpus = min(
+        args.packet_guaranteed_vcpus if args.packet_guaranteed_vcpus is not None else vcpus,
+        vcpus,
+    )
+    packet_spinning_vcpus = min(
+        args.packet_spinning_vcpus if args.packet_spinning_vcpus is not None else vcpus,
+        vcpus,
+    )
     result: dict[str, Any] = {
         "case": name,
         "vcpus": vcpus,
         "connections": connections,
+        "packet_guaranteed_vcpus": packet_guaranteed_vcpus,
+        "packet_spinning_vcpus": packet_spinning_vcpus,
+        "packet_priority": args.packet_priority,
         "out_dir": str(out_dir),
     }
     if args.reuse_existing and summary_path.exists():
@@ -145,14 +159,26 @@ def run_case(args: argparse.Namespace, root: Path, out_root: Path, vcpus: int, c
         str(args.bulk_bytes),
         "--chunk-size",
         str(args.chunk_size),
+        "--throughput-payload-mode",
+        args.throughput_payload_mode,
         "--packet-vcpus",
         str(vcpus),
+        "--packet-guaranteed-vcpus",
+        str(packet_guaranteed_vcpus),
+        "--packet-spinning-vcpus",
+        str(packet_spinning_vcpus),
+        "--packet-priority",
+        args.packet_priority,
         "--multi-flow-connections",
         str(connections),
         "--skip-zero-core",
         "--out",
         str(out_dir),
     ]
+    if args.packet_mtu is not None:
+        cmd.extend(["--packet-mtu", str(args.packet_mtu)])
+    if args.packet_jumbo_frame is not None:
+        cmd.extend(["--packet-jumbo-frame", args.packet_jumbo_frame])
     if args.profile:
         cmd.insert(cmd.index("--split-throughput"), "--profile")
 
@@ -190,10 +216,17 @@ def load_case_summary(result: dict[str, Any], summary_path: Path) -> dict[str, A
             "guest_tx_token_ring_full",
             "guest_rx_dispatch_frames",
             "flow_table_recomputes",
+            "flow_hint_cached_frames",
+            "flow_state_hits",
+            "flow_state_new_syn",
+            "flow_state_hash_fallback",
+            "flow_state_fixed_table_frames",
+            "flow_state_high_water",
             "guest_softirq_budget_exhausted",
             "guest_softirq_owner_contention",
             "guest_softirq_poll_iterations",
-            "vm_tx_coalesce_deadline_flushes",
+            "rx_batch_calls",
+            "rx_batch_max",
         )
     }
     return result
@@ -266,6 +299,19 @@ def write_summary(out_root: Path, args: argparse.Namespace, cases: list[dict[str
         "repeat": args.repeat,
         "bulk_bytes": args.bulk_bytes,
         "chunk_size": args.chunk_size,
+        "throughput_payload_mode": args.throughput_payload_mode,
+        "profile": args.profile,
+        "packet_guaranteed_vcpus": args.packet_guaranteed_vcpus
+        if args.packet_guaranteed_vcpus is not None
+        else "case-vcpus",
+        "packet_spinning_vcpus": args.packet_spinning_vcpus
+        if args.packet_spinning_vcpus is not None
+        else "case-vcpus",
+        "packet_priority": args.packet_priority,
+        "packet_mtu": args.packet_mtu if args.packet_mtu is not None else "default-or-env",
+        "packet_jumbo_frame": args.packet_jumbo_frame
+        if args.packet_jumbo_frame is not None
+        else "default-or-env",
         "cases": cases,
         "failures": failures,
     }
@@ -278,6 +324,13 @@ def write_summary(out_root: Path, args: argparse.Namespace, cases: list[dict[str
         f"- repeat: {args.repeat}",
         f"- bulk_bytes: {args.bulk_bytes}",
         f"- chunk_size: {args.chunk_size}",
+        f"- throughput_payload_mode: {args.throughput_payload_mode}",
+        f"- profile: {'enabled' if args.profile else 'disabled'}",
+        f"- packet_guaranteed_vcpus: {summary['packet_guaranteed_vcpus']}",
+        f"- packet_spinning_vcpus: {summary['packet_spinning_vcpus']}",
+        f"- packet_priority: {args.packet_priority}",
+        f"- packet_mtu: {summary['packet_mtu']}",
+        f"- packet_jumbo_frame: {summary['packet_jumbo_frame']}",
         "",
         "| Case | Upload p50 MiB/s | Upload CV | Download p50 MiB/s | Download CV | Drops max | TX-full p50/max | RX-dispatch max |",
         "|------|------------------:|----------:|--------------------:|------------:|----------:|----------------:|----------------:|",
@@ -317,9 +370,64 @@ def main() -> int:
     parser.add_argument("--cases", default="1x1,2x2,4x4", help="comma-separated vCPUxconnection cases")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--bulk-bytes", type=int, default=64 * 1024 * 1024)
-    parser.add_argument("--chunk-size", type=int, default=16 * 1024)
+    parser.add_argument("--chunk-size", type=int, default=DEFAULT_THROUGHPUT_CHUNK_SIZE)
+    parser.add_argument(
+        "--throughput-payload-mode",
+        choices=("pattern", "zero"),
+        default="pattern",
+        help=(
+            "timed throughput payload behavior: pattern verifies every chunk; "
+            "zero matches Caladan netperf tcpstream's unchecked buffer shape"
+        ),
+    )
+    parser.add_argument(
+        "--packet-spinning-vcpus",
+        type=int,
+        default=None,
+        help=(
+            "same-host Packet VM voluntary-yield spin floor; capped at the "
+            "case's vCPU count. Defaults to each case's vCPU count to match "
+            "a Caladan LC runtime"
+        ),
+    )
+    parser.add_argument(
+        "--packet-guaranteed-vcpus",
+        type=int,
+        default=None,
+        help=(
+            "same-host Packet VM guaranteed-core floor; defaults to each "
+            "case's vCPU count, as in a Caladan LC runtime"
+        ),
+    )
+    parser.add_argument(
+        "--packet-priority",
+        choices=("latency-critical", "best-effort"),
+        default="latency-critical",
+        help=(
+            "same-host Packet VM scheduler priority. A Caladan LC runtime "
+            "uses runtime_priority=lc."
+        ),
+    )
+    parser.add_argument("--packet-mtu", type=int, default=None)
+    parser.add_argument(
+        "--packet-jumbo-frame",
+        choices=("auto", "enabled", "disabled"),
+        default=None,
+    )
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--no-profile", dest="profile", action="store_false", default=True)
+    parser.add_argument(
+        "--profile",
+        dest="profile",
+        action="store_true",
+        default=False,
+        help="enable guest-side Packet profile counters for diagnostic matrices",
+    )
+    parser.add_argument(
+        "--no-profile",
+        dest="profile",
+        action="store_false",
+        help="keep guest-side Packet profile counters disabled (default)",
+    )
     parser.add_argument("--max-cv", type=float, default=0.20)
     parser.add_argument("--min-throughput-mibps", type=float, default=0.0)
     parser.add_argument("--min-scale-ratio", type=float, default=0.85)
@@ -335,6 +443,12 @@ def main() -> int:
         parser.error("--bulk-bytes must be positive")
     if args.chunk_size <= 0:
         parser.error("--chunk-size must be positive")
+    if args.packet_spinning_vcpus is not None and args.packet_spinning_vcpus < 0:
+        parser.error("--packet-spinning-vcpus must be non-negative")
+    if args.packet_guaranteed_vcpus is not None and args.packet_guaranteed_vcpus < 0:
+        parser.error("--packet-guaranteed-vcpus must be non-negative")
+    if args.packet_mtu is not None and args.packet_mtu <= 0:
+        parser.error("--packet-mtu must be positive")
 
     cases = parse_cases(args.cases)
     root = repo_root()

@@ -388,6 +388,7 @@ dependencies = [
  "clap",
  "fluxion",
  "hyperflux-vmm",
+ "libc",
  "serde",
  "serde_json",
 ]

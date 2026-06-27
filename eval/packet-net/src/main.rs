@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -25,7 +26,9 @@ const HOST_PACKET_IP: &str = "10.77.0.1";
 const BENCH_PORT: u16 = 34100;
 const ZERO_PORT: u16 = 34101;
 const HEADER_LEN: usize = 24;
-const CHUNK_MAX: usize = 16 * 1024;
+const CALADAN_TCP_WIN: usize = 0x1ffff;
+const CHUNK_MAX: usize = CALADAN_TCP_WIN;
+const DEFAULT_THROUGHPUT_CHUNK_SIZE: usize = CHUNK_MAX;
 const CLIENT_SEED: u8 = 0x59;
 const SERVER_SEED: u8 = 0xc7;
 const BULK_UPLOAD_ACK: u8 = 0xa6;
@@ -33,6 +36,7 @@ const BULK_DOWNLOAD_GO: u8 = 0x6a;
 const THROUGHPUT_UPLOAD: u8 = 0x1;
 const THROUGHPUT_DOWNLOAD: u8 = 0x2;
 const THROUGHPUT_BOTH: u8 = THROUGHPUT_UPLOAD | THROUGHPUT_DOWNLOAD;
+const DEFAULT_GUEST_SUCCESS_TIMEOUT_SECS: u64 = 120;
 
 static HOST_PEER_CORE: OnceLock<Option<usize>> = OnceLock::new();
 
@@ -51,6 +55,84 @@ impl Mode {
             Self::PacketAfPacket => "packet-af-packet",
             Self::PacketDpdkPci => "packet-dpdk-pci",
             Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PacketPriorityArg {
+    LatencyCritical,
+    BestEffort,
+}
+
+impl PacketPriorityArg {
+    fn as_vm_priority(self) -> VmPriorityClass {
+        match self {
+            Self::LatencyCritical => VmPriorityClass::LatencyCritical,
+            Self::BestEffort => VmPriorityClass::BestEffort,
+        }
+    }
+
+    fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::LatencyCritical => "latency_critical",
+            Self::BestEffort => "best_effort",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ThroughputPayloadMode {
+    Pattern,
+    Zero,
+}
+
+impl ThroughputPayloadMode {
+    fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Pattern => "pattern",
+            Self::Zero => "zero",
+        }
+    }
+
+    fn from_wire_str(value: &str) -> Self {
+        match value {
+            "zero" | "netperf" | "unchecked-zero" => Self::Zero,
+            _ => Self::Pattern,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PacketJumboFrameArg {
+    Auto,
+    Enabled,
+    Disabled,
+}
+
+impl PacketJumboFrameArg {
+    fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    fn as_vm_policy(self) -> VmNetJumboFrame {
+        match self {
+            Self::Auto => VmNetJumboFrame::Auto,
+            Self::Enabled => VmNetJumboFrame::Enabled,
+            Self::Disabled => VmNetJumboFrame::Disabled,
+        }
+    }
+
+    fn from_env_or_default() -> Self {
+        match env_nonempty("HF_PACKET_VM_JUMBO_FRAME").as_deref() {
+            Some("enabled") => Self::Enabled,
+            Some("disabled") => Self::Disabled,
+            _ => Self::Auto,
         }
     }
 }
@@ -74,8 +156,15 @@ struct Args {
     rtt_iters: usize,
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     bulk_bytes: usize,
-    #[arg(long, default_value_t = 16 * 1024)]
+    #[arg(long, default_value_t = DEFAULT_THROUGHPUT_CHUNK_SIZE)]
     chunk_size: usize,
+    /// Timed throughput payload behavior.
+    ///
+    /// `pattern` fills and verifies each chunk in the timed path. `zero`
+    /// sends a stable zeroed buffer and only verifies byte counts, matching
+    /// Caladan's netperf tcpstream workload shape.
+    #[arg(long, value_enum, default_value_t = ThroughputPayloadMode::Pattern)]
+    throughput_payload_mode: ThroughputPayloadMode,
     #[arg(long)]
     af_packet_iface: Option<String>,
     #[arg(long)]
@@ -101,9 +190,35 @@ struct Args {
     /// Max/guaranteed vCPUs per Packet VM for same-host runs.
     #[arg(long, default_value_t = 1)]
     packet_vcpus: usize,
+    /// Guaranteed vCPUs per Packet VM for same-host runs.
+    ///
+    /// Defaults to `--packet-vcpus`, as in a Caladan LC runtime
+    /// (`runtime_guaranteed_kthreads=N`). Set this explicitly for BE
+    /// comparisons, for example `0` when matching Caladan BE configs with no
+    /// guaranteed kthreads.
+    #[arg(long)]
+    packet_guaranteed_vcpus: Option<usize>,
+    /// Voluntary-yield spin floor per Packet VM for same-host runs.
+    ///
+    /// This is the HyperFlux analogue of Caladan's
+    /// `runtime_spinning_kthreads` and is capped at `--packet-vcpus`.
+    #[arg(long, default_value_t = 0)]
+    packet_spinning_vcpus: usize,
+    /// Scheduler priority for same-host Packet VMs.
+    ///
+    /// Caladan same-host reference runs use `runtime_priority lc`, so the
+    /// default matches that artifact. Use `best-effort` for BE comparisons.
+    #[arg(long, value_enum, default_value_t = PacketPriorityArg::LatencyCritical)]
+    packet_priority: PacketPriorityArg,
     /// Concurrent guest TCP connections per same-host throughput direction.
     #[arg(long, default_value_t = 1)]
     multi_flow_connections: usize,
+    /// Packet VM MTU for same-host benchmark VMs.
+    #[arg(long)]
+    packet_mtu: Option<u16>,
+    /// Packet VM jumbo-frame policy.
+    #[arg(long, value_enum)]
+    packet_jumbo_frame: Option<PacketJumboFrameArg>,
     /// Skip the same-host zero-core wake microbenchmark.
     #[arg(long)]
     skip_zero_core: bool,
@@ -116,16 +231,36 @@ struct BenchConfig {
     rtt_iters: usize,
     bulk_bytes: usize,
     chunk_size: usize,
+    throughput_payload_mode: ThroughputPayloadMode,
     profile: bool,
     throughput_flags: u8,
     split_throughput: bool,
     packet_vcpus: usize,
+    packet_guaranteed_vcpus: usize,
+    packet_spinning_vcpus: usize,
+    packet_priority: PacketPriorityArg,
     multi_flow_connections: usize,
+    packet_mtu: u16,
+    packet_jumbo_frame: PacketJumboFrameArg,
     skip_zero_core: bool,
+    guest_success_timeout_secs: u64,
 }
 
 impl BenchConfig {
     fn from_args(args: &Args) -> Self {
+        let packet_vcpus = args.packet_vcpus.max(1);
+        let packet_guaranteed_vcpus = args
+            .packet_guaranteed_vcpus
+            .unwrap_or(packet_vcpus)
+            .min(packet_vcpus);
+        let packet_spinning_vcpus = args.packet_spinning_vcpus.min(packet_vcpus);
+        let packet_mtu = args
+            .packet_mtu
+            .unwrap_or_else(packet_vm_mtu_from_env_or_default);
+        let packet_jumbo_frame = args
+            .packet_jumbo_frame
+            .unwrap_or_else(PacketJumboFrameArg::from_env_or_default);
+        let guest_success_timeout_secs = guest_success_timeout_secs_from_env_or_default();
         if args.smoke {
             Self {
                 payloads: vec![8, 64, 512, 1400],
@@ -133,12 +268,19 @@ impl BenchConfig {
                 rtt_iters: 20,
                 bulk_bytes: 256 * 1024,
                 chunk_size: 4096,
+                throughput_payload_mode: args.throughput_payload_mode,
                 profile: args.profile,
                 throughput_flags: THROUGHPUT_BOTH,
                 split_throughput: args.split_throughput,
-                packet_vcpus: args.packet_vcpus.max(1),
+                packet_vcpus,
+                packet_guaranteed_vcpus,
+                packet_spinning_vcpus,
+                packet_priority: args.packet_priority,
                 multi_flow_connections: args.multi_flow_connections.max(1),
+                packet_mtu,
+                packet_jumbo_frame,
                 skip_zero_core: args.skip_zero_core,
+                guest_success_timeout_secs,
             }
         } else {
             Self {
@@ -147,12 +289,19 @@ impl BenchConfig {
                 rtt_iters: args.rtt_iters,
                 bulk_bytes: args.bulk_bytes,
                 chunk_size: args.chunk_size.min(CHUNK_MAX).max(1),
+                throughput_payload_mode: args.throughput_payload_mode,
                 profile: args.profile,
                 throughput_flags: THROUGHPUT_BOTH,
                 split_throughput: args.split_throughput,
-                packet_vcpus: args.packet_vcpus.max(1),
+                packet_vcpus,
+                packet_guaranteed_vcpus,
+                packet_spinning_vcpus,
+                packet_priority: args.packet_priority,
                 multi_flow_connections: args.multi_flow_connections.max(1),
+                packet_mtu,
+                packet_jumbo_frame,
                 skip_zero_core: args.skip_zero_core,
+                guest_success_timeout_secs,
             }
         }
     }
@@ -161,6 +310,27 @@ impl BenchConfig {
         let mut cfg = self.clone();
         cfg.throughput_flags = throughput_flags;
         cfg
+    }
+
+    fn summary_config(&self) -> Value {
+        json!({
+            "packet_vcpus": self.packet_vcpus,
+            "packet_guaranteed_vcpus": self.packet_guaranteed_vcpus,
+            "packet_spinning_vcpus": self.packet_spinning_vcpus,
+            "packet_priority": self.packet_priority.as_wire_str(),
+            "multi_flow_connections": self.multi_flow_connections,
+            "packet_mtu": self.packet_mtu,
+            "packet_jumbo_frame": self.packet_jumbo_frame.as_wire_str(),
+            "split_throughput": self.split_throughput,
+            "bulk_bytes": self.bulk_bytes,
+            "chunk_size": self.chunk_size,
+            "throughput_payload_mode": self.throughput_payload_mode.as_wire_str(),
+            "guest_success_timeout_secs": self.guest_success_timeout_secs,
+        })
+    }
+
+    fn guest_success_timeout(&self) -> Duration {
+        Duration::from_secs(self.guest_success_timeout_secs)
     }
 
     fn env(&self, peer: &str, port: u16, flow: &str, phases: &str) -> Vec<(String, String)> {
@@ -194,6 +364,10 @@ impl BenchConfig {
                 self.chunk_size.to_string(),
             ),
             (
+                "HF_NET_BENCH_PAYLOAD_MODE".to_string(),
+                self.throughput_payload_mode.as_wire_str().to_string(),
+            ),
+            (
                 "HF_NET_BENCH_THROUGHPUT_DIRECTIONS".to_string(),
                 throughput_flags_env(self.throughput_flags).to_string(),
             ),
@@ -210,6 +384,10 @@ impl BenchConfig {
         let mut env = vec![
             ("HF_NET_BENCH_PORT".to_string(), port.to_string()),
             ("HF_NET_BENCH_SESSIONS".to_string(), sessions.to_string()),
+            (
+                "HF_NET_BENCH_PAYLOAD_MODE".to_string(),
+                self.throughput_payload_mode.as_wire_str().to_string(),
+            ),
         ];
         self.add_profile_env(&mut env);
         env
@@ -224,6 +402,15 @@ impl BenchConfig {
     fn add_profile_env(&self, env: &mut Vec<(String, String)>) {
         if self.profile {
             env.push(("HYPERFLUX_NET_PROFILE".to_string(), "1".to_string()));
+        }
+        for key in [
+            "HF_NET_BENCH_TRACE_PROGRESS",
+            "HF_NET_BENCH_TRACE_EVERY",
+            "HYPERFLUX_PACKET_TX_RETAINED_SLOTS",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.push((key.to_string(), value));
+            }
         }
     }
 }
@@ -254,6 +441,8 @@ struct Sample {
 
 #[derive(Default)]
 struct RunArtifacts {
+    profile: bool,
+    config: Option<Value>,
     samples: Vec<Sample>,
     info_before: BTreeMap<String, Value>,
     info_after: BTreeMap<String, Value>,
@@ -263,6 +452,116 @@ struct RunArtifacts {
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, DynError>;
+
+struct ScopedEnvVar {
+    key: &'static str,
+    previous: Option<OsString>,
+    active: bool,
+}
+
+impl ScopedEnvVar {
+    fn set_if(enabled: bool, key: &'static str, value: &str) -> Self {
+        if !enabled {
+            return Self {
+                key,
+                previous: None,
+                active: false,
+            };
+        }
+        let previous = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self {
+            key,
+            previous,
+            active: true,
+        }
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        unsafe {
+            if let Some(previous) = &self.previous {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcessUsageSnapshot {
+    user_time_us: u64,
+    system_time_us: u64,
+    minor_faults: u64,
+    major_faults: u64,
+    voluntary_ctxt_switches: u64,
+    involuntary_ctxt_switches: u64,
+}
+
+impl ProcessUsageSnapshot {
+    fn capture() -> Self {
+        #[cfg(target_family = "unix")]
+        {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+            if rc != 0 {
+                return Self::default();
+            }
+            let usage = unsafe { usage.assume_init() };
+            return Self {
+                user_time_us: timeval_to_us(usage.ru_utime),
+                system_time_us: timeval_to_us(usage.ru_stime),
+                minor_faults: usage.ru_minflt.max(0) as u64,
+                major_faults: usage.ru_majflt.max(0) as u64,
+                voluntary_ctxt_switches: usage.ru_nvcsw.max(0) as u64,
+                involuntary_ctxt_switches: usage.ru_nivcsw.max(0) as u64,
+            };
+        }
+
+        #[allow(unreachable_code)]
+        Self::default()
+    }
+
+    fn delta_since(self, before: Self) -> Self {
+        Self {
+            user_time_us: self.user_time_us.saturating_sub(before.user_time_us),
+            system_time_us: self.system_time_us.saturating_sub(before.system_time_us),
+            minor_faults: self.minor_faults.saturating_sub(before.minor_faults),
+            major_faults: self.major_faults.saturating_sub(before.major_faults),
+            voluntary_ctxt_switches: self
+                .voluntary_ctxt_switches
+                .saturating_sub(before.voluntary_ctxt_switches),
+            involuntary_ctxt_switches: self
+                .involuntary_ctxt_switches
+                .saturating_sub(before.involuntary_ctxt_switches),
+        }
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "user_time_us": self.user_time_us,
+            "system_time_us": self.system_time_us,
+            "minor_faults": self.minor_faults,
+            "major_faults": self.major_faults,
+            "voluntary_ctxt_switches": self.voluntary_ctxt_switches,
+            "involuntary_ctxt_switches": self.involuntary_ctxt_switches,
+        })
+    }
+}
+
+#[cfg(target_family = "unix")]
+fn timeval_to_us(time: libc::timeval) -> u64 {
+    (time.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(time.tv_usec.max(0) as u64)
+}
 
 struct FluxionChild {
     child: Child,
@@ -368,7 +667,11 @@ fn run_single(args: &Args) -> Result<()> {
     let out_dir = resolve_out_dir(&repo_root, args.out.as_deref(), args.mode)?;
     fs::create_dir_all(&out_dir)?;
 
-    let mut artifacts = RunArtifacts::default();
+    let mut artifacts = RunArtifacts {
+        profile: cfg.profile,
+        config: Some(cfg.summary_config()),
+        ..RunArtifacts::default()
+    };
     match args.mode {
         Mode::PacketSameHost => run_packet_same_host(&repo_root, &out_dir, &cfg, &mut artifacts)?,
         Mode::PacketAfPacket => {
@@ -507,6 +810,13 @@ fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+fn guest_success_timeout_secs_from_env_or_default() -> u64 {
+    env_nonempty("HF_PACKET_NET_GUEST_SUCCESS_TIMEOUT_SECS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(DEFAULT_GUEST_SUCCESS_TIMEOUT_SECS)
+}
+
 fn packet_vm_mtu() -> Result<u16> {
     match env_nonempty("HF_PACKET_VM_MTU").or_else(|| env_nonempty("HF_PACKET_NET_MTU")) {
         Some(value) => value
@@ -514,6 +824,10 @@ fn packet_vm_mtu() -> Result<u16> {
             .map_err(|error| format!("invalid Packet VM MTU {value:?}: {error}").into()),
         None => Ok(NORMAL_MTU as u16),
     }
+}
+
+fn packet_vm_mtu_from_env_or_default() -> u16 {
+    packet_vm_mtu().unwrap_or(NORMAL_MTU as u16)
 }
 
 fn packet_vm_jumbo_frame() -> Result<VmNetJumboFrame> {
@@ -531,11 +845,25 @@ fn packet_vm_jumbo_frame() -> Result<VmNetJumboFrame> {
     }
 }
 
-fn packet_vm_net_config(ip: u32, mac: [u8; 6]) -> Result<VmNetConfig> {
+fn packet_vm_net_config(
+    ip: u32,
+    mac: [u8; 6],
+    mtu: u16,
+    jumbo_frame: VmNetJumboFrame,
+) -> VmNetConfig {
     let mut net = VmNetConfig::packet(ip, NETMASK_U32, 0, mac);
-    net.mtu = packet_vm_mtu()?;
-    net.jumbo_frame = packet_vm_jumbo_frame()?;
-    Ok(net)
+    net.mtu = mtu;
+    net.jumbo_frame = jumbo_frame;
+    net
+}
+
+fn packet_vm_net_config_from_env(ip: u32, mac: [u8; 6]) -> Result<VmNetConfig> {
+    Ok(packet_vm_net_config(
+        ip,
+        mac,
+        packet_vm_mtu()?,
+        packet_vm_jumbo_frame()?,
+    ))
 }
 
 fn remote_peer() -> Option<String> {
@@ -698,7 +1026,6 @@ fn run_packet_same_host(
     cfg: &BenchConfig,
     artifacts: &mut RunArtifacts,
 ) -> Result<()> {
-    let mode = Mode::PacketSameHost.as_str();
     if cfg.multi_flow_connections > 1 && !cfg.split_throughput {
         return Err("multi-flow same-host runs require --split-throughput".into());
     }
@@ -711,18 +1038,39 @@ fn run_packet_same_host(
         )
         .into());
     }
+    let _frame_mix_counter_guard =
+        ScopedEnvVar::set_if(cfg.profile, "FLUXION_PACKET_FRAME_MIX_COUNTERS", "1");
+    let _packet_service_timing_guard =
+        ScopedEnvVar::set_if(cfg.profile, "FLUXION_PACKET_SERVICE_TIMING", "1");
     let daemon = FluxionDaemonHandle::spawn(cores);
-    let before = info_json_inproc(&daemon)?;
+    let result = run_packet_same_host_with_daemon(repo_root, out_dir, cfg, artifacts, &daemon);
+    let _shutdown_elapsed = daemon.stop();
+    result
+}
+
+fn run_packet_same_host_with_daemon(
+    repo_root: &Path,
+    out_dir: &Path,
+    cfg: &BenchConfig,
+    artifacts: &mut RunArtifacts,
+    daemon: &FluxionDaemonHandle,
+) -> Result<()> {
+    let mode = Mode::PacketSameHost.as_str();
+    let before = info_json_inproc(daemon)?;
     artifacts
         .info_before
         .insert(mode.to_string(), before.clone());
 
     let server_vm = create_packet_vm_inproc_with_resources(
-        &daemon,
+        daemon,
         ipv4(10, 77, 0, 20),
         [0x02, 0, 0, 0, 0x77, 0x20],
         cfg.packet_vcpus,
-        cfg.packet_vcpus,
+        cfg.packet_guaranteed_vcpus,
+        cfg.packet_spinning_vcpus,
+        cfg.packet_priority.as_vm_priority(),
+        cfg.packet_mtu,
+        cfg.packet_jumbo_frame.as_vm_policy(),
     )?;
     let directions: &[u8] = if cfg.split_throughput {
         &[THROUGHPUT_UPLOAD, THROUGHPUT_DOWNLOAD]
@@ -731,14 +1079,14 @@ fn run_packet_same_host(
     };
     let server_sessions = cfg.multi_flow_connections.saturating_mul(directions.len());
     boot_vm_inproc(
-        &daemon,
+        daemon,
         server_vm,
         repo_root,
         "net_bench_server",
         cfg.server_env(BENCH_PORT, server_sessions as u32),
     )?;
     wait_for_serial_inproc(
-        &daemon,
+        daemon,
         server_vm,
         "net_bench_server: listening",
         Duration::from_secs(20),
@@ -751,14 +1099,18 @@ fn run_packet_same_host(
     };
     let mut client_vms = Vec::new();
     for (idx, &flags) in directions.iter().enumerate() {
-        let phase_before = info_json_inproc(&daemon)?;
+        let phase_before = info_json_inproc(daemon)?;
         let client_octet = 21 + idx as u8;
         let client_vm = create_packet_vm_inproc_with_resources(
-            &daemon,
+            daemon,
             ipv4(10, 77, 0, client_octet),
             [0x02, 0, 0, 0, 0x77, client_octet],
             cfg.packet_vcpus,
-            cfg.packet_vcpus,
+            cfg.packet_guaranteed_vcpus,
+            cfg.packet_spinning_vcpus,
+            cfg.packet_priority.as_vm_priority(),
+            cfg.packet_mtu,
+            cfg.packet_jumbo_frame.as_vm_policy(),
         )?;
         client_vms.push(client_vm);
         let client_cfg = cfg.with_throughput_flags(flags);
@@ -768,64 +1120,62 @@ fn run_packet_same_host(
             "throughput"
         };
         boot_vm_inproc(
-            &daemon,
+            daemon,
             client_vm,
             repo_root,
             "net_bench_client",
             client_cfg.env("10.77.0.20", BENCH_PORT, flow, phases),
         )?;
+        let usage_before = ProcessUsageSnapshot::capture();
         let client_serial = match wait_for_serial_inproc(
-            &daemon,
+            daemon,
             client_vm,
             "net_bench_client: success",
-            Duration::from_secs(120),
+            cfg.guest_success_timeout(),
         ) {
             Ok(serial) => serial,
             Err(error) => {
-                write_packet_same_host_failure_diagnostics(
-                    out_dir,
-                    &daemon,
-                    server_vm,
-                    &client_vms,
-                );
+                write_packet_same_host_failure_diagnostics(out_dir, daemon, server_vm, &client_vms);
                 return Err(error);
             }
         };
+        let usage_after = ProcessUsageSnapshot::capture();
         artifacts
             .samples
             .extend(parse_guest_samples(mode, &client_serial)?);
-        let phase_after = info_json_inproc(&daemon)?;
-        record_phase_delta(
+        let phase_after = info_json_inproc(daemon)?;
+        record_phase_delta_with_usage(
             artifacts,
             mode,
             flow,
             throughput_phase_name(flags),
             &phase_before,
             &phase_after,
+            usage_after.delta_since(usage_before),
         );
         write_serial(out_dir, mode, client_vm, &client_serial)?;
     }
     let server_serial = wait_for_serial_inproc(
-        &daemon,
+        daemon,
         server_vm,
         "net_bench_server: success",
-        Duration::from_secs(120),
+        cfg.guest_success_timeout(),
     )?;
     write_serial(out_dir, mode, server_vm, &server_serial)?;
 
     if !cfg.skip_zero_core {
-        run_packet_zero_core_inproc(repo_root, out_dir, cfg, artifacts, &daemon)?;
+        run_packet_zero_core_inproc(repo_root, out_dir, cfg, artifacts, daemon)?;
     }
 
-    let after = info_json_inproc(&daemon)?;
+    let after = info_json_inproc(daemon)?;
     artifacts.info_after.insert(mode.to_string(), after.clone());
     artifacts
         .packet_deltas
         .insert(mode.to_string(), packet_delta(&before, &after));
     for client_vm in client_vms {
-        destroy_vm_inproc(&daemon, client_vm);
+        destroy_vm_inproc(daemon, client_vm);
     }
-    destroy_vm_inproc(&daemon, server_vm);
+    destroy_vm_inproc(daemon, server_vm);
     Ok(())
 }
 
@@ -1129,7 +1479,7 @@ fn run_packet_external_dpdk_guest_to_host_direction(
         socket_path,
         guest_client,
         "net_bench_client: success",
-        Duration::from_secs(120),
+        cfg.guest_success_timeout(),
     ) {
         Ok(serial) => serial,
         Err(error) => {
@@ -1232,7 +1582,7 @@ fn run_packet_external_dpdk_host_to_guest(
         socket_path,
         guest_server,
         "net_bench_server: success",
-        Duration::from_secs(120),
+        cfg.guest_success_timeout(),
     ) {
         Ok(serial) => serial,
         Err(error) => {
@@ -1322,7 +1672,7 @@ fn run_packet_external_dpdk_guest_to_guest(
             socket_path,
             client_vm,
             "net_bench_client: success",
-            Duration::from_secs(120),
+            cfg.guest_success_timeout(),
         ) {
             Ok(serial) => serial,
             Err(error) => {
@@ -1355,7 +1705,7 @@ fn run_packet_external_dpdk_guest_to_guest(
         socket_path,
         server_vm,
         "net_bench_server: success",
-        Duration::from_secs(120),
+        cfg.guest_success_timeout(),
     ) {
         Ok(serial) => serial,
         Err(error) => {
@@ -1459,7 +1809,17 @@ fn create_packet_vm_inproc_with_guarantee(
     mac: [u8; 6],
     guaranteed_cores: usize,
 ) -> Result<usize> {
-    create_packet_vm_inproc_with_resources(daemon, ip, mac, 1, guaranteed_cores)
+    create_packet_vm_inproc_with_resources(
+        daemon,
+        ip,
+        mac,
+        1,
+        guaranteed_cores,
+        0,
+        VmPriorityClass::BestEffort,
+        packet_vm_mtu()?,
+        packet_vm_jumbo_frame()?,
+    )
 }
 
 fn create_packet_vm_inproc_with_resources(
@@ -1468,15 +1828,19 @@ fn create_packet_vm_inproc_with_resources(
     mac: [u8; 6],
     max_cores: usize,
     guaranteed_cores: usize,
+    spinning_vcpus: usize,
+    priority: VmPriorityClass,
+    mtu: u16,
+    jumbo_frame: VmNetJumboFrame,
 ) -> Result<usize> {
     let response = daemon.send_cmd(&ApiCommand::Create {
         max_cores,
         memory_mb: 64,
-        priority: VmPriorityClass::BestEffort,
+        priority,
         guaranteed_cores,
-        spinning_vcpus: 0,
+        spinning_vcpus,
         allowed_cores: None,
-        net: Some(packet_vm_net_config(ip, mac)?),
+        net: Some(packet_vm_net_config(ip, mac, mtu, jumbo_frame)),
     });
     response_vm_id(response)
 }
@@ -1748,7 +2112,7 @@ fn create_packet_vm_socket_with_guarantee(
             guaranteed_cores,
             spinning_vcpus: 0,
             allowed_cores: None,
-            net: Some(packet_vm_net_config(ip, mac)?),
+            net: Some(packet_vm_net_config_from_env(ip, mac)?),
         },
         Duration::from_secs(30),
     )?;
@@ -1908,6 +2272,7 @@ struct RemoteHostPeerConfig {
     rtt_iters: usize,
     bulk_bytes: usize,
     chunk_size: usize,
+    throughput_payload_mode: String,
     throughput_flags: u8,
     zero_core: bool,
 }
@@ -1919,12 +2284,21 @@ fn remote_peer_bench_config(config: &RemoteHostPeerConfig) -> BenchConfig {
         rtt_iters: config.rtt_iters,
         bulk_bytes: config.bulk_bytes,
         chunk_size: config.chunk_size.min(CHUNK_MAX).max(1),
+        throughput_payload_mode: ThroughputPayloadMode::from_wire_str(
+            &config.throughput_payload_mode,
+        ),
         profile: false,
         throughput_flags: config.throughput_flags,
         split_throughput: false,
         packet_vcpus: 1,
+        packet_guaranteed_vcpus: 1,
+        packet_spinning_vcpus: 0,
+        packet_priority: PacketPriorityArg::LatencyCritical,
         multi_flow_connections: 1,
+        packet_mtu: NORMAL_MTU as u16,
+        packet_jumbo_frame: PacketJumboFrameArg::Auto,
         skip_zero_core: false,
+        guest_success_timeout_secs: guest_success_timeout_secs_from_env_or_default(),
     }
 }
 
@@ -2083,15 +2457,42 @@ def write_pattern(sock, total, chunk, seed):
         sock.sendall(pattern_chunk(offset, length, seed))
         offset += length
 
-def read_pattern(sock, total, chunk, seed):
-    offset = 0
-    while offset < total:
-        length = min(chunk, total - offset)
-        actual = read_exact(sock, length)
-        expected = pattern_chunk(offset, length, seed)
-        if actual != expected:
-            raise RuntimeError("bulk pattern mismatch at offset %d" % offset)
-        offset += length
+	def read_pattern(sock, total, chunk, seed):
+	    offset = 0
+	    while offset < total:
+	        length = min(chunk, total - offset)
+	        actual = read_exact(sock, length)
+	        expected = pattern_chunk(offset, length, seed)
+	        if actual != expected:
+	            raise RuntimeError("bulk pattern mismatch at offset %d" % offset)
+	        offset += length
+
+	def write_zero(sock, total, chunk):
+	    offset = 0
+	    buf = bytes(chunk)
+	    while offset < total:
+	        length = min(chunk, total - offset)
+	        sock.sendall(buf[:length])
+	        offset += length
+
+	def read_zero(sock, total, chunk):
+	    offset = 0
+	    while offset < total:
+	        length = min(chunk, total - offset)
+	        read_exact(sock, length)
+	        offset += length
+
+	def write_payload(sock, total, chunk, seed):
+	    if CONFIG.get("throughput_payload_mode", "pattern") == "zero":
+	        write_zero(sock, total, chunk)
+	    else:
+	        write_pattern(sock, total, chunk, seed)
+
+	def read_payload(sock, total, chunk, seed):
+	    if CONFIG.get("throughput_payload_mode", "pattern") == "zero":
+	        read_zero(sock, total, chunk)
+	    else:
+	        read_pattern(sock, total, chunk, seed)
 
 def sample(kind, duration_ns, **extra):
     out = {
@@ -2151,7 +2552,7 @@ def run_server():
                 directions = decode_flags(header[18])
                 if directions & THROUGHPUT_UPLOAD:
                     start = time.monotonic_ns()
-                    read_pattern(conn, total, chunk, client_seed)
+	                    read_payload(conn, total, chunk, client_seed)
                     samples.append(host_io_sample("server_recv_upload", total, elapsed_ns(start)))
                     conn.sendall(bytes([BULK_UPLOAD_ACK]))
                 if directions & THROUGHPUT_DOWNLOAD:
@@ -2159,7 +2560,7 @@ def run_server():
                     if go[0] != BULK_DOWNLOAD_GO:
                         raise RuntimeError("invalid download go byte")
                     start = time.monotonic_ns()
-                    write_pattern(conn, total, chunk, server_seed)
+	                    write_payload(conn, total, chunk, server_seed)
                     samples.append(host_io_sample("server_send_download", total, elapsed_ns(start)))
             elif magic == b"DON1":
                 break
@@ -2231,7 +2632,7 @@ def run_client():
         sock.sendall(bytes(header))
         if int(CONFIG["throughput_flags"]) & THROUGHPUT_UPLOAD:
             start = time.monotonic_ns()
-            write_pattern(sock, int(CONFIG["bulk_bytes"]), int(CONFIG["chunk_size"]), CLIENT_SEED)
+	            write_payload(sock, int(CONFIG["bulk_bytes"]), int(CONFIG["chunk_size"]), CLIENT_SEED)
             ack = read_exact(sock, 1)
             if ack[0] != BULK_UPLOAD_ACK:
                 raise RuntimeError("invalid upload ack")
@@ -2244,7 +2645,7 @@ def run_client():
         if int(CONFIG["throughput_flags"]) & THROUGHPUT_DOWNLOAD:
             sock.sendall(bytes([BULK_DOWNLOAD_GO]))
             start = time.monotonic_ns()
-            read_pattern(sock, int(CONFIG["bulk_bytes"]), int(CONFIG["chunk_size"]), SERVER_SEED)
+	            read_payload(sock, int(CONFIG["bulk_bytes"]), int(CONFIG["chunk_size"]), SERVER_SEED)
             samples.append(sample(
                 "throughput_sample",
                 elapsed_ns(start),
@@ -2327,6 +2728,7 @@ fn spawn_remote_host_bench_server(
             "rtt_iters": cfg.rtt_iters,
             "bulk_bytes": cfg.bulk_bytes,
             "chunk_size": cfg.chunk_size,
+            "throughput_payload_mode": cfg.throughput_payload_mode.as_wire_str(),
             "throughput_flags": cfg.throughput_flags,
             "zero_core": false,
         }),
@@ -2412,7 +2814,13 @@ fn serve_host_protocol(
                 let directions = decode_throughput_flags(header[18]);
                 if directions & THROUGHPUT_UPLOAD != 0 {
                     let start = Instant::now();
-                    read_pattern_host(stream, total, chunk, client_seed)?;
+                    read_payload_host(
+                        stream,
+                        total,
+                        chunk,
+                        client_seed,
+                        cfg.throughput_payload_mode,
+                    )?;
                     samples.push(host_io_sample(
                         mode,
                         flow,
@@ -2429,7 +2837,13 @@ fn serve_host_protocol(
                         return Err("host benchmark server received invalid download go".into());
                     }
                     let start = Instant::now();
-                    write_pattern_host(stream, total, chunk, server_seed)?;
+                    write_payload_host(
+                        stream,
+                        total,
+                        chunk,
+                        server_seed,
+                        cfg.throughput_payload_mode,
+                    )?;
                     samples.push(host_io_sample(
                         mode,
                         flow,
@@ -2488,6 +2902,7 @@ fn run_remote_host_bench_client(
             "rtt_iters": cfg.rtt_iters,
             "bulk_bytes": cfg.bulk_bytes,
             "chunk_size": cfg.chunk_size,
+            "throughput_payload_mode": cfg.throughput_payload_mode.as_wire_str(),
             "throughput_flags": cfg.throughput_flags,
             "zero_core": zero_core,
         }),
@@ -2569,7 +2984,13 @@ fn run_host_client(
     stream.write_all(&header)?;
     if cfg.throughput_flags & THROUGHPUT_UPLOAD != 0 {
         let upload_start = Instant::now();
-        write_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, CLIENT_SEED)?;
+        write_payload_host(
+            &mut stream,
+            cfg.bulk_bytes,
+            cfg.chunk_size,
+            CLIENT_SEED,
+            cfg.throughput_payload_mode,
+        )?;
         let mut ack = [0u8; 1];
         stream.read_exact(&mut ack)?;
         if ack[0] != BULK_UPLOAD_ACK {
@@ -2589,7 +3010,13 @@ fn run_host_client(
     if cfg.throughput_flags & THROUGHPUT_DOWNLOAD != 0 {
         stream.write_all(&[BULK_DOWNLOAD_GO])?;
         let download_start = Instant::now();
-        read_pattern_host(&mut stream, cfg.bulk_bytes, cfg.chunk_size, SERVER_SEED)?;
+        read_payload_host(
+            &mut stream,
+            cfg.bulk_bytes,
+            cfg.chunk_size,
+            SERVER_SEED,
+            cfg.throughput_payload_mode,
+        )?;
         samples.push(Sample {
             mode: mode.to_string(),
             flow: flow.to_string(),
@@ -2672,6 +3099,54 @@ fn read_pattern_host(stream: &mut TcpStream, total: usize, chunk: usize, seed: u
     Ok(())
 }
 
+fn write_zero_host(stream: &mut TcpStream, total: usize, chunk: usize) -> Result<()> {
+    let mut offset = 0;
+    let buf = vec![0u8; chunk];
+    while offset < total {
+        let len = chunk.min(total - offset);
+        stream.write_all(&buf[..len])?;
+        offset += len;
+    }
+    Ok(())
+}
+
+fn read_zero_host(stream: &mut TcpStream, total: usize, chunk: usize) -> Result<()> {
+    let mut offset = 0;
+    let mut buf = vec![0u8; chunk];
+    while offset < total {
+        let len = chunk.min(total - offset);
+        stream.read_exact(&mut buf[..len])?;
+        offset += len;
+    }
+    Ok(())
+}
+
+fn write_payload_host(
+    stream: &mut TcpStream,
+    total: usize,
+    chunk: usize,
+    seed: u8,
+    payload_mode: ThroughputPayloadMode,
+) -> Result<()> {
+    match payload_mode {
+        ThroughputPayloadMode::Pattern => write_pattern_host(stream, total, chunk, seed),
+        ThroughputPayloadMode::Zero => write_zero_host(stream, total, chunk),
+    }
+}
+
+fn read_payload_host(
+    stream: &mut TcpStream,
+    total: usize,
+    chunk: usize,
+    seed: u8,
+    payload_mode: ThroughputPayloadMode,
+) -> Result<()> {
+    match payload_mode {
+        ThroughputPayloadMode::Pattern => read_pattern_host(stream, total, chunk, seed),
+        ThroughputPayloadMode::Zero => read_zero_host(stream, total, chunk),
+    }
+}
+
 fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
@@ -2730,11 +3205,97 @@ fn runtime_progress_stat(info: &Value, key: &str) -> u64 {
     stat_from_section(info, "runtime_progress", key)
 }
 
+fn runtime_congestion_stat(info: &Value, key: &str) -> u64 {
+    stat_from_section(info, "runtime_congestion", key)
+}
+
 fn stat_from_section(info: &Value, section: &str, key: &str) -> u64 {
     info.get(section)
         .and_then(|stats| stats.get(key))
         .and_then(Value::as_u64)
         .unwrap_or(0)
+}
+
+fn array_stat_from_section(info: &Value, section: &str, key: &str) -> Vec<u64> {
+    info.get(section)
+        .and_then(|stats| stats.get(key))
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .map(|value| value.as_u64().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn packet_array_stat(info: &Value, key: &str) -> Vec<u64> {
+    array_stat_from_section(info, "packet_service", key)
+}
+
+fn saturating_array_delta(before: &[u64], after: &[u64]) -> Vec<u64> {
+    let len = before.len().max(after.len());
+    (0..len)
+        .map(|idx| {
+            after
+                .get(idx)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(before.get(idx).copied().unwrap_or(0))
+        })
+        .collect()
+}
+
+fn lane_array_total(values: &[u64]) -> u64 {
+    values.iter().copied().fold(0u64, u64::saturating_add)
+}
+
+fn lane_array_active_lanes(values: &[u64]) -> u64 {
+    values.iter().filter(|&&value| value > 0).count() as u64
+}
+
+fn lane_array_max(values: &[u64]) -> u64 {
+    values.iter().copied().max().unwrap_or(0)
+}
+
+fn lane_array_min_nonzero(values: &[u64]) -> u64 {
+    values
+        .iter()
+        .copied()
+        .filter(|&value| value > 0)
+        .min()
+        .unwrap_or(0)
+}
+
+fn insert_lane_array_delta(map: &mut serde_json::Map<String, Value>, key: &str, values: Vec<u64>) {
+    let total = lane_array_total(&values);
+    let active_lanes = lane_array_active_lanes(&values);
+    let max_lane = lane_array_max(&values);
+    let min_nonzero_lane = lane_array_min_nonzero(&values);
+    map.insert(key.to_string(), json!(values));
+    map.insert(format!("{key}_total"), json!(total));
+    map.insert(format!("{key}_active_lanes"), json!(active_lanes));
+    map.insert(format!("{key}_max_lane"), json!(max_lane));
+    map.insert(format!("{key}_min_nonzero_lane"), json!(min_nonzero_lane));
+}
+
+fn compact_u64_array(value: &Value) -> String {
+    let Some(values) = value.as_array() else {
+        return "[]".to_string();
+    };
+    let nonzero = values
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, value)| {
+            let value = value.as_u64().unwrap_or(0);
+            (value > 0).then(|| format!("{idx}:{value}"))
+        })
+        .collect::<Vec<_>>();
+    if nonzero.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("[{}]", nonzero.join(","))
+    }
 }
 
 const PACKET_VM_PROFILE_KEYS: &[&str] = &[
@@ -2756,6 +3317,24 @@ const PACKET_VM_PROFILE_KEYS: &[&str] = &[
     "tx_token_ring_full",
     "tx_token_invalid_ring",
     "tx_frames_published",
+    "tx_publish_permit_acquires",
+    "tx_publish_permit_busy",
+    "tx_publish_permit_frames",
+    "tx_publish_permit_max_frames",
+    "tx_active_mark_calls",
+    "tx_active_mark_already_set",
+    "tx_active_mark_sets",
+    "tx_retained_alloc_attempts",
+    "tx_retained_alloc_successes",
+    "tx_retained_alloc_misses",
+    "tx_retained_release_scans",
+    "try_send_retained_frames",
+    "try_send_retained_max_frames",
+    "try_send_queued_frames",
+    "try_send_queued_max_frames",
+    "flush_tx_calls",
+    "flush_tx_frames",
+    "flush_tx_max_frames",
     "tx_ring_high_water_guest",
     "rx_ring_high_water_guest",
     "try_send_calls",
@@ -2778,6 +3357,13 @@ const PACKET_VM_PROFILE_KEYS: &[&str] = &[
     "readiness_wake_signals",
     "softirq_lane_progress_observations",
     "softirq_not_targeted_skips",
+    "runtime_yield_checkpoint_requests",
+    "runtime_yield_checkpoint_wrong_owner",
+    "runtime_yield_checkpoint_no_source",
+    "runtime_yield_checkpoint_no_progress",
+    "runtime_yield_checkpoint_completed",
+    "runtime_yield_checkpoint_post_progress_no_request",
+    "runtime_yield_checkpoint_owner_missing",
     "readiness_wake_one_signals",
     "readiness_wake_all_signals",
     "rx_dispatch_calls",
@@ -2785,6 +3371,40 @@ const PACKET_VM_PROFILE_KEYS: &[&str] = &[
     "rx_dispatch_drops",
     "rx_dispatch_contention",
     "rx_dispatch_arp_fanout",
+    "rx_slot_copied_frames",
+    "rx_slot_copied_bytes",
+    "tcp_rx_payload_copied_chunks",
+    "tcp_rx_payload_copied_bytes",
+    "tcp_app_rx_copied_chunks",
+    "tcp_app_rx_copied_bytes",
+    "tcp_tx_payload_copied_chunks",
+    "tcp_tx_payload_copied_bytes",
+    "tcp_tx_frame_render_copied_chunks",
+    "tcp_tx_frame_render_copied_bytes",
+    "tcp_rx_ip_checksum_unnecessary",
+    "tcp_rx_tcp_checksum_unnecessary",
+    "tcp_mbuf_pool_hits",
+    "tcp_mbuf_pool_misses",
+    "tcp_mbuf_pool_recycles",
+    "tcp_mbuf_pool_drops",
+    "tcp_mbuf_pool_free_high_water",
+    "tcp_rxq_high_water",
+    "tcp_rx_ooo_high_water",
+    "tcp_pending_tx_high_water",
+    "tcp_tx_inflight_high_water",
+    "tcp_tx_remote_window_high_water",
+    "tcp_tx_write_budget_high_water",
+    "tcp_tx_window_limited",
+    "tcp_tx_stack_limited",
+    "tcp_tx_zero_write_budget",
+    "tcp_ack_data_frames",
+    "tcp_ack_pure_immediate",
+    "tcp_ack_pure_delayed_threshold",
+    "tcp_ack_pure_delayed_timer",
+    "tcp_ack_pure_window_update",
+    "tcp_ack_pure_zero_window_probe",
+    "tcp_ack_control_frames",
+    "tcp_ack_pure_other",
 ];
 
 fn packet_vm_profile_stat(info: &Value, key: &str) -> u64 {
@@ -2799,18 +3419,125 @@ fn packet_vm_profile_stat(info: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+fn packet_vm_status_stat(info: &Value, key: &str) -> u64 {
+    info.get("packet_vms")
+        .and_then(Value::as_array)
+        .map(|vms| {
+            vms.iter()
+                .filter_map(|vm| vm.get(key))
+                .filter_map(Value::as_u64)
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
+}
+
 fn packet_delta(before: &Value, after: &Value) -> Value {
     let keys = [
         "poll_calls",
+        "vm_poll_order_rebuilds",
+        "vm_poll_order_entries",
+        "vm_poll_order_max_entries",
+        "vm_tx_source_visits",
+        "vm_tx_zero_frame_source_visits",
+        "vm_tx_zero_active_mask_source_visits",
+        "vm_tx_fast_empty_source_skips",
+        "vm_tx_nonempty_source_passes",
+        "vm_tx_single_nonempty_source_passes",
+        "vm_tx_multi_nonempty_source_passes",
+        "vm_tx_nonempty_sources_per_pass",
+        "vm_tx_max_nonempty_sources_per_pass",
+        "vm_tx_drain_lane_scans",
+        "vm_tx_drain_empty_lane_scans",
+        "vm_tx_drain_nonempty_lane_scans",
         "vm_tx_drain_nonempty_calls",
         "vm_tx_budget_exhausted",
         "vm_tx_max_burst",
+        "vm_tx_drain_burst_1",
+        "vm_tx_drain_burst_2_3",
+        "vm_tx_drain_burst_4_7",
+        "vm_tx_drain_burst_8_15",
+        "vm_tx_drain_burst_16_plus",
+        "vm_tx_active_mask_1",
+        "vm_tx_active_mask_2_3",
+        "vm_tx_active_mask_4_7",
+        "vm_tx_active_mask_8_plus",
+        "vm_tx_lane_occupancy_1",
+        "vm_tx_lane_occupancy_2_3",
+        "vm_tx_lane_occupancy_4_7",
+        "vm_tx_lane_occupancy_8_15",
+        "vm_tx_lane_occupancy_16_plus",
+        "vm_tx_retained_buf_frames",
+        "vm_tx_ring_buf_frames",
+        "vm_tx_host_released_retained_frames",
+        "vm_tx_retained_tail_early_commit_calls",
+        "vm_tx_retained_tail_early_commit_lanes",
+        "vm_tx_retained_tail_early_commit_frames",
+        "vm_tx_retained_lease_blocked_ring_frames",
+        "vm_tx_staged_handoff_calls",
+        "vm_tx_staged_handoff_frames",
+        "vm_tx_staged_retained_ref_frames",
+        "vm_tx_staged_leased_ring_frames",
+        "vm_tx_staged_owned_ring_frames",
+        "vm_tx_staged_owned_inline_frames",
+        "vm_tx_staged_owned_heap_frames",
+        "vm_tx_global_staged_passes",
+        "vm_tx_global_staged_full_passes",
+        "vm_tx_global_staged_frames",
+        "vm_tx_global_staged_sources",
+        "vm_tx_global_staged_max_frames",
+        "vm_tx_retained_sweep_rounds",
+        "vm_tx_retained_sweep_multi_round_passes",
+        "vm_tx_retained_sweep_max_rounds",
+        "timing_source_drain_calls",
+        "timing_source_drain_cycles",
+        "timing_route_calls",
+        "timing_route_cycles",
+        "timing_route_target_lookup_calls",
+        "timing_route_target_lookup_cycles",
+        "timing_route_rx_lane_select_calls",
+        "timing_route_rx_lane_select_cycles",
+        "timing_route_direct_queue_calls",
+        "timing_route_direct_queue_cycles",
+        "timing_route_direct_flush_calls",
+        "timing_route_direct_flush_cycles",
+        "timing_rx_flush_calls",
+        "timing_rx_flush_cycles",
+        "timing_release_calls",
+        "timing_release_cycles",
+        "vm_tx_callback_calls",
+        "local_target_direct_lane_batch_flushes",
+        "local_target_direct_lane_batch_frames",
+        "local_target_direct_lane_batch_fallbacks",
+        "local_target_direct_lane_batch_end_flushes",
+        "local_target_direct_lane_batch_end_frames",
+        "local_target_direct_lane_batch_target_switch_flushes",
+        "local_target_direct_lane_batch_target_switch_frames",
+        "local_target_direct_lane_batch_fallback_flushes",
+        "local_target_direct_lane_batch_fallback_frames",
+        "local_target_direct_lane_batch_broadcast_flushes",
+        "local_target_direct_lane_batch_broadcast_frames",
+        "local_target_direct_lane_batch_lane_full_flushes",
+        "local_target_direct_lane_batch_lane_full_frames",
+        "vm_tx_callback_full_flushes",
+        "vm_tx_callback_frames",
+        "vm_tx_callback_max_frames",
+        "vm_tx_callback_tcp_data_frames",
+        "vm_tx_callback_tcp_control_frames",
+        "vm_tx_callback_non_tcp_frames",
+        "vm_tx_callback_tcp_data_batches",
+        "vm_tx_callback_tcp_data_max_frames",
+        "vm_tx_tail_commit_calls",
+        "vm_tx_tail_commit_lanes",
         "vm_tx_frames",
         "vm_rx_frames",
         "vm_tx_bytes",
         "vm_rx_bytes",
         "local_switch_frames",
         "local_switch_bytes",
+        "local_ip_target_candidates",
+        "local_ip_target_hits",
+        "local_ip_target_misses",
+        "local_ip_target_mac_mismatches",
         "external_rx_frames",
         "external_rx_bytes",
         "external_rx_delivered_frames",
@@ -2825,6 +3552,9 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "external_tx_drain_nonempty_calls",
         "external_tx_budget_exhausted",
         "external_tx_max_burst",
+        "external_tx_redundant_ack_drops",
+        "external_tx_purged_frames",
+        "external_tx_purged_bytes",
         "dropped_frames",
         "dropped_bytes",
         "wake_callbacks",
@@ -2833,6 +3563,7 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "wake_callbacks_coalesced",
         "rx_wake_suppressed",
         "tx_space_wake_suppressed",
+        "rx_wake_fast_suppressed",
         "rx_wake_active_suppressed",
         "tx_space_wake_active_suppressed",
         "rx_wake_zero_core",
@@ -2842,6 +3573,13 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "progress_rx_requests",
         "progress_tx_space_requests",
         "progress_requests_coalesced",
+        "inline_progress_publications",
+        "inline_progress_lane_publications",
+        "inline_progress_global_fallback_publications",
+        "inline_progress_packet_rx_publications",
+        "inline_progress_packet_tx_space_publications",
+        "inline_progress_invalid_snapshots",
+        "rx_progress_nonempty_suppressed",
         "flow_hashable_frames",
         "flow_unhashable_frames",
         "flow_table_recomputes",
@@ -2852,22 +3590,95 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
         "zero_core_preferred_wakes",
         "borrowed_local_frames",
         "borrowed_local_bytes",
+        "local_target_batch_flushes",
+        "local_target_batch_full_flushes",
+        "local_target_batch_target_overflows",
+        "local_target_batch_frames",
+        "local_target_batch_max_frames",
+        "local_target_batch_1",
+        "local_target_batch_2_3",
+        "local_target_batch_4_7",
+        "local_target_batch_8_15",
+        "local_target_batch_16_plus",
+        "local_target_batch_tcp_data_frames",
+        "local_target_batch_tcp_control_frames",
+        "local_target_batch_non_tcp_frames",
+        "local_target_batch_tcp_data_batches",
+        "local_target_batch_tcp_data_max_frames",
         "rx_batch_calls",
         "rx_batch_frames",
         "rx_batch_max",
+        "rx_batch_1",
+        "rx_batch_2_3",
+        "rx_batch_4_7",
+        "rx_batch_8_15",
+        "rx_batch_16_plus",
+        "rx_backend_lock_acquires",
+        "rx_backend_lock_zero_delivery",
+        "rx_backend_lock_lane_flushes",
+        "rx_staged_lane_flushes",
+        "rx_staged_head_publishes",
+        "rx_staged_head_publish_failures",
+        "rx_staged_published_frames",
+        "rx_lane_batch_full_flushes",
+        "rx_release_scans",
+        "rx_release_scan_skips",
         "external_copied_frames",
         "external_copied_bytes",
-        "vm_tx_coalesce_deferrals",
-        "vm_tx_coalesce_deadline_flushes",
-        "vm_tx_coalesce_occupancy_flushes",
-        "vm_tx_coalesce_max_polls",
+        "external_tx_pool_hits",
+        "external_tx_pool_misses",
+        "external_tx_pool_grows",
+        "external_tx_pool_returns",
+        "external_tx_pool_drops",
+        "external_tx_pool_high_water",
+        "local_rx_retry_enqueued_frames",
+        "local_rx_retry_copied_frames",
+        "local_rx_retry_copied_bytes",
+        "local_rx_retry_delivered_frames",
+        "local_rx_retry_dropped_frames",
+        "local_rx_retry_purged_frames",
+        "local_rx_retry_high_water",
+        "local_rx_retry_pool_hits",
+        "local_rx_retry_pool_misses",
+        "local_rx_retry_pool_grows",
+        "local_rx_retry_pool_returns",
+        "local_rx_retry_pool_drops",
+        "local_rx_retry_pool_high_water",
+        "flow_hint_valid_frames",
+        "flow_hint_bad_frames",
+        "flow_hint_missing_frames",
+        "flow_hint_cached_frames",
+        "flow_state_hits",
+        "flow_state_new_syn",
+        "flow_state_hash_fallback",
+        "flow_state_fixed_table_frames",
+        "flow_state_high_water",
+        "flow_state_evictions",
+        "vm_rx_copied_frames",
+        "vm_rx_copied_bytes",
+        "local_rx_copied_frames",
+        "local_rx_copied_bytes",
+        "external_rx_copied_frames",
+        "external_rx_copied_bytes",
+        "external_tx_borrowed_direct_frames",
+        "external_tx_borrowed_direct_bytes",
+        "external_tx_borrowed_direct_bursts",
+        "external_tx_borrowed_direct_partial_bursts",
     ];
     let absolute_keys = [
         "vm_tx_max_burst",
+        "vm_poll_order_max_entries",
         "external_tx_queue_high_water",
         "external_tx_max_burst",
         "rx_batch_max",
-        "vm_tx_coalesce_max_polls",
+        "vm_tx_callback_max_frames",
+        "vm_tx_callback_tcp_data_max_frames",
+        "local_target_batch_max_frames",
+        "local_target_batch_tcp_data_max_frames",
+        "external_tx_pool_high_water",
+        "local_rx_retry_high_water",
+        "local_rx_retry_pool_high_water",
+        "flow_state_high_water",
     ];
     let mut map = serde_json::Map::new();
     for key in keys {
@@ -2887,6 +3698,34 @@ fn packet_delta(before: &Value, after: &Value) -> Value {
             ),
         );
     }
+    for key in [
+        "rx_buffer_releases",
+        "rx_buffer_release_invalid",
+        "rx_buffer_free_empty",
+    ] {
+        map.insert(
+            format!("guest_{key}"),
+            json!(
+                packet_vm_status_stat(after, key)
+                    .saturating_sub(packet_vm_status_stat(before, key))
+            ),
+        );
+    }
+    for key in [
+        "rx_lane_delivered_frames",
+        "external_rx_lane_delivered_frames",
+        "local_rx_lane_delivered_frames",
+        "flow_lane_assignments",
+    ] {
+        insert_lane_array_delta(
+            &mut map,
+            key,
+            saturating_array_delta(
+                &packet_array_stat(before, key),
+                &packet_array_stat(after, key),
+            ),
+        );
+    }
     map.insert(
         "packet_vms_after".to_string(),
         after.get("packet_vms").cloned().unwrap_or(Value::Null),
@@ -2901,6 +3740,11 @@ fn runtime_progress_delta(before: &Value, after: &Value) -> Value {
         "packet_tx_space_publications",
         "packet_timer_publications",
         "invalid_snapshots",
+        "lane_publications",
+        "global_fallback_publications",
+        "packet_rx_lane_publications",
+        "packet_tx_space_lane_publications",
+        "packet_timer_lane_publications",
     ];
     let mut map = serde_json::Map::new();
     for key in keys {
@@ -2915,6 +3759,44 @@ fn runtime_progress_delta(before: &Value, after: &Value) -> Value {
     Value::Object(map)
 }
 
+fn runtime_congestion_delta(before: &Value, after: &Value) -> Value {
+    let keys = [
+        "observations",
+        "packet_rx_observations",
+        "packet_tx_backpressure_observations",
+        "packet_timeshare_preempt_progress_suppressed",
+        "runtime_timeshare_preempt_candidates",
+        "runtime_timeshare_preempt_not_ready",
+        "runtime_timeshare_preempt_requests",
+        "runtime_timeshare_preempt_sent",
+        "runtime_timeshare_preempt_rate_limited",
+        "runtime_timeshare_preempt_outstanding",
+        "runtime_timeshare_preempt_completions",
+        "runtime_timeshare_preempt_completion_sum_ns",
+        "runtime_timeshare_preempt_completion_max_ns",
+        "runtime_timeshare_coop_requests",
+        "runtime_timeshare_coop_waits",
+        "runtime_timeshare_coop_completions",
+        "runtime_timeshare_coop_fallbacks",
+        "fast_rewake_eligible",
+        "fast_rewake_taken",
+        "fast_rewake_missed_no_recent_yield",
+        "fast_rewake_missed_core_busy",
+        "packet_parked_executor_busy_lane_active_suppressed",
+    ];
+    let absolute_keys = ["runtime_timeshare_preempt_completion_max_ns"];
+    let mut map = serde_json::Map::new();
+    for key in keys {
+        let value = if absolute_keys.contains(&key) {
+            runtime_congestion_stat(after, key)
+        } else {
+            runtime_congestion_stat(after, key).saturating_sub(runtime_congestion_stat(before, key))
+        };
+        map.insert(key.to_string(), json!(value));
+    }
+    Value::Object(map)
+}
+
 fn dpdk_delta(before: &Value, after: &Value) -> Value {
     let keys = [
         "rx_frames",
@@ -2923,6 +3805,11 @@ fn dpdk_delta(before: &Value, after: &Value) -> Value {
         "rx_empty_bursts",
         "rx_full_bursts",
         "rx_max_burst",
+        "rx_scratch_copied_frames",
+        "rx_scratch_copied_bytes",
+        "rx_borrowed_frames",
+        "rx_borrowed_bytes",
+        "rx_borrowed_bursts",
         "eth_rx_packets",
         "eth_rx_bytes",
         "eth_rx_missed",
@@ -2940,6 +3827,8 @@ fn dpdk_delta(before: &Value, after: &Value) -> Value {
         "tx_full_bursts",
         "tx_unsent_frames",
         "tx_max_burst",
+        "tx_mbuf_copy_attempted_frames",
+        "tx_mbuf_copy_attempted_bytes",
     ];
     let absolute_keys = ["rx_max_burst", "tx_max_burst"];
     let mut map = serde_json::Map::new();
@@ -2958,6 +3847,7 @@ fn info_delta(before: &Value, after: &Value) -> Value {
     json!({
         "packet_service": packet_delta(before, after),
         "runtime_progress": runtime_progress_delta(before, after),
+        "runtime_congestion": runtime_congestion_delta(before, after),
         "dpdk": dpdk_delta(before, after),
     })
 }
@@ -2975,6 +3865,24 @@ fn record_phase_delta(
         "flow": flow,
         "phase": phase,
         "delta": info_delta(before, after),
+    }));
+}
+
+fn record_phase_delta_with_usage(
+    artifacts: &mut RunArtifacts,
+    mode: &str,
+    flow: &str,
+    phase: &str,
+    before: &Value,
+    after: &Value,
+    process_usage_delta: ProcessUsageSnapshot,
+) {
+    artifacts.phase_deltas.push(json!({
+        "mode": mode,
+        "flow": flow,
+        "phase": phase,
+        "delta": info_delta(before, after),
+        "process_usage_delta": process_usage_delta.to_json(),
     }));
 }
 
@@ -3033,6 +3941,83 @@ fn repeat_dpdk_backend_snapshots(runs: &[Value]) -> Vec<Value> {
     unique.into_values().collect()
 }
 
+fn repeat_config_snapshot(runs: &[Value]) -> Value {
+    let configs = runs
+        .iter()
+        .filter_map(|run| run.get("summary").and_then(|summary| summary.get("config")))
+        .cloned()
+        .collect::<Vec<_>>();
+    if configs.is_empty() {
+        return Value::Null;
+    }
+    if configs.iter().all(|config| config == &configs[0]) {
+        return configs[0].clone();
+    }
+    Value::Array(configs)
+}
+
+fn append_config_markdown(out: &mut String, config: Option<&Value>) {
+    let Some(config) = config.and_then(Value::as_object) else {
+        return;
+    };
+    out.push_str(&format!(
+        "- packet_vcpus: {}\n",
+        config
+            .get("packet_vcpus")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- packet_guaranteed_vcpus: {}\n",
+        config
+            .get("packet_guaranteed_vcpus")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- packet_spinning_vcpus: {}\n",
+        config
+            .get("packet_spinning_vcpus")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- packet_priority: {}\n",
+        config
+            .get("packet_priority")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    ));
+    out.push_str(&format!(
+        "- multi_flow_connections: {}\n",
+        config
+            .get("multi_flow_connections")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- packet_mtu: {}\n",
+        config
+            .get("packet_mtu")
+            .and_then(Value::as_u64)
+            .unwrap_or(NORMAL_MTU)
+    ));
+    out.push_str(&format!(
+        "- packet_jumbo_frame: {}\n",
+        config
+            .get("packet_jumbo_frame")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    ));
+    out.push_str(&format!(
+        "- throughput_payload_mode: {}\n",
+        config
+            .get("throughput_payload_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    ));
+}
+
 fn write_serial(out_dir: &Path, mode: &str, vm_id: usize, serial: &str) -> Result<()> {
     fs::write(out_dir.join(format!("serial-{mode}-{vm_id}.log")), serial)?;
     Ok(())
@@ -3087,17 +4072,116 @@ fn write_outputs(out_dir: &Path, artifacts: &RunArtifacts) -> Result<()> {
 
 const REPEAT_PACKET_KEYS: &[&str] = &[
     "poll_calls",
+    "vm_poll_order_rebuilds",
+    "vm_poll_order_entries",
+    "vm_poll_order_max_entries",
+    "vm_tx_source_visits",
+    "vm_tx_zero_frame_source_visits",
+    "vm_tx_zero_active_mask_source_visits",
+    "vm_tx_fast_empty_source_skips",
+    "vm_tx_nonempty_source_passes",
+    "vm_tx_single_nonempty_source_passes",
+    "vm_tx_multi_nonempty_source_passes",
+    "vm_tx_nonempty_sources_per_pass",
+    "vm_tx_max_nonempty_sources_per_pass",
+    "vm_tx_drain_lane_scans",
+    "vm_tx_drain_empty_lane_scans",
+    "vm_tx_drain_nonempty_lane_scans",
     "vm_tx_drain_nonempty_calls",
     "vm_tx_budget_exhausted",
     "vm_tx_max_burst",
+    "vm_tx_drain_burst_1",
+    "vm_tx_drain_burst_2_3",
+    "vm_tx_drain_burst_4_7",
+    "vm_tx_drain_burst_8_15",
+    "vm_tx_drain_burst_16_plus",
+    "vm_tx_active_mask_1",
+    "vm_tx_active_mask_2_3",
+    "vm_tx_active_mask_4_7",
+    "vm_tx_active_mask_8_plus",
+    "vm_tx_lane_occupancy_1",
+    "vm_tx_lane_occupancy_2_3",
+    "vm_tx_lane_occupancy_4_7",
+    "vm_tx_lane_occupancy_8_15",
+    "vm_tx_lane_occupancy_16_plus",
+    "vm_tx_retained_buf_frames",
+    "vm_tx_ring_buf_frames",
+    "vm_tx_host_released_retained_frames",
+    "vm_tx_retained_tail_early_commit_calls",
+    "vm_tx_retained_tail_early_commit_lanes",
+    "vm_tx_retained_tail_early_commit_frames",
+    "vm_tx_retained_lease_blocked_ring_frames",
+    "vm_tx_staged_handoff_calls",
+    "vm_tx_staged_handoff_frames",
+    "vm_tx_staged_retained_ref_frames",
+    "vm_tx_staged_leased_ring_frames",
+    "vm_tx_staged_owned_ring_frames",
+    "vm_tx_staged_owned_inline_frames",
+    "vm_tx_staged_owned_heap_frames",
+    "vm_tx_global_staged_passes",
+    "vm_tx_global_staged_full_passes",
+    "vm_tx_global_staged_frames",
+    "vm_tx_global_staged_sources",
+    "vm_tx_global_staged_max_frames",
+    "vm_tx_retained_sweep_rounds",
+    "vm_tx_retained_sweep_multi_round_passes",
+    "vm_tx_retained_sweep_max_rounds",
+    "timing_source_drain_calls",
+    "timing_source_drain_cycles",
+    "timing_route_calls",
+    "timing_route_cycles",
+    "timing_route_target_lookup_calls",
+    "timing_route_target_lookup_cycles",
+    "timing_route_rx_lane_select_calls",
+    "timing_route_rx_lane_select_cycles",
+    "timing_route_direct_queue_calls",
+    "timing_route_direct_queue_cycles",
+    "timing_route_direct_flush_calls",
+    "timing_route_direct_flush_cycles",
+    "timing_rx_flush_calls",
+    "timing_rx_flush_cycles",
+    "timing_release_calls",
+    "timing_release_cycles",
+    "vm_tx_callback_calls",
+    "local_target_direct_lane_batch_flushes",
+    "local_target_direct_lane_batch_frames",
+    "local_target_direct_lane_batch_fallbacks",
+    "local_target_direct_lane_batch_end_flushes",
+    "local_target_direct_lane_batch_end_frames",
+    "local_target_direct_lane_batch_target_switch_flushes",
+    "local_target_direct_lane_batch_target_switch_frames",
+    "local_target_direct_lane_batch_fallback_flushes",
+    "local_target_direct_lane_batch_fallback_frames",
+    "local_target_direct_lane_batch_broadcast_flushes",
+    "local_target_direct_lane_batch_broadcast_frames",
+    "local_target_direct_lane_batch_lane_full_flushes",
+    "local_target_direct_lane_batch_lane_full_frames",
+    "vm_tx_callback_full_flushes",
+    "vm_tx_callback_frames",
+    "vm_tx_callback_max_frames",
+    "vm_tx_callback_tcp_data_frames",
+    "vm_tx_callback_tcp_control_frames",
+    "vm_tx_callback_non_tcp_frames",
+    "vm_tx_callback_tcp_data_batches",
+    "vm_tx_callback_tcp_data_max_frames",
+    "vm_tx_tail_commit_calls",
+    "vm_tx_tail_commit_lanes",
+    "vm_tx_frames",
     "vm_tx_bytes",
     "vm_rx_bytes",
     "local_switch_bytes",
+    "local_ip_target_candidates",
+    "local_ip_target_hits",
+    "local_ip_target_misses",
+    "local_ip_target_mac_mismatches",
     "external_rx_bytes",
     "external_tx_bytes",
     "external_tx_drain_nonempty_calls",
     "external_tx_budget_exhausted",
     "external_tx_max_burst",
+    "external_tx_redundant_ack_drops",
+    "external_tx_purged_frames",
+    "external_tx_purged_bytes",
     "dropped_frames",
     "wake_callbacks",
     "rx_wake_callbacks",
@@ -3113,6 +4197,13 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "progress_rx_requests",
     "progress_tx_space_requests",
     "progress_requests_coalesced",
+    "inline_progress_publications",
+    "inline_progress_lane_publications",
+    "inline_progress_global_fallback_publications",
+    "inline_progress_packet_rx_publications",
+    "inline_progress_packet_tx_space_publications",
+    "inline_progress_invalid_snapshots",
+    "rx_progress_nonempty_suppressed",
     "flow_hashable_frames",
     "flow_unhashable_frames",
     "flow_table_recomputes",
@@ -3123,15 +4214,97 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "zero_core_preferred_wakes",
     "borrowed_local_frames",
     "borrowed_local_bytes",
+    "local_target_batch_flushes",
+    "local_target_batch_full_flushes",
+    "local_target_batch_target_overflows",
+    "local_target_batch_frames",
+    "local_target_batch_max_frames",
+    "local_target_batch_1",
+    "local_target_batch_2_3",
+    "local_target_batch_4_7",
+    "local_target_batch_8_15",
+    "local_target_batch_16_plus",
+    "local_target_batch_tcp_data_frames",
+    "local_target_batch_tcp_control_frames",
+    "local_target_batch_non_tcp_frames",
+    "local_target_batch_tcp_data_batches",
+    "local_target_batch_tcp_data_max_frames",
     "rx_batch_calls",
     "rx_batch_frames",
     "rx_batch_max",
+    "rx_batch_1",
+    "rx_batch_2_3",
+    "rx_batch_4_7",
+    "rx_batch_8_15",
+    "rx_batch_16_plus",
+    "rx_backend_lock_acquires",
+    "rx_backend_lock_zero_delivery",
+    "rx_backend_lock_lane_flushes",
+    "rx_staged_lane_flushes",
+    "rx_staged_head_publishes",
+    "rx_staged_head_publish_failures",
+    "rx_staged_published_frames",
+    "rx_lane_batch_full_flushes",
+    "rx_wake_fast_suppressed",
+    "rx_release_scans",
+    "rx_release_scan_skips",
     "external_copied_frames",
     "external_copied_bytes",
-    "vm_tx_coalesce_deferrals",
-    "vm_tx_coalesce_deadline_flushes",
-    "vm_tx_coalesce_occupancy_flushes",
-    "vm_tx_coalesce_max_polls",
+    "external_tx_pool_hits",
+    "external_tx_pool_misses",
+    "external_tx_pool_grows",
+    "external_tx_pool_returns",
+    "external_tx_pool_drops",
+    "external_tx_pool_high_water",
+    "local_rx_retry_enqueued_frames",
+    "local_rx_retry_copied_frames",
+    "local_rx_retry_copied_bytes",
+    "local_rx_retry_delivered_frames",
+    "local_rx_retry_dropped_frames",
+    "local_rx_retry_purged_frames",
+    "local_rx_retry_high_water",
+    "local_rx_retry_pool_hits",
+    "local_rx_retry_pool_misses",
+    "local_rx_retry_pool_grows",
+    "local_rx_retry_pool_returns",
+    "local_rx_retry_pool_drops",
+    "local_rx_retry_pool_high_water",
+    "flow_hint_valid_frames",
+    "flow_hint_bad_frames",
+    "flow_hint_missing_frames",
+    "flow_hint_cached_frames",
+    "flow_state_hits",
+    "flow_state_new_syn",
+    "flow_state_hash_fallback",
+    "flow_state_fixed_table_frames",
+    "flow_state_high_water",
+    "flow_state_evictions",
+    "rx_lane_delivered_frames_total",
+    "rx_lane_delivered_frames_active_lanes",
+    "rx_lane_delivered_frames_max_lane",
+    "rx_lane_delivered_frames_min_nonzero_lane",
+    "external_rx_lane_delivered_frames_total",
+    "external_rx_lane_delivered_frames_active_lanes",
+    "external_rx_lane_delivered_frames_max_lane",
+    "external_rx_lane_delivered_frames_min_nonzero_lane",
+    "local_rx_lane_delivered_frames_total",
+    "local_rx_lane_delivered_frames_active_lanes",
+    "local_rx_lane_delivered_frames_max_lane",
+    "local_rx_lane_delivered_frames_min_nonzero_lane",
+    "flow_lane_assignments_total",
+    "flow_lane_assignments_active_lanes",
+    "flow_lane_assignments_max_lane",
+    "flow_lane_assignments_min_nonzero_lane",
+    "vm_rx_copied_frames",
+    "vm_rx_copied_bytes",
+    "local_rx_copied_frames",
+    "local_rx_copied_bytes",
+    "external_rx_copied_frames",
+    "external_rx_copied_bytes",
+    "external_tx_borrowed_direct_frames",
+    "external_tx_borrowed_direct_bytes",
+    "external_tx_borrowed_direct_bursts",
+    "external_tx_borrowed_direct_partial_bursts",
     "guest_poll_calls",
     "guest_poll_iterations",
     "guest_poll_progress_calls",
@@ -3150,6 +4323,24 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "guest_tx_token_ring_full",
     "guest_tx_token_invalid_ring",
     "guest_tx_frames_published",
+    "guest_tx_publish_permit_acquires",
+    "guest_tx_publish_permit_busy",
+    "guest_tx_publish_permit_frames",
+    "guest_tx_publish_permit_max_frames",
+    "guest_tx_active_mark_calls",
+    "guest_tx_active_mark_already_set",
+    "guest_tx_active_mark_sets",
+    "guest_tx_retained_alloc_attempts",
+    "guest_tx_retained_alloc_successes",
+    "guest_tx_retained_alloc_misses",
+    "guest_tx_retained_release_scans",
+    "guest_try_send_retained_frames",
+    "guest_try_send_retained_max_frames",
+    "guest_try_send_queued_frames",
+    "guest_try_send_queued_max_frames",
+    "guest_flush_tx_calls",
+    "guest_flush_tx_frames",
+    "guest_flush_tx_max_frames",
     "guest_tx_ring_high_water_guest",
     "guest_rx_ring_high_water_guest",
     "guest_try_send_calls",
@@ -3172,6 +4363,13 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "guest_readiness_wake_signals",
     "guest_softirq_lane_progress_observations",
     "guest_softirq_not_targeted_skips",
+    "guest_runtime_yield_checkpoint_requests",
+    "guest_runtime_yield_checkpoint_wrong_owner",
+    "guest_runtime_yield_checkpoint_no_source",
+    "guest_runtime_yield_checkpoint_no_progress",
+    "guest_runtime_yield_checkpoint_completed",
+    "guest_runtime_yield_checkpoint_post_progress_no_request",
+    "guest_runtime_yield_checkpoint_owner_missing",
     "guest_readiness_wake_one_signals",
     "guest_readiness_wake_all_signals",
     "guest_rx_dispatch_calls",
@@ -3179,6 +4377,40 @@ const REPEAT_PACKET_KEYS: &[&str] = &[
     "guest_rx_dispatch_drops",
     "guest_rx_dispatch_contention",
     "guest_rx_dispatch_arp_fanout",
+    "guest_rx_slot_copied_frames",
+    "guest_rx_slot_copied_bytes",
+    "guest_tcp_rx_payload_copied_chunks",
+    "guest_tcp_rx_payload_copied_bytes",
+    "guest_tcp_app_rx_copied_chunks",
+    "guest_tcp_app_rx_copied_bytes",
+    "guest_tcp_tx_payload_copied_chunks",
+    "guest_tcp_tx_payload_copied_bytes",
+    "guest_tcp_tx_frame_render_copied_chunks",
+    "guest_tcp_tx_frame_render_copied_bytes",
+    "guest_tcp_rx_ip_checksum_unnecessary",
+    "guest_tcp_rx_tcp_checksum_unnecessary",
+    "guest_tcp_mbuf_pool_hits",
+    "guest_tcp_mbuf_pool_misses",
+    "guest_tcp_mbuf_pool_recycles",
+    "guest_tcp_mbuf_pool_drops",
+    "guest_tcp_mbuf_pool_free_high_water",
+    "guest_tcp_rxq_high_water",
+    "guest_tcp_rx_ooo_high_water",
+    "guest_tcp_pending_tx_high_water",
+    "guest_tcp_tx_inflight_high_water",
+    "guest_tcp_tx_remote_window_high_water",
+    "guest_tcp_tx_write_budget_high_water",
+    "guest_tcp_tx_window_limited",
+    "guest_tcp_tx_stack_limited",
+    "guest_tcp_tx_zero_write_budget",
+    "guest_tcp_ack_data_frames",
+    "guest_tcp_ack_pure_immediate",
+    "guest_tcp_ack_pure_delayed_threshold",
+    "guest_tcp_ack_pure_delayed_timer",
+    "guest_tcp_ack_pure_window_update",
+    "guest_tcp_ack_pure_zero_window_probe",
+    "guest_tcp_ack_control_frames",
+    "guest_tcp_ack_pure_other",
 ];
 
 const REPEAT_RUNTIME_PROGRESS_KEYS: &[&str] = &[
@@ -3194,6 +4426,31 @@ const REPEAT_RUNTIME_PROGRESS_KEYS: &[&str] = &[
     "packet_timer_lane_publications",
 ];
 
+const REPEAT_RUNTIME_CONGESTION_KEYS: &[&str] = &[
+    "observations",
+    "packet_rx_observations",
+    "packet_tx_backpressure_observations",
+    "packet_timeshare_preempt_progress_suppressed",
+    "runtime_timeshare_preempt_candidates",
+    "runtime_timeshare_preempt_not_ready",
+    "runtime_timeshare_preempt_requests",
+    "runtime_timeshare_preempt_sent",
+    "runtime_timeshare_preempt_rate_limited",
+    "runtime_timeshare_preempt_outstanding",
+    "runtime_timeshare_preempt_completions",
+    "runtime_timeshare_preempt_completion_sum_ns",
+    "runtime_timeshare_preempt_completion_max_ns",
+    "runtime_timeshare_coop_requests",
+    "runtime_timeshare_coop_waits",
+    "runtime_timeshare_coop_completions",
+    "runtime_timeshare_coop_fallbacks",
+    "fast_rewake_eligible",
+    "fast_rewake_taken",
+    "fast_rewake_missed_no_recent_yield",
+    "fast_rewake_missed_core_busy",
+    "packet_parked_executor_busy_lane_active_suppressed",
+];
+
 const REPEAT_DPDK_KEYS: &[&str] = &[
     "rx_frames",
     "rx_bytes",
@@ -3201,6 +4458,11 @@ const REPEAT_DPDK_KEYS: &[&str] = &[
     "rx_empty_bursts",
     "rx_full_bursts",
     "rx_max_burst",
+    "rx_scratch_copied_frames",
+    "rx_scratch_copied_bytes",
+    "rx_borrowed_frames",
+    "rx_borrowed_bytes",
+    "rx_borrowed_bursts",
     "eth_rx_packets",
     "eth_rx_bytes",
     "eth_rx_missed",
@@ -3218,6 +4480,17 @@ const REPEAT_DPDK_KEYS: &[&str] = &[
     "tx_full_bursts",
     "tx_unsent_frames",
     "tx_max_burst",
+    "tx_mbuf_copy_attempted_frames",
+    "tx_mbuf_copy_attempted_bytes",
+];
+
+const REPEAT_PROCESS_USAGE_KEYS: &[&str] = &[
+    "user_time_us",
+    "system_time_us",
+    "minor_faults",
+    "major_faults",
+    "voluntary_ctxt_switches",
+    "involuntary_ctxt_switches",
 ];
 
 fn u64_distribution(values: &mut [u64]) -> Value {
@@ -3255,6 +4528,185 @@ fn f64_distribution(values: &mut [f64]) -> Value {
     })
 }
 
+const PACKET_COPY_RATIO_KEYS: &[&str] = &[
+    "vm_rx_copied_bytes",
+    "local_rx_copied_bytes",
+    "external_rx_copied_bytes",
+    "external_copied_bytes",
+    "local_rx_retry_copied_bytes",
+    "guest_rx_slot_copied_bytes",
+    "guest_tcp_rx_payload_copied_bytes",
+    "guest_tcp_app_rx_copied_bytes",
+    "guest_tcp_tx_payload_copied_bytes",
+    "guest_tcp_tx_frame_render_copied_bytes",
+];
+
+const PACKET_TOTAL_COPY_RATIO_KEYS: &[&str] = &[
+    "vm_rx_copied_bytes",
+    "external_copied_bytes",
+    "local_rx_retry_copied_bytes",
+    "guest_rx_slot_copied_bytes",
+    "guest_tcp_rx_payload_copied_bytes",
+    "guest_tcp_app_rx_copied_bytes",
+    "guest_tcp_tx_payload_copied_bytes",
+    "guest_tcp_tx_frame_render_copied_bytes",
+];
+
+const DPDK_COPY_RATIO_KEYS: &[&str] = &["rx_scratch_copied_bytes", "tx_mbuf_copy_attempted_bytes"];
+
+fn ratio_to_delivered(bytes: u64, delivered_bytes: u64) -> f64 {
+    if delivered_bytes == 0 {
+        0.0
+    } else {
+        bytes as f64 / delivered_bytes as f64
+    }
+}
+
+fn throughput_direction_for_phase(phase: &str) -> Option<&'static str> {
+    if phase.contains("upload") {
+        Some("upload")
+    } else if phase.contains("download") {
+        Some("download")
+    } else {
+        None
+    }
+}
+
+fn throughput_bytes_for_phase(summary: &Value, mode: &str, flow: &str, phase: &str) -> u64 {
+    let direction = throughput_direction_for_phase(phase);
+    if direction.is_none() && !phase.contains("throughput") {
+        return 0;
+    }
+    summary
+        .get("throughput")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row["mode"].as_str() == Some(mode))
+                .filter(|row| row["flow"].as_str() == Some(flow))
+                .filter(|row| direction.is_none() || row["direction"].as_str() == direction)
+                .filter_map(|row| row["bytes"].as_u64())
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
+}
+
+fn build_copy_ratio_rows(summary: &Value) -> Vec<Value> {
+    let Some(rows) = summary.get("phase_deltas").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let mode = row["mode"].as_str().unwrap_or("");
+            let flow = row["flow"].as_str().unwrap_or("");
+            let phase = row["phase"].as_str().unwrap_or("");
+            let delivered_bytes = throughput_bytes_for_phase(summary, mode, flow, phase);
+            if delivered_bytes == 0 {
+                return None;
+            }
+
+            let packet = &row["delta"]["packet_service"];
+            let dpdk = &row["delta"]["dpdk"];
+            let mut packet_map = serde_json::Map::new();
+            let mut dpdk_map = serde_json::Map::new();
+            let mut total_known_copy_bytes = 0u64;
+
+            for key in PACKET_COPY_RATIO_KEYS {
+                let bytes = packet[*key].as_u64().unwrap_or(0);
+                if PACKET_TOTAL_COPY_RATIO_KEYS.contains(key) {
+                    total_known_copy_bytes = total_known_copy_bytes.saturating_add(bytes);
+                }
+                packet_map.insert((*key).to_string(), json!(bytes));
+                packet_map.insert(
+                    format!("{key}_per_delivered_byte"),
+                    json!(ratio_to_delivered(bytes, delivered_bytes)),
+                );
+            }
+
+            for key in DPDK_COPY_RATIO_KEYS {
+                let bytes = dpdk[*key].as_u64().unwrap_or(0);
+                total_known_copy_bytes = total_known_copy_bytes.saturating_add(bytes);
+                dpdk_map.insert((*key).to_string(), json!(bytes));
+                dpdk_map.insert(
+                    format!("{key}_per_delivered_byte"),
+                    json!(ratio_to_delivered(bytes, delivered_bytes)),
+                );
+            }
+
+            let borrowed_tx = packet["external_tx_borrowed_direct_bytes"]
+                .as_u64()
+                .unwrap_or(0);
+            Some(json!({
+                "mode": mode,
+                "flow": flow,
+                "phase": phase,
+                "delivered_bytes": delivered_bytes,
+                "packet_service": packet_map,
+                "dpdk": dpdk_map,
+                "total_known_copy_bytes": total_known_copy_bytes,
+                "total_known_copy_bytes_per_delivered_byte": ratio_to_delivered(
+                    total_known_copy_bytes,
+                    delivered_bytes,
+                ),
+                "external_tx_borrowed_direct_bytes": borrowed_tx,
+                "external_tx_borrowed_direct_bytes_per_delivered_byte": ratio_to_delivered(
+                    borrowed_tx,
+                    delivered_bytes,
+                ),
+            }))
+        })
+        .collect()
+}
+
+fn collect_copy_ratio_metrics(
+    row: &Value,
+    groups: &mut BTreeMap<(String, String, String, String, String), Vec<f64>>,
+) {
+    let mode = row["mode"].as_str().unwrap_or("").to_string();
+    let flow = row["flow"].as_str().unwrap_or("").to_string();
+    let phase = row["phase"].as_str().unwrap_or("").to_string();
+
+    for key in [
+        "total_known_copy_bytes_per_delivered_byte",
+        "external_tx_borrowed_direct_bytes_per_delivered_byte",
+    ] {
+        if let Some(value) = row[key].as_f64() {
+            groups
+                .entry((
+                    mode.clone(),
+                    flow.clone(),
+                    phase.clone(),
+                    "total".to_string(),
+                    key.to_string(),
+                ))
+                .or_default()
+                .push(value);
+        }
+    }
+
+    for section in ["packet_service", "dpdk"] {
+        if let Some(metrics) = row.get(section).and_then(Value::as_object) {
+            for (key, value) in metrics {
+                if !key.ends_with("_per_delivered_byte") {
+                    continue;
+                }
+                if let Some(value) = value.as_f64() {
+                    groups
+                        .entry((
+                            mode.clone(),
+                            flow.clone(),
+                            phase.clone(),
+                            section.to_string(),
+                            key.clone(),
+                        ))
+                        .or_default()
+                        .push(value);
+                }
+            }
+        }
+    }
+}
+
 fn summarize_repeats(runs: &[Value]) -> Value {
     let mut rtt_groups: BTreeMap<(String, String, u64, String), Vec<u64>> = BTreeMap::new();
     let mut throughput_groups: BTreeMap<(String, String, String), Vec<f64>> = BTreeMap::new();
@@ -3265,7 +4717,13 @@ fn summarize_repeats(runs: &[Value]) -> Value {
         BTreeMap::new();
     let mut phase_runtime_progress_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
         BTreeMap::new();
+    let mut phase_runtime_congestion_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
+        BTreeMap::new();
     let mut phase_dpdk_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
+        BTreeMap::new();
+    let mut phase_process_groups: BTreeMap<(String, String, String, String), Vec<u64>> =
+        BTreeMap::new();
+    let mut copy_ratio_groups: BTreeMap<(String, String, String, String, String), Vec<f64>> =
         BTreeMap::new();
 
     for run in runs {
@@ -3365,6 +4823,20 @@ fn summarize_repeats(runs: &[Value]) -> Value {
                             .push(value);
                     }
                 }
+                let runtime_congestion = &row["delta"]["runtime_congestion"];
+                for key in REPEAT_RUNTIME_CONGESTION_KEYS {
+                    if let Some(value) = runtime_congestion.get(*key).and_then(Value::as_u64) {
+                        phase_runtime_congestion_groups
+                            .entry((
+                                mode.clone(),
+                                flow.clone(),
+                                phase.clone(),
+                                (*key).to_string(),
+                            ))
+                            .or_default()
+                            .push(value);
+                    }
+                }
                 let dpdk = &row["delta"]["dpdk"];
                 for key in REPEAT_DPDK_KEYS {
                     if let Some(value) = dpdk.get(*key).and_then(Value::as_u64) {
@@ -3379,6 +4851,26 @@ fn summarize_repeats(runs: &[Value]) -> Value {
                             .push(value);
                     }
                 }
+                if let Some(process) = row.get("process_usage_delta") {
+                    for key in REPEAT_PROCESS_USAGE_KEYS {
+                        if let Some(value) = process.get(*key).and_then(Value::as_u64) {
+                            phase_process_groups
+                                .entry((
+                                    mode.clone(),
+                                    flow.clone(),
+                                    phase.clone(),
+                                    (*key).to_string(),
+                                ))
+                                .or_default()
+                                .push(value);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rows) = summary.get("copy_ratios").and_then(Value::as_array) {
+            for row in rows {
+                collect_copy_ratio_metrics(row, &mut copy_ratio_groups);
             }
         }
     }
@@ -3482,9 +4974,60 @@ fn summarize_repeats(runs: &[Value]) -> Value {
             })
         },
     ));
+    phase_deltas.extend(phase_runtime_congestion_groups.into_iter().map(
+        |((mode, flow, phase, key), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "phase": phase,
+                "section": "runtime_congestion",
+                "key": key,
+                "runs": values.len(),
+                "stats": u64_distribution(&mut values),
+            })
+        },
+    ));
+    phase_deltas.extend(phase_process_groups.into_iter().map(
+        |((mode, flow, phase, key), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "phase": phase,
+                "section": "process_usage",
+                "key": key,
+                "runs": values.len(),
+                "stats": u64_distribution(&mut values),
+            })
+        },
+    ));
+    let copy_ratios = copy_ratio_groups
+        .into_iter()
+        .map(|((mode, flow, phase, section, key), mut values)| {
+            json!({
+                "mode": mode,
+                "flow": flow,
+                "phase": phase,
+                "section": section,
+                "key": key,
+                "runs": values.len(),
+                "stats": f64_distribution(&mut values),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let profile_values = runs
+        .iter()
+        .filter_map(|run| run["summary"].get("profile").and_then(Value::as_bool))
+        .collect::<Vec<_>>();
+    let profile = profile_values.iter().copied().any(|enabled| enabled);
+    let profile_consistent = profile_values.len() == runs.len()
+        && profile_values.iter().all(|enabled| *enabled == profile);
 
     let mut summary = json!({
         "run_count": runs.len(),
+        "profile": profile,
+        "profile_consistent": profile_consistent,
+        "config": repeat_config_snapshot(runs),
         "runs": runs,
         "rtt": rtt,
         "throughput": throughput,
@@ -3492,6 +5035,7 @@ fn summarize_repeats(runs: &[Value]) -> Value {
         "zero_core": zero_core,
         "packet_deltas": packet_deltas,
         "phase_deltas": phase_deltas,
+        "copy_ratios": copy_ratios,
         "dpdk_backends": repeat_dpdk_backend_snapshots(runs),
     });
     let verdict = repeat_bottleneck_verdict(&summary);
@@ -3508,6 +5052,24 @@ fn repeat_summary_markdown(summary: &Value) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     ));
+    let profile = summary
+        .get("profile")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let profile_consistent = summary
+        .get("profile_consistent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.push_str(&format!(
+        "- profile: {}{}\n",
+        if profile { "enabled" } else { "disabled" },
+        if profile_consistent {
+            ""
+        } else {
+            " (mixed or unknown)"
+        }
+    ));
+    append_config_markdown(&mut out, summary.get("config"));
     out.push_str("\n## Bottleneck Verdict\n\n");
     append_bottleneck_markdown(&mut out, &summary["bottleneck_verdict"]);
     out.push_str("\n## DPDK Backends\n\n");
@@ -3590,21 +5152,169 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "rx_wake_callbacks"
                     | "tx_space_wake_callbacks"
                     | "wake_callbacks_coalesced"
+                    | "rx_wake_fast_suppressed"
                     | "rx_wake_active_suppressed"
                     | "tx_space_wake_active_suppressed"
                     | "rx_wake_zero_core"
                     | "tx_space_wake_zero_core"
+                    | "vm_poll_order_rebuilds"
+                    | "vm_poll_order_entries"
+                    | "vm_poll_order_max_entries"
+                    | "vm_tx_source_visits"
+                    | "vm_tx_zero_frame_source_visits"
+                    | "vm_tx_zero_active_mask_source_visits"
+                    | "vm_tx_fast_empty_source_skips"
+                    | "vm_tx_nonempty_source_passes"
+                    | "vm_tx_single_nonempty_source_passes"
+                    | "vm_tx_multi_nonempty_source_passes"
+                    | "vm_tx_nonempty_sources_per_pass"
+                    | "vm_tx_max_nonempty_sources_per_pass"
+                    | "vm_tx_drain_lane_scans"
+                    | "vm_tx_drain_empty_lane_scans"
+                    | "vm_tx_drain_nonempty_lane_scans"
+                    | "vm_tx_drain_nonempty_calls"
+                    | "vm_tx_frames"
+                    | "vm_tx_drain_burst_1"
+                    | "vm_tx_drain_burst_2_3"
+                    | "vm_tx_drain_burst_4_7"
+                    | "vm_tx_drain_burst_8_15"
+                    | "vm_tx_drain_burst_16_plus"
+                    | "vm_tx_active_mask_1"
+                    | "vm_tx_active_mask_2_3"
+                    | "vm_tx_active_mask_4_7"
+                    | "vm_tx_active_mask_8_plus"
+                    | "vm_tx_lane_occupancy_1"
+                    | "vm_tx_lane_occupancy_2_3"
+                    | "vm_tx_lane_occupancy_4_7"
+                    | "vm_tx_lane_occupancy_8_15"
+                    | "vm_tx_lane_occupancy_16_plus"
+                    | "vm_tx_retained_buf_frames"
+                    | "vm_tx_ring_buf_frames"
+                    | "vm_tx_host_released_retained_frames"
+                    | "vm_tx_retained_tail_early_commit_calls"
+                    | "vm_tx_retained_tail_early_commit_lanes"
+                    | "vm_tx_retained_tail_early_commit_frames"
+                    | "vm_tx_retained_lease_blocked_ring_frames"
+                    | "vm_tx_staged_handoff_calls"
+                    | "vm_tx_staged_handoff_frames"
+                    | "vm_tx_staged_retained_ref_frames"
+                    | "vm_tx_staged_leased_ring_frames"
+                    | "vm_tx_staged_owned_ring_frames"
+                    | "vm_tx_staged_owned_inline_frames"
+                    | "vm_tx_staged_owned_heap_frames"
+                    | "vm_tx_global_staged_passes"
+                    | "vm_tx_global_staged_full_passes"
+                    | "vm_tx_global_staged_frames"
+                    | "vm_tx_global_staged_sources"
+                    | "vm_tx_global_staged_max_frames"
+                    | "vm_tx_retained_sweep_rounds"
+                    | "vm_tx_retained_sweep_multi_round_passes"
+                    | "vm_tx_retained_sweep_max_rounds"
+                    | "timing_source_drain_calls"
+                    | "timing_source_drain_cycles"
+                    | "timing_route_calls"
+                    | "timing_route_cycles"
+                    | "timing_route_target_lookup_calls"
+                    | "timing_route_target_lookup_cycles"
+                    | "timing_route_rx_lane_select_calls"
+                    | "timing_route_rx_lane_select_cycles"
+                    | "timing_route_direct_queue_calls"
+                    | "timing_route_direct_queue_cycles"
+                    | "timing_route_direct_flush_calls"
+                    | "timing_route_direct_flush_cycles"
+                    | "timing_rx_flush_calls"
+                    | "timing_rx_flush_cycles"
+                    | "timing_release_calls"
+                    | "timing_release_cycles"
+                    | "vm_tx_callback_calls"
+                    | "local_target_direct_lane_batch_flushes"
+                    | "local_target_direct_lane_batch_frames"
+                    | "local_target_direct_lane_batch_fallbacks"
+                    | "local_target_direct_lane_batch_end_flushes"
+                    | "local_target_direct_lane_batch_end_frames"
+                    | "local_target_direct_lane_batch_target_switch_flushes"
+                    | "local_target_direct_lane_batch_target_switch_frames"
+                    | "local_target_direct_lane_batch_fallback_flushes"
+                    | "local_target_direct_lane_batch_fallback_frames"
+                    | "local_target_direct_lane_batch_broadcast_flushes"
+                    | "local_target_direct_lane_batch_broadcast_frames"
+                    | "local_target_direct_lane_batch_lane_full_flushes"
+                    | "local_target_direct_lane_batch_lane_full_frames"
+                    | "vm_tx_callback_full_flushes"
+                    | "vm_tx_callback_frames"
+                    | "vm_tx_callback_max_frames"
+                    | "vm_tx_callback_tcp_data_frames"
+                    | "vm_tx_callback_tcp_control_frames"
+                    | "vm_tx_callback_non_tcp_frames"
+                    | "vm_tx_callback_tcp_data_batches"
+                    | "vm_tx_callback_tcp_data_max_frames"
+                    | "vm_tx_tail_commit_calls"
+                    | "vm_tx_tail_commit_lanes"
                     | "local_switch_bytes"
                     | "borrowed_local_frames"
                     | "borrowed_local_bytes"
+                    | "local_target_batch_flushes"
+                    | "local_target_batch_full_flushes"
+                    | "local_target_batch_target_overflows"
+                    | "local_target_batch_frames"
+                    | "local_target_batch_max_frames"
+                    | "local_target_batch_1"
+                    | "local_target_batch_2_3"
+                    | "local_target_batch_4_7"
+                    | "local_target_batch_8_15"
+                    | "local_target_batch_16_plus"
+                    | "local_target_batch_tcp_data_frames"
+                    | "local_target_batch_tcp_control_frames"
+                    | "local_target_batch_non_tcp_frames"
+                    | "local_target_batch_tcp_data_batches"
+                    | "local_target_batch_tcp_data_max_frames"
                     | "rx_batch_calls"
                     | "rx_batch_frames"
                     | "rx_batch_max"
+                    | "rx_batch_1"
+                    | "rx_batch_2_3"
+                    | "rx_batch_4_7"
+                    | "rx_batch_8_15"
+                    | "rx_batch_16_plus"
+                    | "rx_backend_lock_acquires"
+                    | "rx_backend_lock_zero_delivery"
+                    | "rx_backend_lock_lane_flushes"
+                    | "rx_lane_batch_full_flushes"
                     | "external_copied_frames"
-                    | "vm_tx_coalesce_deferrals"
-                    | "vm_tx_coalesce_deadline_flushes"
-                    | "vm_tx_coalesce_occupancy_flushes"
-                    | "vm_tx_coalesce_max_polls"
+                    | "external_copied_bytes"
+                    | "external_tx_pool_hits"
+                    | "external_tx_pool_misses"
+                    | "external_tx_pool_returns"
+                    | "external_tx_pool_high_water"
+                    | "local_rx_retry_copied_frames"
+                    | "local_rx_retry_copied_bytes"
+                    | "local_rx_retry_pool_hits"
+                    | "local_rx_retry_pool_misses"
+                    | "local_rx_retry_pool_returns"
+                    | "local_rx_retry_pool_high_water"
+                    | "flow_hint_valid_frames"
+                    | "flow_hint_bad_frames"
+                    | "flow_hint_missing_frames"
+                    | "flow_hint_cached_frames"
+                    | "flow_state_hits"
+                    | "flow_state_fixed_table_frames"
+                    | "flow_state_evictions"
+                    | "flow_lane_assignments_total"
+                    | "flow_lane_assignments_active_lanes"
+                    | "flow_lane_assignments_max_lane"
+                    | "rx_lane_delivered_frames_active_lanes"
+                    | "external_rx_lane_delivered_frames_active_lanes"
+                    | "local_rx_lane_delivered_frames_active_lanes"
+                    | "vm_rx_copied_frames"
+                    | "vm_rx_copied_bytes"
+                    | "local_rx_copied_frames"
+                    | "local_rx_copied_bytes"
+                    | "external_rx_copied_frames"
+                    | "external_rx_copied_bytes"
+                    | "external_tx_borrowed_direct_frames"
+                    | "external_tx_borrowed_direct_bytes"
+                    | "external_tx_borrowed_direct_bursts"
+                    | "external_tx_borrowed_direct_partial_bursts"
                     | "external_tx_bytes"
                     | "external_rx_bytes"
                     | "dropped_frames"
@@ -3619,6 +5329,24 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "guest_active_poll_budget_exhausted"
                     | "guest_rx_frames_consumed"
                     | "guest_tx_frames_published"
+                    | "guest_tx_publish_permit_acquires"
+                    | "guest_tx_publish_permit_busy"
+                    | "guest_tx_publish_permit_frames"
+                    | "guest_tx_publish_permit_max_frames"
+                    | "guest_tx_active_mark_calls"
+                    | "guest_tx_active_mark_already_set"
+                    | "guest_tx_active_mark_sets"
+                    | "guest_tx_retained_alloc_attempts"
+                    | "guest_tx_retained_alloc_successes"
+                    | "guest_tx_retained_alloc_misses"
+                    | "guest_tx_retained_release_scans"
+                    | "guest_try_send_retained_frames"
+                    | "guest_try_send_retained_max_frames"
+                    | "guest_try_send_queued_frames"
+                    | "guest_try_send_queued_max_frames"
+                    | "guest_flush_tx_calls"
+                    | "guest_flush_tx_frames"
+                    | "guest_flush_tx_max_frames"
                     | "guest_tx_token_ring_full"
                     | "guest_try_send_calls"
                     | "guest_try_send_bytes"
@@ -3637,6 +5365,13 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "guest_softirq_progress_timer"
                     | "guest_softirq_lane_progress_observations"
                     | "guest_softirq_not_targeted_skips"
+                    | "guest_runtime_yield_checkpoint_requests"
+                    | "guest_runtime_yield_checkpoint_wrong_owner"
+                    | "guest_runtime_yield_checkpoint_no_source"
+                    | "guest_runtime_yield_checkpoint_no_progress"
+                    | "guest_runtime_yield_checkpoint_completed"
+                    | "guest_runtime_yield_checkpoint_post_progress_no_request"
+                    | "guest_runtime_yield_checkpoint_owner_missing"
                     | "guest_readiness_wake_one_signals"
                     | "guest_readiness_wake_all_signals"
                     | "guest_rx_dispatch_calls"
@@ -3644,6 +5379,40 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                     | "guest_rx_dispatch_drops"
                     | "guest_rx_dispatch_contention"
                     | "guest_rx_dispatch_arp_fanout"
+                    | "guest_rx_slot_copied_frames"
+                    | "guest_rx_slot_copied_bytes"
+                    | "guest_tcp_rx_payload_copied_chunks"
+                    | "guest_tcp_rx_payload_copied_bytes"
+                    | "guest_tcp_app_rx_copied_chunks"
+                    | "guest_tcp_app_rx_copied_bytes"
+                    | "guest_tcp_tx_payload_copied_chunks"
+                    | "guest_tcp_tx_payload_copied_bytes"
+                    | "guest_tcp_tx_frame_render_copied_chunks"
+                    | "guest_tcp_tx_frame_render_copied_bytes"
+                    | "guest_tcp_rx_ip_checksum_unnecessary"
+                    | "guest_tcp_rx_tcp_checksum_unnecessary"
+                    | "guest_tcp_mbuf_pool_hits"
+                    | "guest_tcp_mbuf_pool_misses"
+                    | "guest_tcp_mbuf_pool_recycles"
+                    | "guest_tcp_mbuf_pool_drops"
+                    | "guest_tcp_mbuf_pool_free_high_water"
+                    | "guest_tcp_rxq_high_water"
+                    | "guest_tcp_rx_ooo_high_water"
+                    | "guest_tcp_pending_tx_high_water"
+                    | "guest_tcp_tx_inflight_high_water"
+                    | "guest_tcp_tx_remote_window_high_water"
+                    | "guest_tcp_tx_write_budget_high_water"
+                    | "guest_tcp_tx_window_limited"
+                    | "guest_tcp_tx_stack_limited"
+                    | "guest_tcp_tx_zero_write_budget"
+                    | "guest_tcp_ack_data_frames"
+                    | "guest_tcp_ack_pure_immediate"
+                    | "guest_tcp_ack_pure_delayed_threshold"
+                    | "guest_tcp_ack_pure_delayed_timer"
+                    | "guest_tcp_ack_pure_window_update"
+                    | "guest_tcp_ack_pure_zero_window_probe"
+                    | "guest_tcp_ack_control_frames"
+                    | "guest_tcp_ack_pure_other"
             ) {
                 continue;
             }
@@ -3675,6 +5444,13 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "progress_rx_requests"
                         | "progress_tx_space_requests"
                         | "progress_requests_coalesced"
+                        | "inline_progress_publications"
+                        | "inline_progress_lane_publications"
+                        | "inline_progress_global_fallback_publications"
+                        | "inline_progress_packet_rx_publications"
+                        | "inline_progress_packet_tx_space_publications"
+                        | "inline_progress_invalid_snapshots"
+                        | "rx_progress_nonempty_suppressed"
                         | "flow_hashable_frames"
                         | "flow_unhashable_frames"
                         | "flow_table_recomputes"
@@ -3683,17 +5459,163 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "lane_progress_tx_space_requests"
                         | "fallback_progress_requests"
                         | "zero_core_preferred_wakes"
+                        | "vm_poll_order_rebuilds"
+                        | "vm_poll_order_entries"
+                        | "vm_poll_order_max_entries"
+                        | "vm_tx_source_visits"
+                        | "vm_tx_zero_frame_source_visits"
+                        | "vm_tx_zero_active_mask_source_visits"
+                        | "vm_tx_fast_empty_source_skips"
+                        | "vm_tx_nonempty_source_passes"
+                        | "vm_tx_single_nonempty_source_passes"
+                        | "vm_tx_multi_nonempty_source_passes"
+                        | "vm_tx_nonempty_sources_per_pass"
+                        | "vm_tx_max_nonempty_sources_per_pass"
+                        | "vm_tx_drain_lane_scans"
+                        | "vm_tx_drain_empty_lane_scans"
+                        | "vm_tx_drain_nonempty_lane_scans"
+                        | "vm_tx_drain_nonempty_calls"
+                        | "vm_tx_frames"
+                        | "vm_tx_drain_burst_1"
+                        | "vm_tx_drain_burst_2_3"
+                        | "vm_tx_drain_burst_4_7"
+                        | "vm_tx_drain_burst_8_15"
+                        | "vm_tx_drain_burst_16_plus"
+                        | "vm_tx_active_mask_1"
+                        | "vm_tx_active_mask_2_3"
+                        | "vm_tx_active_mask_4_7"
+                        | "vm_tx_active_mask_8_plus"
+                        | "vm_tx_lane_occupancy_1"
+                        | "vm_tx_lane_occupancy_2_3"
+                        | "vm_tx_lane_occupancy_4_7"
+                        | "vm_tx_lane_occupancy_8_15"
+                        | "vm_tx_lane_occupancy_16_plus"
+                        | "vm_tx_retained_buf_frames"
+                        | "vm_tx_ring_buf_frames"
+                        | "vm_tx_host_released_retained_frames"
+                        | "vm_tx_retained_tail_early_commit_calls"
+                        | "vm_tx_retained_tail_early_commit_lanes"
+                        | "vm_tx_retained_tail_early_commit_frames"
+                        | "vm_tx_retained_lease_blocked_ring_frames"
+                        | "vm_tx_staged_handoff_calls"
+                        | "vm_tx_staged_handoff_frames"
+                        | "vm_tx_staged_retained_ref_frames"
+                        | "vm_tx_staged_leased_ring_frames"
+                        | "vm_tx_staged_owned_ring_frames"
+                        | "vm_tx_staged_owned_inline_frames"
+                        | "vm_tx_staged_owned_heap_frames"
+                        | "vm_tx_global_staged_passes"
+                        | "vm_tx_global_staged_full_passes"
+                        | "vm_tx_global_staged_frames"
+                        | "vm_tx_global_staged_sources"
+                        | "vm_tx_global_staged_max_frames"
+                        | "vm_tx_retained_sweep_rounds"
+                        | "vm_tx_retained_sweep_multi_round_passes"
+                        | "vm_tx_retained_sweep_max_rounds"
+                        | "timing_source_drain_calls"
+                        | "timing_source_drain_cycles"
+                        | "timing_route_calls"
+                        | "timing_route_cycles"
+                        | "timing_route_target_lookup_calls"
+                        | "timing_route_target_lookup_cycles"
+                        | "timing_route_rx_lane_select_calls"
+                        | "timing_route_rx_lane_select_cycles"
+                        | "timing_route_direct_queue_calls"
+                        | "timing_route_direct_queue_cycles"
+                        | "timing_route_direct_flush_calls"
+                        | "timing_route_direct_flush_cycles"
+                        | "timing_rx_flush_calls"
+                        | "timing_rx_flush_cycles"
+                        | "timing_release_calls"
+                        | "timing_release_cycles"
+                        | "vm_tx_callback_calls"
+                        | "local_target_direct_lane_batch_flushes"
+                        | "local_target_direct_lane_batch_frames"
+                        | "local_target_direct_lane_batch_fallbacks"
+                        | "local_target_direct_lane_batch_end_flushes"
+                        | "local_target_direct_lane_batch_end_frames"
+                        | "local_target_direct_lane_batch_target_switch_flushes"
+                        | "local_target_direct_lane_batch_target_switch_frames"
+                        | "local_target_direct_lane_batch_fallback_flushes"
+                        | "local_target_direct_lane_batch_fallback_frames"
+                        | "local_target_direct_lane_batch_broadcast_flushes"
+                        | "local_target_direct_lane_batch_broadcast_frames"
+                        | "local_target_direct_lane_batch_lane_full_flushes"
+                        | "local_target_direct_lane_batch_lane_full_frames"
+                        | "vm_tx_callback_full_flushes"
+                        | "vm_tx_callback_frames"
+                        | "vm_tx_callback_max_frames"
+                        | "vm_tx_callback_tcp_data_frames"
+                        | "vm_tx_callback_tcp_control_frames"
+                        | "vm_tx_callback_non_tcp_frames"
+                        | "vm_tx_callback_tcp_data_batches"
+                        | "vm_tx_callback_tcp_data_max_frames"
+                        | "vm_tx_tail_commit_calls"
+                        | "vm_tx_tail_commit_lanes"
                         | "local_switch_bytes"
                         | "borrowed_local_frames"
                         | "borrowed_local_bytes"
+                        | "local_target_batch_flushes"
+                        | "local_target_batch_full_flushes"
+                        | "local_target_batch_target_overflows"
+                        | "local_target_batch_frames"
+                        | "local_target_batch_max_frames"
+                        | "local_target_batch_1"
+                        | "local_target_batch_2_3"
+                        | "local_target_batch_4_7"
+                        | "local_target_batch_8_15"
+                        | "local_target_batch_16_plus"
+                        | "local_target_batch_tcp_data_frames"
+                        | "local_target_batch_tcp_control_frames"
+                        | "local_target_batch_non_tcp_frames"
+                        | "local_target_batch_tcp_data_batches"
+                        | "local_target_batch_tcp_data_max_frames"
                         | "rx_batch_calls"
                         | "rx_batch_frames"
                         | "rx_batch_max"
+                        | "rx_batch_1"
+                        | "rx_batch_2_3"
+                        | "rx_batch_4_7"
+                        | "rx_batch_8_15"
+                        | "rx_batch_16_plus"
+                        | "rx_backend_lock_acquires"
+                        | "rx_backend_lock_zero_delivery"
+                        | "rx_backend_lock_lane_flushes"
+                        | "rx_lane_batch_full_flushes"
                         | "external_copied_frames"
-                        | "vm_tx_coalesce_deferrals"
-                        | "vm_tx_coalesce_deadline_flushes"
-                        | "vm_tx_coalesce_occupancy_flushes"
-                        | "vm_tx_coalesce_max_polls"
+                        | "external_copied_bytes"
+                        | "external_tx_pool_hits"
+                        | "external_tx_pool_misses"
+                        | "external_tx_pool_returns"
+                        | "external_tx_pool_high_water"
+                        | "local_rx_retry_copied_frames"
+                        | "local_rx_retry_copied_bytes"
+                        | "local_rx_retry_pool_hits"
+                        | "local_rx_retry_pool_misses"
+                        | "local_rx_retry_pool_returns"
+                        | "local_rx_retry_pool_high_water"
+                        | "flow_hint_valid_frames"
+                        | "flow_hint_bad_frames"
+                        | "flow_hint_missing_frames"
+                        | "flow_state_hits"
+                        | "flow_state_fixed_table_frames"
+                        | "flow_state_evictions"
+                        | "flow_lane_assignments_total"
+                        | "flow_lane_assignments_active_lanes"
+                        | "flow_lane_assignments_max_lane"
+                        | "rx_lane_delivered_frames_active_lanes"
+                        | "external_rx_lane_delivered_frames_active_lanes"
+                        | "local_rx_lane_delivered_frames_active_lanes"
+                        | "vm_rx_copied_frames"
+                        | "vm_rx_copied_bytes"
+                        | "local_rx_copied_frames"
+                        | "local_rx_copied_bytes"
+                        | "external_rx_copied_frames"
+                        | "external_rx_copied_bytes"
+                        | "external_tx_borrowed_direct_frames"
+                        | "external_tx_borrowed_direct_bytes"
+                        | "external_tx_borrowed_direct_bursts"
+                        | "external_tx_borrowed_direct_partial_bursts"
                         | "external_tx_bytes"
                         | "external_rx_bytes"
                         | "dropped_frames"
@@ -3707,6 +5629,24 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "guest_active_poll_budget_exhausted"
                         | "guest_rx_frames_consumed"
                         | "guest_tx_frames_published"
+                        | "guest_tx_publish_permit_acquires"
+                        | "guest_tx_publish_permit_busy"
+                        | "guest_tx_publish_permit_frames"
+                        | "guest_tx_publish_permit_max_frames"
+                        | "guest_tx_active_mark_calls"
+                        | "guest_tx_active_mark_already_set"
+                        | "guest_tx_active_mark_sets"
+                        | "guest_tx_retained_alloc_attempts"
+                        | "guest_tx_retained_alloc_successes"
+                        | "guest_tx_retained_alloc_misses"
+                        | "guest_tx_retained_release_scans"
+                        | "guest_try_send_retained_frames"
+                        | "guest_try_send_retained_max_frames"
+                        | "guest_try_send_queued_frames"
+                        | "guest_try_send_queued_max_frames"
+                        | "guest_flush_tx_calls"
+                        | "guest_flush_tx_frames"
+                        | "guest_flush_tx_max_frames"
                         | "guest_tx_token_ring_full"
                         | "guest_try_send_calls"
                         | "guest_try_send_bytes"
@@ -3725,6 +5665,13 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "guest_softirq_progress_timer"
                         | "guest_softirq_lane_progress_observations"
                         | "guest_softirq_not_targeted_skips"
+                        | "guest_runtime_yield_checkpoint_requests"
+                        | "guest_runtime_yield_checkpoint_wrong_owner"
+                        | "guest_runtime_yield_checkpoint_no_source"
+                        | "guest_runtime_yield_checkpoint_no_progress"
+                        | "guest_runtime_yield_checkpoint_completed"
+                        | "guest_runtime_yield_checkpoint_post_progress_no_request"
+                        | "guest_runtime_yield_checkpoint_owner_missing"
                         | "guest_readiness_wake_one_signals"
                         | "guest_readiness_wake_all_signals"
                         | "guest_rx_dispatch_calls"
@@ -3732,6 +5679,40 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "guest_rx_dispatch_drops"
                         | "guest_rx_dispatch_contention"
                         | "guest_rx_dispatch_arp_fanout"
+                        | "guest_rx_slot_copied_frames"
+                        | "guest_rx_slot_copied_bytes"
+                        | "guest_tcp_rx_payload_copied_chunks"
+                        | "guest_tcp_rx_payload_copied_bytes"
+                        | "guest_tcp_app_rx_copied_chunks"
+                        | "guest_tcp_app_rx_copied_bytes"
+                        | "guest_tcp_tx_payload_copied_chunks"
+                        | "guest_tcp_tx_payload_copied_bytes"
+                        | "guest_tcp_tx_frame_render_copied_chunks"
+                        | "guest_tcp_tx_frame_render_copied_bytes"
+                        | "guest_tcp_rx_ip_checksum_unnecessary"
+                        | "guest_tcp_rx_tcp_checksum_unnecessary"
+                        | "guest_tcp_mbuf_pool_hits"
+                        | "guest_tcp_mbuf_pool_misses"
+                        | "guest_tcp_mbuf_pool_recycles"
+                        | "guest_tcp_mbuf_pool_drops"
+                        | "guest_tcp_mbuf_pool_free_high_water"
+                        | "guest_tcp_rxq_high_water"
+                        | "guest_tcp_rx_ooo_high_water"
+                        | "guest_tcp_pending_tx_high_water"
+                        | "guest_tcp_tx_inflight_high_water"
+                        | "guest_tcp_tx_remote_window_high_water"
+                        | "guest_tcp_tx_write_budget_high_water"
+                        | "guest_tcp_tx_window_limited"
+                        | "guest_tcp_tx_stack_limited"
+                        | "guest_tcp_tx_zero_write_budget"
+                        | "guest_tcp_ack_data_frames"
+                        | "guest_tcp_ack_pure_immediate"
+                        | "guest_tcp_ack_pure_delayed_threshold"
+                        | "guest_tcp_ack_pure_delayed_timer"
+                        | "guest_tcp_ack_pure_window_update"
+                        | "guest_tcp_ack_pure_zero_window_probe"
+                        | "guest_tcp_ack_control_frames"
+                        | "guest_tcp_ack_pure_other"
                 ),
                 "runtime_progress" => matches!(
                     key,
@@ -3758,7 +5739,14 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                         | "eth_tx_errors"
                         | "rx_empty_bursts"
                         | "rx_max_burst"
+                        | "rx_scratch_copied_frames"
+                        | "rx_scratch_copied_bytes"
+                        | "rx_borrowed_frames"
+                        | "rx_borrowed_bytes"
+                        | "rx_borrowed_bursts"
                         | "tx_max_burst"
+                        | "tx_mbuf_copy_attempted_frames"
+                        | "tx_mbuf_copy_attempted_bytes"
                 ),
                 _ => false,
             };
@@ -3776,6 +5764,24 @@ fn repeat_summary_markdown(summary: &Value) -> String {
                 stats["p50"].as_u64().unwrap_or(0),
                 stats["p90"].as_u64().unwrap_or(0),
                 stats["max"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    out.push_str("\n## Copy Ratios\n\n");
+    if let Some(rows) = summary.get("copy_ratios").and_then(Value::as_array) {
+        for row in rows {
+            let stats = &row["stats"];
+            out.push_str(&format!(
+                "- {} {} {} {}.{}: p50={:.3} p90={:.3} max={:.3} runs={}\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                row["phase"].as_str().unwrap_or(""),
+                row["section"].as_str().unwrap_or(""),
+                row["key"].as_str().unwrap_or(""),
+                stats["p50"].as_f64().unwrap_or(0.0),
+                stats["p90"].as_f64().unwrap_or(0.0),
+                stats["max"].as_f64().unwrap_or(0.0),
+                row["runs"].as_u64().unwrap_or(0),
             ));
         }
     }
@@ -4209,6 +6215,8 @@ fn summarize(artifacts: &RunArtifacts) -> Value {
 
     let mut summary = json!({
         "sample_count": artifacts.samples.len(),
+        "profile": artifacts.profile,
+        "config": artifacts.config.clone().unwrap_or(Value::Null),
         "rtt": rtt,
         "throughput": throughput,
         "host_io": host_io,
@@ -4217,6 +6225,7 @@ fn summarize(artifacts: &RunArtifacts) -> Value {
         "phase_deltas": artifacts.phase_deltas,
         "dpdk_backends": dpdk_backend_snapshots(&artifacts.info_after),
     });
+    summary["copy_ratios"] = Value::Array(build_copy_ratio_rows(&summary));
     let verdict = bottleneck_verdict(&summary);
     summary["bottleneck_verdict"] = verdict;
     summary
@@ -4231,6 +6240,19 @@ fn summary_markdown(summary: &Value) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     ));
+    out.push_str(&format!(
+        "- profile: {}\n",
+        if summary
+            .get("profile")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
+    append_config_markdown(&mut out, summary.get("config"));
     out.push_str("\n## Bottleneck Verdict\n\n");
     append_bottleneck_markdown(&mut out, &summary["bottleneck_verdict"]);
     out.push_str("\n## RTT\n\n");
@@ -4309,10 +6331,7 @@ fn summary_markdown(summary: &Value) -> String {
                 dpdk["tx_partial_bursts"].as_u64().unwrap_or(0),
             ));
             out.push_str(&format!(
-                "  coalesce_defers={} deadline_flushes={} occupancy_flushes={} rx_batch_calls={} rx_batch_max={} softirq_runs={} softirq_budget={} readiness_wakes={}\n",
-                packet["vm_tx_coalesce_deferrals"].as_u64().unwrap_or(0),
-                packet["vm_tx_coalesce_deadline_flushes"].as_u64().unwrap_or(0),
-                packet["vm_tx_coalesce_occupancy_flushes"].as_u64().unwrap_or(0),
+                "  rx_batch_calls={} rx_batch_max={} softirq_runs={} softirq_budget={} readiness_wakes={}\n",
                 packet["rx_batch_calls"].as_u64().unwrap_or(0),
                 packet["rx_batch_max"].as_u64().unwrap_or(0),
                 packet["guest_softirq_runs"].as_u64().unwrap_or(0),
@@ -4320,6 +6339,282 @@ fn summary_markdown(summary: &Value) -> String {
                     .as_u64()
                     .unwrap_or(0),
                 packet["guest_readiness_wake_signals"].as_u64().unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  pollset: rebuilds={} entries={} max_entries={} source_visits={} zero_frame_visits={} zero_active_mask_visits={} fast_empty_source_skips={} nonempty_passes={} single_source_passes={} multi_source_passes={} nonempty_sources={} max_sources_per_pass={}\n",
+                packet["vm_poll_order_rebuilds"].as_u64().unwrap_or(0),
+                packet["vm_poll_order_entries"].as_u64().unwrap_or(0),
+                packet["vm_poll_order_max_entries"].as_u64().unwrap_or(0),
+                packet["vm_tx_source_visits"].as_u64().unwrap_or(0),
+                packet["vm_tx_zero_frame_source_visits"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_zero_active_mask_source_visits"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_fast_empty_source_skips"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_nonempty_source_passes"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_single_nonempty_source_passes"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_multi_nonempty_source_passes"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_nonempty_sources_per_pass"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_max_nonempty_sources_per_pass"]
+                    .as_u64()
+                    .unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  handoff: tx_callbacks={} tx_callback_max={} tx_full_flushes={} tx_tail_commits={} tx_tail_lanes={} retained_host_release={} retained_early_frames={} retained_lease_blocked_ring={} target_flushes={} target_full_flushes={} target_max={} rx_locks={} rx_zero_delivery_locks={} rx_lane_flushes={} rx_staged_lane_flushes={} rx_staged_publishes={} rx_staged_publish_failures={} rx_staged_frames={} rx_lane_full_flushes={} rx_wake_fast_suppressed={} rx_release_scans={} rx_release_scan_skips={}\n",
+                packet["vm_tx_callback_calls"].as_u64().unwrap_or(0),
+                packet["vm_tx_callback_max_frames"].as_u64().unwrap_or(0),
+                packet["vm_tx_callback_full_flushes"].as_u64().unwrap_or(0),
+                packet["vm_tx_tail_commit_calls"].as_u64().unwrap_or(0),
+                packet["vm_tx_tail_commit_lanes"].as_u64().unwrap_or(0),
+                packet["vm_tx_host_released_retained_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_retained_tail_early_commit_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["vm_tx_retained_lease_blocked_ring_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["local_target_batch_flushes"].as_u64().unwrap_or(0),
+                packet["local_target_batch_full_flushes"].as_u64().unwrap_or(0),
+                packet["local_target_batch_max_frames"].as_u64().unwrap_or(0),
+                packet["rx_backend_lock_acquires"].as_u64().unwrap_or(0),
+                packet["rx_backend_lock_zero_delivery"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["rx_backend_lock_lane_flushes"].as_u64().unwrap_or(0),
+                packet["rx_staged_lane_flushes"].as_u64().unwrap_or(0),
+                packet["rx_staged_head_publishes"].as_u64().unwrap_or(0),
+                packet["rx_staged_head_publish_failures"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["rx_staged_published_frames"].as_u64().unwrap_or(0),
+                packet["rx_lane_batch_full_flushes"].as_u64().unwrap_or(0),
+                packet["rx_wake_fast_suppressed"].as_u64().unwrap_or(0),
+                packet["rx_release_scans"].as_u64().unwrap_or(0),
+                packet["rx_release_scan_skips"].as_u64().unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  handoff_buckets: target[1={},2-3={},4-7={},8-15={},16+={}] rx[1={},2-3={},4-7={},8-15={},16+={}]\n",
+                packet["local_target_batch_1"].as_u64().unwrap_or(0),
+                packet["local_target_batch_2_3"].as_u64().unwrap_or(0),
+                packet["local_target_batch_4_7"].as_u64().unwrap_or(0),
+                packet["local_target_batch_8_15"].as_u64().unwrap_or(0),
+                packet["local_target_batch_16_plus"].as_u64().unwrap_or(0),
+                packet["rx_batch_1"].as_u64().unwrap_or(0),
+                packet["rx_batch_2_3"].as_u64().unwrap_or(0),
+                packet["rx_batch_4_7"].as_u64().unwrap_or(0),
+                packet["rx_batch_8_15"].as_u64().unwrap_or(0),
+                packet["rx_batch_16_plus"].as_u64().unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  source: guest_try_send_retained={} guest_try_send_retained_max={} guest_try_send_queued={} guest_try_send_queued_max={} guest_retained_alloc_attempts={} guest_retained_alloc_successes={} guest_retained_alloc_misses={} guest_retained_release_scans={} guest_permit_acquires={} guest_permit_busy={} guest_permit_frames={} guest_permit_max={} guest_active_marks={} guest_active_sets={} guest_active_already_set={} guest_flush_tx_calls={} guest_flush_tx_frames={} guest_flush_tx_max={}\n",
+                packet["guest_try_send_retained_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_try_send_retained_max_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_try_send_queued_frames"].as_u64().unwrap_or(0),
+                packet["guest_try_send_queued_max_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_retained_alloc_attempts"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_retained_alloc_successes"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_retained_alloc_misses"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_retained_release_scans"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_publish_permit_acquires"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_publish_permit_busy"].as_u64().unwrap_or(0),
+                packet["guest_tx_publish_permit_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_publish_permit_max_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tx_active_mark_calls"].as_u64().unwrap_or(0),
+                packet["guest_tx_active_mark_sets"].as_u64().unwrap_or(0),
+                packet["guest_tx_active_mark_already_set"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_flush_tx_calls"].as_u64().unwrap_or(0),
+                packet["guest_flush_tx_frames"].as_u64().unwrap_or(0),
+                packet["guest_flush_tx_max_frames"].as_u64().unwrap_or(0),
+            ));
+            if let Some(usage) = row.get("process_usage_delta") {
+                out.push_str(&format!(
+                    "  process: minor_faults={} major_faults={} voluntary_cs={} involuntary_cs={} user_us={} system_us={}\n",
+                    usage["minor_faults"].as_u64().unwrap_or(0),
+                    usage["major_faults"].as_u64().unwrap_or(0),
+                    usage["voluntary_ctxt_switches"].as_u64().unwrap_or(0),
+                    usage["involuntary_ctxt_switches"].as_u64().unwrap_or(0),
+                    usage["user_time_us"].as_u64().unwrap_or(0),
+                    usage["system_time_us"].as_u64().unwrap_or(0),
+                ));
+            }
+            out.push_str(&format!(
+                "  copies: vm_rx_bytes={} local_rx_bytes={} external_rx_bytes={} external_owned_tx_bytes={} borrowed_tx_bytes={} guest_rx_slot_bytes={} guest_tcp_rx_bytes={} guest_tcp_app_rx_bytes={} guest_tcp_tx_bytes={} guest_tcp_tx_frame_render_bytes={} dpdk_rx_borrowed_bytes={} dpdk_rx_scratch_bytes={} dpdk_tx_copy_bytes={}\n",
+                packet["vm_rx_copied_bytes"].as_u64().unwrap_or(0),
+                packet["local_rx_copied_bytes"].as_u64().unwrap_or(0),
+                packet["external_rx_copied_bytes"].as_u64().unwrap_or(0),
+                packet["external_copied_bytes"].as_u64().unwrap_or(0),
+                packet["external_tx_borrowed_direct_bytes"].as_u64().unwrap_or(0),
+                packet["guest_rx_slot_copied_bytes"].as_u64().unwrap_or(0),
+                packet["guest_tcp_rx_payload_copied_bytes"].as_u64().unwrap_or(0),
+                packet["guest_tcp_app_rx_copied_bytes"].as_u64().unwrap_or(0),
+                packet["guest_tcp_tx_payload_copied_bytes"].as_u64().unwrap_or(0),
+                packet["guest_tcp_tx_frame_render_copied_bytes"]
+                    .as_u64()
+                    .unwrap_or(0),
+                dpdk["rx_borrowed_bytes"].as_u64().unwrap_or(0),
+                dpdk["rx_scratch_copied_bytes"].as_u64().unwrap_or(0),
+                dpdk["tx_mbuf_copy_attempted_bytes"].as_u64().unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  tcp_pool: hits={} misses={} recycles={} drops={} free_high_water={} rxq_high_water={} rx_ooo_high_water={} pending_tx_high_water={} ip_csum_unnecessary={} tcp_csum_unnecessary={}\n",
+                packet["guest_tcp_mbuf_pool_hits"].as_u64().unwrap_or(0),
+                packet["guest_tcp_mbuf_pool_misses"].as_u64().unwrap_or(0),
+                packet["guest_tcp_mbuf_pool_recycles"].as_u64().unwrap_or(0),
+                packet["guest_tcp_mbuf_pool_drops"].as_u64().unwrap_or(0),
+                packet["guest_tcp_mbuf_pool_free_high_water"].as_u64().unwrap_or(0),
+                packet["guest_tcp_rxq_high_water"].as_u64().unwrap_or(0),
+                packet["guest_tcp_rx_ooo_high_water"].as_u64().unwrap_or(0),
+                packet["guest_tcp_pending_tx_high_water"].as_u64().unwrap_or(0),
+                packet["guest_tcp_rx_ip_checksum_unnecessary"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tcp_rx_tcp_checksum_unnecessary"]
+                    .as_u64()
+                    .unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  tcp_tx_limits: inflight_high_water={} remote_window_high_water={} write_budget_high_water={} window_limited={} stack_limited={} zero_write_budget={}\n",
+                packet["guest_tcp_tx_inflight_high_water"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tcp_tx_remote_window_high_water"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tcp_tx_write_budget_high_water"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["guest_tcp_tx_window_limited"].as_u64().unwrap_or(0),
+                packet["guest_tcp_tx_stack_limited"].as_u64().unwrap_or(0),
+                packet["guest_tcp_tx_zero_write_budget"]
+                    .as_u64()
+                    .unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  tcp_ack: data={} immediate={} delayed_threshold={} delayed_timer={} window_update={} zero_window_probe={} control={} other={}\n",
+                packet["guest_tcp_ack_data_frames"].as_u64().unwrap_or(0),
+                packet["guest_tcp_ack_pure_immediate"].as_u64().unwrap_or(0),
+                packet["guest_tcp_ack_pure_delayed_threshold"].as_u64().unwrap_or(0),
+                packet["guest_tcp_ack_pure_delayed_timer"].as_u64().unwrap_or(0),
+                packet["guest_tcp_ack_pure_window_update"].as_u64().unwrap_or(0),
+                packet["guest_tcp_ack_pure_zero_window_probe"].as_u64().unwrap_or(0),
+                packet["guest_tcp_ack_control_frames"].as_u64().unwrap_or(0),
+                packet["guest_tcp_ack_pure_other"].as_u64().unwrap_or(0),
+            ));
+            out.push_str(&format!(
+                "  steering: flow_hint_valid={} flow_hint_bad={} flow_hint_missing={} flow_hint_cached={} flow_state_hits={} flow_state_fixed_table={} flow_state_evictions={} local_ip_targets={}/{} misses={} mac_mismatch={} flow_lane_assignments_total={} active_lanes={} lanes={} rx_lanes={} external_rx_lanes={} local_rx_lanes={} external_tx_pool_hits={} misses={} local_retry_pool_hits={} misses={}\n",
+                packet["flow_hint_valid_frames"].as_u64().unwrap_or(0),
+                packet["flow_hint_bad_frames"].as_u64().unwrap_or(0),
+                packet["flow_hint_missing_frames"].as_u64().unwrap_or(0),
+                packet["flow_hint_cached_frames"].as_u64().unwrap_or(0),
+                packet["flow_state_hits"].as_u64().unwrap_or(0),
+                packet["flow_state_fixed_table_frames"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["flow_state_evictions"].as_u64().unwrap_or(0),
+                packet["local_ip_target_hits"].as_u64().unwrap_or(0),
+                packet["local_ip_target_candidates"].as_u64().unwrap_or(0),
+                packet["local_ip_target_misses"].as_u64().unwrap_or(0),
+                packet["local_ip_target_mac_mismatches"]
+                    .as_u64()
+                    .unwrap_or(0),
+                packet["flow_lane_assignments_total"].as_u64().unwrap_or(0),
+                packet["flow_lane_assignments_active_lanes"]
+                    .as_u64()
+                    .unwrap_or(0),
+                compact_u64_array(&packet["flow_lane_assignments"]),
+                compact_u64_array(&packet["rx_lane_delivered_frames"]),
+                compact_u64_array(&packet["external_rx_lane_delivered_frames"]),
+                compact_u64_array(&packet["local_rx_lane_delivered_frames"]),
+                packet["external_tx_pool_hits"].as_u64().unwrap_or(0),
+                packet["external_tx_pool_misses"].as_u64().unwrap_or(0),
+                packet["local_rx_retry_pool_hits"].as_u64().unwrap_or(0),
+                packet["local_rx_retry_pool_misses"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    out.push_str("\n## Copy Ratios\n\n");
+    if let Some(rows) = summary.get("copy_ratios").and_then(Value::as_array) {
+        for row in rows {
+            out.push_str(&format!(
+                "- {} {} {}: delivered={} total_copy_per_delivered={:.3} vm_rx={:.3} local_rx={:.3} external_rx={:.3} external_owned_tx={:.3} guest_rx_slot={:.3} guest_tcp_rx={:.3} guest_tcp_app_rx={:.3} guest_tcp_tx={:.3} guest_tcp_tx_frame_render={:.3} dpdk_rx_scratch={:.3} dpdk_tx_copy={:.3} borrowed_tx={:.3}\n",
+                row["mode"].as_str().unwrap_or(""),
+                row["flow"].as_str().unwrap_or(""),
+                row["phase"].as_str().unwrap_or(""),
+                row["delivered_bytes"].as_u64().unwrap_or(0),
+                row["total_known_copy_bytes_per_delivered_byte"].as_f64().unwrap_or(0.0),
+                row["packet_service"]["vm_rx_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]["local_rx_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]["external_rx_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]["external_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]["guest_rx_slot_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]["guest_tcp_rx_payload_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]["guest_tcp_app_rx_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]["guest_tcp_tx_payload_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["packet_service"]
+                    ["guest_tcp_tx_frame_render_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["dpdk"]["rx_scratch_copied_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["dpdk"]["tx_mbuf_copy_attempted_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                row["external_tx_borrowed_direct_bytes_per_delivered_byte"]
+                    .as_f64()
+                    .unwrap_or(0.0),
             ));
         }
     }
@@ -4379,6 +6674,81 @@ mod tests {
         assert_eq!(samples[0].mode, "packet-same-host");
         assert_eq!(samples[0].payload_len, Some(8));
         assert_eq!(samples[0].duration_ns, 42);
+    }
+
+    #[test]
+    fn bench_config_caps_and_reports_packet_spinning_vcpus() {
+        let args = Args {
+            mode: Mode::PacketSameHost,
+            out: None,
+            smoke: false,
+            repeat: 1,
+            payloads: vec![8],
+            rtt_warmup: 0,
+            rtt_iters: 0,
+            bulk_bytes: 1024,
+            chunk_size: 1024,
+            throughput_payload_mode: ThroughputPayloadMode::Pattern,
+            af_packet_iface: None,
+            dpdk_pci_addr: None,
+            fluxion_bin: None,
+            profile: false,
+            split_throughput: true,
+            host_core: None,
+            packet_vcpus: 2,
+            packet_guaranteed_vcpus: Some(3),
+            packet_spinning_vcpus: 4,
+            packet_priority: PacketPriorityArg::LatencyCritical,
+            multi_flow_connections: 2,
+            packet_mtu: Some(9000),
+            packet_jumbo_frame: Some(PacketJumboFrameArg::Enabled),
+            skip_zero_core: true,
+        };
+        let cfg = BenchConfig::from_args(&args);
+        assert_eq!(cfg.packet_vcpus, 2);
+        assert_eq!(cfg.packet_guaranteed_vcpus, 2);
+        assert_eq!(cfg.packet_spinning_vcpus, 2);
+        assert_eq!(cfg.packet_priority, PacketPriorityArg::LatencyCritical);
+
+        let config = cfg.summary_config();
+        assert_eq!(config["packet_guaranteed_vcpus"].as_u64(), Some(2));
+        assert_eq!(config["packet_spinning_vcpus"].as_u64(), Some(2));
+        assert_eq!(config["packet_priority"].as_str(), Some("latency_critical"));
+        assert_eq!(config["packet_mtu"].as_u64(), Some(9000));
+        assert_eq!(config["packet_jumbo_frame"].as_str(), Some("enabled"));
+        assert_eq!(config["throughput_payload_mode"].as_str(), Some("pattern"));
+        let summary = json!({
+            "sample_count": 0,
+            "profile": false,
+            "config": config,
+            "bottleneck_verdict": {"kind": "clean", "reasons": []},
+            "rtt": [],
+            "throughput": [],
+            "host_io": [],
+            "zero_core": [],
+            "packet_deltas": {},
+            "phase_deltas": [],
+            "copy_ratios": [],
+            "dpdk_backends": [],
+        });
+        let markdown = summary_markdown(&summary);
+        assert!(markdown.contains("- packet_vcpus: 2"));
+        assert!(markdown.contains("- packet_guaranteed_vcpus: 2"));
+        assert!(markdown.contains("- packet_spinning_vcpus: 2"));
+        assert!(markdown.contains("- packet_priority: latency_critical"));
+        assert!(markdown.contains("- multi_flow_connections: 2"));
+        assert!(markdown.contains("- packet_mtu: 9000"));
+        assert!(markdown.contains("- packet_jumbo_frame: enabled"));
+        assert!(markdown.contains("- throughput_payload_mode: pattern"));
+    }
+
+    #[test]
+    fn default_chunk_size_is_caladan_window_sized() {
+        let args = Args::try_parse_from(["packet-net-bench"]).expect("parse defaults");
+        let cfg = BenchConfig::from_args(&args);
+        assert_eq!(CALADAN_TCP_WIN, 0x1ffff);
+        assert_eq!(cfg.chunk_size, CHUNK_MAX);
+        assert_eq!(cfg.chunk_size, DEFAULT_THROUGHPUT_CHUNK_SIZE);
     }
 
     #[test]
@@ -4545,6 +6915,7 @@ mod tests {
         );
 
         let summary = summarize(&artifacts);
+        assert_eq!(summary["profile"].as_bool(), Some(false));
         let backends = summary["dpdk_backends"].as_array().expect("dpdk_backends");
         assert_eq!(backends.len(), 1);
         assert_eq!(backends[0]["mode"], "packet-dpdk-pci");
@@ -4566,6 +6937,12 @@ mod tests {
                 "rx_max_burst": 8,
                 "eth_rx_packets": 1000,
                 "eth_rx_missed": 2
+            },
+            "runtime_congestion": {
+                "runtime_timeshare_preempt_sent": 20,
+                "runtime_timeshare_coop_requests": 3,
+                "runtime_timeshare_coop_completions": 2,
+                "runtime_timeshare_preempt_completion_max_ns": 700
             }
         });
         let after = json!({
@@ -4579,6 +6956,12 @@ mod tests {
                 "rx_max_burst": 16,
                 "eth_rx_packets": 1100,
                 "eth_rx_missed": 5
+            },
+            "runtime_congestion": {
+                "runtime_timeshare_preempt_sent": 27,
+                "runtime_timeshare_coop_requests": 11,
+                "runtime_timeshare_coop_completions": 8,
+                "runtime_timeshare_preempt_completion_max_ns": 900
             }
         });
 
@@ -4593,6 +6976,160 @@ mod tests {
         assert_eq!(delta["dpdk"]["rx_max_burst"].as_u64(), Some(16));
         assert_eq!(delta["dpdk"]["eth_rx_packets"].as_u64(), Some(100));
         assert_eq!(delta["dpdk"]["eth_rx_missed"].as_u64(), Some(3));
+        assert_eq!(
+            delta["runtime_congestion"]["runtime_timeshare_preempt_sent"].as_u64(),
+            Some(7)
+        );
+        assert_eq!(
+            delta["runtime_congestion"]["runtime_timeshare_coop_requests"].as_u64(),
+            Some(8)
+        );
+        assert_eq!(
+            delta["runtime_congestion"]["runtime_timeshare_coop_completions"].as_u64(),
+            Some(6)
+        );
+        assert_eq!(
+            delta["runtime_congestion"]["runtime_timeshare_preempt_completion_max_ns"].as_u64(),
+            Some(900)
+        );
+    }
+
+    #[test]
+    fn packet_delta_preserves_lane_arrays_and_derived_summaries() {
+        let before = json!({
+            "packet_service": {
+                "rx_lane_delivered_frames": [1, 3, 0, 0],
+                "external_rx_lane_delivered_frames": [5, 0, 2],
+                "local_rx_lane_delivered_frames": [0, 7],
+                "flow_lane_assignments": [2, 1, 0]
+            }
+        });
+        let after = json!({
+            "packet_service": {
+                "rx_lane_delivered_frames": [4, 3, 9, 0],
+                "external_rx_lane_delivered_frames": [8, 0, 2],
+                "local_rx_lane_delivered_frames": [4, 9],
+                "flow_lane_assignments": [2, 6, 4]
+            }
+        });
+
+        let delta = info_delta(&before, &after);
+        let packet = &delta["packet_service"];
+        assert_eq!(packet["rx_lane_delivered_frames"], json!([3, 0, 9, 0]));
+        assert_eq!(packet["rx_lane_delivered_frames_total"].as_u64(), Some(12));
+        assert_eq!(
+            packet["rx_lane_delivered_frames_active_lanes"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            packet["rx_lane_delivered_frames_max_lane"].as_u64(),
+            Some(9)
+        );
+        assert_eq!(
+            packet["rx_lane_delivered_frames_min_nonzero_lane"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(packet["flow_lane_assignments"], json!([0, 5, 4]));
+        assert_eq!(packet["flow_lane_assignments_total"].as_u64(), Some(9));
+        assert_eq!(
+            packet["flow_lane_assignments_active_lanes"].as_u64(),
+            Some(2)
+        );
+        assert_eq!(packet["flow_lane_assignments_max_lane"].as_u64(), Some(5));
+        assert_eq!(
+            packet["flow_lane_assignments_min_nonzero_lane"].as_u64(),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn summary_reports_copy_ratios_per_delivered_byte() {
+        let mut artifacts = RunArtifacts::default();
+        artifacts.samples.push(Sample {
+            mode: "packet-dpdk-pci".to_string(),
+            flow: "guest_to_host_dpdk_pci".to_string(),
+            kind: "throughput_sample".to_string(),
+            payload_len: None,
+            iteration: None,
+            direction: Some("upload".to_string()),
+            bytes: Some(1000),
+            duration_ns: 1000,
+        });
+        artifacts.phase_deltas.push(json!({
+            "mode": "packet-dpdk-pci",
+            "flow": "guest_to_host_dpdk_pci",
+            "phase": "upload_throughput",
+            "delta": {
+                "packet_service": {
+                    "vm_rx_copied_bytes": 100,
+                    "local_rx_copied_bytes": 60,
+                    "external_rx_copied_bytes": 40,
+                    "external_copied_bytes": 200,
+                    "guest_tcp_app_rx_copied_bytes": 80,
+                    "guest_tcp_tx_payload_copied_bytes": 50,
+                    "guest_tcp_tx_frame_render_copied_bytes": 70,
+                    "external_tx_borrowed_direct_bytes": 700
+                },
+                "dpdk": {
+                    "rx_scratch_copied_bytes": 25,
+                    "tx_mbuf_copy_attempted_bytes": 125
+                }
+            }
+        }));
+
+        let summary = summarize(&artifacts);
+        let ratios = summary["copy_ratios"].as_array().unwrap();
+        assert_eq!(ratios.len(), 1);
+        let row = &ratios[0];
+        assert_eq!(row["delivered_bytes"].as_u64(), Some(1000));
+        assert_eq!(row["total_known_copy_bytes"].as_u64(), Some(650));
+        assert_eq!(
+            row["total_known_copy_bytes_per_delivered_byte"].as_f64(),
+            Some(0.65)
+        );
+        assert_eq!(
+            row["packet_service"]["vm_rx_copied_bytes_per_delivered_byte"].as_f64(),
+            Some(0.1)
+        );
+        assert_eq!(
+            row["packet_service"]["local_rx_copied_bytes_per_delivered_byte"].as_f64(),
+            Some(0.06)
+        );
+        assert_eq!(
+            row["packet_service"]["external_rx_copied_bytes_per_delivered_byte"].as_f64(),
+            Some(0.04)
+        );
+        assert_eq!(
+            row["packet_service"]["external_copied_bytes_per_delivered_byte"].as_f64(),
+            Some(0.2)
+        );
+        assert_eq!(
+            row["packet_service"]["guest_tcp_app_rx_copied_bytes_per_delivered_byte"].as_f64(),
+            Some(0.08)
+        );
+        assert_eq!(
+            row["packet_service"]["guest_tcp_tx_payload_copied_bytes_per_delivered_byte"].as_f64(),
+            Some(0.05)
+        );
+        assert_eq!(
+            row["packet_service"]["guest_tcp_tx_frame_render_copied_bytes_per_delivered_byte"]
+                .as_f64(),
+            Some(0.07)
+        );
+        assert_eq!(
+            row["dpdk"]["tx_mbuf_copy_attempted_bytes_per_delivered_byte"].as_f64(),
+            Some(0.125)
+        );
+        assert_eq!(
+            row["external_tx_borrowed_direct_bytes_per_delivered_byte"].as_f64(),
+            Some(0.7)
+        );
+        let markdown = summary_markdown(&summary);
+        assert!(markdown.contains("- profile: disabled"));
+        assert!(markdown.contains("## Copy Ratios"));
+        assert!(markdown.contains("total_copy_per_delivered=0.650"));
+        assert!(markdown.contains("guest_tcp_app_rx=0.080"));
+        assert!(markdown.contains("guest_tcp_tx_frame_render=0.070"));
     }
 
     #[test]
@@ -4602,6 +7139,7 @@ mod tests {
                 "iteration": 1,
                 "dir": "repeat-01",
                 "summary": {
+                    "profile": false,
                     "dpdk_backends": [{
                         "mode": "packet-af-packet",
                         "backend": "af_packet",
@@ -4630,6 +7168,20 @@ mod tests {
                             "packet_service": {"wake_callbacks": 5},
                             "dpdk": {"tx_partial_bursts": 2, "eth_rx_errors": 1}
                         }
+                    }],
+                    "copy_ratios": [{
+                        "mode": "packet-af-packet",
+                        "flow": "guest_to_guest_af_packet",
+                        "phase": "rtt_throughput",
+                        "delivered_bytes": 1000,
+                        "packet_service": {
+                            "vm_rx_copied_bytes_per_delivered_byte": 0.1
+                        },
+                        "dpdk": {
+                            "tx_mbuf_copy_attempted_bytes_per_delivered_byte": 0.05
+                        },
+                        "total_known_copy_bytes_per_delivered_byte": 0.2,
+                        "external_tx_borrowed_direct_bytes_per_delivered_byte": 0.8
                     }]
                 }
             }),
@@ -4637,6 +7189,7 @@ mod tests {
                 "iteration": 2,
                 "dir": "repeat-02",
                 "summary": {
+                    "profile": false,
                     "dpdk_backends": [{
                         "mode": "packet-af-packet",
                         "backend": "af_packet",
@@ -4665,6 +7218,20 @@ mod tests {
                             "packet_service": {"wake_callbacks": 7},
                             "dpdk": {"tx_partial_bursts": 4, "eth_rx_errors": 3}
                         }
+                    }],
+                    "copy_ratios": [{
+                        "mode": "packet-af-packet",
+                        "flow": "guest_to_guest_af_packet",
+                        "phase": "rtt_throughput",
+                        "delivered_bytes": 1000,
+                        "packet_service": {
+                            "vm_rx_copied_bytes_per_delivered_byte": 0.2
+                        },
+                        "dpdk": {
+                            "tx_mbuf_copy_attempted_bytes_per_delivered_byte": 0.1
+                        },
+                        "total_known_copy_bytes_per_delivered_byte": 0.4,
+                        "external_tx_borrowed_direct_bytes_per_delivered_byte": 0.9
                     }]
                 }
             }),
@@ -4672,6 +7239,8 @@ mod tests {
 
         let summary = summarize_repeats(&runs);
         assert_eq!(summary["run_count"].as_u64(), Some(2));
+        assert_eq!(summary["profile"].as_bool(), Some(false));
+        assert_eq!(summary["profile_consistent"].as_bool(), Some(true));
         let backends = summary["dpdk_backends"].as_array().unwrap();
         assert_eq!(backends.len(), 1);
         assert_eq!(backends[0]["backend"], "af_packet");
@@ -4704,9 +7273,23 @@ mod tests {
             summary["bottleneck_verdict"]["evidence"]["dpdk_eth_errors"].as_u64(),
             Some(3)
         );
+        let copy_rows = summary["copy_ratios"].as_array().unwrap();
+        assert!(copy_rows.iter().any(|row| {
+            row["section"] == "total"
+                && row["key"] == "total_known_copy_bytes_per_delivered_byte"
+                && row["stats"]["max"].as_f64() == Some(0.4)
+        }));
+        assert!(copy_rows.iter().any(|row| {
+            row["section"] == "packet_service"
+                && row["key"] == "vm_rx_copied_bytes_per_delivered_byte"
+                && row["stats"]["max"].as_f64() == Some(0.2)
+        }));
         let markdown = repeat_summary_markdown(&summary);
+        assert!(markdown.contains("- profile: disabled"));
         assert!(markdown.contains("## DPDK Backends"));
         assert!(markdown.contains("backend=af_packet"));
+        assert!(markdown.contains("## Copy Ratios"));
+        assert!(markdown.contains("packet_service.vm_rx_copied_bytes_per_delivered_byte"));
     }
 
     #[test]
