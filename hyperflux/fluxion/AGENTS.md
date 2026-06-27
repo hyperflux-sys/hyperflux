@@ -51,7 +51,7 @@ Caladan-style dataplane polling loop:
 - `run()`: Infinite busy-poll loop mirroring Caladan's `dataplane_loop()` and split into a **fast pass** (every iter) and a **slow pass** (TSC-gated to `OrchestratorConfig::poll_interval_us`), matching `IOKERNEL_POLL_INTERVAL` (`deps/caladan/iokernel/sched.c:785`) and `IAS_POLL_INTERVAL_US` (`deps/caladan/iokernel/ias.c:651-657`):
   - **Fast pass (every iter)** — latency-critical, control-fd / wake-delivery work that must not be gated:
     1. Process control commands (non-blocking `try_recv`)
-    2. Update Packet wake activity; drain `PacketService` progress / RX-kick / wake requests; process network wake events
+    2. Update Packet wake activity; drain `PacketService` progress and wake requests; process network wake events
     3. Poll pending kFlux grants (10 ms deadline grain)
     4. Admit a single uncontended `BootPending` VM from a genuinely free core when no VM is already `Running`
   - **Slow pass (gated)** — batched metric sampling and policy decisions:
@@ -72,7 +72,6 @@ Caladan-style dataplane polling loop:
 - `FLUXION_FAST_PASS_TIMING=1` enables diagnostic-only TSC timing buckets for Fluxion fast-pass sections and exports them as `Info.fast_pass_timing`. Leave it off for throughput gates: it samples around every fast-pass section and perturbs packet throughput. Use it to distinguish PacketService/pass-frequency costs from control, wake/kick, kFlux, boot-admission, and slow-pass policy costs.
 - `FLUXION_PACKET_SERVICE_TIMING=1` enables diagnostic-only TSC timing buckets inside PacketService and exports source-drain, route, route substage (target lookup, RX lane selection, direct lane queueing, direct lane flush), target-RX-flush, and retained-release cycle counters through `Info.packet_service`. Leave it off for throughput gates; the packet-net `--profile` harness enables it for attribution runs.
 - Retained-source local switching is the production Packet path. PacketService aggregates retained source leases across a source sweep, performs one bounded refill when the retained staged batch is nonempty but still below Caladan's 64-packet host burst target, routes after the sweep, and publishes retained source releases grouped by source VM after target delivery/retry storage. This keeps Fluxion in charge of routing and copies into target VM-owned Packet RX slots before visibility; it is Caladan-aligned batching, not directpath or cross-VM zero-copy. Do not change the refill bound without a guarded 2x2/4x4 matrix: spin-to-64 variants chase producer trickle and have failed liveness/throughput gates.
-- `FLUXION_PACKET_RUNTIME_TIMESHARE_COOP=1` enables the default-off Packet runtime-yield checkpoint diagnostic. Fluxion first publishes a Packet-lane runtime-yield request and waits up to `FLUXION_PACKET_RUNTIME_TIMESHARE_COOP_WINDOW_US` (default `10`) before falling back to forced preempt. This is only for Packet runtime-timeshare pressure; generic app-timeshare pressure still uses forced preempt. Keep it diagnostic: matched post-rollback perf-stat runs reduced KVM userspace exits and signal delivery, but upload throughput did not improve, the short matrix was mixed, a 1 us window failed 4x4 liveness, and a broader before-block completion point failed a 2x2 repeat gate.
 - Slow-pass free-core rebuild intentionally reuses `FixedBitSet` scratch for assigned, reserved-restore, pending-kFlux, and free-core state. Keep this path allocation-light and bitmap-based, matching Caladan's scheduler core-state discipline; do not reintroduce per-pass `HashSet`/`Vec` core-set construction without perf evidence and a guarded matrix.
 - Slow-pass cadence is observable via the rate-limited `Dataplane loop pass rates` debug log and the final `Dataplane loop terminated` info summary at shutdown.
 - `cmd_boot()` has scheduler-owned admission semantics:
@@ -273,21 +272,23 @@ active-set/gather/fixed-burst optimization.
 For delivered RX batches whose target lane is already active, pending, or
 halted-active, PacketService fast-suppresses the RX wake path instead of reading
 guest wake-interest only to call the normal suppression logic. It still publishes
-Packet RX progress on empty-to-nonempty transitions and still records active or
-halted RX kicks when those policies are enabled. `rx_wake_fast_suppressed`
+Packet RX progress on empty-to-nonempty transitions. `rx_wake_fast_suppressed`
 should track the subset of `rx_wake_active_suppressed` / pending suppressions
 that avoided the wake-interest snapshot.
 When investigating a stalled same-host run, check
 `Info.packet_vms[*].tx_activity` and
 `Info.packet_vms[*].packet_lanes`: a queued TX descriptor with `active=false`
 is an activity-hint bug, while clean TX state with queued RX descriptors points
-at Packet runtime progress/residency instead. `FLUXION_PACKET_ACTIVE_RX_KICK`
-is a diagnostic/default-off path only; it interrupts active KVM vCPUs and is not
-the Caladan `thread_enable_sched_poll()` equivalent. `FLUXION_PACKET_ACTIVE_STALE_PREEMPT`
-is also diagnostic/default-off for Packet throughput runs; same-host Packet
-progress should first rely on guest scheduler polling, runtime progress, yield
-boundaries, same-core resume, and pool wakes rather than forced-preempt signals
-into already-active lanes.
+at Packet runtime progress/residency instead. Same-host Packet progress should
+rely on guest scheduler polling, runtime progress, yield boundaries, same-core
+resume, and pool wakes rather than forced-preempt signals into already-active
+lanes. The generic runtime timeshare preempt path follows Caladan's time-share
+controller shape: active LC vCPU, runnable uThread work pending
+(`runqueue_depth > 0`), current uThread elapsed past the configured quantum,
+and a generation-coalesced runtime-yield request. Packet RX/TX/timer pressure is
+already represented by the Packet congestion/progress path and must not by
+itself create app-timeshare candidates, but Packet-mode VMs remain eligible when
+they have runnable app/runtime uThreads.
 
 Use `just dpdk-build` to build the pinned DPDK submodule for the AF_PACKET live
 path. Use `just dpdk-build-mlx5` or `just build-fluxion-dpdk-mlx5` to build a

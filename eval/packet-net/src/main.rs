@@ -3764,7 +3764,6 @@ fn runtime_congestion_delta(before: &Value, after: &Value) -> Value {
         "observations",
         "packet_rx_observations",
         "packet_tx_backpressure_observations",
-        "packet_timeshare_preempt_progress_suppressed",
         "runtime_timeshare_preempt_candidates",
         "runtime_timeshare_preempt_not_ready",
         "runtime_timeshare_preempt_requests",
@@ -3774,10 +3773,6 @@ fn runtime_congestion_delta(before: &Value, after: &Value) -> Value {
         "runtime_timeshare_preempt_completions",
         "runtime_timeshare_preempt_completion_sum_ns",
         "runtime_timeshare_preempt_completion_max_ns",
-        "runtime_timeshare_coop_requests",
-        "runtime_timeshare_coop_waits",
-        "runtime_timeshare_coop_completions",
-        "runtime_timeshare_coop_fallbacks",
         "fast_rewake_eligible",
         "fast_rewake_taken",
         "fast_rewake_missed_no_recent_yield",
@@ -4430,7 +4425,6 @@ const REPEAT_RUNTIME_CONGESTION_KEYS: &[&str] = &[
     "observations",
     "packet_rx_observations",
     "packet_tx_backpressure_observations",
-    "packet_timeshare_preempt_progress_suppressed",
     "runtime_timeshare_preempt_candidates",
     "runtime_timeshare_preempt_not_ready",
     "runtime_timeshare_preempt_requests",
@@ -4440,10 +4434,6 @@ const REPEAT_RUNTIME_CONGESTION_KEYS: &[&str] = &[
     "runtime_timeshare_preempt_completions",
     "runtime_timeshare_preempt_completion_sum_ns",
     "runtime_timeshare_preempt_completion_max_ns",
-    "runtime_timeshare_coop_requests",
-    "runtime_timeshare_coop_waits",
-    "runtime_timeshare_coop_completions",
-    "runtime_timeshare_coop_fallbacks",
     "fast_rewake_eligible",
     "fast_rewake_taken",
     "fast_rewake_missed_no_recent_yield",
@@ -6940,8 +6930,6 @@ mod tests {
             },
             "runtime_congestion": {
                 "runtime_timeshare_preempt_sent": 20,
-                "runtime_timeshare_coop_requests": 3,
-                "runtime_timeshare_coop_completions": 2,
                 "runtime_timeshare_preempt_completion_max_ns": 700
             }
         });
@@ -6959,8 +6947,6 @@ mod tests {
             },
             "runtime_congestion": {
                 "runtime_timeshare_preempt_sent": 27,
-                "runtime_timeshare_coop_requests": 11,
-                "runtime_timeshare_coop_completions": 8,
                 "runtime_timeshare_preempt_completion_max_ns": 900
             }
         });
@@ -6979,14 +6965,6 @@ mod tests {
         assert_eq!(
             delta["runtime_congestion"]["runtime_timeshare_preempt_sent"].as_u64(),
             Some(7)
-        );
-        assert_eq!(
-            delta["runtime_congestion"]["runtime_timeshare_coop_requests"].as_u64(),
-            Some(8)
-        );
-        assert_eq!(
-            delta["runtime_congestion"]["runtime_timeshare_coop_completions"].as_u64(),
-            Some(6)
         );
         assert_eq!(
             delta["runtime_congestion"]["runtime_timeshare_preempt_completion_max_ns"].as_u64(),

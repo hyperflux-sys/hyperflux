@@ -23,7 +23,8 @@ use fluxion::vcpu_spawner::VcpuThreadSpawner;
 use hyperflux_common::{
     ControlCommand, ControlStatus, NET_DEFAULT_MTU, RUNTIME_DEADLINE_ABI_VERSION,
     RUNTIME_DEADLINE_BASE, RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RUNTIME_PROGRESS_BASE,
-    RuntimeDeadlineBlock, RuntimeProgressBlock,
+    RUNTIME_YIELD_BASE, RuntimeDeadlineBlock, RuntimeProgressBlock, RuntimeYieldBlock,
+    VcpuControlBlock, control_block_addr,
 };
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
@@ -225,6 +226,37 @@ fn runtime_progress_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeProgre
     }
 }
 
+fn runtime_yield_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeYieldBlock {
+    unsafe {
+        fixture
+            ._memory
+            .as_mut_ptr()
+            .add(RUNTIME_YIELD_BASE as usize)
+            .cast::<RuntimeYieldBlock>()
+    }
+}
+
+fn publish_runtime_yield_running(
+    fixture: &mut TestVmFixture,
+    vcpu_id: usize,
+    generation: u64,
+    run_start_tsc: u64,
+) {
+    let block = unsafe { &*runtime_yield_block_ptr(fixture) };
+    assert!(block.publish_running_generation(vcpu_id, generation, run_start_tsc));
+}
+
+fn publish_guest_status(fixture: &mut TestVmFixture, vcpu_id: usize, status: ControlStatus) {
+    unsafe {
+        let status_ptr = fixture
+            ._memory
+            .as_mut_ptr()
+            .add(control_block_addr(vcpu_id) as usize)
+            .add(std::mem::offset_of!(VcpuControlBlock, status));
+        std::ptr::write_volatile(status_ptr, status as u8);
+    }
+}
+
 fn test_dataplane(vm_cores: Vec<usize>, vms: Vec<ManagedVm>) -> Dataplane {
     test_dataplane_with_optional_kflux(vm_cores, vms, None)
 }
@@ -303,22 +335,12 @@ fn test_dataplane_with_optional_kflux(
         packet_residency_hold: Duration::from_micros(500),
         packet_lane_leases: HashMap::new(),
         packet_core_leases: HashMap::new(),
-        packet_active_preempt_last_tsc: HashMap::new(),
-        app_active_preempt_last_tsc: HashMap::new(),
         runtime_timeshare_work_since_tsc: HashMap::new(),
         runtime_timeshare_preempt_last_tsc: HashMap::new(),
         runtime_timeshare_preempt_pending: HashMap::new(),
-        runtime_timeshare_coop_pending: HashMap::new(),
         runtime_timeshare_preempt_enabled: false,
-        packet_runtime_timeshare_preempt_enabled: false,
         runtime_timeshare_preempt_quantum_us: 100,
         runtime_timeshare_yield_generation_enabled: true,
-        runtime_timeshare_coop_enabled: false,
-        runtime_timeshare_coop_window_us: 10,
-        packet_active_stale_preempt_enabled: false,
-        app_active_stale_preempt_enabled: false,
-        packet_active_rx_kick_enabled: false,
-        packet_halted_rx_kick_enabled: false,
         runtime_timer_due_observations: 0,
         runtime_timer_wake_enqueues: 0,
         runtime_timer_invalid_snapshots: 0,
@@ -5002,7 +5024,7 @@ fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
 }
 
 #[test]
-fn test_packet_timeshare_preempt_disabled_by_default_for_active_rx_lane() {
+fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_preempt() {
     let packet = test_packet_vm_with_vcpus(1, 202, 2);
     for (vcpu_id, core_id) in [(0, 7), (1, 8)] {
         packet.vm.control.activate_on_core(vcpu_id, core_id);
@@ -5039,6 +5061,41 @@ fn test_packet_timeshare_preempt_disabled_by_default_for_active_rx_lane() {
             .packet_parked_executor_busy_lane_active_suppressed,
         1
     );
+    let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        1,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 2,
+        },
+        2,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Active(7),
+                core_id: Some(7),
+                runqueue_depth: 0,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+            VcpuMetrics {
+                vcpu_id: 1,
+                state: VcpuState::Active(8),
+                core_id: Some(8),
+                runqueue_depth: 0,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+        ],
+    );
+    metric.set_runtime_congestion(signal);
+    dataplane.test_request_app_timeshare_preempts(0, &metric, 1_000_000);
+
     assert_eq!(
         dataplane
             .runtime_congestion_stats
@@ -5054,49 +5111,89 @@ fn test_packet_timeshare_preempt_disabled_by_default_for_active_rx_lane() {
 }
 
 #[test]
-fn test_packet_timeshare_preempt_skips_recently_progressing_active_rx_lane() {
-    let packet = test_packet_vm_with_vcpus(1, 202, 2);
-    for (vcpu_id, core_id) in [(0, 7), (1, 8)] {
+fn test_packet_vm_app_runqueue_requests_timeshare_preempt() {
+    let mut packet = test_packet_vm_with_vcpus(1, 202, 2);
+    for (vcpu_id, core_id, generation) in [(0, 7, 11), (1, 8, 13)] {
         packet.vm.control.activate_on_core(vcpu_id, core_id);
+        publish_guest_status(&mut packet, vcpu_id, ControlStatus::Running);
         packet
             .vm
             .control
             .handle_guest_status(vcpu_id, ControlStatus::Running)
             .expect("active lane should report running");
+        publish_runtime_yield_running(&mut packet, vcpu_id, generation, 0);
     }
     let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
     dataplane.runtime_timeshare_preempt_enabled = true;
-    dataplane.packet_runtime_timeshare_preempt_enabled = true;
 
-    let signal = dataplane.test_congestion_from_packet_snapshot(
-        0,
-        PacketQueuePressureSnapshot {
-            lane_count: 2,
-            rx_occupancy: 2,
-            rx_busy_lanes: 2,
-            rx_busy_lane_mask: 0b11,
-            rx_progress_lane_mask: 0b01,
-            rx_oldest_busy_since_tsc: Some(1),
-            ..PacketQueuePressureSnapshot::default()
+    let metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        1,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 2,
         },
-        0b11,
-        0,
-        1_000_000,
+        2,
+        vec![
+            VcpuMetrics {
+                vcpu_id: 0,
+                state: VcpuState::Active(7),
+                core_id: Some(7),
+                runqueue_depth: 1,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+            VcpuMetrics {
+                vcpu_id: 1,
+                state: VcpuState::Active(8),
+                core_id: Some(8),
+                runqueue_depth: 1,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                steal_count: 0,
+                queue_delay_ns_oldest: 0,
+            },
+        ],
     );
 
-    assert!(signal.has_executor_work);
-    assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .packet_timeshare_preempt_progress_suppressed,
-        1
-    );
+    dataplane.test_request_app_timeshare_preempts(0, &metric, 1_000_000);
+
     assert_eq!(
         dataplane
             .runtime_congestion_stats
             .runtime_timeshare_preempt_candidates,
-        1
+        2
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .runtime_timeshare_preempt_requests,
+        2
+    );
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .runtime_timeshare_preempt_sent,
+        2
+    );
+    assert_eq!(
+        dataplane.vms[0]
+            .control
+            .read_runtime_yield_lane_snapshot(0)
+            .expect("runtime-yield lane 0")
+            .yield_request_generation,
+        11
+    );
+    assert_eq!(
+        dataplane.vms[0]
+            .control
+            .read_runtime_yield_lane_snapshot(1)
+            .expect("runtime-yield lane 1")
+            .yield_request_generation,
+        13
     );
 }
 
