@@ -26,17 +26,19 @@ bootstrap-verify:
 bootstrap-install-verify:
   {{ bootstrap_script }} --install --verify-build
 
-# Build all host-side workspace crates in release mode.
-build:
-  @just build-workspace
+# Build all HyperFlux components: host-side Rust crates and kFlux.
+build: build-host build-kflux
+
+# Build all host-side Rust workspace crates in release mode.
+build-host:
+  cd {{ workspace_dir }} && cargo build --workspace --release
 
 # Build all host-side workspace crates in debug mode.
 build-debug:
   cd {{ workspace_dir }} && cargo build
 
-# Build every Rust workspace member in release mode.
-build-workspace:
-  cd {{ workspace_dir }} && cargo build --workspace --release
+# Backwards-compatible alias for the host-side Rust workspace build.
+build-workspace: build-host
 
 # Build only the shared protocol/types crate.
 build-common:
@@ -100,9 +102,21 @@ build-fluxos:
 build-guest-apps:
   cd {{ guest_apps_dir }} && cargo build --target x86_64-unknown-none --examples
 
-# Build the kFlux kernel module (production, no TEST_MODE bypass).
+# Build only kFlux (production); clean stale artifacts after kernel changes.
 build-kflux:
-  cd {{ kflux_dir }} && make
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd {{ kflux_dir }}
+  target_dir="${KDIR:-/lib/modules/$(uname -r)/build}"
+  target_release="$(<"${target_dir}/include/config/kernel.release")"
+  if [[ -f kflux.ko ]]; then
+    module_release="$(modinfo -F vermagic kflux.ko 2>/dev/null | awk '{print $1}' || true)"
+    if [[ "${module_release}" != "${target_release}" ]]; then
+      echo "[build-kflux] kernel changed: ${module_release:-unknown} -> ${target_release}; cleaning"
+      make clean
+    fi
+  fi
+  make
 
 # Backwards-compatible alias for the kFlux module build.
 kflux-build:
