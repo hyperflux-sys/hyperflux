@@ -285,10 +285,12 @@ fn packet_vm_net_config(ip: u32, mac: [u8; 6]) -> VmNetConfig {
     net
 }
 
-fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
+fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> String {
+    let name = format!("packet-pci-{ip:08x}");
     let data = send_ok(
         socket_path,
         ApiCommand::Create {
+            name: name.clone(),
             max_cores: 1,
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
@@ -299,15 +301,16 @@ fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
         },
         "create Packet VM",
     );
-    data["vm_id"].as_u64().expect("create response vm_id") as usize
+    assert!(data["vm_id"].as_u64().is_some(), "create response vm_id");
+    name
 }
 
-fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
+fn boot_vm(socket_path: &Path, vm: &str, guest_name: &str) {
     let elf_path = guest_app_path(guest_name);
     send_ok(
         socket_path,
         ApiCommand::Boot {
-            vm_id,
+            vm: vm.to_string(),
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
             args: Vec::new(),
@@ -317,10 +320,10 @@ fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
     );
 }
 
-fn serial_output(socket_path: &Path, vm_id: usize) -> String {
+fn serial_output(socket_path: &Path, vm: &str) -> String {
     let data = send_ok(
         socket_path,
-        ApiCommand::SerialOutput { vm_id },
+        ApiCommand::SerialOutput { vm: vm.to_string() },
         "serial output",
     );
     data.get("output")
@@ -329,17 +332,17 @@ fn serial_output(socket_path: &Path, vm_id: usize) -> String {
         .to_string()
 }
 
-fn wait_for_serial(socket_path: &Path, vm_id: usize, needle: &str, timeout: Duration) -> String {
+fn wait_for_serial(socket_path: &Path, vm: &str, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
-        let output = serial_output(socket_path, vm_id);
+        let output = serial_output(socket_path, vm);
         if output.contains(needle) {
             return output;
         }
         if Instant::now() >= deadline {
             let info = info_json(socket_path);
             panic!(
-                "timed out waiting for VM {vm_id} serial marker {needle:?}; output:\n{output}\nFluxion info:\n{info:#}"
+                "timed out waiting for VM {vm} serial marker {needle:?}; output:\n{output}\nFluxion info:\n{info:#}"
             );
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -794,10 +797,10 @@ fn packet_pci_guest_host_live() {
         LISTENER_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x02],
     );
-    boot_vm(&socket_path, vm_id, "packet_listener");
+    boot_vm(&socket_path, &vm_id, "packet_listener");
     wait_for_serial(
         &socket_path,
-        vm_id,
+        &vm_id,
         "packet_listener: listening host",
         Duration::from_secs(20),
     );
@@ -806,7 +809,7 @@ fn packet_pci_guest_host_live() {
 
     wait_for_serial(
         &socket_path,
-        vm_id,
+        &vm_id,
         "packet_listener: host exchange done",
         Duration::from_secs(20),
     );
@@ -840,7 +843,7 @@ fn packet_pci_guest_host_live() {
 
     let _ = send_command_with_timeout(
         &socket_path,
-        &ApiCommand::Destroy { vm_id },
+        &ApiCommand::Destroy { vm: vm_id },
         Duration::from_secs(10),
     );
 }
@@ -866,10 +869,10 @@ fn packet_pci_multi_vm_live() {
         LISTENER_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x02],
     );
-    boot_vm(&socket_path, listener_vm, "packet_listener");
+    boot_vm(&socket_path, &listener_vm, "packet_listener");
     wait_for_serial(
         &socket_path,
-        listener_vm,
+        &listener_vm,
         "packet_listener: listening host",
         Duration::from_secs(20),
     );
@@ -880,10 +883,10 @@ fn packet_pci_multi_vm_live() {
         HOST_CLIENT_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x04],
     );
-    boot_vm(&socket_path, host_client_vm, "packet_host_client");
+    boot_vm(&socket_path, &host_client_vm, "packet_host_client");
     wait_for_serial(
         &socket_path,
-        host_client_vm,
+        &host_client_vm,
         "packet_host_client: success",
         Duration::from_secs(20),
     );
@@ -893,7 +896,7 @@ fn packet_pci_multi_vm_live() {
 
     wait_for_serial(
         &socket_path,
-        listener_vm,
+        &listener_vm,
         "packet_listener: listening vm",
         Duration::from_secs(20),
     );
@@ -903,16 +906,16 @@ fn packet_pci_multi_vm_live() {
         GUEST_CLIENT_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x05],
     );
-    boot_vm(&socket_path, guest_client_vm, "packet_guest_client");
+    boot_vm(&socket_path, &guest_client_vm, "packet_guest_client");
     wait_for_serial(
         &socket_path,
-        guest_client_vm,
+        &guest_client_vm,
         "packet_guest_client: success",
         Duration::from_secs(20),
     );
     wait_for_serial(
         &socket_path,
-        listener_vm,
+        &listener_vm,
         "packet_listener: success",
         Duration::from_secs(20),
     );
@@ -922,10 +925,10 @@ fn packet_pci_multi_vm_live() {
         STRESS_SERVER_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x06],
     );
-    boot_vm(&socket_path, stress_server_vm, "packet_stress_server");
+    boot_vm(&socket_path, &stress_server_vm, "packet_stress_server");
     wait_for_serial(
         &socket_path,
-        stress_server_vm,
+        &stress_server_vm,
         "packet_stress_server: listening",
         Duration::from_secs(20),
     );
@@ -935,16 +938,16 @@ fn packet_pci_multi_vm_live() {
         STRESS_CLIENT_IP_U32,
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x07],
     );
-    boot_vm(&socket_path, stress_client_vm, "packet_stress_client");
+    boot_vm(&socket_path, &stress_client_vm, "packet_stress_client");
     wait_for_serial(
         &socket_path,
-        stress_client_vm,
+        &stress_client_vm,
         "packet_stress_client: success",
         Duration::from_secs(60),
     );
     wait_for_serial(
         &socket_path,
-        stress_server_vm,
+        &stress_server_vm,
         "packet_stress_server: success",
         Duration::from_secs(60),
     );
@@ -998,7 +1001,7 @@ fn packet_pci_multi_vm_live() {
     ] {
         let _ = send_command_with_timeout(
             &socket_path,
-            &ApiCommand::Destroy { vm_id },
+            &ApiCommand::Destroy { vm: vm_id },
             Duration::from_secs(10),
         );
     }
