@@ -436,16 +436,16 @@ fn lc_microservice_calibrate_smoke() {
         );
     }
 
-    // Resolve `eval/lc/calibration.json` relative to the workspace root.
-    // CARGO_MANIFEST_DIR points at hyperflux-vmm. Workspace layout:
-    //   <repo>/hyperflux/hyperflux-vmm  (manifest)
-    //   <repo>/eval/lc/calibration.json (target)
+    // Default to the committable repository artifact, while allowing evidence
+    // harnesses to isolate generated output from the source worktree.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())
         .expect("resolve repo root from CARGO_MANIFEST_DIR");
-    let out_dir = repo_root.join("eval").join("lc");
+    let out_dir = std::env::var_os("HF_EVAL_ARTIFACT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("eval").join("lc"));
     std::fs::create_dir_all(&out_dir)
         .unwrap_or_else(|e| panic!("create_dir_all({}) failed: {}", out_dir.display(), e));
     let out_path = out_dir.join("calibration.json");
@@ -670,13 +670,16 @@ fn lc_spawn_cost_smoke() {
         verdict, "spawn-cost selection rule applied"
     );
 
-    // Resolve `eval/lc/spawn_cost.json` relative to the workspace root.
+    // Default to the committable repository artifact, while allowing evidence
+    // harnesses to isolate generated output from the source worktree.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())
         .expect("resolve repo root from CARGO_MANIFEST_DIR");
-    let out_dir = repo_root.join("eval").join("lc");
+    let out_dir = std::env::var_os("HF_EVAL_ARTIFACT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("eval").join("lc"));
     std::fs::create_dir_all(&out_dir)
         .unwrap_or_else(|e| panic!("create_dir_all({}) failed: {}", out_dir.display(), e));
     let out_path = out_dir.join("spawn_cost.json");
