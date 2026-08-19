@@ -273,6 +273,20 @@ fn pre_park_gate() -> &'static (std::sync::Mutex<PreParkGateState>, std::sync::C
 }
 
 #[cfg(any(test, feature = "testing"))]
+fn pre_kvm_run_gate() -> &'static (std::sync::Mutex<PreParkGateState>, std::sync::Condvar) {
+    static PRE_KVM_RUN_GATE: std::sync::OnceLock<(
+        std::sync::Mutex<PreParkGateState>,
+        std::sync::Condvar,
+    )> = std::sync::OnceLock::new();
+    PRE_KVM_RUN_GATE.get_or_init(|| {
+        (
+            std::sync::Mutex::new(PreParkGateState::default()),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+#[cfg(any(test, feature = "testing"))]
 fn shutdown_snapshot_interval_override() -> &'static AtomicU32 {
     static SHUTDOWN_SNAPSHOT_INTERVAL_OVERRIDE: std::sync::OnceLock<AtomicU32> =
         std::sync::OnceLock::new();
@@ -303,6 +317,23 @@ fn maybe_wait_on_pre_park_gate() {
     cvar.notify_all();
     while !state.release {
         state = cvar.wait(state).expect("pre-park gate wait mutex poisoned");
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn maybe_wait_on_pre_kvm_run_gate() {
+    let (lock, cvar) = pre_kvm_run_gate();
+    let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
+    if !state.enabled {
+        return;
+    }
+
+    state.entered += 1;
+    cvar.notify_all();
+    while !state.release {
+        state = cvar
+            .wait(state)
+            .expect("pre-KVM_RUN gate wait mutex poisoned");
     }
 }
 
@@ -1888,6 +1919,11 @@ impl ManagedVm {
         let vcpu_id = vcpu.id();
         let mut packet_resume_cache = PacketYieldResumeProgressCache::default();
         loop {
+            // Test-only deterministic seam for requests delivered after a VM
+            // exit but before the owner thread re-enters KVM_RUN.
+            #[cfg(any(test, feature = "testing"))]
+            maybe_wait_on_pre_kvm_run_gate();
+
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -2798,6 +2834,49 @@ impl ManagedVm {
     pub fn test_release_pre_park_gate() {
         let (lock, cvar) = pre_park_gate();
         let mut state = lock.lock().expect("pre-park gate mutex poisoned");
+        state.release = true;
+        cvar.notify_all();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_configure_pre_kvm_run_gate(enabled: bool) {
+        let (lock, cvar) = pre_kvm_run_gate();
+        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
+        state.enabled = enabled;
+        state.entered = 0;
+        state.release = !enabled;
+        cvar.notify_all();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_wait_for_pre_kvm_run_gate_entry(timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = pre_kvm_run_gate();
+        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
+        while state.entered == 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (guard, wait_result) = cvar
+                .wait_timeout(state, wait_for)
+                .expect("pre-KVM_RUN gate wait mutex poisoned");
+            state = guard;
+            if wait_result.timed_out() && state.entered == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_release_pre_kvm_run_gate() {
+        let (lock, cvar) = pre_kvm_run_gate();
+        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
         state.release = true;
         cvar.notify_all();
     }
