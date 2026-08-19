@@ -20,6 +20,7 @@ PERFPREP_STATE_DIR="${PERFPREP_STATE_DIR:-/run/hyperflux-perfprep}"
 PERFPREP_RESULTS_DIR="${PERFPREP_RESULTS_DIR:-${REPO_ROOT}/results/perfprep}"
 PERFPREP_IRQ_DIR="${PERFPREP_IRQ_DIR:-/proc/irq}"
 PERFPREP_WB_CPUMASK="${PERFPREP_WB_CPUMASK:-/sys/bus/workqueue/devices/writeback/cpumask}"
+PERFPREP_CPU_SYSFS="${PERFPREP_CPU_SYSFS:-/sys/devices/system/cpu}"
 PERFPREP_SYSTEMCTL="${PERFPREP_SYSTEMCTL:-systemctl}"
 PERFPREP_SKIP_RDTSC="${PERFPREP_SKIP_RDTSC:-0}"
 PERFPREP_VERSION="1"
@@ -30,6 +31,7 @@ HOUSEKEEP_CORES="16-31,48-63"   # NUMA node1
 FREQ_LOCK=1
 THP_MODE="never"
 STOP_SERVICES=0
+DROP_CACHES=1
 FORCE=0
 ASSUME_YES=0
 
@@ -91,6 +93,17 @@ cores_subset() {
   return 0
 }
 
+# cores_disjoint LEFT RIGHT -> 0 if the two CPU sets do not overlap
+cores_disjoint() {
+  local cpu left right
+  left=" $(parse_cpulist "$1") "
+  right=" $(parse_cpulist "$2") "
+  for cpu in $left; do
+    [[ "$right" == *" $cpu "* ]] && return 1
+  done
+  return 0
+}
+
 # cmdline_has_token TOKEN [CMDLINE] -> 0 if whole-word TOKEN present
 cmdline_has_token() {
   local token="$1"
@@ -113,10 +126,17 @@ state_record() { # type key value
 
 # set_knob LABEL PATH VALUE — snapshot prior, then write (dry-run aware)
 set_knob() {
-  local label="$1" path="$2" value="$3" prior=""
+  local label="$1" path="$2" value="$3" prior="" prior_raw=""
   [[ -r "$path" ]] && prior="$(cat "$path" 2>/dev/null || true)"
+  prior_raw="$prior"
+  # Selector-style sysfs files expose all choices and bracket the active one,
+  # for example: "always [madvise] never". Only the selected token is a valid
+  # value to write back during restore.
+  if [[ "$prior" =~ \[([^][]+)\] ]]; then
+    prior="${BASH_REMATCH[1]}"
+  fi
   if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
-    printf '%s WOULD set %s: %s = %s (prior=%s)\n' "$LOG_PREFIX" "$label" "$path" "$value" "$prior" >&2
+    printf '%s WOULD set %s: %s = %s (prior=%s)\n' "$LOG_PREFIX" "$label" "$path" "$value" "$prior_raw" >&2
     return 0
   fi
   if [[ ! -w "$path" ]]; then warn "skip ${label}: ${path} not writable"; return 0; fi
@@ -207,14 +227,27 @@ current_isolcpus() {
 }
 
 assert_topology() {
-  local node0 sib0
-  node0="$(cat /sys/devices/system/node/node0/cpulist 2>/dev/null || true)"
-  sib0="$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null || true)"
-  if [[ "$node0" == "0-15,32-47" && "$sib0" == "0,32" ]]; then
-    pass "topology matches expected SNC=2 layout (node0=${node0}, sib(cpu0)=${sib0})"
-  else
-    fail "topology mismatch (node0=${node0}, sib(cpu0)=${sib0}); script tuned for Xeon Gold 6530"
+  local online
+  online="$(cat "${PERFPREP_CPU_SYSFS}/online" 2>/dev/null || true)"
+  if [[ -z "$online" ]]; then
+    fail "cannot read online CPU list from ${PERFPREP_CPU_SYSFS}/online"
     ASSERT_FAILS=$((ASSERT_FAILS+1))
+    return
+  fi
+  if ! cores_subset "$MEASURE_CORES" "$online"; then
+    fail "measurement cores ${MEASURE_CORES} are not a subset of online CPUs ${online}"
+    ASSERT_FAILS=$((ASSERT_FAILS+1))
+  fi
+  if ! cores_subset "$HOUSEKEEP_CORES" "$online"; then
+    fail "housekeeping cores ${HOUSEKEEP_CORES} are not a subset of online CPUs ${online}"
+    ASSERT_FAILS=$((ASSERT_FAILS+1))
+  fi
+  if ! cores_disjoint "$MEASURE_CORES" "$HOUSEKEEP_CORES"; then
+    fail "measurement cores ${MEASURE_CORES} overlap housekeeping cores ${HOUSEKEEP_CORES}"
+    ASSERT_FAILS=$((ASSERT_FAILS+1))
+  fi
+  if [[ "$ASSERT_FAILS" -eq 0 ]]; then
+    pass "CPU sets are online and disjoint (measurement=${MEASURE_CORES}, housekeeping=${HOUSEKEEP_CORES})"
   fi
 }
 
@@ -270,6 +303,10 @@ enforce_thp() {
 }
 
 drop_caches_once() {
+  if [[ "$DROP_CACHES" != "1" ]]; then
+    note "page-cache drop and memory compaction disabled (--no-cache-drop)"
+    return 0
+  fi
   if [[ "$PERFPREP_DRYRUN" == "1" ]]; then
     note "WOULD drop_caches=3 and compact_memory=1"; return 0
   fi
@@ -476,6 +513,7 @@ do_prepare() {
     {
       printf 'prepared_at=%s\n' "$(date -u +%Y%m%dT%H%M%SZ)"
       printf 'measurement_cores=%s\n' "$MEASURE_CORES"
+      printf 'housekeeping_cores=%s\n' "$HOUSEKEEP_CORES"
       printf 'version=%s\n' "$PERFPREP_VERSION"
     } > "${PERFPREP_STATE_DIR}/meta.env"
   fi
@@ -491,9 +529,11 @@ parse_args() {
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
       --cores) MEASURE_CORES="$2"; shift 2 ;;
+      --housekeeping-cores) HOUSEKEEP_CORES="$2"; shift 2 ;;
       --no-freq-lock) FREQ_LOCK=0; shift ;;
       --thp) case "$2" in never|madvise) THP_MODE="$2";; *) die "--thp must be never|madvise";; esac; shift 2 ;;
       --stop-services) STOP_SERVICES=1; shift ;;
+      --no-cache-drop) DROP_CACHES=0; shift ;;
       --force) FORCE=1; shift ;;
       --yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -518,10 +558,12 @@ Usage:
   scripts/perf-prep.sh report                Emit current-state report only
 
 Options (prepare):
-  --cores LIST     Measurement CPU list (default: 0-15,32-47 = NUMA node0)
+  --cores LIST              Measurement CPU list (default: 0-15,32-47)
+  --housekeeping-cores LIST IRQ/writeback CPU list (default: 16-31,48-63)
   --no-freq-lock   Do not pin scaling_min_freq = scaling_max_freq
   --thp MODE       never (default) | madvise
   --stop-services  Stop+snapshot noisy units (restored on `restore`)
+  --no-cache-drop  Skip page-cache drop and whole-host memory compaction
   --force          Overwrite an existing prepare snapshot
   --yes            Non-interactive
   -h, --help       Show this help
@@ -534,8 +576,8 @@ main() {
   case "$sub" in
     check)   parse_args "$@"; do_check ;;
     report)  parse_args "$@"; do_report ;;
-    restore) require_root_or_reexec "$@"; do_restore ;;
-    prepare) parse_args "$@"; require_root_or_reexec "$@"; do_prepare ;;
+    restore) require_root_or_reexec restore "$@"; do_restore ;;
+    prepare) parse_args "$@"; require_root_or_reexec prepare "$@"; do_prepare ;;
   esac
 }
 
