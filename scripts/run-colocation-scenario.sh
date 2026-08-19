@@ -520,7 +520,7 @@ PY
 resolve_dpdk_pkg_config_path() {
   if ! "$DPDK_BUILD_SCRIPT" --check >/dev/null 2>&1; then
     echo "[colocation-scenario] repo-local DPDK is missing; building it now"
-    "$DPDK_BUILD_SCRIPT" --build
+    "$DPDK_BUILD_SCRIPT" --build >&2
   fi
   "$DPDK_BUILD_SCRIPT" --print-pkg-config-path
 }
