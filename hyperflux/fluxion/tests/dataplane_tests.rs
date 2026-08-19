@@ -1411,7 +1411,7 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
     let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 2,
-        memory_size: 0x20_00000,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
         ..VmConfig::default()
     };
 
