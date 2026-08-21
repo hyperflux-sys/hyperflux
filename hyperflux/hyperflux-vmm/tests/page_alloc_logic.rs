@@ -12,7 +12,8 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use hyperflux_common::layout::{MAX_HEAP_PAGES, PAGE_SIZE};
-use hyperflux_common::layout::{heap_pool_end, heap_pool_start};
+use hyperflux_common::layout::{heap_pool_end_for_net, heap_pool_start};
+use hyperflux_common::net::NET_REGION_MIN_SIZE;
 
 // ---------------------------------------------------------------------------
 // Minimal host-side reimplementation of PageAllocator for testing.
@@ -41,9 +42,7 @@ impl TestPageAllocator {
     }
 
     /// Mirrors the new `init()` — just stores total_pages, no phantom marking.
-    fn init(&self, memory_size: u64) {
-        let base = heap_pool_start(memory_size);
-        let heap_end = heap_pool_end(memory_size);
+    fn init(&self, base: usize, heap_end: usize) {
         let pages = (heap_end - base) / PAGE_SIZE;
         self.heap_base.store(base, Ordering::Release);
         self.total_pages.store(pages, Ordering::Release);
@@ -109,10 +108,22 @@ impl TestPageAllocator {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn pages_for(memory_size: u64) -> usize {
+fn heap_bounds_for(memory_size: u64) -> (usize, usize) {
     let base = heap_pool_start(memory_size);
-    let heap_end = heap_pool_end(memory_size);
+    let heap_end = heap_pool_end_for_net(memory_size, NET_REGION_MIN_SIZE);
+    assert!(heap_end >= base, "test fixture must describe a valid heap");
+    (base, heap_end)
+}
+
+fn pages_for(memory_size: u64) -> usize {
+    let (base, heap_end) = heap_bounds_for(memory_size);
     (heap_end - base) / PAGE_SIZE
+}
+
+fn init_for_memory(alloc: &TestPageAllocator, memory_size: u64) -> (usize, usize) {
+    let (base, heap_end) = heap_bounds_for(memory_size);
+    alloc.init(base, heap_end);
+    (base, heap_end)
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +134,7 @@ fn pages_for(memory_size: u64) -> usize {
 fn test_init_sets_total_pages_correctly() {
     let memory_size: u64 = 0x2000000; // 32 MB
     let alloc = TestPageAllocator::new();
-    alloc.init(memory_size);
+    init_for_memory(&alloc, memory_size);
     let expected = pages_for(memory_size);
     assert_eq!(
         alloc.total_pages.load(Ordering::Relaxed),
@@ -139,10 +150,7 @@ fn test_init_sets_total_pages_correctly() {
 fn test_alloc_respects_total_pages_bound() {
     let alloc = TestPageAllocator::new();
     let memory_size: u64 = 0x2000000; // 32 MB
-    alloc.init(memory_size);
-    let heap_end = heap_pool_end(memory_size);
-
-    let base = heap_pool_start(memory_size);
+    let (base, heap_end) = init_for_memory(&alloc, memory_size);
     let expected_pages = pages_for(memory_size);
     // Runaway guard: a broken allocator should not issue more pages than
     // total_pages. Use a small margin above `expected_pages` so the guard
@@ -177,10 +185,7 @@ fn test_alloc_respects_total_pages_bound() {
 fn test_alloc_does_not_return_phantom_pages() {
     let alloc = TestPageAllocator::new();
     let memory_size: u64 = 0x2000000; // 32 MB
-    alloc.init(memory_size);
-    let heap_end = heap_pool_end(memory_size);
-
-    let base = heap_pool_start(memory_size);
+    let (base, heap_end) = init_for_memory(&alloc, memory_size);
     let expected_pages = pages_for(memory_size);
     let mut pages = Vec::with_capacity(expected_pages);
     while let Some(addr) = alloc.alloc_page() {
@@ -213,8 +218,7 @@ fn test_alloc_does_not_return_phantom_pages() {
 #[test]
 fn test_free_rejects_out_of_bounds() {
     let alloc = TestPageAllocator::new();
-    alloc.init(0x2000000); // 32 MB
-    let heap_end = heap_pool_end(0x2000000);
+    let (_, heap_end) = init_for_memory(&alloc, 0x2000000); // 32 MB
 
     // Allocate one page so we have a reference bitmap state
     let first = alloc.alloc_page().expect("should allocate first page");
@@ -264,7 +268,7 @@ fn test_init_with_different_memory_sizes() {
 
     for case in &cases {
         let alloc = TestPageAllocator::new();
-        alloc.init(case.memory_size);
+        init_for_memory(&alloc, case.memory_size);
         assert_eq!(
             alloc.total_pages.load(Ordering::Relaxed),
             case.expected_pages,
@@ -278,10 +282,7 @@ fn test_init_with_different_memory_sizes() {
 #[test]
 fn test_alloc_after_init_works() {
     let alloc = TestPageAllocator::new();
-    alloc.init(0x2000000);
-    let heap_end = heap_pool_end(0x2000000);
-
-    let base = heap_pool_start(0x2000000);
+    let (base, heap_end) = init_for_memory(&alloc, 0x2000000);
     let addr = alloc.alloc_page().expect("first alloc should succeed");
     assert!(
         addr >= base && addr < heap_end,
@@ -293,7 +294,7 @@ fn test_alloc_after_init_works() {
 #[test]
 fn test_alloc_free_alloc_cycle() {
     let alloc = TestPageAllocator::new();
-    alloc.init(0x2000000);
+    init_for_memory(&alloc, 0x2000000);
 
     let first = alloc.alloc_page().expect("first alloc");
     alloc.free_page(first);
@@ -309,7 +310,7 @@ fn test_alloc_free_alloc_cycle() {
 fn test_bitmap_beyond_total_pages_is_not_marked() {
     let memory_size: u64 = 0x2000000; // 32 MB
     let alloc = TestPageAllocator::new();
-    alloc.init(memory_size);
+    init_for_memory(&alloc, memory_size);
 
     let total_pages = alloc.total_pages.load(Ordering::Relaxed);
     assert_eq!(

@@ -863,12 +863,14 @@ mod tests {
                 flags: 0,
                 queue_id: 0,
                 flow_hash_hint: None,
+                dst_ipv4_hint: None,
             },
             GuestPacketRef {
                 data: &second,
                 flags: 0,
                 queue_id: 0,
                 flow_hash_hint: None,
+                dst_ipv4_hint: None,
             },
         ];
 

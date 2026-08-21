@@ -92,6 +92,14 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+#[cfg(feature = "dpdk-net")]
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
 fn parse_env_bool_enabled(value: &str) -> bool {
     value != "0" && !value.eq_ignore_ascii_case("false")
 }
@@ -957,6 +965,39 @@ pub struct PacketCoreLease {
 }
 
 impl Dataplane {
+    fn open_kflux<F>(
+        actuation_backend: ActuationBackend,
+        open: F,
+    ) -> hyperflux_vmm::Result<Option<Arc<KfluxHandle>>>
+    where
+        F: FnOnce() -> hyperflux_vmm::Result<KfluxHandle>,
+    {
+        match actuation_backend {
+            ActuationBackend::Affinity => {
+                info!("kFlux disabled by actuation backend — using sched_setaffinity");
+                Ok(None)
+            }
+            ActuationBackend::Auto | ActuationBackend::Kflux => match open() {
+                Ok(handle) => {
+                    info!("kFlux kernel module loaded — using kernel-accelerated actuation");
+                    Ok(Some(Arc::new(handle)))
+                }
+                Err(error) if actuation_backend == ActuationBackend::Kflux => {
+                    Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                        "kFlux actuation required but unavailable: {error}"
+                    )))
+                }
+                Err(error) => {
+                    info!(
+                        error = %error,
+                        "kFlux not available — falling back to sched_setaffinity"
+                    );
+                    Ok(None)
+                }
+            },
+        }
+    }
+
     /// Create a new dataplane.
     pub fn new(
         config: DataplaneConfig,
@@ -964,28 +1005,7 @@ impl Dataplane {
         dp_core: usize,
         ctrl_core: usize,
     ) -> hyperflux_vmm::Result<Self> {
-        let kflux = match config.actuation_backend {
-            ActuationBackend::Affinity => {
-                info!("kFlux disabled by actuation backend — using sched_setaffinity");
-                None
-            }
-            ActuationBackend::Auto | ActuationBackend::Kflux => match KfluxHandle::open() {
-                Ok(handle) => {
-                    info!("kFlux kernel module loaded — using kernel-accelerated actuation");
-                    Some(Arc::new(handle))
-                }
-                Err(e) if config.actuation_backend == ActuationBackend::Kflux => {
-                    panic!("kFlux actuation required but unavailable: {e}");
-                }
-                Err(e) => {
-                    info!(
-                        error = %e,
-                        "kFlux not available — falling back to sched_setaffinity"
-                    );
-                    None
-                }
-            },
-        };
+        let kflux = Self::open_kflux(config.actuation_backend, KfluxHandle::open)?;
 
         let host_tsc_khz = calibrated_host_tsc_khz()?;
         tracing::info!(
@@ -8741,6 +8761,23 @@ mod tests {
     struct PacketVmFixture {
         vm: ManagedVm,
         _memory: AlignedMemory,
+    }
+
+    #[test]
+    fn required_kflux_open_failure_returns_initialization_error() {
+        let result = Dataplane::open_kflux(ActuationBackend::Kflux, || {
+            Err(hyperflux_vmm::Error::InvalidConfig(
+                "test kFlux device unavailable".into(),
+            ))
+        });
+
+        let error = match result {
+            Ok(_) => panic!("required kFlux unexpectedly fell back to affinity"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("kFlux actuation required but unavailable"));
+        assert!(message.contains("test kFlux device unavailable"));
     }
 
     #[test]

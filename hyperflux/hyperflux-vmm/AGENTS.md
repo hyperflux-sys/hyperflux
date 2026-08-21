@@ -171,7 +171,8 @@ The VMM's `build.rs` automatically builds FluxOS and all guest-app examples befo
 cargo test -p hyperflux-vmm -- --test-threads=1
 ```
 
-Runs 229 tests total: 110 unit tests + 119 integration tests. All integration tests use `Vm::run()` for parallel vCPU execution.
+The crate owns both unit and integration coverage. Integration tests use
+`Vm::run()` for parallel vCPU execution.
 
 **Note**: `--test-threads=1` is required because KVM-based tests cannot run concurrently on the same machine.
 
@@ -188,18 +189,17 @@ Runs 229 tests total: 110 unit tests + 119 integration tests. All integration te
 | `memory.rs`     | 9     | Hybrid PT geometry and identity-mapping layout         |
 | `metrics.rs`    | 6     | Probe parsing and startup phase reporting              |
 
-### Integration Tests (117 tests in tests/)
+### Integration Tests
 
-| Test File | Count | Scope |
-|-----------|-------|-------|
-| `core_pinning.rs` | 29 | CPU affinity, vCPU lifecycle, bounded park-ack, thread-safety |
-| `fluxos_api.rs` | 4 | Stable/advisory FluxOS API thread, sync, channel, and timing coverage |
-| `fluxos_core_reallocation.rs` | 24 | Orchestrator policy, metrics, hysteresis, constraints |
-| `fluxos_control_plane.rs` | 20 | Parking, yield, forced-preempt, wake cycles, spinning-vCPU idle-wait policy |
-| `fluxos_heap.rs` | 11 | 3-layer heap allocator validation |
-| `fluxos_guest_apps.rs` | 10 | Guest threading, coordination, work stealing, closures |
-| `page_alloc_logic.rs` | 8 | Page allocation logic |
-| `fluxos_boot.rs` | 3 | Single/multi-vCPU boot |
-| `fluxos_net.rs` | 3 | Network echo plus client/listener API v1 integration |
-| `fluxos_tcache.rs` | 7 | Stack/thread reuse, cross-vCPU, guard-page, OOM, churn |
-| `common/mod.rs` | - | Test helpers for guest binary loading plus explicit `run_app_unmanaged*` and `run_app*_active_vcpus` execution modes |
+| Test File | Scope |
+|-----------|-------|
+| `core_pinning.rs` | CPU affinity, vCPU lifecycle, bounded park-ack, thread-safety |
+| `fluxos_api.rs` | Stable/advisory FluxOS API thread, sync, channel, configuration, cancellation, and timing coverage |
+| `fluxos_core_reallocation.rs` | Orchestrator policy, metrics, hysteresis, constraints |
+| `fluxos_control_plane.rs` | Parking, yield, forced-preempt, wake cycles, spinning-vCPU idle-wait policy |
+| `fluxos_heap.rs` | 3-layer heap allocator validation |
+| `fluxos_guest_apps.rs` | Guest threading, coordination, work stealing, closures |
+| `page_alloc_logic.rs` | Page allocation logic |
+| `fluxos_boot.rs` | Single/multi-vCPU boot |
+| `fluxos_tcache.rs` | Stack/thread reuse, cross-vCPU, guard-page, OOM, churn |
+| `common/mod.rs` | Test helpers for guest binary loading plus explicit `run_app_unmanaged*` and `run_app*_active_vcpus` execution modes |

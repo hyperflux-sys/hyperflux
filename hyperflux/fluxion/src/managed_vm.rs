@@ -273,6 +273,20 @@ fn pre_park_gate() -> &'static (std::sync::Mutex<PreParkGateState>, std::sync::C
 }
 
 #[cfg(any(test, feature = "testing"))]
+fn pre_kvm_run_gate() -> &'static (std::sync::Mutex<PreParkGateState>, std::sync::Condvar) {
+    static PRE_KVM_RUN_GATE: std::sync::OnceLock<(
+        std::sync::Mutex<PreParkGateState>,
+        std::sync::Condvar,
+    )> = std::sync::OnceLock::new();
+    PRE_KVM_RUN_GATE.get_or_init(|| {
+        (
+            std::sync::Mutex::new(PreParkGateState::default()),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+#[cfg(any(test, feature = "testing"))]
 fn shutdown_snapshot_interval_override() -> &'static AtomicU32 {
     static SHUTDOWN_SNAPSHOT_INTERVAL_OVERRIDE: std::sync::OnceLock<AtomicU32> =
         std::sync::OnceLock::new();
@@ -303,6 +317,23 @@ fn maybe_wait_on_pre_park_gate() {
     cvar.notify_all();
     while !state.release {
         state = cvar.wait(state).expect("pre-park gate wait mutex poisoned");
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn maybe_wait_on_pre_kvm_run_gate() {
+    let (lock, cvar) = pre_kvm_run_gate();
+    let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
+    if !state.enabled {
+        return;
+    }
+
+    state.entered += 1;
+    cvar.notify_all();
+    while !state.release {
+        state = cvar
+            .wait(state)
+            .expect("pre-KVM_RUN gate wait mutex poisoned");
     }
 }
 
@@ -373,6 +404,9 @@ pub struct ManagedVm {
     warm_reset_state: Option<VcpuResetState>,
     /// Persistent vCPU threads from warm pool (empty for cold-created VMs).
     persistent_threads: Vec<PersistentVcpuThread>,
+    /// Number of shutdown nudges to suppress for deterministic race tests.
+    #[cfg(any(test, feature = "testing"))]
+    shutdown_nudge_suppressions: AtomicU32,
     /// Per-vCPU admission gates for cold affinity boots. These keep cold vCPU
     /// threads parked until the scheduler assigns their first physical core.
     cold_admission_gates: Vec<ColdAdmissionGate>,
@@ -726,6 +760,8 @@ impl ManagedVm {
             warm_origin: false,
             warm_reset_state: None,
             persistent_threads: Vec::new(),
+            #[cfg(any(test, feature = "testing"))]
+            shutdown_nudge_suppressions: AtomicU32::new(0),
             cold_admission_gates: Vec::new(),
             running_since: None,
             // Empty bitmap by default; the dataplane overwrites this at
@@ -828,6 +864,8 @@ impl ManagedVm {
             warm_origin: true,
             warm_reset_state: Some(reset_state),
             persistent_threads,
+            #[cfg(any(test, feature = "testing"))]
+            shutdown_nudge_suppressions: AtomicU32::new(0),
             cold_admission_gates: Vec::new(),
             running_since: None,
             // Attach-time reservation is orchestrator-driven;
@@ -1888,6 +1926,11 @@ impl ManagedVm {
         let vcpu_id = vcpu.id();
         let mut packet_resume_cache = PacketYieldResumeProgressCache::default();
         loop {
+            // Test-only deterministic seam for requests delivered after a VM
+            // exit but before the owner thread re-enters KVM_RUN.
+            #[cfg(any(test, feature = "testing"))]
+            maybe_wait_on_pre_kvm_run_gate();
+
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -2442,6 +2485,17 @@ impl ManagedVm {
     }
 
     fn nudge_vcpu_threads_for_shutdown(&self) {
+        #[cfg(any(test, feature = "testing"))]
+        if self
+            .shutdown_nudge_suppressions
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return;
+        }
+
         let Some(kflux) = self.kflux.as_ref() else {
             self.signal_vcpu_threads();
             return;
@@ -2490,6 +2544,10 @@ impl ManagedVm {
                 .vcpu_handles
                 .get(vcpu_id)
                 .is_some_and(std::thread::JoinHandle::is_finished);
+            let persistent_parked = self
+                .persistent_threads
+                .get(vcpu_id)
+                .map(|thread| thread.is_parked());
             let state = self.control.vcpu_state(vcpu_id);
             let parked = self
                 .kflux
@@ -2500,7 +2558,7 @@ impl ManagedVm {
             #[cfg(not(any(test, feature = "testing")))]
             let last_outcome = None::<&'static str>;
             per_vcpu.push(format!(
-                "vcpu={vcpu_id} tid={tid} state={state:?} finished={finished} parked={parked:?} last_wake={last_outcome:?}"
+                "vcpu={vcpu_id} tid={tid} state={state:?} finished={finished} persistent_parked={persistent_parked:?} kflux_parked={parked:?} last_wake={last_outcome:?}"
             ));
         }
 
@@ -2625,18 +2683,21 @@ impl ManagedVm {
             }
             // Also set shutdown to break any explicit-wake waits.
             self.shutdown.store(true, Ordering::Release);
-            self.nudge_vcpu_threads_for_shutdown();
 
-            // Wait for threads to re-park on condvar.
+            // A signal can land after the owner checks these flags but before its
+            // next KVM_RUN. Retry until every persistent thread reports quiescence.
+            let shutdown_started_at = Instant::now();
             let snapshot_interval_loops = shutdown_snapshot_interval_loops();
             let mut wait_loops = 0u32;
-            while !self.persistent_threads.iter().all(|t| t.is_parked()) {
+            while !self
+                .persistent_threads
+                .iter()
+                .all(|thread| thread.is_parked())
+            {
+                self.nudge_vcpu_threads_for_shutdown();
                 wait_loops += 1;
                 if wait_loops.is_multiple_of(snapshot_interval_loops) {
-                    warn!(
-                        vm_id = self.id,
-                        wait_loops, "warm shutdown still waiting for threads to park"
-                    );
+                    self.log_shutdown_wait_snapshot(wait_loops, shutdown_started_at);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -2804,6 +2865,49 @@ impl ManagedVm {
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
+    pub fn test_configure_pre_kvm_run_gate(enabled: bool) {
+        let (lock, cvar) = pre_kvm_run_gate();
+        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
+        state.enabled = enabled;
+        state.entered = 0;
+        state.release = !enabled;
+        cvar.notify_all();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_wait_for_pre_kvm_run_gate_entry(timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = pre_kvm_run_gate();
+        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
+        while state.entered == 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (guard, wait_result) = cvar
+                .wait_timeout(state, wait_for)
+                .expect("pre-KVM_RUN gate wait mutex poisoned");
+            state = guard;
+            if wait_result.timed_out() && state.entered == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_release_pre_kvm_run_gate() {
+        let (lock, cvar) = pre_kvm_run_gate();
+        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
+        state.release = true;
+        cvar.notify_all();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     pub fn test_configure_shutdown_snapshot_interval(interval_loops: Option<u32>) {
         let raw = match interval_loops {
             Some(loops) => {
@@ -2813,6 +2917,19 @@ impl ManagedVm {
             None => 0,
         };
         shutdown_snapshot_interval_override().store(raw, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_suppress_shutdown_nudges(&self, count: u32) {
+        self.shutdown_nudge_suppressions
+            .store(count, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_wake_dormant_persistent_vcpu(&self, vcpu_id: usize, core_id: usize) -> bool {
+        self.wake_dormant_persistent_vcpu(vcpu_id, core_id)
     }
 
     #[cfg(any(test, feature = "testing"))]

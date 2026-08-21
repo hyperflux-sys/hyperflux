@@ -37,6 +37,10 @@ cores_subset "10,42" "0-15,32-47" && r=0 || r=1
 assert_eq "subset true"  "0" "$r"
 cores_subset "10,42" "0-7" && r=0 || r=1
 assert_eq "subset false" "1" "$r"
+cores_disjoint "10-11" "0-9,12-55" && r=0 || r=1
+assert_eq "disjoint true" "0" "$r"
+cores_disjoint "10-11" "0-10,12-55" && r=0 || r=1
+assert_eq "disjoint false" "1" "$r"
 
 CMD="BOOT_IMAGE=/x ro quiet processor.max_cstate=1 intel_idle.max_cstate=0 isolcpus=10,42"
 cmdline_has_token "intel_idle.max_cstate=0" "$CMD" && r=0 || r=1
@@ -46,7 +50,8 @@ assert_eq "cmdline token absent"  "1" "$r"
 
 # --- state layer + set_knob/set_sysctl ---
 TMPSTATE="$(mktemp -d)"
-trap 'rm -rf "$TMPSTATE"' EXIT
+SELECTOR="$(mktemp)"
+trap 'rm -rf "$TMPSTATE" "$SELECTOR"' EXIT
 # Consumed by the sourced script's state_init/STATE_FILE (shellcheck can't trace it).
 # shellcheck disable=SC2034
 PERFPREP_STATE_DIR="$TMPSTATE"
@@ -64,6 +69,13 @@ out="$(PERFPREP_DRYRUN=1 set_knob "governor" "$KNOB" "performance" 2>&1)"
 assert_eq "dry-run no write" "schedutil" "$(cat "$KNOB")"
 assert_contains "dry-run prints intent" "$out" "WOULD set governor"
 
+printf 'always [madvise] never' > "$SELECTOR"
+state_init
+PERFPREP_DRYRUN=0 set_knob "THP selector" "$SELECTOR" "never"
+assert_contains "selector records writable prior" "$(cat "$TMPSTATE/state.tsv")" $'knob\t'"$SELECTOR"$'\tmadvise'
+PERFPREP_DRYRUN=0 PERFPREP_SYSTEMCTL=fake_systemctl do_restore >/dev/null 2>&1 || true
+assert_eq "selector restores selected token" "madvise" "$(cat "$SELECTOR")"
+
 # --- Phase 1 asserts ---
 assert_isolcpus_covered "0-7" "0-15,32-47" && r=0 || r=1
 assert_eq "isolcpus not covered -> warn(0 rc)" "0" "$r"   # WARN never fails
@@ -74,6 +86,14 @@ PERFPREP_CMDLINE="processor.max_cstate=1 intel_idle.max_cstate=0" \
   assert_cstates && r=0 || r=1
 assert_eq "cstate present -> pass" "0" "$r"
 
+CPUSYS="$TMPSTATE/cpu"; mkdir -p "$CPUSYS"; printf '0-55' > "$CPUSYS/online"
+ASSERT_FAILS=0
+PERFPREP_CPU_SYSFS="$CPUSYS" MEASURE_CORES="10-11" HOUSEKEEP_CORES="0-9,12-55" assert_topology
+assert_eq "generic topology accepted" "0" "$ASSERT_FAILS"
+ASSERT_FAILS=0
+PERFPREP_CPU_SYSFS="$CPUSYS" MEASURE_CORES="10-11" HOUSEKEEP_CORES="0-10,12-55" assert_topology
+assert_eq "overlapping topology rejected" "1" "$ASSERT_FAILS"
+
 # --- Phase 2 scalar knobs (dry-run) ---
 out="$(PERFPREP_DRYRUN=1 FREQ_LOCK=1 THP_MODE=never enforce_scalars 2>&1)"
 assert_contains "enforce governor"   "$out" "scaling_governor = performance"
@@ -83,6 +103,11 @@ assert_contains "enforce watchdog"   "$out" "nmi_watchdog = 0"
 assert_contains "enforce numa_bal"   "$out" "numa_balancing = 0"
 assert_contains "enforce thp never"  "$out" "transparent_hugepage/enabled = never"
 assert_contains "enforce paranoid"   "$out" "perf_event_paranoid = 1"
+assert_contains "cache maintenance defaults on" "$out" "drop_caches=3 and compact_memory=1"
+
+out="$(PERFPREP_DRYRUN=1 DROP_CACHES=0 enforce_scalars 2>&1)"
+assert_contains "cache maintenance can be disabled" "$out" "memory compaction disabled"
+assert_eq "disabled cache maintenance has no write intent" "" "$(printf '%s' "$out" | grep 'WOULD drop_caches' || true)"
 
 out="$(PERFPREP_DRYRUN=1 FREQ_LOCK=0 enforce_scalars 2>&1)"
 assert_eq "no freq lock when disabled" "" "$(printf '%s' "$out" | grep 'scaling_min_freq' || true)"
@@ -91,7 +116,7 @@ out="$(PERFPREP_DRYRUN=1 THP_MODE=madvise enforce_scalars 2>&1)"
 assert_contains "thp madvise honored" "$out" "transparent_hugepage/enabled = madvise"
 
 # --- IRQ steering + writeback ---
-IRQROOT="$(mktemp -d)"; trap 'rm -rf "$TMPSTATE" "$IRQROOT"' EXIT
+IRQROOT="$(mktemp -d)"; trap 'rm -rf "$TMPSTATE" "$IRQROOT" "$SELECTOR"' EXIT
 mkdir -p "$IRQROOT/24" "$IRQROOT/25"
 printf '0000ffff,0000ffff' > "$IRQROOT/24/smp_affinity"
 printf '00000000,00000003' > "$IRQROOT/25/smp_affinity"
@@ -143,11 +168,13 @@ PERFPREP_DRYRUN=0 PERFPREP_SYSTEMCTL=fake_systemctl PERFPREP_IRQ_DIR="$IRQROOT" 
 assert_eq "restore wrote prior knob" "schedutil" "$(cat "$RK")"
 
 # --- parse_args + report + idempotency ---
-parse_args --cores 0-7 --no-freq-lock --thp madvise --stop-services --force --yes
+parse_args --cores 0-7 --housekeeping-cores 8-15 --no-freq-lock --thp madvise --stop-services --no-cache-drop --force --yes
 assert_eq "args cores"   "0-7"     "$MEASURE_CORES"
+assert_eq "args housekeeping" "8-15" "$HOUSEKEEP_CORES"
 assert_eq "args freq"    "0"       "$FREQ_LOCK"
 assert_eq "args thp"     "madvise" "$THP_MODE"
 assert_eq "args stopsvc" "1"       "$STOP_SERVICES"
+assert_eq "args cache drop" "0"    "$DROP_CACHES"
 assert_eq "args force"   "1"       "$FORCE"
 
 ( parse_args --thp bogus ) 2>/dev/null && r=0 || r=1
