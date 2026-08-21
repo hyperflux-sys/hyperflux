@@ -101,7 +101,10 @@ VM lifecycle wrapper for the dataplane:
 - `spawn_vcpu_threads()`: Creates threads per vCPU, records TIDs for kFlux, and arms zero-core admission before first `KVM_RUN`. Cold boots with 8+ vCPUs use the dedicated `VcpuThreadSpawner` helper as the parent thread so vCPU waiters inherit the VM-core startup affinity at birth without moving the control/dataplane thread; narrower cold boots keep the local spawn path to avoid the helper handoff cost. Helper failures fall back to applying the startup affinity mask after TIDs are known but before releasing the cold barrier. vCPU Rust thread stacks default to 512 KiB; set `FLUXION_VCPU_THREAD_STACK_KB=0` to use Rust's default stack for A/B or debugging. Optional scheduler-admission decomposition is gated by `FLUXION_STARTUP_ADMISSION_PROFILE=1`; production defaults leave the per-vCPU TSC slots unallocated and the slow-pass checkpoint TSC fences disabled. The startup mask preference is free reserved cores first, then free eligible cores, then the full eligible domain. The kFlux cold path waits for the initial scheduler-admission vCPU to publish real waiter readiness before `BootPending` is visible to the allocator.
 - `vcpu_thread_main()`: Per-vCPU `KVM_RUN` loop with serial/control/net I/O handling and the shared `NetBackend`
 - With the `testing` feature, the pre-`KVM_RUN` gate can hold the owner thread after a VM exit so live tests deterministically exercise forced-park requests delivered outside `KVM_RUN`; it is absent from production builds.
-- `wait_shutdown()`: Aborts kFlux bootstrap waiters and parked waiters via `KFLUX_IOC_ABORT_PARK`, sends SIGUSR1 to vCPU threads still in `KVM_RUN`, then joins
+- `wait_shutdown()`: repeatedly aborts kFlux bootstrap/parked waiters and
+  signals vCPU threads. Cold teardown waits for every thread to exit before
+  joining; warm-origin teardown waits for every persistent thread to report
+  parked before shell reuse.
 - **Safety invariant**: `vm` field must be declared before `control` (drop ordering)
 - `VmInfo`: Serializable snapshot for API responses
 - `VmStatus`: `Created` → `BootPending` → `Running` → `Stopped`
