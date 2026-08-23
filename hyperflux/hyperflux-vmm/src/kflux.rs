@@ -534,8 +534,10 @@ impl KfluxHandle {
     ///
     /// Returns the granted CPU id on a normal wake, `ShutdownAbort` when
     /// userspace intentionally aborts the parked wait during teardown,
-    /// `InterruptedNoGrant` for signal-only wakeups that did not carry a core
-    /// grant, or an error for unrelated failures.
+    /// `InterruptedNoGrant` when a signal was already pending before the
+    /// kernel published waiter readiness, or an error for unrelated failures.
+    /// Signals delivered after waiter publication are absorbed by kFlux until
+    /// an exact grant or explicit shutdown abort terminates the wait.
     pub fn park(&self) -> Result<KfluxParkResult> {
         self.wait_for_grant(KFLUX_IOC_PARK, "KFLUX_IOC_PARK")
     }

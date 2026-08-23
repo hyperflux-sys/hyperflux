@@ -66,6 +66,11 @@ Core functions:
 - **`kflux_do_activate()`**: Pins a task to a core using direct kernel APIs (`set_cpus_allowed_ptr`, `wake_up_process`). Replaces the userspace `sched_setaffinity` syscall.
 - **Pending grants**: If `ACTIVATE` targets a managed vCPU that has not yet entered `KFLUX_IOC_START`/`KFLUX_IOC_PARK`, kFlux records a task-keyed pending grant, reports `PENDING_WAITER`, and completes `complete_gen` only when the vCPU reaches the waiter path.
 - **`kflux_do_deactivate()`**: Unpins a task, resets affinity to all online CPUs. Sends SIGUSR1 to trigger VMExit.
+- **Published waiter boundary**: once `KFLUX_IOC_START` or `KFLUX_IOC_PARK`
+  publishes waiter readiness, a signal-only wake resleeps in kFlux. Only an
+  exact activation or `KFLUX_IOC_ABORT_PARK` terminates that wait. This prevents
+  a signal from stranding an accepted pending grant while preserving the guard
+  against activating an arbitrary userspace-running task.
 - **`kflux_idle()`**: cpuidle handler that replaces the system idle handler. Runs ON each idle core using `this_cpu_ptr()` for per-CPU state. Busy-polls shared memory generation counter → processes commands without cross-core IPC.
 - **`kflux_mwait_on_addr()`**: Power-efficient wait using MONITOR/MWAIT instructions (falls back to `udelay` polling).
 - **`kflux_poll_shm()`**: IOCTL-driven fallback path for non-idle cores.

@@ -30,7 +30,7 @@ use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{
     KFLUX_API_VERSION, KFLUX_STATUS_BUSY, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER,
-    KfluxCommand, KfluxCoreSnapshot, KfluxGrantState,
+    KfluxCommand, KfluxCoreSnapshot, KfluxGrantState, KfluxParkResult,
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::net_backend::PacketQueuePressureSnapshot;
@@ -1748,6 +1748,195 @@ fn test_live_kflux_pending_grant_completes_when_waiter_enters_park() {
 
     vm.wait_shutdown();
     assert_eq!(vm.status, VmStatus::Stopped);
+}
+
+#[test]
+fn test_live_kflux_signal_woken_waiter_can_receive_exact_grant() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let core = context.cores[0];
+    let kflux = context.kflux.clone();
+
+    #[derive(Debug, Clone, Copy)]
+    enum WaiterCommand {
+        Park,
+        Stop,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum WaiterEvent {
+        Ready {
+            worker: usize,
+            tid: i32,
+        },
+        Woke {
+            worker: usize,
+            result: KfluxParkResult,
+        },
+    }
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut command_txs = Vec::new();
+    let mut workers = Vec::new();
+    for worker in 0..2 {
+        let (command_tx, command_rx) = mpsc::channel();
+        command_txs.push(command_tx);
+        let event_tx = event_tx.clone();
+        let kflux = kflux.clone();
+        workers.push(std::thread::spawn(move || {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+            event_tx
+                .send(WaiterEvent::Ready { worker, tid })
+                .expect("publish raw waiter tid");
+            let result = kflux.start().expect("attach raw kFlux waiter");
+            event_tx
+                .send(WaiterEvent::Woke { worker, result })
+                .expect("publish initial raw waiter grant");
+
+            loop {
+                match command_rx.try_recv() {
+                    Ok(WaiterCommand::Park) => {
+                        let result = kflux.park().expect("park raw kFlux waiter");
+                        event_tx
+                            .send(WaiterEvent::Woke { worker, result })
+                            .expect("publish raw waiter wake result");
+                    }
+                    Ok(WaiterCommand::Stop) => return,
+                    Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+        }));
+    }
+    drop(event_tx);
+
+    let mut tids = [0; 2];
+    for _ in 0..2 {
+        match event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("raw kFlux waiter did not publish its tid")
+        {
+            WaiterEvent::Ready { worker, tid } => tids[worker] = tid,
+            event => panic!("unexpected raw waiter event before attach: {event:?}"),
+        }
+    }
+    for tid in tids {
+        assert!(
+            wait_until(Duration::from_secs(2), || kflux.tid_waiter_ready(tid)),
+            "raw kFlux waiter {tid} never published waiter readiness"
+        );
+    }
+
+    let first_grant = kflux
+        .stage_activate(tids[0], core)
+        .expect("grant the test core to the signal target");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the first raw waiter grant");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(first_grant) == KfluxGrantState::Complete
+        }),
+        "initial raw waiter grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("signal target did not receive its initial grant")
+    {
+        WaiterEvent::Woke {
+            worker: 0,
+            result: KfluxParkResult::CoreGranted(granted),
+        } => assert_eq!(granted, core as i32),
+        event => panic!("unexpected initial target grant event: {event:?}"),
+    }
+
+    let owner_grant = kflux
+        .stage_activate(tids[1], core)
+        .expect("stage replacement owner grant");
+    command_txs[0]
+        .send(WaiterCommand::Park)
+        .expect("park signal target behind replacement owner");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(owner_grant) == KfluxGrantState::Complete
+        }),
+        "replacement owner grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replacement owner did not receive its grant")
+    {
+        WaiterEvent::Woke {
+            worker: 1,
+            result: KfluxParkResult::CoreGranted(granted),
+        } => assert_eq!(granted, core as i32),
+        event => panic!("unexpected replacement owner grant event: {event:?}"),
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux.tid_waiter_ready(tids[0])),
+        "signal target did not park behind replacement owner"
+    );
+
+    let signal_result = unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            libc::getpid(),
+            tids[0],
+            signal_hook::consts::SIGUSR1,
+        )
+    };
+    assert_eq!(signal_result, 0, "signal the parked target");
+    let raced_grant = kflux
+        .stage_activate(tids[0], core)
+        .expect("stage exact grant for signal-woken waiter");
+    command_txs[1]
+        .send(WaiterCommand::Park)
+        .expect("make replacement owner dispatch signal target");
+
+    let raced_result = match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("signal target did not return from kFlux park")
+    {
+        WaiterEvent::Woke { worker: 0, result } => result,
+        event => panic!("unexpected signal-race event: {event:?}"),
+    };
+    let raced_state = kflux.grant_state(raced_grant);
+    let raced_snapshot = kflux.snapshot(core);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux.tid_waiter_ready(tids[1])),
+        "replacement owner did not park after dispatch"
+    );
+    assert!(
+        kflux.abort_park(tids[1]).expect("abort owner cleanup wait"),
+        "replacement owner was not parked during cleanup"
+    );
+    let _ = event_rx.recv_timeout(Duration::from_secs(2));
+
+    for command_tx in &command_txs {
+        command_tx
+            .send(WaiterCommand::Stop)
+            .expect("stop raw kFlux waiter");
+    }
+    for worker in workers {
+        worker.join().expect("join raw kFlux waiter");
+    }
+
+    assert_eq!(
+        raced_result,
+        KfluxParkResult::CoreGranted(core as i32),
+        "signal-woken waiter returned without its exact grant. state={raced_state:?}, snapshot={raced_snapshot:?}"
+    );
+    assert_eq!(
+        raced_state,
+        KfluxGrantState::Complete,
+        "signal-woken waiter grant remained incomplete: {raced_snapshot:?}"
+    );
 }
 
 #[test]

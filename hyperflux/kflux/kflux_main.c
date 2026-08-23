@@ -59,8 +59,10 @@ MODULE_VERSION("0.1");
  *
  * Set on task->flags before schedule() in kflux_park().
  * Cleared atomically in kflux_do_activate() under pi_lock.
- * Prevents activating tasks that aren't actually kflux-parked
- * (e.g., sleeping in a regular syscall, signal-woken, or double-dispatch).
+ * Prevents activating tasks that aren't inside the kFlux waiter contract
+ * (e.g., sleeping in a regular syscall, returned to userspace, or already
+ * dispatched). A signal-only wake retains this marker until the waiter
+ * resleeps, receives an exact grant, or is explicitly aborted.
  */
 #define PF_KFLUX_PARKED PF__HOLE__40000000
 
@@ -1086,23 +1088,45 @@ park:
       put_cpu();
   }
 
-  schedule();
-  __set_current_state(TASK_RUNNING);
-  kflux_clear_parked_waiter(task_pid_nr(current));
+  for (;;) {
+    unsigned long flags;
+    bool still_parked;
 
-  /*
-   * Post-wakeup recheck. If p->running_task != current, we were woken by a
-   * spurious signal rather than kflux — the scheduler did not grant us a core.
-   */
-  cpu = get_cpu();
-  p = this_cpu_ptr(&kp);
-  if (unlikely(p->running_task != current)) {
+    schedule();
+    __set_current_state(TASK_RUNNING);
+
+    cpu = get_cpu();
+    p = this_cpu_ptr(&kp);
+    if (likely(p->running_task == current)) {
+      kflux_clear_parked_waiter(task_pid_nr(current));
+      put_cpu();
+      return cpu;
+    }
     put_cpu();
+
+    /*
+     * A signal can wake TASK_INTERRUPTIBLE after waiter publication but
+     * before an exact activation is consumed. Keep the task inside kFlux
+     * while it still owns the parked marker. An activation that observed the
+     * runnable task has queued a pending grant; once this task sleeps again,
+     * the target-core dispatch can claim it safely. KFLUX_IOC_ABORT_PARK
+     * clears the marker before waking the task and therefore remains the only
+     * no-grant exit from this wait.
+     *
+     * Set the state before inspecting the marker so an abort racing this
+     * check cannot lose its wakeup.
+     */
+    __set_current_state(TASK_UNINTERRUPTIBLE);
+    raw_spin_lock_irqsave(&current->pi_lock, flags);
+    still_parked = (current->flags & PF_KFLUX_PARKED) != 0;
+    raw_spin_unlock_irqrestore(&current->pi_lock, flags);
+    if (still_parked)
+      continue;
+
+    __set_current_state(TASK_RUNNING);
+    kflux_clear_parked_waiter(task_pid_nr(current));
     return -EINTR;
   }
-  put_cpu();
-
-  return cpu;
 }
 
 /*
