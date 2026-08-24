@@ -26,7 +26,7 @@ const KFLUX_DEVICE: &str = "/dev/kflux";
 const KFLUX_MAGIC: u32 = 0xF1;
 
 /// Expected API version of the loaded kFlux module.
-pub const KFLUX_API_VERSION: i32 = 4;
+pub const KFLUX_API_VERSION: i32 = 5;
 
 /// Maximum cores supported (must match KFLUX_MAX_CORES in kflux.h)
 const KFLUX_MAX_CORES: usize = 256;
@@ -93,8 +93,16 @@ pub struct KfluxShmCore {
     pub parked_tid: AtomicI32,
     pub parked_epoch: AtomicU32,
 
-    // Reserved (4 bytes implicit padding + 2 × u64 = 20 bytes → 64 total)
-    pub _rsv: [u64; 2],
+    // Core-addressed signal request. Written by userspace, cleared by the
+    // kernel's KFLUX_IOC_INTR handler on the target core. `sig` holds the
+    // command generation the request was stamped with, or 0 when no request
+    // is armed. These occupy what used to be reserved padding, so the slot
+    // stays exactly one 64-byte cache line.
+    pub sig: AtomicU32,
+    pub signum: AtomicU32,
+
+    // Reserved (4 bytes implicit padding + 1 × u64 = 12 bytes → 64 total)
+    pub _rsv: [u64; 1],
 }
 
 /// Read-only snapshot of a kFlux core slot for tests and diagnostics.
@@ -108,6 +116,8 @@ pub struct KfluxCoreSnapshot {
     pub pending_tid: i32,
     pub parked_tid: i32,
     pub parked_epoch: u32,
+    /// Armed core-addressed signal request, or 0 when none is pending.
+    pub sig: u32,
 }
 
 /// Generation-tagged command written into a core slot.
@@ -300,10 +310,17 @@ impl KfluxHandle {
         self.stage_activate(vcpu_tid, core_id).map(|_| ())
     }
 
-    /// Deactivate a vCPU thread (unpin from its core).
+    /// Stage a deactivation for `vcpu_tid` on `core_id`.
     ///
-    /// Like activate, writes to shared memory without syscalls.
-    pub fn deactivate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+    /// Like [`Self::stage_activate`], this writes to shared memory without a
+    /// syscall and returns the staged command so callers can await its
+    /// completion via [`Self::grant_state`].
+    ///
+    /// kFlux unpins the target unconditionally. It sends the SIGUSR1 VMExit
+    /// nudge only when the target is *not* already parked in the kFlux waiter:
+    /// a parked thread is not inside `KVM_RUN`, so there is no guest entry to
+    /// break out of.
+    pub fn stage_deactivate(&self, vcpu_tid: i32, core_id: usize) -> Result<KfluxCommand> {
         if core_id >= KFLUX_MAX_CORES {
             return Err(Error::InvalidConfig(format!(
                 "core_id {} exceeds maximum {}",
@@ -318,9 +335,19 @@ impl KfluxHandle {
         shm.action.store(KFLUX_ACT_DEACTIVATE, Ordering::Relaxed);
         shm.status.store(KFLUX_STATUS_BUSY, Ordering::Relaxed);
 
-        shm.generation.fetch_add(1, Ordering::Release);
+        let generation = shm.generation.fetch_add(1, Ordering::Release) + 1;
 
-        Ok(())
+        Ok(KfluxCommand {
+            core_id,
+            generation,
+        })
+    }
+
+    /// Deactivate a vCPU thread (unpin from its core).
+    ///
+    /// Like activate, writes to shared memory without syscalls.
+    pub fn deactivate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+        self.stage_deactivate(vcpu_tid, core_id).map(|_| ())
     }
 
     /// Cancel any pending activation grant for `vcpu_tid` on `core_id`.
@@ -343,6 +370,51 @@ impl KfluxHandle {
             core_id,
             generation,
         })
+    }
+
+    /// Stage a signal request against whichever thread currently occupies
+    /// `core_id`, to be delivered by the next [`Self::interrupt_cores`] IPI.
+    ///
+    /// This is the core-addressed alternative to sending `tgkill` at a
+    /// remembered tid. The request is stamped with the core's current command
+    /// generation, and kFlux delivers it from `core_id` itself, so both "is
+    /// this core still on that dispatch" and "does it still have an occupant"
+    /// are evaluated against local kernel state rather than a sample taken on
+    /// another CPU.
+    ///
+    /// A newer dispatch therefore cancels an older request, and a core whose
+    /// occupant has already parked receives nothing. The request is consumed
+    /// by the next IPI to that core whether or not it was delivered, so a
+    /// stale request cannot fire later; re-stage if the interrupt is still
+    /// wanted.
+    ///
+    /// Staging alone sends nothing. Follow with [`Self::interrupt_cores`], or
+    /// use [`Self::interrupt_core_occupant`] for the single-core case.
+    pub fn stage_core_interrupt(&self, core_id: usize, signum: u32) -> Result<()> {
+        if core_id >= KFLUX_MAX_CORES {
+            return Err(Error::InvalidConfig(format!(
+                "core_id {} exceeds maximum {}",
+                core_id,
+                KFLUX_MAX_CORES - 1
+            )));
+        }
+
+        let shm = self.core_shm(core_id);
+        shm.signum.store(signum, Ordering::Relaxed);
+        // Release-store `sig` last so the kernel cannot observe an armed
+        // request paired with a stale `signum`.
+        let generation = shm.generation.load(Ordering::Acquire);
+        shm.sig.store(generation, Ordering::Release);
+        Ok(())
+    }
+
+    /// Interrupt the current occupant of `core_id` with `SIGUSR1`.
+    ///
+    /// Convenience wrapper over [`Self::stage_core_interrupt`] followed by
+    /// [`Self::interrupt_cores`]. See those for the delivery rules.
+    pub fn interrupt_core_occupant(&self, core_id: usize) -> Result<()> {
+        self.stage_core_interrupt(core_id, libc::SIGUSR1 as u32)?;
+        self.interrupt_cores(&[core_id])
     }
 
     /// Interrupt managed cores so the kFlux idle handler rechecks shared memory.
@@ -455,6 +527,7 @@ impl KfluxHandle {
             pending_tid: shm.pending_tid.load(Ordering::Acquire),
             parked_tid: shm.parked_tid.load(Ordering::Acquire),
             parked_epoch: shm.parked_epoch.load(Ordering::Acquire),
+            sig: shm.sig.load(Ordering::Acquire),
         }
     }
 
@@ -534,8 +607,10 @@ impl KfluxHandle {
     ///
     /// Returns the granted CPU id on a normal wake, `ShutdownAbort` when
     /// userspace intentionally aborts the parked wait during teardown,
-    /// `InterruptedNoGrant` for signal-only wakeups that did not carry a core
-    /// grant, or an error for unrelated failures.
+    /// `InterruptedNoGrant` when a signal was already pending before the
+    /// kernel published waiter readiness, or an error for unrelated failures.
+    /// Signals delivered after waiter publication are absorbed by kFlux until
+    /// an exact grant or explicit shutdown abort terminates the wait.
     pub fn park(&self) -> Result<KfluxParkResult> {
         self.wait_for_grant(KFLUX_IOC_PARK, "KFLUX_IOC_PARK")
     }
@@ -717,8 +792,60 @@ mod tests {
     }
 
     #[test]
+    fn test_shm_core_signal_fields_occupy_reserved_tail() {
+        // The kernel header lays these out at fixed offsets inside what used
+        // to be `rsv[2]`. If either side moves, the slot silently
+        // misinterprets the other's writes, so pin the offsets here.
+        assert_eq!(std::mem::offset_of!(KfluxShmCore, sig), 44);
+        assert_eq!(std::mem::offset_of!(KfluxShmCore, signum), 48);
+        assert_eq!(std::mem::offset_of!(KfluxShmCore, _rsv), 56);
+    }
+
+    #[test]
+    fn test_stage_core_interrupt_stamps_current_generation() {
+        let handle = test_handle_with_mmap();
+        let core_id = 3;
+
+        // No command has been staged yet, so the slot advertises no request.
+        assert_eq!(handle.core_shm(core_id).sig.load(Ordering::Acquire), 0);
+
+        let command = handle
+            .stage_activate(41, core_id)
+            .expect("stage activate on the test slot");
+        handle
+            .stage_core_interrupt(core_id, libc::SIGUSR1 as u32)
+            .expect("stage a core interrupt");
+
+        let shm = handle.core_shm(core_id);
+        assert_eq!(
+            shm.sig.load(Ordering::Acquire),
+            command.generation,
+            "the request must carry the generation it was staged against"
+        );
+        assert_eq!(shm.signum.load(Ordering::Acquire), libc::SIGUSR1 as u32);
+
+        // A later dispatch moves the generation on. The kernel compares the
+        // stamp against the generation it has processed, so this request can
+        // no longer match the new occupant.
+        let later = handle
+            .stage_activate(42, core_id)
+            .expect("stage a superseding activate");
+        assert_ne!(shm.sig.load(Ordering::Acquire), later.generation);
+    }
+
+    #[test]
+    fn test_stage_core_interrupt_rejects_out_of_range_core() {
+        let handle = test_handle_with_mmap();
+        assert!(
+            handle
+                .stage_core_interrupt(KFLUX_MAX_CORES, libc::SIGUSR1 as u32)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_api_version_constant() {
-        assert_eq!(KFLUX_API_VERSION, 4);
+        assert_eq!(KFLUX_API_VERSION, 5);
     }
 
     #[test]
@@ -735,7 +862,9 @@ mod tests {
             pending_tid: AtomicI32::new(0),
             parked_tid: AtomicI32::new(4321),
             parked_epoch: AtomicU32::new(9),
-            _rsv: [0; 2],
+            sig: AtomicU32::new(0),
+            signum: AtomicU32::new(0),
+            _rsv: [0; 1],
         };
 
         let snapshot = KfluxCoreSnapshot {
@@ -747,6 +876,7 @@ mod tests {
             pending_tid: shm.pending_tid.load(Ordering::Acquire),
             parked_tid: shm.parked_tid.load(Ordering::Acquire),
             parked_epoch: shm.parked_epoch.load(Ordering::Acquire),
+            sig: shm.sig.load(Ordering::Acquire),
         };
 
         assert_eq!(
@@ -760,6 +890,7 @@ mod tests {
                 pending_tid: 0,
                 parked_tid: 4321,
                 parked_epoch: 9,
+                sig: 0,
             }
         );
     }

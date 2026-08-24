@@ -2493,7 +2493,7 @@ impl Dataplane {
             match self.wait_for_park_ack(vm_idx, vcpu_id) {
                 Ok(()) => parked.push(vcpu_id),
                 Err(error) => {
-                    self.interrupt_vcpu(vm_idx, vcpu_id);
+                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
                     warnings.push(format!(
                         "timed out parking VM {vm_id} vCPU {vcpu_id} off disallowed core \
                          {core_id}: {error:?}"
@@ -6495,7 +6495,7 @@ impl Dataplane {
                     "Park ACK timeout, skipping reallocation"
                 );
                 self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
-                self.interrupt_vcpu(donor_idx, decision.donor_vcpu);
+                self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
                 let _ = self.vms[recipient_idx].cancel_kflux_activation(
                     decision.recipient_vcpu,
                     decision.core_id,
@@ -6559,6 +6559,7 @@ impl Dataplane {
                     self.nudge_vcpu_after_wake(
                         recipient_idx,
                         decision.recipient_vcpu,
+                        decision.core_id,
                         staged_previous,
                     );
                     self.orchestrator.record_allocation(
@@ -6630,7 +6631,7 @@ impl Dataplane {
                     ?park_err,
                     "Park ACK timeout, skipping reallocation"
                 );
-                self.interrupt_vcpu(donor_idx, decision.donor_vcpu);
+                self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
                 // Affinity path: park-ACK timeout. Under
                 // `cooperative-only`, `park_ack_failure_reason` remaps this
                 // to `cooperative_only_forced_preempt_disabled` so
@@ -6705,7 +6706,7 @@ impl Dataplane {
             self.vms[recipient_idx]
                 .control
                 .complete_wake(decision.recipient_vcpu);
-            self.interrupt_vcpu(recipient_idx, decision.recipient_vcpu);
+            self.interrupt_vcpu_on_core(recipient_idx, decision.recipient_vcpu, decision.core_id);
         }
 
         // Record allocation for hysteresis tracking.
@@ -7465,7 +7466,7 @@ impl Dataplane {
                         );
                         return true;
                     }
-                    self.interrupt_vcpu(vm_idx, vcpu_id);
+                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
                     std::thread::yield_now();
                 }
                 Err(error) => {
@@ -7543,7 +7544,7 @@ impl Dataplane {
                         );
                         return Some(KfluxDonorHandoff::ParkAckRequired);
                     }
-                    self.interrupt_vcpu(vm_idx, vcpu_id);
+                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
                     std::thread::yield_now();
                 }
                 Err(error) => {
@@ -7699,7 +7700,7 @@ impl Dataplane {
             }
             if self.kflux.is_none() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
-                self.nudge_vcpu_after_wake(vm_idx, vcpu_id, previous);
+                self.nudge_vcpu_after_wake(vm_idx, vcpu_id, core_id, previous);
             }
             // Scheduler-owned boot admission is established when the first
             // wake is successfully staged. In the kFlux path, the guest can run
@@ -7872,13 +7873,56 @@ impl Dataplane {
         self.set_tid_affinity_to_core(tid, core_id)
     }
 
-    fn nudge_vcpu_after_wake(&self, vm_idx: usize, vcpu_id: usize, _previous: VcpuState) {
+    fn nudge_vcpu_after_wake(
+        &self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        core_id: usize,
+        _previous: VcpuState,
+    ) {
         // Explicit wake is an admission boundary, not a reclaim boundary.
         // Forced-preempt delivery is reserved for taking a running vCPU off a
         // core; injecting it after a wake can enter FluxOS before the runtime
         // has reached a coherent scheduler frame. The backend wake itself
         // releases kFlux/affinity waiters, and this host signal only breaks a
         // thread out of KVM_RUN if it is already running there.
+        //
+        // That last condition is exactly what the core-addressed path checks,
+        // and it matters most here: under kFlux the guest can run and
+        // voluntarily re-park before this nudge lands.
+        self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
+    }
+
+    /// Interrupt the vCPU thread occupying `core_id`, forcing a VMExit.
+    ///
+    /// Under kFlux this is addressed to the core rather than to a remembered
+    /// tid. The kernel resolves the occupant on `core_id` itself and drops the
+    /// request when the core has moved on to a newer dispatch or has no
+    /// occupant at all, which is the case a `tgkill` at `vcpu_id`'s tid cannot
+    /// distinguish: by the time the signal lands the vCPU may have yielded and
+    /// parked, and the signal would then hit a kFlux waiter instead of a guest
+    /// entry.
+    ///
+    /// Without kFlux there is no in-kernel parking, so the direct signal
+    /// carries no such hazard and remains the fallback. It is also the
+    /// fallback if staging fails, which keeps this strictly no weaker than the
+    /// unconditional signal it replaces.
+    fn interrupt_vcpu_on_core(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {
+        if let Some(kflux) = self.kflux.as_ref() {
+            match kflux.interrupt_core_occupant(core_id) {
+                Ok(()) => return,
+                Err(error) => {
+                    warn!(
+                        vm_idx,
+                        vcpu_id,
+                        core_id,
+                        %error,
+                        "core-addressed kFlux interrupt failed; falling back to a direct signal"
+                    );
+                }
+            }
+        }
+
         self.interrupt_vcpu(vm_idx, vcpu_id);
     }
 
@@ -8164,7 +8208,12 @@ impl Dataplane {
                     pending.vcpu_id,
                     pending.core_id,
                 );
-                self.nudge_vcpu_after_wake(vm_idx, pending.vcpu_id, pending.previous_state);
+                self.nudge_vcpu_after_wake(
+                    vm_idx,
+                    pending.vcpu_id,
+                    pending.core_id,
+                    pending.previous_state,
+                );
                 self.vms[vm_idx].mark_scheduler_admitted();
             }
             Some(BackendGrantCompletion::SelfQuiesced) => {

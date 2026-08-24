@@ -3,7 +3,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
 use hyperflux_vmm::kflux::{
     KFLUX_API_VERSION, KFLUX_STATUS_BUSY, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER,
-    KfluxCommand, KfluxCoreSnapshot, KfluxGrantState,
+    KfluxCommand, KfluxCoreSnapshot, KfluxGrantState, KfluxParkResult,
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 use hyperflux_vmm::net_backend::PacketQueuePressureSnapshot;
@@ -755,6 +755,20 @@ fn tid_exists(tid: i32) -> bool {
     }
     let ret = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) };
     ret == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Read a thread's single-character scheduler state from procfs.
+///
+/// Field 3 of `/proc/self/task/<tid>/stat`. The `comm` field is parenthesised
+/// and may itself contain spaces and parentheses, so parse after the final
+/// `)` rather than splitting the whole line.
+///
+/// `S` is an interruptible sleep (a kFlux waiter parked in `KFLUX_IOC_PARK`),
+/// `D` is uninterruptible (the signal re-sleep loop), `R` is runnable.
+fn read_task_state(tid: i32) -> Option<char> {
+    let raw = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+    let after_comm = raw.rsplit_once(')')?.1;
+    after_comm.split_whitespace().next()?.chars().next()
 }
 
 fn get_thread_affinity(tid: i32) -> Vec<usize> {
@@ -1748,6 +1762,693 @@ fn test_live_kflux_pending_grant_completes_when_waiter_enters_park() {
 
     vm.wait_shutdown();
     assert_eq!(vm.status, VmStatus::Stopped);
+}
+
+#[test]
+fn test_live_kflux_signal_woken_waiter_can_receive_exact_grant() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let core = context.cores[0];
+    let kflux = context.kflux.clone();
+
+    #[derive(Debug, Clone, Copy)]
+    enum WaiterCommand {
+        Park,
+        Stop,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum WaiterEvent {
+        Ready {
+            worker: usize,
+            tid: i32,
+        },
+        Woke {
+            worker: usize,
+            result: KfluxParkResult,
+        },
+    }
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut command_txs = Vec::new();
+    let mut workers = Vec::new();
+    for worker in 0..2 {
+        let (command_tx, command_rx) = mpsc::channel();
+        command_txs.push(command_tx);
+        let event_tx = event_tx.clone();
+        let kflux = kflux.clone();
+        workers.push(std::thread::spawn(move || {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+            event_tx
+                .send(WaiterEvent::Ready { worker, tid })
+                .expect("publish raw waiter tid");
+            let result = kflux.start().expect("attach raw kFlux waiter");
+            event_tx
+                .send(WaiterEvent::Woke { worker, result })
+                .expect("publish initial raw waiter grant");
+
+            loop {
+                match command_rx.try_recv() {
+                    Ok(WaiterCommand::Park) => {
+                        let result = kflux.park().expect("park raw kFlux waiter");
+                        event_tx
+                            .send(WaiterEvent::Woke { worker, result })
+                            .expect("publish raw waiter wake result");
+                    }
+                    Ok(WaiterCommand::Stop) => return,
+                    Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+        }));
+    }
+    drop(event_tx);
+
+    let mut tids = [0; 2];
+    for _ in 0..2 {
+        match event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("raw kFlux waiter did not publish its tid")
+        {
+            WaiterEvent::Ready { worker, tid } => tids[worker] = tid,
+            event => panic!("unexpected raw waiter event before attach: {event:?}"),
+        }
+    }
+    for tid in tids {
+        assert!(
+            wait_until(Duration::from_secs(2), || kflux.tid_waiter_ready(tid)),
+            "raw kFlux waiter {tid} never published waiter readiness"
+        );
+    }
+
+    let first_grant = kflux
+        .stage_activate(tids[0], core)
+        .expect("grant the test core to the signal target");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the first raw waiter grant");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(first_grant) == KfluxGrantState::Complete
+        }),
+        "initial raw waiter grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("signal target did not receive its initial grant")
+    {
+        WaiterEvent::Woke {
+            worker: 0,
+            result: KfluxParkResult::CoreGranted(granted),
+        } => assert_eq!(granted, core as i32),
+        event => panic!("unexpected initial target grant event: {event:?}"),
+    }
+
+    let owner_grant = kflux
+        .stage_activate(tids[1], core)
+        .expect("stage replacement owner grant");
+    command_txs[0]
+        .send(WaiterCommand::Park)
+        .expect("park signal target behind replacement owner");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(owner_grant) == KfluxGrantState::Complete
+        }),
+        "replacement owner grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replacement owner did not receive its grant")
+    {
+        WaiterEvent::Woke {
+            worker: 1,
+            result: KfluxParkResult::CoreGranted(granted),
+        } => assert_eq!(granted, core as i32),
+        event => panic!("unexpected replacement owner grant event: {event:?}"),
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux.tid_waiter_ready(tids[0])),
+        "signal target did not park behind replacement owner"
+    );
+
+    let signal_result = unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            libc::getpid(),
+            tids[0],
+            signal_hook::consts::SIGUSR1,
+        )
+    };
+    assert_eq!(signal_result, 0, "signal the parked target");
+    let raced_grant = kflux
+        .stage_activate(tids[0], core)
+        .expect("stage exact grant for signal-woken waiter");
+    command_txs[1]
+        .send(WaiterCommand::Park)
+        .expect("make replacement owner dispatch signal target");
+
+    let raced_result = match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("signal target did not return from kFlux park")
+    {
+        WaiterEvent::Woke { worker: 0, result } => result,
+        event => panic!("unexpected signal-race event: {event:?}"),
+    };
+    let raced_state = kflux.grant_state(raced_grant);
+    let raced_snapshot = kflux.snapshot(core);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux.tid_waiter_ready(tids[1])),
+        "replacement owner did not park after dispatch"
+    );
+    assert!(
+        kflux.abort_park(tids[1]).expect("abort owner cleanup wait"),
+        "replacement owner was not parked during cleanup"
+    );
+    let _ = event_rx.recv_timeout(Duration::from_secs(2));
+
+    for command_tx in &command_txs {
+        command_tx
+            .send(WaiterCommand::Stop)
+            .expect("stop raw kFlux waiter");
+    }
+    for worker in workers {
+        worker.join().expect("join raw kFlux waiter");
+    }
+
+    assert_eq!(
+        raced_result,
+        KfluxParkResult::CoreGranted(core as i32),
+        "signal-woken waiter returned without its exact grant. state={raced_state:?}, snapshot={raced_snapshot:?}"
+    );
+    assert_eq!(
+        raced_state,
+        KfluxGrantState::Complete,
+        "signal-woken waiter grant remained incomplete: {raced_snapshot:?}"
+    );
+}
+
+/// Raw kFlux waiter used by the core-addressed interrupt tests.
+///
+/// `Serve` puts the thread in a short `nanosleep` loop that counts `EINTR`
+/// returns, which is how these tests observe whether a signal was actually
+/// delivered. The thread stays the core's tracked occupant throughout: only
+/// the kFlux waiter path clears `running_task`, and `Serve` never enters it.
+#[derive(Debug, Clone, Copy)]
+enum InterruptWaiterCommand {
+    Park,
+    Serve,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InterruptWaiterEvent {
+    Ready(i32),
+    Woke(KfluxParkResult),
+    Serving,
+    Served,
+}
+
+struct InterruptWaiter {
+    tid: i32,
+    interrupts: Arc<AtomicU32>,
+    serve_stop: Arc<AtomicBool>,
+    command_tx: mpsc::Sender<InterruptWaiterCommand>,
+    event_rx: mpsc::Receiver<InterruptWaiterEvent>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl InterruptWaiter {
+    fn spawn(kflux: Arc<KfluxHandle>) -> Self {
+        let interrupts = Arc::new(AtomicU32::new(0));
+        let serve_stop = Arc::new(AtomicBool::new(false));
+        let (event_tx, event_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::channel();
+
+        let handle = {
+            let interrupts = interrupts.clone();
+            let serve_stop = serve_stop.clone();
+            std::thread::spawn(move || {
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+                event_tx
+                    .send(InterruptWaiterEvent::Ready(tid))
+                    .expect("publish raw waiter tid");
+                let result = kflux.start().expect("attach raw kFlux waiter");
+                event_tx
+                    .send(InterruptWaiterEvent::Woke(result))
+                    .expect("publish initial raw waiter grant");
+
+                while let Ok(command) = command_rx.recv() {
+                    match command {
+                        InterruptWaiterCommand::Park => {
+                            let result = kflux.park().expect("park raw kFlux waiter");
+                            event_tx
+                                .send(InterruptWaiterEvent::Woke(result))
+                                .expect("publish raw waiter wake result");
+                        }
+                        InterruptWaiterCommand::Serve => {
+                            serve_stop.store(false, Ordering::Release);
+                            event_tx
+                                .send(InterruptWaiterEvent::Serving)
+                                .expect("publish serving");
+                            while !serve_stop.load(Ordering::Acquire) {
+                                let req = libc::timespec {
+                                    tv_sec: 0,
+                                    tv_nsec: 20_000_000,
+                                };
+                                let mut rem = libc::timespec {
+                                    tv_sec: 0,
+                                    tv_nsec: 0,
+                                };
+                                let ret = unsafe { libc::nanosleep(&req, &mut rem) };
+                                if ret == -1
+                                    && std::io::Error::last_os_error().raw_os_error()
+                                        == Some(libc::EINTR)
+                                {
+                                    interrupts.fetch_add(1, Ordering::Release);
+                                }
+                            }
+                            event_tx
+                                .send(InterruptWaiterEvent::Served)
+                                .expect("publish served");
+                        }
+                        InterruptWaiterCommand::Stop => return,
+                    }
+                }
+            })
+        };
+
+        let tid = match event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("raw kFlux waiter did not publish its tid")
+        {
+            InterruptWaiterEvent::Ready(tid) => tid,
+            event => panic!("unexpected raw waiter event before attach: {event:?}"),
+        };
+
+        Self {
+            tid,
+            interrupts,
+            serve_stop,
+            command_tx,
+            event_rx,
+            handle,
+        }
+    }
+
+    fn send(&self, command: InterruptWaiterCommand) {
+        self.command_tx.send(command).expect("command raw waiter");
+    }
+
+    fn expect_event(&self, context: &str) -> InterruptWaiterEvent {
+        self.event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|error| panic!("{context}: {error}"))
+    }
+
+    fn expect_grant(&self, core: usize, context: &str) {
+        match self.expect_event(context) {
+            InterruptWaiterEvent::Woke(KfluxParkResult::CoreGranted(granted)) => {
+                assert_eq!(granted, core as i32, "{context}: wrong core granted")
+            }
+            event => panic!("{context}: unexpected event {event:?}"),
+        }
+    }
+
+    fn serve(&self) {
+        self.send(InterruptWaiterCommand::Serve);
+        match self.expect_event("raw waiter did not enter its serve loop") {
+            InterruptWaiterEvent::Serving => {}
+            event => panic!("unexpected event waiting for serve: {event:?}"),
+        }
+    }
+
+    fn stop_serving(&self) {
+        self.serve_stop.store(true, Ordering::Release);
+        match self.expect_event("raw waiter did not leave its serve loop") {
+            InterruptWaiterEvent::Served => {}
+            event => panic!("unexpected event leaving serve: {event:?}"),
+        }
+    }
+
+    fn interrupts(&self) -> u32 {
+        self.interrupts.load(Ordering::Acquire)
+    }
+
+    fn shutdown(self) {
+        self.serve_stop.store(true, Ordering::Release);
+        self.send(InterruptWaiterCommand::Stop);
+        self.handle.join().expect("join raw kFlux waiter");
+    }
+}
+
+#[test]
+fn test_live_kflux_core_interrupt_skips_parked_occupant() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let core = context.cores[0];
+    let kflux = context.kflux.clone();
+    let waiter = InterruptWaiter::spawn(kflux.clone());
+
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux
+            .tid_waiter_ready(waiter.tid)),
+        "raw kFlux waiter never published waiter readiness"
+    );
+
+    let grant = kflux
+        .stage_activate(waiter.tid, core)
+        .expect("grant the test core");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the initial grant");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(grant) == KfluxGrantState::Complete
+        }),
+        "initial grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    waiter.expect_grant(core, "waiter did not receive its initial grant");
+
+    // Park the waiter. kflux_park() clears the core's tracked occupant before
+    // sleeping, which is precisely the state the delivery guard keys on.
+    waiter.send(InterruptWaiterCommand::Park);
+    assert!(
+        wait_until_tid_parked(&kflux, waiter.tid, Duration::from_secs(2)),
+        "waiter never parked"
+    );
+    assert_eq!(
+        read_task_state(waiter.tid),
+        Some('S'),
+        "waiter should be in an interruptible sleep before the interrupt"
+    );
+
+    kflux
+        .interrupt_core_occupant(core)
+        .expect("stage and send a core-addressed interrupt");
+
+    // The handler must consume the request even though it delivered nothing.
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux.snapshot(core).sig == 0),
+        "kFlux never consumed the staged interrupt: {:?}",
+        kflux.snapshot(core)
+    );
+
+    let settle = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < settle {
+        let state = read_task_state(waiter.tid);
+        assert_eq!(
+            state,
+            Some('S'),
+            "core-addressed interrupt disturbed the parked waiter: state={state:?}, snapshot={:?}",
+            kflux.snapshot(core)
+        );
+        match waiter.event_rx.try_recv() {
+            Ok(event) => panic!("core-addressed interrupt woke the parked waiter: {event:?}"),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("raw waiter thread exited early"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        kflux
+            .abort_park(waiter.tid)
+            .expect("abort the parked waiter"),
+        "waiter was not parked at cleanup"
+    );
+    match waiter.expect_event("waiter did not return from park after abort") {
+        InterruptWaiterEvent::Woke(KfluxParkResult::ShutdownAbort) => {}
+        event => panic!("unexpected abort event: {event:?}"),
+    }
+    waiter.shutdown();
+}
+
+#[test]
+fn test_live_kflux_core_interrupt_is_cancelled_by_a_newer_dispatch() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let core = context.cores[0];
+    let kflux = context.kflux.clone();
+    let waiter = InterruptWaiter::spawn(kflux.clone());
+
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux
+            .tid_waiter_ready(waiter.tid)),
+        "raw kFlux waiter never published waiter readiness"
+    );
+
+    let grant = kflux
+        .stage_activate(waiter.tid, core)
+        .expect("grant the test core");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the initial grant");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(grant) == KfluxGrantState::Complete
+        }),
+        "initial grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    waiter.expect_grant(core, "waiter did not receive its initial grant");
+
+    waiter.send(InterruptWaiterCommand::Park);
+    assert!(
+        wait_until_tid_parked(&kflux, waiter.tid, Duration::from_secs(2)),
+        "waiter never parked"
+    );
+
+    // Arm an interrupt against the generation the core is currently on, then
+    // move the core to a newer dispatch before any IPI can drain it.
+    kflux
+        .stage_core_interrupt(core, libc::SIGUSR1 as u32)
+        .expect("arm a core-addressed interrupt");
+    let armed = kflux.snapshot(core).sig;
+    assert_ne!(armed, 0, "interrupt request was not armed");
+
+    let regrant = kflux
+        .stage_activate(waiter.tid, core)
+        .expect("re-grant the core to the same waiter");
+    assert_ne!(
+        regrant.generation, armed,
+        "the re-grant must advance past the armed generation"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(regrant) == KfluxGrantState::Complete
+        }),
+        "re-grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    waiter.expect_grant(core, "waiter did not receive the re-grant");
+
+    // The waiter is running again and is the core's tracked occupant, so the
+    // only thing standing between the armed request and a delivered signal is
+    // the generation gate.
+    waiter.serve();
+    let before = waiter.interrupts();
+
+    kflux
+        .interrupt_cores(&[core])
+        .expect("send the IPI that drains the stale request");
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux.snapshot(core).sig == 0),
+        "kFlux never consumed the stale interrupt: {:?}",
+        kflux.snapshot(core)
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        waiter.interrupts(),
+        before,
+        "a request staged against an older generation was still delivered"
+    );
+
+    // Positive control. Without this the assertion above could pass simply
+    // because this harness cannot observe delivery at all.
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            kflux
+                .interrupt_core_occupant(core)
+                .expect("stage and send a current core-addressed interrupt");
+            waiter.interrupts() > before
+        }),
+        "a current core-addressed interrupt never reached the running occupant"
+    );
+
+    waiter.stop_serving();
+    waiter.shutdown();
+}
+
+#[test]
+fn test_live_kflux_deactivate_leaves_parked_waiter_asleep() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let core = context.cores[0];
+    let kflux = context.kflux.clone();
+
+    #[derive(Debug, Clone, Copy)]
+    enum WaiterCommand {
+        Park,
+        Stop,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum WaiterEvent {
+        Ready(i32),
+        Woke(KfluxParkResult),
+    }
+
+    let (event_tx, event_rx) = mpsc::channel();
+    let (command_tx, command_rx) = mpsc::channel();
+    let worker = {
+        let kflux = kflux.clone();
+        std::thread::spawn(move || {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+            event_tx
+                .send(WaiterEvent::Ready(tid))
+                .expect("publish raw waiter tid");
+            let result = kflux.start().expect("attach raw kFlux waiter");
+            event_tx
+                .send(WaiterEvent::Woke(result))
+                .expect("publish initial raw waiter grant");
+
+            loop {
+                match command_rx.try_recv() {
+                    Ok(WaiterCommand::Park) => {
+                        let result = kflux.park().expect("park raw kFlux waiter");
+                        event_tx
+                            .send(WaiterEvent::Woke(result))
+                            .expect("publish raw waiter wake result");
+                    }
+                    Ok(WaiterCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                }
+            }
+        })
+    };
+
+    let tid = match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("raw kFlux waiter did not publish its tid")
+    {
+        WaiterEvent::Ready(tid) => tid,
+        event => panic!("unexpected raw waiter event before attach: {event:?}"),
+    };
+    assert!(
+        wait_until(Duration::from_secs(2), || kflux.tid_waiter_ready(tid)),
+        "raw kFlux waiter {tid} never published waiter readiness"
+    );
+
+    // Give the waiter the core, then let it park again. A cleanly parked
+    // waiter is the state DEACTIVATE must leave undisturbed.
+    let grant = kflux
+        .stage_activate(tid, core)
+        .expect("grant the test core to the waiter");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the initial waiter grant");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(grant) == KfluxGrantState::Complete
+        }),
+        "initial waiter grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("waiter did not receive its initial grant")
+    {
+        WaiterEvent::Woke(KfluxParkResult::CoreGranted(granted)) => {
+            assert_eq!(granted, core as i32)
+        }
+        event => panic!("unexpected initial grant event: {event:?}"),
+    }
+
+    command_tx
+        .send(WaiterCommand::Park)
+        .expect("park the waiter back onto kFlux");
+    assert!(
+        wait_until_tid_parked(&kflux, tid, Duration::from_secs(2)),
+        "waiter never re-parked before DEACTIVATE"
+    );
+    assert_eq!(
+        read_task_state(tid),
+        Some('S'),
+        "waiter should be in an interruptible sleep before DEACTIVATE"
+    );
+
+    let deactivate = kflux
+        .stage_deactivate(tid, core)
+        .expect("stage deactivate against the parked waiter");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the deactivate command");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(deactivate) == KfluxGrantState::Complete
+        }),
+        "deactivate did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+
+    // The VMExit nudge must have been suppressed. A delivered SIGUSR1 either
+    // pops the waiter out of the park ioctl (pre-waiter-contract behaviour,
+    // observed as a wake event) or drives it into the uninterruptible
+    // re-sleep loop, observed as state `D`. Neither may happen here.
+    let settle = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < settle {
+        let state = read_task_state(tid);
+        assert_eq!(
+            state,
+            Some('S'),
+            "DEACTIVATE disturbed the parked waiter: state={state:?}, snapshot={:?}",
+            kflux.snapshot(core)
+        );
+        match event_rx.try_recv() {
+            Ok(event) => panic!("DEACTIVATE woke the parked waiter: {event:?}"),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("raw waiter thread exited early"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        kflux.is_parked_tid(tid).expect("query waiter parked state"),
+        "waiter stopped reporting as parked after DEACTIVATE"
+    );
+
+    // Only ABORT_PARK may end the wait.
+    assert!(
+        kflux.abort_park(tid).expect("abort the parked waiter"),
+        "waiter was not parked at cleanup"
+    );
+    match event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("waiter did not return from kFlux park after abort")
+    {
+        WaiterEvent::Woke(KfluxParkResult::ShutdownAbort) => {}
+        event => panic!("unexpected abort event: {event:?}"),
+    }
+
+    command_tx
+        .send(WaiterCommand::Stop)
+        .expect("stop raw kFlux waiter");
+    worker.join().expect("join raw kFlux waiter");
 }
 
 #[test]
@@ -3787,6 +4488,7 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
         pending_tid: 4242,
         parked_tid: 0,
         parked_epoch: 0,
+        sig: 0,
     });
 
     let now = Instant::now();
@@ -3839,6 +4541,7 @@ fn test_kflux_pending_waiter_timeout_stays_activating_without_cancel() {
             pending_tid: 4242,
             parked_tid: 0,
             parked_epoch: 0,
+            sig: 0,
         })
     }));
 
@@ -3905,6 +4608,7 @@ fn test_kflux_unaccepted_current_activation_extends_without_cancel() {
             pending_tid: 4242,
             parked_tid: 0,
             parked_epoch: 0,
+            sig: 0,
         })
     }));
     let interrupt_called = Arc::new(AtomicBool::new(false));
@@ -3975,6 +4679,7 @@ fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
             pending_tid: 4242,
             parked_tid: 0,
             parked_epoch: 0,
+            sig: 0,
         })
     }));
     let interrupt_called = Arc::new(AtomicBool::new(false));
