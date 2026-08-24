@@ -300,10 +300,17 @@ impl KfluxHandle {
         self.stage_activate(vcpu_tid, core_id).map(|_| ())
     }
 
-    /// Deactivate a vCPU thread (unpin from its core).
+    /// Stage a deactivation for `vcpu_tid` on `core_id`.
     ///
-    /// Like activate, writes to shared memory without syscalls.
-    pub fn deactivate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+    /// Like [`Self::stage_activate`], this writes to shared memory without a
+    /// syscall and returns the staged command so callers can await its
+    /// completion via [`Self::grant_state`].
+    ///
+    /// kFlux unpins the target unconditionally. It sends the SIGUSR1 VMExit
+    /// nudge only when the target is *not* already parked in the kFlux waiter:
+    /// a parked thread is not inside `KVM_RUN`, so there is no guest entry to
+    /// break out of.
+    pub fn stage_deactivate(&self, vcpu_tid: i32, core_id: usize) -> Result<KfluxCommand> {
         if core_id >= KFLUX_MAX_CORES {
             return Err(Error::InvalidConfig(format!(
                 "core_id {} exceeds maximum {}",
@@ -318,9 +325,19 @@ impl KfluxHandle {
         shm.action.store(KFLUX_ACT_DEACTIVATE, Ordering::Relaxed);
         shm.status.store(KFLUX_STATUS_BUSY, Ordering::Relaxed);
 
-        shm.generation.fetch_add(1, Ordering::Release);
+        let generation = shm.generation.fetch_add(1, Ordering::Release) + 1;
 
-        Ok(())
+        Ok(KfluxCommand {
+            core_id,
+            generation,
+        })
+    }
+
+    /// Deactivate a vCPU thread (unpin from its core).
+    ///
+    /// Like activate, writes to shared memory without syscalls.
+    pub fn deactivate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
+        self.stage_deactivate(vcpu_tid, core_id).map(|_| ())
     }
 
     /// Cancel any pending activation grant for `vcpu_tid` on `core_id`.

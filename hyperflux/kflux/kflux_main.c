@@ -79,6 +79,30 @@ static bool try_mark_task_unparked(struct task_struct *tsk) {
 }
 
 /*
+ * kflux_task_parked_in_waiter - is @tsk asleep inside the kFlux waiter?
+ *
+ * Returns true only when the task owns PF_KFLUX_PARKED *and* is not runnable,
+ * i.e. it is blocked in KFLUX_IOC_START/KFLUX_IOC_PARK waiting for an exact
+ * grant. A task that owns the marker but is momentarily runnable (the signal
+ * re-sleep window in kflux_park(), or a wake that has not been consumed yet)
+ * is deliberately reported as not parked: callers must stay conservative
+ * while ownership of the waiter is still being resolved.
+ *
+ * The caller must keep @tsk alive (RCU read lock or a task reference).
+ */
+static bool kflux_task_parked_in_waiter(struct task_struct *tsk) {
+  unsigned long flags;
+  bool parked;
+
+  raw_spin_lock_irqsave(&tsk->pi_lock, flags);
+  parked = (READ_ONCE(tsk->flags) & PF_KFLUX_PARKED) != 0 && !tsk->on_cpu &&
+           tsk->__state != TASK_WAKING && !task_is_running(tsk);
+  raw_spin_unlock_irqrestore(&tsk->pi_lock, flags);
+
+  return parked;
+}
+
+/*
  * Per-CPU state tracking.
  *
  * Per-CPU ownership rules:
@@ -507,8 +531,21 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
    * When the vCPU thread is in KVM_RUN, a signal causes it
    * to exit with EINTR, giving the VMM a chance to check
    * for park/deactivation commands.
+   *
+   * Skip the signal when the target is already parked inside kFlux. Such a
+   * task is not in KVM_RUN, so there is no guest entry to break out of. The
+   * signal would only wake the waiter, which then re-checks its ownership
+   * marker and sleeps again in an uninterruptible state, and before the
+   * waiter contract was tightened it could strand an accepted pending grant
+   * outright. Caladan's ksched applies the same rule in
+   * ksched_deliver_signal(): "if core is already idle, don't bother
+   * delivering signals".
+   *
+   * The affinity reset above is unconditional: DEACTIVATE must release the
+   * core whether or not the target is parked.
    */
-  send_sig(SIGUSR1, t, 0);
+  if (!kflux_task_parked_in_waiter(t))
+    send_sig(SIGUSR1, t, 0);
   rcu_read_unlock();
 
   /* Clean up the local task reference if it matches */
@@ -560,7 +597,6 @@ static int kflux_abort_park(pid_t tid) {
 
 static int kflux_is_parked(pid_t tid) {
   struct task_struct *t;
-  unsigned long flags;
   bool is_parked;
 
   if (tid <= 0)
@@ -573,10 +609,7 @@ static int kflux_is_parked(pid_t tid) {
     return -ESRCH;
   }
 
-  raw_spin_lock_irqsave(&t->pi_lock, flags);
-  is_parked = (READ_ONCE(t->flags) & PF_KFLUX_PARKED) != 0 &&
-              !t->on_cpu && t->__state != TASK_WAKING && !task_is_running(t);
-  raw_spin_unlock_irqrestore(&t->pi_lock, flags);
+  is_parked = kflux_task_parked_in_waiter(t);
   rcu_read_unlock();
   return is_parked ? 1 : 0;
 }
