@@ -926,21 +926,103 @@ static void __exit kflux_cpuidle_unhijack(void) {
 }
 
 /*
- * kflux_send_ipi_batch - Send IPIs to a batch of cores
+ * kflux_deliver_signal - deliver a staged signal to this core's occupant
  *
- * Sends IPIs to cores specified by a bitmask. Useful for triggering VMExits on
- * multiple vCPUs simultaneously (e.g., for broadcast preemption).
+ * Runs on the target core with the local per-CPU state, so "who owns this
+ * core" is read directly instead of being sampled from another CPU. Caller
+ * must have established that the staged request is still current.
+ *
+ * p->running_task holds a get_task_struct() reference for as long as the slot
+ * owns the task, so the task cannot disappear underneath us.
  */
+static void kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
+  struct task_struct *t = p->running_task;
+
+  /*
+   * The core has no occupant. Either it was never granted a task or the task
+   * released it in kflux_park()/kflux_cleanup_core() before this IPI landed.
+   * There is no guest entry to break out of, so drop the request. This is
+   * the guard that makes signalling a parked waiter structurally impossible:
+   * a task that reaches the waiter clears itself from running_task first.
+   */
+  if (!t)
+    return;
+
+  if (unlikely(signum == 0 || signum >= _NSIG))
+    return;
+
+  /*
+   * Defence in depth. The invariant above already implies a tracked occupant
+   * is not parked, because every path that installs running_task consumes
+   * PF_KFLUX_PARKED first. Re-check anyway so the guarantee is structural
+   * rather than argued. pi_lock is only ever taken with IRQs disabled, and
+   * this handler runs from an IPI with IRQs disabled, so it cannot deadlock
+   * against a holder on this CPU.
+   */
+  if (unlikely(kflux_task_parked_in_waiter(t)))
+    return;
+
+  send_sig(signum, t, 0);
+}
+
 /*
  * kflux_ipi_handler - IPI handler invoked on target cores
  *
- * Intentionally empty: the IPI itself is the signal. When a vCPU thread is in
- * KVM_RUN, the interrupt causes a VMExit.
+ * The IPI itself still forces a VMExit on a core running in guest mode. On top
+ * of that it drains a core-addressed signal request staged by Fluxion.
+ *
+ * A request carries the command generation it was stamped with. Delivering it
+ * only when the core has processed exactly that generation makes a later
+ * dispatch cancel an earlier signal: userspace decided to interrupt a specific
+ * occupant, and if the core has moved on, that decision no longer describes
+ * reality. Caladan's ksched_ipi() applies the same generation gate.
+ *
+ * The request is consumed whether or not it was delivered. An interrupt is a
+ * point-in-time statement about the core's occupant, so a request that no
+ * longer matches is discarded rather than left armed to fire from an unrelated
+ * IPI later. Fluxion re-stages if it still wants the interrupt.
  */
 static void kflux_ipi_handler(void *unused) {
-  /* IPI delivery is sufficient — no action needed on the target core */
+  struct kflux_percpu *p;
+  struct kflux_shm_core *s;
+  unsigned int sig;
+  int cpu;
+
+  cpu = get_cpu();
+  if (unlikely(!kflux_shm || cpu >= KFLUX_MAX_CORES)) {
+    put_cpu();
+    return;
+  }
+
+  p = this_cpu_ptr(&kp);
+  s = &kflux_shm[cpu];
+
+  sig = smp_load_acquire(&s->sig);
+  if (sig != 0) {
+    if (likely(sig == p->last_gen))
+      kflux_deliver_signal(p, READ_ONCE(s->signum));
+
+    /*
+     * Consume with a compare-exchange rather than a blind store. Fluxion can
+     * arm a fresh request from another CPU between the load above and here;
+     * clearing unconditionally would drop it on the floor and lose a VMExit
+     * nudge. On failure the new request stays armed for the IPI that
+     * accompanied it. IPI handlers on this CPU are serialised, so that IPI
+     * cannot have already run.
+     */
+    cmpxchg(&s->sig, sig, 0);
+  }
+
+  put_cpu();
 }
 
+/*
+ * kflux_send_ipi_batch - Send IPIs to a batch of cores
+ *
+ * Sends IPIs to cores specified by a bitmask. Useful for triggering VMExits on
+ * multiple vCPUs simultaneously (e.g., for broadcast preemption), and for
+ * draining each core's staged signal request via kflux_ipi_handler().
+ */
 static int kflux_send_ipi_batch(struct kflux_intr_req __user *ureq) {
   struct kflux_intr_req req;
   struct cpumask *mask;

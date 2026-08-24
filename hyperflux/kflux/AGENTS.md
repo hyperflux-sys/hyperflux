@@ -32,7 +32,7 @@ Userspace (Fluxion)                    Kernel (kFlux)
 Defines the user-kernel ABI:
 
 - **Character device**: major 281, minor 0
-- **API version**: 3
+- **API version**: 5
 
 **Shared memory structure** (`struct kflux_shm_core`, 64-byte aligned):
 
@@ -47,6 +47,10 @@ Defines the user-kernel ABI:
 | `status`     | Kernel → User | Result: `OK`(0), `BUSY`(1), `ERR_TID`(2), `ERR_CORE`(3), `ERR_PERM`(4), `PENDING_WAITER`(5), `CANCELLED`(6) |
 | `complete_gen` | Kernel → User | Last generation whose activation grant fully completed |
 | `pending_tid` | Kernel → User | TID for an accepted pending grant, or 0 |
+| `parked_tid` | Kernel → User | TID occupying this waiter hash bucket, or 0 |
+| `parked_epoch` | Kernel → User | Incremented on `parked_tid` transitions |
+| `sig`        | User → Kernel | Generation an interrupt request was stamped with, or 0 when none is armed. Cleared by kFlux |
+| `signum`     | User → Kernel | Signal to deliver to the core's occupant (e.g. `SIGUSR1`) |
 
 **IOCTL commands:**
 
@@ -54,7 +58,7 @@ Defines the user-kernel ABI:
 | ------------------ | ---- | ------------------------------------------ |
 | `KFLUX_IOC_START`  | 1    | Attach calling thread and wait for its first core grant |
 | `KFLUX_IOC_PARK`   | 2    | Steady-state park/wait path after Yield/ParkAck |
-| `KFLUX_IOC_INTR`   | 3    | Send batched IPIs to cores (bitmask)       |
+| `KFLUX_IOC_INTR`   | 3    | Send batched IPIs to cores (bitmask); also drains each core's staged signal request |
 | `KFLUX_IOC_GET_API_VER` | 4 | Get API version                          |
 | `KFLUX_IOC_GETTID` | 5    | Get calling thread's TID                   |
 | `KFLUX_IOC_ABORT_PARK` | 6 | Wake a parked thread without granting a core |
@@ -83,6 +87,22 @@ Core functions:
 - **`kflux_poll_shm()`**: IOCTL-driven fallback path for non-idle cores.
 - **`kflux_cpuidle_hijack()`**: Replaces `cpuidle_driver.states[0].enter` with `kflux_idle`, forces `state_count=1`.
 - **`kflux_send_ipi_batch()`**: Sends IPIs to cores specified by bitmask (like Caladan's `KSCHED_IOC_INTR`).
+- **Core-addressed interrupts**: `kflux_ipi_handler()` runs on the target core
+  and delivers `signum` to that core's tracked occupant, replacing a userspace
+  `tgkill` at a remembered tid. Three properties follow from evaluating the
+  decision on the core itself rather than from a sample taken elsewhere:
+  - The request carries the generation it was staged against, so a newer
+    dispatch cancels an older signal.
+  - Delivery is skipped when the core has no occupant. A thread that reaches
+    the waiter clears `running_task` before sleeping, which makes signalling a
+    parked waiter structurally impossible.
+  - Delivery targets `p->running_task`, the kernel's own record of the
+    occupant, never a tid userspace cached.
+
+  The handler consumes the request whether or not it delivered. An interrupt
+  is a point-in-time statement about the core's occupant, so a request that no
+  longer matches is discarded rather than left armed to fire from an unrelated
+  IPI later. This mirrors Caladan's `ksched_ipi()`.
 - **`kflux_mmap()`**: Maps shared memory to userspace (cacheable mapping, not uncached — ordering via generation counter).
 - **`kflux_abort_park()`**: Teardown-only wake path for parked vCPU threads. Clears the parked marker and wakes the task without staging a normal `ACTIVATE`.
 
