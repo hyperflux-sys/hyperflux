@@ -2932,17 +2932,18 @@ fn test_live_kflux_forced_park_requested_outside_kvm_run_reaches_park_ack() {
     };
 
     let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x20_00000,
         ..VmConfig::default()
     };
-    let mut vm = boot_and_admit_single_vm(
+    let vm = boot_and_admit_single_vm(
         0,
         config,
         VmPriorityClass::LatencyCritical,
         &binary,
-        Some(context.kflux.clone()),
+        Some(kflux.clone()),
         cores.clone(),
         &[(0, cores[0])],
     );
@@ -2955,40 +2956,40 @@ fn test_live_kflux_forced_park_requested_outside_kvm_run_reaches_park_ack() {
     );
 
     let gate = PreKvmRunGateGuard::enable();
-    let signal_result = unsafe {
-        libc::syscall(
-            libc::SYS_tgkill,
-            libc::getpid(),
-            vm.vcpu_tids[0],
-            libc::SIGUSR1,
-        )
-    };
-    assert_eq!(signal_result, 0, "failed to force a harmless KVM exit");
+    kflux
+        .interrupt_core_occupant(cores[0])
+        .expect("failed to force a harmless KVM exit through kFlux");
     assert!(
         ManagedVm::test_wait_for_pre_kvm_run_gate_entry(Duration::from_secs(2)),
         "vCPU host thread did not stop at the pre-KVM_RUN gate"
     );
 
-    vm.request_forced_park(0)
-        .expect("request forced park while host thread is outside KVM_RUN");
-    let pending = vm.info().forced_preemption[0];
+    let mut dataplane = test_dataplane_with_optional_kflux(cores, vec![vm], Some(kflux));
+    let response = dataplane.cmd_park(0, 0);
+    assert!(
+        response.success,
+        "request forced park while host thread is outside KVM_RUN: {:?}",
+        response.message
+    );
+    let pending = dataplane.vms[0].info().forced_preemption[0];
     assert_eq!(pending.requests, 1);
     assert_eq!(pending.pending_observations, 0);
     drop(gate);
 
     assert!(
-        vm.control
+        dataplane.vms[0]
+            .control
             .bounded_wait_park_ack(0, Duration::from_millis(250)),
         "forced park requested outside KVM_RUN did not reach ParkAck"
     );
-    let delivered = vm.info().forced_preemption[0];
+    let delivered = dataplane.vms[0].info().forced_preemption[0];
     assert!(delivered.pending_observations >= 1);
     assert!(
         delivered.injected_interrupts >= 1 || delivered.interrupt_window_requests >= 1,
         "owner thread did not deliver or request a window for the forced interrupt: {delivered:?}"
     );
-    assert_eq!(vm.control.vcpu_state(0), VcpuState::Parked);
-    vm.wait_shutdown();
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
+    dataplane.vms[0].wait_shutdown();
 }
 
 #[test]

@@ -13,7 +13,9 @@ use hyperflux_common::{
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
     packet_default_lane_count, packet_progress_owner_for_logical_lane,
 };
-use hyperflux_vmm::control::{BackendGrantCompletion, LifecycleOp, TransitionError, VcpuState};
+use hyperflux_vmm::control::{
+    BackendGrantCompletion, LifecycleOp, SupersedeParkResult, TransitionError, VcpuState,
+};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{
     KFLUX_STATUS_BUSY, KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxCoreSnapshot,
@@ -4663,35 +4665,51 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cmd_park(&mut self, vm_id: VmId, vcpu_id: usize) -> ApiResponse {
-        let vm = match self.vms.iter_mut().find(|vm| vm.id == vm_id) {
-            Some(vm) => vm,
+        let vm_idx = match self.vms.iter().position(|vm| vm.id == vm_id) {
+            Some(vm_idx) => vm_idx,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
 
-        if vm.status == VmStatus::Faulted {
+        if self.vms[vm_idx].status == VmStatus::Faulted {
             return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
         }
 
-        if !vm.is_running() {
+        if !self.vms[vm_idx].is_running() {
             return ApiResponse::error(format!("VM {vm_id} is not running"));
         }
 
         // Bounds check
-        if vcpu_id >= vm.config.num_vcpus {
+        if vcpu_id >= self.vms[vm_idx].config.num_vcpus {
             return ApiResponse::error(format!(
                 "vCPU {vcpu_id} does not exist (VM has {} vCPUs)",
-                vm.config.num_vcpus
+                self.vms[vm_idx].config.num_vcpus
             ));
         }
 
-        // IMPORTANT: We must use the shared ControlPlane (vm.control), not
-        // vm.vm.control — the latter was replaced with an empty placeholder
-        // during boot when we extracted it for shared access.
-        match vm.request_forced_park(vcpu_id) {
-            Ok(()) => ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}")),
+        let core_id = self.vms[vm_idx].control.core_assignment(vcpu_id);
+        let request = if self.kflux.is_some() {
+            self.vms[vm_idx].publish_forced_park(vcpu_id)
+        } else {
+            self.vms[vm_idx].request_forced_park(vcpu_id)
+        };
+        match request {
+            Ok(()) => {
+                if self.kflux.is_some()
+                    && !core_id.is_some_and(|core_id| {
+                        self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
+                    })
+                {
+                    self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+                    let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+                    return ApiResponse::error(format!(
+                        "Cannot notify the kFlux core for VM {vm_id} vCPU {vcpu_id}"
+                    ));
+                }
+                ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}"))
+            }
             Err(e) => ApiResponse::error(format!(
                 "Cannot park VM {vm_id} vCPU {vcpu_id} from {:?}: {e:?}",
-                vm.control.vcpu_state(vcpu_id)
+                self.vms[vm_idx].control.vcpu_state(vcpu_id)
             )),
         }
     }
@@ -4732,10 +4750,24 @@ impl Dataplane {
         };
 
         let started_tsc = host_tsc_now_fence();
-        if let Err(e) = self.vms[vm_idx].request_forced_park(vcpu_id) {
+        let park_request = if self.kflux.is_some() {
+            self.vms[vm_idx].publish_forced_park(vcpu_id)
+        } else {
+            self.vms[vm_idx].request_forced_park(vcpu_id)
+        };
+        if let Err(e) = park_request {
             return ApiResponse::error(format!(
                 "Cannot deschedule VM {vm_id} vCPU {vcpu_id} from {:?}: {e:?}",
                 self.vms[vm_idx].control.vcpu_state(vcpu_id)
+            ));
+        }
+        if let Some(core_id) = kflux_release_core
+            && !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
+        {
+            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+            let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+            return ApiResponse::error(format!(
+                "Cannot notify the kFlux core while descheduling VM {vm_id} vCPU {vcpu_id}"
             ));
         }
 
@@ -5246,7 +5278,24 @@ impl Dataplane {
         requested_generation: Option<u64>,
         host_now_tsc: u64,
     ) {
-        if self.vms[vm_idx].request_forced_preempt(vcpu_id) {
+        let requested = if self.kflux.is_some() {
+            self.vms[vm_idx].queue_forced_preempt(vcpu_id)
+        } else {
+            self.vms[vm_idx].request_forced_preempt(vcpu_id)
+        };
+        if requested {
+            if self.kflux.is_some() {
+                let delivered = self.vms[vm_idx]
+                    .control
+                    .core_assignment(vcpu_id)
+                    .is_some_and(|core_id| {
+                        self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
+                    });
+                if !delivered {
+                    self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+                    return;
+                }
+            }
             self.runtime_timeshare_work_since_tsc
                 .insert(key, host_now_tsc);
             self.runtime_timeshare_preempt_last_tsc
@@ -7557,8 +7606,22 @@ impl Dataplane {
         core_id: usize,
     ) -> bool {
         for attempt in 0..DONOR_YIELDED_PARK_RETRY_ATTEMPTS {
-            match self.vms[vm_idx].request_forced_park(vcpu_id) {
-                Ok(()) => return true,
+            let request = if self.kflux.is_some() {
+                self.vms[vm_idx].publish_forced_park(vcpu_id)
+            } else {
+                self.vms[vm_idx].request_forced_park(vcpu_id)
+            };
+            match request {
+                Ok(()) => {
+                    if self.kflux.is_some()
+                        && !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
+                    {
+                        self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+                        let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+                        return false;
+                    }
+                    return true;
+                }
                 Err(TransitionError::IllegalTransition {
                     from,
                     op: LifecycleOp::RequestPark,
@@ -7581,10 +7644,20 @@ impl Dataplane {
                 }) if self.vms[vm_idx].control.check_command(vcpu_id)
                     == ControlCommand::Activate =>
                 {
-                    if self.vms[vm_idx]
-                        .request_forced_park_superseding_activate(vcpu_id)
-                        .is_ok()
-                    {
+                    let supersede = if self.kflux.is_some() {
+                        self.vms[vm_idx].publish_forced_park_superseding_activate(vcpu_id)
+                    } else {
+                        self.vms[vm_idx].request_forced_park_superseding_activate(vcpu_id)
+                    };
+                    if let Ok(result) = supersede {
+                        if result == SupersedeParkResult::ParkRequestArmed
+                            && self.kflux.is_some()
+                            && !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
+                        {
+                            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+                            let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+                            return false;
+                        }
                         debug!(
                             vm_id = self.vms[vm_idx].id,
                             vcpu_id,
@@ -7593,7 +7666,6 @@ impl Dataplane {
                         );
                         return true;
                     }
-                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
                     std::thread::yield_now();
                 }
                 Err(error) => {
@@ -7619,6 +7691,18 @@ impl Dataplane {
         false
     }
 
+    fn deliver_kflux_forced_preempt(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        #[cfg(feature = "cooperative-only")]
+        {
+            let _ = (vm_idx, vcpu_id, core_id);
+            true
+        }
+        #[cfg(not(feature = "cooperative-only"))]
+        {
+            self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id)
+        }
+    }
+
     fn request_kflux_donor_handoff(
         &mut self,
         vm_idx: usize,
@@ -7638,8 +7722,15 @@ impl Dataplane {
                 return Some(KfluxDonorHandoff::AlreadyQuiesced);
             }
 
-            match self.vms[vm_idx].request_forced_park(vcpu_id) {
-                Ok(()) => return Some(KfluxDonorHandoff::ParkAckRequired),
+            match self.vms[vm_idx].publish_forced_park(vcpu_id) {
+                Ok(()) => {
+                    if !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id) {
+                        self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+                        let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+                        return None;
+                    }
+                    return Some(KfluxDonorHandoff::ParkAckRequired);
+                }
                 Err(TransitionError::IllegalTransition {
                     from,
                     op: LifecycleOp::RequestPark,
@@ -7659,10 +7750,16 @@ impl Dataplane {
                 }) if self.vms[vm_idx].control.check_command(vcpu_id)
                     == ControlCommand::Activate =>
                 {
-                    if self.vms[vm_idx]
-                        .request_forced_park_superseding_activate(vcpu_id)
-                        .is_ok()
+                    if let Ok(result) =
+                        self.vms[vm_idx].publish_forced_park_superseding_activate(vcpu_id)
                     {
+                        if result == SupersedeParkResult::ParkRequestArmed
+                            && !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
+                        {
+                            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+                            let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
+                            return None;
+                        }
                         debug!(
                             vm_id = self.vms[vm_idx].id,
                             vcpu_id,
@@ -7671,7 +7768,6 @@ impl Dataplane {
                         );
                         return Some(KfluxDonorHandoff::ParkAckRequired);
                     }
-                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
                     std::thread::yield_now();
                 }
                 Err(error) => {
@@ -8030,27 +8126,28 @@ impl Dataplane {
     /// parked, and the signal would then hit a kFlux waiter instead of a guest
     /// entry.
     ///
-    /// Without kFlux there is no in-kernel parking, so the direct signal
-    /// carries no such hazard and remains the fallback. It is also the
-    /// fallback if staging fails, which keeps this strictly no weaker than the
-    /// unconditional signal it replaces.
-    fn interrupt_vcpu_on_core(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {
+    /// Without kFlux there is no in-kernel parking, so the affinity backend
+    /// uses the direct signal. A selected kFlux backend fails closed instead
+    /// of silently changing its notification mechanism to `tgkill`.
+    fn interrupt_vcpu_on_core(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
         if let Some(kflux) = self.kflux.as_ref() {
             match kflux.interrupt_core_occupant(core_id) {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(error) => {
                     warn!(
                         vm_idx,
                         vcpu_id,
                         core_id,
                         %error,
-                        "core-addressed kFlux interrupt failed; falling back to a direct signal"
+                        "core-addressed kFlux interrupt failed"
                     );
+                    return false;
                 }
             }
         }
 
         self.interrupt_vcpu(vm_idx, vcpu_id);
+        true
     }
 
     fn interrupt_vcpu(&self, vm_idx: usize, vcpu_id: usize) {

@@ -91,8 +91,10 @@ Core functions:
   and delivers `signum` to that core's tracked occupant, replacing a userspace
   `tgkill` at a remembered tid. Three properties follow from evaluating the
   decision on the core itself rather than from a sample taken elsewhere:
-  - The request carries the generation it was staged against, so a newer
-    dispatch cancels an older signal.
+  - The request carries `last_gen`, the generation of the owner already
+    processed by the target core. Userspace may prepublish a replacement
+    activation without retargeting the interrupt; if that replacement is
+    processed before delivery, the generation mismatch drops the stale signal.
   - Delivery is skipped when the core has no occupant. A thread that reaches
     the waiter clears `running_task` before sleeping, which makes signalling a
     parked waiter structurally impossible.

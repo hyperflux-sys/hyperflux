@@ -376,11 +376,13 @@ impl KfluxHandle {
     /// `core_id`, to be delivered by the next [`Self::interrupt_cores`] IPI.
     ///
     /// This is the core-addressed alternative to sending `tgkill` at a
-    /// remembered tid. The request is stamped with the core's current command
-    /// generation, and kFlux delivers it from `core_id` itself, so both "is
-    /// this core still on that dispatch" and "does it still have an occupant"
-    /// are evaluated against local kernel state rather than a sample taken on
-    /// another CPU.
+    /// remembered tid. The request is stamped with the core's last processed
+    /// owner generation, and kFlux delivers it from `core_id` itself, so both
+    /// "is this core still on that dispatch" and "does it still have an
+    /// occupant" are evaluated against local kernel state rather than a sample
+    /// taken on another CPU. This remains correct when userspace has already
+    /// published a replacement activation: if ownership changes before the
+    /// IPI arrives, the generation mismatch drops the stale signal.
     ///
     /// A newer dispatch therefore cancels an older request, and a core whose
     /// occupant has already parked receives nothing. The request is consumed
@@ -403,7 +405,12 @@ impl KfluxHandle {
         shm.signum.store(signum, Ordering::Relaxed);
         // Release-store `sig` last so the kernel cannot observe an armed
         // request paired with a stale `signum`.
-        let generation = shm.generation.load(Ordering::Acquire);
+        let generation = shm.last_gen.load(Ordering::Acquire);
+        if generation == 0 {
+            return Err(Error::InvalidConfig(format!(
+                "core {core_id} has no processed kFlux owner generation"
+            )));
+        }
         shm.sig.store(generation, Ordering::Release);
         Ok(())
     }
@@ -802,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_core_interrupt_stamps_current_generation() {
+    fn test_stage_core_interrupt_stamps_processed_owner_generation() {
         let handle = test_handle_with_mmap();
         let core_id = 3;
 
@@ -812,25 +819,32 @@ mod tests {
         let command = handle
             .stage_activate(41, core_id)
             .expect("stage activate on the test slot");
+        let shm = handle.core_shm(core_id);
+        shm.last_gen.store(command.generation, Ordering::Release);
+        let pending = handle
+            .stage_activate(42, core_id)
+            .expect("prepublish a replacement owner");
         handle
             .stage_core_interrupt(core_id, libc::SIGUSR1 as u32)
             .expect("stage a core interrupt");
 
-        let shm = handle.core_shm(core_id);
         assert_eq!(
             shm.sig.load(Ordering::Acquire),
             command.generation,
-            "the request must carry the generation it was staged against"
+            "the request must carry the generation of the processed owner"
         );
         assert_eq!(shm.signum.load(Ordering::Acquire), libc::SIGUSR1 as u32);
+        assert_ne!(shm.sig.load(Ordering::Acquire), pending.generation);
+    }
 
-        // A later dispatch moves the generation on. The kernel compares the
-        // stamp against the generation it has processed, so this request can
-        // no longer match the new occupant.
-        let later = handle
-            .stage_activate(42, core_id)
-            .expect("stage a superseding activate");
-        assert_ne!(shm.sig.load(Ordering::Acquire), later.generation);
+    #[test]
+    fn test_stage_core_interrupt_rejects_core_without_processed_owner() {
+        let handle = test_handle_with_mmap();
+        assert!(
+            handle
+                .stage_core_interrupt(3, libc::SIGUSR1 as u32)
+                .is_err()
+        );
     }
 
     #[test]

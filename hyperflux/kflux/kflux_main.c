@@ -971,11 +971,11 @@ static void kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
  * The IPI itself still forces a VMExit on a core running in guest mode. On top
  * of that it drains a core-addressed signal request staged by Fluxion.
  *
- * A request carries the command generation it was stamped with. Delivering it
- * only when the core has processed exactly that generation makes a later
- * dispatch cancel an earlier signal: userspace decided to interrupt a specific
- * occupant, and if the core has moved on, that decision no longer describes
- * reality. Caladan's ksched_ipi() applies the same generation gate.
+ * A request carries the generation of the owner that the core had processed
+ * when userspace published the interrupt. Delivering it only while that
+ * generation remains current makes a later dispatch cancel the signal, even
+ * if userspace had already prepublished that later dispatch before requesting
+ * the interrupt. Caladan's ksched_ipi() applies the same generation gate.
  *
  * The request is consumed whether or not it was delivered. An interrupt is a
  * point-in-time statement about the core's occupant, so a request that no
