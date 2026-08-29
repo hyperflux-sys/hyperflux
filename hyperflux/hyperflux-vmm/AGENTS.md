@@ -86,7 +86,7 @@ Multi-VM core reallocation policy engine (Caladan-style).
 - `CoreAllocation`: hysteresis tracking record with timestamp
 
 ### KfluxHandle (kflux.rs)
-Safe Rust bindings to the kFlux kernel module. Provides `start()` for bootstrap attach, generation-tagged `stage_activate()`, `grant_state()`, `cancel_pending_activate()`, compatibility `activate()`, `deactivate()`, `abort_park()`, typed `park()` results, and `spin_wait_complete()` via shared memory and IOCTLs. See `kflux/AGENTS.md` for shared memory layout and safety rules.
+Safe Rust bindings to the kFlux kernel module. Provides `start()` for bootstrap attach, generation-tagged `stage_activate()`, `grant_state()`, `cancel_pending_activate()`, compatibility `activate()`, `deactivate()`, `abort_park()`, typed `park()` results, and `spin_wait_complete()` via shared memory and IOCTLs. `interrupt_core_occupant()` uses the signal-only, generation-checked core endpoint and does not consume staged compatibility requests. See `kflux/AGENTS.md` for shared memory layout and safety rules.
 
 **Safety**: `KfluxShmCore` layout must exactly match `struct kflux_shm_core` in `kflux.h`.
 

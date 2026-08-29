@@ -26,7 +26,7 @@ const KFLUX_DEVICE: &str = "/dev/kflux";
 const KFLUX_MAGIC: u32 = 0xF1;
 
 /// Expected API version of the loaded kFlux module.
-pub const KFLUX_API_VERSION: i32 = 5;
+pub const KFLUX_API_VERSION: i32 = 6;
 
 /// Maximum cores supported (must match KFLUX_MAX_CORES in kflux.h)
 const KFLUX_MAX_CORES: usize = 256;
@@ -67,6 +67,10 @@ const KFLUX_IOC_GET_API_VER: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 
 const KFLUX_IOC_GETTID: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 5;
 const KFLUX_IOC_ABORT_PARK: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 6;
 const KFLUX_IOC_IS_PARKED: libc::c_ulong = ((KFLUX_MAGIC as libc::c_ulong) << 8) | 7;
+const KFLUX_IOC_SIGNAL_CORE: libc::c_ulong = (1 << 30)
+    | (std::mem::size_of::<KfluxCoreSignalReq>() as libc::c_ulong) << 16
+    | (KFLUX_MAGIC as libc::c_ulong) << 8
+    | 8;
 
 /// Shared memory entry for a single core slot.
 /// Must match struct kflux_shm_core in kflux.h exactly.
@@ -148,6 +152,14 @@ pub enum KfluxParkResult {
 struct KfluxIntrReq {
     len: u64,
     mask: *const libc::c_void,
+}
+
+#[repr(C)]
+struct KfluxCoreSignalReq {
+    core_id: u32,
+    processed_generation: u32,
+    signal_number: u32,
+    reserved: u32,
 }
 
 /// Handle to the kFlux kernel module.
@@ -415,13 +427,43 @@ impl KfluxHandle {
         Ok(())
     }
 
-    /// Interrupt the current occupant of `core_id` with `SIGUSR1`.
+    /// Interrupt the exact processed occupant of `core_id` with `SIGUSR1`.
     ///
-    /// Convenience wrapper over [`Self::stage_core_interrupt`] followed by
-    /// [`Self::interrupt_cores`]. See those for the delivery rules.
+    /// This signal-only ioctl is distinct from the generic batched IPI and its
+    /// staged compatibility request. It returns an exact delivery result and
+    /// does not consume unrelated shared-memory state.
     pub fn interrupt_core_occupant(&self, core_id: usize) -> Result<()> {
-        self.stage_core_interrupt(core_id, libc::SIGUSR1 as u32)?;
-        self.interrupt_cores(&[core_id])
+        if core_id >= KFLUX_MAX_CORES {
+            return Err(Error::InvalidConfig(format!(
+                "core_id {} exceeds maximum {}",
+                core_id,
+                KFLUX_MAX_CORES - 1
+            )));
+        }
+
+        let processed_generation = self.core_shm(core_id).last_gen.load(Ordering::Acquire);
+        if processed_generation == 0 {
+            return Err(Error::InvalidConfig(format!(
+                "core {core_id} has no processed kFlux owner generation"
+            )));
+        }
+        let request = KfluxCoreSignalReq {
+            core_id: core_id as u32,
+            processed_generation,
+            signal_number: libc::SIGUSR1 as u32,
+            reserved: 0,
+        };
+        let ret = unsafe {
+            libc::ioctl(
+                self.dev_file.as_raw_fd(),
+                KFLUX_IOC_SIGNAL_CORE,
+                (&request as *const KfluxCoreSignalReq) as libc::c_ulong,
+            )
+        };
+        if ret < 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// Interrupt managed cores so the kFlux idle handler rechecks shared memory.
@@ -796,6 +838,7 @@ mod tests {
         assert_eq!(KFLUX_IOC_GET_API_VER, (0xF1 << 8) | 4);
         assert_eq!(KFLUX_IOC_ABORT_PARK, (0xF1 << 8) | 6);
         assert_eq!(KFLUX_IOC_IS_PARKED, (0xF1 << 8) | 7);
+        assert_eq!(KFLUX_IOC_SIGNAL_CORE, 0x4010_f108);
     }
 
     #[test]
@@ -859,7 +902,7 @@ mod tests {
 
     #[test]
     fn test_api_version_constant() {
-        assert_eq!(KFLUX_API_VERSION, 5);
+        assert_eq!(KFLUX_API_VERSION, 6);
     }
 
     #[test]

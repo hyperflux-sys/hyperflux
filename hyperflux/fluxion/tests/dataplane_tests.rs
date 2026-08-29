@@ -2155,14 +2155,10 @@ fn test_live_kflux_core_interrupt_skips_parked_occupant() {
 
     kflux
         .interrupt_core_occupant(core)
-        .expect("stage and send a core-addressed interrupt");
+        .expect("send a signal-only core-addressed interrupt");
 
-    // The handler must consume the request even though it delivered nothing.
-    assert!(
-        wait_until(Duration::from_secs(2), || kflux.snapshot(core).sig == 0),
-        "kFlux never consumed the staged interrupt: {:?}",
-        kflux.snapshot(core)
-    );
+    // The exact signal endpoint does not arm the compatibility request slot.
+    assert_eq!(kflux.snapshot(core).sig, 0);
 
     let settle = Instant::now() + Duration::from_millis(250);
     while Instant::now() < settle {
@@ -2283,7 +2279,7 @@ fn test_live_kflux_core_interrupt_is_cancelled_by_a_newer_dispatch() {
         wait_until(Duration::from_secs(3), || {
             kflux
                 .interrupt_core_occupant(core)
-                .expect("stage and send a current core-addressed interrupt");
+                .expect("send a current signal-only core-addressed interrupt");
             waiter.interrupts() > before
         }),
         "a current core-addressed interrupt never reached the running occupant"
