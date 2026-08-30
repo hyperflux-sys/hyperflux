@@ -1963,6 +1963,7 @@ fn test_live_kflux_signal_woken_waiter_can_receive_exact_grant() {
 #[derive(Debug, Clone, Copy)]
 enum InterruptWaiterCommand {
     Park,
+    Busy,
     Serve,
     Stop,
 }
@@ -1977,11 +1978,12 @@ enum InterruptWaiterEvent {
 
 struct InterruptWaiter {
     tid: i32,
+    kflux: Arc<KfluxHandle>,
     interrupts: Arc<AtomicU32>,
     serve_stop: Arc<AtomicBool>,
     command_tx: mpsc::Sender<InterruptWaiterCommand>,
     event_rx: mpsc::Receiver<InterruptWaiterEvent>,
-    handle: std::thread::JoinHandle<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl InterruptWaiter {
@@ -1992,6 +1994,7 @@ impl InterruptWaiter {
         let (command_tx, command_rx) = mpsc::channel();
 
         let handle = {
+            let kflux = kflux.clone();
             let interrupts = interrupts.clone();
             let serve_stop = serve_stop.clone();
             std::thread::spawn(move || {
@@ -2011,6 +2014,18 @@ impl InterruptWaiter {
                             event_tx
                                 .send(InterruptWaiterEvent::Woke(result))
                                 .expect("publish raw waiter wake result");
+                        }
+                        InterruptWaiterCommand::Busy => {
+                            serve_stop.store(false, Ordering::Release);
+                            event_tx
+                                .send(InterruptWaiterEvent::Serving)
+                                .expect("publish busy serving");
+                            while !serve_stop.load(Ordering::Acquire) {
+                                std::hint::spin_loop();
+                            }
+                            event_tx
+                                .send(InterruptWaiterEvent::Served)
+                                .expect("publish busy served");
                         }
                         InterruptWaiterCommand::Serve => {
                             serve_stop.store(false, Ordering::Release);
@@ -2054,11 +2069,12 @@ impl InterruptWaiter {
 
         Self {
             tid,
+            kflux,
             interrupts,
             serve_stop,
             command_tx,
             event_rx,
-            handle,
+            handle: Some(handle),
         }
     }
 
@@ -2078,6 +2094,14 @@ impl InterruptWaiter {
                 assert_eq!(granted, core as i32, "{context}: wrong core granted")
             }
             event => panic!("{context}: unexpected event {event:?}"),
+        }
+    }
+
+    fn busy(&self) {
+        self.send(InterruptWaiterCommand::Busy);
+        match self.expect_event("raw waiter did not enter its busy loop") {
+            InterruptWaiterEvent::Serving => {}
+            event => panic!("unexpected event waiting for busy loop: {event:?}"),
         }
     }
 
@@ -2101,10 +2125,26 @@ impl InterruptWaiter {
         self.interrupts.load(Ordering::Acquire)
     }
 
-    fn shutdown(self) {
+    fn shutdown(mut self) {
+        self.finish(true);
+    }
+
+    fn finish(&mut self, strict: bool) {
         self.serve_stop.store(true, Ordering::Release);
-        self.send(InterruptWaiterCommand::Stop);
-        self.handle.join().expect("join raw kFlux waiter");
+        let _ = self.kflux.abort_park(self.tid);
+        let _ = self.command_tx.send(InterruptWaiterCommand::Stop);
+        if let Some(handle) = self.handle.take() {
+            let joined = handle.join();
+            if strict {
+                joined.expect("join raw kFlux waiter");
+            }
+        }
+    }
+}
+
+impl Drop for InterruptWaiter {
+    fn drop(&mut self) {
+        self.finish(false);
     }
 }
 
@@ -2153,16 +2193,20 @@ fn test_live_kflux_core_interrupt_skips_parked_occupant() {
         "waiter should be in an interruptible sleep before the interrupt"
     );
 
-    kflux
-        .interrupt_core_occupant(core)
-        .expect("stage and send a core-addressed interrupt");
-
-    // The handler must consume the request even though it delivered nothing.
+    let error = kflux
+        .interrupt_core_occupant(core, waiter.tid)
+        .expect_err("parked waiter must not remain an exact core owner");
     assert!(
-        wait_until(Duration::from_secs(2), || kflux.snapshot(core).sig == 0),
-        "kFlux never consumed the staged interrupt: {:?}",
-        kflux.snapshot(core)
+        matches!(
+            error,
+            hyperflux_vmm::Error::Io(ref io_error)
+                if io_error.raw_os_error() == Some(libc::ESTALE)
+        ),
+        "parked waiter rejection returned {error:?}"
     );
+
+    // The exact signal endpoint does not arm the compatibility request slot.
+    assert_eq!(kflux.snapshot(core).sig, 0);
 
     let settle = Instant::now() + Duration::from_millis(250);
     while Instant::now() < settle {
@@ -2192,6 +2236,134 @@ fn test_live_kflux_core_interrupt_skips_parked_occupant() {
         event => panic!("unexpected abort event: {event:?}"),
     }
     waiter.shutdown();
+}
+
+#[test]
+fn test_live_kflux_owner_interrupt_does_not_dispatch_prepublished_recipient() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let core = context.cores[0];
+    let kflux = context.kflux.clone();
+    let donor = InterruptWaiter::spawn(kflux.clone());
+    let recipient = InterruptWaiter::spawn(kflux.clone());
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.tid_waiter_ready(donor.tid) && kflux.tid_waiter_ready(recipient.tid)
+        }),
+        "raw kFlux waiters never published readiness"
+    );
+    let donor_grant = kflux
+        .stage_activate(donor.tid, core)
+        .expect("grant the donor");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the donor grant");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(donor_grant) == KfluxGrantState::Complete
+        }),
+        "donor grant did not complete: {:?}",
+        kflux.snapshot(core)
+    );
+    donor.expect_grant(core, "donor did not receive its grant");
+    donor.busy();
+
+    let donor_owner = kflux
+        .capture_core_owner(core, donor.tid)
+        .expect("capture donor before publishing recipient");
+    let recipient_grant = kflux
+        .stage_activate(recipient.tid, core)
+        .expect("prepublish recipient grant");
+    kflux
+        .interrupt_core_owner(donor_owner)
+        .expect("signal exact processed donor owner");
+
+    assert_eq!(
+        kflux.grant_state(recipient_grant),
+        KfluxGrantState::Pending,
+        "signal-only interrupt dispatched the prepublished recipient"
+    );
+    assert!(matches!(
+        recipient.event_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    donor.stop_serving();
+    donor.send(InterruptWaiterCommand::Park);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.grant_state(recipient_grant) == KfluxGrantState::Complete
+        }),
+        "recipient grant did not complete at the donor park boundary: {:?}",
+        kflux.snapshot(core)
+    );
+    recipient.expect_grant(core, "recipient did not receive prepublished grant");
+
+    recipient.serve();
+    let recipient_interrupts_before = recipient.interrupts();
+    let error = kflux
+        .interrupt_core_owner(donor_owner)
+        .expect_err("stale donor token must not signal the recipient");
+    assert!(
+        matches!(
+            error,
+            hyperflux_vmm::Error::Io(ref io_error)
+                if io_error.raw_os_error() == Some(libc::ESTALE)
+        ),
+        "stale donor token returned {error:?}"
+    );
+    let error = kflux
+        .interrupt_core_occupant(core, donor.tid)
+        .expect_err("current generation with the donor TID must be stale");
+    assert!(
+        matches!(
+            error,
+            hyperflux_vmm::Error::Io(ref io_error)
+                if io_error.raw_os_error() == Some(libc::ESTALE)
+        ),
+        "current generation with the wrong TID returned {error:?}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        recipient.interrupts(),
+        recipient_interrupts_before,
+        "a rejected donor identity signalled the current recipient"
+    );
+    recipient.stop_serving();
+
+    assert!(wait_until_tid_parked(
+        &kflux,
+        donor.tid,
+        Duration::from_secs(2)
+    ));
+    assert!(kflux.abort_park(donor.tid).expect("abort donor waiter"));
+    assert!(matches!(
+        donor.expect_event("donor did not return after abort"),
+        InterruptWaiterEvent::Woke(KfluxParkResult::ShutdownAbort)
+    ));
+
+    recipient.send(InterruptWaiterCommand::Park);
+    assert!(wait_until_tid_parked(
+        &kflux,
+        recipient.tid,
+        Duration::from_secs(2)
+    ));
+    assert!(
+        kflux
+            .abort_park(recipient.tid)
+            .expect("abort recipient waiter")
+    );
+    assert!(matches!(
+        recipient.expect_event("recipient did not return after abort"),
+        InterruptWaiterEvent::Woke(KfluxParkResult::ShutdownAbort)
+    ));
+
+    donor.shutdown();
+    recipient.shutdown();
 }
 
 #[test]
@@ -2282,8 +2454,8 @@ fn test_live_kflux_core_interrupt_is_cancelled_by_a_newer_dispatch() {
     assert!(
         wait_until(Duration::from_secs(3), || {
             kflux
-                .interrupt_core_occupant(core)
-                .expect("stage and send a current core-addressed interrupt");
+                .interrupt_core_occupant(core, waiter.tid)
+                .expect("send a current signal-only core-addressed interrupt");
             waiter.interrupts() > before
         }),
         "a current core-addressed interrupt never reached the running occupant"
@@ -2932,17 +3104,18 @@ fn test_live_kflux_forced_park_requested_outside_kvm_run_reaches_park_ack() {
     };
 
     let cores = context.cores.clone();
+    let kflux = context.kflux.clone();
     let config = VmConfig {
         num_vcpus: 1,
         memory_size: 0x20_00000,
         ..VmConfig::default()
     };
-    let mut vm = boot_and_admit_single_vm(
+    let vm = boot_and_admit_single_vm(
         0,
         config,
         VmPriorityClass::LatencyCritical,
         &binary,
-        Some(context.kflux.clone()),
+        Some(kflux.clone()),
         cores.clone(),
         &[(0, cores[0])],
     );
@@ -2955,40 +3128,40 @@ fn test_live_kflux_forced_park_requested_outside_kvm_run_reaches_park_ack() {
     );
 
     let gate = PreKvmRunGateGuard::enable();
-    let signal_result = unsafe {
-        libc::syscall(
-            libc::SYS_tgkill,
-            libc::getpid(),
-            vm.vcpu_tids[0],
-            libc::SIGUSR1,
-        )
-    };
-    assert_eq!(signal_result, 0, "failed to force a harmless KVM exit");
+    kflux
+        .interrupt_core_occupant(cores[0], vm.vcpu_tids[0])
+        .expect("failed to force a harmless KVM exit through kFlux");
     assert!(
         ManagedVm::test_wait_for_pre_kvm_run_gate_entry(Duration::from_secs(2)),
         "vCPU host thread did not stop at the pre-KVM_RUN gate"
     );
 
-    vm.request_forced_park(0)
-        .expect("request forced park while host thread is outside KVM_RUN");
-    let pending = vm.info().forced_preemption[0];
+    let mut dataplane = test_dataplane_with_optional_kflux(cores, vec![vm], Some(kflux));
+    let response = dataplane.cmd_park(0, 0);
+    assert!(
+        response.success,
+        "request forced park while host thread is outside KVM_RUN: {:?}",
+        response.message
+    );
+    let pending = dataplane.vms[0].info().forced_preemption[0];
     assert_eq!(pending.requests, 1);
     assert_eq!(pending.pending_observations, 0);
     drop(gate);
 
     assert!(
-        vm.control
+        dataplane.vms[0]
+            .control
             .bounded_wait_park_ack(0, Duration::from_millis(250)),
         "forced park requested outside KVM_RUN did not reach ParkAck"
     );
-    let delivered = vm.info().forced_preemption[0];
+    let delivered = dataplane.vms[0].info().forced_preemption[0];
     assert!(delivered.pending_observations >= 1);
     assert!(
         delivered.injected_interrupts >= 1 || delivered.interrupt_window_requests >= 1,
         "owner thread did not deliver or request a window for the forced interrupt: {delivered:?}"
     );
-    assert_eq!(vm.control.vcpu_state(0), VcpuState::Parked);
-    vm.wait_shutdown();
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
+    dataplane.vms[0].wait_shutdown();
 }
 
 #[test]
@@ -3693,6 +3866,107 @@ fn test_actuate_kflux_uses_yielded_donor_as_handoff_boundary() {
         *kflux_activations.lock().unwrap(),
         vec![(202, 1)],
         "yielded donor rollback/self-reactivation should not be used on the success path"
+    );
+}
+
+#[test]
+fn test_actuate_kflux_rejects_stale_owner_while_donor_is_not_quiescent() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
+
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.park_wait_result = Some(true);
+    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
+    let observed_activations = Arc::clone(&kflux_activations);
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
+        observed_activations.lock().unwrap().push((tid, core));
+        true
+    }));
+    let interrupt_tids = Arc::new(Mutex::new(Vec::new()));
+    let observed_tids = Arc::clone(&interrupt_tids);
+    dataplane.test_hooks.kflux_owner_interrupt = Some(Arc::new(move |core, tid, _| {
+        assert_eq!(core, 1);
+        let mut tids = observed_tids.lock().unwrap();
+        tids.push(tid);
+        if tids.len() == 1 {
+            Err(libc::ESTALE)
+        } else {
+            Ok(())
+        }
+    }));
+
+    dataplane.actuate(&successful_transfer_decision());
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
+    assert_eq!(
+        *interrupt_tids.lock().unwrap(),
+        vec![101],
+        "stale donor notification must not be retried or retargeted"
+    );
+    assert_eq!(
+        *kflux_activations.lock().unwrap(),
+        vec![(202, 1), (101, 1)],
+        "an unquiesced stale donor must roll back the staged recipient"
+    );
+}
+
+#[test]
+fn test_actuate_kflux_accepts_stale_owner_after_donor_park_ack() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
+    let donor_control = Arc::clone(&donor.vm.control);
+
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.park_wait_result = Some(false);
+    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
+    let observed_activations = Arc::clone(&kflux_activations);
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
+        observed_activations.lock().unwrap().push((tid, core));
+        true
+    }));
+    let interrupt_tids = Arc::new(Mutex::new(Vec::new()));
+    let observed_tids = Arc::clone(&interrupt_tids);
+    dataplane.test_hooks.kflux_owner_interrupt = Some(Arc::new(move |core, tid, _| {
+        assert_eq!(core, 1);
+        observed_tids.lock().unwrap().push(tid);
+        if tid == 101 {
+            donor_control
+                .handle_guest_status(0, ControlStatus::ParkAck)
+                .expect("publish donor ParkAck while stale notification is in flight");
+            Err(libc::ESTALE)
+        } else {
+            Ok(())
+        }
+    }));
+
+    dataplane.actuate(&successful_transfer_decision());
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
+    assert_eq!(
+        *interrupt_tids.lock().unwrap(),
+        vec![101, 202],
+        "the stale donor request must not be recaptured or retargeted; the recipient entry is a separate wake nudge"
+    );
+    assert_eq!(
+        *kflux_activations.lock().unwrap(),
+        vec![(202, 1)],
+        "ParkAck makes the stale donor outcome safe without donor rollback"
     );
 }
 

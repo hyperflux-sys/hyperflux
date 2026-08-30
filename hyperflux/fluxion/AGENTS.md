@@ -370,6 +370,11 @@ backpressure.
 1. **Single-threaded dataplane ownership**: VM lifecycle and core-allocation decisions stay on the dataplane thread. Control and network threads communicate by channel/request publication rather than mutating VM state directly. Packet wake publication is scheduler-owned: PacketService coalesces RX/TX-space wake demand per VM, and the dataplane admits those requests through the normal external-wake path. Packet RX progress is published per lane on empty-to-nonempty RX ring transitions; further deliveries to an already nonempty lane suppress duplicate RX progress while wake and full-ring retry paths remain explicit. Packet TX is polled rather than doorbell-driven.
 2. **Caladan-inspired threading**: separate control, dataplane, and communication cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
-4. **SIGUSR1 handler**: must be installed before spawning vCPU threads — kFlux uses SIGUSR1 to trigger VMExits.
+4. **Forced-preempt ownership**: the SIGUSR1 handler must be installed before
+   spawning vCPU threads. With kFlux selected, Fluxion captures the donor's
+   processed generation and expected TID before publishing the recipient, then
+   asks kFlux to validate and signal exactly that owner. An `ESTALE` result is
+   reconciled only after the donor is guest-visible quiescent; Fluxion never
+   retargets the request. The affinity backend retains direct-TID notification.
 5. **Scheduler-owned startup**: `guaranteed_cores` reserves the floor at create time, but the first active vCPU is assigned by the normal scheduler after boot reaches `BootPending`. There is no boot-core API.
 6. **Fail-closed timebase**: Fluxion never guesses host TSC frequency from `/proc/cpuinfo`, sysfs, CPUID nominal leaves, or constants. A host that cannot self-calibrate its TSC is invalid for runtime experiments.

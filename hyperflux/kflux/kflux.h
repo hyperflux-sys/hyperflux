@@ -19,8 +19,8 @@
 #define KFLUX_MAJOR 281
 #define KFLUX_MINOR 0
 
-/* API version — bump when the shared memory layout changes */
-#define KFLUX_API_VERSION 5
+/* API version — bump when the shared memory layout or ioctl contract changes */
+#define KFLUX_API_VERSION 7
 
 /* Maximum number of cores kFlux can manage */
 #define KFLUX_MAX_CORES 256
@@ -106,11 +106,19 @@ struct kflux_intr_req {
   const void __user *mask; /* Bitmask of cores to interrupt */
 };
 
+/* Signal the exact processed generation-and-TID owner. */
+struct kflux_core_signal_req {
+  __u32 core_id;
+  __u32 processed_generation;
+  __u32 signal_number;
+  __s32 expected_tid;
+};
+
 /*
  * IOCTL commands
  */
 #define KFLUX_MAGIC 0xF1
-#define KFLUX_IOC_MAXNR 7
+#define KFLUX_IOC_MAXNR 8
 
 /* Attach calling thread as a managed vCPU thread and wait for a core grant */
 #define KFLUX_IOC_START _IO(KFLUX_MAGIC, 1)
@@ -132,5 +140,9 @@ struct kflux_intr_req {
 
 /* Query whether a specific thread currently owns PF_KFLUX_PARKED (arg = tid) */
 #define KFLUX_IOC_IS_PARKED _IO(KFLUX_MAGIC, 7)
+
+/* Signal the exact processed generation-and-TID owner. */
+#define KFLUX_IOC_SIGNAL_CORE                                                   \
+  _IOW(KFLUX_MAGIC, 8, struct kflux_core_signal_req)
 
 #endif /* _UAPI_KFLUX_H */

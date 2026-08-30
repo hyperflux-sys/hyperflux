@@ -935,7 +935,7 @@ static void __exit kflux_cpuidle_unhijack(void) {
  * p->running_task holds a get_task_struct() reference for as long as the slot
  * owns the task, so the task cannot disappear underneath us.
  */
-static void kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
+static int kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
   struct task_struct *t = p->running_task;
 
   /*
@@ -946,10 +946,10 @@ static void kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
    * a task that reaches the waiter clears itself from running_task first.
    */
   if (!t)
-    return;
+    return 0;
 
   if (unlikely(signum == 0 || signum >= _NSIG))
-    return;
+    return -EINVAL;
 
   /*
    * Defence in depth. The invariant above already implies a tracked occupant
@@ -960,9 +960,9 @@ static void kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
    * against a holder on this CPU.
    */
   if (unlikely(kflux_task_parked_in_waiter(t)))
-    return;
+    return 0;
 
-  send_sig(signum, t, 0);
+  return send_sig(signum, t, 0);
 }
 
 /*
@@ -971,11 +971,11 @@ static void kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
  * The IPI itself still forces a VMExit on a core running in guest mode. On top
  * of that it drains a core-addressed signal request staged by Fluxion.
  *
- * A request carries the command generation it was stamped with. Delivering it
- * only when the core has processed exactly that generation makes a later
- * dispatch cancel an earlier signal: userspace decided to interrupt a specific
- * occupant, and if the core has moved on, that decision no longer describes
- * reality. Caladan's ksched_ipi() applies the same generation gate.
+ * A request carries the generation of the owner that the core had processed
+ * when userspace published the interrupt. Delivering it only while that
+ * generation remains current makes a later dispatch cancel the signal, even
+ * if userspace had already prepublished that later dispatch before requesting
+ * the interrupt. Caladan's ksched_ipi() applies the same generation gate.
  *
  * The request is consumed whether or not it was delivered. An interrupt is a
  * point-in-time statement about the core's occupant, so a request that no
@@ -1014,6 +1014,59 @@ static void kflux_ipi_handler(void *unused) {
   }
 
   put_cpu();
+}
+
+struct kflux_core_signal_call {
+  unsigned int processed_generation;
+  unsigned int signal_number;
+  pid_t expected_tid;
+  int status;
+};
+
+static void kflux_ipi_signal_core(void *info) {
+  struct kflux_core_signal_call *call = info;
+  struct kflux_percpu *p = this_cpu_ptr(&kp);
+
+  if (unlikely(call->processed_generation != p->last_gen)) {
+    call->status = -ESTALE;
+    return;
+  }
+  if (!p->running_task ||
+      task_pid_nr(p->running_task) != call->expected_tid) {
+    call->status = -ESTALE;
+    return;
+  }
+
+  call->status = kflux_deliver_signal(p, call->signal_number);
+}
+
+static int
+kflux_signal_core(struct kflux_core_signal_req __user *user_request) {
+  struct kflux_core_signal_req request;
+  struct kflux_core_signal_call call;
+  int ret;
+
+  if (copy_from_user(&request, user_request, sizeof(request)))
+    return -EFAULT;
+  if (request.expected_tid <= 0 || !request.processed_generation ||
+      !request.signal_number || request.signal_number >= _NSIG)
+    return -EINVAL;
+  if (request.core_id >= KFLUX_MAX_CORES ||
+      request.core_id >= nr_cpu_ids || !cpu_online(request.core_id))
+    return -ENODEV;
+
+  call.processed_generation = request.processed_generation;
+  call.signal_number = request.signal_number;
+  call.expected_tid = request.expected_tid;
+  call.status = -ESTALE;
+
+  preempt_disable();
+  ret = smp_call_function_single(request.core_id, kflux_ipi_signal_core, &call,
+                                 1);
+  preempt_enable();
+  if (ret)
+    return ret;
+  return call.status;
 }
 
 /*
@@ -1302,6 +1355,11 @@ static long kflux_ioctl(struct file *file, unsigned int cmd,
   case KFLUX_IOC_IS_PARKED:
     tid = (pid_t)arg;
     return kflux_is_parked(tid);
+
+  case KFLUX_IOC_SIGNAL_CORE:
+    if (!kflux_has_admin_access())
+      return -EACCES;
+    return kflux_signal_core((struct kflux_core_signal_req __user *)arg);
 
   default:
     return -ENOTTY;

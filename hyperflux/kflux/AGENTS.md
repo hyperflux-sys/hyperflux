@@ -32,7 +32,7 @@ Userspace (Fluxion)                    Kernel (kFlux)
 Defines the user-kernel ABI:
 
 - **Character device**: major 281, minor 0
-- **API version**: 5
+- **API version**: 7
 
 **Shared memory structure** (`struct kflux_shm_core`, 64-byte aligned):
 
@@ -62,6 +62,8 @@ Defines the user-kernel ABI:
 | `KFLUX_IOC_GET_API_VER` | 4 | Get API version                          |
 | `KFLUX_IOC_GETTID` | 5    | Get calling thread's TID                   |
 | `KFLUX_IOC_ABORT_PARK` | 6 | Wake a parked thread without granting a core |
+| `KFLUX_IOC_IS_PARKED` | 7 | Query whether a thread is parked in kFlux |
+| `KFLUX_IOC_SIGNAL_CORE` | 8 | Signal the exact processed generation-and-TID owner without shared request staging |
 
 ### kflux_main.c (module implementation)
 
@@ -91,8 +93,10 @@ Core functions:
   and delivers `signum` to that core's tracked occupant, replacing a userspace
   `tgkill` at a remembered tid. Three properties follow from evaluating the
   decision on the core itself rather than from a sample taken elsewhere:
-  - The request carries the generation it was staged against, so a newer
-    dispatch cancels an older signal.
+  - The request carries `last_gen`, the generation of the owner already
+    processed by the target core. Userspace may prepublish a replacement
+    activation without retargeting the interrupt; if that replacement is
+    processed before delivery, the generation mismatch drops the stale signal.
   - Delivery is skipped when the core has no occupant. A thread that reaches
     the waiter clears `running_task` before sleeping, which makes signalling a
     parked waiter structurally impossible.
@@ -103,6 +107,11 @@ Core functions:
   is a point-in-time statement about the core's occupant, so a request that no
   longer matches is discarded rather than left armed to fire from an unrelated
   IPI later. This mirrors Caladan's `ksched_ipi()`.
+- **Exact owner signals**: `kflux_signal_core()` validates both the processed
+  owner generation and the expected donor TID on the addressed core. A mismatch
+  returns `ESTALE` without signalling the replacement. Fluxion captures this
+  immutable identity before publishing a recipient; generic `KFLUX_IOC_INTR`
+  remains the batched IPI and staged-signal compatibility path.
 - **`kflux_mmap()`**: Maps shared memory to userspace (cacheable mapping, not uncached — ordering via generation counter).
 - **`kflux_abort_park()`**: Teardown-only wake path for parked vCPU threads. Clears the parked marker and wakes the task without staging a normal `ACTIVATE`.
 
@@ -144,12 +153,19 @@ device permissions.
 Production permissions now use a narrower Caladan-style split:
 - `open()` is allowed once the device node itself is accessible
 - `mmap()` remains CAP-gated unless `TEST_MODE=1`
-- `KFLUX_IOC_INTR` and `KFLUX_IOC_ABORT_PARK` remain CAP-gated
+- `KFLUX_IOC_INTR`, `KFLUX_IOC_ABORT_PARK`, and
+  `KFLUX_IOC_SIGNAL_CORE` remain CAP-gated
 - `KFLUX_IOC_PARK`, `KFLUX_IOC_GET_API_VER`, and `KFLUX_IOC_GETTID` are available after `open()`
 
 ## Rust Userspace Bindings
 
-See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`, `start()`, `stage_activate()`, `grant_state()`, `cancel_pending_activate()`, `activate()`, `deactivate()`, `abort_park()`, `spin_wait_complete()`, `park()`.
+See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`,
+`start()`, `stage_activate()`, `grant_state()`, `cancel_pending_activate()`,
+`activate()`, `deactivate()`, `abort_park()`, `stage_core_interrupt()`,
+`capture_core_owner()`, `interrupt_core_owner()`, `interrupt_core_occupant()`,
+`interrupt_cores()`, `spin_wait_complete()`, and `park()`. Production forced
+preemption captures the owner before successor publication;
+staged interrupts belong to the generic compatibility path.
 
 ## Safety Rules for AI Agents
 

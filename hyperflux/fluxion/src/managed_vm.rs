@@ -2584,6 +2584,11 @@ impl ManagedVm {
         );
     }
 
+    /// Publish a park request and wake the remembered vCPU host thread.
+    ///
+    /// This is the notification path for the affinity backend and low-level
+    /// tests. Production kFlux callers separate publication from
+    /// core-addressed delivery through the dataplane.
     pub fn request_forced_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
         self.control.try_request_park(vcpu_id)?;
         // Cooperative-only ablation: skip queueing
@@ -2595,6 +2600,19 @@ impl ManagedVm {
         #[cfg(not(feature = "cooperative-only"))]
         self.forced_preemption.request(vcpu_id);
         self.signal_vcpu_thread(vcpu_id);
+        Ok(())
+    }
+
+    /// Publish a reclaim request and arm guest injection without selecting
+    /// how the current owner is interrupted. The dataplane must follow with
+    /// the selected backend's notification mechanism.
+    pub(crate) fn publish_forced_park(
+        &self,
+        vcpu_id: usize,
+    ) -> std::result::Result<(), TransitionError> {
+        self.control.try_request_park(vcpu_id)?;
+        #[cfg(not(feature = "cooperative-only"))]
+        self.forced_preemption.request(vcpu_id);
         Ok(())
     }
 
@@ -2612,6 +2630,37 @@ impl ManagedVm {
         Ok(result)
     }
 
+    pub(crate) fn publish_forced_park_superseding_activate(
+        &self,
+        vcpu_id: usize,
+    ) -> std::result::Result<SupersedeParkResult, TransitionError> {
+        let result = self.control.supersede_pending_activate_with_park(vcpu_id)?;
+        if result == SupersedeParkResult::LateParkAckAccepted {
+            return Ok(result);
+        }
+        #[cfg(not(feature = "cooperative-only"))]
+        self.forced_preemption.request(vcpu_id);
+        Ok(result)
+    }
+
+    pub(crate) fn queue_forced_preempt(&self, vcpu_id: usize) -> bool {
+        if vcpu_id >= self.vcpu_tids.len() {
+            return false;
+        }
+        #[cfg(not(feature = "cooperative-only"))]
+        {
+            self.forced_preemption.request(vcpu_id);
+            true
+        }
+        #[cfg(feature = "cooperative-only")]
+        {
+            false
+        }
+    }
+
+    /// Queue forced guest preemption and wake the remembered vCPU host thread.
+    /// Production kFlux callers use [`Self::queue_forced_preempt`] followed by
+    /// the dataplane's core-addressed notification.
     pub fn request_forced_preempt(&self, vcpu_id: usize) -> bool {
         if vcpu_id >= self.vcpu_tids.len() {
             return false;
