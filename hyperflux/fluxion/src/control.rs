@@ -7,6 +7,7 @@
 //! The control thread runs an accept loop, deserializes JSON commands,
 //! and sends them to the dataplane thread via an MPSC channel.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use hyperflux_vmm::VmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 /// Default socket path for the Fluxion control plane.
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
@@ -26,14 +28,78 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
 // Wire protocol: JSON commands and responses
 // ---------------------------------------------------------------------------
 
+/// Unambiguous external reference to one VM.
+///
+/// Structured selectors are the canonical wire representation. The legacy
+/// string form remains readable so clients from the name-only API transition
+/// can continue to operate while migrating to explicit selectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum VmSelector {
+    Id { id: usize },
+    Uuid { uuid: Uuid },
+    Name { name: String },
+    LegacyName(String),
+}
+
+impl VmSelector {
+    pub fn id(id: usize) -> Self {
+        Self::Id { id }
+    }
+
+    pub fn uuid(uuid: Uuid) -> Self {
+        Self::Uuid { uuid }
+    }
+
+    pub fn name(name: impl Into<String>) -> Self {
+        Self::Name { name: name.into() }
+    }
+}
+
+impl From<usize> for VmSelector {
+    fn from(id: usize) -> Self {
+        Self::id(id)
+    }
+}
+
+impl From<String> for VmSelector {
+    fn from(name: String) -> Self {
+        Self::name(name)
+    }
+}
+
+impl From<&str> for VmSelector {
+    fn from(name: &str) -> Self {
+        Self::name(name)
+    }
+}
+
+impl PartialEq<&str> for VmSelector {
+    fn eq(&self, other: &&str) -> bool {
+        matches!(
+            self,
+            Self::Name { name } | Self::LegacyName(name) if name == other
+        )
+    }
+}
+
 /// A command received from hf-ctl over the Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApiCommand {
     /// Create a new VM with the given configuration.
     Create {
-        /// Stable operator-facing VM name.
-        name: String,
+        /// Optional stable operator-facing alias. Fluxion generates `vm-<id>`
+        /// when omitted. Names remain unique among managed VMs.
+        #[serde(default)]
+        name: Option<String>,
+        /// Optional persistent identity supplied by restore/migration tooling.
+        /// Normal creates omit this and let Fluxion generate a UUIDv4.
+        #[serde(default)]
+        uuid: Option<Uuid>,
+        /// Non-unique operator metadata used for filtering and grouping.
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
         /// Total vCPUs / elastic ceiling.
         max_cores: usize,
         memory_mb: usize,
@@ -53,13 +119,13 @@ pub enum ApiCommand {
     },
     /// Load an ELF binary and boot a VM.
     ///
-    /// `vm` is the operator-facing VM name returned by `list`.
+    /// `vm` selects by daemon-local ID, persistent UUID, or unique name.
     ///
     /// `attached_dirs` is an optional list of host directories exposed
     /// to the guest via the `attached_dir` subsystem. When empty, the daemon
     /// leaves the VM's attachment table untouched and the subsystem is dormant.
     Boot {
-        vm: String,
+        vm: VmSelector,
         elf_path: String,
         #[serde(default)]
         attached_dirs: Vec<AttachedDirSpec>,
@@ -69,52 +135,56 @@ pub enum ApiCommand {
         env: Vec<(String, String)>,
     },
     /// Destroy a running VM.
-    Destroy { vm: String },
-    /// List all managed VMs.
-    List,
+    Destroy { vm: VmSelector },
+    /// List managed VMs, optionally matching all supplied labels.
+    List {
+        /// Exact-match label constraints. All entries must match.
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+    },
     /// Get metrics for a specific VM (or all if vm is None).
     Metrics {
         #[serde(default)]
-        vm: Option<String>,
+        vm: Option<VmSelector>,
     },
     /// Get Fluxion daemon status.
     Info,
     /// Request safe parking of a vCPU.
-    Park { vm: String, vcpu_id: usize },
+    Park { vm: VmSelector, vcpu_id: usize },
     /// Park a vCPU and wait until the host can reclaim its core.
-    Deschedule { vm: String, vcpu_id: usize },
+    Deschedule { vm: VmSelector, vcpu_id: usize },
     /// Force-activate a dormant vCPU on a specific physical core.
     /// Used to wake a VM that has reached 0 active cores and cannot self-activate.
     Wake {
-        vm: String,
+        vm: VmSelector,
         vcpu_id: usize,
         core_id: usize,
     },
     /// Activate a vCPU on a physical core and wait until activation completes.
     Schedule {
-        vm: String,
+        vm: VmSelector,
         vcpu_id: usize,
         core_id: usize,
     },
     /// Set or clear a VM's allowed physical core set.
     SetCoreSet {
-        vm: String,
+        vm: VmSelector,
         /// `Some("1-4,7")` applies a Linux-style set; `None` clears it.
         allowed_cores: Option<String>,
     },
     /// Benchmark helper: deschedule and then schedule a vCPU without letting
     /// the normal dataplane policy loop interleave between the two operations.
     CoreAllocCycle {
-        vm: String,
+        vm: VmSelector,
         vcpu_id: usize,
         core_id: usize,
     },
     /// Benchmark helper: transfer a donor core to a recipient vCPU through
     /// the normal park/handoff path in one dataplane command.
     CoreTransfer {
-        donor_vm: String,
+        donor_vm: VmSelector,
         donor_vcpu: usize,
-        recipient_vm: String,
+        recipient_vm: VmSelector,
         recipient_vcpu: usize,
     },
     /// Pause or resume the normal slow-pass reallocation policy. Explicit
@@ -122,9 +192,9 @@ pub enum ApiCommand {
     /// guards that need deterministic core residency after the measured phase.
     SetPolicyPaused { paused: bool },
     /// Retrieve buffered serial console output for a VM.
-    SerialOutput { vm: String },
+    SerialOutput { vm: VmSelector },
     /// Get benchmark probe metrics from guest metrics region.
-    BenchMetrics { vm: String },
+    BenchMetrics { vm: VmSelector },
     /// Gracefully stop the daemon after all prior control work is applied.
     Shutdown,
 }
@@ -359,6 +429,8 @@ mod tests {
         match cmd {
             ApiCommand::Create {
                 name,
+                uuid,
+                labels,
                 max_cores,
                 memory_mb,
                 priority,
@@ -366,7 +438,9 @@ mod tests {
                 net,
                 ..
             } => {
-                assert_eq!(name, "app");
+                assert_eq!(name.as_deref(), Some("app"));
+                assert!(uuid.is_none());
+                assert!(labels.is_empty());
                 assert_eq!(max_cores, 4);
                 assert_eq!(memory_mb, 64);
                 assert_eq!(priority, VmPriorityClass::BestEffort);
@@ -586,7 +660,19 @@ mod tests {
     fn test_parse_list_command() {
         let json = r#"{"cmd":"list"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
-        assert!(matches!(cmd, ApiCommand::List));
+        assert!(matches!(cmd, ApiCommand::List { labels } if labels.is_empty()));
+    }
+
+    #[test]
+    fn test_parse_filtered_list_command() {
+        let json = r#"{"cmd":"list","labels":{"app":"memcached"}}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        match cmd {
+            ApiCommand::List { labels } => {
+                assert_eq!(labels.get("app").map(String::as_str), Some("memcached"));
+            }
+            _ => panic!("Expected List command"),
+        }
     }
 
     #[test]
@@ -641,9 +727,48 @@ mod tests {
         let json = r#"{"cmd":"metrics","vm":"app"}"#;
         let cmd: ApiCommand = serde_json::from_str(json).unwrap();
         match cmd {
-            ApiCommand::Metrics { vm } => assert_eq!(vm.as_deref(), Some("app")),
+            ApiCommand::Metrics { vm } => {
+                assert_eq!(vm, Some(VmSelector::LegacyName("app".to_string())))
+            }
             _ => panic!("Expected Metrics command"),
         }
+    }
+
+    #[test]
+    fn test_parse_structured_vm_selectors() {
+        let by_id: ApiCommand =
+            serde_json::from_str(r#"{"cmd":"destroy","vm":{"id":42}}"#).unwrap();
+        assert!(matches!(
+            by_id,
+            ApiCommand::Destroy {
+                vm: VmSelector::Id { id: 42 }
+            }
+        ));
+
+        let expected = Uuid::parse_str("70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1").unwrap();
+        let by_uuid: ApiCommand = serde_json::from_str(
+            r#"{"cmd":"destroy","vm":{"uuid":"70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            by_uuid,
+            ApiCommand::Destroy {
+                vm: VmSelector::Uuid { uuid }
+            } if uuid == expected
+        ));
+
+        let by_name: ApiCommand =
+            serde_json::from_str(r#"{"cmd":"destroy","vm":{"name":"app"}}"#).unwrap();
+        assert!(matches!(
+            by_name,
+            ApiCommand::Destroy {
+                vm: VmSelector::Name { ref name }
+            } if name == "app"
+        ));
+
+        let mixed =
+            serde_json::from_str::<ApiCommand>(r#"{"cmd":"destroy","vm":{"id":42,"name":"app"}}"#);
+        assert!(mixed.is_err(), "mixed selector objects must be rejected");
     }
 
     #[test]

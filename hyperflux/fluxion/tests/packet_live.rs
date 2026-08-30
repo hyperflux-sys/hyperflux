@@ -201,7 +201,9 @@ fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
     let data = send_ok(
         socket_path,
         ApiCommand::Create {
-            name,
+            name: Some(name),
+            uuid: None,
+            labels: Default::default(),
             max_cores: 1,
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
@@ -216,7 +218,13 @@ fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
 }
 
 fn vm_name_for_id(socket_path: &Path, vm_id: usize) -> String {
-    let data = send_ok(socket_path, ApiCommand::List, "list VMs");
+    let data = send_ok(
+        socket_path,
+        ApiCommand::List {
+            labels: Default::default(),
+        },
+        "list VMs",
+    );
     data.as_array()
         .and_then(|vms| {
             vms.iter().find_map(|vm| {
@@ -235,7 +243,7 @@ fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
     send_ok(
         socket_path,
         ApiCommand::Boot {
-            vm,
+            vm: vm.into(),
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
             args: Vec::new(),
@@ -249,7 +257,7 @@ fn serial_output(socket_path: &Path, vm_id: usize) -> String {
     let vm = vm_name_for_id(socket_path, vm_id);
     let data = send_ok(
         socket_path,
-        ApiCommand::SerialOutput { vm },
+        ApiCommand::SerialOutput { vm: vm.into() },
         "serial output",
     );
     data.get("output")
@@ -605,35 +613,35 @@ fn packet_af_packet_guest_host_and_guest_guest_live() {
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm: vm_name_for_id(&socket_path, stress_client_vm),
+            vm: vm_name_for_id(&socket_path, stress_client_vm).into(),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm: vm_name_for_id(&socket_path, stress_server_vm),
+            vm: vm_name_for_id(&socket_path, stress_server_vm).into(),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm: vm_name_for_id(&socket_path, guest_client_vm),
+            vm: vm_name_for_id(&socket_path, guest_client_vm).into(),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm: vm_name_for_id(&socket_path, host_client_vm),
+            vm: vm_name_for_id(&socket_path, host_client_vm).into(),
         },
         Duration::from_secs(10),
     );
     let _ = send_command_with_timeout(
         &socket_path,
         &ApiCommand::Destroy {
-            vm: vm_name_for_id(&socket_path, listener_vm),
+            vm: vm_name_for_id(&socket_path, listener_vm).into(),
         },
         Duration::from_secs(10),
     );

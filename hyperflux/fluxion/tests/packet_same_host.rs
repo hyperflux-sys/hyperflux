@@ -96,7 +96,9 @@ fn try_create_packet_vm_with_policy(
 ) -> ApiResponse {
     let name = format!("packet-{}", VM_NAME_COUNTER.fetch_add(1, Ordering::Relaxed));
     daemon.send_cmd(&ApiCommand::Create {
-        name,
+        name: Some(name),
+        uuid: None,
+        labels: Default::default(),
         max_cores,
         memory_mb: 64,
         priority: VmPriorityClass::BestEffort,
@@ -156,7 +158,13 @@ fn create_spinning_packet_vm_with_cores(
 }
 
 fn vm_name_for_id(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
-    let data = send_ok(daemon, ApiCommand::List, "list VMs");
+    let data = send_ok(
+        daemon,
+        ApiCommand::List {
+            labels: Default::default(),
+        },
+        "list VMs",
+    );
     data.as_array()
         .and_then(|vms| {
             vms.iter().find_map(|vm| {
@@ -180,7 +188,7 @@ fn boot_vm_with_env(
     send_ok(
         daemon,
         ApiCommand::Boot {
-            vm,
+            vm: vm.into(),
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
             args: Vec::new(),
@@ -202,7 +210,7 @@ fn destroy_vm(daemon: &FluxionDaemonHandle, vm_id: usize) {
     let vm = vm_name_for_id(daemon, vm_id);
     send_ok(
         daemon,
-        ApiCommand::Destroy { vm },
+        ApiCommand::Destroy { vm: vm.into() },
         &format!("destroy VM {vm_id}"),
     );
 }
@@ -210,7 +218,13 @@ fn destroy_vm(daemon: &FluxionDaemonHandle, vm_id: usize) {
 fn wait_for_vm_count(daemon: &FluxionDaemonHandle, count: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        let data = send_ok(daemon, ApiCommand::List, "list VMs");
+        let data = send_ok(
+            daemon,
+            ApiCommand::List {
+                labels: Default::default(),
+            },
+            "list VMs",
+        );
         if data.as_array().is_some_and(|vms| vms.len() == count) {
             return;
         }
@@ -254,7 +268,11 @@ fn packet_profile_stat(info: &serde_json::Value, key: &str) -> u64 {
 
 fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
     let vm = vm_name_for_id(daemon, vm_id);
-    let data = send_ok(daemon, ApiCommand::SerialOutput { vm }, "serial output");
+    let data = send_ok(
+        daemon,
+        ApiCommand::SerialOutput { vm: vm.into() },
+        "serial output",
+    );
     data.get("output")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
@@ -285,7 +303,9 @@ fn wait_for_serial(
 
 fn vm_metrics(daemon: &FluxionDaemonHandle, vm_id: usize) -> Option<serde_json::Value> {
     let vm = vm_name_for_id(daemon, vm_id);
-    let response = daemon.send_cmd(&ApiCommand::Metrics { vm: Some(vm) });
+    let response = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(vm.into()),
+    });
     if !response.success {
         return None;
     }
@@ -364,7 +384,10 @@ fn ensure_zero_core_listener(daemon: &FluxionDaemonHandle, vm_id: usize) {
     }
 
     let vm = vm_name_for_id(daemon, vm_id);
-    let response = daemon.send_cmd(&ApiCommand::Park { vm, vcpu_id: 0 });
+    let response = daemon.send_cmd(&ApiCommand::Park {
+        vm: vm.into(),
+        vcpu_id: 0,
+    });
     assert!(
         response.success,
         "failed to park Packet listener VM {vm_id}: {:?}; metrics={:#?}",

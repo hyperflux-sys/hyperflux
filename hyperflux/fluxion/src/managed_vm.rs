@@ -3,6 +3,7 @@
 //! Wraps a `Vm` instance with the additional state the dataplane needs for
 //! orchestration: vCPU thread IDs, priority class, and lifecycle tracking.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 #[cfg(any(test, feature = "testing"))]
@@ -38,6 +39,7 @@ use hyperflux_vmm::vcpu::{ForcedPreemptionStats, VcpuResetState};
 use hyperflux_vmm::vm::{Vm, VmConfig};
 use hyperflux_vmm::{AttachedDirState, ForcedPreemption, control::TransitionError};
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 /// Upper bound on the per-VM reserved-core bitmap width.
 ///
@@ -71,7 +73,7 @@ const VCPU_THREAD_STACK_KB_ENV: &str = "FLUXION_VCPU_THREAD_STACK_KB";
 const STARTUP_ADMISSION_PROFILE_ENV: &str = "FLUXION_STARTUP_ADMISSION_PROFILE";
 const COLD_KFLUX_WAITER_TIMEOUT_MS_ENV: &str = "FLUXION_COLD_KFLUX_WAITER_TIMEOUT_MS";
 
-/// Unique identifier for a managed VM.
+/// Daemon-local runtime identifier for a managed VM.
 pub type VmId = usize;
 
 /// Status of a managed VM.
@@ -105,7 +107,9 @@ pub struct VmFaultInfo {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VmInfo {
     pub id: VmId,
+    pub uuid: Uuid,
     pub name: String,
+    pub labels: BTreeMap<String, String>,
     pub status: VmStatus,
     pub priority: VmPriorityClass,
     pub guaranteed_cores: usize,
@@ -316,7 +320,12 @@ fn maybe_wait_on_pre_park_gate() {
 /// it outlives it. **Do not reorder these fields.**
 pub struct ManagedVm {
     pub id: VmId,
+    /// Persistent identity retained across future save/restore and migration.
+    pub uuid: Uuid,
+    /// Unique operator-facing alias within this daemon.
     pub name: String,
+    /// Non-unique operator metadata for grouping and filtering.
+    pub labels: BTreeMap<String, String>,
     pub vm: Vm,
     /// Lock-free control plane. All methods take `&self` — no Mutex needed.
     pub control: Arc<ControlPlane>,
@@ -687,7 +696,9 @@ impl ManagedVm {
 
         Ok(Self {
             id,
+            uuid: Uuid::new_v4(),
             name,
+            labels: BTreeMap::new(),
             vm,
             control,
             config,
@@ -789,7 +800,9 @@ impl ManagedVm {
 
         Ok(Self {
             id,
+            uuid: Uuid::new_v4(),
             name,
+            labels: BTreeMap::new(),
             vm: shell.vm,
             control,
             config,
@@ -2680,7 +2693,9 @@ impl ManagedVm {
     pub fn info(&self) -> VmInfo {
         VmInfo {
             id: self.id,
+            uuid: self.uuid,
             name: self.name.clone(),
+            labels: self.labels.clone(),
             status: if self.status == VmStatus::Faulted {
                 VmStatus::Faulted
             } else if self.is_running() {

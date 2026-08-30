@@ -57,7 +57,7 @@ fn guest_app_path(name: &str) -> std::path::PathBuf {
 
 fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
     let vm = vm_name_for_id(daemon, vm_id);
-    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm });
+    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm: vm.into() });
     assert!(resp.success, "SerialOutput failed: {:?}", resp.message);
     resp.data
         .as_ref()
@@ -96,7 +96,9 @@ fn create_packet_vm(
 ) -> usize {
     let name = format!("tpch-{}", VM_NAME_COUNTER.fetch_add(1, Ordering::Relaxed));
     let create = daemon.send_cmd(&ApiCommand::Create {
-        name,
+        name: Some(name),
+        uuid: None,
+        labels: Default::default(),
         max_cores,
         memory_mb,
         priority: VmPriorityClass::BestEffort,
@@ -115,7 +117,9 @@ fn create_packet_vm(
 }
 
 fn vm_name_for_id(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
-    let resp = daemon.send_cmd(&ApiCommand::List);
+    let resp = daemon.send_cmd(&ApiCommand::List {
+        labels: Default::default(),
+    });
     assert!(resp.success, "List failed: {:?}", resp.message);
     let data = resp.data.as_ref().expect("list data");
     data.as_array()
@@ -173,7 +177,7 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
     );
     let server_vm = vm_name_for_id(&daemon, server_vm_id);
     let boot = daemon.send_cmd(&ApiCommand::Boot {
-        vm: server_vm.clone(),
+        vm: (server_vm.clone()).into(),
         elf_path: binary_path.to_string_lossy().into_owned(),
         attached_dirs: vec![AttachedDirSpec {
             label: "data".into(),
@@ -200,7 +204,7 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
     );
     let client_vm = vm_name_for_id(&daemon, client_vm_id);
     let client_boot = daemon.send_cmd(&ApiCommand::Boot {
-        vm: client_vm.clone(),
+        vm: (client_vm.clone()).into(),
         elf_path: guest_app_path("tpch_packet_drain_client")
             .to_string_lossy()
             .into_owned(),
@@ -232,13 +236,17 @@ fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
         "guest worker count missing from serial:\n{serial}"
     );
 
-    let destroy_client = daemon.send_cmd(&ApiCommand::Destroy { vm: client_vm });
+    let destroy_client = daemon.send_cmd(&ApiCommand::Destroy {
+        vm: (client_vm).into(),
+    });
     assert!(
         destroy_client.success,
         "Destroy drain client failed: {:?}",
         destroy_client.message
     );
-    let destroy_server = daemon.send_cmd(&ApiCommand::Destroy { vm: server_vm });
+    let destroy_server = daemon.send_cmd(&ApiCommand::Destroy {
+        vm: (server_vm).into(),
+    });
     assert!(
         destroy_server.success,
         "Destroy server failed: {:?}",

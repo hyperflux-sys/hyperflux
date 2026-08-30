@@ -27,7 +27,7 @@ use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fluxion::control::ApiCommand;
+use fluxion::control::{ApiCommand, VmSelector};
 use fluxion::dataplane::ActuationBackend;
 use fluxion::managed_vm::ManagedVm;
 use fluxion::testing::FluxionDaemonHandle;
@@ -193,15 +193,19 @@ fn available_cores() -> Vec<usize> {
         .collect()
 }
 
-/// Send a `Create` command and assert success, returning the VM name and ID.
+/// Send a `Create` command and assert success, returning name, runtime ID, and UUID.
 fn create_vm(
     daemon: &FluxionDaemonHandle,
     name: &str,
     max_vcpus: usize,
     memory_mb: usize,
-) -> (String, usize) {
+) -> (String, usize, uuid::Uuid) {
     let resp = daemon.send_cmd(&ApiCommand::Create {
-        name: name.to_string(),
+        name: Some(name.to_string()),
+        uuid: None,
+        labels: [("app".to_string(), name.to_string())]
+            .into_iter()
+            .collect(),
         max_cores: max_vcpus,
         memory_mb,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
@@ -219,14 +223,23 @@ fn create_vm(
         .and_then(|d| d.get("vm_id"))
         .and_then(|v| v.as_u64())
         .expect("response should contain vm_id") as usize;
-    (name.to_string(), vm_id)
+    let vm_uuid = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("uuid"))
+        .and_then(|v| v.as_str())
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .expect("response should contain a valid VM UUID");
+    (name.to_string(), vm_id, vm_uuid)
 }
 
 /// Block until the `List` response shows the expected VM count.
 fn wait_for_vm_count(daemon: &FluxionDaemonHandle, count: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        let resp = daemon.send_cmd(&ApiCommand::List);
+        let resp = daemon.send_cmd(&ApiCommand::List {
+            labels: Default::default(),
+        });
         if let Some(data) = resp.data.as_ref().and_then(|d| d.as_array())
             && data.len() == count
         {
@@ -252,7 +265,9 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
 }
 
 fn serial_output(daemon: &FluxionDaemonHandle, vm: &str) -> String {
-    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm: vm.to_string() });
+    let resp = daemon.send_cmd(&ApiCommand::SerialOutput {
+        vm: (vm.to_string()).into(),
+    });
     assert!(resp.success, "SerialOutput failed: {:?}", resp.message);
     resp.data
         .as_ref()
@@ -282,10 +297,12 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     let daemon = FluxionDaemonHandle::spawn(cores);
 
     // ── Create ──────────────────────────────────────────────────────────────
-    let (vm, vm_id) = create_vm(&daemon, "simple", 1, 32);
+    let (vm, vm_id, vm_uuid) = create_vm(&daemon, "simple", 1, 32);
 
     // ── List (created, 1 VM) ────────────────────────────────────────────────
-    let list_resp = daemon.send_cmd(&ApiCommand::List);
+    let list_resp = daemon.send_cmd(&ApiCommand::List {
+        labels: Default::default(),
+    });
     assert!(list_resp.success);
     let vms = list_resp
         .data
@@ -294,14 +311,30 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
         .expect("list data");
     assert_eq!(vms.len(), 1, "expected exactly 1 VM");
     assert_eq!(vms[0]["id"], vm_id, "vm_id mismatch");
+    assert_eq!(vms[0]["uuid"], vm_uuid.to_string(), "VM UUID mismatch");
+    assert_eq!(vms[0]["name"], vm, "VM name mismatch");
+    assert_eq!(vms[0]["labels"]["app"], "simple");
     assert_eq!(
         vms[0]["status"], "created",
         "expected status=created before boot"
     );
+    let filtered = daemon.send_cmd(&ApiCommand::List {
+        labels: [("app".to_string(), "simple".to_string())]
+            .into_iter()
+            .collect(),
+    });
+    assert_eq!(
+        filtered
+            .data
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
 
     // ── Boot ────────────────────────────────────────────────────────────────
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm.clone(),
+        vm: vm_id.into(),
         elf_path: simple_boot.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
         args: Vec::new(),
@@ -313,7 +346,9 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     // Boot arms the VM as BootPending; the dataplane scheduler grants the
     // first core asynchronously, after which simple_boot may run and exit.
     let admitted = wait_until(Duration::from_secs(2), || {
-        let list_resp = daemon.send_cmd(&ApiCommand::List);
+        let list_resp = daemon.send_cmd(&ApiCommand::List {
+            labels: Default::default(),
+        });
         assert!(list_resp.success);
         let status = list_resp
             .data
@@ -332,6 +367,13 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     assert!(info_resp.success, "Info failed: {:?}", info_resp.message);
     let info_data = info_resp.data.as_ref().expect("info data");
     assert!(
+        info_data
+            .get("daemon_uuid")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok()),
+        "info should include a valid daemon_uuid"
+    );
+    assert!(
         info_data.get("num_vms").is_some(),
         "info should include num_vms (got: {})",
         info_data
@@ -339,7 +381,7 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
 
     // ── Metrics ────────────────────────────────────────────────────────────
     let metrics_resp = daemon.send_cmd(&ApiCommand::Metrics {
-        vm: Some(vm.clone()),
+        vm: Some(VmSelector::uuid(vm_uuid)),
     });
     assert!(
         metrics_resp.success,
@@ -348,7 +390,7 @@ fn test_daemon_e2e_create_list_info_destroy_affinity() {
     );
 
     // ── Destroy ─────────────────────────────────────────────────────────────
-    let destroy_resp = daemon.send_cmd(&ApiCommand::Destroy { vm });
+    let destroy_resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
     assert!(
         destroy_resp.success,
         "Destroy failed: {:?}",
@@ -389,10 +431,10 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
     let cores = available_cores();
     let daemon = FluxionDaemonHandle::spawn_with_actuation_backend(cores, ActuationBackend::Kflux);
 
-    let (vm, _vm_id) = create_vm(&daemon, "kflux", 1, 32);
+    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "kflux", 1, 32);
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm.clone(),
+        vm: (vm.clone()).into(),
         elf_path: simple_boot.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
         args: Vec::new(),
@@ -412,7 +454,7 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
         "expected kFlux to be available with HF_KFLUX_INTEGRATION=1"
     );
 
-    let destroy_resp = daemon.send_cmd(&ApiCommand::Destroy { vm });
+    let destroy_resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
     assert!(
         destroy_resp.success,
         "Destroy (kFlux) failed: {:?}",
@@ -454,7 +496,9 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
 
     let vm = "queue-drain".to_string();
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
-        name: vm.clone(),
+        name: Some(vm.clone()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: 2,
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
@@ -470,7 +514,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     );
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm.clone(),
+        vm: (vm.clone()).into(),
         elf_path: probe.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
         args: Vec::new(),
@@ -491,7 +535,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     );
 
     let wake_resp = daemon.send_cmd(&ApiCommand::Wake {
-        vm,
+        vm: vm.into(),
         vcpu_id: 1,
         core_id: wake_core,
     });
@@ -540,7 +584,9 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     // Create two VMs
     let vm0_name = "be".to_string();
     let vm0 = daemon.send_cmd(&ApiCommand::Create {
-        name: vm0_name.clone(),
+        name: Some(vm0_name.clone()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: 1,
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
@@ -554,7 +600,9 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
 
     let vm1_name = "lc".to_string();
     let vm1 = daemon.send_cmd(&ApiCommand::Create {
-        name: vm1_name.clone(),
+        name: Some(vm1_name.clone()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: 1,
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
@@ -568,7 +616,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
 
     // Boot both
     let boot0 = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm0_name.clone(),
+        vm: (vm0_name.clone()).into(),
         elf_path: probe.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
         args: Vec::new(),
@@ -577,7 +625,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     assert!(boot0.success, "Boot VM0 failed: {:?}", boot0.message);
 
     let boot1 = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm1_name.clone(),
+        vm: (vm1_name.clone()).into(),
         elf_path: probe.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
         args: Vec::new(),
@@ -589,7 +637,9 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
     thread::sleep(Duration::from_millis(50));
 
     // ── Metrics for each VM (may be empty if VMs not Running yet) ───────────
-    let m0 = daemon.send_cmd(&ApiCommand::Metrics { vm: Some(vm0_name) });
+    let m0 = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(vm0_name.into()),
+    });
     // Metrics returns success:false only if VM not found or faulted;
     // an empty array is a valid (no running vCPUs) response.
     assert!(
@@ -602,7 +652,9 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         m0.message
     );
 
-    let m1 = daemon.send_cmd(&ApiCommand::Metrics { vm: Some(vm1_name) });
+    let m1 = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(vm1_name.into()),
+    });
     assert!(
         m1.success
             || m1
@@ -671,7 +723,9 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     // Create VM with 2 vCPUs — one will start dormant
     let vm = "wake-target".to_string();
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
-        name: vm.clone(),
+        name: Some(vm.clone()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: 2,
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
@@ -687,7 +741,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     );
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm.clone(),
+        vm: (vm.clone()).into(),
         elf_path: probe.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
         args: Vec::new(),
@@ -703,7 +757,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     //   "already active" — vCPU was woken by orchestrator
     //   "not running"   — guest exited before we could wake (valid race)
     let wake_resp = daemon.send_cmd(&ApiCommand::Wake {
-        vm,
+        vm: vm.into(),
         vcpu_id: 1,
         core_id: wake_core,
     });
@@ -753,7 +807,9 @@ fn test_daemon_e2e_info_reflects_state() {
 
     // Create a VM and verify the count updates
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
-        name: "info-vm".to_string(),
+        name: Some("info-vm".to_string()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: 1,
         memory_mb: 32,
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
@@ -789,7 +845,7 @@ fn test_daemon_e2e_error_on_nonexistent_vm() {
 
     // Destroy a VM that was never created
     let resp = daemon.send_cmd(&ApiCommand::Destroy {
-        vm: "missing".to_string(),
+        vm: ("missing".to_string()).into(),
     });
     assert!(
         !resp.success,

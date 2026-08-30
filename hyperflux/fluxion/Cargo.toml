@@ -48,6 +48,7 @@ libc.workspace = true
 # `hyperflux-vmm`'s `fixedbitset.workspace = true` so both crates
 # share the same BitSet representation for core-set state.
 fixedbitset.workspace = true
+uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Only activated via the `testing` feature; required by

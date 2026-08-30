@@ -286,9 +286,13 @@ fn packet_vm_net_config(ip: u32, mac: [u8; 6]) -> VmNetConfig {
 }
 
 fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
+    let name = format!("packet-pci-{ip:08x}");
     let data = send_ok(
         socket_path,
         ApiCommand::Create {
+            name: Some(name),
+            uuid: None,
+            labels: Default::default(),
             max_cores: 1,
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
@@ -307,7 +311,7 @@ fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
     send_ok(
         socket_path,
         ApiCommand::Boot {
-            vm_id,
+            vm: vm_id.into(),
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
             args: Vec::new(),
@@ -320,7 +324,7 @@ fn boot_vm(socket_path: &Path, vm_id: usize, guest_name: &str) {
 fn serial_output(socket_path: &Path, vm_id: usize) -> String {
     let data = send_ok(
         socket_path,
-        ApiCommand::SerialOutput { vm_id },
+        ApiCommand::SerialOutput { vm: vm_id.into() },
         "serial output",
     );
     data.get("output")
@@ -840,7 +844,7 @@ fn packet_pci_guest_host_live() {
 
     let _ = send_command_with_timeout(
         &socket_path,
-        &ApiCommand::Destroy { vm_id },
+        &ApiCommand::Destroy { vm: vm_id.into() },
         Duration::from_secs(10),
     );
 }
@@ -998,7 +1002,7 @@ fn packet_pci_multi_vm_live() {
     ] {
         let _ = send_command_with_timeout(
             &socket_path,
-            &ApiCommand::Destroy { vm_id },
+            &ApiCommand::Destroy { vm: vm_id.into() },
             Duration::from_secs(10),
         );
     }

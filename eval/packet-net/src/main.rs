@@ -1836,7 +1836,9 @@ fn create_packet_vm_inproc_with_resources(
         VM_NAME_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let response = daemon.send_cmd(&ApiCommand::Create {
-        name,
+        name: Some(name),
+        uuid: None,
+        labels: Default::default(),
         max_cores,
         memory_mb: 64,
         priority,
@@ -1857,7 +1859,7 @@ fn boot_vm_inproc(
 ) -> Result<()> {
     let vm = vm_name_for_id_inproc(daemon, vm_id)?;
     let response = daemon.send_cmd(&ApiCommand::Boot {
-        vm,
+        vm: vm.into(),
         elf_path: guest_app_path(repo_root, guest)
             .to_string_lossy()
             .into_owned(),
@@ -1870,14 +1872,17 @@ fn boot_vm_inproc(
 
 fn destroy_vm_inproc(daemon: &FluxionDaemonHandle, vm_id: usize) {
     if let Ok(vm) = vm_name_for_id_inproc(daemon, vm_id) {
-        let _ = daemon.send_cmd(&ApiCommand::Destroy { vm });
+        let _ = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
     }
 }
 
 fn park_vm_inproc(daemon: &FluxionDaemonHandle, vm_id: usize) -> Result<()> {
     let vm = vm_name_for_id_inproc(daemon, vm_id)?;
     response_ok(
-        daemon.send_cmd(&ApiCommand::Park { vm, vcpu_id: 0 }),
+        daemon.send_cmd(&ApiCommand::Park {
+            vm: vm.into(),
+            vcpu_id: 0,
+        }),
         "park VM",
     )
 }
@@ -1892,7 +1897,7 @@ fn ensure_zero_core_inproc(daemon: &FluxionDaemonHandle, vm_id: usize) -> Result
     } else {
         let metrics = response_data(
             daemon.send_cmd(&ApiCommand::Metrics {
-                vm: Some(vm_name_for_id_inproc(daemon, vm_id)?),
+                vm: Some(vm_id.into()),
             }),
             "metrics",
         )
@@ -1910,7 +1915,7 @@ fn wait_for_zero_active_inproc(
     loop {
         if active_core_count(response_data(
             daemon.send_cmd(&ApiCommand::Metrics {
-                vm: Some(vm_name_for_id_inproc(daemon, vm_id)?),
+                vm: Some(vm_id.into()),
             }),
             "metrics",
         )?) == Some(0)
@@ -1930,7 +1935,10 @@ fn info_json_inproc(daemon: &FluxionDaemonHandle) -> Result<Value> {
 
 fn serial_inproc(daemon: &FluxionDaemonHandle, vm_id: usize) -> Result<String> {
     let vm = vm_name_for_id_inproc(daemon, vm_id)?;
-    let data = response_data(daemon.send_cmd(&ApiCommand::SerialOutput { vm }), "serial")?;
+    let data = response_data(
+        daemon.send_cmd(&ApiCommand::SerialOutput { vm: vm.into() }),
+        "serial",
+    )?;
     Ok(data
         .get("output")
         .and_then(Value::as_str)
@@ -2119,7 +2127,9 @@ fn create_packet_vm_socket_with_guarantee(
     let response = send_command_with_timeout(
         socket,
         &ApiCommand::Create {
-            name,
+            name: Some(name),
+            uuid: None,
+            labels: Default::default(),
             max_cores: 1,
             memory_mb: 64,
             priority: VmPriorityClass::BestEffort,
@@ -2144,7 +2154,7 @@ fn boot_vm_socket(
     let response = send_command_with_timeout(
         socket,
         &ApiCommand::Boot {
-            vm,
+            vm: vm.into(),
             elf_path: guest_app_path(repo_root, guest)
                 .to_string_lossy()
                 .into_owned(),
@@ -2161,7 +2171,10 @@ fn park_vm_socket(socket: &Path, vm_id: usize) -> Result<()> {
     let vm = vm_name_for_id_socket(socket, vm_id)?;
     let response = send_command_with_timeout(
         socket,
-        &ApiCommand::Park { vm, vcpu_id: 0 },
+        &ApiCommand::Park {
+            vm: vm.into(),
+            vcpu_id: 0,
+        },
         Duration::from_secs(30),
     )?;
     response_ok(response, "park VM")
@@ -2178,7 +2191,7 @@ fn ensure_zero_core_socket(socket: &Path, vm_id: usize) -> Result<()> {
         let response = send_command_with_timeout(
             socket,
             &ApiCommand::Metrics {
-                vm: Some(vm_name_for_id_socket(socket, vm_id)?),
+                vm: Some(vm_id.into()),
             },
             Duration::from_secs(10),
         )?;
@@ -2193,7 +2206,7 @@ fn wait_for_zero_active_socket(socket: &Path, vm_id: usize, timeout: Duration) -
         let response = send_command_with_timeout(
             socket,
             &ApiCommand::Metrics {
-                vm: Some(vm_name_for_id_socket(socket, vm_id)?),
+                vm: Some(vm_id.into()),
             },
             Duration::from_secs(10),
         )?;
@@ -2223,7 +2236,7 @@ fn serial_socket(socket: &Path, vm_id: usize) -> Result<String> {
     let vm = vm_name_for_id_socket(socket, vm_id)?;
     let response = send_command_with_timeout(
         socket,
-        &ApiCommand::SerialOutput { vm },
+        &ApiCommand::SerialOutput { vm: vm.into() },
         Duration::from_secs(10),
     )?;
     let data = response_data(response, "serial")?;
@@ -2703,12 +2716,23 @@ fn vm_name_from_list(data: &Value, vm_id: usize) -> Result<String> {
 }
 
 fn vm_name_for_id_inproc(daemon: &FluxionDaemonHandle, vm_id: usize) -> Result<String> {
-    let data = response_data(daemon.send_cmd(&ApiCommand::List), "list VMs")?;
+    let data = response_data(
+        daemon.send_cmd(&ApiCommand::List {
+            labels: Default::default(),
+        }),
+        "list VMs",
+    )?;
     vm_name_from_list(&data, vm_id)
 }
 
 fn vm_name_for_id_socket(socket: &Path, vm_id: usize) -> Result<String> {
-    let response = send_command_with_timeout(socket, &ApiCommand::List, Duration::from_secs(10))?;
+    let response = send_command_with_timeout(
+        socket,
+        &ApiCommand::List {
+            labels: Default::default(),
+        },
+        Duration::from_secs(10),
+    )?;
     let data = response_data(response, "list VMs")?;
     vm_name_from_list(&data, vm_id)
 }

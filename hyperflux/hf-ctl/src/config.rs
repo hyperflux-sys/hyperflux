@@ -6,10 +6,11 @@
 //!
 //! Detection logic: try multi-VM first, fall back to single-VM.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 fn default_priority() -> String {
     "best-effort".to_string()
@@ -27,7 +28,14 @@ fn default_net_jumbo_frame() -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmSpec {
-    pub name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Normally omitted so Fluxion generates a UUID. Restore and migration
+    /// configs may supply the persistent identity explicitly.
+    #[serde(default)]
+    pub uuid: Option<Uuid>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     pub max_cores: usize,
     pub memory: usize,
     pub elf: PathBuf,
@@ -199,13 +207,51 @@ pub fn validate_vm_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_vm_labels(labels: &BTreeMap<String, String>) -> Result<(), String> {
+    if labels.len() > 64 {
+        return Err("a VM may have at most 64 labels".to_string());
+    }
+    for (key, value) in labels {
+        if key.is_empty() || key.len() > 64 {
+            return Err("VM label keys must contain 1-64 bytes".to_string());
+        }
+        if !key.is_ascii()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "VM label key '{key}' may contain only ASCII letters, digits, '-', '_', and '.'"
+            ));
+        }
+        if value.len() > 256 || value.chars().any(char::is_control) {
+            return Err(format!(
+                "VM label value for '{key}' must be at most 256 bytes and contain no control characters"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_specs(specs: &mut [VmSpec]) -> Result<(), String> {
     let mut names = HashSet::new();
+    let mut uuids = HashSet::new();
     for spec in specs {
-        validate_vm_name(&spec.name)?;
-        if !names.insert(spec.name.clone()) {
-            return Err(format!("duplicate VM name '{}'", spec.name));
+        if let Some(name) = spec.name.as_ref() {
+            validate_vm_name(name)?;
+            if !names.insert(name.clone()) {
+                return Err(format!("duplicate VM name '{name}'"));
+            }
         }
+        if let Some(uuid) = spec.uuid {
+            if uuid.is_nil() {
+                return Err("VM UUID must not be nil".to_string());
+            }
+            if !uuids.insert(uuid) {
+                return Err(format!("duplicate VM UUID '{uuid}'"));
+            }
+        }
+        validate_vm_labels(&spec.labels)?;
         spec.priority = normalize_priority(&spec.priority)?;
         normalize_net(spec)?;
     }
@@ -236,6 +282,8 @@ fn parse_config(content: &str) -> Result<Vec<VmSpec>, String> {
 pub fn merge_cli_overrides(
     spec: &mut VmSpec,
     name: Option<&str>,
+    uuid: Option<Uuid>,
+    labels: Option<BTreeMap<String, String>>,
     max_cores: Option<usize>,
     memory: Option<usize>,
     elf: Option<&Path>,
@@ -248,7 +296,13 @@ pub fn merge_cli_overrides(
     net: Option<NetSpec>,
 ) {
     if let Some(name) = name {
-        spec.name = name.to_string();
+        spec.name = Some(name.to_string());
+    }
+    if let Some(uuid) = uuid {
+        spec.uuid = Some(uuid);
+    }
+    if let Some(labels) = labels {
+        spec.labels = labels;
     }
     if let Some(mc) = max_cores {
         spec.max_cores = mc;
@@ -301,7 +355,7 @@ allowed_cores = "1-4,7"
 "#;
         let specs = parse_config(toml).expect("parse single VM");
         assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name, "app");
+        assert_eq!(specs[0].name.as_deref(), Some("app"));
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].memory, 256);
         assert_eq!(
@@ -338,7 +392,7 @@ elf = "app_b"
 "#;
         let specs = parse_config(toml).expect("parse multi VM");
         assert_eq!(specs.len(), 2);
-        assert_eq!(specs[0].name, "app-a");
+        assert_eq!(specs[0].name.as_deref(), Some("app-a"));
         assert_eq!(specs[0].max_cores, 4);
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
@@ -351,7 +405,7 @@ elf = "app_b"
             PathBuf::from("/tmp/app-a-config")
         );
         assert_eq!(specs[1].max_cores, 2);
-        assert_eq!(specs[1].name, "app-b");
+        assert_eq!(specs[1].name.as_deref(), Some("app-b"));
         assert!(specs[1].env.is_empty());
         assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
@@ -376,9 +430,54 @@ elf = "app"
     }
 
     #[test]
+    fn test_parse_config_without_name_and_with_uuid_and_labels() {
+        let toml = r#"
+uuid = "70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1"
+max_cores = 1
+memory = 64
+elf = "app"
+
+[labels]
+app = "memcached"
+tenant = "customer-a"
+"#;
+        let specs = parse_config(toml).expect("parse identity metadata");
+        assert_eq!(specs[0].name, None);
+        assert_eq!(
+            specs[0].uuid,
+            Some(Uuid::parse_str("70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1").unwrap())
+        );
+        assert_eq!(
+            specs[0].labels.get("app").map(String::as_str),
+            Some("memcached")
+        );
+    }
+
+    #[test]
+    fn test_parse_rejects_duplicate_vm_uuids() {
+        let toml = r#"
+[[vm]]
+uuid = "70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1"
+max_cores = 1
+memory = 64
+elf = "a"
+
+[[vm]]
+uuid = "70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1"
+max_cores = 1
+memory = 64
+elf = "b"
+"#;
+        let err = parse_config(toml).expect_err("duplicate UUID rejected");
+        assert!(err.contains("duplicate VM UUID"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn test_merge_cli_overrides() {
         let mut spec = VmSpec {
-            name: "original".to_string(),
+            name: Some("original".to_string()),
+            uuid: None,
+            labels: BTreeMap::new(),
             max_cores: 2,
             memory: 128,
             elf: PathBuf::from("original"),
@@ -398,6 +497,8 @@ elf = "app"
         merge_cli_overrides(
             &mut spec,
             Some("override"),
+            None,
+            None,
             Some(4),
             None,
             Some(Path::new("override.elf")),
@@ -410,7 +511,7 @@ elf = "app"
             None,
         );
 
-        assert_eq!(spec.name, "override");
+        assert_eq!(spec.name.as_deref(), Some("override"));
         assert_eq!(spec.max_cores, 4);
         assert_eq!(spec.memory, 128); // unchanged
         assert_eq!(spec.elf, PathBuf::from("override.elf"));
@@ -516,7 +617,7 @@ attached_dirs = [{ label = "config", host_path = "../memcached/default" }]
 
         let specs = load_config(&config_path).expect("load config");
         assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name, "memcached");
+        assert_eq!(specs[0].name.as_deref(), Some("memcached"));
         assert_eq!(
             specs[0].elf,
             config_dir.join(

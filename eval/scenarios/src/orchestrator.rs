@@ -939,7 +939,7 @@ fn run_full_drivers(
             eprintln!("[scenarios] WARN: Destroy vm_id={vm_id} skipped; VM name not found");
             continue;
         };
-        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm });
+        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
         if !resp.success {
             eprintln!(
                 "[scenarios] WARN: Destroy vm_id={} failed: {:?}",
@@ -1073,7 +1073,7 @@ fn ensure_post_run_drain_cores(
                     break;
                 };
                 let resp = daemon.send_cmd(&ApiCommand::Schedule {
-                    vm: target_vm,
+                    vm: (target_vm).into(),
                     vcpu_id: target_vcpu_id,
                     core_id,
                 });
@@ -1161,7 +1161,9 @@ fn fetch_vm_core_pool(daemon: &DaemonTransport) -> Vec<usize> {
 }
 
 fn daemon_vm_name_for_id(daemon: &DaemonTransport, vm_id: usize) -> Option<String> {
-    let resp = daemon.send_cmd(&ApiCommand::List);
+    let resp = daemon.send_cmd(&ApiCommand::List {
+        labels: Default::default(),
+    });
     if !resp.success {
         return None;
     }
@@ -1315,9 +1317,9 @@ fn transfer_post_run_core(
             return false;
         };
         let resp = daemon.send_cmd(&ApiCommand::CoreTransfer {
-            donor_vm,
+            donor_vm: donor_vm.into(),
             donor_vcpu: donor_vcpu_id,
-            recipient_vm,
+            recipient_vm: recipient_vm.into(),
             recipient_vcpu: target_vcpu_id,
         });
         if resp.success {
@@ -1343,7 +1345,7 @@ fn dump_vm_serial_on_driver_error(daemon: &DaemonTransport, slot_id: &str, vm_id
         );
         return;
     };
-    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm });
+    let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm: vm.into() });
     if !resp.success {
         eprintln!(
             "[scenarios] WARN: SerialOutput vm_id={} slot={} failed: {:?}",
@@ -1841,7 +1843,9 @@ fn maybe_create_and_boot(
         );
     }
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
-        name: vm.id.clone(),
+        name: Some(vm.id.clone()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: vm.vcpus_max,
         memory_mb,
         priority,
@@ -1878,7 +1882,7 @@ fn maybe_create_and_boot(
     let env = build_vm_boot_env(vm, packet_assignment, packet_profile)?;
 
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm.id.clone(),
+        vm: (vm.id.clone()).into(),
         elf_path: boot_config.elf_path.to_string_lossy().into_owned(),
         attached_dirs: boot_config.attached_dirs,
         args: Vec::new(),
@@ -2023,7 +2027,7 @@ fn write_vm_serial_logs(paths: &SnapshotPaths, daemon: &DaemonTransport, vm_ids:
             );
             continue;
         };
-        let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm });
+        let resp = daemon.send_cmd(&ApiCommand::SerialOutput { vm: vm.into() });
         if !resp.success {
             eprintln!(
                 "[scenarios] WARN: SerialOutput vm_id={} failed while writing serial log: {:?}",

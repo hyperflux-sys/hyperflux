@@ -10,19 +10,19 @@ Provides a command-line interface for VM lifecycle management, communicating wit
 
 | Command   | Description                          | Arguments                        |
 | --------- | ------------------------------------ | -------------------------------- |
-| `create`  | Create a new VM                      | `--name NAME --max-cores N --memory M` plus optional scheduling flags |
-| `boot`    | Load an ELF binary and boot a VM     | `--vm NAME --elf PATH`, optional `--arg VALUE`, `--env KEY=VALUE`, `--attach-dir LABEL=PATH` |
-| `run`     | Create, load, and boot VM(s) in one step | `--config FILE` or `--name NAME --max-cores N --memory M --elf PATH`, optional `--attach-dir LABEL=PATH` |
-| `destroy` | Destroy a running VM                 | `--vm NAME`                      |
-| `list`    | List all managed VMs                 | (none)                           |
-| `metrics` | Show live orchestrator metrics       | `--vm NAME` (optional)           |
+| `create`  | Create a new VM                      | `--max-cores N --memory M`, optional `--name`, `--uuid`, and repeatable `--label KEY=VALUE` |
+| `boot`    | Load an ELF binary and boot a VM     | one of `--id`, `--uuid`, `--name`; `--elf PATH`, optional boot metadata |
+| `run`     | Create, load, and boot VM(s) in one step | `--config FILE` or `--max-cores N --memory M --elf PATH`; identity metadata is optional |
+| `destroy` | Destroy a running VM                 | one of `--id`, `--uuid`, `--name` |
+| `list`    | List managed VMs                     | optional repeatable `--label KEY=VALUE` filter |
+| `metrics` | Show live orchestrator metrics       | optional one of `--id`, `--uuid`, `--name` |
 | `info`    | Show Fluxion daemon status           | (none)                           |
 | `tsc-freq` | Print calibrated host TSC frequency in Hz | (none)                      |
-| `park`    | Request safe parking of a vCPU       | `--vm NAME --vcpu ID`            |
-| `wake`    | Force-activate a dormant vCPU        | `--vm NAME --vcpu ID --core ID`  |
-| `deschedule` | Park a vCPU and wait until its core is reclaim-safe | `--vm NAME --vcpu ID` |
-| `schedule` | Activate a vCPU and wait until host activation completes | `--vm NAME --vcpu ID --core ID` |
-| `set-core-set` | Set or clear a VM's allowed physical core set | `--vm NAME --cores LIST` or `--vm NAME --clear` |
+| `park`    | Request safe parking of a vCPU       | VM selector plus `--vcpu ID`     |
+| `wake`    | Force-activate a dormant vCPU        | VM selector plus `--vcpu ID --core ID` |
+| `deschedule` | Park a vCPU and wait until its core is reclaim-safe | VM selector plus `--vcpu ID` |
+| `schedule` | Activate a vCPU and wait until host activation completes | VM selector plus `--vcpu ID --core ID` |
+| `set-core-set` | Set or clear a VM's allowed physical core set | VM selector plus `--cores LIST` or `--clear` |
 
 ## Usage
 
@@ -54,8 +54,8 @@ hf-ctl create --name app --max-cores 4 --memory 64 \
   --net-mode packet --net-ipv4 10.77.0.40 --net-netmask 255.255.255.0 \
   --net-gateway 10.77.0.1 --net-mac 02:00:00:00:77:28
 
-# Boot with a guest ELF binary and optional boot metadata
-hf-ctl boot --vm app --elf ./path/to/guest.elf --arg worker --env MODE=bench --attach-dir config=/tmp/guest-config
+# Boot with the daemon-local ID returned by create
+hf-ctl boot --id 0 --elf ./path/to/guest.elf --arg worker --env MODE=bench --attach-dir config=/tmp/guest-config
 
 # === Management commands ===
 
@@ -66,26 +66,28 @@ hf-ctl tsc-freq
 hf-ctl metrics
 
 # Park a specific vCPU
-hf-ctl park --vm app --vcpu 2
+hf-ctl park --id 0 --vcpu 2
 
 # Manually wake a dormant vCPU on a chosen core
-hf-ctl wake --vm app --vcpu 1 --core 7
+hf-ctl wake --uuid 0195d7de-b2b8-7cc0-a645-58ba9683547a --vcpu 1 --core 7
 
 # Benchmark-grade lifecycle commands that wait for host-visible completion
-hf-ctl deschedule --vm app --vcpu 1
-hf-ctl schedule --vm app --vcpu 1 --core 7
-hf-ctl set-core-set --vm app --cores 1-4,7
-hf-ctl set-core-set --vm app --clear
+hf-ctl deschedule --name app --vcpu 1
+hf-ctl schedule --id 0 --vcpu 1 --core 7
+hf-ctl set-core-set --id 0 --cores 1-4,7
+hf-ctl set-core-set --id 0 --clear
 
 # Tear down
-hf-ctl destroy --vm app
+hf-ctl destroy --id 0
 ```
 
 ## Config File Format (TOML)
 
 **Single-VM** (`vm.toml`):
 ```toml
-name = "app"
+name = "app" # optional alias
+uuid = "0195d7de-b2b8-7cc0-a645-58ba9683547a" # optional durable identity
+labels = { app = "memcached", role = "cache" }
 max_cores = 4
 memory = 256
 elf = "target/x86_64-unknown-none/release/many_threads"
@@ -132,8 +134,10 @@ Packet jumbo policy is per VM: use `[net] mtu = 9000` as the workload/app reques
 
 ## Scheduling Flags
 
-`create` and `run` scheduling flags:
-- `--name`: stable operator-facing VM name. Names are unique among live VMs, ASCII, non-numeric, at most 64 bytes, and may contain letters, digits, `-`, `_`, and `.`.
+`create` and `run` identity and scheduling flags:
+- `--name`: optional human-facing alias. Names are unique among live VMs, ASCII, non-numeric, at most 64 bytes, and may contain letters, digits, `-`, `_`, and `.`. Fluxion generates a name when omitted.
+- `--uuid`: optional durable UUID for restore or migration. Fluxion generates UUIDv4 when omitted and rejects a duplicate live UUID.
+- `--label KEY=VALUE`: repeatable non-unique grouping metadata. Labels can identify workload, role, tenant, or replica set without overloading `name`.
 - `--max-cores`: total number of vCPUs (elastic ceiling). This is the canonical VM width parameter.
 - `--guaranteed-cores`: reservation/floor admitted at create time
 - `--spinning-vcpus`: guest resident-vCPU floor for voluntary idle yield only. Defaults to `0`; forced park/preemption still wins.
@@ -158,14 +162,22 @@ active vCPU through the normal allocator path.
 {
   "success": true,
   "message": "VM 'app' created",
-  "data": { "name": "app", "vm_id": 0 }
+  "data": {
+    "vm_id": 0,
+    "uuid": "0195d7de-b2b8-7cc0-a645-58ba9683547a",
+    "name": "app",
+    "labels": { "app": "memcached", "role": "cache" }
+  }
 }
 ```
 
 - `success`: boolean indicating operation result
 - `message`: human-readable status (printed with ✓/✗ prefix)
 - `data`: optional structured data (pretty-printed to stdout)
-- `create` responses include both `name` and internal `vm_id`; operators should use `name` for follow-up commands.
+- `vm_id` is the concise PID-like handle for one Fluxion daemon execution; use it for ordinary lifecycle operations.
+- `uuid` is the durable VM identity to store in persistent artifacts and preserve across restore or cross-daemon migration.
+- `name` is a human-facing alias, not durable identity; `labels` are non-unique grouping metadata.
+- Lifecycle commands require exactly one explicit selector: `--id`, `--uuid`, or `--name`. The deprecated hidden `--vm NAME` spelling remains temporarily compatible.
 - For `tsc-freq`: outputs just the calibrated Hz value for scripting
 - `boot` responses report `BootPending`; active cores are assigned later by scheduler wake decisions
 

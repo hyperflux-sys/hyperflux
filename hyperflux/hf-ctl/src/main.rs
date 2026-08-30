@@ -6,14 +6,16 @@
 //! Resolves relative ELF paths to absolute paths client-side before
 //! sending to the daemon.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::json;
+use uuid::Uuid;
 
 mod config;
 
@@ -149,6 +151,34 @@ fn parse_env_pair(value: &str) -> (String, String) {
         process::exit(2);
     }
     (key.to_string(), value.to_string())
+}
+
+fn parse_label_arg(value: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = value.split_once('=') else {
+        return Err("expected KEY=VALUE".to_string());
+    };
+    let mut labels = BTreeMap::new();
+    labels.insert(key.to_string(), value.to_string());
+    config::validate_vm_labels(&labels)?;
+    Ok((key.to_string(), value.to_string()))
+}
+
+fn label_map(entries: &[(String, String)]) -> Result<BTreeMap<String, String>, String> {
+    let mut labels = BTreeMap::new();
+    for (key, value) in entries {
+        if labels.insert(key.clone(), value.clone()).is_some() {
+            return Err(format!("duplicate VM label key '{key}'"));
+        }
+    }
+    config::validate_vm_labels(&labels)?;
+    Ok(labels)
+}
+
+fn label_map_or_exit(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    label_map(entries).unwrap_or_else(|message| {
+        eprintln!("Error: {message}");
+        process::exit(2);
+    })
 }
 
 fn parse_attach_dir_arg(value: &str) -> Result<config::AttachedDirSpec, String> {
@@ -332,13 +362,96 @@ struct Cli {
     command: Command,
 }
 
+/// Explicit selector for commands that operate on exactly one VM.
+#[derive(Args, Clone, Debug)]
+#[group(required = true, multiple = false)]
+struct VmSelectorArgs {
+    /// Daemon-local runtime VM ID.
+    #[arg(long)]
+    id: Option<usize>,
+    /// Persistent per-VM UUID.
+    #[arg(long)]
+    uuid: Option<Uuid>,
+    /// Unique human-readable VM alias.
+    #[arg(long)]
+    name: Option<String>,
+    /// Deprecated compatibility alias for `--name`.
+    #[arg(long = "vm", hide = true)]
+    legacy_name: Option<String>,
+}
+
+impl VmSelectorArgs {
+    fn wire_json(&self) -> serde_json::Value {
+        if let Some(id) = self.id {
+            json!({ "id": id })
+        } else if let Some(uuid) = self.uuid {
+            json!({ "uuid": uuid })
+        } else {
+            let name = self
+                .name
+                .as_ref()
+                .or(self.legacy_name.as_ref())
+                .expect("clap requires one VM selector");
+            json!({ "name": name })
+        }
+    }
+}
+
+impl PartialEq<&str> for VmSelectorArgs {
+    fn eq(&self, other: &&str) -> bool {
+        self.name.as_deref().or(self.legacy_name.as_deref()) == Some(*other)
+    }
+}
+
+/// Optional selector used by metrics, where omission means all VMs.
+#[derive(Args, Clone, Debug, Default)]
+#[group(multiple = false)]
+struct OptionalVmSelectorArgs {
+    #[arg(long)]
+    id: Option<usize>,
+    #[arg(long)]
+    uuid: Option<Uuid>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long = "vm", hide = true)]
+    legacy_name: Option<String>,
+}
+
+impl OptionalVmSelectorArgs {
+    fn wire_json(&self) -> Option<serde_json::Value> {
+        if self.id.is_none()
+            && self.uuid.is_none()
+            && self.name.is_none()
+            && self.legacy_name.is_none()
+        {
+            None
+        } else {
+            Some(
+                VmSelectorArgs {
+                    id: self.id,
+                    uuid: self.uuid,
+                    name: self.name.clone(),
+                    legacy_name: self.legacy_name.clone(),
+                }
+                .wire_json(),
+            )
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create a new VM.
     Create {
-        /// Stable operator-facing VM name.
+        /// Optional unique human-readable VM alias.
         #[arg(long)]
-        name: String,
+        name: Option<String>,
+        /// Persistent UUID to preserve during restore or migration.
+        #[arg(long)]
+        uuid: Option<Uuid>,
+        /// Non-unique KEY=VALUE metadata. May be repeated.
+        #[arg(long = "label", value_parser = parse_label_arg)]
+        labels: Vec<(String, String)>,
         /// Total number of vCPUs (elastic ceiling).
         #[arg(long)]
         max_cores: usize,
@@ -381,9 +494,8 @@ enum Command {
     },
     /// Load an ELF binary and boot a VM.
     Boot {
-        /// VM name.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
         /// Path to the compiled guest ELF binary (relative or absolute).
         #[arg(long)]
         elf: PathBuf,
@@ -399,17 +511,19 @@ enum Command {
     },
     /// Destroy a VM.
     Destroy {
-        /// VM name to destroy.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
     },
     /// List all managed VMs.
-    List,
+    List {
+        /// Require exact KEY=VALUE label matches. May be repeated.
+        #[arg(long = "label", value_parser = parse_label_arg)]
+        labels: Vec<(String, String)>,
+    },
     /// Show live orchestrator metrics.
     Metrics {
-        /// Optional VM name (show all if omitted).
-        #[arg(long)]
-        vm: Option<String>,
+        #[command(flatten)]
+        vm: OptionalVmSelectorArgs,
     },
     /// Show Fluxion daemon status.
     Info,
@@ -417,27 +531,24 @@ enum Command {
     TscFreq,
     /// Request safe parking of a vCPU.
     Park {
-        /// VM name.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
         /// vCPU ID to park.
         #[arg(long)]
         vcpu: usize,
     },
     /// Park a vCPU and wait until its core is reclaim-safe.
     Deschedule {
-        /// VM name.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
         /// vCPU ID to deschedule.
         #[arg(long)]
         vcpu: usize,
     },
     /// Force-activate a dormant vCPU on a specific core (wake a 0-core VM).
     Wake {
-        /// VM name.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
         /// vCPU ID to activate.
         #[arg(long)]
         vcpu: usize,
@@ -447,9 +558,8 @@ enum Command {
     },
     /// Activate a vCPU on a core and wait until host activation completes.
     Schedule {
-        /// VM name.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
         /// vCPU ID to schedule.
         #[arg(long)]
         vcpu: usize,
@@ -459,9 +569,8 @@ enum Command {
     },
     /// Set or clear a VM's allowed physical core set.
     SetCoreSet {
-        /// VM name.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
         /// Linux-style physical core set this VM may use, e.g. "1-4,7,9".
         #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
         cores: Option<String>,
@@ -471,24 +580,28 @@ enum Command {
     },
     /// Retrieve buffered serial console output for a VM.
     SerialOutput {
-        /// VM name.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
     },
     /// Get benchmark probe metrics from guest metrics region.
     BenchMetrics {
-        /// VM name to read metrics from.
-        #[arg(long)]
-        vm: String,
+        #[command(flatten)]
+        vm: VmSelectorArgs,
     },
     /// Create, load, and boot VM(s) in one step.
     Run {
         /// Path to a TOML config file (single-VM or multi-VM).
         #[arg(long, short = 'f')]
         config: Option<PathBuf>,
-        /// Stable operator-facing VM name (required without --config; overrides single-VM configs).
+        /// Optional unique VM alias (overrides single-VM configs).
         #[arg(long)]
         name: Option<String>,
+        /// Persistent UUID to preserve during restore or migration.
+        #[arg(long)]
+        uuid: Option<Uuid>,
+        /// Non-unique KEY=VALUE metadata (overrides config labels when supplied).
+        #[arg(long = "label", value_parser = parse_label_arg)]
+        labels: Vec<(String, String)>,
         /// Total number of vCPUs (overrides config).
         #[arg(long)]
         max_cores: Option<usize>,
@@ -546,6 +659,8 @@ fn main() {
     let cmd_json = match &cli.command {
         Command::Create {
             name,
+            uuid,
+            labels,
             max_cores,
             memory,
             priority,
@@ -569,10 +684,15 @@ fn main() {
                 *net_mtu,
                 *net_jumbo_frame,
             );
-            validate_vm_name_or_exit(name);
+            if let Some(name) = name {
+                validate_vm_name_or_exit(name);
+            }
+            let labels = label_map_or_exit(labels);
             json!({
                 "cmd": "create",
                 "name": name,
+                "uuid": uuid,
+                "labels": labels,
                 "max_cores": max_cores,
                 "memory_mb": memory,
                 "priority": priority,
@@ -596,7 +716,7 @@ fn main() {
             let attached_dirs = canonicalize_attached_dirs(attached_dirs);
             json!({
                 "cmd": "boot",
-                "vm": vm,
+                "vm": vm.wire_json(),
                 "elf_path": abs_path,
                 "attached_dirs": attached_dirs,
                 "args": args,
@@ -604,25 +724,28 @@ fn main() {
             })
         }
         Command::Destroy { vm } => {
-            json!({"cmd": "destroy", "vm": vm})
+            json!({"cmd": "destroy", "vm": vm.wire_json()})
         }
-        Command::List => json!({"cmd": "list"}),
+        Command::List { labels } => {
+            let labels = label_map_or_exit(labels);
+            json!({"cmd": "list", "labels": labels})
+        }
         Command::Metrics { vm } => {
-            json!({"cmd": "metrics", "vm": vm})
+            json!({"cmd": "metrics", "vm": vm.wire_json()})
         }
         Command::Info => json!({"cmd": "info"}),
         Command::TscFreq => json!({"cmd": "info"}),
         Command::Park { vm, vcpu } => {
-            json!({"cmd": "park", "vm": vm, "vcpu_id": vcpu})
+            json!({"cmd": "park", "vm": vm.wire_json(), "vcpu_id": vcpu})
         }
         Command::Deschedule { vm, vcpu } => {
-            json!({"cmd": "deschedule", "vm": vm, "vcpu_id": vcpu})
+            json!({"cmd": "deschedule", "vm": vm.wire_json(), "vcpu_id": vcpu})
         }
         Command::Wake { vm, vcpu, core } => {
-            json!({"cmd": "wake", "vm": vm, "vcpu_id": vcpu, "core_id": core})
+            json!({"cmd": "wake", "vm": vm.wire_json(), "vcpu_id": vcpu, "core_id": core})
         }
         Command::Schedule { vm, vcpu, core } => {
-            json!({"cmd": "schedule", "vm": vm, "vcpu_id": vcpu, "core_id": core})
+            json!({"cmd": "schedule", "vm": vm.wire_json(), "vcpu_id": vcpu, "core_id": core})
         }
         Command::SetCoreSet { vm, cores, clear } => {
             let allowed_cores = if *clear {
@@ -630,13 +753,13 @@ fn main() {
             } else {
                 json!(cores.as_ref().expect("clap requires --cores or --clear"))
             };
-            json!({"cmd": "set_core_set", "vm": vm, "allowed_cores": allowed_cores})
+            json!({"cmd": "set_core_set", "vm": vm.wire_json(), "allowed_cores": allowed_cores})
         }
         Command::SerialOutput { vm } => {
-            json!({"cmd": "serial_output", "vm": vm})
+            json!({"cmd": "serial_output", "vm": vm.wire_json()})
         }
         Command::BenchMetrics { vm } => {
-            json!({"cmd": "bench_metrics", "vm": vm})
+            json!({"cmd": "bench_metrics", "vm": vm.wire_json()})
         }
         Command::Run { .. } => {
             // Handled separately below
@@ -648,6 +771,8 @@ fn main() {
     if let Command::Run {
         config,
         name,
+        uuid,
+        labels,
         max_cores,
         memory,
         elf,
@@ -676,6 +801,8 @@ fn main() {
             &cli.socket,
             config.as_deref(),
             name.as_deref(),
+            *uuid,
+            (!labels.is_empty()).then(|| label_map_or_exit(labels)),
             *max_cores,
             *memory,
             elf.as_deref(),
@@ -896,6 +1023,8 @@ fn handle_run(
     socket_path: &Path,
     config_path: Option<&Path>,
     name: Option<&str>,
+    uuid: Option<Uuid>,
+    labels: Option<BTreeMap<String, String>>,
     max_cores: Option<usize>,
     memory: Option<usize>,
     elf: Option<&Path>,
@@ -908,6 +1037,8 @@ fn handle_run(
     net_overrides: Option<RunNetOverrides>,
 ) {
     let has_cli_overrides = name.is_some()
+        || uuid.is_some()
+        || labels.is_some()
         || max_cores.is_some()
         || memory.is_some()
         || elf.is_some()
@@ -940,6 +1071,8 @@ fn handle_run(
             config::merge_cli_overrides(
                 &mut specs[0],
                 name,
+                uuid,
+                labels.clone(),
                 max_cores,
                 memory,
                 elf,
@@ -952,23 +1085,22 @@ fn handle_run(
                 None,
             );
             apply_run_net_overrides(&mut specs[0], net_overrides.as_ref());
-            if let Err(message) = config::validate_vm_name(&specs[0].name) {
+            if let Some(name) = specs[0].name.as_deref() {
+                validate_vm_name_or_exit(name);
+            }
+            config::validate_vm_labels(&specs[0].labels).unwrap_or_else(|message| {
                 eprintln!("Error: {message}");
                 process::exit(1);
-            }
+            });
         }
 
         specs
     } else {
         // No config file — require mandatory CLI args
-        let name = match name {
-            Some(value) => value.to_string(),
-            None => {
-                eprintln!("Error: --name is required when not using --config");
-                process::exit(1);
-            }
-        };
-        validate_vm_name_or_exit(&name);
+        let name = name.map(str::to_string);
+        if let Some(name) = name.as_deref() {
+            validate_vm_name_or_exit(name);
+        }
         let mc = match max_cores {
             Some(v) => v,
             None => {
@@ -996,6 +1128,8 @@ fn handle_run(
 
         vec![config::VmSpec {
             name,
+            uuid,
+            labels: labels.unwrap_or_default(),
             max_cores: mc,
             memory: mem,
             elf: elf_path,
@@ -1013,11 +1147,14 @@ fn handle_run(
 
     for spec in &specs {
         let elf_abs = canonicalize_elf_path(&spec.elf);
+        let requested_name = spec.name.as_deref().unwrap_or("<auto>");
 
         // Step 1: Create
         let create_json = json!({
             "cmd": "create",
-            "name": spec.name.as_str(),
+            "name": spec.name.as_deref(),
+            "uuid": spec.uuid,
+            "labels": spec.labels,
             "max_cores": spec.max_cores,
             "memory_mb": spec.memory,
             "priority": spec.priority,
@@ -1033,7 +1170,7 @@ fn handle_run(
             Err(_) => {
                 eprintln!(
                     "Error: invalid response from daemon for VM '{}': {response}",
-                    spec.name
+                    requested_name
                 );
                 report_partial_success(&succeeded);
                 process::exit(1);
@@ -1042,23 +1179,41 @@ fn handle_run(
 
         if !parsed["success"].as_bool().unwrap_or(false) {
             let msg = parsed["message"].as_str().unwrap_or("unknown error");
-            eprintln!("✗ VM '{}' create failed: {msg}", spec.name);
+            eprintln!("✗ VM '{requested_name}' create failed: {msg}");
             report_partial_success(&succeeded);
             process::exit(1);
         }
-        if let Some(data) = parsed.get("data") {
-            print_response_warnings(data);
-        }
+        let data = parsed.get("data").unwrap_or_else(|| {
+            eprintln!("Error: create response for VM '{requested_name}' has no data");
+            process::exit(1);
+        });
+        print_response_warnings(data);
+        let vm_id = data
+            .get("vm_id")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| {
+                eprintln!("Error: create response for VM '{requested_name}' has no vm_id");
+                process::exit(1);
+            }) as usize;
+        let vm_uuid = data
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<missing>");
+        let actual_name = data
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(requested_name)
+            .to_string();
 
         eprintln!(
-            "✓ VM '{}' created (max_cores={}, memory={}MB)",
-            spec.name, spec.max_cores, spec.memory
+            "✓ VM '{}' created (id={}, uuid={}, max_cores={}, memory={}MB)",
+            actual_name, vm_id, vm_uuid, spec.max_cores, spec.memory
         );
 
         // Step 2: Boot
         let boot_json = json!({
             "cmd": "boot",
-            "vm": spec.name.as_str(),
+            "vm": { "id": vm_id },
             "elf_path": elf_abs,
             "attached_dirs": canonicalize_attached_dirs(&spec.attached_dirs),
             "env": spec.env,
@@ -1070,7 +1225,7 @@ fn handle_run(
             Err(_) => {
                 eprintln!(
                     "Error: invalid boot response for VM '{}': {response}",
-                    spec.name
+                    actual_name
                 );
                 report_partial_success(&succeeded);
                 process::exit(1);
@@ -1079,13 +1234,17 @@ fn handle_run(
 
         if !parsed["success"].as_bool().unwrap_or(false) {
             let msg = parsed["message"].as_str().unwrap_or("unknown error");
-            eprintln!("✗ VM '{}' boot failed: {msg}", spec.name);
+            eprintln!("✗ VM '{}' (id={vm_id}) boot failed: {msg}", actual_name);
             report_partial_success(&succeeded);
             process::exit(1);
         }
 
-        eprintln!("✓ VM '{}' booted (elf={})", spec.name, spec.elf.display());
-        succeeded.push(spec.name.clone());
+        eprintln!(
+            "✓ VM '{}' (id={vm_id}) booted (elf={})",
+            actual_name,
+            spec.elf.display()
+        );
+        succeeded.push(format!("{actual_name} (id={vm_id}, uuid={vm_uuid})"));
     }
 
     eprintln!("✓ All {} VM(s) running", succeeded.len());
@@ -1192,6 +1351,67 @@ mod tests {
             }
             _ => panic!("expected create command"),
         }
+    }
+
+    #[test]
+    fn test_cli_create_allows_generated_name_and_accepts_labels() {
+        let cli = Cli::try_parse_from([
+            "hf-ctl",
+            "create",
+            "--max-cores",
+            "2",
+            "--memory",
+            "64",
+            "--label",
+            "app=memcached",
+        ])
+        .expect("parse create without name");
+        match cli.command {
+            Command::Create { name, labels, .. } => {
+                assert_eq!(name, None);
+                assert_eq!(labels, vec![("app".to_string(), "memcached".to_string())]);
+            }
+            _ => panic!("expected create command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_vm_selectors_are_explicit_and_mutually_exclusive() {
+        let by_id =
+            Cli::try_parse_from(["hf-ctl", "destroy", "--id", "7"]).expect("parse ID selector");
+        match by_id.command {
+            Command::Destroy { vm } => assert_eq!(vm.wire_json(), json!({"id": 7})),
+            _ => panic!("expected destroy command"),
+        }
+
+        let by_uuid = Cli::try_parse_from([
+            "hf-ctl",
+            "destroy",
+            "--uuid",
+            "70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1",
+        ])
+        .expect("parse UUID selector");
+        match by_uuid.command {
+            Command::Destroy { vm } => assert_eq!(
+                vm.wire_json(),
+                json!({"uuid": "70b7f1aa-8d82-4a86-9e8d-6cfe838fbea1"})
+            ),
+            _ => panic!("expected destroy command"),
+        }
+
+        let by_name = Cli::try_parse_from(["hf-ctl", "destroy", "--name", "cache-1"])
+            .expect("parse name selector");
+        match by_name.command {
+            Command::Destroy { vm } => {
+                assert_eq!(vm.wire_json(), json!({"name": "cache-1"}))
+            }
+            _ => panic!("expected destroy command"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["hf-ctl", "destroy", "--id", "7", "--name", "cache-1"]).is_err(),
+            "multiple selector kinds must be rejected"
+        );
     }
 
     #[test]
@@ -1367,7 +1587,9 @@ mod tests {
     #[test]
     fn test_run_net_policy_override_preserves_app_packet_identity() {
         let mut spec = config::VmSpec {
-            name: "app".to_string(),
+            name: Some("app".to_string()),
+            uuid: None,
+            labels: BTreeMap::new(),
             max_cores: 4,
             memory: 256,
             elf: PathBuf::from("app"),

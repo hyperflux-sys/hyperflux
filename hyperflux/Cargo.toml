@@ -27,6 +27,7 @@ tracing = "0.1.44"
 # heap allocation sized to the managed host-core count. Version pinned at
 # 0.5 to match the ecosystem's MSRV stability.
 fixedbitset = "0.5"
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [profile.dev]
 panic = "abort"

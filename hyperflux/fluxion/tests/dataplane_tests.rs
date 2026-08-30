@@ -313,6 +313,7 @@ fn test_dataplane_with_optional_kflux(
     let vcpu_spawner =
         VcpuThreadSpawner::new("test-vcpu-spawner", &vm_cores).expect("create test vCPU spawner");
     Dataplane {
+        daemon_uuid: uuid::Uuid::new_v4(),
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,
         vms,

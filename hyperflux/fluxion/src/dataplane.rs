@@ -32,13 +32,14 @@ use hyperflux_vmm::orchestrator::{
     RuntimeCongestionSignal, VmMetrics, VmPriorityClass, VmSchedulingConfig,
 };
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::mpsc;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
-use crate::control::{ApiCommand, ApiResponse, InternalCommand};
+use crate::control::{ApiCommand, ApiResponse, InternalCommand, VmSelector};
 #[cfg(feature = "dpdk-net")]
 use crate::dpdk::{DPDK_BURST, DpdkBackend};
 use crate::managed_vm::{
@@ -575,6 +576,8 @@ pub enum ActuationBackend {
 
 /// The dataplane: metrics polling + orchestration + actuation.
 pub struct Dataplane {
+    /// Unique identity for this daemon process, used to scope runtime IDs.
+    pub daemon_uuid: Uuid,
     /// The orchestrator engine (policy, metrics, decisions).
     pub orchestrator: Orchestrator,
     /// kFlux handle (None if kernel module not loaded).
@@ -1057,6 +1060,7 @@ impl Dataplane {
         packet_service.set_packet_service_timing(packet_service_timing);
         let (packet_same_core_resume_tx, packet_same_core_resume_rx) = mpsc::channel();
         Ok(Self {
+            daemon_uuid: Uuid::new_v4(),
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
             vms: Vec::new(),
@@ -1839,6 +1843,8 @@ impl Dataplane {
         match cmd {
             ApiCommand::Create {
                 name,
+                uuid,
+                labels,
                 max_cores,
                 memory_mb,
                 priority,
@@ -1846,8 +1852,10 @@ impl Dataplane {
                 spinning_vcpus,
                 allowed_cores,
                 net,
-            } => self.cmd_create(
+            } => self.cmd_create_with_identity(
                 name,
+                uuid,
+                labels,
                 max_cores,
                 memory_mb,
                 priority,
@@ -1862,25 +1870,25 @@ impl Dataplane {
                 attached_dirs,
                 args,
                 env,
-            } => match self.resolve_vm_name(&vm) {
+            } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_boot(vm_id, &elf_path, attached_dirs, args, env),
                 Err(response) => response,
             },
-            ApiCommand::Destroy { vm } => match self.resolve_vm_name(&vm) {
+            ApiCommand::Destroy { vm } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_destroy(vm_id),
                 Err(response) => response,
             },
-            ApiCommand::List => self.cmd_list(),
-            ApiCommand::Metrics { vm } => match self.resolve_optional_vm_name(vm.as_deref()) {
+            ApiCommand::List { labels } => self.cmd_list_filtered(&labels),
+            ApiCommand::Metrics { vm } => match self.resolve_optional_vm(vm.as_ref()) {
                 Ok(vm_id) => self.cmd_metrics(vm_id),
                 Err(response) => response,
             },
             ApiCommand::Info => self.cmd_info(),
-            ApiCommand::Park { vm, vcpu_id } => match self.resolve_vm_name(&vm) {
+            ApiCommand::Park { vm, vcpu_id } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_park(vm_id, vcpu_id),
                 Err(response) => response,
             },
-            ApiCommand::Deschedule { vm, vcpu_id } => match self.resolve_vm_name(&vm) {
+            ApiCommand::Deschedule { vm, vcpu_id } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_deschedule(vm_id, vcpu_id),
                 Err(response) => response,
             },
@@ -1888,7 +1896,7 @@ impl Dataplane {
                 vm,
                 vcpu_id,
                 core_id,
-            } => match self.resolve_vm_name(&vm) {
+            } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_wake(vm_id, vcpu_id, core_id),
                 Err(response) => response,
             },
@@ -1896,11 +1904,11 @@ impl Dataplane {
                 vm,
                 vcpu_id,
                 core_id,
-            } => match self.resolve_vm_name(&vm) {
+            } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_schedule(vm_id, vcpu_id, core_id),
                 Err(response) => response,
             },
-            ApiCommand::SetCoreSet { vm, allowed_cores } => match self.resolve_vm_name(&vm) {
+            ApiCommand::SetCoreSet { vm, allowed_cores } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_set_core_set(vm_id, allowed_cores),
                 Err(response) => response,
             },
@@ -1908,7 +1916,7 @@ impl Dataplane {
                 vm,
                 vcpu_id,
                 core_id,
-            } => match self.resolve_vm_name(&vm) {
+            } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_core_alloc_cycle(vm_id, vcpu_id, core_id),
                 Err(response) => response,
             },
@@ -1918,22 +1926,22 @@ impl Dataplane {
                 recipient_vm,
                 recipient_vcpu,
             } => {
-                let donor_vm_id = match self.resolve_vm_name(&donor_vm) {
+                let donor_vm_id = match self.resolve_vm(&donor_vm) {
                     Ok(vm_id) => vm_id,
                     Err(response) => return response,
                 };
-                let recipient_vm_id = match self.resolve_vm_name(&recipient_vm) {
+                let recipient_vm_id = match self.resolve_vm(&recipient_vm) {
                     Ok(vm_id) => vm_id,
                     Err(response) => return response,
                 };
                 self.cmd_core_transfer(donor_vm_id, donor_vcpu, recipient_vm_id, recipient_vcpu)
             }
             ApiCommand::SetPolicyPaused { paused } => self.cmd_set_policy_paused(paused),
-            ApiCommand::SerialOutput { vm } => match self.resolve_vm_name(&vm) {
+            ApiCommand::SerialOutput { vm } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_serial_output(vm_id),
                 Err(response) => response,
             },
-            ApiCommand::BenchMetrics { vm } => match self.resolve_vm_name(&vm) {
+            ApiCommand::BenchMetrics { vm } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_bench_metrics(vm_id),
                 Err(response) => response,
             },
@@ -1941,16 +1949,25 @@ impl Dataplane {
         }
     }
 
-    fn resolve_vm_name(&self, name: &str) -> Result<VmId, ApiResponse> {
-        self.vms
-            .iter()
-            .find(|vm| vm.name.as_str() == name)
-            .map(|vm| vm.id)
-            .ok_or_else(|| ApiResponse::error(format!("VM '{name}' not found")))
+    fn resolve_vm(&self, selector: &VmSelector) -> Result<VmId, ApiResponse> {
+        let vm = match selector {
+            VmSelector::Id { id } => self.vms.iter().find(|vm| vm.id == *id),
+            VmSelector::Uuid { uuid } => self.vms.iter().find(|vm| vm.uuid == *uuid),
+            VmSelector::Name { name } | VmSelector::LegacyName(name) => {
+                self.vms.iter().find(|vm| vm.name == *name)
+            }
+        };
+        vm.map(|vm| vm.id)
+            .ok_or_else(|| ApiResponse::error(format!("VM selector {selector:?} not found")))
     }
 
-    fn resolve_optional_vm_name(&self, name: Option<&str>) -> Result<Option<VmId>, ApiResponse> {
-        name.map(|name| self.resolve_vm_name(name)).transpose()
+    fn resolve_optional_vm(
+        &self,
+        selector: Option<&VmSelector>,
+    ) -> Result<Option<VmId>, ApiResponse> {
+        selector
+            .map(|selector| self.resolve_vm(selector))
+            .transpose()
     }
 
     fn cmd_shutdown(&mut self) -> ApiResponse {
@@ -2143,6 +2160,32 @@ impl Dataplane {
         Ok(())
     }
 
+    fn validate_vm_labels(labels: &BTreeMap<String, String>) -> Result<(), String> {
+        if labels.len() > 64 {
+            return Err("a VM may have at most 64 labels".to_string());
+        }
+        for (key, value) in labels {
+            if key.is_empty() || key.len() > 64 {
+                return Err("VM label keys must contain 1-64 bytes".to_string());
+            }
+            if !key.is_ascii()
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            {
+                return Err(format!(
+                    "VM label key '{key}' may contain only ASCII letters, digits, '-', '_', and '.'"
+                ));
+            }
+            if value.len() > 256 || value.chars().any(char::is_control) {
+                return Err(format!(
+                    "VM label value for '{key}' must be at most 256 bytes and contain no control characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn cmd_create(
         &mut self,
@@ -2155,11 +2198,58 @@ impl Dataplane {
         allowed_cores: Option<String>,
         net: Option<hyperflux_vmm::VmNetConfig>,
     ) -> ApiResponse {
+        self.cmd_create_with_identity(
+            Some(name),
+            None,
+            BTreeMap::new(),
+            num_vcpus,
+            memory_mb,
+            priority,
+            guaranteed_cores,
+            spinning_vcpus,
+            allowed_cores,
+            net,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cmd_create_with_identity(
+        &mut self,
+        name: Option<String>,
+        requested_uuid: Option<Uuid>,
+        labels: BTreeMap<String, String>,
+        num_vcpus: usize,
+        memory_mb: usize,
+        priority: VmPriorityClass,
+        guaranteed_cores: usize,
+        spinning_vcpus: usize,
+        allowed_cores: Option<String>,
+        net: Option<hyperflux_vmm::VmNetConfig>,
+    ) -> ApiResponse {
+        let vm_id = self.next_vm_id;
+        let vm_uuid = requested_uuid.unwrap_or_else(Uuid::new_v4);
+        if vm_uuid.is_nil() {
+            return ApiResponse::error("VM UUID must not be nil");
+        }
+        if self.vms.iter().any(|vm| vm.uuid == vm_uuid) {
+            return ApiResponse::error(format!("VM UUID '{vm_uuid}' already exists"));
+        }
+        let name = name.unwrap_or_else(|| {
+            let base = format!("vm-{vm_id}");
+            if self.vms.iter().any(|vm| vm.name == base) {
+                format!("{base}-{}", vm_uuid.simple())
+            } else {
+                base
+            }
+        });
         if let Err(message) = Self::validate_vm_name(&name) {
             return ApiResponse::error(message);
         }
         if self.vms.iter().any(|vm| vm.name.as_str() == name.as_str()) {
             return ApiResponse::error(format!("VM name '{name}' already exists"));
+        }
+        if let Err(message) = Self::validate_vm_labels(&labels) {
+            return ApiResponse::error(message);
         }
 
         if num_vcpus > self.max_vcpus_per_vm {
@@ -2212,8 +2302,6 @@ impl Dataplane {
         };
         let create_started_tsc = host_tsc_now_fence();
 
-        let vm_id = self.next_vm_id;
-
         // Reserve `guaranteed_cores` physical cores from the
         // orchestrator-global `ias_reserved_cores` bitmap before touching
         // any VM-construction machinery. Reservation happens up-front; an
@@ -2251,6 +2339,8 @@ impl Dataplane {
                 scheduling,
             ) {
                 Ok(mut vm) => {
+                    vm.uuid = vm_uuid;
+                    vm.labels = labels.clone();
                     let create_finished_tsc = host_tsc_now_fence();
                     vm.record_startup_create_timestamps(
                         create_started_tsc,
@@ -2274,6 +2364,7 @@ impl Dataplane {
                     self.next_vm_id += 1;
                     info!(
                         vm_id,
+                        vm_uuid = %vm_uuid,
                         vm_name = %name,
                         num_vcpus,
                         memory_mb,
@@ -2288,6 +2379,8 @@ impl Dataplane {
                         serde_json::json!({
                             "name": name,
                             "vm_id": vm_id,
+                            "uuid": vm_uuid,
+                            "labels": labels,
                             "max_cores": num_vcpus,
                             "num_vcpus": num_vcpus,
                             "guaranteed_cores": scheduling.guaranteed_cores,
@@ -2314,6 +2407,8 @@ impl Dataplane {
             scheduling,
         ) {
             Ok(mut vm) => {
+                vm.uuid = vm_uuid;
+                vm.labels = labels.clone();
                 let create_finished_tsc = host_tsc_now_fence();
                 vm.record_startup_create_timestamps(
                     create_started_tsc,
@@ -2333,6 +2428,7 @@ impl Dataplane {
                 self.next_vm_id += 1;
                 info!(
                     vm_id,
+                    vm_uuid = %vm_uuid,
                     vm_name = %name,
                     num_vcpus,
                     memory_mb,
@@ -2346,6 +2442,8 @@ impl Dataplane {
                     serde_json::json!({
                         "name": name,
                         "vm_id": vm_id,
+                        "uuid": vm_uuid,
+                        "labels": labels,
                         "max_cores": num_vcpus,
                         "num_vcpus": num_vcpus,
                         "guaranteed_cores": scheduling.guaranteed_cores,
@@ -2640,6 +2738,8 @@ impl Dataplane {
             format!("VM {vm_id} boot armed"),
             serde_json::json!({
                 "vm_id": vm_id,
+                "uuid": self.vms[vm_idx].uuid,
+                "name": self.vms[vm_idx].name,
                 "guaranteed_cores": scheduling.guaranteed_cores,
                 "status": self.vms[vm_idx].status,
             }),
@@ -2981,6 +3081,8 @@ impl Dataplane {
 
         self.unregister_vm_network(vm_id);
         let mut vm = self.vms.remove(pos);
+        let vm_uuid = vm.uuid;
+        let vm_name = vm.name.clone();
         self.orchestrator.release_reserved_cores(&vm.reserved_cores);
         vm.wait_shutdown();
 
@@ -2990,15 +3092,32 @@ impl Dataplane {
             info!(vm_id, served_size, "VM shell returned to warm pool");
         }
 
-        info!(vm_id, "VM destroyed");
-        ApiResponse::ok(format!("VM {vm_id} destroyed"))
+        info!(vm_id, vm_uuid = %vm_uuid, vm_name = %vm_name, "VM destroyed");
+        ApiResponse::ok_with_data(
+            format!("VM {vm_id} ('{vm_name}') destroyed"),
+            serde_json::json!({
+                "vm_id": vm_id,
+                "uuid": vm_uuid,
+                "name": vm_name,
+            }),
+        )
     }
 
     #[doc(hidden)]
     pub fn cmd_list(&self) -> ApiResponse {
+        self.cmd_list_filtered(&BTreeMap::new())
+    }
+
+    #[doc(hidden)]
+    pub fn cmd_list_filtered(&self, labels: &BTreeMap<String, String>) -> ApiResponse {
         let vms: Vec<_> = self
             .vms
             .iter()
+            .filter(|vm| {
+                labels
+                    .iter()
+                    .all(|(key, value)| vm.labels.get(key) == Some(value))
+            })
             .map(|vm| {
                 let mut info = vm.info();
                 info.effective_max_cores =
@@ -3075,7 +3194,12 @@ impl Dataplane {
         let text = String::from_utf8_lossy(&output).into_owned();
         ApiResponse::ok_with_data(
             format!("Serial output for VM {vm_id}"),
-            serde_json::json!({ "vm_id": vm_id, "output": text }),
+            serde_json::json!({
+                "vm_id": vm_id,
+                "uuid": vm.uuid,
+                "name": vm.name,
+                "output": text,
+            }),
         )
     }
 
@@ -3267,6 +3391,8 @@ impl Dataplane {
             format!("Bench metrics for VM {vm_id}"),
             serde_json::json!({
                 "vm_id": vm_id,
+                "uuid": vm.uuid,
+                "name": vm.name,
                 "vcpus": vcpus_json,
             }),
         )
@@ -4477,6 +4603,7 @@ impl Dataplane {
         ApiResponse::ok_with_data(
             "Fluxion status",
             serde_json::json!({
+                "daemon_uuid": self.daemon_uuid,
                 "dataplane_core": self.dp_core,
                 "control_core": self.ctrl_core,
                 "net_core": self.net_core,
@@ -8754,6 +8881,21 @@ mod tests {
         let err = Dataplane::validate_spinning_vcpus(4, 5).expect_err("spin floor too high");
         assert!(err.contains("spinning_vcpus"), "{err}");
         assert!(err.contains("max_cores"), "{err}");
+    }
+
+    #[test]
+    fn validate_vm_labels_accepts_grouping_metadata_and_rejects_unsafe_values() {
+        let valid = BTreeMap::from([
+            ("app".to_string(), "memcached".to_string()),
+            ("tenant.id".to_string(), "customer-a".to_string()),
+        ]);
+        assert!(Dataplane::validate_vm_labels(&valid).is_ok());
+
+        let invalid_key = BTreeMap::from([("tenant/id".to_string(), "a".to_string())]);
+        assert!(Dataplane::validate_vm_labels(&invalid_key).is_err());
+
+        let invalid_value = BTreeMap::from([("app".to_string(), "bad\nvalue".to_string())]);
+        assert!(Dataplane::validate_vm_labels(&invalid_value).is_err());
     }
 
     fn fixed_capacity_metric(

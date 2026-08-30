@@ -141,7 +141,9 @@ fn warmup_grace_blocks_boot_harvests() {
     // booted with a guest ELF — the test only needs the VMs registered so
     // the orchestrator's policy loop can potentially see them as candidates.
     let lc = daemon.send_cmd(&ApiCommand::Create {
-        name: "lc".to_string(),
+        name: Some("lc".to_string()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: 4,
         memory_mb: 64,
         priority: VmPriorityClass::LatencyCritical,
@@ -153,7 +155,9 @@ fn warmup_grace_blocks_boot_harvests() {
     assert!(lc.success, "Create LC VM failed: {:?}", lc.message);
 
     let donor = daemon.send_cmd(&ApiCommand::Create {
-        name: "donor".to_string(),
+        name: Some("donor".to_string()),
+        uuid: None,
+        labels: Default::default(),
         max_cores: 2,
         memory_mb: 32,
         priority: VmPriorityClass::BestEffort,
