@@ -406,7 +406,7 @@ test-vmm-integration:
 
 # Run the FluxOS and guest-app integration suites owned by hyperflux-vmm.
 test-fluxos:
-  cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --test fluxos_boot --test fluxos_control_plane --test fluxos_core_reallocation --test fluxos_guest_apps --test fluxos_heap --test fluxos_net --test fluxos_tcache -- --test-threads=1
+  cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --test fluxos_api --test fluxos_boot --test fluxos_control_plane --test fluxos_core_reallocation --test fluxos_guest_apps --test fluxos_heap --test fluxos_tcache -- --test-threads=1
 
 # Build/load kFlux TEST_MODE, run FluxOS-backed suites, then unload. Self-contained.
 test-fluxos-live:
@@ -414,7 +414,7 @@ test-fluxos-live:
   set -euo pipefail
   trap 'just kflux-teardown' EXIT
   just kflux-setup
-  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p hyperflux-vmm --test fluxos_boot --test fluxos_control_plane --test fluxos_core_reallocation --test fluxos_guest_apps --test fluxos_heap --test fluxos_net --test fluxos_tcache -- --test-threads=1
+  cd {{ workspace_dir }} && HF_KFLUX_INTEGRATION=1 cargo test -p hyperflux-vmm --test fluxos_api --test fluxos_boot --test fluxos_control_plane --test fluxos_core_reallocation --test fluxos_guest_apps --test fluxos_heap --test fluxos_tcache -- --test-threads=1
 
 # Run hf-ctl unit and CLI tests.
 test-hf-ctl:

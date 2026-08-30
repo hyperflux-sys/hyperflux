@@ -59,8 +59,10 @@ MODULE_VERSION("0.1");
  *
  * Set on task->flags before schedule() in kflux_park().
  * Cleared atomically in kflux_do_activate() under pi_lock.
- * Prevents activating tasks that aren't actually kflux-parked
- * (e.g., sleeping in a regular syscall, signal-woken, or double-dispatch).
+ * Prevents activating tasks that aren't inside the kFlux waiter contract
+ * (e.g., sleeping in a regular syscall, returned to userspace, or already
+ * dispatched). A signal-only wake retains this marker until the waiter
+ * resleeps, receives an exact grant, or is explicitly aborted.
  */
 #define PF_KFLUX_PARKED PF__HOLE__40000000
 
@@ -74,6 +76,30 @@ static bool try_mark_task_unparked(struct task_struct *tsk) {
     return true;
   }
   return false;
+}
+
+/*
+ * kflux_task_parked_in_waiter - is @tsk asleep inside the kFlux waiter?
+ *
+ * Returns true only when the task owns PF_KFLUX_PARKED *and* is not runnable,
+ * i.e. it is blocked in KFLUX_IOC_START/KFLUX_IOC_PARK waiting for an exact
+ * grant. A task that owns the marker but is momentarily runnable (the signal
+ * re-sleep window in kflux_park(), or a wake that has not been consumed yet)
+ * is deliberately reported as not parked: callers must stay conservative
+ * while ownership of the waiter is still being resolved.
+ *
+ * The caller must keep @tsk alive (RCU read lock or a task reference).
+ */
+static bool kflux_task_parked_in_waiter(struct task_struct *tsk) {
+  unsigned long flags;
+  bool parked;
+
+  raw_spin_lock_irqsave(&tsk->pi_lock, flags);
+  parked = (READ_ONCE(tsk->flags) & PF_KFLUX_PARKED) != 0 && !tsk->on_cpu &&
+           tsk->__state != TASK_WAKING && !task_is_running(tsk);
+  raw_spin_unlock_irqrestore(&tsk->pi_lock, flags);
+
+  return parked;
 }
 
 /*
@@ -505,8 +531,21 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
    * When the vCPU thread is in KVM_RUN, a signal causes it
    * to exit with EINTR, giving the VMM a chance to check
    * for park/deactivation commands.
+   *
+   * Skip the signal when the target is already parked inside kFlux. Such a
+   * task is not in KVM_RUN, so there is no guest entry to break out of. The
+   * signal would only wake the waiter, which then re-checks its ownership
+   * marker and sleeps again in an uninterruptible state, and before the
+   * waiter contract was tightened it could strand an accepted pending grant
+   * outright. Caladan's ksched applies the same rule in
+   * ksched_deliver_signal(): "if core is already idle, don't bother
+   * delivering signals".
+   *
+   * The affinity reset above is unconditional: DEACTIVATE must release the
+   * core whether or not the target is parked.
    */
-  send_sig(SIGUSR1, t, 0);
+  if (!kflux_task_parked_in_waiter(t))
+    send_sig(SIGUSR1, t, 0);
   rcu_read_unlock();
 
   /* Clean up the local task reference if it matches */
@@ -558,7 +597,6 @@ static int kflux_abort_park(pid_t tid) {
 
 static int kflux_is_parked(pid_t tid) {
   struct task_struct *t;
-  unsigned long flags;
   bool is_parked;
 
   if (tid <= 0)
@@ -571,10 +609,7 @@ static int kflux_is_parked(pid_t tid) {
     return -ESRCH;
   }
 
-  raw_spin_lock_irqsave(&t->pi_lock, flags);
-  is_parked = (READ_ONCE(t->flags) & PF_KFLUX_PARKED) != 0 &&
-              !t->on_cpu && t->__state != TASK_WAKING && !task_is_running(t);
-  raw_spin_unlock_irqrestore(&t->pi_lock, flags);
+  is_parked = kflux_task_parked_in_waiter(t);
   rcu_read_unlock();
   return is_parked ? 1 : 0;
 }
@@ -891,21 +926,103 @@ static void __exit kflux_cpuidle_unhijack(void) {
 }
 
 /*
- * kflux_send_ipi_batch - Send IPIs to a batch of cores
+ * kflux_deliver_signal - deliver a staged signal to this core's occupant
  *
- * Sends IPIs to cores specified by a bitmask. Useful for triggering VMExits on
- * multiple vCPUs simultaneously (e.g., for broadcast preemption).
+ * Runs on the target core with the local per-CPU state, so "who owns this
+ * core" is read directly instead of being sampled from another CPU. Caller
+ * must have established that the staged request is still current.
+ *
+ * p->running_task holds a get_task_struct() reference for as long as the slot
+ * owns the task, so the task cannot disappear underneath us.
  */
+static void kflux_deliver_signal(struct kflux_percpu *p, unsigned int signum) {
+  struct task_struct *t = p->running_task;
+
+  /*
+   * The core has no occupant. Either it was never granted a task or the task
+   * released it in kflux_park()/kflux_cleanup_core() before this IPI landed.
+   * There is no guest entry to break out of, so drop the request. This is
+   * the guard that makes signalling a parked waiter structurally impossible:
+   * a task that reaches the waiter clears itself from running_task first.
+   */
+  if (!t)
+    return;
+
+  if (unlikely(signum == 0 || signum >= _NSIG))
+    return;
+
+  /*
+   * Defence in depth. The invariant above already implies a tracked occupant
+   * is not parked, because every path that installs running_task consumes
+   * PF_KFLUX_PARKED first. Re-check anyway so the guarantee is structural
+   * rather than argued. pi_lock is only ever taken with IRQs disabled, and
+   * this handler runs from an IPI with IRQs disabled, so it cannot deadlock
+   * against a holder on this CPU.
+   */
+  if (unlikely(kflux_task_parked_in_waiter(t)))
+    return;
+
+  send_sig(signum, t, 0);
+}
+
 /*
  * kflux_ipi_handler - IPI handler invoked on target cores
  *
- * Intentionally empty: the IPI itself is the signal. When a vCPU thread is in
- * KVM_RUN, the interrupt causes a VMExit.
+ * The IPI itself still forces a VMExit on a core running in guest mode. On top
+ * of that it drains a core-addressed signal request staged by Fluxion.
+ *
+ * A request carries the command generation it was stamped with. Delivering it
+ * only when the core has processed exactly that generation makes a later
+ * dispatch cancel an earlier signal: userspace decided to interrupt a specific
+ * occupant, and if the core has moved on, that decision no longer describes
+ * reality. Caladan's ksched_ipi() applies the same generation gate.
+ *
+ * The request is consumed whether or not it was delivered. An interrupt is a
+ * point-in-time statement about the core's occupant, so a request that no
+ * longer matches is discarded rather than left armed to fire from an unrelated
+ * IPI later. Fluxion re-stages if it still wants the interrupt.
  */
 static void kflux_ipi_handler(void *unused) {
-  /* IPI delivery is sufficient — no action needed on the target core */
+  struct kflux_percpu *p;
+  struct kflux_shm_core *s;
+  unsigned int sig;
+  int cpu;
+
+  cpu = get_cpu();
+  if (unlikely(!kflux_shm || cpu >= KFLUX_MAX_CORES)) {
+    put_cpu();
+    return;
+  }
+
+  p = this_cpu_ptr(&kp);
+  s = &kflux_shm[cpu];
+
+  sig = smp_load_acquire(&s->sig);
+  if (sig != 0) {
+    if (likely(sig == p->last_gen))
+      kflux_deliver_signal(p, READ_ONCE(s->signum));
+
+    /*
+     * Consume with a compare-exchange rather than a blind store. Fluxion can
+     * arm a fresh request from another CPU between the load above and here;
+     * clearing unconditionally would drop it on the floor and lose a VMExit
+     * nudge. On failure the new request stays armed for the IPI that
+     * accompanied it. IPI handlers on this CPU are serialised, so that IPI
+     * cannot have already run.
+     */
+    cmpxchg(&s->sig, sig, 0);
+  }
+
+  put_cpu();
 }
 
+/*
+ * kflux_send_ipi_batch - Send IPIs to a batch of cores
+ *
+ * Sends IPIs to cores specified by a bitmask. Useful for triggering VMExits on
+ * multiple vCPUs simultaneously (e.g., for broadcast preemption), and for
+ * draining each core's staged signal request via kflux_ipi_handler().
+ */
 static int kflux_send_ipi_batch(struct kflux_intr_req __user *ureq) {
   struct kflux_intr_req req;
   struct cpumask *mask;
@@ -1086,23 +1203,45 @@ park:
       put_cpu();
   }
 
-  schedule();
-  __set_current_state(TASK_RUNNING);
-  kflux_clear_parked_waiter(task_pid_nr(current));
+  for (;;) {
+    unsigned long flags;
+    bool still_parked;
 
-  /*
-   * Post-wakeup recheck. If p->running_task != current, we were woken by a
-   * spurious signal rather than kflux — the scheduler did not grant us a core.
-   */
-  cpu = get_cpu();
-  p = this_cpu_ptr(&kp);
-  if (unlikely(p->running_task != current)) {
+    schedule();
+    __set_current_state(TASK_RUNNING);
+
+    cpu = get_cpu();
+    p = this_cpu_ptr(&kp);
+    if (likely(p->running_task == current)) {
+      kflux_clear_parked_waiter(task_pid_nr(current));
+      put_cpu();
+      return cpu;
+    }
     put_cpu();
+
+    /*
+     * A signal can wake TASK_INTERRUPTIBLE after waiter publication but
+     * before an exact activation is consumed. Keep the task inside kFlux
+     * while it still owns the parked marker. An activation that observed the
+     * runnable task has queued a pending grant; once this task sleeps again,
+     * the target-core dispatch can claim it safely. KFLUX_IOC_ABORT_PARK
+     * clears the marker before waking the task and therefore remains the only
+     * no-grant exit from this wait.
+     *
+     * Set the state before inspecting the marker so an abort racing this
+     * check cannot lose its wakeup.
+     */
+    __set_current_state(TASK_UNINTERRUPTIBLE);
+    raw_spin_lock_irqsave(&current->pi_lock, flags);
+    still_parked = (current->flags & PF_KFLUX_PARKED) != 0;
+    raw_spin_unlock_irqrestore(&current->pi_lock, flags);
+    if (still_parked)
+      continue;
+
+    __set_current_state(TASK_RUNNING);
+    kflux_clear_parked_waiter(task_pid_nr(current));
     return -EINTR;
   }
-  put_cpu();
-
-  return cpu;
 }
 
 /*

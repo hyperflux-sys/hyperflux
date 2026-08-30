@@ -1,3 +1,4 @@
+#![cfg(feature = "testing")]
 //! TPC-H continuous-query drain regression through the Fluxion daemon.
 //!
 //! This isolates the scenario drain path from the direct `Vm::run()` smoke:

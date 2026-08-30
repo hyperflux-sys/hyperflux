@@ -112,7 +112,7 @@ fn worker() {
 **After creating the example:**
 1. Add `[[example]]` entry in `Cargo.toml`
 2. Add the example name to `GUEST_APPS_EXAMPLES` in `hyperflux-vmm/build.rs`
-3. Add a corresponding integration test in `hyperflux-vmm/tests/fluxos_guest_apps.rs`, `tests/fluxos_api.rs`, `tests/fluxos_net.rs`, or another focused suite as appropriate
+3. Add a corresponding integration test in `hyperflux-vmm/tests/fluxos_guest_apps.rs`, `tests/fluxos_api.rs`, or another focused suite as appropriate
 
 ## FluxOS API Used
 

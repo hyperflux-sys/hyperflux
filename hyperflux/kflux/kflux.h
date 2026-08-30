@@ -20,7 +20,7 @@
 #define KFLUX_MINOR 0
 
 /* API version — bump when the shared memory layout changes */
-#define KFLUX_API_VERSION 4
+#define KFLUX_API_VERSION 5
 
 /* Maximum number of cores kFlux can manage */
 #define KFLUX_MAX_CORES 256
@@ -77,8 +77,25 @@ struct kflux_shm_core {
   __s32 parked_tid;          /* TID currently occupying this waiter bucket */
   unsigned int parked_epoch; /* Incremented on parked_tid transitions */
 
+  /*
+   * Core-addressed signal request (written by Fluxion, cleared by kFlux).
+   *
+   * `sig` holds the command generation the request was stamped with, or 0
+   * when no request is armed. kFlux delivers `signum` to the core's current
+   * occupant from KFLUX_IOC_INTR's IPI handler, running on that core, and
+   * only when `sig` still equals the generation the core has processed.
+   * The handler consumes the request either way: an interrupt describes the
+   * core's occupant at a point in time, so a request that no longer matches
+   * is discarded rather than deferred to an arbitrary later IPI.
+   *
+   * These occupy what used to be reserved padding, so the slot stays exactly
+   * one 64-byte cache line.
+   */
+  unsigned int sig;    /* Generation the signal request was stamped with */
+  unsigned int signum; /* Signal number to deliver (e.g. SIGUSR1) */
+
   /* Reserved for future extensions (cache-line padding) */
-  unsigned long rsv[2];
+  unsigned long rsv[1];
 } __attribute__((aligned(64)));
 
 /*

@@ -12,6 +12,12 @@
 
 use std::path::PathBuf;
 use std::sync::Once;
+#[cfg(feature = "testing")]
+use std::sync::mpsc;
+#[cfg(feature = "testing")]
+use std::thread;
+#[cfg(feature = "testing")]
+use std::time::{Duration, Instant};
 
 use fluxion::managed_vm::ManagedVm;
 use fluxion::warm_pool::{WarmPool, WarmPoolConfig};
@@ -209,6 +215,82 @@ fn test_full_lifecycle_acquire_boot_destroy_release() {
     // Return to pool.
     pool.release(shell, served_size);
     assert_eq!(pool.len(), 1, "pool should have 1 shell after release");
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn test_warm_shutdown_retries_a_missed_kvm_exit_nudge() {
+    let elf_path = match guest_app_path("adversarial_donor_compute") {
+        Some(path) => path,
+        None => {
+            eprintln!("SKIP: adversarial_donor_compute guest binary not built");
+            return;
+        }
+    };
+
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+    let shell = pool
+        .acquire(TEST_MEMORY, 1)
+        .expect("pool should have a shell");
+    let mut mvm = ManagedVm::from_warm_shell_named(
+        0,
+        "warm-missed-shutdown-nudge".to_string(),
+        shell,
+        test_vm_config(),
+        VmPriorityClass::BestEffort,
+        VmSchedulingConfig::default(),
+    )
+    .expect("from_warm_shell should succeed");
+    mvm.boot(&elf_path, None).expect("warm boot should succeed");
+
+    let core_id = hyperflux_vmm::VCpu::get_current_affinity()
+        .expect("read test affinity")
+        .into_iter()
+        .next()
+        .expect("test must have one allowed CPU");
+    assert!(
+        mvm.test_wake_dormant_persistent_vcpu(0, core_id),
+        "persistent vCPU should wake"
+    );
+
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let serial = String::from_utf8_lossy(&mvm.serial_output.lock().unwrap()).into_owned();
+        if serial.contains("adversarial_donor_compute: batch 3") {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "compute-bound guest did not become active; serial={serial:?}"
+        );
+        thread::yield_now();
+    }
+    thread::sleep(Duration::from_millis(25));
+
+    mvm.test_suppress_shutdown_nudges(1);
+    let tid = mvm.vcpu_tids[0];
+    let (rescue_cancel_tx, rescue_cancel_rx) = mpsc::channel();
+    let rescue = thread::spawn(move || {
+        if rescue_cancel_rx
+            .recv_timeout(Duration::from_millis(250))
+            .is_err()
+        {
+            unsafe {
+                libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
+            }
+        }
+    });
+
+    let shutdown_started = Instant::now();
+    mvm.wait_shutdown();
+    let shutdown_elapsed = shutdown_started.elapsed();
+    let _ = rescue_cancel_tx.send(());
+    rescue.join().expect("join rescue nudge");
+
+    assert!(
+        shutdown_elapsed < Duration::from_millis(100),
+        "warm shutdown relied on the 250 ms rescue nudge instead of retrying: {shutdown_elapsed:?}"
+    );
 }
 
 // ── Multi-cycle lifecycle — persistent threads survive reuse ──
