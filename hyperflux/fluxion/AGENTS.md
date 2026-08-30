@@ -371,9 +371,10 @@ backpressure.
 2. **Caladan-inspired threading**: separate control, dataplane, and communication cores.
 3. **Graceful kFlux fallback**: if kFlux kernel module is unavailable, falls back to `sched_setaffinity`.
 4. **Forced-preempt ownership**: the SIGUSR1 handler must be installed before
-   spawning vCPU threads. With kFlux selected, Fluxion publishes the guest
-   request separately and asks kFlux to deliver SIGUSR1 to the processed owner
-   of the pCPU; it never targets a remembered vCPU TID or falls back to
-   `tgkill`. The affinity backend retains the direct-TID notification path.
+   spawning vCPU threads. With kFlux selected, Fluxion captures the donor's
+   processed generation and expected TID before publishing the recipient, then
+   asks kFlux to validate and signal exactly that owner. An `ESTALE` result is
+   reconciled only after the donor is guest-visible quiescent; Fluxion never
+   retargets the request. The affinity backend retains direct-TID notification.
 5. **Scheduler-owned startup**: `guaranteed_cores` reserves the floor at create time, but the first active vCPU is assigned by the normal scheduler after boot reaches `BootPending`. There is no boot-core API.
 6. **Fail-closed timebase**: Fluxion never guesses host TSC frequency from `/proc/cpuinfo`, sysfs, CPUID nominal leaves, or constants. A host that cannot self-calibrate its TSC is invalid for runtime experiments.

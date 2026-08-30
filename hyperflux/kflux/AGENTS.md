@@ -32,7 +32,7 @@ Userspace (Fluxion)                    Kernel (kFlux)
 Defines the user-kernel ABI:
 
 - **Character device**: major 281, minor 0
-- **API version**: 6
+- **API version**: 7
 
 **Shared memory structure** (`struct kflux_shm_core`, 64-byte aligned):
 
@@ -63,7 +63,7 @@ Defines the user-kernel ABI:
 | `KFLUX_IOC_GETTID` | 5    | Get calling thread's TID                   |
 | `KFLUX_IOC_ABORT_PARK` | 6 | Wake a parked thread without granting a core |
 | `KFLUX_IOC_IS_PARKED` | 7 | Query whether a thread is parked in kFlux |
-| `KFLUX_IOC_SIGNAL_CORE` | 8 | Signal the exact processed owner of one core without shared request staging |
+| `KFLUX_IOC_SIGNAL_CORE` | 8 | Signal the exact processed generation-and-TID owner without shared request staging |
 
 ### kflux_main.c (module implementation)
 
@@ -107,11 +107,11 @@ Core functions:
   is a point-in-time statement about the core's occupant, so a request that no
   longer matches is discarded rather than left armed to fire from an unrelated
   IPI later. This mirrors Caladan's `ksched_ipi()`.
-- **Exact owner signals**: `kflux_signal_core()` validates the processed owner
-  generation and synchronously invokes the addressed core. It signals that
-  core's tracked occupant without polling or consuming the shared staged-signal
-  fields. Fluxion uses this endpoint for forced donor preemption; generic
-  `KFLUX_IOC_INTR` remains the batched IPI and staged-signal compatibility path.
+- **Exact owner signals**: `kflux_signal_core()` validates both the processed
+  owner generation and the expected donor TID on the addressed core. A mismatch
+  returns `ESTALE` without signalling the replacement. Fluxion captures this
+  immutable identity before publishing a recipient; generic `KFLUX_IOC_INTR`
+  remains the batched IPI and staged-signal compatibility path.
 - **`kflux_mmap()`**: Maps shared memory to userspace (cacheable mapping, not uncached — ordering via generation counter).
 - **`kflux_abort_park()`**: Teardown-only wake path for parked vCPU threads. Clears the parked marker and wakes the task without staging a normal `ACTIVATE`.
 
@@ -162,8 +162,9 @@ Production permissions now use a narrower Caladan-style split:
 See `hyperflux-vmm/src/kflux.rs` (`KfluxHandle`) for the Rust API: `open()`,
 `start()`, `stage_activate()`, `grant_state()`, `cancel_pending_activate()`,
 `activate()`, `deactivate()`, `abort_park()`, `stage_core_interrupt()`,
-`interrupt_core_occupant()`, `interrupt_cores()`, `spin_wait_complete()`, and
-`park()`. Production forced preemption uses `interrupt_core_occupant()`;
+`capture_core_owner()`, `interrupt_core_owner()`, `interrupt_core_occupant()`,
+`interrupt_cores()`, `spin_wait_complete()`, and `park()`. Production forced
+preemption captures the owner before successor publication;
 staged interrupts belong to the generic compatibility path.
 
 ## Safety Rules for AI Agents

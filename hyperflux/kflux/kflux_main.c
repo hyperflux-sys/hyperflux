@@ -1019,6 +1019,7 @@ static void kflux_ipi_handler(void *unused) {
 struct kflux_core_signal_call {
   unsigned int processed_generation;
   unsigned int signal_number;
+  pid_t expected_tid;
   int status;
 };
 
@@ -1027,6 +1028,11 @@ static void kflux_ipi_signal_core(void *info) {
   struct kflux_percpu *p = this_cpu_ptr(&kp);
 
   if (unlikely(call->processed_generation != p->last_gen)) {
+    call->status = -ESTALE;
+    return;
+  }
+  if (!p->running_task ||
+      task_pid_nr(p->running_task) != call->expected_tid) {
     call->status = -ESTALE;
     return;
   }
@@ -1042,7 +1048,7 @@ kflux_signal_core(struct kflux_core_signal_req __user *user_request) {
 
   if (copy_from_user(&request, user_request, sizeof(request)))
     return -EFAULT;
-  if (request.reserved || !request.processed_generation ||
+  if (request.expected_tid <= 0 || !request.processed_generation ||
       !request.signal_number || request.signal_number >= _NSIG)
     return -EINVAL;
   if (request.core_id >= KFLUX_MAX_CORES ||
@@ -1051,6 +1057,7 @@ kflux_signal_core(struct kflux_core_signal_req __user *user_request) {
 
   call.processed_generation = request.processed_generation;
   call.signal_number = request.signal_number;
+  call.expected_tid = request.expected_tid;
   call.status = -ESTALE;
 
   preempt_disable();

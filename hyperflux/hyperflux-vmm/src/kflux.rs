@@ -26,7 +26,7 @@ const KFLUX_DEVICE: &str = "/dev/kflux";
 const KFLUX_MAGIC: u32 = 0xF1;
 
 /// Expected API version of the loaded kFlux module.
-pub const KFLUX_API_VERSION: i32 = 6;
+pub const KFLUX_API_VERSION: i32 = 7;
 
 /// Maximum cores supported (must match KFLUX_MAX_CORES in kflux.h)
 const KFLUX_MAX_CORES: usize = 256;
@@ -131,6 +131,18 @@ pub struct KfluxCommand {
     pub generation: u32,
 }
 
+/// Immutable identity of the task that owned a managed core when sampled.
+///
+/// Capture this before publishing a command that can replace the owner.
+/// kFlux validates both the processed generation and TID on the target CPU,
+/// so an interrupt cannot be redirected to a subsequently installed task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KfluxCoreOwner {
+    core_id: usize,
+    processed_generation: u32,
+    expected_tid: i32,
+}
+
 /// Full activation-grant state for an accepted kFlux command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KfluxGrantState {
@@ -159,7 +171,7 @@ struct KfluxCoreSignalReq {
     core_id: u32,
     processed_generation: u32,
     signal_number: u32,
-    reserved: u32,
+    expected_tid: i32,
 }
 
 /// Handle to the kFlux kernel module.
@@ -427,12 +439,11 @@ impl KfluxHandle {
         Ok(())
     }
 
-    /// Interrupt the exact processed occupant of `core_id` with `SIGUSR1`.
+    /// Capture the exact processed occupant of `core_id`.
     ///
-    /// This signal-only ioctl is distinct from the generic batched IPI and its
-    /// staged compatibility request. It returns an exact delivery result and
-    /// does not consume unrelated shared-memory state.
-    pub fn interrupt_core_occupant(&self, core_id: usize) -> Result<()> {
+    /// The scheduler-provided TID and processed generation form an immutable
+    /// owner token. Capture it before publishing a successor command.
+    pub fn capture_core_owner(&self, core_id: usize, expected_tid: i32) -> Result<KfluxCoreOwner> {
         if core_id >= KFLUX_MAX_CORES {
             return Err(Error::InvalidConfig(format!(
                 "core_id {} exceeds maximum {}",
@@ -440,18 +451,35 @@ impl KfluxHandle {
                 KFLUX_MAX_CORES - 1
             )));
         }
-
+        if expected_tid <= 0 {
+            return Err(Error::InvalidConfig(format!(
+                "core {core_id} owner capture requires a positive expected TID"
+            )));
+        }
         let processed_generation = self.core_shm(core_id).last_gen.load(Ordering::Acquire);
         if processed_generation == 0 {
             return Err(Error::InvalidConfig(format!(
                 "core {core_id} has no processed kFlux owner generation"
             )));
         }
-        let request = KfluxCoreSignalReq {
-            core_id: core_id as u32,
+        Ok(KfluxCoreOwner {
+            core_id,
             processed_generation,
+            expected_tid,
+        })
+    }
+
+    /// Interrupt the owner named by an immutable core-owner token.
+    ///
+    /// This signal-only ioctl is distinct from the generic batched IPI and its
+    /// staged compatibility request. If the core changed owners after capture,
+    /// kFlux returns `ESTALE` without signalling the new owner.
+    pub fn interrupt_core_owner(&self, owner: KfluxCoreOwner) -> Result<()> {
+        let request = KfluxCoreSignalReq {
+            core_id: owner.core_id as u32,
+            processed_generation: owner.processed_generation,
             signal_number: libc::SIGUSR1 as u32,
-            reserved: 0,
+            expected_tid: owner.expected_tid,
         };
         let ret = unsafe {
             libc::ioctl(
@@ -464,6 +492,15 @@ impl KfluxHandle {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
         Ok(())
+    }
+
+    /// Capture and immediately interrupt the current owner of `core_id`.
+    ///
+    /// Use `capture_core_owner()` followed by `interrupt_core_owner()` when
+    /// an owner-changing command can be published between those operations.
+    pub fn interrupt_core_occupant(&self, core_id: usize, expected_tid: i32) -> Result<()> {
+        let owner = self.capture_core_owner(core_id, expected_tid)?;
+        self.interrupt_core_owner(owner)
     }
 
     /// Interrupt managed cores so the kFlux idle handler rechecks shared memory.
@@ -901,8 +938,42 @@ mod tests {
     }
 
     #[test]
+    fn test_core_owner_capture_precedes_successor_publication() {
+        let handle = test_handle_with_mmap();
+        let core_id = 3;
+        let donor_tid = 41;
+
+        let donor = handle
+            .stage_activate(donor_tid, core_id)
+            .expect("stage donor");
+        handle
+            .core_shm(core_id)
+            .last_gen
+            .store(donor.generation, Ordering::Release);
+        let owner = handle
+            .capture_core_owner(core_id, donor_tid)
+            .expect("capture donor owner");
+        let recipient = handle
+            .stage_activate(42, core_id)
+            .expect("prepublish recipient");
+
+        assert_eq!(owner.core_id, core_id);
+        assert_eq!(owner.expected_tid, donor_tid);
+        assert_eq!(owner.processed_generation, donor.generation);
+        assert_ne!(owner.processed_generation, recipient.generation);
+    }
+
+    #[test]
+    fn test_core_owner_capture_rejects_invalid_identity() {
+        let handle = test_handle_with_mmap();
+        assert!(handle.capture_core_owner(3, 0).is_err());
+        assert!(handle.capture_core_owner(3, 41).is_err());
+        assert!(handle.capture_core_owner(KFLUX_MAX_CORES, 41).is_err());
+    }
+
+    #[test]
     fn test_api_version_constant() {
-        assert_eq!(KFLUX_API_VERSION, 6);
+        assert_eq!(KFLUX_API_VERSION, 7);
     }
 
     #[test]
