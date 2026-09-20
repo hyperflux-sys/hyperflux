@@ -2298,7 +2298,13 @@ impl Scheduler {
         self.park_requested = false;
         self.park_request_observed_tsc = 0;
         self.parked_draining.store(false, Ordering::Release);
-        self.refresh_metrics();
+        // No metrics publication here. The published snapshot is a function of
+        // the two run queues, and every mutation of either one publishes a
+        // complete snapshot, so nothing this could write is stale: the resume
+        // reaches either `dequeue`, which publishes unconditionally (including
+        // the empty-queue case, where it publishes depth 0 and the u64::MAX
+        // sentinel), or the local-handoff dispatch, which is taken only when
+        // both run queues are empty and the published snapshot already says so.
     }
 
     fn resume_after_activate(&mut self) {
@@ -4535,6 +4541,34 @@ mod sched_oldest_ready_tests {
         assert_eq!(
             Scheduler::dequeue_oldest_ready(&mut movable, &mut pinned),
             Some(p)
+        );
+    }
+
+    /// The resume path no longer publishes, so the values a resume would
+    /// have published must already be the values an empty pair of run queues
+    /// produces. Both branches of the scheduler loop's `next` selection rely on
+    /// this: `dequeue` publishes exactly these values when it finds nothing,
+    /// and the local-handoff branch — which publishes nothing — is taken only
+    /// when both run queues are empty.
+    #[test]
+    fn empty_run_queues_snapshot_is_zero_depth_zero_delay_and_the_sentinel() {
+        let sched = Scheduler::new(0);
+        let movable = RunQueue::new();
+        let pinned = RunQueue::new();
+        let now_tsc = 1_000_000u64;
+
+        let (depth, queue_delay_ns, oldest_ready_tsc) =
+            sched.queue_snapshot(&movable, &pinned, now_tsc);
+        assert_eq!(depth, 0);
+        assert_eq!(queue_delay_ns, 0);
+        assert_eq!(oldest_ready_tsc, u64::MAX);
+
+        // `metric_snapshot` is the part `publish_metrics` writes, and it must
+        // not read the clock into a delay when there is nothing queued.
+        assert_eq!(sched.metric_snapshot(&movable, &pinned, now_tsc), (0, 0));
+        assert_eq!(
+            sched.metric_snapshot(&movable, &pinned, now_tsc.wrapping_add(1 << 40)),
+            (0, 0)
         );
     }
 
