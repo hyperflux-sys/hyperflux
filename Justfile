@@ -139,8 +139,11 @@ kflux-setup:
   echo "[kflux-setup] loading kflux.ko..."
   sudo -n insmod kflux.ko
   sleep 0.1
-  # Grant the current user's group rw access to /dev/kflux
-  sudo -n chgrp "$(id -gn)" /dev/kflux
+  # Grant the current user's group rw access to /dev/kflux.
+  # Use the numeric GID: passing the name lets chgrp resolve it again, and a
+  # local group sharing the name of a directory account's group wins that
+  # second lookup, leaving the device owned by a group the user is not in.
+  sudo -n chgrp "$(id -g)" /dev/kflux
   sudo -n chmod 660 /dev/kflux
   echo "[kflux-setup] /dev/kflux ready (TEST_MODE)"
 
