@@ -5,12 +5,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+
+WORKLOADS = {
+    "yielding": ("park_timing_probe", "park_timing_probe: ready"),
+    "non-yielding": ("forced_preempt_probe", "forced_preempt_probe: busy loop active"),
+}
 
 
 class BenchmarkError(RuntimeError):
@@ -73,6 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--probe", type=Path, required=True)
+    parser.add_argument("--workload", choices=WORKLOADS, required=True)
     parser.add_argument("--out-root", type=Path, required=True)
     parser.add_argument("--backend", default="hyperflux")
     parser.add_argument("--iterations", type=positive_int, default=100)
@@ -178,6 +186,7 @@ def write_selected_env(path: Path, values: dict[str, Any]) -> None:
 def record_sample(
     writer: csv.DictWriter[str],
     backend: str,
+    workload: str,
     phase: str,
     operation: str,
     iteration: int,
@@ -191,6 +200,7 @@ def record_sample(
     writer.writerow(
         {
             "backend": backend,
+            "workload": workload,
             "phase": phase,
             "operation": operation,
             "iteration": iteration,
@@ -218,6 +228,9 @@ def measured_command(
 
 def run() -> int:
     args = parse_args()
+    if args.workload == "non-yielding" and (args.vcpus != 1 or args.target_vcpu != 0):
+        raise BenchmarkError("non-yielding requires VCPUS=1 TARGET_VCPU=0")
+    guest_example, ready_marker = WORKLOADS[args.workload]
     if not args.probe.exists():
         raise BenchmarkError(f"probe ELF does not exist: {args.probe}")
     if args.spinning_vcpus > args.vcpus:
@@ -263,10 +276,10 @@ def run() -> int:
         )
 
         try:
-            wait_for_serial(client, vm_id, "park_timing_probe: ready", args.timeout_seconds)
+            wait_for_serial(client, vm_id, ready_marker, args.timeout_seconds)
         except BenchmarkError:
             schedule_initial_vcpu(client, vm_id, 0, boot_core)
-            wait_for_serial(client, vm_id, "park_timing_probe: ready", args.timeout_seconds)
+            wait_for_serial(client, vm_id, ready_marker, args.timeout_seconds)
 
         if args.target_vcpu != 0:
             schedule_initial_vcpu(client, vm_id, args.target_vcpu, wake_core)
@@ -275,6 +288,11 @@ def run() -> int:
             args.out_root / "selected.env",
             {
                 "vm_id": vm_id,
+                "workload": args.workload,
+                "guest_example": guest_example,
+                "guest_elf_sha256": hashlib.sha256(args.probe.read_bytes()).hexdigest(),
+                "ready_marker": ready_marker,
+                "measurement_contract": "host-schedule-deschedule-v1",
                 "boot_core": boot_core,
                 "wake_core": wake_core,
                 "vm_cores": ",".join(str(core) for core in vm_cores),
@@ -283,6 +301,7 @@ def run() -> int:
 
         fieldnames = [
             "backend",
+            "workload",
             "phase",
             "operation",
             "iteration",
@@ -317,6 +336,7 @@ def run() -> int:
                     record_sample(
                         writer,
                         args.backend,
+                        args.workload,
                         phase,
                         "cycle",
                         iteration,
@@ -331,6 +351,9 @@ def run() -> int:
 
                 deschedule_ns = data.get("deschedule_ns")
                 schedule_ns = data.get("schedule_ns")
+                for name, value in (("deschedule_ns", deschedule_ns), ("schedule_ns", schedule_ns)):
+                    if type(value) is not int or value < 0:
+                        raise BenchmarkError(f"core_alloc_cycle returned invalid {name}: {value!r}")
                 detail_common = {
                     "cycle_api_ns": cycle_api_ns,
                     "core_id": wake_core,
@@ -338,15 +361,16 @@ def run() -> int:
                 }
                 record_sample(
                     writer,
-                        args.backend,
-                        phase,
-                        "remove",
-                        iteration,
-                        1,
-                        0,
+                    args.backend,
+                    args.workload,
+                    phase,
+                    "remove",
+                    iteration,
+                    1,
+                    0,
                     "ok",
                     None,
-                    int(deschedule_ns) if deschedule_ns is not None else None,
+                    deschedule_ns,
                     json.dumps(
                         {**detail_common, "hyperflux_operation": "deschedule"},
                         separators=(",", ":"),
@@ -354,15 +378,16 @@ def run() -> int:
                 )
                 record_sample(
                     writer,
-                        args.backend,
-                        phase,
-                        "add",
-                        iteration,
-                        0,
-                        1,
+                    args.backend,
+                    args.workload,
+                    phase,
+                    "add",
+                    iteration,
+                    0,
+                    1,
                     "ok",
                     None,
-                    int(schedule_ns) if schedule_ns is not None else None,
+                    schedule_ns,
                     json.dumps(
                         {**detail_common, "hyperflux_operation": "schedule"},
                         separators=(",", ":"),

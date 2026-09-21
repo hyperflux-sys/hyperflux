@@ -275,6 +275,11 @@ bench-core-realloc-kata:
 bench-core-realloc-hyperflux:
   {{ repo_root }}/bench/core-realloc/hyperflux-core-alloc.sh
 
+# Check workload selection, socket replay, and core-reallocation summaries without KVM.
+test-core-realloc-harness:
+  python3 -m unittest discover -s {{ repo_root }}/bench/core-realloc/tests -v
+  bash -n {{ repo_root }}/bench/core-realloc/hyperflux-core-alloc.sh
+
 # Install Cloud Hypervisor release binaries under /opt for hotplug benchmarks.
 install-cloud-hypervisor:
   {{ repo_root }}/bench/core-realloc/install-cloud-hypervisor.sh
