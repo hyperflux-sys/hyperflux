@@ -10,6 +10,8 @@ execution and integration tests with a host reactor for independent I/O progress
 must not clear a newer `ParkRequest`. `Yielded` needs an explicit wake but is not
 reclaim-safe; only guest `ParkAck` followed by host `Parked` permits donor transfer.
 `Activating(core)` reserves placement until the backend completes the wake.
+Late ParkAck notifications preserve newer wake state and commands; guest command
+consumption precedes ParkAck, so host acknowledgement must not clear `Activate`.
 Use `needs_explicit_wake`, `is_reclaim_safe_for_transfer`, and `is_voluntary_idle`
 in policy code rather than treating all inactive states alike.
 
