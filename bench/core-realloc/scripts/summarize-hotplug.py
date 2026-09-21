@@ -27,25 +27,34 @@ def main() -> int:
         return 2
 
     samples_path = Path(sys.argv[1])
-    groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    groups: dict[tuple[str, str, str, str], list[int]] = defaultdict(list)
     with samples_path.open(newline="") as handle:
-        for row in csv.DictReader(handle):
+        reader = csv.DictReader(handle)
+        has_workload = "workload" in (reader.fieldnames or [])
+        for row in reader:
             if row.get("phase") != "measure" or row.get("status") != "ok":
                 continue
             backend = row["backend"]
+            workload = row.get("workload", "")
+            if has_workload and workload not in ("yielding", "non-yielding"):
+                raise ValueError(f"missing or invalid workload: {workload!r}")
             operation = row["operation"]
             for metric in METRICS:
                 value = row.get(metric, "")
                 if value:
-                    groups[(backend, operation, metric)].append(int(value))
+                    groups[(backend, workload, operation, metric)].append(int(value))
 
     writer = csv.writer(sys.stdout)
-    writer.writerow(("backend", "operation", "metric", "n", "min", "max", "mean", "p50", "p95", "p99"))
-    for (backend, operation, metric), values in sorted(groups.items()):
+    writer.writerow(
+        ("backend",) + (("workload",) if has_workload else ()) +
+        ("operation", "metric", "n", "min", "max", "mean", "p50", "p95", "p99")
+    )
+    for (backend, workload, operation, metric), values in sorted(groups.items()):
         values.sort()
         writer.writerow(
             (
                 backend,
+                *((workload,) if has_workload else ()),
                 operation,
                 metric,
                 len(values),

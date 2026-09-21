@@ -5,74 +5,28 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
-import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-
-class BenchmarkError(RuntimeError):
-    pass
-
-
-class FluxionClient:
-    def __init__(self, socket_path: Path, timeout_s: float) -> None:
-        self.socket_path = socket_path
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(timeout_s)
-        self.sock.connect(str(socket_path))
-        self.reader = self.sock.makefile("rb")
-        self.writer = self.sock.makefile("wb")
-
-    def close(self) -> None:
-        try:
-            self.writer.close()
-        finally:
-            try:
-                self.reader.close()
-            finally:
-                self.sock.close()
-
-    def send(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        encoded = (json.dumps(cmd, separators=(",", ":")) + "\n").encode()
-        self.writer.write(encoded)
-        self.writer.flush()
-        line = self.reader.readline()
-        if not line:
-            raise BenchmarkError(f"Fluxion closed the socket while handling {cmd['cmd']}")
-        try:
-            return json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise BenchmarkError(f"invalid JSON response to {cmd['cmd']}: {line!r}") from exc
-
-    def checked(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        response = self.send(cmd)
-        if not response.get("success", False):
-            message = response.get("message", "unknown error")
-            raise BenchmarkError(f"{cmd['cmd']} failed: {message}")
-        return response
+from hyperflux_client import (BenchmarkError, FluxionClient, nonnegative_int,
+                              positive_int, response_data, wait_for_serial)
 
 
-def positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("must be > 0")
-    return parsed
-
-
-def nonnegative_int(value: str) -> int:
-    parsed = int(value)
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("must be >= 0")
-    return parsed
+WORKLOADS = {
+    "yielding": ("park_timing_probe", "park_timing_probe: ready"),
+    "non-yielding": ("forced_preempt_probe", "forced_preempt_probe: busy loop active"),
+}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--probe", type=Path, required=True)
+    parser.add_argument("--workload", choices=WORKLOADS, required=True)
     parser.add_argument("--out-root", type=Path, required=True)
     parser.add_argument("--backend", default="hyperflux")
     parser.add_argument("--iterations", type=positive_int, default=100)
@@ -94,11 +48,6 @@ def require_success(response: dict[str, Any], context: str) -> dict[str, Any]:
     if not response.get("success", False):
         raise BenchmarkError(f"{context}: {response.get('message', 'unknown error')}")
     return response
-
-
-def response_data(response: dict[str, Any]) -> dict[str, Any]:
-    data = response.get("data")
-    return data if isinstance(data, dict) else {}
 
 
 def choose_cores(
@@ -131,26 +80,6 @@ def choose_cores(
     return boot_core, wake_core
 
 
-def wait_for_serial(
-    client: FluxionClient,
-    vm_id: int,
-    needle: str,
-    timeout_s: float,
-    poll_s: float = 0.05,
-) -> str:
-    deadline = time.monotonic() + timeout_s
-    last_output = ""
-    while time.monotonic() < deadline:
-        response = client.checked({"cmd": "serial_output", "vm_id": vm_id})
-        output = str(response_data(response).get("output", ""))
-        last_output = output
-        if needle in output:
-            return output
-        time.sleep(poll_s)
-    tail = last_output[-1000:]
-    raise BenchmarkError(f"timed out waiting for serial marker {needle!r}; tail={tail!r}")
-
-
 def schedule_initial_vcpu(
     client: FluxionClient,
     vm_id: int,
@@ -158,7 +87,7 @@ def schedule_initial_vcpu(
     core_id: int,
 ) -> None:
     response = client.send(
-        {"cmd": "schedule", "vm_id": vm_id, "vcpu_id": vcpu_id, "core_id": core_id}
+        {"cmd": "schedule", "vm": {"id": vm_id}, "vcpu_id": vcpu_id, "core_id": core_id}
     )
     if response.get("success", False):
         return
@@ -178,6 +107,7 @@ def write_selected_env(path: Path, values: dict[str, Any]) -> None:
 def record_sample(
     writer: csv.DictWriter[str],
     backend: str,
+    workload: str,
     phase: str,
     operation: str,
     iteration: int,
@@ -191,6 +121,7 @@ def record_sample(
     writer.writerow(
         {
             "backend": backend,
+            "workload": workload,
             "phase": phase,
             "operation": operation,
             "iteration": iteration,
@@ -218,6 +149,9 @@ def measured_command(
 
 def run() -> int:
     args = parse_args()
+    if args.workload == "non-yielding" and (args.vcpus != 1 or args.target_vcpu != 0):
+        raise BenchmarkError("non-yielding requires VCPUS=1 TARGET_VCPU=0")
+    guest_example, ready_marker = WORKLOADS[args.workload]
     if not args.probe.exists():
         raise BenchmarkError(f"probe ELF does not exist: {args.probe}")
     if args.spinning_vcpus > args.vcpus:
@@ -254,7 +188,7 @@ def run() -> int:
         client.checked(
             {
                 "cmd": "boot",
-                "vm_id": vm_id,
+                "vm": {"id": vm_id},
                 "elf_path": str(args.probe),
                 "attached_dirs": [],
                 "args": [],
@@ -263,10 +197,10 @@ def run() -> int:
         )
 
         try:
-            wait_for_serial(client, vm_id, "park_timing_probe: ready", args.timeout_seconds)
+            wait_for_serial(client, vm_id, ready_marker, args.timeout_seconds)
         except BenchmarkError:
             schedule_initial_vcpu(client, vm_id, 0, boot_core)
-            wait_for_serial(client, vm_id, "park_timing_probe: ready", args.timeout_seconds)
+            wait_for_serial(client, vm_id, ready_marker, args.timeout_seconds)
 
         if args.target_vcpu != 0:
             schedule_initial_vcpu(client, vm_id, args.target_vcpu, wake_core)
@@ -275,6 +209,11 @@ def run() -> int:
             args.out_root / "selected.env",
             {
                 "vm_id": vm_id,
+                "workload": args.workload,
+                "guest_example": guest_example,
+                "guest_elf_sha256": hashlib.sha256(args.probe.read_bytes()).hexdigest(),
+                "ready_marker": ready_marker,
+                "measurement_contract": "host-schedule-deschedule-v1",
                 "boot_core": boot_core,
                 "wake_core": wake_core,
                 "vm_cores": ",".join(str(core) for core in vm_cores),
@@ -283,6 +222,7 @@ def run() -> int:
 
         fieldnames = [
             "backend",
+            "workload",
             "phase",
             "operation",
             "iteration",
@@ -307,7 +247,7 @@ def run() -> int:
                     client,
                     {
                         "cmd": "core_alloc_cycle",
-                        "vm_id": vm_id,
+                        "vm": {"id": vm_id},
                         "vcpu_id": args.target_vcpu,
                         "core_id": wake_core,
                     },
@@ -317,6 +257,7 @@ def run() -> int:
                     record_sample(
                         writer,
                         args.backend,
+                        args.workload,
                         phase,
                         "cycle",
                         iteration,
@@ -331,6 +272,9 @@ def run() -> int:
 
                 deschedule_ns = data.get("deschedule_ns")
                 schedule_ns = data.get("schedule_ns")
+                for name, value in (("deschedule_ns", deschedule_ns), ("schedule_ns", schedule_ns)):
+                    if type(value) is not int or value < 0:
+                        raise BenchmarkError(f"core_alloc_cycle returned invalid {name}: {value!r}")
                 detail_common = {
                     "cycle_api_ns": cycle_api_ns,
                     "core_id": wake_core,
@@ -338,15 +282,16 @@ def run() -> int:
                 }
                 record_sample(
                     writer,
-                        args.backend,
-                        phase,
-                        "remove",
-                        iteration,
-                        1,
-                        0,
+                    args.backend,
+                    args.workload,
+                    phase,
+                    "remove",
+                    iteration,
+                    1,
+                    0,
                     "ok",
                     None,
-                    int(deschedule_ns) if deschedule_ns is not None else None,
+                    deschedule_ns,
                     json.dumps(
                         {**detail_common, "hyperflux_operation": "deschedule"},
                         separators=(",", ":"),
@@ -354,15 +299,16 @@ def run() -> int:
                 )
                 record_sample(
                     writer,
-                        args.backend,
-                        phase,
-                        "add",
-                        iteration,
-                        0,
-                        1,
+                    args.backend,
+                    args.workload,
+                    phase,
+                    "add",
+                    iteration,
+                    0,
+                    1,
                     "ok",
                     None,
-                    int(schedule_ns) if schedule_ns is not None else None,
+                    schedule_ns,
                     json.dumps(
                         {**detail_common, "hyperflux_operation": "schedule"},
                         separators=(",", ":"),
@@ -385,7 +331,7 @@ def run() -> int:
     finally:
         if vm_id is not None and not args.keep_vm:
             try:
-                client.send({"cmd": "destroy", "vm_id": vm_id})
+                client.send({"cmd": "destroy", "vm": {"id": vm_id}})
             except Exception as exc:  # noqa: BLE001 - cleanup must not mask primary errors.
                 print(f"[core-realloc][hyperflux] warning: destroy VM {vm_id} failed: {exc}", file=sys.stderr)
         client.close()

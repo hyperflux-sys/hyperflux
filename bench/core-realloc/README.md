@@ -14,7 +14,7 @@ mechanism lane:
 | `install-kata.sh` | Installs the Kata static release under `/opt/kata-<version>/`, optional Kata runtime-rs under `/opt/kata-rs-<version>/`, and per-backend shim wrappers for both runtime families. |
 | `cloud-hypervisor-hotplug.sh` | Cloud Hypervisor `--cpus boot=...,max=...` plus `/vm.resize` CPU add/remove latency, with guest-visible CPU online state observed through a serial initramfs probe. |
 | `kata-hotplug.sh` | Kata CPU update latency through Docker or nerdctl, with selectable Kata runtime family and hypervisor backend observed from inside the Kata sandbox container. |
-| `hyperflux-core-alloc.sh` | HyperFlux vCPU schedule/deschedule latency through Fluxion's control socket, using `park_timing_probe` and the selected Fluxion actuation backend. |
+| `hyperflux-core-alloc.sh` | HyperFlux vCPU schedule/deschedule latency through Fluxion's control socket, using an explicitly selected yielding or non-yielding probe and Fluxion actuation backend. |
 
 The scripts report two timings:
 
@@ -36,8 +36,23 @@ The persistent Unix-socket round trip is recorded in the row detail as
 
 The HyperFlux lane measures the mechanism that replaces commodity CPU hotplug:
 a vCPU is explicitly de-scheduled, then scheduled again on a selected physical
-core. The benchmark boots a small `park_timing_probe` guest, activates vCPU 0
-and the target vCPU, then loops:
+core. Select the guest with `WORKLOAD`:
+
+| Workload | Guest | Readiness required before measurement |
+| --- | --- | --- |
+| `non-yielding` (default) | `forced_preempt_probe` | `forced_preempt_probe: busy loop active` |
+| `yielding` | `park_timing_probe` | `park_timing_probe: ready` |
+
+The non-yielding probe runs a compute-bound worker. Its main thread yields to
+that worker; the worker does not voluntarily yield. This mode requires
+`VCPUS=1 TARGET_VCPU=0`, because with multiple vCPUs the selected vCPU could
+run the yielding main thread while the worker runs elsewhere. The yielding
+probe repeatedly calls `yield_now()` and can acknowledge parking at a
+cooperative scheduler boundary. `SPINNING_VCPUS` keeps an idle vCPU resident;
+it does not turn a yielding application into a non-yielding workload.
+
+The benchmark boots the selected guest, waits for its matching readiness
+marker, activates the target vCPU if necessary, then loops:
 
 1. `deschedule`: request forced park, wait for guest `ParkAck`, and wait for
    the host core to be releasable (`kFlux` parked waiter or affinity unpin).
@@ -49,16 +64,27 @@ iteration, so the normal dataplane policy loop cannot auto-wake the VM between
 the measured remove and add phases. The client records the two dataplane
 intervals separately as `remove` and `add` rows.
 
-Run the default kFlux-backed measurement:
+Run the default kFlux-backed, non-yielding measurement:
 
 ```bash
 just bench-core-realloc-hyperflux
 ```
 
+Run the historical yielding workload separately:
+
+```bash
+WORKLOAD=yielding just bench-core-realloc-hyperflux
+```
+
+`WORKLOAD=non-yielding` explicitly selects the new default. This backports the
+workload distinction from a related prototype without adding its execution backends or
+measurement instrumentation. Runs made before this selector used the yielding
+probe; do not relabel their results as non-yielding.
+
 Custom configuration:
 
 ```bash
-ACTUATION_BACKEND=kflux \
+WORKLOAD=non-yielding ACTUATION_BACKEND=kflux \
 ITERATIONS=100 WARMUP_ITERATIONS=10 \
 VCPUS=1 TARGET_VCPU=0 SPINNING_VCPUS=1 MEMORY_MB=64 \
   bench/core-realloc/hyperflux-core-alloc.sh
@@ -68,18 +94,67 @@ Set `ACTUATION_BACKEND=affinity` to measure the `sched_setaffinity` fallback.
 Set `FLUXION_ALLOWED_CORES=2-7` to pin Fluxion's control/dataplane/net and VM
 core pool selection to a known CPU set. If `BOOT_CORE` or `WAKE_CORE` is unset,
 the client chooses cores from `hf-ctl info`/Fluxion `vm_cores`.
-`SPINNING_VCPUS=1` is the default for this microbenchmark so the idle probe
-stays resident between forced deschedule samples; forced park still wins.
+`SPINNING_VCPUS=1` remains the default so the yielding probe stays resident
+between deschedule samples; forced park still wins. `PROBE_BINARY` can select a
+prebuilt copy of the selected guest. It must emit that workload's readiness
+marker; an incompatible guest fails before measurement. `SKIP_BUILD=1` skips
+building it. Each run records the selected workload and guest name; the client
+also records the actual ELF SHA-256 and readiness marker in `selected.env`.
 
 Outputs:
 
 ```text
-results/core-realloc/hyperflux-<backend>-<timestamp>/
+results/core-realloc/hyperflux-<backend>-<workload>-<timestamp>/
   run.env
   selected.env
   samples.csv
   summary.csv
 ```
+
+Both `samples.csv` and `summary.csv` include a `workload` column. Summaries
+group by backend, workload, operation, and metric, even when `BACKEND_LABEL`
+is overridden to the same value for both workloads. Warmup and failed rows
+are excluded. Historical files and CH/Kata files without a workload column
+retain their original summary format. Use a separate output directory for
+each run.
+
+### Measurement contract and limits
+
+`host-schedule-deschedule-v1` preserves the existing Fluxion endpoints:
+
+- `remove`: host request start through ParkAck and reclaim-safe host release.
+- `add`: host wake request through completed host activation.
+
+These are two intervals on the same VM/vCPU. They exclude the socket round
+trip and do not measure cross-VM donor-to-recipient transfer or first recipient
+guest progress. The client leaves `guest_visible_ns` empty. Selecting the
+non-yielding probe establishes the workload, not per-sample proof of interrupt
+handler entry. This harness does not classify boundary races or provide
+interrupt-path timestamps. Report yielding and non-yielding results
+separately, using these endpoint names.
+
+### Regression checks
+
+```bash
+python3 -m unittest discover -s bench/core-realloc/tests -v
+bash -n bench/core-realloc/hyperflux-core-alloc.sh
+```
+
+The tests run the real launcher, socket client and CSV summarizer against a
+simulated Fluxion peer, replacing only the launcher's host setup/build helpers.
+They cover both probes, wrong or premature readiness, single-vCPU admission,
+failed cycles, invalid timings, cleanup, and separation of summary populations.
+They do not qualify physical latency. A live check on a prepared host must run
+both `WORKLOAD` values and retain each run's configuration, guest hash, raw rows,
+and summaries. Existing VMM forced-preemption tests cover the reused busy probe.
+
+## Cross-VM HyperFlux transfer
+
+Use `just bench-core-transfer-hyperflux` for the separate two-VM experiment,
+with `WORKLOAD=yielding|non-yielding`. It measures the normal HyperFlux transfer
+through fresh recipient application progress and validates donor ParkAck and
+forced-preemption evidence per attempt. See [the cross-VM contract](cross-vm.md)
+for endpoints, prerequisites, exclusions, artifacts and tests.
 
 ## Cloud Hypervisor
 

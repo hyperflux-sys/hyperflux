@@ -30,7 +30,19 @@ PROGRESS_EVERY="${PROGRESS_EVERY:-50}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 SKIP_SETUP="${SKIP_SETUP:-0}"
 ACTUATION_BACKEND="${ACTUATION_BACKEND:-kflux}"
+WORKLOAD="${WORKLOAD:-non-yielding}"
 BENCH_CARGO_TARGET_DIR="${BENCH_CARGO_TARGET_DIR:-${REPO_ROOT}/hyperflux/target/bench-core-realloc-hyperflux}"
+
+case "${WORKLOAD}" in
+  yielding) GUEST_EXAMPLE=park_timing_probe ;;
+  non-yielding)
+    GUEST_EXAMPLE=forced_preempt_probe
+    # One busy worker cannot establish a non-yielding workload on extra vCPUs.
+    [[ "${VCPUS}" == 1 && "${TARGET_VCPU}" == 0 ]] || \
+      hotplug_die "non-yielding requires VCPUS=1 TARGET_VCPU=0"
+    ;;
+  *) hotplug_die "WORKLOAD must be yielding or non-yielding" ;;
+esac
 
 case "${ACTUATION_BACKEND}" in
   affinity|kflux)
@@ -49,11 +61,11 @@ if [[ -z "${LOAD_KFLUX+x}" ]]; then
 fi
 
 RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
-BACKEND_LABEL="${BACKEND_LABEL:-hyperflux-${ACTUATION_BACKEND}}"
+BACKEND_LABEL="${BACKEND_LABEL:-hyperflux-${ACTUATION_BACKEND}-${WORKLOAD}}"
 OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/results/core-realloc/${BACKEND_LABEL}-${RUN_TS}}"
 FLUXION_SOCKET="${FLUXION_SOCKET:-${OUT_ROOT}/fluxion.sock}"
 HF_CTL="${HF_CTL:-$(bench_hfctl_bin)}"
-PROBE_BINARY="${PROBE_BINARY:-${REPO_ROOT}/hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/park_timing_probe}"
+PROBE_BINARY="${PROBE_BINARY:-${REPO_ROOT}/hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/${GUEST_EXAMPLE}}"
 SAMPLES_CSV="${OUT_ROOT}/samples.csv"
 SUMMARY_CSV="${OUT_ROOT}/summary.csv"
 
@@ -68,6 +80,9 @@ write_run_env() {
     printf 'actuation_backend=%s\n' "${ACTUATION_BACKEND}"
     printf 'load_kflux=%s\n' "${LOAD_KFLUX}"
     printf 'probe_binary=%s\n' "${PROBE_BINARY}"
+    printf 'workload=%s\n' "${WORKLOAD}"
+    printf 'guest_example=%s\n' "${GUEST_EXAMPLE}"
+    printf 'measurement_contract=host-schedule-deschedule-v1\n'
     printf 'iterations=%s\n' "${ITERATIONS}"
     printf 'warmup_iterations=%s\n' "${WARMUP_ITERATIONS}"
     printf 'vcpus=%s\n' "${VCPUS}"
@@ -98,16 +113,16 @@ write_run_env() {
 }
 
 if [[ "${SKIP_BUILD}" != "1" ]]; then
-  hotplug_note "building Fluxion, hf-ctl, and park_timing_probe"
+  hotplug_note "building Fluxion, hf-ctl, and ${GUEST_EXAMPLE}"
   build_cargo_binary fluxion
   build_cargo_binary hf-ctl
-  build_guest_binary park_timing_probe
+  build_guest_binary "${GUEST_EXAMPLE}"
 else
   hotplug_note "skipping build (SKIP_BUILD=1)"
 fi
 
 [[ -x "${HF_CTL}" ]] || hotplug_die "hf-ctl not found at ${HF_CTL}; run without SKIP_BUILD=1 or set HF_CTL"
-[[ -r "${PROBE_BINARY}" ]] || hotplug_die "park_timing_probe not found at ${PROBE_BINARY}; run without SKIP_BUILD=1 or set PROBE_BINARY"
+[[ -r "${PROBE_BINARY}" ]] || hotplug_die "${GUEST_EXAMPLE} not found at ${PROBE_BINARY}; run without SKIP_BUILD=1 or set PROBE_BINARY"
 
 export HF_DISABLE_WARM_POOL=1
 export BENCH_EXPECT_WARM_POOL=disabled
@@ -132,6 +147,7 @@ write_run_env
 client_args=(
   --socket "${FLUXION_SOCKET}"
   --probe "${PROBE_BINARY}"
+  --workload "${WORKLOAD}"
   --out-root "${OUT_ROOT}"
   --backend "${BACKEND_LABEL}"
   --iterations "${ITERATIONS}"
@@ -155,7 +171,7 @@ if [[ "${KEEP_VM:-0}" == "1" ]]; then
   client_args+=(--keep-vm)
 fi
 
-hotplug_note "running schedule/deschedule loop: iterations=${ITERATIONS} warmup=${WARMUP_ITERATIONS}"
+hotplug_note "running ${WORKLOAD} schedule/deschedule loop: iterations=${ITERATIONS} warmup=${WARMUP_ITERATIONS}"
 python3 "${SCRIPT_DIR}/scripts/hyperflux-core-alloc-client.py" "${client_args[@]}"
 
 python3 "${SCRIPT_DIR}/scripts/summarize-hotplug.py" "${SAMPLES_CSV}" >"${SUMMARY_CSV}"

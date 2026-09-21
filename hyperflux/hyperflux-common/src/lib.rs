@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod net;
 pub mod tcache;
 pub mod telemetry;
+pub mod transfer_probe;
 pub mod vmem;
 
 pub use attached_dir::*;

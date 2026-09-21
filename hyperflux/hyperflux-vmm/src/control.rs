@@ -837,13 +837,17 @@ impl ControlPlane {
 
     /// Finalize a park transition after poll_park_status returned true.
     pub fn confirm_park(&self, vcpu_id: usize) -> std::result::Result<(), TransitionError> {
-        match self.vcpu_state(vcpu_id) {
-            VcpuState::Parking(_) | VcpuState::Parked => {
-                self.set_state(vcpu_id, VcpuState::Parked);
-                self.write_command(vcpu_id, ControlCommand::None);
-                Ok(())
+        loop {
+            let current = self.vcpu_state(vcpu_id);
+            match current {
+                VcpuState::Parking(_) => {
+                    if self.compare_exchange_state(vcpu_id, current, VcpuState::Parked) {
+                        return Ok(());
+                    }
+                }
+                VcpuState::Parked => return Ok(()),
+                state => return Err(Self::illegal_transition(state, LifecycleOp::ConfirmPark)),
             }
-            state => Err(Self::illegal_transition(state, LifecycleOp::ConfirmPark)),
         }
     }
 
@@ -1437,37 +1441,7 @@ impl ControlPlane {
             }
             (VcpuState::Parking(_), GuestSignal::Running) => Ok(GuestStatusAction::Continue),
             (VcpuState::Active(_), GuestSignal::Running) => Ok(GuestStatusAction::Continue),
-            // A ParkAck status that arrives after the host has already
-            // canceled or completed a wake is stale. Keep the vCPU runnable
-            // instead of surfacing a noisy transition error or reverting it
-            // back to Parked.
-            (VcpuState::Active(_), GuestSignal::ReclaimAck)
-                if self.consume_stale_park_status(vcpu_id) =>
-            {
-                Ok(GuestStatusAction::Continue)
-            }
-            // Late quiesce signals from the pre-wake epoch must not override
-            // an in-flight Activate command or the guest can miss the wake.
-            // Keep the Activating state intact, but tell the VMM to wait for
-            // backend wake completion. This matters for kFlux: the vCPU thread
-            // has to enter the backend wait path before a pending grant can be
-            // consumed.
-            (VcpuState::Activating(_), GuestSignal::ReclaimAck)
-                if self.check_command(vcpu_id) == ControlCommand::Activate =>
-            {
-                Ok(GuestStatusAction::WaitForWake)
-            }
-            (VcpuState::Parking(_), GuestSignal::ReclaimAck)
-            | (VcpuState::Parked, GuestSignal::ReclaimAck) => {
-                self.set_state(vcpu_id, VcpuState::Parked);
-                self.write_command(vcpu_id, ControlCommand::None);
-                Ok(GuestStatusAction::WaitForWake)
-            }
-            (VcpuState::Activating(_), GuestSignal::ReclaimAck) => {
-                self.set_state(vcpu_id, VcpuState::Parked);
-                self.write_command(vcpu_id, ControlCommand::None);
-                Ok(GuestStatusAction::WaitForWake)
-            }
+            (_, GuestSignal::ReclaimAck) => self.handle_reclaim_ack(vcpu_id, current),
             (VcpuState::Active(_), GuestSignal::VoluntaryCede)
                 if self.check_command(vcpu_id) == ControlCommand::Activate =>
             {
@@ -1493,6 +1467,43 @@ impl ControlPlane {
                 state,
                 LifecycleOp::GuestStatus(status),
             )),
+        }
+    }
+
+    // `observed` can be stale: the dataplane may confirm the shared ParkAck
+    // and publish a new wake before the vCPU thread handles the matching PIO.
+    fn handle_reclaim_ack(
+        &self,
+        vcpu_id: usize,
+        mut observed: VcpuState,
+    ) -> std::result::Result<GuestStatusAction, TransitionError> {
+        // FluxOS consumes ParkRequest before publishing ParkAck. A delayed
+        // host command clear here could erase a new wake.
+        loop {
+            match observed {
+                VcpuState::Parking(_) => {
+                    if !self.compare_exchange_state(vcpu_id, observed, VcpuState::Parked) {
+                        observed = self.vcpu_state(vcpu_id);
+                        continue;
+                    }
+                    return Ok(GuestStatusAction::WaitForWake);
+                }
+                // Neither a duplicate ACK nor an ACK racing wake publication
+                // may revert the state or clear a newer Activate command.
+                // Activating precedes the command store in wake_on_core.
+                VcpuState::Parked | VcpuState::Activating(_) => {
+                    return Ok(GuestStatusAction::WaitForWake);
+                }
+                VcpuState::Active(_) if self.consume_stale_park_status(vcpu_id) => {
+                    return Ok(GuestStatusAction::Continue);
+                }
+                state => {
+                    return Err(Self::illegal_transition(
+                        state,
+                        LifecycleOp::GuestStatus(ControlStatus::ParkAck),
+                    ));
+                }
+            }
         }
     }
 
@@ -2450,6 +2461,7 @@ mod tests {
         assert_eq!(cp.check_status(0), ControlStatus::Idle);
         assert_eq!(cp.check_command(0), ControlCommand::ParkRequest);
 
+        cp.write_command(0, ControlCommand::None); // Guest consumes ParkRequest.
         cp.handle_guest_status(0, ControlStatus::ParkAck)
             .expect("superseded park request should accept ParkAck");
         assert_eq!(cp.state(0), VcpuState::Parked);
@@ -2602,6 +2614,65 @@ mod tests {
 
         assert_eq!(cp.state(0), VcpuState::Activating(5));
         assert_eq!(cp.core_assignment(0), Some(5));
+    }
+
+    #[test]
+    fn delayed_park_ack_preserves_a_completed_wake() {
+        for observed in [VcpuState::Parking(3), VcpuState::Parked] {
+            let mut memory = AlignedMemory::new(0x100000);
+            let cp = ControlPlane::new(1, memory.as_mut_ptr());
+            cp.activate_on_core(0, 3);
+            cp.handle_guest_status(0, ControlStatus::Running).unwrap();
+            cp.try_request_park(0).unwrap();
+            // Simulate the guest consuming ParkRequest and publishing its ACK.
+            cp.write_command(0, ControlCommand::None);
+            write_guest_status(&cp, 0, ControlStatus::ParkAck);
+            let before_wake = cp.wake_completion_seq(0);
+            cp.confirm_park(0).unwrap();
+            cp.publish_wake_on_core(0, 4).unwrap();
+
+            // Deterministically resume a PIO handler whose state read preceded
+            // the dataplane's shared-ACK confirmation and subsequent wake.
+            cp.handle_reclaim_ack(0, observed).unwrap();
+            assert_eq!(cp.state(0), VcpuState::Active(4));
+            assert_eq!(cp.check_command(0), ControlCommand::Activate);
+            assert_ne!(cp.wake_completion_seq(0), before_wake);
+        }
+    }
+
+    #[test]
+    fn park_ack_during_wake_publication_preserves_activation() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        // Pause wake_on_core after publishing Activating but before writing
+        // Activate. A delayed ACK must not treat the old None as a new park.
+        cp.set_state(0, VcpuState::Activating(4));
+        assert_eq!(cp.check_command(0), ControlCommand::None);
+        assert_eq!(
+            cp.handle_guest_status(0, ControlStatus::ParkAck).unwrap(),
+            GuestStatusAction::WaitForWake
+        );
+        assert_eq!(cp.state(0), VcpuState::Activating(4));
+        cp.write_command(0, ControlCommand::Activate);
+        cp.complete_wake(0);
+        assert_eq!(cp.state(0), VcpuState::Active(4));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+    }
+
+    #[test]
+    fn delayed_park_ack_preserves_cancelled_park_activation() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running).unwrap();
+        cp.try_request_park(0).unwrap();
+        let observed = cp.state(0);
+        cp.cancel_park(0).unwrap();
+        cp.handle_reclaim_ack(0, observed).unwrap();
+        assert_eq!(cp.state(0), VcpuState::Active(3));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+        assert!(cp.confirm_park(0).is_err());
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
     }
 
     #[test]
@@ -2881,6 +2952,7 @@ mod tests {
         cp.handle_guest_status(0, ControlStatus::Running)
             .expect("guest should report running after activation");
         cp.request_park(0);
+        cp.write_command(0, ControlCommand::None); // Guest consumes ParkRequest.
         cp.handle_guest_status(0, ControlStatus::ParkAck)
             .expect("park transition");
         let observed_seq = cp.wake_completion_seq(0);
@@ -2950,9 +3022,10 @@ mod tests {
             .expect("treat delayed park ack as reclaim-safe parked boundary");
 
         assert_eq!(cp.state(0), VcpuState::Parked);
+        // A delayed notification cannot consume the newer command for the guest.
         assert_eq!(
             cp.handle_mmio_read(CONTROL_PLANE_BASE),
-            vec![ControlCommand::None as u8]
+            vec![ControlCommand::ParkRequest as u8]
         );
     }
 
