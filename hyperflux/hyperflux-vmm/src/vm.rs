@@ -1,5 +1,5 @@
 use kvm_ioctls::VmFd;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -693,11 +693,11 @@ impl Vm {
 
         let mut tsc_offsets = Vec::with_capacity(config.num_vcpus);
         for (i, vcpu) in vcpus.iter().enumerate() {
-            let tsc_offset =
-                crate::metrics::capture_tsc_offset(vcpu.vcpu_fd()).unwrap_or_else(|e| {
-                    warn!(vcpu_id = i, error = %e, "TSC offset capture failed, using 0");
-                    0
-                });
+            // The metrics blocks are initialized from this value and every
+            // guest timestamp the VM reports is translated through it, so an
+            // unavailable offset fails VM creation. Defaulting to 0 would
+            // silently claim the guest and host clocks coincide.
+            let tsc_offset = crate::metrics::capture_tsc_offset(vcpu.vcpu_fd())?;
             tsc_offsets.push(tsc_offset);
             crate::metrics::init_metrics_block(&mut memory, i as u32, tsc_offset, host_tsc_khz)?;
         }

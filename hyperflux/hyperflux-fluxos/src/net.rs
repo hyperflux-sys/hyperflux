@@ -5493,6 +5493,16 @@ fn assert_clean_queue_header(header: NetQueueHeader, expected_size: u32, name: &
     require_host_net(header.flags == 0);
 }
 
+fn assert_host_rx_queue_header(header: NetQueueHeader, expected_size: u32) {
+    // The host owns RX publication and may enqueue packets before guest boot.
+    // Preserve its bounded producer cursor. The guest has not consumed any
+    // descriptor yet, so its tail must still be at the initial position.
+    require_host_net(header.head < expected_size);
+    require_host_net(header.tail == 0);
+    require_host_net(header.size == expected_size);
+    require_host_net(header.flags == 0);
+}
+
 fn assert_host_tx_activity() {
     let activity = unsafe { ptr::read_volatile(tx_activity_ptr()) };
     require_host_net(activity.abi_version == NET_ABI_VERSION);
@@ -5507,7 +5517,7 @@ fn assert_host_packet_lanes(packet_lane_count: usize) {
         let tx_ring = unsafe { ptr::read_volatile(packet_lane_tx_ring_header(meta)) };
         assert_clean_queue_header(tx_ring, meta.ring_len, "host Packet tx ring");
         let rx_ring = unsafe { ptr::read_volatile(packet_lane_rx_ring_header(meta)) };
-        assert_clean_queue_header(rx_ring, meta.ring_len, "host Packet rx ring");
+        assert_host_rx_queue_header(rx_ring, meta.ring_len);
         if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
             let rx_release_bitmap =
                 unsafe { ptr::read_volatile(packet_lane_rx_release_bitmap(meta)) };
@@ -6035,6 +6045,113 @@ mod tests {
             assert_eq!(runtime.config.netmask, config.netmask);
             assert_eq!(runtime.config.gateway, config.gateway);
             assert_eq!(runtime.config.mtu, config.mtu);
+        });
+    }
+
+    #[test]
+    fn host_initialized_packet_init_preserves_early_rx_frame() {
+        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
+            let meta = unsafe { ptr::read_volatile(packet_lane_ptr(0)) };
+            let ring = packet_lane_rx_ring_header(meta);
+            let payload = [0xde, 0xad, 0xbe, 0xef, 0x42];
+            // The host may publish ingress after preparing the region but
+            // before the guest reaches network initialization.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    packet_buf_ptr(meta.rx_packet_base_idx),
+                    payload.len(),
+                );
+                ptr::write_volatile(
+                    packet_lane_rx_packet_desc_slot(meta, 0),
+                    NetPacketDesc {
+                        buf_idx: meta.rx_packet_base_idx,
+                        len: payload.len() as u16,
+                        queue_id: 0,
+                        ..NetPacketDesc::empty()
+                    },
+                );
+                atomic::fence(Ordering::Release);
+                ptr::write_volatile(&mut (*ring).head, 1);
+            }
+
+            init_net(base, size, true);
+
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).head) }, 1);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 0);
+            let owner = PacketRxLaneOwner::new(0);
+            let frame = match owner.try_pop_frame() {
+                PacketRxPoll::Frame(frame) => frame,
+                _ => panic!("early RX frame must survive initialization"),
+            };
+            assert_eq!(frame.data.as_slice(), &payload);
+            assert_eq!(unsafe { ptr::read_volatile(&(*ring).tail) }, 1);
+            assert!(matches!(owner.try_pop_frame(), PacketRxPoll::Empty));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid host-initialized net region")]
+    fn host_initialized_packet_init_rejects_out_of_range_rx_head() {
+        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
+            let meta = unsafe { ptr::read_volatile(packet_lane_ptr(0)) };
+            let ring = packet_lane_rx_ring_header(meta);
+            unsafe {
+                ptr::write_volatile(&mut (*ring).head, meta.ring_len);
+            }
+            init_net(base, size, true);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid host-initialized net region")]
+    fn host_initialized_packet_init_rejects_nonzero_rx_tail() {
+        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
+            let meta = unsafe { ptr::read_volatile(packet_lane_ptr(0)) };
+            let ring = packet_lane_rx_ring_header(meta);
+            unsafe {
+                ptr::write_volatile(&mut (*ring).tail, 1);
+            }
+            init_net(base, size, true);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid host-initialized net region")]
+    fn host_initialized_packet_init_rejects_wrong_rx_capacity() {
+        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
+            let meta = unsafe { ptr::read_volatile(packet_lane_ptr(0)) };
+            let ring = packet_lane_rx_ring_header(meta);
+            unsafe {
+                ptr::write_volatile(&mut (*ring).size, meta.ring_len / 2);
+            }
+            init_net(base, size, true);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid host-initialized net region")]
+    fn host_initialized_packet_init_rejects_unknown_rx_flags() {
+        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
+            let meta = unsafe { ptr::read_volatile(packet_lane_ptr(0)) };
+            let ring = packet_lane_rx_ring_header(meta);
+            unsafe {
+                ptr::write_volatile(&mut (*ring).flags, 1);
+            }
+            init_net(base, size, true);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid host-initialized net region")]
+    fn host_initialized_packet_init_rejects_nonzero_tx_head() {
+        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
+            let meta = unsafe { ptr::read_volatile(packet_lane_ptr(0)) };
+            let ring = packet_lane_tx_ring_header(meta);
+            unsafe {
+                ptr::write_volatile(&mut (*ring).head, 1);
+            }
+            init_net(base, size, true);
         });
     }
 

@@ -1,14 +1,14 @@
 //! Host-side metrics initialization and collection.
 //!
 //! Provides three core functions:
-//! - [`capture_tsc_offset`]: Read guest TSC from KVM MSR, compute host-guest delta
+//! - [`capture_tsc_offset`]: Read the exact KVM guest-to-host TSC offset
 //! - [`init_metrics_block`]: Zero and initialize a per-vCPU metrics block header
 //! - [`collect_metrics`]: Parse metrics blocks and resolve probes to host nanoseconds
 
-use kvm_bindings::{Msrs, kvm_msr_entry};
+use kvm_bindings::{KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, kvm_device_attr};
 use kvm_ioctls::VcpuFd;
+use std::os::fd::AsRawFd;
 
-use crate::host_tsc::host_tsc_now;
 use crate::memory::MemoryRegion;
 use hyperflux_common::layout::{
     MAX_PROBES_PER_BLOCK, METRICS_BLOCK_SIZE, METRICS_FLAG_SEALED, METRICS_MAGIC, METRICS_VERSION,
@@ -18,8 +18,10 @@ use hyperflux_common::metrics::{
     PROBE_BOOT_COMPLETE, ResolvedProbe, guest_tsc_to_host_ns, tsc_to_ns,
 };
 
-/// MSR index for the IA32_TSC register.
-const MSR_IA32_TSC: u32 = 0x10;
+/// `KVM_GET_DEVICE_ATTR` on a vCPU descriptor. `kvm_ioctls` does not wrap it,
+/// and the kernel defines both device-attribute ioctls as `_IOW` because the
+/// value travels through the `addr` pointer rather than the struct itself.
+const KVM_GET_DEVICE_ATTR: libc::c_ulong = libc::_IOW::<kvm_device_attr>(0xae, 0xe2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StartupMode {
@@ -267,34 +269,39 @@ pub fn vcpu_queue_delay_ns(
     tsc_to_ns(delay_cycles, host_tsc_khz)
 }
 
-/// Read the guest TSC from KVM via MSR and compute the host-guest offset.
+/// Read the exact host-minus-guest TSC offset from KVM.
 ///
-/// Returns `tsc_offset = host_tsc - guest_tsc` so that:
-///   `host_tsc ≈ guest_tsc + tsc_offset`
+/// Returns `tsc_offset = host_tsc - guest_tsc`, so `host_tsc == guest_tsc +
+/// tsc_offset`. This is what [`guest_tsc_to_host_ns`] and
+/// [`vcpu_queue_delay_ns`] consume to place a guest timestamp on the host
+/// timeline.
 ///
-/// The host `rdtsc` is read immediately after the KVM MSR read to minimize drift.
+/// KVM publishes the programmed offset as guest-minus-host through the x86
+/// vCPU TSC attribute group, so negate its wrapping 64-bit value. Reading
+/// IA32_TSC with `KVM_GET_MSRS` and sampling `rdtsc` afterwards measures the
+/// ioctl return path as well. That error is one-sided -- it can only push the
+/// guest's clock further into the past -- so repeating the sample does not
+/// cancel it, and it is large enough to place a guest timestamp before a host
+/// event that in fact preceded it.
+///
+/// The value is exact while TSC scaling is off, which this VMM never enables,
+/// and it is captured before the guest runs.
 pub fn capture_tsc_offset(vcpu_fd: &VcpuFd) -> Result<i64, std::io::Error> {
-    let mut msrs = Msrs::from_entries(&[kvm_msr_entry {
-        index: MSR_IA32_TSC,
-        reserved: 0,
-        data: 0,
-    }])
-    .map_err(|e| std::io::Error::other(format!("failed to create Msrs: {e:?}")))?;
-
-    let nmsrs = vcpu_fd
-        .get_msrs(&mut msrs)
-        .map_err(|e| std::io::Error::other(format!("KVM_GET_MSRS failed: {e}")))?;
-
-    if nmsrs == 0 {
-        return Err(std::io::Error::other("KVM_GET_MSRS returned 0 MSRs"));
+    let mut guest_minus_host = 0_u64;
+    let attribute = kvm_device_attr {
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        addr: std::ptr::addr_of_mut!(guest_minus_host) as u64,
+        flags: 0,
+    };
+    // SAFETY: the descriptor is a live vCPU. `addr` points to an aligned,
+    // writable u64 that stays alive and exclusively borrowed until this
+    // synchronous ioctl returns, and KVM retains neither pointer.
+    let result = unsafe { libc::ioctl(vcpu_fd.as_raw_fd(), KVM_GET_DEVICE_ATTR, &attribute) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-
-    let guest_tsc = msrs.as_slice()[0].data;
-
-    // Read host TSC immediately after to minimize drift.
-    let host_tsc = host_tsc_now();
-
-    Ok(host_tsc as i64 - guest_tsc as i64)
+    Ok(guest_minus_host.wrapping_neg() as i64)
 }
 
 /// Initialize a per-vCPU metrics block at the canonical GPA.
@@ -749,6 +756,33 @@ mod tests {
 
     fn test_memory() -> MemoryRegion {
         MemoryRegion::new(0, 0x100000, 0).expect("failed to allocate test memory")
+    }
+
+    /// Program a known offset through `KVM_SET_DEVICE_ATTR` and require the
+    /// capture to return exactly its negation. The previous MSR-plus-`rdtsc`
+    /// estimate fails this for a programmed zero: it returns the cost of the
+    /// ioctl it used to take the sample.
+    #[test]
+    #[ignore = "requires /dev/kvm and the x86 vCPU TSC offset attribute"]
+    fn captured_tsc_offset_matches_programmed_offset_exactly() {
+        const KVM_SET_DEVICE_ATTR: libc::c_ulong = libc::_IOW::<kvm_device_attr>(0xae, 0xe1);
+        let kvm = kvm_ioctls::Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let vcpu = vm.create_vcpu(0).unwrap();
+        for programmed in [0_i64, 1_000_000, -1_000_000] {
+            let guest_minus_host = programmed as u64;
+            let attribute = kvm_device_attr {
+                group: KVM_VCPU_TSC_CTRL,
+                attr: u64::from(KVM_VCPU_TSC_OFFSET),
+                addr: std::ptr::addr_of!(guest_minus_host) as u64,
+                flags: 0,
+            };
+            // SAFETY: the descriptor is a live vCPU; the attribute and the u64
+            // it points at both outlive this synchronous read-only input.
+            let result = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_SET_DEVICE_ATTR, &attribute) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(capture_tsc_offset(&vcpu).unwrap(), -programmed);
+        }
     }
 
     fn write_probe(mem: &mut [u8], offset: usize, probe_id: u16, tsc: u64) {
