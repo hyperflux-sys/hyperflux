@@ -2405,6 +2405,8 @@ impl Scheduler {
         self.make_movable_sleepers_stealable();
         self.parked_draining.store(true, Ordering::Release);
         self.refresh_metrics();
+        #[cfg(feature = "core-transfer-probe")]
+        transfer_probe().publish_park();
         self.write_status_notify(ControlStatus::ParkAck);
 
         loop {
@@ -3994,6 +3996,12 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
         (*thread).resume_kind = ThreadResumeKind::AsyncInterrupt;
         (*thread).set_state(ThreadState::Ready);
     }
+    #[cfg(feature = "core-transfer-probe")]
+    if ControlCommand::from(unsafe { ptr::read_volatile(&(*sched.control_block_ptr()).command) })
+        == ControlCommand::ParkRequest
+    {
+        transfer_probe().publish_forced_preempt();
+    }
     Scheduler::mark_preempt_owner_switching_to_scheduler();
     sched.post_switch_current = thread;
     sched.current = ptr::null_mut();
@@ -4776,4 +4784,12 @@ unsafe fn mark_current_thread_dead() {
     loop {
         unsafe { asm!("hlt") }
     }
+}
+
+/// Only compiled into the dedicated single-vCPU benchmark guest.
+#[cfg(feature = "core-transfer-probe")]
+fn transfer_probe() -> &'static hyperflux_common::transfer_probe::TransferProbe {
+    // SAFETY: the shared ABI reserves this aligned, identity-mapped page for
+    // the VM lifetime. Every field is atomic; zeroed memory is a valid block.
+    unsafe { &*(hyperflux_common::transfer_probe::TRANSFER_PROBE_ADDR as *const _) }
 }

@@ -1238,6 +1238,21 @@ impl Vm {
         self.memory.host_addr
     }
 
+    /// Read the opt-in single-vCPU transfer probe. This telemetry is never used
+    /// to authorize core ownership or replace the control-plane ParkAck.
+    pub fn transfer_probe(&self) -> &hyperflux_common::transfer_probe::TransferProbe {
+        // SAFETY: all supported VM memory layouts contain this aligned reserved
+        // page. Its atomic fields accept the initial zero image; the reference
+        // cannot outlive this VM's mapping.
+        unsafe {
+            &*self
+                .memory
+                .host_addr
+                .add(hyperflux_common::transfer_probe::TRANSFER_PROBE_ADDR as usize)
+                .cast()
+        }
+    }
+
     pub fn net_backend(&self) -> Arc<Mutex<NetBackend>> {
         self.net.clone()
     }

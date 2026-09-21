@@ -55,6 +55,10 @@ use crate::warm_pool::{WarmPool, WarmPoolConfig};
 #[cfg(feature = "dpdk-net")]
 const DEFAULT_PACKET_EXTERNAL_TX_DRAIN_BURSTS_PER_PASS: usize = 1;
 
+// Benchmark liveness guard, separate from production ParkAck actuation timeouts.
+// Successful long tails remain in the sample population.
+const TRANSFER_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn format_ipv4(addr: u32) -> String {
     format!(
         "{}.{}.{}.{}",
@@ -1964,6 +1968,7 @@ impl Dataplane {
                 donor_vcpu,
                 recipient_vm,
                 recipient_vcpu,
+                measure_guest_progress,
             } => {
                 let donor_vm_id = match self.resolve_vm(&donor_vm) {
                     Ok(vm_id) => vm_id,
@@ -1973,7 +1978,13 @@ impl Dataplane {
                     Ok(vm_id) => vm_id,
                     Err(response) => return response,
                 };
-                self.cmd_core_transfer(donor_vm_id, donor_vcpu, recipient_vm_id, recipient_vcpu)
+                self.core_transfer_inner(
+                    donor_vm_id,
+                    donor_vcpu,
+                    recipient_vm_id,
+                    recipient_vcpu,
+                    measure_guest_progress,
+                )
             }
             ApiCommand::SetPolicyPaused { paused } => self.cmd_set_policy_paused(paused),
             ApiCommand::SerialOutput { vm } => match self.resolve_vm(&vm) {
@@ -7383,6 +7394,17 @@ impl Dataplane {
         recipient_vm: VmId,
         recipient_vcpu: usize,
     ) -> ApiResponse {
+        self.core_transfer_inner(donor_vm, donor_vcpu, recipient_vm, recipient_vcpu, false)
+    }
+
+    fn core_transfer_inner(
+        &mut self,
+        donor_vm: VmId,
+        donor_vcpu: usize,
+        recipient_vm: VmId,
+        recipient_vcpu: usize,
+        measure_guest_progress: bool,
+    ) -> ApiResponse {
         let donor_idx = match self.vms.iter().position(|vm| vm.id == donor_vm) {
             Some(idx) => idx,
             None => return ApiResponse::error(format!("Donor VM {donor_vm} not found")),
@@ -7439,6 +7461,49 @@ impl Dataplane {
             ));
         }
 
+        // Token preparation is outside the measured interval. Only a parked
+        // recipient can be armed: its old progress cannot satisfy this token.
+        let measurement = if measure_guest_progress {
+            if !self.policy_paused
+                || donor_vm == recipient_vm
+                || donor_vcpu != 0
+                || recipient_vcpu != 0
+                || self.vms[donor_idx].control.num_vcpus() != 1
+                || self.vms[recipient_idx].control.num_vcpus() != 1
+                || recipient_state_before != VcpuState::Parked
+                || self.vms[recipient_idx].control.check_status(0) != ControlStatus::ParkAck
+            {
+                return ApiResponse::error(
+                    "Transfer measurement requires paused policy, distinct single-vCPU VMs, an active donor and a ParkAck-parked recipient",
+                );
+            }
+            let donor_probe = self.vms[donor_idx].vm.transfer_probe();
+            let recipient_probe = self.vms[recipient_idx].vm.transfer_probe();
+            let Some(workload) = donor_probe.workload() else {
+                return ApiResponse::error("Donor is not a ready transfer probe");
+            };
+            if recipient_probe.workload() != Some(workload) {
+                return ApiResponse::error("Recipient transfer probe workload/version mismatch");
+            }
+            let (Some(donor_token), Some(recipient_token)) =
+                (donor_probe.arm(), recipient_probe.arm())
+            else {
+                return ApiResponse::error("Transfer probe token exhausted");
+            };
+            let deadline = std::time::Instant::now() + TRANSFER_PROGRESS_TIMEOUT;
+            while !donor_probe.progressed(donor_token) {
+                if std::time::Instant::now() >= deadline {
+                    return ApiResponse::error(
+                        "Timed out waiting for fresh donor application progress",
+                    );
+                }
+                std::hint::spin_loop();
+            }
+            Some((workload, donor_token, recipient_token))
+        } else {
+            None
+        };
+
         let started_tsc = host_tsc_now_fence();
         let decision = hyperflux_vmm::orchestrator::ReallocationDecision::harvest(
             donor_vm,
@@ -7456,6 +7521,60 @@ impl Dataplane {
             return ApiResponse::error(format!(
                 "Timed out transferring donor VM {donor_vm} vCPU {donor_vcpu} core {core_id} to recipient VM {recipient_vm} vCPU {recipient_vcpu}; recipient_state={recipient_state_after:?} donor_state={donor_state_after:?}"
             ));
+        }
+
+        if let Some((workload, donor_token, recipient_token)) = measurement {
+            if donor_state_after != VcpuState::Parked {
+                return ApiResponse::error("Transfer completed without reclaim-safe donor state");
+            }
+            let recipient_probe = self.vms[recipient_idx].vm.transfer_probe();
+            let deadline = std::time::Instant::now() + TRANSFER_PROGRESS_TIMEOUT;
+            while !recipient_probe.progressed(recipient_token) {
+                if std::time::Instant::now() >= deadline {
+                    // Ownership may already have moved. Do not roll it back to
+                    // manufacture a measurement; the caller must stop and drain.
+                    return ApiResponse::error(format!(
+                        "Transfer applied but recipient application progress timed out: state={:?} status={:?} command={:?}",
+                        self.vms[recipient_idx].control.vcpu_state(0),
+                        self.vms[recipient_idx].control.check_status(0),
+                        self.vms[recipient_idx].control.check_command(0),
+                    ));
+                }
+                std::hint::spin_loop();
+            }
+            let progress_observed_tsc = host_tsc_now_fence();
+            let donor_probe = self.vms[donor_idx].vm.transfer_probe();
+            let fresh_park = donor_probe.parked(donor_token);
+            let forced = donor_probe.forced(donor_token);
+            let eligible =
+                fresh_park && (workload == hyperflux_common::transfer_probe::YIELDING || forced);
+            let path = if !fresh_park {
+                "no-fresh-park"
+            } else if forced {
+                "forced-preempt"
+            } else {
+                "cooperative-boundary"
+            };
+            return ApiResponse::ok_with_data(
+                "Cross-VM application progress observed",
+                serde_json::json!({
+                    "measurement_contract": "cross-vm-app-progress-v1",
+                    "actuation_backend": if self.kflux.is_some() { "kflux" } else { "affinity" },
+                    "workload": if workload == hyperflux_common::transfer_probe::YIELDING { "yielding" } else { "non-yielding" },
+                    "donor_vm": donor_vm, "recipient_vm": recipient_vm,
+                    "donor_vcpu": donor_vcpu, "recipient_vcpu": recipient_vcpu,
+                    "core_id": core_id,
+                    "donor_token": donor_token, "recipient_token": recipient_token,
+                    "fresh_park_ack": fresh_park, "forced_preempt": forced,
+                    "eligible": eligible, "path": path,
+                    "start_tsc": started_tsc,
+                    "host_activation_observed_tsc": finished_tsc,
+                    "progress_observed_tsc": progress_observed_tsc,
+                    "host_tsc_khz": self.host_tsc_khz.get(),
+                    "elapsed_ns": self.host_tsc_delta_ns(progress_observed_tsc, started_tsc),
+                    "host_activation_ns": self.host_tsc_delta_ns(finished_tsc, started_tsc),
+                }),
+            );
         }
 
         ApiResponse::ok_with_data(

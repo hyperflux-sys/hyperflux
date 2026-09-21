@@ -21,6 +21,8 @@ lto = true
 panic = "abort"
 
 [features]
+# Benchmark-only telemetry; absent from normal guest binaries.
+core-transfer-probe = []
 default = ["alloc-slab"]
 alloc-slab = []
 alloc-buddy = []

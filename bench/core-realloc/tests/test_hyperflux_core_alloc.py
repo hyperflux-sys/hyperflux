@@ -50,6 +50,8 @@ class FluxionServer:
                     cmd = json.loads(line)
                     self.commands.append(cmd)
                     name = cmd["cmd"]
+                    if name in ("boot", "schedule", "destroy", "serial_output", "core_alloc_cycle"):
+                        assert cmd["vm"] == {"id": 7} and "vm_id" not in cmd
                     if name == "info":
                         data = {"vm_cores": [2, 3]}
                     elif name == "create":
@@ -113,7 +115,7 @@ class CoreAllocTests(unittest.TestCase):
                     self.socket.unlink()
                 result, commands = self.run_client(workload)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(commands[-1], {"cmd": "destroy", "vm_id": 7})
+                self.assertEqual(commands[-1], {"cmd": "destroy", "vm": {"id": 7}})
                 boot = next(c for c in commands if c["cmd"] == "boot")
                 self.assertEqual(boot["elf_path"], str(self.probe))
                 self.assertEqual(sum(c["cmd"] == "core_alloc_cycle" for c in commands), 3)

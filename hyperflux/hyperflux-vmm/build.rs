@@ -15,6 +15,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "net_echo",
     "control_metrics_probe",
     "park_timing_probe",
+    "core_transfer_probe",
     "parking_recovery_probe",
     "parking_steal_pressure_probe",
     "parking_hostile_progress_probe",
@@ -197,11 +198,11 @@ fn build_guest_apps(guest_apps_dir: &Path) {
 
     for example in GUEST_APPS_EXAMPLES {
         println!("cargo:warning=Building guest-apps example: {}...", example);
-        cargo_build(
-            guest_apps_dir,
-            &["build", "--release", "--example", example],
-            &format!("guest-apps/{}", example),
-        );
+        let mut args = vec!["build", "--release", "--example", example];
+        if *example == "core_transfer_probe" {
+            args.extend(["--features", "core-transfer-probe"]);
+        }
+        cargo_build(guest_apps_dir, &args, &format!("guest-apps/{}", example));
     }
 }
 

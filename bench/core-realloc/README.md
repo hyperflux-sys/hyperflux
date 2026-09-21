@@ -148,6 +148,14 @@ They do not qualify physical latency. A live check on a prepared host must run
 both `WORKLOAD` values and retain each run's configuration, guest hash, raw rows,
 and summaries. Existing VMM forced-preemption tests cover the reused busy probe.
 
+## Cross-VM HyperFlux transfer
+
+Use `just bench-core-transfer-hyperflux` for the separate two-VM experiment,
+with `WORKLOAD=yielding|non-yielding`. It measures the normal HyperFlux transfer
+through fresh recipient application progress and validates donor ParkAck and
+forced-preemption evidence per attempt. See [the cross-VM contract](cross-vm.md)
+for endpoints, prerequisites, exclusions, artifacts and tests.
+
 ## Cloud Hypervisor
 
 Cloud Hypervisor documents CPU hotplug as a VM launched with more `max` vCPUs

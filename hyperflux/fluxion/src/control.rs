@@ -186,6 +186,10 @@ pub enum ApiCommand {
         donor_vcpu: usize,
         recipient_vm: VmSelector,
         recipient_vcpu: usize,
+        /// Opt-in benchmark: require fresh application progress and report
+        /// token-correlated donor park/preemption evidence.
+        #[serde(default)]
+        measure_guest_progress: bool,
     },
     /// Pause or resume the normal slow-pass reallocation policy. Explicit
     /// control-plane commands still run; used by benchmark teardown/drain
@@ -871,7 +875,9 @@ mod tests {
                 donor_vcpu,
                 recipient_vm,
                 recipient_vcpu,
+                measure_guest_progress,
             } => {
+                assert!(!measure_guest_progress);
                 assert_eq!(donor_vm, "be");
                 assert_eq!(donor_vcpu, 1);
                 assert_eq!(recipient_vm, "lc");
@@ -879,6 +885,19 @@ mod tests {
             }
             _ => panic!("Expected CoreTransfer command"),
         }
+    }
+
+    #[test]
+    fn test_parse_measured_core_transfer_command() {
+        let json = r#"{"cmd":"core_transfer","donor_vm":{"id":1},"donor_vcpu":0,"recipient_vm":{"id":2},"recipient_vcpu":0,"measure_guest_progress":true}"#;
+        let cmd: ApiCommand = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            cmd,
+            ApiCommand::CoreTransfer {
+                measure_guest_progress: true,
+                ..
+            }
+        ));
     }
 
     #[test]

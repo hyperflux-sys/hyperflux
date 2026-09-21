@@ -331,8 +331,14 @@ opt-level = "z"
 lto = true
 
 [features]
+core-transfer-probe = ["hyperflux-fluxos/core-transfer-probe"]
 # No-op: allows `--features testing` passed globally by rust-analyzer without error.
 testing = []
 
 [profile.dev]
 panic = "abort"
+
+[[example]]
+name = "core_transfer_probe"
+path = "examples/core_transfer_probe.rs"
+required-features = ["core-transfer-probe"]
