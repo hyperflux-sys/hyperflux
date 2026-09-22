@@ -306,6 +306,16 @@ extern crate alloc;
 /// reference and takes an owned `&HarvestEvent`.
 #[cfg(feature = "std")]
 pub trait HarvestSink: Send + Sync {
+    fn runtime_transfer_enabled(&self) -> bool {
+        false
+    }
+    fn emit_runtime_transfer(&self, _line: &str) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "runtime transfer sink unsupported",
+        ))
+    }
+
     /// Append one harvest event to the sink. `rdtsc_at_emit` is the host TSC
     /// sampled at the moment the caller decided to emit.
     fn emit(&self, rdtsc_at_emit: u64, event: &HarvestEvent) -> std::io::Result<()>;
@@ -342,11 +352,17 @@ pub trait HarvestSink: Send + Sync {
 /// crash should keep every published record on disk.
 #[cfg(feature = "std")]
 pub struct FileSink {
+    runtime_transfer_enabled: std::sync::atomic::AtomicBool,
     inner: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
 }
 
 #[cfg(feature = "std")]
 impl FileSink {
+    pub fn enable_runtime_transfers(&self) {
+        self.runtime_transfer_enabled
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Open (or create) the telemetry log at `path` in append mode. Creates
     /// any missing parent directories.
     pub fn new<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
@@ -361,6 +377,7 @@ impl FileSink {
             .append(true)
             .open(p)?;
         Ok(Self {
+            runtime_transfer_enabled: std::sync::atomic::AtomicBool::new(false),
             inner: std::sync::Mutex::new(std::io::BufWriter::new(file)),
         })
     }
@@ -379,6 +396,18 @@ impl FileSink {
 
 #[cfg(feature = "std")]
 impl HarvestSink for FileSink {
+    fn runtime_transfer_enabled(&self) -> bool {
+        self.runtime_transfer_enabled
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+    fn emit_runtime_transfer(&self, line: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut guard = self.inner.lock().expect("telemetry sink poisoned");
+        guard.write_all(line.as_bytes())?;
+        guard.write_all(b"\n")?;
+        guard.flush()
+    }
+
     fn emit(&self, rdtsc_at_emit: u64, event: &HarvestEvent) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut line = alloc::string::String::with_capacity(512);

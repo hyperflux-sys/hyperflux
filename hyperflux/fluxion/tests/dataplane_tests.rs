@@ -419,6 +419,7 @@ fn test_dataplane_with_optional_kflux(
             test_tsc(),
         ),
         harvest_sink: None,
+        runtime_transfers: None,
         next_harvest_id: 0,
         last_allocation_snapshot_emit: None,
         // Opt out of the slow-pass gate for legacy integration tests so they
@@ -7932,4 +7933,188 @@ fn slow_pass_gate_first_iteration_always_fires() {
          (only via first-iter short-circuit); got {}",
         dp.slow_pass_executions
     );
+}
+
+// Runtime evidence uses the VM's actual telemetry mapping, independently of the
+// mock control mapping used by these deterministic actuator fixtures.
+fn runtime_recipient_parked(fixture: &mut TestVmFixture, vcpu: usize) {
+    fixture.vm.control.publish_wake_on_core(vcpu, 2).unwrap();
+    publish_test_running(&fixture.vm, vcpu);
+    fixture.vm.control.try_request_park(vcpu).unwrap();
+    unsafe {
+        let block = fixture
+            ._memory
+            .as_mut_ptr()
+            .add(
+                hyperflux_common::CONTROL_PLANE_BASE as usize
+                    + vcpu * hyperflux_common::CONTROL_BLOCK_SIZE,
+            )
+            .cast::<hyperflux_common::VcpuControlBlock>();
+        (*block).command = ControlCommand::None as u8;
+        (*block).status = ControlStatus::ParkAck as u8;
+    }
+    fixture.vm.control.confirm_park(vcpu).unwrap();
+    fixture.vm.vm.runtime_transfer(vcpu).initialize();
+}
+
+#[test]
+fn runtime_transfer_concurrent_lanes_reject_stale_evidence_and_retain_shutdown() {
+    let donor = test_vm_with_vcpus(0, 101, 3);
+    let mut recipient = test_vm_with_vcpus(1, 202, 3);
+    for lane in 0..3 {
+        donor
+            .vm
+            .control
+            .publish_wake_on_core(lane, lane + 1)
+            .unwrap();
+        publish_test_running(&donor.vm, lane);
+        runtime_recipient_parked(&mut recipient, lane);
+    }
+    let mut dp = test_dataplane(vec![1, 2, 3, 4], vec![donor.vm, recipient.vm]);
+    let path = harvest_event_coverage_temp_log_path("runtime-concurrent");
+    let sink = Arc::new(hyperflux_common::telemetry::FileSink::new(&path).unwrap());
+    sink.enable_runtime_transfers();
+    dp.set_harvest_sink(sink);
+    dp.test_hooks.park_wait_result = Some(true);
+    dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dp.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    for lane in 0..3 {
+        dp.actuate(&ReallocationDecision {
+            donor_vm: 0,
+            donor_vcpu: lane,
+            recipient_vm: 1,
+            recipient_vcpu: lane,
+            core_id: lane + 1,
+            from_pool: false,
+        });
+    }
+    let first = dp.vms[1].vm.runtime_transfer(0).capture();
+    let second = dp.vms[1].vm.runtime_transfer(1).capture();
+    assert_ne!(first, 0);
+    assert_ne!(first, second);
+    dp.vms[1].vm.runtime_transfer(1).resume(first, 123); // wrong lane/token
+    dp.vms[1].vm.runtime_transfer(0).resume(first, 456);
+    dp.test_poll_runtime_transfers();
+    assert_eq!(dp.vms[1].vm.runtime_transfer(0).capture(), 0);
+    assert_eq!(dp.vms[1].vm.runtime_transfer(1).capture(), second);
+    dp.vms[1].vm.runtime_transfer(1).resume(second, 789);
+    dp.test_drain_runtime_transfers();
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let terminal: Vec<_> = rows
+        .iter()
+        .filter(|r| r["kind"] == "runtime_transfer" && r["outcome"] != "started")
+        .collect();
+    assert_eq!(terminal.len(), 3);
+    assert_eq!(
+        terminal
+            .iter()
+            .filter(|r| r["outcome"] == "observed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        terminal
+            .iter()
+            .filter(|r| r["outcome"] == "shutdown")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r["kind"] == "harvest_event").count(),
+        3
+    );
+}
+
+#[test]
+fn runtime_transfer_failure_is_not_repaired_by_donor_restoration() {
+    let donor = test_vm(0, 101);
+    let mut recipient = test_vm(1, 202);
+    donor.vm.control.publish_wake_on_core(0, 1).unwrap();
+    publish_test_running(&donor.vm, 0);
+    runtime_recipient_parked(&mut recipient, 0);
+    let mut dp = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    let path = harvest_event_coverage_temp_log_path("runtime-failure");
+    let sink = Arc::new(hyperflux_common::telemetry::FileSink::new(&path).unwrap());
+    sink.enable_runtime_transfers();
+    dp.set_harvest_sink(sink);
+    dp.test_hooks.park_wait_result = Some(true);
+    dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
+    dp.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dp.actuate(&successful_transfer_decision());
+    assert_eq!(dp.vms[1].vm.runtime_transfer(0).capture(), 0);
+    dp.retry_pending_donor_restores();
+    dp.test_drain_runtime_transfers();
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let terminal: Vec<_> = rows
+        .iter()
+        .filter(|r| r["kind"] == "runtime_transfer" && r["outcome"] != "started")
+        .collect();
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0]["outcome"], "affinity_unpin_failed");
+}
+
+#[test]
+fn runtime_transfer_reactivation_vm_reuse_timeout_and_default_off() {
+    for outcome in ["superseded", "vm_destroyed", "timeout", "disabled"] {
+        let donor = test_vm(0, 101);
+        let mut recipient = test_vm(1, 202);
+        donor.vm.control.publish_wake_on_core(0, 1).unwrap();
+        publish_test_running(&donor.vm, 0);
+        runtime_recipient_parked(&mut recipient, 0);
+        let mut dp = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+        dp.host_tsc_khz = hyperflux_vmm::calibrated_host_tsc_khz().unwrap();
+        let path = harvest_event_coverage_temp_log_path(outcome);
+        let sink = Arc::new(hyperflux_common::telemetry::FileSink::new(&path).unwrap());
+        if outcome != "disabled" {
+            sink.enable_runtime_transfers();
+        }
+        dp.set_harvest_sink(sink);
+        dp.test_hooks.park_wait_result = Some(true);
+        dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+        dp.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+        dp.actuate(&successful_transfer_decision());
+        let token = dp.vms[1].vm.runtime_transfer(0).capture();
+        match outcome {
+            "superseded" => {
+                publish_test_running(&dp.vms[1], 0);
+                dp.vms[1].control.try_request_park(0).unwrap();
+                dp.vms[1].control.confirm_park(0).unwrap();
+                assert!(dp.wake_vcpu(1, 0, 1));
+                dp.vms[1].vm.runtime_transfer(0).resume(token, 42);
+            }
+            "vm_destroyed" => {
+                // Numeric ID and mapping reuse cannot accept the old VM's ACK.
+                dp.vms[1].uuid = uuid::Uuid::new_v4();
+                dp.vms[1].vm.runtime_transfer(0).resume(token, 42);
+            }
+            "timeout" => std::thread::sleep(Duration::from_millis(110)),
+            "disabled" => assert_eq!(token, 0),
+            _ => unreachable!(),
+        }
+        dp.test_poll_runtime_transfers();
+        dp.test_drain_runtime_transfers();
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let terminal: Vec<_> = rows
+            .iter()
+            .filter(|r| r["kind"] == "runtime_transfer" && r["outcome"] != "started")
+            .collect();
+        if outcome == "disabled" {
+            assert!(terminal.is_empty());
+        } else {
+            assert_eq!(terminal.len(), 1, "{outcome}: {rows:?}");
+            assert_eq!(terminal[0]["outcome"], outcome);
+        }
+    }
 }

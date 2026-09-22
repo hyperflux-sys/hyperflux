@@ -77,6 +77,10 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     telemetry_output: Option<PathBuf>,
 
+    /// Collect token-correlated guest-runtime resume evidence in telemetry output.
+    #[arg(long, requires = "telemetry_output")]
+    runtime_transfer_telemetry: bool,
+
     /// Select host-side vCPU actuation.
     ///
     /// `auto` preserves historical behavior. The colocation run script passes
@@ -426,6 +430,9 @@ fn main() {
     if let Some(path) = cli.telemetry_output.as_ref() {
         match FileSink::new(path) {
             Ok(sink) => {
+                if cli.runtime_transfer_telemetry {
+                    sink.enable_runtime_transfers();
+                }
                 let sink: Arc<dyn HarvestSink> = Arc::new(sink);
                 dataplane.set_harvest_sink(sink);
                 info!(path = %path.display(), "Harvest-event sink attached");

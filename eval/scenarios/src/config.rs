@@ -891,6 +891,8 @@ pub struct TelemetryConfig {
     pub file_name: String,
     pub emit_workload_metrics: bool,
     pub emit_harvest_events: bool,
+    #[serde(default)]
+    pub emit_runtime_transfers: bool,
 }
 
 /// Structured error for scenario load + validation. Each variant

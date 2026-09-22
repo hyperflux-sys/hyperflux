@@ -495,6 +495,7 @@ for snapshot in snapshots:
             "packet_verdict": packet,
             "colocation_result": colocation,
             "workload_counts": workload_counts,
+            "runtime_transfers": json.loads((snapshot / "derived/runtime-transfers.json").read_text()) if (snapshot / "derived/runtime-transfers.json").exists() else None,
         }
     )
 
@@ -662,6 +663,25 @@ stop_fluxion_socket_processes() {
 
 stop_fluxion() {
   local pid="$FLUXION_PID"
+  # Drain pending telemetry and its writer before falling back to signals.
+  if [[ -S "$FLUXION_SOCKET_PATH" ]]; then
+    python3 - "$FLUXION_SOCKET_PATH" <<'PYSHUTDOWN' || true
+import socket
+import sys
+try:
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(2)
+        connection.connect(sys.argv[1])
+        connection.sendall(b'{"cmd":"shutdown"}\n')
+        connection.recv(4096)
+except OSError:
+    pass
+PYSHUTDOWN
+    for _ in 1 2 3 4 5 6; do
+      [[ -z "$(fluxion_pids_for_socket "$FLUXION_SOCKET_PATH")" ]] && break
+      sleep 0.5
+    done
+  fi
   if [[ "$pid" -gt 0 ]] && pid_exists "$pid"; then
     terminate_pid "$pid"
     # Give it 3 s to drain; SIGKILL if it lingers.
@@ -713,12 +733,17 @@ ensure_kflux_device_access() {
   fi
 
   if command -v python3 >/dev/null 2>&1; then
-    KFLUX_DEVICE="$KFLUX_DEVICE" python3 - <<'PY'
+    local -a mmap_check=(python3)
+    if [[ "$COLOCATION_KFLUX_TEST_MODE" == "0" ]]; then
+      # Production mmap needs CAP_SYS_ADMIN, matching the root daemon launch.
+      mmap_check=(run_root python3)
+    fi
+    KFLUX_DEVICE="$KFLUX_DEVICE" "${mmap_check[@]}" - "$KFLUX_DEVICE" <<'PY'
 import mmap
 import os
 import sys
 
-path = os.environ["KFLUX_DEVICE"]
+path = sys.argv[1]
 fd = os.open(path, os.O_RDWR)
 try:
     mapping = mmap.mmap(
@@ -730,7 +755,7 @@ try:
     mapping.close()
 except OSError as exc:
     sys.stderr.write(
-        f"[colocation-scenario] ERROR: unprivileged mmap of {path} failed: {exc}\n"
+        f"[colocation-scenario] ERROR: mmap preflight of {path} failed: {exc}\n"
         "[colocation-scenario]        kflux legs require TEST_MODE=1 kflux "
         "or a Fluxion process with CAP_SYS_ADMIN.\n"
     )
@@ -993,6 +1018,9 @@ run_one() {
     --socket "$socket_path" \
     --telemetry-output "$fluxion_jsonl"
   )
+  if [[ "$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("telemetry", {}).get("emit_runtime_transfers", False)))' "$CONFIG")" == "1" ]]; then
+    fluxion_cmd+=(--runtime-transfer-telemetry)
+  fi
   if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
     fluxion_cmd+=(--allowed-cores "$FLUXION_ALLOWED_CORES")
   fi
@@ -1103,27 +1131,17 @@ run_one() {
 
   # Stop fluxion BEFORE the merge so its FileSink flushes + closes
   # and no stray emit interleaves with our append. stop_fluxion sends
-  # SIGTERM, waits up to 3 s, then SIGKILL.
+  # a graceful shutdown command before falling back to SIGTERM/SIGKILL.
   stop_fluxion
-
-  if [[ "$runner_rc" != "0" ]]; then
-    echo "[colocation-scenario] ERROR: colocation-runner exited nonzero ($runner_rc) for $label" >&2
-    echo "[colocation-scenario] fluxion log tail for $run_tag:" >&2
-    tail -40 "$fluxion_log" 2>/dev/null | sed 's/^/[fluxion] /' >&2 || true
-    return 1
-  fi
 
   local newest
   newest=$(find_latest_snapshot "$snapshot_search_root" "$RUNNER_SCENARIO_NAME" || true)
   if [[ -z "$newest" || "$newest" == "$before" ]]; then
-    echo "[colocation-scenario] ERROR: no new snapshot dir produced for $label" >&2
-    return 1
-  fi
-  # Reject INCOMPLETE-marked snapshots up-front so the aggregate
-  # evaluator gets clean inputs.
-  if [[ -f "${newest}/raw/INCOMPLETE" ]]; then
-    echo "[colocation-scenario] ERROR: snapshot $newest is marked INCOMPLETE" >&2
-    cat "${newest}/raw/INCOMPLETE" >&2 || true
+    local failed_dir="${COLOCATION_SUMMARY_ROOT:-$SOCKET_DIR}/failed-${run_tag}"
+    mkdir -p "$failed_dir"
+    cp "$fluxion_log" "$failed_dir/fluxion.log" 2>/dev/null || true
+    cp "$fluxion_jsonl" "$failed_dir/telemetry.jsonl" 2>/dev/null || true
+    echo "[colocation-scenario] ERROR: no new snapshot for $label; retained daemon evidence in $failed_dir" >&2
     return 1
   fi
 
@@ -1142,6 +1160,23 @@ run_one() {
 	  echo "[colocation-scenario] $label: merged $harvest_count harvest_event and $allocation_count allocation_snapshot records into $snapshot_telemetry"
 	  cp "$fluxion_log" "${newest}/raw/fluxion-${run_tag}.log" 2>/dev/null || true
 	  cp "$fluxion_jsonl" "${newest}/raw/fluxion-${run_tag}.jsonl" 2>/dev/null || true
+
+  python3 "$REPO_ROOT/eval/scenarios/scripts/summarize-runtime-transfers.py" \
+    "$snapshot_telemetry" --output "${newest}/derived/runtime-transfers.json"
+  if [[ "$runner_rc" != "0" ]]; then
+    echo "[colocation-scenario] ERROR: colocation-runner exited nonzero ($runner_rc) for $label" >&2
+    echo "[colocation-scenario] fluxion log tail for $run_tag:" >&2
+    tail -40 "$fluxion_log" 2>/dev/null | sed 's/^/[fluxion] /' >&2 || true
+    return 1
+  fi
+
+  # Retain evidence before rejecting INCOMPLETE snapshots so the aggregate
+  # evaluator gets clean inputs.
+  if [[ -f "${newest}/raw/INCOMPLETE" ]]; then
+    echo "[colocation-scenario] ERROR: snapshot $newest is marked INCOMPLETE" >&2
+    cat "${newest}/raw/INCOMPLETE" >&2 || true
+    return 1
+  fi
 
 	  # Offline-derive donor_throughput_{pre,during,post},
   # allocation-scaled retained fractions, and post-release recovery

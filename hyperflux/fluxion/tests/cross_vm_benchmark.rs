@@ -39,10 +39,13 @@ fn cross_vm_benchmark_both_workloads_affinity() {
     let temp = tempfile::tempdir().expect("test directory");
     let socket = temp.path().join("fluxion.sock");
     let log = std::fs::File::create(temp.path().join("fluxion.log")).unwrap();
+    let telemetry = temp.path().join("runtime-transfers.jsonl");
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_fluxion"))
             .args(["--actuation-backend", "affinity", "--socket"])
             .arg(&socket)
+            .args(["--runtime-transfer-telemetry", "--telemetry-output"])
+            .arg(&telemetry)
             .args([
                 "--control-core",
                 &cores[0].to_string(),
@@ -119,5 +122,57 @@ fn cross_vm_benchmark_both_workloads_affinity() {
                 pair[1]["response"]["data"]["core_id"]
             );
         }
+    }
+    {
+        use std::io::{BufRead, BufReader, Write};
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(b"{\"cmd\":\"shutdown\"}\n").unwrap();
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "daemon did not drain telemetry");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    drop(daemon);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&telemetry)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|r| r["kind"] == "runtime_transfer_collection"
+                && r["dropped_records"] == 0
+                && r["write_errors"] == 0)
+    );
+    let observed: Vec<_> = rows
+        .iter()
+        .filter(|r| r["kind"] == "runtime_transfer" && r["outcome"] == "observed")
+        .collect();
+    assert!(
+        !observed.is_empty(),
+        "no guest-runtime resume evidence: {rows:?}"
+    );
+    for row in observed {
+        assert_eq!(row["endpoint"], "guest_runtime_resume");
+        assert!(row["observed_tsc"].as_u64().unwrap() >= row["start_tsc"].as_u64().unwrap());
+        assert!(row["guest_resume_tsc_raw"].as_u64().unwrap() > 0);
+        assert_eq!(row["schema_version"], 2);
+        assert_eq!(row["guest_clock_status"], "valid", "{row}");
+        let resume = row["guest_resume_host_tsc"].as_u64().unwrap();
+        assert!(resume >= row["start_tsc"].as_u64().unwrap());
+        assert!(resume <= row["observed_tsc"].as_u64().unwrap());
+        assert_eq!(
+            resume,
+            row["guest_resume_tsc_raw"]
+                .as_u64()
+                .unwrap()
+                .wrapping_add(row["guest_to_host_tsc_offset"].as_i64().unwrap() as u64)
+        );
     }
 }

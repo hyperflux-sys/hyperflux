@@ -1,6 +1,9 @@
 //! Runs on a dedicated core, busy-polling VM metrics from shared memory
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
+mod runtime_transfers;
+use runtime_transfers::RuntimeTransfers;
+
 use fixedbitset::FixedBitSet;
 use hyperflux_common::metrics::tsc_to_ns;
 use hyperflux_common::net::{NET_DEFAULT_MTU, NetDeviceProfile};
@@ -797,6 +800,8 @@ pub struct Dataplane {
     /// Arc-wrapped so the sink can be shared across threads that
     /// emit.
     pub harvest_sink: Option<Arc<dyn HarvestSink>>,
+    #[doc(hidden)]
+    pub runtime_transfers: Option<RuntimeTransfers>,
     /// Monotonic per-host harvest counter; increments once per `actuate()`
     /// call that proceeds past the donor+recipient lookup stage.
     pub next_harvest_id: u64,
@@ -1190,6 +1195,7 @@ impl Dataplane {
             stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_pool,
             harvest_sink: None,
+            runtime_transfers: None,
             next_harvest_id: 0,
             last_allocation_snapshot_emit: None,
             slow_pass_cycles,
@@ -1208,10 +1214,17 @@ impl Dataplane {
 
     /// Attach a unified-log sink for `HarvestEvent` records.
     ///
-    /// Must be called before `run()`. Passing `None` (via a plain
-    /// re-assignment) disables emission. The sink is Arc-shared so future
-    /// recovery-retry paths (currently deferred) can share the same writer.
+    /// Must be called once before `run()`. Runtime-transfer collection is
+    /// enabled only when the sink opts in at attachment time. The sink is
+    /// shared with the optional telemetry writer and recovery emissions.
     pub fn set_harvest_sink(&mut self, sink: Arc<dyn HarvestSink>) {
+        if sink.runtime_transfer_enabled() {
+            self.runtime_transfers = Some(RuntimeTransfers::new(
+                sink.clone(),
+                self.ctrl_core,
+                self.daemon_uuid,
+            ));
+        }
         self.harvest_sink = Some(sink);
     }
 
@@ -1223,12 +1236,14 @@ impl Dataplane {
     ) -> HarvestContext {
         let harvest_id = self.next_harvest_id;
         self.next_harvest_id = self.next_harvest_id.wrapping_add(1);
-        HarvestContext {
+        let ctx = HarvestContext {
             harvest_id,
             harvest_start_tsc: host_tsc_now_fence(),
             donor_vm_id: decision.donor_vm as u32,
             recipient_vm_id: decision.recipient_vm as u32,
-        }
+        };
+        self.begin_runtime_transfer(&ctx, decision);
+        ctx
     }
 
     /// Emit a successful harvest. `cores_transferred` is the number of cores
@@ -1264,7 +1279,8 @@ impl Dataplane {
     /// as "not yet recovered"; `cores_transferred = 0` flags a failed
     /// reallocation so analysis can bucket failures separately from
     /// successes without needing an extra field.
-    fn emit_harvest_failure(&self, ctx: &HarvestContext, reason: &'static str) {
+    fn emit_harvest_failure(&mut self, ctx: &HarvestContext, reason: &'static str) {
+        self.finish_runtime_transfer(ctx.harvest_id, reason);
         let Some(sink) = self.harvest_sink.as_ref() else {
             return;
         };
@@ -1615,6 +1631,7 @@ impl Dataplane {
             // is `KFLUX_ASYNC_GRANT_DEADLINE = 10 ms`, so fast-pass placement
             // is comfortable.
             self.poll_pending_kflux_grants();
+            self.poll_runtime_transfers();
             mark_fast_pass_section!(kflux_grant_cycles);
 
             // Cold-start admission can bypass the slow policy pass only when it
@@ -3129,6 +3146,10 @@ impl Dataplane {
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
 
+        self.poll_runtime_transfers();
+        for vcpu in 0..self.vms[pos].control.num_vcpus() {
+            self.close_runtime_lane(pos, vcpu, "vm_destroyed");
+        }
         self.unregister_vm_network(vm_id);
         let mut vm = self.vms.remove(pos);
         let vm_uuid = vm.uuid;
@@ -6391,6 +6412,7 @@ impl Dataplane {
     }
 
     fn shutdown_all_vms_for_teardown(&mut self) {
+        self.drain_runtime_transfers();
         let mut drained = Vec::new();
         std::mem::swap(&mut drained, &mut self.vms);
 
@@ -6963,6 +6985,7 @@ impl Dataplane {
         // Emit the completed harvest event. One core per
         // `actuate()` call today; the byte in the schema reserves room for
         // future batched transfers.
+        self.runtime_transfer_host_complete(harvest_ctx.harvest_id);
         self.emit_harvest_success(&harvest_ctx, 1);
     }
 
@@ -7601,6 +7624,7 @@ impl Dataplane {
         vcpu_id: usize,
         core_id: usize,
     ) -> Option<hyperflux_vmm::control::VcpuState> {
+        self.prepare_runtime_wake(vm_idx, vcpu_id);
         match self.vms[vm_idx].control.wake_on_core(vcpu_id, core_id) {
             Ok(previous) => Some(previous),
             Err(e) => {

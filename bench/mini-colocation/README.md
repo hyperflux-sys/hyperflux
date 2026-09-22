@@ -280,3 +280,29 @@ For Firecracker driver pinning:
   (`FC_VCPU_CORES`/`MINI_FC_*_VCPU_CORES`, falling back to `FC_CORES` or
   `MINI_FC_*_CORES`). For `fc-static`, the shared pool is split by physical
   core, keeping SMT siblings together on one driver side.
+
+### Optional core-transfer runtime telemetry
+
+Add `--runtime-transfer-telemetry` to a HyperFlux colocation run. This sets
+`telemetry.emit_runtime_transfers=true` in the generated scenario. It defaults to
+false. The scenario runner enables the collector for its in-process daemon;
+`scripts/run-colocation-scenario.sh` passes `--runtime-transfer-telemetry` to its
+external daemon. A separately managed daemon needs that flag together with
+`--telemetry-output PATH`. Rebuild FluxOS and the real workload binaries to include
+the marker; no workload source changes or synthetic replacement are needed.
+
+The endpoint is **recipient guest-runtime resume**, after FluxOS consumes
+`Activate`, restores scheduler residency, and publishes `Running`. It proves the
+selected guest vCPU executed this runtime path. It does not prove application
+execution, request completion, or first-instruction latency. It also does not
+prove that execution stayed on the originally selected physical core thereafter.
+Schema 2 reports the ordered FluxOS timestamp mapped through the per-vCPU KVM
+TSC offset as the primary endpoint. Host observation delay is reported separately;
+it does not inflate guest-stamped latency. Legacy schema-1 records remain
+observation-only.
+
+See [the measurement contract](../../docs/reference/runtime-transfer-telemetry.md) for
+correlation, exclusions, timing, overhead, and validation requirements. Each
+snapshot retains raw `runtime_transfer` records in `raw/telemetry.jsonl`. The
+colocation script writes `derived/runtime-transfers.json` and includes it in its
+aggregate `summary.json`, including failures and incomplete observations.

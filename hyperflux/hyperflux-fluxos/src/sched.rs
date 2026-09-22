@@ -2307,10 +2307,22 @@ impl Scheduler {
         // both run queues are empty and the published snapshot already says so.
     }
 
-    fn resume_after_activate(&mut self) {
+    fn runtime_transfer(&self) -> &hyperflux_common::runtime_transfer::RuntimeTransfer {
+        // SAFETY: per-vCPU slot in the reserved, VM-private telemetry page.
+        unsafe { &*(hyperflux_common::runtime_transfer::address(self.vcpu_id) as *const _) }
+    }
+
+    fn resume_after_activate(&mut self, transfer_token: u64) {
         self.clear_pending_park_request();
         self.mark_resident();
         self.write_status_fast(ControlStatus::Running);
+        if transfer_token != 0 {
+            // Keep the endpoint inside the guest, after the resume work above.
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            let resume_tsc = crate::metrics::read_tsc_serialized();
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            self.runtime_transfer().resume(transfer_token, resume_tsc);
+        }
         emit_test_probe_event(TestProbeEvent::WakeObserved);
     }
 
@@ -2410,6 +2422,7 @@ impl Scheduler {
         self.write_status_notify(ControlStatus::ParkAck);
 
         loop {
+            let transfer_token = self.runtime_transfer().capture();
             let block = self.control_block_ptr();
             let cmd = ControlCommand::from(unsafe { ptr::read_volatile(&(*block).command) });
             match cmd {
@@ -2417,7 +2430,7 @@ impl Scheduler {
                     unsafe {
                         ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
                     }
-                    self.resume_after_activate();
+                    self.resume_after_activate(transfer_token);
                     return;
                 }
                 ControlCommand::ParkRequest => {
@@ -2437,6 +2450,7 @@ impl Scheduler {
     }
 
     fn handle_control_plane(&mut self) {
+        let transfer_token = self.runtime_transfer().capture();
         if let Some(cmd) = self.poll_control_plane() {
             match cmd {
                 ControlCommand::ParkRequest => {
@@ -2444,7 +2458,7 @@ impl Scheduler {
                     self.park_request_observed_tsc = read_tsc();
                 }
                 ControlCommand::Activate => {
-                    self.resume_after_activate();
+                    self.resume_after_activate(transfer_token);
                 }
                 ControlCommand::None => {}
             }
@@ -3685,6 +3699,12 @@ pub fn init_scheduler(vcpu_id: usize) {
     if vcpu_id >= MAX_SUPPORTED_VCPUS {
         return;
     }
+    // SAFETY: this vCPU owns the guest half of its reserved telemetry slot.
+    unsafe {
+        &*(hyperflux_common::runtime_transfer::address(vcpu_id)
+            as *const hyperflux_common::runtime_transfer::RuntimeTransfer)
+    }
+    .initialize();
 
     let control_block = (CONTROL_PLANE_BASE + (vcpu_id as u64 * CONTROL_BLOCK_SIZE as u64))
         as *mut hyperflux_common::VcpuControlBlock;

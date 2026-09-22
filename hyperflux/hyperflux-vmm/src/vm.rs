@@ -1238,8 +1238,23 @@ impl Vm {
         self.memory.host_addr
     }
 
-    /// Read the opt-in single-vCPU transfer probe. This telemetry is never used
-    /// to authorize core ownership or replace the control-plane ParkAck.
+    /// Per-vCPU runtime telemetry; never authorizes ownership or replaces ParkAck.
+    pub fn runtime_transfer(
+        &self,
+        vcpu: usize,
+    ) -> &hyperflux_common::runtime_transfer::RuntimeTransfer {
+        assert!(vcpu < hyperflux_common::layout::MAX_SUPPORTED_VCPUS);
+        // SAFETY: aligned reserved telemetry page in every supported VM layout.
+        unsafe {
+            &*self
+                .memory
+                .host_addr
+                .add(hyperflux_common::runtime_transfer::address(vcpu) as usize)
+                .cast()
+        }
+    }
+
+    /// Read the opt-in single-vCPU application probe.
     pub fn transfer_probe(&self) -> &hyperflux_common::transfer_probe::TransferProbe {
         // SAFETY: all supported VM memory layouts contain this aligned reserved
         // page. Its atomic fields accept the initial zero image; the reference

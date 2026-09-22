@@ -590,7 +590,10 @@ fn adapter_sink(scenario: &Scenario, paths: &SnapshotPaths) -> Option<Arc<dyn Wo
 /// Build the optional harvest sink handle to hand to the daemon.
 /// `None` when the scenario disables harvest-event emission.
 fn harvest_sink(scenario: &Scenario, paths: &SnapshotPaths) -> Option<Arc<dyn HarvestSink>> {
-    if scenario.telemetry.emit_harvest_events {
+    if scenario.telemetry.emit_runtime_transfers {
+        paths.sink.enable_runtime_transfers();
+    }
+    if scenario.telemetry.emit_harvest_events || scenario.telemetry.emit_runtime_transfers {
         Some(paths.sink.clone() as Arc<dyn HarvestSink>)
     } else {
         None
@@ -1321,6 +1324,7 @@ fn transfer_post_run_core(
             donor_vcpu: donor_vcpu_id,
             recipient_vm: recipient_vm.into(),
             recipient_vcpu: target_vcpu_id,
+            measure_guest_progress: false,
         });
         if resp.success {
             eprintln!(

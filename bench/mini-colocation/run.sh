@@ -10,6 +10,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[mini-colocation]"
+RUNTIME_TRANSFER_TELEMETRY=false
 
 note() {
   echo "${LOG_PREFIX} $*" >&2
@@ -65,6 +66,8 @@ Options:
   --webserver-telemetry-interval SEC
                          Split measured webserver phases into SEC-second wrk2 bins.
   --out-root DIR         Output root [default: results/mini-colocation/<timestamp>]
+  --runtime-transfer-telemetry
+                         Collect recipient FluxOS resume evidence [default: off]
   --dry-run              Generate manifests/scenarios but do not run workloads
   --help                 Show this help
 
@@ -200,6 +203,10 @@ while [[ "$#" -gt 0 ]]; do
       HF_BE_GUARANTEED_CORES="${2:-}"; shift 2 ;;
     --hf-be-spinning-vcpus)
       HF_BE_SPINNING_VCPUS="${2:-}"; shift 2 ;;
+    --runtime-transfer-telemetry)
+      RUNTIME_TRANSFER_TELEMETRY=true
+      shift
+      ;;
     --webserver-telemetry-interval)
       WEBSERVER_TELEMETRY_INTERVAL_S="${2:-}"; shift 2 ;;
     --out-root)
@@ -1577,7 +1584,8 @@ ${lc_json}$(if [[ "${include_be}" == "1" ]]; then printf ',\n%s' "${be_json}"; f
   "telemetry": {
     "file_name": "telemetry.jsonl",
     "emit_workload_metrics": true,
-    "emit_harvest_events": true
+    "emit_harvest_events": true,
+    "emit_runtime_transfers": ${RUNTIME_TRANSFER_TELEMETRY}
   }
 }
 EOF
